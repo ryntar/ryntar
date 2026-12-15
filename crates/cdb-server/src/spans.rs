@@ -35,6 +35,8 @@ pub enum SpanQ {
         in_order: bool,
     },
     Or(Vec<SpanQ>),
+    /// clauses right after each other, each with the number of positions to leave out before it
+    Adjacent(Vec<(u32, SpanQ)>),
     /// spans of `include` that no span of `exclude` overlaps, widened by `pre` / `post` positions
     Not {
         include: Box<SpanQ>,
@@ -105,7 +107,7 @@ fn same_field(name: &str, fields: impl IntoIterator<Item = String>) -> EsResult<
 
 /// A `span_*` query: `(field, query)`.
 pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
-    let one = |v: &J| -> EsResult<(String, SpanQ)> {
+    let one = |v: &J, what: &str| -> EsResult<(String, SpanQ)> {
         let o = obj(v, "span")?;
         let (k, b) = o
             .iter()
@@ -117,29 +119,46 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
                 "[{k}] is not a span query: span clauses must be span queries"
             )));
         }
-        parse_span(k, b)
+        let inner = parse_span(k, b)?;
+        // (only the outermost query scores)
+        let boost = match k.as_str() {
+            "span_term" => b.get(&inner.0).and_then(|x| x.get("boost")),
+            _ => b.get("boost"),
+        };
+        match boost.map(crate::query::json_text).and_then(|x| x.parse::<f32>().ok()) {
+            Some(x) if x != 1.0 => {
+                let why = format!("{name} [{what}] as a nested span clause can't have non-default boost value [{x:?}]");
+                // (at the end of the clause, from its boost: in `{"span_term": {"t": {"boost": ..}}}` three levels
+                // around it, beside another span query two)
+                Err(if what == "clauses" {
+                    let levels = if k == "span_term" { 3 } else { 2 };
+                    bad(why).at_close(&[name, what, "boost"], levels)
+                } else {
+                    bad(why).at_end(&[name, what])
+                })
+            }
+            _ => Ok(inner),
+        }
     };
     let list = |v: Option<&J>, what: &str| -> EsResult<Vec<(String, SpanQ)>> {
         v.and_then(|x| x.as_array())
             .filter(|a| !a.is_empty())
             .ok_or_else(|| bad(format!("[{name}] must include [{what}]")))?
             .iter()
-            .map(one)
+            .map(|v| one(v, what))
             .collect()
     };
     let part = |key: &str| -> EsResult<(String, SpanQ)> {
-        one(body
-            .get(key)
-            .ok_or_else(|| bad(format!("[{name}] must include [{key}]")))?)
+        one(
+            body.get(key)
+                .ok_or_else(|| bad(format!("[{name}] must include [{key}]")))?,
+            key,
+        )
     };
     let num = |key: &str, default: u32| body.get(key).and_then(|x| x.as_u64()).map_or(default, |x| x as u32);
     match name {
         "span_term" => {
-            let o = obj(body, name)?;
-            let (field, v) = o
-                .iter()
-                .find(|(k, _)| !matches!(k.as_str(), "boost" | "_name"))
-                .ok_or_else(|| bad("[span_term] requires a field"))?;
+            let (field, v) = crate::query::single_field(name, body)?;
             let term = match v {
                 J::Object(m) => m.get("value").or(m.get("term")).cloned().unwrap_or(J::Null),
                 other => other.clone(),
@@ -149,7 +168,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
                 J::Null => return Err(bad("[span_term] requires a value")),
                 other => other.to_string(),
             };
-            Ok((field.clone(), SpanQ::Term { term }))
+            Ok((field, SpanQ::Term { term }))
         }
         "span_near" => {
             let parts = list(body.get("clauses"), "clauses")?;
@@ -353,11 +372,18 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
 /// `{"intervals": {"field": {rule}}}`.
 pub fn parse_intervals(body: &J) -> EsResult<Positional> {
     let o = obj(body, "intervals")?;
-    let (field, rule) = o
-        .iter()
-        .find(|(k, _)| !matches!(k.as_str(), "boost" | "_name"))
-        .ok_or_else(|| bad("[intervals] requires a field"))?;
-    let rule_obj = obj(rule, "intervals")?;
+    let mut it = o.iter();
+    let (field, rule) = it.next().ok_or_else(|| bad("[intervals] requires a field"))?;
+    let Some(rule_obj) = rule.as_object() else {
+        let token = match rule {
+            J::Number(_) => "VALUE_NUMBER",
+            J::String(_) => "VALUE_STRING",
+            J::Bool(_) => "VALUE_BOOLEAN",
+            J::Array(_) => "START_ARRAY",
+            _ => "VALUE_NULL",
+        };
+        return Err(bad(format!("Expected [START_OBJECT] but got [{token}]")).at_value(field));
+    };
     // the rule object may carry its own boost next to the rule
     let mut only = Map::new();
     for (k, v) in rule_obj {
@@ -365,9 +391,21 @@ pub fn parse_intervals(body: &J) -> EsResult<Positional> {
             only.insert(k.clone(), v.clone());
         }
     }
+    if only.is_empty() {
+        return Err(bad("Missing intervals from interval query definition").at_end(&["intervals"]));
+    }
+    if let (Some(a), Some(b)) = (only.keys().next(), only.keys().nth(1)) {
+        let why = format!("Only one interval rule can be specified, found [{a}] and [{b}]");
+        return Err(bad(why).at_key(b));
+    }
+    let query = parse_rule(&J::Object(only))?;
+    // (the boost belongs beside the rule, not beside the field)
+    if let Some((k, _)) = it.next() {
+        return Err(bad("Expected [END_OBJECT] but got [FIELD_NAME]").at_key(k));
+    }
     Ok(Positional {
         field: field.clone(),
-        query: parse_rule(&J::Object(only))?,
+        query,
         interval_scoring: true,
     })
 }
@@ -375,18 +413,20 @@ pub fn parse_intervals(body: &J) -> EsResult<Positional> {
 // ---------------------------------------------------------------------------------------------------------
 // evaluation
 
-/// One occurrence: positions `[start, end)` and the positions inside it that no term covers.
+/// One occurrence: positions `[start, end)` and how loose it is (Lucene's `Spans.width`): the positions between the
+/// clauses of an ordered `span_near`, the length of the whole window of an unordered one, 0 for a term.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Span {
     start: u32,
     end: u32,
-    gaps: u32,
+    width: u32,
 }
 
 /// A query bound to the postings of one segment.
 enum Node<'a> {
     /// the positions of any of these terms
     Terms(Vec<&'a Postings>),
+    Adjacent(Vec<(u32, Node<'a>)>),
     Near {
         clauses: Vec<Node<'a>>,
         slop: u32,
@@ -400,24 +440,19 @@ enum Node<'a> {
         post: u32,
     },
     First(Box<Node<'a>>, u32),
-    Filter {
-        a: Box<Node<'a>>,
-        b: Box<Node<'a>>,
-        rel: Rel,
-        negate: bool,
-    },
+    /// spans of the first that contain one of the second
+    Containing(Box<Node<'a>>, Box<Node<'a>>),
+    /// spans of the first that lie within one of the second
+    Within(Box<Node<'a>>, Box<Node<'a>>),
     /// nothing can match (a term absent from the segment)
     Empty,
 }
 
+/// The terms of the field that a pattern matches, in all segments.
+type Dicts<'a> = dyn Fn(&TermMatcher) -> EsResult<Vec<String>> + 'a;
+
 /// Binds a query to a segment. `terms` collects every term involved (for the idf of the query).
-fn bind<'a>(
-    q: &SpanQ,
-    tf: &'a TextField,
-    ctx: &ShardCtx<'_>,
-    f: &crate::mapping::FieldDef,
-    terms: &mut Vec<String>,
-) -> EsResult<Node<'a>> {
+fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<String>) -> EsResult<Node<'a>> {
     Ok(match q {
         SpanQ::Term { term } => {
             terms.push(term.clone());
@@ -427,11 +462,12 @@ fn bind<'a>(
             }
         }
         SpanQ::Multi { matcher } => {
+            terms.extend(of_index(matcher)?);
             let mut lists = Vec::new();
-            let terms = tf.terms()?;
-            for i in matcher.matches(&terms) {
+            let dict = tf.terms()?;
+            for i in dict.matching(matcher) {
                 crate::query::limits::check_clauses(lists.len() + 1)?;
-                lists.push(tf.try_posting(i)?);
+                lists.push(tf.try_posting(i as usize)?);
             }
             if lists.is_empty() {
                 Node::Empty
@@ -439,32 +475,7 @@ fn bind<'a>(
                 Node::Terms(lists)
             }
         }
-        SpanQ::Text {
-            text,
-            analyzer,
-            slop,
-            in_order,
-        } => {
-            let an = ctx.search_analyzer(f, analyzer.as_deref())?;
-            let words = an.terms(text);
-            let mut clauses = Vec::with_capacity(words.len());
-            for w in &words {
-                terms.push(w.clone());
-                clauses.push(match tf.term(w) {
-                    Some(p) => Node::Terms(vec![p]),
-                    None => Node::Empty,
-                });
-            }
-            match clauses.len() {
-                0 => Node::Empty,
-                1 => clauses.remove(0),
-                _ => Node::Near {
-                    clauses,
-                    slop: *slop,
-                    in_order: *in_order,
-                },
-            }
-        }
+        SpanQ::Text { .. } => return Err(EsError::illegal("not a span query")),
         SpanQ::Near {
             clauses,
             slop,
@@ -472,15 +483,21 @@ fn bind<'a>(
         } => Node::Near {
             clauses: clauses
                 .iter()
-                .map(|c| bind(c, tf, ctx, f, terms))
+                .map(|c| bind(c, tf, of_index, terms))
                 .collect::<EsResult<_>>()?,
             slop: *slop,
             in_order: *in_order,
         },
+        SpanQ::Adjacent(clauses) => Node::Adjacent(
+            clauses
+                .iter()
+                .map(|(gap, c)| Ok((*gap, bind(c, tf, of_index, terms)?)))
+                .collect::<EsResult<_>>()?,
+        ),
         SpanQ::Or(clauses) => Node::Or(
             clauses
                 .iter()
-                .map(|c| bind(c, tf, ctx, f, terms))
+                .map(|c| bind(c, tf, of_index, terms))
                 .collect::<EsResult<_>>()?,
         ),
         SpanQ::Not {
@@ -492,26 +509,28 @@ fn bind<'a>(
             // the excluded terms do not take part in scoring
             let mut unused = Vec::new();
             Node::Not {
-                include: Box::new(bind(include, tf, ctx, f, terms)?),
-                exclude: Box::new(bind(exclude, tf, ctx, f, &mut unused)?),
+                include: Box::new(bind(include, tf, of_index, terms)?),
+                exclude: Box::new(bind(exclude, tf, of_index, &mut unused)?),
                 pre: *pre,
                 post: *post,
             }
         }
-        SpanQ::First { inner, end } => Node::First(Box::new(bind(inner, tf, ctx, f, terms)?), *end),
+        SpanQ::First { inner, end } => Node::First(Box::new(bind(inner, tf, of_index, terms)?), *end),
         SpanQ::Filter { a, b, rel, negate } => {
-            let mut unused = Vec::new();
-            Node::Filter {
-                a: Box::new(bind(a, tf, ctx, f, terms)?),
-                b: Box::new(bind(b, tf, ctx, f, if *negate { &mut unused } else { terms })?),
-                rel: *rel,
-                negate: *negate,
+            let (a, b) = (
+                Box::new(bind(a, tf, of_index, terms)?),
+                Box::new(bind(b, tf, of_index, terms)?),
+            );
+            match (rel, negate) {
+                (Rel::Containing, false) => Node::Containing(a, b),
+                (Rel::ContainedBy, false) => Node::Within(a, b),
+                _ => return Err(EsError::illegal("not a span query")),
             }
         }
     })
 }
 
-fn postings_docs(p: &Postings) -> RoaringBitmap {
+pub(crate) fn postings_docs(p: &Postings) -> RoaringBitmap {
     RoaringBitmap::from_sorted_iter(p.docs.iter().copied()).unwrap_or_default()
 }
 
@@ -545,19 +564,18 @@ impl Node<'_> {
                 }
                 out
             }
+            Node::Adjacent(clauses) => {
+                let mut it = clauses.iter().map(|(_, c)| c.candidates());
+                let first = it.next().unwrap_or_default();
+                it.fold(first, |a, b| a & b)
+            }
             Node::Not { include, .. } => include.candidates(),
             Node::First(inner, _) => inner.candidates(),
-            Node::Filter { a, b, negate, .. } => {
-                let mut out = a.candidates();
-                if !*negate {
-                    out &= b.candidates();
-                }
-                out
-            }
+            Node::Containing(a, b) | Node::Within(a, b) => a.candidates() & b.candidates(),
         }
     }
 
-    /// Spans of a document, ordered by start then end.
+    /// Spans of a document, in the order Lucene's iterators give them.
     fn spans(&self, doc: u32) -> Vec<Span> {
         match self {
             Node::Empty => Vec::new(),
@@ -569,20 +587,16 @@ impl Node<'_> {
                         out.extend(p.positions[range].iter().map(|&pos| Span {
                             start: pos,
                             end: pos + 1,
-                            gaps: 0,
+                            width: 0,
                         }));
                     }
                 }
                 if lists.len() > 1 {
-                    sort_spans(&mut out);
+                    out.sort_unstable_by_key(|s| s.start);
                 }
                 out
             }
-            Node::Or(clauses) => {
-                let mut out: Vec<Span> = clauses.iter().flat_map(|c| c.spans(doc)).collect();
-                sort_spans(&mut out);
-                out
-            }
+            Node::Or(clauses) => merged(clauses.iter().map(|c| c.spans(doc)).collect()),
             Node::First(inner, end) => inner.spans(doc).into_iter().filter(|s| s.end <= *end).collect(),
             Node::Not {
                 include,
@@ -600,104 +614,165 @@ impl Node<'_> {
                     })
                     .collect()
             }
-            Node::Filter { a, b, rel, negate } => {
-                let other = b.spans(doc);
-                a.spans(doc)
-                    .into_iter()
-                    .filter(|s| {
-                        let related = other.iter().any(|o| match rel {
-                            Rel::Containing => s.start <= o.start && o.end <= s.end,
-                            Rel::ContainedBy => o.start <= s.start && s.end <= o.end,
-                            Rel::Overlapping => s.start < o.end && o.start < s.end,
-                            Rel::Before => s.end <= o.start,
-                            Rel::After => s.start >= o.end,
-                        });
-                        related != *negate
-                    })
-                    .collect()
+            Node::Containing(big, little) => {
+                let little = little.spans(doc);
+                let mut at = 0;
+                let mut out = Vec::new();
+                for b in big.spans(doc) {
+                    while little.get(at).is_some_and(|l| l.start < b.start) {
+                        at += 1;
+                    }
+                    match little.get(at) {
+                        Some(l) if b.end >= l.end => out.push(b),
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+                out
+            }
+            Node::Within(little, big) => {
+                let big = big.spans(doc);
+                let mut at = 0;
+                let mut out = Vec::new();
+                for l in little.spans(doc) {
+                    while big.get(at).is_some_and(|b| b.end < l.end) {
+                        at += 1;
+                    }
+                    match big.get(at) {
+                        Some(b) if b.start <= l.start => out.push(l),
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+                out
+            }
+            Node::Adjacent(clauses) => {
+                let lists: Vec<(u32, Vec<Span>)> = clauses.iter().map(|(gap, c)| (*gap, c.spans(doc))).collect();
+                ordered(&lists, 0)
             }
             Node::Near {
                 clauses,
                 slop,
                 in_order,
             } => {
-                let lists: Vec<Vec<Span>> = clauses.iter().map(|c| c.spans(doc)).collect();
-                if lists.iter().any(|l| l.is_empty()) {
-                    return Vec::new();
-                }
-                if *in_order {
-                    near_ordered(&lists, *slop)
+                let lists: Vec<(u32, Vec<Span>)> = clauses.iter().map(|c| (0, c.spans(doc))).collect();
+                if lists.iter().any(|(_, l)| l.is_empty()) {
+                    Vec::new()
+                } else if *in_order {
+                    ordered(&lists, *slop)
                 } else {
-                    near_unordered(&lists, *slop)
+                    near_unordered(lists, *slop)
                 }
             }
         }
     }
 }
 
-fn sort_spans(v: &mut [Span]) {
-    v.sort_by_key(|s| (s.start, s.end));
+/// Spans of several clauses, always the one that starts (then ends) first.
+fn merged(mut lists: Vec<Vec<Span>>) -> Vec<Span> {
+    lists.retain(|l| !l.is_empty());
+    if lists.len() == 1 {
+        return lists.remove(0);
+    }
+    let mut at = vec![0usize; lists.len()];
+    let mut out = Vec::with_capacity(lists.iter().map(Vec::len).sum());
+    while let Some((_, i)) = lists
+        .iter()
+        .zip(&at)
+        .enumerate()
+        .filter_map(|(i, (l, at))| l.get(*at).map(|s| ((s.start, s.end), i)))
+        .min()
+    {
+        out.push(lists[i][at[i]]);
+        at[i] += 1;
+    }
+    out
 }
 
-/// Ordered proximity: for every span of the first clause, the closest following spans of the others, each
-/// starting where the previous one ended or later.
-fn near_ordered(lists: &[Vec<Span>], slop: u32) -> Vec<Span> {
+/// Ordered proximity with the gaps asked for before each clause, as Lucene's `NearSpansOrdered` finds it: every
+/// clause only moves forward, to the first span that starts where the one before ends or later. The positions left
+/// between the clauses (not those inside them) are the width, at most `slop`.
+fn ordered(lists: &[(u32, Vec<Span>)], slop: u32) -> Vec<Span> {
     let mut out = Vec::new();
-    for first in &lists[0] {
-        let (mut end, mut gaps, mut ok) = (first.end, first.gaps, true);
-        for l in &lists[1..] {
-            let i = l.partition_point(|s| s.start < end);
-            match l.get(i) {
-                Some(s) => {
-                    gaps = gaps.saturating_add(s.start - end).saturating_add(s.gaps);
-                    end = s.end;
-                }
-                None => {
-                    ok = false;
-                    break;
-                }
+    let Some(((gap, first), rest)) = lists.split_first() else {
+        return out;
+    };
+    let mut at = vec![0usize; rest.len()];
+    for s in first.iter().filter(|s| s.start >= *gap) {
+        let (mut end, mut width) = (s.end, 0u32);
+        for ((gap, l), i) in rest.iter().zip(at.iter_mut()) {
+            while l.get(*i).is_some_and(|n| n.start < end + gap) {
+                *i += 1;
             }
+            let Some(n) = l.get(*i) else { return out };
+            width += n.start - end - gap;
+            end = n.end;
         }
-        if ok && gaps <= slop {
+        if width <= slop {
             out.push(Span {
-                start: first.start,
+                start: s.start - gap,
                 end,
-                gaps,
+                width,
             });
         }
     }
     out
 }
 
-/// Unordered proximity: windows that hold one span of every clause, found by always advancing the clause
-/// whose span starts first.
-fn near_unordered(lists: &[Vec<Span>], slop: u32) -> Vec<Span> {
+/// Unordered proximity, as Lucene's `NearSpansUnordered` finds it: windows that hold one span of every clause, found
+/// by always advancing the clause whose span comes first. A window ends where the furthest span seen so far does, and
+/// its width is its whole length; the same window can come several times.
+fn near_unordered(lists: Vec<(u32, Vec<Span>)>, slop: u32) -> Vec<Span> {
     let mut at = vec![0usize; lists.len()];
-    let mut out: Vec<Span> = Vec::new();
-    loop {
-        let (mut min_i, mut start, mut end, mut covered) = (0, u32::MAX, 0u32, 0u32);
-        for (i, l) in lists.iter().enumerate() {
-            let s = l[at[i]];
-            if s.start < start {
-                start = s.start;
-                min_i = i;
-            }
-            end = end.max(s.end);
-            covered = covered.saturating_add((s.end - s.start).saturating_sub(s.gaps));
+    let mut out = Vec::new();
+    let mut end = lists.iter().map(|(_, l)| l[0].end).max().unwrap_or(0);
+    let mut covered: u32 = lists.iter().map(|(_, l)| l[0].end - l[0].start).sum();
+    // the clauses in Lucene's priority queue (a binary heap from 1, ties left where they are): which of two
+    // clauses at the same place moves on decides the matches that follow
+    let cur = |at: &[usize], i: usize| (lists[i].1[at[i]].start, lists[i].1[at[i]].end);
+    let mut heap: Vec<usize> = vec![usize::MAX];
+    for i in 0..lists.len() {
+        heap.push(i);
+        let mut k = heap.len() - 1;
+        while k > 1 && cur(&at, i) < cur(&at, heap[k / 2]) {
+            heap[k] = heap[k / 2];
+            k /= 2;
         }
-        let gaps = (end - start).saturating_sub(covered);
-        if gaps <= slop {
-            let span = Span { start, end, gaps };
-            if out.last() != Some(&span) {
-                out.push(span);
-            }
-        }
-        at[min_i] += 1;
-        if at[min_i] >= lists[min_i].len() {
-            break;
-        }
+        heap[k] = i;
     }
-    sort_spans(&mut out);
+    while heap.len() > 1 {
+        let i = heap[1];
+        let top = cur(&at, i);
+        let width = end - top.0;
+        if i64::from(width) - i64::from(covered) <= i64::from(slop) {
+            out.push(Span {
+                start: top.0,
+                end,
+                width,
+            });
+        }
+        at[i] += 1;
+        let Some(next) = lists[i].1.get(at[i]) else { break };
+        covered = covered - (top.1 - top.0) + (next.end - next.start);
+        end = end.max(next.end);
+        // (`PriorityQueue.updateTop`)
+        let (mut k, n) = (1, heap.len());
+        loop {
+            let mut j = 2 * k;
+            if j >= n {
+                break;
+            }
+            if j + 1 < n && cur(&at, heap[j + 1]) < cur(&at, heap[j]) {
+                j += 1;
+            }
+            if cur(&at, heap[j]) >= cur(&at, i) {
+                break;
+            }
+            heap[k] = heap[j];
+            k = j;
+        }
+        heap[k] = i;
+    }
     out
 }
 
@@ -717,21 +792,44 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
         )));
     }
     let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
+    if q.interval_scoring {
+        let deletes = st.deletes.as_deref();
+        crate::intervals::eval(&q.query, ctx, f, &tf, deletes, |doc, score| {
+            docs.insert(doc);
+            if let Some(s) = scores.as_mut() {
+                s[doc as usize] = boost * score;
+            }
+        })?;
+        return Ok(Res { docs, scores });
+    }
     let mut terms = Vec::new();
-    let node = bind(&q.query, &tf, ctx, f, &mut terms)?;
+    let of_index = |m: &TermMatcher| -> EsResult<Vec<String>> {
+        let mut out = Vec::new();
+        for st in ctx.snap.segs.iter().filter(|_| need) {
+            let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
+            let dict = tf.terms()?;
+            out.extend(dict.matching(m).into_iter().map(|i| dict.get(i as usize).to_string()));
+        }
+        Ok(out)
+    };
+    let node = bind(&q.query, &tf, &of_index, &mut terms)?;
     let mut candidates = node.candidates();
     if let Some(d) = &st.deletes {
         candidates -= &**d;
     }
-    let sim = if need && !q.interval_scoring {
+    let sim = if need {
         let (dc, ttf) = ctx.field_stats(f)?;
         terms.sort();
         terms.dedup();
-        let mut sum_idf = 0f32;
+        let mut sum_idf = 0f64;
         for t in &terms {
-            sum_idf += idf(ctx.doc_freq(f, t)?, dc);
+            // (a term no document holds weighs nothing: other clauses matched)
+            let df = ctx.doc_freq(f, t)?;
+            if df > 0 {
+                sum_idf += idf(df, dc) as f64;
+            }
         }
-        Some(ctx.bm25(boost, sum_idf, dc, ttf))
+        Some(ctx.bm25(boost, sum_idf as f32, dc, ttf))
     } else {
         None
     };
@@ -741,19 +839,11 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
             continue;
         }
         docs.insert(doc);
-        if let Some(s) = scores.as_mut() {
-            s[doc as usize] = match &sim {
-                // a span scores as a sloppy phrase: every occurrence weighs 1 / (1 + gaps)
-                Some(sim) => {
-                    let freq: f32 = spans.iter().map(|x| 1.0 / (1.0 + x.gaps as f32)).sum();
-                    sim.score(freq, tf.norms[doc as usize])
-                }
-                // intervals: saturation of the sum of 1 / length over the intervals
-                None => {
-                    let freq: f32 = spans.iter().map(|x| 1.0 / (x.end - x.start).max(1) as f32).sum();
-                    boost * freq / (1.0 + freq)
-                }
-            };
+        if let (Some(s), Some(sim)) = (scores.as_mut(), &sim) {
+            // every occurrence weighs 1 / (1 + width)
+            let add = |f: f32, x: &Span| (f as f64 + 1.0 / (1.0 + x.width as f64)) as f32;
+            let freq = spans.iter().fold(0.0, add);
+            s[doc as usize] = sim.score(freq, tf.norms[doc as usize]);
         }
     }
     Ok(Res { docs, scores })
@@ -765,50 +855,54 @@ mod tests {
     use serde_json::json;
 
     fn sp(start: u32, end: u32) -> Span {
-        Span { start, end, gaps: 0 }
+        near(start, end, 0)
+    }
+
+    fn near(start: u32, end: u32, width: u32) -> Span {
+        Span { start, end, width }
     }
 
     #[test]
     fn ordered_and_unordered_proximity() {
         // "a x b a b": a at 0 and 3, b at 2 and 4
-        let (a, b) = (vec![sp(0, 1), sp(3, 4)], vec![sp(2, 3), sp(4, 5)]);
+        let (a, b) = ((0, vec![sp(0, 1), sp(3, 4)]), (0, vec![sp(2, 3), sp(4, 5)]));
         let lists = [a.clone(), b.clone()];
-        assert_eq!(
-            near_ordered(&lists, 0),
-            vec![Span {
-                start: 3,
-                end: 5,
-                gaps: 0
-            }]
-        );
-        assert_eq!(near_ordered(&lists, 1).len(), 2);
-        // b before a counts only unordered
+        assert_eq!(ordered(&lists, 0), vec![near(3, 5, 0)]);
+        assert_eq!(ordered(&lists, 1), vec![near(0, 3, 1), near(3, 5, 0)]);
+        // b before a counts only unordered; the width of a window is its length
         let rev = [b, a];
+        assert_eq!(ordered(&rev, 0), vec![near(2, 4, 0)]);
+        assert_eq!(near_unordered(rev.to_vec(), 0), vec![near(2, 4, 2), near(3, 5, 2)]);
         assert_eq!(
-            near_ordered(&rev, 0),
-            vec![Span {
-                start: 2,
-                end: 4,
-                gaps: 0
-            }]
+            near_unordered(rev.to_vec(), 1),
+            vec![near(0, 3, 3), near(2, 4, 2), near(3, 5, 2)]
         );
-        let un = near_unordered(&rev, 0);
-        assert!(
-            un.contains(&Span {
-                start: 2,
-                end: 4,
-                gaps: 0
-            }) && un.contains(&Span {
-                start: 3,
-                end: 5,
-                gaps: 0
-            })
+        // a window keeps the furthest end it has seen
+        let long = [(0, vec![sp(0, 5), sp(1, 2)]), (0, vec![sp(0, 1), sp(3, 4)])];
+        assert_eq!(
+            near_unordered(long.to_vec(), 9),
+            vec![near(0, 5, 5), near(0, 5, 5), near(1, 5, 4)]
         );
-        assert!(near_unordered(&rev, 1).contains(&Span {
-            start: 0,
-            end: 3,
-            gaps: 1
-        }));
+    }
+
+    #[test]
+    fn adjacent_spans_leave_out_only_their_gaps() {
+        let l = |v: &[(u32, u32)]| v.iter().map(|&(a, b)| sp(a, b)).collect::<Vec<_>>();
+        // [a | b c] d
+        let first = l(&[(0, 1), (0, 2), (4, 5)]);
+        assert_eq!(
+            ordered(&[(0, first), (0, l(&[(2, 3), (5, 6)]))], 0),
+            vec![sp(0, 3), sp(4, 6)]
+        );
+        assert_eq!(
+            ordered(&[(0, l(&[(0, 1), (3, 4)])), (1, l(&[(2, 3), (4, 5)]))], 0),
+            vec![sp(0, 3)]
+        );
+        assert_eq!(
+            ordered(&[(1, l(&[(0, 1), (3, 4)])), (0, l(&[(4, 5)]))], 0),
+            vec![sp(2, 5)]
+        );
+        assert!(ordered(&[(0, l(&[(0, 1)])), (0, Vec::new())], 0).is_empty());
     }
 
     #[test]

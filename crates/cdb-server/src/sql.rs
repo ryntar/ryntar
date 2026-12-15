@@ -215,7 +215,6 @@ struct Parser<'a> {
 
 const MAX_EXPRESSION_DEPTH: usize = 200;
 
-
 const RESERVED: [&str; 26] = [
     "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "LIMIT", "AND", "OR", "NOT", "IS", "NULL", "LIKE",
     "IN", "BETWEEN", "AS", "ASC", "DESC", "DISTINCT", "TRUE", "FALSE", "WHEN", "THEN", "ELSE", "END",
@@ -1167,7 +1166,16 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         text,
         depth: 0,
     };
-    let sel = p.select()?;
+    let mut sel = p.select()?;
+    let named = crate::scope::narrow(srv, "POST", "_sql", Some(&sel.from)).map_err(|e| match e.status {
+        // (what the caller may not read does not exist for it)
+        403 => verification(vec![(sel.from_at, format!("Unknown index [{}]", sel.from))]),
+        _ => e,
+    })?;
+    if let Some(named) = named {
+        let named = named.into_owned();
+        sel.from = named;
+    }
     let schema = Schema::load(srv, &sel.from, sel.from_at)?;
 
     let is_agg =
@@ -2607,10 +2615,20 @@ mod tests {
     fn deep_nesting_and_huge_repeat_are_errors() {
         use super::{lex, repeat_count, Parser};
         let q = format!("SELECT {}1{} FROM t", "(".repeat(100_000), ")".repeat(100_000));
-        let mut p = Parser { toks: lex(&q).unwrap(), pos: 0, text: &q, depth: 0 };
+        let mut p = Parser {
+            toks: lex(&q).unwrap(),
+            pos: 0,
+            text: &q,
+            depth: 0,
+        };
         assert!(p.select().is_err());
         let q = format!("SELECT {}1 FROM t", "NOT ".repeat(100_000));
-        let mut p = Parser { toks: lex(&q).unwrap(), pos: 0, text: &q, depth: 0 };
+        let mut p = Parser {
+            toks: lex(&q).unwrap(),
+            pos: 0,
+            text: &q,
+            depth: 0,
+        };
         assert!(p.select().is_err());
         assert!(repeat_count(8, 1e11).is_err());
         assert_eq!(repeat_count(1, 3.0).unwrap(), 3);

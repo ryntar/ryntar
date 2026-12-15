@@ -104,7 +104,9 @@ fn key_rows(st: &SegState, k: &KeyRange) -> RoaringBitmap {
         vx.rows(Some(k.lo), Some(k.hi), &mut out).expect("rows");
         return out;
     }
-    let Some(col) = Col::open(seg, k.col).expect("col") else { return out };
+    let Some(col) = Col::open(seg, k.col).expect("col") else {
+        return out;
+    };
     let mut cur = col.cursor();
     let mv = seg.multi.get(&k.col);
     let vals = mv.map(|m| m.vals());
@@ -207,7 +209,15 @@ fn check_seg(
     }
     *cov.names.entry(c.name()).or_default() += 1;
     let rows = st.seg.rows;
-    let ctx = || format!("{}\nclause {}, segment {} ({} rows)", what(), c.name(), st.seg.base, rows);
+    let ctx = || {
+        format!(
+            "{}\nclause {}, segment {} ({} rows)",
+            what(),
+            c.name(),
+            st.seg.base,
+            rows
+        )
+    };
     let full = c.bitmap(None).expect("bitmap");
     assert!(full.max().is_none_or(|m| m < rows), "row past the segment\n{}", ctx());
     let mut live = full.clone();
@@ -218,7 +228,12 @@ fn check_seg(
     if !live.is_empty() {
         cov.nonempty += 1;
     }
-    assert_eq!(live_matches(&*c, st, None).expect("live"), res.docs, "live_matches\n{}", ctx());
+    assert_eq!(
+        live_matches(&*c, st, None).expect("live"),
+        res.docs,
+        "live_matches\n{}",
+        ctx()
+    );
     // estimate
     let e = c.est();
     assert!(e.rows >= full.len(), "estimate {e:?} below {}\n{}", full.len(), ctx());
@@ -231,7 +246,12 @@ fn check_seg(
     // verifier on every row
     if let Some(mut v) = c.verifier() {
         for row in 0..rows {
-            assert_eq!(v.matches(row).expect("verify"), full.contains(row), "verifier row {row}\n{}", ctx());
+            assert_eq!(
+                v.matches(row).expect("verify"),
+                full.contains(row),
+                "verifier row {row}\n{}",
+                ctx()
+            );
         }
     }
     // windows
@@ -247,7 +267,12 @@ fn check_seg(
         if let Some(d) = &st.deletes {
             lw -= &**d;
         }
-        assert_eq!(live_matches(&*c, st, Some(&Within::Rows(a..b))).expect("live"), lw, "live window\n{}", ctx());
+        assert_eq!(
+            live_matches(&*c, st, Some(&Within::Rows(a..b))).expect("live"),
+            lw,
+            "live window\n{}",
+            ctx()
+        );
     }
     // row-window scans (`window::Matches`, whose small leads are materialized lazily): the first live rows at or
     // after a start row and the count, twice over one `Matches` (the second scan reads what the first kept)
@@ -328,7 +353,13 @@ fn check_seg(
     // constant scores
     if let (Some(x), Some(sc)) = (c.const_score(), &res.scores) {
         for d in &res.docs {
-            assert_eq!(sc[d as usize].to_bits(), x.to_bits(), "score of row {d}: {} vs {x}\n{}", sc[d as usize], ctx());
+            assert_eq!(
+                sc[d as usize].to_bits(),
+                x.to_bits(),
+                "score of row {d}: {} vs {x}\n{}",
+                sc[d as usize],
+                ctx()
+            );
         }
         cov.consts += 1;
     }
@@ -357,7 +388,12 @@ fn run_seed(seed: u64, queries: u64, max_docs: u64, cov: &mut Cov) {
         cov.stripped += strip_vix(&index, &mut r);
     }
     for sh in &index.shards {
-        cov.multi_block += sh.snapshot().segs.iter().filter(|st| st.seg.rows as usize > st.seg.reader.block_rows()).count() as u64;
+        cov.multi_block += sh
+            .snapshot()
+            .segs
+            .iter()
+            .filter(|st| st.seg.rows as usize > st.seg.reader.block_rows())
+            .count() as u64;
     }
     let mapping = index.mapping().clone();
     let snaps: Vec<_> = index.shards.iter().map(|sh| sh.snapshot()).collect();
@@ -400,11 +436,23 @@ fn clauses_equal_legacy() {
     for &seed in &seeds {
         run_seed(seed, 520, 1500, &mut cov);
     }
-    eprintln!("clauses_equal_legacy: {:.1} s, {}", t.elapsed().as_secs_f64(), cov.report());
+    eprintln!(
+        "clauses_equal_legacy: {:.1} s, {}",
+        t.elapsed().as_secs_f64(),
+        cov.report()
+    );
     assert!(cov.queries >= 10_000, "{}", cov.report());
     assert!(cov.nonempty * 3 >= cov.checks, "too few matches: {}", cov.report());
-    assert!(cov.consts * 10 >= cov.checks, "too few scores compared: {}", cov.report());
-    assert!(cov.stripped > 0 && cov.multi_block > 0 && cov.key_ranges > 0, "{}", cov.report());
+    assert!(
+        cov.consts * 10 >= cov.checks,
+        "too few scores compared: {}",
+        cov.report()
+    );
+    assert!(
+        cov.stripped > 0 && cov.multi_block > 0 && cov.key_ranges > 0,
+        "{}",
+        cov.report()
+    );
     for name in [
         "term",
         "terms",
@@ -417,7 +465,11 @@ fn clauses_equal_legacy() {
         "text_term",
         "legacy",
     ] {
-        assert!(cov.names.get(name).is_some_and(|n| *n > 0), "no {name}: {}", cov.report());
+        assert!(
+            cov.names.get(name).is_some_and(|n| *n > 0),
+            "no {name}: {}",
+            cov.report()
+        );
     }
 }
 
@@ -431,7 +483,10 @@ fn clauses_equal_legacy_long() {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let seeds = seeds_from_env(&(0..16).map(|i| now.wrapping_add(i * 7919)).collect::<Vec<u64>>());
-    let queries = std::env::var("EXEC_QUERIES").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+    let queries = std::env::var("EXEC_QUERIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000);
     eprintln!("seeds {seeds:?}");
     let mut cov = Cov::default();
     for &seed in &seeds {

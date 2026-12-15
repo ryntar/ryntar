@@ -24,8 +24,8 @@
 //!
 //! **Exact scores.** Each scorer computes the legacy evaluator's arithmetic: a term `sim.score(freq, norm)`; a
 //! phrase `sim.score(phrase_freq, norm)` with the summed idf; a `match` of several parts the `f64` sum of the
-//! parts' `f32` scores in clause order (`Combiner`), back to `f32`; a `bool` the `f64` sum over `must` then
-//! `should` in request order, to `f32`, times the boost (`eval_bool`). The oracle compares the scores exactly.
+//! parts' `f32` scores in clause order (`Combiner`), back to `f32`; a `bool` the `f64` sums over `must` and
+//! over `should`, each to `f32`, then added (`both`), in the form Lucene scores a query in (`scoreform`). The oracle compares the scores exactly.
 
 use super::clause::{compile, const_shape, Clause, Verifier};
 use super::leaf_phrase::PhraseScorer;
@@ -33,7 +33,8 @@ use super::leaf_text::{CursorVerifier, TermDocs, TermScorer};
 use crate::error::{EsError, EsResult};
 use crate::index::{Dv, SegState};
 use crate::mapping::{FType, FieldDef};
-use crate::query::{parse_msm, value_text, Fuzz, ShardCtx, Q};
+use crate::query::{fuzz_edits, parse_msm, value_text, Fuzz, ShardCtx, Q};
+use crate::scoreform::both;
 use crate::search::{Cand, SearchReq, SK};
 use crate::text::{idf, Bm25, TextField};
 use crate::textfmt::{TermInfo, NO_MORE};
@@ -62,6 +63,7 @@ pub(crate) trait DocScorer {
 // ------------------------------------------------------------------------------------------ shard plan
 
 /// A query analyzed for a shard, statistics resolved.
+#[allow(clippy::large_enum_variant)] // built once per shard and query; kept unboxed (no behaviour or layout change)
 pub(crate) enum Node {
     Nothing,
     Term {
@@ -81,9 +83,31 @@ pub(crate) enum Node {
         pre: Vec<Pre>,
     },
     /// `match` of several terms: at least `min` of the parts
-    Sum { parts: Vec<Node>, min: usize },
+    Sum {
+        parts: Vec<Node>,
+        min: usize,
+    },
+    /// a fuzzy term of a text field (`fuzzy`, a fuzzy `match`): the expanded terms in their order, each with its
+    /// BM25 (`ShardCtx::blended_res`)
+    Blended {
+        f: FieldDef,
+        sims: Arc<Vec<Bm25>>,
+        exp: Arc<crate::query::Expansion>,
+    },
+    /// `dis_max` (`multi_match` of the field-centric types): the best part, plus `tie` times the others
+    DisMax {
+        parts: Vec<Node>,
+        tie: f32,
+        boost: f32,
+    },
+    /// a constant-score query among scored parts (the prefix of a `match_bool_prefix`, a `dis_max` part)
+    Const(Q),
     /// `fuzzy` over a keyword field (`ShardCtx::keyword_fuzzy`): one score per expanded term
-    KwFuzzy { q: Q, f: FieldDef, scored: bool },
+    KwFuzzy {
+        q: Q,
+        f: FieldDef,
+        scored: bool,
+    },
     Bool {
         must: Vec<Part>,
         should: Vec<Part>,
@@ -92,6 +116,10 @@ pub(crate) enum Node {
         min_should: usize,
         boost: f32,
     },
+    /// the nearest documents of a `knn` section (its first pass), with their scores
+    KnnDocs(Arc<crate::vectors::KnnDocs>),
+    /// a `knn` query: the nearest documents of the shard, with their scores
+    Knn(Arc<crate::vectors::KnnQ>),
 }
 
 /// Dictionary entries of a term looked up for the shard statistics, sorted by segment file id (empty when the
@@ -109,6 +137,7 @@ fn term_docs(tf: Arc<TextField>, term: &str, pre: &Pre, file: u64) -> EsResult<O
 
 /// A scoring clause of a `bool`: scored by a scorer, or a constant-score query (its score from the clause
 /// executor).
+#[allow(clippy::large_enum_variant)] // built once per shard and query; kept unboxed
 pub(crate) enum Part {
     Scored(Node),
     Const(Q),
@@ -165,11 +194,81 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
     if ctx.scope.is_some() {
         return Ok(None);
     }
+    if let Some(g) = ctx.graph_query(q)? {
+        return plan_with(ctx, &g, scored);
+    }
+    if scored && ctx.scores {
+        if let Some(form) = ctx.score_form(q)? {
+            return plan_with(ctx, &form, scored);
+        }
+    }
     Ok(Some(match q {
         Q::Named { query, .. } => return plan_with(ctx, query, scored),
         Q::Term { field, value, boost } => {
-            let Some(f) = text_field(ctx, field) else { return Ok(None) };
+            let Some(f) = text_field(ctx, field) else {
+                return Ok(None);
+            };
             term_node(ctx, f, value_text(value), *boost, scored)?
+        }
+        // a fuzzy `match` over a text field (`eval_match`): one blended expansion per term, combined as the terms
+        // of a `match`
+        Q::Match {
+            field,
+            query,
+            and,
+            fuzz,
+            prefix_length,
+            max_expansions,
+            msm,
+            boost,
+            analyzer,
+            ..
+        } if !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) => {
+            let Some(f) = text_field(ctx, field) else {
+                return Ok(None);
+            };
+            let an = ctx.search_analyzer(f, analyzer.as_deref())?;
+            let graph = ctx.query_graph(&an, query);
+            if graph.is_empty() {
+                return Ok(Some(Node::Nothing));
+            }
+            if graph.len() > MAX_PARTS || graph.iter().any(|alts| alts.len() != 1 || alts[0].len() != 1) {
+                // (synonyms: the legacy path)
+                return Ok(None);
+            }
+            let n = graph.len();
+            let min = if *and {
+                n
+            } else {
+                match msm {
+                    Some(v) => parse_msm(v, n as i64)?.max(1) as usize,
+                    None => 1,
+                }
+            };
+            let need = scored && ctx.scores;
+            let mut parts = Vec::with_capacity(n);
+            for alts in &graph {
+                let t = &alts[0][0];
+                let (sims, exp) = ctx.blended_sims(
+                    f,
+                    t,
+                    fuzz_edits(fuzz, t),
+                    *prefix_length,
+                    *max_expansions,
+                    true,
+                    *boost,
+                    need,
+                )?;
+                parts.push(Node::Blended {
+                    f: f.clone(),
+                    sims: Arc::new(sims),
+                    exp,
+                });
+            }
+            if n == 1 {
+                return Ok(parts.pop());
+            }
+            Node::Sum { parts, min: min.min(n) }
         }
         Q::Match {
             field,
@@ -184,7 +283,9 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             if !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
                 return Ok(None);
             }
-            let Some(f) = text_field(ctx, field) else { return Ok(None) };
+            let Some(f) = text_field(ctx, field) else {
+                return Ok(None);
+            };
             let an = ctx.search_analyzer(f, analyzer.as_deref())?;
             let graph = ctx.query_graph(&an, query);
             if graph.is_empty() {
@@ -211,10 +312,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 // (a single part is the result as it is)
                 return Ok(parts.pop());
             }
-            Node::Sum {
-                parts,
-                min: min.min(n),
-            }
+            Node::Sum { parts, min: min.min(n) }
         }
         Q::MatchPhrase {
             field,
@@ -223,7 +321,9 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             boost,
             analyzer,
         } => {
-            let Some(f) = text_field(ctx, field) else { return Ok(None) };
+            let Some(f) = text_field(ctx, field) else {
+                return Ok(None);
+            };
             let an = ctx.search_analyzer(f, analyzer.as_deref())?;
             let toks = an.analyze(query);
             if toks.is_empty() {
@@ -261,12 +361,104 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 pre,
             }
         }
-        Q::Fuzzy { field, .. } => {
-            let Some(f) = keyword_field(ctx, field) else { return Ok(None) };
+        Q::Fuzzy {
+            field,
+            value,
+            fuzz,
+            prefix_length,
+            max_expansions,
+            transpositions,
+            boost,
+        } => {
+            if let Some(f) = text_field(ctx, field) {
+                // (as `eval_fuzzy`: the value is not analyzed)
+                let need = scored && ctx.scores;
+                let (sims, exp) = ctx.blended_sims(
+                    f,
+                    value,
+                    fuzz_edits(fuzz, value),
+                    *prefix_length,
+                    *max_expansions,
+                    *transpositions,
+                    *boost,
+                    need,
+                )?;
+                return Ok(Some(Node::Blended {
+                    f: f.clone(),
+                    sims: Arc::new(sims),
+                    exp,
+                }));
+            }
+            let Some(f) = keyword_field(ctx, field) else {
+                return Ok(None);
+            };
             Node::KwFuzzy {
                 q: q.clone(),
                 f: f.clone(),
                 scored,
+            }
+        }
+        // `match_bool_prefix` over a text field (`eval_bool_prefix`): its terms, the last one a prefix with the
+        // constant score `boost`, at least one of them
+        Q::BoolPrefix {
+            field,
+            query,
+            boost,
+            more,
+        } => {
+            let Some(f) = text_field(ctx, field) else {
+                return Ok(None);
+            };
+            if !matches!(f.ty, FType::Text { .. }) {
+                // (a search_as_you_type field takes its prefixes from a subfield)
+                return Ok(None);
+            }
+            let an = ctx.search_analyzer(f, more.analyzer.as_deref())?;
+            let mut terms = crate::text::shingle_for(if f.shingle == 255 { 0 } else { f.shingle }, an.analyze(query));
+            let Some(last) = terms.pop() else {
+                return Ok(Some(Node::Nothing));
+            };
+            if terms.len() >= MAX_PARTS {
+                return Ok(None);
+            }
+            let mut parts = Vec::with_capacity(terms.len() + 1);
+            for t in terms {
+                parts.push(term_node(ctx, f, t.term, *boost, scored)?);
+            }
+            parts.push(Node::Const(Q::Prefix {
+                field: field.clone(),
+                value: last.term,
+                boost: *boost,
+            }));
+            if parts.len() == 1 {
+                return Ok(parts.pop());
+            }
+            let min = more.min(parts.len())?.max(1) as usize;
+            Node::Sum { parts, min }
+        }
+        Q::MultiMatch { .. } => match ctx.multi_match_expand(q) {
+            Some(x) => return plan_with(ctx, &x, scored),
+            None => return Ok(None),
+        },
+        Q::DisMax { queries, tie, boost } => {
+            if queries.is_empty() || queries.len() > MAX_PARTS {
+                return Ok(None);
+            }
+            let mut parts = Vec::with_capacity(queries.len());
+            for q in queries {
+                if const_shape(ctx, q) {
+                    parts.push(Node::Const(q.clone()));
+                    continue;
+                }
+                let Some(p) = plan_with(ctx, q, scored)? else {
+                    return Ok(None);
+                };
+                parts.push(p);
+            }
+            Node::DisMax {
+                parts,
+                tie: *tie,
+                boost: *boost,
             }
         }
         Q::Bool {
@@ -315,6 +507,8 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 boost: *boost,
             }
         }
+        Q::KnnDocs(d) => Node::KnnDocs(d.clone()),
+        Q::Knn(k) => Node::Knn(k.clone()),
         // `query_string` / `simple_query_string`: the query they expand to (once per shard and request)
         Q::QueryString { ast, opts } => {
             let q = ctx.query_string(ast, opts)?;
@@ -343,6 +537,18 @@ pub(crate) enum Bound {
         parts: Vec<Bound>,
         min: usize,
     },
+    /// rows with their scores, ascending rows
+    Sparse {
+        docs: Vec<u32>,
+        scores: Vec<f32>,
+    },
+    DisMax {
+        parts: Vec<Bound>,
+        tie: f32,
+        boost: f32,
+    },
+    /// the rows of a clause with its constant score
+    Const(Box<dyn Clause>, f32),
     /// rows of a keyword column whose code has a score in `table` (ascending codes)
     Codes {
         docs: RoaringBitmap,
@@ -445,6 +651,38 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
             }
             Bound::Sum { parts: b, min: *min }
         }
+        Node::Blended { f, sims, exp } => {
+            let tf = ctx.seg_text_field(st, f)?;
+            let (docs, scores) = blend(&tf, sims, exp, st)?;
+            Bound::Sparse { docs, scores }
+        }
+        Node::KnnDocs(d) => {
+            let (docs, scores) = crate::vectors::seg_docs(d, st);
+            Bound::Sparse { docs, scores }
+        }
+        Node::Knn(k) => {
+            let (docs, scores) = crate::vectors::seg_knn(ctx, k, st)?;
+            Bound::Sparse { docs, scores }
+        }
+        Node::DisMax { parts, tie, boost } => {
+            let mut b = Vec::with_capacity(parts.len());
+            for p in parts {
+                let Some(x) = bind(ctx, st, p)? else { return Ok(None) };
+                b.push(x);
+            }
+            Bound::DisMax {
+                parts: b,
+                tie: *tie,
+                boost: *boost,
+            }
+        }
+        Node::Const(q) => {
+            let c = compile(ctx, q, st, true)?;
+            match c.const_score().filter(|v| !v.is_nan()) {
+                Some(v) => Bound::Const(c, v),
+                None => return Ok(None),
+            }
+        }
         Node::Bool {
             must,
             should,
@@ -475,8 +713,14 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
             Bound::Bool {
                 must: m,
                 should: s,
-                filter: filter.iter().map(|q| compile(ctx, q, st, false)).collect::<EsResult<_>>()?,
-                must_not: must_not.iter().map(|q| compile(ctx, q, st, false)).collect::<EsResult<_>>()?,
+                filter: filter
+                    .iter()
+                    .map(|q| compile(ctx, q, st, false))
+                    .collect::<EsResult<_>>()?,
+                must_not: must_not
+                    .iter()
+                    .map(|q| compile(ctx, q, st, false))
+                    .collect::<EsResult<_>>()?,
                 min_should: *min_should,
                 boost: *boost,
                 rows: st.seg.rows,
@@ -491,6 +735,12 @@ pub(crate) fn scorer(b: &Bound) -> EsResult<Box<dyn DocScorer + '_>> {
         Bound::Nothing | Bound::Term { t: None, .. } | Bound::Phrase { terms: None, .. } => Box::new(Empty),
         Bound::Term { t: Some(t), sim } => Box::new(TermScorer::new(t, sim)?),
         Bound::Codes { docs, table, dv } => Box::new(CodeScorer::new(docs, table, dv)),
+        Bound::Sparse { docs, scores } => Box::new(SparseScorer::new(docs, scores)),
+        Bound::Const(c, v) => Box::new(ConstScorer::new(c.bitmap(None)?, *v)),
+        Bound::DisMax { parts, tie, boost } => {
+            let ps: Vec<Box<dyn DocScorer + '_>> = parts.iter().map(scorer).collect::<EsResult<_>>()?;
+            Box::new(DisMaxScorer::new(ps, *tie, *boost))
+        }
         Bound::Phrase {
             terms: Some(ts),
             offs,
@@ -513,7 +763,15 @@ pub(crate) fn scorer(b: &Bound) -> EsResult<Box<dyn DocScorer + '_>> {
             min_should,
             boost,
             rows,
-        } => Box::new(BoolScorer::new(must, should, filter, must_not, *min_should, *boost, *rows)?),
+        } => Box::new(BoolScorer::new(
+            must,
+            should,
+            filter,
+            must_not,
+            *min_should,
+            *boost,
+            *rows,
+        )?),
     })
 }
 
@@ -646,7 +904,10 @@ impl DocScorer for CodeScorer<'_> {
     fn score(&mut self) -> f32 {
         // (as `eval_fuzzy`: the score of the row's code, 0 when it has none)
         self.dv.code(self.doc as usize).map_or(0.0, |c| {
-            self.table.binary_search_by_key(&c, |w| w.0).ok().map_or(0.0, |i| self.table[i].1)
+            self.table
+                .binary_search_by_key(&c, |w| w.0)
+                .ok()
+                .map_or(0.0, |i| self.table[i].1)
         })
     }
     fn max_score(&self) -> f32 {
@@ -663,6 +924,239 @@ impl DocScorer for CodeScorer<'_> {
     }
     fn status(&self) -> EsResult<()> {
         Ok(())
+    }
+}
+
+/// The live rows of a segment holding any of the expanded terms of a fuzzy term, with the score
+/// `ShardCtx::blended_res` gives them: per row the `f64` sum of the terms' BM25 scores in the order of the terms,
+/// as `f32`. The postings of every term are read once; the (row, score) pairs, pushed term after term, are
+/// sorted by row (stably: the terms of a row stay in their order) and summed per row.
+fn blend(
+    tf: &TextField,
+    sims: &[Bm25],
+    exp: &crate::query::Expansion,
+    st: &SegState,
+) -> EsResult<(Vec<u32>, Vec<f32>)> {
+    let norms: &[u8] = &tf.norms;
+    let mut hits: Vec<(u32, f32)> = Vec::new();
+    let file = st.seg.reader.file_id();
+    for (n, ti) in exp.entries.get(&file).into_iter().flatten() {
+        let sim = &sims[*n as usize];
+        let mut c = tf.postings(ti)?;
+        hits.reserve(ti.df as usize);
+        while c.doc() != NO_MORE {
+            let d = c.doc();
+            if st.live(d) {
+                hits.push((d, sim.score(c.freq() as f32, norms[d as usize])));
+            }
+            c.next();
+        }
+        c.status()?;
+    }
+    hits.sort_by_key(|h| h.0);
+    let mut docs = Vec::with_capacity(hits.len());
+    let mut scores = Vec::with_capacity(hits.len());
+    let mut i = 0;
+    while i < hits.len() {
+        let d = hits[i].0;
+        let mut acc = 0f64;
+        while i < hits.len() && hits[i].0 == d {
+            acc += hits[i].1 as f64;
+            i += 1;
+        }
+        docs.push(d);
+        scores.push(acc as f32);
+    }
+    Ok((docs, scores))
+}
+
+/// Rows with their scores given in advance (`Bound::Sparse`).
+struct SparseScorer<'a> {
+    docs: &'a [u32],
+    scores: &'a [f32],
+    i: usize,
+    max: f32,
+    /// rows scoring at or below this are skipped
+    thr: Option<f32>,
+}
+
+impl<'a> SparseScorer<'a> {
+    fn new(docs: &'a [u32], scores: &'a [f32]) -> SparseScorer<'a> {
+        let max = scores.iter().copied().fold(0f32, f32::max);
+        SparseScorer {
+            docs,
+            scores,
+            i: 0,
+            max,
+            thr: None,
+        }
+    }
+
+    /// The first row from `i` on that is still competitive.
+    fn settle(&mut self) -> u32 {
+        if let Some(t) = self.thr {
+            while self.i < self.docs.len() && self.scores[self.i] <= t {
+                self.i += 1;
+            }
+        }
+        self.docs.get(self.i).copied().unwrap_or(NO_MORE)
+    }
+}
+
+impl DocScorer for SparseScorer<'_> {
+    fn doc(&self) -> u32 {
+        self.docs.get(self.i).copied().unwrap_or(NO_MORE)
+    }
+    fn next(&mut self) -> u32 {
+        if self.i < self.docs.len() {
+            self.i += 1;
+        }
+        self.settle()
+    }
+    fn advance(&mut self, target: u32) -> u32 {
+        if self.doc() < target {
+            self.i += self.docs[self.i..].partition_point(|&d| d < target);
+        }
+        self.settle()
+    }
+    fn score(&mut self) -> f32 {
+        self.scores.get(self.i).copied().unwrap_or(0.0)
+    }
+    fn max_score(&self) -> f32 {
+        self.max
+    }
+    fn cost(&self) -> u64 {
+        self.docs.len() as u64
+    }
+    /// (the current row stays: the caller may still read its score)
+    fn set_min_competitive(&mut self, thr: f32) {
+        self.thr = Some(thr);
+    }
+    fn status(&self) -> EsResult<()> {
+        Ok(())
+    }
+}
+
+/// The bound of a `dis_max` with `tie` 0 whose parts score at most `m` (finite, `>= 0`) and `boost >= 0`: a row
+/// scores `(m' + (s - m') * 0) * boost = m' * boost` with `m' <= m`, so `m * boost` in `f32` bounds it exactly
+/// (the product rounds monotonically). Infinite when that product is not a number.
+fn dis_max_bound0(m: f32, boost: f32) -> f32 {
+    let b = m * boost;
+    if b.is_nan() {
+        f32::INFINITY
+    } else {
+        b
+    }
+}
+
+/// `dis_max` (`eval` of `Q::DisMax`): per row the maximum `m` of the parts' scores (from 0) and the sum of the
+/// others, over the parts on the row in clause order; score `scoreform::best * boost`.
+struct DisMaxScorer<'a> {
+    ps: Vec<Box<dyn DocScorer + 'a>>,
+    tie: f32,
+    boost: f32,
+    doc: u32,
+    score: f32,
+    bound: f32,
+    done: bool,
+}
+
+impl<'a> DisMaxScorer<'a> {
+    fn new(ps: Vec<Box<dyn DocScorer + 'a>>, tie: f32, boost: f32) -> DisMaxScorer<'a> {
+        let (mut m, mut sum) = (0f64, 0f64);
+        let mut safe = (0.0..=1.0).contains(&tie) && boost >= 0.0;
+        for p in &ps {
+            let x = p.max_score();
+            safe &= x.is_finite() && x >= 0.0;
+            m = m.max(x as f64);
+            sum += x as f64;
+        }
+        let bound = if safe && tie == 0.0 {
+            dis_max_bound0(m as f32, boost)
+        } else if safe {
+            // m·(1 − tie) + s·tie grows with m and s; the factor covers the rounding of the f32 sum of the parts
+            ((m * (1.0 - tie as f64) + sum * tie as f64) * boost as f64 * (1.0 + 1e-5 * (ps.len() as f64 + 2.0))
+                + 1e-30) as f32
+        } else {
+            f32::INFINITY
+        };
+        let mut s = DisMaxScorer {
+            ps,
+            tie,
+            boost,
+            doc: 0,
+            score: 0.0,
+            bound,
+            done: false,
+        };
+        s.doc = s.find(0);
+        s
+    }
+
+    fn find(&mut self, target: u32) -> u32 {
+        if target == NO_MORE || self.done {
+            return NO_MORE;
+        }
+        let mut cand = NO_MORE;
+        for p in self.ps.iter_mut() {
+            cand = cand.min(p.advance(target));
+        }
+        if cand == NO_MORE {
+            return NO_MORE;
+        }
+        let on = self.ps.iter_mut().filter(|p| p.doc() == cand).map(|p| p.score());
+        self.score = crate::scoreform::best(on, self.tie) * self.boost;
+        cand
+    }
+}
+
+impl DocScorer for DisMaxScorer<'_> {
+    fn doc(&self) -> u32 {
+        self.doc
+    }
+    fn next(&mut self) -> u32 {
+        if self.doc != NO_MORE {
+            self.doc = self.find(self.doc + 1);
+        }
+        self.doc
+    }
+    fn advance(&mut self, target: u32) -> u32 {
+        if self.doc < target {
+            self.doc = self.find(target);
+        }
+        self.doc
+    }
+    fn score(&mut self) -> f32 {
+        self.score
+    }
+    fn max_score(&self) -> f32 {
+        self.bound
+    }
+    fn cost(&self) -> u64 {
+        self.ps.iter().map(|p| p.cost()).sum()
+    }
+    /// Nothing above the bound: the iteration ends after the current row. With `tie` 0 the score of a row is its
+    /// best part's times `boost`, so the parts may skip the rows whose own score `x` gives `x · boost <= thr`.
+    fn set_min_competitive(&mut self, thr: f32) {
+        if thr >= self.bound {
+            self.done = true;
+            return;
+        }
+        if self.tie == 0.0 && self.boost > 0.0 && self.boost.is_finite() && thr.is_finite() && thr > 0.0 {
+            // the largest part score whose product with the boost stays at or below the threshold
+            let mut x = thr / self.boost;
+            while x > 0.0 && x * self.boost > thr {
+                x = f32::from_bits(x.to_bits() - 1);
+            }
+            if x > 0.0 {
+                for p in self.ps.iter_mut() {
+                    p.set_min_competitive(x);
+                }
+            }
+        }
+    }
+    fn status(&self) -> EsResult<()> {
+        self.ps.iter().try_for_each(|p| p.status())
     }
 }
 
@@ -955,6 +1449,9 @@ struct BoolScorer<'a> {
     doc: u32,
     score: f32,
     should_on: Vec<bool>,
+    /// `should` parts that no longer lead (MaxScore): a row matching only such parts scores at most the
+    /// minimum competitive score, so rows are taken from the other parts and these are only advanced to them
+    trails: Vec<bool>,
     err: Option<EsError>,
     /// an upper bound of every score (`f32::INFINITY` when the parts give none)
     bound: f32,
@@ -1012,14 +1509,14 @@ impl<'a> BoolScorer<'a> {
         // the score's own arithmetic over the parts' maxima (an optional part that does not match adds 0): rounding
         // is monotone, so no row scores above it
         let bound = {
-            let mut acc = 0f64;
+            let (mut req, mut opt) = (0f64, 0f64);
             for p in &must {
-                acc += p.max_score() as f64;
+                req += p.max_score() as f64;
             }
             for p in &should {
-                acc += p.max_score().max(0.0) as f64;
+                opt += p.max_score().max(0.0) as f64;
             }
-            let b = (acc as f32) * boost;
+            let b = both(req, opt) * boost;
             if b.is_nan() || boost < 0.0 {
                 f32::INFINITY
             } else {
@@ -1037,6 +1534,7 @@ impl<'a> BoolScorer<'a> {
             doc: 0,
             score: 0.0,
             should_on: vec![false; n],
+            trails: vec![false; n],
             err: None,
             bound,
             done: false,
@@ -1066,8 +1564,10 @@ impl<'a> BoolScorer<'a> {
             },
             Lead::Should => {
                 let mut c = NO_MORE;
-                for p in self.should.iter_mut() {
-                    c = c.min(p.advance(target));
+                for (p, trails) in self.should.iter_mut().zip(&self.trails) {
+                    if !trails {
+                        c = c.min(p.advance(target));
+                    }
                 }
                 c
             }
@@ -1128,16 +1628,16 @@ impl<'a> BoolScorer<'a> {
                 continue;
             }
             // clause scores in request order: must, then should
-            let mut acc = 0f64;
+            let (mut must, mut should) = (0f64, 0f64);
             for p in self.must.iter_mut() {
-                acc += p.score() as f64;
+                must += p.score() as f64;
             }
             for (i, p) in self.should.iter_mut().enumerate() {
                 if self.should_on[i] {
-                    acc += p.score() as f64;
+                    should += p.score() as f64;
                 }
             }
-            self.score = (acc as f32) * self.boost;
+            self.score = both(must, should) * self.boost;
             return cand;
         }
     }
@@ -1174,7 +1674,37 @@ impl DocScorer for BoolScorer<'_> {
     fn set_min_competitive(&mut self, thr: f32) {
         if thr >= self.bound {
             self.done = true;
+            return;
         }
+        if !matches!(self.lead, Lead::Should) || self.boost.is_nan() || self.boost < 0.0 {
+            return;
+        }
+        // the parts with the smallest maxima trail while the score of a row matching only them stays at or below
+        // `thr`: bounded by the score's own arithmetic over their maxima (in request order, an optional part
+        // that does not match adds 0, rounding is monotone); at least one part keeps leading
+        let mut order: Vec<usize> = (0..self.should.len()).collect();
+        order.sort_by(|&a, &b| {
+            self.should[a]
+                .max_score()
+                .total_cmp(&self.should[b].max_score())
+                .then(a.cmp(&b))
+        });
+        let mut trails = vec![false; self.should.len()];
+        for &i in &order[..order.len().saturating_sub(1)] {
+            trails[i] = true;
+            let mut acc = 0f64;
+            for (p, t) in self.should.iter().zip(&trails) {
+                if *t {
+                    acc += p.max_score().max(0.0) as f64;
+                }
+            }
+            let b = (acc as f32) * self.boost;
+            if b.is_nan() || b > thr {
+                trails[i] = false;
+                break;
+            }
+        }
+        self.trails = trails;
     }
     fn cost(&self) -> u64 {
         match &self.lead {
@@ -1200,8 +1730,12 @@ pub(crate) fn text_clause(ctx: &ShardCtx, q: &Q, st: &SegState) -> EsResult<Opti
     if !matches!(q, Q::Match { .. } | Q::MatchPhrase { .. }) {
         return Ok(None);
     }
-    let Some(node) = plan_with(ctx, q, false)? else { return Ok(None) };
-    let Some(b) = bind(ctx, st, &node)? else { return Ok(None) };
+    let Some(node) = plan_with(ctx, q, false)? else {
+        return Ok(None);
+    };
+    let Some(b) = bind(ctx, st, &node)? else {
+        return Ok(None);
+    };
     let est = estimate(&b, st.seg.rows);
     Ok(Some(Box::new(TextClause {
         b,
@@ -1225,6 +1759,15 @@ fn estimate(b: &Bound, rows: u32) -> super::clause::Est {
             }
         }
         Bound::Codes { docs, .. } => Est::exact(docs.len()),
+        Bound::Sparse { docs, .. } => Est::exact(docs.len() as u64),
+        Bound::Const(c, _) => Est::bound(c.est().rows),
+        Bound::DisMax { parts, .. } => Est::bound(
+            parts
+                .iter()
+                .map(|p| estimate(p, rows).rows)
+                .sum::<u64>()
+                .min(rows as u64),
+        ),
         Bound::Bool { .. } => Est::bound(rows as u64),
     }
 }
@@ -1342,7 +1885,9 @@ impl Ord for Entry {
 /// The exact live rows of one term's postings: its document frequency less the deleted rows holding it.
 fn live_df(t: &TermDocs, dels: Option<&RoaringBitmap>) -> EsResult<u64> {
     let df = t.df();
-    let Some(d) = dels.filter(|d| !d.is_empty()) else { return Ok(df) };
+    let Some(d) = dels.filter(|d| !d.is_empty()) else {
+        return Ok(df);
+    };
     let mut dead = 0u64;
     if d.len() < df {
         let mut v = CursorVerifier::new(t)?;
@@ -1440,6 +1985,79 @@ fn const_bool_count(b: &Bound, dels: Option<&RoaringBitmap>) -> EsResult<Option<
     Ok(Some(base.len()))
 }
 
+/// Segments [`scored_topk`] left out by their score bound, and shards it ranked (tests: that the paths run).
+pub(crate) static SEGS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static SHARDS_RANKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The score of every match of a constant-score clause of a plan, known without compiling it on a segment:
+/// `prefix`, `wildcard` and `regexp` over a text field (`compile` evaluates them with the score `boost`, the
+/// legacy constant score, or 0 when nothing is scored). `None`: compile it to know.
+fn known_const(ctx: &ShardCtx, q: &Q) -> Option<f32> {
+    match q {
+        Q::Named { query, .. } => known_const(ctx, query),
+        Q::Prefix { field, boost, .. } | Q::MultiTerm { field, boost, .. } if super::clause::text_plain(ctx, field) => {
+            Some(if ctx.scores { *boost } else { 0.0 })
+        }
+        _ => None,
+    }
+}
+
+/// An upper bound of the score of every match of the plan in a segment, computed as the scorer computes its
+/// own (`TermScorer` from the block bounds of the term, `BoolScorer` by its arithmetic over the parts'
+/// maxima) but without compiling the constant-score clauses (their scores are known: [`known_const`]).
+/// `None`: no bound is known this cheaply (the segment is bound and scored).
+fn seg_bound(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<f32>> {
+    Ok(match n {
+        Node::Nothing => Some(0.0),
+        Node::Term { f, term, sim, pre } => {
+            let tf = ctx.seg_text_field(st, f)?;
+            match term_docs(tf, term, pre, st.seg.reader.file_id())? {
+                None => Some(0.0),
+                Some(t) => Some(TermScorer::new(&t, sim)?.max_score()),
+            }
+        }
+        Node::Bool {
+            must, should, boost, ..
+        } => {
+            let part = |p: &Part| -> EsResult<Option<f32>> {
+                match p {
+                    Part::Scored(n) => seg_bound(ctx, st, n),
+                    Part::Const(q) => Ok(known_const(ctx, q)),
+                }
+            };
+            // (as `BoolScorer::new`)
+            let (mut req, mut opt) = (0f64, 0f64);
+            for p in must {
+                let Some(m) = part(p)? else { return Ok(None) };
+                req += m as f64;
+            }
+            for p in should {
+                let Some(m) = part(p)? else { return Ok(None) };
+                opt += m.max(0.0) as f64;
+            }
+            let b = both(req, opt) * boost;
+            if b.is_nan() || *boost < 0.0 {
+                None
+            } else {
+                Some(b)
+            }
+        }
+        Node::Const(q) => known_const(ctx, q),
+        // (as `DisMaxScorer::new` with `tie` 0: the best part's bound times `boost`)
+        Node::DisMax { parts, tie, boost } if *tie == 0.0 && *boost >= 0.0 => {
+            let mut m = 0f32;
+            for p in parts {
+                match seg_bound(ctx, st, p)? {
+                    Some(x) if x.is_finite() && x >= 0.0 => m = m.max(x),
+                    _ => return Ok(None),
+                }
+            }
+            Some(dis_max_bound0(m, *boost))
+        }
+        _ => None,
+    })
+}
+
 /// The `k` best hits of a shard by `_score` (then doc) for a query the shard plan covers, with the total
 /// counted up to `track_total_hits` and the best score; `None`: the query is not covered (legacy path).
 /// A failing request also takes the other path: the plan compiles and scores the clauses of a `bool` in its
@@ -1464,23 +2082,57 @@ fn scored_topk_run(
     if k == 0 || req.knn.is_some() || req.dfs_collect.is_some() {
         return Ok(None);
     }
-    let Some(node) = plan(ctx, &req.query)? else { return Ok(None) };
-    let mut bound = Vec::with_capacity(segs.len());
-    for st in segs {
-        match bind(ctx, st, &node)? {
-            Some(b) => bound.push(b),
-            None => return Ok(None),
-        }
-    }
+    // spans of level 2 (obs): the plan and binding of the shard, then each segment's scoring
+    let trace = crate::obs::current();
+    let t_bind = crate::obs::clock(&trace);
+    let Some(node) = plan(ctx, &req.query)? else {
+        return Ok(None);
+    };
+    crate::obs::stage(
+        &trace,
+        2,
+        "shard.wand.bind",
+        t_bind,
+        || serde_json::json!({"segs": segs.len()}),
+    );
     // count while the total is at most the cap (one more row tells that it is above)
     let cap = req.track_total;
     let mut total = 0u64;
     let mut heap: std::collections::BinaryHeap<Entry> = std::collections::BinaryHeap::with_capacity(k + 1);
     let mut max_score = f32::NEG_INFINITY;
     let mut doc_base = 0i64;
-    for (si, (st, b)) in segs.iter().zip(&bound).enumerate() {
+    // the count the shards of the request share (`window::SharedTotal`): read as the segments start, added to
+    // only once the shard is ranked here (a shard that leaves the plan for the legacy path counts again there)
+    let shared = super::window::current_total();
+    for (si, st) in segs.iter().enumerate() {
+        let _t = crate::obs::timer(
+            &trace,
+            2,
+            "seg.wand",
+            || serde_json::json!({"shard": shard_idx, "seg": st.seg.id, "rows": st.seg.rows}),
+        );
         let dels = st.deletes.as_deref().filter(|d| !d.is_empty());
-        let mut counting = cap.is_some_and(|c| total <= c);
+        let start = total;
+        // (the shared count holds the other shards' counts only: this shard adds its own when it is done)
+        let seen = total + super::window::seen(shared.as_ref(), 0);
+        // rows this segment may count before the total passes the cap
+        let room = cap.map_or(0, |c| c.saturating_sub(seen));
+        let mut counting = cap.is_some_and(|c| seen <= c);
+        // the total is counted and the page is full: a segment none of whose rows can beat the k-th score is
+        // left out before its clauses are compiled (a row scoring equal to the k-th loses the tie)
+        if !counting && heap.len() >= k {
+            let thr = heap.peek().map_or(f32::NEG_INFINITY, |e| e.score);
+            if seg_bound(ctx, st, &node)?.is_some_and(|b| thr >= b) {
+                SEGS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                doc_base += st.seg.rows as i64;
+                continue;
+            }
+        }
+        // (bound to the segment as the loop reaches it: a segment left out is never compiled)
+        let Some(b) = bind(ctx, st, &node)? else {
+            return Ok(None);
+        };
+        let b = &b;
         if counting {
             if let Bound::Term { t, .. } = b {
                 total += match t {
@@ -1491,7 +2143,7 @@ fn scored_topk_run(
             } else if let Some(n) = match cap {
                 // only when the cap leaves every row of the segment to count: else the scorer counts up to the
                 // cap and then stops at its score bound, without the clauses' whole row sets
-                Some(c) if c.saturating_sub(total) >= st.seg.rows as u64 => const_bool_count(b, dels)?,
+                Some(_) if room >= st.seg.rows as u64 => const_bool_count(b, dels)?,
                 _ => None,
             } {
                 total += n;
@@ -1511,7 +2163,7 @@ fn scored_topk_run(
             }
             if counting {
                 total += 1;
-                if cap.is_some_and(|c| total > c) {
+                if total - start > room {
                     counting = false;
                     if let Some(t) = thr {
                         s.set_min_competitive(t);
@@ -1566,9 +2218,188 @@ fn scored_topk_run(
             doc: e.doc,
         })
         .collect();
+    SHARDS_RANKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    super::window::add_seen(shared.as_ref(), total);
     Ok(Some(TopScored {
         total,
         cands,
         max_score,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SEGS_SKIPPED, SHARDS_RANKED};
+    use crate::oracle::{assert_same, http, run_both_at, server};
+    use serde_json::json;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// Two shards of many small segments: text fields `name`, `alt` (place names), `cc` (one token per row, so
+    /// that a term of it scores the same on every row) and a keyword `k`.
+    fn places() -> crate::api::Server {
+        let s = server();
+        let body = json!({"settings": {"number_of_shards": 2},
+            "mappings": {"properties": {"name": {"type": "text"}, "alt": {"type": "text"},
+                "cc": {"type": "text"}, "k": {"type": "keyword"}}}});
+        let (st, r) = http(&s, "PUT", "/pl", body.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        let heads = [
+            "san", "sankt", "santa", "new", "newport", "york", "georg", "george", "georgen", "jose",
+        ];
+        let tails = [
+            "jose",
+            "georgen",
+            "york",
+            "yorktown",
+            "francisco",
+            "maria",
+            "city",
+            "berg",
+            "ville",
+            "stadt",
+        ];
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for part in 0..14 {
+            let mut bulk = String::new();
+            for _ in 0..(40 + rnd(80)) {
+                let name = format!("{} {}", heads[rnd(10) as usize], tails[rnd(10) as usize]);
+                let alt = if rnd(3) == 0 {
+                    format!(
+                        "{} {} {}",
+                        tails[rnd(10) as usize],
+                        heads[rnd(10) as usize],
+                        tails[rnd(10) as usize]
+                    )
+                } else {
+                    String::new()
+                };
+                let cc = ["us", "us", "at", "de", "fr"][rnd(5) as usize];
+                bulk.push_str("{\"index\":{}}\n");
+                bulk.push_str(&json!({"name": name, "alt": alt, "cc": cc, "k": format!("k{part}")}).to_string());
+                bulk.push('\n');
+            }
+            let (st, r) = http(&s, "POST", "/pl/_bulk?refresh=true", bulk.as_bytes());
+            assert_eq!(st, 200, "{r}");
+        }
+        // some deleted rows
+        let del = json!({"query": {"term": {"k": "k3"}}});
+        let (st, r) = http(
+            &s,
+            "POST",
+            "/pl/_delete_by_query?refresh=true",
+            del.to_string().as_bytes(),
+        );
+        assert_eq!(st, 200, "{r}");
+        s
+    }
+
+    /// Fuzzy queries over text fields, `match` with fuzziness, `multi_match` (best fields with and without a
+    /// tie breaker, most fields, `bool_prefix`, fuzziness), `dis_max`, `match_bool_prefix` and `query_string`
+    /// rank on the scorers and give the responses of the legacy evaluation, whatever the page and total limit.
+    #[test]
+    fn term_matching_queries_rank_on_the_scorers_as_legacy() {
+        let s = places();
+        let queries = [
+            json!({"fuzzy": {"name": {"value": "georgen", "fuzziness": "AUTO"}}}),
+            json!({"fuzzy": {"name": {"value": "jsoe", "fuzziness": 2, "boost": 2.5}}}),
+            json!({"fuzzy": {"name": {"value": "sant", "fuzziness": 1, "max_expansions": 2, "prefix_length": 1}}}),
+            json!({"match": {"name": {"query": "sankt georgn", "fuzziness": "AUTO"}}}),
+            json!({"match": {"name": {"query": "sankt georgn", "fuzziness": "AUTO", "operator": "and"}}}),
+            json!({"bool": {"must": {"match": {"name": {"query": "sankt georgn", "fuzziness": "AUTO"}}},
+                "filter": {"term": {"cc": "at"}}}}),
+            json!({"multi_match": {"query": "sankt georgn", "fields": ["name", "alt"], "fuzziness": "AUTO"}}),
+            json!({"multi_match": {"query": "san jose", "fields": ["name", "alt"]}}),
+            json!({"multi_match": {"query": "san jose", "fields": ["name^2", "alt"], "tie_breaker": 0.3}}),
+            json!({"multi_match": {"query": "san jose", "fields": ["name", "alt"], "type": "most_fields"}}),
+            json!({"multi_match": {"query": "new yor", "type": "bool_prefix", "fields": ["name", "alt"]}}),
+            json!({"match_bool_prefix": {"name": "new yor"}}),
+            json!({"match_bool_prefix": {"name": "geo"}}),
+            json!({"dis_max": {"queries": [{"match": {"name": "san"}}, {"prefix": {"alt": "geo"}},
+                {"fuzzy": {"alt": "yrok"}}], "tie_breaker": 0.5}}),
+            json!({"query_string": {"query": "georgen~2 OR sankt~1", "default_field": "name"}}),
+            json!({"query_string": {"query": "san* AND cc:us", "default_field": "name"}}),
+            json!({"bool": {"must": [{"prefix": {"name": "geo"}}, {"match": {"cc": "de"}}]}}),
+        ];
+        let ranked = SHARDS_RANKED.load(Relaxed);
+        for q in &queries {
+            for (size, tth) in [
+                (10, json!(null)),
+                (3, json!(5)),
+                (25, json!(true)),
+                (1, json!(1)),
+                (7, json!(false)),
+            ] {
+                let mut body = json!({"query": q, "size": size});
+                if !tth.is_null() {
+                    body["track_total_hits"] = tth;
+                }
+                let before = SHARDS_RANKED.load(Relaxed);
+                let (old, new) = run_both_at(&s, "/pl/_search", &body);
+                assert_eq!(old.0, 200, "{body}\n{}", old.1);
+                assert_same(&old, &new).unwrap_or_else(|d| panic!("{body}\n{d}"));
+                assert!(
+                    SHARDS_RANKED.load(Relaxed) > before,
+                    "not ranked on the scorers: {body}"
+                );
+            }
+        }
+        assert!(SHARDS_RANKED.load(Relaxed) > ranked);
+    }
+
+    /// A conjunction whose rows all score the same (a prefix, constant, and a term of a one-token field): once
+    /// the total is counted and the page is full, the later segments are left out uncompiled, and the response
+    /// is the legacy one.
+    #[test]
+    fn segments_that_cannot_compete_are_left_out() {
+        let s = places();
+        let skipped = SEGS_SKIPPED.load(Relaxed);
+        for body in [
+            json!({"query": {"query_string": {"query": "san* AND cc:us", "default_field": "name"}},
+                "track_total_hits": 20}),
+            json!({"query": {"bool": {"must": [{"wildcard": {"name": "*berg"}}, {"match": {"cc": "fr"}}]}},
+                "size": 2, "track_total_hits": 3}),
+        ] {
+            let (old, new) = run_both_at(&s, "/pl/_search", &body);
+            assert_eq!(old.0, 200, "{body}\n{}", old.1);
+            assert_same(&old, &new).unwrap_or_else(|d| panic!("{body}\n{d}"));
+            assert_eq!(new.1["hits"]["total"]["relation"], json!("gte"), "{}", new.1);
+        }
+        assert!(SEGS_SKIPPED.load(Relaxed) > skipped, "no segment left out");
+    }
+
+    /// A `dis_max` without a tie breaker (`query_string` of a pattern over several fields): its bound is the best
+    /// part's bound times the boost, so once the total is counted and the page is full the later segments are
+    /// left out and a segment's scan stops; the response is the legacy one, also with a tie breaker and with
+    /// scored parts.
+    #[test]
+    fn dis_max_without_tie_leaves_segments_out() {
+        let s = places();
+        let skipped = SEGS_SKIPPED.load(Relaxed);
+        for q in [
+            json!({"query_string": {"query": "*an*", "fields": ["name", "alt"]}}),
+            json!({"query_string": {"query": "*e*", "fields": ["name^2", "alt"]}}),
+            json!({"dis_max": {"queries": [{"wildcard": {"name": "s*"}}, {"prefix": {"alt": {"value": "geo", "boost": 2}}}],
+                "boost": 1.5}}),
+            json!({"dis_max": {"queries": [{"wildcard": {"name": "s*"}}, {"prefix": {"alt": "geo"}}],
+                "tie_breaker": 0.5}}),
+            json!({"dis_max": {"queries": [{"match": {"name": "san"}}, {"prefix": {"alt": "geo"}}]}}),
+        ] {
+            for (size, tth) in [(10, json!(null)), (3, json!(5)), (2, json!(20)), (25, json!(true))] {
+                let mut body = json!({"query": q, "size": size});
+                if !tth.is_null() {
+                    body["track_total_hits"] = tth;
+                }
+                let (old, new) = run_both_at(&s, "/pl/_search", &body);
+                assert_eq!(old.0, 200, "{body}\n{}", old.1);
+                assert_same(&old, &new).unwrap_or_else(|d| panic!("{body}\n{d}"));
+            }
+        }
+        assert!(SEGS_SKIPPED.load(Relaxed) > skipped, "no segment left out");
+    }
 }

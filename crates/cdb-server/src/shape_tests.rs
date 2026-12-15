@@ -1,4 +1,4 @@
-//! End-to-end checks of query and aggregation shapes from the XERJ benchmark (flat documents with keyword,
+//! End-to-end checks of query and aggregation shapes of an agent-log workload (flat documents with keyword,
 //! numeric, date and boolean fields): results as ES gives them, and the same through the legacy executor and
 //! the clause executor.
 
@@ -281,15 +281,18 @@ fn global_aggregation_over_every_live_row() {
     let r = search(
         &s,
         &json!({"size": 0, "query": {"term": {"status": "error"}}, "track_total_hits": true,
-            "aggs": {"all": {"global": {}, "aggs": {
-                "c": {"value_count": {"field": "model"}},
-                "lat": {"stats": {"field": "latency_ms"}},
-                "by": {"terms": {"field": "status"}},
-                "ok": {"filter": {"term": {"status": "ok"}}}
-            }}}}),
+        "aggs": {"all": {"global": {}, "aggs": {
+            "c": {"value_count": {"field": "model"}},
+            "lat": {"stats": {"field": "latency_ms"}},
+            "by": {"terms": {"field": "status"}},
+            "ok": {"filter": {"term": {"status": "ok"}}}
+        }}}}),
     );
     assert_eq!(r["aggregations"]["all"]["doc_count"], json!(live(&|_| true)));
-    assert_eq!(r["aggregations"]["all"]["c"]["value"], json!(live(&|x| x.get("model").is_some())));
+    assert_eq!(
+        r["aggregations"]["all"]["c"]["value"],
+        json!(live(&|x| x.get("model").is_some()))
+    );
     assert_eq!(total(&r), live(&|x| x["status"] == "error"));
     // global without sub-aggregations, and next to a query aggregation
     let r = search(
@@ -343,10 +346,19 @@ fn missing_and_filters_aggregations() {
             }}),
         );
         if q == json!({"match_all": {}}) {
-            assert_eq!(r["aggregations"]["f"]["buckets"]["ok"]["doc_count"], json!(live(&|x| x["status"] == "ok")));
-            assert_eq!(r["aggregations"]["f"]["buckets"]["err"]["doc_count"], json!(live(&|x| x["status"] == "error")));
+            assert_eq!(
+                r["aggregations"]["f"]["buckets"]["ok"]["doc_count"],
+                json!(live(&|x| x["status"] == "ok"))
+            );
+            assert_eq!(
+                r["aggregations"]["f"]["buckets"]["err"]["doc_count"],
+                json!(live(&|x| x["status"] == "error"))
+            );
             assert_eq!(r["aggregations"]["f"]["buckets"]["none"]["doc_count"], json!(0));
-            assert_eq!(r["aggregations"]["one"]["doc_count"], json!(live(&|x| x["model"] == "gpt-4o")));
+            assert_eq!(
+                r["aggregations"]["one"]["doc_count"],
+                json!(live(&|x| x["model"] == "gpt-4o"))
+            );
         }
     }
 }
@@ -359,7 +371,10 @@ fn missing_aggregation_on_multi_valued_and_partly_mapped_fields() {
     let s = setup(&d);
     let r = search(&s, &json!({"size": 0, "aggs": {"m": {"missing": {"field": "model"}}}}));
     assert_eq!(r["aggregations"]["m"]["doc_count"], json!(1));
-    let r = search(&s, &json!({"size": 0, "aggs": {"m": {"missing": {"field": "cost_usd"}}}}));
+    let r = search(
+        &s,
+        &json!({"size": 0, "aggs": {"m": {"missing": {"field": "cost_usd"}}}}),
+    );
     assert_eq!(
         r["aggregations"]["m"]["doc_count"],
         json!((1..d.len()).filter(|&i| d[i].get("cost_usd").is_none()).count())
@@ -382,21 +397,52 @@ fn multi_term_queries_on_keyword_are_native_and_equal_legacy() {
     };
     let count = |f: &dyn Fn(&str) -> bool| (1..n).filter(|&i| models(i).iter().any(|m| f(m))).count() as u64;
     let cases: Vec<(J, u64)> = vec![
-        (json!({"prefix": {"model": "claude-"}}), count(&|m| m.starts_with("claude-"))),
-        (json!({"prefix": {"model": "claude-haiku-4"}}), count(&|m| m.starts_with("claude-haiku-4"))),
+        (
+            json!({"prefix": {"model": "claude-"}}),
+            count(&|m| m.starts_with("claude-")),
+        ),
+        (
+            json!({"prefix": {"model": "claude-haiku-4"}}),
+            count(&|m| m.starts_with("claude-haiku-4")),
+        ),
         (json!({"prefix": {"model": ""}}), count(&|_| true)),
         (json!({"prefix": {"model": "zeta\u{ff}"}}), 1),
         (json!({"prefix": {"model": "nothing"}}), 0),
-        (json!({"prefix": {"model": {"value": "CLAUDE-H", "case_insensitive": true}}}), count(&|m| m.starts_with("claude-h"))),
-        (json!({"wildcard": {"model": "claude-*-4-5"}}), count(&|m| m.starts_with("claude-") && m.ends_with("-4-5"))),
-        (json!({"wildcard": {"model": {"value": "*5"}}}), count(&|m| m.ends_with('5'))),
-        (json!({"wildcard": {"model": "g?t-*"}}), count(&|m| m.starts_with("gpt-"))),
-        (json!({"regexp": {"model": "claude-[a-z]+.*"}}), count(&|m| m.starts_with("claude-") && m.len() > 7)),
-        (json!({"regexp": {"model": "(gpt|zeta).*"}}), count(&|m| m.starts_with("gpt") || m.starts_with("zeta"))),
-        (json!({"match_bool_prefix": {"model": "claude-s"}}), count(&|m| m.starts_with("claude-s"))),
+        (
+            json!({"prefix": {"model": {"value": "CLAUDE-H", "case_insensitive": true}}}),
+            count(&|m| m.starts_with("claude-h")),
+        ),
+        (
+            json!({"wildcard": {"model": "claude-*-4-5"}}),
+            count(&|m| m.starts_with("claude-") && m.ends_with("-4-5")),
+        ),
+        (
+            json!({"wildcard": {"model": {"value": "*5"}}}),
+            count(&|m| m.ends_with('5')),
+        ),
+        (
+            json!({"wildcard": {"model": "g?t-*"}}),
+            count(&|m| m.starts_with("gpt-")),
+        ),
+        (
+            json!({"regexp": {"model": "claude-[a-z]+.*"}}),
+            count(&|m| m.starts_with("claude-") && m.len() > 7),
+        ),
+        (
+            json!({"regexp": {"model": "(gpt|zeta).*"}}),
+            count(&|m| m.starts_with("gpt") || m.starts_with("zeta")),
+        ),
+        (
+            json!({"match_bool_prefix": {"model": "claude-s"}}),
+            count(&|m| m.starts_with("claude-s")),
+        ),
     ];
     for (q, want) in cases {
-        for extra in [json!({}), json!({"track_total_hits": true}), json!({"track_total_hits": 7})] {
+        for extra in [
+            json!({}),
+            json!({"track_total_hits": true}),
+            json!({"track_total_hits": 7}),
+        ] {
             let mut body = json!({"query": q.clone(), "size": 5});
             for (k, v) in extra.as_object().unwrap() {
                 body[k] = v.clone();
@@ -482,7 +528,11 @@ fn stats_percentiles_and_cardinality_equal_the_row_by_row_collectors() {
             aggs["all"] = json!({"filter": {"match_all": {}}, "aggs": metrics.clone()});
             let r = search(&s, &json!({"size": 0, "query": q, "aggs": aggs}));
             for name in metrics.as_object().unwrap().keys() {
-                assert_eq!(agg_val(&r, None, name), agg_val(&r, Some("all"), name), "{name} under {q}");
+                assert_eq!(
+                    agg_val(&r, None, name),
+                    agg_val(&r, Some("all"), name),
+                    "{name} under {q}"
+                );
             }
             if q == json!({"match_all": {}}) {
                 let n = (1..d.len()).filter(|&i| d[i].get("latency_ms").is_some()).count();
@@ -490,6 +540,47 @@ fn stats_percentiles_and_cardinality_equal_the_row_by_row_collectors() {
                 assert_eq!(r["aggregations"]["c"]["value"], json!(5));
             }
         }
+    }
+}
+
+#[test]
+fn percentiles_over_a_whole_segment_equal_the_row_by_row_collectors() {
+    // the second segment: every row live and with a value (the run of longs is added at once)
+    let d = docs(3000);
+    let s = setup(&d);
+    let metrics = json!({
+        "p": {"percentiles": {"field": "latency_ms", "tdigest": {"compression": 20}}},
+        "p100": {"percentiles": {"field": "latency_ms", "percents": [0, 1, 50, 99.9, 100]}},
+        "pr": {"percentile_ranks": {"field": "latency_ms", "values": [3, 500, 1999]}},
+        "mad": {"median_absolute_deviation": {"field": "latency_ms", "compression": 15}}
+    });
+    let mut aggs = metrics.clone();
+    aggs["all"] = json!({"filter": {"match_all": {}}, "aggs": metrics.clone()});
+    let r = search(&s, &json!({"size": 0, "aggs": aggs}));
+    for name in metrics.as_object().unwrap().keys() {
+        assert_eq!(agg_val(&r, None, name), agg_val(&r, Some("all"), name), "{name}");
+    }
+}
+
+#[test]
+fn terms_with_percentiles_equal_the_row_by_row_collectors() {
+    // enough values per bucket for the digests to fold (compression 20 keeps 400 values exactly)
+    let mut d = docs(3000);
+    d.push(json!({"status": "ok"}));
+    let s = setup(&d);
+    let terms = json!({"terms": {"field": "model"}, "aggs": {
+        "p": {"percentiles": {"field": "latency_ms", "tdigest": {"compression": 20}}},
+        "pd": {"percentiles": {"field": "cost_usd", "percents": [5, 50, 99]}},
+        "pr": {"percentile_ranks": {"field": "cost_usd", "values": [1, 5]}},
+        "m": {"avg": {"field": "latency_ms"}}
+    }});
+    for q in [json!({"match_all": {}}), json!({"range": {"latency_ms": {"gte": 100}}})] {
+        // the same terms below a filter that takes every row: collected row by row
+        let aggs = json!({"t": terms, "all": {"filter": {"match_all": {}}, "aggs": {"t": terms}}});
+        let r = search(&s, &json!({"size": 0, "query": q, "aggs": aggs}));
+        let b = r["aggregations"]["t"]["buckets"].as_array().unwrap();
+        assert_eq!(b.len(), 5, "{r}");
+        assert_eq!(agg_val(&r, None, "t"), agg_val(&r, Some("all"), "t"), "under {q}");
     }
 }
 
@@ -520,10 +611,15 @@ fn adjacency_matrix_buckets_by_key() {
         ("ok", live(&ok)),
     ];
     want.retain(|w| w.1 > 0);
-    let got: Vec<(String, u64)> =
-        b.iter().map(|x| (x["key"].as_str().unwrap().to_string(), x["doc_count"].as_u64().unwrap())).collect();
+    let got: Vec<(String, u64)> = b
+        .iter()
+        .map(|x| (x["key"].as_str().unwrap().to_string(), x["doc_count"].as_u64().unwrap()))
+        .collect();
     assert_eq!(got, want.iter().map(|(k, n)| (k.to_string(), *n)).collect::<Vec<_>>());
-    let sum_ok: u64 = (1..d.len()).filter(|&i| ok(&d[i])).map(|i| d[i]["latency_ms"].as_u64().unwrap()).sum();
+    let sum_ok: u64 = (1..d.len())
+        .filter(|&i| ok(&d[i]))
+        .map(|i| d[i]["latency_ms"].as_u64().unwrap())
+        .sum();
     let okb = b.iter().find(|x| x["key"] == "ok").unwrap();
     assert_eq!(okb["c"]["value"], json!(sum_ok as f64));
     // a separator of its own, under a query
@@ -532,11 +628,20 @@ fn adjacency_matrix_buckets_by_key() {
         &json!({"size": 0, "query": {"term": {"status": "ok"}}, "aggs": {"a": {"adjacency_matrix": {"separator": "|",
             "filters": {"b": {"term": {"model": "gpt-4o"}}, "a": {"range": {"latency_ms": {"lt": 100}}}}}}}}),
     );
-    let keys: Vec<&str> =
-        r["aggregations"]["a"]["buckets"].as_array().unwrap().iter().map(|x| x["key"].as_str().unwrap()).collect();
+    let keys: Vec<&str> = r["aggregations"]["a"]["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["key"].as_str().unwrap())
+        .collect();
     assert_eq!(keys.first(), Some(&"a"));
     assert!(keys.iter().all(|k| ["a", "a|b", "b"].contains(k)), "{keys:?}");
-    let (st, _) = http(&s, "POST", &format!("{IX}/_search"), br#"{"aggs": {"a": {"adjacency_matrix": {"filters": [{"match_all": {}}]}}}}"#);
+    let (st, _) = http(
+        &s,
+        "POST",
+        &format!("{IX}/_search"),
+        br#"{"aggs": {"a": {"adjacency_matrix": {"filters": [{"match_all": {}}]}}}}"#,
+    );
     assert_eq!(st, 400);
 }
 
@@ -553,7 +658,11 @@ fn query_string_over_keyword_fields_equals_legacy() {
         json!({"simple_query_string": {"query": "ok | error", "fields": ["status", "model"]}}),
         json!({"simple_query_string": {"query": "gpt-4o +ok", "fields": ["status", "model"], "default_operator": "and"}}),
     ] {
-        for extra in [json!({}), json!({"track_total_hits": true}), json!({"track_total_hits": 3})] {
+        for extra in [
+            json!({}),
+            json!({"track_total_hits": true}),
+            json!({"track_total_hits": 3}),
+        ] {
             let mut body = json!({"query": q.clone(), "size": 7});
             for (k, v) in extra.as_object().unwrap() {
                 body[k] = v.clone();
@@ -592,9 +701,19 @@ fn scripted_metric_runs_init_map_combine_and_reduce() {
             "reduce_script": "double s = 0; for (a in states) { s += a } return s"
         }}}}}}),
     );
-    let total: f64 = r["aggregations"]["m"]["buckets"].as_array().unwrap().iter().map(|b| b["p"]["value"].as_f64().unwrap()).sum();
+    let total: f64 = r["aggregations"]["m"]["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["p"]["value"].as_f64().unwrap())
+        .sum();
     assert_eq!(total, want_all, "{r}");
     // the scripts it needs
-    let (st, _) = http(&s, "POST", &format!("{IX}/_search"), br#"{"aggs": {"p": {"scripted_metric": {"map_script": "state.x = 1"}}}}"#);
+    let (st, _) = http(
+        &s,
+        "POST",
+        &format!("{IX}/_search"),
+        br#"{"aggs": {"p": {"scripted_metric": {"map_script": "state.x = 1"}}}}"#,
+    );
     assert_eq!(st, 400);
 }

@@ -304,8 +304,14 @@ fn run_action(
         }
         "rollover" => rollover(srv, i, p, st),
         "delete" => {
-            srv.delete_index(&i.name)?;
-            Ok(Outcome::Deleted)
+            match srv.delete_index(&i.name) {
+                Ok(_) => Ok(Outcome::Deleted),
+                // (Elasticsearch tries again once the snapshot has finished)
+                Err(e) if e.typ == "snapshot_in_progress_exception" => {
+                    Ok(Outcome::Wait("delete", Some(json!({"message": e.reason}))))
+                }
+                Err(e) => Err(e),
+            }
         }
         other => Err(EsError::unsupported(format!("the ILM action [{other}]"))),
     }
@@ -540,7 +546,13 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
     RUNNER.store(true, Ordering::Relaxed);
     let mut checked: HashMap<String, Instant> = HashMap::new();
     while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_secs(1));
+        // (one second, in pieces: a server being shut down does not wait for it)
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(100));
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+        }
         let m = mode(&srv);
         if m != "RUNNING" {
             if m == "STOPPING" {

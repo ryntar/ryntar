@@ -5,7 +5,7 @@
 //! a word: the word connects to the word before the space, and particles, endings and suffixes pay a penalty
 //! there (they attach to the word they follow). Compound and inflected words come apart into their morphemes.
 //! The dictionary is Lucene's build of mecab-ko-dic, repacked.
-use crate::analysis::Token;
+use crate::analysis::{DictAttr, Token};
 use crate::kuromoji::is_punctuation as is_general_punctuation;
 use crate::lattice::{partition, trace, Lattice, Link};
 use icu_properties::props::Script;
@@ -83,10 +83,13 @@ impl UserDict {
                 ));
             }
             let segs: Vec<&str> = words.collect();
-            if !segs.is_empty() && segs.concat() != word {
-                return Err(format!("Illegal user dictionary entry {line} - the segmentation ({}) does not match the surface form ({word})", segs.join(" ")));
-            }
             let lens: Vec<usize> = segs.iter().map(|w| w.encode_utf16().count()).collect();
+            // (only the lengths are looked at, as in Lucene)
+            if lens.iter().sum::<usize>() > word.encode_utf16().count() {
+                return Err(format!(
+                    "Illegal user dictionary entry {line} - the segmentation is bigger than the surface form ({word})"
+                ));
+            }
             entries.push((word.encode_utf16().collect(), lens));
         }
         Ok(UserDict { entries })
@@ -533,6 +536,8 @@ pub struct Options {
     pub reading: bool,
     /// `user_dictionary_rules`
     pub user: Option<std::sync::Arc<UserDict>>,
+    /// tokens carry what the dictionary says of them, for filters later in the chain
+    pub attributes: bool,
 }
 
 impl Options {
@@ -543,6 +548,7 @@ impl Options {
         stop: 0,
         reading: false,
         user: None,
+        attributes: false,
     };
 }
 
@@ -560,14 +566,21 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
     }
     byte_of.push(text.len());
     let mut pos = 0u32;
-    let mut emit = |term: String, tag: u8, start: usize, end: usize, pos: u32| {
+    // (`len`: the number of parts given next to a whole word)
+    let mut emit = |term: String, tag: u8, start: usize, end: usize, pos: u32, len: usize, reading: Option<&str>| {
         if o.stop & (1 << tag) == 0 {
-            out.push(Token {
-                term,
-                pos,
-                start: byte_of[start],
-                end: byte_of[end],
-            });
+            let mut t = Token::word(term, pos, byte_of[start], byte_of[end]);
+            t.len = len.clamp(1, u16::MAX as usize) as u16;
+            if o.attributes {
+                t.attr = Some(Box::new(DictAttr {
+                    japanese_pos: 0,
+                    user_pos: None,
+                    base: None,
+                    reading: reading.filter(|r| !r.is_empty()).map(Into::into),
+                    korean_tag: Some(tag),
+                }));
+            }
+            out.push(t);
         }
     };
     // the tag of the space before a word, when it is kept as a token
@@ -589,6 +602,8 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
                 arc.from as usize,
                 w.start,
                 pos,
+                1,
+                None,
             );
             pos += 1;
         }
@@ -601,13 +616,17 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
                 .map(|ud| ud.entries[m.extra as usize].1.clone())
                 .unwrap_or_default();
             if lens.is_empty() || o.mode != Decompound::Discard {
-                emit(surface(), NNG, w.start, w.end, pos);
+                let parts = if o.mode == Decompound::Mixed { lens.len() } else { 1 };
+                emit(surface(), NNG, w.start, w.end, pos, parts, None);
             }
             if !lens.is_empty() && o.mode != Decompound::None {
+                // (segments shorter than the word: their text is counted from its start, their place from its end)
+                let shift = (w.end - w.start).saturating_sub(lens.iter().sum());
                 let mut at = w.start;
                 for len in lens {
                     let end = (at + len).min(w.end);
-                    emit(String::from_utf16_lossy(&all[at..end]), NNG, at, end, pos);
+                    let text = String::from_utf16_lossy(&all[at..end]);
+                    emit(text, NNG, at + shift, end + shift, pos, 1, None);
                     pos += 1;
                     at = end;
                 }
@@ -629,14 +648,14 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
             if o.discard_punctuation && is_punctuation(all[w.start]) {
                 continue;
             }
-            emit(whole(), m.left_pos, w.start, w.end, pos);
+            emit(whole(), m.left_pos, w.start, w.end, pos, 1, Some(&read));
             pos += 1;
         } else if parts.is_empty() {
-            emit(whole(), m.left_pos, w.start, w.end, pos);
+            emit(whole(), m.left_pos, w.start, w.end, pos, 1, Some(&read));
             pos += 1;
         } else {
             if o.mode == Decompound::Mixed {
-                emit(whole(), m.left_pos, w.start, w.end, pos);
+                emit(whole(), m.left_pos, w.start, w.end, pos, parts.len(), Some(&read));
             }
             // the parts of a compound are pieces of the text, measured from its end; the morphemes of an
             // inflected word are not, and take the offsets of the whole word
@@ -650,7 +669,7 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
                     (w.start, w.end)
                 };
                 at += len;
-                emit(form, tag, start, end, pos);
+                emit(form, tag, start, end, pos, 1, None);
                 pos += 1;
             }
         }
@@ -664,7 +683,7 @@ mod tests {
     #[test]
     fn user_dict_segments_must_spell_the_word() {
         assert!(UserDict::parse(&["abc x y z w".to_string()]).is_err());
-        assert!(UserDict::parse(&["abc ab c".to_string()]).is_ok());
+        assert!(UserDict::parse(&["abc ab c".to_string(), "def d x".to_string()]).is_ok());
     }
 
     fn terms(s: &str, mode: Decompound, analyzer: bool) -> Vec<String> {

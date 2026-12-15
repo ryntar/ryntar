@@ -45,15 +45,12 @@ pub fn murmur3_128(data: &[u8]) -> (u64, u64) {
             .wrapping_mul(5)
             .wrapping_add(0x3849_5ab5);
     }
+    // the last 0-15 bytes as two little-endian words padded with zeros
     let tail = &data[n * 16..];
-    let (mut k1, mut k2) = (0u64, 0u64);
-    for (i, &b) in tail.iter().enumerate() {
-        if i < 8 {
-            k1 |= (b as u64) << (8 * i);
-        } else {
-            k2 |= (b as u64) << (8 * (i - 8));
-        }
-    }
+    let mut buf = [0u8; 16];
+    buf[..tail.len()].copy_from_slice(tail);
+    let mut k1 = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
+    let mut k2 = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
     if tail.len() > 8 {
         k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
         h2 ^= k2;
@@ -140,22 +137,122 @@ fn estimate_bias(e: f64, p: u32) -> f64 {
 /// Estimate of the number of distinct values from their 64-bit hashes. Up to the linear-counting threshold
 /// of the precision the distinct 25-bit encoded hashes are counted (and corrected for their collisions);
 /// beyond it the registers give the estimate, with the bias correction of HyperLogLog++.
+#[cfg(test)]
 pub fn estimate(hashes: &[u64], p: u32) -> u64 {
-    let lc_threshold = (((1usize << p) / 4) as f64 * 0.75) as usize;
-    let mut enc: Vec<u32> = hashes.iter().map(|h| encode(*h, p)).collect();
-    enc.sort_unstable();
-    enc.dedup();
-    if enc.len() <= lc_threshold {
-        let slots = (1u64 << P2) as f64;
-        return linear_counting(slots, slots - enc.len() as f64);
-    }
-    let m = 1usize << p;
-    let mut reg = vec![0u8; m];
+    let mut s = Sketch::new(p);
     for &h in hashes {
-        let idx = (h >> (64 - p)) as usize;
-        let run = 1 + (h << p).leading_zeros().min(64 - p);
-        reg[idx] = reg[idx].max(run as u8);
+        s.add(h);
     }
+    s.estimate()
+}
+
+/// The linear-counting threshold of precision `p`: up to this many distinct encoded hashes are counted.
+fn lc_threshold(p: u32) -> usize {
+    (((1usize << p) / 4) as f64 * 0.75) as usize
+}
+
+/// The register (index, run length) an encoded hash stands for: the same as the hash itself gives
+/// (`HyperLogLogPlusPlus.decodeIndex` / `decodeRunLen`). An encoded hash keeps the top 25 bits of the hash
+/// and, when the bits below the index among them are all zero, the run length of the bits after them.
+fn decode(e: u32, p: u32) -> (usize, u8) {
+    if e & 1 == 1 {
+        let top = e >> 7;
+        let run = (e >> 1) & 63;
+        ((top >> (P2 - p)) as usize, (P2 - p + run) as u8)
+    } else {
+        let top = e >> 1;
+        let low = top & ((1u32 << (P2 - p)) - 1);
+        // the run of the bits after the index, within the P2 - p bits (`low` is not zero here)
+        let run = 1 + low.leading_zeros() - (32 - (P2 - p));
+        ((top >> (P2 - p)) as usize, run as u8)
+    }
+}
+
+/// A HyperLogLog++ sketch of precision `p` built from value hashes, as Elasticsearch's collector keeps one:
+/// the distinct encoded hashes while there are at most the linear-counting threshold of them, the registers
+/// after that. Its estimate is the one [`estimate`] gives for the same hashes in any order and with any
+/// repeats, and two sketches merge into the sketch of the union of their hashes.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct Sketch {
+    p: u32,
+    /// the distinct encoded hashes (empty once the registers are made)
+    enc: rustc_hash::FxHashSet<u32>,
+    /// `2^p` registers, empty while the encoded hashes are counted
+    reg: Vec<u8>,
+}
+
+impl Sketch {
+    pub fn new(p: u32) -> Sketch {
+        Sketch {
+            p,
+            enc: rustc_hash::FxHashSet::default(),
+            reg: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn add(&mut self, h: u64) {
+        if self.reg.is_empty() {
+            self.add_encoded(encode(h, self.p));
+        } else {
+            let idx = (h >> (64 - self.p)) as usize;
+            let run = (1 + (h << self.p).leading_zeros().min(64 - self.p)) as u8;
+            let r = &mut self.reg[idx];
+            *r = (*r).max(run);
+        }
+    }
+
+    fn add_encoded(&mut self, e: u32) {
+        if self.reg.is_empty() {
+            self.enc.insert(e);
+            if self.enc.len() > lc_threshold(self.p) {
+                self.upgrade();
+            }
+        } else {
+            let (idx, run) = decode(e, self.p);
+            let r = &mut self.reg[idx];
+            *r = (*r).max(run);
+        }
+    }
+
+    /// From counting the encoded hashes to the registers.
+    fn upgrade(&mut self) {
+        self.reg = vec![0u8; 1 << self.p];
+        for e in std::mem::take(&mut self.enc) {
+            let (idx, run) = decode(e, self.p);
+            self.reg[idx] = self.reg[idx].max(run);
+        }
+    }
+
+    /// Adds the hashes of `o` (of the same precision).
+    pub fn merge(&mut self, mut o: Sketch) {
+        debug_assert_eq!(self.p, o.p);
+        if self.reg.is_empty() && !o.reg.is_empty() {
+            std::mem::swap(self, &mut o);
+        }
+        if o.reg.is_empty() {
+            for e in o.enc {
+                self.add_encoded(e);
+            }
+        } else {
+            for (a, b) in self.reg.iter_mut().zip(&o.reg) {
+                *a = (*a).max(*b);
+            }
+        }
+    }
+
+    pub fn estimate(&self) -> u64 {
+        if self.reg.is_empty() {
+            let slots = (1u64 << P2) as f64;
+            return linear_counting(slots, slots - self.enc.len() as f64);
+        }
+        registers_estimate(&self.reg, self.p)
+    }
+}
+
+/// The estimate of HyperLogLog++ from the `2^p` registers (past the linear-counting phase).
+fn registers_estimate(reg: &[u8], p: u32) -> u64 {
+    let m = 1usize << p;
     let mf = m as f64;
     // (the reference has constants for 16 and 32 registers only; 64 take the general formula)
     let alpha_mm = match p {
@@ -167,7 +264,7 @@ pub fn estimate(hashes: &[u64], p: u32) -> u64 {
     // (summed in register order, as the reference does)
     let mut inv = 0.0f64;
     let mut zeros = 0usize;
-    for r in &reg {
+    for r in reg {
         inv += 1.0 / (1u64 << r) as f64;
         zeros += (*r == 0) as usize;
     }
@@ -218,6 +315,187 @@ mod tests {
         (17, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:198 271:271 371:371 508:508 695:695 952:952 1304:1304 1786:1786 2446:2446 3351:3351 4590:4590 6288:6288 8614:8614 11801:11802 16167:16168 22148:22146 30342:30406 41568:41665 56948:57099"),
         (18, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:198 271:271 371:371 508:508 695:695 952:952 1304:1304 1786:1786 2446:2446 3351:3351 4590:4590 6288:6288 8614:8614 11801:11802 16167:16168 22148:22146 30342:30343 41568:41569 56948:57005"),
     ];
+
+    /// The estimate as it was computed before the linear-counting phase stopped counting at the threshold.
+    fn estimate_reference(hashes: &[u64], p: u32) -> u64 {
+        let lc_threshold = (((1usize << p) / 4) as f64 * 0.75) as usize;
+        let mut enc: Vec<u32> = hashes.iter().map(|h| encode(*h, p)).collect();
+        enc.sort_unstable();
+        enc.dedup();
+        if enc.len() <= lc_threshold {
+            let slots = (1u64 << P2) as f64;
+            return linear_counting(slots, slots - enc.len() as f64);
+        }
+        estimate(hashes, p)
+    }
+
+    /// The estimate as it was computed before the sketch: the encoded hashes counted up to the threshold, the
+    /// registers from all raw hashes.
+    fn estimate_direct(hashes: &[u64], p: u32) -> u64 {
+        let lc_threshold = (((1usize << p) / 4) as f64 * 0.75) as usize;
+        let mut enc: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+        let small = hashes.iter().all(|h| {
+            enc.insert(encode(*h, p));
+            enc.len() <= lc_threshold
+        });
+        if small {
+            let slots = (1u64 << P2) as f64;
+            return linear_counting(slots, slots - enc.len() as f64);
+        }
+        let mut reg = vec![0u8; 1 << p];
+        for &h in hashes {
+            let idx = (h >> (64 - p)) as usize;
+            let run = 1 + (h << p).leading_zeros().min(64 - p);
+            reg[idx] = reg[idx].max(run as u8);
+        }
+        registers_estimate(&reg, p)
+    }
+
+    /// Hashes with long runs of zero bits too (the encoded form keeps a run length then).
+    fn test_hashes(n: usize, seed: u64) -> Vec<u64> {
+        (0..n as u64)
+            .map(|i| {
+                let h = mix64(i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ seed);
+                match i % 7 {
+                    0 => h & !(((1u64 << 30) - 1) << 20),
+                    1 => h & (u64::MAX << 50),
+                    2 => h & (u64::MAX << 63),
+                    3 => h >> (i % 64),
+                    _ => h,
+                }
+            })
+            .collect()
+    }
+
+    /// MurmurHash3 x64_128 h1 with the tail read byte by byte, as before the padded read.
+    fn murmur3_h1_bytewise(data: &[u8]) -> u64 {
+        const C1: u64 = 0x87c3_7b91_1142_53d5;
+        const C2: u64 = 0x4cf5_ad43_2745_937f;
+        let (mut h1, mut h2) = (0u64, 0u64);
+        let n = data.len() / 16;
+        for i in 0..n {
+            let b = &data[i * 16..i * 16 + 16];
+            let mut k1 = u64::from_le_bytes(b[0..8].try_into().unwrap());
+            let mut k2 = u64::from_le_bytes(b[8..16].try_into().unwrap());
+            k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+            h1 ^= k1;
+            h1 = h1
+                .rotate_left(27)
+                .wrapping_add(h2)
+                .wrapping_mul(5)
+                .wrapping_add(0x52dc_e729);
+            k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+            h2 ^= k2;
+            h2 = h2
+                .rotate_left(31)
+                .wrapping_add(h1)
+                .wrapping_mul(5)
+                .wrapping_add(0x3849_5ab5);
+        }
+        let tail = &data[n * 16..];
+        let (mut k1, mut k2) = (0u64, 0u64);
+        for (i, &b) in tail.iter().enumerate() {
+            if i < 8 {
+                k1 |= (b as u64) << (8 * i);
+            } else {
+                k2 |= (b as u64) << (8 * (i - 8));
+            }
+        }
+        if tail.len() > 8 {
+            k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+            h2 ^= k2;
+        }
+        if !tail.is_empty() {
+            k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+            h1 ^= k1;
+        }
+        let len = data.len() as u64;
+        h1 ^= len;
+        h2 ^= len;
+        h1 = h1.wrapping_add(h2);
+        h2 = h2.wrapping_add(h1);
+        h1 = fmix64(h1);
+        h2 = fmix64(h2);
+        h1.wrapping_add(h2)
+    }
+
+    #[test]
+    fn murmur3_equals_the_bytewise_tail_at_every_length() {
+        let bytes: Vec<u8> = (0..200u64).map(|i| (mix64(i) >> 13) as u8).collect();
+        for len in 0..bytes.len() {
+            for start in [0, 1, 7] {
+                let d = &bytes[start..(start + len).min(bytes.len())];
+                assert_eq!(murmur3_128_h1(d), murmur3_h1_bytewise(d), "length {}", d.len());
+            }
+        }
+        assert_eq!(
+            murmur3_128_h1("Ünïcødé ✓".as_bytes()),
+            murmur3_h1_bytewise("Ünïcødé ✓".as_bytes())
+        );
+    }
+
+    #[test]
+    fn decoding_an_encoded_hash_gives_the_register_of_the_hash() {
+        for p in 4..=18 {
+            for h in test_hashes(20_000, p as u64) {
+                let idx = (h >> (64 - p)) as usize;
+                let run = (1 + (h << p).leading_zeros().min(64 - p)) as u8;
+                assert_eq!(decode(encode(h, p), p), (idx, run), "precision {p}, hash {h:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn sketches_and_their_merges_estimate_as_all_hashes_together() {
+        for p in [4, 5, 9, 12, 14, 18] {
+            let lc = (((1usize << p) / 4) as f64 * 0.75) as usize;
+            for n in [0, 1, 7, lc - 1, lc, lc + 1, lc + 2, 2 * lc + 5, 6 * lc, 40_000] {
+                let hs = test_hashes(n, n as u64 + p as u64);
+                let want = estimate_direct(&hs, p);
+                assert_eq!(estimate(&hs, p), want, "precision {p}, {n} hashes");
+                // split into parts of different sizes with overlaps, merged in both orders
+                for parts in [2usize, 3, 7] {
+                    let mut sk: Vec<Sketch> = (0..parts).map(|_| Sketch::new(p)).collect();
+                    for (i, &h) in hs.iter().enumerate() {
+                        let k = (i * i + i / 3) % parts;
+                        sk[k].add(h);
+                        if i % 5 == 0 {
+                            sk[(k + 1) % parts].add(h);
+                        }
+                    }
+                    let mut fwd = Sketch::new(p);
+                    for s in sk.iter().cloned() {
+                        fwd.merge(s);
+                    }
+                    assert_eq!(fwd.estimate(), want, "precision {p}, {n} hashes, {parts} parts");
+                    let mut back = sk.pop().unwrap_or_else(|| Sketch::new(p));
+                    while let Some(s) = sk.pop() {
+                        back.merge(s);
+                    }
+                    assert_eq!(
+                        back.estimate(),
+                        want,
+                        "precision {p}, {n} hashes, {parts} parts reversed"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_hashes_and_the_threshold_do_not_change_the_estimate() {
+        for p in [4, 10, 14, 18] {
+            let lc = (((1usize << p) / 4) as f64 * 0.75) as usize;
+            for n in [0, 1, lc - 1, lc, lc + 1, lc + 2, 3 * lc] {
+                let hs: Vec<u64> = (1..=n as u64).map(mix64).collect();
+                let mut twice = hs.clone();
+                twice.extend(hs.iter().rev());
+                let want = estimate_reference(&hs, p);
+                assert_eq!(estimate(&hs, p), want, "precision {p}, {n} values");
+                assert_eq!(estimate(&twice, p), want, "precision {p}, {n} values twice");
+            }
+        }
+    }
 
     #[test]
     fn estimates_match_the_reference_at_every_precision() {

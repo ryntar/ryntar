@@ -165,7 +165,13 @@ impl Mapped for Mapping {
         let start = off / page * page;
         // SAFETY: start..end lies inside the live mapping owned by self (start is rounded down to a page
         // boundary of a page-aligned mapping); MADV_WILLNEED is only a hint, a failure is ignored.
-        unsafe { libc::madvise((self.ptr as *mut u8).add(start) as *mut libc::c_void, end - start, libc::MADV_WILLNEED) };
+        unsafe {
+            libc::madvise(
+                (self.ptr as *mut u8).add(start) as *mut libc::c_void,
+                end - start,
+                libc::MADV_WILLNEED,
+            )
+        };
     }
 }
 impl Drop for Mapping {

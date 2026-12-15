@@ -356,7 +356,8 @@ fn typed_value(f: &FieldDef, v: &J, format: Option<&str>) -> Option<J> {
         },
         FType::GeoPoint => {
             let (lat, lon) = crate::geo::parse_point(v)?;
-            json!({"type": "Point", "coordinates": [lon, lat]})
+            // (in the order of the `HashMap` Elasticsearch prints)
+            json!({"coordinates": [lon, lat], "type": "Point"})
         }
         FType::GeoShape => v.clone(),
         FType::Ip => J::String(crate::ip::format(&crate::ip::parse(v.as_str()?)?)),
@@ -505,6 +506,92 @@ pub fn source_fields_at(
     Ok(())
 }
 
+/// The `fields` of a hit and its `ignored_field_values`, in the order of Elasticsearch's map of them: the
+/// values of `docvalue_fields` and of the collapsed field, then of scripts, then of `fields`, which were
+/// gathered in a map of their own and replace a doc value of the same name.
+#[derive(Default)]
+pub struct HitFields {
+    direct: Map<String, J>,
+    fetched: Map<String, J>,
+    ignored: Map<String, J>,
+}
+
+impl HitFields {
+    /// Reads `docvalue_fields` and `fields` of a hit ([`source_fields_at`]).
+    pub fn read(
+        &mut self,
+        mapping: &Mapping,
+        src: &J,
+        doc_values: &[FieldReq],
+        fields: &[FieldReq],
+        scope: Option<&str>,
+    ) -> EsResult<()> {
+        let HitFields {
+            direct,
+            fetched,
+            ignored,
+        } = self;
+        source_fields_at(mapping, src, doc_values, true, scope, direct, ignored)?;
+        source_fields_at(mapping, src, fields, false, scope, fetched, ignored)
+    }
+
+    /// The value of the collapsed field or of a script, unless the name is taken.
+    pub fn direct(&mut self, name: &str, v: J) {
+        if !self.direct.contains_key(name) {
+            self.direct.insert(name.to_string(), v);
+        }
+    }
+
+    /// The values of the requested fields that the document had ignored (`ignore_above`, `ignore_malformed`),
+    /// as they are in `_source`; `names`: its fields with such values.
+    pub fn read_ignored(&mut self, mapping: &Mapping, src: &J, names: &[String], fields: &[FieldReq]) {
+        for name in names {
+            if !fields
+                .iter()
+                .any(|r| r.pattern == *name || crate::util::wildcard(&r.pattern, name))
+            {
+                continue;
+            }
+            let field = mapping.get(name);
+            let mut found = Vec::new();
+            source_values(src, field.map_or(name.as_str(), source_path), &mut found);
+            // (the other values of the field are among its `fields`)
+            found.retain(|v| field.is_none_or(|f| typed_value(f, v, None).is_none()));
+            if !found.is_empty() {
+                let found = found.into_iter().cloned().collect();
+                self.ignored.insert(name.to_string(), J::Array(found));
+            }
+        }
+    }
+
+    /// `fields` and `ignored_field_values`.
+    pub fn finish(self) -> (Map<String, J>, Map<String, J>) {
+        let HitFields {
+            mut direct,
+            fetched,
+            ignored,
+        } = self;
+        if direct.len() + fetched.len() + ignored.len() < 2 {
+            direct.extend(fetched);
+            return (direct, ignored);
+        }
+        let order = || {
+            let mut all: crate::jmap::JavaMap = direct.keys().collect();
+            let mut names: Vec<&String> = fetched.keys().collect();
+            names.extend(ignored.keys().filter(|k| !fetched.contains_key(*k)));
+            names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            all.put_all(names.into_iter().collect());
+            all
+        };
+        let (of_fields, of_ignored) = (order(), order());
+        direct.extend(fetched);
+        (
+            crate::jmap::arrange(direct, of_fields),
+            crate::jmap::arrange(ignored, of_ignored),
+        )
+    }
+}
+
 /// Values at a path without descending into the value itself (geo values are objects or arrays).
 fn source_holders<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) {
     match v {
@@ -648,6 +735,10 @@ impl<'c, 'a> Explainer<'c, 'a> {
                 node(score, how, details)
             }
             Q::ConstantScore { filter, .. } => node(score, format!("ConstantScore({})", describe(filter)), vec![]),
+            Q::Match { .. } if self.ctx.graph_query(q)?.is_some() => match self.ctx.graph_query(q)? {
+                Some(g) => return self.explain(&g, seg_idx, st, row),
+                None => node(score, describe(q), vec![]),
+            },
             Q::Match {
                 field, boost, analyzer, ..
             } => match self.ctx.mapping.get(field).filter(|f| f.ty.is_text()) {
@@ -799,6 +890,20 @@ pub fn describe(q: &Q) -> String {
         }
         Q::Match { field, query, .. } | Q::BoolPrefix { field, query, .. } => format!("{field}:{query}"),
         Q::MatchPhrase { field, query, .. } => format!("{field}:\"{query}\""),
+        Q::Synonyms { field, terms, .. } => {
+            let terms: Vec<String> = terms.iter().map(|t| format!("{field}:{t}")).collect();
+            format!("Synonym({})", terms.join(" "))
+        }
+        Q::MultiPhrase { field, positions, .. } => {
+            let row: Vec<String> = positions
+                .iter()
+                .map(|(terms, _)| match terms.as_slice() {
+                    [t] => t.clone(),
+                    _ => format!("({})", terms.join(" ")),
+                })
+                .collect();
+            format!("{field}:\"{}\"", row.join(" "))
+        }
         Q::MatchPhrasePrefix { field, query, .. } => format!("{field}:\"{query}*\""),
         Q::MultiTerm { field, name, .. } => format!("{field}:{name}"),
         Q::Fuzzy { field, value, .. } => format!("{field}:{value}~"),

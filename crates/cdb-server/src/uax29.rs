@@ -325,6 +325,42 @@ impl Scanner<'_> {
     }
 }
 
+/// The type Lucene's `StandardTokenizer` gives a token.
+pub fn kind(term: &str) -> crate::analysis::Kind {
+    use crate::analysis::Kind;
+    let hangul = |c: char| {
+        matches!(c as u32, 0x1100..=0x11FF | 0x3131..=0x318E | 0xA960..=0xA97C | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FB
+            | 0xFFA0..=0xFFDC)
+    };
+    let mut all: Option<Kind> = None;
+    for c in term.chars() {
+        let class = class_of(c);
+        let one = match class & WORD_BREAK {
+            _ if c == KEYCAP => return Kind::Emoji,
+            REGIONAL_INDICATOR => return Kind::Emoji,
+            EXTEND | FORMAT | ZWJ => continue,
+            // (what joins the digits of a number)
+            MIDNUM | MIDNUMLET | SINGLE_QUOTE | EXTENDNUMLET if all == Some(Kind::Num) => continue,
+            NUMERIC => Kind::Num,
+            KATAKANA => Kind::Katakana,
+            ALETTER if hangul(c) => Kind::Hangul,
+            EXTENDNUMLET if all.is_none() => continue,
+            _ if class & HAN != 0 => Kind::Ideographic,
+            _ if class & HIRAGANA != 0 => Kind::Hiragana,
+            _ if class & COMPLEX_CONTEXT != 0 => Kind::SoutheastAsian,
+            _ if !c.is_ascii() && class & (EMOJI_CHAR | EMOJI_MODIFIER | EMOJI_MODIFIER_BASE) != 0 => {
+                return Kind::Emoji
+            }
+            _ => return Kind::Alphanum,
+        };
+        if all.is_some_and(|k| k != one) {
+            return Kind::Alphanum;
+        }
+        all = Some(one);
+    }
+    all.unwrap_or(Kind::Alphanum)
+}
+
 /// UTF-16 length of a piece of text.
 fn units(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
@@ -334,12 +370,7 @@ fn units(s: &str) -> usize {
 /// size ends, and the rest is scanned as new text — which is how Lucene splits long tokens.
 pub fn tokenize(text: &str, max_len: usize, out: &mut Vec<Token>) {
     scan(text, max_len, |start, end, pos| {
-        out.push(Token {
-            term: text[start..end].to_string(),
-            pos,
-            start,
-            end,
-        })
+        out.push(Token::word(text[start..end].to_string(), pos, start, end))
     });
 }
 
@@ -348,8 +379,23 @@ pub fn scan(text: &str, max_len: usize, emit: impl FnMut(usize, usize, u32)) {
     scan_with(text, max_len, true, emit)
 }
 
-/// `scan`; `quick`: ASCII letters and digits up to a space or the end of the text are taken as one token
-/// without the scanner (what the grammar makes of them: a word, which nothing extends across a space).
+/// An ASCII character `next` after a run of ASCII letters and digits ending in `last` ends the run as a word,
+/// whatever follows: a space or a line break, a character of no word-break class of its own (`-`, `(`, `/`, ...,
+/// the controls), and `,` or `;` (`MidNum`) after a letter, which only digits on both sides keep inside a word.
+/// Left to the scanner: `_` (`ExtendNumLet`), `.` and `'` (`MidNumLet`, `Single_Quote`), `:` (`MidLetter`),
+/// `"` (`Double_Quote`), and `,` or `;` after a digit.
+#[inline]
+fn ends_ascii_word(last: u8, next: u8) -> bool {
+    match next {
+        b'_' | b'.' | b'\'' | b':' | b'"' => false,
+        b',' | b';' => last.is_ascii_alphabetic(),
+        _ => next.is_ascii() && !next.is_ascii_alphanumeric(),
+    }
+}
+
+/// `scan`; `quick`: ASCII letters and digits up to a space, a line break, a character that ends a word whatever
+/// follows ([`ends_ascii_word`]) or the end of the text are taken as one token without the scanner (what the
+/// grammar makes of them: a word, which nothing extends across such a character).
 fn scan_with(text: &str, max_len: usize, quick: bool, mut emit: impl FnMut(usize, usize, u32)) {
     let scanner = Scanner {
         text,
@@ -368,7 +414,7 @@ fn scan_with(text: &str, max_len: usize, quick: bool, mut emit: impl FnMut(usize
             while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
                 j += 1;
             }
-            if j - i <= max_len && (j == bytes.len() || matches!(bytes[j], b' ' | b'\n' | b'\t' | b'\r')) {
+            if j - i <= max_len && (j == bytes.len() || ends_ascii_word(bytes[j - 1], bytes[j])) {
                 emit(i, j, pos);
                 pos += 1;
                 i = j;
@@ -381,7 +427,9 @@ fn scan_with(text: &str, max_len: usize, quick: bool, mut emit: impl FnMut(usize
         // the scan looks at most a little past `max_len` characters ahead (4 bytes hold at least one character):
         // a longer token is cut to the buffer below anyway, and an unbounded scan of a long run of letters, redone
         // after every cut, would cost its length squared
-        let mut lim = text.len().min(i.saturating_add(max_len.saturating_add(16).saturating_mul(4)));
+        let mut lim = text
+            .len()
+            .min(i.saturating_add(max_len.saturating_add(16).saturating_mul(4)));
         while !text.is_char_boundary(lim) {
             lim -= 1;
         }
@@ -434,7 +482,10 @@ mod tests {
     fn long_run_is_cut_by_max_len() {
         let mut out = Vec::new();
         tokenize(&"a".repeat(1000), 255, &mut out);
-        assert_eq!(out.iter().map(|t| t.term.len()).collect::<Vec<_>>(), vec![255, 255, 255, 235]);
+        assert_eq!(
+            out.iter().map(|t| t.term.len()).collect::<Vec<_>>(),
+            vec![255, 255, 255, 235]
+        );
     }
 
     fn terms(s: &str) -> Vec<String> {
@@ -490,6 +541,9 @@ mod tests {
         let pieces = [
             "a", "Ab", "x9", "42", "3", "_", "'", "\"", ".", ",", ":", "-", "@", "#", "*", " ", "  ", "\n", "\t", "\r",
             "é", "日本", "ب", "🏥", "\u{200d}", "\u{301}", "\u{fe0f}", "\u{20e3}", "ä", "ﬁ", "ｱ", "ก", "a'b", "1.5",
+            ";", "(", ")", "/", "!", "&", "+", "=", "|", "~", "<", "$", "%", "\u{0}", "\u{7}", "\u{b}", "\u{c}",
+            "\u{1f}", "\u{7f}", "\u{85}", "\u{a0}", "\u{ad}", "\u{2060}", "a,1", "1,2", "1;2", "a;b", "9,a", "x-1",
+            "4/5", "#",
         ];
         let mut seed = 0x2545F4914F6CDD1Du64;
         let mut next = || {
@@ -498,9 +552,11 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for round in 0..20_000 {
+        for round in 0..100_000 {
             let n = 1 + (next() % 12) as usize;
-            let text: String = (0..n).map(|_| pieces[(next() % pieces.len() as u64) as usize]).collect();
+            let text: String = (0..n)
+                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                .collect();
             for max_len in [1, 2, 3, 255] {
                 let (mut a, mut b) = (Vec::new(), Vec::new());
                 scan_with(&text, max_len, true, |s, e, p| a.push((s, e, p)));

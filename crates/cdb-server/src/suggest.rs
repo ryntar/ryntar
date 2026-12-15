@@ -162,7 +162,8 @@ fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) 
         .flatten()
         .filter_map(|h| Some(((h["_index"].to_string(), h["_id"].to_string()), h.get("_source")?)))
         .collect();
-    let shown_of = |id: &J, index: &J| -> Option<J> { shown_by.get(&(index.to_string(), id.to_string())).map(|x| (*x).clone()) };
+    let shown_of =
+        |id: &J, index: &J| -> Option<J> { shown_by.get(&(index.to_string(), id.to_string())).map(|x| (*x).clone()) };
     // one option per document: its best input
     let mut options: Vec<(i64, String, J)> = Vec::new();
     for h in found["hits"]["hits"].as_array().into_iter().flatten() {
@@ -387,9 +388,9 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
         });
         options.truncate(size);
         entries.push(json!({
-            "text": tok.term,
-            "offset": utf16(tok.start),
-            "length": utf16(tok.end) - utf16(tok.start),
+            "text": crate::util::utf8_json(&tok.term),
+            "offset": utf16(tok.start as usize),
+            "length": utf16(tok.end as usize) - utf16(tok.start as usize),
             "options": options.into_iter().map(|(s, f, t)| json!({"text": t, "score": crate::search::score_json(s), "freq": f})).collect::<Vec<_>>(),
         }));
     }

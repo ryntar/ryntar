@@ -24,9 +24,15 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # one compiler at a time: the server crate is built as a library, as its test harness and into several programs,
+      # at gigabytes of memory each (over 3 GB with the link-time optimization of a release), and the macOS runner
+      # has 7 GB
       - run: cargo test --workspace
+        env:
+          CARGO_BUILD_JOBS: 1
       - run: cargo test --workspace --release
         env:
+          CARGO_BUILD_JOBS: 1
           CDB_FUZZ_ITERS: 20000 # mutation fuzzing of segment reads, more iterations in release
 
   miri:

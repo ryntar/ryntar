@@ -1,0 +1,536 @@
+//! The library started inside a process, through its public interface only.
+use cdb_server::{encode_segment, Config, Credential, Error, HttpLimits, Response, Role, Server};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// One server runs in a process at a time, and tests run side by side.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let d = std::env::temp_dir().join(format!("ryntar-embedded-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        Dir(d)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn config(dir: &Path) -> Config {
+    Config {
+        http_addr: "127.0.0.1:0".into(),
+        data_dir: dir.into(),
+        memory_limit: Some(256 << 20),
+        threads: 2,
+        drain_timeout: Duration::from_secs(60),
+        ..Config::default()
+    }
+}
+
+fn credential(name: &str, role: Role) -> Credential {
+    Credential::new(name, "secret", role)
+}
+
+/// One request on a connection of its own: the status and the body.
+fn call(server: &Server, user: Option<&str>, method: &str, path: &str, body: &str) -> (u16, Value) {
+    let (status, _, text) = raw(server, user, method, path, body);
+    (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+fn raw(server: &Server, user: Option<&str>, method: &str, path: &str, body: &str) -> (u16, String, String) {
+    use base64::Engine;
+    let auth = user.map_or(String::new(), |u| {
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("{u}:secret"));
+        format!("Authorization: Basic {token}\r\n")
+    });
+    let mut c = std::net::TcpStream::connect(server.addr()).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: t\r\n{auth}Connection: close\r\n{}Content-Length: {}\r\n\r\n",
+        if body.is_empty() { "" } else { "Content-Type: application/json\r\n" },
+        body.len()
+    );
+    let _ = c.write_all(head.as_bytes());
+    let _ = c.write_all(body.as_bytes());
+    let mut out = String::new();
+    c.read_to_string(&mut out).expect("response");
+    let (head, text) = out.split_once("\r\n\r\n").expect("head");
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).expect("status");
+    (status, head.to_string(), text.to_string())
+}
+
+fn count(server: &Server, index: &str) -> Value {
+    let r = server
+        .database(Role::Read)
+        .request("GET", &format!("/{index}/_count"), "");
+    serde_json::from_slice::<Value>(r.body()).unwrap()["count"].clone()
+}
+
+#[test]
+fn own_routes_next_to_the_api_and_data_after_a_restart() {
+    let _one = alone();
+    let dir = Dir::new("routes");
+    let server = Server::builder(config(&dir.0))
+        .route("GET", "/shop/names/{id}", |req| {
+            let id = encode_segment(req.path_param("id").unwrap());
+            let r = req.database().request("GET", &format!("/goods/_doc/{id}"), "");
+            if !r.is_success() {
+                return r;
+            }
+            let doc: Value = serde_json::from_slice(r.body()).unwrap();
+            let suffix = req.query_param("suffix").unwrap_or("");
+            Response::text(200, format!("{}{suffix}", doc["_source"]["name"].as_str().unwrap()))
+                .header("X-Agent", req.header("x-agent").unwrap_or("none"))
+        })
+        .route("POST", "/shop/echo", |req| Response::json(201, req.body()))
+        .route("GET", "/shop/panic", |_| panic!("a bug in the program"))
+        .start()
+        .unwrap();
+    assert_ne!(server.addr().port(), 0);
+
+    let mapping = r#"{"mappings":{"properties":{"parts":{"type":"nested"}}}}"#;
+    assert_eq!(call(&server, None, "PUT", "/goods", mapping).0, 200);
+    // the API over HTTP, the routes, and the API inside the process see the same data
+    let (s, _) = call(
+        &server,
+        None,
+        "PUT",
+        "/goods/_doc/a%2Fb?refresh=true",
+        r#"{"name":"lamp"}"#,
+    );
+    assert_eq!(s, 201);
+    let (s, head, text) = raw(&server, None, "GET", "/shop/names/a%2Fb?suffix=%21", "");
+    assert_eq!((s, text.as_str()), (200, "lamp!"));
+    assert!(head.contains("X-Agent: none"), "{head}");
+    assert_eq!(call(&server, None, "GET", "/shop/names/none", "").0, 404);
+    assert_eq!(
+        call(&server, None, "POST", "/shop/echo", r#"{"a":1}"#),
+        (201, json!({"a": 1}))
+    );
+    assert_eq!(call(&server, None, "PUT", "/shop/echo", "").0, 405);
+    // what is not a route is the API's, with the API's errors
+    assert_eq!(call(&server, None, "GET", "/shop/_count", "").0, 404);
+    assert_eq!(call(&server, None, "GET", "/goods/_count", "").1["count"], 1);
+    assert_eq!(call(&server, None, "GET", "/", "").1["version"]["number"], "9.5.7");
+
+    // a panicking handler: 500, and the server goes on
+    for _ in 0..3 {
+        let (s, v) = call(&server, None, "GET", "/shop/panic", "");
+        assert_eq!((s, &v["status"]), (500, &json!(500)));
+    }
+    assert_eq!(count(&server, "goods"), 1);
+    // requests of routes are counted as the others are
+    let (_, _, metrics) = raw(&server, None, "GET", "/_prometheus/metrics", "");
+    let counted = |status: u16| {
+        metrics.lines().any(|l| {
+            l.starts_with("ryntar_http_requests_total{")
+                && l.contains("\"app\"")
+                && l.contains(&format!("\"{status}\""))
+        })
+    };
+    assert!(counted(200) && counted(500), "{metrics}");
+
+    // written and not refreshed: the shutdown writes it out
+    let r = server
+        .database(Role::Write)
+        .request("PUT", "/goods/_doc/2", r#"{"name":"desk","parts":[{"n":1}]}"#);
+    assert_eq!(r.status(), 201, "{}", String::from_utf8_lossy(r.body()));
+    let late = server.database(Role::Admin);
+    let addr = server.addr();
+    let idle = std::net::TcpStream::connect(addr).unwrap();
+    server.shutdown().unwrap();
+    assert_eq!(late.request("GET", "/goods/_count", "").status(), 503);
+    assert!(std::net::TcpStream::connect(addr).is_err(), "the port is closed");
+    drop(idle);
+
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    assert_eq!(count(&server, "goods"), 2);
+    let (s, v) = call(&server, None, "GET", "/goods/_doc/2", "");
+    assert_eq!((s, &v["_source"]["name"]), (200, &json!("desk")));
+    let (_, v) = call(
+        &server,
+        None,
+        "POST",
+        "/goods/_search",
+        r#"{"query":{"match":{"name":"lamp"}}}"#,
+    );
+    assert_eq!(v["hits"]["total"]["value"], 1);
+    let nested = r#"{"query":{"nested":{"path":"parts","query":{"term":{"parts.n":1}}}}}"#;
+    let (_, v) = call(&server, None, "POST", "/goods/_search", nested);
+    assert_eq!(v["hits"]["hits"][0]["_id"], "2", "{v}");
+    // an end by drop is a shutdown too
+    drop(server);
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    assert_eq!(count(&server, "goods"), 2);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn permissions_of_routes_and_of_requests_inside() {
+    let _one = alone();
+    let dir = Dir::new("auth");
+    let write = |req: &cdb_server::Request<'_>| {
+        req.database().request(
+            "PUT",
+            "/notes/_doc/1?refresh=true",
+            format!("{{\"by\":{:?}}}", req.user().unwrap_or("-")),
+        )
+    };
+    let server = Server::builder(Config {
+        credentials: vec![
+            credential("reader", Role::Read),
+            credential("writer", Role::Write),
+            credential("root", Role::Admin),
+        ],
+        ..config(&dir.0)
+    })
+    .route("GET", "/app/whoami", |req| {
+        Response::text(200, req.user().unwrap_or("-"))
+    })
+    .route("POST", "/app/write", write)
+    .route_for(Role::Read, "POST", "/app/write-open", write)
+    .route_for(Role::Read, "GET", "/app/internal", |req| {
+        req.database().request("GET", "/_internal/state", "")
+    })
+    .start()
+    .unwrap();
+
+    // without credentials or with wrong ones a route is closed
+    assert_eq!(call(&server, None, "GET", "/app/whoami", "").0, 401);
+    assert_eq!(call(&server, Some("nobody"), "GET", "/app/whoami", "").0, 401);
+    assert_eq!(call(&server, None, "GET", "/app/unknown", "").0, 401);
+    assert_eq!(raw(&server, Some("reader"), "GET", "/app/whoami", "").2, "reader");
+    // a route that is not a GET needs the admin role unless it names another
+    assert_eq!(call(&server, Some("writer"), "POST", "/app/write", "").0, 403);
+    assert_eq!(call(&server, Some("root"), "POST", "/app/write", "").0, 201);
+    // a route open to readers does not let them write through it
+    let (s, v) = call(&server, Some("reader"), "POST", "/app/write-open", "");
+    assert_eq!((s, &v["error"]["type"]), (403, &json!("security_exception")));
+    assert_eq!(call(&server, Some("writer"), "POST", "/app/write-open", "").0, 200);
+    let (_, v) = call(&server, Some("reader"), "GET", "/notes/_doc/1", "");
+    assert_eq!(v["_source"]["by"], "writer");
+    // node-to-node endpoints are closed inside too
+    assert_eq!(call(&server, Some("root"), "GET", "/app/internal", "").0, 403);
+
+    // the program's own handle has the role it was made with
+    let read = server.database(Role::Read);
+    assert_eq!(read.request("GET", "/notes/_doc/1", "").status(), 200);
+    assert_eq!(read.request("DELETE", "/notes", "").status(), 403);
+    assert_eq!(
+        server.database(Role::Admin).request("DELETE", "/notes", "").status(),
+        200
+    );
+    server.shutdown().unwrap();
+
+    // the credentials go with the server they were given to
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    assert_eq!(call(&server, None, "GET", "/", "").0, 200);
+    assert_eq!(server.database(Role::Read).request("PUT", "/x", "").status(), 403);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn roles_on_indices_apply_to_routes_and_inside() {
+    let _one = alone();
+    let dir = Dir::new("scoped");
+    let conf = Config {
+        credentials: vec![
+            credential("shop", Role::None).on(Role::Write, ["orders-*"]),
+            credential("root", Role::Admin),
+        ],
+        ..config(&dir.0)
+    };
+    let server = Server::builder(conf)
+        .route("GET", "/app/reader", |_| {
+            Response::text(200, "for readers of everything")
+        })
+        .route_for(Role::None, "GET", "/app/{index}/count", |req| {
+            let i = encode_segment(req.path_param("index").unwrap());
+            req.database().request("GET", &format!("/{i}/_count"), "")
+        })
+        .start()
+        .unwrap();
+    for i in ["orders-1", "secret"] {
+        let path = format!("/{i}/_doc/1?refresh=true");
+        assert_eq!(call(&server, Some("root"), "PUT", &path, "{}").0, 201);
+    }
+    let shop = Some("shop");
+    assert_eq!(call(&server, shop, "PUT", "/orders-1/_doc/2?refresh=true", "{}").0, 201);
+    assert_eq!(call(&server, shop, "PUT", "/secret/_doc/2", "{}").0, 403);
+    assert_eq!(call(&server, shop, "GET", "/_count", "").1["count"], 2);
+    assert_eq!(call(&server, shop, "GET", "/app/orders-1/count", "").1["count"], 2);
+    assert_eq!(call(&server, shop, "GET", "/app/*/count", "").1["count"], 2);
+    let (s, v) = call(&server, shop, "GET", "/app/secret/count", "");
+    assert_eq!((s, &v["error"]["type"]), (403, &json!("security_exception")), "{v}");
+    assert_eq!(call(&server, shop, "GET", "/app/reader", "").0, 403);
+    assert_eq!(call(&server, shop, "GET", "/_prometheus/metrics", "").0, 403);
+    assert_eq!(call(&server, shop, "GET", "/", "").0, 403);
+    assert_eq!(call(&server, None, "GET", "/_count", "").0, 401);
+    // the permissions of one request do not stay for the next one of the same thread, nor for the program
+    assert_eq!(count(&server, "secret"), 1);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn refused_starts_leave_the_process_free() {
+    let _one = alone();
+    let dir = Dir::new("refused");
+    let other = Dir::new("refused-other");
+    let ok = |_: &cdb_server::Request<'_>| Response::text(200, "");
+    for path in ["/_search", "/goods", "/goods/_search", "/{x}/y"] {
+        let r = Server::builder(config(&dir.0)).route("GET", path, ok).start();
+        assert!(matches!(&r, Err(Error::Route(m)) if m.contains(path)), "{path}");
+    }
+    let twice = Server::builder(config(&dir.0))
+        .route("GET", "/a/{x}", ok)
+        .route("GET", "/a/{y}", ok)
+        .start();
+    assert!(matches!(twice, Err(Error::Route(_))));
+    let small = Config {
+        memory_limit: Some(1),
+        ..config(&dir.0)
+    };
+    assert!(matches!(Server::builder(small).start(), Err(Error::Config(_))));
+    assert!(!dir.0.exists(), "a refused start touches no data");
+
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    assert_eq!(call(&server, None, "PUT", "/goods/_doc/1?refresh=true", "{}").0, 201);
+    // a second server in the process, with a data directory of its own
+    let second = Server::builder(config(&other.0)).start();
+    assert!(matches!(&second, Err(Error::AlreadyRunning(m)) if m.contains("one at a time")));
+    assert_eq!(count(&server, "goods"), 1);
+    server.shutdown().unwrap();
+
+    // an address in use: the data is closed untouched
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = Config {
+        http_addr: taken.local_addr().unwrap().to_string(),
+        ..config(&dir.0)
+    };
+    assert!(matches!(Server::builder(busy).start(), Err(Error::Listen(_))));
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    assert_eq!(count(&server, "goods"), 1);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn snapshots_across_servers_of_one_process() {
+    let _one = alone();
+    let (a, b, repo) = (Dir::new("snap-a"), Dir::new("snap-b"), Dir::new("snap-repo"));
+    std::fs::create_dir_all(&repo.0).unwrap();
+    let with_repo = |dir: &Dir| Config {
+        path_repo: vec![repo.0.to_str().unwrap().into()],
+        ..config(&dir.0)
+    };
+    let def = |rate: &str| {
+        let location = repo.0.join("r");
+        json!({"type": "fs", "settings": {"location": location, "max_snapshot_bytes_per_sec": rate}}).to_string()
+    };
+    let server = Server::builder(with_repo(&a)).start().unwrap();
+    let docs: String = (0..2000)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i},\"t\":\"word{i} and more\"}}\n"))
+        .collect();
+    assert_eq!(call(&server, None, "POST", "/goods/_bulk?refresh=true", &docs).0, 200);
+    assert_eq!(call(&server, None, "PUT", "/_snapshot/r", &def("40mb")).0, 200);
+    let (s, r) = call(&server, None, "PUT", "/_snapshot/r/one?wait_for_completion=true", "");
+    assert_eq!((s, &r["snapshot"]["state"]), (200, &json!("SUCCESS")), "{r}");
+
+    let big: String = (0..100_000).map(|i| format!("w{} ", i * 7919 % 100_003)).collect();
+    // a snapshot that would take minutes does not hold up the shutdown, and is not there afterwards
+    assert_eq!(
+        call(
+            &server,
+            None,
+            "PUT",
+            "/other/_doc/1?refresh=true",
+            &json!({"t": big}).to_string()
+        )
+        .0,
+        201
+    );
+    assert_eq!(call(&server, None, "PUT", "/_snapshot/r", &def("1kb")).0, 200);
+    assert_eq!(call(&server, None, "PUT", "/_snapshot/r/slow", "").0, 200);
+    let t = Instant::now();
+    server.shutdown().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(45), "{:?}", t.elapsed());
+
+    // the next server of the process: its own data, the repository of the first one
+    let server = Server::builder(with_repo(&b)).start().unwrap();
+    assert_eq!(call(&server, None, "GET", "/_snapshot", "").1, json!({}));
+    assert_eq!(call(&server, None, "PUT", "/_snapshot/r", &def("40mb")).0, 200);
+    let (_, r) = call(&server, None, "GET", "/_snapshot/r/_all", "");
+    assert_eq!(
+        (&r["total"], &r["snapshots"][0]["snapshot"]),
+        (&json!(1), &json!("one")),
+        "{r}"
+    );
+    let (s, r) = call(
+        &server,
+        None,
+        "POST",
+        "/_snapshot/r/one/_restore?wait_for_completion=true",
+        "",
+    );
+    assert_eq!((s, &r["snapshot"]["indices"]), (200, &json!(["goods"])), "{r}");
+    assert_eq!(count(&server, "goods"), 2000);
+    server.shutdown().unwrap();
+
+    // the policy is that of the server that runs
+    let server = Server::builder(config(&b.0)).start().unwrap();
+    assert_eq!(count(&server, "goods"), 2000);
+    assert_eq!(call(&server, None, "GET", "/_snapshot/r/_all", "").0, 500);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
+    let _one = alone();
+    let dir = Dir::new("limits");
+    let server = Server::builder(Config {
+        http: HttpLimits {
+            max_body: 1000,
+            max_inflight: 1,
+            max_queue: 0,
+            ..HttpLimits::default()
+        },
+        slowlog_ms: Some(500),
+        ..config(&dir.0)
+    })
+    .route("POST", "/app/slow", |req| {
+        std::thread::sleep(Duration::from_millis(700));
+        // (the one place in flight is this request's own: a request inside needs none)
+        req.database().request("PUT", "/late/_doc/1", "{}")
+    })
+    .start()
+    .unwrap();
+    assert_eq!(call(&server, None, "POST", "/app/slow", &"x".repeat(1001)).0, 413);
+    std::thread::scope(|sc| {
+        let slow = sc.spawn(|| call(&server, None, "POST", "/app/slow", "").0);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(call(&server, None, "GET", "/", "").0, 429);
+        assert_eq!(slow.join().unwrap(), 201);
+    });
+    // the slow log counts the route (and has a line about it on stderr)
+    let (_, _, metrics) = raw(&server, None, "GET", "/_prometheus/metrics", "");
+    let slow = r#"ryntar_slow_requests_total{endpoint="app"} 1"#;
+    assert!(metrics.lines().any(|l| l == slow), "{metrics}");
+    let addr = server.addr();
+    let slow = std::thread::spawn(move || {
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        c.write_all(b"POST /app/slow HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        out
+    });
+    std::thread::sleep(Duration::from_millis(250));
+    let t = Instant::now();
+    server.shutdown().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(20));
+    let out = slow.join().unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    // what that request wrote after the stop was asked for is there
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    let (_, v) = call(&server, None, "GET", "/late/_doc/1", "");
+    assert_eq!(v["_version"], 2);
+    server.shutdown().unwrap();
+}
+
+/// The program, not the library: SIGTERM while it starts ends in a clean stop.
+#[cfg(target_os = "linux")]
+#[test]
+fn sigterm_during_the_start_of_the_program_stops_it_cleanly() {
+    let _one = alone();
+    let dir = Dir::new("sigterm");
+    let seed = Server::builder(config(&dir.0)).start().unwrap();
+    for i in 0..20 {
+        let path = format!("/s{i}/_doc/1?refresh=true");
+        assert_eq!(call(&seed, None, "PUT", &path, r#"{"a":1}"#).0, 201);
+    }
+    seed.shutdown().unwrap();
+
+    let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_ryntar-server"))
+        .args(["--http-addr", "127.0.0.1:0", "--data-dir"])
+        .arg(&dir.0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // the signal is sent as soon as the program handles it, which is before it opens the data
+    let began = Instant::now();
+    let handled = || {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", program.id())).unwrap_or_default();
+        let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
+        caught.is_some_and(|m| u64::from_str_radix(m.trim(), 16).unwrap() >> 14 & 1 == 1)
+    };
+    while !handled() {
+        assert!(began.elapsed() < Duration::from_secs(60), "SIGTERM is never handled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let kill = format!("kill -TERM {}", program.id());
+    assert!(std::process::Command::new("sh")
+        .args(["-c", &kill])
+        .status()
+        .unwrap()
+        .success());
+    let ended = loop {
+        if let Some(s) = program.try_wait().unwrap() {
+            break s;
+        }
+        if began.elapsed() > Duration::from_secs(60) {
+            let _ = program.kill();
+            panic!("the program did not stop");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(ended.code(), Some(0), "{ended}");
+
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    for i in 0..20 {
+        assert_eq!(count(&server, &format!("s{i}")), 1);
+    }
+    server.shutdown().unwrap();
+}
+
+/// The memory governor follows the server: it measures while one runs, and the next one starts with sizes of its own.
+#[test]
+fn memory_is_governed_while_a_server_runs() {
+    let _one = alone();
+    let dir = Dir::new("memory");
+    for limit in [64 << 20, 1500 << 20, 64 << 20] {
+        let mut c = config(&dir.0);
+        c.memory_limit = Some(limit);
+        c.release_memory = Some(|| {});
+        let server = Server::builder(c).start().unwrap();
+        let bulk: String = (0..5000)
+            .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i},\"k\":\"key {i}\"}}\n"))
+            .collect();
+        let (s, r) = call(&server, None, "POST", "/m/_bulk?refresh=true", &bulk);
+        assert_eq!((s, r["errors"].clone()), (200, json!(false)));
+        assert_eq!(r["items"].as_array().unwrap().len(), 5000);
+        assert_eq!(r["items"][4999]["index"]["_id"], json!("4999"));
+        assert_eq!(count(&server, "m"), json!(5000));
+        if cfg!(target_os = "linux") {
+            let (_, _, text) = raw(&server, None, "GET", "/_prometheus/metrics", "");
+            let gauge = |name: &str| -> f64 {
+                let l = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+                l.unwrap_or_else(|| panic!("no {name}")).parse().unwrap()
+            };
+            assert!(gauge("ryntar_memory_process_bytes") > 0.0);
+            assert!(gauge("ryntar_memory_ceiling_bytes") > gauge("ryntar_memory_process_bytes"));
+        }
+        server.shutdown().unwrap();
+    }
+}

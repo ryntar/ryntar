@@ -281,6 +281,10 @@ impl KwDict<'_> {
     pub fn lookup_sorted(&self, keys: &[&[u8]]) -> EsResult<Vec<u32>> {
         Ok(self.col.reader.dict_lookup_sorted(&self.col.meta, keys)?)
     }
+    /// [`KwDict::lookup_sorted`] of keys packed once for many segments.
+    pub fn lookup_keys(&self, keys: &cdb_format::SortedKeys) -> EsResult<Vec<u32>> {
+        Ok(self.col.reader.dict_lookup_keys(&self.col.meta, keys)?)
+    }
 }
 
 #[cfg(test)]
@@ -425,7 +429,11 @@ mod tests {
             let code = cur.code(row).unwrap();
             assert_eq!(code, dv.code(r), "{what} code row {row}");
             if let Some(c) = code {
-                assert_eq!(Some(dict.get_str(c).unwrap().as_str()), dv.str(r), "{what} str row {row}");
+                assert_eq!(
+                    Some(dict.get_str(c).unwrap().as_str()),
+                    dv.str(r),
+                    "{what} str row {row}"
+                );
             }
         }
         assert!(cur.i64(col.rows()).is_err() && cur.is_valid(col.rows()).is_err());

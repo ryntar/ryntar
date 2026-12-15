@@ -57,7 +57,7 @@ impl Dict {
                         }
                     }
                     if df > 0 {
-                        let e = terms.entry(term.clone()).or_default();
+                        let e = terms.entry(term.to_string()).or_default();
                         e.0 += df;
                         e.1 += ttf;
                         sum_ttf += ttf;

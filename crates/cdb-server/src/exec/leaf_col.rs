@@ -37,6 +37,7 @@ use cdb_engine::scan::{Bound, Pred};
 use cdb_engine::schema::Value;
 use cdb_format::segment::BlockMeta;
 use cdb_format::ColType;
+use cdb_format::SortedKeys;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
 use std::sync::{Arc, OnceLock};
@@ -104,18 +105,19 @@ fn block_keys(ty: ColType, m: &BlockMeta) -> Option<(i64, i64)> {
 }
 
 /// The key intervals of a core predicate over `col` (`None`: not provably the legacy semantics).
-fn intervals(pred: &Pred, col: &Col) -> EsResult<Option<Ivs>> {
+/// `keys`: the keyword values of a `Pred::In`, packed once for all segments (`exec::clause::terms_pred_cached`).
+fn intervals(pred: &Pred, col: &Col, keys: Option<&SortedKeys>) -> EsResult<Option<Ivs>> {
     let ty = col.ty();
     let same = |c: u32| c == col.id();
     Ok(match pred {
-        Pred::Eq(c, v) if same(*c) => points(col, std::slice::from_ref(v))?,
-        Pred::In(c, vs) if same(*c) => points(col, vs)?,
+        Pred::Eq(c, v) if same(*c) => points(col, std::slice::from_ref(v), None)?,
+        Pred::In(c, vs) if same(*c) => points(col, vs, keys)?,
         Pred::Range { col: c, lo, hi } if same(*c) => range(col, lo.as_ref(), hi.as_ref())?,
         // ip terms with CIDR blocks: a union (`MultiCol::matching` handles `Or` for keyword columns only)
         Pred::Or(ps) if ty == ColType::Keyword => {
             let mut all = Vec::new();
             for p in ps {
-                match intervals(p, col)? {
+                match intervals(p, col, None)? {
                     Some(v) => all.extend(v),
                     None => return Ok(None),
                 }
@@ -127,9 +129,15 @@ fn intervals(pred: &Pred, col: &Col) -> EsResult<Option<Ivs>> {
     .map(normalize))
 }
 
-fn points(col: &Col, vs: &[Value]) -> EsResult<Option<Ivs>> {
+fn points(col: &Col, vs: &[Value], keys: Option<&SortedKeys>) -> EsResult<Option<Ivs>> {
     let mut out = Vec::new();
     match col.ty() {
+        // the packed keys are the string values of `vs`, sorted and distinct (as the cache made them)
+        ColType::Keyword if keys.is_some_and(|k| k.len() == vs.len()) => {
+            let keys = keys.unwrap_or_else(|| unreachable!());
+            debug_assert!((0..keys.len()).all(|i| vs[i].as_bytes() == Some(keys.get(i))));
+            out.extend(col.dict().lookup_keys(keys)?.into_iter().map(|c| (c as i64, c as i64)));
+        }
         ColType::Keyword => {
             // values that are not strings match nothing (core scan and `.mv` alike)
             let mut keys: Vec<&[u8]> = vs.iter().filter_map(|v| v.as_bytes()).collect();
@@ -330,6 +338,19 @@ impl ColLeaf {
         score: Option<f32>,
         name: &'static str,
     ) -> EsResult<Option<ColLeaf>> {
+        ColLeaf::with_keys(st, pred, None, score, name)
+    }
+
+    /// [`ColLeaf::new`] for a `Pred::In` whose keyword values come packed in `keys` (sorted and distinct,
+    /// made once per request: `exec::clause::terms_pred_cached`), so that the segment only walks its
+    /// dictionary with them.
+    pub(crate) fn with_keys(
+        st: &SegState,
+        pred: Option<Arc<Pred>>,
+        keys: Option<&SortedKeys>,
+        score: Option<f32>,
+        name: &'static str,
+    ) -> EsResult<Option<ColLeaf>> {
         let seg = st.seg.clone();
         let rows = seg.rows;
         let Some(pred) = pred else {
@@ -346,7 +367,7 @@ impl ColLeaf {
         let Some(col) = Col::open(&seg, c)? else {
             return Ok(Some(ColLeaf::empty(seg, score, name)));
         };
-        let Some(ivs) = intervals(&pred, &col)? else {
+        let Some(ivs) = intervals(&pred, &col, keys)? else {
             return Ok(None);
         };
         let vix = seg.vix(c)?;
@@ -471,7 +492,9 @@ impl ColLeaf {
 
     /// Matches in the rows `w`, from the column blocks of the window and the `.mv` rows in it.
     fn window(&self, w: std::ops::Range<u32>) -> EsResult<RoaringBitmap> {
-        let Some(col) = &self.col else { return Ok(RoaringBitmap::new()) };
+        let Some(col) = &self.col else {
+            return Ok(RoaringBitmap::new());
+        };
         let (s, e) = (w.start, w.end.min(self.rows));
         if s >= e || self.ivs.is_empty() {
             return Ok(RoaringBitmap::new());
@@ -576,7 +599,9 @@ fn partial_rows_below(col: &Col, (lo, hi): (i64, i64), limit: u64) -> bool {
     let mut n = 0u64;
     for b in 0..col.blocks() {
         let m = col.block_meta(b);
-        let Some((a, z)) = block_keys(col.ty(), m) else { continue };
+        let Some((a, z)) = block_keys(col.ty(), m) else {
+            continue;
+        };
         if z < lo || a > hi {
             continue;
         }
@@ -602,7 +627,9 @@ impl Verifier for RunVerifier<'_> {
     /// lookup per row of a large `acc`.
     fn matches_of(&mut self, acc: &RoaringBitmap) -> EsResult<Option<RoaringBitmap>> {
         let mut out = acc.clone();
-        self.0.and_into(&mut out).map_err(|e| EsError::new(500, "exception", e))?;
+        self.0
+            .and_into(&mut out)
+            .map_err(|e| EsError::new(500, "exception", e))?;
         Ok(Some(out))
     }
 }
@@ -764,7 +791,9 @@ fn kw_stats(ctx: &ShardCtx, f: &FieldDef, v: &str) -> EsResult<(u64, u64, u64)> 
     let segs = ctx.stat_segments_of(f);
     let (mut df, mut dc, mut values) = (0u64, 0u64, 0u64);
     for st in segs.iter() {
-        let Some(col) = Col::open(&st.seg, f.col)? else { continue };
+        let Some(col) = Col::open(&st.seg, f.col)? else {
+            continue;
+        };
         if col.ty() != ColType::Keyword {
             continue;
         }

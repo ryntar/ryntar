@@ -66,28 +66,29 @@
 //! computed for them alone ([`nested_sort`]); a nested key elsewhere, or with `search_after`/scroll, keeps the
 //! legacy key source.
 
+#[cfg(test)]
+mod bench;
 mod clause;
 mod conj;
-pub mod window;
-pub(crate) mod sortkey;
-pub mod topk;
-pub(crate) mod reduce;
+#[cfg(test)]
+mod difftest;
 mod leaf_basic;
 mod leaf_col;
 mod leaf_exists;
 pub(crate) mod leaf_geo;
 mod leaf_nested;
-pub(crate) mod nested_sort;
 mod leaf_phrase;
 mod leaf_text;
+pub(crate) mod nested_sort;
+pub(crate) mod reduce;
+pub(crate) mod sortkey;
+pub mod topk;
 pub(crate) mod wand;
-#[cfg(test)]
-mod bench;
-#[cfg(test)]
-mod difftest;
+pub mod window;
 
+pub(crate) use clause::TermsPred;
 #[allow(unused_imports)]
-pub use clause::{compile, const_shape, Clause, Est, KeyRange, Verifier, Within};
+pub use clause::{compile, compile_pure, const_shape, dict_walk, Clause, Est, KeyRange, Verifier, Within};
 pub(crate) use leaf_nested::scope_const;
 
 use crate::error::EsResult;
@@ -226,5 +227,235 @@ mod tests {
         assert!(!with_legacy(false, legacy_enabled));
         assert!(with_legacy(true, || with_legacy(false, || !legacy_enabled()) && legacy_enabled()));
         assert_eq!(legacy_enabled(), base);
+    }
+
+    /// A long `terms` list converted once per request is shared by the shards of every index the search reads,
+    /// and each index still converts it by its own mapping: the same list over a keyword field in one index
+    /// and a long field in another, both multi-shard and multi-segment, gives the counts and hits of each index
+    /// searched alone, and the same responses as the legacy executor.
+    #[test]
+    fn long_terms_lists_are_converted_per_index_and_shared_by_shards() {
+        use crate::oracle::{http, server};
+        use serde_json::{json, Value as J};
+        let s = server();
+        for (name, ty, shards) in [("tla", "keyword", 3), ("tlb", "long", 2)] {
+            let body = json!({"settings": {"number_of_shards": shards},
+                "mappings": {"properties": {"f": {"type": ty}, "n": {"type": "long"}}}});
+            let (st, r) = http(&s, "PUT", &format!("/{name}"), body.to_string().as_bytes());
+            assert_eq!(st, 200, "{r}");
+            for part in 0..4u64 {
+                let mut bulk = String::new();
+                for i in part * 500..(part + 1) * 500 {
+                    bulk.push_str("{\"index\":{}}\n");
+                    let f = if ty == "keyword" {
+                        json!(format!("{}", i % 397))
+                    } else {
+                        json!(i % 397)
+                    };
+                    bulk.push_str(&json!({"f": f, "n": i}).to_string());
+                    bulk.push('\n');
+                }
+                let (st, r) = http(&s, "POST", &format!("/{name}/_bulk?refresh=true"), bulk.as_bytes());
+                assert_eq!(st, 200, "{r}");
+            }
+        }
+        // strings and numbers, unsorted and repeated: each index converts them by its own field type
+        let mut values: Vec<J> = Vec::new();
+        for i in (0..150u64).rev() {
+            values.push(json!(format!("{}", i * 7 % 397)));
+            values.push(json!(i * 3 % 397));
+        }
+        values.push(json!("5"));
+        let want = |_: &str| -> u64 {
+            (0..2000u64)
+                .filter(|i| (0..150u64).any(|j| j * 7 % 397 == i % 397 || j * 3 % 397 == i % 397))
+                .count() as u64
+        };
+        for body in [
+            json!({"query": {"terms": {"f": values}}, "size": 0, "track_total_hits": true}),
+            json!({"query": {"bool": {"filter": [{"terms": {"f": values}}],
+                "must_not": [{"range": {"n": {"lt": 100}}}]}}, "size": 20, "sort": [{"n": "desc"}]}),
+            json!({"query": {"terms": {"f": values}}, "size": 15, "sort": ["_doc"]}),
+        ] {
+            let b = body.to_string();
+            let total = |r: &J| r["hits"]["total"]["value"].as_u64().unwrap_or(u64::MAX);
+            let (st, both) = http(&s, "POST", "/tla,tlb/_search", b.as_bytes());
+            assert_eq!(st, 200, "{both}");
+            let (_, a) = http(&s, "POST", "/tla/_search", b.as_bytes());
+            let (_, bb) = http(&s, "POST", "/tlb/_search", b.as_bytes());
+            if body["size"] == 0 {
+                assert_eq!(total(&a), want("tla"));
+                assert_eq!(total(&bb), want("tlb"));
+            }
+            assert_eq!(total(&both), total(&a) + total(&bb), "{body}");
+            for path in ["/tla,tlb/_search", "/tla/_search", "/tlb/_search"] {
+                let (_, new) = http(&s, "POST", path, b.as_bytes());
+                let (_, old) = with_legacy(true, || http(&s, "POST", path, b.as_bytes()));
+                assert_eq!(new["hits"], old["hits"], "{path} {body}");
+            }
+        }
+    }
+    /// Wildcard and regexp patterns over a keyword field that match more runs of the dictionary than become
+    /// intervals: the rows of the matching codes from the one walk of the dictionary, as the legacy evaluation
+    /// finds them, scored, unscored, counted, with deleted rows.
+    #[test]
+    fn keyword_patterns_of_many_runs_match_as_legacy() {
+        use crate::oracle::{http, server};
+        use serde_json::json;
+        let s = server();
+        let body = json!({"settings": {"number_of_shards": 1},
+            "mappings": {"properties": {"k": {"type": "keyword"}, "n": {"type": "long"}}}});
+        let (st, r) = http(&s, "PUT", "/mr", body.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        for part in 0..2u64 {
+            let mut bulk = String::new();
+            for i in part * 1600..(part + 1) * 1600 {
+                bulk.push_str("{\"index\":{}}\n");
+                let k = format!("v{i:04}{}", ["x", "y", "Xz"][(i % 3) as usize]);
+                bulk.push_str(&json!({"k": k, "n": i}).to_string());
+                bulk.push('\n');
+            }
+            let (st, r) = http(&s, "POST", "/mr/_bulk?refresh=true", bulk.as_bytes());
+            assert_eq!(st, 200, "{r}");
+        }
+        let del = json!({"query": {"range": {"n": {"gte": 100, "lt": 160}}}});
+        let (st, r) = http(
+            &s,
+            "POST",
+            "/mr/_delete_by_query?refresh=true",
+            del.to_string().as_bytes(),
+        );
+        assert_eq!(st, 200, "{r}");
+        let runs = crate::exec::clause::MANY_RUNS.load(std::sync::atomic::Ordering::Relaxed);
+        for q in [
+            json!({"wildcard": {"k": "*x"}}),
+            json!({"wildcard": {"k": {"value": "*x*", "case_insensitive": true}}}),
+            json!({"regexp": {"k": "v.*x"}}),
+            json!({"regexp": {"k": "v[0-9]*(x|y)"}}),
+            json!({"bool": {"must": {"wildcard": {"k": "*y"}}, "must_not": {"range": {"n": {"lt": 50}}}}}),
+        ] {
+            for extra in [
+                json!({"size": 10}),
+                json!({"size": 5, "track_total_hits": true, "sort": ["_doc"]}),
+                json!({"size": 0, "track_total_hits": true}),
+                json!({"size": 3, "track_total_hits": 7}),
+            ] {
+                let mut b = extra.clone();
+                b["query"] = q.clone();
+                let body = b.to_string();
+                let (st_new, new) = http(&s, "POST", "/mr/_search", body.as_bytes());
+                let (st_old, old) = with_legacy(true, || http(&s, "POST", "/mr/_search", body.as_bytes()));
+                assert_eq!(st_new, 200, "{body}\n{new}");
+                assert_eq!(st_new, st_old, "{body}");
+                assert_eq!(new["hits"], old["hits"], "{body}");
+            }
+            let body = json!({"query": q}).to_string();
+            let (_, new) = http(&s, "POST", "/mr/_count", body.as_bytes());
+            let (_, old) = with_legacy(true, || http(&s, "POST", "/mr/_count", body.as_bytes()));
+            assert_eq!(new, old, "{body}");
+        }
+        assert!(crate::exec::clause::MANY_RUNS.load(std::sync::atomic::Ordering::Relaxed) > runs);
+    }
+
+    /// Row windows that stop compiling segments once no later segment can give hits or counts, and shards that
+    /// stop counting once the request's shared count passes the limit: random queries of native leaves and
+    /// keyword patterns, sizes and `track_total_hits` limits over many small segments give the hits, totals and
+    /// max scores of the legacy executor (which reads every segment).
+    #[test]
+    fn windows_that_stop_early_equal_legacy() {
+        use crate::oracle::{http, server};
+        use serde_json::{json, Value as J};
+        let s = server();
+        let body = json!({"settings": {"number_of_shards": 2},
+            "mappings": {"properties": {"k": {"type": "keyword"}, "n": {"type": "long"}, "d": {"type": "double"}}}});
+        let (st, r) = http(&s, "PUT", "/we", body.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        let mut x = 0x5DEE_CE66_Du64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for part in 0..12u64 {
+            let mut bulk = String::new();
+            for i in 0..(20 + rnd(60)) {
+                bulk.push_str("{\"index\":{}}\n");
+                let mut d = json!({"n": (part * 100 + i) % 37, "d": (i % 11) as f64 / 4.0});
+                if rnd(5) > 0 {
+                    d["k"] = json!(format!("k{}", rnd(30)));
+                }
+                bulk.push_str(&d.to_string());
+                bulk.push('\n');
+            }
+            let (st, r) = http(&s, "POST", "/we/_bulk?refresh=true", bulk.as_bytes());
+            assert_eq!(st, 200, "{r}");
+        }
+        let index = s.cat().write_index("we").expect("index").expect("index");
+        for sh in &index.shards {
+            assert!(sh.snapshot().segs.len() >= 3, "{}", sh.snapshot().segs.len());
+        }
+        let stops = || crate::search::WINDOW_STOPS.load(std::sync::atomic::Ordering::Relaxed);
+        let stops0 = stops();
+        let mut checked = 0;
+        for round in 0..600 {
+            // (every other request with the segments past a full page counted in parallel, as on large segments)
+            crate::search::FORCE_LAZY_PAR.store(round % 2 == 1, std::sync::atomic::Ordering::Relaxed);
+            let leaf = |rnd: &mut dyn FnMut(u64) -> u64| -> J {
+                match rnd(7) {
+                    0 => json!({"term": {"k": format!("k{}", rnd(30))}}),
+                    5 => json!({"wildcard": {"k": format!("*{}*", rnd(10))}}),
+                    6 => json!({"regexp": {"k": format!("k[0-{}].*", rnd(10))}}),
+                    1 => {
+                        let vs: Vec<String> = (0..rnd(90) + 1).map(|_| format!("k{}", rnd(40))).collect();
+                        json!({"terms": {"k": vs}})
+                    }
+                    2 => json!({"range": {"n": {"gte": rnd(37), "lt": rnd(40)}}}),
+                    3 => json!({"match": {"k": format!("k{}", rnd(30))}}),
+                    _ => json!({"match_all": {}}),
+                }
+            };
+            let q = match rnd(4) {
+                0 => leaf(&mut rnd),
+                1 => json!({"bool": {"filter": [leaf(&mut rnd)], "must_not": [leaf(&mut rnd)]}}),
+                2 => json!({"constant_score": {"filter": leaf(&mut rnd), "boost": 2.5}}),
+                _ => json!({"bool": {"must": [leaf(&mut rnd)], "filter": [leaf(&mut rnd)]}}),
+            };
+            let size = [0, 1, 3, 10, 50][rnd(5) as usize];
+            let mut b = json!({"query": q, "size": size});
+            match rnd(5) {
+                0 => b["track_total_hits"] = json!(false),
+                1 => b["track_total_hits"] = json!(true),
+                2 => b["track_total_hits"] = json!(rnd(120)),
+                3 => b["track_total_hits"] = json!(1),
+                _ => {}
+            }
+            if rnd(3) == 0 {
+                b["sort"] = json!(["_doc"]);
+            }
+            if rnd(4) == 0 {
+                b["post_filter"] = leaf(&mut rnd);
+            }
+            // values the field cannot take: the error of every segment, reported whatever is wanted
+            if rnd(15) == 0 {
+                b["query"] = json!({"bool": {"filter": [b["query"].clone(), {"range": {"n": {"gte": "abc"}}}]}});
+            }
+            let body = b.to_string();
+            let (st_new, new) = http(&s, "POST", "/we/_search", body.as_bytes());
+            let (st_old, old) = with_legacy(true, || http(&s, "POST", "/we/_search", body.as_bytes()));
+            assert_eq!(st_new, st_old, "{body}\n{new}\n{old}");
+            assert_eq!(new["hits"], old["hits"], "{body}");
+            checked += (st_new == 200) as u32;
+        }
+        crate::search::FORCE_LAZY_PAR.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(checked > 370, "{checked}");
+        // nothing wanted at all: the first segment still reports the error every segment gives
+        let bad = json!({"query": {"range": {"n": {"gte": "abc"}}}, "size": 0, "track_total_hits": false});
+        let (st, r) = http(&s, "POST", "/we/_search", bad.to_string().as_bytes());
+        assert_eq!(st, 400, "{r}");
+        assert!(stops() > stops0, "no window stopped early");
+        let shared = crate::search::SHARED_STOPS.load(std::sync::atomic::Ordering::Relaxed);
+        let par = crate::search::PAR_COUNTS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(shared > 0 && par > 0, "shared stops {shared}, parallel counts {par}");
     }
 }

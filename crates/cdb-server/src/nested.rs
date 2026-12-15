@@ -503,7 +503,13 @@ fn parse_inner_hits(def: &J, path: &str, query: &Q) -> EsResult<InnerHits> {
         }
     }
     body.entry("size").or_insert(json!(3));
-    let mut req = crate::search::SearchReq::parse(&J::Object(body), &[])?;
+    let mut req = crate::search::SearchReq::parse(&J::Object(body), &[]).map_err(|e| {
+        // what the highlighter refuses is an error in a field of the `inner_hits`
+        match e.at_under("highlight", "inner_hits") {
+            Ok(e) => EsError::wrapped(e, "[inner_hits] failed to parse field [highlight]"),
+            Err(e) => e,
+        }
+    })?;
     if req.seq_no {
         // (the reference fails every shard with this, as a server error)
         return Err(EsError::shard_failure(
@@ -591,6 +597,16 @@ pub fn check_request(req: &crate::search::SearchReq, mapping: &Mapping) -> EsRes
         paths(pf, mapping, None)?;
     }
     check_inner(&req.inner)
+}
+
+/// The sorts of the `inner_hits` of a nested query and of those inside it ([`crate::search::check_sorts`]).
+pub fn check_inner_sorts(ctx: &ShardCtx<'_>, n: &NestedQ) -> EsResult<()> {
+    let Some(ih) = &n.inner_hits else { return Ok(()) };
+    // (a nested object that is not there has no hits to sort)
+    if ctx.mapping.nested.contains_key(&n.path) {
+        crate::search::check_sorts(ctx, &ih.req.sort)?;
+    }
+    ih.req.inner.iter().try_for_each(|n| check_inner_sorts(ctx, n))
 }
 
 /// Checks the `inner_hits` of a request on a shard: names are unique at a level, windows are bounded.
@@ -910,12 +926,23 @@ pub(crate) fn inner_hits(
                 rows.insert_range(mine);
                 rows &= &res.docs;
                 let scores = res.scores.as_deref();
-                crate::search::nested_page(&t, shard, &rows, &|r| scores.map_or(f32::NAN, |s| s[r as usize]), &ih.req, cache)?
+                crate::search::nested_page(
+                    &t,
+                    shard,
+                    &rows,
+                    &|r| scores.map_or(f32::NAN, |s| s[r as usize]),
+                    &ih.req,
+                    cache,
+                )?
             }
             Inner::Clause(c) => {
                 let rows = c.bitmap(Some(&crate::exec::Within::Rows(mine)))?;
                 // (the legacy evaluation has no scores when the context computes none)
-                let v = if t.ctx.scores { c.const_score().unwrap_or(f32::NAN) } else { f32::NAN };
+                let v = if t.ctx.scores {
+                    c.const_score().unwrap_or(f32::NAN)
+                } else {
+                    f32::NAN
+                };
                 crate::search::nested_page(&t, shard, &rows, &|_| v, &ih.req, cache)?
             }
         };
@@ -1068,7 +1095,7 @@ pub(crate) fn sort_prepare<'a>(
     }
     let last = ns.levels.last().map(|l| l.0.as_str()).unwrap_or_default();
     let Some(f) = ctx.mapping.get(&ns.field) else {
-        let m = missing_num(spec, false).unwrap_or(SK::S(None));
+        let m = crate::search::unmapped_key(spec)?;
         return Ok(NestedKeys {
             like: m.clone(),
             missing: m,
@@ -1091,12 +1118,7 @@ pub(crate) fn sort_prepare<'a>(
         ))
     };
     let (like, missing) = match &f.ty {
-        t if t.is_text() => {
-            return Err(EsError::illegal(format!(
-                "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
-                ns.field
-            )))
-        }
+        t if t.is_text() => return Err(crate::fielddata::disabled(f, ctx)),
         FType::Range(_) => return Err(crate::ranges::no_sort(&ns.field)),
         FType::DenseVector(_) => return Err(crate::vectors::no_sort(&ns.field)),
         FType::Ip | FType::GeoPoint | FType::GeoShape => return Err(unsupported(f.ty.name())),
@@ -1115,16 +1137,7 @@ pub(crate) fn sort_prepare<'a>(
             (SK::S(None), SK::S(m))
         }
         t if t.is_float() => (SK::F(0.0), missing_num(spec, false)?),
-        t => {
-            // a field of a 32-bit type sorts as one: its "missing" keys are the bounds of that type
-            let narrow = matches!(t, FType::Integer | FType::Short | FType::Byte) && spec.missing_value.is_none();
-            let m = match missing_num(spec, true)? {
-                SK::I(i64::MAX) if narrow => SK::I(i32::MAX as i64),
-                SK::I(i64::MIN) if narrow => SK::I(i32::MIN as i64),
-                other => other,
-            };
-            (SK::I(0), m)
-        }
+        t => (SK::I(0), crate::search::missing_int(spec, t)?),
     };
     let mut nk = NestedKeys {
         like,

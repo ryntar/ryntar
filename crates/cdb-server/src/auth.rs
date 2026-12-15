@@ -15,7 +15,7 @@
 //! The secret travels in a header, exactly like Basic credentials: it authenticates peers, it does not protect
 //! the wire. Confidentiality on an untrusted network is the job of the transport below (mesh mTLS, WireGuard).
 use crate::http::{error_body, Request, Response};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 pub const CLUSTER_HEADER: &str = "x-ryntar-cluster-auth";
 /// Secrets shorter than this are refused at startup: the cluster secret guards cluster-state writes.
@@ -24,6 +24,10 @@ pub const MIN_CLUSTER_SECRET: usize = 16;
 /// What a credential may do. Ordered: each role includes the ones before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
+    /// Nothing but to connect: for a credential with rights on some indices only ([`Credential::indices`]).
+    None,
+    /// What concerns the whole cluster and shows no documents: health, nodes, statistics, settings of the cluster.
+    Monitor,
     /// Search, get, counts, `_cat`, monitoring.
     Read,
     /// `Read` + document writes: index, bulk, update, delete, by-query, refresh.
@@ -35,32 +39,153 @@ pub enum Role {
 impl Role {
     fn parse(s: &str) -> Option<Role> {
         match s {
+            "none" => Some(Role::None),
+            "monitor" => Some(Role::Monitor),
             "read" => Some(Role::Read),
             "write" => Some(Role::Write),
             "admin" => Some(Role::Admin),
             _ => None,
         }
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            Role::None => "none",
+            Role::Monitor => "monitor",
+            Role::Read => "read",
+            Role::Write => "write",
+            Role::Admin => "admin",
+        }
+    }
 }
 
-#[derive(Clone, Debug)]
+/// A role on the indices, aliases and data streams whose names match one of the patterns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexRole {
+    pub role: Role,
+    /// names, with `*` for any characters and `?` for one
+    pub patterns: Vec<String>,
+}
+
+/// A client that may use the server, by `Authorization: Basic` or `ApiKey` with `base64(name:secret)`.
+#[derive(Clone)]
 pub struct Credential {
     pub name: String,
     pub secret: String,
+    /// What it may do everywhere.
     pub role: Role,
+    /// What more it may do on some indices; empty: `role` is all there is.
+    pub indices: Vec<IndexRole>,
 }
 
-#[derive(Debug, Default)]
+impl Credential {
+    /// A credential with one role everywhere.
+    pub fn new(name: impl Into<String>, secret: impl Into<String>, role: Role) -> Credential {
+        Credential {
+            name: name.into(),
+            secret: secret.into(),
+            role,
+            indices: Vec::new(),
+        }
+    }
+
+    /// Adds `role` on the indices, aliases and data streams that match `patterns`.
+    pub fn on<S: Into<String>>(mut self, role: Role, patterns: impl IntoIterator<Item = S>) -> Credential {
+        self.indices.push(IndexRole {
+            role,
+            patterns: patterns.into_iter().map(Into::into).collect(),
+        });
+        self
+    }
+
+    /// Whether what it may do depends on the index.
+    pub(crate) fn limited(&self) -> bool {
+        !self.indices.is_empty() || self.role < Role::Read
+    }
+
+    /// What it may do on an index, alias or data stream, by the patterns.
+    pub(crate) fn role_on(&self, name: &str) -> Role {
+        self.indices
+            .iter()
+            .filter(|i| i.patterns.iter().any(|p| crate::util::wildcard(p, name)))
+            .map(|i| i.role)
+            .fold(self.role, Role::max)
+    }
+
+    /// Whether it has `need` on some index.
+    pub(crate) fn grants(&self, need: Role) -> bool {
+        self.role >= need || self.indices.iter().any(|i| i.role >= need)
+    }
+
+    /// The roles as the auth file writes them.
+    pub(crate) fn roles_text(&self) -> String {
+        let mut out = Vec::new();
+        if self.role > Role::None || self.indices.is_empty() {
+            out.push(self.role.name().to_string());
+        }
+        out.extend(
+            self.indices
+                .iter()
+                .map(|i| format!("{}={}", i.role.name(), i.patterns.join(","))),
+        );
+        out.join(";")
+    }
+}
+
+/// The role field of the auth file: `role`, or parts separated by `;`, each a role that holds everywhere or
+/// `role=pattern,pattern`.
+fn parse_roles(text: &str) -> Result<(Role, Vec<IndexRole>), String> {
+    const KNOWN: &str = "role must be none, monitor, read, write or admin";
+    let mut everywhere = None;
+    let mut indices = Vec::new();
+    for part in text.split(';').map(str::trim) {
+        let Some((role, patterns)) = part.split_once('=') else {
+            let role = Role::parse(part).ok_or(KNOWN)?;
+            if everywhere.replace(role).is_some() {
+                return Err("more than one role without index patterns".into());
+            }
+            continue;
+        };
+        let role = Role::parse(role.trim()).ok_or(KNOWN)?;
+        if role < Role::Read {
+            return Err("only read, write and admin can be given on indices".into());
+        }
+        let patterns: Vec<String> = patterns.split(',').map(|p| p.trim().to_string()).collect();
+        // (a name like `-x` or `_x` is no index; taking it as one would hide a mistake)
+        if let Some(p) = patterns.iter().find(|p| {
+            p.is_empty() || p.starts_with(['-', '_', '+']) || p.contains([' ', '/', '\\', '"', '<', '>', '|'])
+        }) {
+            return Err(format!("[{p}] is not an index pattern"));
+        }
+        indices.push(IndexRole { role, patterns });
+    }
+    Ok((everywhere.unwrap_or(Role::None), indices))
+}
+
+/// (The secret stays out of debug output.)
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("name", &self.name)
+            .field("role", &self.role)
+            .field("indices", &self.indices)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
 pub struct Auth {
     pub cluster_secret: Option<String>,
     pub credentials: Vec<Credential>,
 }
 
-static AUTH: OnceLock<Auth> = OnceLock::new();
+static AUTH: AtomicPtr<Auth> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Installs the process-wide configuration. Called once at startup, before the listener is opened.
+/// Installs the process-wide configuration. Called at the start of a server, before its listener is opened. The
+/// configuration is never freed: requests hold references to it without counting them, and a process starts a
+/// server once, or a few times (an embedding program that restarts it).
 pub fn init(auth: Auth) {
-    let _ = AUTH.set(auth);
+    AUTH.store(Box::into_raw(Box::new(auth)), Ordering::Release);
 }
 
 fn get() -> &'static Auth {
@@ -68,14 +193,15 @@ fn get() -> &'static Auth {
         cluster_secret: None,
         credentials: Vec::new(),
     };
-    AUTH.get().unwrap_or(&NONE)
+    // SAFETY: null, or a pointer from `Box::into_raw` in `init` that is never freed nor written through
+    unsafe { AUTH.load(Ordering::Acquire).as_ref() }.unwrap_or(&NONE)
 }
 
 pub fn clients_enabled() -> bool {
     !get().credentials.is_empty()
 }
 
-/// Parses a credentials file: one `name:role:secret` per line (`role` — read | write | admin), `#` comments.
+/// Parses a credentials file: one `name:role:secret` per line (`role`: see [`parse_roles`]), `#` comments.
 /// The secret is everything after the second colon, so it may itself contain colons.
 pub fn parse_credentials(text: &str) -> Result<Vec<Credential>, String> {
     let mut out: Vec<Credential> = Vec::new();
@@ -88,7 +214,7 @@ pub fn parse_credentials(text: &str) -> Result<Vec<Credential>, String> {
         let (Some(name), Some(role), Some(secret)) = (it.next(), it.next(), it.next()) else {
             return Err(format!("line {}: expected name:role:secret", i + 1));
         };
-        let role = Role::parse(role).ok_or_else(|| format!("line {}: role must be read, write or admin", i + 1))?;
+        let (role, indices) = parse_roles(role).map_err(|e| format!("line {}: {e}", i + 1))?;
         if name.is_empty() || secret.is_empty() {
             return Err(format!("line {}: empty name or secret", i + 1));
         }
@@ -99,6 +225,7 @@ pub fn parse_credentials(text: &str) -> Result<Vec<Credential>, String> {
             name: name.to_string(),
             secret: secret.to_string(),
             role,
+            indices,
         });
     }
     Ok(out)
@@ -115,6 +242,20 @@ pub fn sign(r: ureq::Request) -> ureq::Request {
         Some(s) => r.set(CLUSTER_HEADER, s),
         None => r,
     }
+}
+
+/// A mark that `data` was issued by this cluster to the client `name`.
+pub(crate) fn seal(name: &str, data: &str) -> String {
+    let key = get().cluster_secret.as_deref().unwrap_or_default();
+    crate::s3::hex(&crate::s3::hmac(
+        key.as_bytes(),
+        format!("context\0{name}\0{data}").as_bytes(),
+    ))
+}
+
+/// Whether `mark` is the [`seal`] of `data` for `name`.
+pub(crate) fn sealed(name: &str, data: &str, mark: &str) -> bool {
+    get().cluster_secret.is_some() && ct_eq(seal(name, data).as_bytes(), mark.as_bytes())
 }
 
 pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
@@ -143,6 +284,29 @@ pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
 /// The role a client request needs. Unknown write-method endpoints fall to `Admin`: a new management API
 /// must be opened to lower roles deliberately, not by omission.
 pub fn required_role(method: &str, parts: &[&str]) -> Role {
+    // The endpoint is the first `_`-prefixed segment (index names cannot start with `_`; `_all` is an
+    // index expression). Later segments are user-chosen ids and names, so they never decide the role.
+    let Some(endpoint) = parts.iter().copied().find(|p| p.starts_with('_') && *p != "_all") else {
+        return if matches!(method, "GET" | "HEAD") {
+            Role::Read
+        } else {
+            Role::Admin
+        };
+    };
+    // The router reads `/<x>/_<endpoint>` with `<x>` in the index position even when `<x>` itself starts with
+    // `_` (`POST /_search/_bulk` is a bulk into "index" `_search`). Such a path needs the stronger of both
+    // readings, so a read endpoint name in front cannot carry a write through.
+    if let [first, second, ..] = parts {
+        if first.starts_with('_') && *first != "_all" && second.starts_with('_') && *second != "_all" {
+            let as_index = required_role(method, &parts[1..]);
+            let as_endpoint = required_role_of(method, parts, first);
+            return as_index.max(as_endpoint);
+        }
+    }
+    required_role_of(method, parts, endpoint)
+}
+
+fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     const READ_POST: &[&str] = &[
         "_search",
         "_msearch",
@@ -172,13 +336,15 @@ pub fn required_role(method: &str, parts: &[&str]) -> Role {
         "_flush",
     ];
     if matches!(method, "GET" | "HEAD") {
-        return Role::Read;
+        // refresh and flush change what searches see and what is on disk, so they are writes on every method
+        return if endpoint == "_reload_search_analyzers" {
+            Role::Admin
+        } else if matches!(endpoint, "_refresh" | "_flush") {
+            Role::Write
+        } else {
+            Role::Read
+        };
     }
-    // The endpoint is the first `_`-prefixed segment (index names cannot start with `_`; `_all` is an
-    // index expression). Later segments are user-chosen ids and names, so they never decide the role.
-    let Some(endpoint) = parts.iter().copied().find(|p| p.starts_with('_') && *p != "_all") else {
-        return Role::Admin;
-    };
     if method == "DELETE" {
         // DELETE closes a scroll or a point in time; deleting a document is a write
         return match endpoint {
@@ -199,15 +365,29 @@ pub fn required_role(method: &str, parts: &[&str]) -> Role {
 }
 
 fn security_error(status: u16, reason: &str) -> Response {
-    let mut r = Response::json(status, error_body(status, "security_exception", reason));
     if status == 401 {
+        let mut e = crate::error::EsError::new(status, "security_exception", reason);
+        e.extra = vec![(
+            "header".into(),
+            serde_json::json!({"WWW-Authenticate": ["Basic realm=\"security\", charset=\"UTF-8\"", "ApiKey"]}),
+        )];
+        let mut r = Response::json(status, crate::util_fmt::to_vec(&e.to_json()));
         r.headers.push((
             "WWW-Authenticate".into(),
             "Basic realm=\"security\", charset=\"UTF-8\"".into(),
         ));
         r.headers.push(("WWW-Authenticate".into(), "ApiKey".into()));
+        return r;
     }
-    r
+    Response::json(status, error_body(status, "security_exception", reason))
+}
+
+/// The user a request with basic authentication names.
+fn basic_name(req: &Request) -> Option<String> {
+    let (scheme, value) = req.header("authorization")?.split_once(' ')?;
+    let decoded = base64_decode(value.trim()).filter(|_| scheme.eq_ignore_ascii_case("basic"))?;
+    let name = decoded.split(|c| *c == b':').next()?;
+    Some(String::from_utf8_lossy(name).into_owned())
 }
 
 fn client_credential(req: &Request) -> Option<&'static Credential> {
@@ -229,8 +409,10 @@ fn client_credential(req: &Request) -> Option<&'static Credential> {
     found
 }
 
-/// Decides whether the request may proceed. `None` — yes; `Some(response)` — the rejection to send.
-pub fn check(req: &Request) -> Option<Response> {
+/// Decides whether the request may proceed: the credential it came with (`None`: client authentication is off, or
+/// a node-to-node request), or the rejection to send. `need` is the role the request needs when that is not
+/// decided by its path (a route of the embedding program).
+pub fn check(req: &Request, need: Option<Role>) -> Result<Option<&'static Credential>, Response> {
     let path = req.path.trim_start_matches('/');
     let first = path.split('/').next().unwrap_or("");
     if first == "_internal" {
@@ -238,38 +420,65 @@ pub fn check(req: &Request) -> Option<Response> {
             (Some(want), Some(got)) => ct_eq(want.as_bytes(), got.as_bytes()),
             _ => false,
         };
-        return (!ok).then(|| {
-            security_error(
-                403,
-                "cluster transport endpoints require the cluster secret and are not part of the client API",
-            )
-        });
+        return if ok { Ok(None) } else { Err(transport_denied()) };
     }
     if first == "_health" || !clients_enabled() {
-        return None;
+        return Ok(None);
     }
     let Some(cred) = client_credential(req) else {
-        let reason = if req.header("authorization").is_some() {
+        let reason = if let Some(name) = basic_name(req) {
+            format!("unable to authenticate user [{name}] for REST request [{}]", req.path)
+        } else if req.header("authorization").is_some() {
             "unable to authenticate: invalid credentials".to_string()
         } else {
             format!("missing authentication credentials for REST request [{}]", req.path)
         };
-        return Some(security_error(401, &reason));
+        return Err(security_error(401, &reason));
     };
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // what a credential with roles on indices may do is decided where the names are known (`scope::gate`)
+    let by_index = need.is_none() && cred.limited() && first != "_prometheus";
+    let need = need.unwrap_or_else(|| match first {
+        // (names of indices and their sizes, no documents)
+        "_prometheus" if cred.role == Role::Monitor => Role::Monitor,
+        _ => {
+            let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            required_role(&req.method, &parts)
+        }
+    });
+    if cred.role < need && !by_index {
+        return Err(role_denied(req, &cred.name, need));
+    }
+    Ok(Some(cred))
+}
+
+fn transport_denied() -> Response {
+    security_error(
+        403,
+        "cluster transport endpoints require the cluster secret and are not part of the client API",
+    )
+}
+
+fn role_denied(req: &Request, name: &str, need: Role) -> Response {
+    security_error(
+        403,
+        &format!(
+            "action [{} {}] is unauthorized for [{name}]: it requires the [{}] role",
+            req.method,
+            req.path,
+            need.name()
+        ),
+    )
+}
+
+/// [`check`] for a request made inside the process on behalf of `name` with the role `role`: the same roles, and
+/// node-to-node endpoints are refused always. `by_index`: the rest is decided by `scope::gate`. `None`: it may proceed.
+pub fn check_internal(req: &Request, name: &str, role: Role, by_index: bool) -> Option<Response> {
+    let parts: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.first() == Some(&"_internal") {
+        return Some(transport_denied());
+    }
     let need = required_role(&req.method, &parts);
-    (cred.role < need).then(|| {
-        security_error(
-            403,
-            &format!(
-                "action [{} {}] is unauthorized for [{}]: it requires the [{}] role",
-                req.method,
-                req.path,
-                cred.name,
-                format!("{need:?}").to_ascii_lowercase()
-            ),
-        )
-    })
+    (role < need && !by_index).then(|| role_denied(req, name, need))
 }
 
 #[cfg(test)]
@@ -305,6 +514,14 @@ mod tests {
         assert_eq!(required_role("DELETE", &["_index_template", "_search"]), Role::Admin);
         assert_eq!(required_role("PUT", &["i", "_alias", "_search"]), Role::Admin);
         assert_eq!(required_role("DELETE", &["i", "_search"]), Role::Admin);
+        // a read endpoint name in the index position does not carry a write through
+        assert_eq!(required_role("POST", &["_search", "_bulk"]), Role::Write);
+        assert_eq!(required_role("PUT", &["_count", "_doc", "1"]), Role::Write);
+        assert_eq!(required_role("POST", &["_query", "_delete_by_query"]), Role::Write);
+        // refresh and flush are writes on GET too
+        assert_eq!(required_role("GET", &["_refresh"]), Role::Write);
+        assert_eq!(required_role("GET", &["i", "_flush"]), Role::Write);
+        assert_eq!(required_role("GET", &["i"]), Role::Read);
     }
 
     #[test]
@@ -316,6 +533,34 @@ mod tests {
             ("app", "s3:cr:et", Role::Write)
         );
         assert!(parse_credentials("a:root:x").is_err());
+        assert!(!c[0].limited() && !c[1].limited());
+        let c = parse_credentials(
+            "a:read=logs-*,metrics;write=orders-?:s;e=c:ret\nb:monitor;admin=b*:x\nc:read;write=c:x\nd:monitor:x\ne:none:x",
+        )
+        .unwrap();
+        assert_eq!(c[0].secret, "s;e=c:ret");
+        assert_eq!(
+            ["logs-1", "metrics", "metrics2", "orders-1", "orders-12"].map(|n| c[0].role_on(n)),
+            [Role::Read, Role::Read, Role::None, Role::Write, Role::None]
+        );
+        assert_eq!((c[1].role, c[1].role_on("bx")), (Role::Monitor, Role::Admin));
+        assert_eq!((c[2].role_on("c"), c[2].role_on("d")), (Role::Write, Role::Read));
+        assert!(c.iter().all(Credential::limited));
+        assert_eq!(c[0].roles_text(), "read=logs-*,metrics;write=orders-?");
+        assert_eq!(c[2].roles_text(), "read;write=c");
+        for bad in [
+            "a::x",
+            "a:read;write:x",
+            "a:monitor=x:y",
+            "a:read=:x",
+            "a:read=a,,b:x",
+            "a:read=-a:x",
+            "a:root=a:x",
+            "a:read=a b:x",
+            "a:read=a;:x",
+        ] {
+            assert!(parse_credentials(bad).is_err(), "{bad}");
+        }
         assert!(parse_credentials("a:read").is_err());
         assert!(parse_credentials("a:read:x\na:write:y").is_err());
     }

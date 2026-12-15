@@ -968,37 +968,9 @@ impl V {
 
 /// Java's `Double.toString`.
 pub fn jd(d: f64) -> String {
-    if d.is_nan() {
-        return "NaN".into();
-    }
-    if d.is_infinite() {
-        return if d > 0.0 { "Infinity".into() } else { "-Infinity".into() };
-    }
-    if d == 0.0 {
-        return if d.is_sign_negative() {
-            "-0.0".into()
-        } else {
-            "0.0".into()
-        };
-    }
-    let a = d.abs();
-    if (1e-3..1e7).contains(&a) {
-        let s = format!("{d}");
-        if s.contains('.') {
-            s
-        } else {
-            s + ".0"
-        }
-    } else {
-        let s = format!("{d:e}");
-        let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
-        let m = if m.contains('.') {
-            m.to_string()
-        } else {
-            format!("{m}.0")
-        };
-        format!("{m}E{e}")
-    }
+    let mut s = String::with_capacity(24);
+    crate::util_fmt::java_double(d, &mut s);
+    s
 }
 
 fn quantized(lat: f64, lon: f64) -> (f64, f64) {
@@ -2188,7 +2160,11 @@ fn inline(e: &E, origins: &[Origin]) -> E {
 /// source's fields (`src`), so that the expression evaluates on a row as the source produces it. `None` when a
 /// column is a field the source does not read.
 fn inline_src(e: &E, origins: &[Origin], src: &[(String, Ty)]) -> Option<E> {
-    let all = |a: &[E]| a.iter().map(|x| inline_src(x, origins, src)).collect::<Option<Vec<E>>>();
+    let all = |a: &[E]| {
+        a.iter()
+            .map(|x| inline_src(x, origins, src))
+            .collect::<Option<Vec<E>>>()
+    };
     let one = |a: &E| inline_src(a, origins, src).map(Box::new);
     Some(match e {
         E::Col(i) => match &origins[*i] {
@@ -2541,6 +2517,25 @@ struct Plan {
 
 fn field_cols(srv: &Server, names: &[String], src: &str) -> EsResult<(String, Vec<Col>)> {
     let expr = names.join(",");
+    let named = match crate::scope::narrow(srv, "POST", "_query", Some(&expr)) {
+        // (nothing but names the caller may not read: they do not exist for it)
+        Err(e) if e.status == 403 && names.iter().all(|n| crate::scope::denies(srv, n)) => {
+            return Err(EsError::new(
+                400,
+                "verification_exception",
+                format!("Unknown index [{expr}]"),
+            ));
+        }
+        n => n?,
+    };
+    let expr = named.map_or_else(String::new, |n| n.into_owned());
+    if crate::scope::is_limited() && crate::scope::is_nothing(&expr) {
+        let none = Col {
+            name: "<no-fields>".into(),
+            ty: Ty::Null,
+        };
+        return Ok((expr, vec![none]));
+    }
     let indices = srv.cat().resolve(&expr, true).map_err(|e| {
         if e.typ == "index_not_found_exception" {
             EsError::new(400, "verification_exception", format!("Unknown index [{expr}]"))
@@ -3263,6 +3258,9 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
             )));
         }
     }
+    // stages (obs): parse — the body and the query text; plan; execute — up to the response tree; serialize
+    let trace = crate::obs::current();
+    let c = crate::obs::clock(&trace);
     let body: J = if req.body.is_empty() {
         J::Null
     } else {
@@ -3304,7 +3302,11 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
         depth: 0,
     }
     .query()?;
+    crate::obs::stage(&trace, 0, "parse", c, || json!({"part": "esql"}));
+    let c = crate::obs::clock(&trace);
     let p = plan(srv, query, cmds, o.get("filter").cloned())?;
+    crate::obs::stage(&trace, 0, "plan", c, || J::Null);
+    let c_exec = crate::obs::clock(&trace);
     let mut ex = Exec::new(&p.steps);
     let mut documents = 0u64;
     let mut values = 0u64;
@@ -3404,7 +3406,10 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
     out.insert("expiration_time_in_millis".into(), json!(start + 432_000_000));
     out.insert("columns".into(), J::Array(columns));
     out.insert("values".into(), J::Array(values_json));
+    crate::obs::stage(&trace, 0, "execute", c_exec, || json!({"documents": documents}));
+    let c = crate::obs::clock(&trace);
     let mut resp = crate::http::Response::json(200, serde_json::to_vec(&J::Object(out)).unwrap_or_default());
+    crate::obs::stage(&trace, 0, "serialize", c, || json!({"bytes": resp.body.len()}));
     if !warnings.0.is_empty() {
         let (l, c) = (1, 1);
         resp.headers.push((
@@ -3475,10 +3480,24 @@ mod tests {
     #[test]
     fn deep_nesting_is_a_parse_error() {
         let q = format!("ROW x = {}1{}", "(".repeat(5000), ")".repeat(5000));
-        let e = Parser { src: &q, toks: lex(&q).unwrap(), i: 0, depth: 0 }.query().unwrap_err();
+        let e = Parser {
+            src: &q,
+            toks: lex(&q).unwrap(),
+            i: 0,
+            depth: 0,
+        }
+        .query()
+        .unwrap_err();
         assert_eq!(e.status, 400);
         let q = format!("ROW x = {}1", "- ".repeat(5000));
-        assert!(Parser { src: &q, toks: lex(&q).unwrap(), i: 0, depth: 0 }.query().is_err());
+        assert!(Parser {
+            src: &q,
+            toks: lex(&q).unwrap(),
+            i: 0,
+            depth: 0
+        }
+        .query()
+        .is_err());
     }
 
     #[test]

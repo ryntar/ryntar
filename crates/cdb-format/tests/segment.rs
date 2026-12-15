@@ -2,7 +2,7 @@ use cdb_codec::compress::Compression;
 use cdb_codec::Bitmap;
 use cdb_common::hash::hash_u64;
 use cdb_common::Result;
-use cdb_format::segment::{KeywordOpts, SegmentReader, SegmentWriter, WriteOpts};
+use cdb_format::segment::{KeywordOpts, SegmentReader, SegmentWriter, SortedKeys, WriteOpts};
 use cdb_format::storage::{MemStorage, Storage, StorageWrite};
 use cdb_format::{BlockCache, ColType, StrVec};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -520,4 +520,293 @@ fn dictionary_may_be_wider_than_the_rows() {
         seg.postings(&m, 4).unwrap().map(|p| p.iter().collect::<Vec<_>>()),
         Some(vec![0])
     );
+}
+
+/// The sorted lookups (`dict_lookup_sorted`, `dict_lookup_keys`) give the codes of one `dict_lookup` per key, on
+/// random dictionaries of one to several chunks with short values, long shared prefixes (equal first 8 bytes),
+/// zero and 0xff bytes, and key lists from sparse to denser than the dictionary, with absent keys between,
+/// below and above the values.
+#[test]
+fn sorted_lookups_match_one_lookup_per_key() {
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move |n: u64| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s % n
+    };
+    for round in 0..60 {
+        let n = [1usize, 2, 7, 300, 1023, 1024, 1025, 2500, 5000][round % 9];
+        let alpha: &[u8] = [&b"ab"[..], b"\x00\x01\xfe\xff", b"abcdefghijklmnopqrstuvwxyz"][round % 3];
+        let common = [&b""[..], b"Saint Ma", b"Saint Martin de "][(round / 3) % 3];
+        let word = |rnd: &mut dyn FnMut(u64) -> u64| {
+            let mut w = if rnd(3) == 0 { common.to_vec() } else { Vec::new() };
+            for _ in 0..rnd(12) {
+                w.push(alpha[rnd(alpha.len() as u64) as usize]);
+            }
+            w
+        };
+        let vals: Vec<Vec<u8>> = (0..n).map(|_| word(&mut rnd)).collect();
+        let st = Arc::new(MemStorage::new());
+        let col = StrVec::from_iter(vals.iter().map(|v| v.as_slice()));
+        let mut w = SegmentWriter::create(&*st, "k", WriteOpts::default()).unwrap();
+        w.write_keyword(0, &col, None, KeywordOpts::default()).unwrap();
+        w.finish().unwrap();
+        let seg = SegmentReader::open(st, "k", BlockCache::unbounded(64 << 20)).unwrap();
+        let meta = seg.column(0).unwrap().unwrap();
+        for density in [1u64, 5, 50, 100] {
+            let mut keys: Vec<Vec<u8>> = vec![b"".to_vec(), vec![0xff; 9], vec![0]];
+            for v in &vals {
+                if rnd(100) < density {
+                    keys.push(v.clone());
+                }
+            }
+            for _ in 0..(n as u64 * density / 20 + 3) {
+                let mut k = word(&mut rnd);
+                if rnd(2) == 0 {
+                    k = vals[rnd(n as u64) as usize].clone();
+                    match rnd(3) {
+                        0 => k.push(0),
+                        1 => {
+                            k.pop();
+                        }
+                        _ => k.push(alpha[rnd(alpha.len() as u64) as usize]),
+                    }
+                }
+                keys.push(k);
+            }
+            let packed = SortedKeys::new(keys.iter().map(|k| k.as_slice()));
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(packed.len(), keys.len());
+            let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+            let want: Vec<u32> = refs.iter().filter_map(|k| seg.dict_lookup(&meta, k).unwrap()).collect();
+            assert_eq!(
+                seg.dict_lookup_sorted(&meta, &refs).unwrap(),
+                want,
+                "round {round} density {density}"
+            );
+            assert_eq!(
+                seg.dict_lookup_keys(&meta, &packed).unwrap(),
+                want,
+                "round {round} density {density}"
+            );
+            for (i, k) in refs.iter().enumerate() {
+                assert_eq!(packed.get(i), *k);
+            }
+        }
+    }
+}
+
+/// `sort_dedup_by_bytes` gives what a sort by bytes and a dedup give, on random lists with long shared
+/// prefixes, zero bytes and repeats; `SortedKeys::from_sorted` takes exactly the sorted distinct lists.
+#[test]
+fn prefix_sort_equals_byte_sort() {
+    let mut s = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = move |n: u64| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s % n
+    };
+    for round in 0..200 {
+        let n = rnd(300) as usize;
+        let mut v: Vec<Vec<u8>> = (0..n)
+            .map(|_| {
+                let mut w = if rnd(2) == 0 {
+                    b"Saint Martin".to_vec()
+                } else {
+                    Vec::new()
+                };
+                for _ in 0..rnd(11) {
+                    w.push([0u8, 1, b'a', b'b', 0xff][rnd(5) as usize]);
+                }
+                w
+            })
+            .collect();
+        if round % 7 == 0 {
+            v.sort();
+        }
+        let mut want = v.clone();
+        want.sort_unstable();
+        want.dedup();
+        cdb_format::segment::sort_dedup_by_bytes(&mut v, |x| x.as_slice());
+        assert_eq!(v, want, "round {round}");
+        let k = SortedKeys::from_sorted(want.iter().map(|x| x.as_slice())).expect("sorted");
+        assert_eq!(k.len(), want.len());
+        if want.len() > 1 {
+            let mut bad = want.clone();
+            bad.swap(0, 1);
+            assert!(SortedKeys::from_sorted(bad.iter().map(|x| x.as_slice())).is_none());
+            let mut dup = want.clone();
+            dup.push(want[want.len() - 1].clone());
+            assert!(SortedKeys::from_sorted(dup.iter().map(|x| x.as_slice())).is_none());
+        }
+    }
+}
+
+/// The bytes of keyword columns (dictionary with further values, rows without a value, inverted index and bloom
+/// filter on and off) are pinned: the dictionary codes are ranks of the sorted distinct values.
+#[test]
+fn keyword_column_bytes_are_pinned() {
+    let st = MemStorage::new();
+    let mut w = SegmentWriter::create(&st, "k", WriteOpts::default()).unwrap();
+    let n = 5000usize;
+    let mut s = StrVec::with_capacity(n, 0);
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for i in 0..n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let v = format!("{}-{}", WORDS[(x % 12) as usize], x % (1 + i as u64 % 700));
+        s.push(v.as_bytes());
+    }
+    let valid = Bitmap::from_fn(n, |i| i % 7 != 3);
+    let extra: Vec<&[u8]> = vec![
+        b"zz-extra",
+        WORDS[0].as_bytes(),
+        b"",
+        "clinic-1".as_bytes(),
+        b"zz-extra",
+    ];
+    let opts = |inv, bloom| KeywordOpts { inverted: inv, bloom };
+    w.write_keyword(1, &s, None, opts(None, true)).unwrap();
+    w.write_keyword(2, &s, Some(&valid), opts(Some(true), false)).unwrap();
+    w.write_keyword_with_dict(3, &s, Some(&valid), &extra, opts(Some(false), true))
+        .unwrap();
+    w.write_keyword_with_dict(4, &s, None, &extra, opts(None, false))
+        .unwrap();
+    w.finish().unwrap();
+    let b = st.read_at("k", 0, st.size("k").unwrap() as usize).unwrap();
+    assert_eq!((b.len(), crc32fast::hash(&b)), (168091, 2886322316));
+}
+
+/// Columns gathered from other segments without their values in memory (`merge_dicts`,
+/// `prepare_keyword_merged`, `prepare_*_with`) give the same file, byte for byte, as the gathered values.
+#[test]
+fn merged_columns_have_the_bytes_of_the_gathered_values() {
+    use cdb_format::segment::{merge_dicts, DictInput};
+    let mut seed = 11u64;
+    let mut below = |n: u64| {
+        seed = hash_u64(seed);
+        (seed >> 16) % n
+    };
+    // (sources, rows of each, distinct values, rows in 1000 with a value, interleaved)
+    for (srcs, rows, distinct, filled, mixed) in [
+        (1usize, 50usize, 10u64, 1000u64, false),
+        (3, 4000, 12, 700, false),
+        (4, 3000, 100_000, 1000, false),
+        (5, 2500, 3000, 900, true),
+        (3, 1500, 2000, 10, false),
+        (2, 300, 5, 0, false),
+    ] {
+        let st = Arc::new(MemStorage::new());
+        let opts = WriteOpts {
+            block_rows: 512,
+            compression: Compression::Lz4,
+        };
+        let mut vals: Vec<Vec<Option<String>>> = Vec::new();
+        let mut segs = Vec::new();
+        for s in 0..srcs {
+            let v: Vec<Option<String>> = (0..rows)
+                .map(|_| {
+                    let k = below(distinct);
+                    (below(1000) < filled).then(|| {
+                        if k == 0 {
+                            String::new()
+                        } else {
+                            format!("{}värde{k}", k % 7)
+                        }
+                    })
+                })
+                .collect();
+            let sv = StrVec::from_iter(v.iter().map(|x| x.as_deref().unwrap_or("").as_bytes()));
+            let valid = Bitmap::from_fn(rows, |i| v[i].is_some());
+            let mut w = SegmentWriter::create(&*st, &format!("s{s}"), opts).unwrap();
+            // a value only the dictionary has, as the further values of multi-valued rows
+            w.write_keyword_with_dict(1, &sv, Some(&valid), &[b"zzz extra"], KeywordOpts::default())
+                .unwrap();
+            w.finish().unwrap();
+            segs.push(SegmentReader::open(st.clone(), &format!("s{s}"), BlockCache::unbounded(1 << 20)).unwrap());
+            vals.push(v);
+        }
+        // the kept rows; the extra value of source 0 is used by one of them
+        let mut gather: Vec<(usize, usize)> = (0..srcs)
+            .flat_map(|s| (0..rows).map(move |r| (s, r)))
+            .filter(|_| below(10) < 8)
+            .collect();
+        if mixed {
+            gather.sort_by_key(|(s, r)| (r * 7919 % 101, *s, *r));
+        }
+        let n = gather.len();
+        let at = |i: usize| vals[gather[i].0][gather[i].1].as_deref();
+        let valid = Bitmap::from_fn(n, |i| at(i).is_some());
+        let vref = (!valid.all()).then_some(&valid);
+        let nums: Vec<i64> = (0..n).map(|i| at(i).map_or(0, |s| s.len() as i64 * 31)).collect();
+        let floats: Vec<f64> = nums.iter().map(|x| *x as f64 / 3.0).collect();
+
+        let sv = StrVec::from_iter((0..n).map(|i| at(i).unwrap_or("").as_bytes()));
+        let mut w = SegmentWriter::create(&*st, "plain", opts).unwrap();
+        let has_col = segs[0].column(1).unwrap().is_some();
+        let extra: &[&[u8]] = if has_col { &[b"zzz extra"] } else { &[] };
+        w.write_keyword_with_dict(1, &sv, vref, extra, KeywordOpts::default())
+            .unwrap();
+        w.write_i64(2, &nums, vref).unwrap();
+        w.write_f64(3, &floats, vref).unwrap();
+        w.finish().unwrap();
+
+        let mut w = SegmentWriter::create(&*st, "merged", opts).unwrap();
+        let metas: Vec<_> = segs.iter().map(|s| s.column(1).unwrap()).collect();
+        if metas.iter().all(|m| m.is_some()) {
+            let metas: Vec<_> = metas.into_iter().flatten().collect();
+            let codes: Vec<Vec<u32>> = segs
+                .iter()
+                .zip(&metas)
+                .map(|(s, m)| {
+                    let mut out = Vec::new();
+                    let mut tmp = Vec::new();
+                    for b in 0..s.num_blocks() {
+                        s.block(m, b).unwrap().decode_u32(&mut tmp).unwrap();
+                        out.extend_from_slice(&tmp);
+                    }
+                    out
+                })
+                .collect();
+            let mut used: Vec<Bitmap> = metas
+                .iter()
+                .map(|m| Bitmap::new(m.kw.unwrap().dict_count as usize, false))
+                .collect();
+            for (i, &(s, r)) in gather.iter().enumerate() {
+                if valid.get(i) {
+                    used[s].set(codes[s][r] as usize);
+                }
+            }
+            let last = used[0].len() - 1;
+            used[0].set(last);
+            let inputs: Vec<DictInput<'_>> = (0..srcs)
+                .map(|s| DictInput {
+                    reader: &segs[s],
+                    meta: &metas[s],
+                    used: &used[s],
+                })
+                .collect();
+            let (dict, remap) = merge_dicts(&opts, &inputs).unwrap();
+            assert_eq!(remap[0][last] as usize, dict.len() - 1);
+            let code = |i: usize| remap[gather[i].0][codes[gather[i].0][gather[i].1] as usize];
+            let p = SegmentWriter::prepare_keyword_merged(&opts, n, vref, dict, code, KeywordOpts::default()).unwrap();
+            w.write_prepared(1, p).unwrap();
+        } else {
+            let p = SegmentWriter::prepare_keyword(&opts, &sv, vref, &[], KeywordOpts::default()).unwrap();
+            w.write_prepared(1, p).unwrap();
+        }
+        w.write_prepared(2, SegmentWriter::prepare_i64_with(&opts, n, vref, |i| nums[i]))
+            .unwrap();
+        w.write_prepared(3, SegmentWriter::prepare_f64_with(&opts, n, vref, |i| floats[i]))
+            .unwrap();
+        w.finish().unwrap();
+        assert!(
+            st.read_all("plain").unwrap() == st.read_all("merged").unwrap(),
+            "{srcs} sources, {distinct} values: the files differ"
+        );
+    }
 }

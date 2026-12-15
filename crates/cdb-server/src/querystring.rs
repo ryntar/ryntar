@@ -85,6 +85,8 @@ pub struct Opts {
     pub tie_breaker: f32,
     /// plain words are matched as phrases
     pub phrase: bool,
+    /// `auto_generate_synonyms_phrase_query: false`
+    pub split_synonyms: bool,
     pub phrase_slop: u32,
     /// edits of `term~` without a number
     pub fuzziness: Fuzz,
@@ -161,6 +163,7 @@ impl Opts {
             fields,
             and,
             analyzer: p.get("analyzer").and_then(|x| x.as_str()).map(String::from),
+            split_synonyms: crate::query::split_synonyms(p),
             msm: p.get("minimum_should_match").cloned(),
             tie_breaker: p
                 .get("tie_breaker")
@@ -1067,6 +1070,7 @@ impl Expander<'_> {
                         msm: None,
                         boost: 1.0,
                         analyzer: o.analyzer.clone(),
+                        split_synonyms: o.split_synonyms,
                     })
                 } else {
                     self.typed(f, text)?.map(|value| Q::Term {

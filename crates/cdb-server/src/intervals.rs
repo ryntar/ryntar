@@ -1,0 +1,792 @@
+//! The `intervals` query: minimal intervals over the positions of terms, in documents one by one.
+//!
+//! The sources, the rewriting of disjunctions and the iterators follow the `intervals` package of Lucene
+//! (Apache License 2.0), and so do the intervals they leave out; the choice of sources for a text is that of
+//! Elasticsearch. The iterators run over the lists of their parts in a document instead of postings.
+use crate::analysis::Analyzer;
+use crate::error::{EsError, EsResult};
+use crate::graphquery::{toks_of, Graph, Tok};
+use crate::multiterm::TermMatcher;
+use crate::query::{limits, ShardCtx};
+use crate::spans::{postings_docs, Rel, SpanQ, UNBOUNDED};
+use crate::text::{Postings, TextField};
+use roaring::RoaringBitmap;
+use std::sync::Arc;
+
+/// The end of an iterator.
+const END: i64 = i32::MAX as i64;
+
+/// What intervals are made of.
+#[derive(Clone, Debug)]
+enum Source {
+    /// a text without words
+    Nothing,
+    Term(String),
+    Multi(Arc<TermMatcher>),
+    Or(Vec<Source>),
+    /// right after each other
+    Block(Vec<Source>),
+    Ordered(Vec<Source>),
+    Unordered(Vec<Source>),
+    /// as many intervals of the source one after another
+    Repeated(Box<Source>, usize),
+    MaxGaps(Box<Source>, i64),
+    Extended(Box<Source>, i64, i64),
+    /// the position before (`true`) or after an interval
+    Beside(Box<Source>, bool),
+    Related {
+        a: Box<Source>,
+        b: Box<Source>,
+        rel: Rel,
+        negate: bool,
+    },
+}
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Source) -> bool {
+        use Source::*;
+        match (self, other) {
+            (Nothing, Nothing) => true,
+            (Term(a), Term(b)) => a == b,
+            (Multi(a), Multi(b)) => Arc::ptr_eq(a, b) || format!("{a:?}") == format!("{b:?}"),
+            // (a set)
+            (Or(a), Or(b)) => a.len() == b.len() && a.iter().all(|x| b.contains(x)),
+            (Block(a), Block(b)) | (Ordered(a), Ordered(b)) | (Unordered(a), Unordered(b)) => a == b,
+            (Repeated(a, n), Repeated(b, m)) => a == b && n == m,
+            (MaxGaps(a, n), MaxGaps(b, m)) => a == b && n == m,
+            (Extended(a, n, i), Extended(b, m, j)) => a == b && (n, i) == (m, j),
+            (Beside(a, n), Beside(b, m)) => a == b && n == m,
+            (
+                Related { a, b, rel, negate },
+                Related {
+                    a: c,
+                    b: d,
+                    rel: r,
+                    negate: n,
+                },
+            ) => a == c && b == d && rel == r && negate == n,
+            _ => false,
+        }
+    }
+}
+
+fn or(parts: Vec<Source>) -> Source {
+    let mut set: Vec<Source> = Vec::new();
+    for p in parts {
+        let each = match p {
+            Source::Or(inner) => inner,
+            p => vec![p],
+        };
+        for p in each {
+            if !set.contains(&p) {
+                set.push(p);
+            }
+        }
+    }
+    if set.len() == 1 {
+        return set.remove(0);
+    }
+    Source::Or(set)
+}
+
+/// The alternatives of a source, those of one position together.
+fn alternatives(s: &Source) -> EsResult<Vec<Source>> {
+    let (single, long): (Vec<_>, Vec<_>) = s.split()?.into_iter().partition(|s| s.min_extent() == 1);
+    let mut out = Vec::new();
+    if !single.is_empty() {
+        out.push(or(single));
+    }
+    out.extend(long);
+    Ok(out)
+}
+
+/// `of` every row of alternatives of the parts.
+fn pull_up(parts: &[Source], of: impl Fn(Vec<Source>) -> Source) -> EsResult<Vec<Source>> {
+    let mut rows: Vec<Vec<Source>> = vec![Vec::new()];
+    for p in parts {
+        let alt = alternatives(p)?;
+        if alt.len() == 1 {
+            rows.iter_mut().for_each(|r| r.push(alt[0].clone()));
+            continue;
+        }
+        if rows.len() * alt.len() > limits::MAX_CLAUSE_COUNT {
+            return Err(EsError::illegal("Too many disjunctions to expand"));
+        }
+        rows = alt
+            .iter()
+            .flat_map(|a| {
+                rows.iter().map(move |r| {
+                    let mut r = r.clone();
+                    r.push(a.clone());
+                    r
+                })
+            })
+            .collect();
+    }
+    Ok(rows.into_iter().map(of).collect())
+}
+
+fn repeated(s: Source, n: usize) -> Source {
+    if n == 1 {
+        s
+    } else {
+        Source::Repeated(Box::new(s), n)
+    }
+}
+
+fn block(mut parts: Vec<Source>) -> EsResult<Source> {
+    if parts.len() == 1 {
+        return Ok(parts.remove(0));
+    }
+    let rows = pull_up(&parts, |row| {
+        Source::Block(
+            row.into_iter()
+                .flat_map(|s| match s {
+                    Source::Block(inner) => inner,
+                    s => vec![s],
+                })
+                .collect(),
+        )
+    })?;
+    Ok(or(rows))
+}
+
+fn ordered(parts: Vec<Source>) -> Source {
+    let mut runs: Vec<(Source, usize)> = Vec::new();
+    for p in parts {
+        match runs.last_mut() {
+            Some((s, n)) if *s == p => *n += 1,
+            _ => runs.push((p, 1)),
+        }
+    }
+    let mut parts: Vec<Source> = runs.into_iter().map(|(s, n)| repeated(s, n)).collect();
+    if parts.len() == 1 {
+        return parts.remove(0);
+    }
+    Source::Ordered(parts)
+}
+
+fn unordered(parts: Vec<Source>) -> Source {
+    let mut counts: Vec<(Source, usize)> = Vec::new();
+    for p in parts {
+        match counts.iter_mut().find(|(s, _)| *s == p) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((p, 1)),
+        }
+    }
+    let mut parts: Vec<Source> = counts.into_iter().map(|(s, n)| repeated(s, n)).collect();
+    if parts.len() == 1 {
+        return parts.remove(0);
+    }
+    Source::Unordered(parts)
+}
+
+/// The parts together, as `max_gaps` and `ordered` want them.
+fn combine(mut parts: Vec<Source>, slop: u32, in_order: bool) -> EsResult<Source> {
+    match parts.len() {
+        0 => return Ok(Source::Nothing),
+        1 => return Ok(parts.remove(0)),
+        _ => {}
+    }
+    if slop == 0 && in_order {
+        return block(parts);
+    }
+    let inner = if in_order { ordered(parts) } else { unordered(parts) };
+    if slop == UNBOUNDED {
+        return Ok(inner);
+    }
+    Ok(or(inner
+        .split()?
+        .into_iter()
+        .map(|s| Source::MaxGaps(Box::new(s), slop as i64))
+        .collect()))
+}
+
+/// `s` with the positions left out before it.
+fn after_gap(s: Source, gap: u32) -> Source {
+    match gap {
+        0 => s,
+        n => Source::Extended(Box::new(s), n as i64, 0),
+    }
+}
+
+fn row(toks: Vec<Tok>) -> Vec<Source> {
+    toks.into_iter()
+        .map(|t| after_gap(Source::Term(t.term), t.incr.saturating_sub(1)))
+        .collect()
+}
+
+/// The source of a text (`match`).
+fn of_text(an: &Analyzer, text: &str, slop: u32, in_order: bool) -> EsResult<Source> {
+    let mut toks = toks_of(an.analyze(text), false);
+    if toks.is_empty() {
+        return Ok(Source::Nothing);
+    }
+    if toks.len() == 1 {
+        return Ok(Source::Term(toks.remove(0).term));
+    }
+    if toks.iter().any(|t| t.len > 1) {
+        let g = Graph::new(toks);
+        let mut clauses = Vec::new();
+        for (from, to) in g.parts()? {
+            let strings = g.strings(from, to)?;
+            if g.has_side_path(from) {
+                let ways = strings.into_iter().map(|s| combine(row(s), 0, true));
+                clauses.push(or(ways.collect::<EsResult<_>>()?));
+            } else {
+                // (only the first of the words that stand at one position, as in Elasticsearch)
+                clauses.extend(strings.into_iter().next().map(row).unwrap_or_default());
+            }
+        }
+        return combine(clauses, slop, in_order);
+    }
+    if toks.iter().skip(1).all(|t| t.incr > 0) {
+        return combine(row(toks), slop, in_order);
+    }
+    let mut groups: Vec<(u32, Vec<Source>)> = Vec::new();
+    for t in toks {
+        if t.incr > 0 || groups.is_empty() {
+            groups.push((t.incr.saturating_sub(1), Vec::new()));
+        }
+        if let Some((_, g)) = groups.last_mut() {
+            g.push(Source::Term(t.term));
+        }
+    }
+    let parts = groups.into_iter().map(|(gap, g)| after_gap(or(g), gap)).collect();
+    combine(parts, slop, in_order)
+}
+
+/// The source of a parsed rule.
+fn of_rule(q: &SpanQ, ctx: &ShardCtx<'_>, f: &crate::mapping::FieldDef) -> EsResult<Source> {
+    let all = |v: &[SpanQ]| -> EsResult<Vec<Source>> { v.iter().map(|c| of_rule(c, ctx, f)).collect() };
+    Ok(match q {
+        SpanQ::Multi { matcher } => Source::Multi(matcher.clone()),
+        SpanQ::Text {
+            text,
+            analyzer,
+            slop,
+            in_order,
+        } => {
+            let an = ctx.search_analyzer(f, analyzer.as_deref())?;
+            of_text(&an, text, *slop, *in_order)?
+        }
+        SpanQ::Near {
+            clauses,
+            slop,
+            in_order,
+        } => combine(all(clauses)?, *slop, *in_order)?,
+        SpanQ::Or(clauses) => or(all(clauses)?),
+        SpanQ::Filter { a, b, rel, negate } => relate(of_rule(a, ctx, f)?, of_rule(b, ctx, f)?, *rel, *negate)?,
+        _ => return Err(EsError::illegal("not a rule of an [intervals] query")),
+    })
+}
+
+fn relate(a: Source, b: Source, rel: Rel, negate: bool) -> EsResult<Source> {
+    let pair = |a: &Source, b: &Source, rel: Rel| Source::Related {
+        a: Box::new(a.clone()),
+        b: Box::new(b.clone()),
+        rel,
+        negate,
+    };
+    let bigger = |b: Source| -> EsResult<Source> {
+        Ok(or(alternatives(&b)?
+            .iter()
+            .map(|b| pair(&a, b, Rel::ContainedBy))
+            .collect()))
+    };
+    Ok(match rel {
+        Rel::Containing => or(alternatives(&a)?.iter().map(|a| pair(a, &b, rel)).collect()),
+        Rel::ContainedBy => bigger(b)?,
+        Rel::Overlapping => pair(&a, &b, rel),
+        Rel::Before => bigger(Source::Extended(Box::new(Source::Beside(Box::new(b), true)), END, 0))?,
+        Rel::After => bigger(Source::Extended(Box::new(Source::Beside(Box::new(b), false)), 0, END))?,
+    })
+}
+
+impl Source {
+    /// Lucene's `pullUpDisjunctions`: the sources this one is the alternative of.
+    fn split(&self) -> EsResult<Vec<Source>> {
+        Ok(match self {
+            Source::Nothing => Vec::new(),
+            Source::Or(parts) => parts.clone(),
+            Source::Ordered(parts) => pull_up(parts, Source::Ordered)?,
+            Source::Unordered(parts) => pull_up(parts, Source::Unordered)?,
+            Source::Extended(s, before, after) => {
+                let parts = s.split()?;
+                if parts.len() == 1 {
+                    return Ok(vec![self.clone()]);
+                }
+                parts
+                    .into_iter()
+                    .map(|s| Source::Extended(Box::new(s), *before, *after))
+                    .collect()
+            }
+            Source::Related {
+                a,
+                b,
+                rel,
+                negate: false,
+            } => {
+                let pair = |a: Source, b: Source| Source::Related {
+                    a: Box::new(a),
+                    b: Box::new(b),
+                    rel: *rel,
+                    negate: false,
+                };
+                match rel {
+                    Rel::Containing => alternatives(a)?.into_iter().map(|a| pair(a, (**b).clone())).collect(),
+                    Rel::Overlapping => {
+                        let (left, right) = (alternatives(a)?, alternatives(b)?);
+                        right
+                            .iter()
+                            .flat_map(|b| left.iter().map(|a| pair(a.clone(), b.clone())))
+                            .collect()
+                    }
+                    _ => alternatives(b)?.into_iter().map(|b| pair((**a).clone(), b)).collect(),
+                }
+            }
+            _ => vec![self.clone()],
+        })
+    }
+
+    /// The positions an interval spans at least, as scores count them.
+    fn min_extent(&self) -> i64 {
+        match self {
+            Source::Nothing => 0,
+            Source::Term(_) | Source::Multi(_) | Source::Beside(..) => 1,
+            Source::Or(parts) => parts.iter().map(Source::min_extent).min().unwrap_or(END),
+            Source::Block(parts) | Source::Ordered(parts) | Source::Unordered(parts) => {
+                parts.iter().map(Source::min_extent).sum()
+            }
+            Source::Repeated(s, _) | Source::MaxGaps(s, _) | Source::Related { a: s, .. } => s.min_extent(),
+            Source::Extended(s, before, after) => (before + s.min_extent() + after).min(END),
+        }
+    }
+
+    fn bind<'a>(&self, tf: &'a TextField) -> EsResult<Node<'a>> {
+        let all = |v: &[Source]| -> EsResult<Vec<Node<'a>>> { v.iter().map(|s| s.bind(tf)).collect() };
+        // (a part that is nowhere in the segment leaves nothing)
+        let every = |v: &[Source], of: fn(Vec<Node<'a>>) -> Node<'a>| -> EsResult<Node<'a>> {
+            let parts = all(v)?;
+            Ok(if parts.iter().any(|p| matches!(p, Node::Empty)) {
+                Node::Empty
+            } else {
+                of(parts)
+            })
+        };
+        let one = |s: &Source, of: &dyn Fn(Box<Node<'a>>) -> Node<'a>| -> EsResult<Node<'a>> {
+            Ok(match s.bind(tf)? {
+                Node::Empty => Node::Empty,
+                n => of(Box::new(n)),
+            })
+        };
+        Ok(match self {
+            Source::Nothing => Node::Empty,
+            Source::Term(t) => tf.term(t).map_or(Node::Empty, Node::Term),
+            Source::Multi(m) => {
+                let mut lists = Vec::new();
+                for i in tf.terms()?.matching(m) {
+                    limits::check_clauses(lists.len() + 1)?;
+                    lists.push(Node::Term(tf.try_posting(i as usize)?));
+                }
+                Node::Or(lists)
+            }
+            Source::Or(v) => Node::Or(all(v)?),
+            Source::Block(v) => every(v, Node::Block)?,
+            Source::Ordered(v) => every(v, Node::Ordered)?,
+            Source::Unordered(v) => every(v, Node::Unordered)?,
+            Source::Repeated(s, n) => one(s, &|s| Node::Repeated(s, *n))?,
+            Source::MaxGaps(s, n) => one(s, &|s| Node::MaxGaps(s, *n))?,
+            Source::Extended(s, b, a) => one(s, &|s| Node::Extended(s, *b, *a))?,
+            Source::Beside(s, before) => one(s, &|s| Node::Beside(s, *before))?,
+            Source::Related { a, b, rel, negate } => match (a.bind(tf)?, b.bind(tf)?) {
+                (Node::Empty, _) => Node::Empty,
+                (a, Node::Empty) if *negate => a,
+                (_, Node::Empty) => Node::Empty,
+                (a, b) => Node::Related {
+                    a: Box::new(a),
+                    b: Box::new(b),
+                    rel: *rel,
+                    negate: *negate,
+                },
+            },
+        })
+    }
+}
+
+/// An interval: positions `start..=end`, the positions inside that no part covers, and those the parts cover.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Interval {
+    start: i64,
+    end: i64,
+    gaps: i64,
+    width: i64,
+}
+
+impl Interval {
+    /// Only a repeated source tells what it covers; the sources around it count the whole interval.
+    fn whole(self) -> Interval {
+        Interval::new(self.start, self.end, self.gaps)
+    }
+    fn new(start: i64, end: i64, gaps: i64) -> Interval {
+        Interval {
+            start,
+            end,
+            gaps,
+            width: end - start + 1,
+        }
+    }
+}
+
+/// A list of intervals read like a Lucene iterator: before the first one its ends are -1, after the last `END`.
+struct Cursor {
+    list: Vec<Interval>,
+    /// one more than the index of the current interval
+    at: usize,
+}
+
+impl Cursor {
+    fn new(list: Vec<Interval>) -> Cursor {
+        Cursor { list, at: 0 }
+    }
+    fn current(&self) -> Interval {
+        match self.at {
+            0 => Interval::new(-1, -1, 0),
+            i => self.list.get(i - 1).copied().unwrap_or(Interval::new(END, END, 0)),
+        }
+    }
+    fn start(&self) -> i64 {
+        self.current().start
+    }
+    fn end(&self) -> i64 {
+        self.current().end
+    }
+    /// Moves on; the start of the next interval.
+    fn next(&mut self) -> i64 {
+        if self.at <= self.list.len() {
+            self.at += 1;
+        }
+        self.start()
+    }
+}
+
+/// A source bound to the postings of one segment.
+enum Node<'a> {
+    Empty,
+    Term(&'a Postings),
+    Or(Vec<Node<'a>>),
+    Block(Vec<Node<'a>>),
+    Ordered(Vec<Node<'a>>),
+    Unordered(Vec<Node<'a>>),
+    Repeated(Box<Node<'a>>, usize),
+    MaxGaps(Box<Node<'a>>, i64),
+    Extended(Box<Node<'a>>, i64, i64),
+    Beside(Box<Node<'a>>, bool),
+    Related {
+        a: Box<Node<'a>>,
+        b: Box<Node<'a>>,
+        rel: Rel,
+        negate: bool,
+    },
+}
+
+impl Node<'_> {
+    /// Documents that can have an interval.
+    fn candidates(&self) -> RoaringBitmap {
+        match self {
+            Node::Empty => RoaringBitmap::new(),
+            Node::Term(p) => postings_docs(p),
+            Node::Or(v) => v.iter().fold(RoaringBitmap::new(), |all, n| all | n.candidates()),
+            Node::Block(v) | Node::Ordered(v) | Node::Unordered(v) => {
+                let mut it = v.iter().map(Node::candidates);
+                let first = it.next().unwrap_or_default();
+                it.fold(first, |all, n| all & n)
+            }
+            Node::Repeated(s, _) | Node::MaxGaps(s, _) | Node::Extended(s, ..) | Node::Beside(s, _) => s.candidates(),
+            Node::Related { a, negate: true, .. } => a.candidates(),
+            Node::Related { a, b, .. } => a.candidates() & b.candidates(),
+        }
+    }
+
+    fn intervals(&self, doc: u32) -> Vec<Interval> {
+        let cursors = |v: &[Node]| -> Vec<Cursor> { v.iter().map(|n| Cursor::new(n.intervals(doc))).collect() };
+        match self {
+            Node::Empty => Vec::new(),
+            Node::Term(p) => match p.docs.binary_search(&doc) {
+                Ok(i) => p.positions[p.pos_start[i] as usize..p.pos_start[i + 1] as usize]
+                    .iter()
+                    .map(|&p| Interval::new(p as i64, p as i64, 0))
+                    .collect(),
+                Err(_) => Vec::new(),
+            },
+            Node::Or(v) => any_of(cursors(v)),
+            Node::Block(v) => adjacent(cursors(v)),
+            Node::Ordered(v) => in_order(cursors(v)),
+            Node::Unordered(v) => in_any_order(cursors(v)),
+            Node::Repeated(s, n) => s
+                .intervals(doc)
+                .windows(*n)
+                .map(|w| {
+                    let mut i = Interval::new(w[0].start, w[*n - 1].end, 0);
+                    let covered = w.iter().map(|i| i.end - i.start + 1).sum();
+                    i.gaps = i.width - covered;
+                    i.width = covered;
+                    i
+                })
+                .collect(),
+            Node::MaxGaps(s, n) => {
+                let mut v = s.intervals(doc);
+                v.retain(|i| i.gaps <= *n);
+                v.into_iter().map(Interval::whole).collect()
+            }
+            Node::Extended(s, before, after) => s
+                .intervals(doc)
+                .into_iter()
+                .map(|i| Interval::new((i.start - before).max(0), (i.end + after).min(END - 1), i.gaps))
+                .collect(),
+            Node::Beside(s, before) => s
+                .intervals(doc)
+                .into_iter()
+                .map(|i| {
+                    let at = if *before { (i.start - 1).max(0) } else { i.end + 1 };
+                    Interval::new(at, at, 0)
+                })
+                .collect(),
+            Node::Related { a, b, rel, negate } => related(
+                Cursor::new(a.intervals(doc)),
+                Cursor::new(b.intervals(doc)),
+                *rel,
+                *negate,
+            ),
+        }
+    }
+}
+
+/// The intervals of any of the sources that hold no other one.
+fn any_of(mut v: Vec<Cursor>) -> Vec<Interval> {
+    v.retain_mut(|c| c.next() != END);
+    let mut out = Vec::new();
+    // the interval that ends first, the shortest of those
+    while let Some(c) = v
+        .iter()
+        .map(Cursor::current)
+        .min_by_key(|i| (i.end, std::cmp::Reverse(i.start)))
+    {
+        out.push(c.whole());
+        // every source moves behind the intervals that hold this one
+        for s in &mut v {
+            loop {
+                let i = s.current();
+                if i.start == END || c.start < i.start || c.end > i.end {
+                    break;
+                }
+                s.next();
+            }
+        }
+        v.retain(|c| c.start() != END);
+    }
+    out
+}
+
+fn adjacent(mut v: Vec<Cursor>) -> Vec<Interval> {
+    let mut out = Vec::new();
+    'next: while v[0].next() != END {
+        let mut i = 1;
+        while i < v.len() {
+            let before = v[i - 1].end();
+            while v[i].start() <= before {
+                if v[i].next() == END {
+                    return out;
+                }
+            }
+            if v[i].start() != before + 1 {
+                continue 'next;
+            }
+            i += 1;
+        }
+        out.push(Interval::new(v[0].start(), v[v.len() - 1].end(), 0));
+    }
+    out
+}
+
+fn in_order(mut v: Vec<Cursor>) -> Vec<Interval> {
+    let n = v.len();
+    let mut out = Vec::new();
+    v[0].next();
+    let mut i = 1;
+    // one interval per turn
+    loop {
+        let (mut found, mut limit, mut minimizing) = (None, END, false);
+        'shrink: loop {
+            let mut before = v[i - 1].end();
+            loop {
+                if before >= limit {
+                    break 'shrink;
+                }
+                if i == n || (minimizing && v[i].start() > before) {
+                    break;
+                }
+                loop {
+                    if v[i].end() >= limit {
+                        break 'shrink;
+                    }
+                    let next = v[i].next();
+                    if next == END {
+                        break 'shrink;
+                    }
+                    if next > before {
+                        break;
+                    }
+                }
+                before = v[i].end();
+                i += 1;
+            }
+            let (start, end) = (v[0].start(), v[n - 1].end());
+            if start == END {
+                found = None;
+                break;
+            }
+            let covered: i64 = v.iter().map(|c| c.current().width).sum();
+            found = Some(Interval::new(start, end, end - start + 1 - covered));
+            i = 1;
+            if v[0].next() == END {
+                break;
+            }
+            limit = v[n - 1].start();
+            minimizing = true;
+        }
+        match found {
+            Some(i) => out.push(i),
+            None => return out,
+        }
+    }
+}
+
+fn in_any_order(mut v: Vec<Cursor>) -> Vec<Interval> {
+    let n = v.len();
+    let mut out = Vec::new();
+    if v.iter_mut().any(|c| c.next() == END) {
+        return out;
+    }
+    let mut live = n;
+    let mut last = v.iter().map(Cursor::end).max().unwrap_or(END);
+    let first = |v: &[Cursor]| {
+        (0..v.len())
+            .min_by_key(|&i| (v[i].start(), std::cmp::Reverse(v[i].end())))
+            .unwrap_or(0)
+    };
+    let mut start = -1;
+    loop {
+        while live == n {
+            let top = first(&v);
+            if v[top].start() != start {
+                break;
+            }
+            if v[top].next() == END {
+                live -= 1;
+            } else {
+                last = last.max(v[top].end());
+            }
+        }
+        if live < n {
+            return out;
+        }
+        loop {
+            let top = first(&v);
+            let end = last;
+            start = v[top].start();
+            let covered: i64 = v.iter().map(|c| c.current().width).sum();
+            let found = Interval::new(start, end, end - start + 1 - covered);
+            if v[top].end() == end {
+                out.push(found);
+                break;
+            }
+            if v[top].next() == END {
+                live -= 1;
+            } else {
+                last = last.max(v[top].end());
+            }
+            if live < n || end != last {
+                out.push(found);
+                break;
+            }
+        }
+    }
+}
+
+fn related(mut a: Cursor, mut b: Cursor, rel: Rel, negate: bool) -> Vec<Interval> {
+    let mut out = Vec::new();
+    if !negate && b.next() == END {
+        return out;
+    }
+    // whether `b` still has an interval
+    let mut more = !negate || !b.list.is_empty();
+    while a.next() != END {
+        let i = a.current().whole();
+        if !more {
+            out.push(i);
+            continue;
+        }
+        // `b` moves on while it stands before the place where it could relate to this interval
+        let behind = |b: &Cursor| match rel {
+            Rel::Containing => b.start() < i.start && b.end() < i.end,
+            Rel::Overlapping => b.end() < i.start,
+            _ => b.end() < i.end,
+        };
+        while behind(&b) {
+            if b.next() == END {
+                more = false;
+                break;
+            }
+        }
+        if !more {
+            if !negate {
+                return out;
+            }
+            out.push(i);
+            continue;
+        }
+        let keep = match (rel, negate) {
+            (Rel::Containing, false) => i.start <= b.start() && i.end >= b.end(),
+            (Rel::Containing, true) | (Rel::Overlapping, true) => b.start() > i.end,
+            (Rel::Overlapping, false) => b.start() <= i.end,
+            (_, false) => b.start() <= i.start,
+            (_, true) => i.start < b.start(),
+        };
+        if keep {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// An `intervals` rule bound to a segment: its documents, and the score of each.
+pub fn eval(
+    q: &SpanQ,
+    ctx: &ShardCtx<'_>,
+    f: &crate::mapping::FieldDef,
+    tf: &TextField,
+    deletes: Option<&RoaringBitmap>,
+    mut found: impl FnMut(u32, f32),
+) -> EsResult<()> {
+    let source = of_rule(q, ctx, f)?;
+    let node = source.bind(tf)?;
+    let least = source.min_extent();
+    let mut candidates = node.candidates();
+    if let Some(d) = deletes {
+        candidates -= d;
+    }
+    for doc in candidates {
+        let list = node.intervals(doc);
+        if list.is_empty() {
+            continue;
+        }
+        // a saturation of the number of intervals, longer ones counting less
+        let mut freq = 0f32;
+        for i in &list {
+            freq = (freq as f64 + 1.0 / (i.end - i.start + 1 - least + 1).max(1) as f64) as f32;
+        }
+        found(doc, 1.0 - 1.0 / (1.0 + freq));
+    }
+    Ok(())
+}

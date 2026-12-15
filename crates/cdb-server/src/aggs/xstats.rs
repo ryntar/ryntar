@@ -3,6 +3,7 @@
 use super::*;
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // one per aggregation of a request: boxing buys nothing
 pub enum SDef {
     Str {
         field: String,
@@ -88,7 +89,10 @@ fn doc_fields(src: &str) -> Vec<String> {
                 }
             }
         } else if let Some(r) = rest.strip_prefix('.') {
-            let name: String = r.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
+            let name: String = r
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                .collect();
             let mut acc = String::new();
             for part in name.split('.').filter(|p| !p.is_empty()) {
                 if !acc.is_empty() {
@@ -195,7 +199,9 @@ impl Unit {
 pub enum SSt {
     Str(StrSt),
     Matrix(Running),
-    Rate { sum: Kahan },
+    Rate {
+        sum: Kahan,
+    },
     /// `scripted_metric`: the shard's state while it is collected, then the shards' combined results
     Scripted {
         state: J,
@@ -350,11 +356,13 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
             })
         }
         "scripted_metric" => {
-            ext::known_fields(
-                kind,
-                v,
-                &["init_script", "map_script", "combine_script", "reduce_script", "params"],
-            )?;
+            const KNOWN: [&str; 5] = ["init_script", "map_script", "combine_script", "reduce_script", "params"];
+            if let Some(k) = v
+                .as_object()
+                .and_then(|o| o.keys().find(|k| !KNOWN.contains(&k.as_str())))
+            {
+                return Err(EsError::x_content(format!("[{{pos}}] [{kind}] unknown field [{k}]")).at_key(k));
+            }
             no_subs()?;
             let script = |key: &str, java: &str| -> EsResult<J> {
                 match v.get(key) {
@@ -369,9 +377,20 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 Some(x) if !x.is_null() => Some(script("init_script", "initScript")?),
                 _ => None,
             };
+            // (`map_script` is an argument of the constructing parser; the other two are checked when the
+            // shard builds the aggregation: `check_scripted`)
+            if v.get("map_script").is_none_or(|x| x.is_null()) {
+                return Err(EsError::request("Required [map_script]"));
+            }
             let map = script("map_script", "mapScript")?;
-            let combine = script("combine_script", "combineScript")?;
-            let reduce = script("reduce_script", "reduceScript")?;
+            let optional = |key: &str, java: &str| -> EsResult<J> {
+                match v.get(key) {
+                    Some(x) if !x.is_null() => script(key, java),
+                    _ => Ok(J::Null),
+                }
+            };
+            let combine = optional("combine_script", "combineScript")?;
+            let reduce = optional("reduce_script", "reduceScript")?;
             let params = match v.get("params") {
                 None | Some(J::Null) => J::Object(Map::new()),
                 Some(p @ J::Object(_)) => p.clone(),
@@ -392,6 +411,36 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
         }
         _ => return Ok(None),
     }))
+}
+
+/// What `ScriptedMetricAggregationBuilder.doBuild` and `ScriptedMetricAggregatorFactory` refuse when a shard
+/// builds a `scripted_metric`: a missing combine or reduce script, then a parameter of the aggregation that a
+/// script names too (the reduce script is checked first, then the map, combine and init scripts, as
+/// Elasticsearch merges their parameters).
+pub(super) fn check_scripted(x: &SDef, name: &str) -> EsResult<()> {
+    let SDef::Scripted(def) = x else { return Ok(()) };
+    for (s, key) in [(&def.combine, "combine_script"), (&def.reduce, "reduce_script")] {
+        if s.is_null() {
+            return Err(EsError::illegal(format!("[{key}] must not be null: [{name}]")));
+        }
+    }
+    let Some(agg) = def.params.as_object() else {
+        return Ok(());
+    };
+    for s in [Some(&def.reduce), Some(&def.map), Some(&def.combine), def.init.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let Some(own) = s.get("params").and_then(|p| p.as_object()) else {
+            continue;
+        };
+        if let Some(k) = agg.keys().find(|k| own.contains_key(*k)) {
+            return Err(EsError::illegal(format!(
+                "Parameter name \"{k}\" used in both aggregation and script parameters"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl SDef {
@@ -456,7 +505,18 @@ fn script_init(def: &ScriptDef, state: &mut J, init: &mut bool) -> EsResult<()> 
 
 /// `scripted_metric` at the end of a shard: the combine script's result is what the shard sends.
 pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
-    let (SDef::Scripted(def), SSt::Scripted { state, init, parts, error }) = (x, s) else { return };
+    let (
+        SDef::Scripted(def),
+        SSt::Scripted {
+            state,
+            init,
+            parts,
+            error,
+        },
+    ) = (x, s)
+    else {
+        return;
+    };
     if error.is_some() || !parts.is_empty() {
         return;
     }
@@ -473,7 +533,9 @@ pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
 
 /// `scripted_metric`: the reduce script over the shards' results, as `{"value": ...}`.
 pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
-    let (SDef::Scripted(def), SSt::Scripted { parts, error, .. }) = (x, s) else { return Ok(J::Null) };
+    let (SDef::Scripted(def), SSt::Scripted { parts, error, .. }) = (x, s) else {
+        return Ok(J::Null);
+    };
     if let Some(e) = error {
         return Err(EsError::new(400, "script_exception", e));
     }
@@ -589,7 +651,14 @@ fn numbers(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<f64
 type Col = (Arc<Dv>, Option<Arc<crate::index::MultiCol>>);
 
 /// One row.
-pub(super) fn collect(x: &SDef, s: &mut SSt, cols: &[Option<Col>], bools: &[bool], row: u32, score: f32) -> EsResult<()> {
+pub(super) fn collect(
+    x: &SDef,
+    s: &mut SSt,
+    cols: &[Option<Col>],
+    bools: &[bool],
+    row: u32,
+    score: f32,
+) -> EsResult<()> {
     if let (SDef::Scripted(def), SSt::Scripted { state, init, error, .. }) = (x, &mut *s) {
         use crate::painless::V;
         if error.is_some() {
@@ -922,8 +991,12 @@ pub(super) fn merge(into: &mut SSt, from: SSt) {
             a.add(b.value);
         }
         (
-            SSt::Scripted { parts: a, error: ea, .. },
-            SSt::Scripted { parts: b, error: eb, .. },
+            SSt::Scripted {
+                parts: a, error: ea, ..
+            },
+            SSt::Scripted {
+                parts: b, error: eb, ..
+            },
         ) => {
             a.extend(b);
             if ea.is_none() {
@@ -950,7 +1023,7 @@ fn java_hash_order(hashes: &[i32]) -> Vec<usize> {
 }
 
 /// `String.hashCode`.
-fn java_string_hash(s: &str) -> i32 {
+pub(super) fn java_string_hash(s: &str) -> i32 {
     s.encode_utf16()
         .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32))
 }

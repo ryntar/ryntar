@@ -51,7 +51,10 @@ pub fn spawn(
             state: State::Running,
         },
     );
+    // the task has the permissions of who started it
+    let caller = crate::scope::current();
     let run = move || {
+        let _scope = crate::scope::enter(caller);
         // a panic of the operation must not leave the task running forever
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
             .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the operation panicked")))
@@ -79,6 +82,18 @@ pub fn spawn(
         ));
     }
     Ok(format!("{}:{id}", crate::obs::node_id()))
+}
+
+/// Tasks still running.
+pub fn running() -> usize {
+    lock().map_or(0, |t| t.values().filter(|t| matches!(t.state, State::Running)).count())
+}
+
+/// Forgets the finished tasks (a server ends in a process that may start another).
+pub fn clear() {
+    if let Ok(mut t) = lock() {
+        t.retain(|_, t| matches!(t.state, State::Running));
+    }
 }
 
 fn describe(id: u64, t: &Task) -> J {

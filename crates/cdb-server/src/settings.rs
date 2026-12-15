@@ -1,0 +1,507 @@
+//! The settings of a server: a struct for embedding programs, and its values from the command line and the
+//! environment for `ryntar-server`.
+use crate::auth::{self, Credential, Role};
+use crate::http::Limits;
+use cdb_common::config::{parse_cli, parse_size};
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Why a server could not be configured, started or shut down.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// A setting is wrong.
+    Config(String),
+    /// A route cannot be registered: its pattern is malformed or its path belongs to the Elasticsearch API.
+    Route(String),
+    /// The data could not be opened or the node not started.
+    Start(String),
+    /// The address could not be listened on.
+    Listen(String),
+    /// A server runs in this process already, or one that cannot be followed by another has run.
+    AlreadyRunning(String),
+    /// The shutdown is not clean: data was not written out, or work was still running at the end of the timeout.
+    Shutdown(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Config(m)
+            | Error::Route(m)
+            | Error::Start(m)
+            | Error::Listen(m)
+            | Error::AlreadyRunning(m)
+            | Error::Shutdown(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The PEM files of TLS. They are read again within ten seconds after a change; files that cannot be used then are
+/// reported in the log and the old ones stay in use.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TlsConfig {
+    /// The certificate of the server, followed by the intermediate ones.
+    pub cert: PathBuf,
+    /// Its private key, without a passphrase.
+    pub key: PathBuf,
+    /// If set, clients must present a certificate signed by one of these authorities (in a cluster the other nodes
+    /// too: they present their `cert`). It opens the connection; who the client is, [`Config::credentials`] decide.
+    pub client_ca: Option<PathBuf>,
+    /// In cluster mode: the authorities that sign the certificates of the nodes. A node connects to others only if
+    /// their certificates name the host of their address.
+    pub ca: Option<PathBuf>,
+}
+
+/// The settings of a server. The defaults are those of `ryntar-server` started without flags and variables.
+#[derive(Clone)]
+pub struct Config {
+    /// Address to listen on, `host:port`; port 0 takes a free one ([`crate::Server::addr`] tells which).
+    /// Default `127.0.0.1:9200`.
+    pub http_addr: String,
+    /// TLS on `http_addr`, for clients and for the other nodes of a cluster. Default: none, plain HTTP.
+    pub tls: Option<TlsConfig>,
+    /// Data directory. Default `./data`.
+    pub data_dir: PathBuf,
+    /// Memory limit in bytes for caches, searches and indexing buffers. Default: 75% of the memory of the machine
+    /// or the container; a program with memory needs of its own should set it.
+    pub memory_limit: Option<usize>,
+    /// Returns memory that is free, but kept by the allocator of the program, to the system (`mi_collect(true)` of
+    /// mimalloc, `malloc_trim(0)` of glibc). Called from a thread of the server, up to 100 times a second, while the
+    /// process is close to the memory of the machine or the container. Default: none.
+    pub release_memory: Option<fn()>,
+    /// Block cache in bytes; at most 15% of the memory limit is used. Default: 40% of the memory limit.
+    pub block_cache_size: Option<usize>,
+    /// Memory for what running searches hold, in bytes. Default: 40% of the memory limit.
+    pub query_memory: Option<usize>,
+    /// Memory for indexing, in bytes. Default: 30% of the memory limit.
+    pub ingest_memory: Option<usize>,
+    /// Threads of the search pool; 0 (default): one per core.
+    pub threads: usize,
+    /// Limits of the HTTP layer.
+    pub http: Limits,
+    pub cluster_name: String,
+    pub node_name: String,
+    /// Clients that may use the server. Empty (default): authentication is off and every request is allowed.
+    pub credentials: Vec<Credential>,
+    /// Secret shared by the nodes of a cluster, at least 16 characters; required in cluster mode.
+    pub cluster_secret: Option<String>,
+    /// Directories under which snapshot repositories of the type `fs` may live. Default: none.
+    pub path_repo: Vec<String>,
+    /// Storage endpoints besides Google's that snapshot repositories may name. Default: none.
+    pub gcs_endpoints: Vec<String>,
+    /// Endpoints of S3-compatible services that snapshot repositories of the type `s3` may name, besides those of
+    /// Amazon. Default: none. (Credentials come from the environment: `RYNTAR_S3_CLIENT_*`.)
+    pub s3_endpoints: Vec<String>,
+    /// Directory of the word lists, synonyms and user dictionaries analysis settings name (`config/` of
+    /// Elasticsearch): a path in the settings cannot lead out of it. Default: none, such settings are refused.
+    pub path_conf: Option<PathBuf>,
+    /// Requests that take at least this many milliseconds are written to the slow log (JSON lines on stderr).
+    /// Default: off.
+    pub slowlog_ms: Option<u64>,
+    /// OTLP/HTTP endpoint for traces, e.g. `http://collector:4318/v1/traces`. Default: none.
+    pub otlp_endpoint: Option<String>,
+    /// Fraction of requests traced, 0 to 1. Default 0.
+    pub trace_sample: f64,
+    /// Service name in the traces.
+    pub service_name: String,
+    /// How long a shutdown waits for running work (in a cluster: for the shards to move to other nodes).
+    /// Default 120 s.
+    pub drain_timeout: Duration,
+    /// Cluster mode. Default: a single node.
+    pub cluster: Option<ClusterConfig>,
+}
+
+/// (The cluster secret and the secrets of the credentials stay out of debug output.)
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("http_addr", &self.http_addr)
+            .field("tls", &self.tls)
+            .field("data_dir", &self.data_dir)
+            .field("memory_limit", &self.memory_limit)
+            .field("http", &self.http)
+            .field("credentials", &self.credentials)
+            .field("cluster", &self.cluster)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            http_addr: "127.0.0.1:9200".into(),
+            tls: None,
+            data_dir: "./data".into(),
+            memory_limit: None,
+            release_memory: None,
+            block_cache_size: None,
+            query_memory: None,
+            ingest_memory: None,
+            threads: 0,
+            http: Limits::default(),
+            cluster_name: "ryntar".into(),
+            node_name: "ryntar-0".into(),
+            credentials: Vec::new(),
+            cluster_secret: None,
+            path_repo: Vec::new(),
+            gcs_endpoints: Vec::new(),
+            s3_endpoints: Vec::new(),
+            path_conf: None,
+            slowlog_ms: None,
+            otlp_endpoint: None,
+            trace_sample: 0.0,
+            service_name: "ryntar".into(),
+            drain_timeout: Duration::from_secs(120),
+            cluster: None,
+        }
+    }
+}
+
+/// A node of a cluster.
+#[derive(Clone, Debug)]
+pub struct ClusterConfig {
+    /// The master-eligible nodes: (node id, `host:port`).
+    pub masters: Vec<(String, String)>,
+    /// Default: the variable `HOSTNAME`, or `node-0`.
+    pub node_id: String,
+    /// Address other nodes reach this one at. Default: `HOSTNAME` with the port of `http_addr`.
+    pub advertise: Option<String>,
+    pub zone: String,
+    /// Comma-separated: `master`, `data`, `coordinator`.
+    pub roles: String,
+    /// Object store of the cluster. Default: `objects` in the data directory.
+    pub store: Option<String>,
+    /// Acknowledged writes are journaled in the object store.
+    pub wal: bool,
+}
+
+/// The host name a node takes its default id and address from.
+pub(crate) fn hostname() -> String {
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "node-0".into())
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        ClusterConfig {
+            masters: Vec::new(),
+            node_id: hostname(),
+            advertise: None,
+            zone: "default".into(),
+            roles: "master,data,coordinator".into(),
+            store: None,
+            wal: true,
+        }
+    }
+}
+
+fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
+    let mut i = 0;
+    while i < rest.len() {
+        if let Some(v) = rest[i].strip_prefix(&format!("--{name}=")) {
+            return v.to_string();
+        }
+        if rest[i] == format!("--{name}") {
+            if let Some(v) = rest.get(i + 1) {
+                return v.clone();
+            }
+        }
+        i += 1;
+    }
+    std::env::var(env).unwrap_or_else(|_| default.to_string())
+}
+
+/// Reads a secret from `--<name>-file` / `<ENV>_FILE` (preferred: a mounted secret) or from `<ENV>`.
+/// Secrets are deliberately not accepted as plain command-line values: those are visible in the process list.
+fn secret(rest: &[String], name: &str, env: &str) -> Result<Option<String>, String> {
+    let file = flag(rest, &format!("{name}-file"), &format!("{env}_FILE"), "");
+    let value = if file.is_empty() {
+        std::env::var(env).unwrap_or_default()
+    } else {
+        std::fs::read_to_string(&file).map_err(|e| format!("{name} file {file}: {e}"))?
+    };
+    let value = value.trim().to_string();
+    Ok((!value.is_empty()).then_some(value))
+}
+
+pub(crate) fn check_cluster_secret(secret: Option<&str>, cluster: bool) -> Result<(), Error> {
+    match secret {
+        Some(s) if s.len() < auth::MIN_CLUSTER_SECRET => Err(Error::Config(format!(
+            "the cluster secret must be at least {} characters",
+            auth::MIN_CLUSTER_SECRET
+        ))),
+        None if cluster => Err(Error::Config(
+            "cluster mode requires a cluster secret shared by all nodes: set RYNTAR_CLUSTER_SECRET_FILE \
+             (or --cluster-secret-file, or RYNTAR_CLUSTER_SECRET); node-to-node endpoints are \
+             authenticated with it"
+                .into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The credentials of the auth file and the password of the built-in superuser.
+fn credentials(rest: &[String]) -> Result<Vec<Credential>, String> {
+    let mut credentials = Vec::new();
+    let file = flag(rest, "auth-file", "RYNTAR_AUTH_FILE", "");
+    if !file.is_empty() {
+        let text = std::fs::read_to_string(&file).map_err(|e| format!("auth file {file}: {e}"))?;
+        credentials = auth::parse_credentials(&text).map_err(|e| format!("auth file {file}: {e}"))?;
+    }
+    // the same convention as the Elasticsearch image: a password for the built-in superuser
+    if let Some(password) = secret(rest, "password", "RYNTAR_PASSWORD")? {
+        if credentials.iter().any(|c| c.name == "elastic") {
+            return Err("user [elastic] is defined both in the auth file and by RYNTAR_PASSWORD".into());
+        }
+        credentials.push(Credential::new("elastic", password, Role::Admin));
+    }
+    Ok(credentials)
+}
+
+fn tls_config(get: &dyn Fn(&str, &str, &str) -> String) -> Result<Option<TlsConfig>, Error> {
+    let path = |name: &str, env: &str| Some(get(name, env, "")).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let (cert, key) = (path("tls-cert", "RYNTAR_TLS_CERT"), path("tls-key", "RYNTAR_TLS_KEY"));
+    let client_ca = path("tls-client-ca", "RYNTAR_TLS_CLIENT_CA");
+    let ca = path("tls-ca", "RYNTAR_TLS_CA");
+    match (cert, key) {
+        (Some(cert), Some(key)) => Ok(Some(TlsConfig {
+            cert,
+            key,
+            client_ca,
+            ca,
+        })),
+        (None, None) if client_ca.is_none() && ca.is_none() => Ok(None),
+        _ => Err(Error::Config(
+            "TLS needs both a certificate and its key: --tls-cert and --tls-key (RYNTAR_TLS_CERT, RYNTAR_TLS_KEY)"
+                .into(),
+        )),
+    }
+}
+
+fn core_config(args: &[String]) -> Result<cdb_common::config::Config, Error> {
+    let env: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    parse_cli(args)
+        .and_then(|cli| cdb_common::config::Config::load(&cli, &env))
+        .map_err(|e| Error::Config(e.to_string()))
+}
+
+/// Applies the log settings of the command line `args` (without the program name), the `RYNTAR_*` variables and
+/// the configuration file (`log_level`, `log_format`, `log_modules`) to the log of the process, written to stderr.
+/// The library never calls it.
+pub fn init_logging(args: &[String]) -> Result<(), Error> {
+    core_config(args)?.apply_logging();
+    Ok(())
+}
+
+impl Config {
+    /// The settings `ryntar-server` would take from the command line `args` (without the program name), the
+    /// `RYNTAR_*` variables and the configuration file they name. Unknown flags are ignored, as there. The log
+    /// settings are not part of them: see [`init_logging`].
+    pub fn from_args(args: &[String]) -> Result<Config, Error> {
+        let core = core_config(args)?;
+        let get = |name: &str, env: &str, default: &str| flag(args, name, env, default);
+        let num =
+            |name: &str, env: &str, default: u64| get(name, env, "").parse::<u64>().ok().unwrap_or(default) as usize;
+        let size =
+            |name: &str, env: &str, default: usize| parse_size(&get(name, env, "")).map_or(default, |v| v as usize);
+        let list = |name: &str, env: &str| -> Vec<String> {
+            get(name, env, "")
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let d = Config::default();
+        let http = Limits {
+            max_body: size("http-max-body", "RYNTAR_HTTP_MAX_BODY", d.http.max_body),
+            max_inflight: num("http-max-inflight", "RYNTAR_HTTP_MAX_INFLIGHT", 64),
+            max_queue: num("http-queue", "RYNTAR_HTTP_QUEUE", 1000),
+            queue_timeout: Duration::from_millis(
+                num("http-queue-timeout-ms", "RYNTAR_HTTP_QUEUE_TIMEOUT_MS", 30_000) as u64
+            ),
+            idle_timeout: Duration::from_secs(num("http-idle-timeout-s", "RYNTAR_HTTP_IDLE_TIMEOUT_S", 300) as u64),
+            max_connections: num("http-max-connections", "RYNTAR_HTTP_MAX_CONNECTIONS", 4096),
+            header_timeout: Duration::from_secs(num("http-header-timeout-s", "RYNTAR_HTTP_HEADER_TIMEOUT_S", 30) as u64),
+            body_timeout: Duration::from_secs(num("http-body-timeout-s", "RYNTAR_HTTP_BODY_TIMEOUT_S", 30) as u64),
+            min_body_rate: size("http-min-body-rate", "RYNTAR_HTTP_MIN_BODY_RATE", d.http.min_body_rate),
+            write_timeout: Duration::from_secs(num("http-write-timeout-s", "RYNTAR_HTTP_WRITE_TIMEOUT_S", 60) as u64),
+        };
+        let masters = get("masters", "RYNTAR_MASTERS", "");
+        let cluster_secret = secret(args, "cluster-secret", "RYNTAR_CLUSTER_SECRET").map_err(Error::Config)?;
+        check_cluster_secret(cluster_secret.as_deref(), !masters.is_empty())?;
+        let cluster = if masters.is_empty() {
+            None
+        } else {
+            let c = ClusterConfig::default();
+            let given = |name: &str, env: &str| {
+                let unset = "\0";
+                Some(get(name, env, unset)).filter(|v| v != unset)
+            };
+            Some(ClusterConfig {
+                masters: masters
+                    .split(',')
+                    .filter_map(|m| m.split_once('='))
+                    .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
+                    .collect(),
+                node_id: get("node-id", "RYNTAR_NODE_ID", &c.node_id),
+                advertise: given("advertise", "RYNTAR_ADVERTISE"),
+                zone: get("zone", "RYNTAR_ZONE", &c.zone),
+                roles: get("roles", "RYNTAR_ROLES", &c.roles),
+                store: given("store", "RYNTAR_STORE"),
+                // store (default): every acknowledged shard bulk is journaled in the object store; off: replicas only
+                wal: get("wal", "RYNTAR_WAL", "store") != "off",
+            })
+        };
+        // the standard OpenTelemetry variables are accepted too (OTEL_EXPORTER_OTLP_ENDPOINT — the base,
+        // + /v1/traces)
+        let otel_base = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|b| format!("{}/v1/traces", b.trim_end_matches('/')));
+        let otel_ratio = std::env::var("OTEL_TRACES_SAMPLER_ARG").unwrap_or_else(|_| "0".into());
+        Ok(Config {
+            http_addr: get("http-addr", "RYNTAR_HTTP_ADDR", &d.http_addr),
+            tls: tls_config(&get)?,
+            data_dir: core.data_dir,
+            memory_limit: Some(core.memory_limit),
+            release_memory: None,
+            block_cache_size: Some(core.block_cache_size),
+            query_memory: Some(core.query_memory),
+            ingest_memory: Some(core.ingest_memory),
+            threads: core.threads,
+            http,
+            cluster_name: get("cluster-name", "RYNTAR_CLUSTER_NAME", &d.cluster_name),
+            node_name: get("node-name", "RYNTAR_NODE_NAME", &d.node_name),
+            credentials: credentials(args).map_err(Error::Config)?,
+            cluster_secret,
+            path_repo: list("path-repo", "RYNTAR_PATH_REPO"),
+            gcs_endpoints: list("gcs-endpoints", "RYNTAR_GCS_ENDPOINTS"),
+            s3_endpoints: list("s3-endpoints", "RYNTAR_S3_ENDPOINTS"),
+            path_conf: Some(get("path-conf", "RYNTAR_PATH_CONF", "").trim())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from),
+            slowlog_ms: get("slowlog-ms", "RYNTAR_SLOWLOG_MS", "").parse().ok(),
+            otlp_endpoint: Some(get(
+                "otlp-endpoint",
+                "RYNTAR_OTLP_ENDPOINT",
+                &otel_base.unwrap_or_default(),
+            )),
+            trace_sample: get("trace-sample", "RYNTAR_TRACE_SAMPLE", &otel_ratio)
+                .parse()
+                .unwrap_or(0.0),
+            service_name: get("service-name", "RYNTAR_SERVICE_NAME", &d.service_name),
+            drain_timeout: Duration::from_secs(num("drain-timeout-s", "RYNTAR_DRAIN_TIMEOUT_S", 120) as u64),
+            cluster,
+        })
+    }
+}
+
+/// The memory settings in bytes: the limit, the block cache, the search and the indexing quota.
+pub(crate) struct Memory {
+    pub limit: usize,
+    pub block_cache: usize,
+    pub query: usize,
+    pub ingest: usize,
+}
+
+impl Memory {
+    pub fn of(c: &Config) -> Result<Memory, Error> {
+        let total = cdb_common::sysinfo::total_memory() as usize;
+        let limit = c.memory_limit.unwrap_or((total as f64 * 0.75) as usize);
+        if limit < 16 << 20 {
+            return Err(Error::Config(format!("memory_limit: minimum 16MB, got {limit} bytes")));
+        }
+        if limit > total {
+            return Err(Error::Config(format!(
+                "memory_limit ({limit} bytes) exceeds available memory ({total} bytes accounting for cgroup)"
+            )));
+        }
+        let part = |name: &str, v: Option<usize>, percent: usize| match v {
+            Some(v) if v > limit => Err(Error::Config(format!(
+                "{name} ({v} bytes) exceeds memory_limit ({limit} bytes)"
+            ))),
+            Some(v) => Ok(v),
+            None => Ok(limit / 100 * percent),
+        };
+        Ok(Memory {
+            limit,
+            block_cache: part("block_cache_size", c.block_cache_size, 40)?.min(limit * 15 / 100),
+            query: part("query_memory", c.query_memory, 40)?,
+            ingest: part("ingest_memory", c.ingest_memory, 30)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn command_line_without_flags_gives_the_defaults() {
+        let c = Config::from_args(&[]).unwrap();
+        let d = Config::default();
+        assert_eq!((&c.http_addr, &c.data_dir), (&d.http_addr, &d.data_dir));
+        assert_eq!(format!("{:?}", c.http), format!("{:?}", d.http));
+        assert_eq!(c.slowlog_ms, None);
+        assert_eq!(c.drain_timeout, d.drain_timeout);
+        assert!(c.cluster.is_none() && c.credentials.is_empty());
+        let (a, b) = (Memory::of(&c).unwrap(), Memory::of(&d).unwrap());
+        let near = |a: usize, b: usize| a.abs_diff(b) <= 100;
+        assert!(near(a.limit, b.limit) && near(a.block_cache, b.block_cache));
+        assert!(near(a.query, b.query) && near(a.ingest, b.ingest));
+    }
+
+    #[test]
+    fn command_line_flags() {
+        let c = Config::from_args(&args(&[
+            "--http-addr",
+            "127.0.0.1:0",
+            "--memory-limit=64MB",
+            "--http-max-body=1KB",
+            "--http-queue",
+            "7",
+            "--http-idle-timeout-s=bad",
+            "--slowlog-ms=0",
+            "--path-repo=/a, /b,",
+            "--s3-endpoints=http://minio:9000",
+            "--path-conf=/etc/ryntar",
+        ]))
+        .unwrap();
+        assert_eq!(c.http_addr, "127.0.0.1:0");
+        assert_eq!(c.memory_limit, Some(64 << 20));
+        assert_eq!((c.http.max_body, c.http.max_queue), (1024, 7));
+        assert_eq!(c.http.idle_timeout, Duration::from_secs(300));
+        assert_eq!(c.slowlog_ms, Some(0));
+        assert_eq!(c.path_repo, ["/a", "/b"]);
+        assert_eq!(c.s3_endpoints, ["http://minio:9000"]);
+        assert_eq!(c.path_conf.as_deref(), Some(std::path::Path::new("/etc/ryntar")));
+        assert!(matches!(
+            Config::from_args(&args(&["--masters", "a=h:1"])),
+            Err(Error::Config(m)) if m.starts_with("cluster mode requires")
+        ));
+        assert!(Config::from_args(&args(&["--memory-limit=1MB"])).is_err());
+        let tls = Config::from_args(&args(&["--tls-cert=/c.pem", "--tls-key", "/k.pem", "--tls-ca=/ca.pem"]))
+            .unwrap()
+            .tls;
+        assert_eq!(
+            tls,
+            Some(TlsConfig {
+                cert: "/c.pem".into(),
+                key: "/k.pem".into(),
+                client_ca: None,
+                ca: Some("/ca.pem".into()),
+            })
+        );
+        for half in ["--tls-cert=/c.pem", "--tls-key=/k.pem", "--tls-client-ca=/a.pem"] {
+            assert!(Config::from_args(&args(&[half])).is_err());
+        }
+    }
+}

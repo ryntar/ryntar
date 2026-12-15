@@ -685,7 +685,9 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             };
             let bytes = n * mult;
             if !bytes.is_finite() || bytes < 0.0 || bytes >= i64::MAX as f64 {
-                return Err(failed(format!("failed to parse setting [{s}] with value [{s}] as a size in bytes")));
+                return Err(failed(format!(
+                    "failed to parse setting [{s}] with value [{s}] as a size in bytes"
+                )));
             }
             Ok(J::from(bytes as i64))
         })?,
@@ -1243,7 +1245,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 None if ignore => return Ok(Step::Next),
                 None => return Err(failed("unable to construct flow from document")),
                 Some(bytes) => {
-                    let seed = cfg.get("seed")
+                    let seed = cfg
+                        .get("seed")
                         .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|t| t.parse().ok())))
                         .unwrap_or(0) as u16;
                     let mut data = seed.to_be_bytes().to_vec();
@@ -2209,37 +2212,64 @@ fn new_doc(index: &str, id: Option<&str>, source: J) -> J {
     J::Object(d)
 }
 
-/// The pipelines that apply to a document written to `index`: the one named in the request (or the index's
-/// `default_pipeline`), then the index's `final_pipeline`.
-fn pipelines_for(srv: &Server, requested: Option<&str>, index: &str) -> Vec<String> {
-    let setting = |key: &str| -> Option<String> {
-        let cat = srv.cat();
-        let i = cat.indices.get(index)?;
-        let s = i.settings.read().ok()?;
-        s.raw
-            .get(key)
-            .and_then(|x| x.as_str())
+/// The pipeline settings of the index a write to `name` lands in: `name` itself, the write index of an alias,
+/// the write index of a data stream, or — for an index the write will create — what its templates give it.
+fn pipeline_settings(srv: &Server, name: &str) -> (Option<String>, Option<String>) {
+    fn pick(v: Option<&J>) -> Option<String> {
+        v.and_then(|x| x.as_str())
             .filter(|p| !p.is_empty() && *p != "_none")
             .map(String::from)
+    }
+    let from_index = |i: &crate::index::Index| {
+        i.settings.read().map_or((None, None), |s| {
+            (
+                pick(s.raw.get("index.default_pipeline")),
+                pick(s.raw.get("index.final_pipeline")),
+            )
+        })
     };
+    let direct = srv.cat().write_index(name).ok().flatten();
+    let target = direct.or_else(|| {
+        let w = crate::datastream::get(srv, name).and_then(|ds| crate::datastream::indices_of(&ds).pop())?;
+        srv.cat().indices.get(&w).cloned()
+    });
+    if let Some(i) = target {
+        return from_index(&i);
+    }
+    // not there yet: the write creates it from the matching templates. An alias without a write index lands
+    // here too, as in Elasticsearch (IngestService.resolvePipelines); the write is refused afterwards.
+    let body = srv.with_templates(|t| t.apply(name, &J::Null));
+    let settings = &body["settings"];
+    (
+        pick(settings.get("index.default_pipeline")),
+        pick(settings.get("index.final_pipeline")),
+    )
+}
+
+/// The pipelines that apply to a document written to `index`: the one named in the request (or the index's
+/// `default_pipeline`), then the index's `final_pipeline`. `index` may be an alias, a data stream or an index
+/// the write is about to create.
+fn pipelines_for(srv: &Server, requested: Option<&str>, index: &str) -> Vec<String> {
+    let (default, final_) = pipeline_settings(srv, index);
     let mut out = Vec::new();
     match requested {
         Some("_none") => {}
         Some(p) => out.push(p.to_string()),
-        None => out.extend(setting("index.default_pipeline")),
+        None => out.extend(default),
     }
-    out.extend(setting("index.final_pipeline"));
+    out.extend(final_);
     out
 }
 
-/// Whether any pipeline can apply to a write request without one named in it: some index has a default or
-/// final pipeline. Lets the write paths skip ingest entirely in the common case.
+/// Whether any pipeline can apply to a write request without one named in it: some index or template has a
+/// default or final pipeline. Lets the write paths skip ingest entirely in the common case.
 pub fn any_index_pipeline(srv: &Server) -> bool {
-    srv.cat().indices.values().any(|i| {
+    let in_indices = srv.cat().indices.values().any(|i| {
         i.settings
             .read()
             .is_ok_and(|s| s.raw.get("index.default_pipeline").is_some() || s.raw.get("index.final_pipeline").is_some())
-    })
+    });
+    in_indices || srv.with_templates(|t| t.mentions_pipeline())
 }
 
 /// Runs the pipelines that apply to one document.

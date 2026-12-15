@@ -298,7 +298,11 @@ impl CircleRegion {
         // asin(sin ρ / cos φ) (with a margin)
         let rho = (meters + tol) / geo::EARTH_MEAN_RADIUS_M;
         let x = rho.sin() / lat.to_radians().cos();
-        let lon_band = if rho < 1.0 && x < 0.9 { x.asin().to_degrees() * 1.01 + 1e-6 } else { f64::INFINITY };
+        let lon_band = if rho < 1.0 && x < 0.9 {
+            x.asin().to_degrees() * 1.01 + 1e-6
+        } else {
+            f64::INFINITY
+        };
         // d ≤ x ⟺ a ≤ sin²(x / 2R) while x / 2R < π/2; the margins dwarf the rounding of sqrt and asin
         let hav = |x: f64| {
             let h = x / (2.0 * geo::EARTH_MEAN_RADIUS_M);
@@ -556,7 +560,10 @@ impl HexRegion {
         };
         let plain = verts.len() >= 3
             && verts.iter().all(|&(y, _)| y.abs() < 80.0)
-            && verts.iter().zip(verts.iter().cycle().skip(1)).all(|(a, b)| (a.1 - b.1).abs() < 90.0);
+            && verts
+                .iter()
+                .zip(verts.iter().cycle().skip(1))
+                .all(|(a, b)| (a.1 - b.1).abs() < 90.0);
         if plain {
             let mut ring: Vec<(f64, f64)> = Vec::with_capacity(verts.len() * HEX_PIECES + 1);
             let mut dev = 0.0f64;
@@ -576,7 +583,8 @@ impl HexRegion {
                 }
             }
             ring.push(ring[0]);
-            let fold = |(a, b, c, d): (f64, f64, f64, f64), &(x, y): &(f64, f64)| (a.min(y), b.max(y), c.min(x), d.max(x));
+            let fold =
+                |(a, b, c, d): (f64, f64, f64, f64), &(x, y): &(f64, f64)| (a.min(y), b.max(y), c.min(x), d.max(x));
             r.bbox = ring.iter().fold((f64::MAX, f64::MIN, f64::MAX, f64::MIN), fold);
             r.margin = dev * 4.0 + 1e-6;
             r.ring = Some(ring);
@@ -714,7 +722,12 @@ pub fn search(vx: &ValueIndex, r: &dyn Region) -> Found {
                 }
                 // children in reverse key order: the stack visits them in key order
                 for c in (0..4usize).rev() {
-                    stack.push((level + 2, prefix << 2 | c as u64, ranks[c], ranks[c + 1].saturating_sub(ranks[c])));
+                    stack.push((
+                        level + 2,
+                        prefix << 2 | c as u64,
+                        ranks[c],
+                        ranks[c + 1].saturating_sub(ranks[c]),
+                    ));
                 }
             }
         }
@@ -780,7 +793,10 @@ fn derive(
     mlat: Option<&MultiCol>,
     mlon: Option<&MultiCol>,
 ) -> EsResult<()> {
-    let (Some(la), Some(lo)) = (Col::from_reader(reader, col, rows)?, Col::from_reader(reader, col + 1, rows)?) else {
+    let (Some(la), Some(lo)) = (
+        Col::from_reader(reader, col, rows)?,
+        Col::from_reader(reader, col + 1, rows)?,
+    ) else {
         return Ok(());
     };
     let mut s = Sorter::new(storage, path);
@@ -854,7 +870,15 @@ impl SegPart for GixPart {
         }
         for col in columns(cx.defs, cx.reader) {
             let m = |c: u32| cx.multi.get(&c).map(|m| &**m);
-            derive(cx.storage, &cx.file(&ext(col)), cx.reader, cx.rows, col, m(col), m(col + 1))?;
+            derive(
+                cx.storage,
+                &cx.file(&ext(col)),
+                cx.reader,
+                cx.rows,
+                col,
+                m(col),
+                m(col + 1),
+            )?;
         }
         Ok(PartOut::default())
     }
@@ -866,7 +890,15 @@ impl SegPart for GixPart {
         let rows = cx.gather.len() as u32;
         for col in columns(cx.defs, cx.reader) {
             let m = |c: u32| cx.multi.get(&c).map(|m| &**m);
-            derive(cx.storage, &cx.file(&ext(col)), cx.reader, rows, col, m(col), m(col + 1))?;
+            derive(
+                cx.storage,
+                &cx.file(&ext(col)),
+                cx.reader,
+                rows,
+                col,
+                m(col),
+                m(col + 1),
+            )?;
         }
         Ok(PartOut::default())
     }
@@ -885,7 +917,10 @@ impl SegPart for GixPart {
             }
             let m = |c: u32| seg.multi.get(&c).map(|m| &**m);
             derive(seg.storage(), &path, &seg.reader, seg.rows, col, m(col), m(col + 1))?;
-            seg.vix_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&(col | CACHE_FLAG));
+            seg.vix_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(col | CACHE_FLAG));
         }
         Ok(())
     }
@@ -901,7 +936,11 @@ impl SegPart for GixPart {
             if !file.starts_with(&lead) {
                 continue;
             }
-            let p = if f.contains('/') { f.clone() } else { format!("{dir}/{f}") };
+            let p = if f.contains('/') {
+                f.clone()
+            } else {
+                format!("{dir}/{f}")
+            };
             let _ = seg.storage().delete(&p);
         }
     }
@@ -947,7 +986,10 @@ mod tests {
                 let prefix = if level == 0 { 0 } else { m >> (64 - level) };
                 let (c, lo, hi) = Cell::of(level, prefix);
                 assert!(lo <= k && k <= hi);
-                assert!(c.lat0 <= a && a <= c.lat1 && c.lon0 <= b && b <= c.lon1, "{level} {c:?} {a} {b}");
+                assert!(
+                    c.lat0 <= a && a <= c.lat1 && c.lon0 <= b && b <= c.lon1,
+                    "{level} {c:?} {a} {b}"
+                );
             }
         }
         // a geohash cell is a key prefix
@@ -1020,7 +1062,14 @@ mod tests {
     fn polygons_are_conservative() {
         let mut g = Rng(5);
         let shapes: Vec<Vec<Vec<Vec<(f64, f64)>>>> = vec![
-            vec![vec![vec![(-0.1, 49.0), (5.0, 48.0), (15.0, 49.0), (14.0, 60.0), (-0.1, 61.0), (-0.1, 49.0)]]],
+            vec![vec![vec![
+                (-0.1, 49.0),
+                (5.0, 48.0),
+                (15.0, 49.0),
+                (14.0, 60.0),
+                (-0.1, 61.0),
+                (-0.1, 49.0),
+            ]]],
             // with a hole
             vec![vec![
                 vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)],
@@ -1032,8 +1081,7 @@ mod tests {
         for sh in &shapes {
             let r = PolyRegion::new(sh);
             let (a, b, c, d) = geo::bbox(sh);
-            let exact =
-                |y: f64, x: f64| y >= a && y <= b && x >= c && x <= d && geo::point_in_shape(y, x, sh);
+            let exact = |y: f64, x: f64| y >= a && y <= b && x >= c && x <= d && geo::point_in_shape(y, x, sh);
             let (cy, cx) = ((a + b) / 2.0, (c + d) / 2.0);
             check_region(&r, &exact, &mut g, (cy, cx, (b - a).max(d - c) * 1.5 + 1e-6));
             // points exactly on vertices
@@ -1050,7 +1098,11 @@ mod tests {
     #[test]
     fn boxes_are_exact() {
         let mut g = Rng(3);
-        for &(top, left, bottom, right) in &[(61.0, -0.1, 48.0, 15.0), (10.0, 170.0, -10.0, -170.0), (90.0, -180.0, -90.0, 180.0)] {
+        for &(top, left, bottom, right) in &[
+            (61.0, -0.1, 48.0, 15.0),
+            (10.0, 170.0, -10.0, -170.0),
+            (90.0, -180.0, -90.0, 180.0),
+        ] {
             let r = BoxRegion::bbox(top, left, bottom, right);
             let exact = |y: f64, x: f64| geo::point_in_box(y, x, top, left, bottom, right);
             check_region(&r, &exact, &mut g, ((top + bottom) / 2.0, (left + right) / 2.0, 400.0));

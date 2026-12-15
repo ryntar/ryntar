@@ -23,16 +23,54 @@ it are answered with 403, and without a configured secret the routes do not exis
   (`clusterSecret.existingSecret` supplies your own). All nodes must share one value: rotating it means
   restarting every node together.
 
-The secret authenticates peers; it does not encrypt the wire. On a network you do not trust, run the cluster
-over an encrypted transport (service-mesh mTLS, WireGuard).
+The secret authenticates peers; it does not encrypt the wire. On a network you do not trust, turn on TLS (below) or
+run the cluster over an encrypted transport (service-mesh mTLS, WireGuard).
+
+## TLS
+
+Off by default. With a certificate the port speaks HTTPS only (HTTP/1.1 over TLS 1.2 or 1.3); there is no second
+plain port.
+
+| flag | variable | |
+|---|---|---|
+| `--tls-cert` | `RYNTAR_TLS_CERT` | PEM file with the certificate of the server, followed by the intermediate ones |
+| `--tls-key` | `RYNTAR_TLS_KEY` | PEM file with its private key (PKCS#8, PKCS#1 or SEC1, not encrypted) |
+| `--tls-client-ca` | `RYNTAR_TLS_CLIENT_CA` | optional: only clients with a certificate of these authorities may connect |
+| `--tls-ca` | `RYNTAR_TLS_CA` | the authorities of the certificates of the other nodes; required in cluster mode |
+
+A program that embeds the server sets `Config.tls`.
+
+* The server does not start if a file is missing, cannot be read or is not PEM, if the key is encrypted or belongs to
+  another certificate, or if the certificate is expired or not yet valid. The message names the file, never its
+  contents.
+* The files are looked at every 10 seconds. A changed certificate is used for new connections, without a restart;
+  what cannot be used is logged once and the old one stays. Renew by replacing the files (rename over them, or a
+  mounted Kubernetes secret).
+* A handshake has 10 seconds (or `--http-header-timeout-s`, if that is less), runs on the thread of its connection,
+  and the connection counts towards the limit of connections from its first byte: a client that stalls does not keep
+  others waiting. Failures are counted in `ryntar_tls_handshake_failures_total` and logged at `debug`.
+* A client certificate admits to the connection. Who the client is and what it may do is still decided by its
+  credentials, if there are any. The probes of Kubernetes have no certificate, so they fail with `--tls-client-ca`.
+* **Between nodes**: with a certificate, all `/_internal/` traffic uses TLS too. Each node checks the certificate of
+  the other against `--tls-ca` and the host name in `--advertise` / `--masters`, so certificates have to name those
+  hosts, and presents its own certificate where `--tls-client-ca` is set. A cluster cannot run with TLS on some nodes
+  only: turn it on with a restart of all nodes. The cluster secret stays mandatory.
+* Implementation: rustls with the `ring` provider (no OpenSSL). HTTP/2 is not offered, as Elasticsearch does not
+  either.
+* Helm: `tls.existingSecret` names a Secret with `tls.crt`, `tls.key` and `ca.crt`.
 
 ## Client authentication
 
 Optional. Without credentials the client API is open — the same as Elasticsearch with security disabled.
 
-* `--auth-file` / `RYNTAR_AUTH_FILE`: one `name:role:secret` per line, `#` comments. Roles:
+* `--auth-file` / `RYNTAR_AUTH_FILE`: one `name:role:secret` per line, `#` comments. Roles, each includes the ones
+  before it:
+  * `none` — nothing outside of the indices it has rights on;
+  * `monitor` — the cluster as a whole, without documents: `GET /`, health, nodes, statistics, tasks, index templates,
+    `_cluster/settings`;
   * `read` — search, get, counts, `_cat`, monitoring, scroll and point-in-time handling;
-  * `write` — `read` plus document writes (index, bulk, update, delete, by-query, refresh);
+  * `write` — `read` plus document writes (index, bulk, update, delete, by-query, refresh); a write may create its
+    index;
   * `admin` — everything: index and alias management, mappings, settings, snapshots, cluster APIs.
 * `RYNTAR_PASSWORD` (or `RYNTAR_PASSWORD_FILE`): password of the built-in `elastic` user with the `admin` role,
   the same convention as the Elasticsearch image.
@@ -42,14 +80,106 @@ Clients authenticate the way Elasticsearch clients do: `Authorization: Basic bas
 Missing or wrong credentials give 401 `security_exception` with `WWW-Authenticate`; a role that does not cover
 the request gives 403. An endpoint the server does not classify requires `admin`.
 
+### Roles on some indices
+
+The role field may hold several parts separated by `;`. A part `role` holds everywhere (at most one; none means
+`none`), a part `role=pattern,pattern` on the names that match (`*` any characters, `?` one; `read`, `write` and
+`admin` only). A name gets the strongest of the roles that match it.
+
+```
+shop:monitor;write=orders-*,customers;read=catalog:...
+reports:read=*-public:...
+dashboard:read;write=dashboard-state:...
+```
+
+Give a client `monitor` too if it calls `GET /` (`info()` and `ping()` of the official clients) or `_cat/indices`: as in
+Elasticsearch these are refused without a right on the cluster.
+
+Files with one role per line mean what they meant. Servers before this version refuse a line with index roles.
+
+A program that embeds the server writes `Credential::new(name, secret, Role::None).on(Role::Read, ["catalog"])`. The
+`Database` of a request has the permissions of its client. A route needs its role everywhere, so for clients with
+index roles register it with `Role::None` and let the database decide.
+
+What a credential without its role everywhere may do, as in Elasticsearch:
+
+* **Names are checked as they are written.** A permission on an alias gives the documents its filter shows, not the
+  index behind it; one on an index does not cover an alias by another name. An exclusion (`*,-secret`) takes the name
+  away, not an alias that leads to it. Backing indices of a data stream follow
+  the name of the stream.
+* **Wildcards, `_all` and no index** mean the permitted names they match, and nothing is no error. A name without
+  permission is answered with 403 `security_exception`, whether or not it exists; with `ignore_unavailable=true` it is
+  left out. A client without the right on any index gets 403 also for a wildcard.
+* **Names in bodies** are checked the same way: `_msearch`, `_mget`, `_reindex`, the actions of `_aliases`, aliases of
+  a new index, `terms` lookup, `more_like_this`, `percolate`, `indexed_shape`, ES|QL, SQL, EQL. In `_bulk` each item is
+  checked by the index it goes to after the pipelines, and refused alone.
+* For ES|QL and SQL an index that may not be read does not exist (400 `Unknown index`); a `more_like_this` document
+  that may not be read is ignored.
+* `_cat/indices`, `_cat/shards` and `_cat/segments` need `monitor` as well. They, `_stats`, `_mapping`, `_resolve/index`, `_data_stream`, `_alias` and the like list
+  permitted names only.
+* **Scrolls and points in time** belong to the credential that opened them, for every credential: another one gets 404.
+  In a cluster, where the id holds the context, it carries a mark made with the cluster secret.
+* **What is not about single indices** needs its role everywhere: changes of templates, pipelines, stored scripts, lifecycle
+  policies, snapshots and restore (a snapshot holds the indices of everyone), `_cluster/state`. Health, nodes, tasks,
+  templates (reading) and statistics need `monitor`.
+* An endpoint the server does not classify is refused; a test fails when the router has one that is not classified.
+
+Differences from Elasticsearch: the roles are fixed sets instead of single privileges (`read` includes the metadata and
+statistics of an index, which are `view_index_metadata` and `monitor` there); `_cluster/state` is not open to
+`monitor`; `_search_shards`, `_eql` and the source of a `_reindex` answer 403 for an index without permission, where
+Elasticsearch answers with an empty list or 404; there is no security by field or document
+(use an alias with a filter) and no API to manage users.
+
+### Open endpoints
+
 `GET /_health/live` and `GET /_health/ready` are always open — they carry no data and are what the Kubernetes
-probes use. `/_prometheus/metrics` requires the `read` role when credentials are configured.
+probes use. `/_prometheus/metrics` requires the `monitor` role when credentials are configured (it names all indices).
+
+## Files named in analysis settings
+
+`synonyms_path`, `user_dictionary` and the like read files of the directory given with `--path-conf` /
+`RYNTAR_PATH_CONF` (`path_conf` of `Config` in a program that embeds the server), and nothing without it. Absolute paths, `..`, links that leave the directory and anything but
+regular files are refused; a file is at most 5 MiB, the files of an index 10 MiB. Any client that may call
+`_analyze` can learn words of these files, so the directory must hold word lists only, never credentials. See
+"Files with words" in [compatibility.md](compatibility.md).
 
 ## Destructive operations
 
 `DELETE /<expression>` refuses wildcards and `_all` (Elasticsearch `action.destructive_requires_name`, default
 true). `RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false` (Helm: `destructiveRequiresName: false`) restores deletion by
 pattern.
+
+## Snapshot repositories
+
+A client that may register repositories (role `admin`) makes the server read and write files and call other hosts,
+so where it may do that is set by the operator (in a program that embeds the server: `path_repo`, `gcs_endpoints`
+and `s3_endpoints` of `Config`; the credentials come from the environment there too):
+
+* `fs`: only below the directories of `--path-repo` / `RYNTAR_PATH_REPO` (comma-separated). None by default.
+* `gcs`: only Google's endpoint and those of `--gcs-endpoints` / `RYNTAR_GCS_ENDPOINTS`.
+* `s3`: only Amazon's endpoints, the endpoint the operator gave to the client (below) and those of
+  `--s3-endpoints` / `RYNTAR_S3_ENDPOINTS` (`https://host:port`, comma-separated). HTTPS certificates are checked
+  against the built-in list of authorities; `http://` works for endpoints listed by the operator.
+
+**S3 credentials** come from the environment of the server or from files, per client name (the `client` setting of a
+repository, `default` if there is none). Every node of a cluster needs them.
+
+| variable | |
+|---|---|
+| `RYNTAR_S3_CLIENT_<NAME>_ACCESS_KEY`, `..._SECRET_KEY`, `..._SESSION_TOKEN` | the credentials; with `_FILE` appended the variable names a file that holds the value (a mounted secret; read again within a minute after a change) |
+| `RYNTAR_S3_CLIENT_<NAME>_ENDPOINT`, `..._REGION`, `..._PATH_STYLE_ACCESS` | where the client connects; a repository may say otherwise within the limits above |
+| `RYNTAR_S3_CLIENT_<NAME>_READ_TIMEOUT`, `..._MAX_RETRIES` | how long to wait for an answer, how often to repeat a request |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | used for the client `default` when it has none of its own |
+
+`<NAME>` is the client name in upper case with `-` as `_`. Credentials in repository settings (`access_key`,
+`secret_key` and the like) are refused, because settings are returned to every client and stored in the cluster
+state. Credentials are not logged and not part of any answer; requests are signed (Signature Version 4), the secret
+itself is never sent. Bodies of `_snapshot` requests do not go into the slow log.
+
+What a repository contains is treated as untrusted on restore: names, counts and sizes are checked before anything
+is written, and every file against the CRC-32 recorded when it was copied. That finds damage, not forgery: whoever
+can write into the repository can change what a restore brings back. Files are stored as they are, without
+encryption by ryntar (`server_side_encryption` asks S3 to encrypt them).
 
 ## Resource limits that double as protection
 
@@ -64,6 +194,9 @@ pattern.
 | `keep_alive` | 24 h | `search.max_keep_alive` |
 | scroll batch, `from + size` | `index.max_result_window` | same |
 | shards | 1000 per data node | `cluster.max_shards_per_node` |
+
+A client that sends `Expect: 100-continue` (libcurl does for bodies over 1 MiB) is asked to go on at once, or gets 413
+before it has sent a body that is too large.
 
 The HTTP parser is strict where leniency enables request smuggling behind a proxy: a header name followed by
 whitespace, folded header lines, `Transfer-Encoding` other than `chunked`, `Transfer-Encoding` together with

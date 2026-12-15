@@ -5,11 +5,42 @@ type Rings = Vec<Vec<(f64, f64)>>;
 const LAT_DECODE: f64 = 180.0 / 4294967296.0;
 const LON_DECODE: f64 = 360.0 / 4294967296.0;
 
+/// `1 / LAT_DECODE` and `1 / LON_DECODE`, rounded (the decode steps are exact, their inverses are not).
+const LAT_INV: f64 = 4294967296.0 / 180.0;
+const LON_INV: f64 = 4294967296.0 / 360.0;
+
+/// `(x / step).floor() as i64` without the division and the call of `floor` (not an instruction on x86-64
+/// before SSE4.1) where that gives the same integer: `q = x · inv` is within 2⁻²⁰ of the exact quotient
+/// for `|q| < 2³²` (two roundings of relative error 2⁻⁵³ each), and the rounded quotient `x / step` is
+/// within 2⁻²¹ of it, so when `q` lies farther than 2⁻¹² from a whole number both have the same floor.
+/// A value on the lattice (`x` is exactly `n · step`, a product without rounding for these steps and
+/// `|n| ≤ 2³²`) has the quotient `n` exactly. Otherwise (about one value in 2,000 off the lattice, and NaN,
+/// infinities, out-of-range values) the division decides.
+#[inline(always)]
+fn floor_div(x: f64, inv: f64, step: f64) -> i64 {
+    const EPS: f64 = 1.0 / 4096.0;
+    let q = x * inv;
+    if q.abs() < 4294967296.0 {
+        let t = q as i64; // (truncation toward zero)
+        let f = t - ((t as f64) > q) as i64;
+        let frac = q - f as f64;
+        if frac > EPS && frac < 1.0 - EPS {
+            return f;
+        }
+        let n = if frac <= EPS { f } else { f + 1 };
+        if n as f64 * step == x {
+            return n;
+        }
+    }
+    (x / step).floor() as i64
+}
+
+#[inline]
 pub(crate) fn enc_lat(lat: f64) -> i64 {
     if lat >= 90.0 {
         return i32::MAX as i64;
     }
-    (lat / LAT_DECODE).floor() as i64
+    floor_div(lat, LAT_INV, LAT_DECODE)
 }
 pub(crate) fn enc_lat_ceil(lat: f64) -> i64 {
     if lat >= 90.0 {
@@ -17,11 +48,12 @@ pub(crate) fn enc_lat_ceil(lat: f64) -> i64 {
     }
     (lat / LAT_DECODE).ceil() as i64
 }
+#[inline]
 pub(crate) fn enc_lon(lon: f64) -> i64 {
     if lon >= 180.0 {
         return i32::MAX as i64;
     }
-    (lon / LON_DECODE).floor() as i64
+    floor_div(lon, LON_INV, LON_DECODE)
 }
 pub(crate) fn enc_lon_ceil(lon: f64) -> i64 {
     if lon >= 180.0 {
@@ -593,6 +625,97 @@ mod distance_tests {
     use super::*;
     use serde_json::json;
 
+    /// The encodings without the division give the integers of `(x / step).floor()` everywhere: random
+    /// coordinates, the lattice and the values a few ulps around its points and midpoints, the bounds, and
+    /// values that are not coordinates.
+    #[test]
+    fn encodings_match_the_division() {
+        let old_lat = |x: f64| {
+            if x >= 90.0 {
+                i32::MAX as i64
+            } else {
+                (x / LAT_DECODE).floor() as i64
+            }
+        };
+        let old_lon = |x: f64| {
+            if x >= 180.0 {
+                i32::MAX as i64
+            } else {
+                (x / LON_DECODE).floor() as i64
+            }
+        };
+        let check = |x: f64| {
+            assert_eq!(enc_lat(x), old_lat(x), "lat {x:e} ({:#x})", x.to_bits());
+            assert_eq!(enc_lon(x), old_lon(x), "lon {x:e} ({:#x})", x.to_bits());
+        };
+        let around = |x: f64, check: &dyn Fn(f64)| {
+            let mut a = x;
+            let mut b = x;
+            for _ in 0..8 {
+                check(a);
+                check(b);
+                a = f64::from_bits(a.to_bits().wrapping_add(1));
+                b = f64::from_bits(b.to_bits().wrapping_sub(1));
+            }
+            check(-x);
+        };
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..3_000_000 {
+            let r = next();
+            let u = (r >> 11) as f64 / (1u64 << 53) as f64;
+            check(u * 360.0 - 180.0);
+            check(u * 180.0 - 90.0);
+            // OSM-like decimals with 7 places
+            check(((r % 3_600_000_001) as f64 - 1_800_000_000.0) / 1e7);
+            // lattice points, midpoints and quarter points of both encodings, and their neighbours
+            let k = (r >> 32) as i32 as f64;
+            for step in [LAT_DECODE, LON_DECODE] {
+                for off in [0.0, 0.25, 0.5, 0.75] {
+                    around((k + off) * step, &check);
+                }
+            }
+        }
+        for x in [
+            0.0,
+            -0.0,
+            90.0,
+            -90.0,
+            180.0,
+            -180.0,
+            89.99999999,
+            179.9999999,
+            1e300,
+            -1e300,
+            1e-300,
+            f64::MIN_POSITIVE,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            1e10,
+            -1e10,
+        ] {
+            around(x, &check);
+            check(x);
+        }
+        // the quantized coordinates map onto themselves
+        for _ in 0..200_000 {
+            let r = next();
+            let (a, b) = quantize(
+                (r >> 11) as f64 / (1u64 << 53) as f64 * 180.0 - 90.0,
+                (r % 1_000_003) as f64 / 1_000_003.0 * 360.0 - 180.0,
+            );
+            assert_eq!(quantize(a, b), (a, b));
+            check(a);
+            check(b);
+        }
+    }
+
     #[test]
     fn containment_of_points_and_shapes() {
         let square =
@@ -757,7 +880,10 @@ impl TileRows {
     const EDGE: f64 = 1e-9;
 
     pub fn new(tiles: u32) -> TileRows {
-        TileRows { tiles, rows: Vec::new() }
+        TileRows {
+            tiles,
+            rows: Vec::new(),
+        }
     }
 
     /// The north edge of row `y` (its south edge is the north edge of row `y + 1`).
@@ -989,7 +1115,11 @@ mod grid_tests {
         let mut rows: Vec<TileRows> = (0..=29).map(|z| TileRows::new(1u32 << z)).collect();
         for _ in 0..200_000 {
             let (lat, lon) = (next() * 180.0 - 90.0, next() * 360.0 - 180.0);
-            let (lat, lon) = if next() < 0.3 { (48.8 + next() * 0.2, 2.2 + next() * 0.2) } else { (lat, lon) };
+            let (lat, lon) = if next() < 0.3 {
+                (48.8 + next() * 0.2, 2.2 + next() * 0.2)
+            } else {
+                (lat, lon)
+            };
             let la = (enc_lat(lat) as i32 as u32) ^ 0x8000_0000;
             let lo = (enc_lon(lon) as i32 as u32) ^ 0x8000_0000;
             let mut m = 0u64;

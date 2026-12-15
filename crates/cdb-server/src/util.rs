@@ -223,7 +223,37 @@ pub fn raw_mark() -> &'static str {
     &MARK
 }
 
-/// Response serialization: like serde_json, but `_source` carrying the [`raw_mark`] marker is inserted as the original bytes.
+/// JSON text to be written into a response under `_source` as it is ([`raw_mark`]).
+pub fn raw_json(text: &str) -> serde_json::Value {
+    serde_json::Value::String(format!("{}{text}", raw_mark()))
+}
+
+/// The text behind [`raw_json`].
+pub fn raw_text(v: &serde_json::Value) -> Option<&str> {
+    v.as_str()?.strip_prefix(raw_mark())
+}
+
+/// A string Elasticsearch holds as UTF-8 bytes (a `Text` made of them): written without the surrogate escapes
+/// a Java string gets. For a value under the `text` key ([`to_json_bytes`]).
+pub fn utf8_json(s: &str) -> serde_json::Value {
+    if s.chars().all(|c| c as u32 <= 0xffff) {
+        return serde_json::Value::String(s.to_string());
+    }
+    let mut out = String::from("\"");
+    for part in s.split_inclusive(|c: char| c as u32 > 0xffff) {
+        let wide = part.chars().next_back().filter(|c| *c as u32 > 0xffff);
+        let plain = &part[..part.len() - wide.map_or(0, |c| c.len_utf8())];
+        let quoted = String::from_utf8(crate::util_fmt::to_vec(plain)).unwrap_or_default();
+        out.push_str(quoted.trim_start_matches('"').strip_suffix('"').unwrap_or_default());
+        out.extend(wide);
+    }
+    out.push('"');
+    raw_json(&out)
+}
+
+/// Response serialization: like serde_json (with the doubles of `util_fmt::java_double`), but a string carrying the [`raw_mark`] marker under the `_source` key
+/// (a stored document) or the `text` key (a suggestion, [`utf8_json`]) or as an element of an array (a hit serialized by `search::fetch_serialized`) is
+/// inserted as the bytes after the marker.
 pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
     fn walk(v: &serde_json::Value, mark: &str, out: &mut Vec<u8>) {
         use serde_json::Value as J;
@@ -234,10 +264,10 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
                     if i > 0 {
                         out.push(b',');
                     }
-                    let _ = serde_json::to_writer(&mut *out, k);
+                    let _ = crate::util_fmt::to_writer(&mut *out, k);
                     out.push(b':');
                     match x {
-                        J::String(s) if k == "_source" && s.starts_with(mark) => {
+                        J::String(s) if (k == "_source" || k == "text") && s.starts_with(mark) => {
                             out.extend_from_slice(&s.as_bytes()[mark.len()..])
                         }
                         other => walk(other, mark, out),
@@ -246,17 +276,27 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
                 out.push(b'}');
             }
             J::Array(a) => {
+                // (an array of serialized hits: their bytes are known)
+                if a.first()
+                    .is_some_and(|x| matches!(x, J::String(s) if s.starts_with(mark)))
+                {
+                    out.reserve(a.iter().map(|x| x.as_str().map_or(0, |s| s.len() + 1)).sum());
+                }
                 out.push(b'[');
                 for (i, x) in a.iter().enumerate() {
                     if i > 0 {
                         out.push(b',');
                     }
-                    walk(x, mark, out);
+                    match x {
+                        J::String(s) if s.starts_with(mark) => out.extend_from_slice(&s.as_bytes()[mark.len()..]),
+                        other => walk(other, mark, out),
+                    }
                 }
                 out.push(b']');
             }
+            // (a double as Elasticsearch prints it: `1.0E7`, not `10000000.0`)
             other => {
-                let _ = serde_json::to_writer(&mut *out, other);
+                let _ = crate::util_fmt::to_writer(&mut *out, other);
             }
         }
     }

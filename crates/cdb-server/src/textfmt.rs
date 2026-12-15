@@ -202,8 +202,12 @@ pub struct TextWriter<'a> {
     pos_tmp: String,
     dict_tmp: String,
     main: Option<Box<dyn StorageWrite>>,
+    /// the positions and the dictionary go to scratch files only once they outgrow their buffers (most indexes
+    /// of a flush fit, and are put into the main file from memory)
     pos: Option<Box<dyn StorageWrite>>,
     dict: Option<Box<dyn StorageWrite>>,
+    pos_spilled: bool,
+    dict_spilled: bool,
     main_buf: Vec<u8>,
     pos_buf: Vec<u8>,
     dict_buf: Vec<u8>,
@@ -252,8 +256,10 @@ impl<'a> TextWriter<'a> {
             path: path.to_string(),
             main: Some(storage.create(&tmp)?),
             // (read back into the main file by `finish` and deleted: scratch files)
-            pos: Some(storage.create_scratch(&pos_tmp)?),
-            dict: Some(storage.create_scratch(&dict_tmp)?),
+            pos: None,
+            dict: None,
+            pos_spilled: false,
+            dict_spilled: false,
             tmp,
             pos_tmp,
             dict_tmp,
@@ -308,8 +314,14 @@ impl<'a> TextWriter<'a> {
         Ok(())
     }
 
+    /// Writes the positions buffer to the scratch file once it is full (`force`: whatever it holds, when the
+    /// file was started).
     fn pos_flush(&mut self, force: bool) -> EsResult<()> {
-        if force || self.pos_buf.len() >= 1 << 20 {
+        if self.pos_buf.len() >= 1 << 20 || (force && self.pos_spilled) {
+            if !self.pos_spilled {
+                self.pos = Some(self.storage.create_scratch(&self.pos_tmp)?);
+                self.pos_spilled = true;
+            }
             if let Some(w) = self.pos.as_mut() {
                 w.write_all(&self.pos_buf)?;
             }
@@ -371,7 +383,12 @@ impl<'a> TextWriter<'a> {
         let dw = width(s.iter().copied().max().unwrap_or(0));
         let max_f = c.freqs.iter().copied().max().unwrap_or(1);
         let fw = width(max_f - 1);
-        let min_norm = c.docs.iter().map(|&d| self.norms.get(d as usize).copied().unwrap_or(0)).min().unwrap_or(0);
+        let min_norm = c
+            .docs
+            .iter()
+            .map(|&d| self.norms.get(d as usize).copied().unwrap_or(0))
+            .min()
+            .unwrap_or(0);
         let last = c.docs[n - 1];
         c.skips.extend_from_slice(&last.to_le_bytes());
         c.skips.extend_from_slice(&(c.blocks.len() as u32).to_le_bytes());
@@ -435,7 +452,11 @@ impl<'a> TextWriter<'a> {
         let shared = if first {
             0
         } else {
-            self.last_term.iter().zip(&self.term).take_while(|(a, b)| a == b).count()
+            self.last_term
+                .iter()
+                .zip(&self.term)
+                .take_while(|(a, b)| a == b)
+                .count()
         };
         let d = &mut self.dict_buf;
         let at = d.len();
@@ -448,6 +469,10 @@ impl<'a> TextWriter<'a> {
         put_vint(d, pos - self.prev_pos);
         self.dict_len += (d.len() - at) as u64;
         if d.len() >= 1 << 20 {
+            if !self.dict_spilled {
+                self.dict = Some(self.storage.create_scratch(&self.dict_tmp)?);
+                self.dict_spilled = true;
+            }
             if let Some(w) = self.dict.as_mut() {
                 w.write_all(d)?;
             }
@@ -471,20 +496,38 @@ impl<'a> TextWriter<'a> {
     /// Writes the remaining sections and the trailer and renames the file into place.
     pub fn finish(mut self, doc_count: u64, sum_ttf: u64) -> EsResult<()> {
         let r = self.finish_inner(doc_count, sum_ttf);
-        let _ = self.storage.delete(&self.pos_tmp);
-        let _ = self.storage.delete(&self.dict_tmp);
+        if self.pos_spilled {
+            let _ = self.storage.delete(&self.pos_tmp);
+        }
+        if self.dict_spilled {
+            let _ = self.storage.delete(&self.dict_tmp);
+        }
         if r.is_err() {
             let _ = self.storage.delete(&self.tmp);
         }
         r
     }
 
+    /// Appends the `len` bytes of the scratch file `src` to the main file.
+    fn copy_back(&mut self, src: &str, len: u64) -> EsResult<()> {
+        let mut off = 0u64;
+        while off < len {
+            let n = (len - off).min(8 << 20) as usize;
+            let b = self.storage.read_at(src, off, n)?;
+            self.main_put(&b)?;
+            off += n as u64;
+        }
+        Ok(())
+    }
+
     fn finish_inner(&mut self, doc_count: u64, sum_ttf: u64) -> EsResult<()> {
         self.pos_flush(true)?;
-        if let Some(w) = self.dict.as_mut() {
-            w.write_all(&self.dict_buf)?;
+        if self.dict_spilled {
+            if let Some(w) = self.dict.as_mut() {
+                w.write_all(&self.dict_buf)?;
+            }
+            self.dict_buf.clear();
         }
-        self.dict_buf.clear();
         if let Some(w) = self.pos.take() {
             w.finish()?;
         }
@@ -492,14 +535,18 @@ impl<'a> TextWriter<'a> {
             w.finish()?;
         }
         let pos_off = self.main_len;
-        for (src, len) in [(self.pos_tmp.clone(), self.pos_len), (self.dict_tmp.clone(), self.dict_len)] {
-            let mut off = 0u64;
-            while off < len {
-                let n = (len - off).min(8 << 20) as usize;
-                let b = self.storage.read_at(&src, off, n)?;
-                self.main_put(&b)?;
-                off += n as u64;
-            }
+        // the positions, then the dictionary: read back from a scratch file, or from memory
+        if self.pos_spilled {
+            self.copy_back(&self.pos_tmp.clone(), self.pos_len)?;
+        } else {
+            let b = std::mem::take(&mut self.pos_buf);
+            self.main_put(&b)?;
+        }
+        if self.dict_spilled {
+            self.copy_back(&self.dict_tmp.clone(), self.dict_len)?;
+        } else {
+            let b = std::mem::take(&mut self.dict_buf);
+            self.main_put(&b)?;
         }
         let dict_off = pos_off + self.pos_len;
         let index_off = self.main_len;
@@ -750,7 +797,6 @@ impl TextFile {
     pub fn postings(&self, ti: &TermInfo) -> EsResult<PostingsCursor<'_>> {
         PostingsCursor::new(self, ti)
     }
-
 }
 
 /// Dictionary terms in order (from [`TextFile::terms_from`] / [`TextFile::all_terms`]).
@@ -947,8 +993,16 @@ impl<'a> PostingsCursor<'a> {
         let e = self.skip_at + k * SKIP_BYTES;
         let doc_off = rd_u32(b, e + 4) as usize;
         let pos_off = rd_u64(b, e + 8) as usize;
-        let n = if k + 1 == self.nb { self.df as usize - k * BLOCK } else { BLOCK };
-        let base = if k == 0 { 0 } else { rd_u32(b, e - SKIP_BYTES).wrapping_add(1) };
+        let n = if k + 1 == self.nb {
+            self.df as usize - k * BLOCK
+        } else {
+            BLOCK
+        };
+        let base = if k == 0 {
+            0
+        } else {
+            rd_u32(b, e - SKIP_BYTES).wrapping_add(1)
+        };
         let at = self.blocks_at + doc_off;
         let ok = at + 2 <= b.len() && {
             let (dw, fw) = (b[at] as u32, b[at + 1] as u32);
@@ -1171,6 +1225,38 @@ impl<'a> PostingsCursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bytes of an index file are pinned, for one whose positions and dictionary fit in memory and for one
+    /// that goes through the scratch files (over 1 MB of each).
+    #[test]
+    fn index_file_bytes_are_pinned() {
+        let mut got = Vec::new();
+        for (terms, docs) in [(300usize, 40u32), (80_000, 30)] {
+            let st = cdb_format::storage::MemStorage::new();
+            let rows = docs as usize;
+            let norms: Vec<u8> = (0..rows).map(|r| (r % 200) as u8 + 1).collect();
+            let present: RoaringBitmap = (0..docs).collect();
+            let mut w = TextWriter::create(&st, "x", &norms, &present, false).unwrap();
+            let mut pb = Vec::new();
+            for t in 0..terms {
+                w.start_term(format!("term{t:08}").as_bytes());
+                for d in (0..docs).filter(|d| !(d + t as u32).is_multiple_of(3)) {
+                    let freq = 1 + (d + t as u32) % 4;
+                    let pos: Vec<u32> = (0..freq).map(|k| k * 3 + d % 5).collect();
+                    pb.clear();
+                    encode_positions(&pos, &mut pb);
+                    w.add_doc(d, freq, &pb).unwrap();
+                }
+                w.finish_term().unwrap();
+            }
+            let ttf = w.sum_ttf();
+            w.finish(docs as u64, ttf).unwrap();
+            let b = st.read_at("x", 0, st.size("x").unwrap() as usize).unwrap();
+            assert_eq!(st.list("").unwrap_or_default().len(), 1, "scratch files left behind");
+            got.push((b.len(), crc32fast::hash(&b)));
+        }
+        assert_eq!(got, [(36596, 867454670), (7427772, 1467685263)]);
+    }
 
     #[test]
     fn skip_vints_lands_where_decoding_does() {

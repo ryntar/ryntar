@@ -28,12 +28,14 @@ use super::leaf_text::TextTermLeaf;
 use crate::error::EsResult;
 use crate::index::SegState;
 use crate::mapping::{FType, FieldDef};
-use cdb_engine::scan::Pred;
-use std::sync::Arc;
 use crate::query::{parse_msm, range_pred, term_pred, terms_pred, value_text, Fuzz, ShardCtx, Q};
 use crate::vix::VxKind;
+use cdb_engine::scan::Pred;
+use cdb_format::segment::sort_dedup_by_bytes;
+use cdb_format::SortedKeys;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
+use std::sync::Arc;
 
 /// Estimated matches of a clause: an upper bound of `|M|`, exact when `exact` (see the module documentation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,14 +173,31 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             return legacy();
         }
     }
+    // (text that gives a token graph: the queries it stands for)
+    if let Some(g) = ctx.graph_query(q)? {
+        return compile(ctx, &g, st, scored);
+    }
+    if need {
+        if let Some(form) = ctx.score_form(q)? {
+            return compile(ctx, &form, st, scored);
+        }
+    }
     // `_id` (the id table) and `_ignored` (a per-segment map), as `ShardCtx::id_query` / `ignored_query`
     const ID: &str = "_id";
     match q {
         Q::Term { field, value, boost } if field == ID => {
-            return Ok(Box::new(IdsLeaf::new(st, std::iter::once(value_text(value)), score_of(need, *boost))));
+            return Ok(Box::new(IdsLeaf::new(
+                st,
+                std::iter::once(value_text(value)),
+                score_of(need, *boost),
+            )));
         }
         Q::Terms { field, values, boost } if field == ID => {
-            return Ok(Box::new(IdsLeaf::new(st, values.iter().map(value_text), score_of(need, *boost))));
+            return Ok(Box::new(IdsLeaf::new(
+                st,
+                values.iter().map(value_text),
+                score_of(need, *boost),
+            )));
         }
         Q::Match {
             field, query, boost, ..
@@ -186,7 +205,11 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
         | Q::MatchPhrase {
             field, query, boost, ..
         } if field == ID => {
-            return Ok(Box::new(IdsLeaf::new(st, std::iter::once(query.clone()), score_of(need, *boost))));
+            return Ok(Box::new(IdsLeaf::new(
+                st,
+                std::iter::once(query.clone()),
+                score_of(need, *boost),
+            )));
         }
         Q::Exists { field, boost } if field == ID => return Ok(Box::new(MatchAll::new(rows, score_of(need, *boost)))),
         Q::Prefix { field, .. } | Q::Range { field, .. } if field == ID => return legacy(),
@@ -246,10 +269,11 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             let Some(f) = ctx.mapping.get(field) else {
                 return Ok(Box::new(MatchNone::new(score_of(need, *boost))));
             };
-            if matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
+            if f.ty.is_text() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
                 return legacy();
             }
-            match ColLeaf::new(st, terms_pred_cached(ctx, f, values)?, score_of(need, *boost), "terms")? {
+            let (pred, keys) = terms_pred_cached(ctx, f, values)?;
+            match ColLeaf::with_keys(st, pred, keys.as_deref(), score_of(need, *boost), "terms")? {
                 Some(c) => Box::new(c),
                 None => return fallback(score_of(need, *boost)),
             }
@@ -342,7 +366,9 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             && matches!(fuzz, Fuzz::None | Fuzz::Fixed(0))
             && ctx.mapping.get(field).is_some_and(|f| f.ty.is_text()) =>
         {
-            let Some(f) = ctx.mapping.get(field) else { return legacy() };
+            let Some(f) = ctx.mapping.get(field) else {
+                return legacy();
+            };
             let an = ctx.search_analyzer(f, analyzer.as_deref())?;
             let graph = ctx.query_graph(&an, query);
             if graph.is_empty() {
@@ -374,6 +400,13 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
                 None => return legacy(),
             }
         }
+        // `prefix`, `wildcard` and `regexp` over a text field: constant score (`ShardCtx::multi_term`, the union
+        // of the postings of the matching terms of the segment), evaluated once with that score known
+        Q::Prefix { field, boost, .. } | Q::MultiTerm { field, boost, .. } if text_plain(ctx, field) => {
+            return fallback(score_of(need, *boost))
+        }
+        // `query_string` / `simple_query_string`: the queries the string expands to (once per shard and request)
+        Q::QueryString { ast, opts } => return compile(ctx, &*ctx.query_string(ast, opts)?, st, scored),
         // `prefix`, `wildcard`, `regexp` and `match_bool_prefix` over a keyword field: constant score, the rows
         // whose value is one of the dictionary values the pattern matches (`ShardCtx::multi_term`)
         Q::Prefix { field, boost, .. } | Q::MultiTerm { field, boost, .. } | Q::BoolPrefix { field, boost, .. }
@@ -390,8 +423,27 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
 
 /// A field mapped as `keyword` (a column of dictionary codes) that the multi-term leaf reads.
 fn keyword_plain(ctx: &ShardCtx, field: &str) -> bool {
-    !field.starts_with('_') && ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::Keyword { .. }))
+    !field.starts_with('_')
+        && ctx
+            .mapping
+            .get(field)
+            .is_some_and(|f| matches!(f.ty, FType::Keyword { .. }))
 }
+
+/// A field mapped as `text` whose multi-term queries (`prefix`, `wildcard`, `regexp`) the legacy evaluation
+/// answers with a constant score: not shadowed by a runtime field, not a `histogram`.
+pub(crate) fn text_plain(ctx: &ShardCtx, field: &str) -> bool {
+    !field.starts_with('_')
+        && ctx.runtime_field(field).is_none()
+        && ctx
+            .mapping
+            .get(field)
+            .is_some_and(|f| f.ty.is_text() && f.declared.as_deref() != Some("histogram"))
+}
+
+/// Segments whose pattern had more runs than intervals are made for (tests: that the path runs).
+#[cfg(test)]
+pub(crate) static MANY_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Dictionary runs above which a pattern stays on the legacy evaluation (one interval per run).
 const MAX_PATTERN_RUNS: usize = 256;
@@ -408,7 +460,9 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
         }
         _ => return Ok(None),
     };
-    let Some(f) = ctx.mapping.get(field) else { return Ok(None) };
+    let Some(f) = ctx.mapping.get(field) else {
+        return Ok(None);
+    };
     let score = score_of(need, boost);
     let leaf = |pred: Option<Pred>| -> EsResult<Option<Box<dyn Clause>>> {
         Ok(ColLeaf::new(st, pred.map(Arc::new), score, "multi_term")?.map(|c| Box::new(c) as Box<dyn Clause>))
@@ -434,34 +488,63 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
         // the keyword analyzer (and the field's normalizer) gives one token: a prefix query (`eval_bool_prefix`)
         Q::BoolPrefix { query, .. } => leaf(Some(prefix(f.normalize(query).as_bytes()))),
         Q::MultiTerm { matcher, .. } => {
-            let dv = st.seg.dv(f.col)?;
-            let dict = match &*dv {
-                crate::index::Dv::K { dict, .. } => dict,
-                crate::index::Dv::Missing => return leaf(None),
-                _ => return Ok(None),
+            let reader = &st.seg.reader;
+            let Some(meta) = reader.column(f.col)? else {
+                return leaf(None);
             };
-            let mut runs: Vec<(usize, usize)> = Vec::new();
-            for c in matcher.matches(dict) {
-                match runs.last_mut() {
-                    Some(r) if r.1 + 1 == c => r.1 = c,
-                    _ => {
-                        if runs.len() == MAX_PATTERN_RUNS {
-                            return Ok(None);
-                        }
-                        runs.push((c, c));
-                    }
-                }
+            if meta.ty != cdb_format::ColType::Keyword {
+                return Ok(None);
             }
-            let mut preds: Vec<Pred> = runs
-                .iter()
-                .map(|&(a, b)| {
-                    Pred::range(
-                        f.col,
-                        Some((str_value(dict[a].as_bytes()), true)),
-                        Some((str_value(dict[b].as_bytes()), true)),
-                    )
-                })
-                .collect();
+            let n = meta.kw.as_ref().map_or(0, |k| k.dict_count);
+            // the values that start with the literal start of the pattern
+            let p = matcher.literal_prefix().as_bytes();
+            let range = if p.is_empty() {
+                0..n
+            } else {
+                let lo = reader.dict_rank(&meta, p, false)?;
+                let mut up = p.to_vec();
+                while up.last() == Some(&0xff) {
+                    up.pop();
+                }
+                let hi = match up.last_mut() {
+                    Some(b) => {
+                        *b += 1;
+                        reader.dict_rank(&meta, &up, false)?
+                    }
+                    None => n,
+                };
+                lo..hi
+            };
+            // the packed chunks of the dictionary, from the block cache: the column itself (its codes and the
+            // values as strings) is read only when the runs are too many for intervals
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            matcher.codes(
+                range,
+                cdb_format::SegmentReader::dict_chunk_len(),
+                |c| reader.dict_chunk_at(&meta, c),
+                |c| match runs.last_mut() {
+                    Some(r) if r.1 + 1 == c => r.1 = c,
+                    _ => runs.push((c, c)),
+                },
+            )?;
+            if runs.len() > MAX_PATTERN_RUNS {
+                // too many runs for intervals: the rows of the matching codes as the legacy evaluation finds them
+                // (`ShardCtx::keyword_rows`)
+                let mut codes: Vec<u32> = Vec::with_capacity(runs.iter().map(|r| (r.1 - r.0 + 1) as usize).sum());
+                for &(a, b) in &runs {
+                    codes.extend(a..=b);
+                }
+                #[cfg(test)]
+                MANY_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let docs = ctx.keyword_rows_of(st, f, codes)?;
+                return Ok(Some(Box::new(LegacyClause::with_docs(ctx, docs, score)?)));
+            }
+            let value =
+                |c: u32| -> EsResult<cdb_engine::schema::Value> { Ok(str_value(&reader.dict_entry(&meta, c)?)) };
+            let mut preds = Vec::with_capacity(runs.len());
+            for &(a, b) in &runs {
+                preds.push(Pred::range(f.col, Some((value(a)?, true)), Some((value(b)?, true))));
+            }
             match preds.len() {
                 0 => leaf(None),
                 1 => leaf(preds.pop()),
@@ -472,38 +555,35 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
     }
 }
 
-/// The core predicate of a `terms` list: converted once per request and shard for a long list (the same
-/// `values` reach `compile` once per segment), keyword values sorted and distinct so that the dictionary
-/// lookups of every segment walk them in order without sorting them again. The list is recognized by its
-/// address, length and column, checked against a copy of its first, middle and last values.
-fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &[J]) -> EsResult<Option<Arc<Pred>>> {
+/// The core predicate of a `terms` list: converted once per request for a long list (the same `values` reach
+/// `compile` once per segment of every shard), keyword values sorted and distinct, and packed
+/// ([`SortedKeys`]) so that the dictionary walks of the segments take them in order without sorting or
+/// collecting them again. Errors are not kept: a failing conversion fails again the same way.
+fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &Arc<Vec<J>>) -> EsResult<TermsPred> {
     if values.len() <= 64 {
-        return Ok(terms_pred(f, values)?.map(Arc::new));
+        return Ok((terms_pred(f, values)?.map(Arc::new), None));
     }
-    let key = (values.as_ptr() as usize, values.len(), f.col);
-    let probe = J::Array(vec![
-        values[0].clone(),
-        values[values.len() / 2].clone(),
-        values[values.len() - 1].clone(),
-    ]);
-    if let Some((p, pred)) = ctx.term_lists.lock().ok().and_then(|m| m.get(&key).cloned()) {
-        if p == probe {
-            return Ok(pred);
-        }
+    let entry = ctx.term_lists.entry(values, &ctx.index.uuid, f.col);
+    let mut slot = entry.1.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(done) = &*slot {
+        return Ok(done.clone());
     }
+    let mut keys = None;
     let pred = terms_pred(f, values)?.map(|p| match p {
         Pred::In(c, mut vs) if vs.iter().all(|v| v.as_bytes().is_some()) => {
-            vs.sort_unstable_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
-            vs.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
+            sort_dedup_by_bytes(&mut vs, |v| v.as_bytes().unwrap_or_default());
+            // the same values packed for the dictionary walks of the segments
+            keys = SortedKeys::from_sorted(vs.iter().filter_map(|v| v.as_bytes())).map(Arc::new);
             Arc::new(Pred::In(c, vs))
         }
         p => Arc::new(p),
     });
-    if let Ok(mut m) = ctx.term_lists.lock() {
-        m.insert(key, (probe, pred.clone()));
-    }
-    Ok(pred)
+    *slot = Some((pred.clone(), keys.clone()));
+    Ok((pred, keys))
 }
+
+/// A `terms` predicate and, for a long keyword list, its values packed for the dictionary walks.
+pub(crate) type TermsPred = (Option<Arc<Pred>>, Option<Arc<SortedKeys>>);
 
 /// The core predicate of a `range` over `f`, converted once per request (date math, formats) and shared by the
 /// segments. Errors are not kept: a failing conversion fails again the same way.
@@ -516,16 +596,101 @@ fn range_pred_cached(
     let same = |e: &(u32, [Option<J>; 4], crate::datemath::DateOpts, Option<Arc<Pred>>)| {
         e.0 == f.col && e.1[0] == *gt && e.1[1] == *gte && e.1[2] == *lt && e.1[3] == *lte && e.2 == *date
     };
-    if let Some(p) = ctx.range_preds.lock().ok().and_then(|v| v.iter().find(|e| same(e)).map(|e| e.3.clone())) {
+    if let Some(p) = ctx
+        .range_preds
+        .lock()
+        .ok()
+        .and_then(|v| v.iter().find(|e| same(e)).map(|e| e.3.clone()))
+    {
         return Ok(p);
     }
     let pred = range_pred(f, gt, gte, lt, lte, date)?.map(Arc::new);
     if let Ok(mut v) = ctx.range_preds.lock() {
         if v.len() < 64 {
-            v.push((f.col, [gt.clone(), gte.clone(), lt.clone(), lte.clone()], date.clone(), pred.clone()));
+            v.push((
+                f.col,
+                [gt.clone(), gte.clone(), lt.clone(), lte.clone()],
+                date.clone(),
+                pred.clone(),
+            ));
         }
     }
     Ok(pred)
+}
+
+/// Whether compiling `q` on a segment can fail only the way it fails on every segment (a value the request
+/// cannot convert) or by reading the segment's files: queries of native leaves over keyword, numeric, date,
+/// boolean, ip and version columns, `_id`, and `bool`/`constant_score` of them. A shard may then leave out the
+/// segments whose clause it would compile only to drop it (`search::run_shard`, row windows), which changes no
+/// response. Conservative: `false` keeps every segment compiled.
+pub fn compile_pure(ctx: &ShardCtx, q: &Q) -> bool {
+    if ctx.scope.is_some() {
+        return false;
+    }
+    // a column a native leaf reads (or no field at all: nothing matches)
+    let native = |field: &str| {
+        !field.starts_with('_')
+            && ctx.mapping.get(field).is_none_or(|f| {
+                f.declared.as_deref() != Some("histogram")
+                    && (f.ty.is_keyword_column()
+                        || f.ty.is_numeric()
+                        || matches!(f.ty, FType::Date { .. } | FType::Boolean))
+            })
+    };
+    match q {
+        Q::Named { query, .. } => compile_pure(ctx, query),
+        Q::MatchAll(_) | Q::MatchNone | Q::Ids(_) => true,
+        Q::ConstantScore { filter, .. } => compile_pure(ctx, filter),
+        Q::Term { field, .. } | Q::Terms { field, .. } | Q::Range { field, .. } => native(field),
+        Q::Match { field, fuzz, .. } => {
+            matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) && native(field) && ctx.mapping.get(field).is_some()
+        }
+        Q::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            ..
+        } => must
+            .iter()
+            .chain(filter)
+            .chain(should)
+            .chain(must_not)
+            .all(|q| compile_pure(ctx, q)),
+        // a prefix, `wildcard` or `regexp` over a keyword or text field: the matching terms of the segment's
+        // dictionary and their rows, nothing converted per segment (a pattern is checked when the request is
+        // read). The walks of the dictionaries are costly: `search::run_shard` compiles the segments in parallel
+        // once the windows have the page (`dict_walk`), and leaves them out once the count passes its limit.
+        Q::Prefix { field, .. } | Q::MultiTerm { field, .. } => keyword_plain(ctx, field) || text_plain(ctx, field),
+        // (the expansion is built once per shard, before any segment is read: `ShardCtx::build_check`)
+        Q::QueryString { ast, opts } => ctx.query_string(ast, opts).is_ok_and(|q| compile_pure(ctx, &q)),
+        _ => false,
+    }
+}
+
+/// Whether compiling `q` walks a segment's whole dictionary (a `wildcard` or `regexp` over a keyword or text
+/// field, alone or in a `bool`): its segments are worth compiling in parallel even while the windows still look
+/// for hits (`search::run_shard`).
+pub fn dict_walk(ctx: &ShardCtx, q: &Q) -> bool {
+    match q {
+        Q::Named { query, .. } => dict_walk(ctx, query),
+        Q::ConstantScore { filter, .. } => dict_walk(ctx, filter),
+        Q::MultiTerm { field, .. } => keyword_plain(ctx, field) || text_plain(ctx, field),
+        Q::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            ..
+        } => must
+            .iter()
+            .chain(filter)
+            .chain(should)
+            .chain(must_not)
+            .any(|q| dict_walk(ctx, q)),
+        Q::QueryString { ast, opts } => ctx.query_string(ast, opts).is_ok_and(|q| dict_walk(ctx, &q)),
+        _ => false,
+    }
 }
 
 /// Whether `q`, compiled in query context, has a constant score on every segment (`compile` gives a clause with
@@ -563,13 +728,19 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
                 || (matches!(fuzz, Fuzz::None | Fuzz::Fixed(0))
                     && native(field)
                     && ctx.mapping.get(field).is_some_and(|f| {
-                        f.ty.is_keyword_column() || f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean)
+                        f.ty.is_keyword_column()
+                            || f.ty.is_numeric()
+                            || matches!(f.ty, FType::Date { .. } | FType::Boolean)
                     }))
         }
         Q::Bool { must, should, .. } => should.is_empty() && must.iter().all(|q| const_shape(ctx, q)),
         // multi-term queries over a keyword field (`keyword_multi_term`, or the legacy evaluation with the same
         // constant score)
-        Q::Prefix { field, .. } | Q::MultiTerm { field, .. } | Q::BoolPrefix { field, .. } => keyword_plain(ctx, field),
+        Q::Prefix { field, .. } | Q::MultiTerm { field, .. } => keyword_plain(ctx, field) || text_plain(ctx, field),
+        Q::BoolPrefix { field, .. } => keyword_plain(ctx, field),
+        // `query_string` / `simple_query_string`: what the string expands to (an expansion that fails: the legacy
+        // evaluation reports it)
+        Q::QueryString { ast, opts } => ctx.query_string(ast, opts).is_ok_and(|q| const_shape(ctx, &q)),
         // the geo queries `leaf_geo` runs natively: constant scores
         Q::GeoBox { field, .. }
         | Q::GeoDistance {
@@ -663,7 +834,9 @@ impl BitSink {
         let b = if n == 4096 {
             let words = &self.words;
             RoaringBitmap::from_sorted_iter(words.iter().enumerate().flat_map(|(i, &w)| {
-                (0..64u32).filter(move |b| w >> b & 1 == 1).map(move |b| base | (i as u32 * 64 + b))
+                (0..64u32)
+                    .filter(move |b| w >> b & 1 == 1)
+                    .map(move |b| base | (i as u32 * 64 + b))
             }))
             .unwrap_or_default()
         } else {

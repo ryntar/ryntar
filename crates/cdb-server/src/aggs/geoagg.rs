@@ -85,6 +85,33 @@ impl DistDef {
         };
         meters * self.per_meter
     }
+
+    /// [`DistDef::distance`] with what depends on the origin alone computed once (the same bits).
+    pub(super) fn origin_terms(&self) -> DistFrom<'_> {
+        DistFrom {
+            def: self,
+            sloppy: geo::SloppyFrom::new(self.lat, self.lon),
+        }
+    }
+}
+
+/// See [`DistDef::origin_terms`].
+pub(super) struct DistFrom<'a> {
+    def: &'a DistDef,
+    sloppy: geo::SloppyFrom,
+}
+
+impl DistFrom<'_> {
+    #[inline]
+    pub(super) fn distance(&self, lat: f64, lon: f64) -> f64 {
+        let d = self.def;
+        let meters = if d.plane {
+            geo::plane_m(d.lat, d.lon, lat, lon)
+        } else {
+            self.sloppy.m(lat, lon)
+        };
+        meters * d.per_meter
+    }
 }
 
 fn text(v: &J) -> String {

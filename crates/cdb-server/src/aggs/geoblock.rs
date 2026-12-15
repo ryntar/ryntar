@@ -35,13 +35,18 @@ const DENSE: u64 = 32;
 impl Planned {
     /// Reads the points from the decoded columns when the matches `docs` are many.
     fn dense_for(&mut self, docs: &RoaringBitmap) -> EsResult<()> {
+        self.dense_if(docs.len() * DENSE >= self.seg.rows as u64)
+    }
+
+    /// The decoded columns when the cache holds them, else (`build`) decoded into the cache.
+    fn dense_if(&mut self, build: bool) -> EsResult<()> {
         if self.lat.is_none() || self.lon.is_none() {
             return Ok(());
         }
-        let (a, b) = if docs.len() * DENSE >= self.seg.rows as u64 {
+        let (a, b) = if build {
             (self.seg.dv(self.col)?, self.seg.dv(self.col + 1)?)
         } else {
-            // few matches: the decoded columns only when they are at hand (the key `Seg::dv` caches them by)
+            // the decoded columns only when they are at hand (the key `Seg::dv` caches them by)
             let cached = |col: u32| crate::index::STRUCTS.get::<Dv>((self.seg.reader.file_id(), 10, col));
             match (cached(self.col), cached(self.col + 1)) {
                 (Some(a), Some(b)) => (a, b),
@@ -256,6 +261,16 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
         (What::Nums(op), _, St::Nums(acc)) => {
             cov(0);
             let op = *op;
+            if op == NumsOp::GeoCentroid {
+                if let (Some(lat), Some(lon)) = (exact_total(acc[0], acc[1]), exact_total(acc[2], acc[3])) {
+                    cov(4);
+                    // (one pass over the rows: the blocks are decoded in the parallel parts instead of the
+                    // whole columns into the cache, where those of a large field push each other out)
+                    p.dense_if(false)?;
+                    centroid_exact(&p, docs, acc, lat, lon)?;
+                    return Ok(());
+                }
+            }
             p.dense_for(docs)?;
             if let (Some((a, b)), None, NumsOp::GeoCentroid) = (&p.dense, &p.more, op) {
                 if let (Dv::F { vals: la, valid: None }, Dv::F { vals: lo, valid: None }) = (&**a, &**b) {
@@ -325,6 +340,7 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
             };
             cov(2);
             let near = Near::new(def);
+            let dist = def.origin_terms();
             let mut counts = vec![0u64; def.ranges.len()];
             p.dense_for(docs)?;
             by_tasks(
@@ -339,7 +355,7 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                         let mut push = |a: f64, b: f64| {
                             let (a, b) = crate::geo::quantize(a, b);
                             if near.may(a, b) {
-                                ds.push(def.distance(a, b));
+                                ds.push(dist.distance(a, b));
                             }
                         };
                         if let Some((a, b)) = first {
@@ -377,7 +393,9 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
             cov(3);
             p.dense_for(docs)?;
             let mut cells: Vec<i64> = Vec::new();
-            let mut rows = def.tile.then(|| crate::geo::TileRows::new(1u32 << def.precision.min(31)));
+            let mut rows = def
+                .tile
+                .then(|| crate::geo::TileRows::new(1u32 << def.precision.min(31)));
             each_row(&p, docs, |row, first| {
                 cells.clear();
                 let mut push = |a: f64, b: f64| {
@@ -446,6 +464,47 @@ fn centroid_sums(acc: &mut [f64], pts: &[(f64, f64)]) {
     acc[6] += pts.len() as f64;
 }
 
+/// The `geo_centroid` of the rows `docs` from a state whose sums are exact (`lat`, `lon`: their totals in units
+/// of 2⁻³⁰, see [`exact_total`]): every point's quantized coordinates are `enc_lat · 45` and `enc_lon · 90` such
+/// units, and every addition keeps the sums exact (totals far below 2⁶⁰), so the state the additions one by one
+/// leave is that of the integer total, whatever the order. The rows are summed in parallel parts.
+fn centroid_exact(p: &Planned, docs: &RoaringBitmap, acc: &mut [f64], lat: i128, lon: i128) -> EsResult<()> {
+    let (mut ya, mut xa, mut n) = (0i128, 0i128, 0u64);
+    by_tasks(
+        p,
+        docs,
+        |rows| {
+            let (mut ya, mut xa, mut n) = (0i128, 0i128, 0u64);
+            rows_in(p, docs, rows, |row, first| {
+                if let Some((a, b)) = first {
+                    ya += crate::geo::enc_lat(a) as i128;
+                    xa += crate::geo::enc_lon(b) as i128;
+                    n += 1;
+                }
+                more_of(p, row, |a, b| {
+                    ya += crate::geo::enc_lat(a) as i128;
+                    xa += crate::geo::enc_lon(b) as i128;
+                    n += 1;
+                });
+            })?;
+            Ok((ya, xa, n))
+        },
+        |(a, b, k)| {
+            ya += a;
+            xa += b;
+            n += k;
+        },
+    )?;
+    if n > 0 {
+        set_total(&mut acc[0..2], lat + ya * 45);
+        set_total(&mut acc[2..4], lon + xa * 90);
+        acc[4] += n as f64;
+        acc[5] = acc[5].max(0.0);
+        acc[6] += n as f64;
+    }
+    Ok(())
+}
+
 /// Quantized coordinates are whole multiples of 2⁻³⁰ degrees (`k · 180 / 2³²`, `k · 360 / 2³²`).
 const GRID: f64 = (1u64 << 30) as f64;
 
@@ -473,6 +532,10 @@ fn set_total(acc: &mut [f64], t: i128) {
 
 /// [`centroid_sums`] of the rows `docs` of columns without nulls and further points: runs of consecutive
 /// rows are quantized a slice at a time (a loop without branches) before the sums take them.
+///
+/// A run whose sums are exact (see [`exact_total`]) adds the encodings as integers straight from the columns:
+/// a quantized latitude is `enc_lat · 45` units of 2⁻³⁰, a longitude `enc_lon · 90`, exactly the integers
+/// [`centroid_sums`] takes from the quantized doubles.
 fn centroid_dense(acc: &mut [f64], la: &[f64], lo: &[f64], docs: &RoaringBitmap) {
     const RUN: u32 = 4096;
     let mut q: Vec<(f64, f64)> = Vec::with_capacity(RUN as usize);
@@ -481,12 +544,42 @@ fn centroid_dense(acc: &mut [f64], la: &[f64], lo: &[f64], docs: &RoaringBitmap)
     while a < all.end {
         let b = a.saturating_add(RUN).min(all.end);
         let n = docs.range_cardinality(a..b);
+        if n == 0 {
+            a = b;
+            continue;
+        }
+        if let (Some(lat), Some(lon)) = (exact_total(acc[0], acc[1]), exact_total(acc[2], acc[3])) {
+            // (a run's sums of 32-bit encodings stay far inside i64)
+            let (mut ya, mut xa) = (0i64, 0i64);
+            if n == (b - a) as u64 {
+                let (sa, so) = (&la[a as usize..b as usize], &lo[a as usize..b as usize]);
+                for (&y, &x) in sa.iter().zip(so) {
+                    ya += crate::geo::enc_lat(y);
+                    xa += crate::geo::enc_lon(x);
+                }
+            } else {
+                for r in docs.range(a..b) {
+                    ya += crate::geo::enc_lat(la[r as usize]);
+                    xa += crate::geo::enc_lon(lo[r as usize]);
+                }
+            }
+            set_total(&mut acc[0..2], lat + ya as i128 * 45);
+            set_total(&mut acc[2..4], lon + xa as i128 * 90);
+            acc[4] += n as f64;
+            acc[5] = acc[5].max(0.0);
+            acc[6] += n as f64;
+            a = b;
+            continue;
+        }
         q.clear();
         if n == (b - a) as u64 {
             let (sa, so) = (&la[a as usize..b as usize], &lo[a as usize..b as usize]);
             q.extend(sa.iter().zip(so).map(|(&y, &x)| crate::geo::quantize(y, x)));
         } else if n > 0 {
-            q.extend(docs.range(a..b).map(|r| crate::geo::quantize(la[r as usize], lo[r as usize])));
+            q.extend(
+                docs.range(a..b)
+                    .map(|r| crate::geo::quantize(la[r as usize], lo[r as usize])),
+            );
         }
         centroid_sums(acc, &q);
         a = b;
@@ -514,7 +607,12 @@ impl Near {
             lon0: 0.0,
             lon1: 0.0,
         };
-        let Some(max) = def.ranges.iter().map(|r| r.2).try_fold(0.0f64, |m, t| t.map(|t| m.max(t))) else {
+        let Some(max) = def
+            .ranges
+            .iter()
+            .map(|r| r.2)
+            .try_fold(0.0f64, |m, t| t.map(|t| m.max(t)))
+        else {
             return off;
         };
         if def.plane || !max.is_finite() || !def.lat.is_finite() || !def.lon.is_finite() {
@@ -524,7 +622,10 @@ impl Near {
         let r = meters / crate::geo::EARTH_MEAN_RADIUS_M * 1.005 + 0.01f64.to_radians();
         let lat = def.lat.to_radians();
         let (lat0, lat1) = (lat - r, lat + r);
-        if r >= std::f64::consts::FRAC_PI_4 || lat0 <= -std::f64::consts::FRAC_PI_2 || lat1 >= std::f64::consts::FRAC_PI_2 {
+        if r >= std::f64::consts::FRAC_PI_4
+            || lat0 <= -std::f64::consts::FRAC_PI_2
+            || lat1 >= std::f64::consts::FRAC_PI_2
+        {
             return off;
         }
         let dlon = (r.sin() / lat.cos()).min(1.0).asin();
@@ -560,7 +661,16 @@ impl Near {
 #[cfg(test)]
 fn cov(i: usize) {
     use crate::exec::leaf_geo::cov;
-    cov::bump([&cov::AGG_NUMS, &cov::AGG_COUNT, &cov::AGG_DIST, &cov::AGG_GRID, &cov::AGG_SLICES][i], 1);
+    cov::bump(
+        [
+            &cov::AGG_NUMS,
+            &cov::AGG_COUNT,
+            &cov::AGG_DIST,
+            &cov::AGG_GRID,
+            &cov::AGG_SLICES,
+        ][i],
+        1,
+    );
 }
 #[cfg(not(test))]
 #[inline(always)]
@@ -569,6 +679,98 @@ fn cov(_: usize) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `centroid_dense` leaves exactly the state of the quantized points summed by `centroid_sums` run by run
+    /// (the path before the integer sums of the encodings), from exact and from inexact starting states.
+    #[test]
+    fn centroid_dense_matches_quantized_sums() {
+        let mut x = 0x0123_4567_89ab_cdefu64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let reference = |acc: &mut [f64], la: &[f64], lo: &[f64], docs: &RoaringBitmap| {
+            let all = span(docs);
+            let mut a = all.start;
+            while a < all.end {
+                let b = a.saturating_add(4096).min(all.end);
+                let q: Vec<(f64, f64)> = docs
+                    .range(a..b)
+                    .map(|r| crate::geo::quantize(la[r as usize], lo[r as usize]))
+                    .collect();
+                centroid_sums(acc, &q);
+                a = b;
+            }
+        };
+        for case in 0..24 {
+            let rows = 1 + (next() % 40_000) as usize;
+            let f = |r: u64| (r % 2_000_001) as f64 / 1_000_000.0 - 1.0;
+            let (la, lo): (Vec<f64>, Vec<f64>) = (0..rows)
+                .map(|_| match case % 3 {
+                    0 => (55.0 + 3.0 * f(next()), 7.0 + 3.0 * f(next())),
+                    1 => (90.0 * f(next()), 180.0 * f(next())),
+                    _ => (89.99 + 0.01 * f(next()).abs(), 179.99 + 0.01 * f(next()).abs()),
+                })
+                .unzip();
+            let docs: RoaringBitmap = match case % 4 {
+                0 => (0..rows as u32).collect(),
+                1 => (0..rows as u32).filter(|_| next() % 3 != 0).collect(),
+                2 => (0..rows as u32).filter(|_| next() % 50 == 0).collect(),
+                _ => (rows as u32 / 3..rows as u32).collect(),
+            };
+            let starts: [[f64; 7]; 3] = [
+                [0.0; 7],
+                // an earlier segment's exact state
+                [1234.5, 0.0, -987.25, 0.0, 10.0, 0.0, 10.0],
+                // a state off the lattice: the compensated additions one by one
+                [0.1, 1e-18, 0.3, 0.0, 3.0, 0.0, 3.0],
+            ];
+            for s in starts {
+                let (mut one, mut two) = (s.to_vec(), s.to_vec());
+                centroid_dense(&mut one, &la, &lo, &docs);
+                reference(&mut two, &la, &lo, &docs);
+                for i in 0..7 {
+                    assert_eq!(
+                        one[i].to_bits(),
+                        two[i].to_bits(),
+                        "case {case} slot {i}: {one:?} {two:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The distance from the origin's precomputed terms is the definition's distance, bit for bit.
+    #[test]
+    fn distance_origin_terms_matches_the_definition() {
+        let mut x = 0x5851_f42d_4c95_7f2du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for (origin, kind) in [
+            ("55.0, 7.0", "arc"),
+            ("-33.9, 151.2", "arc"),
+            ("52.37, 4.8951", "plane"),
+        ] {
+            let v = serde_json::json!({"field": "location", "origin": origin, "unit": "km", "distance_type": kind,
+                "ranges": [{"to": 100}]});
+            let def = super::super::geoagg::DistDef::parse("d", &v).unwrap();
+            let from = def.origin_terms();
+            for _ in 0..100_000 {
+                let (a, b) = crate::geo::quantize(next() * 180.0 - 90.0, next() * 360.0 - 180.0);
+                assert_eq!(
+                    from.distance(a, b).to_bits(),
+                    def.distance(a, b).to_bits(),
+                    "{origin} {a} {b}"
+                );
+            }
+        }
+    }
 
     /// The integer sums leave exactly the state the compensated additions one by one do.
     #[test]
@@ -606,7 +808,11 @@ mod tests {
                 }
                 centroid_sums(&mut bulk, &pts);
                 for i in 0..4 {
-                    assert_eq!(one[i].to_bits(), bulk[i].to_bits(), "case {case} slot {i}: {one:?} {bulk:?}");
+                    assert_eq!(
+                        one[i].to_bits(),
+                        bulk[i].to_bits(),
+                        "case {case} slot {i}: {one:?} {bulk:?}"
+                    );
                 }
             }
         }

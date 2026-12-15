@@ -3,10 +3,12 @@
 //!
 //! Why a custom one rather than hyper/tokio: request handlers are synchronous computations on the core pool (rayon);
 //! an async runtime would only add context switches here. One thread per connection, bounded by `max_connections`.
+use crate::tls::{self, Tls};
+use cdb_common::log::{Level, Module};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -19,6 +21,16 @@ pub struct Request {
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+/// A request read from a connection.
+struct Read1 {
+    req: Request,
+    http10: bool,
+    /// when its first byte arrived
+    started: Instant,
+    /// the room its body takes (`memgov`), until it is answered
+    _room: Option<crate::memgov::BodyRoom>,
 }
 
 impl Request {
@@ -60,6 +72,66 @@ pub struct Response {
     pub body: Vec<u8>,
     pub content_type: &'static str,
     pub headers: Vec<(String, String)>,
+    /// Called once the response is written, or the write failed (traced requests only: `None` costs nothing),
+    /// with its timing. `write_response` is the only consumer: every response a handler returns goes through it.
+    pub on_sent: Option<OnSent>,
+}
+
+/// See [`Response::on_sent`].
+pub type OnSent = Box<dyn FnOnce(Sent) + Send>;
+
+/// Timing of a written response: `start` — the writer took it, `encoded` — compressed (gzip) and framed,
+/// `done` — the last byte handed to the socket, or the write failed (`ok` false: the client went away, a write
+/// timeout).
+pub struct Sent {
+    pub start: Instant,
+    pub encoded: Instant,
+    pub done: Instant,
+    pub gzip: bool,
+    /// Bytes of the framed response (head and body), written or not.
+    pub bytes: usize,
+    /// Whether the whole response was written and flushed.
+    pub ok: bool,
+}
+
+/// Runs `on_sent` when dropped, so that every exit of `write_response` reports: a successful write, a failed
+/// one (`?`), and an early return. Not during a panic: a panic in the callback then would abort the process.
+struct SentGuard {
+    f: Option<OnSent>,
+    start: Instant,
+    encoded: Option<Instant>,
+    gzip: bool,
+    bytes: usize,
+    ok: bool,
+}
+
+impl Drop for SentGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(f) = self.f.take() {
+            let done = Instant::now();
+            f(Sent {
+                start: self.start,
+                encoded: self.encoded.unwrap_or(done),
+                done,
+                gzip: self.gzip,
+                bytes: self.bytes,
+                ok: self.ok,
+            });
+        }
+    }
+}
+
+thread_local! {
+    /// When the first byte of the request this connection thread is handling arrived.
+    static READ_START: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// When the first byte of the request being handled on this thread arrived (`None` outside the HTTP server).
+pub fn read_start() -> Option<Instant> {
+    READ_START.with(|c| c.get())
 }
 
 impl Response {
@@ -69,6 +141,7 @@ impl Response {
             body,
             content_type: "application/json",
             headers: Vec::new(),
+            on_sent: None,
         }
     }
     pub fn text(status: u16, body: impl Into<Vec<u8>>) -> Self {
@@ -77,15 +150,21 @@ impl Response {
             body: body.into(),
             content_type: "text/plain; charset=UTF-8",
             headers: Vec::new(),
+            on_sent: None,
         }
     }
 }
 
+/// Limits of the HTTP layer.
 #[derive(Clone, Debug)]
 pub struct Limits {
+    /// Largest request body in bytes, before and after decompression.
     pub max_body: usize,
+    /// Requests executing at once; further ones wait.
     pub max_inflight: usize,
+    /// Requests waiting at once; further ones are answered with 429.
     pub max_queue: usize,
+    /// How long a request may wait before it is answered with 429.
     pub queue_timeout: Duration,
     /// How long a keep-alive connection may sit with no request in progress.
     pub idle_timeout: Duration,
@@ -133,11 +212,33 @@ pub struct Gate {
     state: Mutex<(usize, usize)>, // (executing, waiting)
     cv: Condvar,
     limits: Limits,
+    /// no request is admitted any more ([`Gate::close`]); changed under the lock of `state`
+    closed: AtomicBool,
+    /// requests read whose response is not written yet
+    busy: AtomicUsize,
+}
+
+/// A request between its reading and the end of the write of its response, counted in [`Gate::busy`].
+struct Busy<'a>(&'a Gate);
+
+impl<'a> Busy<'a> {
+    fn new(gate: &'a Gate) -> Self {
+        gate.busy.fetch_add(1, Ordering::SeqCst);
+        Busy(gate)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.busy.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub enum Admit {
     Ok,
     Rejected,
+    /// the server is shutting down
+    Closed,
 }
 
 impl Gate {
@@ -146,12 +247,31 @@ impl Gate {
             state: Mutex::new((0, 0)),
             cv: Condvar::new(),
             limits,
+            closed: AtomicBool::new(false),
+            busy: AtomicUsize::new(0),
         })
+    }
+    /// Admits no request from here on: those waiting and those to come are answered with 503 and their connections
+    /// closed, idle connections are closed within [`TICK`]. Those executing go on (see [`Gate::busy`]).
+    pub fn close(&self) {
+        let _s = self.state.lock();
+        self.closed.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+    /// Requests read whose response is not written yet.
+    pub fn busy(&self) -> usize {
+        self.busy.load(Ordering::SeqCst)
     }
     fn enter(&self) -> Admit {
         let Ok(mut s) = self.state.lock() else {
             return Admit::Rejected;
         };
+        if self.is_closed() {
+            return Admit::Closed;
+        }
         if s.0 < self.limits.max_inflight {
             s.0 += 1;
             return Admit::Ok;
@@ -170,6 +290,10 @@ impl Gate {
             match self.cv.wait_timeout(s, deadline - now) {
                 Ok((g, _)) => s = g,
                 Err(_) => return Admit::Rejected,
+            }
+            if self.is_closed() {
+                s.1 -= 1;
+                return Admit::Closed;
             }
         }
         s.1 -= 1;
@@ -253,20 +377,23 @@ enum ReadErr {
     /// The request is in progress but the peer is too slow: answered with 408.
     Timeout,
     Bad(u16, String),
+    /// No memory for the body: answered with the error (429); the body was read and dropped.
+    Busy(Box<crate::error::EsError>),
 }
 
 /// Socket reader with deadlines. The socket itself has a short read timeout (`tick`); every wake-up and every
 /// completed read compares the clock with the current limit, so there is no `setsockopt` per request:
 /// while idle the limit is `idle_until`, inside a request it is the absolute `deadline`.
-struct Timed {
-    s: TcpStream,
+struct Timed<S> {
+    s: S,
+    gate: Arc<Gate>,
     idle_until: Instant,
     deadline: Option<Instant>,
     /// The request deadline passed (as opposed to the connection being idle or broken).
     expired: bool,
 }
 
-impl Read for Timed {
+impl<S: Read> Read for Timed<S> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
             match self.s.read(buf) {
@@ -280,7 +407,8 @@ impl Read for Timed {
                     return Ok(n);
                 }
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                    if Instant::now() >= self.deadline.unwrap_or(self.idle_until) {
+                    let closing = self.deadline.is_none() && self.gate.is_closed();
+                    if closing || Instant::now() >= self.deadline.unwrap_or(self.idle_until) {
                         self.expired = self.deadline.is_some();
                         return Err(e);
                     }
@@ -292,9 +420,9 @@ impl Read for Timed {
     }
 }
 
-type Reader = BufReader<Timed>;
+type Reader<S> = BufReader<Timed<S>>;
 
-fn io_err(r: &Reader) -> ReadErr {
+fn io_err<S: Read>(r: &Reader<S>) -> ReadErr {
     if r.get_ref().expired {
         ReadErr::Timeout
     } else {
@@ -304,7 +432,7 @@ fn io_err(r: &Reader) -> ReadErr {
 
 /// Reads one line including its `\n` into `out` (cleared first); at most `max` bytes are ever buffered.
 /// `Ok(false)` — clean end of stream before any byte of the line.
-fn read_line(r: &mut Reader, out: &mut Vec<u8>, max: usize, too_long: u16) -> Result<bool, ReadErr> {
+fn read_line<S: Read>(r: &mut Reader<S>, out: &mut Vec<u8>, max: usize, too_long: u16) -> Result<bool, ReadErr> {
     out.clear();
     loop {
         let buf = match r.fill_buf() {
@@ -346,7 +474,7 @@ fn too_large(limits: &Limits) -> ReadErr {
 }
 
 /// Appends exactly `n` body bytes to `body`. Memory is committed as bytes arrive, not up front.
-fn read_body(r: &mut Reader, body: &mut Vec<u8>, n: usize) -> Result<(), ReadErr> {
+fn read_body<S: Read>(r: &mut Reader<S>, body: &mut Vec<u8>, n: usize) -> Result<(), ReadErr> {
     body.reserve(n.min(BODY_RESERVE));
     let want = body.len() + n;
     match r.by_ref().take(n as u64).read_to_end(body) {
@@ -373,8 +501,7 @@ fn chunk_size(line: &[u8]) -> Option<usize> {
 /// Reads one request. Framing is strict where leniency enables request smuggling behind a proxy
 /// (RFC 9112 §6): a header name with whitespace, obsolete line folding, Transfer-Encoding other than `chunked`,
 /// Transfer-Encoding together with Content-Length, and conflicting Content-Length values are all rejected.
-/// Returns the request and whether the client speaks HTTP/1.0.
-fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool), ReadErr> {
+fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<Read1, ReadErr> {
     // idle phase: wait (up to idle_timeout) for the first byte of the next request
     {
         let t = r.get_mut();
@@ -469,8 +596,30 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool), Read
         return Err(bad("both Transfer-Encoding and Content-Length are present"));
     }
 
+    // a client that asks first (libcurl does for bodies over 1 MiB) waits up to a second for the answer
+    match all("expect").next() {
+        Some(v) if !http10 && !v.eq_ignore_ascii_case("100-continue") => {
+            return Err(ReadErr::Bad(417, format!("unsupported expectation [{v}]")));
+        }
+        Some(_)
+            if !http10
+                && (chunked || content_length.is_some_and(|n| n > 0 && n <= limits.max_body))
+                && r.buffer().is_empty() =>
+        {
+            let s = &mut r.get_mut().s;
+            if s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .and_then(|()| s.flush())
+                .is_err()
+            {
+                return Err(ReadErr::Closed);
+            }
+        }
+        _ => {}
+    }
+
     let body_start = Instant::now();
     let mut body = Vec::new();
+    let mut room = None;
     if chunked {
         loop {
             r.get_mut().deadline = Some(body_deadline(body_start, body.len(), limits));
@@ -512,7 +661,17 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool), Read
             // the body would have to be read to the end to keep the connection; it is closed instead
             return Err(too_large(limits));
         }
-        r.get_mut().deadline = Some(body_deadline(body_start, n, limits));
+        match crate::memgov::admit_body(n) {
+            Ok(x) => room = x,
+            Err(e) => {
+                // the body is read to its end first: a client that is still sending would not see the answer
+                r.get_mut().deadline = Some(body_deadline(Instant::now(), n, limits));
+                let _ = std::io::copy(&mut r.by_ref().take(n as u64), &mut std::io::sink());
+                return Err(ReadErr::Busy(Box::new(e)));
+            }
+        }
+        // (from here on: the wait for memory is not the client's)
+        r.get_mut().deadline = Some(body_deadline(Instant::now(), n, limits));
         read_body(r, &mut body, n)?;
     }
     let gzip = all("content-encoding").any(|v| v.eq_ignore_ascii_case("gzip"));
@@ -526,7 +685,24 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool), Read
         }
         body = out;
     }
-    let (p, q) = target.split_once('?').unwrap_or((&target, ""));
+    let (path, query) = parse_target(&target);
+    Ok(Read1 {
+        req: Request {
+            method,
+            path,
+            query,
+            headers,
+            body,
+        },
+        http10,
+        started,
+        _room: room,
+    })
+}
+
+/// The path and the query parameters of a request target, decoded as [`Request`] has them.
+pub fn parse_target(target: &str) -> (String, Vec<(String, String)>) {
+    let (p, q) = target.split_once('?').unwrap_or((target, ""));
     let query = q
         .split('&')
         .filter(|s| !s.is_empty())
@@ -535,22 +711,21 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool), Read
             None => (decode_pct(kv, true), String::new()),
         })
         .collect();
-    Ok((
-        Request {
-            method,
-            path: decode_path(p),
-            query,
-            headers,
-            body,
-        },
-        http10,
-    ))
+    (decode_path(p), query)
 }
 
 fn status_text(s: u16) -> &'static str {
     match s {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -558,12 +733,18 @@ fn status_text(s: u16) -> &'static str {
         403 => "Forbidden",
         408 => "Request Timeout",
         409 => "Conflict",
+        410 => "Gone",
         413 => "Request Entity Too Large",
         414 => "URI Too Long",
+        406 => "Not Acceptable",
+        415 => "Unsupported Media Type",
+        417 => "Expectation Failed",
+        422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         505 => "HTTP Version Not Supported",
@@ -572,7 +753,11 @@ fn status_text(s: u16) -> &'static str {
 }
 
 /// The pool that compresses the parts of large responses (the search pool; unset: scoped threads).
-pub static GZIP_POOL: std::sync::OnceLock<std::sync::Arc<rayon::ThreadPool>> = std::sync::OnceLock::new();
+static GZIP_POOL: RwLock<Option<Arc<rayon::ThreadPool>>> = RwLock::new(None);
+
+pub fn set_gzip_pool(pool: Option<Arc<rayon::ThreadPool>>) {
+    *GZIP_POOL.write().unwrap_or_else(|p| p.into_inner()) = pool;
+}
 
 /// Bodies from this size on are compressed in parallel parts ([`gzip_parallel`]).
 const GZIP_PAR_MIN: usize = 192 << 10;
@@ -586,27 +771,53 @@ const GZIP_PART_MIN: usize = 32 << 10;
 /// concatenation is one deflate stream; the CRC of the parts is combined. The decompressed bytes are `body`.
 /// `None`: a part failed (the caller compresses the usual way).
 fn gzip_parallel(body: &[u8]) -> Option<Vec<u8>> {
-    gzip_parts(body, GZIP_POOL.get().map(|p| &**p))
+    let pool = GZIP_POOL.read().unwrap_or_else(|p| p.into_inner()).clone();
+    gzip_parts(body, pool.as_deref())
 }
 
-/// Raw deflate compressors kept for reuse. `Compress::new` allocates about 320 KB of state and zeroes most of
-/// it, more than the compression of a page of ten hits costs; a reset clears only the hash heads.
+/// Raw deflate compressors kept for reuse, reset. `Compress::new` allocates about 320 KB of state and zeroes
+/// most of it, more than the compression of a page of ten hits costs; a reset clears only the hash heads (128 KB).
 static DEFLATERS: Mutex<Vec<flate2::Compress>> = Mutex::new(Vec::new());
-/// Compressors kept at most (one per part being compressed at once).
+/// Compressors used since their reset: a response puts back those it used, and resets them once it is written
+/// ([`reset_used_deflaters`]), so that it does not wait for the reset.
+static USED_DEFLATERS: Mutex<Vec<flate2::Compress>> = Mutex::new(Vec::new());
+/// Compressors kept at most in each list (one per part being compressed at once).
 const DEFLATERS_KEPT: usize = 32;
 
-/// Runs `f` with a reset compressor (fast level, raw deflate) from [`DEFLATERS`], or a new one.
+/// Runs `f` with a reset compressor (fast level, raw deflate): a kept one, a used one reset here, or a new one.
 fn with_deflater<R>(f: impl FnOnce(&mut flate2::Compress) -> R) -> R {
     let kept = DEFLATERS.lock().ok().and_then(|mut v| v.pop());
-    let mut c = kept.unwrap_or_else(|| flate2::Compress::new(flate2::Compression::fast(), false));
+    let mut c = match kept {
+        Some(c) => c,
+        None => match USED_DEFLATERS.lock().ok().and_then(|mut v| v.pop()) {
+            Some(mut c) => {
+                c.reset();
+                c
+            }
+            None => flate2::Compress::new(flate2::Compression::fast(), false),
+        },
+    };
     let r = f(&mut c);
-    c.reset();
-    if let Ok(mut v) = DEFLATERS.lock() {
+    if let Ok(mut v) = USED_DEFLATERS.lock() {
         if v.len() < DEFLATERS_KEPT {
             v.push(c);
         }
     }
     r
+}
+
+/// Resets the used compressors and keeps them (after a response is written).
+fn reset_used_deflaters() {
+    loop {
+        let Some(mut c) = USED_DEFLATERS.lock().ok().and_then(|mut v| v.pop()) else {
+            return;
+        };
+        c.reset();
+        match DEFLATERS.lock() {
+            Ok(mut v) if v.len() < DEFLATERS_KEPT => v.push(c),
+            _ => return,
+        }
+    }
 }
 
 /// `data` as a raw deflate stream (`last`: final, else ended by a sync flush), with its CRC. `None`: failed.
@@ -616,7 +827,11 @@ fn deflate_part(data: &[u8], last: bool) -> Option<(Vec<u8>, flate2::Crc)> {
     crc.update(data);
     with_deflater(|c| {
         let mut out = Vec::with_capacity(data.len() / 3 + 1024);
-        let flush = if last { FlushCompress::Finish } else { FlushCompress::Sync };
+        let flush = if last {
+            FlushCompress::Finish
+        } else {
+            FlushCompress::Sync
+        };
         loop {
             if out.len() == out.capacity() {
                 out.reserve(out.capacity().max(4096));
@@ -651,7 +866,10 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> 
     if let Some(pool) = pool {
         // one part per pool thread (at least GZIP_PART_MIN bytes each); the calling thread compresses the
         // first part while the pool does the others
-        let size = body.len().div_ceil(pool.current_num_threads().max(1)).max(GZIP_PART_MIN);
+        let size = body
+            .len()
+            .div_ceil(pool.current_num_threads().max(1))
+            .max(GZIP_PART_MIN);
         let mut parts: Vec<&[u8]> = body.chunks(size).collect();
         if parts.is_empty() {
             parts.push(body);
@@ -667,8 +885,10 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> 
                 *done[0].lock().unwrap_or_else(|e| e.into_inner()) = part(p, n == 1);
             }
         });
-        let done: Option<Vec<(Vec<u8>, Crc)>> =
-            done.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect();
+        let done: Option<Vec<(Vec<u8>, Crc)>> = done
+            .into_iter()
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .collect();
         return Some(gzip_member(done?, body.len()));
     }
     let mut parts: Vec<&[u8]> = body.chunks(GZIP_PART).collect();
@@ -676,14 +896,23 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> 
         parts.push(body);
     }
     let n = parts.len();
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(parts.len());
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8)
+        .min(parts.len());
     let per = parts.len().div_ceil(threads);
     let done: Vec<Option<Vec<(Vec<u8>, Crc)>>> = std::thread::scope(|sc| {
         let hs: Vec<_> = parts
             .chunks(per)
             .enumerate()
             .map(|(g, group)| {
-                sc.spawn(move || group.iter().enumerate().map(|(i, p)| part(p, g * per + i + 1 == n)).collect())
+                sc.spawn(move || {
+                    group
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| part(p, g * per + i + 1 == n))
+                        .collect()
+                })
             })
             .collect();
         hs.into_iter().map(|h| h.join().ok().flatten()).collect()
@@ -710,7 +939,22 @@ fn gzip_member(parts: Vec<(Vec<u8>, flate2::Crc)>, len: usize) -> Vec<u8> {
 }
 
 fn write_response(
-    w: &mut TcpStream,
+    w: &mut impl Write,
+    req_method: &str,
+    accept_gzip: bool,
+    compat: Option<&str>,
+    resp: Response,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let r = write_framed(w, req_method, accept_gzip, compat, resp, keep_alive);
+    // (once the response is out and reported: the client does not wait for the reset)
+    reset_used_deflaters();
+    r
+}
+
+/// [`write_response`] up to the last byte written.
+fn write_framed(
+    w: &mut impl Write,
     req_method: &str,
     accept_gzip: bool,
     compat: Option<&str>,
@@ -718,6 +962,15 @@ fn write_response(
     keep_alive: bool,
 ) -> std::io::Result<()> {
     let mut body = std::mem::take(&mut resp.body);
+    // (traced requests only: an untraced response takes no clock reads)
+    let mut sent = resp.on_sent.take().map(|f| SentGuard {
+        f: Some(f),
+        start: Instant::now(),
+        encoded: None,
+        gzip: false,
+        bytes: 0,
+        ok: false,
+    });
     let mut gz = false;
     if accept_gzip && body.len() > 256 {
         if body.len() >= GZIP_PAR_MIN {
@@ -734,7 +987,8 @@ fn write_response(
         }
     }
     let ctype = match (resp.content_type, compat) {
-        ("application/json", Some(v)) => format!("application/vnd.elasticsearch+json;compatible-with={v}"),
+        (REFUSED_MEDIA, _) => "application/json".to_string(),
+        ("application/json", Some(t)) => t.to_string(),
         (c, _) => c.to_string(),
     };
     let mut head = format!(
@@ -758,16 +1012,33 @@ fn write_response(
     if req_method != "HEAD" {
         out.extend_from_slice(&body);
     }
+    if let Some(g) = &mut sent {
+        g.encoded = Some(Instant::now());
+        g.gzip = gz;
+        g.bytes = out.len();
+    }
     w.write_all(&out)?;
-    w.flush()
+    w.flush()?;
+    if let Some(g) = &mut sent {
+        g.ok = true;
+    }
+    // `sent` drops here (or at the `?` above, with `ok` false) and reports
+    Ok(())
 }
 
 pub fn error_body(status: u16, typ: &str, reason: &str) -> Vec<u8> {
     let e = serde_json::json!({"type": typ, "reason": reason});
-    serde_json::to_vec(
+    crate::util_fmt::to_vec(
         &serde_json::json!({"error": {"root_cause": [e.clone()], "type": typ, "reason": reason}, "status": status}),
     )
-    .unwrap_or_default()
+}
+
+/// The answer to a request whose handler panicked.
+pub fn panicked() -> Response {
+    Response::json(
+        500,
+        error_body(500, "exception", "internal error while handling the request"),
+    )
 }
 
 /// `Connection` is a comma-separated list of options (RFC 9110 §7.6.1).
@@ -776,30 +1047,56 @@ fn connection_has(req: &Request, option: &str) -> bool {
         .is_some_and(|c| c.split(',').any(|o| o.trim().eq_ignore_ascii_case(option)))
 }
 
-fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Limits) {
+/// How long a connection sleeps in a read at most before it looks at the clock and at [`Gate::close`].
+const TICK: Duration = Duration::from_secs(5);
+
+fn handle_conn(stream: TcpStream, tls: Option<&Tls>, handler: Handler, gate: Arc<Gate>, limits: Limits) {
     let _ = stream.set_nodelay(true);
     // deadlines are enforced by `Timed` on every wake-up; the socket timeout is only its clock granularity
     let tick = limits
         .idle_timeout
         .min(limits.header_timeout)
-        .min(Duration::from_secs(5))
+        .min(TICK)
         .max(Duration::from_millis(10));
     let _ = stream.set_read_timeout(Some(tick));
     let _ = stream.set_write_timeout(Some(limits.write_timeout));
-    let Ok(mut w) = stream.try_clone() else { return };
+    let Some(tls) = tls else {
+        return talk(stream, handler, gate, limits);
+    };
+    let deadline = Instant::now() + limits.header_timeout.min(tls::HANDSHAKE);
+    match tls::Conn::accept(stream, tls, deadline, &|| gate.is_closed()) {
+        Ok(c) => talk(c, handler, gate, limits),
+        Err(e) => {
+            crate::obs::count("tls_handshake_failures_total", &[], 1);
+            cdb_common::log!(Module::Core, Level::Debug, "TLS handshake failed"; error = e.to_string().as_str());
+        }
+    }
+}
+
+/// Serves the requests of a connection until it ends.
+fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: Limits) {
     let mut r = BufReader::with_capacity(
         64 * 1024,
         Timed {
             s: stream,
+            gate: gate.clone(),
             idle_until: Instant::now() + limits.idle_timeout,
             deadline: None,
             expired: false,
         },
     );
     loop {
-        let (req, http10) = match read_request(&mut r, &limits) {
-            Ok(q) => q,
+        let Read1 { req, http10, _room, .. } = match read_request(&mut r, &limits) {
+            Ok(q) => {
+                READ_START.with(|c| c.set(Some(q.started)));
+                q
+            }
             Err(ReadErr::Closed) => return,
+            Err(ReadErr::Busy(e)) => {
+                let body = serde_json::to_vec(&e.to_json()).unwrap_or_default();
+                let _ = write_response(&mut r.get_mut().s, "GET", false, None, Response::json(e.status, body), false);
+                return;
+            }
             Err(e) => {
                 let (code, typ, msg) = match e {
                     ReadErr::Timeout => (
@@ -809,10 +1106,10 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
                     ),
                     ReadErr::Bad(413, msg) => (413, "content_too_long_exception", msg),
                     ReadErr::Bad(code, msg) => (code, "illegal_argument_exception", msg),
-                    ReadErr::Closed => return,
+                    ReadErr::Closed | ReadErr::Busy(_) => return,
                 };
                 let _ = write_response(
-                    &mut w,
+                    &mut r.get_mut().s,
                     "GET",
                     false,
                     None,
@@ -824,7 +1121,8 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
         };
         // the handler runs without a read deadline; the next request gets a fresh one
         r.get_mut().deadline = None;
-        let keep_alive = if http10 {
+        let _busy = Busy::new(&gate);
+        let mut keep_alive = if http10 {
             connection_has(&req, "keep-alive")
         } else {
             !connection_has(&req, "close")
@@ -832,10 +1130,8 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
         let accept_gzip = req
             .header("accept-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
-        let compat = req
-            .header("accept")
-            .and_then(|a| a.split("compatible-with=").nth(1))
-            .map(|v| v.trim().trim_end_matches(';').to_string());
+        // (the content type of a JSON answer; read before the handler, which takes the request)
+        let compat = json_type(&req);
         let resp = match gate.enter() {
             Admit::Rejected => {
                 let reason = format!(
@@ -844,20 +1140,23 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
                 );
                 Response::json(429, error_body(429, "es_rejected_execution_exception", &reason))
             }
+            Admit::Closed => {
+                keep_alive = false;
+                Response::json(
+                    503,
+                    error_body(503, "node_closed_exception", "the server is shutting down"),
+                )
+            }
             Admit::Ok => {
                 let h = handler.clone();
-                let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req))).unwrap_or_else(|_| {
-                    Response::json(
-                        500,
-                        error_body(500, "exception", "internal error while handling the request"),
-                    )
-                });
+                let resp =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req))).unwrap_or_else(|_| panicked());
                 gate.leave();
                 resp
             }
         };
-        if write_response(&mut w, &req.method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive
-        {
+        let w = &mut r.get_mut().s;
+        if write_response(w, &req.method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive {
             return;
         }
     }
@@ -902,17 +1201,21 @@ fn wait_readable(listener: &TcpListener, ms: i32) {
     }
 }
 
-/// Start the server; returns when `stop` becomes true.
-pub fn serve(addr: &str, handler: Handler, limits: Limits, stop: Arc<AtomicBool>) -> std::io::Result<()> {
-    let listener = TcpListener::bind(addr)?;
-    listener.set_nonblocking(true)?;
-    let gate = Gate::new(limits.clone());
+/// Accepts and serves connections on `listener` (a non-blocking one); returns when `stop` becomes true. The
+/// connections open then are served on until `gate` is closed. With `tls` they speak TLS; the handshake is made on the
+/// thread of the connection, which holds its slot from the accept on.
+pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gate: Arc<Gate>, stop: Arc<AtomicBool>) {
+    let limits = gate.limits.clone();
     let conns = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 if conns.load(Ordering::Relaxed) >= limits.max_connections {
+                    if tls.is_some() {
+                        // (an answer would need a handshake, which is what there is no room for)
+                        continue;
+                    }
                     let mut s = stream;
                     let _ = write_response(
                         &mut s,
@@ -930,20 +1233,19 @@ pub fn serve(addr: &str, handler: Handler, limits: Limits, stop: Arc<AtomicBool>
                 // the slot is released when the guard drops: on normal exit, on a panic in the connection thread,
                 // and when the thread could not be spawned (the closure, with the guard in it, is dropped)
                 let slot = ConnSlot::take(&conns);
-                let (h, g, l) = (handler.clone(), gate.clone(), limits.clone());
+                let (h, g, l, t) = (handler.clone(), gate.clone(), limits.clone(), tls.clone());
                 let _ = std::thread::Builder::new()
                     .name("http-conn".into())
                     .stack_size(8 << 20)
                     .spawn(move || {
                         let _slot = slot;
-                        handle_conn(stream, h, g, l);
+                        handle_conn(stream, t.as_deref(), h, g, l);
                     });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_readable(&listener, 100),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -959,7 +1261,7 @@ mod tests {
         let gate = Gate::new(limits.clone());
         std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            handle_conn(s, handler, gate, limits);
+            handle_conn(s, None, handler, gate, limits);
         });
         let c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -988,6 +1290,62 @@ mod tests {
         resp.split(' ').nth(1).unwrap_or("")
     }
 
+    /// `on_sent` is called after the write, with ordered times; the handler sees when the request's first
+    /// byte arrived.
+    #[test]
+    fn on_sent_after_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<(bool, bool, usize, bool)>();
+        let handler: Handler = Arc::new(move |_req: &Request| {
+            let started = read_start();
+            let mut r = Response::json(200, vec![b' '; 1000]);
+            let tx = tx.clone();
+            r.on_sent = Some(Box::new(move |s: Sent| {
+                let ordered = started.is_some_and(|b| b <= s.start) && s.start <= s.encoded && s.encoded <= s.done;
+                let _ = tx.send((ordered, s.gzip, s.bytes, s.ok));
+            }));
+            r
+        });
+        let limits = fast();
+        let gate = Gate::new(limits.clone());
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            handle_conn(s, None, handler, gate, limits);
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(b"GET /a HTTP/1.1\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut out = Vec::new();
+        let _ = c.read_to_end(&mut out);
+        let (ordered, gzip, bytes, called) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(called && ordered && gzip);
+        assert_eq!(bytes, out.len());
+    }
+
+    /// A write that fails (the client went away) still calls `on_sent`, with `ok` false and ordered times: the
+    /// slow log line and the trace of such a request are not lost.
+    #[test]
+    fn on_sent_after_failed_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut srv, _) = listener.accept().unwrap();
+        drop(client);
+        std::thread::sleep(Duration::from_millis(50));
+        let (tx, rx) = std::sync::mpsc::channel::<(bool, bool, usize)>();
+        // larger than any socket buffer: the peer's reset fails the write
+        let mut r = Response::json(200, vec![b' '; 32 << 20]);
+        r.on_sent = Some(Box::new(move |s: Sent| {
+            let _ = tx.send((s.ok, s.start <= s.encoded && s.encoded <= s.done, s.bytes));
+        }));
+        let res = write_response(&mut srv, "GET", false, None, r, false);
+        assert!(res.is_err(), "the write to a closed peer must fail");
+        let (ok, ordered, bytes) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!ok && ordered);
+        assert!(bytes > 32 << 20);
+    }
+
     #[test]
     fn keep_alive_content_length_and_chunked() {
         let mut c = connect(fast());
@@ -1000,6 +1358,34 @@ mod tests {
         assert!(out.contains("POST /a 3"), "{out}");
         assert!(out.contains("POST /b 5"), "{out}");
         assert_eq!(out.matches("HTTP/1.1 200").count(), 2);
+    }
+
+    /// A client that announces its body waits for `100 Continue`; a body that is refused is refused at once.
+    #[test]
+    fn expect_continue() {
+        let mut c = connect(fast());
+        c.write_all(b"POST /a HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let want = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let mut got = vec![0; want.len()];
+        c.read_exact(&mut got).unwrap();
+        assert_eq!(got, want);
+        c.write_all(b"abc").unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200") && out.ends_with("POST /a 3"), "{out}");
+        for (head, code) in [
+            ("Expect: 100-continue\r\nContent-Length: 2000000", "413"),
+            ("Expect: a-miracle\r\nContent-Length: 1", "417"),
+        ] {
+            assert_eq!(
+                status(&exchange(
+                    fast(),
+                    format!("POST / HTTP/1.1\r\n{head}\r\n\r\n").as_bytes()
+                )),
+                code
+            );
+        }
     }
 
     #[test]
@@ -1146,7 +1532,17 @@ mod gzip_tests {
     fn parallel_gzip_decompresses_to_the_body() {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().expect("pool");
         let wide = rayon::ThreadPoolBuilder::new().num_threads(12).build().expect("pool");
-        for len in [0usize, 1, 1000, 32 << 10, (32 << 10) + 1, 64 << 10, (64 << 10) + 1, 200_000, 1_000_003] {
+        for len in [
+            0usize,
+            1,
+            1000,
+            32 << 10,
+            (32 << 10) + 1,
+            64 << 10,
+            (64 << 10) + 1,
+            200_000,
+            1_000_003,
+        ] {
             let body: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8 ^ (i / 997) as u8).collect();
             for p in [None, Some(&pool), Some(&wide)] {
                 let gz = gzip_parts(&body, p).expect("compressed");
@@ -1170,9 +1566,356 @@ mod gzip_tests {
             let par = gzip_parts(&body, Some(&pool)).expect("compressed");
             for gz in [one, par] {
                 let mut back = Vec::new();
-                flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut back).expect("valid gzip");
+                flate2::read::GzDecoder::new(&gz[..])
+                    .read_to_end(&mut back)
+                    .expect("valid gzip");
                 assert_eq!(back, body, "round {round}");
             }
         }
+    }
+
+    /// Compressors put back unreset ([`super::reset_used_deflaters`] not called, called between some bodies)
+    /// are reset before their next use: every body decompresses to itself, and to the bytes a fresh compressor
+    /// gives.
+    #[test]
+    fn used_compressors_are_reset_before_reuse() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().expect("pool");
+        for round in 0..40usize {
+            let len = [700usize, 9000, 90_000, 260_000][round % 4] + 3 * round;
+            let body: Vec<u8> = (0..len).map(|i| (i * 31 % 239) as u8 ^ (round as u8)).collect();
+            let fresh = {
+                let mut c = flate2::Compress::new(flate2::Compression::fast(), false);
+                let mut out = Vec::with_capacity(len + 1024);
+                c.compress_vec(&body, &mut out, flate2::FlushCompress::Finish)
+                    .expect("deflate");
+                out
+            };
+            let one = super::gzip_one(&body).expect("compressed");
+            // (the deflate stream of one part: between the 10-byte header and the 8-byte trailer)
+            assert_eq!(&one[10..one.len() - 8], &fresh[..], "round {round}");
+            let par = gzip_parts(&body, Some(&pool)).expect("compressed");
+            for gz in [one, par] {
+                let mut back = Vec::new();
+                flate2::read::GzDecoder::new(&gz[..])
+                    .read_to_end(&mut back)
+                    .expect("valid gzip");
+                assert_eq!(back, body, "round {round}");
+            }
+            if round % 3 == 0 {
+                super::reset_used_deflaters();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_gzip() {
+        use std::time::Instant;
+        let dir = std::env::var("BENCH_DIR").unwrap_or("/src/.bench".into());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool");
+        for (name, n) in [("p10.json", 20000usize), ("p1000.json", 300)] {
+            let body = std::fs::read(format!("{dir}/{name}")).expect("body");
+            let _ = super::gzip_one(&body);
+            let t = Instant::now();
+            let mut sz = 0;
+            for _ in 0..n {
+                sz = super::gzip_one(&body).unwrap().len();
+            }
+            eprintln!("{name} one: {:?}/iter, {} -> {sz}", t.elapsed() / n as u32, body.len());
+            let t = Instant::now();
+            for _ in 0..n {
+                sz = gzip_parts(&body, Some(&pool)).unwrap().len();
+            }
+            eprintln!("{name} par2: {:?}/iter -> {sz}", t.elapsed() / n as u32);
+            let t = Instant::now();
+            let mut c = flate2::Crc::new();
+            for _ in 0..n {
+                c.update(&body);
+            }
+            eprintln!("{name} crc: {:?}/iter", t.elapsed() / n as u32);
+            let mut c = flate2::Compress::new(flate2::Compression::fast(), false);
+            let t = Instant::now();
+            for _ in 0..n {
+                c.reset();
+            }
+            eprintln!("{name} reset: {:?}/iter", t.elapsed() / n as u32);
+        }
+    }
+}
+
+/// The content type of the answer of [`media_error`]: JSON, whatever version the client asked for.
+const REFUSED_MEDIA: &str = "application/json; refused media";
+
+/// What Elasticsearch answers before routing a request whose `Accept` or `Content-Type` it cannot use: a header
+/// it cannot parse, compatible versions it does not serve or that do not agree (400, `RestRequest` and
+/// `RestCompatibleVersionHelper`), or a body of a type it cannot read (406, `RestController`).
+pub fn media_error(req: &Request) -> Option<Response> {
+    let header_error = |names: &str, cause: serde_json::Value| {
+        let reason = format!("Invalid media-type value on headers [{names}]");
+        let typ = "media_type_header_exception";
+        let body = serde_json::json!({
+            "error": {"root_cause": [{"type": typ, "reason": reason}], "type": typ, "reason": reason, "caused_by": cause},
+            "status": 400
+        });
+        let mut r = Response::json(400, crate::util_fmt::to_vec(&body));
+        r.content_type = REFUSED_MEDIA;
+        Some(r)
+    };
+    let illegal = |r: String| serde_json::json!({"type": "illegal_argument_exception", "reason": r});
+    let mut parsed: [Option<Media>; 2] = [None, None];
+    for (i, name) in ["Accept", "Content-Type"].into_iter().enumerate() {
+        let values: Vec<&str> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let Some(v) = values.first() else { continue };
+        let found = if values.len() > 1 {
+            Err(format!("Incorrect header [{name}]. Only one value should be provided"))
+        } else if v.trim().is_empty() {
+            Err(format!("Header [{name}] cannot be empty."))
+        } else {
+            Media::parse(v)
+        };
+        match found {
+            Ok(m) => parsed[i] = m,
+            Err(r) => return header_error(name, illegal(r)),
+        }
+    }
+    let [accept, ctype] = parsed;
+    let has_content = !req.body.is_empty();
+    // (a value that is not a number ends the connection in Elasticsearch; here it is a bad parameter)
+    let version = |m: &Option<Media>, raw: &str| -> Result<Option<i64>, serde_json::Value> {
+        match m.as_ref().and_then(|m| m.compatible.as_deref()) {
+            None => Ok(None),
+            Some(v) => v
+                .parse::<i8>()
+                .map(|v| Some(v as i64))
+                .map_err(|_| illegal(format!("invalid parameters for header [{raw}]"))),
+        }
+    };
+    let raw = |m: &Option<Media>| m.as_ref().map_or("null".to_string(), |m| m.raw.clone());
+    let status = |r: String| serde_json::json!({"type": "status_exception", "reason": r});
+    let a = match version(&accept, &raw(&accept)) {
+        Ok(v) => v,
+        Err(c) => return header_error("Accept", c),
+    };
+    let c = match version(&ctype, &raw(&ctype)) {
+        Ok(v) => v,
+        Err(c) => return header_error("Content-Type", c),
+    };
+    let both = "Content-Type, Accept";
+    let (av, cv) = (a.unwrap_or(9), c.unwrap_or(9));
+    if !(8..=9).contains(&av) {
+        return header_error(
+            both,
+            status(format!(
+                "Accept version must be either version 9 or 8, but found {av}. Accept={}",
+                raw(&accept)
+            )),
+        );
+    }
+    if has_content {
+        if !(8..=9).contains(&cv) {
+            return header_error(
+                both,
+                status(format!(
+                    "Content-Type version must be either version 9 or 8, but found {cv}. Content-Type={}",
+                    raw(&ctype)
+                )),
+            );
+        }
+        let required = "A compatible version is required on both Content-Type and Accept headers if either one has requested a compatible version";
+        if cv != av {
+            return header_error(
+                both,
+                status(format!(
+                    "{required} and the compatible versions must match. Accept={}, Content-Type={}",
+                    raw(&accept),
+                    raw(&ctype)
+                )),
+            );
+        }
+        if a.is_some() != c.is_some() {
+            return header_error(
+                both,
+                status(format!("{required}. Accept={}, Content-Type={}", raw(&accept), raw(&ctype))),
+            );
+        }
+        if !ctype.as_ref().is_some_and(|m| m.readable()) {
+            let given = req.header("content-type").unwrap_or("");
+            let body = serde_json::json!({"error": format!("Content-Type header [{given}] is not supported"), "status": 406});
+            let mut r = Response::json(406, crate::util_fmt::to_vec(&body));
+            r.content_type = REFUSED_MEDIA;
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// The JSON family `Accept` asks for: `Some(false)` plain JSON, `Some(true)` the vendor type of Elasticsearch,
+/// `None` neither (absent, a list, another type).
+fn accept_json(req: &Request) -> Option<(bool, Media)> {
+    json_family(req, "accept")
+}
+
+fn json_family(req: &Request, header: &str) -> Option<(bool, Media)> {
+    let m = Media::parse(req.header(header)?).ok()??;
+    match m.name.as_str() {
+        "application/json" | "application/x-ndjson" | "application/*" => Some((false, m)),
+        "application/vnd.elasticsearch+json" | "application/vnd.elasticsearch+x-ndjson" => Some((true, m)),
+        _ => None,
+    }
+}
+
+/// Whether a `_cat` table is answered as JSON: `format=json`, or no `format` and an `Accept` of JSON.
+pub fn wants_json(req: &Request) -> bool {
+    match req.param("format") {
+        Some(f) => f == "json",
+        None => accept_json(req).is_some(),
+    }
+}
+
+/// The content type of a JSON answer, as Elasticsearch writes it: the type of `format=json` or that of the
+/// JSON family of `Accept`, then every parameter of `Accept`. `None` for plain `application/json`.
+pub fn json_type(req: &Request) -> Option<String> {
+    let accept = || Media::parse(req.header("accept")?).ok()?;
+    let (base, m) = match req.param("format") {
+        Some("json") => ("application/json", accept()),
+        Some(_) => return None,
+        None => match accept_json(req) {
+            Some((false, m)) => ("application/json", Some(m)),
+            Some((true, m)) => ("application/vnd.elasticsearch+json", Some(m)),
+            // (without a JSON `Accept`, the vendor type of the body of the request, with its version; the
+            // recordings show no other case)
+            None => {
+                let (vendor, m) = json_family(req, "content-type")?;
+                let v = m.compatible.filter(|_| vendor)?;
+                return Some(format!("application/vnd.elasticsearch+json;compatible-with={v}"));
+            }
+        },
+    };
+    let params = m.map(|m| m.params).unwrap_or_default();
+    if base == "application/json" && params.is_empty() {
+        return None;
+    }
+    Some(params.iter().fold(base.to_string(), |t, (k, v)| format!("{t};{k}={v}")))
+}
+
+/// A media type as Elasticsearch's `ParsedMediaType` reads it.
+struct Media {
+    raw: String,
+    /// `type/subtype`, lower case
+    name: String,
+    compatible: Option<String>,
+    /// the parameters, lower case, in order
+    params: Vec<(String, String)>,
+}
+
+impl Media {
+    /// `None` for a media range (a list, `*/*`), which Elasticsearch does not read.
+    fn parse(v: &str) -> Result<Option<Media>, String> {
+        if v.contains(',') || v == "*/*" {
+            return Ok(None);
+        }
+        let lower = v.to_ascii_lowercase();
+        let mut elements = lower.split(';');
+        let first = elements.next().unwrap_or("");
+        let tchar = |s: &str| {
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        };
+        let parts: Vec<&str> = first.split('/').collect();
+        if !(parts.len() == 2 && tchar(parts[0].trim()) && tchar(parts[1].trim())) {
+            return Err(format!("invalid media-type [{v}]"));
+        }
+        let mut compatible = None;
+        let mut params = Vec::new();
+        for p in elements {
+            let p = p.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let kv: Vec<&str> = p.split('=').filter(|s| !s.is_empty()).collect();
+            let split_ok = p.split('=').count() == 2 && kv.len() == 2;
+            if !split_ok || kv[0].ends_with(' ') || kv[1].starts_with(' ') {
+                return Err(format!("invalid parameters for header [{v}]"));
+            }
+            if kv[0] == "compatible-with" {
+                compatible = Some(kv[1].to_string());
+            }
+            params.push((kv[0].to_string(), kv[1].to_string()));
+        }
+        Ok(Some(Media {
+            raw: v.to_string(),
+            name: format!("{}/{}", parts[0].trim(), parts[1].trim()),
+            compatible,
+            params,
+        }))
+    }
+
+    /// A type of body Elasticsearch reads (its `XContentType` registry).
+    fn readable(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "application/json"
+                | "application/x-ndjson"
+                | "application/*"
+                | "application/smile"
+                | "application/cbor"
+                | "application/yaml"
+                | "application/vnd.elasticsearch+json"
+                | "application/vnd.elasticsearch+x-ndjson"
+                | "application/vnd.elasticsearch+smile"
+                | "application/vnd.elasticsearch+cbor"
+                | "application/vnd.elasticsearch+yaml"
+        )
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    fn ask(headers: &[(&str, &str)], body: &str) -> Option<(u16, String)> {
+        let req = Request {
+            method: "POST".into(),
+            path: "/i/_search".into(),
+            query: vec![],
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: body.as_bytes().to_vec(),
+        };
+        media_error(&req).map(|r| (r.status, String::from_utf8(r.body).unwrap()))
+    }
+
+    #[test]
+    fn headers_as_elasticsearch_reads_them() {
+        let json = ("Content-Type", "application/json");
+        assert_eq!(ask(&[json], "{}"), None);
+        assert_eq!(ask(&[("Content-Type", "application/x-ndjson; charset=UTF-8")], "{}"), None);
+        assert_eq!(ask(&[], ""), None);
+        let (s, b) = ask(&[("Accept", ""), json], "{}").unwrap();
+        assert_eq!(s, 400);
+        assert!(b.contains("headers [Accept]") && b.contains("Header [Accept] cannot be empty."), "{b}");
+        let (_, b) = ask(&[("Content-Type", "nonsense")], "{}").unwrap();
+        assert!(b.contains("invalid media-type [nonsense]"), "{b}");
+        let v9 = "application/vnd.elasticsearch+json; compatible-with=9";
+        assert_eq!(ask(&[("Accept", v9), ("Content-Type", v9)], "{}"), None);
+        assert_eq!(ask(&[("Accept", v9)], ""), None);
+        let (_, b) = ask(&[("Content-Type", v9)], "{}").unwrap();
+        assert!(
+            b.contains("required on both Content-Type and Accept headers if either one has requested a compatible version. Accept=null"),
+            "{b}"
+        );
+        let v8 = "application/vnd.elasticsearch+json; compatible-with=8";
+        let (_, b) = ask(&[("Accept", v9), ("Content-Type", v8)], "{}").unwrap();
+        assert!(b.contains("must match"), "{b}");
+        let (_, b) = ask(&[("Accept", "application/vnd.elasticsearch+json; compatible-with=7")], "").unwrap();
+        assert!(b.contains("but found 7") && b.contains("headers [Content-Type, Accept]"), "{b}");
+        let (s, b) = ask(&[], "{}").unwrap();
+        assert_eq!((s, b.as_str()), (406, r#"{"error":"Content-Type header [] is not supported","status":406}"#));
+        assert_eq!(ask(&[("Content-Type", "text/plain")], "{}").unwrap().0, 406);
+        // a list in Accept is not read
+        assert_eq!(ask(&[("Accept", "text/plain, application/json"), json], "{}"), None);
     }
 }

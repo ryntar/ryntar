@@ -39,6 +39,7 @@ spec:
       labels: {app: ryntar, role: data, client: {{ ternary "true" "false" (contains "coordinator" .Values.data.roles) | quote }}}
       annotations:
         prometheus.io/scrape: "true"
+        prometheus.io/scheme: {{ include "ryntar.scrapeScheme" . }}
         prometheus.io/port: "9200"
         prometheus.io/path: /_prometheus/metrics
         {{- with .Values.podAnnotations }}
@@ -104,7 +105,7 @@ spec:
   template:
     metadata:
       labels: {app: ryntar, role: coordinator, client: "true"}
-      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "9200", prometheus.io/path: /_prometheus/metrics}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/scheme: {{ include "ryntar.scrapeScheme" . }}, prometheus.io/port: "9200", prometheus.io/path: /_prometheus/metrics}
     spec:
       securityContext: {{ toYaml .Values.podSecurityContext | nindent 8 }}
       containers:

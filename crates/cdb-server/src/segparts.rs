@@ -484,7 +484,11 @@ impl SegPart for IdsPart {
         #[cfg(test)]
         if crate::index::legacy_layout(cx.base) {
             let ids: Vec<Box<str>> = cx.order.iter().map(|&i| cx.docs[i].id.clone().into()).collect();
-            let vers: Vec<(u64, u64)> = cx.order.iter().map(|&i| (cx.docs[i].version, cx.docs[i].seq_no)).collect();
+            let vers: Vec<(u64, u64)> = cx
+                .order
+                .iter()
+                .map(|&i| (cx.docs[i].version, cx.docs[i].seq_no))
+                .collect();
             crate::idtable::write_v1(&**cx.storage, &path, &ids, &vers)?;
             return Ok(PartOut {
                 idt: Some(IdTable::open(cx.storage.clone(), &path)?),
@@ -859,7 +863,10 @@ mod tests {
                 assert!(set.iter().any(|x| x.starts_with("mv")), "{label}: {set:?}");
                 assert!(set.iter().any(|x| x.starts_with("n0mv")), "{label}: {set:?}");
                 // value indexes of the keyword and long columns, of the document and of the nested table
-                assert!(set.iter().filter(|x| x.starts_with("vx")).count() >= 2, "{label}: {set:?}");
+                assert!(
+                    set.iter().filter(|x| x.starts_with("vx")).count() >= 2,
+                    "{label}: {set:?}"
+                );
                 assert!(set.iter().any(|x| x.starts_with("n0vx")), "{label}: {set:?}");
                 bases.push(seg.base.clone());
             }

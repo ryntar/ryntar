@@ -91,10 +91,13 @@ impl Acc {
         }
     }
     fn new() -> Acc {
+        // (room for the end of the first row: most terms of a range are in one row)
+        let mut pos_start = Vec::with_capacity(2);
+        pos_start.push(0);
         Acc {
             docs: Vec::new(),
             freqs: Vec::new(),
-            pos_start: vec![0],
+            pos_start,
             positions: Vec::new(),
         }
     }
@@ -136,8 +139,8 @@ fn sorted_terms(maps: &mut [TermMap<Acc>]) -> Vec<(String, Acc)> {
 
 /// What one range of rows contributes to an index being built.
 struct Part {
-    /// by partition ([`part_of`])
-    maps: Vec<TermMap<Acc>>,
+    /// the terms of the range with their postings, by partition ([`part_of`]); each term once
+    maps: Vec<Vec<(String, Acc)>>,
     norms: Vec<(u32, u8)>,
     present: Vec<u32>,
     doc_count: u64,
@@ -203,7 +206,7 @@ impl Stats {
 impl Part {
     fn new() -> Part {
         Part {
-            maps: new_maps(),
+            maps: (0..PARTS).map(|_| Vec::new()).collect(),
             norms: Vec::new(),
             present: Vec::new(),
             doc_count: 0,
@@ -216,7 +219,9 @@ impl Part {
 /// lowercase filter (the default analyzer) does not build the tokens: the terms go to `f` from one buffer.
 fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mut dyn FnMut(&str, u32)) {
     use crate::analysis::{Filter, Tokenizer};
-    if let (0, Tokenizer::Standard { max_len }, [] | [Filter::Lowercase]) = (shingle, &an.tokenizer, &an.filters[..]) {
+    if let (0, [], Tokenizer::Standard { max_len }, [] | [Filter::Lowercase]) =
+        (shingle, &an.char_filters[..], &an.tokenizer, &an.filters[..])
+    {
         let lower = !an.filters.is_empty();
         let mut buf = String::new();
         crate::uax29::scan(text, *max_len, |start, end, pos| {
@@ -315,13 +320,11 @@ fn analyze_range(
     }
     for (t, s) in slots {
         let acc = std::mem::replace(&mut accs[s as usize], Acc::empty());
-        part.maps[part_of(&t)].insert(t, acc);
+        part.maps[part_of(&t)].push((t, acc));
     }
     Ok(part)
 }
 
-/// Postings collected in memory up to this size before they are written out as a sorted run.
-const RUN_BYTES: usize = 128 << 20;
 /// Rows analysed at a time (their text is in memory together).
 const WINDOW_ROWS: u32 = 2048;
 
@@ -392,7 +395,11 @@ impl<'a> Run<'a> {
             let mut rest = self.buf.split_off(self.at);
             let want = (n - rest.len()).max(1 << 20).min((self.size - self.off) as usize);
             if rest.len() + want < n {
-                return Err(crate::error::EsError::new(500, "exception", format!("{}: truncated run", self.path)));
+                return Err(crate::error::EsError::new(
+                    500,
+                    "exception",
+                    format!("{}: truncated run", self.path),
+                ));
             }
             rest.extend_from_slice(&self.storage.read_at(&self.path, self.off, want)?);
             self.off += want as u64;
@@ -405,7 +412,9 @@ impl<'a> Run<'a> {
     }
     fn u32s(&mut self, n: usize) -> EsResult<Vec<u32>> {
         let b = self.take(n * 4)?;
-        Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        Ok(b.chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
     }
     fn next(&mut self) -> EsResult<Option<(String, Acc)>> {
         if self.off >= self.size && self.at >= self.buf.len() {
@@ -440,7 +449,8 @@ impl<'a> Run<'a> {
 impl TextField {
     /// Builds the index of a field of `rows` rows straight into the index file at `path`, with bounded
     /// memory: rows are analysed a window at a time (in parallel), the postings are written out as sorted runs
-    /// whenever they grow past [`RUN_BYTES`], and the runs are merged term by term into the file. Only the term
+    /// whenever they grow past `memgov::Sizes::text_run` (128 MB, less with little memory), and the runs are
+    /// merged term by term into the file. Only the term
     /// dictionary and the per-row norms stay in memory. (Building a whole shard's index in memory took many
     /// gigabytes on large text corpora.)
     pub fn build_to(
@@ -451,7 +461,16 @@ impl TextField {
         storage: &std::sync::Arc<dyn cdb_format::storage::Storage>,
         path: &str,
     ) -> EsResult<()> {
-        Self::build_to_with(f, reg, rows, get, storage, path, RUN_BYTES, WINDOW_ROWS)
+        Self::build_to_with(
+            f,
+            reg,
+            rows,
+            get,
+            storage,
+            path,
+            crate::memgov::sizes().text_run,
+            WINDOW_ROWS,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -484,7 +503,8 @@ impl TextField {
                     .map(|&(x, y)| analyze_range(&an, f.shingle, x, y, get))
                     .collect::<EsResult<_>>()?;
                 // the partitions side by side, each taking the parts in row order
-                let mut by_part: Vec<Vec<TermMap<Acc>>> = (0..PARTS).map(|_| Vec::with_capacity(parts.len())).collect();
+                let mut by_part: Vec<Vec<Vec<(String, Acc)>>> =
+                    (0..PARTS).map(|_| Vec::with_capacity(parts.len())).collect();
                 for mut part in parts {
                     st.add(&part);
                     for (p, m) in part.maps.drain(..).enumerate() {
@@ -540,7 +560,10 @@ fn write_index(
         w.start_term(t);
         for (i, &d) in acc.docs.iter().enumerate() {
             pb.clear();
-            encode_positions(&acc.positions[acc.pos_start[i] as usize..acc.pos_start[i + 1] as usize], &mut pb);
+            encode_positions(
+                &acc.positions[acc.pos_start[i] as usize..acc.pos_start[i + 1] as usize],
+                &mut pb,
+            );
             w.add_doc(d, acc.freqs[i], &pb)?;
         }
         w.finish_term()
@@ -554,7 +577,10 @@ fn write_index(
         }
     } else {
         use std::cmp::Reverse;
-        let mut readers: Vec<Run> = runs.iter().map(|p| Run::open(&**storage, p.clone())).collect::<EsResult<_>>()?;
+        let mut readers: Vec<Run> = runs
+            .iter()
+            .map(|p| Run::open(&**storage, p.clone()))
+            .collect::<EsResult<_>>()?;
         // the head of every run; the heap orders them by (term bytes, run), so the postings of a term are
         // joined in run (= row) order
         let mut heads: Vec<Option<Acc>> = Vec::with_capacity(readers.len());
@@ -592,10 +618,285 @@ fn write_index(
 
 /// The text fields whose rows a segment or table of nested objects (`scope`: its path) holds.
 fn fields_in_scope(index: &crate::index::Index, scope: Option<&str>) -> Vec<FieldDef> {
-    let mut v: Vec<FieldDef> =
-        index.mapping().fields.values().filter(|f| f.ty.is_text() && f.in_scope(scope)).cloned().collect();
+    let mut v: Vec<FieldDef> = index
+        .mapping()
+        .fields
+        .values()
+        .filter(|f| f.ty.is_text() && f.in_scope(scope))
+        .cloned()
+        .collect();
     v.sort_by_key(|f| f.col);
     v
+}
+
+/// The values of the text fields of a build taken from `_source` without parsing all of it into a
+/// `serde_json::Value`: the keys on the way to a field's path are followed, everything else is skipped unparsed,
+/// and the value at a path is parsed and taken as `text_values_in` takes it. Equal to `text_values_in` for every
+/// document `pick` answers; a document with a key that holds a dot, or with a key on the way to a field twice in
+/// one object (`text_values_in` sees the last one, as `serde_json::Value` keeps it), is left to `text_values_in`
+/// (`pick` returns `None`), as is a set of fields where one path lies inside another.
+pub(crate) struct TextPicker {
+    /// the keys on the way to a path, and the paths: full dotted path -> (slot, the end of a wanted path)
+    nodes: HashMap<String, (usize, Option<usize>)>,
+    /// distinct wanted paths
+    paths: usize,
+    /// per field: the wanted paths it takes its values from, in the order `text_values_in` takes them (its own
+    /// path, then its `copy_to` sources); `None` for a path outside the scope of a nested table
+    fields: Vec<Vec<Option<usize>>>,
+}
+
+impl TextPicker {
+    pub(crate) fn new(child: Option<&crate::index::ChildOf>, fields: &[FieldDef]) -> Option<TextPicker> {
+        let mut wanted: Vec<String> = Vec::new();
+        let mut per_field = Vec::with_capacity(fields.len());
+        for f in fields {
+            let mut v = Vec::new();
+            for p in std::iter::once(&f.source_path).chain(&f.copy_from) {
+                let p = match child {
+                    None => Some(p.as_str()),
+                    Some(c) => p.strip_prefix(c.path.as_str()).and_then(|p| p.strip_prefix('.')),
+                };
+                v.push(p.map(|p| match wanted.iter().position(|w| w == p) {
+                    Some(i) => i,
+                    None => {
+                        wanted.push(p.to_string());
+                        wanted.len() - 1
+                    }
+                }));
+            }
+            per_field.push(v);
+        }
+        let mut nodes: HashMap<String, (usize, Option<usize>)> = HashMap::new();
+        for p in &wanted {
+            // (an empty key or path part: left to `text_values_in`)
+            if p.is_empty() || p.split('.').any(|s| s.is_empty()) {
+                return None;
+            }
+            let mut at = 0;
+            while let Some(d) = p[at..].find('.') {
+                let pre = &p[..at + d];
+                let next = nodes.len();
+                nodes.entry(pre.to_string()).or_insert((next, None));
+                at += d + 1;
+            }
+        }
+        for (i, p) in wanted.iter().enumerate() {
+            if nodes.contains_key(p.as_str()) {
+                // a path on the way to another one
+                return None;
+            }
+            let next = nodes.len();
+            nodes.insert(p.clone(), (next, Some(i)));
+        }
+        Some(TextPicker {
+            nodes,
+            paths: wanted.len(),
+            fields: per_field,
+        })
+    }
+
+    /// The values of the fields in `src`, as `text_values_in` gives them for each; `None`: not answered here.
+    pub(crate) fn pick(&self, src: &[u8]) -> Option<Vec<Option<Vec<String>>>> {
+        use serde::de::DeserializeSeed;
+        let mut vals: Vec<Vec<String>> = (0..self.paths).map(|_| Vec::new()).collect();
+        let mut de = serde_json::Deserializer::from_slice(src);
+        let mut path = String::new();
+        let seed = PickSeed {
+            p: self,
+            path: &mut path,
+            vals: &mut vals,
+            object_only: true,
+        };
+        seed.deserialize(&mut de).ok()?;
+        de.end().ok()?;
+        let mut taken: Vec<Option<Vec<String>>> = vals.into_iter().map(|v| (!v.is_empty()).then_some(v)).collect();
+        // a path several fields take from goes to the last of them as it is, cloned for the others
+        let mut uses = vec![0usize; self.paths];
+        for f in &self.fields {
+            for i in f.iter().flatten() {
+                uses[*i] += 1;
+            }
+        }
+        let mut out = Vec::with_capacity(self.fields.len());
+        for f in &self.fields {
+            let mut values: Option<Vec<String>> = None;
+            for (k, i) in f.iter().enumerate() {
+                let Some(i) = *i else { continue };
+                uses[i] -= 1;
+                let more = if uses[i] == 0 {
+                    taken[i].take()
+                } else {
+                    taken[i].clone()
+                };
+                let Some(more) = more else { continue };
+                if k == 0 {
+                    values = Some(more);
+                } else {
+                    values.get_or_insert_with(Vec::new).extend(more);
+                }
+            }
+            out.push(values);
+        }
+        Some(out)
+    }
+}
+
+/// The value at a path, taken as `collect_path` takes the value it reaches (strings and other scalars, arrays
+/// flattened; objects and nulls give nothing).
+fn take_values(v: serde_json::Value, out: &mut Vec<String>) {
+    use serde_json::Value as J;
+    match v {
+        J::Null | J::Object(_) => {}
+        J::String(s) => out.push(s),
+        J::Array(a) => {
+            for x in a {
+                take_values(x, out);
+            }
+        }
+        other => out.push(other.to_string()),
+    }
+}
+
+/// The value under `path` (empty: the document): an object's keys on the way to a wanted path are followed,
+/// arrays on the way are walked, anything else is skipped.
+struct PickSeed<'a> {
+    p: &'a TextPicker,
+    path: &'a mut String,
+    vals: &'a mut Vec<Vec<String>>,
+    /// the document itself: only an object is answered here
+    object_only: bool,
+}
+
+/// Why a document is left to `text_values_in`.
+const NOT_HERE: &str = "left to text_values_in";
+
+impl<'de> serde::de::DeserializeSeed<'de> for PickSeed<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for PickSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
+        use serde::de::Error;
+        let base = self.path.len();
+        // slots of the keys met in this object (a key twice: left to `text_values_in`)
+        let mut seen: Vec<usize> = Vec::new();
+        while let Some(key) = m.next_key_seed(KeySeed)? {
+            let key: &str = &key;
+            if key.contains('.') || key.is_empty() {
+                return Err(A::Error::custom(NOT_HERE));
+            }
+            if base > 0 {
+                self.path.push('.');
+            }
+            self.path.push_str(key);
+            let node = self.p.nodes.get(self.path.as_str()).copied();
+            match node {
+                None => {
+                    m.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Some((slot, end)) => {
+                    if seen.contains(&slot) {
+                        return Err(A::Error::custom(NOT_HERE));
+                    }
+                    seen.push(slot);
+                    match end {
+                        Some(i) => {
+                            let v: serde_json::Value = m.next_value()?;
+                            take_values(v, &mut self.vals[i]);
+                        }
+                        None => m.next_value_seed(PickSeed {
+                            p: self.p,
+                            path: &mut *self.path,
+                            vals: &mut *self.vals,
+                            object_only: false,
+                        })?,
+                    }
+                }
+            }
+            self.path.truncate(base);
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut s: A) -> Result<(), A::Error> {
+        use serde::de::Error;
+        if self.object_only {
+            return Err(A::Error::custom(NOT_HERE));
+        }
+        while s
+            .next_element_seed(PickSeed {
+                p: self.p,
+                path: &mut *self.path,
+                vals: &mut *self.vals,
+                object_only: false,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        self.scalar()
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        self.scalar()
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        self.scalar()
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        self.scalar()
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+        self.scalar()
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        self.scalar()
+    }
+}
+
+impl PickSeed<'_> {
+    /// A scalar on the way to a path: nothing (the document itself must be an object).
+    fn scalar<E: serde::de::Error>(self) -> Result<(), E> {
+        if self.object_only {
+            return Err(E::custom(NOT_HERE));
+        }
+        Ok(())
+    }
+}
+
+/// An object key, borrowed from the input when it has no escapes.
+struct KeySeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for KeySeed {
+    type Value = std::borrow::Cow<'de, str>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for KeySeed {
+    type Value = std::borrow::Cow<'de, str>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a key")
+    }
+    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(std::borrow::Cow::Borrowed(v))
+    }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(std::borrow::Cow::Owned(v.to_string()))
+    }
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(std::borrow::Cow::Owned(v))
+    }
 }
 
 /// Plan task 6.2: the text indexes of a new segment, built at flush from the documents of the batch (each
@@ -613,14 +914,21 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
     // copy of the text), so it is released as the rows are analysed
     const CHUNK: usize = 64;
     type Chunk = std::sync::Mutex<Vec<Option<Vec<String>>>>;
+    let picker = TextPicker::new(cx.child, &fields);
     let rows: Vec<Vec<Option<Vec<String>>>> = (0..n)
         .into_par_iter()
         .with_min_len(256)
         .map(|r| -> EsResult<Vec<Option<Vec<String>>>> {
             let src = &cx.docs[cx.order[r]].source;
-            let v: serde_json::Value = serde_json::from_slice(src)
-                .map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
-            Ok(fields.iter().map(|f| crate::index::text_values_in(cx.child, f, &v)).collect())
+            if let Some(vals) = picker.as_ref().and_then(|p| p.pick(src)) {
+                return Ok(vals);
+            }
+            let v: serde_json::Value =
+                serde_json::from_slice(src).map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
+            Ok(fields
+                .iter()
+                .map(|f| crate::index::text_values_in(cx.child, f, &v))
+                .collect())
         })
         .collect::<EsResult<_>>()?;
     let mut values: Vec<Vec<Chunk>> = fields.iter().map(|_| Vec::with_capacity(n.div_ceil(CHUNK))).collect();
@@ -643,7 +951,10 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
             // (`build_to` asks for every row once)
             let get = |r: u32| -> EsResult<Option<Vec<String>>> {
                 let r = r as usize;
-                Ok(values[k][r / CHUNK].lock().map(|mut c| c[r % CHUNK].take()).unwrap_or_default())
+                Ok(values[k][r / CHUNK]
+                    .lock()
+                    .map(|mut c| c[r % CHUNK].take())
+                    .unwrap_or_default())
             };
             TextField::build_to(f, &cx.index.analyzers, cx.rows, &get, cx.storage, &path)
         })
@@ -662,24 +973,37 @@ pub(crate) fn merge_indexes(cx: &crate::segparts::MergeCx<'_>) -> EsResult<()> {
     }
     let scope = cx.child.map(|c| c.path.as_str());
     let fields = fields_in_scope(cx.index, scope);
-    fields
-        .par_iter()
-        .map(|f| -> EsResult<()> {
-            let mut srcs = Vec::with_capacity(cx.sources.len());
-            for st in cx.sources {
-                let p = st.seg.text_path(f.col);
-                if cx.storage.size(&p).is_err() {
-                    return Ok(());
-                }
-                match TextFile::open(&**cx.storage, &p) {
-                    Ok(Some(t)) if t.rows == st.seg.rows => srcs.push(t),
-                    _ => return Ok(()),
-                }
+    let merge_one = |f: &FieldDef| -> EsResult<()> {
+        let mut srcs = Vec::with_capacity(cx.sources.len());
+        for st in cx.sources {
+            let p = st.seg.text_path(f.col);
+            if cx.storage.size(&p).is_err() {
+                return Ok(());
             }
-            let approximate = analyzer_of(f, &cx.index.analyzers)?.approximate;
-            merge_field(&**cx.storage, &cx.file(&format!("tx{}c", f.col)), &srcs, rm, approximate)
-        })
-        .collect::<EsResult<Vec<()>>>()?;
+            match TextFile::open(&**cx.storage, &p) {
+                Ok(Some(t)) if t.rows == st.seg.rows => srcs.push(t),
+                _ => return Ok(()),
+            }
+        }
+        let approximate = analyzer_of(f, &cx.index.analyzers)?.approximate;
+        merge_field(
+            &**cx.storage,
+            &cx.file(&format!("tx{}c", f.col)),
+            &srcs,
+            rm,
+            approximate,
+        )
+    };
+    // the fields side by side; with little memory a few at a time
+    let full = crate::memgov::Sizes::is_full();
+    let at_once = if full {
+        fields.len()
+    } else {
+        crate::memgov::sizes().merge_cols
+    };
+    for wave in fields.chunks(at_once.max(1)) {
+        wave.par_iter().map(merge_one).collect::<EsResult<Vec<()>>>()?;
+    }
     Ok(())
 }
 
@@ -693,10 +1017,9 @@ fn merge_field(
     rm: &crate::segparts::RowMap,
     approximate: bool,
 ) -> EsResult<()> {
-    use std::cmp::Reverse;
     let rows = rm.rows() as usize;
     let mut norms = vec![0u8; rows];
-    let mut present_rows: Vec<u32> = Vec::new();
+    let mut present = roaring::RoaringBitmap::new();
     let mut doc_count = 0u64;
     for (s, f) in srcs.iter().enumerate() {
         let map = rm.source(s);
@@ -707,31 +1030,50 @@ fn merge_field(
                 doc_count += (v != 0) as u64;
             }
         }
-        for old in f.present()? {
-            if let Some(&nr) = map.get(old as usize).filter(|n| **n != crate::segparts::RowMap::DROPPED) {
-                present_rows.push(nr);
-            }
-        }
+        let kept = f.present()?.into_iter().filter_map(|old| {
+            map.get(old as usize)
+                .copied()
+                .filter(|n| *n != crate::segparts::RowMap::DROPPED)
+        });
+        present.append(kept).map_err(|e| {
+            crate::error::EsError::new(500, "exception", format!("{path}: merged rows out of order: {e}"))
+        })?;
     }
-    let present = roaring::RoaringBitmap::from_sorted_iter(present_rows).map_err(|e| {
-        crate::error::EsError::new(500, "exception", format!("{path}: merged rows out of order: {e}"))
-    })?;
     let mut w = TextWriter::create(storage, path, &norms, &present, approximate)?;
     let mut iters: Vec<crate::textfmt::TermIter<'_>> = srcs.iter().map(|f| f.all_terms()).collect();
-    let mut heap: std::collections::BinaryHeap<Reverse<(Vec<u8>, usize)>> = std::collections::BinaryHeap::new();
+    // the sources that still have terms; each step takes the smallest term and the sources that have it, in
+    // source order (a merge has a few sources: a scan over them, no copy of every term into a heap)
+    let mut live: Vec<usize> = Vec::with_capacity(iters.len());
     for (i, it) in iters.iter_mut().enumerate() {
         if it.next()? {
-            heap.push(Reverse((it.term().to_vec(), i)));
+            live.push(i);
         }
     }
-    while let Some(Reverse((t, i))) = heap.pop() {
-        w.start_term(&t);
-        let mut s = i;
-        loop {
+    let mut with: Vec<usize> = Vec::with_capacity(iters.len());
+    while !live.is_empty() {
+        with.clear();
+        for &s in &live {
+            match with.first() {
+                None => with.push(s),
+                Some(&m) => match iters[s].term().cmp(iters[m].term()) {
+                    std::cmp::Ordering::Less => {
+                        with.clear();
+                        with.push(s);
+                    }
+                    std::cmp::Ordering::Equal => with.push(s),
+                    std::cmp::Ordering::Greater => {}
+                },
+            }
+        }
+        w.start_term(iters[with[0]].term());
+        for &s in &with {
             let map = rm.source(s);
             let mut c = srcs[s].postings(&iters[s].info())?;
             while c.doc() != crate::textfmt::NO_MORE {
-                let nr = map.get(c.doc() as usize).copied().unwrap_or(crate::segparts::RowMap::DROPPED);
+                let nr = map
+                    .get(c.doc() as usize)
+                    .copied()
+                    .unwrap_or(crate::segparts::RowMap::DROPPED);
                 if nr != crate::segparts::RowMap::DROPPED {
                     let freq = c.freq();
                     let pos = c.raw_positions()?;
@@ -740,18 +1082,21 @@ fn merge_field(
                 c.next();
             }
             c.status()?;
-            if iters[s].next()? {
-                heap.push(Reverse((iters[s].term().to_vec(), s)));
-            }
-            match heap.peek() {
-                Some(Reverse((x, j))) if *x == t => {
-                    s = *j;
-                    heap.pop();
-                }
-                _ => break,
-            }
         }
         w.finish_term()?;
+        let mut ended = false;
+        for &s in &with {
+            if !iters[s].next()? {
+                ended = true;
+                // (a source at its end is marked by an index past the sources)
+                if let Some(x) = live.iter_mut().find(|x| **x == s) {
+                    *x = usize::MAX;
+                }
+            }
+        }
+        if ended {
+            live.retain(|&s| s != usize::MAX);
+        }
     }
     let sum_ttf = w.sum_ttf();
     w.finish(doc_count, sum_ttf)
@@ -760,19 +1105,124 @@ fn merge_field(
 /// Position gap between array values (default position_increment_gap).
 const POSITION_GAP: u32 = 100;
 
+/// The terms of a text index in dictionary order, packed into chunks of bytes and offsets (the layout of the
+/// keyword dictionaries): a few bytes per term instead of a string each, and the bytes of a chunk lie together
+/// for a search over many terms at once ([`crate::multiterm::TermMatcher::codes`]).
+#[derive(Default)]
+pub struct PackedTerms {
+    chunks: Vec<std::sync::Arc<cdb_format::StrVec>>,
+    /// the chunk being filled
+    open: cdb_format::StrVec,
+    n: usize,
+}
+
+impl PackedTerms {
+    /// Terms per chunk.
+    pub const CHUNK: usize = 1024;
+
+    /// The given sorted terms, packed.
+    #[cfg(test)]
+    pub fn of(terms: &[String]) -> PackedTerms {
+        let mut p = PackedTerms::default();
+        terms.iter().for_each(|t| p.push(t));
+        p.finish();
+        p
+    }
+
+    /// Adds the next term in dictionary order.
+    fn push(&mut self, t: &str) {
+        self.open.push(t.as_bytes());
+        self.n += 1;
+        if self.open.len() == Self::CHUNK {
+            self.seal();
+        }
+    }
+
+    fn seal(&mut self) {
+        let c = std::mem::take(&mut self.open);
+        let (offsets, bytes) = c.arrow_buffers();
+        self.chunks.push(std::sync::Arc::new(cdb_format::StrVec::from_parts(
+            offsets.to_vec(),
+            bytes.to_vec(),
+        )));
+    }
+
+    fn finish(&mut self) {
+        if !self.open.is_empty() {
+            self.seal();
+        }
+        self.open = cdb_format::StrVec::default();
+        self.chunks.shrink_to_fit();
+    }
+
+    /// The `i`-th term.
+    #[inline]
+    pub fn get(&self, i: usize) -> &str {
+        let b = self.chunks[i / Self::CHUNK].get(i % Self::CHUNK);
+        // SAFETY: every chunk holds terms pushed as `&str`
+        unsafe { std::str::from_utf8_unchecked(b) }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
+        (0..self.n).map(|i| self.get(i))
+    }
+
+    /// The numbers of the terms a pattern matches, in order.
+    pub fn matching(&self, m: &crate::multiterm::TermMatcher) -> Vec<u32> {
+        let p = m.literal_prefix().as_bytes();
+        let lo = crate::multiterm::run_by(self.n, |i| self.get(i).as_bytes() < p);
+        let hi = lo + crate::multiterm::run_by(self.n - lo, |i| self.get(lo + i).as_bytes().starts_with(p));
+        let mut out = Vec::new();
+        let r = m.codes(
+            lo as u32..hi as u32,
+            Self::CHUNK,
+            |c| Ok::<_, std::convert::Infallible>(self.chunks[c].clone()),
+            |i| out.push(i),
+        );
+        match r {
+            Ok(()) => out,
+            Err(e) => match e {},
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.chunks.iter().map(|c| c.heap_bytes() + 64).sum::<usize>() + 64
+    }
+}
+
+impl crate::multiterm::SortedTerms for PackedTerms {
+    fn len(&self) -> usize {
+        self.n
+    }
+    #[inline]
+    fn get(&self, i: usize) -> &str {
+        PackedTerms::get(self, i)
+    }
+}
+
 impl TextField {
     /// Index memory estimate (cache weight): the presence bitmap and the postings decoded for legacy callers
     /// (the file itself is mapped). Postings decoded later are added to the weight as they come (see
     /// [`TextField::try_posting`]).
     pub fn bytes(&self) -> usize {
-        let p: usize = self.postings.lock().unwrap_or_else(|p| p.into_inner()).values().map(|p| p.bytes()).sum();
+        let p: usize = self
+            .postings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .map(|p| p.bytes())
+            .sum();
         p + self.present.serialized_size() + 256
     }
 
     /// Opens an index file (an error for a file of an older format, which the caller rebuilds).
     pub fn open(storage: std::sync::Arc<dyn cdb_format::storage::Storage>, path: &str) -> EsResult<TextField> {
         let file = TextFile::open(&*storage, path)?.ok_or_else(|| {
-            crate::error::EsError::new(500, "corrupt_index_exception", format!("{path}: not a text index of this version"))
+            crate::error::EsError::new(
+                500,
+                "corrupt_index_exception",
+                format!("{path}: not a text index of this version"),
+            )
         })?;
         let (map, off, len) = file.norms_view();
         Ok(TextField {
@@ -797,6 +1247,11 @@ impl TextField {
         self.file.find(t.as_bytes())
     }
 
+    /// The dictionary entry of the term number `ord`.
+    pub fn entry(&self, ord: u32) -> EsResult<crate::textfmt::TermInfo> {
+        Ok(self.file.by_ord(ord)?.0)
+    }
+
     /// A cursor over the postings of a term.
     pub fn postings(&self, ti: &TermInfo) -> EsResult<PostingsCursor<'_>> {
         self.file.postings(ti)
@@ -810,19 +1265,34 @@ impl TextField {
     /// All terms in dictionary order, for queries that look at the whole dictionary (fuzzy, wildcard, regexp,
     /// statistics). Read on first use and kept in the cache next to the index, under its own key, so the
     /// cache can drop it alone.
-    pub fn terms(&self) -> EsResult<std::sync::Arc<Vec<String>>> {
-        let read = || -> EsResult<(Vec<String>, usize)> {
-            let mut out = Vec::with_capacity(self.term_count());
+    pub fn terms(&self) -> EsResult<std::sync::Arc<PackedTerms>> {
+        let read = || -> EsResult<(PackedTerms, usize)> {
+            let mut out = PackedTerms::default();
             let mut it = self.file.all_terms();
             while it.next()? {
-                out.push(String::from_utf8_lossy(it.term()).into_owned());
+                out.push(&String::from_utf8_lossy(it.term()));
             }
-            let w = out.iter().map(|s| s.len() + 40).sum();
+            out.finish();
+            let w = out.heap_bytes();
             Ok((out, w))
         };
         match self.cache_key.get() {
             Some(k) => crate::index::STRUCTS.get_or_build((k.0, 12, k.2), read),
             None => read().map(|x| std::sync::Arc::new(x.0)),
+        }
+    }
+
+    /// The characters of every one of `terms` ([`TextField::terms`]) as sets ([`crate::multiterm::letters`]), for fuzzy
+    /// searches; built on first use and kept like the terms.
+    pub fn letters(&self, terms: &PackedTerms) -> EsResult<std::sync::Arc<crate::multiterm::LetterSets>> {
+        let build = || -> EsResult<(crate::multiterm::LetterSets, usize)> {
+            let sets = crate::multiterm::LetterSets::of(terms.iter(), terms.n);
+            let w = sets.heap_bytes();
+            Ok((sets, w))
+        };
+        match self.cache_key.get() {
+            Some(k) => crate::index::STRUCTS.get_or_build((k.0, 18, k.2), build),
+            None => build().map(|x| std::sync::Arc::new(x.0)),
         }
     }
 
@@ -852,13 +1322,26 @@ impl TextField {
             return Err(crate::error::EsError::new(
                 500,
                 "corrupt_index_exception",
-                format!("{}: postings of term {} hold {} documents, not {n}", self.file.path(), ti.ord, p.docs.len()),
+                format!(
+                    "{}: postings of term {} hold {} documents, not {n}",
+                    self.file.path(),
+                    ti.ord,
+                    p.docs.len()
+                ),
             ));
         }
         let norms: &[u8] = &self.norms;
         for (b, chunk) in p.docs.chunks(BLOCK).enumerate() {
-            let mf = p.freqs[b * BLOCK..b * BLOCK + chunk.len()].iter().copied().max().unwrap_or(0);
-            let mn = chunk.iter().map(|d| norms.get(*d as usize).copied().unwrap_or(0)).min().unwrap_or(0);
+            let mf = p.freqs[b * BLOCK..b * BLOCK + chunk.len()]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0);
+            let mn = chunk
+                .iter()
+                .map(|d| norms.get(*d as usize).copied().unwrap_or(0))
+                .min()
+                .unwrap_or(0);
             p.bmax.push((mf, mn));
         }
         Ok(p)
@@ -934,12 +1417,12 @@ pub fn shingle_for(shingle: u8, toks: Vec<crate::analysis::Token>) -> Vec<crate:
                     let chars: Vec<(usize, char)> = term.char_indices().collect();
                     for len in 1..=20usize.min(chars.len()) {
                         let e = chars[len - 1].0 + chars[len - 1].1.len_utf8();
-                        out.push(Token {
-                            term: term[..e].to_string(),
-                            pos: toks[i].pos,
-                            start: w[0].start,
-                            end: w[n - 1].end,
-                        });
+                        out.push(Token::word(
+                            term[..e].to_string(),
+                            toks[i].pos,
+                            w[0].start as usize,
+                            w[n - 1].end as usize,
+                        ));
                     }
                 }
             }
@@ -948,11 +1431,13 @@ pub fn shingle_for(shingle: u8, toks: Vec<crate::analysis::Token>) -> Vec<crate:
         n => {
             let n = n as usize;
             toks.windows(n)
-                .map(|w| Token {
-                    term: w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(" "),
-                    pos: w[0].pos,
-                    start: w[0].start,
-                    end: w[n - 1].end,
+                .map(|w| {
+                    Token::word(
+                        w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(" "),
+                        w[0].pos,
+                        w[0].start as usize,
+                        w[n - 1].end as usize,
+                    )
                 })
                 .collect()
         }
@@ -1014,9 +1499,14 @@ pub struct Bm25 {
 impl Bm25 {
     pub fn new(boost: f32, idf: f32, doc_count: u64, sum_ttf: u64) -> Bm25 {
         let mut s = Self::plain(boost, idf, doc_count, sum_ttf);
-        // as in ES 9 (Lucene BM25Similarity with the k1 + 1 multiplier in the weight)
-        s.weight = boost * idf * (K1 + 1.0);
+        s.weight = Self::weight(boost, idf);
         s
+    }
+
+    /// As in ES 9: Lucene's BM25Similarity given the boost multiplied by k1 + 1.
+    #[inline]
+    fn weight(boost: f32, idf: f32) -> f32 {
+        boost * (K1 + 1.0) * idf
     }
 
     /// Lucene's own BM25 (no `k1 + 1` multiplier), as its memory index scores.
@@ -1049,7 +1539,7 @@ impl Bm25 {
     /// `new(..).score(freq, norm)` (`plain(..)` with `plain`), bit for bit, without building the norm table:
     /// for a caller that scores one (frequency, norm) pair, such as a term over a keyword.
     pub fn score_once(boost: f32, idf: f32, doc_count: u64, sum_ttf: u64, plain: bool, freq: f32, norm: u8) -> f32 {
-        let weight = if plain { boost * idf } else { boost * idf * (K1 + 1.0) };
+        let weight = if plain { boost * idf } else { Self::weight(boost, idf) };
         let ni = Self::inv_norm(Self::avgdl(doc_count, sum_ttf), norm);
         weight - weight / (1.0 + freq * ni)
     }
@@ -1069,6 +1559,70 @@ impl Bm25 {
 mod tests {
     use super::*;
     use crate::textfmt::NO_MORE;
+
+    /// `TextPicker::pick` gives what `text_values_in` gives for every document it answers, and it answers the
+    /// plain ones.
+    #[test]
+    fn picked_text_values_are_those_of_the_parsed_source() {
+        let m = crate::mapping::Mapping::from_json(&serde_json::json!({"properties": {
+            "name": {"type": "text", "fields": {"raw": {"type": "keyword"}, "en": {"type": "text"}}},
+            "dem": {"type": "text"},
+            "n": {"type": "long"},
+            "o": {"properties": {"t": {"type": "text", "copy_to": "all"}, "u": {"type": "text"}}},
+            "k": {"type": "keyword", "copy_to": "all"},
+            "all": {"type": "text"},
+            "deep": {"properties": {"x": {"properties": {"y": {"type": "text"}}}}},
+            "arr": {"type": "nested", "properties": {"t": {"type": "text"}}}
+        }}))
+        .unwrap();
+        let mut fields: Vec<FieldDef> = m.fields.values().filter(|f| f.ty.is_text()).cloned().collect();
+        fields.sort_by_key(|f| f.col);
+        assert!(fields.len() >= 7, "{fields:?}");
+        let docs = [
+            r#"{"name": "Saint-Étienne", "dem": 512, "n": 3, "o": {"t": "a b", "u": null}, "k": "kw", "all": "x"}"#,
+            r#"{"name": ["a", ["b", null, 7.5], {"x": 1}], "dem": "12", "o": [{"t": "one"}, {"t": ["two", "three"]}, 5, null]}"#,
+            r#"{"o": {"t": {"inner": "no"}}, "deep": {"x": [{"y": "p"}, {"y": ["q", true]}]}, "k": ["k1", "k2"]}"#,
+            r#"{"name": "é\n\"quoted\"", "name2": "esc key", "dem": 1e3, "deep": {"x": {"y": 18446744073709551615}}}"#,
+            r#"{"name": 1.0, "dem": -0.0, "big": {"a": [1, {"b": "c"}]}, "arr": [{"t": "nested one"}]}"#,
+            r#"{}"#,
+            // left to `text_values_in`: a key twice, a dotted key, the document not an object
+            r#"{"name": "first", "name": "second"}"#,
+            r#"{"o.t": "dotted", "o": {"t": "plain"}}"#,
+            r#"{"o": {"t": "x", "t": "y"}}"#,
+            r#"[{"name": "x"}]"#,
+        ];
+        let picker = TextPicker::new(None, &fields).expect("a plain mapping is answered");
+        let mut answered = 0;
+        for d in docs {
+            let v: serde_json::Value = serde_json::from_slice(d.as_bytes()).unwrap();
+            let want: Vec<Option<Vec<String>>> = fields
+                .iter()
+                .map(|f| crate::index::text_values_in(None, f, &v))
+                .collect();
+            if let Some(got) = picker.pick(d.as_bytes()) {
+                assert_eq!(got, want, "{d}");
+                answered += 1;
+            }
+        }
+        assert_eq!(answered, 6);
+        // the rows of a table of nested objects: paths inside its scope
+        let child = crate::index::ChildOf {
+            path: "arr".into(),
+            tag: "n0".into(),
+        };
+        let inner: Vec<FieldDef> = fields.iter().filter(|f| f.in_scope(Some("arr"))).cloned().collect();
+        assert!(!inner.is_empty());
+        let picker = TextPicker::new(Some(&child), &inner).unwrap();
+        for d in [r#"{"t": "nested one"}"#, r#"{"t": ["a", 2]}"#, r#"{"u": "x"}"#] {
+            let v: serde_json::Value = serde_json::from_slice(d.as_bytes()).unwrap();
+            let want: Vec<Option<Vec<String>>> = inner
+                .iter()
+                .map(|f| crate::index::text_values_in(Some(&child), f, &v))
+                .collect();
+            assert_eq!(picker.pick(d.as_bytes()), Some(want), "{d}");
+        }
+    }
+
     #[test]
     fn score_once_is_the_table_score() {
         for (boost, idf, dc, ttf) in [(1.0f32, 0.7f32, 1000u64, 5000u64), (2.5, 3.1, 0, 0), (0.3, 11.0, 7, 7)] {
@@ -1104,8 +1658,10 @@ mod tests {
         (0..n)
             .map(|r| {
                 (r % 7 != 3).then(|| {
-                    let a: String =
-                        (0..(r % 11 + 1)).map(|i| words[((r + i * 3) % 8) as usize]).collect::<Vec<_>>().join(" ");
+                    let a: String = (0..(r % 11 + 1))
+                        .map(|i| words[((r + i * 3) % 8) as usize])
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     let mut v = vec![a];
                     if r % 5 == 0 {
                         v.push(format!("w{} beta", r % 97));
@@ -1138,12 +1694,45 @@ mod tests {
         }
     }
 
+    /// Analysis throughput of the indexing path, per chain (run by hand, see docs/compatibility.md, "Text
+    /// analysis"): `test --config profile.test.opt-level=3 -- --ignored --nocapture analysis_throughput`.
+    #[test]
+    #[ignore]
+    fn analysis_throughput() {
+        let reg = Registry::from_settings(&serde_json::json!({"analyzer": {
+            "stemmed": {"tokenizer": "standard", "filter": ["lowercase", {"type": "stop"}, "porter_stem"]},
+            "folded": {"tokenizer": "whitespace", "filter": ["lowercase", "asciifolding"]},
+        }}))
+        .unwrap();
+        let words = "The quick brown fox jumps over the lazy dog while Natalia counts 42 boxes of café supplies in \
+                     Wi-Fi covered warehouses, O'Neill said; Клиника работает ежедневно";
+        let rows: Vec<String> = (0..4000)
+            .map(|i| {
+                let shift = words.char_indices().nth(i % 60).map_or(0, |c| c.0);
+                format!("{} {i} {} {words}", &words[shift..], i * 7919 % 10007)
+            })
+            .collect();
+        let bytes: usize = rows.iter().map(String::len).sum();
+        let get = |r: u32| Ok(rows.get(r as usize).map(|v| vec![v.clone()]));
+        for name in ["standard", "stemmed", "folded", "nori", "kuromoji"] {
+            let an = reg.get(name).unwrap();
+            let mut best = f64::MAX;
+            for _ in 0..15 {
+                let t = std::time::Instant::now();
+                std::hint::black_box(analyze_range(&an, 0, 0, rows.len() as u32, &get).unwrap().sum_ttf);
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            println!("{name}: {:.1} MB/s", bytes as f64 / best / 1e6);
+        }
+    }
+
     /// The streaming build (with runs spilled to disk and merged) writes the same file whatever the run size
     /// and window, and the file holds exactly the postings of the rows.
     #[test]
     fn build_to_writes_the_postings_of_the_rows() {
         let reg = Registry::from_settings(&serde_json::json!({})).unwrap();
-        let m = crate::mapping::Mapping::from_json(&serde_json::json!({"properties": {"t": {"type": "text"}}})).unwrap();
+        let m =
+            crate::mapping::Mapping::from_json(&serde_json::json!({"properties": {"t": {"type": "text"}}})).unwrap();
         let f = m.get("t").unwrap().clone();
         let n = 3000u32;
         let rows = sample_rows(n);
@@ -1191,7 +1780,10 @@ mod tests {
             assert_eq!((disk.doc_count, disk.sum_ttf), (dc, ttf));
             assert_eq!(disk.present, present);
             let terms = disk.terms().unwrap();
-            assert_eq!(terms.iter().map(|t| t.as_bytes().to_vec()).collect::<Vec<_>>(), want.keys().cloned().collect::<Vec<_>>());
+            assert_eq!(
+                terms.iter().map(|t| t.as_bytes().to_vec()).collect::<Vec<_>>(),
+                want.keys().cloned().collect::<Vec<_>>()
+            );
             for (i, (t, docs)) in want.iter().enumerate() {
                 let ts = std::str::from_utf8(t).unwrap();
                 assert_eq!(disk.find(ts).unwrap(), Some(i), "{ts}");
@@ -1227,7 +1819,10 @@ mod tests {
             }
             assert_eq!(disk.find("").unwrap(), None);
             assert_eq!(disk.find("zzzz").unwrap(), None);
-            assert_eq!(disk.prefix("w1").count(), want.keys().filter(|k| k.starts_with(b"w1")).count());
+            assert_eq!(
+                disk.prefix("w1").count(),
+                want.keys().filter(|k| k.starts_with(b"w1")).count()
+            );
             assert_eq!(disk.prefix("w").count(), 97);
             // no temporary files are left
             let mut left = st.list("").unwrap();

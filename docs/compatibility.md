@@ -27,12 +27,16 @@ with `icu_analyzer`, `smartcn`, `kuromoji`, `nori` and `thai`.
 | gzip of request body (`Content-Encoding: gzip`) and response (`Accept-Encoding: gzip`) | yes |
 | headers `X-elastic-product: Elasticsearch`, `content-type: application/json` | yes |
 | `Accept: application/vnd.elasticsearch+json;compatible-with=N` → same content-type in the response | yes |
+| content-type of a JSON answer from `format=json` or the JSON type of `Accept` with its parameters (`charset`, `pretty`, `compatible-with`); `_cat` tables as JSON when `Accept` asks for JSON | yes; YAML, CBOR and Smile answers are JSON |
+| `Accept` / `Content-Type` checked as Elasticsearch checks them: 400 `media_type_header_exception` for an empty or unparsable value and for compatible versions other than 8 and 9 or that do not agree; 406 for a body without a type Elasticsearch reads | yes, for the API (not for the routes of an embedding program); `compatible-with=x` is a 400 here, Elasticsearch closes the connection |
 | `GET /` and `HEAD /` with version 9.5.7, `lucene_version`, `minimum_*_compatibility_version` | yes |
 | body limit (`--http-max-body`, default 100 MB) → 413; request line 16 KiB → 414; headers 64 KiB → 431 | yes |
 | slow clients: headers within 30 s, body at ≥ 16 KiB/s → 408 | yes (Elasticsearch has no such limit) |
 | concurrent-request limit and queue (`--http-max-inflight`, `--http-queue`, `--http-queue-timeout-ms`) → 429 `es_rejected_execution_exception` | yes |
 | connection limit, idle timeout | yes |
-| authentication: `Authorization: Basic` / `ApiKey`, roles read / write / admin → 401 / 403 `security_exception` | optional, off by default ([security.md](security.md)) |
+| `Expect: 100-continue` → `100 Continue`, 413 for a body over the limit, 417 for another expectation | yes |
+| HTTPS (TLS 1.2, 1.3), client certificates, reload of renewed files | optional ([security.md](security.md#tls)); `xpack.security.http.ssl.*` settings do not exist, see the flags there |
+| authentication: `Authorization: Basic` / `ApiKey`, roles none / monitor / read / write / admin, everywhere or on index patterns → 401 / 403 `security_exception` | optional, off by default ([security.md](security.md)) |
 | `GET /_health/live`, `GET /_health/ready` (not in ES) | probes, always open |
 | `filter_path` (includes, `-excludes`, `*`, `**`) | yes |
 | `error_trace`, `pretty`, `human` | ignored (same response, no formatting) |
@@ -68,19 +72,19 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | API | support |
 |---|---|
 | `PUT /{index}` (settings, mappings, aliases), `DELETE`, `HEAD`, `GET /{index}` | yes; index auto-creation on write; `DELETE` needs explicit names unless `RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false` |
-| `GET/PUT /{index}/_mapping`, `GET/PUT /{index}/_settings` | yes (`refresh_interval`, `max_result_window`, `number_of_replicas`, etc.) |
+| `GET/PUT /{index}/_mapping`, `GET/PUT /{index}/_settings` | yes; `flat_settings` here, for `GET /{index}`, the templates, `_cluster/state` and `_nodes` (settings: `refresh_interval`, `max_result_window`, `number_of_replicas`, etc.) |
 | `_bulk` (index / create / update / delete, per-item errors, `refresh`), `/{index}/_bulk` | yes |
 | `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `retry_on_conflict`), `_source` | yes, including `script` in update (see "Painless") |
 | `_refresh`, `_forcemerge?max_num_segments` (`wait_for_completion=false` returns a task) | yes |
 | `_aliases` (add / remove / remove_index, atomic), `/{index}/_alias/{name}`, `GET _alias` | yes, with filters and `routing` / `index_routing` / `search_routing` |
 | custom `routing` | a document with a routing lives on the shard of its routing (Elasticsearch's murmur3 placement); `GET` / `_update` / `DELETE` take `routing`; a search `routing` (or an alias's `search_routing`) searches only the shards it leads to (`scripts/compat/dfs.txt`). Indices made by versions before 2026-12-04 place every document by `_id` and refuse search routing over several shards |
 | `search_type` | `query_then_fetch`, `dfs_query_then_fetch` (term statistics of all shards; in cluster mode a DFS phase between nodes, also for a search with a `knn` section and a query) |
-| `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`, `repositories`, `snapshots`); `format=json`, `h=`, `v`, `s=`, `help` | yes |
+| `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool`, `_cat/repositories`, `_cat/snapshots[/{repo}]` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`); `format=json`, `h=`, `v`, `s=`, `help` | yes |
 | `_mget` (`docs` / `ids`, per-document `_source`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `index_filter`, `include_unmapped`), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
 | `_stats` and `/{index}/_stats[/{metric}]` (`level=cluster\|indices\|shards`; a shard entry has `routing` and the statistics, without `commit`, `seq_no`, `retention_leases`, `shard_path`), `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
 | `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; cluster settings are stored and returned but do not change limits yet |
 | `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state`, `_cat/nodes` and `_cat/shards` print the cluster's own routing state |
-| snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`), create / list / delete / `_restore` | cluster mode only |
+| snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`, `s3`), `_verify`, `_cleanup`, create / list / `_status` / delete / `_restore` | yes, on a single node and in cluster mode; see "Snapshots" |
 | `_search` GET/POST, `_count`, `_msearch` | yes |
 | PIT: `POST /{index}/_pit?keep_alive`, search with `pit`, `DELETE /_pit` | yes |
 | scroll: `?scroll=`, `POST /_search/scroll`, `DELETE /_search/scroll` (including `_all`) | yes; pages are continued by cursor, so a deep scroll costs the same per page as a shallow one |
@@ -170,6 +174,52 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   in ES either (exact aggregations); where ES does depend (terms estimates with `shard_size`, BM25 from shard statistics) —
   the same dependence is reproduced.
 
+## Snapshots
+
+**The stored format is ryntar's own.** A repository written by Elasticsearch cannot be read by ryntar, nor the
+other way round; do not point both at one location. Snapshots made on a single node can be restored in a cluster
+and back (except data streams, see below), and those made by version 1.0.0 stay readable. Version 1.0.0 and
+this one can use one repository at the same time: they respect each other's locks, and 1.0.0 restores the snapshots
+of this version that have state `SUCCESS` (without data streams and global state, and as far as it can read the
+segments: checked with `keyword`, `text` and numeric fields). How it works and what it
+guarantees: `docs/adr/0043-snapshots.md`.
+
+| request | options that work | refused or different |
+|---|---|---|
+| `PUT/POST /_snapshot/{repo}` | `verify`; types `fs`, `gcs`, `s3`; settings `readonly`, `max_snapshot_bytes_per_sec` (40 MB by default), `max_restore_bytes_per_sec`, `location`, and those of S3 below; `compress` is kept and has no effect | `url`, `azure`, `hdfs`, `source`: unknown type; `chunk_size`, `max_number_of_snapshots`: refused; credentials in the settings: refused. An extension: `max_snapshots` keeps the last N |
+| `GET /_snapshot/{repo}`, `DELETE`, `_verify`, `_cleanup` | `GET`: names, lists, wildcards, exclusions, `_all`; `DELETE`: a name or one pattern, as in Elasticsearch | `_analyze`, `_verify_integrity`: refused |
+| `PUT/POST /_snapshot/{repo}/{snapshot}` | `wait_for_completion`, `indices` (with data streams), `ignore_unavailable`, `expand_wildcards`, `allow_no_indices`, `include_global_state`, `metadata`, `partial`, `feature_states: []` / `["none"]` | other `feature_states`: refused. In cluster mode the captured shards are refreshed |
+| `GET /_snapshot/{repo}/{snapshot}` | names, lists, wildcards, exclusions, `_all`, `_current`, several repositories; `verbose`, `ignore_unavailable`, `index_names`, `index_details`, `include_repository`, `sort`, `order`, `size`, `offset`, `after`, `from_sort_value`, `slm_policy_filter`, `state` | `index_details` counts ryntar's files and segments |
+| `_status` | `/_snapshot/_status`, `/_snapshot/{repo}/_status`, `/_snapshot/{repo}/{snapshot}/_status`, `ignore_unavailable` | files and sizes are those of ryntar's segments |
+| `DELETE /_snapshot/{repo}/{snapshot}` | names, lists, wildcards; a running snapshot is aborted | |
+| `_restore` | `wait_for_completion`, `indices`, `ignore_unavailable`, `rename_pattern`, `rename_replacement`, `include_aliases`, `include_global_state`, `partial`, `index_settings`, `ignore_index_settings` | `rename_pattern` with look-around or backreferences, changes of `index.sort.*` and `index.analysis.*`: refused. Data streams: refused in cluster mode. A closed index cannot be restored over (there are no closed indices) |
+| `_clone`, `_mount`, `_slm/*` | | refused |
+
+* A restored index appears when all of it is there. Without `wait_for_completion` the answer is `accepted` after the
+  request, the snapshot and the presence of every file are checked; until the copy is finished the index does not
+  exist (Elasticsearch shows it at once, with shards that recover). If the copy fails nothing appears, and the
+  reason is in the server's log; with `wait_for_completion=true` it is the answer.
+* A restored index keeps its `provided_name`, and index settings Elasticsearch does not have (`index.nosuch` in
+  `index_settings`) are kept as `archived.index.nosuch`. The server tells them by the first part of the name: an
+  unknown setting inside a known group (`index.merge.nosuch`) stays as it is.
+* The indices of a restore are taken and named in the order of Elasticsearch. The indices of a snapshot are listed by
+  name, and `metadata` is returned in the order it was sent: in Elasticsearch both orders differ from one
+  process to the next.
+* `include_global_state` covers the persistent cluster settings, index and component templates, legacy templates,
+  ingest pipelines, ILM policies and stored scripts.
+* An index that is being copied cannot be deleted (`snapshot_in_progress_exception`) unless the snapshot has
+  `partial: true`, as in Elasticsearch.
+* A shard whose files cannot be read makes the snapshot `PARTIAL` and is listed under `failures`.
+* A server that is shut down gives up the snapshots and restores it is making, without waiting for them.
+* Servers that share a repository need clocks that agree to within a few minutes.
+
+S3 settings: `bucket`, `base_path`, `client`, `endpoint`, `region`, `path_style_access`, `buffer_size` (the part of
+a multipart upload, 5–64 MB, 8 MB by default), `server_side_encryption`, `storage_class`, `canned_acl`. Differences:
+`endpoint`, `region` and `path_style_access` may be given in the repository and not only for the client (an endpoint
+has to be allowed, see `docs/security.md`); `path_style_access` is true by default for endpoints that are not
+Amazon's. The service must support conditional writes (`If-None-Match: *`), which the verification checks. Not
+supported: credentials from instance metadata or a web identity, a certificate authority of one's own.
+
 ## Visibility and refresh
 
 A write goes to the shard buffer; `refresh` (explicit, `?refresh=true|wait_for`, background per `refresh_interval`, default
@@ -256,10 +306,10 @@ Not supported — a "not supported" error: `has_child` / `has_parent` / `parent_
 and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `simple_query_string`
 `flags` and `quote_field_suffix`.
 
-Where scores differ from Elasticsearch by construction: `cross_fields` and `combined_fields` find the same
-documents but do not blend term statistics across fields (BM25F); `random_score` is a hash of the seed and the
-document id, so the order is repeatable but not the one Elasticsearch produces; span and interval scores follow
-the same formulas (sloppy-phrase frequency, interval saturation) over this server's own match enumeration.
+Where scores differ from Elasticsearch by construction: `combined_fields` finds the same documents but does not
+blend term statistics across fields (BM25F), nor does `cross_fields` over fields of different analyzers or types
+(over text fields of one analyzer it blends the document frequencies of each word as Elasticsearch does); `random_score` is a hash of the seed and the
+document id, so the order is repeatable but not the one Elasticsearch produces.
 
 Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_count`), nesting depth 30
 (`indices.query.bool.max_nested_depth`), 65536 values in `terms` (`index.max_terms_count`).
@@ -525,17 +575,21 @@ Analyzers: `standard`, `simple`, `stop`, `whitespace`, `keyword`, the language a
 `finnish`, `french`, `galician`, `german`, `greek`, `hindi`, `hungarian`, `indonesian`, `irish`, `italian`,
 `latvian`, `lithuanian`, `norwegian`, `persian`, `portuguese`, `romanian`, `russian`, `serbian`, `sorani`,
 `spanish`, `swedish`, `turkish`, and `icu_analyzer`, `smartcn`, `kuromoji`, `nori`, `thai`. The language analyzers
-use Lucene's default stop word lists and no `stem_exclusion`. All Snowball stemmers are generated from the
+use Lucene's default stop word lists; a definition of one of them (`{"type": "german", ...}`) may give `stopwords` /
+`stopwords_path`, `standard` also `max_token_length`, `kuromoji` also `mode` and a user dictionary, `nori` also
+`decompound_mode`, `stoptags` and a user dictionary; a non-empty `stem_exclusion` is refused. All Snowball stemmers are generated from the
 Snowball revision Lucene 10.5.2 uses (the bundled `rust-stemmers` versions differed on Danish, Dutch, Finnish,
 French and German words); the Greek and Brazilian stemmers are ports of Lucene's. The `stemmer` token filter
-(`language` or `name`) takes the languages these give, plus `english` / `porter`, `porter2`, `german2`,
+(`language` or `name`) takes the languages these give, plus `english` / `porter`, `porter2`, `light_english` / `kstem`, `german2`,
 `possessive_english` and the `light_*` stemmers of French, German, Italian, Portuguese and Spanish; the other
-languages Elasticsearch knows (`light_english` / `kstem`, `minimal_*`, `light_russian`, `spanish_plural`, ...)
+languages Elasticsearch knows (`minimal_*`, `light_russian`, `spanish_plural`, ...)
 are refused, and an unknown one gives the reference's `Invalid stemmer class specified` error. The `snowball`
 filter takes the Snowball class names. Each was compared with Elasticsearch on
 thousands of words built from its own suffix tables (2,500 to 74,000 per language), with no difference.
 `_analyze` over an array of texts numbers positions and offsets as Elasticsearch does (a position gap of 100,
-none for the plugin analyzers; one offset unit between values). Token `type` is always `<ALPHANUM>`.
+none for the plugin analyzers; one offset unit between values), reports the `type` the tokenizer or filter gives, and `positionLength` when it is
+not 1. It takes `tokenizer`, `filter` and `char_filter` by name or as inline definitions; without a tokenizer the
+text is one token (a normalizer). `explain` and `attributes` are not implemented.
 
 Tokenizers: `standard` (`max_token_length`), `letter`, `icu_tokenizer`, `keyword`, `whitespace`, `edge_ngram` (`token_chars` by Unicode general
 category, like `Character.isLetter`), `thai`, `smartcn_tokenizer`, `kuromoji_tokenizer` (`mode` normal / search /
@@ -543,10 +597,17 @@ extended, `discard_punctuation`, `discard_compound_token`), `nori_tokenizer` (`d
 mixed, `discard_punctuation`).
 
 Filters: `lowercase`, `icu_normalizer`, `icu_folding` (checked against ES on 13 scripts), `asciifolding`, `stop`
-(`_english_`, `_none_` or a list), `porter_stem`, snowball stemmers, `decimal_digit`, `synonym_graph`
-(comma-separated groups; multi-word ones as phrases, as in ES), `edge_ngram`, `shingle`, `cjk_width`,
+(a named list, a list or a file; `ignore_case`), `porter_stem`, `kstem`, snowball stemmers, `decimal_digit`, `synonym`,
+`synonym_graph`, `flatten_graph`, `word_delimiter`, `word_delimiter_graph`, `dictionary_decompounder`,
+`keyword_marker`, `stemmer_override`, `keep`, `elision`, `edge_ngram`, `shingle`, `cjk_width`,
 `kuromoji_baseform`, `kuromoji_part_of_speech` (`stoptags`), `kuromoji_stemmer` (`minimum_length`), `ja_stop`,
-`hiragana_uppercase`, `katakana_uppercase`, `nori_part_of_speech` (`stoptags`), `nori_readingform`, `smartcn_stop`.
+`hiragana_uppercase`, `katakana_uppercase`, `kuromoji_readingform` (`use_romaji`), `kuromoji_number`,
+`kuromoji_completion` (`mode` index / query; at most 4,096 spellings of one token), `nori_part_of_speech`
+(`stoptags`), `nori_readingform`, `nori_number`, `smartcn_stop`.
+
+Character filters: `mapping`, `kuromoji_iteration_mark`. Others (`html_strip`, `pattern_replace`,
+`icu_normalizer`) are refused.
+
 A tokenizer or filter may be given by name or as an inline definition, in index settings and in `_analyze`.
 
 The dictionary analyzers are ports of the reference implementations over the same data (see
@@ -565,13 +626,114 @@ offsets:
 `kuromoji_tokenizer` takes inline `user_dictionary_rules` (`surface,segments,readings,part of speech`): the longest
 user word at a position replaces the system dictionary there and comes out as its segments
 (`scripts/compat/kuromoji-user-dict.txt`); `nori_tokenizer` takes `user_dictionary_rules` (`word [segment...]`) the
-same way, as common nouns (`scripts/compat/nori-user-dict.txt`; `_analyze` does not report the `positionLength` of a
-compound kept whole in `mixed` mode). Not implemented, and refused with an error rather than ignored: file user
-dictionaries (`user_dictionary`), `nbest_cost` / `nbest_examples`, the filters `kuromoji_readingform`, `kuromoji_number`,
-`kuromoji_completion`, `nori_number`, the `kuromoji_iteration_mark` character filter. A filter that reads dictionary
-attributes (part of speech, base form, reading) is applied where the tokenizer produces the word, whatever its
-place in the filter list; this differs from the reference only when a filter that restructures tokens (synonyms,
-shingles) is put before it.
+same way, as common nouns (`scripts/compat/nori-user-dict.txt`). Both take the rules from a file too
+(`user_dictionary`). A filter that reads dictionary attributes (part of speech, base form, reading) right after the
+tokenizer is applied inside it; elsewhere the words carry their attributes along.
+
+Refused with an error rather than ignored: `nbest_cost` / `nbest_examples`, `synonyms_set` (there is no `_synonyms`
+API), `keywords_pattern`, `remove_trailing: false` of `stop`, `hyphenation_decompounder`, options of `cjk_bigram`,
+and the tokenizers and filters not listed here.
+
+### Synonyms
+
+`synonym` and `synonym_graph` take groups (`a, b c`), explicit rules (`a b => c, d e`), `expand`, `lenient`,
+`format: wordnet`, escapes and comments, inline or from `synonyms_path`. The rules are analysed with the tokenizer
+and the filters before the synonym filter, with the exceptions and the errors of Elasticsearch (a
+`word_delimiter_graph`, `shingle` or similar filter before it "cannot be used to parse synonyms"). An `updateable`
+filter may only be used by a search analyzer.
+
+### Token graphs in queries
+
+A token may stand at the position of the one before it and may span several positions: synonyms, word parts,
+compounds of `nori` (`mixed`) and of the `kuromoji` search modes, edge n-grams, shingles. Queries are built from that
+graph as Elasticsearch builds them: single terms at one position count as one term (`SynonymQuery`), a multi-word
+way through the graph is a phrase (or, with `auto_generate_synonyms_phrase_query: false`, all its words), a
+`match_phrase` is a row of adjacent spans, or with a `slop` one phrase for each way. This holds for `match`,
+`match_phrase`, `match_phrase_prefix`, `match_bool_prefix`, `query_string`, `simple_query_string`, the field-centric types
+of `multi_match`, and `intervals` `match`. Not built from the graph: `multi_match` of type `cross_fields` and
+`combined_fields`, the shingle subfields of `search_as_you_type`, `more_like_this` and suggesters, which take the
+tokens as plain terms. A graph that stands for more texts than the limit of clauses is refused.
+
+Highlighting marks a phrase (one with a `slop` and `match_phrase_prefix` too) as one piece, and the words of a
+multi-word synonym one by one when the phrase was searched as adjacent spans (`match_phrase` over a token graph), as
+Elasticsearch does. Only clauses that match the document are marked: the words of a `match` with `operator: and`, or
+of a `bool` inside `should` or `dis_max`, are left alone when the clause as a whole does not match; inside a filter,
+`constant_score` or a clause with `boost: 0` optional clauses beside required ones are not marked. A query with a
+`nested` or `knn` part is highlighted by its terms, whatever clause they are in. `span_*` queries and `intervals` are
+not highlighted.
+
+`intervals` follow Lucene's interval iterators (minimal intervals, `max_gaps`, the choice of the next interval in an
+unordered or ordered group), so they find and score the same documents.
+
+### Files with words
+
+`synonyms_path`, `stopwords_path`, `keywords_path`, `keep_words_path`, `rules_path`, `mappings_path`,
+`word_list_path`, `protected_words_path`, `type_table_path`, `articles_path`, `stoptags_path` and `user_dictionary`
+name a file relative to the configuration directory: `--path-conf DIR` or `RYNTAR_PATH_CONF` (the `config/`
+directory of Elasticsearch). Without it these settings are refused.
+
+* A path stays in the directory: absolute paths, `..` and links that lead out of it are refused, and so is
+  anything but a regular file. A file is UTF-8, at most 5 MiB; the files of one index are at most 10 MiB together.
+* Whoever may create an index or call `_analyze` can learn the words of the files through the tokens, as in
+  Elasticsearch: keep nothing else in that directory, above all no credentials.
+* A filter that names a file and has the words inline too takes the file, as in Elasticsearch.
+* Errors name the setting and the path as it was given, where Elasticsearch writes the absolute path below its own
+  `config` directory, and an absolute path is refused without the `not_entitled_exception` cause. As in Elasticsearch, a rule that cannot be parsed is shown; never other
+  contents of the file.
+* The text of the files is read when the index is created and kept with the index: in the catalog of a single
+  node, in the cluster state, in snapshots. An index therefore opens and analyses the same way when a file was
+  changed or removed, and on nodes that do not have it. This differs from Elasticsearch, which reads the files again
+  whenever it opens an index, and cannot open the index without them.
+* `POST /{index}/_reload_search_analyzers` reads the files of the `updateable` filters again (in a cluster: the files of
+  the node that takes the request, for all nodes). When one of them cannot be read or parsed, nothing changes. The
+  other files are read again only by making a new index.
+
+### Indexes made by earlier versions
+
+An index remembers the version its analysis settings were made with, and one made before this was introduced keeps
+its tokens: `synonym` / `synonym_graph` put all words of a group one after another, character filters and the options
+of the built-in analyzers are ignored, and filters that read dictionary attributes act in the tokenizer wherever
+they stand. Its queries do not follow token graphs either (synonym groups are phrases, as they were), except `intervals`. Only the types
+and position lengths `_analyze` shows are new. Reindexing brings the rest.
+
+Scores are computed the same way for all indexes; see "Scores" below for what changed in them.
+
+### Scores
+
+A query is brought to the form Lucene scores before it runs: nested `should` lists are joined, conjunctions are
+merged into the outer one, equal clauses count once with the sum of their boosts, a boost goes down to the
+clauses, a `dis_max` of one clause is that clause. The sums are Lucene's: the required clauses and the optional ones
+are added separately in double precision, each sum is rounded to a float, and then the two are added. Versions before
+this one added all clauses in one sum, so the last digit of the score of a `bool` with `must` and `should`, of
+nested `bool`, `dis_max` and `multi_match` queries may differ from what they gave.
+
+Other queries that answer differently than before, on indexes of every version:
+
+* `intervals`: their scores, and `match` with a word named twice, which now must stand twice.
+* `span_*`: `span_near` finds the spans Lucene's iterators find and weighs them by its widths (an unordered one by
+  the length of the whole window), the positions left inside a nested span no longer count against the `slop` of the
+  outer one, so more documents match; a word that no document has weighs nothing; the words `span_multi` stands for
+  count in the weight.
+* `match_phrase` and `match_phrase_prefix` with a `slop` and a word named twice: the word must stand twice.
+* `match` with a word named twice: one clause with twice the boost (the last digit).
+* `multi_match` of type `most_fields` or `bool_prefix` with a `tie_breaker`: it is applied.
+* A `boost` that is not a power of two: the last digit (the boost is multiplied by k1 + 1 before the idf).
+* A key beside the field of `match`, `term`, `prefix`, `range` and the other queries of one field (`boost`, `_name`, a
+  second field) is an error, as in Elasticsearch; before, `boost` and `_name` there were ignored or taken. Only
+  `terms` takes them there (`terms_set` refuses them with its own message). A boost of a clause inside a span query
+  is an error too.
+* `terms` on a `text` field finds the documents with any of the terms (before, it found none).
+* `bool` without clauses scores every document 1, as `match_all` (before, 0).
+* `multi_match` of type `cross_fields` over text fields of one analyzer: the document frequencies of each word are
+  blended over the fields (the scores change).
+* `span_near` with `in_order: false`: of two clauses at the same place, the one that moves on is the one Lucene
+  moves, which can change how often a document matches.
+* Highlighting of `match_phrase_prefix` with a `slop`: the last word is the terms it expands to, so repeated words
+  are found as Lucene finds them.
+* `match_bool_prefix`: `analyzer`, `operator` and `minimum_should_match` are taken into account, and a last word with
+  something after it, a space or a removed stop word, is a whole word and not a prefix.
+
+A last digit still differs where two words of a fuzzy `match` stand for the same indexed word: Lucene joins the two.
 
 BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — `_score` matches ES to 1e-5.
 
@@ -641,7 +803,8 @@ time, error rate, store size and segment count are real.
    a dictionary, symbols that were pictographs in older emoji data, letters added in Unicode 17. The `standard`
    tokenizer has no such difference: it runs Lucene's grammar over the Unicode 12.1 tables the grammar is compiled
    against, and agrees with the reference on every code point.
-2. **Explicit synonym rules** (`a, b => c`) in `synonym_graph` are rejected; comma-separated groups work.
+2. **Files with words** (`synonyms_path`, `user_dictionary`, ...) are kept with the index when it is created and are not
+   read again when the index is opened, see [Files with words](#files-with-words).
 3. **Arrays** of keyword, numeric, date and boolean values and arrays of objects are supported with the
    Elasticsearch doc-values semantics (ADR-0033): any value matches a query, sorting takes the smallest value
    ascending and the largest descending, metrics see every value, a bucket counts a document once. Arrays of
@@ -653,8 +816,10 @@ time, error rate, store size and segment count are real.
 4. **`reason` texts** in errors match in meaning and type, but not always verbatim (for example, the position `[1:17]`
    in a field parse error).
 5. **Cluster mode** (`--masters`) places replicas and survives the loss of a data node (ADR-0032). A single
-   node keeps `number_of_replicas` > 0 unassigned and reports `yellow`, as single-node ES does. `_reindex`-style
-   APIs, filtered aliases and cross-cluster features are absent in both modes.
+   node keeps `number_of_replicas` > 0 unassigned and reports `yellow`, as single-node ES does. Cross-cluster
+   features are absent in both modes. In a cluster `_stats`, `_cluster/stats`, `_cat/shards/{index}`, `_cat/segments`
+   and the statistics of `_termvectors` cover the node that is asked, and `percolate` queries and `suggest` are not
+   available.
 6. **Results with several segments in a shard**: the metric summation order is the same as ES's for one segment;
    after `_forcemerge?max_num_segments=1` (as in the bench) the match is exact when the merged segment keeps
    the documents in the order they were indexed. Floating-point sums of sub-aggregations reduced over several

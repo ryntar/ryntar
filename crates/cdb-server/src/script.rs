@@ -8,7 +8,7 @@
 //! else is a "not supported" error.
 use crate::error::{EsError, EsResult};
 use crate::query::limits;
-use serde_json::Value as J;
+use serde_json::{json, Value as J};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -174,13 +174,18 @@ enum T {
     Op(String),
 }
 
-/// The tokens of a script, and for each token whether it is an integer literal (`2`, `3L`, not `2.0`).
-fn lex(s: &str) -> EsResult<(Vec<T>, Vec<bool>)> {
+/// The tokens of a script, for each token whether it is an integer literal (`2`, `3L`, not `2.0`), and where
+/// it starts (in characters).
+fn lex(s: &str) -> EsResult<(Vec<T>, Vec<bool>, Vec<usize>)> {
     let c: Vec<char> = s.chars().collect();
     let mut i = 0;
     let mut out = Vec::new();
     let mut ints = Vec::new();
+    let mut at = Vec::new();
     while i < c.len() {
+        // (blanks start no token: their place is replaced)
+        at.truncate(out.len());
+        at.push(i);
         let ch = c[i];
         if ch.is_whitespace() {
             i += 1;
@@ -215,7 +220,11 @@ fn lex(s: &str) -> EsResult<(Vec<T>, Vec<bool>)> {
                 i += 1;
             }
             if i >= c.len() {
-                return Err(EsError::new(400, "script_exception", "compile error: unterminated string literal"));
+                return Err(EsError::new(
+                    400,
+                    "script_exception",
+                    "compile error: unterminated string literal",
+                ));
             }
             out.push(T::Str(c[st..i].iter().collect()));
             i += 1;
@@ -243,7 +252,8 @@ fn lex(s: &str) -> EsResult<(Vec<T>, Vec<bool>)> {
         }
     }
     ints.resize(out.len(), false);
-    Ok((out, ints))
+    at.truncate(out.len());
+    Ok((out, ints, at))
 }
 
 struct Parser {
@@ -255,6 +265,19 @@ struct Parser {
     depth: usize,
     /// the `expression` language instead of painless
     expression: bool,
+    /// where the tokens start
+    at: Vec<usize>,
+    marks: Marks,
+}
+
+/// What the parser writes into the tree for those who walk it with another purpose than its value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Marks {
+    None,
+    /// what is a double by its text (`2.0`, `(double) x`) is in a `__double` (see [`Doubles`])
+    Doubles,
+    /// a parameter is in an `__at` with its place, a cast in a `__cast` (see [`Trace`])
+    Places,
 }
 
 /// The functions of the `expression` language this server has, with the name `ev` knows them by.
@@ -481,10 +504,21 @@ impl Parser {
             if let (Some(T::Id(t)), Some(T::Op(c))) = (self.t.get(self.i), self.t.get(self.i + 1)) {
                 if c == ")" && matches!(t.as_str(), "double" | "float" | "int" | "long" | "def" | "List") {
                     let int = matches!(t.as_str(), "int" | "long");
+                    let mark = match (self.marks, t.as_str()) {
+                        (Marks::Doubles, "double" | "float") => Some("__double"),
+                        (Marks::Places, _) => Some("__cast"),
+                        _ => None,
+                    };
                     self.i += 2;
                     let (x, h) = self.unary()?;
                     // a cast to an integer type truncates toward zero
-                    return if int { node(E::Call("__trunc".to_string(), vec![x]), h + 1) } else { Ok((x, h)) };
+                    return if int {
+                        node(E::Call("__trunc".to_string(), vec![x]), h + 1)
+                    } else if let Some(mark) = mark {
+                        node(E::Call(mark.to_string(), vec![x]), h + 1)
+                    } else {
+                        Ok((x, h))
+                    };
                 }
             }
             let e = self.expr()?;
@@ -498,6 +532,9 @@ impl Parser {
             .ok_or_else(|| EsError::new(400, "script_exception", "compile error: unexpected end of script"))?;
         self.i += 1;
         let leaf = match tok {
+            T::Num(n) if self.marks == Marks::Doubles && self.ints.get(self.i - 1) == Some(&false) => {
+                Ok(E::Call("__double".to_string(), vec![E::Num(n)]))
+            }
             T::Num(n) => Ok(E::Num(n)),
             T::Str(s) => Ok(E::Str(s)),
             T::Id(id) => match id.as_str() {
@@ -505,12 +542,20 @@ impl Parser {
                 "false" => Ok(E::Bool(false)),
                 "null" => Ok(E::Null),
                 "params" => {
+                    let place = self.at.get(self.i).copied();
+                    let param = |name: String| match (self.marks, place) {
+                        (Marks::Places, Some(at)) => {
+                            E::Call("__at".to_string(), vec![E::Param(name), E::Num(at as f64)])
+                        }
+                        _ => E::Param(name),
+                    };
                     if self.peek_op(".") {
                         self.i += 1;
                         match self.t.get(self.i).cloned() {
                             Some(T::Id(n)) => {
+                                let e = param(n);
                                 self.i += 1;
-                                Ok(E::Param(n))
+                                Ok(e)
                             }
                             _ => Err(unsupported("params access")),
                         }
@@ -520,9 +565,10 @@ impl Parser {
                             Some(T::Str(s)) => s,
                             _ => return Err(unsupported("params access")),
                         };
+                        let e = param(n);
                         self.i += 1;
                         self.expect("]")?;
-                        Ok(E::Param(n))
+                        Ok(e)
                     } else {
                         Err(unsupported("params as a map"))
                     }
@@ -673,12 +719,19 @@ impl Parser {
     }
 }
 
+#[cfg(test)]
 pub fn compile(src: &str) -> EsResult<Program> {
     compile_lang(src, false)
 }
 
 /// Compiles a painless script, or one in the `expression` language.
 pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
+    Ok(Program {
+        e: expression_of(src, expression, Marks::None)?,
+    })
+}
+
+fn expression_of(src: &str, expression: bool, marks: Marks) -> EsResult<E> {
     if src.len() > limits::MAX_SCRIPT_SIZE {
         return Err(EsError::illegal(format!(
             "exceeded max allowed inline script size in bytes [{}] with size [{}]",
@@ -686,7 +739,7 @@ pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
             src.len()
         )));
     }
-    let (mut t, ints) = lex(src)?;
+    let (mut t, ints, at) = lex(src)?;
     while matches!(t.last(), Some(T::Op(o)) if o == ";") {
         t.pop();
     }
@@ -696,12 +749,64 @@ pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
         i: 0,
         depth: 0,
         expression,
+        at,
+        marks,
     };
     let (e, _) = p.expr()?;
     if p.i != p.t.len() {
         return Err(unsupported("statements other than a single expression"));
     }
-    Ok(Program { e })
+    Ok(e)
+}
+
+/// The numeric type of the result of a script: the values here are all `f64`, while a script field prints a
+/// double and an integer differently (`2.0`, `2`).
+#[derive(Debug)]
+pub struct Doubles {
+    e: E,
+    /// the parameters given as doubles
+    params: Vec<String>,
+    /// the `expression` language computes in doubles only
+    always: bool,
+}
+
+impl Doubles {
+    /// Of a script as [`parse_script`] takes it.
+    pub fn of(v: &J) -> EsResult<Doubles> {
+        let src = v.as_str().or_else(|| v.get("source").or(v.get("inline"))?.as_str());
+        let always = v.get("lang").and_then(|x| x.as_str()) == Some("expression");
+        let params = v.get("params").and_then(|p| p.as_object()).into_iter().flatten();
+        Ok(Doubles {
+            e: expression_of(src.unwrap_or_default(), always, Marks::Doubles)?,
+            params: params.filter(|(_, x)| x.is_f64()).map(|(k, _)| k.clone()).collect(),
+            always,
+        })
+    }
+
+    /// A result of the script; `field` tells whether the values of a field are floating-point numbers.
+    pub fn json(&self, v: &Val, field: &dyn Fn(&str) -> bool) -> J {
+        match v {
+            Val::Num(x) if self.always || self.is(&self.e, field) => J::from(*x),
+            other => other.to_json(),
+        }
+    }
+
+    fn is(&self, e: &E, field: &dyn Fn(&str) -> bool) -> bool {
+        match e {
+            E::Num(_) | E::Str(_) | E::Bool(_) | E::Null | E::DocSize(_) | E::DocHas(_) => false,
+            E::Param(p) => self.params.contains(p),
+            E::Doc(f) | E::DocOr0(f) | E::DocList(f) => field(f),
+            E::DocGeo(..) | E::GeoDecay(_) | E::Score | E::VecFn(..) | E::VecMag(_) | E::VecElem(..) => true,
+            E::Un(_, x) => self.is(x, field),
+            E::Bin(op, a, b) => {
+                matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem)
+                    && (self.is(a, field) || self.is(b, field))
+            }
+            E::Tern(_, a, b) => self.is(a, field) || self.is(b, field),
+            // (the functions of `Math` take and return doubles, `round` returns a long)
+            E::Call(f, _) => f != "__trunc" && f != "round",
+        }
+    }
 }
 
 fn num(v: &Val) -> EsResult<f64> {
@@ -865,6 +970,184 @@ impl Script {
 
 /// `{"source": "...", "params": {...}}` or a bare string → compiled script and its parameters.
 pub fn parse_script(v: &J) -> EsResult<(Program, HashMap<String, Val>)> {
+    let s = Source::parse(v)?;
+    Ok((s.compile()?, s.params))
+}
+
+/// A script as it is given in a request.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub text: String,
+    /// the `expression` language instead of painless
+    expression: bool,
+    pub params: HashMap<String, Val>,
+}
+
+impl Source {
+    pub fn parse(v: &J) -> EsResult<Source> {
+        parse_source(v)
+    }
+
+    pub fn compile(&self) -> EsResult<Program> {
+        compile_lang(&self.text, self.expression)
+    }
+
+    /// The runtime error `e` of the last of `runs` (the variables of each run, in order) as Elasticsearch
+    /// prints it: with the script, the place in it, and the Java exception behind it. A failure this does not
+    /// trace has an empty `script_stack`, no place and our reason.
+    pub fn runtime_error(&self, runs: impl Iterator<Item = HashMap<String, Val>>, e: EsError) -> EsError {
+        if e.typ != "script_exception" {
+            return e;
+        }
+        let failed = match self.expression {
+            true => None,
+            false => self.trace(runs),
+        };
+        let mut out = EsError::new(e.status, "script_exception", "runtime error");
+        let stack = match &failed {
+            Some(f) => json!([f.snippet, format!("{}^---- HERE", " ".repeat(f.offset - f.start))]),
+            None => json!([]),
+        };
+        let lang = if self.expression { "expression" } else { "painless" };
+        out.extra = vec![
+            ("script_stack".into(), stack),
+            ("script".into(), json!(self.text)),
+            ("lang".into(), json!(lang)),
+        ];
+        let cause = match failed {
+            Some(f) => {
+                let end = f.start + f.snippet.encode_utf16().count();
+                let place = json!({"offset": f.offset, "start": f.start, "end": end});
+                out.extra.push(("position".into(), place));
+                let reason = format!("Cannot invoke \"Object.getClass()\" because \"{}\" is null", f.operand);
+                json!({"type": "null_pointer_exception", "reason": reason})
+            }
+            None => {
+                let reason = e.reason.strip_prefix("runtime error: ").unwrap_or(&e.reason);
+                json!({"type": "illegal_argument_exception", "reason": reason})
+            }
+        };
+        out.extra.push(("caused_by".into(), cause));
+        out
+    }
+
+    fn trace(&self, runs: impl Iterator<Item = HashMap<String, Val>>) -> Option<Failed> {
+        let e = expression_of(&self.text, false, Marks::Places).ok()?;
+        let mut t = Trace::default();
+        let (operand, at) = runs.into_iter().find_map(|p| t.run(&e, &p).err())??;
+        // (places are counted in UTF-16 units; the script is one statement, up to its end)
+        let units = |chars: usize| self.text.chars().take(chars).map(char::len_utf16).sum::<usize>();
+        let snippet = self.text.trim_start();
+        Some(Failed {
+            operand,
+            offset: units(at),
+            start: units(self.text.chars().count() - snippet.chars().count()),
+            snippet: snippet.to_string(),
+        })
+    }
+}
+
+/// An operator of a script with a `null` operand.
+struct Failed {
+    /// the variable of the Java method that found it
+    operand: &'static str,
+    offset: usize,
+    start: usize,
+    snippet: String,
+}
+
+/// Runs a script parsed with [`Marks::Places`] again to find the operator that failed.
+#[derive(Default)]
+struct Trace {
+    /// the operators evaluated before, by their address: Java links a dynamic operator when it is first
+    /// evaluated, and from then on a guard with other names for the operands sees the `null`
+    linked: std::collections::HashSet<*const E>,
+}
+
+impl Trace {
+    /// The value; or the `null` operand with its place, `None` when the failure is of another kind.
+    fn run(&mut self, e: &E, p: &HashMap<String, Val>) -> Result<Val, Option<(&'static str, usize)>> {
+        let eval = |e: &E| ev(e, p, &NoDoc).map_err(|_| None);
+        let known = |v: Val| match v {
+            Val::Num(x) => Ok(E::Num(x)),
+            Val::Str(s) => Ok(E::Str(s)),
+            Val::Bool(b) => Ok(E::Bool(b)),
+            Val::Null => Ok(E::Null),
+            Val::List(_) => Err(None),
+        };
+        match e {
+            E::Call(f, args) if f == "__at" => eval(&args[0]),
+            E::Call(f, args) if f == "__cast" => match self.run(&args[0], p)? {
+                Val::Null => Err(None),
+                v => Ok(v),
+            },
+            E::Call(f, args) => {
+                let args = args.iter().map(|a| self.run(a, p).and_then(known));
+                eval(&E::Call(f.clone(), args.collect::<Result<_, _>>()?))
+            }
+            E::Un(op, x) => eval(&E::Un(*op, Box::new(known(self.run(x, p)?)?))),
+            E::Tern(c, a, b) => match truthy(&self.run(c, p)?).map_err(|_| None)? {
+                true => self.run(a, p),
+                false => self.run(b, p),
+            },
+            E::Bin(op @ (Op::And | Op::Or), a, b) => {
+                let left = truthy(&self.run(a, p)?).map_err(|_| None)?;
+                if left == (*op == Op::Or) {
+                    return Ok(Val::Bool(left));
+                }
+                truthy(&self.run(b, p)?).map(Val::Bool).map_err(|_| None)
+            }
+            E::Bin(op, a, b) => {
+                let (x, y) = (self.run(a, p)?, self.run(b, p)?);
+                let linked = !self.linked.insert(e);
+                let text = matches!((op, &x, &y), (Op::Add, Val::Str(_), _) | (Op::Add, _, Val::Str(_)));
+                let left = matches!(x, Val::Null);
+                if !matches!(op, Op::Eq | Op::Ne) && !text && (left || matches!(y, Val::Null)) {
+                    // (`+` of two untyped values expects a `null`: one of them may be a string)
+                    let guarded = linked && !(*op == Op::Add && untyped(a) && untyped(b));
+                    let operand = match (left, guarded) {
+                        (true, true) => "leftObject",
+                        (true, false) => "left",
+                        (false, true) => "rightObject",
+                        (false, false) => "right",
+                    };
+                    return Err(last_place(e).map(|at| (operand, at)));
+                }
+                eval(&E::Bin(*op, Box::new(known(x)?), Box::new(known(y)?)))
+            }
+            _ => eval(e),
+        }
+    }
+}
+
+/// Whether an expression is a `def` for Painless: a parameter, or what is computed from one.
+fn untyped(e: &E) -> bool {
+    match e {
+        E::Call(f, _) => f == "__at",
+        E::Un('-', x) => untyped(x),
+        E::Bin(Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem, a, b) => untyped(a) || untyped(b),
+        E::Tern(_, a, b) => untyped(a) || untyped(b),
+        _ => false,
+    }
+}
+
+/// The place an error of the operator `e` is reported at: the last one written into the compiled code before
+/// the operator, that of the last parameter in it (a constant or the operator itself writes none there).
+fn last_place(e: &E) -> Option<usize> {
+    match e {
+        E::Call(f, args) if f == "__at" => match &args[1] {
+            E::Num(at) => Some(*at as usize),
+            _ => None,
+        },
+        E::Un(_, x) => last_place(x),
+        E::Bin(_, a, b) => last_place(b).or_else(|| last_place(a)),
+        E::Tern(c, a, b) => last_place(b).or_else(|| last_place(a)).or_else(|| last_place(c)),
+        // (a cast and a call write places of their own after their arguments)
+        _ => None,
+    }
+}
+
+fn parse_source(v: &J) -> EsResult<Source> {
     let mut expression = false;
     let src = match v {
         J::String(s) => s.as_str(),
@@ -904,7 +1187,11 @@ pub fn parse_script(v: &J) -> EsResult<(Program, HashMap<String, Val>)> {
             },
         );
     }
-    Ok((compile_lang(src, expression)?, params))
+    Ok(Source {
+        text: src.to_string(),
+        expression,
+        params,
+    })
 }
 
 impl Val {
@@ -1366,6 +1653,80 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Errors of scripts of pipelines: the first as Elasticsearch 9.5.7 printed it, the names of the operands
+    /// and the places of the others by its sources (`DefBootstrap`, `DefMath`).
+    #[test]
+    fn places_of_null_operands() {
+        let run = |src: &str, runs: &[J]| {
+            let s = Source::parse(&json!(src)).unwrap();
+            let vars = |r: &J| Source::parse(&json!({"source": "1", "params": r})).unwrap().params;
+            let prog = s.compile().unwrap();
+            let e = runs.iter().find_map(|r| prog.eval(&vars(r), &NoDoc).err()).unwrap();
+            J::Object(s.runtime_error(runs.iter().map(vars), e).cause())
+        };
+        let null = json!({"d": null, "e": 1});
+        assert_eq!(
+            run("params.d > 0", std::slice::from_ref(&null)).to_string(),
+            concat!(
+                r#"{"type":"script_exception","reason":"runtime error","script_stack":["params.d > 0","#,
+                r#""      ^---- HERE"],"script":"params.d > 0","lang":"painless","#,
+                r#""position":{"offset":6,"start":0,"end":12},"caused_by":{"type":"null_pointer_exception","#,
+                r#""reason":"Cannot invoke \"Object.getClass()\" because \"left\" is null"}}"#
+            )
+        );
+        let what = |src: &str, runs: &[J]| {
+            let e = run(src, runs);
+            let reason = e["caused_by"]["reason"].as_str().unwrap().to_string();
+            let operand = reason.split('"').nth(3).unwrap_or("?").to_string();
+            (operand, e["position"].clone())
+        };
+        let at = |operand: &str, offset: u32, start: u32, end: u32| {
+            (
+                operand.to_string(),
+                json!({"offset": offset, "start": start, "end": end}),
+            )
+        };
+        let two = [json!({"d": 1, "e": 1}), null.clone()];
+        let one = std::slice::from_ref(&null);
+        assert_eq!(what("params.d > 0", &two), at("leftObject", 6, 0, 12));
+        assert_eq!(what("2 * params.d", one), at("right", 10, 0, 12));
+        assert_eq!(what(" return params.d + params.e", &two), at("left", 25, 1, 27));
+        assert_eq!(what("params.e > 0 && params['d'] < 5", one), at("left", 22, 0, 31));
+        assert_eq!(
+            what("params.e > 5 || params.d + 1 > 2", &two),
+            at("leftObject", 22, 0, 32)
+        );
+        assert_eq!(what("-params.d > 0", one), ("?".to_string(), J::Null));
+    }
+
+    /// A script field prints a double as one (`zz`: 2.0 for 1.0 * 2, `aa`: 1, as Elasticsearch 9.5.7 did).
+    #[test]
+    fn doubles_of_script_fields() {
+        let show = |script: J, v: f64| {
+            let d = Doubles::of(&script).unwrap();
+            d.json(&Val::Num(v), &|f| f == "v").to_string()
+        };
+        for (src, text) in [
+            ("doc['v'].value * 2", "2.0"),
+            ("doc['n'].value * 2", "2"),
+            ("1", "1"),
+            ("2.0", "2.0"),
+            ("(double) doc['n'].value", "2.0"),
+            ("(int) doc['v'].value", "2"),
+            ("Math.max(1, 2)", "2.0"),
+            ("Math.round(doc['v'].value)", "2"),
+            ("doc['v'].size()", "2"),
+            ("doc['n'].value > 1.5 ? 2 : 3", "2"),
+        ] {
+            let v: f64 = if text.starts_with('1') { 1.0 } else { 2.0 };
+            assert_eq!(show(json!(src), v), text, "{src}");
+        }
+        let params = json!({"source": "params.a * params.b", "params": {"a": 1, "b": 2.0}});
+        assert_eq!(show(params, 2.0), "2.0");
+        assert_eq!(show(json!({"source": "1 + 1", "lang": "expression"}), 2.0), "2.0");
+    }
+
     #[test]
     fn integer_semantics() {
         let (p, none) = (HashMap::new(), NoDoc);
@@ -1375,7 +1736,10 @@ mod tests {
         assert_eq!(ev("7.0 / 2"), Val::Num(3.5));
         assert_eq!(ev("(int) 2.7"), Val::Num(2.0));
         assert_eq!(ev("(1 + 2 * 3) / 2 + 0.5"), Val::Num(3.5));
-        assert_eq!(compile_lang("7 / 2", true).unwrap().eval(&p, &none).unwrap(), Val::Num(3.5));
+        assert_eq!(
+            compile_lang("7 / 2", true).unwrap().eval(&p, &none).unwrap(),
+            Val::Num(3.5)
+        );
         assert!(compile("doc['f").is_err());
     }
 

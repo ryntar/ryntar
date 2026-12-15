@@ -246,7 +246,10 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
     }
     // query memory: candidates + decompression buffers per thread
     let block_rows = segs.first().map_or(65536, |s| s.reader.block_rows());
-    let est = k.saturating_mul(64).saturating_mul(segs.len().max(1)).saturating_add(ctx.pool.current_num_threads() * block_rows * 24);
+    let est = k
+        .saturating_mul(64)
+        .saturating_mul(segs.len().max(1))
+        .saturating_add(ctx.pool.current_num_threads() * block_rows * 24);
     let _res = ctx.budget.reserve(Pool::Query, est)?;
 
     let shared = AtomicU64::new(0);

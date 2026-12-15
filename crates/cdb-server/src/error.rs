@@ -11,14 +11,29 @@ pub struct EsError {
     pub inner: Option<Box<EsError>>,
     /// raised while the request was read, before any shard ran: reported as it is, not as a failed shard
     pub at_request: bool,
-    /// the key of the request body the error is about, and whether Elasticsearch points at its value or at
-    /// the key itself: the place becomes `line` / `col` once the body is known (`EsError::place`)
-    pub at: Option<Box<(String, bool)>>,
+    /// the key of the request body the error is about, and what Elasticsearch points at: the place becomes
+    /// `line` / `col` once the body is known (`EsError::place`)
+    pub at: Option<Box<(String, Spot)>>,
     /// a document parsing error: the field and the value that failed, placed in the document's text once
     /// it is known (`EsError::fill_doc`)
     pub doc_at: Option<Box<(String, J)>>,
     /// `inner` is the cause of this error, which is placed where its cause is (`EsError::wrapped`)
     pub wrap: bool,
+}
+
+/// The place of an error, seen from a key of the request body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Spot {
+    /// the key itself
+    Key,
+    /// the start of its value
+    Value,
+    /// the last character of its value, an object
+    End,
+    /// the start of its value, the key being the one right after that of a sibling
+    Beside,
+    /// the `n`th closing brace after its value: the end of an object around it
+    Close(u8),
 }
 
 pub type EsResult<T> = Result<T, EsError>;
@@ -178,12 +193,46 @@ impl EsError {
     }
     /// The error is about the value of `key` in the request body.
     pub fn at_value(mut self, key: &str) -> Self {
-        self.at = Some(Box::new((key.to_string(), true)));
+        self.at = Some(Box::new((key.to_string(), Spot::Value)));
         self
     }
+    /// The error is about the object at `path` as a whole: the parser stands at its closing brace.
+    pub fn at_end(mut self, path: &[&str]) -> Self {
+        self.at = Some(Box::new((path.join("\0"), Spot::End)));
+        self
+    }
+    /// The error is about the last key of `path`, which stands right after the value of the one before it.
+    pub fn at_beside(mut self, path: &[&str]) -> Self {
+        self.at = Some(Box::new((path.join("\0"), Spot::Beside)));
+        self
+    }
+    /// The error with its place looked for inside the value of `outer`, when it is about `key` or something in
+    /// it; otherwise the error as it is.
+    pub fn at_under(mut self, key: &str, outer: &str) -> Result<Self, Self> {
+        fn put(e: &mut EsError, key: &str, outer: &str) -> bool {
+            match (&mut e.at, &mut e.inner) {
+                (Some(at), _) if at.0.split('\0').next() == Some(key) => {
+                    at.0 = format!("{outer}\0{}", at.0);
+                    true
+                }
+                (_, Some(inner)) => put(inner, key, outer),
+                _ => false,
+            }
+        }
+        match put(&mut self, key, outer) {
+            true => Ok(self),
+            false => Err(self),
+        }
+    }
     /// The error is about the key itself.
+    /// At the end of the object `n` levels around the value of the last key of `path`.
+    pub fn at_close(mut self, path: &[&str], n: u8) -> Self {
+        self.at = Some(Box::new((path.join("\0"), Spot::Close(n))));
+        self
+    }
+
     pub fn at_key(mut self, key: &str) -> Self {
-        self.at = Some(Box::new((key.to_string(), false)));
+        self.at = Some(Box::new((key.to_string(), Spot::Key)));
         self
     }
     /// Puts `line` and `col` of the key the error is about, found in the body (the first place `"key"` is a
@@ -206,7 +255,7 @@ impl EsError {
             }
             return;
         }
-        let Some((key, value)) = self.at.take().map(|b| *b) else {
+        let Some((key, spot)) = self.at.take().map(|b| *b) else {
             if let Some(i) = self.inner.as_mut() {
                 i.place(body);
                 if self.wrap {
@@ -220,9 +269,8 @@ impl EsError {
             }
             return;
         };
-        let Some((line, col)) = crate::error::position(body, &key, value) else {
-            return;
-        };
+        // (a request rewritten on its way here may not show the key)
+        let (line, col) = crate::error::position(body, &key, spot).unwrap_or((1, 1));
         let pos = format!("{line}:{col}");
         for (_, v) in self.extra.iter_mut() {
             if let Some(J::String(r)) = v.get_mut("reason") {
@@ -318,6 +366,18 @@ impl EsError {
         e
     }
 
+    /// An error of the reduce of a search, after all shards answered.
+    pub fn reduce_failure(cause: EsError) -> EsError {
+        let mut e = EsError::new(cause.status, "search_phase_execution_exception", "");
+        e.extra = vec![
+            ("phase".into(), J::String("fetch".into())),
+            ("grouped".into(), J::Bool(true)),
+            ("failed_shards".into(), json!([])),
+            ("caused_by".into(), J::Object(cause.cause())),
+        ];
+        e
+    }
+
     pub(crate) fn cause(&self) -> serde_json::Map<String, J> {
         let mut cause = serde_json::Map::new();
         cause.insert("type".into(), J::String(self.typ.clone()));
@@ -349,11 +409,23 @@ impl EsError {
             (Some(i), true) => i.cause(),
             (None, true) => cause.clone(),
         };
+        // (the failed shards of a search are grouped by index: each group is a root cause)
+        let groups = match self.extra.iter().find(|(k, _)| k == "failed_shards") {
+            Some((_, J::Array(a))) if a.len() > 1 && self.status == 400 => a.as_slice(),
+            _ => &[],
+        };
         root.remove("caused_by");
         // (top-level-only details of a request failure)
         root.remove("failure_store");
         let mut top = serde_json::Map::new();
-        top.insert("root_cause".into(), J::Array(vec![J::Object(root)]));
+        // (no shard failed: the reduce did)
+        let no_shard = |(k, v): &(String, J)| k == "failed_shards" && v.as_array().is_some_and(|a| a.is_empty());
+        let roots = match groups {
+            [] if self.extra.iter().any(no_shard) => Vec::new(),
+            [] => vec![J::Object(root)],
+            _ => groups.iter().map(|g| g["reason"].clone()).collect(),
+        };
+        top.insert("root_cause".into(), J::Array(roots));
         top.extend(cause);
         json!({"error": J::Object(top), "status": self.status})
     }
@@ -376,32 +448,163 @@ impl From<cdb_common::Error> for EsError {
     }
 }
 
-/// Line and column (from 1) of the first `"key":` of a JSON body, or of the value after it.
-pub fn position(body: &[u8], key: &str, value: bool) -> Option<(usize, usize)> {
-    let quoted = format!("\"{key}\"");
-    let q = quoted.as_bytes();
+/// Line and column (from 1, in bytes) of the first `"key":` of a JSON body, or of the value after it. The
+/// key may be written with escapes; text inside string values is not looked at. Keys that lead to it can stand
+/// before it, joined with `\0`.
+pub fn position(body: &[u8], key: &str, spot: Spot) -> Option<(usize, usize)> {
+    let (path, last) = key.rsplit_once('\0').unwrap_or(("", key));
+    if spot == Spot::Beside {
+        let target = beside(body, path, last)?;
+        return Some(line_col(body, target));
+    }
+    let mut parts = path.split('\0').filter(|k| !k.is_empty());
+    let from = parts.try_fold(0, |from, k| Some(key_at(body, from, k)?.1))?;
+    let (at, start) = key_at(body, from, last)?;
+    let target = match spot {
+        Spot::Key => at,
+        Spot::Value => start,
+        Spot::End => start + value_text(&body[from..], last)?.len().checked_sub(1)?,
+        Spot::Beside => return None,
+        Spot::Close(n) => {
+            let mut i = start + value_text(&body[from..], last)?.len();
+            for k in 0..n {
+                i += body[i..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+                if body.get(i) != Some(&b'}') {
+                    return None;
+                }
+                if k + 1 < n {
+                    i += 1;
+                }
+            }
+            i
+        }
+    };
+    Some(line_col(body, target))
+}
+
+/// Where the value of `last` is in the first object `outer` that has the key `first` and then `last` (`path` is the
+/// two joined with `\0`), or in the first one that starts with `last` (`path` is `outer` alone).
+fn beside(body: &[u8], path: &str, last: &str) -> Option<usize> {
+    let blanks = |i: usize| i + body[i..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let (outer, first) = path.split_once('\0').unwrap_or((path, ""));
     let mut from = 0;
     loop {
-        let at = from + body[from..].windows(q.len()).position(|w| w == q)?;
-        let mut end = at + q.len();
-        while end < body.len() && body[end].is_ascii_whitespace() {
-            end += 1;
+        from = key_at(body, from, outer)?.1;
+        if first.is_empty() {
+            match key_at(body, from, last) {
+                Some((at, value)) if body[from] == b'{' && at == blanks(from + 1) => return Some(value),
+                _ => continue,
+            }
         }
-        if body.get(end) != Some(&b':') {
-            from = at + 1;
+        let Some((_, start)) = key_at(body, from, first) else {
+            continue;
+        };
+        let mut values = serde_json::Deserializer::from_slice(&body[start..]).into_iter::<serde::de::IgnoredAny>();
+        values.next()?.ok()?;
+        let after = start + values.byte_offset();
+        let next = blanks(after);
+        match key_at(body, after, last) {
+            Some((at, value)) if body[next] == b',' && at == blanks(next + 1) => return Some(value),
+            _ => {}
+        }
+    }
+}
+
+fn line_col(body: &[u8], target: usize) -> (usize, usize) {
+    let before = &body[..target];
+    let line = 1 + before.iter().filter(|b| **b == b'\n').count();
+    let col = 1 + target - before.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+    (line, col)
+}
+
+/// The text of the value of the first `"key":` of a JSON document, as it is written there.
+pub fn value_text<'a>(body: &'a [u8], key: &str) -> Option<&'a str> {
+    let start = key_at(body, 0, key)?.1;
+    let mut values = serde_json::Deserializer::from_slice(&body[start..]).into_iter::<serde::de::IgnoredAny>();
+    values.next()?.ok()?;
+    std::str::from_utf8(&body[start..start + values.byte_offset()]).ok()
+}
+
+/// Where the first `"key":` after byte `from` is, and where its value is.
+fn key_at(body: &[u8], from: usize, key: &str) -> Option<(usize, usize)> {
+    let blanks = |mut i: usize| {
+        while i < body.len() && body[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut i = from;
+    while i < body.len() {
+        if body[i] != b'"' {
+            i += 1;
             continue;
         }
-        let mut target = at;
-        if value {
-            end += 1;
-            while end < body.len() && body[end].is_ascii_whitespace() {
-                end += 1;
+        let at = i;
+        i += 1;
+        let mut escaped = false;
+        while *body.get(i)? != b'"' {
+            if body[i] == b'\\' {
+                escaped = true;
+                i += 1;
             }
-            target = end;
+            i += 1;
         }
-        let before = &body[..target];
-        let line = 1 + before.iter().filter(|b| **b == b'\n').count();
-        let col = 1 + target - before.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-        return Some((line, col));
+        i += 1;
+        let colon = blanks(i);
+        if body.get(colon) != Some(&b':') {
+            continue;
+        }
+        let same = match escaped {
+            false => &body[at + 1..i - 1] == key.as_bytes(),
+            true => serde_json::from_slice::<String>(&body[at..i]).is_ok_and(|k| k == key),
+        };
+        if same {
+            return Some((at, blanks(colon + 1)));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_of_keys() {
+        let body = b"{\"a\": \"\\\"k\\\": 1\",\n \"\\u006b\" : {\"\\ud83d\\ude00\":1}}";
+        assert_eq!(position(body, "k", Spot::Key), Some((2, 2)));
+        assert_eq!(position(body, "k", Spot::Value), Some((2, 13)));
+        assert_eq!(position(body, "\u{1F600}", Spot::Value), Some((2, 29)));
+        assert_eq!(position(body, "x", Spot::Value), None);
+        assert_eq!(position(b"{\"a", "a", Spot::Value), None);
+        let body = br#"{"prefix": {"a": {"boost": 1}}, "x": {"prefix": {"a": {"boost": 1} , "boost": 2}}}"#;
+        assert_eq!(position(body, "prefix\0a\0boost", Spot::Beside), Some((1, 79)));
+        assert_eq!(position(body, "prefix\0b\0boost", Spot::Beside), None);
+        assert_eq!(position(body, "prefix\0boost", Spot::Beside), None);
+        assert_eq!(position(body, "x\0prefix", Spot::Beside), Some((1, 49)));
+        assert_eq!(position(body, "x\0prefix\0a\0boost", Spot::Close(1)), Some((1, 66)));
+        // (as Elasticsearch 9.5.7 placed `pre_tags are set but post_tags are not set`)
+        let body = br#"{"_source": false, "query": {"match": {"t": "smile"}}, "highlight": {"pre_tags": ["<\ud83d\ude00>"], "fields": {"t": {}}}}"#;
+        assert_eq!(position(body, "highlight", Spot::End), Some((1, 121)));
+        assert_eq!(position(body, "highlight\0fields\0t", Spot::End), Some((1, 119)));
+        // (`Unknown aggregation type [xyz]`, `Missing definition for aggregation [a]`)
+        let body = br#"{"size": 0, "aggs": {"xyz": {"xyz": {}}}}"#;
+        assert_eq!(position(body, "xyz\0xyz", Spot::Value), Some((1, 37)));
+        assert_eq!(
+            position(br#"{"size": 0, "aggs": {"a": {}}}"#, "a", Spot::End),
+            Some((1, 28))
+        );
+    }
+
+    /// An error about a key the body does not show (a rewritten request) is placed at its start.
+    #[test]
+    fn no_place_found() {
+        let mut e = EsError::parsing("unknown query [x]").at_value("x");
+        e.extra
+            .push(("caused_by".into(), json!({"reason": "[{pos}] unknown field [x]"})));
+        e.place(b"{}");
+        let j = e.to_json();
+        assert_eq!(j["error"]["line"], 1);
+        assert_eq!(j["error"]["caused_by"]["reason"], "[1:1] unknown field [x]");
     }
 }

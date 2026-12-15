@@ -87,7 +87,8 @@ impl Options {
 /// The counts of the request; `action` names the ones Elasticsearch prints (`delete_by_query` only
 /// `deleted`, `update_by_query` no `created`).
 fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
-    let failed = !s.failures.is_empty();
+    // the strongest failure: 409 when the request stopped on a conflict, with the counts so far
+    let failed = s.failures.iter().filter_map(|f| f["status"].as_u64()).max();
     let mut body = json!({
         "took": t0.elapsed().as_millis() as u64,
         "timed_out": false,
@@ -106,19 +107,19 @@ fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
     });
     if let Some(o) = body.as_object_mut() {
         match action {
+            // (`shift_remove` keeps the order of the keys; `remove` would move `failures` up)
             "delete" => {
-                o.remove("updated");
-                o.remove("created");
+                o.shift_remove("updated");
+                o.shift_remove("created");
             }
             "update" => {
-                o.remove("created");
+                o.shift_remove("created");
             }
             _ => {}
         }
     }
-    // Elasticsearch answers 409 when the request stopped on a conflict, with the counts so far
-    let status = if failed { 409 } else { 200 };
-    Ok(Response::json(status, serde_json::to_vec(&body).unwrap_or_default()))
+    let status = failed.map_or(200, |f| f.max(200) as u16);
+    Ok(Response::json(status, crate::util_fmt::to_vec(&body)))
 }
 
 /// Scrolls over the documents matching `search` in `index` and hands every page of hits to `batch`, which
@@ -203,6 +204,19 @@ fn bulk(srv: &Server, lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool>
     Ok(go_on)
 }
 
+/// [`bulk`] of changes to `hits`: they are addressed by the index they are in, where the request may have named an
+/// alias.
+fn bulk_of(srv: &Server, hits: &[J], lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool> {
+    if !crate::scope::is_limited() {
+        return bulk(srv, lines, s, o);
+    }
+    let names: std::collections::BTreeSet<String> = hits
+        .iter()
+        .filter_map(|h| h["_index"].as_str().map(String::from))
+        .collect();
+    crate::scope::with_names(names, || bulk(srv, lines, s, o))
+}
+
 fn failure(item: &J, status: u64) -> J {
     json!({
         "index": item["_index"],
@@ -283,7 +297,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         for h in &hits[..n] {
             lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
         }
-        let go_on = n == 0 || bulk(srv, &lines, &mut s, &o)?;
+        let go_on = n == 0 || bulk_of(srv, &hits[..n], &lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;
     refresh(srv, index, &o);
@@ -337,7 +351,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         if lines.is_empty() {
             return Ok(o.max_docs.is_none_or(|m| seen < m));
         }
-        let go_on = n == 0 || bulk(srv, &lines, &mut s, &o)?;
+        let go_on = n == 0 || bulk_of(srv, &hits[..n], &lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;
     refresh(srv, index, &o);

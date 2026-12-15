@@ -140,6 +140,31 @@ fn layer(settings: &mut Map<String, J>, mappings: &mut J, aliases: &mut J, part:
     }
 }
 
+/// An answer of [`Templates::get`] with the settings as dotted names (`flat_settings=true`).
+pub fn flat(kind: Kind, mut answer: J) -> J {
+    let part = |t: &mut J| {
+        if let Some(s) = t.get_mut("settings").filter(|s| s.is_object()) {
+            let mut out = BTreeMap::new();
+            for (k, v) in flat_settings(s) {
+                crate::mapping::dotted(&k, &v, &mut out);
+            }
+            *s = J::Object(out.into_iter().collect());
+        }
+    };
+    let (list, body) = match kind {
+        Kind::Index => ("index_templates", "index_template"),
+        Kind::Component => ("component_templates", "component_template"),
+        Kind::Legacy => {
+            answer.as_object_mut().into_iter().flatten().for_each(|(_, t)| part(t));
+            return answer;
+        }
+    };
+    for t in answer[list].as_array_mut().into_iter().flatten() {
+        part(&mut t[body]["template"]);
+    }
+    answer
+}
+
 impl Templates {
     fn map(&self, kind: Kind) -> &BTreeMap<String, J> {
         match kind {
@@ -378,6 +403,24 @@ impl Templates {
         (settings, mappings, aliases, None)
     }
 
+    /// Whether any template sets a default or final pipeline (a pre-check the write paths run per request, so
+    /// it only looks at keys and allocates nothing). May say yes for a field of that name, never a wrong no.
+    pub fn mentions_pipeline(&self) -> bool {
+        fn has(v: &J) -> bool {
+            match v {
+                J::Object(o) => o
+                    .iter()
+                    .any(|(k, x)| k.ends_with("default_pipeline") || k.ends_with("final_pipeline") || has(x)),
+                _ => false,
+            }
+        }
+        self.index
+            .values()
+            .chain(self.component.values())
+            .chain(self.legacy.values())
+            .any(has)
+    }
+
     /// The body an index of this name is created with: the templates, then the request on top.
     /// A request to an index no template matches is returned unchanged.
     pub fn apply(&self, index: &str, request: &J) -> J {
@@ -445,6 +488,25 @@ mod tests {
         .unwrap();
         t.put(Kind::Index, "logs-app", json!({"index_patterns": "logs-app-*", "priority": 20, "template": {"settings": {"index.number_of_shards": 1}}}), false).unwrap();
         t
+    }
+
+    #[test]
+    fn mentions_pipeline_finds_every_spelling() {
+        let with = |b: J| {
+            Templates {
+                index: [("t".to_string(), b)].into(),
+                ..Default::default()
+            }
+            .mentions_pipeline()
+        };
+        assert!(with(json!({"template": {"settings": {"index.default_pipeline": "p"}}})));
+        assert!(with(
+            json!({"template": {"settings": {"index": {"final_pipeline": "p"}}}})
+        ));
+        assert!(with(json!({"template": {"settings": {"default_pipeline": "p"}}})));
+        assert!(!with(
+            json!({"_meta": {"note": "no default_pipeline here"}, "template": {"settings": {"a": 1}}})
+        ));
     }
 
     #[test]

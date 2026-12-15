@@ -217,7 +217,11 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
             let id = id.as_str().map(String::from).unwrap_or_else(|| id.to_string());
             let (status, v) = srv.call(
                 "GET",
-                &format!("/{}/_doc/{}", crate::util::url_encode(index), crate::util::url_encode(&id)),
+                &format!(
+                    "/{}/_doc/{}",
+                    crate::util::url_encode(index),
+                    crate::util::url_encode(&id)
+                ),
                 vec![],
                 &J::Null,
             );
@@ -233,6 +237,8 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         }
     };
     // the field must be a percolator field of the target
+    let named = crate::scope::narrow(srv, "POST", "_search", Some(target))?;
+    let target = named.as_deref().unwrap_or(target);
     let indices = srv.cat().resolve(target, true)?;
     let Some(first) = indices.first().cloned() else {
         return Ok(json!({"match_none": {}}));
@@ -251,12 +257,14 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         }
     }
     // a temporary index with the target's mapping (without percolator fields) and analysis
-    let (_, mapping) = srv.call("GET", &format!("/{}/_mapping", first.name), vec![], &J::Null);
+    let (mapping, settings) = crate::scope::with_names([first.name.clone()], || {
+        let get = |what: &str| srv.call("GET", &format!("/{}/{what}", first.name), vec![], &J::Null).1;
+        (get("_mapping"), get("_settings"))
+    });
     let mut props = mapping[&first.name]["mappings"].clone();
     if let Some(p) = props.get_mut("properties").and_then(|p| p.as_object_mut()) {
         p.retain(|_, v| v.get("type").and_then(|t| t.as_str()) != Some("percolator"));
     }
-    let (_, settings) = srv.call("GET", &format!("/{}/_settings", first.name), vec![], &J::Null);
     let analysis = settings[&first.name]["settings"]["index"]["analysis"].clone();
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let temp = format!(
@@ -268,9 +276,17 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
     if !analysis.is_null() {
         create["settings"]["index"]["analysis"] = analysis;
     }
-    srv.create_index_inner(&temp, &create)?;
-    let guard = TempIndex { srv, name: temp.clone() };
-    let result = (|| -> EsResult<J> {
+    let analysis_of = first
+        .settings
+        .read()
+        .map(|s| (s.analysis_version, s.analysis_files.clone()))
+        .ok();
+    srv.create_index_like(&temp, &create, analysis_of)?;
+    let guard = TempIndex {
+        srv,
+        name: temp.clone(),
+    };
+    let result = crate::scope::with_names([temp.clone()], || -> EsResult<J> {
         for (slot, d) in docs.iter().enumerate() {
             let (status, v) = srv.call("PUT", &format!("/{temp}/_doc/{slot}"), vec![], d);
             if status >= 400 {
@@ -322,7 +338,7 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
             })
             .collect();
         Ok(json!({"bool": {"should": should, "minimum_should_match": 1}}))
-    })();
+    });
     drop(guard);
     let mut q = result?;
     if let Some(n) = o.get("_name") {

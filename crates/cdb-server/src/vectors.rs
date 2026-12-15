@@ -571,7 +571,7 @@ fn hex(s: &str) -> Result<Vec<u8>, HexError> {
         .collect()
 }
 
-fn token_name(v: &J) -> &'static str {
+pub(crate) fn token_name(v: &J) -> &'static str {
     match v {
         J::Null => "VALUE_NULL",
         J::Bool(_) => "VALUE_BOOLEAN",
@@ -1056,7 +1056,11 @@ fn top_members(b: &[u8], keys: &[&str]) -> Option<Vec<(usize, std::ops::Range<us
 /// that need it put it back ([`restore_source`]) as the index holds it, which is also how Elasticsearch
 /// returns it. Only top-level members are replaced (other sources are kept whole). `None` — no document
 /// changes; otherwise per row the changed source, if any.
-pub fn stored_sources(index: &Index, docs: &[&crate::index::PendingDoc], order: &[usize]) -> Option<Vec<Option<Vec<u8>>>> {
+pub fn stored_sources(
+    index: &Index,
+    docs: &[&crate::index::PendingDoc],
+    order: &[usize],
+) -> Option<Vec<Option<Vec<u8>>>> {
     if !index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -1127,7 +1131,10 @@ fn vector_json(col: &VecCol, ord: usize) -> J {
     J::Array(match &col.data {
         VecData::F32(v) => {
             let mag = col.mag(ord);
-            v[at].iter().map(|x| f32_json(if mag == 1.0 { *x } else { x * mag })).collect()
+            v[at]
+                .iter()
+                .map(|x| f32_json(if mag == 1.0 { *x } else { x * mag }))
+                .collect()
         }
         VecData::I8(v) => v[at].iter().map(|x| json!(*x)).collect(),
         VecData::Bits(v) => v[at].iter().map(|x| json!(*x as i8)).collect(),
@@ -1136,13 +1143,21 @@ fn vector_json(col: &VecCol, ord: usize) -> J {
 
 /// `_source` of a row with the vectors [`stored_sources`] left out put back; `None` — it has none left out.
 pub fn restore_source(seg: &crate::index::Seg, row: u32, raw: &[u8]) -> EsResult<Option<Vec<u8>>> {
-    let find = |from: usize| raw.get(from..)?.windows(SRC_MARK.len()).position(|w| w == SRC_MARK).map(|p| p + from);
+    let find = |from: usize| {
+        raw.get(from..)?
+            .windows(SRC_MARK.len())
+            .position(|w| w == SRC_MARK)
+            .map(|p| p + from)
+    };
     let Some(mut at) = find(0) else { return Ok(None) };
     let mut out = Vec::with_capacity(raw.len() + 2048);
     let mut last = 0;
     loop {
         let digits = at + SRC_MARK.len();
-        let end = raw[digits..].iter().position(|b| !b.is_ascii_digit()).map_or(raw.len(), |p| p + digits);
+        let end = raw[digits..]
+            .iter()
+            .position(|b| !b.is_ascii_digit())
+            .map_or(raw.len(), |p| p + digits);
         let col: Option<u32> = std::str::from_utf8(&raw[digits..end]).ok().and_then(|d| d.parse().ok());
         if raw.get(end) == Some(&b'"') {
             if let Some(col) = col {
@@ -1404,7 +1419,9 @@ fn graph_built(
     sim: Option<Sim>,
     threads: usize,
 ) -> Option<(Vec<u8>, Option<(f32, Vec<i8>)>)> {
-    let (Some(params), Some(sim)) = (params, sim) else { return None };
+    let (Some(params), Some(sim)) = (params, sim) else {
+        return None;
+    };
     if buf.rows.len() < GRAPH_MIN {
         return None;
     }
@@ -1494,7 +1511,14 @@ fn build_later(storage: &dyn Storage, base: &str, fields: &[(FieldBuf, Option<hn
     }
     for (col, bytes, quant) in built {
         if let Some(graph) = bytes.get(4..).and_then(hnsw::Graph::decode) {
-            stage_fresh(base, col, VecGraph { graph: Some(graph), quant });
+            stage_fresh(
+                base,
+                col,
+                VecGraph {
+                    graph: Some(graph),
+                    quant,
+                },
+            );
         }
     }
 }
@@ -1504,9 +1528,6 @@ fn build_later(storage: &dyn Storage, base: &str, fields: &[(FieldBuf, Option<hn
 /// segment merged away before any search is dropped with the next one.
 static FRESH: Mutex<Vec<(String, u32, VecGraph)>> = Mutex::new(Vec::new());
 
-/// At most this many bytes of graphs wait in [`FRESH`].
-const FRESH_BYTES: usize = 128 << 20;
-
 fn stage_fresh(base: &str, col: u32, g: VecGraph) {
     if !searched_lately() {
         return;
@@ -1514,7 +1535,8 @@ fn stage_fresh(base: &str, col: u32, g: VecGraph) {
     let Ok(mut fresh) = FRESH.lock() else { return };
     fresh.push((base.to_string(), col, g));
     let mut total: usize = fresh.iter().map(|e| e.2.bytes()).sum();
-    while total > FRESH_BYTES && !fresh.is_empty() {
+    // (128 MB at most, less with little memory)
+    while total > crate::memgov::sizes().fresh_graphs && !fresh.is_empty() {
         total -= fresh.remove(0).2.bytes();
     }
 }
@@ -1531,6 +1553,13 @@ pub fn take_fresh(base: &str, col: u32) -> Option<VecGraph> {
 pub fn drop_fresh(base: &str) {
     if let Ok(mut fresh) = FRESH.lock() {
         fresh.retain(|e| e.0 != base);
+    }
+}
+
+/// Drops all waiting graphs (the server they belong to is closed).
+pub fn clear_fresh() {
+    if let Ok(mut fresh) = FRESH.lock() {
+        fresh.clear();
     }
 }
 
@@ -1720,7 +1749,11 @@ fn graph_params(def: &FieldDef) -> Option<hnsw::Params> {
         return None;
     }
     let o = def.extra.get("index_options");
-    let get = |k: &str, d: usize| o.and_then(|o| o.get(k)).and_then(|v| v.as_u64()).map_or(d, |v| v as usize);
+    let get = |k: &str, d: usize| {
+        o.and_then(|o| o.get(k))
+            .and_then(|v| v.as_u64())
+            .map_or(d, |v| v as usize)
+    };
     Some(hnsw::Params {
         m: get("m", 16).clamp(2, 512),
         ef_construction: get("ef_construction", 100).clamp(1, 3200),
@@ -1864,7 +1897,10 @@ fn quant_scale(floats: &[f32], width: usize) -> f32 {
 
 #[inline]
 fn quantize_with(floats: &[f32], scale: f32) -> Vec<i8> {
-    floats.iter().map(|x| (x * scale).round().clamp(-127.0, 127.0) as i8).collect()
+    floats
+        .iter()
+        .map(|x| (x * scale).round().clamp(-127.0, 127.0) as i8)
+        .collect()
 }
 
 /// The int8 form of float vectors: (scale, values).
@@ -1887,7 +1923,11 @@ fn quantized_sim(sim: Sim) -> Sim {
 /// scale is derived from the same vectors in the same way). `None` inside — vectors of another element type.
 pub fn scan_form(vecs: Option<&VecCol>) -> VecGraph {
     let quant = match vecs {
-        Some(VecCol { data: VecData::F32(f), width, .. }) => Some(quantize(f, *width)),
+        Some(VecCol {
+            data: VecData::F32(f),
+            width,
+            ..
+        }) => Some(quantize(f, *width)),
         _ => None,
     };
     VecGraph { graph: None, quant }
@@ -2021,7 +2061,30 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
             vaddvq_s32(vaddq_s32(lo, hi))
         }
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    // SSE2 (part of every x86_64 target): bytes widened to 16 bits, multiplied and added in pairs into 32-bit
+    // sums by one instruction (`pmaddwd`)
+    #[cfg(target_arch = "x86_64")]
+    let sum = {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is part of the x86_64 baseline; the unaligned loads read 16 bytes at offsets below
+        // `done <= n`, within both slices.
+        unsafe {
+            let (mut s0, mut s1) = (_mm_setzero_si128(), _mm_setzero_si128());
+            for i in (0..done).step_by(16) {
+                let x = _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i);
+                let y = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
+                // (a byte in the upper half of a 16-bit lane, shifted down arithmetically: its sign extension)
+                let xl = _mm_srai_epi16(_mm_unpacklo_epi8(x, x), 8);
+                let yl = _mm_srai_epi16(_mm_unpacklo_epi8(y, y), 8);
+                let xh = _mm_srai_epi16(_mm_unpackhi_epi8(x, x), 8);
+                let yh = _mm_srai_epi16(_mm_unpackhi_epi8(y, y), 8);
+                s0 = _mm_add_epi32(s0, _mm_madd_epi16(xl, yl));
+                s1 = _mm_add_epi32(s1, _mm_madd_epi16(xh, yh));
+            }
+            hsum_i32(_mm_add_epi32(s0, s1))
+        }
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let sum = {
         let mut acc = [0i32; 16];
         for (x, y) in a[..done].chunks_exact(16).zip(b[..done].chunks_exact(16)) {
@@ -2031,7 +2094,11 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
         }
         acc.iter().sum::<i32>()
     };
-    sum + a[done..n].iter().zip(&b[done..n]).map(|(x, y)| *x as i32 * *y as i32).sum::<i32>()
+    sum + a[done..n]
+        .iter()
+        .zip(&b[done..n])
+        .map(|(x, y)| *x as i32 * *y as i32)
+        .sum::<i32>()
 }
 
 /// Squared euclidean distance of byte vectors (exact integer arithmetic).
@@ -2059,7 +2126,31 @@ pub fn square_distance_i8(a: &[i8], b: &[i8]) -> i32 {
             vaddvq_s32(vaddq_s32(lo, hi))
         }
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let sum = {
+        use std::arch::x86_64::*;
+        // SAFETY: as in `dot_i8`.
+        unsafe {
+            let (mut s0, mut s1) = (_mm_setzero_si128(), _mm_setzero_si128());
+            for i in (0..done).step_by(16) {
+                let x = _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i);
+                let y = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
+                // 16-bit differences (|d| <= 255), squared and added in pairs into 32-bit sums
+                let dl = _mm_sub_epi16(
+                    _mm_srai_epi16(_mm_unpacklo_epi8(x, x), 8),
+                    _mm_srai_epi16(_mm_unpacklo_epi8(y, y), 8),
+                );
+                let dh = _mm_sub_epi16(
+                    _mm_srai_epi16(_mm_unpackhi_epi8(x, x), 8),
+                    _mm_srai_epi16(_mm_unpackhi_epi8(y, y), 8),
+                );
+                s0 = _mm_add_epi32(s0, _mm_madd_epi16(dl, dl));
+                s1 = _mm_add_epi32(s1, _mm_madd_epi16(dh, dh));
+            }
+            hsum_i32(_mm_add_epi32(s0, s1))
+        }
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let sum = {
         let mut acc = [0i32; 16];
         for (x, y) in a[..done].chunks_exact(16).zip(b[..done].chunks_exact(16)) {
@@ -2078,6 +2169,19 @@ pub fn square_distance_i8(a: &[i8], b: &[i8]) -> i32 {
             d * d
         })
         .sum::<i32>()
+}
+
+/// The sum of the four 32-bit lanes (wrapping, as integer sums of any order agree).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn hsum_i32(v: std::arch::x86_64::__m128i) -> i32 {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is part of the x86_64 baseline.
+    unsafe {
+        let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b01_00_11_10));
+        let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b10_11_00_01));
+        _mm_cvtsi128_si32(v)
+    }
 }
 
 /// Number of differing bits.
@@ -2303,7 +2407,12 @@ fn scan_scores(
 
 /// The exact `_score` of one stored vector: the same arithmetic as [`scan_scores`] (a document found through
 /// a graph scores what an exact scan gives it).
-fn exact_scorer<'a>(col: &'a VecCol, spec: &VecSpec, sim: Sim, q: &'a QueryVec) -> Option<Box<dyn Fn(usize) -> f32 + 'a>> {
+fn exact_scorer<'a>(
+    col: &'a VecCol,
+    spec: &VecSpec,
+    sim: Sim,
+    q: &'a QueryVec,
+) -> Option<Box<dyn Fn(usize) -> f32 + 'a>> {
     let w = col.width;
     Some(match (&col.data, q) {
         (VecData::F32(data), QueryVec::F32(q)) if q.len() == w => {
@@ -2344,7 +2453,9 @@ fn exact_scores(col: &VecCol, spec: &VecSpec, sim: Sim, q: &QueryVec, cands: &[(
         return Vec::new();
     };
     let ahead = |j: usize| {
-        let (Some(&(_, ord)), VecData::F32(d)) = (cands.get(j), &col.data) else { return };
+        let (Some(&(_, ord)), VecData::F32(d)) = (cands.get(j), &col.data) else {
+            return;
+        };
         if let Some(v) = d.get(ord as usize * col.width..(ord as usize + 1) * col.width) {
             for i in (0..v.len() * 4).step_by(64) {
                 hnsw::prefetch((v.as_ptr() as *const u8).wrapping_add(i));
@@ -2505,7 +2616,14 @@ fn graph_scores(
             let ok = |o: u32| accept.as_ref().is_none_or(|a| a(o));
             let n = col.count;
             match l2 {
-                true => quant_scan(n, |o| -(square_distance_i8(qq, v(o)) as f32) * inv, ok, ef, floor, &mut scored),
+                true => quant_scan(
+                    n,
+                    |o| -(square_distance_i8(qq, v(o)) as f32) * inv,
+                    ok,
+                    ef,
+                    floor,
+                    &mut scored,
+                ),
                 false => quant_scan(n, |o| dot_i8(qq, v(o)) as f32 * inv, ok, ef, floor, &mut scored),
             }
         }
@@ -2733,6 +2851,9 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         // no document has given the field its dimensions yet
         return Ok(out);
     }
+    // (stage timers read the clock only when the request is traced; the segments' jobs run on pool threads)
+    let trace = crate::obs::current();
+    let t_shard = crate::obs::clock(&trace);
     let qv = QueryVec::new(spec, &q.vector).map_err(query_error)?;
     let now = now_secs();
     if LAST_KNN.load(std::sync::atomic::Ordering::Relaxed) != now {
@@ -2780,6 +2901,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         };
         Ok((Some(col), graph))
     };
+    let t_load = crate::obs::clock(&trace);
     // (vectors still to be read from their files — the first search of the segments — are read side by side)
     let loaded: Vec<(Option<Arc<VecCol>>, Option<Arc<VecGraph>>)> =
         match segs.len() > 1 && !segs.iter().all(|st| st.seg.vector_col_cached(f.col)) {
@@ -2789,13 +2911,19 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             }
             false => segs.iter().map(load).collect::<EsResult<_>>()?,
         };
+    crate::obs::stage(&trace, 2, "knn.load", t_load, || json!({"segments": segs.len()}));
     // one segment searched for `ef` candidates: its best scored exactly, or — searched on int8 vectors — its
     // candidates by their approximate similarities (comparable across segments), scored after all segments
     let one = |si: usize, ef: usize, floor: Option<&hnsw::Floor>| -> EsResult<Part> {
         let st = &segs[si];
         let Some(col) = loaded[si].0.clone() else {
-            return Ok(Part { best: Vec::new(), cands: None, exact: Vec::new() });
+            return Ok(Part {
+                best: Vec::new(),
+                cands: None,
+                exact: Vec::new(),
+            });
         };
+        let t_filter = crate::obs::clock(&trace);
         let mut allowed: Option<RoaringBitmap> = None;
         for fq in &q.filter {
             let docs = crate::exec::filter_docs(ctx, fq, st)?;
@@ -2814,6 +2942,10 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
                 }
             });
         }
+        if !q.filter.is_empty() || st.deletes.is_some() {
+            crate::obs::stage(&trace, 2, "knn.filter", t_filter, || json!({"seg": si}));
+        }
+        let t_search = crate::obs::clock(&trace);
         let mut top = TopK {
             k,
             heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
@@ -2829,7 +2961,19 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         let graph = &loaded[si].1;
         let mut cands = Vec::new();
         let searched = graph.as_ref().and_then(|g| {
-            graph_scores(&col, g, spec, sim, &qv, ef, allowed.as_ref(), floor, 0, &mut cands, &mut offer)
+            graph_scores(
+                &col,
+                g,
+                spec,
+                sim,
+                &qv,
+                ef,
+                allowed.as_ref(),
+                floor,
+                0,
+                &mut cands,
+                &mut offer,
+            )
         });
         let (cands, quantized) = match searched {
             Some((n, quantized)) => {
@@ -2847,11 +2991,26 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         if let Some(Ok(mut counts)) = q.scored.as_ref().map(|c| c.lock()) {
             *counts.entry(Arc::as_ptr(&st.seg) as usize).or_default() += scored;
         }
+        crate::obs::stage(
+            &trace,
+            2,
+            "knn.search",
+            t_search,
+            || json!({"seg": si, "ef": ef, "scored": scored, "graph": cands.is_some()}),
+        );
+        let t_exact = crate::obs::clock(&trace);
         let exact = match (&cands, quantized) {
             (Some(c), true) => exact_scores(&col, spec, sim, &qv, c),
             _ => Vec::new(),
         };
-        Ok(Part { best: top.heap.into_vec(), cands, exact })
+        if quantized {
+            crate::obs::stage(&trace, 2, "knn.rescore", t_exact, || json!({"seg": si}));
+        }
+        Ok(Part {
+            best: top.heap.into_vec(),
+            cands,
+            exact,
+        })
     };
     let run = |jobs: &[(usize, usize)], floor: &hnsw::Floor| -> Vec<(usize, EsResult<Part>)> {
         // (only a search for all `ef` candidates may raise the floor: its `ef`-th best bounds the shard's)
@@ -2882,7 +3041,12 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             .into_iter()
             .zip(jobs)
             .map(|(slot, &(i, _))| {
-                let lost = || (i, Err(EsError::new(500, "exception", "a kNN segment search did not finish")));
+                let lost = || {
+                    (
+                        i,
+                        Err(EsError::new(500, "exception", "a kNN segment search did not finish")),
+                    )
+                };
                 slot.into_inner().ok().flatten().unwrap_or_else(lost)
             })
             .collect()
@@ -2902,7 +3066,10 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     // (a segment scanned on its int8 form because its graph is not built yet costs the same for any number
     // of candidates: it is scanned for all of them at once)
     let unbuilt = |i: usize| loaded[i].1.as_ref().is_some_and(|g| g.graph.is_none());
-    let first: Vec<(usize, usize)> = order.iter().map(|&i| (i, if unbuilt(i) { ef } else { share(i) })).collect();
+    let first: Vec<(usize, usize)> = order
+        .iter()
+        .map(|&i| (i, if unbuilt(i) { ef } else { share(i) }))
+        .collect();
     let mut parts = run(&first, &floor);
     let mut approx: Vec<f32> = Vec::new();
     for (_, p) in &parts {
@@ -2923,6 +3090,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         })
         .map(|((i, _), _)| (*i, ef))
         .collect();
+    let again_n = again.len();
     if !again.is_empty() {
         floor.raise(bar);
         for (i, p) in run(&again, &floor) {
@@ -2931,6 +3099,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             }
         }
     }
+    let t_select = crate::obs::clock(&trace);
     parts.sort_by_key(|p| p.0);
     let mut top = TopK {
         k,
@@ -2969,6 +3138,14 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         out.segs[w.seg].0.push(w.row);
         out.segs[w.seg].1.push(w.score);
     }
+    crate::obs::stage(&trace, 2, "knn.select", t_select, || J::Null);
+    crate::obs::stage(
+        &trace,
+        1,
+        "knn.shard",
+        t_shard,
+        || json!({"segments": segs.len(), "again": again_n}),
+    );
     Ok(out)
 }
 
@@ -3007,6 +3184,26 @@ pub struct KnnDocs {
     segs: HashMap<usize, (Vec<u32>, Vec<f32>)>,
 }
 
+/// The rows of a segment among the nearest documents of a `knn` section, ascending, with the scores
+/// [`eval_docs`] gives them (for the scorers of `exec::wand`).
+pub fn seg_docs(d: &KnnDocs, st: &SegState) -> (Vec<u32>, Vec<f32>) {
+    match d.segs.get(&(Arc::as_ptr(&st.seg) as usize)) {
+        Some((rows, scores)) => (rows.clone(), scores.iter().map(|x| x * 1.0).collect()),
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
+/// The rows of a segment among the nearest documents of the shard to a `knn` query, ascending, with the
+/// scores [`eval_knn`] gives them (for the scorers of `exec::wand`).
+pub fn seg_knn(ctx: &ShardCtx<'_>, q: &KnnQ, st: &SegState) -> EsResult<(Vec<u32>, Vec<f32>)> {
+    let hits = shard_hits(ctx, q)?;
+    let si = ctx.snap.segs.iter().position(|s| Arc::ptr_eq(&s.seg, &st.seg));
+    Ok(match si.and_then(|i| hits.segs.get(i)) {
+        Some((rows, scores)) => (rows.clone(), scores.iter().map(|x| x * q.boost).collect()),
+        None => (Vec::new(), Vec::new()),
+    })
+}
+
 #[cold]
 #[inline(never)]
 pub fn eval_docs(d: &KnnDocs, st: &SegState, need: bool) -> Res {
@@ -3042,7 +3239,11 @@ pub(crate) fn knn_topk(
         Q::KnnDocs(d) => {
             per_seg = segs
                 .iter()
-                .map(|st| d.segs.get(&(Arc::as_ptr(&st.seg) as usize)).map(|(r, s)| (&r[..], &s[..])))
+                .map(|st| {
+                    d.segs
+                        .get(&(Arc::as_ptr(&st.seg) as usize))
+                        .map(|(r, s)| (&r[..], &s[..]))
+                })
                 .collect();
             1.0
         }
@@ -3201,9 +3402,14 @@ pub fn search(
             }),
         });
         first.profile = req.profile;
+        // (the first pass's response is read only when profiling)
+        first.page_only = !req.profile;
         first.deadline = req.deadline;
         first.indices_boost = req.indices_boost.clone();
+        let trace = crate::obs::current();
+        let t_first = crate::obs::clock(&trace);
         let (first_out, nearest) = crate::search::search_with(exec, &first, pool, allow_partial)?;
+        crate::obs::stage(&trace, 1, "knn.first_pass", t_first, || json!({"hits": nearest.len()}));
         if let Some(scored) = scored {
             profiles.push((clause.clone(), first_out, scored));
         }
@@ -3248,7 +3454,10 @@ pub fn search(
             boost: 1.0,
         }
     };
+    let trace = crate::obs::current();
+    let t_second = crate::obs::clock(&trace);
     let (mut out, page) = crate::search::search_with(exec, &second, pool, allow_partial)?;
+    crate::obs::stage(&trace, 1, "knn.second_pass", t_second, || json!({"hits": page.len()}));
     if let Some(shards) = out.pointer_mut("/profile/shards").and_then(|s| s.as_array_mut()) {
         for (i, shard) in shards.iter_mut().enumerate() {
             let clauses: Vec<J> = profiles
@@ -3810,7 +4019,14 @@ mod tests {
             let (scale, q8) = quantize(&floats, w);
             let space = FieldSpace::new(SpaceData::I8(&q8), w, n, quantized_sim(sim));
             let graph = VecGraph {
-                graph: Some(hnsw::build(&space, hnsw::Params { m: 16, ef_construction: 100 }, 1)),
+                graph: Some(hnsw::build(
+                    &space,
+                    hnsw::Params {
+                        m: 16,
+                        ef_construction: 100,
+                    },
+                    1,
+                )),
                 quant: Some((scale, q8.clone())),
             };
             let (mut hits, mut total) = (0, 0);
@@ -3825,11 +4041,26 @@ mod tests {
                 let filter = (qi % 2 == 1).then_some(&allowed);
                 // (a search of 300 candidates scans these 6000 vectors on their int8 form)
                 let ef = if qi % 4 < 2 { 50 } else { 300 };
-                graph_scores(&col, &graph, &s, sim, &q, ef, filter, None, 30, &mut Vec::new(), |row, sc| found.push((sc, row)))
-                    .unwrap();
+                graph_scores(
+                    &col,
+                    &graph,
+                    &s,
+                    sim,
+                    &q,
+                    ef,
+                    filter,
+                    None,
+                    30,
+                    &mut Vec::new(),
+                    |row, sc| found.push((sc, row)),
+                )
+                .unwrap();
                 assert!(found.len() <= 30);
-                let want: Vec<(f32, u32)> =
-                    exact.into_iter().filter(|(_, row)| filter.is_none_or(|a| a.contains(*row))).take(10).collect();
+                let want: Vec<(f32, u32)> = exact
+                    .into_iter()
+                    .filter(|(_, row)| filter.is_none_or(|a| a.contains(*row)))
+                    .take(10)
+                    .collect();
                 for (sc, row) in &found {
                     // a document found through the graph scores what the scan gives it
                     if let Some(e) = want.iter().find(|e| e.1 == *row) {
@@ -3868,7 +4099,11 @@ mod tests {
         };
         let form = scan_form(Some(&col));
         assert!(form.graph.is_none());
-        assert_eq!(form.quant.as_ref().map(|q| q.clone()), Some(quantize(&floats, w)), "the form the graph will have");
+        assert_eq!(
+            form.quant.as_ref().map(|q| q.clone()),
+            Some(quantize(&floats, w)),
+            "the form the graph will have"
+        );
         for sim in [Sim::DotProduct, Sim::L2Norm] {
             let s = spec(w as u32, Elem::Float, Some(sim));
             let (mut hits, mut total) = (0, 0);
@@ -3905,8 +4140,20 @@ mod tests {
         let form = scan_form(Some(&bytes));
         let s = spec(w as u32, Elem::Byte, Some(Sim::DotProduct));
         let q = QueryVec::new(&s, &json!(vec![1; w])).unwrap();
-        assert!(graph_scores(&bytes, &form, &s, Sim::DotProduct, &q, 10, None, None, 10, &mut Vec::new(), |_, _| {})
-            .is_none());
+        assert!(graph_scores(
+            &bytes,
+            &form,
+            &s,
+            Sim::DotProduct,
+            &q,
+            10,
+            None,
+            None,
+            10,
+            &mut Vec::new(),
+            |_, _| {}
+        )
+        .is_none());
     }
 
     #[test]
@@ -4156,6 +4403,128 @@ mod tests {
         let mut docs: Vec<i64> = top.heap.into_iter().map(|w| w.doc).collect();
         docs.sort_unstable();
         assert_eq!(docs, vec![1, 2]);
+    }
+
+    #[test]
+    fn fast_script_functions_sum_row_by_row() {
+        // every row's sums taken element by element as `ScriptVec::call` takes them, whatever the batching
+        let mut x = 11u64;
+        let mut r = || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((x >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+        };
+        for w in [1usize, 3, 4, 7, 8, 96, 97] {
+            let count = 37;
+            let data: Vec<f32> = (0..count * w).map(|_| r()).collect();
+            let mags: Vec<f32> = (0..count).map(|_| r() + 1.0).collect();
+            let q: Vec<f64> = (0..w).map(|_| r() as f64).collect();
+            for scaled in [false, true] {
+                let col = Arc::new(VecCol {
+                    width: w,
+                    count,
+                    data: VecData::F32(data.clone()),
+                    rows: None,
+                    mags: scaled.then(|| mags.clone()),
+                });
+                for func in [VecFn::Dot, VecFn::Cosine, VecFn::L1, VecFn::L2] {
+                    let f = FastVec::new(func, &q, col.clone()).unwrap();
+                    let rows: Vec<u32> = (0..count as u32).rev().collect();
+                    let mut ok = vec![true; rows.len()];
+                    let got = f.many(&rows, &mut ok);
+                    let qf: Vec<f32> = q.iter().map(|v| *v as f32).collect();
+                    let qq = qf.iter().fold(0f32, |s, a| s + a * a);
+                    for (row, g) in rows.iter().zip(&got) {
+                        let o = *row as usize;
+                        let el = |i: usize| match scaled {
+                            true => data[o * w + i] * mags[o],
+                            false => data[o * w + i],
+                        };
+                        let want = match func {
+                            VecFn::Dot => (0..w).fold(0f32, |s, i| s + qf[i] * el(i)) as f64,
+                            VecFn::Cosine => {
+                                let ab = (0..w).fold(0f32, |s, i| s + qf[i] * el(i));
+                                let bb = (0..w).fold(0f32, |s, i| s + el(i) * el(i));
+                                (ab as f64) / ((qq as f64).sqrt() * (bb as f64).sqrt())
+                            }
+                            VecFn::L1 => (0..w).fold(0f64, |s, i| s + (qf[i] - el(i)).abs() as f64),
+                            _ => ((0..w).fold(0f32, |s, i| {
+                                let d = qf[i] - el(i);
+                                s + d * d
+                            }) as f64)
+                                .sqrt(),
+                        };
+                        assert_eq!(g.to_bits(), want.to_bits(), "{func:?} w {w} scaled {scaled} row {row}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A `knn` section with a `query`: the nearest documents scored by the scorers of `exec::wand` (their rows
+    /// and scores given in advance) next to the query's give the hits, scores and totals of the legacy
+    /// evaluation, over several shards and segments, with deleted documents.
+    #[test]
+    fn knn_with_a_query_scores_as_the_legacy_evaluation() {
+        use crate::oracle::{http, server};
+        let s = server();
+        let body = json!({"settings": {"number_of_shards": 2},
+            "mappings": {"properties": {"v": {"type": "dense_vector", "dims": 4, "similarity": "l2_norm"},
+                "tag": {"type": "keyword"}, "t": {"type": "text"}}}});
+        let (st, r) = http(&s, "PUT", "/kq", body.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        for part in 0..3u32 {
+            let mut bulk = String::new();
+            for i in part * 300..(part + 1) * 300 {
+                bulk.push_str(&format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n"));
+                let v: Vec<f32> = (0..4).map(|d| ((i * 7 + d * 13) % 101) as f32 / 10.0).collect();
+                let doc = json!({"v": v, "tag": format!("t{}", i % 7), "t": format!("w{} w{}", i % 5, i % 11)});
+                bulk.push_str(&doc.to_string());
+                bulk.push('\n');
+            }
+            let (st, r) = http(&s, "POST", "/kq/_bulk?refresh=true", bulk.as_bytes());
+            assert_eq!(st, 200, "{r}");
+        }
+        let (st, r) = http(
+            &s,
+            "POST",
+            "/kq/_delete_by_query?refresh=true",
+            br#"{"query":{"term":{"tag":"t3"}}}"#,
+        );
+        assert_eq!(st, 200, "{r}");
+        let knn = json!({"field": "v", "query_vector": [1.0, 2.5, 0.5, 7.0], "k": 25, "num_candidates": 60});
+        // the `knn` query inside a `bool`, next to other queries
+        for query in [
+            json!({"bool": {"should": [{"knn": knn}, {"term": {"tag": "t2"}}]}}),
+            json!({"bool": {"should": [{"knn": {"field": "v", "query_vector": [3.0, 1.0, 9.0, 2.0], "k": 15,
+                "num_candidates": 40, "boost": 2.5, "filter": {"term": {"tag": "t4"}}}}, {"match": {"t": "w1"}}]}}),
+            json!({"bool": {"must": [{"match": {"t": "w6"}}], "should": [{"knn": knn}]}}),
+        ] {
+            for size in [3, 10, 40] {
+                let body = json!({"query": query, "size": size, "_source": false});
+                let b = body.to_string();
+                let (st, new) = http(&s, "POST", "/kq/_search", b.as_bytes());
+                assert_eq!(st, 200, "{new}");
+                let (_, old) = crate::exec::with_legacy(true, || http(&s, "POST", "/kq/_search", b.as_bytes()));
+                assert_eq!(new["hits"], old["hits"], "{body}");
+                assert!(new["hits"]["hits"].as_array().is_some_and(|h| !h.is_empty()), "{body}");
+            }
+        }
+        for query in [
+            json!({"term": {"tag": {"value": "t2", "boost": 0.1}}}),
+            json!({"match": {"t": "w3 w7"}}),
+            json!({"bool": {"should": [{"term": {"tag": "t1"}}, {"match": {"t": "w4"}}]}}),
+            json!({"bool": {"must": [{"match": {"t": "w2"}}], "filter": [{"term": {"tag": "t5"}}]}}),
+        ] {
+            for size in [3, 10, 40] {
+                let body = json!({"knn": knn, "query": query, "size": size, "_source": false});
+                let b = body.to_string();
+                let (st, new) = http(&s, "POST", "/kq/_search", b.as_bytes());
+                assert_eq!(st, 200, "{new}");
+                let (_, old) = crate::exec::with_legacy(true, || http(&s, "POST", "/kq/_search", b.as_bytes()));
+                assert_eq!(new["hits"], old["hits"], "{body}");
+                assert!(new["hits"]["hits"].as_array().is_some_and(|h| !h.is_empty()), "{body}");
+            }
+        }
     }
 
     #[test]

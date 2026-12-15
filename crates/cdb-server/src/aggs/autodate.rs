@@ -273,7 +273,11 @@ impl<'a> AutoRun<'a> {
         }
         self.one(lo);
         if self.st.key_now(self.def, lo) != self.st.key_now(self.def, hi) {
-            return Err(EsError::new(500, "exception", "auto_date_histogram: a unit split by a coarser one"));
+            return Err(EsError::new(
+                500,
+                "exception",
+                "auto_date_histogram: a unit split by a coarser one",
+            ));
         }
         self.pending += n - 1;
         Ok(true)
@@ -357,6 +361,8 @@ pub struct AutoSt {
     parts: Vec<(usize, Vec<(i64, Bucket)>)>,
     /// after the reduce: the rounding, the multiple of its unit a bucket spans, and the buckets
     out: Option<(usize, i64, Vec<(i64, Bucket)>)>,
+    /// the reduce stopped filling gaps at `search.max_buckets`: the response is a too_many_buckets error
+    pub too_many: bool,
 }
 
 impl AutoSt {
@@ -520,6 +526,7 @@ impl AutoSt {
         if let Some((idx, _, buckets)) = self.out.take() {
             self.parts.push((idx, buckets));
         }
+        self.too_many |= from.too_many;
         self.parts.extend(from.parts);
         if let Some((idx, _, buckets)) = from.out {
             self.parts.push((idx, buckets));
@@ -547,7 +554,8 @@ impl AutoSt {
             let mut out = Vec::new();
             let mut group: Vec<(i64, Bucket)> = Vec::new();
             let mut key = None;
-            for (k, b) in list {
+            for (k, mut b) in list {
+                suborder::again(&d.subs, &mut b);
                 let rounded = round(idx, k);
                 if key.is_some() && key != Some(rounded) {
                     out.push(reduce(std::mem::take(&mut group), key));
@@ -609,11 +617,17 @@ impl AutoSt {
                 if let Some(&(last_key, _)) = list.last() {
                     let mut gap = next(idx, last_key);
                     while gap < k {
+                        // a wide span at a coarse rounding would otherwise fill without end
+                        if list.len() >= crate::query::limits::max_buckets() {
+                            self.too_many = true;
+                            break;
+                        }
                         let mut empty = Bucket {
                             count: 0,
                             subs: d.subs.iter().map(new_state).collect(),
                         };
                         ext::settle(&d.subs, &mut empty);
+                        suborder::filled(&d.subs, &mut empty);
                         list.push((gap, empty));
                         gap = next(idx, gap);
                     }
@@ -630,7 +644,8 @@ impl AutoSt {
                 if n / interval + i64::from(n % interval != 0) <= target {
                     let mut merged = Vec::new();
                     let mut group: Vec<(i64, Bucket)> = Vec::new();
-                    for (i, (k, b)) in list.into_iter().enumerate() {
+                    for (i, (k, mut b)) in list.into_iter().enumerate() {
+                        suborder::again(&d.subs, &mut b);
                         if i as i64 % interval == 0 && !group.is_empty() {
                             merged.push(reduce(std::mem::take(&mut group), None));
                         }

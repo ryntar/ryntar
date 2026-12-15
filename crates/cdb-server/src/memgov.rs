@@ -1,0 +1,566 @@
+//! Memory governor: keeps the process under the memory it may use (the limit of its container, or the RAM).
+//!
+//! The memory budget (`cdb_common::mem`) counts what the caches and the large structures of a search hold. It
+//! does not see the rest: documents being indexed, term maps of segment builds, parsed JSON, aggregation buckets,
+//! freed memory the allocator still keeps. In a small container that rest is larger than what is counted, and the
+//! kernel kills the process. So the governor works from both ends:
+//!
+//! * [`Sizes`]: the sizes of the buffers and how many builds and merges run side by side follow the memory limit.
+//!   From [`FULL_LIMIT`] on they are the sizes the server is tuned for.
+//! * a thread measures what the process really uses (resident anonymous memory and, in a cgroup, what is charged
+//!   to it and cannot be reclaimed) against the [`Gov::ceiling`]. Over [`PURGE`] percent freed memory goes back to
+//!   the system, over [`EVICT`] the caches shrink and buffers are written out, over [`WAIT`] writers wait
+//!   ([`admit_write`]: after 30 s they are refused as Elasticsearch's indexing pressure refuses them), and over
+//!   [`REFUSE`] a search that needs more fails with the error of Elasticsearch's parent circuit breaker
+//!   ([`check_search`]).
+//!
+//! On systems without `/proc` nothing is measured, only the sizes apply.
+use crate::error::{EsError, EsResult};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+/// The memory limit from which on buffers and parallelism have their full sizes.
+pub const FULL_LIMIT: usize = 1400 << 20;
+/// Below this the server does not promise to stay within its memory (measured, see docs/memory.md).
+pub const REACHABLE_TOTAL: usize = 256 << 20;
+
+/// Percent of the ceiling from which on the governor acts (see the module documentation).
+const PURGE: usize = 70;
+const EVICT: usize = 76;
+const WAIT: usize = 82;
+const REFUSE: usize = 92;
+
+/// How long a write waits for memory before it is refused.
+const WRITE_WAIT: Duration = Duration::from_secs(30);
+
+/// Buffer sizes and parallelism for a memory limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sizes {
+    /// indexing buffers of all shards together
+    pub pending: usize,
+    /// a shard writes its buffer out at this size
+    pub flush: usize,
+    /// over the budget of the node a shard writes its buffer out from this size on
+    pub flush_min: usize,
+    /// segment builds at once (`usize::MAX`: as many as the cores allow)
+    pub builds: usize,
+    /// merges of one shard side by side at most
+    pub merges: usize,
+    /// shards merged side by side at most
+    pub merge_shards: usize,
+    /// columns or files of a merge written side by side at most
+    pub merge_cols: usize,
+    /// pairs a sorter of a value index keeps in memory (16 bytes each, twice)
+    pub sort_entries: usize,
+    /// postings of a text field kept in memory while its index is built
+    pub text_run: usize,
+    /// graphs of new segments kept for their first search
+    pub fresh_graphs: usize,
+    /// documents of a bulk request parsed at once (bytes of their JSON)
+    pub bulk_window: usize,
+    /// request bodies in memory at once
+    pub bodies: usize,
+    /// what one merge may hold (an estimate, see `Index::merge_estimate`)
+    pub merge_bytes: usize,
+}
+
+impl Sizes {
+    /// Whether the sizes in force are the full ones.
+    pub fn is_full() -> bool {
+        sizes().merges == 4
+    }
+
+    /// For a memory limit of `limit` bytes in a container (or machine) of `total`.
+    pub fn of(limit: usize, total: usize) -> Sizes {
+        let full = limit >= FULL_LIMIT;
+        let pending = limit / 10;
+        let steps = (limit / (350 << 20)).clamp(1, 4);
+        let ceiling = ceiling(total);
+        Sizes {
+            pending,
+            flush: (pending / 2).clamp(2 << 20, 48 << 20),
+            flush_min: (pending / 16).clamp(256 << 10, 4 << 20),
+            builds: if full { usize::MAX } else { steps },
+            merges: steps,
+            merge_shards: if full { 3 } else { 1 },
+            merge_cols: steps,
+            sort_entries: (limit / 40).clamp(1 << 20, 32 << 20) / 32,
+            text_run: (limit / 10).clamp(4 << 20, 128 << 20),
+            fresh_graphs: (limit / 10).min(128 << 20),
+            bulk_window: if full { usize::MAX } else { (limit / 100).max(1 << 20) },
+            bodies: if full { ceiling / 4 } else { ceiling / 8 },
+            merge_bytes: if full { ceiling / 10 * 9 } else { ceiling / 10 * 3 },
+        }
+    }
+}
+
+/// What the process may use of `total` bytes: a tenth, at least 32 MB and at most 1 GB, stays free for the
+/// kernel's own memory, the page cache and what is allocated between two measurements.
+fn ceiling(total: usize) -> usize {
+    total
+        .saturating_sub((total / 10).clamp(32 << 20, 1 << 30))
+        .max(total / 2)
+}
+
+/// The full sizes, in force until [`init`] (as in tests).
+static SIZES: RwLock<Sizes> = RwLock::new(Sizes {
+    pending: usize::MAX,
+    flush: 48 << 20,
+    flush_min: 4 << 20,
+    builds: usize::MAX,
+    merges: 4,
+    merge_shards: 3,
+    merge_cols: 4,
+    sort_entries: 1 << 20,
+    text_run: 128 << 20,
+    fresh_graphs: 128 << 20,
+    bulk_window: usize::MAX,
+    bodies: usize::MAX,
+    merge_bytes: usize::MAX,
+});
+
+/// The sizes in force.
+pub fn sizes() -> Sizes {
+    *SIZES.read().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The measured memory against its ceiling, and who waits for it.
+pub struct Gov {
+    /// 0: nothing is measured, nobody waits
+    ceiling: AtomicUsize,
+    used: AtomicUsize,
+    /// request bodies in memory
+    bodies: Mutex<usize>,
+    cv: Condvar,
+    /// writes refused, searches refused, caches evicted under pressure
+    pub refused_writes: AtomicU64,
+    pub refused_searches: AtomicU64,
+    pub evictions: AtomicU64,
+}
+
+pub static GOV: Gov = Gov::new();
+
+impl Gov {
+    const fn new() -> Gov {
+        Gov {
+            ceiling: AtomicUsize::new(0),
+            used: AtomicUsize::new(0),
+            bodies: Mutex::new(0),
+            cv: Condvar::new(),
+            refused_writes: AtomicU64::new(0),
+            refused_searches: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    pub fn ceiling(&self) -> usize {
+        self.ceiling.load(Ordering::Relaxed)
+    }
+
+    /// Memory in use at the last measurement.
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// Whether more than `percent` of the ceiling is in use.
+    #[inline]
+    fn over(&self, percent: usize) -> bool {
+        let c = self.ceiling();
+        c != 0 && self.used() > c / 100 * percent
+    }
+
+    fn measured(&self, used: usize) {
+        self.used.store(used, Ordering::Relaxed);
+        if !self.over(WAIT) {
+            self.cv.notify_all();
+        }
+    }
+
+    /// Waits while memory is short, at most `limit`; `false`: it still is.
+    fn wait(&self, limit: Duration) -> bool {
+        if !self.over(WAIT) {
+            return true;
+        }
+        let end = Instant::now() + limit;
+        let mut g = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
+        while self.over(WAIT) {
+            let now = Instant::now();
+            if now >= end {
+                return false;
+            }
+            // (short waits: a measurement may come between the check and the wait)
+            g = self
+                .cv
+                .wait_timeout(g, (end - now).min(Duration::from_millis(50)))
+                .map(|r| r.0)
+                .unwrap_or_else(|p| p.into_inner().0);
+        }
+        true
+    }
+
+    fn write_error(&self, bytes: usize) -> EsError {
+        self.refused_writes.fetch_add(1, Ordering::Relaxed);
+        EsError::new(
+            429,
+            "es_rejected_execution_exception",
+            format!(
+                "rejected execution of coordinating operation [memory_in_use={}, coordinating_operation_bytes={bytes}, max_memory={}]",
+                self.used(),
+                self.ceiling() / 100 * WAIT
+            ),
+        )
+    }
+
+    fn search_error(&self, what: &str) -> EsError {
+        self.refused_searches.fetch_add(1, Ordering::Relaxed);
+        crate::qmem::parent_error(what, self.used(), self.ceiling() / 100 * REFUSE)
+    }
+
+    /// Takes room for a request body of `bytes`, waiting up to `limit` for it. A body larger than all the room
+    /// there is gets in when there is no other.
+    fn body(&'static self, bytes: usize, room: usize, limit: Duration) -> Option<BodyRoom> {
+        let end = Instant::now() + limit;
+        let mut g = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
+        while self.over(WAIT) || (*g > 0 && g.saturating_add(bytes) > room) {
+            let now = Instant::now();
+            if now >= end {
+                return None;
+            }
+            g = self
+                .cv
+                .wait_timeout(g, (end - now).min(Duration::from_millis(50)))
+                .map(|r| r.0)
+                .unwrap_or_else(|p| p.into_inner().0);
+        }
+        *g += bytes;
+        Some(BodyRoom { gov: self, bytes })
+    }
+}
+
+/// Room taken for a request body; given back when the request is answered.
+pub struct BodyRoom {
+    gov: &'static Gov,
+    bytes: usize,
+}
+
+impl Drop for BodyRoom {
+    fn drop(&mut self) {
+        let mut g = self.gov.bodies.lock().unwrap_or_else(|p| p.into_inner());
+        *g = g.saturating_sub(self.bytes);
+        drop(g);
+        self.gov.cv.notify_all();
+    }
+}
+
+/// Request bodies below this size are not counted.
+pub const BODY_COUNTED: usize = 256 << 10;
+
+/// Room for a request body of `bytes` (see [`Sizes::bodies`]); an error after 30 s without any.
+pub fn admit_body(bytes: usize) -> EsResult<Option<BodyRoom>> {
+    if bytes < BODY_COUNTED {
+        return Ok(None);
+    }
+    match GOV.body(bytes, sizes().bodies, WRITE_WAIT) {
+        Some(b) => Ok(Some(b)),
+        None => Err(GOV.write_error(bytes)),
+    }
+}
+
+/// Before a write of `bytes` is parsed and buffered: waits while memory is short; 429 after 30 s.
+pub fn admit_write(bytes: usize) -> EsResult<()> {
+    if GOV.wait(WRITE_WAIT) {
+        Ok(())
+    } else {
+        Err(GOV.write_error(bytes))
+    }
+}
+
+/// Before a step of background work that takes memory (a build, the columns of a merge): waits a while for
+/// memory. It then goes on in any case: buffers only become free by being written out.
+pub fn settle() {
+    GOV.wait(Duration::from_secs(5));
+}
+
+/// At the steps of a search that take memory as they go (buckets, decoded columns): an error like the one of
+/// Elasticsearch's parent circuit breaker once the process is close to its ceiling.
+#[inline]
+pub fn check_search(what: &str) -> EsResult<()> {
+    if GOV.over(REFUSE) {
+        return Err(GOV.search_error(what));
+    }
+    Ok(())
+}
+
+/// Before `bytes` are allocated at once for a search (a decoded column): an error when they do not fit under
+/// the ceiling.
+pub fn check_room(bytes: usize, what: &str) -> EsResult<()> {
+    let c = GOV.ceiling();
+    if c == 0 || GOV.used().saturating_add(bytes) <= c / 100 * REFUSE {
+        return Ok(());
+    }
+    // (caches give way first: ask for it and look again shortly)
+    WANTED.fetch_max(bytes, Ordering::Relaxed);
+    let end = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+        if GOV.used().saturating_add(bytes) <= c / 100 * REFUSE {
+            return Ok(());
+        }
+    }
+    GOV.refused_searches.fetch_add(1, Ordering::Relaxed);
+    Err(crate::qmem::parent_error(
+        what,
+        GOV.used().saturating_add(bytes),
+        c / 100 * REFUSE,
+    ))
+}
+
+/// Bytes a search waits for ([`check_room`]): the next round of the governor makes room for them.
+static WANTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Gauges of the metrics endpoint.
+pub fn gauges() -> Vec<(&'static str, Vec<(&'static str, String)>, f64)> {
+    let n = |x: &AtomicU64| x.load(Ordering::Relaxed) as f64;
+    vec![
+        ("memory_process_bytes", vec![], GOV.used() as f64),
+        ("memory_ceiling_bytes", vec![], GOV.ceiling() as f64),
+        ("memory_refused_writes", vec![], n(&GOV.refused_writes)),
+        ("memory_refused_searches", vec![], n(&GOV.refused_searches)),
+        ("memory_pressure_evictions", vec![], n(&GOV.evictions)),
+    ]
+}
+
+/// Sets the sizes for `limit` and says so when the memory is less than the server can keep within.
+pub fn init(limit: usize, total: usize) -> Sizes {
+    let s = Sizes::of(limit, total);
+    *SIZES.write().unwrap_or_else(|p| p.into_inner()) = s;
+    if total < REACHABLE_TOTAL {
+        cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn,
+            "the memory of this container or machine is below the supported minimum: the server may be killed by the kernel under load; give it at least 256 MB (512 MB for merges and aggregations over more than a few hundred thousand documents)";
+            available_bytes = total as u64, minimum_bytes = REACHABLE_TOTAL as u64);
+    }
+    s
+}
+
+/// What the governor asks of the server when memory is short.
+pub trait Relief: Send + Sync + 'static {
+    /// Evicts about `bytes` from the caches; returns how many went.
+    fn evict(&self, bytes: usize) -> usize;
+    /// Writes out indexing buffers.
+    fn flush(&self);
+}
+
+/// The measuring side of [`GOV`]: one runs per server.
+pub struct Governor {
+    probe: Probe,
+    release: Option<fn()>,
+}
+
+impl Governor {
+    /// `release`: returns the freed memory the allocator keeps to the system. `None` where nothing can be measured.
+    pub fn new(release: Option<fn()>) -> Option<Governor> {
+        Some(Governor {
+            probe: Probe::new()?,
+            release,
+        })
+    }
+
+    /// Measures and acts until `end`; nobody waits for memory after that.
+    pub fn run(&mut self, relief: &impl Relief, end: &AtomicBool) {
+        GOV.measured(self.probe.used());
+        GOV.ceiling
+            .store(ceiling(cdb_common::sysinfo::total_memory() as usize), Ordering::Relaxed);
+        let mut purged = Instant::now();
+        let mut flushed = Instant::now();
+        while !end.load(Ordering::Relaxed) {
+            let used = self.probe.used();
+            GOV.measured(used);
+            let wanted = WANTED.swap(0, Ordering::Relaxed);
+            let c = GOV.ceiling();
+            if wanted == 0 && !GOV.over(PURGE) {
+                // far from the ceiling a process cannot grow past it between two looks
+                let far = used < c / 2;
+                std::thread::sleep(Duration::from_millis(if far { 50 } else { 20 }));
+                continue;
+            }
+            let over = (used + wanted).saturating_sub(c / 100 * EVICT);
+            if over > 0 {
+                if relief.evict(over) > 0 {
+                    GOV.evictions.fetch_add(1, Ordering::Relaxed);
+                }
+                if flushed.elapsed() >= Duration::from_millis(200) {
+                    relief.flush();
+                    flushed = Instant::now();
+                }
+            }
+            if over > 0 || purged.elapsed() >= Duration::from_millis(250) {
+                if let Some(release) = self.release {
+                    release();
+                }
+                purged = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        GOV.ceiling.store(0, Ordering::Relaxed);
+        GOV.measured(0);
+    }
+}
+
+/// Reads what the process uses.
+struct Probe {
+    page: usize,
+    cgroup: bool,
+}
+
+impl Probe {
+    #[cfg(target_os = "linux")]
+    fn new() -> Option<Probe> {
+        // SAFETY: asks for a constant of the system
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        Some(Probe {
+            page: usize::try_from(page).ok().filter(|p| *p > 0)?,
+            cgroup: std::path::Path::new("/sys/fs/cgroup/memory.max").exists(),
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn new() -> Option<Probe> {
+        None
+    }
+
+    /// Anonymous memory of the process or what its cgroup is charged without the page cache, whichever is more.
+    fn used(&mut self) -> usize {
+        let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+        let own = anon_of_statm(&read("/proc/self/statm")).unwrap_or(0) * self.page;
+        if !self.cgroup {
+            return own;
+        }
+        let current = read("/sys/fs/cgroup/memory.current").trim().parse().unwrap_or(0);
+        own.max(charged(current, &read("/sys/fs/cgroup/memory.stat")))
+    }
+}
+
+/// Pages of `/proc/self/statm` that are resident and not shared with files.
+fn anon_of_statm(s: &str) -> Option<usize> {
+    let mut f = s.split_ascii_whitespace().skip(1);
+    let resident: usize = f.next()?.parse().ok()?;
+    let shared: usize = f.next()?.parse().ok()?;
+    Some(resident.saturating_sub(shared))
+}
+
+/// Memory charged to a cgroup that the kernel cannot reclaim: all but the page cache and reclaimable slabs.
+fn charged(current: usize, stat: &str) -> usize {
+    let get = |name: &str| -> usize {
+        stat.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+            .unwrap_or(0)
+    };
+    let cache = get("file").saturating_sub(get("shmem"));
+    current.saturating_sub(cache + get("slab_reclaimable"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const MB: usize = 1 << 20;
+
+    #[test]
+    fn sizes_are_full_at_normal_memory_and_shrink_below() {
+        // the setting the server is measured with: everything as it was before there were sizes
+        let s = Sizes::of(1500 * MB, 2560 * MB);
+        assert_eq!((s.flush, s.flush_min), (48 * MB, 4 * MB));
+        assert_eq!(
+            (s.builds, s.merges, s.merge_shards, s.merge_cols),
+            (usize::MAX, 4, 3, 4)
+        );
+        assert_eq!((s.sort_entries, s.text_run), (MB, 128 * MB));
+        assert_eq!(s.pending, 150 * MB);
+        let s = Sizes::of(384 * MB, 512 * MB);
+        assert!(s.flush < 20 * MB && s.flush_min < 3 * MB);
+        assert_eq!((s.builds, s.merges, s.merge_shards, s.merge_cols), (1, 1, 1, 1));
+        // what can be held at once fits under the ceiling
+        let c = ceiling(512 * MB);
+        assert!(
+            s.pending * 2 + s.bodies + s.merge_bytes + s.text_run < c,
+            "{s:?} in {c}"
+        );
+        // a limit far below the container is followed too
+        assert_eq!(Sizes::of(64 * MB, 4096 * MB).builds, 1);
+    }
+
+    #[test]
+    fn the_ceiling_leaves_room() {
+        assert_eq!(ceiling(256 * MB), 224 * MB);
+        assert!(ceiling(512 * MB) < 462 * MB);
+        assert_eq!(ceiling(64 << 30), 63 << 30);
+        assert_eq!(ceiling(40 * MB), 20 * MB);
+    }
+
+    #[test]
+    fn writers_wait_for_memory_and_are_refused_after_that() {
+        static G: Gov = Gov::new();
+        // nothing measured: nobody waits
+        G.measured(1 << 40);
+        assert!(G.wait(Duration::ZERO));
+        G.ceiling.store(100 * MB, Ordering::Relaxed);
+        G.measured(90 * MB);
+        assert!(!G.wait(Duration::from_millis(5)));
+        let e = G.write_error(10);
+        assert_eq!((e.status, e.typ.as_str()), (429, "es_rejected_execution_exception"));
+        assert_eq!(G.refused_writes.load(Ordering::Relaxed), 1);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| G.wait(Duration::from_secs(20)));
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!h.is_finished());
+            G.measured(50 * MB);
+            assert!(h.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn request_bodies_share_the_room() {
+        static G: Gov = Gov::new();
+        let soon = Duration::from_millis(5);
+        // one larger than the room, alone
+        let big = G.body(50 * MB, 10 * MB, soon).unwrap();
+        assert!(G.body(MB, 10 * MB, soon).is_none());
+        drop(big);
+        let a = G.body(6 * MB, 10 * MB, soon).unwrap();
+        let _b = G.body(4 * MB, 10 * MB, soon).unwrap();
+        assert!(G.body(MB, 10 * MB, soon).is_none());
+        std::thread::scope(|s| {
+            let h = s.spawn(|| G.body(5 * MB, 10 * MB, Duration::from_secs(20)).is_some());
+            std::thread::sleep(Duration::from_millis(20));
+            drop(a);
+            assert!(h.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn a_search_over_the_ceiling_fails_as_with_the_parent_breaker() {
+        static G: Gov = Gov::new();
+        G.ceiling.store(100 * MB, Ordering::Relaxed);
+        G.measured(91 * MB);
+        assert!(!G.over(REFUSE));
+        G.measured(93 * MB);
+        assert!(G.over(REFUSE));
+        let e = G.search_error("<reduce_aggs>");
+        assert_eq!((e.status, e.typ.as_str()), (429, "circuit_breaking_exception"));
+        assert!(
+            e.reason
+                .starts_with("[parent] Data too large, data for [<reduce_aggs>] would be ["),
+            "{}",
+            e.reason
+        );
+    }
+
+    #[test]
+    fn usage_is_read_without_the_page_cache() {
+        assert_eq!(anon_of_statm("1000 300 40 10 0 200 0\n"), Some(260));
+        assert_eq!(anon_of_statm(""), None);
+        let stat = "anon 100\nfile 500\nkernel 30\nshmem 20\nfile_mapped 7\nslab_reclaimable 10\n";
+        assert_eq!(charged(1000, stat), 1000 - 480 - 10);
+        assert_eq!(charged(10, stat), 0);
+    }
+}

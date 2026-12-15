@@ -13,6 +13,17 @@
 - name: RYNTAR_AUTH_FILE
   value: /etc/ryntar/auth/credentials
 {{- end }}
+{{- if .Values.tls.existingSecret }}
+{{- if gt (int .Values.coordinator.replicas) 0 }}
+{{- fail "tls.existingSecret: dedicated coordinators register by pod address, which a certificate cannot name; set coordinator.replicas to 0" }}
+{{- end }}
+- name: RYNTAR_TLS_CERT
+  value: /etc/ryntar/tls/tls.crt
+- name: RYNTAR_TLS_KEY
+  value: /etc/ryntar/tls/tls.key
+- name: RYNTAR_TLS_CA
+  value: /etc/ryntar/tls/ca.crt
+{{- end }}
 - name: POD_NAME
   valueFrom: {fieldRef: {fieldPath: metadata.name}}
 - name: NODE_NAME
@@ -53,19 +64,25 @@
   valueFrom: {secretKeyRef: {name: {{ .Values.storage.tokenSecret }}, key: token}}
 {{- end }}
 {{- end -}}
+{{- define "ryntar.probeScheme" -}}
+{{- if .Values.tls.existingSecret }}, scheme: HTTPS{{ end -}}
+{{- end -}}
+{{- define "ryntar.scrapeScheme" -}}
+{{- if .Values.tls.existingSecret }}https{{ else }}http{{ end -}}
+{{- end -}}
 {{- define "ryntar.probes" -}}
 startupProbe:
-  httpGet: {path: /_health/live, port: http}
+  httpGet: {path: /_health/live, port: http{{ include "ryntar.probeScheme" . }}}
   periodSeconds: 2
   failureThreshold: 60
 livenessProbe:
-  httpGet: {path: /_health/live, port: http}
+  httpGet: {path: /_health/live, port: http{{ include "ryntar.probeScheme" . }}}
   periodSeconds: 10
   timeoutSeconds: 3
   failureThreshold: 3
 readinessProbe:
   # not ready until it has downloaded and started its shard copies (and while being drained from the cluster)
-  httpGet: {path: /_health/ready, port: http}
+  httpGet: {path: /_health/ready, port: http{{ include "ryntar.probeScheme" . }}}
   periodSeconds: 2
   failureThreshold: 2
 {{- end -}}
@@ -74,10 +91,17 @@ readinessProbe:
 {{- if .Values.auth.existingSecret }}
 - {name: auth, mountPath: /etc/ryntar/auth, readOnly: true}
 {{- end }}
+{{- if .Values.tls.existingSecret }}
+- {name: tls, mountPath: /etc/ryntar/tls, readOnly: true}
+{{- end }}
 {{- end -}}
 {{- define "ryntar.authVolume" -}}
 {{- if .Values.auth.existingSecret }}
 - name: auth
   secret: {secretName: {{ .Values.auth.existingSecret }}, defaultMode: 0440}
+{{- end }}
+{{- if .Values.tls.existingSecret }}
+- name: tls
+  secret: {secretName: {{ .Values.tls.existingSecret }}, defaultMode: 0440}
 {{- end }}
 {{- end -}}

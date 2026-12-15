@@ -5,7 +5,7 @@
 //! a multi-bucket aggregation and summarize one of its metrics (`avg_bucket`, `max_bucket`, `min_bucket`,
 //! `sum_bucket`, `stats_bucket`, `extended_stats_bucket`, `percentiles_bucket`).
 use crate::error::{EsError, EsResult};
-use crate::script::{NoDoc, Script, Val};
+use crate::script::{NoDoc, Program, Source, Val};
 use serde_json::{json, Map, Value as J};
 
 #[derive(Debug)]
@@ -15,8 +15,57 @@ pub struct Pipe {
     pub path: String,
     /// `buckets_path` as a map of script variables (`bucket_selector`)
     pub paths: Vec<(String, String)>,
-    /// `gap_policy: insert_zeros` (otherwise buckets without a value are skipped)
-    pub zeros: bool,
+    pub gap: Gap,
+}
+
+/// `gap_policy`: what stands for the value of a bucket that has none, or no documents.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gap {
+    Skip,
+    Zeros,
+    Keep,
+}
+
+impl Gap {
+    pub fn parse(v: &J) -> EsResult<Gap> {
+        match v.get("gap_policy").and_then(|x| x.as_str()) {
+            None | Some("skip") => Ok(Gap::Skip),
+            Some("insert_zeros") => Ok(Gap::Zeros),
+            Some("keep_values") => Ok(Gap::Keep),
+            Some(other) => Err(EsError::parsing(format!(
+                "Invalid gap policy: [{other}], accepted values: [insert_zeros, skip, keep_values]"
+            ))
+            .at_value("gap_policy")),
+        }
+    }
+
+    /// `BucketHelpers.resolveBucketValue`: the value at `path` of a bucket. NaN: the bucket has no such value;
+    /// `None`: it has no such aggregation (the first bucket and a `derivative`).
+    pub fn value(self, b: &Map<String, J>, path: &str) -> Option<f64> {
+        let v = bucket_value(b, path)?;
+        // (the number of documents is never missing)
+        if path == "_count" {
+            return Some(v);
+        }
+        Some(self.of(b, v))
+    }
+
+    /// `GapPolicy.processValue`: for a value of bucket `b`, found below it. A metric of a bucket without
+    /// documents is a gap even when it has a value (a sum is 0 there).
+    fn of(self, b: &Map<String, J>, v: f64) -> f64 {
+        let empty = b.get("doc_count").and_then(|n| n.as_u64()) == Some(0);
+        match self {
+            Gap::Zeros if !v.is_finite() || empty => 0.0,
+            Gap::Skip if v.is_infinite() || empty => f64::NAN,
+            Gap::Keep if !v.is_finite() => f64::NAN,
+            _ => v,
+        }
+    }
+
+    /// Whether a script or a sort leaves out a bucket with this value.
+    pub fn skips(self, v: Option<f64>) -> bool {
+        self != Gap::Zeros && v.is_none_or(f64::is_nan)
+    }
 }
 
 #[derive(Debug)]
@@ -34,7 +83,7 @@ pub enum Op {
         shift: i64,
         func: MovFn,
     },
-    Selector(Script),
+    Selector(Program, Source),
     Normalize(Norm),
     Sibling(Sibling),
 }
@@ -92,16 +141,7 @@ fn single_path(kind: &str, v: &J) -> EsResult<String> {
 
 /// Parses a pipeline aggregation; `None` when `kind` is not one of those handled here.
 pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
-    let zeros = match v.get("gap_policy").and_then(|x| x.as_str()) {
-        None | Some("skip") => false,
-        Some("insert_zeros") => true,
-        Some("keep_values") => false,
-        Some(other) => {
-            return Err(EsError::parsing(format!(
-                "Invalid gap policy: [{other}], accepted values: [insert_zeros, skip, keep_values]"
-            )))
-        }
-    };
+    let gap = Gap::parse(v)?;
     let op = match kind {
         "cumulative_sum" => Op::CumulativeSum,
         "derivative" => Op::Derivative {
@@ -165,11 +205,12 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
                 Some(J::String(p)) => vec![("_value".to_string(), p.clone())],
                 _ => return Err(EsError::parsing("[bucket_selector] requires [buckets_path]")),
             };
+            let script = Source::parse(script)?;
             return Ok(Some(Pipe {
-                op: Op::Selector(Script::parse(script)?),
+                op: Op::Selector(script.compile()?, script),
                 path: String::new(),
                 paths,
-                zeros,
+                gap,
             }));
         }
         "normalize" => Op::Normalize(match v.get("method").and_then(|x| x.as_str()) {
@@ -214,7 +255,7 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
         op,
         path: single_path(kind, v)?,
         paths: Vec::new(),
-        zeros,
+        gap,
     }))
 }
 
@@ -229,7 +270,11 @@ fn moving_function(src: &str, params: Option<&J>) -> EsResult<MovFn> {
         .split_once('(')
         .and_then(|(n, rest)| rest.strip_suffix(')').map(|a| (n, a)))
         // the closing parenthesis must end this call: `max(values)+min(values)` is not one call
-        .filter(|(_, a)| a.chars().try_fold(0i32, |d, c| Some(d + (c == '(') as i32 - (c == ')') as i32).filter(|d| *d >= 0)) == Some(0))
+        .filter(|(_, a)| {
+            a.chars().try_fold(0i32, |d, c| {
+                Some(d + (c == '(') as i32 - (c == ')') as i32).filter(|d| *d >= 0)
+            }) == Some(0)
+        })
         .ok_or_else(|| EsError::parsing("[moving_fn] malformed script"))?;
     Ok(match name {
         "max" => MovFn::Max,
@@ -246,6 +291,13 @@ fn moving_function(src: &str, params: Option<&J>) -> EsResult<MovFn> {
                 .or_else(|| {
                     alpha
                         .strip_prefix("params.")
+                        .or_else(|| {
+                            alpha
+                                .strip_prefix("params[")?
+                                .strip_suffix(']')?
+                                .get(1..)?
+                                .strip_suffix(['\'', '"'])
+                        })
                         .and_then(|p| params.and_then(|m| m.get(p)).and_then(|x| x.as_f64()))
                 })
                 .ok_or_else(|| EsError::parsing("[moving_fn] ewma requires a numeric alpha"))?;
@@ -303,44 +355,33 @@ fn num(v: f64) -> J {
 }
 
 /// Applies a parent pipeline to the buckets of its aggregation. `value_of(bucket, path)` reads a metric.
-pub fn apply_parent(
-    p: &Pipe,
-    name: &str,
-    buckets: &mut Vec<Map<String, J>>,
-    value_of: &dyn Fn(&Map<String, J>, &str) -> Option<f64>,
-) -> EsResult<()> {
-    if let Op::Selector(script) = &p.op {
-        let mut keep = Vec::with_capacity(buckets.len());
-        for b in buckets.iter() {
-            let mut params = script.params.clone();
-            let mut missing = false;
+pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> EsResult<()> {
+    if let Op::Selector(prog, script) = &p.op {
+        // (the script sees the gaps: no bucket is left out because of one; a path replaces the parameter of
+        // its name)
+        let vars = |b: &Map<String, J>| {
+            let mut vars = script.params.clone();
             for (var, path) in &p.paths {
-                match value_of(b, path) {
-                    Some(v) if !v.is_nan() => {
-                        params.insert(var.clone(), Val::Num(v));
-                    }
-                    _ if p.zeros => {
-                        params.insert(var.clone(), Val::Num(0.0));
-                    }
-                    _ => missing = true,
-                }
+                vars.insert(var.clone(), p.gap.value(b, path).map_or(Val::Null, Val::Num));
             }
-            // gap_policy skip: a bucket without one of the values is dropped
-            keep.push(if missing {
-                false
-            } else {
-                match script.prog.eval(&params, &NoDoc)? {
-                    Val::Bool(b) => b,
-                    other => {
-                        return Err(EsError::new(
-                            400,
-                            "aggregation_execution_exception",
-                            format!(
-                                "bucket_selector script must return a boolean, got [{}]",
-                                other.to_json()
-                            ),
-                        ))
-                    }
+            vars
+        };
+        let mut keep = Vec::with_capacity(buckets.len());
+        for (i, b) in buckets.iter().enumerate() {
+            let kept = prog
+                .eval(&vars(b), &NoDoc)
+                .map_err(|e| EsError::reduce_failure(script.runtime_error(buckets[..=i].iter().map(vars), e)))?;
+            keep.push(match kept {
+                Val::Bool(b) => b,
+                other => {
+                    return Err(EsError::reduce_failure(EsError::new(
+                        400,
+                        "aggregation_execution_exception",
+                        format!(
+                            "bucket_selector script must return a boolean, got [{}]",
+                            other.to_json()
+                        ),
+                    )))
                 }
             });
         }
@@ -348,19 +389,18 @@ pub fn apply_parent(
         buckets.retain(|_| it.next().unwrap_or(false));
         return Ok(());
     }
-    // the metric of every bucket; a missing one is a gap
-    let values: Vec<Option<f64>> = buckets
-        .iter()
-        .map(|b| match value_of(b, &p.path) {
-            Some(v) if !v.is_nan() => Some(v),
-            _ if p.zeros => Some(0.0),
-            _ => None,
-        })
-        .collect();
+    // (these two do not read the `gap_policy`)
+    let gap = match &p.op {
+        Op::CumulativeSum => Gap::Zeros,
+        Op::Normalize(_) => Gap::Skip,
+        _ => p.gap,
+    };
+    let values: Vec<Option<f64>> = buckets.iter().map(|b| gap.value(b, &p.path)).collect();
     let keys: Vec<Option<f64>> = buckets.iter().map(|b| b.get("key").and_then(|k| k.as_f64())).collect();
     let mut set = |i: usize, v: J| {
         buckets[i].insert(name.to_string(), v);
     };
+    let present = |v: &Option<f64>| v.filter(|v| !v.is_nan());
     match &p.op {
         Op::CumulativeSum => {
             let mut sum = 0.0;
@@ -370,43 +410,43 @@ pub fn apply_parent(
             }
         }
         Op::Derivative { unit_ms } => {
-            let mut prev: Option<(f64, Option<f64>)> = None;
-            for (i, v) in values.iter().enumerate() {
-                let Some(v) = v else { continue };
-                if let Some((pv, pk)) = prev {
-                    let mut out = json!({ "value": num(v - pv) });
-                    if let (Some(unit), Some(k), Some(pk)) = (unit_ms, keys[i], pk) {
-                        let span = k - pk;
-                        if span != 0.0 {
-                            out["normalized_value"] = num((v - pv) / (span / unit));
-                        }
+            // (a gap is NaN, and so are the derivatives on both sides of it: they print `null`)
+            for i in 1..values.len() {
+                let (Some(v), Some(before)) = (values[i], values[i - 1]) else {
+                    continue;
+                };
+                let mut out = json!({ "value": num(v - before) });
+                if let (Some(unit), Some(k), Some(pk)) = (unit_ms, keys[i], keys[i - 1]) {
+                    let span = (k - pk) / unit;
+                    if span > 0.0 {
+                        out["normalized_value"] = num((v - before) / span);
                     }
-                    set(i, out);
                 }
-                prev = Some((*v, keys[i]));
+                set(i, out);
             }
         }
         Op::SerialDiff { lag } => {
             for i in *lag..values.len() {
-                if let (Some(v), Some(before)) = (values[i], values[i - lag]) {
+                if let (Some(v), Some(before)) = (present(&values[i]), present(&values[i - lag])) {
                     set(i, json!({ "value": num(v - before) }));
                 }
             }
         }
         Op::MovingFn { window, shift, func } => {
-            for i in 0..values.len() {
-                // the window ends just before the bucket, moved right by `shift`
-                let end = (i as i64 + shift).clamp(0, values.len() as i64) as usize;
-                let start = end.saturating_sub(*window);
-                let w: Vec<f64> = values[start..end].iter().flatten().copied().collect();
-                set(i, json!({ "value": func.apply(&w).map_or(J::Null, num) }));
+            // the window moves over the values alone: a bucket without one takes no part and gets no result
+            let all: Vec<f64> = values.iter().filter_map(present).collect();
+            let at = |i: i64| i.clamp(0, all.len() as i64) as usize;
+            let with_value = (0..values.len()).filter(|i| present(&values[*i]).is_some());
+            for (n, i) in with_value.enumerate() {
+                // it ends just before the bucket, moved right by `shift`
+                let end = (n as i64).saturating_add(*shift);
+                let start = end.saturating_sub((*window).try_into().unwrap_or(i64::MAX));
+                let w = &all[at(start)..at(end)];
+                set(i, json!({ "value": func.apply(w).map_or(J::Null, num) }));
             }
         }
         Op::Normalize(method) => {
-            let present: Vec<f64> = values.iter().flatten().copied().collect();
-            if present.is_empty() {
-                return Ok(());
-            }
+            let present: Vec<f64> = values.iter().filter_map(present).collect();
             let n = present.len() as f64;
             let sum: f64 = present.iter().sum();
             let (min, max) = present.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
@@ -416,7 +456,10 @@ pub fn apply_parent(
             let sd = (present.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n).sqrt();
             let exp_sum: f64 = present.iter().map(|v| v.exp()).sum();
             for (i, v) in values.iter().enumerate() {
-                let Some(v) = v else { continue };
+                let Some(v) = v.filter(|v| !v.is_nan()) else {
+                    set(i, json!({ "value": null }));
+                    continue;
+                };
                 let x = match method {
                     Norm::Rescale01 => (v - min) / (max - min),
                     Norm::Rescale0100 => 100.0 * (v - min) / (max - min),
@@ -428,13 +471,21 @@ pub fn apply_parent(
                 set(i, json!({ "value": num(x) }));
             }
         }
-        Op::Selector(_) | Op::Sibling(_) => {}
+        Op::Selector(..) | Op::Sibling(_) => {}
     }
     Ok(())
 }
 
-/// The value at `metric[.sub]`, `_count` or `_key` of a rendered bucket.
+/// The value at `metric[.sub]`, `_count` or `_key` of a rendered bucket, also below single-bucket aggregations
+/// in it (`agg>metric`). NaN: the metric has no value (it prints `null`); `None`: there is no such metric.
 pub(crate) fn bucket_value(b: &Map<String, J>, path: &str) -> Option<f64> {
+    if let Some((first, rest)) = path.split_once('>') {
+        let single = b
+            .get(first.trim())?
+            .as_object()
+            .filter(|o| o.contains_key("doc_count"))?;
+        return bucket_value(single, rest.trim());
+    }
     if path == "_count" {
         return b.get("doc_count").and_then(|x| x.as_f64());
     }
@@ -446,20 +497,25 @@ pub(crate) fn bucket_value(b: &Map<String, J>, path: &str) -> Option<f64> {
         Some(i) => (&path[..i], Some(path[i + 1..].trim_end_matches(']'))),
         None => (path, None),
     };
+    let number = |x: &J| if x.is_null() { Some(f64::NAN) } else { x.as_f64() };
     let v = b.get(name)?;
-    match sub {
-        Some(s) => v
-            .get(s)
-            .or_else(|| v.get("values").and_then(|x| x.get(s)))
-            // a `top_metrics`: the metric of its first row
-            .or_else(|| v.get("top")?.get(0)?.get("metrics")?.get(s))
-            .and_then(|x| x.as_f64()),
-        None => v.get("value").and_then(|x| x.as_f64()),
+    let Some(s) = sub else {
+        return v.get("value").and_then(number);
+    };
+    let x = v
+        .get(s)
+        .or_else(|| v.get("values").and_then(|x| x.get(s)))
+        .or_else(|| v.get("doc_count").filter(|_| s == "_count"))
+        // a `top_metrics`: the metric of its first row
+        .or_else(|| v.get("top")?.get(0)?.get("metrics")?.get(s));
+    match x {
+        Some(x) => number(x),
+        None => v.get("top").map(|_| f64::NAN),
     }
 }
 
 /// Values of `agg>...>metric` over the buckets of the sibling aggregation `agg`, with the bucket keys.
-fn sibling_values(siblings: &Map<String, J>, path: &str, zeros: bool) -> EsResult<Vec<(String, f64)>> {
+fn sibling_values(siblings: &Map<String, J>, path: &str, gap: Gap) -> EsResult<Vec<(String, f64)>> {
     let invalid = || {
         EsError::new(
             400,
@@ -504,33 +560,11 @@ fn sibling_values(siblings: &Map<String, J>, path: &str, zeros: bool) -> EsResul
             )))
         }
     };
-    let parts: Vec<&str> = rest.split('>').collect();
-    let mut out = Vec::new();
-    for (key, b) in buckets {
-        // single-bucket aggregations on the way to the metric
-        let mut cur = b;
-        let mut found = true;
-        for part in &parts[..parts.len() - 1] {
-            match cur.get(*part).and_then(|x| x.as_object()) {
-                Some(next) => cur = next,
-                None => {
-                    found = false;
-                    break;
-                }
-            }
-        }
-        let v = if found {
-            bucket_value(cur, parts[parts.len() - 1]).filter(|v| !v.is_nan())
-        } else {
-            None
-        };
-        match v {
-            Some(v) => out.push((key, v)),
-            None if zeros => out.push((key, 0.0)),
-            None => {}
-        }
-    }
-    Ok(out)
+    let values = buckets.into_iter().filter_map(|(key, b)| {
+        let v = gap.value(b, rest).filter(|v| !v.is_nan())?;
+        Some((key, v))
+    });
+    Ok(values.collect())
 }
 
 /// Computes a sibling pipeline from the rendered aggregations next to it.
@@ -538,7 +572,7 @@ pub fn apply_sibling(p: &Pipe, siblings: &Map<String, J>) -> EsResult<J> {
     let Op::Sibling(kind) = &p.op else {
         return Ok(J::Null);
     };
-    let vals = sibling_values(siblings, &p.path, p.zeros)?;
+    let vals = sibling_values(siblings, &p.path, p.gap)?;
     let nums: Vec<f64> = vals.iter().map(|v| v.1).collect();
     let n = nums.len() as f64;
     let sum: f64 = nums.iter().sum();
@@ -614,13 +648,7 @@ pub fn apply_sibling(p: &Pipe, siblings: &Map<String, J>) -> EsResult<J> {
                 let i = ((pct / 100.0) * (sorted.len() - 1) as f64).round() as usize;
                 num(sorted[i.min(sorted.len() - 1)])
             };
-            let label = |pct: f64| {
-                if pct.fract() == 0.0 {
-                    format!("{pct:.1}")
-                } else {
-                    pct.to_string()
-                }
-            };
+            let label = crate::util_fmt::java_double_string;
             if *keyed {
                 json!({"values": percents.iter().map(|p| (label(*p), at(*p))).collect::<Map<String, J>>()})
             } else {
@@ -638,10 +666,7 @@ mod tests {
         vals.iter()
             .enumerate()
             .map(|(i, v)| {
-                let mut b = json!({"key": i as f64 * 10.0, "doc_count": 1});
-                if let Some(v) = v {
-                    b["m"] = json!({ "value": v });
-                }
+                let b = json!({"key": i as f64 * 10.0, "doc_count": 1, "m": {"value": v}});
                 b.as_object().unwrap().clone()
             })
             .collect()
@@ -650,9 +675,9 @@ mod tests {
     fn run(kind: &str, def: J, vals: &[Option<f64>]) -> Vec<J> {
         let p = parse(kind, &def).unwrap().unwrap();
         let mut bs = buckets(vals);
-        apply_parent(&p, "out", &mut bs, &|b, path| bucket_value(b, path)).unwrap();
+        apply_parent(&p, "out", &mut bs).unwrap();
         bs.iter()
-            .map(|b| b.get("out").map_or(J::Null, |o| o["value"].clone()))
+            .map(|b| b.get("out").map_or(json!("none"), |o| o["value"].clone()))
             .collect()
     }
 
@@ -666,7 +691,7 @@ mod tests {
         );
         assert_eq!(
             run("derivative", path.clone(), &vals),
-            vec![J::Null, json!(3.0), J::Null, json!(5.0)]
+            vec![json!("none"), json!(3.0), J::Null, J::Null]
         );
         assert_eq!(
             run(
@@ -674,11 +699,11 @@ mod tests {
                 json!({"buckets_path": "m", "gap_policy": "insert_zeros"}),
                 &vals
             ),
-            vec![J::Null, json!(3.0), json!(-4.0), json!(9.0)]
+            vec![json!("none"), json!(3.0), json!(-4.0), json!(9.0)]
         );
         assert_eq!(
             run("serial_diff", json!({"buckets_path": "m", "lag": 3}), &vals),
-            vec![J::Null, J::Null, J::Null, json!(8.0)]
+            vec![json!("none"), json!("none"), json!("none"), json!(8.0)]
         );
         let mf = |f: &str| {
             run(
@@ -689,12 +714,12 @@ mod tests {
         };
         assert_eq!(
             mf("MovingFunctions.sum(values)"),
-            vec![json!(0.0), json!(1.0), json!(5.0), json!(4.0)]
+            vec![json!(0.0), json!(1.0), json!("none"), json!(5.0)]
         );
         assert_eq!(mf("MovingFunctions.min(values)")[0], J::Null);
-        assert_eq!(mf("MovingFunctions.max(values)")[2], json!(4.0));
-        assert_eq!(mf("MovingFunctions.unweightedAvg(values)")[2], json!(2.5));
-        assert_eq!(mf("MovingFunctions.linearWeightedAvg(values)")[2], json!(3.0));
+        assert_eq!(mf("MovingFunctions.max(values)")[3], json!(4.0));
+        assert_eq!(mf("MovingFunctions.unweightedAvg(values)")[3], json!(2.5));
+        assert_eq!(mf("MovingFunctions.linearWeightedAvg(values)")[3], json!(3.0));
         assert_eq!(
             run(
                 "normalize",
@@ -716,7 +741,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut bs = buckets(&vals[..2]);
-        apply_parent(&p, "d", &mut bs, &|b, path| bucket_value(b, path)).unwrap();
+        apply_parent(&p, "d", &mut bs).unwrap();
         assert_eq!(bs[1]["d"], json!({"value": 3.0, "normalized_value": 1.5}));
         // bucket_selector keeps the buckets its script accepts; a bucket without the value goes
         let sel = parse(
@@ -726,7 +751,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let mut bs = buckets(&vals);
-        apply_parent(&sel, "s", &mut bs, &|b, path| bucket_value(b, path)).unwrap();
+        apply_parent(&sel, "s", &mut bs).unwrap();
         assert_eq!(
             bs.iter().map(|b| b["key"].clone()).collect::<Vec<_>>(),
             vec![json!(10.0), json!(30.0)]
@@ -746,12 +771,78 @@ mod tests {
         assert!(parse("terms", &json!({})).unwrap().is_none());
     }
 
+    /// A metric of a bucket without documents is a gap, also when it has a value (the sum 0); a bucket
+    /// without the metric at all is none for every policy. (The derivatives as Elasticsearch 9.5.7 printed
+    /// them, the rest by its `BucketHelpers`.)
+    #[test]
+    fn gaps() {
+        let by = json!([
+            {"key": 0.0, "doc_count": 1, "s": {"value": 1.0}},
+            {"key": 2.0, "doc_count": 2, "s": {"value": 5.5}, "f": {"doc_count": 2, "s": {"value": 4.0}}},
+            {"key": 4.0, "doc_count": 0, "s": {"value": 0.0}, "f": {"doc_count": 0, "s": {"value": 0.0}}},
+            {"key": 6.0, "doc_count": 1, "s": {"value": 7.0}}
+        ]);
+        let buckets = || -> Vec<Map<String, J>> { serde_json::from_value(by.clone()).unwrap() };
+        let run = |kind: &str, def: J| -> Vec<J> {
+            let mut bs = buckets();
+            apply_parent(&parse(kind, &def).unwrap().unwrap(), "out", &mut bs).unwrap();
+            let out = bs
+                .iter()
+                .map(|b| b.get("out").map_or(json!("none"), |o| o["value"].clone()));
+            out.collect()
+        };
+        let der = |policy: &str| run("derivative", json!({"buckets_path": "s", "gap_policy": policy}));
+        assert_eq!(der("skip"), vec![json!("none"), json!(4.5), J::Null, J::Null]);
+        assert_eq!(
+            der("keep_values"),
+            vec![json!("none"), json!(4.5), json!(-5.5), json!(7.0)]
+        );
+        assert_eq!(der("insert_zeros"), der("keep_values"));
+        let deep = run(
+            "derivative",
+            json!({"buckets_path": "f>s", "gap_policy": "insert_zeros"}),
+        );
+        assert_eq!(deep, vec![json!("none"), json!("none"), json!(-4.0), json!("none")]);
+        assert_eq!(
+            run("normalize", json!({"buckets_path": "s", "method": "percent_of_sum"}))[2..],
+            [J::Null, json!(7.0 / 13.5)]
+        );
+        let b = &buckets()[2];
+        assert_eq!(Gap::Skip.value(b, "_count"), Some(0.0));
+        assert!(Gap::Skip.skips(Gap::Skip.value(b, "s")) && !Gap::Zeros.skips(None));
+        let siblings = json!({"by": {"buckets": by}});
+        let min = |policy: &str| {
+            let p = parse("min_bucket", &json!({"buckets_path": "by>s", "gap_policy": policy}));
+            apply_sibling(&p.unwrap().unwrap(), siblings.as_object().unwrap()).unwrap()["value"].clone()
+        };
+        assert_eq!((min("skip"), min("keep_values")), (json!(1.0), json!(0.0)));
+    }
+
+    /// `params` of the scripts of pipelines; a path takes the place of the parameter of its name, as in
+    /// `BucketSelectorPipelineAggregator`.
+    #[test]
+    fn script_params() {
+        let run = |kind: &str, def: J| {
+            let mut bs = buckets(&[Some(1.0), Some(4.0), Some(9.0)]);
+            apply_parent(&parse(kind, &def).unwrap().unwrap(), "out", &mut bs).unwrap();
+            bs
+        };
+        let script = json!({"source": "params.v > params.min", "params": {"min": 3, "v": 0}});
+        let kept = run("bucket_selector", json!({"buckets_path": {"v": "m"}, "script": script}));
+        assert_eq!(kept.len(), 2);
+        for a in ["params.a", "params['a']"] {
+            let script = json!({"source": format!("MovingFunctions.ewma(values, {a})"), "params": {"a": 0.5}});
+            let moved = run("moving_fn", json!({"buckets_path": "m", "window": 2, "script": script}));
+            assert_eq!(moved[2]["out"]["value"], 2.5);
+        }
+    }
+
     #[test]
     fn sibling_pipelines_summarize_a_metric() {
         let siblings = json!({"by": {"buckets": [
             {"key": "a", "doc_count": 2, "m": {"value": 1.0}, "one": {"doc_count": 2, "deep": {"value": 7.0}}},
             {"key": "b", "doc_count": 5, "m": {"value": 4.0}, "one": {"doc_count": 5, "deep": {"value": 3.0}}},
-            {"key": "c", "doc_count": 1},
+            {"key": "c", "doc_count": 1, "m": {"value": null}},
             {"key": "d", "doc_count": 1, "m": {"value": 4.0}}
         ]}});
         let s = siblings.as_object().unwrap();

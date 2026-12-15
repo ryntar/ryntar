@@ -6,6 +6,9 @@ edition.workspace = true
 
 [dependencies]
 toml.workspace = true
+
+# sysinfo.rs reads a sysctl on macOS only
+[target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]

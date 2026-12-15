@@ -155,17 +155,22 @@ pub fn endpoint(method: &str, path: &str) -> &'static str {
 
 // ------------------------------------------------------------------ process
 
-static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+static DATA_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+/// The last walk of the data directory ([`disk_used`]).
+static DISK_USED: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
 
 pub fn set_data_dir(p: std::path::PathBuf) {
-    let _ = DATA_DIR.set(p);
+    if let Ok(mut last) = DISK_USED.lock() {
+        *last = None;
+    }
+    if let Ok(mut d) = DATA_DIR.lock() {
+        *d = Some(p);
+    }
 }
 
 /// Bytes in the data directory (walked once every 30 s, between walks — the remembered value).
 pub fn disk_used() -> Option<u64> {
-    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
-    let dir = DATA_DIR.get()?;
-    let mut l = LAST.lock().ok()?;
+    let mut l = DISK_USED.lock().ok()?;
     if let Some((t, v)) = *l {
         if t.elapsed() < Duration::from_secs(30) {
             return Some(v);
@@ -181,7 +186,8 @@ pub fn disk_used() -> Option<u64> {
             })
             .sum()
     }
-    let v = walk(dir);
+    let dir = DATA_DIR.lock().ok()?.clone()?;
+    let v = walk(&dir);
     *l = Some((Instant::now(), v));
     Some(v)
 }
@@ -202,34 +208,149 @@ pub fn open_fds() -> Option<usize> {
 
 static SLOW_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Slow log threshold (ms); u64::MAX — disabled. Set by `--slowlog-ms` / `RYNTAR_SLOWLOG_MS`.
+/// Slow log threshold (ms); [`u64::MAX`] — disabled. Set by `--slowlog-ms` / `RYNTAR_SLOWLOG_MS`.
 pub fn set_slowlog_ms(ms: u64) {
     SLOW_MS.store(ms, Ordering::Relaxed);
 }
 
 /// Write to the slow log if the request is slower than the threshold: a JSON line to stderr with a per-stage breakdown.
-pub fn slowlog(endpoint: &str, path: &str, body: &[u8], took: Duration, status: u16, trace: Option<&Trace>) {
+/// `took` — the handler's time (the threshold applies to it); `total` — from the first byte of the request read to
+/// the last byte of the response written, when known. Every stage carries its `level`: the stages of level 0 follow
+/// each other and add up to `total_ms` (less what no stage covers); deeper ones run inside them, possibly in
+/// parallel (shards, segments).
+pub fn slowlog(
+    endpoint: &str,
+    path: &str,
+    body: &[u8],
+    took: Duration,
+    total: Option<Duration>,
+    status: u16,
+    trace: Option<&Trace>,
+) {
     let thr = SLOW_MS.load(Ordering::Relaxed);
     if thr == u64::MAX || (took.as_millis() as u64) < thr {
         return;
     }
     cdb_common::metrics::METRICS.slow_queries_total.inc();
     count("slow_requests_total", &[("endpoint", endpoint)], 1);
+    // (a repository definition may hold credentials someone put there by mistake: it is refused, and not logged)
+    let body = if endpoint == "snapshot" { &[][..] } else { body };
     let src = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_string();
     let stages: Vec<J> = trace
-        .map(|t| t.spans.lock().map(|s| s.iter().map(|x| json!({"name": x.name, "ms": (x.end_ns.saturating_sub(x.start_ns)) as f64 / 1e6, "attrs": x.attrs})).collect()).unwrap_or_default())
+        .map(|t| {
+            t.spans
+                .lock()
+                .map(|s| {
+                    s.iter()
+                        .map(|x| {
+                            json!({"name": x.name, "level": x.level, "ms": (x.end_ns.saturating_sub(x.start_ns)) as f64 / 1e6,
+                                   "at_ms": x.start_ns.saturating_sub(t.base_ns) as f64 / 1e6, "attrs": x.attrs})
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
         .unwrap_or_default();
     let line = json!({
         "type": "slowlog", "ts": now_ns() / 1_000_000, "endpoint": endpoint, "path": path, "status": status,
-        "took_ms": took.as_secs_f64() * 1e3, "trace_id": trace.map(|t| t.trace_id.clone()), "source": src, "stages": stages,
+        "took_ms": took.as_secs_f64() * 1e3, "total_ms": total.map(|d| d.as_secs_f64() * 1e3),
+        "trace_id": trace.map(|t| t.trace_id.clone()), "source": src, "stages": stages,
     });
-    eprintln!("{line}");
+    log_line(line.to_string());
+}
+
+/// A message to the slow log writer thread: a line, or a flush request answered once every line queued before
+/// it is written.
+enum LogMsg {
+    Line(String),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+static LOG_TX: OnceLock<Option<std::sync::mpsc::SyncSender<LogMsg>>> = OnceLock::new();
+
+/// Starts a writer thread that writes the queued lines to `out`, one per line, in order; `None` if the thread could
+/// not be started.
+fn log_writer<W: std::io::Write + Send + 'static>(
+    mut out: W,
+    cap: usize,
+) -> Option<std::sync::mpsc::SyncSender<LogMsg>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<LogMsg>(cap);
+    std::thread::Builder::new()
+        .name("slowlog".into())
+        .spawn(move || {
+            for m in rx {
+                match m {
+                    LogMsg::Line(l) => {
+                        let _ = writeln!(out, "{l}");
+                    }
+                    LogMsg::Flush(done) => {
+                        let _ = out.flush();
+                        let _ = done.send(());
+                    }
+                }
+            }
+        })
+        .ok()
+        .map(|_| tx)
+}
+
+/// Waits until every line queued to `tx` before the call is written, at most `timeout`. True if drained.
+fn log_drain(tx: &std::sync::mpsc::SyncSender<LogMsg>, timeout: Duration) -> bool {
+    use std::sync::mpsc::TrySendError;
+    let deadline = Instant::now() + timeout;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut msg = LogMsg::Flush(done_tx);
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => break,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(m)) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                msg = m;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    done_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .is_ok()
+}
+
+/// Writes a slow log line to stderr on a background thread: the connection thread does not wait for the write
+/// (stderr may be a file on a slow disk, and the next request of a kept-alive connection would wait behind it).
+/// A full queue (4,096 lines) makes the caller wait rather than drop lines. Lines still queued when the process
+/// exits are lost unless [`flush_slowlog`] ran first (the server calls it on an orderly shutdown).
+fn log_line(line: String) {
+    match LOG_TX.get_or_init(|| log_writer(std::io::stderr(), 4096)) {
+        Some(tx) => {
+            if let Err(e) = tx.send(LogMsg::Line(line)) {
+                if let LogMsg::Line(l) = e.0 {
+                    eprintln!("{l}");
+                }
+            }
+        }
+        None => eprintln!("{line}"),
+    }
+}
+
+/// Waits until the slow log lines queued so far are written to stderr, at most `timeout`; true if they are.
+/// Returns at once when no line was ever logged.
+pub fn flush_slowlog(timeout: Duration) -> bool {
+    match LOG_TX.get() {
+        Some(Some(tx)) => log_drain(tx, timeout),
+        _ => true,
+    }
 }
 
 // ------------------------------------------------------------------ tracing
 
 pub struct Span {
     pub name: String,
+    /// 0: a stage of the request (stages of level 0 do not overlap); 1, 2: a part of an enclosing stage
+    /// (a shard, a segment; parts may run in parallel)
+    pub level: u8,
     pub span_id: String,
     pub parent: Option<String>,
     pub start_ns: u64,
@@ -244,6 +365,9 @@ pub struct Trace {
     pub parent: Option<String>,
     pub sampled: bool,
     pub spans: Mutex<Vec<Span>>,
+    /// The trace's clock origin: span times are `base_ns` + the monotonic time since `base`.
+    base: Instant,
+    base_ns: u64,
 }
 
 fn now_ns() -> u64 {
@@ -268,14 +392,21 @@ fn rand_hex(bytes: usize) -> String {
 static SAMPLE_PPM: AtomicU64 = AtomicU64::new(0);
 static EXPORTER: OnceLock<Mutex<Vec<J>>> = OnceLock::new();
 
+/// Where the exporter thread sends traces (the endpoint and the service name); `None`: they are dropped.
+static EXPORT_TO: Mutex<Option<(String, String)>> = Mutex::new(None);
+
 /// Enable export: `endpoint` — OTLP/HTTP (`http://collector:4318/v1/traces`), `ratio` — fraction of traces 0..1.
 pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
     SAMPLE_PPM.store((ratio.clamp(0.0, 1.0) * 1e6) as u64, Ordering::Relaxed);
-    let Some(ep) = endpoint.filter(|e| !e.is_empty()) else {
+    let to = endpoint.filter(|e| !e.is_empty()).map(|e| (e, service));
+    let wanted = to.is_some();
+    if let Ok(mut t) = EXPORT_TO.lock() {
+        *t = to;
+    }
+    // (the thread is started with the first server that exports and serves the later ones of the process too)
+    if !wanted || EXPORTER.set(Mutex::new(Vec::new())).is_err() {
         return;
-    };
-    let q = EXPORTER.get_or_init(|| Mutex::new(Vec::new()));
-    let _ = q;
+    }
     std::thread::Builder::new()
         .name("otlp-export".into())
         .spawn(move || loop {
@@ -287,6 +418,9 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
             if batch.is_empty() {
                 continue;
             }
+            let Some((ep, service)) = EXPORT_TO.lock().ok().and_then(|t| t.clone()) else {
+                continue;
+            };
             let body = json!({"resourceSpans": [{
                 "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
                 "scopeSpans": [{"scope": {"name": "ryntar"}, "spans": batch}]
@@ -329,21 +463,49 @@ impl Trace {
             root: rand_hex(8),
             parent,
             sampled,
-            spans: Mutex::new(Vec::new()),
+            spans: Mutex::new(Vec::with_capacity(32)),
+            base: Instant::now(),
+            base_ns: now_ns(),
         }))
     }
 
-    /// Record a finished span (a child of the root).
+    /// Wall-clock nanoseconds of the monotonic instant `t` (before or after the trace's start).
+    fn ns_of(&self, t: Instant) -> u64 {
+        match t.checked_duration_since(self.base) {
+            Some(d) => self.base_ns + d.as_nanos() as u64,
+            None => self
+                .base_ns
+                .saturating_sub(self.base.duration_since(t).as_nanos() as u64),
+        }
+    }
+
+    /// Record a finished stage of level 0 (a child of the root) that started at `start` and ends now.
     pub fn span(&self, name: &str, start: Instant, attrs: J) {
-        let dur = start.elapsed().as_nanos() as u64;
-        let end = now_ns();
+        self.span_at(0, name, start, Instant::now(), attrs);
+    }
+
+    /// Record a finished span of `level` from `start` to `end`.
+    pub fn span_at(&self, level: u8, name: &str, start: Instant, end: Instant, attrs: J) {
+        let (start_ns, end_ns) = (self.ns_of(start), self.ns_of(end));
+        self.push(level, name, start_ns, end_ns, attrs);
+    }
+
+    /// Record a span of `level` that ends now and lasted `dur` in all (a time summed over pieces, e.g. over the
+    /// hits of a page).
+    pub fn span_dur(&self, level: u8, name: &str, dur: Duration, attrs: J) {
+        let end_ns = self.ns_of(Instant::now());
+        self.push(level, name, end_ns.saturating_sub(dur.as_nanos() as u64), end_ns, attrs);
+    }
+
+    fn push(&self, level: u8, name: &str, start_ns: u64, end_ns: u64, attrs: J) {
         if let Ok(mut s) = self.spans.lock() {
             s.push(Span {
                 name: name.to_string(),
+                level,
                 span_id: rand_hex(8),
                 parent: Some(self.root.clone()),
-                start_ns: end.saturating_sub(dur),
-                end_ns: end,
+                start_ns,
+                end_ns,
                 attrs,
             });
         }
@@ -403,6 +565,100 @@ pub fn set_current(t: Option<Arc<Trace>>) {
     CURRENT.with(|c| *c.borrow_mut() = t);
 }
 
+/// `f` with `trace` as the current trace of this thread (a pool thread working for a request), the previous one
+/// restored after.
+pub fn with_current<R>(trace: &Option<Arc<Trace>>, f: impl FnOnce() -> R) -> R {
+    if trace.is_none() && CURRENT.with(|c| c.borrow().is_none()) {
+        return f();
+    }
+    let prev = CURRENT.with(|c| c.replace(trace.clone()));
+    let r = f();
+    CURRENT.with(|c| *c.borrow_mut() = prev);
+    r
+}
+
+// ------------------------------------------------------------------ stage timers
+//
+// Everything below reads the clock only when the request is traced: an untraced request (the default) pays a
+// branch on `None`, no clock read and no allocation.
+
+/// The clock now when `trace` is on, else `None`.
+#[inline]
+pub fn clock(trace: &Option<Arc<Trace>>) -> Option<Instant> {
+    trace.as_ref().map(|_| Instant::now())
+}
+
+/// Records the stage `name` of `level` from `start` (taken by [`clock`]) to now; `attrs` are built only when
+/// the request is traced.
+#[inline]
+pub fn stage(trace: &Option<Arc<Trace>>, level: u8, name: &str, start: Option<Instant>, attrs: impl FnOnce() -> J) {
+    if let (Some(t), Some(s)) = (trace, start) {
+        t.span_at(level, name, s, Instant::now(), attrs());
+    }
+}
+
+/// A stage recorded when dropped (every exit of a scope counts): see [`timer`].
+pub struct Timer<'a> {
+    on: Option<(&'a Trace, Instant)>,
+    level: u8,
+    name: &'static str,
+    attrs: J,
+}
+
+/// A timer of the stage `name` of `level` that ends when the returned guard is dropped; `attrs` are built only
+/// when the request is traced.
+#[inline]
+pub fn timer<'a>(trace: &'a Option<Arc<Trace>>, level: u8, name: &'static str, attrs: impl FnOnce() -> J) -> Timer<'a> {
+    match trace {
+        None => Timer {
+            on: None,
+            level,
+            name,
+            attrs: J::Null,
+        },
+        Some(t) => Timer {
+            on: Some((t, Instant::now())),
+            level,
+            name,
+            attrs: attrs(),
+        },
+    }
+}
+
+impl Drop for Timer<'_> {
+    fn drop(&mut self) {
+        if let Some((t, s)) = self.on {
+            t.span_at(
+                self.level,
+                self.name,
+                s,
+                Instant::now(),
+                std::mem::take(&mut self.attrs),
+            );
+        }
+    }
+}
+
+/// Time summed over many short pieces (the hits of a page): one clock read per boundary, only when traced.
+#[derive(Default)]
+pub struct Acc {
+    pub sum: Duration,
+    pub n: u64,
+}
+
+impl Acc {
+    /// Adds the time from `*at` to now and moves `*at` to now (no-op when `at` is `None`: not traced).
+    #[inline]
+    pub fn lap(&mut self, at: &mut Option<Instant>) {
+        if let Some(a) = at {
+            let now = Instant::now();
+            self.sum += now - *a;
+            self.n += 1;
+            *a = now;
+        }
+    }
+}
+
 static NODE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Identifier of this node as responses name it (`_node` of an explained hit, `_nodes`, `_cat/nodes`).
@@ -418,6 +674,65 @@ pub fn set_node_id(id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sink that writes slowly into a shared buffer (a slow disk behind stderr).
+    struct Slow(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Slow {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(2));
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A sink whose writes wait until the sender of `0` is dropped.
+    struct Stuck(std::sync::mpsc::Receiver<()>);
+
+    impl std::io::Write for Stuck {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The drain waits until every line queued before it is written (in order), and gives up after its timeout
+    /// when the writer cannot keep up.
+    #[test]
+    fn slowlog_queue_drains() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let tx = log_writer(Slow(buf.clone()), 8).unwrap();
+        for i in 0..40 {
+            tx.send(LogMsg::Line(format!("line {i}"))).unwrap();
+        }
+        assert!(log_drain(&tx, Duration::from_secs(30)));
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let want: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        assert_eq!(text, want);
+
+        // a writer that is stuck (until `release` drops): the drain returns false after its timeout instead of
+        // hanging, also when the queue is full
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let tx = log_writer(Stuck(held), 2).unwrap();
+        for i in 0..3 {
+            tx.send(LogMsg::Line(format!("{i}"))).unwrap();
+        }
+        let t = Instant::now();
+        assert!(!log_drain(&tx, Duration::from_millis(50)));
+        assert!(t.elapsed() >= Duration::from_millis(50) && t.elapsed() < Duration::from_secs(5));
+        drop(release);
+        assert!(log_drain(&tx, Duration::from_secs(30)));
+        // nothing was ever logged through the global queue in a fresh state, or it drains: never a hang
+        let t = Instant::now();
+        let _ = flush_slowlog(Duration::from_millis(200));
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
     #[test]
     fn labeled_metrics_render() {
         count("t_requests_total", &[("endpoint", "search"), ("status", "200")], 2);

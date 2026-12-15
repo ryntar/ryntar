@@ -160,6 +160,8 @@ pub fn join_field_of(srv: &Server, target: &str) -> EsResult<Option<(String, Vec
 }
 
 fn join_field(srv: &Server, target: &str) -> EsResult<Option<(String, Vec<(String, String)>)>> {
+    let named = crate::scope::narrow(srv, "POST", "_search", Some(target))?;
+    let target = named.as_deref().unwrap_or(target);
     let indices = srv.cat().resolve(target, true)?;
     for i in indices {
         let m = i.mapping();

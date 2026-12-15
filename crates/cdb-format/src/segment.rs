@@ -18,6 +18,7 @@ use cdb_common::hash::hash_bytes;
 use cdb_common::metrics::METRICS;
 use cdb_common::{Error, Result};
 use roaring::RoaringBitmap;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -200,6 +201,32 @@ impl SegmentWriter {
         out
     }
 
+    /// [`Self::encode_blocks`] of a column given by a function: only the values of one block are in memory.
+    fn encode_blocks_with<T: Copy>(
+        opts: &WriteOpts,
+        n: usize,
+        validity: Option<&Bitmap>,
+        get: impl Fn(usize) -> T,
+        enc: impl Fn(&[T], Option<&Bitmap>, Compression, &mut Vec<u8>) -> BlockStats,
+    ) -> Vec<(Vec<u8>, BlockStats)> {
+        let br = opts.block_rows as usize;
+        let mut vals: Vec<T> = Vec::with_capacity(br.min(n));
+        let mut buf = Vec::new();
+        let mut out = Vec::with_capacity(n.div_ceil(br));
+        for s in (0..n).step_by(br) {
+            let e = (s + br).min(n);
+            vals.clear();
+            vals.extend((s..e).map(&get));
+            let sub = validity.map(|v| Bitmap::from_fn(e - s, |i| v.get(s + i)));
+            let sub = sub.as_ref().filter(|m| !m.all());
+            buf.clear();
+            let st = enc(&vals, sub, opts.compression, &mut buf);
+            // (a copy of the exact size: the blocks of the whole column are held until it is written)
+            out.push((buf.as_slice().to_vec(), st));
+        }
+        out
+    }
+
     /// Emits encoded blocks; their count and entries go to `meta`.
     fn write_blocks(&mut self, blocks: &[(Vec<u8>, BlockStats)], meta: &mut Vec<u8>) -> Result<()> {
         meta.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
@@ -271,78 +298,111 @@ impl SegmentWriter {
     pub fn prepare_f64(opts: &WriteOpts, values: &[f64], validity: Option<&Bitmap>) -> PreparedCol {
         let rows = values.len();
         if Self::all_null(validity, rows) {
-            return PreparedCol { rows, body: Prepared::Empty };
+            return PreparedCol {
+                rows,
+                body: Prepared::Empty,
+            };
         }
         let blocks = Self::encode_blocks(opts, values, validity, encode_block_f64);
-        PreparedCol { rows, body: Prepared::Num(ColType::F64, blocks) }
+        PreparedCol {
+            rows,
+            body: Prepared::Num(ColType::F64, blocks),
+        }
     }
 
     /// An integer column encoded without writing it (see [`Self::prepare_f64`]).
     pub fn prepare_i64(opts: &WriteOpts, values: &[i64], validity: Option<&Bitmap>) -> PreparedCol {
         let rows = values.len();
         if Self::all_null(validity, rows) {
-            return PreparedCol { rows, body: Prepared::Empty };
+            return PreparedCol {
+                rows,
+                body: Prepared::Empty,
+            };
         }
         let blocks = Self::encode_blocks(opts, values, validity, encode_block_i64);
-        PreparedCol { rows, body: Prepared::Num(ColType::I64, blocks) }
+        PreparedCol {
+            rows,
+            body: Prepared::Num(ColType::I64, blocks),
+        }
     }
 
-    /// A keyword column encoded without writing it (see [`Self::prepare_f64`] and
-    /// [`Self::write_keyword_with_dict`]).
-    pub fn prepare_keyword(
+    /// [`Self::prepare_f64`] of `n` values given by a function (a merge gathers them from its sources): the
+    /// same bytes, without the values in memory. `get` is asked for rows without a value too.
+    pub fn prepare_f64_with(
         opts: &WriteOpts,
-        values: &StrVec,
+        n: usize,
         validity: Option<&Bitmap>,
-        extra: &[&[u8]],
+        get: impl Fn(usize) -> f64,
+    ) -> PreparedCol {
+        let body = if Self::all_null(validity, n) {
+            Prepared::Empty
+        } else {
+            let blocks = Self::encode_blocks_with(opts, n, validity, get, encode_block_f64);
+            Prepared::Num(ColType::F64, blocks)
+        };
+        PreparedCol { rows: n, body }
+    }
+
+    /// [`Self::prepare_i64`] of `n` values given by a function (see [`Self::prepare_f64_with`]).
+    pub fn prepare_i64_with(
+        opts: &WriteOpts,
+        n: usize,
+        validity: Option<&Bitmap>,
+        get: impl Fn(usize) -> i64,
+    ) -> PreparedCol {
+        let body = if Self::all_null(validity, n) {
+            Prepared::Empty
+        } else {
+            let blocks = Self::encode_blocks_with(opts, n, validity, get, encode_block_i64);
+            Prepared::Num(ColType::I64, blocks)
+        };
+        PreparedCol { rows: n, body }
+    }
+
+    /// The keyword column of `n` rows gathered from columns of other segments, encoded without writing it: the
+    /// same bytes as [`Self::prepare_keyword`] gives for the strings, which are never in memory together. The
+    /// dictionaries of the inputs are merged chunk by chunk into `dict` ([`merge_dicts`]); `code(row)` is the
+    /// code of a row's value in it (asked only for rows that have one).
+    pub fn prepare_keyword_merged(
+        opts: &WriteOpts,
+        n: usize,
+        validity: Option<&Bitmap>,
+        dict: MergedDict,
+        code: impl Fn(usize) -> u32,
         kopts: KeywordOpts,
     ) -> Result<PreparedCol> {
-        let n = values.len();
         if Self::all_null(validity, n) {
-            return Ok(PreparedCol { rows: n, body: Prepared::Empty });
+            return Ok(PreparedCol {
+                rows: n,
+                body: Prepared::Empty,
+            });
         }
-        let is_valid = |i: usize| validity.is_none_or(|v| v.get(i));
-        let mut uniq: HashMap<&[u8], u32> = HashMap::new();
-        for i in (0..n).filter(|i| is_valid(*i)) {
-            uniq.entry(values.get(i)).or_insert(0);
-        }
-        for v in extra {
-            uniq.entry(v).or_insert(0);
-        }
-        let mut sorted: Vec<&[u8]> = uniq.keys().copied().collect();
-        sorted.sort_unstable();
-        for (code, k) in sorted.iter().enumerate() {
-            if let Some(c) = uniq.get_mut(k) {
-                *c = code as u32;
-            }
-        }
-        let card = sorted.len();
-        let codes: Vec<i64> = (0..n)
-            .map(|i| {
-                if is_valid(i) {
-                    uniq.get(values.get(i)).copied().unwrap_or(0) as i64
-                } else {
-                    0
+        let MergedDict { card, chunks } = dict;
+        let bloom = if kopts.bloom && card > 0 {
+            let mut b = Bloom::empty(card);
+            for (stored, _) in &chunks {
+                for s in parse_dict_chunk(stored)?.iter() {
+                    b.add(s);
                 }
-            })
-            .collect();
-
-        // dictionary in chunks
-        let mut dict = Vec::with_capacity(card.div_ceil(DICT_CHUNK));
-        let mut raw = Vec::new();
-        for chunk in sorted.chunks(DICT_CHUNK) {
-            raw.clear();
-            raw.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-            for s in chunk {
-                raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
             }
-            for s in chunk {
-                raw.extend_from_slice(s);
-            }
-            let mut stored = Vec::new();
-            compress::wrap(opts.compression, &raw, &mut stored);
-            dict.push((stored, chunk[0].to_vec()));
-        }
+            Some(b.to_bytes())
+        } else {
+            None
+        };
+        Self::keyword_of_codes(opts, n, validity, (card, chunks), bloom, code, kopts)
+    }
 
+    /// The rest of a keyword column once its dictionary is known: the inverted index and the code blocks.
+    fn keyword_of_codes(
+        opts: &WriteOpts,
+        n: usize,
+        validity: Option<&Bitmap>,
+        (card, dict): (usize, DictChunks),
+        bloom: Option<Vec<u8>>,
+        code: impl Fn(usize) -> u32,
+        kopts: KeywordOpts,
+    ) -> Result<PreparedCol> {
+        let is_valid = |i: usize| validity.is_none_or(|v| v.get(i));
         // inverted index: code → Roaring bitmap of rows
         let want_inv = kopts.inverted.unwrap_or(card <= 1024.max(n / 16));
         let mut inverted = None;
@@ -352,7 +412,7 @@ impl SegmentWriter {
             // container from its end on every call)
             let mut start_of = vec![0u32; card + 1];
             for i in (0..n).filter(|i| is_valid(*i)) {
-                start_of[codes[i] as usize + 1] += 1;
+                start_of[code(i) as usize + 1] += 1;
             }
             for c in 0..card {
                 start_of[c + 1] += start_of[c];
@@ -360,7 +420,7 @@ impl SegmentWriter {
             let mut next = start_of.clone();
             let mut grouped = vec![0u32; start_of[card] as usize];
             for i in (0..n).filter(|i| is_valid(*i)) {
-                let c = codes[i] as usize;
+                let c = code(i) as usize;
                 grouped[next[c] as usize] = i as u32;
                 next[c] += 1;
             }
@@ -382,10 +442,8 @@ impl SegmentWriter {
             blob[card * 8..card * 8 + 8].copy_from_slice(&end.to_le_bytes());
             inverted = Some(blob);
         }
-
-        // bloom over dictionary values
-        let bloom = (kopts.bloom && card > 0).then(|| Bloom::build(sorted.iter().copied(), card).to_bytes());
-        let blocks = Self::encode_blocks(opts, &codes, validity, encode_block_i64);
+        let get = |i: usize| if is_valid(i) { code(i) as i64 } else { 0 };
+        let blocks = Self::encode_blocks_with(opts, n, validity, get, encode_block_i64);
         Ok(PreparedCol {
             rows: n,
             body: Prepared::Keyword(Box::new(PreparedKw {
@@ -396,6 +454,63 @@ impl SegmentWriter {
                 blocks,
             })),
         })
+    }
+
+    /// A keyword column encoded without writing it (see [`Self::prepare_f64`] and
+    /// [`Self::write_keyword_with_dict`]).
+    pub fn prepare_keyword(
+        opts: &WriteOpts,
+        values: &StrVec,
+        validity: Option<&Bitmap>,
+        extra: &[&[u8]],
+        kopts: KeywordOpts,
+    ) -> Result<PreparedCol> {
+        let n = values.len();
+        if Self::all_null(validity, n) {
+            return Ok(PreparedCol {
+                rows: n,
+                body: Prepared::Empty,
+            });
+        }
+        let is_valid = |i: usize| validity.is_none_or(|v| v.get(i));
+        // the distinct values in the order met (each value hashed once), the number of each row's value among
+        // them, then the values sorted: a row's code is the rank of its value
+        let mut uniq: HashMap<&[u8], u32, rustc_hash::FxBuildHasher> = HashMap::default();
+        let mut met: Vec<&[u8]> = Vec::new();
+        let mut row_val = vec![0u32; n];
+        for i in (0..n).filter(|i| is_valid(*i)) {
+            let v = values.get(i);
+            row_val[i] = *uniq.entry(v).or_insert_with(|| {
+                met.push(v);
+                (met.len() - 1) as u32
+            });
+        }
+        for &v in extra {
+            uniq.entry(v).or_insert_with(|| {
+                met.push(v);
+                (met.len() - 1) as u32
+            });
+        }
+        drop(uniq);
+        let mut order: Vec<u32> = (0..met.len() as u32).collect();
+        order.sort_unstable_by(|a, b| met[*a as usize].cmp(met[*b as usize]));
+        let sorted: Vec<&[u8]> = order.iter().map(|&k| met[k as usize]).collect();
+        let mut code_of = vec![0u32; met.len()];
+        for (code, &k) in order.iter().enumerate() {
+            code_of[k as usize] = code as u32;
+        }
+        drop(order);
+        let card = sorted.len();
+        // dictionary in chunks
+        let mut dict = Vec::with_capacity(card.div_ceil(DICT_CHUNK));
+        let mut raw = Vec::new();
+        for chunk in sorted.chunks(DICT_CHUNK) {
+            dict.push((dict_chunk_bytes(opts, chunk, &mut raw), chunk[0].to_vec()));
+        }
+        // bloom over dictionary values
+        let bloom = (kopts.bloom && card > 0).then(|| Bloom::build(sorted.iter().copied(), card).to_bytes());
+        let code = |i: usize| code_of[row_val[i] as usize];
+        Self::keyword_of_codes(opts, n, validity, (card, dict), bloom, code, kopts)
     }
 
     /// Writes a column encoded by one of the `prepare_*` functions (with these writer options).
@@ -499,6 +614,187 @@ impl SegmentWriter {
     }
 }
 
+// ============================================================ dictionaries
+
+/// A dictionary chunk as it is stored; `raw` is scratch space.
+fn dict_chunk_bytes(opts: &WriteOpts, values: &[&[u8]], raw: &mut Vec<u8>) -> Vec<u8> {
+    raw.clear();
+    raw.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    for s in values {
+        raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    }
+    for s in values {
+        raw.extend_from_slice(s);
+    }
+    let mut stored = Vec::new();
+    compress::wrap(opts.compression, raw, &mut stored);
+    stored.shrink_to_fit();
+    stored
+}
+
+/// The values of a stored dictionary chunk.
+fn parse_dict_chunk(stored: &[u8]) -> Result<StrVec> {
+    let raw = compress::unwrap(stored)?;
+    let mut r = Rd::new(&raw);
+    let n = r.u32()? as usize;
+    let lens: Vec<usize> = (0..n).map(|_| r.u32().map(|v| v as usize)).collect::<Result<_>>()?;
+    let mut sv = StrVec::with_capacity(n, r.remaining());
+    for l in lens {
+        sv.push(r.take(l)?);
+    }
+    Ok(sv)
+}
+
+/// The chunks of a dictionary: the encoded bytes and the first value of each.
+type DictChunks = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// The dictionary of a merged keyword column, encoded (see [`merge_dicts`]).
+pub struct MergedDict {
+    card: usize,
+    /// stored chunks with their first keys
+    chunks: DictChunks,
+}
+
+impl MergedDict {
+    /// Number of values.
+    pub fn len(&self) -> usize {
+        self.card
+    }
+    pub fn is_empty(&self) -> bool {
+        self.card == 0
+    }
+}
+
+/// A keyword column whose dictionary is merged: its segment, its metadata and the codes that are used (the
+/// other values do not get into the merged dictionary).
+pub struct DictInput<'a> {
+    pub reader: &'a SegmentReader,
+    pub meta: &'a ColumnMeta,
+    pub used: &'a Bitmap,
+}
+
+/// Where the merge of the dictionaries is in one of them.
+struct DictCursor<'a> {
+    input: &'a DictInput<'a>,
+    chunk: Arc<StrVec>,
+    /// number of the chunk, the value in it, and the value's prefix
+    c: usize,
+    i: usize,
+    pfx: u64,
+}
+
+impl<'a> DictCursor<'a> {
+    fn value(&self) -> &[u8] {
+        self.chunk.get(self.i)
+    }
+
+    fn code(&self) -> usize {
+        self.c * DICT_CHUNK + self.i
+    }
+
+    /// Moves to the first used value at `(c, i)` or after it; `false` at the end of the dictionary.
+    fn seek(&mut self) -> Result<bool> {
+        let count = self.input.used.len();
+        loop {
+            if self.code() >= count {
+                return Ok(false);
+            }
+            if self.i >= self.chunk.len() {
+                self.c += 1;
+                self.i = 0;
+                self.chunk = self.input.reader.dict_chunk_at(self.input.meta, self.c)?;
+                continue;
+            }
+            if self.input.used.get(self.code()) {
+                self.pfx = prefix8(self.value());
+                return Ok(true);
+            }
+            self.i += 1;
+        }
+    }
+}
+
+/// Merges the used values of sorted dictionaries into one, a chunk of each in memory at a time. Returns it with
+/// the new code of every old one per input (0 for codes that are not used).
+pub fn merge_dicts(opts: &WriteOpts, inputs: &[DictInput<'_>]) -> Result<(MergedDict, Vec<Vec<u32>>)> {
+    let mut remaps: Vec<Vec<u32>> = inputs.iter().map(|x| vec![0u32; x.used.len()]).collect();
+    let mut curs: Vec<Option<DictCursor<'_>>> = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let mut cur = None;
+        if !input.used.is_empty() {
+            let mut c = DictCursor {
+                input,
+                chunk: input.reader.dict_chunk_at(input.meta, 0)?,
+                c: 0,
+                i: 0,
+                pfx: 0,
+            };
+            if c.seek()? {
+                cur = Some(c);
+            }
+        }
+        curs.push(cur);
+    }
+    // a binary heap of input numbers by their current value
+    fn less(curs: &[Option<DictCursor<'_>>], a: usize, b: usize) -> bool {
+        match (&curs[a], &curs[b]) {
+            (Some(x), Some(y)) => cmp_prefixed(x.value(), x.pfx, y.value(), y.pfx) == Ordering::Less,
+            _ => false,
+        }
+    }
+    fn down(curs: &[Option<DictCursor<'_>>], heap: &mut [usize], mut at: usize) {
+        loop {
+            let mut least = at;
+            for k in [2 * at + 1, 2 * at + 2] {
+                if k < heap.len() && less(curs, heap[k], heap[least]) {
+                    least = k;
+                }
+            }
+            if least == at {
+                return;
+            }
+            heap.swap(at, least);
+            at = least;
+        }
+    }
+    let mut heap: Vec<usize> = (0..curs.len()).filter(|i| curs[*i].is_some()).collect();
+    for at in (0..heap.len() / 2).rev() {
+        down(&curs, &mut heap, at);
+    }
+    let mut card = 0usize;
+    let mut chunks: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut pending = StrVec::with_capacity(DICT_CHUNK, DICT_CHUNK * 16);
+    let mut raw = Vec::new();
+    let mut close = |pending: &mut StrVec| {
+        let vals: Vec<&[u8]> = pending.iter().collect();
+        chunks.push((dict_chunk_bytes(opts, &vals, &mut raw), vals[0].to_vec()));
+        *pending = StrVec::with_capacity(DICT_CHUNK, pending.data_len());
+    };
+    while let Some(&k) = heap.first() {
+        let Some(cur) = curs[k].as_mut() else { break };
+        let v = cur.value();
+        // the same value may be at the top several times: once per input that has it
+        if pending.is_empty() || pending.get(pending.len() - 1) != v {
+            if pending.len() == DICT_CHUNK {
+                close(&mut pending);
+            }
+            pending.push(v);
+            card += 1;
+        }
+        remaps[k][cur.code()] = (card - 1) as u32;
+        cur.i += 1;
+        if !cur.seek()? {
+            curs[k] = None;
+            heap.swap_remove(0);
+        }
+        down(&curs, &mut heap, 0);
+    }
+    if !pending.is_empty() {
+        close(&mut pending);
+    }
+    Ok((MergedDict { card, chunks }, remaps))
+}
+
 // ============================================================ bloom
 
 /// Bloom filter: ~10 bits per value, 7 hashes (double hashing), ~1% false positives.
@@ -508,21 +804,26 @@ pub struct Bloom {
     words: Vec<u64>,
 }
 impl Bloom {
-    fn build<'a>(keys: impl Iterator<Item = &'a [u8]>, n: usize) -> Self {
+    /// A filter sized for `n` values, without any yet.
+    fn empty(n: usize) -> Self {
         let nbits = ((n as u64 * 10).max(64)).div_ceil(64) * 64;
-        let mut b = Bloom {
+        Bloom {
             nbits,
             k: 7,
             words: vec![0; (nbits / 64) as usize],
-        };
-        for key in keys {
-            let h = hash_bytes(key);
-            let (h1, h2) = (h, (h >> 32) | 1);
-            for i in 0..b.k as u64 {
-                let bit = h1.wrapping_add(i.wrapping_mul(h2)) % nbits;
-                b.words[(bit / 64) as usize] |= 1 << (bit % 64);
-            }
         }
+    }
+    fn add(&mut self, key: &[u8]) {
+        let h = hash_bytes(key);
+        let (h1, h2) = (h, (h >> 32) | 1);
+        for i in 0..self.k as u64 {
+            let bit = h1.wrapping_add(i.wrapping_mul(h2)) % self.nbits;
+            self.words[(bit / 64) as usize] |= 1 << (bit % 64);
+        }
+    }
+    fn build<'a>(keys: impl Iterator<Item = &'a [u8]>, n: usize) -> Self {
+        let mut b = Bloom::empty(n);
+        keys.for_each(|k| b.add(k));
         b
     }
     fn to_bytes(&self) -> Vec<u8> {
@@ -763,7 +1064,13 @@ impl SegmentReader {
                 meta_crc: r.u32()?,
                 ty: ColType::from_u8(r.u8()?)?,
             };
-            if prev.is_some_and(|p| p >= ent.id) || ent.meta_off < 8 || ent.meta_off.checked_add(ent.meta_len as u64).is_none_or(|e| e > dir_off) {
+            if prev.is_some_and(|p| p >= ent.id)
+                || ent.meta_off < 8
+                || ent
+                    .meta_off
+                    .checked_add(ent.meta_len as u64)
+                    .is_none_or(|e| e > dir_off)
+            {
                 return Err(Error::corrupt(format!("{path}: column directory entry invalid")));
             }
             prev = Some(ent.id);
@@ -1008,12 +1315,18 @@ impl SegmentReader {
         if n != expect {
             return Err(Error::corrupt("dictionary chunk entry count mismatch"));
         }
-        let lens: Vec<usize> = (0..n).map(|_| r.u32().map(|v| v as usize)).collect::<Result<_>>()?;
-        let mut sv = StrVec::with_capacity(n, r.remaining());
-        for l in lens {
-            sv.push(r.take(l)?);
+        let lens = r.take(n * 4)?;
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0u32);
+        let mut end = 0u32;
+        for l in lens.chunks_exact(4) {
+            let l = u32::from_le_bytes([l[0], l[1], l[2], l[3]]);
+            end = end
+                .checked_add(l)
+                .ok_or_else(|| Error::corrupt("dictionary chunk lengths overflow"))?;
+            offsets.push(end);
         }
-        let sv = Arc::new(sv);
+        let sv = Arc::new(StrVec::from_parts(offsets, r.take(end as usize)?.to_vec()));
         self.cache.insert(key, sv.clone(), 64 + sv.heap_bytes());
         Ok(sv)
     }
@@ -1132,31 +1445,87 @@ impl SegmentReader {
     }
 
     /// The codes of many keys, given sorted and distinct, in their order (keys that are absent are left out):
-    /// one walk through the dictionary from the previous key's place instead of a search from the start per
-    /// key, without the Bloom filter (a miss costs a comparison or two here).
+    /// one walk through the dictionary and the keys together, without the Bloom filter (see
+    /// [`Self::dict_lookup_keys`]).
     pub fn dict_lookup_sorted(&self, meta: &ColumnMeta, keys: &[&[u8]]) -> Result<Vec<u32>> {
+        self.lookup_walk(meta, keys.len(), |i| (keys[i], prefix8(keys[i])))
+    }
+
+    /// [`Self::dict_lookup_sorted`] for keys packed once for many segments ([`SortedKeys`]: their prefixes
+    /// are computed once, not per segment).
+    pub fn dict_lookup_keys(&self, meta: &ColumnMeta, keys: &SortedKeys) -> Result<Vec<u32>> {
+        self.lookup_walk(meta, keys.len(), |i| (keys.keys.get(i), keys.pfx[i]))
+    }
+
+    /// The walk of the lookups above: `key(i)` is the `i`-th of `nk` sorted distinct keys with its prefix
+    /// ([`prefix8`]). Chunks that hold no key are skipped by a gallop over the chunks' first values; inside a
+    /// chunk, the values and the keys are merged, each side galloping over the other when it falls behind, so
+    /// the walk costs about the shorter list (few keys in a large dictionary, or few values under many keys)
+    /// and comparisons mostly stop at the prefixes.
+    fn lookup_walk<'k>(
+        &self,
+        meta: &ColumnMeta,
+        nk: usize,
+        key: impl Fn(usize) -> (&'k [u8], u64),
+    ) -> Result<Vec<u32>> {
         let idx = self.dict_index(meta)?;
         let n = idx.first.len();
-        let mut out = Vec::with_capacity(keys.len());
-        // the chunk of the previous key and the place in it after that key
-        let mut cur: Option<(usize, Arc<StrVec>)> = None;
-        let (mut c, mut within) = (0usize, 0usize);
-        for &key in keys {
-            // the last chunk whose first value is ≤ the key
-            let pp = gallop(c, n, |i| idx.first.get(i) <= key);
+        let mut out = Vec::new();
+        // key i < value e
+        let key_lt = |i: usize, e: &[u8], ep: u64| {
+            let (k, kp) = key(i);
+            cmp_prefixed(k, kp, e, ep) == Ordering::Less
+        };
+        let (mut i, mut c) = (0usize, 0usize);
+        while i < nk {
+            // the last chunk whose first value is ≤ key i
+            let (k, kp) = key(i);
+            let pp = gallop(c, n, |x| {
+                let f = idx.first.get(x);
+                cmp_prefixed(f, prefix8(f), k, kp) != Ordering::Greater
+            });
             if pp == 0 {
+                // key i is below every value: skip the keys below the first one
+                let f = idx.first.get(0);
+                let fp = prefix8(f);
+                i = gallop(i, nk, |y| key_lt(y, f, fp));
                 continue;
             }
-            if pp - 1 != c || cur.is_none() {
-                c = pp - 1;
-                cur = Some((c, self.dict_chunk(meta, &idx, c)?));
-                within = 0;
+            c = pp - 1;
+            // keys i..j fall into chunk c (below the first value of the next chunk)
+            let j = if c + 1 < n {
+                let f = idx.first.get(c + 1);
+                let fp = prefix8(f);
+                gallop(i, nk, |y| key_lt(y, f, fp))
+            } else {
+                nk
+            };
+            let ch = self.dict_chunk(meta, &idx, c)?;
+            let (offs, bytes) = ch.arrow_buffers();
+            let len = ch.len();
+            let get = |a: usize| &bytes[offs[a] as usize..offs[a + 1] as usize];
+            let (mut a, mut b) = (0usize, i);
+            while a < len && b < j {
+                let e = get(a);
+                let ep = prefix8(e);
+                let (k, kp) = key(b);
+                match cmp_prefixed(e, ep, k, kp) {
+                    Ordering::Equal => {
+                        out.push((c * DICT_CHUNK + a) as u32);
+                        a += 1;
+                        b += 1;
+                    }
+                    Ordering::Less => {
+                        a = gallop(a + 1, len, |x| {
+                            let e = get(x);
+                            cmp_prefixed(e, prefix8(e), k, kp) == Ordering::Less
+                        })
+                    }
+                    Ordering::Greater => b = gallop(b + 1, j, |y| key_lt(y, e, ep)),
+                }
             }
-            let Some((_, ch)) = cur.as_ref() else { continue };
-            within = gallop(within, ch.len(), |i| ch.get(i) < key);
-            if within < ch.len() && ch.get(within) == key {
-                out.push((c * DICT_CHUNK + within) as u32);
-            }
+            i = j;
+            c += 1;
         }
         Ok(out)
     }
@@ -1224,6 +1593,96 @@ impl SegmentReader {
 
 /// `partition_point` over `[from, n)` that probes `from`, `from + 1`, `from + 3`, … before the binary search:
 /// cheap when the answer is near `from`, as for a sorted run of keys.
+/// The first 8 bytes of `s` as a big-endian number, zero-padded: `prefix8(a) < prefix8(b)` implies `a < b`
+/// by bytes (and `a > b` for `>`), so equal prefixes are the only case that needs the bytes.
+#[inline]
+pub fn prefix8(s: &[u8]) -> u64 {
+    match s.first_chunk::<8>() {
+        Some(p) => u64::from_be_bytes(*p),
+        None => {
+            let mut b = [0u8; 8];
+            b[..s.len()].copy_from_slice(s);
+            u64::from_be_bytes(b)
+        }
+    }
+}
+
+/// `a.cmp(b)` by bytes, given their [`prefix8`].
+#[inline]
+fn cmp_prefixed(a: &[u8], ap: u64, b: &[u8], bp: u64) -> Ordering {
+    match ap.cmp(&bp) {
+        Ordering::Equal => a.cmp(b),
+        o => o,
+    }
+}
+
+/// Sorts `v` by the bytes of its items and removes the items with equal bytes (one of each is kept): the order
+/// of `sort_unstable_by` on the bytes, compared by [`prefix8`] first (a long list of short strings sorts
+/// mostly on numbers held side by side, instead of on bytes behind as many pointers).
+pub fn sort_dedup_by_bytes<T>(v: &mut Vec<T>, bytes: impl Fn(&T) -> &[u8]) {
+    if v.windows(2).all(|w| bytes(&w[0]) < bytes(&w[1])) {
+        return;
+    }
+    let mut ord: Vec<(u64, u32)> = v
+        .iter()
+        .enumerate()
+        .map(|(i, x)| (prefix8(bytes(x)), i as u32))
+        .collect();
+    let at = |i: u32| bytes(&v[i as usize]);
+    ord.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| at(a.1).cmp(at(b.1))));
+    ord.dedup_by(|a, b| a.0 == b.0 && at(a.1) == at(b.1));
+    let mut slots: Vec<Option<T>> = std::mem::take(v).into_iter().map(Some).collect();
+    v.extend(ord.iter().filter_map(|&(_, i)| slots[i as usize].take()));
+}
+
+/// Keys sorted by bytes and distinct, packed with their [`prefix8`]: made once for the lookups of a request in
+/// the dictionaries of many segments ([`SegmentReader::dict_lookup_keys`]).
+#[derive(Debug, Default)]
+pub struct SortedKeys {
+    keys: StrVec,
+    pfx: Vec<u64>,
+}
+
+impl SortedKeys {
+    /// The keys sorted and with duplicates removed.
+    pub fn new<'a>(keys: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let mut v: Vec<&[u8]> = keys.into_iter().collect();
+        sort_dedup_by_bytes(&mut v, |k| k);
+        SortedKeys {
+            pfx: v.iter().map(|k| prefix8(k)).collect(),
+            keys: StrVec::from_iter(v),
+        }
+    }
+    /// Keys already sorted and distinct (`None` when they are not).
+    pub fn from_sorted<'a>(keys: impl IntoIterator<Item = &'a [u8]>) -> Option<Self> {
+        let mut out = SortedKeys::default();
+        for k in keys {
+            let p = prefix8(k);
+            if let (Some(&lp), Some(l)) = (out.pfx.last(), out.keys.len().checked_sub(1)) {
+                if cmp_prefixed(out.keys.get(l), lp, k, p) != Ordering::Less {
+                    return None;
+                }
+            }
+            out.keys.push(k);
+            out.pfx.push(p);
+        }
+        Some(out)
+    }
+    pub fn len(&self) -> usize {
+        self.pfx.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.pfx.is_empty()
+    }
+    pub fn get(&self, i: usize) -> &[u8] {
+        self.keys.get(i)
+    }
+    /// Heap bytes held.
+    pub fn heap_bytes(&self) -> usize {
+        self.keys.heap_bytes() + self.pfx.capacity() * 8
+    }
+}
+
 fn gallop(from: usize, n: usize, pred: impl Fn(usize) -> bool) -> usize {
     let (mut lo, mut step) = (from, 1);
     while lo < n && pred(lo) {

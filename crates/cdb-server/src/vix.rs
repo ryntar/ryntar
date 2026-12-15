@@ -304,7 +304,11 @@ impl Sink {
 const HEAVY_CHUNK: usize = 1 << 16;
 
 fn unsorted(path: &str) -> EsError {
-    EsError::new(500, "illegal_state_exception", format!("value index [{path}]: rows out of order"))
+    EsError::new(
+        500,
+        "illegal_state_exception",
+        format!("value index [{path}]: rows out of order"),
+    )
 }
 
 /// Streaming writer of a value index. Input must be sorted by (key, row); equal pairs are stored once. Memory:
@@ -1263,7 +1267,11 @@ impl ValueIndex {
     pub fn keys_from(&self, lo: i64) -> KeyCounts<'_> {
         let ix = self.ix();
         KeyCounts {
-            pos: if self.l.nb == 0 { Pos { b: 0, j: 0 } } else { ix.pos_lt(lo) },
+            pos: if self.l.nb == 0 {
+                Pos { b: 0, j: 0 }
+            } else {
+                ix.pos_lt(lo)
+            },
             ix,
             buf: LeafBuf::new(),
         }

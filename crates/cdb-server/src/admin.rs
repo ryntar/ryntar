@@ -102,7 +102,7 @@ fn shards_header(list: &[Arc<Index>]) -> J {
 
 /// The statistics object of `_stats` for a set of numbers. Counters this server does not keep are zero.
 fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J {
-    let all: [(&str, J); 17] = [
+    let all: [(&str, J); 20] = [
         (
             "docs",
             json!({"count": n.docs, "deleted": n.deleted, "total_size_in_bytes": n.bytes}),
@@ -116,8 +116,9 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
             "indexing",
             json!({
                 "index_total": 0, "index_time_in_millis": 0, "index_current": 0, "index_failed": 0,
-                "delete_total": 0, "delete_time_in_millis": 0, "delete_current": 0, "noop_update_total": 0,
-                "is_throttled": false, "throttle_time_in_millis": 0, "write_load": 0.0
+                "index_failed_due_to_version_conflict": 0, "delete_total": 0, "delete_time_in_millis": 0,
+                "delete_current": 0, "noop_update_total": 0, "is_throttled": false, "throttle_time_in_millis": 0,
+                "write_load": 0.0, "recent_write_load": 0.0, "peak_write_load": 0.0
             }),
         ),
         (
@@ -133,7 +134,7 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
                 "open_contexts": 0, "query_total": 0, "query_time_in_millis": 0, "query_current": 0,
                 "query_failure": 0, "fetch_total": 0, "fetch_time_in_millis": 0, "fetch_current": 0,
                 "fetch_failure": 0, "scroll_total": 0, "scroll_time_in_millis": 0, "scroll_current": 0,
-                "suggest_total": 0, "suggest_time_in_millis": 0, "suggest_current": 0
+                "suggest_total": 0, "suggest_time_in_millis": 0, "suggest_current": 0, "recent_search_load": 0.0
             }),
         ),
         (
@@ -154,7 +155,12 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
                 "listeners": 0
             }),
         ),
-        ("flush", json!({"total": 0, "periodic": 0, "total_time_in_millis": 0})),
+        (
+            "flush",
+            json!({
+                "total": 0, "periodic": 0, "total_time_in_millis": 0, "total_time_excluding_waiting_on_lock_in_millis": 0
+            }),
+        ),
         ("warmer", json!({"current": 0, "total": 0, "total_time_in_millis": 0})),
         (
             "query_cache",
@@ -163,7 +169,10 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
                 "cache_count": 0, "evictions": 0
             }),
         ),
-        ("fielddata", json!({"memory_size_in_bytes": 0, "evictions": 0})),
+        (
+            "fielddata",
+            json!({"memory_size_in_bytes": 0, "evictions": 0, "global_ordinals": {"build_time_in_millis": 0}}),
+        ),
         ("completion", json!({"size_in_bytes": 0})),
         (
             "segments",
@@ -188,8 +197,27 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
         ),
         (
             "recovery",
-            json!({"current_as_source": 0, "current_as_target": 0, "throttle_time_in_millis": 0}),
+            json!({
+                "current_as_source": 0, "current_as_source_queued": 0, "current_as_target": 0,
+                "current_as_target_queued": 0, "current_from_store": 0, "current_from_store_queued": 0,
+                "throttle_time_in_millis": 0
+            }),
         ),
+        (
+            "bulk",
+            json!({
+                "total_operations": 0, "total_time_in_millis": 0, "total_size_in_bytes": 0, "avg_time_in_millis": 0,
+                "avg_size_in_bytes": 0
+            }),
+        ),
+        (
+            "dense_vector",
+            json!({"value_count": 0, "off_heap": {
+                "total_size_bytes": 0, "total_veb_size_bytes": 0, "total_vec_size_bytes": 0, "total_veq_size_bytes": 0,
+                "total_vex_size_bytes": 0, "total_cenivf_size_bytes": 0, "total_clivf_size_bytes": 0
+            }}),
+        ),
+        ("sparse_vector", json!({"value_count": 0})),
     ];
     let mut out = Map::new();
     for (name, v) in all {
@@ -205,6 +233,28 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
     J::Object(out)
 }
 
+/// The `indices` section of a node's stats: that of `_stats`, with the mapping counters after `bulk`.
+fn node_indices_stats(n: &IndexNumbers, shards: u64) -> J {
+    let J::Object(all) = stats_object(n, shards, &None) else {
+        return J::Null;
+    };
+    let mut out = Map::new();
+    for (k, v) in all {
+        let bulk = k == "bulk";
+        out.insert(k, v);
+        if bulk {
+            out.insert(
+                "mappings".into(),
+                json!({
+                    "total_count": 0, "total_estimated_overhead_in_bytes": 0, "total_segments": n.segments,
+                    "total_segment_fields": 0, "average_fields_per_segment": 0
+                }),
+            );
+        }
+    }
+    J::Object(out)
+}
+
 /// `GET /_stats`, `/_stats/{metric}`, `/{index}/_stats`, `/{index}/_stats/{metric}`; `level` is `cluster`,
 /// `indices` (the default) or `shards`.
 pub fn stats(srv: &Server, req: &Request, expr: Option<&str>, metric: Option<&str>) -> EsResult<Response> {
@@ -214,7 +264,7 @@ pub fn stats(srv: &Server, req: &Request, expr: Option<&str>, metric: Option<&st
             "level parameter must be one of [cluster] or [indices] or [shards] but was [{level}]"
         )));
     }
-    const KNOWN: [&str; 18] = [
+    const KNOWN: [&str; 21] = [
         "_all",
         "docs",
         "store",
@@ -233,6 +283,9 @@ pub fn stats(srv: &Server, req: &Request, expr: Option<&str>, metric: Option<&st
         "translog",
         "request_cache",
         "recovery",
+        "bulk",
+        "dense_vector",
+        "sparse_vector",
     ];
     let metrics: Option<Vec<&str>> = match metric {
         None => None,
@@ -393,7 +446,7 @@ pub fn resolve_index(srv: &Server, expr: &str) -> EsResult<Response> {
     let cat = srv.cat();
     let matches = |name: &str| {
         expr.split(',')
-            .any(|p| p == name || crate::util::wildcard(p, name) || p == "_all")
+            .any(|p| p == name || ((crate::util::wildcard(p, name) || p == "_all") && !name.starts_with(".ds-")))
     };
     let mut indices = Vec::new();
     for (name, _) in cat.indices.iter().filter(|(n, _)| matches(n)) {
@@ -402,12 +455,15 @@ pub fn resolve_index(srv: &Server, expr: &str) -> EsResult<Response> {
             .iter()
             .filter(|(_, m)| m.contains_key(name))
             .map(|(a, _)| a)
+            .filter(|a| crate::scope::visible(&cat, a))
             .collect();
         aliases.sort();
-        let mut e = json!({"name": name, "attributes": ["open"]});
+        let mut e = json!({"name": name});
         if !aliases.is_empty() {
             e["aliases"] = json!(aliases);
         }
+        e["attributes"] = json!(["open"]);
+        e["mode"] = json!("standard");
         indices.push(e);
     }
     let aliases: Vec<J> = cat
@@ -416,10 +472,18 @@ pub fn resolve_index(srv: &Server, expr: &str) -> EsResult<Response> {
         .filter(|(a, _)| matches(a))
         .map(|(a, m)| json!({"name": a, "indices": m.keys().collect::<Vec<_>>()}))
         .collect();
-    if indices.is_empty() && aliases.is_empty() && !expr.contains('*') && expr != "_all" {
+    let streams: Vec<J> = cat
+        .meta
+        .get("data_streams")
+        .into_iter()
+        .flatten()
+        .filter(|(n, _)| matches(n))
+        .map(|(n, d)| json!({"name": n, "backing_indices": d["indices"], "timestamp_field": "@timestamp"}))
+        .collect();
+    if indices.is_empty() && aliases.is_empty() && streams.is_empty() && !expr.contains('*') && expr != "_all" {
         return Err(EsError::index_not_found(expr));
     }
-    ok(json!({"indices": indices, "aliases": aliases, "data_streams": []}))
+    ok(json!({"indices": indices, "aliases": aliases, "data_streams": streams}))
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -601,13 +665,19 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
             }
         }
         srv.meta_put("cluster_settings", section, J::Object(current))?;
-        out[section] = nest(&J::Object(applied));
+        let applied = J::Object(applied);
+        out[section] = if req.flag("flat_settings") {
+            applied
+        } else {
+            nest(&applied)
+        };
     }
     ok(out)
 }
 
 /// `GET /_cluster/state[/{metrics}[/{indices}]]` of a single node.
-pub fn cluster_state(srv: &Server, metrics: Option<&str>, expr: Option<&str>) -> EsResult<Response> {
+pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: Option<&str>) -> EsResult<Response> {
+    let flat = req.flag("flat_settings");
     let cat = srv.cat();
     let list = cat.resolve(expr.unwrap_or("_all"), true)?;
     let node = crate::obs::node_id();
@@ -637,7 +707,7 @@ pub fn cluster_state(srv: &Server, metrics: Option<&str>, expr: Option<&str>) ->
                 .filter(|(_, m)| m.contains_key(&i.name))
                 .map(|(a, _)| a)
                 .collect();
-            let settings = i.settings.read().map(|s| s.to_json(&i.name)).unwrap_or(J::Null);
+            let settings = i.settings.read().map(|s| s.shown(&i.name, flat)).unwrap_or(J::Null);
             indices.insert(
                 i.name.clone(),
                 json!({
@@ -773,7 +843,11 @@ pub fn cluster_stats(srv: &Server) -> EsResult<Response> {
 }
 
 /// `GET /_nodes[/...]`: description of this node.
-pub fn nodes_info(srv: &Server) -> EsResult<Response> {
+pub fn nodes_info(srv: &Server, req: &Request) -> EsResult<Response> {
+    let mut settings = json!({"cluster.name": srv.conf.cluster_name, "node.name": srv.conf.node_name});
+    if !req.flag("flat_settings") {
+        settings = nest(&settings);
+    }
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     ok(json!({
         "_nodes": {"total": 1, "successful": 1, "failed": 0},
@@ -782,7 +856,7 @@ pub fn nodes_info(srv: &Server) -> EsResult<Response> {
             "name": srv.conf.node_name, "transport_address": "127.0.0.1:9300", "host": "127.0.0.1", "ip": "127.0.0.1",
             "version": srv.conf.version, "build_flavor": "default", "build_type": "ryntar", "build_hash": "ryntar",
             "roles": ROLES, "attributes": {},
-            "settings": {"cluster": {"name": srv.conf.cluster_name}, "node": {"name": srv.conf.node_name}},
+            "settings": settings,
             "os": {"name": std::env::consts::OS, "arch": std::env::consts::ARCH, "available_processors": cpus, "allocated_processors": cpus},
             "process": {"id": std::process::id(), "mlockall": false},
             "jvm": {"pid": std::process::id(), "version": "n/a", "vm_name": "none (native)", "start_time_in_millis": STARTED.1 as u64, "mem": {"heap_max_in_bytes": srv.budget.limit()}},
@@ -823,7 +897,7 @@ pub fn nodes_stats(srv: &Server) -> EsResult<Response> {
             "timestamp": crate::util::now_ms() as u64, "name": srv.conf.node_name,
             "transport_address": "127.0.0.1:9300", "host": "127.0.0.1", "ip": "127.0.0.1:9300", "roles": ROLES,
             "attributes": {},
-            "indices": stats_object(&total, shards, &None),
+            "indices": node_indices_stats(&total, shards),
             "os": {"timestamp": crate::util::now_ms() as u64, "cpu": {"percent": 0}, "mem": {"total_in_bytes": 0, "free_in_bytes": 0, "used_in_bytes": rss, "free_percent": 0, "used_percent": 0}},
             "process": {"timestamp": crate::util::now_ms() as u64, "open_file_descriptors": crate::obs::open_fds().unwrap_or(0), "max_file_descriptors": 0, "cpu": {"percent": 0, "total_in_millis": 0}, "mem": {"total_virtual_in_bytes": rss}},
             "jvm": {
@@ -957,14 +1031,19 @@ fn sort_rows(req: &Request, cols: &[&str], rows: &mut [Vec<String>]) {
     });
 }
 
-fn table(req: &Request, cols: &[&str], mut rows: Vec<Vec<String>>) -> EsResult<Response> {
+fn table(req: &Request, cols: &[&str], rows: Vec<Vec<String>>) -> EsResult<Response> {
+    aligned(req, cols, cols.len(), rows)
+}
+
+/// A table whose columns from `right` on are aligned to the right.
+fn aligned(req: &Request, cols: &[&str], right: usize, mut rows: Vec<Vec<String>>) -> EsResult<Response> {
     if req.flag("help") {
         let width = cols.iter().map(|c| c.len()).max().unwrap_or(0);
         let text: String = cols.iter().map(|c| format!("{c:<width$} | | {c}\n")).collect();
         return Ok(Response::text(200, text));
     }
     sort_rows(req, cols, &mut rows);
-    Server::cat_table(req, cols, rows)
+    Server::cat_aligned(req, cols, right, rows)
 }
 
 /// `GET /_cat` and the `_cat/*` tables that describe a single node.
@@ -1054,12 +1133,9 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             )
         }
         ["count"] | ["count", _] => {
-            let n: u64 = srv
-                .cat()
-                .resolve(parts.get(1).copied().unwrap_or("_all"), true)?
-                .iter()
-                .map(|i| i.doc_count())
-                .sum();
+            // (a count as any other: through the filters of aliases, and from every node)
+            let path = parts.get(1).map_or("/_count".to_string(), |i| format!("/{i}/_count"));
+            let n = srv.dispatch("GET", &path, vec![], &J::Null)?["count"].clone();
             table(
                 req,
                 &["epoch", "timestamp", "count"],
@@ -1120,8 +1196,8 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             vec![],
         ),
         ["fielddata"] | ["fielddata", _] => table(req, &["id", "host", "ip", "node", "field", "size"], vec![]),
-        ["repositories"] => table(req, &["id", "type"], vec![]),
-        ["snapshots"] | ["snapshots", _] => table(
+        ["repositories"] => aligned(req, &["id", "type"], 1, crate::snapshot::cat_repositories(srv)),
+        ["snapshots"] | ["snapshots", _] => aligned(
             req,
             &[
                 "id",
@@ -1137,7 +1213,8 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
                 "failed_shards",
                 "total_shards",
             ],
-            vec![],
+            2,
+            crate::snapshot::cat_snapshots(srv, req, parts.get(1).copied().unwrap_or("_all"))?,
         ),
         ["thread_pool"] | ["thread_pool", _] => table(
             req,

@@ -56,7 +56,7 @@ impl Routing {
             .chain(self.replicas.iter().cloned())
             .collect()
     }
-    fn is_started(&self, n: &str) -> bool {
+    pub(crate) fn is_started(&self, n: &str) -> bool {
         self.started.iter().any(|x| x == n)
     }
 }
@@ -75,6 +75,11 @@ pub struct IndexMeta {
     /// documents with a `_routing` live on the shard of their routing (false for indices made before)
     #[serde(default)]
     pub routed: bool,
+    /// as in the settings of an index (`mapping::Settings`)
+    #[serde(default)]
+    pub analysis_version: u32,
+    #[serde(default, skip_serializing_if = "crate::analysis_files::Files::is_empty")]
+    pub analysis_files: crate::analysis_files::Files,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -300,6 +305,13 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             }
             J::Bool(true)
         }
+        "analysis_files" => match (s.indices.get_mut(&name), serde_json::from_value(c["files"].clone())) {
+            (Some(im), Ok(files)) if c["uuid"].as_str() == Some(im.uuid.as_str()) => {
+                im.analysis_files = files;
+                J::Bool(true)
+            }
+            _ => json!({"error": "no index"}),
+        },
         "set_aliases" => {
             if let Ok(a) = serde_json::from_value(c["aliases"].clone()) {
                 s.aliases = a;
@@ -793,7 +805,7 @@ impl Node {
         } else {
             None
         };
-        let agent = ureq::AgentBuilder::new()
+        let agent = crate::tls::peer_agent(ureq::AgentBuilder::new())
             .timeout_connect(Duration::from_secs(1))
             .timeout(Duration::from_secs(60))
             .max_idle_connections_per_host(32)
@@ -845,8 +857,8 @@ impl Node {
 
     /// Internal request; continues the trace of the current request (W3C traceparent).
     fn req(&self, addr: &str, path: &str) -> ureq::Request {
-        let r =
-            crate::auth::sign(self.agent.post(&format!("http://{addr}{path}"))).set("content-type", "application/json");
+        let r = crate::auth::sign(self.agent.post(&crate::tls::peer_url(addr, path)))
+            .set("content-type", "application/json");
         match crate::obs::current() {
             Some(t) => r.set("traceparent", &t.traceparent()),
             None => r,
@@ -889,11 +901,18 @@ impl Node {
             }
             Err(ureq::Error::Status(code, resp)) => {
                 let v: J = serde_json::from_str(&resp.into_string().unwrap_or_default()).unwrap_or(J::Null);
-                Err(EsError::new(
+                let mut e = EsError::new(
                     code,
                     v["error"]["type"].as_str().unwrap_or("node_exception"),
                     v["error"]["reason"].as_str().unwrap_or("remote error").to_string(),
-                ))
+                );
+                // (a shard names its index in the errors of a query)
+                for k in ["index_uuid", "index"] {
+                    if let Some(x) = v["error"].get(k) {
+                        e.extra.push((k.into(), x.clone()));
+                    }
+                }
+                Err(e)
             }
             Err(e) => Err(EsError::new(
                 503,
@@ -937,6 +956,22 @@ impl Node {
         Ok(r)
     }
 
+    /// The identifier of this run of the node.
+    pub(crate) fn incarnation(&self) -> &str {
+        &self.incarnation
+    }
+
+    /// The same internal request to every other live node: (node, answer).
+    pub(crate) fn ask_peers(&self, path: &str, body: &J) -> Vec<(String, EsResult<J>)> {
+        self.sm
+            .get()
+            .nodes
+            .iter()
+            .filter(|(id, n)| n.alive && **id != self.conf.id)
+            .map(|(id, n)| (id.clone(), self.post(&n.addr, path, body)))
+            .collect()
+    }
+
     /// Propose and wait until the local catalog applies the result.
     pub fn propose_sync(&self, cmd: J) -> EsResult<J> {
         let r = self.propose(cmd)?;
@@ -945,7 +980,7 @@ impl Node {
     }
 
     /// Acknowledgement as in ES (`acknowledged`): all live nodes have applied a state no lower than the current one.
-    fn catch_up(&self) {
+    pub(crate) fn catch_up(&self) {
         let target = self.remote_version();
         let end = Instant::now() + Duration::from_secs(10);
         while self.applied.load(Ordering::SeqCst) < target && Instant::now() < end {
@@ -962,7 +997,7 @@ impl Node {
         for addr in nodes {
             while Instant::now() < end {
                 let v = self
-                    .internal_get(&format!("http://{addr}/_internal/state/applied"))
+                    .internal_get(&crate::tls::peer_url(&addr, "/_internal/state/applied"))
                     .timeout(Duration::from_secs(1))
                     .call()
                     .ok()
@@ -982,7 +1017,7 @@ impl Node {
         let mut best = self.sm.version();
         for (_, addr) in &self.conf.masters {
             if let Ok(v) = self
-                .internal_get(&format!("http://{addr}/_internal/state/version"))
+                .internal_get(&crate::tls::peer_url(addr, "/_internal/state/version"))
                 .timeout(Duration::from_secs(2))
                 .call()
             {
@@ -1027,7 +1062,7 @@ impl Node {
             if self.raft.is_none() {
                 // non-master: state from any master (long poll)
                 for (_, addr) in &self.conf.masters {
-                    let url = format!("http://{addr}/_internal/state?since={}", self.sm.version());
+                    let url = crate::tls::peer_url(addr, &format!("/_internal/state?since={}", self.sm.version()));
                     if let Ok(r) = self.internal_get(&url).timeout(Duration::from_secs(5)).call() {
                         if let Ok(s) = serde_json::from_str::<CState>(&r.into_string().unwrap_or_default()) {
                             if s.version > self.sm.version() {
@@ -1068,7 +1103,7 @@ impl Node {
             for (id, n) in &s.nodes {
                 let ok = id == &self.conf.id
                     || self
-                        .internal_get(&format!("http://{}/_internal/ping", n.addr))
+                        .internal_get(&crate::tls::peer_url(&n.addr, "/_internal/ping"))
                         .timeout(Duration::from_millis(800))
                         .call()
                         .is_ok();
@@ -1184,6 +1219,13 @@ impl Node {
                             }
                         }
                         let want = settings_for(im)?;
+                        let files_changed = i.settings.read().is_ok_and(|s| s.analysis_files != want.analysis_files);
+                        if files_changed {
+                            // (checked by the node that read them; the analyzers stay as they are otherwise)
+                            if let Err(e) = i.set_analysis_files(want.analysis_files.clone()) {
+                                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "analyzers not reloaded"; index = name.as_str(), error = e.reason.as_str());
+                            }
+                        }
                         if let Ok(mut st) = i.settings.write() {
                             if st.replicas != want.replicas
                                 || st.refresh_interval != want.refresh_interval
@@ -1570,7 +1612,18 @@ impl Node {
             g.insert(k, Instant::now());
         }
         let prefix = format!("idx/{}/{shard}/", index.uuid);
-        let Ok(names) = self.store.list(&prefix) else { return };
+        let Ok(mut names) = self.store.list(&prefix) else {
+            return;
+        };
+        // (the pins of snapshots are written again and again: a plain listing can miss one)
+        let Ok(pins) = self.store.list_replaced(&format!("{prefix}pin/")) else {
+            return;
+        };
+        for p in pins {
+            if !names.contains(&p) {
+                names.push(p);
+            }
+        }
         let mut keep: HashSet<String> = index
             .shard_segments(shard)
             .into_iter()
@@ -1580,6 +1633,11 @@ impl Node {
             // a manifest that cannot be read: skip this round (never delete without the full reference set)
             let Ok(Some(b)) = self.store.get(m) else { return };
             let Ok(v) = serde_json::from_slice::<J>(&b) else { return };
+            // (the pin of a snapshot whose node died)
+            if crate::snapshot::dead_pin(m, &v) {
+                let _ = self.store.delete(m);
+                continue;
+            }
             for seg in v["segs"].as_array().into_iter().flatten() {
                 if let Some(b) = seg["base"].as_str() {
                     keep.insert(b.to_string());
@@ -1831,7 +1889,7 @@ impl Node {
     }
 }
 
-fn settings_for(im: &IndexMeta) -> EsResult<Settings> {
+pub(crate) fn settings_for(im: &IndexMeta) -> EsResult<Settings> {
     let mut s = Settings::parse(
         im.body.get("settings").unwrap_or(&J::Null),
         im.uuid.clone(),
@@ -1842,6 +1900,8 @@ fn settings_for(im: &IndexMeta) -> EsResult<Settings> {
     }
     s.replicas = im.replicas;
     s.routed = im.routed;
+    s.analysis_version = im.analysis_version;
+    s.analysis_files = im.analysis_files.clone();
     Ok(s)
 }
 
@@ -2229,7 +2289,11 @@ fn hex(b: &[u8]) -> String {
 fn unhex(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     (0..b.len() / 2)
-        .filter_map(|i| std::str::from_utf8(&b[i * 2..i * 2 + 2]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()))
+        .filter_map(|i| {
+            std::str::from_utf8(&b[i * 2..i * 2 + 2])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        })
         .collect()
 }
 
@@ -2356,11 +2420,17 @@ impl Node {
     /// Shards of the expression in ES order (index name, shard number) with started copies on live nodes.
     fn rshards(&self, expr: &str, req: &Request) -> EsResult<Vec<RShard>> {
         let allow_none = req.param("allow_no_indices") != Some("false");
+        let named = crate::scope::narrow(&self.server, "POST", "_search", Some(expr))?;
+        let expr = named.as_deref().unwrap_or(expr);
         let list = match self.server.cat().resolve(expr, allow_none) {
             Ok(l) => l,
             Err(_) if req.param("ignore_unavailable") == Some("true") => vec![],
             Err(e) => return Err(e),
         };
+        // (a wildcard that matches nothing resolves to nothing; here the client does not allow that)
+        if list.is_empty() && !allow_none && req.param("ignore_unavailable") != Some("true") {
+            return Err(EsError::index_not_found(expr));
+        }
         let only: Option<Vec<u32>> = req
             .param("preference")
             .and_then(|p| p.strip_prefix("_shards:"))
@@ -2415,7 +2485,7 @@ fn body(req: &Request) -> J {
 /// Cluster mode routes. `None` — handle as on a single node.
 pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Response>> {
     if parts.first() == Some(&"_snapshot") {
-        return crate::snapshot::route(n, req, parts);
+        return crate::snapshot::route(&n.server, req, parts);
     }
     let m = req.method.as_str();
     let r = match (m, parts) {
@@ -2451,12 +2521,14 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                 serde_json::to_vec(&json!({"ready": r})).unwrap_or_default(),
             ))
         }
+        ("POST", ["_internal", "snapshot", "verify"]) => crate::snapshot::verify_here(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "query"]) => match n.shard_query(&body(req)) {
             Ok(r) => Ok(Response {
                 status: 200,
                 body: bincode::serialize(&r).unwrap_or_default(),
                 content_type: "application/octet-stream",
                 headers: vec![],
+                on_sent: None,
             }),
             Err(e) => Err(e),
         },
@@ -2573,6 +2645,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("DELETE", [idx]) if !idx.starts_with('_') => delete_index(n, idx),
         ("PUT" | "POST", [idx, "_mapping"]) => put_mapping(n, idx, req),
         ("PUT", [idx, "_settings"]) => put_settings(n, idx, req),
+        ("POST" | "GET", [idx, "_reload_search_analyzers"]) => reload_analyzers(n, idx),
         ("POST", ["_aliases"]) | ("PUT" | "POST" | "DELETE", [_, "_alias" | "_aliases", _]) => aliases(n, req),
         ("POST" | "PUT", ["_bulk"]) => bulk(n, req, None),
         ("POST" | "PUT", [idx, "_bulk"]) => bulk(n, req, Some(idx)),
@@ -2589,7 +2662,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", [idx, "_forcemerge"]) => forcemerge(n, idx, req),
         (_, ["_cluster", "health"]) => health(n, req, None),
         (_, ["_cluster", "health", idx]) => health(n, req, Some(idx)),
-        ("GET", ["_cluster", "state"]) => ok(serde_json::to_value(&*n.sm.get()).unwrap_or(J::Null)),
+        ("GET", ["_cluster", "state"]) => ok(shown_state(&n.sm.get())),
         ("GET", ["_cat", "nodes"]) => cat_nodes(n),
         ("GET", ["_cat", "shards"]) => cat_shards(n),
         ("GET", ["_cat", "indices"]) => cat_indices(n, req, None),
@@ -2598,6 +2671,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST" | "GET", [idx, "_search"]) if !idx.starts_with('_') => search(n, req, Some(idx)),
         ("POST" | "GET", ["_count"]) => count(n, req, "_all"),
         ("POST" | "GET", [idx, "_count"]) => count(n, req, idx),
+        ("GET", [idx, "_source", id]) => get_source(n, req, idx, id),
         ("POST", [idx, "_pit"]) => open_pit(n, req, idx),
         ("DELETE", ["_pit"]) => close_pit(n, req),
         ("POST" | "GET", ["_search", "scroll"]) | ("POST" | "GET", ["_search", "scroll", _]) => {
@@ -2609,6 +2683,17 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         _ => return None,
     };
     Some(r)
+}
+
+/// The cluster state without the texts of the analysis files: those are shown nowhere.
+fn shown_state(s: &CState) -> J {
+    let mut v = serde_json::to_value(s).unwrap_or(J::Null);
+    for im in v["indices"].as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+        if let Some(im) = im.as_object_mut() {
+            im.remove("analysis_files");
+        }
+    }
+    v
 }
 
 // ---- indices and metadata
@@ -2668,13 +2753,17 @@ fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
     // index templates contribute settings, mappings and aliases; the request goes on top
     let b = &n.sm.get().templates.apply(name, b);
     // validation and parsing as on a single node
-    let settings = Settings::parse(b.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
+    let mut settings = Settings::parse(b.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
+    settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?;
     let mapping = match b.get("mappings") {
         Some(m) => Mapping::from_json(m)?,
         None => Mapping::new(),
     };
     mapping.check_index_sort(&settings.sort)?;
     crate::nested::check_fields_limit(&mapping, &settings)?;
+    let analyzers =
+        crate::analysis::Registry::new(&settings.analysis, settings.analysis_version, &settings.analysis_files)?;
+    crate::index::check_analyzers(&mapping, &analyzers)?;
     let mut body = b.clone();
     if let Some(o) = body.as_object_mut() {
         o.remove("mappings");
@@ -2689,6 +2778,8 @@ fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
         replicas: settings.replicas,
         routing: vec![],
         routed: true,
+        analysis_version: settings.analysis_version,
+        analysis_files: settings.analysis_files,
     };
     n.propose_sync(json!({"op": "create_index", "name": name, "meta": meta}))
 }
@@ -2700,6 +2791,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
         serde_json::from_slice(&req.body)
             .map_err(|e| EsError::x_content(format!("[1:{}] Failed to parse request body: {e}", e.column())))?
     };
+    crate::api::check_create_body(&b)?;
     crate::api::valid_index_name(name)?;
     if n.server.cat().aliases.contains_key(name) {
         return Err(EsError::new(
@@ -2722,6 +2814,7 @@ fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
     if list.is_empty() && !expr.contains('*') {
         return Err(EsError::index_not_found(expr));
     }
+    crate::snapshot::check_not_in_snapshot(&n.server, &list)?;
     for i in list {
         n.propose_sync(json!({"op": "delete_index", "name": i.name}))?;
         // objects of the deleted index in the object store — in the background (snapshots keep their own copies)
@@ -2744,6 +2837,7 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         copy.update(&b)?;
         let analysis = i.settings.read().map(|s| s.analysis.clone()).unwrap_or(J::Null);
         copy.resolve(&analysis)?;
+        crate::index::check_analyzers(&copy, &i.analyzers)?;
         if let Ok(settings) = i.settings.read() {
             crate::nested::check_fields_limit(&copy, &settings)?;
         }
@@ -2754,6 +2848,7 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 
 fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let b = body(req);
+    crate::api::settings_to_update(&b)?;
     for i in n.server.cat().resolve(expr, false)? {
         // validation on the local copy
         let mut s = i.settings.read().map_err(err500)?.clone();
@@ -2761,6 +2856,22 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         n.propose_sync(json!({"op": "settings_update", "name": i.name, "update": b}))?;
     }
     ok(json!({"acknowledged": true}))
+}
+
+/// `_reload_search_analyzers`: this node reads the files, and all nodes take them from the cluster state.
+fn reload_analyzers(n: &Node, expr: &str) -> EsResult<Response> {
+    let mut details = Vec::new();
+    for i in n.server.cat().resolve(expr, false)? {
+        let (names, files) = i.reread_analysis_files()?;
+        if !names.is_empty() {
+            n.propose_sync(json!({"op": "analysis_files", "name": i.name, "uuid": i.uuid, "files": files}))?;
+        }
+        let state = n.sm.get();
+        let routing = state.indices.get(&i.name).into_iter().flat_map(|m| &m.routing);
+        let holders: std::collections::BTreeSet<String> = routing.flat_map(|r| r.copies()).collect();
+        details.push((i.name.clone(), names, holders.into_iter().collect()));
+    }
+    ok(crate::api::reload_response(details))
 }
 
 fn aliases(n: &Node, req: &Request) -> EsResult<Response> {
@@ -2826,7 +2937,7 @@ fn cat_nodes(n: &Node) -> EsResult<Response> {
     let s = n.sm.get();
     let leader = n.raft.as_ref().and_then(|r| r.leader()).map(|l| l.0).or_else(|| {
         n.conf.masters.iter().find_map(|(_, a)| {
-            n.internal_get(&format!("http://{a}/_internal/raft/status"))
+            n.internal_get(&crate::tls::peer_url(a, "/_internal/raft/status"))
                 .call()
                 .ok()
                 .and_then(|r| serde_json::from_str::<J>(&r.into_string().ok()?).ok())
@@ -2892,6 +3003,7 @@ struct WOp {
 }
 
 fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
+    crate::scope::check_write(&n.server, name)?;
     let i = write_index_unchecked(n, name)?;
     i.check_write_block()?;
     Ok(i)
@@ -3260,6 +3372,7 @@ fn replica_ops(n: &Node, b: &J) -> EsResult<J> {
 }
 
 fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<(Vec<WOp>, Vec<(usize, String, J)>)> {
+    crate::api::check_bulk_body(req)?;
     let mut lines = req
         .body
         .split(|b| *b == b'\n')
@@ -3395,6 +3508,7 @@ fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Respo
     let t0 = Instant::now();
     // parsing, source copies and the replica journal — roughly triple the body size
     let _press = util::PRESSURE.acquire(req.body.len() * 3)?;
+    crate::memgov::admit_write(req.body.len())?;
     let refresh = matches!(req.param("refresh"), Some("" | "true" | "wait_for"));
     let (ops, errs) = parse_bulk(n, req, default_index)?;
     let mut all = send_ops(n, ops, refresh)?;
@@ -3508,7 +3622,7 @@ fn single_result(r: Vec<(usize, String, J)>) -> EsResult<Response> {
     if let Some(o) = it.as_object_mut() {
         o.remove("status");
     }
-    Ok(Response::json(st, serde_json::to_vec(&it).unwrap_or_default()))
+    Ok(Response::json(st, crate::util_fmt::to_vec(&it)))
 }
 
 fn get_doc(n: &Node, idx: &str, id: &str, routing: Option<&str>, no_source: bool) -> EsResult<Response> {
@@ -3538,7 +3652,7 @@ fn get_doc(n: &Node, idx: &str, id: &str, routing: Option<&str>, no_source: bool
                 &json!({"uuid": index.uuid, "id": id, "routing": routing}),
             ) {
                 if v["found"].as_bool() == Some(true) {
-                    let src: J = serde_json::from_str(v["source"].as_str().unwrap_or("null")).unwrap_or(J::Null);
+                    let src = util::raw_json(v["source"].as_str().unwrap_or("null").trim());
                     let mut out = json!({"_index": index.name, "_id": id, "_version": v["version"], "_seq_no": v["seq"], "_primary_term": 1});
                     // (without `_source` Elasticsearch loads no stored metadata fields)
                     if let Some(r) = v["routing"].as_str().filter(|_| !no_source) {
@@ -3557,8 +3671,36 @@ fn get_doc(n: &Node, idx: &str, id: &str, routing: Option<&str>, no_source: bool
     let name = list.first().map(|i| i.name.clone()).unwrap_or_else(|| idx.to_string());
     Ok(Response::json(
         404,
-        serde_json::to_vec(&json!({"_index": name, "_id": id, "found": false})).unwrap_or_default(),
+        crate::util_fmt::to_vec(&json!({"_index": name, "_id": id, "found": false})),
     ))
+}
+
+/// `_source` alone, from the node that has the document.
+fn get_source(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+    let doc = get_doc(n, idx, id, req.param("routing"), false)?;
+    let mut doc: J = serde_json::from_slice(&doc.body).unwrap_or_default();
+    if doc["found"] != json!(true) {
+        return Err(EsError::new(
+            404,
+            "resource_not_found_exception",
+            format!("Document not found [{idx}]/[{id}]"),
+        ));
+    }
+    let source = doc["_source"].take();
+    let index = n
+        .server
+        .cat()
+        .resolve(doc["_index"].as_str().unwrap_or(idx), false)?
+        .into_iter()
+        .next();
+    if let Some(i) = index.filter(|i| i.has_vectors.load(Ordering::Relaxed)) {
+        let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
+        let raw = util::to_json_bytes(&source);
+        if let Some(s) = crate::vectors::hit_source(&i, &raw, &search::SourceFilter::All, exclude)? {
+            return ok(s);
+        }
+    }
+    ok(source)
 }
 
 fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
@@ -3608,7 +3750,7 @@ fn forcemerge(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 
 // ---- search
 
-fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
     let mut b = n.server.search_body(req)?;
     if join_inner_hits(&b) {
@@ -3617,6 +3759,18 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         ));
     }
     crate::rewrite::rewrite(&n.server, &mut b, idx.copied())?;
+    let pit_context = match b.get("pit") {
+        Some(p) if idx.is_none() => Some(decode_pit(p["id"].as_str().unwrap_or(""))?),
+        _ => None,
+    };
+    let seen = match (idx, &pit_context) {
+        (Some(i), _) => n.server.cat().alias_filter(i),
+        (None, Some((_, f))) => f.clone(),
+        _ => None,
+    };
+    if let Some(f) = seen {
+        crate::index::filter_search(&mut b, &f);
+    }
     let had_knn = b.get("knn").is_some_and(|k| !k.is_null());
     let with_query = b.get("query").is_some();
     if had_knn {
@@ -3645,7 +3799,10 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
                     "Validation Failed: 1: [indices] cannot be used with point in time;",
                 ));
             }
-            decode_ctx_id(p["id"].as_str().unwrap_or(""))?
+            match pit_context {
+                Some((shards, _)) => shards,
+                None => decode_pit(p["id"].as_str().unwrap_or(""))?.0,
+            }
         }
         None => n.rshards(idx.copied().unwrap_or("_all"), req)?,
     };
@@ -3679,7 +3836,7 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         }
         let (mut o, page) = search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?;
         let st = json!({"ctx": encode_rs(&pinned), "body": b, "params": params, "cursor": encode_cursor(page.last()), "ms": ms, "dfs": exec.dfs});
-        o["_scroll_id"] = J::String(format!("cdbS{}", hex(st.to_string().as_bytes())));
+        o["_scroll_id"] = J::String(crate::scope::seal(format!("cdbS{}", hex(st.to_string().as_bytes()))));
         o
     } else {
         let mut exec = Remote {
@@ -3831,17 +3988,23 @@ fn decode_rs(v: &J) -> Vec<RShard> {
         .collect()
 }
 
-fn decode_ctx_id(id: &str) -> EsResult<Vec<RShard>> {
-    let raw = id.strip_prefix("cdbP").ok_or_else(|| {
-        EsError::new(
-            404,
-            "search_context_missing_exception",
-            format!("No search context found for id [{id}]"),
-        )
-    })?;
+/// The shards of a point in time and the filters of the aliases it was opened through.
+fn decode_pit(id: &str) -> EsResult<(Vec<RShard>, Option<J>)> {
+    let raw = crate::scope::unseal(id)
+        .and_then(|i| i.strip_prefix("cdbP"))
+        .ok_or_else(|| {
+            EsError::new(
+                404,
+                "search_context_missing_exception",
+                format!("No search context found for id [{id}]"),
+            )
+        })?;
     let v: J = serde_json::from_slice(&unhex(raw))
         .map_err(|_| EsError::new(400, "illegal_argument_exception", "invalid point in time id"))?;
-    Ok(decode_rs(&v))
+    Ok(match v.get("filter") {
+        Some(f) => (decode_rs(&v["shards"]), Some(f.clone())),
+        None => (decode_rs(&v), None),
+    })
 }
 
 /// Open a context on a single copy of each shard.
@@ -3892,7 +4055,7 @@ fn cat_indices(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response
             headers: vec![],
             body: vec![],
         };
-        let docs = count(n, &creq, &i.name)
+        let docs = crate::scope::with_names([i.name.clone()], || count(n, &creq, &i.name))
             .ok()
             .and_then(|r| serde_json::from_slice::<J>(&r.body).ok())
             .and_then(|v| v["count"].as_u64())
@@ -3962,6 +4125,7 @@ fn count(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
         .unwrap_or(json!({"match_all": {}}));
     let mut body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
     crate::rewrite::rewrite(&n.server, &mut body, Some(idx))?;
+    n.server.cat().apply_alias_filters(idx, &mut body);
     let sreq = SearchReq::parse(&body, &[])?;
     let shards = n.rshards(idx, req)?;
     let k = shards.len();
@@ -3990,7 +4154,11 @@ fn open_pit(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
     let ms = util::parse_keep_alive(ka)?.as_millis() as u64;
     let shards = pin(n, n.rshards(idx, req)?, ms)?;
     let k = shards.len();
-    let id = format!("cdbP{}", hex(encode_rs(&shards).to_string().as_bytes()));
+    let context = match n.server.cat().alias_filter(idx) {
+        Some(f) => json!({"shards": encode_rs(&shards), "filter": f}),
+        None => encode_rs(&shards),
+    };
+    let id = crate::scope::seal(format!("cdbP{}", hex(context.to_string().as_bytes())));
     ok(json!({"id": id, "_shards": {"total": k, "successful": k, "skipped": 0, "failed": 0}}))
 }
 
@@ -4021,7 +4189,7 @@ fn close_pit(n: &Node, req: &Request) -> EsResult<Response> {
             "Validation Failed: 1: no pit ids specified;",
         )
     })?;
-    let shards = decode_ctx_id(id)?;
+    let (shards, _) = decode_pit(id)?;
     let freed = close_ctxs(n, &shards);
     let ok_ = freed > 0;
     Ok(Response::json(
@@ -4036,25 +4204,35 @@ fn encode_cursor(last: Option<&Cand>) -> J {
         .map_or(J::Null, |b| J::String(hex(&b)))
 }
 
+/// The error of Elasticsearch for a scroll id that is not one of a cluster (`cdbS`, sealed) and that it could
+/// not read either; one of a cluster that does not open (another caller's, made up) stays unknown: 404.
+fn unreadable_scroll(id: &str) -> Option<EsError> {
+    if id.starts_with("cdbS") {
+        return None;
+    }
+    crate::api::scroll_id_unreadable(id)
+}
+
 fn decode_scroll(id: &str) -> EsResult<J> {
-    let raw = id.strip_prefix("cdbS").ok_or_else(|| {
-        EsError::new(
-            404,
-            "search_context_missing_exception",
-            format!("No search context found for id [{id}]"),
-        )
-    })?;
+    let raw = crate::scope::unseal(id)
+        .and_then(|i| i.strip_prefix("cdbS"))
+        .ok_or_else(|| {
+            EsError::new(
+                404,
+                "search_context_missing_exception",
+                format!("No search context found for id [{id}]"),
+            )
+        })?;
     serde_json::from_slice(&unhex(raw))
         .map_err(|_| EsError::new(400, "illegal_argument_exception", "invalid scroll id"))
 }
 
 fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> {
     let t0 = Instant::now();
-    let b = body(req);
-    let raw = b
-        .get("scroll_id")
-        .and_then(|x| x.as_str())
-        .map(String::from)
+    let (body_ids, _) = crate::api::scroll_body(req, false)?;
+    let raw = body_ids
+        .into_iter()
+        .next()
         .or(path_id.map(String::from))
         .or(req.param("scroll_id").map(String::from))
         .ok_or_else(|| {
@@ -4064,7 +4242,7 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
                 "Validation Failed: 1: scrollId is missing;",
             )
         })?;
-    let st = decode_scroll(&raw)?;
+    let st = decode_scroll(&raw).map_err(|e| unreadable_scroll(&raw).unwrap_or(e))?;
     let shards = decode_rs(&st["ctx"]);
     let mut body = st["body"].clone();
     let params: Vec<(String, String)> = serde_json::from_value(st["params"].clone()).unwrap_or_default();
@@ -4105,19 +4283,19 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
     if let Some(last) = page.last() {
         next["cursor"] = encode_cursor(Some(last));
     }
-    out["_scroll_id"] = J::String(format!("cdbS{}", hex(next.to_string().as_bytes())));
+    out["_scroll_id"] = J::String(crate::scope::seal(format!("cdbS{}", hex(next.to_string().as_bytes()))));
     ok(crate::api::with_took_first(out, t0))
 }
 
 fn clear_scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> {
-    let b = body(req);
-    let ids: Vec<String> = match b.get("scroll_id") {
-        Some(J::String(s)) => vec![s.clone()],
-        Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-        _ => path_id
-            .map(|s| s.split(',').map(String::from).collect())
-            .unwrap_or_default(),
-    };
+    let ids = crate::api::clear_scroll_ids(req, path_id)?;
+    for id in &ids {
+        if id != "_all" && decode_scroll(id).is_err() {
+            if let Some(e) = unreadable_scroll(id) {
+                return Err(e);
+            }
+        }
+    }
     let mut freed = 0;
     for id in &ids {
         if let Ok(st) = decode_scroll(id) {
@@ -4165,6 +4343,8 @@ mod tests {
                 replicas: 1,
                 routing: vec![Routing::default()],
                 routed: true,
+                analysis_version: crate::analysis::VERSION,
+                analysis_files: Default::default(),
             },
         );
         s
@@ -4177,6 +4357,36 @@ mod tests {
                 &json!({"op": "set_routing", "name": name, "uuid": uuid, "shard": sh, "routing": r, "expect": old}),
             );
         }
+    }
+
+    #[test]
+    fn analysis_files_travel_with_the_index_and_are_not_shown() {
+        let mut s = state_with_shard();
+        let (name, uuid) = s
+            .indices
+            .iter()
+            .map(|(n, i)| (n.clone(), i.uuid.clone()))
+            .next()
+            .unwrap();
+        let files = crate::analysis_files::Files::of(&[("syn.txt", "a, b\n")]);
+        let op = |uuid: &str| json!({"op": "analysis_files", "name": name, "uuid": uuid, "files": files});
+        // (an index made again under the same name has files of its own)
+        apply_cmd(&mut s, &op("another"));
+        assert!(s.indices[&name].analysis_files.is_empty());
+        apply_cmd(&mut s, &op(&uuid));
+        let stored: CState = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert!(stored.indices[&name].analysis_files == files);
+        let settings = settings_for(&stored.indices[&name]).unwrap();
+        assert_eq!(settings.analysis_files.get("syn.txt"), Some("a, b\n"));
+        assert_eq!(settings.analysis_version, crate::analysis::VERSION);
+        assert!(shown_state(&s)["indices"][&name].get("analysis_files").is_none());
+        // the state of an earlier version has neither
+        let mut old = serde_json::to_value(&s).unwrap();
+        let im = old["indices"][&name].as_object_mut().unwrap();
+        im.remove("analysis_files");
+        im.remove("analysis_version");
+        let old: CState = serde_json::from_value(old).unwrap();
+        assert_eq!(old.indices[&name].analysis_version, 0);
     }
 
     #[test]

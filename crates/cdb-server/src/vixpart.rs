@@ -47,15 +47,12 @@ use roaring::RoaringBitmap;
 use serde_json::Value as J;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 /// The value indexes a segment has opened, by column (`None`: the segment has no index of that column).
 pub type VixCache = Mutex<HashMap<u32, Option<Arc<ValueIndex>>>>;
-
-/// Entries a sorter keeps in memory before it spills a sorted run (16 bytes each, twice for the radix sort:
-/// 32 MB; columns are built in parallel, one sorter per column in flight).
-static SPILL_ENTRIES: AtomicUsize = AtomicUsize::new((16 << 20) / 16);
 
 /// Rows of one key gathered in a vector before they move to a bitmap (non-monotone merges).
 const GROUP_VEC: usize = 1 << 16;
@@ -127,7 +124,10 @@ static DISABLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// loads with and without it.
 #[cfg(test)]
 pub(crate) fn disable_for(prefix: &str) {
-    DISABLED.lock().unwrap_or_else(|e| e.into_inner()).push(prefix.to_string());
+    DISABLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(prefix.to_string());
 }
 
 #[cfg(test)]
@@ -169,7 +169,7 @@ impl Drop for Timed {
 // ---------------------------------------------------------------------------------------------------------------
 // Sorter with spill
 
-/// Sorts (key, row) pairs for a writer in bounded memory: up to `SPILL_ENTRIES` pairs in memory (and as many in
+/// Sorts (key, row) pairs for a writer in bounded memory: up to `memgov::Sizes::sort_entries` pairs (1M, less with little memory) in memory (and as many in
 /// the radix sort's second buffer), sorted runs of 12-byte records in temporary files `{path}.r{i}.tmp` beyond
 /// that, merged at the end.
 pub(crate) struct Sorter<'a> {
@@ -245,7 +245,7 @@ impl<'a> Sorter<'a> {
             path: path.to_string(),
             buf: Vec::new(),
             tmp: Vec::new(),
-            cap: SPILL_ENTRIES.load(Ordering::Relaxed).max(1),
+            cap: crate::memgov::sizes().sort_entries,
             runs: Vec::new(),
             rows_sorted: true,
             last_row: 0,
@@ -463,13 +463,7 @@ fn pairs_from_col(col: &Col, mv: Option<&MultiCol>, kind: VxKind, s: &mut Sorter
 }
 
 /// Writes the value index of a column of an existing segment (or table) from its column to `path`.
-fn derive(
-    storage: &Arc<dyn Storage>,
-    path: &str,
-    col: &Col,
-    mv: Option<&MultiCol>,
-    kind: VxKind,
-) -> EsResult<()> {
+fn derive(storage: &Arc<dyn Storage>, path: &str, col: &Col, mv: Option<&MultiCol>, kind: VxKind) -> EsResult<()> {
     let mut s = Sorter::new(storage, path);
     pairs_from_col(col, mv, kind, &mut s)?;
     let mut w = VxWriter::new(storage, path, kind)?;
@@ -847,7 +841,7 @@ impl SegPart for VixPart {
         #[cfg(test)]
         let _t = Timed::new();
         // the columns in parallel on the global pool (the flush holds the shard lock: bulk requests wait for
-        // it); each sorter holds at most `SPILL_ENTRIES` pairs and spills beyond
+        // it); each sorter holds a bounded number of pairs and spills beyond
         use rayon::prelude::*;
         columns(cx.defs, cx.reader)
             .par_iter()
@@ -864,9 +858,18 @@ impl SegPart for VixPart {
         // the columns in parallel; the row map is built once, before
         use rayon::prelude::*;
         cx.row_map();
-        columns(cx.defs, cx.reader)
-            .par_iter()
-            .try_for_each(|&(col, kind)| merge_col(cx, col, kind))?;
+        // (with little memory a few at a time: each holds a number per value of the sources' dictionaries)
+        let cols = columns(cx.defs, cx.reader);
+        let full = crate::memgov::Sizes::is_full();
+        let at_once = if full {
+            cols.len()
+        } else {
+            crate::memgov::sizes().merge_cols
+        };
+        for wave in cols.chunks(at_once.max(1)) {
+            crate::memgov::settle();
+            wave.par_iter().try_for_each(|&(col, kind)| merge_col(cx, col, kind))?;
+        }
         Ok(PartOut::default())
     }
 
@@ -901,7 +904,11 @@ impl SegPart for VixPart {
             if !file.starts_with(&lead) {
                 continue;
             }
-            let p = if f.contains('/') { f.clone() } else { format!("{dir}/{f}") };
+            let p = if f.contains('/') {
+                f.clone()
+            } else {
+                format!("{dir}/{f}")
+            };
             let _ = seg.storage().delete(&p);
         }
     }
@@ -1010,8 +1017,17 @@ mod tests {
         put(&mut m, r, "hf", &mut |r| json!(r.below(100) as f64 / 8.0));
         put(&mut m, r, "sf", &mut |r| json!(r.below(10000) as f64 / 1000.0));
         put(&mut m, r, "ul", &mut |r| json!(r.next() >> 2));
-        put(&mut m, r, "dt", &mut |r| json!(1_600_000_000_000i64 + r.below(1 << 30) as i64));
-        put(&mut m, r, "dn", &mut |r| json!(format!("2021-0{}-1{}T00:00:00.{:09}Z", 1 + r.below(9), r.below(10), r.below(1_000_000_000))));
+        put(&mut m, r, "dt", &mut |r| {
+            json!(1_600_000_000_000i64 + r.below(1 << 30) as i64)
+        });
+        put(&mut m, r, "dn", &mut |r| {
+            json!(format!(
+                "2021-0{}-1{}T00:00:00.{:09}Z",
+                1 + r.below(9),
+                r.below(10),
+                r.below(1_000_000_000)
+            ))
+        });
         put(&mut m, r, "b", &mut |r| json!(r.pct(50)));
         put(&mut m, r, "k", &mut |r| json!(format!("k{}", r.below(40))));
         put(&mut m, r, "ip", &mut |r| {
@@ -1021,7 +1037,9 @@ mod tests {
                 json!(format!("10.0.{}.{}", r.below(4), r.below(20)))
             }
         });
-        put(&mut m, r, "v", &mut |r| json!(format!("{}.{}.{}", r.below(3), r.below(12), r.below(5))));
+        put(&mut m, r, "v", &mut |r| {
+            json!(format!("{}.{}.{}", r.below(3), r.below(12), r.below(5)))
+        });
         put(&mut m, r, "ir", &mut |r| {
             let a = r.below(100) as i64;
             json!({"gte": a, "lte": a + r.below(50) as i64})
@@ -1037,7 +1055,12 @@ mod tests {
         });
         put(&mut m, r, "noidx", &mut |r| json!(r.below(10)));
         put(&mut m, r, "none", &mut |r| json!(r.below(10)));
-        put(&mut m, r, "g", &mut |r| json!({"lat": r.below(80) as f64, "lon": r.below(170) as f64}));
+        put(
+            &mut m,
+            r,
+            "g",
+            &mut |r| json!({"lat": r.below(80) as f64, "lon": r.below(170) as f64}),
+        );
         m.insert("t".into(), json!(format!("doc {i}")));
         if !r.pct(30) {
             let n = r.below(4);
@@ -1075,16 +1098,10 @@ mod tests {
         if let Some(m) = seg.multi.get(&col) {
             for (row, rg) in m.iter() {
                 match m.vals() {
-                    MvVals::I(p) => out.extend(p.slice(rg).map(|x| {
-                        (
-                            if kind == VxKind::F64 {
-                                f64_key(x as f64)
-                            } else {
-                                x
-                            },
-                            row,
-                        )
-                    })),
+                    MvVals::I(p) => out.extend(
+                        p.slice(rg)
+                            .map(|x| (if kind == VxKind::F64 { f64_key(x as f64) } else { x }, row)),
+                    ),
                     MvVals::F(p) => out.extend(p.slice(rg).map(|x| (f64_key(x), row))),
                     MvVals::K(p) => out.extend(p.slice(rg).map(|x| (x as i64, row))),
                 }
@@ -1256,8 +1273,7 @@ mod tests {
             drop(segs);
             drop(index);
             // restart: the segments are opened from storage
-            let mut last = String::new();
-            s.save_catalog(&mut last).expect("save");
+            s.save_catalog().expect("save");
             let s2 = server(storage.clone());
             s2.load_catalog().expect("load");
             // (the first server's handles go: the merged-away files are deleted with the last handle)
@@ -1331,7 +1347,11 @@ mod tests {
             let v = ValueIndex::open(&storage, &path).expect("open");
             assert_eq!(all_entries(&v), want, "{cap}");
             let files = storage.list("d").expect("list");
-            assert_eq!(files.iter().filter(|f| f.contains(&format!("vx{cap}"))).count(), 1, "{files:?}");
+            assert_eq!(
+                files.iter().filter(|f| f.contains(&format!("vx{cap}"))).count(),
+                1,
+                "{files:?}"
+            );
         }
     }
 
@@ -1403,7 +1423,11 @@ mod tests {
             let dir = format!("{}/0", index.uuid);
             let (mut vx, mut all) = (0u64, 0u64);
             for f in storage.list(&dir).expect("list") {
-                let p = if f.contains('/') { f.clone() } else { format!("{dir}/{f}") };
+                let p = if f.contains('/') {
+                    f.clone()
+                } else {
+                    format!("{dir}/{f}")
+                };
                 let sz = storage.size(&p).unwrap_or(0);
                 all += sz;
                 if f.contains(".vx") {
@@ -1434,5 +1458,4 @@ mod tests {
             drop(s);
         }
     }
-
 }

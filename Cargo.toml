@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -37,6 +37,14 @@ debug = 1
 # its best split.
 codegen-units = 1
 lto = "fat"
+
+# Development builds at nearly the speed of a release: no link-time optimization, several codegen units, and
+# incremental. Not for measurements.
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
 
 [profile.bench]
 inherits = "release"

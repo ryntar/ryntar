@@ -42,13 +42,15 @@ pub(super) fn mark_many(defs: &mut [AggDef], many: bool) {
                 &d.kind,
                 Kind::Filter(_)
                     | Kind::Missing { .. }
-                    | Kind::Global
+                    | Kind::Global(_)
                     | Kind::Nested { .. }
                     | Kind::ReverseNested { .. }
-            ) && !matches!(&d.kind, Kind::X(x) if matches!(**x, XDef::Sampler { .. }));
+            ) && !matches!(&d.kind, Kind::X(x) if matches!(**x, XDef::Sampler { .. } | XDef::Random(_)));
         if let Kind::X(x) = &mut d.kind {
-            if let Some(XDef::AutoDate(def)) = Arc::get_mut(x) {
-                def.many = many;
+            match Arc::get_mut(x) {
+                Some(XDef::AutoDate(def)) => def.many = many,
+                Some(XDef::Vwh(def)) => def.many = many,
+                _ => {}
             }
         }
         mark_many(&mut d.subs, below);
@@ -85,11 +87,30 @@ fn zero_deltas(defs: &[AggDef], states: &mut [St]) {
                     }
                 }
                 XSt::Auto(auto) => auto.buckets_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
+                XSt::Vwh(v) => v.buckets_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
+                XSt::Random(b) => zero_deltas(&d.subs, &mut b.subs),
                 XSt::TopM { .. } | XSt::Stats(_) => {}
             },
             _ => {}
         }
     }
+}
+
+/// What Elasticsearch refuses when it builds the aggregations of a request on a shard, documents or not, for
+/// the aggregations of this module that check there (`parent`: below another aggregation).
+pub(super) fn check_shard(defs: &[AggDef], ctx: &ShardCtx<'_>, parent: bool) -> EsResult<()> {
+    for d in defs {
+        if let Kind::X(x) = &d.kind {
+            match &**x {
+                XDef::Random(_) => rsampler::check(d, parent)?,
+                XDef::Vwh(def) => def.check(ctx)?,
+                XDef::Stats(def) => xstats::check_scripted(def, &d.name)?,
+                _ => {}
+            }
+        }
+        check_shard(&d.subs, ctx, true)?;
+    }
+    Ok(())
 }
 
 /// Called before a segment is collected, when the request has an aggregation that remembers documents.
@@ -127,6 +148,10 @@ pub enum XDef {
     GeoGrid(geoagg::GridDef),
     /// `string_stats`, `matrix_stats`, `rate`
     Stats(xstats::SDef),
+    /// `variable_width_histogram`
+    Vwh(vwh::VwhDef),
+    /// `random_sampler`
+    Random(rsampler::RsDef),
 }
 
 /// `significant_terms`: the terms that are more frequent in the documents of the bucket than in the
@@ -169,6 +194,16 @@ enum Hint {
 }
 
 impl XDef {
+    /// See [`suborder::Buckets`].
+    pub(super) fn bucket_order(&self) -> suborder::Buckets {
+        use suborder::Buckets;
+        match self {
+            XDef::RareTerms { .. } => Buckets::Terms,
+            XDef::GeoGrid(_) | XDef::AutoDate(_) | XDef::Vwh(_) | XDef::SigTerms(_) => Buckets::Keyed,
+            _ => Buckets::Fixed,
+        }
+    }
+
     /// The fields whose types the rendering needs.
     pub(super) fn fields(&self) -> Vec<&str> {
         match self {
@@ -186,6 +221,8 @@ impl XDef {
             XDef::GeoDistance(def) => vec![&def.field],
             XDef::GeoGrid(def) => vec![&def.field],
             XDef::Stats(def) => def.fields(),
+            XDef::Vwh(def) => vec![&def.field],
+            XDef::Random(_) => Vec::new(),
         }
     }
 
@@ -197,7 +234,7 @@ impl XDef {
         }
     }
 
-    fn type_name(&self) -> &'static str {
+    pub(super) fn type_name(&self) -> &'static str {
         match self {
             XDef::RareTerms { .. } => "rare_terms",
             XDef::TopMetrics { .. } => "top_metrics",
@@ -210,6 +247,8 @@ impl XDef {
             XDef::GeoGrid(def) if def.hex => "geohex_grid",
             XDef::GeoGrid(_) => "geohash_grid",
             XDef::Stats(def) => def.type_name(),
+            XDef::Vwh(_) => "variable_width_histogram",
+            XDef::Random(_) => "random_sampler",
         }
     }
 }
@@ -276,6 +315,10 @@ pub enum XSt {
     Auto(autodate::AutoSt),
     /// `string_stats`, `matrix_stats`, `rate`
     Stats(xstats::SSt),
+    /// `variable_width_histogram`
+    Vwh(vwh::VwhSt),
+    /// `random_sampler`: its bucket
+    Random(Bucket),
 }
 
 /// The state of a `significant_terms`.
@@ -293,6 +336,13 @@ pub struct SigSt {
     /// frequencies, and the number of terms the first shard sent
     merged: Vec<(TKey, Bucket, u64)>,
     first_len: usize,
+}
+
+impl SigSt {
+    /// The buckets after the reduce.
+    pub(super) fn buckets_mut(&mut self) -> impl Iterator<Item = &mut Bucket> {
+        self.merged.iter_mut().map(|(_, b, _)| b)
+    }
 }
 
 /// The terms a shard found significant, the best first.
@@ -329,6 +379,8 @@ pub(super) fn new_state(x: &XDef, d: &AggDef) -> XSt {
         ),
         XDef::GeoGrid(_) => XSt::Buckets(BMap::default()),
         XDef::Stats(def) => XSt::Stats(xstats::new_state(def)),
+        XDef::Vwh(_) => XSt::Vwh(vwh::VwhSt::default()),
+        XDef::Random(_) => XSt::Random(new_bucket(d)),
     }
 }
 
@@ -342,7 +394,7 @@ fn new_bucket(d: &AggDef) -> Bucket {
 /// Whether some aggregation of the tree collects its sub-aggregations in [`replay_all`].
 fn any_deferred(defs: &[AggDef]) -> bool {
     defs.iter().any(|d| {
-        matches!(&d.kind, Kind::X(x) if matches!(**x, XDef::Sampler { .. } | XDef::SigTerms(_) | XDef::AutoDate(_)))
+        matches!(&d.kind, Kind::X(x) if matches!(**x, XDef::Sampler { .. } | XDef::SigTerms(_) | XDef::AutoDate(_) | XDef::Vwh(_)))
             || any_deferred(&d.subs)
     })
 }
@@ -524,6 +576,8 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
             }
         }
         "auto_date_histogram" => XDef::AutoDate(autodate::AutoDef::parse(name, v)?),
+        "variable_width_histogram" => XDef::Vwh(vwh::VwhDef::parse(name, v)?),
+        "random_sampler" => XDef::Random(rsampler::RsDef::parse(v)?),
         "geo_distance" => XDef::GeoDistance(geoagg::DistDef::parse(name, v)?),
         "geohash_grid" | "geotile_grid" | "geohex_grid" => XDef::GeoGrid(geoagg::GridDef::parse(kind, name, v)?),
         "significant_terms" => {
@@ -653,14 +707,15 @@ pub struct XPrep {
     cols: Vec<Option<(Arc<Dv>, Option<Arc<crate::index::MultiCol>>)>>,
     /// per field of `cols`: mapped as a boolean
     bools: Vec<bool>,
+    /// `variable_width_histogram`: the value of the documents without one
+    missing_f64: Option<f64>,
+    /// `random_sampler`: the rows of the sample (`None`: every row) and whether the sub-aggregations collect
+    /// nothing here (the sampler counts nothing then)
+    sample: Option<RoaringBitmap>,
+    noop: bool,
 }
 
-pub(super) fn fielddata_error(f: &FieldDef, ctx: &ShardCtx<'_>) -> EsError {
-    EsError::illegal(format!(
-        "Fielddata is disabled on [{}] in [{}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
-        f.path, ctx.index.name, f.path
-    ))
-}
+pub(super) use crate::fielddata::disabled as fielddata_error;
 
 pub(super) fn unsupported_field(f: &FieldDef, agg: &str) -> EsError {
     EsError::illegal(format!(
@@ -670,14 +725,27 @@ pub(super) fn unsupported_field(f: &FieldDef, agg: &str) -> EsError {
     ))
 }
 
+/// The values of a field in a segment: its column, or the terms of a text field with `fielddata`.
+fn column_of(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> EsResult<Column> {
+    if crate::fielddata::enabled(f) {
+        let (dv, multi) = crate::fielddata::column(ctx, st, f)?;
+        return Ok((dv, Some(multi)));
+    }
+    Ok((st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned()))
+}
+
+type Column = (Arc<Dv>, Option<Arc<crate::index::MultiCol>>);
+
 /// Whether the values of a field are terms or whole numbers a bucket can be keyed by.
-fn term_like(ty: &FType) -> bool {
-    !ty.is_float()
-        && !ty.is_text()
-        && !matches!(
-            ty,
-            FType::GeoPoint | FType::GeoShape | FType::Range(_) | FType::DenseVector(_)
-        )
+fn term_like(f: &FieldDef) -> bool {
+    let ty = &f.ty;
+    crate::fielddata::enabled(f)
+        || !ty.is_float()
+            && !ty.is_text()
+            && !matches!(
+                ty,
+                FType::GeoPoint | FType::GeoShape | FType::Range(_) | FType::DenseVector(_)
+            )
 }
 
 /// The key the documents without a value count as, of the type the column holds.
@@ -720,10 +788,12 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         missing_instant: None,
         cols: Vec::new(),
         bools: Vec::new(),
+        missing_f64: None,
+        sample: None,
+        noop: false,
     };
     let column = |p: &mut XPrep, f: &FieldDef| -> EsResult<()> {
-        p.dv = Some(st.seg.dv(f.col)?);
-        p.multi = st.seg.multi.get(&f.col).cloned();
+        (p.dv, p.multi) = column_of(ctx, st, f).map(|(dv, multi)| (Some(dv), multi))?;
         p.ip = matches!(f.ty, FType::Ip);
         Ok(())
     };
@@ -733,7 +803,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         } => {
             let f = ctx.mapping.get(field);
             if let Some(f) = f {
-                if f.ty.is_text() {
+                if f.ty.is_text() && !crate::fielddata::enabled(f) {
                     return Err(fielddata_error(f, ctx));
                 }
                 if f.ty.is_float() {
@@ -741,7 +811,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                         "RareTerms aggregation does not support floating point fields.",
                     ));
                 }
-                if !term_like(&f.ty) {
+                if !term_like(f) {
                     return Err(unsupported_field(f, x.type_name()));
                 }
                 column(&mut p, f)?;
@@ -765,6 +835,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                     return Err(EsError::illegal("sorting by _doc is not supported"))
                 }
                 SortField::Field(name) => match ctx.mapping.get(name) {
+                    None if sort[0].unmapped.is_some() => {}
                     None => {
                         return Err(EsError::new(
                             400,
@@ -863,10 +934,26 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                 p.missing_instant = def.missing_value(Some(&f.ty))?;
             }
         }
+        XDef::Vwh(def) => {
+            def.check(ctx)?;
+            p.missing_f64 = def.missing_value()?;
+            p.unmapped = true;
+            if let Some(f) = ctx.mapping.get(&def.field) {
+                p.unmapped = false;
+                column(&mut p, f)?;
+            }
+        }
+        XDef::Random(def) => {
+            p.noop = rsampler::subs_no_op(&d.subs, ctx);
+            if def.sampled().is_some() {
+                let hash = def.shard_seed.unwrap_or_else(|| rsampler::shard_random_seed(ctx));
+                p.sample = Some(def.sample(hash, st.seg.rows));
+            }
+        }
         XDef::SigTerms(def) => {
             p.unmapped = true;
             if let Some(f) = ctx.mapping.get(&def.field) {
-                if f.ty.is_text() {
+                if f.ty.is_text() && !crate::fielddata::enabled(f) {
                     return Err(fielddata_error(f, ctx));
                 }
                 if f.ty.is_float() {
@@ -875,7 +962,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                         d.name
                     )));
                 }
-                if !term_like(&f.ty) {
+                if !term_like(f) {
                     return Err(unsupported_field(f, x.type_name()));
                 }
                 p.unmapped = false;
@@ -887,10 +974,10 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
             if let Some(Diverse { field, hint, .. }) = diverse {
                 p.unmapped = true;
                 if let Some(f) = ctx.mapping.get(field) {
-                    if f.ty.is_text() {
+                    if f.ty.is_text() && !crate::fielddata::enabled(f) {
                         return Err(fielddata_error(f, ctx));
                     }
-                    if !(term_like(&f.ty) || f.ty.is_float()) || matches!(f.ty, FType::Ip) {
+                    if !(term_like(f) || f.ty.is_float()) || matches!(f.ty, FType::Ip) {
                         return Err(unsupported_field(f, x.type_name()));
                     }
                     p.unmapped = false;
@@ -900,7 +987,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                     if let (Some(Dv::K { .. }), Hint::Ordinals) = (p.dv.as_deref(), hint) {
                         let mut least: Option<Arc<str>> = None;
                         for s in &ctx.snap.segs {
-                            if let Dv::K { dict, .. } = &*s.seg.dv(f.col)? {
+                            if let Dv::K { dict, .. } = &*column_of(ctx, s, f)?.0 {
                                 if let Some(m) = dict.iter().min() {
                                     if least.as_ref().is_none_or(|l| m < l) {
                                         least = Some(m.clone());
@@ -923,6 +1010,7 @@ fn sig_filter(def: &SigDef, f: &FieldDef, agg: &str) -> EsResult<Option<Arc<Term
     Ok(match (&def.filter, &f.ty) {
         (None, _) => None,
         (Some(flt), FType::Keyword { .. }) => Some(flt.clone()),
+        (Some(flt), t) if t.is_text() => Some(flt.clone()),
         (Some(flt), FType::Ip) => Some(Arc::new(flt.for_ip(agg)?)),
         (Some(flt), FType::Version) => Some(Arc::new(flt.for_version(agg)?)),
         (Some(flt), _) => {
@@ -1129,6 +1217,30 @@ pub(super) fn collect(
                 auto.collect(def, &values, None, doc);
             }
         }
+        (XDef::Vwh(def), XSt::Vwh(v)) => {
+            let values = match xp.dv.as_deref() {
+                Some(dv) => vwh::row_values(dv, xp.multi.as_deref(), row),
+                None => Vec::new(),
+            };
+            let doc = (!d.subs.is_empty()).then_some((xp.seg, row, score));
+            if values.is_empty() {
+                if let Some(m) = xp.missing_f64 {
+                    v.collect(def, m, doc);
+                }
+            }
+            for val in values {
+                v.collect(def, val, doc);
+            }
+        }
+        (XDef::Random(_), XSt::Random(b)) => {
+            if xp.noop || xp.sample.as_ref().is_some_and(|s| !s.contains(row)) {
+                return Ok(());
+            }
+            b.count += 1;
+            for (i, sd) in d.subs.iter().enumerate() {
+                collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
+            }
+        }
         (XDef::SigTerms(_), XSt::Sig(sig)) => {
             if xp.unmapped {
                 return Ok(());
@@ -1279,9 +1391,7 @@ fn metric_values(xp: &XPrep, row: u32) -> Vec<TmVal> {
                         Some((m, range)) => {
                             let n = range.len() as f64 + 1.0;
                             let total: i64 = match m.vals() {
-                                MvVals::I(v) => {
-                                    first.wrapping_add(v.slice(range).fold(0i64, |a, b| a.wrapping_add(b)))
-                                }
+                                MvVals::I(v) => first.wrapping_add(v.slice(range).fold(0i64, |a, b| a.wrapping_add(b))),
                                 MvVals::F(v) => first + v.slice(range).sum::<f64>() as i64,
                                 MvVals::K(_) => first,
                             };
@@ -1426,6 +1536,16 @@ impl Targets for OneBucket<'_> {
     }
 }
 
+/// The `i`-th document goes into the bucket at the `i`-th position.
+struct ByOrd<'a>(&'a [u32], &'a mut [vwh::VBucket]);
+
+impl Targets for ByOrd<'_> {
+    fn bucket(&mut self, i: usize) -> Option<&mut Bucket> {
+        let at = *self.0.get(i)? as usize;
+        self.1.get_mut(at).map(|b| b.bucket_mut())
+    }
+}
+
 /// The `i`-th document goes into the bucket of the `i`-th key.
 struct ByKey<'a>(&'a [i64], &'a mut BTreeMap<i64, Bucket>);
 
@@ -1537,6 +1657,15 @@ pub(super) fn replay_all<'d>(
                         auto.set_part(buckets);
                     }
                 }
+                if let (Kind::X(def), XSt::Vwh(v)) = (&d.kind, &mut **x) {
+                    if let XDef::Vwh(def) = &**def {
+                        // the clusters of the shard are final: the documents go into their buckets
+                        let (mut buckets, ords) = v.finish(d, def);
+                        let docs = std::mem::take(&mut v.docs);
+                        replay(d, &docs, ctx, &w.hops, &mut ByOrd(&ords, &mut buckets))?;
+                        v.set_part(buckets);
+                    }
+                }
                 if let (Kind::X(def), XSt::Sig(sig)) = (&d.kind, &mut **x) {
                     if let XDef::SigTerms(def) = &**def {
                         sig_shard(d, def, sig, ctx, w)?;
@@ -1575,7 +1704,13 @@ pub(super) fn replay_all<'d>(
                             replay_all(&d.subs, &mut b.subs, ctx, w)?;
                         }
                     }
-                    XSt::Sampler { bucket, .. } => replay_all(&d.subs, &mut bucket.subs, ctx, w)?,
+                    XSt::Vwh(v) => {
+                        w.many = true;
+                        for b in v.buckets_mut() {
+                            replay_all(&d.subs, &mut b.subs, ctx, w)?;
+                        }
+                    }
+                    XSt::Sampler { bucket, .. } | XSt::Random(bucket) => replay_all(&d.subs, &mut bucket.subs, ctx, w)?,
                     XSt::TopM { .. } | XSt::Stats(_) => {}
                 }
             }
@@ -1634,13 +1769,12 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
         let Some(f) = field else { continue };
         match &f.nested {
             None => {
-                let dv = st.seg.dv(f.col)?;
+                let (dv, multi) = column_of(ctx, st, f)?;
                 if let (0, Dv::K { dict, .. }) = (def.min_doc_count, &*dv) {
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
                 }
-                let multi = st.seg.multi.get(&f.col);
                 for row in &counted {
-                    let mut keys = row_terms(&dv, multi.map(|m| &**m), row);
+                    let mut keys = row_terms(&dv, multi.as_deref(), row);
                     keys.dedup();
                     for k in keys {
                         *bg.freq.entry(k).or_default() += 1;
@@ -1651,15 +1785,14 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
                 let Some(level) = crate::nested::agg_down(ctx, st, path)? else {
                     continue;
                 };
-                let dv = level.st.seg.dv(f.col)?;
+                let (dv, multi) = column_of(ctx, &level.st, f)?;
                 if let (0, Dv::K { dict, .. }) = (def.min_doc_count, &*dv) {
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
                 }
-                let multi = level.st.seg.multi.get(&f.col);
                 for row in &counted {
                     let mut keys = Vec::new();
                     for object in crate::nested::children(&level.join, row) {
-                        keys.extend(row_terms(&dv, multi.map(|m| &**m), object as u32));
+                        keys.extend(row_terms(&dv, multi.as_deref(), object as u32));
                     }
                     keys.sort();
                     keys.dedup();
@@ -1756,6 +1889,8 @@ pub(super) fn finish_shard(_d: &AggDef, x: &XDef, s: &mut XSt, _single: bool, wa
             }
         }
         (_, XSt::Auto(auto)) => auto.buckets_mut().for_each(|b| walk(&mut b.subs)),
+        (_, XSt::Vwh(v)) => v.buckets_mut().for_each(|b| walk(&mut b.subs)),
+        (_, XSt::Random(b)) => walk(&mut b.subs),
         (XDef::Stats(def), XSt::Stats(st)) => xstats::finish_shard(def, st),
         (XDef::TopMetrics { sort, .. }, XSt::TopM { rows, heap, .. }) => {
             // the array as Elasticsearch holds it, sorted stably
@@ -1784,6 +1919,8 @@ pub(super) fn merge(d: &AggDef, into: &mut XSt, from: XSt) {
         (XSt::Sampler { bucket: a, .. }, XSt::Sampler { bucket: b, .. }) => merge_bucket(&d.subs, a, b, false),
         (XSt::Sig(a), XSt::Sig(b)) => a.parts.extend(b.parts),
         (XSt::Auto(a), XSt::Auto(b)) => a.merge(b),
+        (XSt::Vwh(a), XSt::Vwh(b)) => a.merge(b),
+        (XSt::Random(a), XSt::Random(b)) => merge_bucket(&d.subs, a, b, false),
         (XSt::Stats(a), XSt::Stats(b)) => xstats::merge(a, b),
         (
             XSt::TopM { rows, parts, .. },
@@ -1923,6 +2060,12 @@ pub(super) fn finalize(d: &AggDef, s: &mut XSt) {
             let XDef::AutoDate(def) = &**x else { return };
             auto.reduce(d, def);
         }
+        XSt::Vwh(v) => {
+            let Kind::X(x) = &d.kind else { return };
+            let XDef::Vwh(def) = &**x else { return };
+            v.reduce(d, def);
+        }
+        XSt::Random(bucket) => finalize_subs(&d.subs, &mut bucket.subs),
         XSt::Stats(_) => {}
         XSt::TopM { rows, parts, .. } => {
             let Kind::X(x) = &d.kind else { return };
@@ -2028,7 +2171,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 let mut o = Map::new();
                 key_into(&mut o, &k, fty, format);
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(d, b.subs, cx, &mut o)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -2053,7 +2196,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                     o.insert("to".into(), json!(to));
                 }
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(d, b.subs, cx, &mut o)?;
                 if def.keyed {
                     keyed.insert(key, J::Object(o));
                 } else {
@@ -2076,7 +2219,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 let mut o = Map::new();
                 o.insert("key".into(), J::String(def.key(cell)));
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(d, b.subs, cx, &mut o)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -2086,6 +2229,9 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
             let fty = ty(&def.field);
             let format = date_format(d.format.as_deref(), fty);
             let zone = def.zone();
+            if auto.too_many {
+                return Err(crate::query::limits::too_many_buckets(cx.budget.max));
+            }
             let (buckets, interval) = auto.take(def);
             cx.budget.add(buckets.len())?;
             let mut out = Vec::with_capacity(buckets.len());
@@ -2103,11 +2249,42 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 }
                 o.insert("key".into(), json!(instant));
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(d, b.subs, cx, &mut o)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
             json!({"buckets": out, "interval": interval})
+        }
+        (XDef::Vwh(_), XSt::Vwh(v)) => {
+            let buckets = v.take();
+            cx.budget.add(buckets.len())?;
+            let format = d.format.as_deref().and_then(|f| crate::decfmt::DecFmt::parse(f).ok());
+            let mut out = Vec::with_capacity(buckets.len());
+            for b in buckets {
+                out.push(b.render(d, format.as_ref(), cx)?);
+            }
+            apply_pipelines(&d.subs, &mut out)?;
+            json!({ "buckets": out })
+        }
+        (XDef::Random(def), XSt::Random(mut bucket)) => {
+            let mut o = Map::new();
+            o.insert("seed".into(), json!(def.seed));
+            if let Some(s) = def.shard_seed {
+                o.insert("shard_seed".into(), json!(s));
+            }
+            o.insert("probability".into(), num_json(def.p));
+            o.insert("doc_count".into(), json!(bucket.count));
+            match def.sampled() {
+                Some(p) => {
+                    rsampler::scale_states(&d.subs, &mut bucket.subs, p);
+                    let mut subs = Map::new();
+                    render_subs(d, bucket.subs, cx, &mut subs)?;
+                    rsampler::scale_rendered(&d.subs, &mut subs, p);
+                    o.extend(subs);
+                }
+                None => render_subs(d, bucket.subs, cx, &mut o)?,
+            }
+            J::Object(o)
         }
         (XDef::SigTerms(def), XSt::Sig(sig)) => {
             let Some(fty) = ty(&def.field) else {
@@ -2159,7 +2336,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 o.insert("doc_count".into(), json!(b.count));
                 o.insert("score".into(), num_json(score));
                 o.insert("bg_count".into(), json!(freq));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(d, b.subs, cx, &mut o)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -2172,7 +2349,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
             if diverse.as_ref().is_some_and(|d| ty(&d.field).is_none()) {
                 return Ok(J::Object(o));
             }
-            render_subs(&d.subs, bucket.subs, cx, &mut o)?;
+            render_subs(d, bucket.subs, cx, &mut o)?;
             J::Object(o)
         }
         (XDef::TopMetrics { metrics, sort, .. }, XSt::TopM { rows, .. }) => {

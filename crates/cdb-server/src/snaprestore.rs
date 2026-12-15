@@ -1,0 +1,1556 @@
+//! Restore of snapshots (`_restore`), on a single node and in a cluster.
+//!
+//! Everything the description of the snapshot says is checked before the first byte is written: it is external
+//! data, possibly damaged or forged. The files are then copied under the uuid of a *new* index, with their size
+//! and CRC-32 compared, so nothing of a live index is ever touched, and the index becomes visible in one step
+//! after all of it is there:
+//! * single node: all restored indices and their aliases enter the catalog together, and the catalog is written
+//!   (one atomic rename) before the answer. Before the first file a note `restoring/<uuid>` is written; what a
+//!   restore that died left under such a uuid is removed at the next start ([`sweep_local`]);
+//! * cluster: an index enters the cluster state with its segments already in the object store. A note with a
+//!   heartbeat (`restoring/<id>.json`) lets any node remove what a dead one left ([`sweep_cluster`]).
+use crate::api::{body_json, ok, Server};
+use crate::cluster::{settings_for, IndexMeta, Node, Routing};
+use crate::error::{EsError, EsResult};
+use crate::http::{Request, Response};
+use crate::index::{AliasMeta, Index, SegFile};
+use crate::objstore::ObjectStore;
+use crate::snaprepo::{self as repo, blob_name, validate_seg_file, Claim, Store};
+use crate::snapshot::{
+    body_bool, body_indices, check_feature_states, closing, copiers, copy, identity, in_background, limiter, open,
+    param_bool, rate, valid_snapshot_name, warn, CopyFail, Pace, INVALID_FILENAME_CHARS, INVALID_FILENAME_TEXT,
+};
+use crate::util;
+use serde_json::{json, Map, Value as J};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Sections of the cluster-wide documents that `include_global_state` covers, besides the index templates and
+/// the persistent cluster settings.
+pub(crate) const GLOBAL_SECTIONS: [&str; 3] = ["pipelines", "ilm_policies", "scripts"];
+/// Directory of the notes about restores under way.
+const NOTES: &str = "restoring";
+/// Bounds for metadata read from a repository (it is external data and may be corrupt or forged).
+const MAX_SHARDS: u32 = 1024;
+const MAX_REPLICAS: u32 = 64;
+const MAX_SEGS_PER_SHARD: usize = 100_000;
+const MAX_FILES_PER_SEG: usize = 4096;
+
+fn restore_err(msg: impl Into<String>) -> EsError {
+    EsError::new(500, "snapshot_restore_exception", msg)
+}
+
+/// `index_uuid` and `index` of an error about one index.
+fn about(mut e: EsError, index: &str) -> EsError {
+    e.extra = vec![("index_uuid".into(), json!("_na_")), ("index".into(), json!(index))];
+    e
+}
+
+fn invalid_name(n: &str, why: &str) -> EsError {
+    let reason = format!("Invalid index name [{n}], {why}");
+    about(EsError::new(400, "invalid_index_name_exception", reason), n)
+}
+
+/// The rules of Elasticsearch for the name of a new index.
+fn check_name(n: &str) -> EsResult<()> {
+    let why = if n.is_empty() {
+        "must not be empty".into()
+    } else if n.contains(INVALID_FILENAME_CHARS) {
+        format!("must not contain the following characters {INVALID_FILENAME_TEXT}")
+    } else if n.contains('#') {
+        "must not contain '#'".into()
+    } else if n.contains(':') {
+        "must not contain ':'".into()
+    } else if n.starts_with(['_', '-', '+']) {
+        "must not start with '_', '-', or '+'".into()
+    } else if n.len() > 255 {
+        format!("index name is too long, ({} > 255)", n.len())
+    } else if n == "." || n == ".." {
+        "must not be '.' or '..'".into()
+    } else if n.to_lowercase() != n {
+        "must be lowercase".into()
+    } else {
+        // (whatever is left that this server refuses)
+        return crate::api::valid_index_name(n);
+    };
+    Err(invalid_name(n, &why))
+}
+
+// ------------------------------------------------------------------ the request
+
+/// What `java.util.regex.Pattern` says about the common mistakes in a pattern: the description, and the index it
+/// names (-1: none). `None`: no mistake of these.
+fn java_mistake(p: &[char]) -> Option<(String, isize)> {
+    /// From the backslash at `i` to the character after the escape.
+    fn escape(p: &[char], i: usize) -> Result<usize, (String, isize)> {
+        let at = i as isize + 1;
+        let Some(c) = p.get(i + 1) else {
+            return Err(("Unescaped trailing backslash".into(), at));
+        };
+        if "CEFIJKLMOTUYgijlmoqy".contains(*c) {
+            return Err(("Illegal/unsupported escape sequence".into(), at));
+        }
+        if "pPxN".contains(*c) && p.get(i + 2) == Some(&'{') {
+            let end = p[i..].iter().position(|c| *c == '}');
+            return Ok(end.map_or(p.len(), |n| i + n + 1));
+        }
+        Ok(i + 2)
+    }
+    /// From the bracket at `i` to the character after the class.
+    fn class(p: &[char], mut i: usize) -> Result<usize, (String, isize)> {
+        i += 1;
+        if p.get(i) == Some(&'^') {
+            i += 1;
+        }
+        let mut first = true;
+        while let Some(&c) = p.get(i) {
+            i = match c {
+                ']' if !first => return Ok(i + 1),
+                '[' => class(p, i)?,
+                '\\' => escape(p, i)?,
+                _ => match (p.get(i + 1), p.get(i + 2)) {
+                    (Some('-'), Some(&to)) if !"[]\\".contains(to) => {
+                        if to < c {
+                            return Err(("Illegal character range".into(), i as isize + 2));
+                        }
+                        i + 3
+                    }
+                    _ => i + 1,
+                },
+            };
+            first = false;
+        }
+        Err(("Unclosed character class".into(), p.len() as isize - 1))
+    }
+    fn scan(p: &[char]) -> Result<(), (String, isize)> {
+        let digits = |mut i: usize| {
+            let from = i;
+            while p.get(i).is_some_and(char::is_ascii_digit) {
+                i += 1;
+            }
+            (p[from..i].iter().collect::<String>().parse::<u64>().ok(), i)
+        };
+        let (mut i, mut depth) = (0, 0);
+        // whether there is something a quantifier can follow
+        let mut atom = false;
+        while let Some(&c) = p.get(i) {
+            let at = i as isize;
+            match c {
+                '\\' if p.get(i + 1) == Some(&'Q') => {
+                    let end = p[i..].windows(2).position(|w| w == ['\\', 'E']);
+                    i = end.map_or(p.len(), |n| i + n + 2);
+                    atom = true;
+                }
+                '\\' => {
+                    i = escape(p, i)?;
+                    atom = true;
+                }
+                '[' => {
+                    i = class(p, i)?;
+                    atom = true;
+                }
+                '(' => {
+                    (i, atom) = (i + 1, false);
+                    depth += 1;
+                    if p.get(i) != Some(&'?') {
+                        continue;
+                    }
+                    i += 1;
+                    match (p.get(i), p.get(i + 1)) {
+                        (Some('<'), Some('=' | '!')) => i += 2,
+                        (Some('<'), _) => {
+                            let end = p[i..].iter().position(|c| *c == '>');
+                            i = end.map_or(p.len(), |n| i + n + 1);
+                        }
+                        _ => {
+                            while p.get(i).is_some_and(|c| c.is_ascii_alphabetic() || *c == '-') {
+                                i += 1;
+                            }
+                            match p.get(i) {
+                                // (flags for the rest of the group)
+                                Some(')') => {
+                                    depth -= 1;
+                                    i += 1;
+                                }
+                                Some(':' | '=' | '!' | '>') => i += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                ')' if depth == 0 => return Err(("Unmatched closing ')'".into(), at - 1)),
+                ')' => {
+                    depth -= 1;
+                    (i, atom) = (i + 1, true);
+                }
+                '|' => (i, atom) = (i + 1, false),
+                '*' | '+' | '?' if !atom => return Err((format!("Dangling meta character '{c}'"), at)),
+                '*' | '+' | '?' => {
+                    let more = matches!(p.get(i + 1), Some('?' | '+'));
+                    (i, atom) = (i + 1 + more as usize, false);
+                }
+                '{' => {
+                    if !p.get(i + 1).is_some_and(char::is_ascii_digit) {
+                        return Err(("Illegal repetition".into(), at - 1));
+                    }
+                    let (min, mut end) = digits(i + 1);
+                    let mut max = min;
+                    if p.get(end) == Some(&',') {
+                        (max, end) = digits(end + 1);
+                    }
+                    if p.get(end) != Some(&'}') {
+                        return Err(("Unclosed counted closure".into(), end as isize));
+                    }
+                    if max.is_some_and(|max| Some(max) < min) {
+                        return Err(("Illegal repetition range".into(), end as isize));
+                    }
+                    let more = matches!(p.get(end + 1), Some('?' | '+'));
+                    (i, atom) = (end + 1 + more as usize, false);
+                }
+                _ => (i, atom) = (i + 1, true),
+            }
+        }
+        if depth > 0 {
+            return Err(("Unclosed group".into(), p.len() as isize));
+        }
+        Ok(())
+    }
+    scan(p).err()
+}
+
+/// The pattern compiled; what Java takes and the `regex` crate does not is refused as not supported.
+fn compile(p: &str) -> EsResult<regex::Regex> {
+    let chars: Vec<char> = p.chars().collect();
+    if let Some((what, at)) = java_mistake(&chars) {
+        let mut text = what;
+        if at >= 0 {
+            text.push_str(&format!(" near index {at}"));
+        }
+        text.push_str(&format!("\n{p}"));
+        if at >= 0 && (at as usize) < chars.len() {
+            text.push_str(&format!("\n{}^", " ".repeat(at as usize)));
+        }
+        return Err(EsError::new(400, "pattern_syntax_exception", text));
+    }
+    regex::Regex::new(p).map_err(|_| {
+        EsError::unsupported(format!(
+            "[rename_pattern] [{p}]: not a regular expression, or one with look-around, backreferences or possessive quantifiers"
+        ))
+    })
+}
+
+/// `rename_pattern` and `rename_replacement`, with the meaning of Java's `String.replaceAll`.
+struct Rename {
+    re: regex::Regex,
+    repl: String,
+}
+
+impl Rename {
+    fn parse(b: &J) -> EsResult<Option<Rename>> {
+        let text = |k: &str| match &b[k] {
+            J::Null => Ok(None),
+            J::String(s) => Ok(Some(s.clone())),
+            _ => Err(EsError::illegal(format!("malformed {k}"))),
+        };
+        let (Some(p), Some(repl)) = (text("rename_pattern")?, text("rename_replacement")?) else {
+            return Ok(None);
+        };
+        Ok(Some(Rename { re: compile(&p)?, repl }))
+    }
+
+    /// `$1`, `${name}` and `\x` of a Java replacement. (The `regex` crate reads `$1a` as a group named `1a`.)
+    fn expand(&self, c: &regex::Captures) -> EsResult<String> {
+        let mut out = String::new();
+        let mut it = self.repl.chars().peekable();
+        while let Some(ch) = it.next() {
+            match ch {
+                '\\' => out.push(
+                    it.next()
+                        .ok_or_else(|| EsError::illegal("character to be escaped is missing"))?,
+                ),
+                '$' if it.peek() == Some(&'{') => {
+                    it.next();
+                    let name: String = it.by_ref().take_while(|c| *c != '}').collect();
+                    if !self.re.capture_names().flatten().any(|n| n == name) {
+                        return Err(EsError::illegal(format!("No group with name {{{name}}}")));
+                    }
+                    out.push_str(c.name(&name).map_or("", |m| m.as_str()));
+                }
+                '$' => {
+                    let mut n = it
+                        .next()
+                        .and_then(|d| d.to_digit(10))
+                        .ok_or_else(|| EsError::illegal("Illegal group reference"))?
+                        as usize;
+                    if n >= self.re.captures_len() {
+                        return Err(EsError::new(
+                            500,
+                            "index_out_of_bounds_exception",
+                            format!("No group {n}"),
+                        ));
+                    }
+                    // further digits belong to the number as long as there is such a group
+                    while let Some(d) = it.peek().and_then(|d| d.to_digit(10)) {
+                        let more = n * 10 + d as usize;
+                        if more >= self.re.captures_len() {
+                            break;
+                        }
+                        n = more;
+                        it.next();
+                    }
+                    out.push_str(c.get(n).map_or("", |m| m.as_str()));
+                }
+                x => out.push(x),
+            }
+        }
+        Ok(out)
+    }
+
+    fn apply(&self, name: &str) -> EsResult<String> {
+        let mut out = String::new();
+        let mut at = 0;
+        for c in self.re.captures_iter(name) {
+            let Some(m) = c.get(0) else { continue };
+            out.push_str(&name[at..m.start()]);
+            out.push_str(&self.expand(&c)?);
+            at = m.end();
+        }
+        out.push_str(&name[at..]);
+        Ok(out)
+    }
+}
+
+const FINAL: [&str; 5] = [
+    "index.number_of_shards",
+    "index.version.created",
+    "index.uuid",
+    "index.creation_date",
+    "index.history.uuid",
+];
+
+/// The groups of index settings Elasticsearch has, by the first part of the name after `index.`: a setting of no
+/// group is one it does not know.
+const SETTING_GROUPS: &str = "allocation analysis analyze auto_expand_replicas blocks bloom_filter_for_id_field \
+    check_on_startup codec compound_format creation_date data_path default_pipeline dense_vector downsample esql \
+    fielddata final_pipeline flush_after_merge format frozen gc_deletes hidden highlight history indexing \
+    lifecycle load_fixed_bitset_filters_eagerly logsdb look_ahead_time look_back_time mapper mapping max_adjacency_matrix_filters \
+    max_docvalue_fields_search max_inner_result_window max_ngram_diff max_refresh_listeners max_regex_length \
+    max_rescore_window max_result_window max_script_fields max_shingle_diff max_slices_per_pit \
+    max_slices_per_scroll max_terms_count merge mode number_of_replicas number_of_routing_shards number_of_shards \
+    percolator plugins prefer_ilm priority provided_name queries query recovery refresh_interval requests resize \
+    routing routing_partition_size routing_path search seq_no shard similarity soft_deletes sort source_only \
+    store time_series translog unassigned uuid verified_before_close version warmer write xpack";
+
+/// Elasticsearch keeps settings it does not know under `archived.` when an index is restored.
+fn archive_unknown(flat: &mut BTreeMap<String, J>) {
+    let known = |k: &str| {
+        let group = k.strip_prefix("index.").map(|r| r.split('.').next().unwrap_or(r));
+        group.is_none_or(|g| SETTING_GROUPS.split_whitespace().any(|x| x == g))
+    };
+    for k in flat.keys().filter(|k| !known(k)).cloned().collect::<Vec<_>>() {
+        if let Some(v) = flat.remove(&k) {
+            flat.insert(format!("archived.{k}"), v);
+        }
+    }
+}
+
+/// `index_settings` and `ignore_index_settings`.
+struct Changes {
+    set: BTreeMap<String, J>,
+    ignore: Vec<String>,
+}
+
+impl Changes {
+    fn parse(b: &J) -> EsResult<Changes> {
+        let mut set = BTreeMap::new();
+        match &b["index_settings"] {
+            J::Null => {}
+            v @ J::Object(_) => crate::mapping::flatten_settings("", v, &mut set),
+            _ => return Err(EsError::illegal("malformed index_settings section")),
+        }
+        let list = |v: &J| -> EsResult<Vec<String>> {
+            let bad = || EsError::illegal("malformed ignore_index_settings section, should be an array of strings");
+            match v {
+                J::Null => Ok(vec![]),
+                J::String(s) => Ok(s.split(',').map(|x| x.trim().to_string()).collect()),
+                J::Array(a) => a.iter().map(|x| x.as_str().map(String::from).ok_or_else(bad)).collect(),
+                _ => Err(bad()),
+            }
+        };
+        let ignore = list(&b["ignore_index_settings"])?
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.starts_with("index.") || s == "*" {
+                    s
+                } else {
+                    format!("index.{s}")
+                }
+            })
+            .collect();
+        Ok(Changes { set, ignore })
+    }
+
+    /// The settings the restored index gets.
+    fn apply(&self, at: &str, meta: &mut IndexMeta) -> EsResult<()> {
+        // what cannot be restored here may be what `ignore_index_settings` removes: the check comes after
+        let mut flat: BTreeMap<String, J> = BTreeMap::new();
+        crate::mapping::flatten_settings("", meta.body.get("settings").unwrap_or(&J::Null), &mut flat);
+        for u in &meta.settings_updates {
+            let mut more = BTreeMap::new();
+            crate::mapping::flatten_settings("", u.get("settings").unwrap_or(u), &mut more);
+            flat.extend(more);
+        }
+        flat.retain(|_, v| !v.is_null());
+        for p in &self.ignore {
+            if !p.contains('*') {
+                if FINAL.contains(&p.as_str())
+                    || ["index.number_of_replicas", "index.auto_expand_replicas"].contains(&p.as_str())
+                {
+                    return Err(restore_err(format!("{at} cannot remove setting [{p}] on restore")));
+                }
+                if p == "index.analysis" || p.starts_with("index.analysis.") || p.starts_with("index.sort.") {
+                    return Err(EsError::unsupported(format!("removing the setting [{p}] on restore")));
+                }
+            }
+            flat.retain(|k, _| {
+                !util::wildcard(p, k)
+                    || FINAL.contains(&k.as_str())
+                    || k == "index.number_of_replicas"
+                    || k == "index.auto_expand_replicas"
+                    || k == "index.analysis"
+                    || k.starts_with("index.sort.")
+            });
+        }
+        for (k, v) in &self.set {
+            if FINAL.contains(&k.as_str()) {
+                return Err(restore_err(format!("{at} cannot modify setting [{k}] on restore")));
+            }
+            // the segments are written for the old values
+            if k == "index.analysis" || k.starts_with("index.sort.") {
+                return Err(EsError::unsupported(format!("changing the setting [{k}] on restore")));
+            }
+            if v.is_null() {
+                flat.remove(k);
+            } else {
+                flat.insert(k.clone(), v.clone());
+            }
+        }
+        archive_unknown(&mut flat);
+        flat.insert("index.number_of_shards".into(), json!(meta.shards));
+        meta.body = json!({ "settings": flat });
+        meta.settings_updates = vec![];
+        if self.set.contains_key("index.number_of_replicas") {
+            let probe = crate::mapping::Settings::parse(&meta.body["settings"], meta.uuid.clone(), 0)?;
+            meta.replicas = probe.replicas;
+        }
+        Ok(())
+    }
+}
+
+/// The names of a snapshot that the patterns of a request select.
+fn select(have: &[&str], pats: Option<&[String]>, ignore: bool) -> EsResult<HashSet<String>> {
+    let Some(pats) = pats else {
+        return Ok(have.iter().map(|s| s.to_string()).collect());
+    };
+    let mut out: HashSet<String> = HashSet::new();
+    for (at, p) in pats.iter().enumerate() {
+        match p.strip_prefix('-') {
+            Some(x) => {
+                if at == 0 {
+                    out.extend(have.iter().map(|s| s.to_string()));
+                }
+                out.retain(|n| !util::wildcard(x, n));
+            }
+            None if p.contains('*') || p == "_all" => out.extend(
+                have.iter()
+                    .filter(|n| p == "_all" || util::wildcard(p, n))
+                    .map(|s| s.to_string()),
+            ),
+            None if have.contains(&p.as_str()) => {
+                out.insert(p.clone());
+            }
+            None if ignore => {}
+            None => {
+                let e = EsError::new(404, "index_not_found_exception", format!("no such index [{p}]"));
+                return Err(about(e, p));
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ the plan
+
+/// One index of a restore, fully validated before anything is written.
+struct RestoreIndex {
+    target: String,
+    meta: IndexMeta,
+    /// per shard: (sequence number, segments)
+    shards: Vec<(u64, Vec<SegFile>)>,
+    aliases: Vec<(String, AliasMeta)>,
+    /// restored segment base (under the new index uuid) -> segment base recorded in the snapshot
+    sources: HashMap<String, String>,
+}
+
+/// Parses and validates one index of a snapshot payload. The payload is repository content — external,
+/// possibly corrupt or forged — so every count is bounded and every name is checked here.
+fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
+    let bad = |why: String| restore_err(format!("[{target}] invalid snapshot metadata: {why}"));
+    // bounds are checked on the raw JSON first: nothing is allocated from untrusted counts
+    let n_shards = v["meta"]["shards"].as_u64().unwrap_or(0);
+    if n_shards == 0 || n_shards > MAX_SHARDS as u64 {
+        return Err(bad(format!(
+            "number of shards [{}] must be in 1..={MAX_SHARDS}",
+            v["meta"]["shards"]
+        )));
+    }
+    if v["meta"]["replicas"].as_u64().is_some_and(|r| r > MAX_REPLICAS as u64) {
+        return Err(bad(format!(
+            "number of replicas [{}] exceeds {MAX_REPLICAS}",
+            v["meta"]["replicas"]
+        )));
+    }
+    let raw_shards = v["shards"]
+        .as_array()
+        .ok_or_else(|| bad("shards is not an array".into()))?;
+    if raw_shards.len() as u64 != n_shards {
+        return Err(bad(format!("{} shard entries for {n_shards} shards", raw_shards.len())));
+    }
+    let mut meta: IndexMeta = serde_json::from_value(v["meta"].clone()).map_err(|e| bad(e.to_string()))?;
+    meta.uuid = util::uuid();
+    meta.routing = vec![Routing::default(); meta.shards as usize];
+    if let Some(o) = meta.body.as_object_mut() {
+        o.remove("aliases");
+    }
+    let mut shards = Vec::with_capacity(raw_shards.len());
+    let mut sources = HashMap::new();
+    for (sh, man) in raw_shards.iter().enumerate() {
+        let seq = man["seq"]
+            .as_u64()
+            .ok_or_else(|| bad(format!("shard {sh}: seq is not a number")))?;
+        if man["segs"].as_array().is_none_or(|a| a.len() > MAX_SEGS_PER_SHARD) {
+            return Err(bad(format!("shard {sh}: segs is missing or too long")));
+        }
+        let mut segs: Vec<SegFile> =
+            serde_json::from_value(man["segs"].clone()).map_err(|e| bad(format!("shard {sh}: {e}")))?;
+        for f in &mut segs {
+            if f.files.is_empty() || f.files.len() > MAX_FILES_PER_SEG {
+                return Err(bad(format!(
+                    "shard {sh}: segment [{}] has {} files",
+                    f.base.escape_debug(),
+                    f.files.len()
+                )));
+            }
+            for (ext, _, _) in &f.files {
+                validate_seg_file(&f.base, ext).map_err(|e| bad(format!("shard {sh}: {}", e.reason)))?;
+            }
+            // the restored index gets its own copies of every segment file, under its new uuid: objects of a
+            // live index (the snapshot's source, or any other) are never shared, overwritten or deleted
+            let rest = f
+                .base
+                .split_once('/')
+                .map(|(_, r)| r.to_string())
+                .unwrap_or_else(|| f.base.clone());
+            let new_base = format!("{}/{rest}", meta.uuid);
+            for (ext, _, _) in &f.files {
+                validate_seg_file(&new_base, ext).map_err(|e| bad(format!("shard {sh}: {}", e.reason)))?;
+            }
+            if sources.insert(new_base.clone(), f.base.clone()).is_some() {
+                return Err(bad(format!("shard {sh}: two segments are named [{rest}]")));
+            }
+            f.base = new_base;
+        }
+        shards.push((seq, segs));
+    }
+    let mut aliases = Vec::new();
+    for (a, m) in v["aliases"].as_object().into_iter().flatten() {
+        crate::api::valid_index_name(a).map_err(|_| bad(format!("invalid alias name [{}]", a.escape_debug())))?;
+        let m = serde_json::from_value(m.clone()).map_err(|e| bad(format!("alias [{a}]: {e}")))?;
+        aliases.push((a.clone(), m));
+    }
+    Ok(RestoreIndex {
+        target: target.to_string(),
+        meta,
+        shards,
+        aliases,
+        sources,
+    })
+}
+
+/// Everything one restore does.
+struct Plan {
+    /// `[default:repository:snapshot/uuid]`, for errors (`default` is the project)
+    at: String,
+    repo: String,
+    indices: Vec<RestoreIndex>,
+    /// data streams to register, with their new names
+    streams: Vec<(String, J)>,
+    global: Option<J>,
+    failed_shards: usize,
+}
+
+/// `/_restore` takes only what Elasticsearch takes.
+const KEYS: [&str; 14] = [
+    "indices",
+    "ignore_unavailable",
+    "allow_no_indices",
+    "expand_wildcards",
+    "ignore_throttled",
+    "feature_states",
+    "partial",
+    "include_global_state",
+    "include_aliases",
+    "rename_pattern",
+    "rename_replacement",
+    "index_settings",
+    "ignore_index_settings",
+    "quiet",
+];
+
+fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult<Plan> {
+    let at = format!("[default:{rname}:{snap}/{}]", info["uuid"].as_str().unwrap_or("_na_"));
+    let err = |why: String| restore_err(format!("{at} {why}"));
+    let state = info["state"].as_str().unwrap_or("SUCCESS");
+    if !matches!(state, "SUCCESS" | "PARTIAL") {
+        return Err(err(format!("unsupported snapshot state [{state}]")));
+    }
+    let partial = body_bool(b, "partial", false)?;
+    let ignore = body_bool(b, "ignore_unavailable", false)?;
+    let include_aliases = body_bool(b, "include_aliases", true)?;
+    let include_global = body_bool(b, "include_global_state", false)?;
+    if include_global && info["include_global_state"] != true {
+        return Err(err(
+            "cannot restore global state since the snapshot was created without global state".into(),
+        ));
+    }
+    check_feature_states(b)?;
+    let changes = Changes::parse(b)?;
+    let pats = body_indices(b)?;
+
+    let empty = Map::new();
+    let payload = info["payload"].as_object().unwrap_or(&empty);
+    let in_streams: HashSet<String> = info["streams"]
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.values())
+        .flat_map(crate::datastream::indices_of)
+        .collect();
+    // data streams are named like indices; their backing indices come with them
+    let stream_names: Vec<&str> = info["streams"]
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.keys().map(String::as_str))
+        .collect();
+    let have: Vec<&str> = payload
+        .keys()
+        .map(String::as_str)
+        .chain(stream_names.iter().copied())
+        .collect();
+    let mut picked = select(&have, pats.as_deref(), ignore)?;
+    let rename = Rename::parse(b)?;
+    let renamed = |n: &str| rename.as_ref().map_or_else(|| Ok(n.to_string()), |r| r.apply(n));
+    let mut streams = Vec::new();
+    for s in &stream_names {
+        if !picked.remove(*s) {
+            continue;
+        }
+        let def = &info["streams"][*s];
+        let backing = crate::datastream::indices_of(def);
+        picked.extend(backing.iter().filter(|i| payload.contains_key(*i)).cloned());
+        let name = renamed(s)?;
+        let mut new = def.clone();
+        new["indices"] = json!(backing
+            .iter()
+            .filter(|i| payload.contains_key(*i))
+            .map(|i| renamed(i))
+            .collect::<EsResult<Vec<_>>>()?);
+        if srv.meta("data_streams").contains_key(&name) {
+            return Err(err(format!(
+                "cannot restore data stream [{name}] because a data stream with the same name already exists"
+            )));
+        }
+        streams.push((name, new));
+    }
+    if !streams.is_empty() && srv.node.get().is_some() {
+        return Err(EsError::unsupported("restoring data streams in cluster mode"));
+    }
+
+    let mut indices = Vec::new();
+    let mut from: HashMap<String, &String> = HashMap::new();
+    let mut failed_shards = 0;
+    let mut order = crate::jmap::JavaMap::default();
+    for name in payload.keys().filter(|n| picked.contains(*n)) {
+        let target = renamed(name)?;
+        order.put(&target);
+        if let Some(prev) = from.insert(target.clone(), name) {
+            return Err(restore_err(format!(
+                "[{rname}:{snap}] indices [{name}] and [{prev}] are renamed into the same index [{target}]"
+            )));
+        }
+    }
+    // (the order Elasticsearch restores, refuses and names them in)
+    for target in order.keys() {
+        let name = from[&target];
+        let v = &payload[name];
+        let failed = v["shards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["failed"] == true)
+            .count();
+        if failed > 0 && !partial {
+            return Err(err(format!("index [{name}] wasn't fully snapshotted - cannot restore")));
+        }
+        failed_shards += failed;
+        let mut p = plan_index(&target, v)?;
+        if !include_aliases || in_streams.contains(name) && !streams.is_empty() {
+            p.aliases.clear();
+        }
+        changes.apply(&at, &mut p.meta)?;
+        if let Some(s) = p.meta.body["settings"].as_object_mut() {
+            s.entry("index.provided_name").or_insert_with(|| json!(name));
+        }
+        check_target(&at, &target, &srv.cat())?;
+        // (a setting this mode does not support is refused before anything is written)
+        let s = settings_for(&p.meta)?;
+        if s.analysis_version > crate::analysis::VERSION {
+            return Err(restore_err(format!(
+                "{at} index [{name}] was analysed by a newer version of ryntar"
+            )));
+        }
+        crate::analysis::Registry::new(&s.analysis, s.analysis_version, &s.analysis_files)?;
+        indices.push(p);
+    }
+    let global = if include_global {
+        if !info["global"].is_object() {
+            return Err(err(
+                "cannot restore global state: the snapshot was created by a version of ryntar that did not store it"
+                    .into(),
+            ));
+        }
+        Some(info["global"].clone())
+    } else {
+        None
+    };
+    let plan = Plan {
+        at,
+        repo: rname.to_string(),
+        indices,
+        streams,
+        global,
+        failed_shards,
+    };
+    check_conflicts(srv, &plan, &srv.cat())?;
+    Ok(plan)
+}
+
+/// Whether an index may get this name.
+fn check_target(at: &str, t: &str, cat: &crate::index::Catalog) -> EsResult<()> {
+    if cat.indices.contains_key(t) {
+        return Err(restore_err(format!("{at} cannot restore index [{t}] because an open index with same name already exists in the cluster. Either close or delete the existing index or restore the index under a different name by providing a rename pattern and replacement name")));
+    }
+    check_name(t)?;
+    if cat.aliases.contains_key(t) {
+        return Err(invalid_name(t, "already exists as alias"));
+    }
+    Ok(())
+}
+
+/// The names the restore takes must be free. Checked before the copy and again, under the lock of the catalog,
+/// when the indices become visible.
+fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> EsResult<()> {
+    let err = |why: String| Err(restore_err(format!("{} {why}", plan.at)));
+    let targets: HashSet<&str> = plan.indices.iter().map(|p| p.target.as_str()).collect();
+    for p in &plan.indices {
+        check_target(&plan.at, &p.target, cat)?;
+    }
+    for a in plan.indices.iter().flat_map(|p| p.aliases.iter().map(|x| x.0.as_str())) {
+        if cat.indices.contains_key(a) || targets.contains(a) {
+            return err(format!(
+                "cannot restore alias [{a}] because an index with the same name exists"
+            ));
+        }
+    }
+    if srv.node.get().is_none() {
+        let open: u64 = cat.indices.values().map(|i| i.shard_count() as u64).sum();
+        let add: u64 = plan.indices.iter().map(|p| p.meta.shards as u64).sum();
+        let max = crate::api::MAX_SHARDS;
+        if open + add > max {
+            return Err(EsError::new(
+                400,
+                "validation_exception",
+                format!("Validation Failed: 1: this action would add [{add}] shards, but this cluster currently has [{open}]/[{max}] maximum normal shards open;"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ the copy
+
+/// A file to copy: object in the repository, path of the restored file, size, crc32.
+struct Job {
+    blob: String,
+    path: String,
+    size: u64,
+    crc: u32,
+}
+
+/// The files of a plan. Every one must be in the repository with the recorded size.
+fn jobs(st: &dyn ObjectStore, plan: &Plan) -> EsResult<Vec<Job>> {
+    let mut out = Vec::new();
+    for p in &plan.indices {
+        for f in p.shards.iter().flat_map(|(_, segs)| segs) {
+            let src = p.sources.get(&f.base).unwrap_or(&f.base);
+            let mut seen = HashSet::new();
+            for (ext, size, crc) in &f.files {
+                if !seen.insert(ext) {
+                    return Err(restore_err(format!(
+                        "{} file [{ext}] of [{src}] is listed twice",
+                        plan.at
+                    )));
+                }
+                out.push(Job {
+                    blob: blob_name(src, ext),
+                    path: format!("{}.{ext}", f.base),
+                    size: *size,
+                    crc: *crc,
+                });
+            }
+        }
+    }
+    if out.is_empty() {
+        return Ok(out);
+    }
+    let have: HashMap<String, u64> = st.list_sized("blobs/")?.into_iter().collect();
+    for j in &out {
+        match have.get(&j.blob) {
+            Some(n) if *n == j.size => {}
+            Some(n) => {
+                return Err(restore_err(format!(
+                    "{} blob [{}] has {n} bytes, the snapshot recorded {}",
+                    plan.at, j.blob, j.size
+                )))
+            }
+            None => return Err(restore_err(format!("{} missing blob [{}]", plan.at, j.blob))),
+        }
+    }
+    Ok(out)
+}
+
+/// The local storage of a node as the destination of a copy.
+struct LocalStore<'a>(&'a dyn cdb_format::storage::Storage);
+
+impl ObjectStore for LocalStore<'_> {
+    fn put(&self, name: &str, data: &[u8]) -> EsResult<()> {
+        Ok(self.0.put_atomic(name, data)?)
+    }
+    fn get(&self, name: &str) -> EsResult<Option<Vec<u8>>> {
+        Ok(Some(self.0.read_all(name)?))
+    }
+    fn list(&self, prefix: &str) -> EsResult<Vec<String>> {
+        Ok(self.0.list(prefix)?)
+    }
+    fn delete(&self, name: &str) -> EsResult<()> {
+        Ok(self.0.delete(name)?)
+    }
+    fn describe(&self) -> String {
+        "local".into()
+    }
+    fn put_if_absent(&self, _: &str, _: &[u8]) -> EsResult<bool> {
+        Err(EsError::new(500, "exception", "not supported by the local storage"))
+    }
+    fn head(&self, name: &str) -> EsResult<Option<u64>> {
+        Ok(self.0.size(name).ok())
+    }
+    /// Into the final name: the file is reachable only through a manifest written after it.
+    fn put_stream(&self, name: &str, r: &mut dyn Read, _len: u64) -> EsResult<()> {
+        let mut w = self.0.create(name)?;
+        let mut buf = vec![0u8; 256 << 10];
+        loop {
+            let n = r
+                .read(&mut buf)
+                .map_err(|e| EsError::new(503, "storage_exception", format!("[{name}]: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            w.write_all(&buf[..n])?;
+        }
+        w.finish()?;
+        Ok(())
+    }
+}
+
+fn copy_files(
+    srv: &Server,
+    st: &Store,
+    def: &J,
+    plan: &Plan,
+    jobs: &[Job],
+    dst: &dyn ObjectStore,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> EsResult<()> {
+    let limit = limiter(
+        srv,
+        format!("restore/{}", plan.repo),
+        rate(def, "max_restore_bytes_per_sec", None),
+    );
+    let (threads, _memory) = copiers(srv, dst)?;
+    let next = AtomicUsize::new(0);
+    let failed: Mutex<Option<EsError>> = Mutex::new(None);
+    let lock = || failed.lock().unwrap_or_else(|p| p.into_inner());
+    let quit = || stop() || lock().is_some();
+    let prefix = if srv.node.get().is_some() { "idx/" } else { "" };
+    let work = || {
+        let pace = Pace {
+            limiter: &limit,
+            stop: &quit,
+        };
+        while let Some(j) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if quit() {
+                return;
+            }
+            crate::memgov::settle();
+            let source = || {
+                st.open(&j.blob)?
+                    .ok_or_else(|| restore_err(format!("{} missing blob [{}]", plan.at, j.blob)))
+            };
+            let err = match copy(&source, dst, &format!("{prefix}{}", j.path), &pace) {
+                Ok(got) if got == (j.size, j.crc) => continue,
+                Ok(_) => {
+                    cdb_common::metrics::METRICS.checksum_failures_total.inc();
+                    restore_err(format!(
+                        "{} checksum mismatch for blob [{}]: the file in the repository is damaged",
+                        plan.at, j.blob
+                    ))
+                }
+                Err(CopyFail::Source(e) | CopyFail::Dest(e)) => {
+                    restore_err(format!("{} failed to restore [{}]: {}", plan.at, j.blob, e.reason))
+                }
+            };
+            lock().get_or_insert(err);
+            return;
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..threads.min(jobs.len().max(1)) {
+            s.spawn(work);
+        }
+    });
+    let e = lock().take();
+    match e {
+        Some(e) => Err(e),
+        None if stop() => Err(restore_err(format!("{} the restore was interrupted", plan.at))),
+        None => Ok(()),
+    }
+}
+
+// ------------------------------------------------------------------ single node
+
+/// Removes every file of an index that never became visible.
+fn remove_local(srv: &Server, uuid: &str) {
+    for f in srv.storage.list(uuid).unwrap_or_default() {
+        let _ = srv.storage.delete(&f);
+    }
+    let _ = srv.storage.delete(&format!("{NOTES}/{uuid}"));
+}
+
+/// At the start, with the catalog loaded: removes the files of restores that had not finished.
+pub fn sweep_local(srv: &Server) -> EsResult<()> {
+    let live: HashSet<String> = srv.cat().indices.values().map(|i| i.uuid.clone()).collect();
+    for note in srv.storage.list(NOTES).unwrap_or_default() {
+        let Some(uuid) = note.rsplit('/').next().filter(|u| !u.is_empty() && !u.contains('.')) else {
+            continue;
+        };
+        if live.contains(uuid) {
+            srv.storage.delete(&note)?;
+        } else {
+            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "removing the files of a restore that did not finish"; uuid = uuid);
+            remove_local(srv, uuid);
+        }
+    }
+    Ok(())
+}
+
+/// Files of indices under way; removed unless the restore gets to the end.
+struct StagedLocal<'a> {
+    srv: &'a Server,
+    uuids: Vec<String>,
+    done: bool,
+}
+
+impl Drop for StagedLocal<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            for u in &self.uuids {
+                remove_local(self.srv, u);
+            }
+        }
+    }
+}
+
+fn run_local(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> EsResult<()> {
+    let storage = &srv.storage;
+    let mut staged = StagedLocal {
+        srv,
+        uuids: plan.indices.iter().map(|p| p.meta.uuid.clone()).collect(),
+        done: false,
+    };
+    for u in &staged.uuids {
+        storage.put_atomic(&format!("{NOTES}/{u}"), b"{}")?;
+    }
+    copy_files(srv, st, def, plan, jobs, &LocalStore(&**storage), &|| closing(srv))?;
+    let mut open = Vec::new();
+    for p in &plan.indices {
+        for (sh, (seq, segs)) in p.shards.iter().enumerate() {
+            let list: Vec<SegFile> = segs
+                .iter()
+                .map(|f| SegFile {
+                    files: vec![],
+                    ..f.clone()
+                })
+                .collect();
+            storage.put_atomic(
+                &format!("{}/{sh}/manifest.json", p.meta.uuid),
+                json!({"seq": seq, "segs": list}).to_string().as_bytes(),
+            )?;
+        }
+        let index = Index::new(
+            &p.target,
+            settings_for(&p.meta)?,
+            p.meta.mapping.clone(),
+            storage.clone(),
+            srv.cache.clone(),
+        )?
+        .into_shared();
+        index.load_local().map_err(|e| {
+            restore_err(format!(
+                "{} index [{}] cannot be opened: {}",
+                plan.at, p.target, e.reason
+            ))
+        })?;
+        open.push(index);
+    }
+    {
+        let mut cat = srv.cat_mut();
+        check_conflicts(srv, plan, &cat)?;
+        let streams = cat.meta.entry("data_streams".into()).or_default();
+        if let Some((name, _)) = plan.streams.iter().find(|(n, _)| streams.contains_key(n)) {
+            return Err(restore_err(format!(
+                "{} cannot restore data stream [{name}] because a data stream with the same name already exists",
+                plan.at
+            )));
+        }
+        streams.extend(plan.streams.iter().cloned());
+        for (p, i) in plan.indices.iter().zip(open) {
+            for (a, m) in &p.aliases {
+                cat.aliases
+                    .entry(a.clone())
+                    .or_default()
+                    .insert(p.target.clone(), m.clone());
+            }
+            cat.indices.insert(p.target.clone(), i);
+        }
+    }
+    // from here on the files belong to indices of the catalog
+    staged.done = true;
+    if let Err(e) = srv.save_catalog() {
+        // not durable: taken back, as if it had not happened
+        let mut cat = srv.cat_mut();
+        for (p, u) in plan.indices.iter().zip(&staged.uuids) {
+            if cat.indices.get(&p.target).is_some_and(|i| i.uuid == *u) {
+                cat.indices.remove(&p.target);
+                for m in cat.aliases.values_mut() {
+                    m.remove(&p.target);
+                }
+            }
+        }
+        cat.aliases.retain(|_, m| !m.is_empty());
+        for (n, _) in &plan.streams {
+            if let Some(m) = cat.meta.get_mut("data_streams") {
+                m.remove(n);
+            }
+        }
+        drop(cat);
+        staged.done = false;
+        return Err(e);
+    }
+    for u in &staged.uuids {
+        let _ = storage.delete(&format!("{NOTES}/{u}"));
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ cluster
+
+fn remove_prefix(st: &dyn ObjectStore, prefix: &str) -> EsResult<()> {
+    for n in st.list(prefix)? {
+        st.delete(&n)?;
+    }
+    Ok(())
+}
+
+fn run_cluster(srv: &Server, n: &Node, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> EsResult<()> {
+    let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
+    let id = util::uuid();
+    let note = json!({"state": "IN_PROGRESS", "uuid": id, "indices": uuids});
+    let claim = Claim::acquire(&n.store, &format!("{NOTES}/{id}.json"), note, &identity(srv), false)?
+        .ok_or_else(|| restore_err(format!("{} cannot write into the object store", plan.at)))?;
+    let mut created: Vec<&RestoreIndex> = Vec::new();
+    let res = (|| {
+        copy_files(srv, st, def, plan, jobs, &*n.store, &|| {
+            closing(srv) || claim.check().is_err()
+        })?;
+        for p in &plan.indices {
+            for (sh, (seq, segs)) in p.shards.iter().enumerate() {
+                let manifest = json!({"term": 0, "gen": 0, "seq": seq, "segs": segs});
+                let name = format!("idx/{}/{sh}/manifest-{:010}-{:016}.json", p.meta.uuid, 0, 0);
+                n.store.put(&name, manifest.to_string().as_bytes())?;
+            }
+        }
+        check_conflicts(srv, plan, &srv.cat())?;
+        for p in &plan.indices {
+            claim.check()?;
+            // (a proposal whose answer is lost may have been applied: the index is looked for on failure)
+            created.push(p);
+            let r = n.propose_sync(json!({"op": "create_index", "name": p.target, "meta": p.meta}))?;
+            if let Some(why) = r["error"].as_str() {
+                created.pop();
+                return Err(restore_err(format!(
+                    "{} cannot restore index [{}]: {}",
+                    plan.at,
+                    p.target,
+                    r["reason"].as_str().unwrap_or(why)
+                )));
+            }
+        }
+        if plan.indices.iter().any(|p| !p.aliases.is_empty()) {
+            let mut all = n.sm.get().aliases.clone();
+            for p in &plan.indices {
+                for (a, m) in &p.aliases {
+                    all.entry(a.clone()).or_default().insert(p.target.clone(), m.clone());
+                }
+            }
+            n.propose_sync(json!({"op": "set_aliases", "aliases": all}))?;
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        for p in created {
+            if n.sm.get().indices.get(&p.target).is_some_and(|i| i.uuid == p.meta.uuid) {
+                let _ = n.propose_sync(json!({"op": "delete_index", "name": p.target}));
+            }
+        }
+        remove_unused(n, &uuids);
+    }
+    res
+}
+
+/// Removes the objects of indices that are not in the cluster state, read after everything proposed so far.
+fn remove_unused(n: &Node, uuids: &[&String]) {
+    n.catch_up();
+    let s = n.sm.get();
+    for u in uuids {
+        if !s.indices.values().any(|i| i.uuid == **u) {
+            if let Err(e) = remove_prefix(&*n.store, &format!("idx/{u}/")) {
+                warn("removing the files of a failed restore", &e);
+            }
+        }
+    }
+}
+
+/// Removes what nodes that died in the middle of a restore left in the object store.
+pub(crate) fn sweep_cluster(srv: &Server) -> EsResult<()> {
+    let Some(n) = srv.node.get() else { return Ok(()) };
+    if !n.ready() {
+        return Ok(());
+    }
+    for key in n.store.list(&format!("{NOTES}/"))? {
+        let Some(b) = n.store.get(&key)? else { continue };
+        let Ok(v) = serde_json::from_slice::<J>(&b) else {
+            continue;
+        };
+        if !repo::is_stale(&v) {
+            continue;
+        }
+        let uuids: Vec<String> = v["indices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(String::from))
+            .filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+            .collect();
+        // first the files, then the note
+        remove_unused(n, &uuids.iter().collect::<Vec<_>>());
+        repo::remove_dead(&*n.store, &key, &b)?;
+    }
+    for t in n.store.list("takeover-")? {
+        let old = n.store.get(&t)?.and_then(|b| serde_json::from_slice::<J>(&b).ok());
+        if old.is_none_or(|v| repo::is_stale(&v)) {
+            n.store.delete(&t)?;
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ global state
+
+/// Applies the cluster-wide part of a snapshot as Elasticsearch does: the persistent settings and each kind of
+/// document are replaced as a whole, legacy templates are added to those there are.
+fn restore_global(srv: &Server, g: &J) -> EsResult<()> {
+    for s in GLOBAL_SECTIONS {
+        let Some(new) = g[s].as_object() else { continue };
+        for old in srv.meta(s).keys().filter(|k| !new.contains_key(*k)) {
+            srv.meta_delete(s, old)?;
+        }
+        for (k, v) in new {
+            srv.meta_put(s, k, v.clone())?;
+        }
+    }
+    let persistent = match &g["persistent_settings"] {
+        J::Null => json!({}),
+        v => v.clone(),
+    };
+    if persistent != json!({}) || srv.meta("cluster_settings").contains_key("persistent") {
+        srv.meta_put("cluster_settings", "persistent", persistent)?;
+    }
+    if let Ok(new) = serde_json::from_value::<crate::templates::Templates>(g["templates"].clone()) {
+        let merge = |cur: &crate::templates::Templates| {
+            let mut t = new.clone();
+            for (k, v) in &cur.legacy {
+                t.legacy.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            t
+        };
+        match srv.node.get() {
+            Some(n) => {
+                let t = merge(&n.sm.get().templates);
+                n.propose_sync(json!({"op": "templates_set", "body": t}))?;
+            }
+            None => {
+                let mut cat = srv.cat_mut();
+                cat.templates = merge(&cat.templates);
+            }
+        }
+    }
+    if srv.node.get().is_none() {
+        srv.save_catalog()?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ the API
+
+/// Names being restored, so that two restores do not copy into the same name, and the repository stays.
+struct Reserved<'a> {
+    srv: &'a Server,
+    id: u64,
+    moved: bool,
+}
+
+impl<'a> Reserved<'a> {
+    fn new(srv: &'a Server, rname: &str, plan: &Plan) -> EsResult<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let targets: Vec<String> = plan.indices.iter().map(|p| p.target.clone()).collect();
+        let mut g = srv.snaps.restores.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(t) = targets.iter().find(|t| g.iter().any(|r| r.2.contains(t))) {
+            return Err(restore_err(format!(
+                "{} cannot restore index [{t}] because it is being restored already",
+                plan.at
+            )));
+        }
+        g.push((id, rname.to_string(), targets));
+        Ok(Reserved { srv, id, moved: false })
+    }
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        if !self.moved {
+            let mut g = self.srv.snaps.restores.lock().unwrap_or_else(|p| p.into_inner());
+            g.retain(|r| r.0 != self.id);
+        }
+    }
+}
+
+pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Response> {
+    let wait = param_bool(req, "wait_for_completion", false)?;
+    let b = body_json(req)?;
+    if let Some(o) = b.as_object() {
+        if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
+            return Err(EsError::illegal(format!("Unknown parameter {k}")));
+        }
+    } else if !b.is_null() {
+        return Err(EsError::illegal("the request body must be an object"));
+    }
+    let (st, def) = open(srv, rname)?;
+    let missing = || restore_err(format!("[{rname}:{snap}] snapshot does not exist"));
+    valid_snapshot_name(rname, snap).map_err(|_| missing())?;
+    let info = match repo::read_doc(&*st, snap)? {
+        Some(Ok(v)) if repo::in_progress(&v) => return Err(missing()),
+        Some(Ok(v)) => v,
+        Some(Err(e)) => {
+            return Err(EsError::new(
+                500,
+                "snapshot_exception",
+                format!("[{rname}:{snap}] the description of the snapshot cannot be read: {e}"),
+            ))
+        }
+        None => return Err(missing()),
+    };
+    let plan = make_plan(srv, rname, snap, &info, &b)?;
+    drop(info);
+    let jobs = jobs(&*st, &plan)?;
+    let mut reserved = Reserved::new(srv, rname, &plan)?;
+    if wait {
+        run(srv, &st, &def, &plan, &jobs)?;
+        wait_started(srv, &plan);
+        let names: Vec<&String> = plan.indices.iter().map(|p| &p.target).collect();
+        let total: usize = plan.indices.iter().map(|p| p.shards.len()).sum();
+        let failed = plan.failed_shards;
+        return ok(json!({"snapshot": {"snapshot": snap, "indices": names,
+            "shards": {"total": total, "failed": failed, "successful": total - failed}}}));
+    }
+    reserved.moved = true;
+    let id = reserved.id;
+    drop(reserved);
+    let job = move |srv: &Server| {
+        let _reserved = Reserved { srv, id, moved: false };
+        if let Err(e) = run(srv, &st, &def, &plan, &jobs) {
+            warn("a restore failed", &e);
+        }
+    };
+    if let Err(e) = in_background(srv, job) {
+        drop(Reserved { srv, id, moved: false });
+        return Err(e);
+    }
+    ok(json!({"accepted": true}))
+}
+
+fn run(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> EsResult<()> {
+    match srv.node.get() {
+        Some(n) => run_cluster(srv, n, st, def, plan, jobs)?,
+        None => run_local(srv, st, def, plan, jobs)?,
+    }
+    if let Some(g) = &plan.global {
+        restore_global(srv, g)?;
+    }
+    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "snapshot restored"; snapshot = plan.at.as_str(), indices = plan.indices.len() as u64);
+    Ok(())
+}
+
+/// In a cluster: until the primary copies have started (bounded).
+fn wait_started(srv: &Server, plan: &Plan) {
+    let Some(n) = srv.node.get() else { return };
+    let end = Instant::now() + Duration::from_secs(600);
+    while Instant::now() < end && !closing(srv) {
+        let s = n.sm.get();
+        let started = |p: &RestoreIndex| {
+            s.indices.get(&p.target).is_none_or(|im| {
+                im.routing
+                    .iter()
+                    .all(|r| r.primary.as_ref().is_some_and(|x| r.is_started(x)))
+            })
+        };
+        if plan.indices.iter().all(started) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index_payload(shards: u64, shard_entries: usize, base: &str, ext: &str) -> J {
+        let meta = IndexMeta {
+            uuid: "u".into(),
+            created: 0,
+            body: json!({}),
+            settings_updates: vec![],
+            mapping: Default::default(),
+            shards: 1,
+            replicas: 0,
+            routing: vec![],
+            routed: true,
+            analysis_version: crate::analysis::VERSION,
+            analysis_files: Default::default(),
+        };
+        let mut meta = serde_json::to_value(meta).unwrap();
+        meta["shards"] = json!(shards);
+        let shard = json!({"seq": 5, "segs": [{"id": 1, "base": base, "files": [[ext, 3, 7]], "deletes": null}]});
+        json!({"meta": meta, "shards": vec![shard; shard_entries], "aliases": {}})
+    }
+
+    #[test]
+    fn restore_plan_gives_the_restored_index_its_own_segment_objects() {
+        let p = plan_index("restored", &index_payload(1, 1, "u/0/seg-00000001", "seg")).unwrap();
+        let base = &p.shards[0].1[0].base;
+        assert_eq!(base, &format!("{}/0/seg-00000001", p.meta.uuid));
+        assert_ne!(p.meta.uuid, "u");
+        assert_eq!(p.sources.get(base).map(String::as_str), Some("u/0/seg-00000001"));
+    }
+
+    #[test]
+    fn restore_plan_accepts_a_well_formed_index() {
+        let mut v = index_payload(2, 2, "u/0/seg-00000001", "seg");
+        // one name in two shards is refused
+        assert!(plan_index("restored", &v).is_err());
+        v["shards"][1]["segs"][0]["base"] = json!("u/1/seg-00000001");
+        let p = plan_index("restored", &v).unwrap();
+        assert_eq!(p.shards.len(), 2);
+        assert_eq!(p.meta.routing.len(), 2);
+        assert_ne!(p.meta.uuid, "u", "a restored index gets a fresh uuid");
+    }
+
+    #[test]
+    fn restore_plan_rejects_forged_metadata_before_any_write() {
+        let cases = [
+            ("ok", index_payload(4_000_000_000, 1, "u/0/seg-1", "seg")),
+            ("ok", index_payload(0, 0, "u/0/seg-1", "seg")),
+            ("ok", index_payload(2, 1, "u/0/seg-1", "seg")),
+            ("ok", index_payload(1, 1, "../../etc/cron.d/x", "seg")),
+            ("ok", index_payload(1, 1, "/abs/seg-1", "seg")),
+            ("ok", index_payload(1, 1, "u/0/seg-1", "se/g")),
+            ("ok", index_payload(1, 1, "u/0/seg-1", "")),
+        ];
+        for (target, v) in cases {
+            assert!(plan_index(target, &v).is_err(), "{target} {v}");
+        }
+        let mut v = index_payload(1, 1, "u/0/seg-1", "seg");
+        v["shards"][0]["seq"] = json!("x");
+        assert!(plan_index("ok", &v).is_err());
+        let mut v = index_payload(1, 1, "u/0/seg-1", "seg");
+        v["meta"]["replicas"] = json!(100_000);
+        assert!(plan_index("ok", &v).is_err());
+    }
+
+    fn rename(p: &str, r: &str, name: &str) -> EsResult<String> {
+        let b = json!({"rename_pattern": p, "rename_replacement": r});
+        Rename::parse(&b)?.unwrap().apply(name)
+    }
+
+    #[test]
+    fn renaming_follows_java() {
+        assert_eq!(rename("(.+)", "restored_$1", "logs").unwrap(), "restored_logs");
+        assert_eq!(rename("index_(.+)", "r_$1", "index_7").unwrap(), "r_7");
+        // every match is replaced, and a name without a match stays
+        assert_eq!(rename("a", "b", "banana").unwrap(), "bbnbnb");
+        assert_eq!(rename("x(.)", "$1", "logs").unwrap(), "logs");
+        // `$12` is group 1 followed by `2` when there are fewer than 12 groups
+        assert_eq!(rename("(l)(o)", "$12", "logs").unwrap(), "l2gs");
+        assert_eq!(rename("(?<n>log)", "${n}-x", "logs").unwrap(), "log-xs");
+        assert_eq!(rename("s", "\\$", "logs").unwrap(), "log$");
+        assert!(rename("(a)", "$2", "a").is_err());
+        assert!(rename("(?=a)", "b", "a").is_err());
+    }
+
+    #[test]
+    fn mistakes_in_a_pattern_are_described_as_by_java() {
+        for (p, text) in [
+            ("(", "Unclosed group near index 1\n("),
+            ("a(b", "Unclosed group near index 3\na(b"),
+            (")", "Unmatched closing ')'\n)"),
+            ("ab)", "Unmatched closing ')' near index 1\nab)\n ^"),
+            ("*", "Dangling meta character '*' near index 0\n*\n^"),
+            ("a|+", "Dangling meta character '+' near index 2\na|+\n  ^"),
+            ("[a", "Unclosed character class near index 1\n[a\n ^"),
+            ("[z-a]", "Illegal character range near index 3\n[z-a]\n   ^"),
+            ("{x}", "Illegal repetition\n{x}"),
+            ("\\", "Unescaped trailing backslash near index 1\n\\"),
+            ("\\j", "Illegal/unsupported escape sequence near index 1\n\\j\n ^"),
+        ] {
+            let e = compile(p).unwrap_err();
+            assert_eq!(
+                (e.status, e.typ.as_str(), e.reason.as_str()),
+                (400, "pattern_syntax_exception", text)
+            );
+        }
+        for p in [
+            "(.+)",
+            "a{2,3}?b*+",
+            "[]a]",
+            "[^\\]x]+",
+            "(?i)a",
+            "(?:a|b)*",
+            "(?<n>x)$",
+            "\\Q(\\E",
+            "^a",
+            "\\p{L}+",
+        ] {
+            let chars: Vec<char> = p.chars().collect();
+            assert_eq!(java_mistake(&chars), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn names_of_restored_indices() {
+        for (n, why) in [
+            ("RX_a", "must be lowercase"),
+            (
+                "a b",
+                "must not contain the following characters [' ','\"','*',',','/','<','>','?','\\','|']",
+            ),
+            ("a:b", "must not contain ':'"),
+            ("_a", "must not start with '_', '-', or '+'"),
+            ("..", "must not be '.' or '..'"),
+        ] {
+            let e = check_name(n).unwrap_err();
+            assert_eq!(e.reason, format!("Invalid index name [{n}], {why}"));
+            assert_eq!(e.extra[1].1, n);
+        }
+        check_name("rx_a").unwrap();
+    }
+
+    #[test]
+    fn selection_of_indices() {
+        let have = ["a1", "a2", "b"];
+        let sel = |p: &[&str], ignore| {
+            let p: Vec<String> = p.iter().map(|s| s.to_string()).collect();
+            select(&have, Some(&p), ignore).map(|s| {
+                let mut v: Vec<String> = s.into_iter().collect();
+                v.sort();
+                v
+            })
+        };
+        assert_eq!(sel(&["a*"], false).unwrap(), ["a1", "a2"]);
+        assert_eq!(sel(&["*", "-a1"], false).unwrap(), ["a2", "b"]);
+        assert_eq!(sel(&["b", "zz"], true).unwrap(), ["b"]);
+        assert_eq!(sel(&["zz"], false).unwrap_err().typ, "index_not_found_exception");
+        assert!(sel(&["z*"], false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_changed_on_restore() {
+        let meta = || {
+            let mut p = plan_index("i", &index_payload(1, 1, "u/0/seg-1", "seg")).unwrap().meta;
+            p.body = json!({"settings": {"index": {"refresh_interval": "5s", "number_of_replicas": 2}}});
+            p.settings_updates = vec![json!({"index.max_result_window": 5})];
+            p
+        };
+        let apply = |b: J| {
+            let mut m = meta();
+            Changes::parse(&b).and_then(|c| c.apply("[r:s/u]", &mut m)).map(|()| m)
+        };
+        let m = apply(json!({})).unwrap();
+        assert_eq!(m.body["settings"]["index.refresh_interval"], "5s");
+        assert_eq!(m.body["settings"]["index.max_result_window"], 5);
+        let m = apply(json!({"index_settings": {"index.number_of_replicas": 0}, "ignore_index_settings": ["index.refresh_interval"]})).unwrap();
+        assert_eq!(m.replicas, 0);
+        assert!(m.body["settings"]["index.refresh_interval"].is_null());
+        for bad in [
+            json!({"index_settings": {"index.number_of_shards": 3}}),
+            json!({"index_settings": {"index.sort.field": "x"}}),
+            json!({"ignore_index_settings": ["index.number_of_replicas"]}),
+            json!({"ignore_index_settings": [1]}),
+        ] {
+            assert!(apply(bad.clone()).is_err(), "{bad}");
+        }
+    }
+}

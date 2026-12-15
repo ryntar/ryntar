@@ -62,6 +62,52 @@ impl Digest {
         }
     }
 
+    /// [`Digest::add`] of every value, in order, with the bounds kept in locals (the per-value stores of
+    /// `add` through `&mut self` cannot stay in registers beside the pushes): the same operations in the
+    /// same order, so the same digest.
+    pub fn add_all(&mut self, vals: impl Iterator<Item = f64>) {
+        let limit = self.exact_limit();
+        let (mut min, mut max) = (self.min, self.max);
+        for v in vals {
+            if v.is_nan() {
+                continue;
+            }
+            min = min.min(v);
+            max = max.max(v);
+            self.vals.push(v);
+            if self.vals.len() > limit {
+                (self.min, self.max) = (min, max);
+                self.compress();
+            }
+        }
+        (self.min, self.max) = (min, max);
+    }
+
+    /// [`Digest::add_all`] of the longs `vals` in order: a run of values up to the next compression at a time,
+    /// the bounds of a run folded in order before it is appended. The same values in the same buffers, the
+    /// same compressions, so the same digest.
+    pub fn add_ints(&mut self, vals: &[i64]) {
+        let limit = self.exact_limit();
+        let mut rest = vals;
+        while !rest.is_empty() {
+            // pushes until the buffer holds more than the limit (it never does between calls)
+            let room = (limit + 1).saturating_sub(self.vals.len()).max(1);
+            let (run, tail) = rest.split_at(room.min(rest.len()));
+            let (mut min, mut max) = (self.min, self.max);
+            for &v in run {
+                let v = v as f64;
+                min = min.min(v);
+                max = max.max(v);
+            }
+            (self.min, self.max) = (min, max);
+            self.vals.extend(run.iter().map(|&v| v as f64));
+            if self.vals.len() > limit {
+                self.compress();
+            }
+            rest = tail;
+        }
+    }
+
     /// Adds `v` `count` times in O(1) amortised work: small counts are kept exactly, a large count becomes
     /// one weighted centroid (a histogram field's bucket can carry billions).
     pub fn add_weighted(&mut self, v: f64, count: u64) {
@@ -403,6 +449,53 @@ mod tests {
     }
 
     #[test]
+    fn adding_a_run_of_longs_equals_adding_them_one_by_one() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..30 {
+            let compression = [10.0, 20.0, 100.0, 333.0][case % 4];
+            let (mut a, mut b) = (Digest::new(compression), Digest::new(compression));
+            // runs of different lengths, around and across the buffer limit, with repeats and extremes
+            for _ in 0..(1 + case % 6) {
+                let n = match next() % 4 {
+                    0 => (next() % 5) as usize,
+                    1 => (20.0 * compression) as usize + (next() % 3) as usize - 1,
+                    _ => (next() % 60_000) as usize,
+                };
+                let vals: Vec<i64> = (0..n)
+                    .map(|_| match next() % 8 {
+                        0 => 0,
+                        1 => i64::MIN + (next() % 3) as i64,
+                        2 => i64::MAX - (next() % 3) as i64,
+                        3..=5 => (next() % 100) as i64,
+                        _ => next() as i64 >> (next() % 40),
+                    })
+                    .collect();
+                a.add_ints(&vals);
+                b.add_all(vals.iter().map(|&v| v as f64));
+                assert_eq!(bits(&a), bits(&b), "case {case}");
+                assert_eq!(
+                    a.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    b.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+                assert_eq!((a.min.to_bits(), a.max.to_bits()), (b.min.to_bits(), b.max.to_bits()));
+            }
+            for q in [0.0, 0.01, 0.5, 0.99, 1.0] {
+                assert_eq!(
+                    a.quantile(q).map(f64::to_bits),
+                    b.quantile(q).map(f64::to_bits),
+                    "case {case}, {q}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn merged_compression_equals_the_stable_sort() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
@@ -458,6 +551,40 @@ mod tests {
             assert_eq!(bits(&a), bits(&b), "case {case}, merged");
             assert_eq!(a.quantile(0.5).map(f64::to_bits), b.quantile(0.5).map(f64::to_bits));
             assert_eq!(a.mad().map(f64::to_bits), b.mad().map(f64::to_bits));
+        }
+    }
+
+    #[test]
+    fn adding_all_at_once_equals_adding_one_by_one() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for case in 0..30 {
+            let compression = [10.0, 100.0, 333.0][case % 3];
+            let mut a = Digest::new(compression);
+            let mut b = Digest::new(compression);
+            let mut vals = Vec::new();
+            for _ in 0..(case * 1777) % 25_000 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                vals.push(match seed % 8 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => f64::NAN,
+                    _ => ((seed >> 11) % 5000) as f64 - 1000.0,
+                });
+            }
+            for chunk in vals.chunks(3001) {
+                chunk.iter().for_each(|v| a.add(*v));
+                b.add_all(chunk.iter().copied());
+                a.add_weighted(chunk[0], 5);
+                b.add_weighted(chunk[0], 5);
+            }
+            assert_eq!(bits(&a), bits(&b), "case {case}");
+            assert_eq!(
+                a.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!((a.min.to_bits(), a.max.to_bits()), (b.min.to_bits(), b.max.to_bits()));
         }
     }
 

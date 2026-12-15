@@ -445,12 +445,12 @@ pub fn tokenize(text: &str, out: &mut Vec<Token>) {
                 // a boundary list of the dictionary may repeat a position
                 if end > start && is_letter_or_digit(code_point(sentence, start).0) {
                     let (from, to) = (offset + sentence_start + start, offset + sentence_start + end);
-                    out.push(Token {
-                        term: String::from_utf16_lossy(&all[from..to]),
+                    out.push(Token::word(
+                        String::from_utf16_lossy(&all[from..to]),
                         pos,
-                        start: byte_of[from],
-                        end: byte_of[to],
-                    });
+                        byte_of[from],
+                        byte_of[to],
+                    ));
                     pos += 1;
                 }
                 start = end.max(start);

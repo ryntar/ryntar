@@ -128,10 +128,32 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
             ));
         };
         let path = format!("/{}/_doc/{}", index, crate::util::url_encode(&id));
-        let (status, v) = srv.call("GET", &path, source_params(source.as_ref(), req)?, &J::Null);
+        let params = source_params(source.as_ref(), req)?;
+        let whole = !params.iter().any(|(k, _)| k.starts_with("_source"));
+        let (status, body, v) = srv.call_text("GET", &path, params, &J::Null);
         docs.push(match (status, v) {
-            (200 | 404, v) if v.get("found").is_some() => v,
-            (_, v) => json!({"_index": index, "_id": id, "error": v.get("error").cloned().unwrap_or(v)}),
+            (200 | 404, mut v) if v.get("found").is_some() => {
+                // (a whole `_source` goes out as the stored text, not as a response string)
+                if let Some(s) = v.get_mut("_source").filter(|_| whole) {
+                    if let Some(text) = crate::error::value_text(&body, "_source") {
+                        *s = crate::util::raw_json(text);
+                    }
+                }
+                v
+            }
+            (_, v) => {
+                let mut e = v.get("error").cloned().unwrap_or(v);
+                if status == 403 {
+                    // (the action is that of the whole request)
+                    let texts = [e.pointer("/reason"), e.pointer("/root_cause/0/reason")].map(|t| t.cloned());
+                    for (at, t) in ["/reason", "/root_cause/0/reason"].iter().zip(texts) {
+                        if let (Some(to), Some(t)) = (e.pointer_mut(at), t.as_ref().and_then(|t| t.as_str())) {
+                            *to = json!(t.replacen("[indices:data/read/get]", "[indices:data/read/mget[shard]]", 1));
+                        }
+                    }
+                }
+                json!({"_index": index, "_id": id, "error": e})
+            }
         });
     }
     ok(json!({ "docs": docs }))
@@ -159,7 +181,7 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
     if status == 404 && doc.get("found").is_some() {
         return Ok(Response::json(
             404,
-            serde_json::to_vec(&json!({"_index": doc["_index"], "_id": id, "matched": false})).unwrap_or_default(),
+            crate::util_fmt::to_vec(&json!({"_index": doc["_index"], "_id": id, "matched": false})),
         ));
     }
     if status >= 400 {
@@ -228,14 +250,33 @@ pub fn validate(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Re
         }
         ok(out)
     };
+    // (a body or a query of the wrong shape is answered without shards, as Elasticsearch answers it; the
+    // recordings show these cases only)
+    let unread = |e: EsError| -> EsResult<Response> {
+        let shape = e.reason.contains("malformed") || e.reason.starts_with("Expected [START_OBJECT]");
+        if e.typ != "parsing_exception" || !shape {
+            return failed(format!("{}: {}", e.typ, e.reason));
+        }
+        let mut out = json!({"valid": false});
+        if explain {
+            out["error"] = J::String(format!("{}: {}", e.typ, e.reason));
+        }
+        ok(out)
+    };
     let body = match srv.search_body(req) {
         Ok(b) => b,
-        Err(e) => return failed(format!("{}: {}", e.typ, e.reason)),
+        Err(e) => return unread(e),
     };
-    let query = body.get("query").cloned().unwrap_or(json!({"match_all": {}}));
+    let query = match body.get("query") {
+        None => json!({"match_all": {}}),
+        Some(q) if !q.is_object() => {
+            return unread(EsError::parsing("query malformed, must start with start_object"))
+        }
+        Some(q) => q.clone(),
+    };
     let parsed = match crate::query::parse(&query) {
         Ok(q) => q,
-        Err(e) => return failed(format!("{}: {}", e.typ, e.reason)),
+        Err(e) => return unread(e),
     };
     // values are checked against the mappings by running the query for no hits
     let path = match index {
@@ -354,8 +395,14 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     if let Some(filter) = body.get("index_filter").filter(|f| !f.is_null()) {
         let mut kept = Vec::new();
         for i in indices {
-            let search = json!({"query": filter, "size": 0, "terminate_after": 1, "track_total_hits": 1});
-            let (status, r) = srv.call("POST", &format!("/{}/_search", i.name), vec![], &search);
+            let mut search = json!({"query": filter, "size": 0, "terminate_after": 1, "track_total_hits": 1});
+            let mut target = i.name.clone();
+            // (the index may be permitted only through an alias: it is searched by the names of the request)
+            if let (true, Some(named)) = (crate::scope::is_limited(), index) {
+                search["query"] = json!({"bool": {"filter": [filter, {"term": {"_index": i.name}}]}});
+                target = named.to_string();
+            }
+            let (status, r) = srv.call("POST", &format!("/{target}/_search"), vec![], &search);
             if status >= 400 {
                 return Err(error_of(status, &r));
             }
@@ -652,7 +699,9 @@ fn terms_enum_dict(
     if srv.cat().alias_filters(index).values().any(Option::is_some) {
         return Ok(None);
     }
-    let Ok(targets) = srv.targets(index, req) else { return Ok(None) };
+    let Ok(targets) = srv.targets(index, req) else {
+        return Ok(None);
+    };
     if targets.is_empty() {
         return Ok(None);
     }
@@ -679,7 +728,9 @@ fn terms_enum_dict(
             if st.deletes.as_ref().is_some_and(|d| !d.is_empty()) {
                 return Ok(None);
             }
-            let Some(col) = crate::col::Col::open(&st.seg, f.col)? else { continue };
+            let Some(col) = crate::col::Col::open(&st.seg, f.col)? else {
+                continue;
+            };
             let dict = col.dict();
             let mut code = dict.rank(prefix.as_bytes(), false)?;
             if let Some(a) = after {
@@ -823,8 +874,8 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
                 let utf16 = |byte: usize| prefix.get(byte).copied().unwrap_or(units);
                 terms.entry(tok.term.clone()).or_default().push((
                     pos_base + tok.pos,
-                    off_base + utf16(tok.start),
-                    off_base + utf16(tok.end),
+                    off_base + utf16(tok.start as usize),
+                    off_base + utf16(tok.end as usize),
                 ));
                 last = last.max(tok.pos + 1);
             }

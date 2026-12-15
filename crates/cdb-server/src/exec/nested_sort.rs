@@ -28,7 +28,9 @@ pub(crate) fn sorted_shard(
     k: usize,
 ) -> EsResult<Option<Sorted>> {
     let [spec0] = specs else { return Ok(None) };
-    let SortField::Nested(ns) = &spec0.field else { return Ok(None) };
+    let SortField::Nested(ns) = &spec0.field else {
+        return Ok(None);
+    };
     let one = std::slice::from_ref(spec0);
     let cmp = |a: &(SK, u32), b: &(SK, u32)| -> Ordering {
         cmp_keys(one, std::slice::from_ref(&a.0), std::slice::from_ref(&b.0)).then(a.1.cmp(&b.1))
