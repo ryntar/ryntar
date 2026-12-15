@@ -1,0 +1,215 @@
+# Writing a site on Rust with `ryntar-client`
+
+`ryntar-client` (`crates/ryntar-client`) is a small client for sites and services written in Rust. It does not
+contain the database: a site stays a separate program that sends ordinary search requests over HTTP. What the
+client adds is a cheap way to read the answers.
+
+```
+browser ──HTTP──▶ your site ──ryntar-client──▶ Ryntar
+```
+
+In a cluster the site talks to the client service, that is to nodes with the `coordinator` role. A coordinator
+receives the request, sends it to the data nodes that hold the index and merges their answers. The site does
+not need to know which node holds what.
+
+## In five minutes
+
+Start a server (or use a cluster), then from the repository root:
+
+```
+cargo run -p ryntar-client --example seed_demo         -- http://127.0.0.1:9200
+cargo run -p ryntar-client --example report_cities     -- http://127.0.0.1:9200 DE
+cargo run -p ryntar-client --example report_population -- http://127.0.0.1:9200
+cargo run -p ryntar-client --example site              -- http://127.0.0.1:9200
+curl -H 'x-user: admin' http://127.0.0.1:8080/cities/DE
+curl -H 'x-user: anna'  http://127.0.0.1:8080/population
+```
+
+| Example | What it shows |
+|---|---|
+| `seed_demo.rs` | creates the index `demo-cities` with ten cities; only there to give the others data |
+| `report_cities.rs` | a list of documents, read page by page |
+| `report_population.rs` | totals computed by the server |
+| `site.rs` | a web service with two pages built on the same two patterns; start a real site from this file |
+
+## A page of a site, step by step
+
+Add to the site's `Cargo.toml`:
+
+```toml
+ryntar-client = { path = "../ryntar/crates/ryntar-client" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
+1. **One client for the whole site.** It keeps the connections open; clone it freely.
+
+   ```rust
+   let ryntar = ryntar_client::Client::new("http://ryntar:9200")?;
+   // with credentials: .basic_auth("site", "secret")
+   ```
+
+2. **A struct for one row**, with exactly the fields the page uses.
+
+   ```rust
+   #[derive(Deserialize)]
+   struct City<'a> {
+       #[serde(borrow)]
+       name: Cow<'a, str>,
+       population: u64,
+   }
+   ```
+
+3. **The request**, in the Elasticsearch query language. Name the fields you need in `_source`.
+
+   ```rust
+   let request = json!({
+       "query": {"term": {"country": "DE"}},
+       "_source": ["name", "population"],
+       "sort": [{"population": "desc"}],
+       "size": 100
+   });
+   ```
+
+4. **Send it and read the rows.**
+
+   ```rust
+   let resp = ryntar.search("demo-cities", &request).await?;
+   let page: Page<City> = resp.hits()?;
+   for hit in &page.hits {
+       // hit.source.name, hit.source.population
+   }
+   ```
+
+`page` borrows from `resp`, so keep `resp` alive while you use the rows.
+
+## Rules for every page: `before`, `after`, `with`
+
+A rule of the site that must hold on every page is written once, as a function registered on the client. The
+site, its rules and the client are one program: the functions work on the same request and the same response
+bytes the page sees, nothing is copied or sent between services.
+
+```rust
+let ryntar = Client::new(url)?
+    .before(only_own_tenant)   // every search request, before it is sent
+    .after(log_search);        // every search response, before the page sees it
+
+fn only_own_tenant(call: &Call<'_>, body: &mut serde_json::Value) -> Result<(), Error> {
+    let user = call.get::<User>().ok_or_else(|| Error::Rejected("no user".into()))?;
+    let query = body.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}));
+    body["query"] = json!({"bool": {"must": [query], "filter": [{"term": {"tenant": user.tenant}}]}});
+    Ok(())
+}
+```
+
+In a page, attach who is asking; the functions read it with `call.get::<User>()`:
+
+```rust
+let ryntar = ryntar.with(user);          // cheap: shares the connections and the functions
+let resp = ryntar.search("orders", &request).await?;
+```
+
+- **`before`** may change the request or refuse it (`Error::Rejected`). This is where access rules belong: a
+  filter added here means the other documents are never sent and totals are computed without them. Hiding a
+  field is also done here, by setting `_source`.
+- **`after`** reads the response as received (log, counters, audit) and may refuse it. It does not change it.
+- **Changing rows** is an ordinary function over `Page<T>`, called where the rows are read:
+  `page.hits.retain(|h| ...)`, or a loop that fills a computed field.
+- The functions run on `search` and `scan` (for `scan`, `before` runs once and `after` on every page). They do
+  not run on `Client::send`: a request sent that way is not checked by the rules.
+- A rule that needs a user should refuse when there is none, as above: a page that forgot `with(user)` then
+  fails instead of showing everything.
+
+`examples/site.rs` has three such functions: countries allowed per user, a cap on `size`, a log line.
+
+## Totals
+
+Let the server add up. Ask for no documents (`"size": 0`) and describe the result with one field per
+aggregation name:
+
+```rust
+#[derive(Deserialize)]
+struct Totals<'a> {
+    #[serde(borrow)]
+    by_country: Buckets<Country<'a>>,
+}
+#[derive(Deserialize)]
+struct Country<'a> {
+    #[serde(borrow)]
+    key: Cow<'a, str>,
+    doc_count: u64,
+    people: Metric,
+}
+
+let totals: Totals = resp.aggs()?;
+```
+
+`Buckets<B>` is the result of `terms` and other bucket aggregations; `Metric` is the result of `sum`, `avg`,
+`min`, `max`, `value_count`.
+
+## Long lists
+
+`scan` reads all matches page by page, so memory is one page however long the list is:
+
+```rust
+let mut pages = ryntar.scan("orders", request, 1000)?;
+while let Some(resp) = pages.next().await? {
+    let page: Page<Order> = resp.hits()?;
+    // ...
+}
+```
+
+The request needs a `sort` that ends with a field unique per document (an order number, a numeric id).
+Sorting by `_id` is refused by the server, as in Elasticsearch.
+
+## Four rules that keep a page fast
+
+1. **Ask only for what the page shows**: the list of fields in `_source`, a sensible `size`.
+2. **Totals are computed by the server** (`aggs`), not by adding up documents in the site.
+3. **Read into structs, not into `serde_json::Value`.** Fields the struct does not name are skipped without
+   being built.
+4. **Do not parse what you only pass on.** Use `&RawValue` as the row type or as a field: the bytes go to the
+   browser as they came.
+
+## Strings: `Cow<'a, str>`, not `&'a str`
+
+`Cow<'a, str>` with `#[serde(borrow)]` points into the response when the JSON string has no escape sequences
+and copies it only when it has (`\"`, `\n`, `é`). A plain `&'a str` fails on such a string.
+
+## Errors
+
+| `Error` | Meaning |
+|---|---|
+| `Http` | no connection, timeout |
+| `Server { status, kind, reason }` | the server refused: `kind` is the Elasticsearch error type; `reason` includes the root cause |
+| `Parse` | the response does not match your struct (a field is missing or has another type) |
+| `Usage` | the call cannot work as written, e.g. `scan` without a `sort` |
+| `Rejected` | a `before` or `after` function refused the request |
+
+Mark a field that may be absent in a document as `Option<T>` or `#[serde(default)]`.
+
+## What the client does not do
+
+- It does not embed the database and does not read its files: every call is an HTTP request.
+- It has typed helpers only for search. Everything else (`_bulk`, index creation, `_count`) goes through
+  `Client::send(method, path, body, content_type)`, which returns the response bytes; `seed_demo.rs` shows it.
+- It does not ask for gzip. On the network between a site and its database compression costs more server
+  time than it saves; put the site and the database in one network.
+- HTTPS needs the `tls` feature of the crate.
+
+## Trying it on a local Kubernetes
+
+A one-node cluster (OrbStack, Docker Desktop) runs the chart with one master, because the chart never puts two
+masters on one Kubernetes node:
+
+```
+helm install ryntar deploy/helm/ryntar -n ryntar-demo --create-namespace \
+  --set image.repository=ryntar/ryntar --set image.tag=1.1.0 \
+  --set master.replicas=1 --set data.replicas=2 --set data.roles=data \
+  --set data.podAntiAffinity=preferred --set coordinator.replicas=1 \
+  --set service.type=NodePort --set networkPolicy.enabled=false --set slowlogMs=0
+```
+
+The client API is then at `http://localhost:30920`. `kubectl -n ryntar-demo logs -f deploy/ryntar-coordinator`
+shows every request the examples send (`slowlogMs=0` logs all of them). This layout is for looking around: with
+one master it has no fault tolerance.
