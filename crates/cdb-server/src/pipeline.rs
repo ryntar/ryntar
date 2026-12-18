@@ -132,6 +132,15 @@ impl Pipe {
     pub fn is_sibling(&self) -> bool {
         matches!(self.op, Op::Sibling(_))
     }
+
+    /// The name of a pipeline that must sit in a histogram (it walks the buckets in order and reads states).
+    pub fn sequential_name(&self) -> Option<&'static str> {
+        match self.op {
+            Op::CumulativeCardinality => Some("cumulative_cardinality"),
+            Op::MovingPercentiles { .. } => Some("moving_percentiles"),
+            _ => None,
+        }
+    }
 }
 
 fn single_path(kind: &str, v: &J) -> EsResult<String> {
@@ -154,17 +163,27 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
         "cumulative_sum" => Op::CumulativeSum,
         "cumulative_cardinality" => Op::CumulativeCardinality,
         "moving_percentiles" => {
+            for k in v.as_object().into_iter().flat_map(|o| o.keys()) {
+                if !matches!(
+                    k.as_str(),
+                    "buckets_path" | "window" | "shift" | "gap_policy" | "format"
+                ) {
+                    return Err(
+                        EsError::x_content(format!("[{{pos}}] [moving_percentiles] unknown field [{k}]")).at_key(k),
+                    );
+                }
+            }
             let window = v
                 .get("window")
                 .and_then(|x| x.as_i64())
-                .ok_or_else(|| EsError::parsing("[moving_percentiles] requires [window]"))?;
+                .ok_or_else(|| EsError::request("Required [window]"))?;
             if window <= 0 {
                 return Err(EsError::illegal("[window] must be a positive, non-zero integer."));
             }
             Op::MovingPercentiles {
                 window: window as usize,
                 shift: v.get("shift").and_then(|x| x.as_i64()).unwrap_or(0),
-                keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(true),
+                keyed: true,
             }
         }
         "derivative" => Op::Derivative {

@@ -2991,6 +2991,17 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 crate::datemath::check_format(f).map_err(EsError::illegal)?;
             }
         }
+        // (pipelines that walk the buckets of a histogram in order)
+        let sequential = matches!(kind, Kind::Histogram { .. })
+            || matches!(&kind, Kind::X(x) if matches!(&**x, ext::XDef::AutoDate(_)));
+        if !sequential {
+            if let Some((sub, what)) = subs.iter().find_map(|s| match &s.kind {
+                Kind::Pipe(p) => p.sequential_name().map(|w| (s, w)),
+                _ => None,
+            }) {
+                return Err(EsError::new(400, "action_request_validation_exception", format!("Validation Failed: 1: {what} aggregation [{}] must have a histogram, date_histogram or auto_date_histogram as parent;", sub.name)));
+            }
+        }
         out.push(AggDef {
             name: name.clone(),
             kind,
@@ -6341,6 +6352,11 @@ fn keep_card(j: &mut J, card: Card, precision: u32, ip: bool) {
     });
 }
 
+thread_local! {
+    /// The class names of the metrics of a reduce, by aggregation name (for the errors of pipelines).
+    static KEPT_TYPES: std::cell::RefCell<HashMap<String, String>> = std::cell::RefCell::new(HashMap::new());
+}
+
 /// Keeps the digest of rendered percentiles when a `moving_percentiles` will read it.
 fn keep_pct(j: &mut J, dg: &crate::aggmath::Digest, points: &[f64]) {
     KEPT_CARDS.with(|k| {
@@ -6368,11 +6384,28 @@ fn kept_at(b: &Map<String, J>, path: &str, what: &str) -> EsResult<Option<Kept>>
         (Some(Kept::Card(..)), "cardinality") | (Some(Kept::Pct(..)), "percentiles")
     );
     if !ok {
-        return Err(EsError::reduce_failure(EsError::new(
-            400,
-            "aggregation_execution_exception",
-            format!("buckets_path must reference a {what} aggregation, got: [{path}]"),
-        )));
+        // (Elasticsearch names the class of the value it found)
+        let last = path.rsplit('>').next().unwrap_or(path);
+        let class = match (last, at) {
+            ("_count", _) => "Long".to_string(),
+            (_, Some(J::Object(m))) if m.contains_key("values") => "InternalTDigestPercentiles".into(),
+            _ => KEPT_TYPES
+                .with(|t| t.borrow().get(last).cloned())
+                .unwrap_or_else(|| "InternalNumericMetricsAggregation".into()),
+        };
+        let (typ, reason) = match what {
+            "cardinality" => (
+                "invalid_path",
+                format!("buckets_path must reference a cardinality aggregation, got: [{class}] at aggregation [{last}]"),
+            ),
+            _ => (
+                "illegal_argument_exception",
+                format!(
+                    "buckets_path must reference a percentiles percentiles aggregation, got: [{class}] at aggregation [{last}]"
+                ),
+            ),
+        };
+        return Err(EsError::reduce_failure(EsError::new(400, typ, reason)));
     }
     Ok(kept)
 }
@@ -6421,10 +6454,12 @@ pub(crate) fn moving_percentiles(
                 None => state = Some(d.clone()),
             }
         }
+        // (a bucket whose window has no digest gets no value)
+        let Some(state) = state.as_mut() else { continue };
         let mut map = Map::new();
         let mut list = Vec::new();
         for p in &points {
-            let v = state.as_mut().and_then(|s| s.quantile(*p / 100.0));
+            let v = state.quantile(*p / 100.0);
             let value = v.filter(|x| x.is_finite()).map_or(J::Null, num_json);
             if keyed {
                 map.insert(crate::util_fmt::java_double_string(*p), value);
@@ -7820,6 +7855,33 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
     bind_ip(&mut defs, &|f| types.get(f).cloned())?;
     finalize_subs(&defs, &mut states);
     let keep = wants_kept_cards(&defs);
+    if keep {
+        fn classes(defs: &[AggDef], out: &mut HashMap<String, String>) {
+            for d in defs {
+                let c = match &d.kind {
+                    Kind::Metric { kind, .. } => match kind {
+                        MetricKind::Sum => "Sum",
+                        MetricKind::Min => "Min",
+                        MetricKind::Max => "Max",
+                        MetricKind::Avg => "InternalAvg",
+                        MetricKind::ValueCount => "InternalValueCount",
+                        MetricKind::Stats => "InternalStats",
+                    },
+                    Kind::Cardinality { .. } => "InternalCardinality",
+                    _ => "",
+                };
+                if !c.is_empty() {
+                    out.insert(d.name.clone(), c.into());
+                }
+                classes(&d.subs, out);
+            }
+        }
+        KEPT_TYPES.with(|t| {
+            let mut t = t.borrow_mut();
+            t.clear();
+            classes(&defs, &mut t);
+        });
+    }
     KEPT_CARDS.with(|k| *k.borrow_mut() = keep.then(Vec::new));
     let out = reduce_render(&defs, states, card_parts, &types, n);
     KEPT_CARDS.with(|k| *k.borrow_mut() = None);
@@ -7844,6 +7906,11 @@ fn reduce_render(
             let card = card_estimate_parts(&parts, *precision, *ip);
             rendered.push((&d.name, render_with(d, s, &cx, Some(card))?));
             continue;
+        }
+        if let Kind::Pipe(p) = &d.kind {
+            if let Some(what) = p.sequential_name() {
+                return Err(EsError::new(400, "action_request_validation_exception", format!("Validation Failed: 1: {what} aggregation [{}] must have a histogram, date_histogram or auto_date_histogram as parent but doesn't have a parent;", d.name)));
+            }
         }
         if is_parent_pipeline(&d.kind) {
             return Err(EsError::new(400, "action_request_validation_exception", format!("Validation Failed: 1: bucket_script aggregation [{}] must be declared inside of another aggregation;", d.name)));
