@@ -556,3 +556,56 @@ fn join_queries_give_inner_hits_on_every_node() {
         }
     }
 }
+
+/// Search contexts pinned on each node, from /_prometheus/metrics.
+fn search_contexts(c: &Cluster, node: usize) -> u64 {
+    let body = ureq::get(&format!("http://127.0.0.1:{}/_prometheus/metrics", c.ports[node]))
+        .call()
+        .ok()
+        .and_then(|r| r.into_string().ok())
+        .unwrap_or_default();
+    body.lines()
+        .find(|l| l.contains("node_search_contexts") && !l.starts_with('#'))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0) as u64
+}
+
+#[test]
+fn finished_searches_release_their_contexts_on_every_node() {
+    let c = Cluster::start("ctx");
+    c.filtered("cx");
+    for n in 0..3 {
+        for body in [
+            r#"{"query":{"term":{"k":"x"}}}"#,
+            r#"{"size":0,"aggs":{"k":{"terms":{"field":"k"}}}}"#,
+            r#"{"size":1,"sort":["_doc"]}"#,
+        ] {
+            for _ in 0..20 {
+                c.call(n, "POST", "/cx/_search", body);
+            }
+        }
+    }
+    // the remote releases are sent off the request path
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left: Vec<u64> = (0..3).map(|n| search_contexts(&c, n)).collect();
+        if left.iter().all(|&x| x == 0) {
+            break;
+        }
+        assert!(Instant::now() < end, "search contexts left pinned: {left:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // a scroll keeps its own contexts
+    let r = c.call(0, "POST", "/cx/_search?scroll=1m&size=2", "{}");
+    assert!(r["_scroll_id"].is_string(), "{r}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!((0..3).map(|n| search_contexts(&c, n)).sum::<u64>() > 0);
+    let r = c.call(
+        0,
+        "POST",
+        "/_search/scroll",
+        &json!({"scroll":"1m","scroll_id":r["_scroll_id"]}).to_string(),
+    );
+    assert_eq!(r["hits"]["hits"].as_array().map(|a| a.len()), Some(2), "{r}");
+}

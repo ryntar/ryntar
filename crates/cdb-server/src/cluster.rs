@@ -783,6 +783,9 @@ impl Node {
             g.push(("node_shard_copies", vec![("role", "replica".into())], r as f64));
             g.push(("node_shard_copies", vec![("role", "recovering".into())], rec as f64));
         }
+        if let Ok(c) = self.ctxs.lock() {
+            g.push(("node_search_contexts", vec![], c.map.len() as f64));
+        }
         g
     }
 
@@ -2045,6 +2048,36 @@ impl Remote<'_> {
     }
 }
 
+/// A finished search releases the snapshots its query phase pinned on each node at once, as Elasticsearch frees
+/// its search contexts, instead of leaving them until they expire: under a steady load the expiring pins
+/// reached the node's context limit and every search failed with too_many_scroll_contexts_exception.
+impl Drop for Remote<'_> {
+    fn drop(&mut self) {
+        let used = match self.used.get_mut() {
+            Ok(u) => std::mem::take(u),
+            Err(_) => return,
+        };
+        let mut by_node: HashMap<String, Vec<String>> = HashMap::new();
+        for (_, (n, tok)) in used {
+            if !tok.is_empty() {
+                by_node.entry(n).or_default().push(tok);
+            }
+        }
+        for (n, toks) in by_node {
+            if n == self.node.conf.id {
+                self.node.free_ctxs(&toks);
+            } else if let Some(addr) = self.node.node_addr(&n) {
+                let r = self.node.req(&addr, "/_internal/shard/free");
+                let body = json!({"tokens": toks}).to_string();
+                // off the request path; a lost release only leaves the pins to expire
+                let _ = std::thread::Builder::new().name("free-ctx".into()).spawn(move || {
+                    let _ = r.send_string(&body);
+                });
+            }
+        }
+    }
+}
+
 impl ShardExec for Remote<'_> {
     fn shards(&self) -> usize {
         self.shards.len()
@@ -2459,13 +2492,27 @@ impl Node {
             b["k"].as_u64().unwrap_or(10) as usize,
             after.as_ref(),
         )?;
+        // no hits asked (size 0, aggregations only): no fetch phase follows, nothing to pin
+        if b["k"].as_u64() == Some(0) {
+            return Ok((r, String::new()));
+        }
         let tok = util::new_id();
-        // the fetch phase follows within the same request: a short-lived pin of the snapshot that was searched
+        // the fetch phase follows within the same request: a short-lived pin of the snapshot that was searched,
+        // released by the coordinator when the search is over (`free_ctxs`), or expiring after 60 s
         self.ctxs
             .lock()
             .map_err(err500)?
             .insert(tok.clone(), index, shard, snap, Duration::from_secs(60))?;
         Ok((r, tok))
+    }
+
+    /// Releases the fetch-phase pins of a finished search.
+    fn free_ctxs(&self, toks: &[String]) {
+        if let Ok(mut m) = self.ctxs.lock() {
+            for t in toks {
+                m.map.remove(t);
+            }
+        }
     }
 
     pub fn shard_fetch(&self, b: &J) -> EsResult<Vec<J>> {
@@ -2632,6 +2679,11 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", ["_internal", "shard", "dfs"]) => n
             .shard_dfs(&body(req))
             .and_then(|st| ok(serde_json::to_value(st).unwrap_or(J::Null))),
+        ("POST", ["_internal", "shard", "free"]) => {
+            let toks: Vec<String> = serde_json::from_value(body(req)["tokens"].clone()).unwrap_or_default();
+            n.free_ctxs(&toks);
+            ok(json!({"acknowledged": true}))
+        }
         ("POST", ["_internal", "shard", "fetch"]) => n.shard_fetch(&body(req)).and_then(|h| ok(J::Array(h))),
         ("POST", ["_internal", "shard", "bulk"]) => shard_bulk_once(n, &body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "replicate"]) => replica_ops(n, &body(req)).and_then(ok),
