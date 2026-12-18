@@ -325,3 +325,31 @@ fn percolate_suggest_and_stats_cover_every_shard() {
         assert_eq!(r["_shards"]["total"], json!(6), "{r}");
     }
 }
+
+/// The block API changes the setting on every node: a write through any node is refused, and allowed again.
+#[test]
+fn an_index_block_holds_on_every_node() {
+    let c = Cluster::start("block");
+    c.filtered("b");
+    let r = c.call(0, "PUT", "/b/_block/write", "");
+    assert_eq!(r["indices"], json!([{"name": "b", "blocked": true}]), "{r}");
+    for n in 0..3 {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (status, r) = c.try_call(n, "PUT", "/b/_doc/99", r#"{"k":"z"}"#).expect("an answer");
+            if status == 403 {
+                assert_eq!(r["error"]["type"], json!("cluster_block_exception"), "{r}");
+                break;
+            }
+            assert!(Instant::now() < end, "node {n} still writes: {status} {r}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let r = c.call(1, "DELETE", "/b/_block/write", "");
+    assert_eq!(r["indices"], json!([{"name": "b", "unblocked": true}]), "{r}");
+    let end = Instant::now() + Duration::from_secs(20);
+    while c.try_call(2, "PUT", "/b/_doc/99", r#"{"k":"z"}"#).map(|r| r.0) != Some(201) {
+        assert!(Instant::now() < end, "the block stayed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

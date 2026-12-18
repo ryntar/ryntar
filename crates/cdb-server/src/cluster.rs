@@ -2720,9 +2720,8 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         // (not carried over to the cluster yet: refused rather than applied on one node only)
         (_, ["_data_stream", ..]) => Err(EsError::unsupported("data streams in cluster mode")),
         (_, [_, "_rollover", ..]) => Err(EsError::unsupported("rollover in cluster mode")),
-        (_, [_, "_block", _]) => Err(EsError::unsupported(
-            "the index block API in cluster mode (use index.blocks.* settings)",
-        )),
+        ("PUT", [idx, "_block", block]) => set_block(n, idx, block, true),
+        ("DELETE", [idx, "_block", block]) => set_block(n, idx, block, false),
         ("PUT", [idx]) if !idx.starts_with('_') => create_index(n, idx, req),
         ("DELETE", [idx]) if !idx.starts_with('_') => delete_index(n, idx),
         ("PUT" | "POST", [idx, "_mapping"]) => put_mapping(n, idx, req),
@@ -2938,6 +2937,36 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         n.propose_sync(json!({"op": "settings_update", "name": i.name, "update": b}))?;
     }
     ok(json!({"acknowledged": true}))
+}
+
+/// `PUT|DELETE /{index}/_block/{block}`: the setting `index.blocks.{block}` through the cluster state.
+fn set_block(n: &Node, expr: &str, block: &str, on: bool) -> EsResult<Response> {
+    if !matches!(
+        block,
+        "write" | "read_only" | "read_only_allow_delete" | "metadata" | "read"
+    ) {
+        return Err(EsError::illegal(format!("No block found with name {block}")));
+    }
+    if block == "read" && on {
+        return Err(EsError::unsupported("the index read block (index.blocks.read)"));
+    }
+    let mut out = Vec::new();
+    for i in n.server.cat().resolve(expr, false)? {
+        let update = json!({ format!("index.blocks.{block}"): if on { json!(true) } else { J::Null } });
+        let mut s = i.settings.read().map_err(err500)?.clone();
+        s.update(&update)?;
+        n.propose_sync(json!({"op": "settings_update", "name": i.name, "update": update}))?;
+        out.push(if on {
+            json!({"name": i.name, "blocked": true})
+        } else {
+            json!({"name": i.name, "unblocked": true})
+        });
+    }
+    if on {
+        ok(json!({"acknowledged": true, "shards_acknowledged": true, "indices": out}))
+    } else {
+        ok(json!({"acknowledged": true, "indices": out}))
+    }
 }
 
 /// `_reload_search_analyzers`: this node reads the files, and all nodes take them from the cluster state.
