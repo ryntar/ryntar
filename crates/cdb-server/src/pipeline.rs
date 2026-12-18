@@ -73,6 +73,12 @@ pub enum Op {
     CumulativeSum,
     /// the distinct values of a `cardinality` of every bucket so far
     CumulativeCardinality,
+    /// the percentiles of the digests of the buckets in a window
+    MovingPercentiles {
+        window: usize,
+        shift: i64,
+        keyed: bool,
+    },
     /// `unit` in milliseconds adds `normalized_value`
     Derivative {
         unit_ms: Option<f64>,
@@ -147,6 +153,20 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
     let op = match kind {
         "cumulative_sum" => Op::CumulativeSum,
         "cumulative_cardinality" => Op::CumulativeCardinality,
+        "moving_percentiles" => {
+            let window = v
+                .get("window")
+                .and_then(|x| x.as_i64())
+                .ok_or_else(|| EsError::parsing("[moving_percentiles] requires [window]"))?;
+            if window <= 0 {
+                return Err(EsError::illegal("[window] must be a positive, non-zero integer."));
+            }
+            Op::MovingPercentiles {
+                window: window as usize,
+                shift: v.get("shift").and_then(|x| x.as_i64()).unwrap_or(0),
+                keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(true),
+            }
+        }
         "derivative" => Op::Derivative {
             unit_ms: match v.get("unit").and_then(|x| x.as_str()) {
                 None => None,
@@ -392,6 +412,9 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
         buckets.retain(|_| it.next().unwrap_or(false));
         return Ok(());
     }
+    if let Op::MovingPercentiles { window, shift, keyed } = p.op {
+        return crate::aggs::moving_percentiles(buckets, name, &p.path, window, shift, keyed);
+    }
     if let Op::CumulativeCardinality = p.op {
         let mut union: Option<crate::aggs::CardUnion> = None;
         for b in buckets.iter_mut() {
@@ -484,7 +507,7 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
                 set(i, json!({ "value": num(x) }));
             }
         }
-        Op::Selector(..) | Op::Sibling(_) | Op::CumulativeCardinality => {}
+        Op::Selector(..) | Op::Sibling(_) | Op::CumulativeCardinality | Op::MovingPercentiles { .. } => {}
     }
     Ok(())
 }

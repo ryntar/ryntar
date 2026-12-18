@@ -6317,7 +6317,15 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
 thread_local! {
     /// While a reduce renders aggregations for a `cumulative_cardinality`: the sets of the cardinalities it
     /// rendered, which their output points to by number under [`KEPT_CARD`].
-    static KEPT_CARDS: std::cell::RefCell<Option<Vec<(Card, u32, bool)>>> = const { std::cell::RefCell::new(None) };
+    static KEPT_CARDS: std::cell::RefCell<Option<Vec<Kept>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The state of a rendered aggregation that a pipeline reads.
+#[derive(Clone)]
+enum Kept {
+    Card(Card, u32, bool),
+    /// a digest with the percents of its aggregation and the compression
+    Pct(crate::aggmath::Digest, Vec<f64>),
 }
 
 /// The key of a cardinality's output that holds the number of its kept set (removed before the response).
@@ -6328,13 +6336,23 @@ fn keep_card(j: &mut J, card: Card, precision: u32, ip: bool) {
     KEPT_CARDS.with(|k| {
         if let Some(v) = k.borrow_mut().as_mut() {
             j[KEPT_CARD] = json!(v.len());
-            v.push((card, precision, ip));
+            v.push(Kept::Card(card, precision, ip));
         }
     });
 }
 
-/// The kept set of the cardinality at `path` below a bucket.
-pub(crate) fn kept_card(b: &Map<String, J>, path: &str) -> EsResult<(Card, u32, bool)> {
+/// Keeps the digest of rendered percentiles when a `moving_percentiles` will read it.
+fn keep_pct(j: &mut J, dg: &crate::aggmath::Digest, points: &[f64]) {
+    KEPT_CARDS.with(|k| {
+        if let Some(v) = k.borrow_mut().as_mut() {
+            j[KEPT_CARD] = json!(v.len());
+            v.push(Kept::Pct(dg.clone(), points.to_vec()));
+        }
+    });
+}
+
+/// The kept state of the aggregation at `path` below a bucket; `what` names the kind it must be.
+fn kept_at(b: &Map<String, J>, path: &str, what: &str) -> EsResult<Option<Kept>> {
     let mut at: Option<&J> = None;
     for (i, part) in path.split('>').enumerate() {
         at = if i == 0 {
@@ -6343,30 +6361,83 @@ pub(crate) fn kept_card(b: &Map<String, J>, path: &str) -> EsResult<(Card, u32, 
             at.and_then(|x| x.get(part))
         };
     }
-    let n = at.and_then(|x| x.get(KEPT_CARD)).and_then(|x| x.as_u64());
-    let Some(n) = n else {
+    let n = at.and_then(|at| at.get(KEPT_CARD)).and_then(|x| x.as_u64());
+    let kept = n.and_then(|n| KEPT_CARDS.with(|k| k.borrow().as_ref().and_then(|v| v.get(n as usize).cloned())));
+    let ok = matches!(
+        (&kept, what),
+        (Some(Kept::Card(..)), "cardinality") | (Some(Kept::Pct(..)), "percentiles")
+    );
+    if !ok {
         return Err(EsError::reduce_failure(EsError::new(
             400,
             "aggregation_execution_exception",
-            format!("buckets_path must reference a cardinality aggregation, got: [{path}]"),
+            format!("buckets_path must reference a {what} aggregation, got: [{path}]"),
         )));
-    };
-    KEPT_CARDS.with(|k| {
-        k.borrow()
-            .as_ref()
-            .and_then(|v| v.get(n as usize))
-            .map(|(c, p, ip)| {
-                (
-                    Card {
-                        keys: c.keys.clone(),
-                        hll: c.hll.clone(),
-                    },
-                    *p,
-                    *ip,
-                )
-            })
-            .ok_or_else(|| EsError::new(500, "exception", "kept cardinality"))
-    })
+    }
+    Ok(kept)
+}
+
+/// The kept set of the cardinality at `path` below a bucket.
+pub(crate) fn kept_card(b: &Map<String, J>, path: &str) -> EsResult<(Card, u32, bool)> {
+    match kept_at(b, path, "cardinality")? {
+        Some(Kept::Card(c, p, ip)) => Ok((c, p, ip)),
+        _ => Err(EsError::reduce_failure(EsError::new(
+            400,
+            "aggregation_execution_exception",
+            format!("buckets_path must reference a cardinality aggregation, got: [{path}]"),
+        ))),
+    }
+}
+
+/// `moving_percentiles`: for every bucket the percentiles of the digests of the buckets in its window, keyed or
+/// as a list.
+pub(crate) fn moving_percentiles(
+    buckets: &mut [Map<String, J>],
+    name: &str,
+    path: &str,
+    window: usize,
+    shift: i64,
+    keyed: bool,
+) -> EsResult<()> {
+    let mut digests = Vec::with_capacity(buckets.len());
+    let mut points: Vec<f64> = Vec::new();
+    for b in buckets.iter() {
+        match kept_at(b, path, "percentiles")? {
+            Some(Kept::Pct(dg, p)) => {
+                points = p;
+                digests.push(Some(dg));
+            }
+            _ => digests.push(None),
+        }
+    }
+    let n = buckets.len() as i64;
+    let clamp = |i: i64| i.clamp(0, n) as usize;
+    for (i, b) in buckets.iter_mut().enumerate() {
+        let (from, to) = (clamp(i as i64 - window as i64 + shift), clamp(i as i64 + shift));
+        let mut state: Option<crate::aggmath::Digest> = None;
+        for d in digests[from..to.max(from)].iter().flatten() {
+            match &mut state {
+                Some(s) => s.merge(d.clone()),
+                None => state = Some(d.clone()),
+            }
+        }
+        let mut map = Map::new();
+        let mut list = Vec::new();
+        for p in &points {
+            let v = state.as_mut().and_then(|s| s.quantile(*p / 100.0));
+            let value = v.filter(|x| x.is_finite()).map_or(J::Null, num_json);
+            if keyed {
+                map.insert(crate::util_fmt::java_double_string(*p), value);
+            } else {
+                list.push(json!({"key": num_json(*p), "value": value}));
+            }
+        }
+        b.insert(
+            name.to_string(),
+            json!({"values": if keyed { J::Object(map) } else { J::Array(list) }}),
+        );
+    }
+    Ok(())
 }
 
 /// The union of the sets of cardinalities, bucket after bucket.
@@ -6403,7 +6474,7 @@ impl CardUnion {
 /// Whether an aggregation of `defs` (at any depth) is a `cumulative_cardinality`.
 fn wants_kept_cards(defs: &[AggDef]) -> bool {
     defs.iter().any(|d| {
-        matches!(&d.kind, Kind::Pipe(p) if matches!(p.op, crate::pipeline::Op::CumulativeCardinality))
+        matches!(&d.kind, Kind::Pipe(p) if matches!(p.op, crate::pipeline::Op::CumulativeCardinality | crate::pipeline::Op::MovingPercentiles { .. }))
             || wants_kept_cards(&d.subs)
     })
 }
@@ -7009,6 +7080,8 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             },
             St::Pct(mut dg),
         ) => {
+            // (only for a `moving_percentiles`: a copy of the digest)
+            let kept = (!*ranks && KEPT_CARDS.with(|k| k.borrow().is_some())).then(|| dg.clone());
             // percentiles of a date field are dates; ranks are always percents
             let fty = ty(field);
             let date = !*ranks && matches!(fty, Some(FType::Date { .. }));
@@ -7040,7 +7113,11 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     list.push(J::Object(o));
                 }
             }
-            json!({"values": if *keyed { J::Object(map) } else { J::Array(list) }})
+            let mut j = json!({"values": if *keyed { J::Object(map) } else { J::Array(list) }});
+            if let Some(dg) = kept {
+                keep_pct(&mut j, &dg, points);
+            }
+            j
         }
         (
             Kind::Terms {

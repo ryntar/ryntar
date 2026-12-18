@@ -504,7 +504,7 @@ difference: a `string_stats` distribution counts UTF-16 units, as the reference 
 of an emoji) is printed as U+FFFD, and two such halves share that one key.
 
 Refused with a clear error (400 `not supported by this server`): `significant_text`,
-scripts in `string_stats` / `rate`, `moving_percentiles`, `time_series`, scripts in place of a field, the `hdr` percentile
+scripts in `string_stats` / `rate`, `time_series`, scripts in place of a field, the `hdr` percentile
 method, custom `moving_fn` scripts, the `geotile_grid` composite source, and in a `top_hits`: `highlight`,
 `explain`, `track_scores`, and `fields` / `docvalue_fields` for hits that are nested objects. The aggregations
 Elasticsearch gives only under a paid licence (`geo_line`, `categorize_text`,
