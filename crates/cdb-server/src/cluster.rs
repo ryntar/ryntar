@@ -2719,7 +2719,8 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         // ---- client APIs that work differently in a cluster
         // (not carried over to the cluster yet: refused rather than applied on one node only)
         (_, ["_data_stream", ..]) => Err(EsError::unsupported("data streams in cluster mode")),
-        (_, [_, "_rollover", ..]) => Err(EsError::unsupported("rollover in cluster mode")),
+        ("POST", [target, "_rollover"]) => rollover(n, req, target, None),
+        ("POST", [target, "_rollover", new]) => rollover(n, req, target, Some(new)),
         ("PUT", [idx, "_block", block]) => set_block(n, idx, block, true),
         ("DELETE", [idx, "_block", block]) => set_block(n, idx, block, false),
         ("PUT", [idx]) if !idx.starts_with('_') => create_index(n, idx, req),
@@ -3980,28 +3981,93 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     ok(crate::api::with_took_first(out, t0))
 }
 
+/// The numbers of every shard of an index, each from the node of its primary.
+fn cluster_numbers(n: &Node, i: &crate::index::Index) -> EsResult<Vec<crate::admin::IndexNumbers>> {
+    let s = n.sm.get();
+    let Some(im) = s.indices.get(&i.name) else { return Ok(crate::admin::shard_numbers(i)) };
+    let here = crate::admin::shard_numbers(i);
+    let mut out = Vec::with_capacity(im.routing.len());
+    for (sh, r) in im.routing.iter().enumerate() {
+        let body = json!({"uuid": i.uuid, "shard": sh});
+        let got = match r.primary.as_deref() {
+            Some(p) if p != n.conf.id => n
+                .node_addr(p)
+                .ok_or_else(|| EsError::new(503, "node_not_connected_exception", format!("node [{p}] left")))
+                .and_then(|a| n.post(&a, "/_internal/shard/numbers", &body))
+                .and_then(|v| serde_json::from_value(v).map_err(err500))?,
+            _ => here.get(sh).cloned().ok_or_else(|| err500("shard numbers"))?,
+        };
+        out.push(got);
+    }
+    Ok(out)
+}
+
 /// `_stats` of a cluster: the numbers of every shard come from the node of its primary.
 fn cluster_stats(n: &Node, req: &Request, idx: Option<&&str>, metric: Option<&&str>) -> EsResult<Response> {
-    let numbers = |i: &crate::index::Index| -> EsResult<Vec<crate::admin::IndexNumbers>> {
-        let s = n.sm.get();
-        let Some(im) = s.indices.get(&i.name) else { return Ok(crate::admin::shard_numbers(i)) };
-        let here = crate::admin::shard_numbers(i);
-        let mut out = Vec::with_capacity(im.routing.len());
-        for (sh, r) in im.routing.iter().enumerate() {
-            let body = json!({"uuid": i.uuid, "shard": sh});
-            let got = match r.primary.as_deref() {
-                Some(p) if p != n.conf.id => n
-                    .node_addr(p)
-                    .ok_or_else(|| EsError::new(503, "node_not_connected_exception", format!("node [{p}] left")))
-                    .and_then(|a| n.post(&a, "/_internal/shard/numbers", &body))
-                    .and_then(|v| serde_json::from_value(v).map_err(err500))?,
-                _ => here.get(sh).cloned().ok_or_else(|| err500("shard numbers"))?,
-            };
-            out.push(got);
+    crate::admin::stats_with(&n.server, req, idx.copied(), metric.copied(), &|i| cluster_numbers(n, i))
+}
+
+/// `POST <alias>/_rollover[/<new>]` in a cluster: the conditions are judged on the numbers of all nodes,
+/// the new index is created and the alias moved through the cluster state.
+fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResult<Response> {
+    let body = body(req);
+    let conditions = crate::datastream::parse_conditions(&body)?;
+    if crate::datastream::get(&n.server, target).is_some() {
+        return Err(EsError::unsupported("data streams in cluster mode"));
+    }
+    let cat = n.server.cat();
+    if !cat.aliases.contains_key(target) {
+        if cat.indices.contains_key(target) {
+            return Err(EsError::illegal(
+                "rollover target is a [concrete index] but one of [alias,data_stream] was expected",
+            ));
         }
-        Ok(out)
+        return Err(EsError::new(
+            404,
+            "resource_not_found_exception",
+            format!("rollover target [{target}] does not exist"),
+        ));
+    }
+    drop(cat);
+    let dry_run = req.param("dry_run") == Some("true");
+    let (old, explicit_write) = crate::datastream::write_of(&n.server, target)?;
+    let new = match new {
+        Some(x) => x.to_string(),
+        None => crate::datastream::next_name(&old)?,
     };
-    crate::admin::stats_with(&n.server, req, idx.copied(), metric.copied(), &numbers)
+    let write = n.server.cat().indices.get(&old).cloned();
+    let numbers = match &write {
+        Some(w) => {
+            let shards = cluster_numbers(n, w)?;
+            let docs = shards.iter().map(|s| s.docs).sum();
+            Some((w.as_ref(), docs, crate::admin::rollover_numbers_of(&shards)))
+        }
+        None => None,
+    };
+    let (go, results) = crate::datastream::conditions_met_with(numbers, &conditions);
+    let done = !dry_run && go;
+    if done {
+        let mut create = serde_json::Map::new();
+        for k in ["settings", "mappings", "aliases"] {
+            if let Some(v) = body.get(k) {
+                create.insert(k.into(), v.clone());
+            }
+        }
+        let create = J::Object(create);
+        crate::api::valid_index_name(&new)?;
+        let r = create_index_cmd(n, &new, &create)?;
+        if !created(&new, &r)? {
+            return Err(EsError::exists(&new, r["uuid"].as_str().unwrap_or("")));
+        }
+        wait_primaries(n, &new, Duration::from_secs(30));
+        crate::datastream::move_alias(&n.server, target, &old, &new, explicit_write);
+        let a = n.server.cat().aliases.clone();
+        n.propose_sync(json!({"op": "set_aliases", "aliases": a}))?;
+    }
+    ok(json!({
+        "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,
+        "rolled_over": done, "dry_run": dry_run, "lazy": false, "conditions": results
+    }))
 }
 
 /// Adds the `suggest` section to a search answer: term and phrase suggestions of every shard reduced as

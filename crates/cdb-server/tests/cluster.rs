@@ -353,3 +353,27 @@ fn an_index_block_holds_on_every_node() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// Rollover of an alias: the conditions see the documents of every node, the new index takes the alias.
+#[test]
+fn an_alias_rolls_over_on_the_numbers_of_all_nodes() {
+    let c = Cluster::start("rollover");
+    c.call(0, "PUT", "/logs-000001", r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"aliases":{"logs":{"is_write_index":true}}}"#);
+    let docs: String = (1..=12).map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n")).collect();
+    c.call(1, "POST", "/logs/_bulk?refresh=true", &docs);
+    let r = c.call(2, "POST", "/logs/_rollover", r#"{"conditions":{"max_docs":13}}"#);
+    assert_eq!((&r["rolled_over"], &r["conditions"]["[max_docs: 13]"]), (&json!(false), &json!(false)), "{r}");
+    let r = c.call(2, "POST", "/logs/_rollover", r#"{"conditions":{"max_docs":12}}"#);
+    assert_eq!((&r["rolled_over"], &r["new_index"]), (&json!(true), &json!("logs-000002")), "{r}");
+    for n in 0..3 {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let r = c.call(n, "PUT", "/logs/_doc/x", r#"{"n":0}"#);
+            if r["_index"] == json!("logs-000002") {
+                break;
+            }
+            assert!(Instant::now() < end, "node {n} writes to {r}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}

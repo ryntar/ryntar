@@ -19,7 +19,7 @@ pub fn mark_started() {
 /// What one index (or one shard copy) holds on this node.
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(crate) struct IndexNumbers {
-    docs: u64,
+    pub(crate) docs: u64,
     deleted: u64,
     bytes: u64,
     segments: u64,
@@ -72,7 +72,11 @@ fn numbers(_srv: &Server, i: &Index) -> IndexNumbers {
 
 /// (store bytes, largest primary shard in bytes, most documents of a primary shard) of an index.
 pub(crate) fn rollover_numbers(_srv: &Server, i: &Index) -> (u64, u64, u64) {
-    let shards = shard_numbers(i);
+    rollover_numbers_of(&shard_numbers(i))
+}
+
+/// Total size, largest primary shard size and largest primary shard document count.
+pub(crate) fn rollover_numbers_of(shards: &[IndexNumbers]) -> (u64, u64, u64) {
     let total = shards.iter().map(|s| s.bytes).sum();
     let size = shards.iter().map(|s| s.bytes).max().unwrap_or(0);
     let docs = shards.iter().map(|s| s.docs).max().unwrap_or(0);
