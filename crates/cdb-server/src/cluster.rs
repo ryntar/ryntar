@@ -1249,6 +1249,8 @@ impl Node {
                 }
             }
             cat.aliases = s.aliases.clone();
+            // (data streams and other cluster-wide documents are read through the catalog too)
+            cat.meta = s.meta.clone();
         }
         // shard copies of this node
         let me = self.conf.id.clone();
@@ -2718,7 +2720,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         }
         // ---- client APIs that work differently in a cluster
         // (not carried over to the cluster yet: refused rather than applied on one node only)
-        (_, ["_data_stream", ..]) => Err(EsError::unsupported("data streams in cluster mode")),
+        (_, ["_data_stream", ..]) => n.server.route_local(req),
         ("POST", [target, "_rollover"]) => rollover(n, req, target, None),
         ("POST", [target, "_rollover", new]) => rollover(n, req, target, Some(new)),
         ("PUT", [idx, "_block", block]) => set_block(n, idx, block, true),
@@ -2866,6 +2868,22 @@ fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
     n.propose_sync(json!({"op": "create_index", "name": name, "meta": meta}))
 }
 
+/// Creates an index through the cluster state and waits for its primaries (for features of the server).
+pub(crate) fn create_index_for(n: &Node, name: &str, body: &J) -> EsResult<Arc<Index>> {
+    crate::api::valid_index_name(name)?;
+    let r = create_index_cmd(n, name, body)?;
+    if !created(name, &r)? {
+        return Err(EsError::exists(name, r["uuid"].as_str().unwrap_or("")));
+    }
+    wait_primaries(n, name, Duration::from_secs(30));
+    n.server
+        .cat()
+        .indices
+        .get(name)
+        .cloned()
+        .ok_or_else(|| EsError::index_not_found(name))
+}
+
 fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
     let b: J = if req.body.iter().all(|c| c.is_ascii_whitespace()) {
         J::Null
@@ -2890,7 +2908,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
     ok(json!({"acknowledged": true, "shards_acknowledged": true, "index": name}))
 }
 
-fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
+pub(crate) fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
     util::check_destructive(expr)?;
     let list = n.server.cat().resolve(expr, true)?;
     if list.is_empty() && !expr.contains('*') {
@@ -3114,16 +3132,21 @@ struct WOp {
     routing: Option<String>,
 }
 
-fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
+fn write_index(n: &Node, name: &str, create: bool, source: Option<&[u8]>) -> EsResult<Arc<Index>> {
     crate::scope::check_write(&n.server, name)?;
-    let i = write_index_unchecked(n, name)?;
+    let i = write_index_unchecked(n, name, create, source)?;
     i.check_write_block()?;
     Ok(i)
 }
 
-fn write_index_unchecked(n: &Node, name: &str) -> EsResult<Arc<Index>> {
-    if crate::datastream::get(&n.server, name).is_some() || n.server.templates().data_stream_template(name).is_some() {
-        return Err(EsError::unsupported("data streams in cluster mode"));
+/// Whether writes to `name` go to a data stream (one that exists, or one a template would create).
+fn is_stream(n: &Node, name: &str) -> bool {
+    crate::datastream::get(&n.server, name).is_some() || n.server.templates().data_stream_template(name).is_some()
+}
+
+fn write_index_unchecked(n: &Node, name: &str, create: bool, source: Option<&[u8]>) -> EsResult<Arc<Index>> {
+    if let Some(i) = crate::datastream::write_index(&n.server, name, create, source)? {
+        return Ok(i);
     }
     if let Some(i) = n.server.cat().write_index(name)? {
         return Ok(i);
@@ -3556,10 +3579,12 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
                 }
             }
         }
+        // (a data stream judges each document: its action and `@timestamp`)
         let target = match resolved.get(&idx) {
+            _ if is_stream(n, &idx) => write_index(n, &idx, action == "create", Some(&src)),
             Some(r) => r.clone(),
             None => {
-                let r = write_index(n, &idx);
+                let r = write_index(n, &idx, action == "create", None);
                 resolved.insert(idx.clone(), r.clone());
                 r
             }
@@ -3650,8 +3675,8 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
             }
         }
     }
-    let index = write_index(n, &target.0)?;
     let create = create || req.param("op_type") == Some("create");
+    let index = write_index(n, &target.0, create, Some(&src))?;
     let id = target.1.unwrap_or_else(util::new_id);
     let op = WOp {
         pos: 0,
@@ -3695,7 +3720,7 @@ fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
 }
 
 fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
-    let index = write_index(n, idx)?;
+    let index = write_index(n, idx, false, None)?;
     let op = WOp {
         pos: 0,
         action: "update".into(),
@@ -4013,7 +4038,21 @@ fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResu
     let body = body(req);
     let conditions = crate::datastream::parse_conditions(&body)?;
     if crate::datastream::get(&n.server, target).is_some() {
-        return Err(EsError::unsupported("data streams in cluster mode"));
+        if new.is_some() {
+            return Err(EsError::illegal(
+                "new index name is not supported for data stream rollover",
+            ));
+        }
+        return ok(crate::datastream::rollover_with(
+            &n.server,
+            target,
+            req.param("dry_run") == Some("true"),
+            &conditions,
+            &|w| {
+                let shards = cluster_numbers(n, w)?;
+                Ok((shards.iter().map(|s| s.docs).sum(), crate::admin::rollover_numbers_of(&shards)))
+            },
+        )?);
     }
     let cat = n.server.cat();
     if !cat.aliases.contains_key(target) {

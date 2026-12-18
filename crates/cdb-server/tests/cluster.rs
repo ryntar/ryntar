@@ -377,3 +377,45 @@ fn an_alias_rolls_over_on_the_numbers_of_all_nodes() {
         }
     }
 }
+
+/// A data stream made by the first write, written and read through every node, rolled over and deleted.
+#[test]
+fn a_data_stream_works_through_every_node() {
+    let c = Cluster::start("stream");
+    c.call(
+        0,
+        "PUT",
+        "/_index_template/t",
+        r#"{"index_patterns":["logs-*"],"data_stream":{},"template":{"settings":{"number_of_shards":3,"number_of_replicas":0}}}"#,
+    );
+    let (status, r) = c.try_call(1, "PUT", "/logs-a/_doc/1", r#"{"@timestamp":"2026-01-01"}"#).expect("an answer");
+    assert_eq!(status, 400, "{r}");
+    let mut docs = String::new();
+    for i in 1..=9 {
+        docs += &format!("{{\"create\":{{}}}}\n{{\"@timestamp\":\"2026-01-0{i}\",\"n\":{i}}}\n");
+    }
+    let r = c.call(1, "POST", "/logs-a/_bulk?refresh=true", &docs);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    let (status, _) = c.try_call(2, "POST", "/logs-a/_doc?refresh=true", r#"{"n":0}"#).expect("an answer");
+    assert_eq!(status, 400);
+    for n in 0..3 {
+        assert_eq!(c.call(n, "POST", "/logs-a/_count", "")["count"], json!(9));
+        let d = c.call(n, "GET", "/_data_stream/logs-a", "");
+        assert_eq!(d["data_streams"][0]["generation"], json!(1), "{d}");
+    }
+    let r = c.call(0, "POST", "/logs-a/_rollover", r#"{"conditions":{"max_docs":9}}"#);
+    assert_eq!(r["rolled_over"], json!(true), "{r}");
+    let r = c.call(2, "POST", "/logs-a/_doc?refresh=true&op_type=create", r#"{"@timestamp":"2026-02-01"}"#);
+    assert!(r["_index"].as_str().is_some_and(|i| i.ends_with("-000002")), "{r}");
+    for n in 0..3 {
+        assert_eq!(c.call(n, "POST", "/logs-a/_count", "")["count"], json!(10));
+    }
+    c.call(1, "DELETE", "/_data_stream/logs-a", "");
+    for n in 0..3 {
+        let end = Instant::now() + Duration::from_secs(20);
+        while c.try_call(n, "POST", "/logs-a/_count", "").map(|r| r.0) != Some(404) {
+            assert!(Instant::now() < end, "node {n} still sees the stream");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}

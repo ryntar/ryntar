@@ -1504,6 +1504,23 @@ impl Server {
         ))
     }
 
+    /// Creates an index that a feature of the server needs (backing indices of data streams): in cluster
+    /// mode through the cluster state, so that its shards are placed on the nodes.
+    pub(crate) fn create_index_shared(&self, name: &str, body: &J) -> EsResult<Arc<Index>> {
+        match self.node.get() {
+            Some(n) => crate::cluster::create_index_for(n, name, body),
+            None => self.create_index_inner(name, body),
+        }
+    }
+
+    /// Deletes indices that a feature of the server owns: in cluster mode through the cluster state.
+    pub(crate) fn delete_index_shared(&self, expr: &str) -> EsResult<()> {
+        match self.node.get() {
+            Some(n) => crate::cluster::delete_index(n, expr).map(|_| ()),
+            None => self.delete_index(expr).map(|_| ()),
+        }
+    }
+
     pub(crate) fn delete_index(&self, expr: &str) -> EsResult<Response> {
         util::check_destructive(expr)?;
         let mut cat = self.cat_mut();

@@ -69,7 +69,7 @@ fn create_backing(srv: &Server, name: &str, index: &str) -> EsResult<Arc<Index>>
     if let Some(J::Object(p)) = props {
         p.entry("@timestamp").or_insert_with(|| json!({"type": "date"}));
     }
-    srv.create_index_inner(index, &body)
+    srv.create_index_shared(index, &body)
 }
 
 /// Creates the stream `name`; its template must exist and declare `data_stream`.
@@ -438,13 +438,34 @@ pub fn rollover_alias(
 /// `POST <stream>/_rollover`: a new backing index becomes the write index (when the conditions, if any, are
 /// met: one of the `max_*` ones and all of the `min_*` ones).
 pub fn rollover(srv: &Server, name: &str, dry_run: bool, conditions: &[Condition]) -> EsResult<J> {
+    rollover_with(srv, name, dry_run, conditions, &|w| {
+        Ok((w.doc_count(), crate::admin::rollover_numbers(srv, w)))
+    })
+}
+
+/// `rollover` with the numbers of the write index taken from `measure` (in cluster mode, from the nodes).
+#[allow(clippy::type_complexity)]
+pub fn rollover_with(
+    srv: &Server,
+    name: &str,
+    dry_run: bool,
+    conditions: &[Condition],
+    measure: &dyn Fn(&Index) -> EsResult<(u64, (u64, u64, u64))>,
+) -> EsResult<J> {
     let ds = get(srv, name).ok_or_else(|| EsError::index_not_found(name))?;
     let mut indices = indices_of(&ds);
     let old = indices.last().cloned().unwrap_or_default();
     let generation = ds["generation"].as_u64().unwrap_or(1) + 1;
     let new = backing_name(name, generation);
     let write = srv.cat().indices.get(&old).cloned();
-    let (go, results) = conditions_met(srv, write.as_deref(), conditions);
+    let numbers = match &write {
+        Some(w) if !conditions.is_empty() => {
+            let (docs, n) = measure(w)?;
+            Some((w.as_ref(), docs, n))
+        }
+        _ => None,
+    };
+    let (go, results) = conditions_met_with(numbers, conditions);
     if !dry_run && go {
         create_backing(srv, name, &new)?;
         indices.push(new.clone());
@@ -516,7 +537,7 @@ pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
     for (name, ds) in names {
         let list = indices_of(&ds).join(",");
         if !list.is_empty() {
-            srv.delete_index(&list)?;
+            srv.delete_index_shared(&list)?;
         }
         srv.meta_delete(SECTION, &name)?;
     }
