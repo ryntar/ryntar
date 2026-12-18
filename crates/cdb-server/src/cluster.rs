@@ -1928,6 +1928,44 @@ struct Remote<'a> {
 }
 
 impl Remote<'_> {
+    /// The term and phrase suggestions of every shard, each asked of a node that holds a started copy.
+    fn collect_suggest(&self, sg: &J) -> EsResult<Vec<J>> {
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..self.shards.len())
+                .map(|i| {
+                    sc.spawn(move || {
+                        let rs = &self.shards[i];
+                        let body = json!({"uuid": rs.uuid, "shard": rs.shard, "suggest": sg});
+                        let mut last = EsError::new(
+                            503,
+                            "no_shard_available_action_exception",
+                            format!("[{}][{}] no started copies", rs.index, rs.shard),
+                        );
+                        for n in self.order(i) {
+                            let res = if n == self.node.conf.id {
+                                self.node.shard_suggest(&body)
+                            } else {
+                                match self.node.node_addr(&n) {
+                                    Some(addr) => self.node.post(&addr, "/_internal/shard/suggest", &body),
+                                    None => continue,
+                                }
+                            };
+                            match res {
+                                Ok(v) => return Ok(v),
+                                Err(e) if e.status == 400 => return Err(e),
+                                Err(e) => last = e,
+                            }
+                        }
+                        Err(last)
+                    })
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(err500("suggest panicked"))))
+                .collect()
+        })
+    }
+
     /// The DFS phase: each shard's term statistics for the query, summed (as Elasticsearch's
     /// `dfs_query_then_fetch` does before the query phase).
     fn collect_dfs(&self) -> EsResult<J> {
@@ -2303,6 +2341,40 @@ impl Node {
         self.shard_query_with(b, None)
     }
 
+    /// The documents, size and segments of one shard copy of this node.
+    pub fn shard_numbers(&self, b: &J) -> EsResult<J> {
+        let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
+        let sh = b["shard"].as_u64().unwrap_or(0) as usize;
+        let all = crate::admin::shard_numbers(&i);
+        all.get(sh)
+            .map(|x| serde_json::to_value(x).unwrap_or(J::Null))
+            .ok_or_else(|| EsError::new(404, "shard_not_found_exception", format!("[{}][{sh}]", i.name)))
+    }
+
+    /// The term and phrase suggestions of one shard copy of this node.
+    pub fn shard_suggest(&self, b: &J) -> EsResult<J> {
+        let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
+        let sh = b["shard"].as_u64().unwrap_or(0) as u32;
+        let started = self
+            .copies
+            .lock()
+            .map(|c| c.get(&(i.uuid.clone(), sh)).is_some_and(|c| c.started))
+            .unwrap_or(false);
+        if !started {
+            return Err(EsError::new(
+                503,
+                "shard_not_available_exception",
+                format!("[{}][{sh}] copy not started on [{}]", i.name, self.conf.id),
+            ));
+        }
+        let t = crate::search::Target {
+            snap: i.shards[sh as usize].snapshot(),
+            shard: sh,
+            index: i.clone(),
+        };
+        crate::suggest::run(&self.server, &i.name, &b["suggest"], None, &[t])
+    }
+
     /// The DFS phase on a shard: the query runs and the term statistics it looks up come back.
     pub fn shard_dfs(&self, b: &J) -> EsResult<crate::query::DfsStats> {
         let c = Arc::new(Mutex::new(crate::query::DfsStats::default()));
@@ -2487,6 +2559,10 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
     if parts.first() == Some(&"_snapshot") {
         return crate::snapshot::route(&n.server, req, parts);
     }
+    // the temporary index of a `percolate` query lives on the node that rewrites the query only
+    if parts.first().is_some_and(|p| p.starts_with(crate::percolate::TEMP_PREFIX)) {
+        return None;
+    }
     let m = req.method.as_str();
     let r = match (m, parts) {
         ("POST", ["_internal", "raft", what]) => {
@@ -2532,6 +2608,12 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             }),
             Err(e) => Err(e),
         },
+        ("GET", ["_stats"]) => cluster_stats(n, req, None, None),
+        ("GET", ["_stats", metric]) => cluster_stats(n, req, None, Some(metric)),
+        ("GET", [idx, "_stats"]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), None),
+        ("GET", [idx, "_stats", metric]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), Some(metric)),
+        ("POST", ["_internal", "shard", "numbers"]) => n.shard_numbers(&body(req)).and_then(ok),
+        ("POST", ["_internal", "shard", "suggest"]) => n.shard_suggest(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "dfs"]) => n
             .shard_dfs(&body(req))
             .and_then(|st| ok(serde_json::to_value(st).unwrap_or(J::Null))),
@@ -3771,6 +3853,13 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     if let Some(f) = seen {
         crate::index::filter_search(&mut b, &f);
     }
+    let suggest = b.as_object_mut().and_then(|o| o.remove("suggest"));
+    // a request with suggestions and no query finds no hits (Elasticsearch runs only the suggesters)
+    if suggest.is_some() && b.get("query").is_none() {
+        if let Some(o) = b.as_object_mut() {
+            o.insert("query".into(), json!({"match_none": {}}));
+        }
+    }
     let had_knn = b.get("knn").is_some_and(|k| !k.is_null());
     let with_query = b.get("query").is_some();
     if had_knn {
@@ -3850,12 +3939,67 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         if dfs {
             exec.dfs = Some(exec.collect_dfs()?);
         }
-        search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?.0
+        let o = search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?.0;
+        match &suggest {
+            Some(sg) => with_suggestions(n, &exec, idx.copied().unwrap_or("_all"), sg, &b, o)?,
+            None => o,
+        }
     };
     if let Some(p) = pit {
         out["pit_id"] = p["id"].clone();
     }
     ok(crate::api::with_took_first(out, t0))
+}
+
+/// `_stats` of a cluster: the numbers of every shard come from the node of its primary.
+fn cluster_stats(n: &Node, req: &Request, idx: Option<&&str>, metric: Option<&&str>) -> EsResult<Response> {
+    let numbers = |i: &crate::index::Index| -> EsResult<Vec<crate::admin::IndexNumbers>> {
+        let s = n.sm.get();
+        let Some(im) = s.indices.get(&i.name) else { return Ok(crate::admin::shard_numbers(i)) };
+        let here = crate::admin::shard_numbers(i);
+        let mut out = Vec::with_capacity(im.routing.len());
+        for (sh, r) in im.routing.iter().enumerate() {
+            let body = json!({"uuid": i.uuid, "shard": sh});
+            let got = match r.primary.as_deref() {
+                Some(p) if p != n.conf.id => n
+                    .node_addr(p)
+                    .ok_or_else(|| EsError::new(503, "node_not_connected_exception", format!("node [{p}] left")))
+                    .and_then(|a| n.post(&a, "/_internal/shard/numbers", &body))
+                    .and_then(|v| serde_json::from_value(v).map_err(err500))?,
+                _ => here.get(sh).cloned().ok_or_else(|| err500("shard numbers"))?,
+            };
+            out.push(got);
+        }
+        Ok(out)
+    };
+    crate::admin::stats_with(&n.server, req, idx.copied(), metric.copied(), &numbers)
+}
+
+/// Adds the `suggest` section to a search answer: term and phrase suggestions of every shard reduced as
+/// Elasticsearch reduces them, completion suggestions from searches of the coordinator.
+fn with_suggestions(n: &Node, exec: &Remote, index: &str, sg: &J, b: &J, mut out: J) -> EsResult<J> {
+    let (shard, other) = crate::suggest::split_by_shard(sg);
+    let mut all = serde_json::Map::new();
+    if let Some(s) = &shard {
+        let parts = exec.collect_suggest(s)?;
+        if let J::Object(m) = crate::suggest::reduce(s, parts) {
+            all.extend(m);
+        }
+    }
+    if let Some(o) = &other {
+        if let J::Object(m) = crate::suggest::run(&n.server, index, o, b.get("_source"), &[])? {
+            all.extend(m);
+        }
+    }
+    // in the order of the request
+    let mut ordered = serde_json::Map::new();
+    for k in sg.as_object().into_iter().flat_map(|o| o.keys()) {
+        if let Some(v) = all.remove(k) {
+            ordered.insert(k.clone(), v);
+        }
+    }
+    out["suggest"] = J::Object(ordered);
+    Ok(out)
 }
 
 /// Whether a request asks for `inner_hits` of a join query.

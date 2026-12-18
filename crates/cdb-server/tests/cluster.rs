@@ -286,3 +286,42 @@ fn changes_by_query_stay_inside_a_filtered_alias() {
         assert_eq!(c.docs(&name), want, "{path}");
     }
 }
+
+/// Searches that read more than the matching documents: percolation, suggestions, statistics of the index.
+#[test]
+fn percolate_suggest_and_stats_cover_every_shard() {
+    let c = Cluster::start("misc");
+    let m = r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"mappings":{"properties":{"q":{"type":"percolator"},"t":{"type":"text"},"k":{"type":"keyword"}}}}"#;
+    c.call(0, "PUT", "/p", m);
+    let mut docs = String::new();
+    for i in 1..=12 {
+        docs += &format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n");
+        docs += &json!({"q": {"match": {"t": format!("w{i}")}}, "t": format!("w{i} apple"), "k": format!("k{i}")})
+            .to_string();
+        docs += "\n";
+    }
+    let r = c.call(1, "POST", "/p/_bulk?refresh=true", &docs);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    for n in 0..3 {
+        let r = c.call(
+            n,
+            "POST",
+            "/p/_search",
+            r#"{"query":{"percolate":{"field":"q","document":{"t":"w3 w7 w11"}}}}"#,
+        );
+        assert_eq!(ids(&r), [3, 7, 11], "{r}");
+        let r = c.call(
+            n,
+            "POST",
+            "/p/_search",
+            r#"{"size":0,"suggest":{"s":{"text":"appel","term":{"field":"t"}}}}"#,
+        );
+        let opts = &r["suggest"]["s"][0]["options"];
+        assert_eq!(opts[0]["text"], json!("apple"), "{r}");
+        assert_eq!(opts[0]["freq"], json!(12), "{r}");
+        let r = c.call(n, "GET", "/p/_stats/docs", "");
+        assert_eq!(r["_all"]["primaries"]["docs"]["count"], json!(12), "{r}");
+        assert_eq!(r["indices"]["p"]["primaries"]["docs"]["count"], json!(12), "{r}");
+        assert_eq!(r["_shards"]["total"], json!(6), "{r}");
+    }
+}

@@ -396,3 +396,77 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
     }
     Ok(entries)
 }
+
+/// The definitions of `suggest` that read the term dictionaries of the shards (term and phrase), and the
+/// others (completion, answered with searches). The global `text` goes with both.
+pub fn split_by_shard(suggest: &J) -> (Option<J>, Option<J>) {
+    let Some(o) = suggest.as_object() else { return (None, Some(suggest.clone())) };
+    let (mut shard, mut other) = (Map::new(), Map::new());
+    for (k, v) in o {
+        if k == "text" {
+            shard.insert(k.clone(), v.clone());
+            other.insert(k.clone(), v.clone());
+        } else if v.get("term").is_some() || v.get("phrase").is_some() {
+            shard.insert(k.clone(), v.clone());
+        } else {
+            other.insert(k.clone(), v.clone());
+        }
+    }
+    let some = |m: Map<String, J>| m.keys().any(|k| k != "text").then_some(J::Object(m));
+    (some(shard), some(other))
+}
+
+/// Joins the term and phrase suggestions of several shards as Elasticsearch reduces them: the options of an
+/// entry with the same text are one, with the frequencies added and the best score kept, sorted again and
+/// cut to the suggestion's size.
+pub fn reduce(defs: &J, parts: Vec<J>) -> J {
+    let mut out = Map::new();
+    let Some(d) = defs.as_object() else { return J::Object(out) };
+    for (name, def) in d {
+        if name == "text" {
+            continue;
+        }
+        let (kind, by_freq) = match (def.get("term"), def.get("phrase")) {
+            (Some(t), _) => (t, t.get("sort").and_then(|s| s.as_str()) == Some("frequency")),
+            (_, Some(p)) => (p, false),
+            _ => continue,
+        };
+        let size = kind.get("size").and_then(|x| x.as_u64()).unwrap_or(5) as usize;
+        let mut entries: Vec<J> = Vec::new();
+        for p in &parts {
+            for (i, e) in p[name].as_array().into_iter().flatten().enumerate() {
+                if entries.len() <= i {
+                    let mut e = e.clone();
+                    e["options"] = json!([]);
+                    entries.push(e);
+                }
+                let opts = entries[i]["options"].as_array_mut().expect("options");
+                for o in e["options"].as_array().into_iter().flatten() {
+                    match opts.iter_mut().find(|x| x["text"] == o["text"]) {
+                        Some(x) => {
+                            if let (Some(a), Some(b)) = (x["freq"].as_u64(), o["freq"].as_u64()) {
+                                x["freq"] = json!(a + b);
+                            }
+                            if o["score"].as_f64() > x["score"].as_f64() {
+                                x["score"] = o["score"].clone();
+                            }
+                        }
+                        None => opts.push(o.clone()),
+                    }
+                }
+            }
+        }
+        for e in &mut entries {
+            let opts = e["options"].as_array_mut().expect("options");
+            opts.sort_by(|a, b| {
+                let s = b["score"].as_f64().unwrap_or(0.0).total_cmp(&a["score"].as_f64().unwrap_or(0.0));
+                let f = b["freq"].as_u64().cmp(&a["freq"].as_u64());
+                let t = a["text"].as_str().cmp(&b["text"].as_str());
+                (if by_freq { f.then(s) } else { s.then(f) }).then(t)
+            });
+            opts.truncate(size);
+        }
+        out.insert(name.clone(), J::Array(entries));
+    }
+    J::Object(out)
+}
