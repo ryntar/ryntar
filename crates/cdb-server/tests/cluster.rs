@@ -505,3 +505,54 @@ fn a_lifecycle_policy_rolls_over_in_a_cluster() {
         );
     }
 }
+
+/// Parents and children found through each other, with their inner hits, asked of every node.
+#[test]
+fn join_queries_give_inner_hits_on_every_node() {
+    let c = Cluster::start("join");
+    c.call(
+        0,
+        "PUT",
+        "/j",
+        r#"{"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"rel":{"type":"join","relations":{"q":"a"}},"t":{"type":"keyword"}}}}"#,
+    );
+    let mut docs = String::new();
+    for p in 1..=3 {
+        docs += &format!("{{\"index\":{{\"_id\":\"q{p}\"}}}}\n{{\"rel\":\"q\",\"t\":\"q{p}\"}}\n");
+        for a in 1..=p {
+            docs += &format!(
+                "{{\"index\":{{\"_id\":\"a{p}{a}\",\"routing\":\"q{p}\"}}}}\n{{\"rel\":{{\"name\":\"a\",\"parent\":\"q{p}\"}},\"t\":\"x\"}}\n"
+            );
+        }
+    }
+    let r = c.call(1, "POST", "/j/_bulk?refresh=true", &docs);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    for n in 0..3 {
+        let r = c.call(
+            n,
+            "POST",
+            "/j/_search",
+            r#"{"query":{"has_child":{"type":"a","query":{"term":{"t":"x"}},"inner_hits":{}}},"sort":["_doc"]}"#,
+        );
+        let mut got: Vec<(String, u64)> = hits(&r)
+            .map(|h| {
+                (
+                    h["_id"].as_str().unwrap_or_default().to_string(),
+                    h["inner_hits"]["a"]["hits"]["total"]["value"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        got.sort();
+        assert_eq!(got, [("q1".into(), 1), ("q2".into(), 2), ("q3".into(), 3)], "{r}");
+        let r = c.call(
+            n,
+            "POST",
+            "/j/_search",
+            r#"{"query":{"has_parent":{"parent_type":"q","query":{"term":{"t":"q2"}},"inner_hits":{}}}}"#,
+        );
+        assert_eq!(r["hits"]["total"]["value"], json!(2), "{r}");
+        for h in hits(&r) {
+            assert_eq!(h["inner_hits"]["q"]["hits"]["hits"][0]["_id"], json!("q2"), "{r}");
+        }
+    }
+}

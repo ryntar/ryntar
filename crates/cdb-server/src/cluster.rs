@@ -3908,12 +3908,12 @@ fn forcemerge(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
     let mut b = n.server.search_body(req)?;
-    if join_inner_hits(&b) {
-        return Err(EsError::unsupported(
-            "inner_hits of has_child / has_parent queries in cluster mode",
-        ));
-    }
-    crate::rewrite::rewrite(&n.server, &mut b, idx.copied())?;
+    // (the inner hits of join queries this rewrite asks for; those of enclosing searches are kept aside)
+    let saved_inner = crate::join::take_inner();
+    let rewritten = crate::rewrite::rewrite(&n.server, &mut b, idx.copied());
+    let inner = crate::join::take_inner();
+    crate::join::restore_inner(saved_inner);
+    let rewritten = rewritten?;
     let pit_context = match b.get("pit") {
         Some(p) if idx.is_none() => Some(decode_pit(p["id"].as_str().unwrap_or(""))?),
         _ => None,
@@ -4021,6 +4021,8 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     if let Some(p) = pit {
         out["pit_id"] = p["id"].clone();
     }
+    crate::percolate::fill_hits(&mut out, &rewritten.slots);
+    crate::join::fill_inner_hits(&n.server, idx.copied().unwrap_or("_all"), &mut out, &inner)?;
     ok(crate::api::with_took_first(out, t0))
 }
 
@@ -4151,17 +4153,6 @@ fn with_suggestions(n: &Node, exec: &Remote, index: &str, sg: &J, b: &J, mut out
     }
     out["suggest"] = J::Object(ordered);
     Ok(out)
-}
-
-/// Whether a request asks for `inner_hits` of a join query.
-fn join_inner_hits(v: &J) -> bool {
-    match v {
-        J::Object(o) => o.iter().any(|(k, x)| {
-            (matches!(k.as_str(), "has_child" | "has_parent") && x.get("inner_hits").is_some()) || join_inner_hits(x)
-        }),
-        J::Array(a) => a.iter().any(join_inner_hits),
-        _ => false,
-    }
 }
 
 /// The `knn` section of a search in cluster mode. The segments of the shards are on other nodes, so each
