@@ -866,7 +866,17 @@ impl Node {
     }
 
     fn post(&self, addr: &str, path: &str, body: &J) -> EsResult<J> {
-        let r = self.req(addr, path).send_string(&body.to_string());
+        self.post_timeout(addr, path, body, None)
+    }
+
+    /// `post` with its own overall timeout in place of the agent's 60 s (shard refresh and force merge of a
+    /// large shard take longer; Elasticsearch waits for them without a limit).
+    fn post_timeout(&self, addr: &str, path: &str, body: &J, timeout: Option<Duration>) -> EsResult<J> {
+        let mut q = self.req(addr, path);
+        if let Some(t) = timeout {
+            q = q.timeout(t);
+        }
+        let r = q.send_string(&body.to_string());
         match r {
             Ok(resp) => serde_json::from_str(&resp.into_string().map_err(err500)?).map_err(err500),
             Err(ureq::Error::Status(code, resp)) => {
@@ -3858,6 +3868,9 @@ fn get_source(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response
     ok(source)
 }
 
+/// Overall timeout of an internal shard refresh or force merge.
+const SHARD_OP_TIMEOUT: Duration = Duration::from_secs(3600);
+
 fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
     let list = n.server.cat().resolve(expr, true)?;
     let s = n.sm.get();
@@ -3880,7 +3893,7 @@ fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
     let errs: Vec<EsError> = std::thread::scope(|sc| {
         let hs: Vec<_> = jobs
             .into_iter()
-            .map(|(a, b)| sc.spawn(move || n.post(&a, path, &b)))
+            .map(|(a, b)| sc.spawn(move || n.post_timeout(&a, path, &b, Some(SHARD_OP_TIMEOUT))))
             .collect();
         hs.into_iter()
             .filter_map(|h| h.join().ok().and_then(|r| r.err()))
