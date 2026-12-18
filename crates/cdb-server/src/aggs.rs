@@ -5746,7 +5746,15 @@ impl ShardAggs {
                         Some(l) => l,
                         l => l.insert(global_rows(&self.defs[i], ctx, st)?),
                     };
-                    block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, &block::Rows::new(all), None)?;
+                    block::run_root(
+                        b,
+                        &self.defs[i],
+                        &mut self.states[i],
+                        ctx,
+                        st,
+                        &block::Rows::new(all),
+                        None,
+                    )?;
                     continue;
                 }
                 block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, &picked, kr)?;
