@@ -6314,6 +6314,112 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
     }
 }
 
+thread_local! {
+    /// While a reduce renders aggregations for a `cumulative_cardinality`: the sets of the cardinalities it
+    /// rendered, which their output points to by number under [`KEPT_CARD`].
+    static KEPT_CARDS: std::cell::RefCell<Option<Vec<(Card, u32, bool)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The key of a cardinality's output that holds the number of its kept set (removed before the response).
+const KEPT_CARD: &str = "\u{0}card";
+
+/// Keeps the set of a rendered cardinality when a `cumulative_cardinality` will read it.
+fn keep_card(j: &mut J, card: Card, precision: u32, ip: bool) {
+    KEPT_CARDS.with(|k| {
+        if let Some(v) = k.borrow_mut().as_mut() {
+            j[KEPT_CARD] = json!(v.len());
+            v.push((card, precision, ip));
+        }
+    });
+}
+
+/// The kept set of the cardinality at `path` below a bucket.
+pub(crate) fn kept_card(b: &Map<String, J>, path: &str) -> EsResult<(Card, u32, bool)> {
+    let mut at: Option<&J> = None;
+    for (i, part) in path.split('>').enumerate() {
+        at = if i == 0 {
+            b.get(part)
+        } else {
+            at.and_then(|x| x.get(part))
+        };
+    }
+    let n = at.and_then(|x| x.get(KEPT_CARD)).and_then(|x| x.as_u64());
+    let Some(n) = n else {
+        return Err(EsError::reduce_failure(EsError::new(
+            400,
+            "aggregation_execution_exception",
+            format!("buckets_path must reference a cardinality aggregation, got: [{path}]"),
+        )));
+    };
+    KEPT_CARDS.with(|k| {
+        k.borrow()
+            .as_ref()
+            .and_then(|v| v.get(n as usize))
+            .map(|(c, p, ip)| {
+                (
+                    Card {
+                        keys: c.keys.clone(),
+                        hll: c.hll.clone(),
+                    },
+                    *p,
+                    *ip,
+                )
+            })
+            .ok_or_else(|| EsError::new(500, "exception", "kept cardinality"))
+    })
+}
+
+/// The union of the sets of cardinalities, bucket after bucket.
+pub(crate) struct CardUnion {
+    card: Card,
+    precision: u32,
+    ip: bool,
+}
+
+impl CardUnion {
+    pub(crate) fn new(first: &(Card, u32, bool)) -> CardUnion {
+        CardUnion {
+            card: Card::default(),
+            precision: first.1,
+            ip: first.2,
+        }
+    }
+
+    pub(crate) fn add(&mut self, (c, ..): (Card, u32, bool)) {
+        self.card.keys.extend(c.keys);
+        if let Some(h) = c.hll {
+            match &mut self.card.hll {
+                Some(mine) => mine.merge(*h),
+                None => self.card.hll = Some(h),
+            }
+        }
+    }
+
+    pub(crate) fn estimate(&self) -> u64 {
+        card_estimate(&self.card, self.precision, self.ip)
+    }
+}
+
+/// Whether an aggregation of `defs` (at any depth) is a `cumulative_cardinality`.
+fn wants_kept_cards(defs: &[AggDef]) -> bool {
+    defs.iter().any(|d| {
+        matches!(&d.kind, Kind::Pipe(p) if matches!(p.op, crate::pipeline::Op::CumulativeCardinality))
+            || wants_kept_cards(&d.subs)
+    })
+}
+
+/// Removes the numbers of kept sets from an output.
+fn drop_kept_cards(j: &mut J) {
+    match j {
+        J::Object(m) => {
+            m.remove(KEPT_CARD);
+            m.values_mut().for_each(drop_kept_cards);
+        }
+        J::Array(a) => a.iter_mut().for_each(drop_kept_cards),
+        _ => {}
+    }
+}
+
 /// Cardinality value as ES estimates it (HyperLogLog++), from the values and hashes collected.
 fn card_estimate(card: &Card, precision: u32, ip: bool) -> u64 {
     card_estimate_parts(std::slice::from_ref(card), precision, ip)
@@ -6717,7 +6823,11 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 }
             }
         }
-        (Kind::Cardinality { precision, ip, .. }, St::Card(c)) => json!({"value": card_estimate(&c, *precision, *ip)}),
+        (Kind::Cardinality { precision, ip, .. }, St::Card(c)) => {
+            let mut j = json!({"value": card_estimate(&c, *precision, *ip)});
+            keep_card(&mut j, c, *precision, *ip);
+            j
+        }
         (Kind::Composite { sources, size, after }, St::Comp(map)) => {
             let page = comp_page(sources, map, after.as_ref(), *size);
             cx.budget.add(page.len())?;
@@ -7632,7 +7742,25 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
     }
     bind_ip(&mut defs, &|f| types.get(f).cloned())?;
     finalize_subs(&defs, &mut states);
-    let cx = RenderCx::new(&types, limits::max_buckets(), n);
+    let keep = wants_kept_cards(&defs);
+    KEPT_CARDS.with(|k| *k.borrow_mut() = keep.then(Vec::new));
+    let out = reduce_render(&defs, states, card_parts, &types, n);
+    KEPT_CARDS.with(|k| *k.borrow_mut() = None);
+    let mut out = out?;
+    if keep {
+        drop_kept_cards(&mut out);
+    }
+    Ok(out)
+}
+
+fn reduce_render(
+    defs: &[AggDef],
+    states: Vec<St>,
+    card_parts: Vec<Option<Vec<Card>>>,
+    types: &HashMap<String, FType>,
+    n: usize,
+) -> EsResult<J> {
+    let cx = RenderCx::new(types, limits::max_buckets(), n);
     let mut rendered: Vec<(&str, J)> = Vec::with_capacity(defs.len());
     for ((d, s), parts) in defs.iter().zip(states).zip(card_parts) {
         if let (Kind::Cardinality { precision, ip, .. }, Some(parts)) = (&d.kind, parts) {
@@ -7663,7 +7791,7 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
             out.insert(k.to_string(), v);
         }
     }
-    sibling_pipelines(&defs, &mut out)?;
+    sibling_pipelines(defs, &mut out)?;
     Ok(J::Object(out))
 }
 

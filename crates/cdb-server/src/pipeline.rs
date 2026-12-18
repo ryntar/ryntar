@@ -71,6 +71,8 @@ impl Gap {
 #[derive(Debug)]
 pub enum Op {
     CumulativeSum,
+    /// the distinct values of a `cardinality` of every bucket so far
+    CumulativeCardinality,
     /// `unit` in milliseconds adds `normalized_value`
     Derivative {
         unit_ms: Option<f64>,
@@ -144,6 +146,7 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
     let gap = Gap::parse(v)?;
     let op = match kind {
         "cumulative_sum" => Op::CumulativeSum,
+        "cumulative_cardinality" => Op::CumulativeCardinality,
         "derivative" => Op::Derivative {
             unit_ms: match v.get("unit").and_then(|x| x.as_str()) {
                 None => None,
@@ -389,6 +392,16 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
         buckets.retain(|_| it.next().unwrap_or(false));
         return Ok(());
     }
+    if let Op::CumulativeCardinality = p.op {
+        let mut union: Option<crate::aggs::CardUnion> = None;
+        for b in buckets.iter_mut() {
+            let card = crate::aggs::kept_card(b, &p.path)?;
+            let u = union.get_or_insert_with(|| crate::aggs::CardUnion::new(&card));
+            u.add(card);
+            b.insert(name.to_string(), json!({ "value": u.estimate() }));
+        }
+        return Ok(());
+    }
     // (these two do not read the `gap_policy`)
     let gap = match &p.op {
         Op::CumulativeSum => Gap::Zeros,
@@ -471,7 +484,7 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
                 set(i, json!({ "value": num(x) }));
             }
         }
-        Op::Selector(..) | Op::Sibling(_) => {}
+        Op::Selector(..) | Op::Sibling(_) | Op::CumulativeCardinality => {}
     }
     Ok(())
 }
