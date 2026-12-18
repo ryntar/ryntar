@@ -312,7 +312,7 @@ fn sampling_type(d: &AggDef) -> (&'static str, bool) {
             ext::XDef::TopMetrics { .. } => ("top_metrics", true),
             ext::XDef::Sampler { diverse: None, .. } => ("sampler", false),
             ext::XDef::Sampler { .. } => ("diversified_sampler", false),
-            ext::XDef::SigTerms(_) => ("significant_terms", true),
+            ext::XDef::SigTerms(_) => (x.type_name(), true),
             ext::XDef::AutoDate(_) => ("auto_date_histogram", true),
             ext::XDef::GeoDistance(_) => ("geo_distance", true),
             ext::XDef::GeoGrid(_) => (x.type_name(), true),

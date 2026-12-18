@@ -503,8 +503,12 @@ reference does, to the bit, including its errors for the invalid unit and interv
 difference: a `string_stats` distribution counts UTF-16 units, as the reference does, but a lone surrogate (half
 of an emoji) is printed as U+FFFD, and two such halves share that one key.
 
-Refused with a clear error (400 `not supported by this server`): `significant_text`,
-scripts in `string_stats` / `rate`, `time_series`, scripts in place of a field, the `hdr` percentile
+`significant_text` reads the text of every document of the bucket from `_source` (the field, or
+`source_fields`), analyzes it with the field's analyzer and takes each term once per document; the background
+frequencies are the document frequencies of the field's index. Its `filter_duplicate_text: true` and
+`background_filter` are refused.
+
+Refused with a clear error (400 `not supported by this server`): scripts in `string_stats` / `rate`, `time_series`, scripts in place of a field, the `hdr` percentile
 method, custom `moving_fn` scripts, the `geotile_grid` composite source, and in a `top_hits`: `highlight`,
 `explain`, `track_scores`, and `fields` / `docvalue_fields` for hits that are nested objects. The aggregations
 Elasticsearch gives only under a paid licence (`geo_line`, `categorize_text`,
