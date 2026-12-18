@@ -207,10 +207,18 @@ fn a_filtered_alias_hides_its_documents_on_every_node() {
         }
         // an id that looks like one of the cluster is judged as such; one Elasticsearch could not read is refused
         // as it refuses it
-        let (_, r) = c.try_call(n, "POST", "/_search/scroll", r#"{"scroll_id":"cdbS00"}"#).unwrap();
+        let (_, r) = c
+            .try_call(n, "POST", "/_search/scroll", r#"{"scroll_id":"cdbS00"}"#)
+            .unwrap();
         assert_ne!(r["error"]["reason"], json!("Cannot parse scroll id"), "{r}");
-        let (status, r) = c.try_call(n, "POST", "/_search/scroll", r#"{"scroll_id":"abc"}"#).unwrap();
-        assert_eq!((status, &r["error"]["reason"]), (400, &json!("Cannot parse scroll id")), "{r}");
+        let (status, r) = c
+            .try_call(n, "POST", "/_search/scroll", r#"{"scroll_id":"abc"}"#)
+            .unwrap();
+        assert_eq!(
+            (status, &r["error"]["reason"]),
+            (400, &json!("Cannot parse scroll id")),
+            "{r}"
+        );
         let pit = c.call(n, "POST", &format!("/{a}/_pit?keep_alive=1m"), "")["id"].clone();
         for more in [json!({}), json!({"query": {"match_all": {}}})] {
             let mut b = more.clone();
@@ -358,13 +366,28 @@ fn an_index_block_holds_on_every_node() {
 #[test]
 fn an_alias_rolls_over_on_the_numbers_of_all_nodes() {
     let c = Cluster::start("rollover");
-    c.call(0, "PUT", "/logs-000001", r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"aliases":{"logs":{"is_write_index":true}}}"#);
-    let docs: String = (1..=12).map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n")).collect();
+    c.call(
+        0,
+        "PUT",
+        "/logs-000001",
+        r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"aliases":{"logs":{"is_write_index":true}}}"#,
+    );
+    let docs: String = (1..=12)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
     c.call(1, "POST", "/logs/_bulk?refresh=true", &docs);
     let r = c.call(2, "POST", "/logs/_rollover", r#"{"conditions":{"max_docs":13}}"#);
-    assert_eq!((&r["rolled_over"], &r["conditions"]["[max_docs: 13]"]), (&json!(false), &json!(false)), "{r}");
+    assert_eq!(
+        (&r["rolled_over"], &r["conditions"]["[max_docs: 13]"]),
+        (&json!(false), &json!(false)),
+        "{r}"
+    );
     let r = c.call(2, "POST", "/logs/_rollover", r#"{"conditions":{"max_docs":12}}"#);
-    assert_eq!((&r["rolled_over"], &r["new_index"]), (&json!(true), &json!("logs-000002")), "{r}");
+    assert_eq!(
+        (&r["rolled_over"], &r["new_index"]),
+        (&json!(true), &json!("logs-000002")),
+        "{r}"
+    );
     for n in 0..3 {
         let end = Instant::now() + Duration::from_secs(20);
         loop {
@@ -388,7 +411,9 @@ fn a_data_stream_works_through_every_node() {
         "/_index_template/t",
         r#"{"index_patterns":["logs-*"],"data_stream":{},"template":{"settings":{"number_of_shards":3,"number_of_replicas":0}}}"#,
     );
-    let (status, r) = c.try_call(1, "PUT", "/logs-a/_doc/1", r#"{"@timestamp":"2026-01-01"}"#).expect("an answer");
+    let (status, r) = c
+        .try_call(1, "PUT", "/logs-a/_doc/1", r#"{"@timestamp":"2026-01-01"}"#)
+        .expect("an answer");
     assert_eq!(status, 400, "{r}");
     let mut docs = String::new();
     for i in 1..=9 {
@@ -396,7 +421,9 @@ fn a_data_stream_works_through_every_node() {
     }
     let r = c.call(1, "POST", "/logs-a/_bulk?refresh=true", &docs);
     assert_eq!(r["errors"], json!(false), "{r}");
-    let (status, _) = c.try_call(2, "POST", "/logs-a/_doc?refresh=true", r#"{"n":0}"#).expect("an answer");
+    let (status, _) = c
+        .try_call(2, "POST", "/logs-a/_doc?refresh=true", r#"{"n":0}"#)
+        .expect("an answer");
     assert_eq!(status, 400);
     for n in 0..3 {
         assert_eq!(c.call(n, "POST", "/logs-a/_count", "")["count"], json!(9));
@@ -405,7 +432,12 @@ fn a_data_stream_works_through_every_node() {
     }
     let r = c.call(0, "POST", "/logs-a/_rollover", r#"{"conditions":{"max_docs":9}}"#);
     assert_eq!(r["rolled_over"], json!(true), "{r}");
-    let r = c.call(2, "POST", "/logs-a/_doc?refresh=true&op_type=create", r#"{"@timestamp":"2026-02-01"}"#);
+    let r = c.call(
+        2,
+        "POST",
+        "/logs-a/_doc?refresh=true&op_type=create",
+        r#"{"@timestamp":"2026-02-01"}"#,
+    );
     assert!(r["_index"].as_str().is_some_and(|i| i.ends_with("-000002")), "{r}");
     for n in 0..3 {
         assert_eq!(c.call(n, "POST", "/logs-a/_count", "")["count"], json!(10));
@@ -417,5 +449,59 @@ fn a_data_stream_works_through_every_node() {
             assert!(Instant::now() < end, "node {n} still sees the stream");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+/// A lifecycle policy runs once for the cluster: the index rolls over on the documents of every node.
+#[test]
+fn a_lifecycle_policy_rolls_over_in_a_cluster() {
+    let c = Cluster::start("ilm");
+    c.call(
+        0,
+        "PUT",
+        "/_cluster/settings",
+        r#"{"persistent":{"indices.lifecycle.poll_interval":"1s"}}"#,
+    );
+    c.call(
+        1,
+        "PUT",
+        "/_ilm/policy/p",
+        r#"{"policy":{"phases":{"hot":{"actions":{"rollover":{"max_docs":6}}}}}}"#,
+    );
+    c.call(
+        2,
+        "PUT",
+        "/ilm-000001",
+        r#"{"settings":{"number_of_shards":3,"number_of_replicas":0,"index.lifecycle.name":"p","index.lifecycle.rollover_alias":"ilm"},"aliases":{"ilm":{"is_write_index":true}}}"#,
+    );
+    let docs: String = (1..=6)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    c.call(0, "POST", "/ilm/_bulk?refresh=true", &docs);
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let r = c.call(1, "GET", "/ilm-000001/_ilm/explain", "");
+        let e = &r["indices"]["ilm-000001"];
+        if e["action"] == json!("complete") && e["phase"] == json!("hot") {
+            break;
+        }
+        if Instant::now() > end {
+            for i in 0..3 {
+                let l = std::fs::read_to_string(c.dir.join(format!("n{i}.log"))).unwrap_or_default();
+                eprintln!("== n{i}\n{}", l.lines().rev().take(8).collect::<Vec<_>>().join("\n"));
+            }
+            panic!("no rollover: {r}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    for n in 0..3 {
+        let r = c.call(n, "PUT", "/ilm/_doc/x", r#"{"n":0}"#);
+        assert_eq!(r["_index"], json!("ilm-000002"), "{r}");
+        let s = c.call(n, "GET", "/ilm-000001/_settings", "");
+        assert_eq!(
+            s["ilm-000001"]["settings"]["index"]["lifecycle"]["indexing_complete"],
+            json!("true"),
+            "{s}"
+        );
     }
 }

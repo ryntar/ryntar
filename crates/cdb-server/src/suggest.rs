@@ -400,7 +400,9 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
 /// The definitions of `suggest` that read the term dictionaries of the shards (term and phrase), and the
 /// others (completion, answered with searches). The global `text` goes with both.
 pub fn split_by_shard(suggest: &J) -> (Option<J>, Option<J>) {
-    let Some(o) = suggest.as_object() else { return (None, Some(suggest.clone())) };
+    let Some(o) = suggest.as_object() else {
+        return (None, Some(suggest.clone()));
+    };
     let (mut shard, mut other) = (Map::new(), Map::new());
     for (k, v) in o {
         if k == "text" {
@@ -421,7 +423,9 @@ pub fn split_by_shard(suggest: &J) -> (Option<J>, Option<J>) {
 /// cut to the suggestion's size.
 pub fn reduce(defs: &J, parts: Vec<J>) -> J {
     let mut out = Map::new();
-    let Some(d) = defs.as_object() else { return J::Object(out) };
+    let Some(d) = defs.as_object() else {
+        return J::Object(out);
+    };
     for (name, def) in d {
         if name == "text" {
             continue;
@@ -459,7 +463,10 @@ pub fn reduce(defs: &J, parts: Vec<J>) -> J {
         for e in &mut entries {
             let opts = e["options"].as_array_mut().expect("options");
             opts.sort_by(|a, b| {
-                let s = b["score"].as_f64().unwrap_or(0.0).total_cmp(&a["score"].as_f64().unwrap_or(0.0));
+                let s = b["score"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .total_cmp(&a["score"].as_f64().unwrap_or(0.0));
                 let f = b["freq"].as_u64().cmp(&a["freq"].as_u64());
                 let t = a["text"].as_str().cmp(&b["text"].as_str());
                 (if by_freq { f.then(s) } else { s.then(f) }).then(t)

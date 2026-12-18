@@ -321,11 +321,15 @@ pub fn conditions_met(
     srv: &Server,
     index: Option<&crate::index::Index>,
     conditions: &[Condition],
-) -> (bool, serde_json::Map<String, J>) {
-    conditions_met_with(
-        index.map(|w| (w, w.doc_count(), crate::admin::rollover_numbers(srv, w))),
-        conditions,
-    )
+) -> EsResult<(bool, serde_json::Map<String, J>)> {
+    let numbers = match index {
+        Some(w) if !conditions.is_empty() => {
+            let (docs, n) = srv.rollover_measure(w)?;
+            Some((w, docs, n))
+        }
+        _ => None,
+    };
+    Ok(conditions_met_with(numbers, conditions))
 }
 
 /// `conditions_met` with the numbers of the index given (in cluster mode, gathered from the nodes).
@@ -417,7 +421,14 @@ pub fn rollover_alias(
         None => next_name(&old)?,
     };
     let write = srv.cat().indices.get(&old).cloned();
-    let (go, results) = conditions_met(srv, write.as_deref(), conditions);
+    let numbers = match &write {
+        Some(w) if !conditions.is_empty() => {
+            let (docs, n) = srv.rollover_measure(w)?;
+            Some((w.as_ref(), docs, n))
+        }
+        _ => None,
+    };
+    let (go, results) = conditions_met_with(numbers, conditions);
     let done = !dry_run && go;
     if done {
         let mut create = serde_json::Map::new();
@@ -426,8 +437,9 @@ pub fn rollover_alias(
                 create.insert(k.into(), v.clone());
             }
         }
-        srv.create_index_inner(&new, &J::Object(create))?;
+        srv.create_index_shared(&new, &J::Object(create))?;
         move_alias(srv, alias, &old, &new, explicit_write);
+        srv.aliases_changed()?;
     }
     Ok(json!({
         "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,
@@ -438,9 +450,7 @@ pub fn rollover_alias(
 /// `POST <stream>/_rollover`: a new backing index becomes the write index (when the conditions, if any, are
 /// met: one of the `max_*` ones and all of the `min_*` ones).
 pub fn rollover(srv: &Server, name: &str, dry_run: bool, conditions: &[Condition]) -> EsResult<J> {
-    rollover_with(srv, name, dry_run, conditions, &|w| {
-        Ok((w.doc_count(), crate::admin::rollover_numbers(srv, w)))
-    })
+    rollover_with(srv, name, dry_run, conditions, &|w| srv.rollover_measure(w))
 }
 
 /// `rollover` with the numbers of the write index taken from `measure` (in cluster mode, from the nodes).

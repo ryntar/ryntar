@@ -2562,7 +2562,10 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         return crate::snapshot::route(&n.server, req, parts);
     }
     // the temporary index of a `percolate` query lives on the node that rewrites the query only
-    if parts.first().is_some_and(|p| p.starts_with(crate::percolate::TEMP_PREFIX)) {
+    if parts
+        .first()
+        .is_some_and(|p| p.starts_with(crate::percolate::TEMP_PREFIX))
+    {
         return None;
     }
     let m = req.method.as_str();
@@ -2958,6 +2961,23 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     ok(json!({"acknowledged": true}))
 }
 
+/// A settings change of one index through the cluster state, validated on the local copy first.
+pub(crate) fn update_settings(n: &Node, i: &Index, update: &J) -> EsResult<()> {
+    let mut s = i.settings.read().map_err(err500)?.clone();
+    s.update(update)?;
+    n.propose_sync(json!({"op": "settings_update", "name": i.name, "update": update}))?;
+    Ok(())
+}
+
+/// The document count and rollover numbers of an index, from the nodes of its primaries.
+pub(crate) fn rollover_measure(n: &Node, i: &Index) -> EsResult<(u64, (u64, u64, u64))> {
+    let shards = cluster_numbers(n, i)?;
+    Ok((
+        shards.iter().map(|s| s.docs).sum(),
+        crate::admin::rollover_numbers_of(&shards),
+    ))
+}
+
 /// `PUT|DELETE /{index}/_block/{block}`: the setting `index.blocks.{block}` through the cluster state.
 fn set_block(n: &Node, expr: &str, block: &str, on: bool) -> EsResult<Response> {
     if !matches!(
@@ -2972,9 +2992,7 @@ fn set_block(n: &Node, expr: &str, block: &str, on: bool) -> EsResult<Response> 
     let mut out = Vec::new();
     for i in n.server.cat().resolve(expr, false)? {
         let update = json!({ format!("index.blocks.{block}"): if on { json!(true) } else { J::Null } });
-        let mut s = i.settings.read().map_err(err500)?.clone();
-        s.update(&update)?;
-        n.propose_sync(json!({"op": "settings_update", "name": i.name, "update": update}))?;
+        update_settings(n, &i, &update)?;
         out.push(if on {
             json!({"name": i.name, "blocked": true})
         } else {
@@ -4009,7 +4027,9 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
 /// The numbers of every shard of an index, each from the node of its primary.
 fn cluster_numbers(n: &Node, i: &crate::index::Index) -> EsResult<Vec<crate::admin::IndexNumbers>> {
     let s = n.sm.get();
-    let Some(im) = s.indices.get(&i.name) else { return Ok(crate::admin::shard_numbers(i)) };
+    let Some(im) = s.indices.get(&i.name) else {
+        return Ok(crate::admin::shard_numbers(i));
+    };
     let here = crate::admin::shard_numbers(i);
     let mut out = Vec::with_capacity(im.routing.len());
     for (sh, r) in im.routing.iter().enumerate() {
@@ -4029,7 +4049,9 @@ fn cluster_numbers(n: &Node, i: &crate::index::Index) -> EsResult<Vec<crate::adm
 
 /// `_stats` of a cluster: the numbers of every shard come from the node of its primary.
 fn cluster_stats(n: &Node, req: &Request, idx: Option<&&str>, metric: Option<&&str>) -> EsResult<Response> {
-    crate::admin::stats_with(&n.server, req, idx.copied(), metric.copied(), &|i| cluster_numbers(n, i))
+    crate::admin::stats_with(&n.server, req, idx.copied(), metric.copied(), &|i| {
+        cluster_numbers(n, i)
+    })
 }
 
 /// `POST <alias>/_rollover[/<new>]` in a cluster: the conditions are judged on the numbers of all nodes,
@@ -4048,10 +4070,7 @@ fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResu
             target,
             req.param("dry_run") == Some("true"),
             &conditions,
-            &|w| {
-                let shards = cluster_numbers(n, w)?;
-                Ok((shards.iter().map(|s| s.docs).sum(), crate::admin::rollover_numbers_of(&shards)))
-            },
+            &|w| rollover_measure(n, w),
         )?);
     }
     let cat = n.server.cat();
@@ -4077,9 +4096,8 @@ fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResu
     let write = n.server.cat().indices.get(&old).cloned();
     let numbers = match &write {
         Some(w) => {
-            let shards = cluster_numbers(n, w)?;
-            let docs = shards.iter().map(|s| s.docs).sum();
-            Some((w.as_ref(), docs, crate::admin::rollover_numbers_of(&shards)))
+            let (docs, numbers) = rollover_measure(n, w)?;
+            Some((w.as_ref(), docs, numbers))
         }
         None => None,
     };
@@ -4100,8 +4118,7 @@ fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResu
         }
         wait_primaries(n, &new, Duration::from_secs(30));
         crate::datastream::move_alias(&n.server, target, &old, &new, explicit_write);
-        let a = n.server.cat().aliases.clone();
-        n.propose_sync(json!({"op": "set_aliases", "aliases": a}))?;
+        n.server.aliases_changed()?;
     }
     ok(json!({
         "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,

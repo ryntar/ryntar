@@ -104,11 +104,8 @@ fn flag(i: &Index, key: &str) -> bool {
     setting_str(i, key).as_deref() == Some("true")
 }
 
-fn update(i: &Index, v: J) -> EsResult<()> {
-    i.settings
-        .write()
-        .map_err(|_| EsError::new(500, "exception", "settings lock"))?
-        .update(&v)
+fn update(srv: &Server, i: &Index, v: J) -> EsResult<()> {
+    srv.update_settings_shared(i, &v)
 }
 
 fn created(i: &Index) -> u64 {
@@ -246,6 +243,7 @@ fn run_action(
     match action {
         "set_priority" => {
             update(
+                srv,
                 i,
                 json!({"index.priority": p.get("priority").cloned().unwrap_or(J::Null)}),
             )?;
@@ -253,25 +251,36 @@ fn run_action(
         }
         "unfollow" | "freeze" => Ok(Outcome::Done),
         "readonly" => {
-            update(i, json!({"index.blocks.write": true}))?;
+            update(srv, i, json!({"index.blocks.write": true}))?;
             Ok(Outcome::Done)
         }
         "forcemerge" => {
-            update(i, json!({"index.blocks.write": true}))?;
+            update(srv, i, json!({"index.blocks.write": true}))?;
             let n = p.get("max_num_segments").and_then(|n| n.as_u64()).unwrap_or(1) as usize;
-            i.force_merge(n)?;
+            match srv.node.get() {
+                // (the primaries are on the nodes: the cluster's force merge reaches them)
+                Some(_) => {
+                    srv.dispatch(
+                        "POST",
+                        &format!("/{}/_forcemerge?max_num_segments={n}", i.name),
+                        vec![],
+                        &J::Null,
+                    )?;
+                }
+                None => i.force_merge(n)?,
+            }
             Ok(Outcome::Done)
         }
         "allocate" => {
             if let Some(n) = p.get("number_of_replicas").filter(|n| !n.is_null()) {
-                update(i, json!({"index.number_of_replicas": n}))?;
+                update(srv, i, json!({"index.number_of_replicas": n}))?;
             }
             if let Some(n) = p.get("total_shards_per_node").filter(|n| !n.is_null()) {
-                update(i, json!({"index.routing.allocation.total_shards_per_node": n}))?;
+                update(srv, i, json!({"index.routing.allocation.total_shards_per_node": n}))?;
             }
             for kind in ["include", "exclude", "require"] {
                 for (k, v) in p.get(kind).and_then(|x| x.as_object()).into_iter().flatten() {
-                    update(i, json!({ format!("index.routing.allocation.{kind}.{k}"): v }))?;
+                    update(srv, i, json!({ format!("index.routing.allocation.{kind}.{k}"): v }))?;
                 }
             }
             Ok(Outcome::Done)
@@ -285,10 +294,14 @@ fn run_action(
             } else {
                 "data_cold,data_warm,data_hot"
             };
-            update(i, json!({"index.routing.allocation.include._tier_preference": tiers}))?;
-            // one node: replica copies have nowhere to go
+            update(
+                srv,
+                i,
+                json!({"index.routing.allocation.include._tier_preference": tiers}),
+            )?;
+            // one node: replica copies have nowhere to go (a cluster places them)
             let replicas = i.settings.read().map(|s| s.replicas).unwrap_or(0);
-            if replicas == 0 {
+            if replicas == 0 || srv.node.get().is_some() {
                 Ok(Outcome::Done)
             } else {
                 Ok(Outcome::Wait(
@@ -304,8 +317,8 @@ fn run_action(
         }
         "rollover" => rollover(srv, i, p, st),
         "delete" => {
-            match srv.delete_index(&i.name) {
-                Ok(_) => Ok(Outcome::Deleted),
+            match srv.delete_index_shared(&i.name) {
+                Ok(()) => Ok(Outcome::Deleted),
                 // (Elasticsearch tries again once the snapshot has finished)
                 Err(e) if e.typ == "snapshot_in_progress_exception" => {
                     Ok(Outcome::Wait("delete", Some(json!({"message": e.reason}))))
@@ -327,13 +340,13 @@ fn rollover(srv: &Server, i: &Arc<Index>, p: &J, st: &mut Map<String, J>) -> EsR
     let stream = crate::datastream::all(srv)
         .into_iter()
         .find(|(_, ds)| crate::datastream::indices_of(ds).contains(&i.name));
-    let (go, _) = crate::datastream::conditions_met(srv, Some(i), &conditions);
+    let (go, _) = crate::datastream::conditions_met(srv, Some(i), &conditions)?;
     if let Some((name, ds)) = stream {
         if flag(i, "index.lifecycle.indexing_complete") {
             return Ok(Outcome::Done);
         }
         if crate::datastream::indices_of(&ds).last() != Some(&i.name) {
-            update(i, json!({"index.lifecycle.indexing_complete": true}))?;
+            update(srv, i, json!({"index.lifecycle.indexing_complete": true}))?;
             return Ok(Outcome::Done);
         }
         if !go {
@@ -371,7 +384,7 @@ fn rollover(srv: &Server, i: &Arc<Index>, p: &J, st: &mut Map<String, J>) -> EsR
         }
         crate::datastream::rollover_alias(srv, &alias, None, &J::Null, false, &[])?;
     }
-    update(i, json!({"index.lifecycle.indexing_complete": true}))?;
+    update(srv, i, json!({"index.lifecycle.indexing_complete": true}))?;
     st.insert("lifecycle_date".into(), json!(now()));
     Ok(Outcome::Done)
 }
@@ -553,6 +566,10 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
                 return;
             }
         }
+        // (in a cluster the leader runs the policies, for every index)
+        if !srv.runs_cluster_work() {
+            continue;
+        }
         let m = mode(&srv);
         if m != "RUNNING" {
             if m == "STOPPING" {
@@ -688,7 +705,7 @@ pub fn retry(srv: &Server, target: &str) -> EsResult<J> {
 pub fn remove(srv: &Server, target: &str) -> EsResult<J> {
     let indices = srv.cat().resolve(target, false)?;
     for i in &indices {
-        update(i, json!({"index.lifecycle.name": null}))?;
+        update(srv, i, json!({"index.lifecycle.name": null}))?;
         srv.meta_delete(STATE, &i.name)?;
     }
     Ok(json!({"has_failures": false, "failed_indexes": []}))

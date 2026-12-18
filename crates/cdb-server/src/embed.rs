@@ -4,8 +4,7 @@ use crate::routes::{self, Database, Found, Request, Response, Route, Routes};
 use crate::settings::{check_cluster_secret, hostname, Config, Error, Memory};
 use crate::{
     api, cluster, http, ilmrun, index, memgov, merge_policy, objstore, obs, s3, search, snaprestore, snapshot, tasks,
-    tls,
-    util, vectors, ES_VERSION,
+    tls, util, vectors, ES_VERSION,
 };
 use cdb_common::log::{Level, Module};
 use std::collections::HashMap;
@@ -563,7 +562,7 @@ impl Server {
             })?);
         }
         let core = &self.core;
-        ilmrun::RUNNER.store(single, Ordering::Relaxed);
+        ilmrun::RUNNER.store(true, Ordering::Relaxed);
         let node = match &cfg.cluster {
             None => None,
             Some(c) => {
@@ -595,6 +594,9 @@ impl Server {
         if single {
             self.background()?;
         }
+        // index lifecycle policies (in a cluster, the leader runs them)
+        let (server, stop) = (self.core.api.clone(), self.stop.clone());
+        self.threads.push(spawn("ilm", move || ilmrun::runner(server, stop))?);
         snapshot::start(&self.core.api, self.stop.clone());
         let (core, stop) = (self.core.clone(), self.stop.clone());
         self.threads
@@ -651,10 +653,6 @@ impl Server {
                 }
             }
         })?);
-
-        // index lifecycle policies
-        let (server, stop) = (self.core.api.clone(), self.stop.clone());
-        self.threads.push(spawn("ilm", move || ilmrun::runner(server, stop))?);
 
         // merges by the merge policy
         if !merge_policy::enabled() {

@@ -86,7 +86,9 @@ pub(crate) fn ok(v: J) -> EsResult<Response> {
 pub(crate) fn check_create_body(body: &J) -> EsResult<()> {
     let Some(o) = body.as_object() else { return Ok(()) };
     let bucket = |k: &str| {
-        let h = k.encode_utf16().fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
+        let h = k
+            .encode_utf16()
+            .fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
         (h ^ (h >> 16)) & 15
     };
     let mut keys: Vec<&String> = o.keys().collect();
@@ -111,7 +113,9 @@ pub(crate) fn check_bulk_body(req: &Request) -> EsResult<()> {
         return Err(EsError::new(400, "parse_exception", "request body is required"));
     }
     if req.body.last() != Some(&b'\n') {
-        return Err(EsError::illegal("The bulk request must be terminated by a newline [\\n]"));
+        return Err(EsError::illegal(
+            "The bulk request must be terminated by a newline [\\n]",
+        ));
     }
     if req.body.iter().all(|b| b.is_ascii_whitespace()) {
         return Err(EsError::new(
@@ -829,13 +833,18 @@ impl Server {
                 let allowed = match parts.as_slice() {
                     [i] if !i.starts_with('_') => Some("GET, PUT, DELETE, HEAD"),
                     [i, "_doc"] if !i.starts_with('_') => Some("POST"),
-                    [.., "_search" | "_count" | "_msearch" | "_mget" | "_field_caps" | "_validate"] => Some("GET, POST"),
+                    [.., "_search" | "_count" | "_msearch" | "_mget" | "_field_caps" | "_validate"] => {
+                        Some("GET, POST")
+                    }
                     _ => None,
                 };
                 let (status, error) = match allowed {
                     Some(a) => (
                         405,
-                        format!("Incorrect HTTP method for uri [{}] and method [{m}], allowed: [{a}]", req.path),
+                        format!(
+                            "Incorrect HTTP method for uri [{}] and method [{m}], allowed: [{a}]",
+                            req.path
+                        ),
                     ),
                     None => (400, format!("no handler found for uri [{}] and method [{m}]", req.path)),
                 };
@@ -1511,6 +1520,43 @@ impl Server {
             Some(n) => crate::cluster::create_index_for(n, name, body),
             None => self.create_index_inner(name, body),
         }
+    }
+
+    /// Changes settings of an index for a feature of the server (index lifecycle): in cluster mode through
+    /// the cluster state, so that every node holds them.
+    pub(crate) fn update_settings_shared(&self, i: &Index, v: &J) -> EsResult<()> {
+        match self.node.get() {
+            Some(n) => crate::cluster::update_settings(n, i, v),
+            None => i
+                .settings
+                .write()
+                .map_err(|_| EsError::new(500, "exception", "settings lock"))?
+                .update(v),
+        }
+    }
+
+    /// The document count and rollover numbers of an index (in cluster mode, from the nodes of its primaries).
+    pub(crate) fn rollover_measure(&self, i: &Index) -> EsResult<(u64, (u64, u64, u64))> {
+        match self.node.get() {
+            Some(n) => crate::cluster::rollover_measure(n, i),
+            None => Ok((i.doc_count(), crate::admin::rollover_numbers(self, i))),
+        }
+    }
+
+    /// After the aliases of this node's catalog changed: in cluster mode they go into the cluster state.
+    pub(crate) fn aliases_changed(&self) -> EsResult<()> {
+        if let Some(n) = self.node.get() {
+            let a = self.cat().aliases.clone();
+            n.propose_sync(json!({"op": "set_aliases", "aliases": a}))?;
+        }
+        Ok(())
+    }
+
+    /// Whether this server runs background work that the cluster does once (on the leader).
+    pub(crate) fn runs_cluster_work(&self) -> bool {
+        self.node
+            .get()
+            .is_none_or(|n| n.raft.as_ref().is_some_and(|r| r.is_leader()))
     }
 
     /// Deletes indices that a feature of the server owns: in cluster mode through the cluster state.
@@ -3394,7 +3440,9 @@ impl Server {
     fn msearch(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
         if !req.body.is_empty() && req.body.last() != Some(&b'\n') {
-            return Err(EsError::illegal("The msearch request must be terminated by a newline [\n]"));
+            return Err(EsError::illegal(
+                "The msearch request must be terminated by a newline [\n]",
+            ));
         }
         let mut lines = req
             .body
@@ -3712,7 +3760,8 @@ pub(crate) fn scroll_body(req: &Request, clear: bool) -> EsResult<(Vec<String>, 
             ("scroll_id", J::Array(a)) if clear => {
                 for x in a {
                     ids.push(
-                        text(x).ok_or_else(|| EsError::illegal("scroll_id array element should only contain scroll_id"))?,
+                        text(x)
+                            .ok_or_else(|| EsError::illegal("scroll_id array element should only contain scroll_id"))?,
                     );
                 }
             }

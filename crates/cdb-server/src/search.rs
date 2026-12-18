@@ -590,8 +590,17 @@ impl SearchReq {
             let (value, object, array) = match k.as_str() {
                 "query" | "post_filter" | "script_fields" | "highlight" | "aggs" | "aggregations" | "collapse"
                 | "ext" | "pit" | "retriever" => (false, true, false),
-                "from" | "size" | "timeout" | "terminate_after" | "min_score" | "version" | "seq_no_primary_term"
-                | "explain" | "track_scores" | "track_total_hits" | "profile" => (true, false, false),
+                "from"
+                | "size"
+                | "timeout"
+                | "terminate_after"
+                | "min_score"
+                | "version"
+                | "seq_no_primary_term"
+                | "explain"
+                | "track_scores"
+                | "track_total_hits"
+                | "profile" => (true, false, false),
                 "docvalue_fields" | "fields" | "indices_boost" | "stats" | "search_after" => (false, false, true),
                 "stored_fields" => (true, false, true),
                 "knn" | "rescore" => (false, true, true),
@@ -605,11 +614,10 @@ impl SearchReq {
                 _ => value,
             };
             if !fits {
-                return Err(EsError::parsing(format!(
-                    "Unknown key for a {} in [{k}].",
-                    crate::vectors::token_name(v)
-                ))
-                .at_value(k));
+                return Err(
+                    EsError::parsing(format!("Unknown key for a {} in [{k}].", crate::vectors::token_name(v)))
+                        .at_value(k),
+                );
             }
         }
         let param = |n: &str| params.iter().rev().find(|(k, _)| k == n).map(|(_, v)| v.clone());
