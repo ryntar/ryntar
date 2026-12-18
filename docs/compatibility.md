@@ -96,7 +96,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
 | tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` | yes, for the one operation that can run in the background: `_forcemerge?wait_for_completion=false`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_tasks/_cancel`, `_cat/tasks`, `wait_for_completion=false` of `_reindex` / `_update_by_query` / `_delete_by_query` — no |
-| ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step. In cluster mode `index.lifecycle.name` is refused |
+| ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`POST /_query`) | a subset, see "ES\|QL" |
 
@@ -817,9 +817,11 @@ time, error rate, store size and segment count are real.
    in a field parse error).
 5. **Cluster mode** (`--masters`) places replicas and survives the loss of a data node (ADR-0032). A single
    node keeps `number_of_replicas` > 0 unassigned and reports `yellow`, as single-node ES does. Cross-cluster
-   features are absent in both modes. In a cluster `_stats`, `_cluster/stats`, `_cat/shards/{index}`, `_cat/segments`
-   and the statistics of `_termvectors` cover the node that is asked, and `percolate` queries and `suggest` are not
-   available.
+   features are absent in both modes. In a cluster `_stats` takes the numbers of every shard from the node of its
+   primary; `percolate` queries, `suggest` (term and phrase suggestions of every shard reduced as Elasticsearch
+   reduces them), data streams, rollover, the `_block` API and index lifecycle policies (run by the leader) work as
+   on a single node. `_cluster/stats`, `_cat/shards/{index}`, `_cat/segments` and the statistics of `_termvectors`
+   cover the node that is asked.
 6. **Results with several segments in a shard**: the metric summation order is the same as ES's for one segment;
    after `_forcemerge?max_num_segments=1` (as in the bench) the match is exact when the merged segment keeps
    the documents in the order they were indexed. Floating-point sums of sub-aggregations reduced over several
