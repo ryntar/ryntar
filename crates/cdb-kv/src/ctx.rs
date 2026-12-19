@@ -5,7 +5,6 @@ use crate::resp::Reply;
 use crate::stream::Stream;
 use crate::types::{Bytes, Hash, Set, Value, ZSet};
 use crate::Kv;
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Classes of keyspace notifications (`notify-keyspace-events`).
@@ -261,7 +260,11 @@ impl<'a> Ctx<'a> {
     }
 
     /// Puts `v` under `key` in place of what was there, with expiry `exp` (0: none).
-    pub fn put(&mut self, key: &[u8], v: Value, exp: i64) {
+    pub fn put(&mut self, key: &[u8], mut v: Value, exp: i64) {
+        // (a new string has no room to spare: int or embstr, as in Redis; see Value::encoding)
+        if let Value::Str(b) = &mut v {
+            b.shrink_to_fit();
+        }
         let h = self.kv.db.hash(key);
         let e = Entry::new(key.to_vec(), v, exp, self.kv.db.next_ver(), self.clock());
         self.lk.shard(h).insert(h, e);
@@ -269,7 +272,11 @@ impl<'a> Ctx<'a> {
     }
 
     /// Replaces the value and keeps the expiry.
-    pub fn put_keep_ttl(&mut self, key: &[u8], v: Value) {
+    pub fn put_keep_ttl(&mut self, key: &[u8], mut v: Value) {
+        // (a new string has no room to spare: int or embstr, as in Redis; see Value::encoding)
+        if let Value::Str(b) = &mut v {
+            b.shrink_to_fit();
+        }
         let exp = self.peek(key).map(|e| e.exp).unwrap_or(0);
         self.put(key, v, exp);
     }
@@ -342,6 +349,15 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             e.ver = ver;
+            if let Value::List(l) = &*e.val {
+                let mut l2 = l.clone();
+                l2.reencode(false);
+                if l2.quick != l.quick {
+                    if let Value::List(l) = Arc::make_mut(&mut e.val) {
+                        l.quick = l2.quick;
+                    }
+                }
+            }
             let (old, exp) = (e.mem, e.exp);
             e.mem = key.len() + 96 + e.val.mem();
             let new = e.mem;
@@ -422,7 +438,13 @@ macro_rules! typed {
 }
 
 typed!(str_of, str_mut, Str, Bytes, Vec::new());
-typed!(list_of, list_mut, List, VecDeque<Bytes>, VecDeque::new());
+typed!(
+    list_of,
+    list_mut,
+    List,
+    crate::types::List,
+    crate::types::List::default()
+);
 typed!(hash_of, hash_mut, Hash, Hash, Hash::new());
 typed!(set_of, set_mut, Set, Set, Set::new());
 typed!(zset_of, zset_mut, ZSet, ZSet, ZSet::default());

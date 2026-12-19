@@ -7,15 +7,143 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 pub type Bytes = Vec<u8>;
 
-/// Limits of the compact encodings of Redis 7.2+ (their default settings).
-pub const LISTPACK_ENTRIES: usize = 128;
-pub const LISTPACK_VALUE: usize = 64;
-pub const INTSET_ENTRIES: usize = 512;
+/// A list, and whether Redis would hold it as a quicklist now (it converts back only below half the limit).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct List {
+    pub v: VecDeque<Bytes>,
+    pub quick: bool,
+}
+
+impl std::ops::Deref for List {
+    type Target = VecDeque<Bytes>;
+    fn deref(&self) -> &VecDeque<Bytes> {
+        &self.v
+    }
+}
+
+impl std::ops::DerefMut for List {
+    fn deref_mut(&mut self) -> &mut VecDeque<Bytes> {
+        &mut self.v
+    }
+}
+
+impl From<VecDeque<Bytes>> for List {
+    fn from(v: VecDeque<Bytes>) -> List {
+        List { v, quick: false }
+    }
+}
+
+impl List {
+    /// The bytes of the listpack Redis would hold this in (`lpBytes`): 7 of header and end, and per entry
+    /// its encoding, the data and the length of the entry written backwards.
+    pub fn lp_bytes(&self) -> usize {
+        let entry = |b: &Bytes| {
+            let n = match crate::num::parse_i64(b).filter(|_| b.len() <= 20) {
+                Some(i) if (0..=127).contains(&i) => 1,
+                Some(i) if (-4096..4096).contains(&i) => 2,
+                Some(i) if (-32768..32768).contains(&i) => 3,
+                Some(i) if (-8_388_608..8_388_608).contains(&i) => 4,
+                Some(i) if (i32::MIN as i64..=i32::MAX as i64).contains(&i) => 5,
+                Some(_) => 9,
+                None if b.len() < 64 => 1 + b.len(),
+                None if b.len() < 4096 => 2 + b.len(),
+                None => 5 + b.len(),
+            };
+            let back = match n {
+                0..=127 => 1,
+                128..=16382 => 2,
+                16383..=2_097_150 => 3,
+                2_097_151..=268_435_454 => 4,
+                _ => 5,
+            };
+            n + back
+        };
+        7 + self.v.iter().map(entry).sum::<usize>()
+    }
+
+    /// Moves `quick` as Redis converts after a write: to a quicklist past the limit of one node, back to a
+    /// listpack below half of it. `fresh`: the list was made by this command (it gets the encoding that fits).
+    pub fn reencode(&mut self, fresh: bool) {
+        let (sz, count) = limits::list_node_limit();
+        let bytes = self.lp_bytes();
+        if !self.quick {
+            let over = match sz {
+                Some(s) => bytes > s,
+                // (a node of a counted size still has a safety limit of 8 KB)
+                None => bytes > 8192 || self.v.len() > count,
+            };
+            self.quick = over;
+        } else {
+            let (s, c) = if fresh {
+                (sz, count)
+            } else {
+                (sz.map(|s| s / 2), count / 2)
+            };
+            let under = match s {
+                Some(s) => bytes <= s,
+                None => self.v.len() <= c && bytes <= 8192,
+            };
+            if under {
+                self.quick = false;
+            }
+        }
+    }
+}
+
+/// Limits of the compact encodings of Redis 7.2+, set with `CONFIG SET` (process-wide; defaults of Redis).
+pub mod limits {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    pub static HASH_ENTRIES: AtomicUsize = AtomicUsize::new(128);
+    pub static HASH_VALUE: AtomicUsize = AtomicUsize::new(64);
+    pub static SET_INTSET: AtomicUsize = AtomicUsize::new(512);
+    pub static SET_ENTRIES: AtomicUsize = AtomicUsize::new(128);
+    pub static SET_VALUE: AtomicUsize = AtomicUsize::new(64);
+    pub static ZSET_ENTRIES: AtomicUsize = AtomicUsize::new(128);
+    pub static ZSET_VALUE: AtomicUsize = AtomicUsize::new(64);
+    /// `list-max-listpack-size`: entries when positive, -1..-5 for 4..64 KB.
+    pub static LIST_SIZE: AtomicI64 = AtomicI64::new(-2);
+    pub fn get(a: &AtomicUsize) -> usize {
+        a.load(Ordering::Relaxed)
+    }
+    /// The settings by their Redis names (old `ziplist` names too).
+    pub fn by_name(name: &str) -> Option<&'static AtomicUsize> {
+        Some(match name {
+            "hash-max-listpack-entries" | "hash-max-ziplist-entries" => &HASH_ENTRIES,
+            "hash-max-listpack-value" | "hash-max-ziplist-value" => &HASH_VALUE,
+            "set-max-intset-entries" => &SET_INTSET,
+            "set-max-listpack-entries" => &SET_ENTRIES,
+            "set-max-listpack-value" => &SET_VALUE,
+            "zset-max-listpack-entries" | "zset-max-ziplist-entries" => &ZSET_ENTRIES,
+            "zset-max-listpack-value" | "zset-max-ziplist-value" => &ZSET_VALUE,
+            _ => return None,
+        })
+    }
+    pub const NAMES: [&str; 7] = [
+        "hash-max-listpack-entries",
+        "hash-max-listpack-value",
+        "set-max-intset-entries",
+        "set-max-listpack-entries",
+        "set-max-listpack-value",
+        "zset-max-listpack-entries",
+        "zset-max-listpack-value",
+    ];
+    /// The limit of one node of a quicklist: bytes when the setting is negative, else entries
+    /// (`quicklistNodeLimit`: 0 counts as 1, below -5 as -5).
+    pub fn list_node_limit() -> (Option<usize>, usize) {
+        let l = LIST_SIZE.load(Ordering::Relaxed);
+        if l >= 0 {
+            (None, l.max(1) as usize)
+        } else {
+            (Some(4096usize << ((-l).min(5) - 1)), usize::MAX)
+        }
+    }
+}
+use limits::{get as lim, HASH_ENTRIES, HASH_VALUE, SET_ENTRIES, SET_INTSET, SET_VALUE, ZSET_ENTRIES, ZSET_VALUE};
 
 #[derive(Clone, Debug)]
 pub enum Value {
     Str(Bytes),
-    List(VecDeque<Bytes>),
+    List(List),
     Hash(Hash),
     Set(Set),
     ZSet(ZSet),
@@ -30,6 +158,54 @@ impl Value {
             Value::Hash(_) => "hash",
             Value::Set(_) => "set",
             Value::ZSet(_) => "zset",
+            Value::Stream(_) => "stream",
+        }
+    }
+
+    /// The encoding Redis would report (`OBJECT ENCODING`).
+    pub fn encoding(&self) -> &'static str {
+        match self {
+            // (a string grown in place, by APPEND or SETRANGE, has room to spare: Redis keeps those raw)
+            Value::Str(b) if b.capacity() > b.len() => "raw",
+            Value::Str(b) => {
+                if b.len() <= 20 && parse_i64(b).is_some() {
+                    "int"
+                } else if b.len() <= 44 {
+                    "embstr"
+                } else {
+                    "raw"
+                }
+            }
+            Value::List(l) => {
+                if l.quick {
+                    "quicklist"
+                } else {
+                    "listpack"
+                }
+            }
+            Value::Hash(h) => {
+                if h.packed {
+                    "listpack"
+                } else {
+                    "hashtable"
+                }
+            }
+            Value::Set(s) => {
+                if s.ints {
+                    "intset"
+                } else if s.packed {
+                    "listpack"
+                } else {
+                    "hashtable"
+                }
+            }
+            Value::ZSet(z) => {
+                if z.big {
+                    "skiplist"
+                } else {
+                    "listpack"
+                }
+            }
             Value::Stream(_) => "stream",
         }
     }
@@ -84,11 +260,11 @@ impl Hash {
         }
     }
     pub fn insert(&mut self, k: Bytes, v: Bytes) -> bool {
-        if k.len() > LISTPACK_VALUE || v.len() > LISTPACK_VALUE {
+        if k.len() > lim(&HASH_VALUE) || v.len() > lim(&HASH_VALUE) {
             self.packed = false;
         }
         let new = self.m.insert(k, v).is_none();
-        if self.m.len() > LISTPACK_ENTRIES {
+        if self.m.len() > lim(&HASH_ENTRIES) {
             self.packed = false;
         }
         new
@@ -125,7 +301,7 @@ impl Set {
         if self.ints && parse_i64(&k).is_none() {
             // an intset turns into a listpack in its sorted order, or into a hash table
             self.ints = false;
-            if self.m.len() < LISTPACK_ENTRIES && k.len() <= LISTPACK_VALUE {
+            if self.m.len() < lim(&SET_ENTRIES) && k.len() <= lim(&SET_VALUE) {
                 let mut v: Vec<Bytes> = self.m.drain(..).collect();
                 v.sort_by_key(|x| parse_i64(x).unwrap_or(0));
                 self.m = v.into_iter().collect();
@@ -133,15 +309,15 @@ impl Set {
                 self.packed = false;
             }
         }
-        if !self.ints && k.len() > LISTPACK_VALUE {
+        if !self.ints && k.len() > lim(&SET_VALUE) {
             self.packed = false;
         }
         self.m.insert(k);
-        if self.ints && self.m.len() > INTSET_ENTRIES {
+        if self.ints && self.m.len() > lim(&SET_INTSET) {
             self.ints = false;
             self.packed = false;
         }
-        if !self.ints && self.m.len() > LISTPACK_ENTRIES {
+        if !self.ints && self.m.len() > lim(&SET_ENTRIES) {
             self.packed = false;
         }
         true
@@ -192,6 +368,8 @@ impl Ord for Score {
 pub struct ZSet {
     pub by_member: HashMap<Bytes, f64>,
     pub by_score: BTreeSet<(Score, Bytes)>,
+    /// Redis would keep it as a skiplist (it has been past the listpack limits); for OBJECT ENCODING only.
+    pub big: bool,
 }
 
 impl ZSet {
@@ -206,6 +384,10 @@ impl ZSet {
     }
     /// Sets the score of `m`; true when `m` is new.
     pub fn insert(&mut self, m: Bytes, s: f64) -> bool {
+        if m.len() > lim(&ZSET_VALUE) || self.by_member.len() >= lim(&ZSET_ENTRIES) && !self.by_member.contains_key(&m)
+        {
+            self.big = true;
+        }
         match self.by_member.insert(m.clone(), s) {
             Some(old) => {
                 self.by_score.remove(&(Score(old), m.clone()));

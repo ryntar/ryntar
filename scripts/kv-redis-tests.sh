@@ -1,0 +1,31 @@
+#!/bin/sh
+# Runs units of the test suite of Redis against the kv module.
+#
+#   scripts/kv-redis-tests.sh REDIS_SRC KV_BINARY [UNIT...]
+#
+# REDIS_SRC: an unpacked source tree of Redis 7.4 (its tests/ are used, nothing is built). KV_BINARY: an
+# x86-64/arm64 Linux build of examples/kv-server. Units default to the data types. Tests that need what kv does
+# not have (DUMP/RESTORE, SORT, bitmaps, DEBUG, replication...) are skipped by name, listed with the reasons in
+# crates/cdb-kv/tests/redis-suite/skip.txt; when a unit stops on such a command the test is added there and the
+# unit runs again (SKIP_LEARN=1), so the list says what was skipped and why only if you edit the reason in.
+set -e
+SRC=$1; BIN=$2; shift 2
+UNITS=${*:-type/incr type/string type/hash type/set type/zset type/list type/list-2 type/list-3 type/stream type/stream-cgroups}
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+SKIP=$HERE/crates/cdb-kv/tests/redis-suite/skip.txt
+docker network create kvt >/dev/null 2>&1 || true
+docker rm -f kvsuite kvsuite-tcl >/dev/null 2>&1 || true
+docker run -d --rm --name kvsuite --network kvt -m 1g -v "$BIN":/kv:ro debian:bookworm-slim /kv 0.0.0.0:6379 >/dev/null
+docker run -d --rm --name kvsuite-tcl --network kvt -m 512m -v "$SRC":/src:ro -v "$SKIP":/skip.txt:ro \
+  debian:bookworm-slim sleep infinity >/dev/null
+docker exec kvsuite-tcl sh -c 'apt-get -qq update >/dev/null && apt-get -qq install -y tcl procps >/dev/null && cp -r /src /r'
+for u in $UNITS; do
+  log=/tmp/$(echo "$u" | tr / _).log
+  docker exec kvsuite-tcl sh -c "cd /r && grep -v '^#' /skip.txt | grep -v '^\s*\$' | sed 's/ *#.*//' > /tmp/skip && \
+    timeout 900 ./runtest --host kvsuite --port 6379 --singledb --single unit/$u --skipfile /tmp/skip \
+      --tags -needs:debug --tags -needs:repl --tags -needs:config-maxmemory --tags -needs:save --timeout 30 \
+      > $log 2>&1 || true
+    printf '%-22s ok %4s  err %3s  exception %s\n' $u \$(grep -c '^\[ok\]' $log) \$(grep -c '^\[err\]' $log) \$(grep -c '^\[exception\]' $log)
+    grep -E '^\[err\]|^\[exception\]' -A2 $log | head -20"
+done
+docker rm -f kvsuite kvsuite-tcl >/dev/null

@@ -29,6 +29,9 @@ pub struct NodeInfo {
     pub data: bool,
     pub alive: bool,
     pub draining: bool,
+    /// The address of the node's kv module (Redis protocol), empty when it is off.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kv: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -707,6 +710,8 @@ pub struct Node {
     bulk_dedupe: Mutex<BulkDedupe>,
     pub stop: Arc<AtomicBool>,
     pub draining: AtomicBool,
+    /// The address of this node's kv module, once it listens (published in the cluster state).
+    pub kv_addr: std::sync::OnceLock<String>,
     applied: AtomicU64,
     gc_at: Mutex<HashMap<(String, u32), Instant>>,
     rr: AtomicU64,
@@ -828,6 +833,7 @@ impl Node {
             bulk_dedupe: Mutex::new(BulkDedupe::default()),
             stop,
             draining: AtomicBool::new(false),
+            kv_addr: std::sync::OnceLock::new(),
             applied: AtomicU64::new(0),
             rr: AtomicU64::new(0),
             incarnation: util::uuid(),
@@ -1045,21 +1051,23 @@ impl Node {
     // ------------------------------------------------------------ background loops
 
     fn join_loop(self: Arc<Self>) {
-        let info = NodeInfo {
-            incarnation: self.incarnation.clone(),
-            addr: self.conf.addr.clone(),
-            zone: self.conf.zone.clone(),
-            master: self.conf.master,
-            data: self.conf.data,
-            alive: true,
-            draining: false,
-        };
         while !self.stop.load(Ordering::Relaxed) {
+            let info = NodeInfo {
+                incarnation: self.incarnation.clone(),
+                addr: self.conf.addr.clone(),
+                zone: self.conf.zone.clone(),
+                master: self.conf.master,
+                data: self.conf.data,
+                alive: true,
+                draining: false,
+                kv: self.kv_addr.get().cloned().unwrap_or_default(),
+            };
             let s = self.sm.get();
             let ok = s.nodes.get(&self.conf.id).is_some_and(|n| {
                 n.alive
                     && n.incarnation == self.incarnation
                     && n.addr == self.conf.addr
+                    && n.kv == info.kv
                     && (!n.draining || self.draining.load(Ordering::Relaxed))
             });
             if !ok {
@@ -4679,6 +4687,7 @@ mod tests {
                     data: true,
                     alive: true,
                     draining: false,
+                    kv: String::new(),
                 },
             );
         }

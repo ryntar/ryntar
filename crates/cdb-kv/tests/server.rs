@@ -302,6 +302,74 @@ fn streams_with_consumer_groups() {
 }
 
 #[test]
+fn long_streams_move_to_segment_files() {
+    let d = tmpdir("spill");
+    let start_small = || {
+        Server::start(Config {
+            addr: "127.0.0.1:0".into(),
+            dir: Some(d.clone()),
+            fsync: Fsync::Always,
+            stream_memory: 2000,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let s = start_small();
+    let mut c = Cli::new(s.addr);
+    let n = 500;
+    for i in 1..=n {
+        c.cmd(&["XADD", "st", &format!("{i}-0"), "f", &format!("value-{i:04}"), "g", "x"]);
+    }
+    let files = || {
+        std::fs::read_dir(d.join("streams"))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".seg"))
+            .count()
+    };
+    assert!(files() > 1, "no segment files");
+    let entry = |i: u32| {
+        V::A(vec![
+            b(&format!("{i}-0")),
+            arr(&["f", &format!("value-{i:04}"), "g", "x"]),
+        ])
+    };
+    assert_eq!(c.cmd(&["XLEN", "st"]), V::I(n as i64));
+    assert_eq!(c.cmd(&["XRANGE", "st", "1", "2"]), V::A(vec![entry(1), entry(2)]));
+    assert_eq!(
+        c.cmd(&["XREVRANGE", "st", "+", "-", "COUNT", "1"]),
+        V::A(vec![entry(n)])
+    );
+    let V::A(all) = c.cmd(&["XRANGE", "st", "-", "+"]) else {
+        panic!()
+    };
+    assert_eq!(all, (1..=n).map(entry).collect::<Vec<_>>());
+    // deletes and trims reach the entries in files
+    assert_eq!(c.cmd(&["XDEL", "st", "3-0", "4-0"]), V::I(2));
+    assert_eq!(c.cmd(&["XRANGE", "st", "2", "5"]), V::A(vec![entry(2), entry(5)]));
+    c.cmd(&["XGROUP", "CREATE", "st", "g", "0"]);
+    let V::A(r) = c.cmd(&["XREADGROUP", "GROUP", "g", "c", "COUNT", "2", "STREAMS", "st", ">"]) else {
+        panic!()
+    };
+    assert_eq!(r[0], V::A(vec![b("st"), V::A(vec![entry(1), entry(2)])]));
+    assert_eq!(c.cmd(&["XTRIM", "st", "MINID", "100"]), V::I(97));
+    assert_eq!(c.cmd(&["XLEN", "st"]), V::I(n as i64 - 99));
+    // the files are a spill: a restart rebuilds the stream from the journal
+    s.stop();
+    let s = start_small();
+    let mut c = Cli::new(s.addr);
+    assert_eq!(c.cmd(&["XLEN", "st"]), V::I(n as i64 - 99));
+    let V::A(all) = c.cmd(&["XRANGE", "st", "-", "+"]) else {
+        panic!()
+    };
+    assert_eq!(all, (100..=n).map(entry).collect::<Vec<_>>());
+    assert!(files() > 1);
+    c.cmd(&["DEL", "st"]);
+    assert_eq!(files(), 0);
+    s.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn the_journal_and_snapshots_survive_a_restart() {
     let d = tmpdir("restart");
     let s = start(Some(d.clone()));
@@ -405,4 +473,89 @@ fn scan_returns_every_key_once_the_cursor_ends() {
     }
     assert_eq!(seen.len(), 500);
     s.stop();
+}
+
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let t0 = Instant::now();
+    while !f() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_replica_follows_its_primary_and_takes_over() {
+    let (dp, dr) = (tmpdir("primary"), tmpdir("replica"));
+    let p = start(Some(dp.clone()));
+    let r = start(Some(dr.clone()));
+    let mut cp = Cli::new(p.addr);
+    let mut cr = Cli::new(r.addr);
+    cp.cmd(&["SET", "before", "1"]);
+    cp.cmd(&["XADD", "st", "1-1", "f", "v"]);
+    cp.cmd(&["XGROUP", "CREATE", "st", "g", "0"]);
+    // the replica takes the keys there are, then each write
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let follow = |stop: Arc<std::sync::atomic::AtomicBool>| {
+        let (kv, addr) = (r.kv.clone(), p.addr.to_string());
+        std::thread::spawn(move || kv.replicate(addr, None, stop))
+    };
+    let t = follow(stop.clone());
+    until("the full sync", || cr.cmd(&["GET", "before"]) == b("1"));
+    for i in 0..200 {
+        cp.cmd(&["INCR", "n"]);
+        cp.cmd(&["RPUSH", "l", &i.to_string()]);
+    }
+    cp.cmd(&["MULTI"]);
+    cp.cmd(&["HSET", "h", "a", "1"]);
+    cp.cmd(&["EXPIRE", "h", "1000"]);
+    cp.cmd(&["EXEC"]);
+    cp.cmd(&["XREADGROUP", "GROUP", "g", "c", "STREAMS", "st", ">"]);
+    assert_eq!(cp.cmd(&["WAIT", "1", "5000"]), V::I(1));
+    assert_eq!(cr.cmd(&["GET", "n"]), b("200"));
+    assert_eq!(cr.cmd(&["LLEN", "l"]), V::I(200));
+    assert!(matches!(cr.cmd(&["TTL", "h"]), V::I(t) if t > 990));
+    assert!(matches!(cr.cmd(&["XPENDING", "st", "g"]), V::A(v) if v[0] == V::I(1)));
+    assert_eq!(
+        cr.cmd(&["SET", "x", "1"]),
+        V::E("READONLY You can't write against a read only replica.".into())
+    );
+    // a short break: the replica continues from the backlog
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    t.join().unwrap();
+    cp.cmd(&["SET", "during", "2"]);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = follow(stop.clone());
+    until("the records of the break", || cr.cmd(&["GET", "during"]) == b("2"));
+    assert_eq!(cr.cmd(&["GET", "n"]), b("200"));
+    // the primary goes, the replica becomes the primary and takes writes
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    t.join().unwrap();
+    p.stop();
+    r.kv.repl.promote();
+    assert_eq!(cr.cmd(&["INCR", "n"]), V::I(201));
+    // and keeps them over a restart, with the offset of replication
+    let offset = |c: &mut Cli| {
+        let t = match c.cmd(&["INFO", "replication"]) {
+            V::B(b) => String::from_utf8(b).unwrap(),
+            V::D(s) => s,
+            o => panic!("{o:?}"),
+        };
+        t.lines()
+            .find_map(|l| l.strip_prefix("master_repl_offset:"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let before = offset(&mut cr);
+    assert!(before > 0);
+    r.stop();
+    let r = start(Some(dr.clone()));
+    let mut cr = Cli::new(r.addr);
+    assert_eq!(offset(&mut cr), before);
+    assert_eq!(cr.cmd(&["GET", "n"]), b("201"));
+    assert_eq!(cr.cmd(&["LLEN", "l"]), V::I(200));
+    r.stop();
+    let _ = std::fs::remove_dir_all(&dp);
+    let _ = std::fs::remove_dir_all(&dr);
 }

@@ -118,6 +118,9 @@ pub fn srandmember(c: &mut Ctx, a: &[Bytes]) -> Reply {
         },
         _ => return syntax(),
     };
+    if n == Some(i64::MIN) {
+        return Reply::err("ERR value is out of range");
+    }
     let s = match c.set_of(&a[1]) {
         Ok(Some(s)) => s,
         Ok(None) => return if n.is_some() { Reply::Array(vec![]) } else { Reply::Nil },
@@ -161,13 +164,18 @@ fn sets(c: &mut Ctx, keys: &[Bytes]) -> Result<Vec<Option<Set>>, Reply> {
 
 fn inter(c: &mut Ctx, keys: &[Bytes]) -> Result<Set, Reply> {
     let mut v = Vec::new();
+    let mut empty = false;
     for k in keys {
         match c.get(k) {
-            // a missing key: the result is empty, the keys after it are not looked at
-            None => return Ok(Set::new()),
-            Some(Value::Set(s)) => v.push(s.clone()),
+            // a missing key: the result is empty, but the types of the other keys are still checked
+            None => empty = true,
+            Some(Value::Set(s)) if !empty => v.push(s.clone()),
+            Some(Value::Set(_)) => {}
             Some(_) => return Err(wrongtype()),
         }
+    }
+    if empty {
+        return Ok(Set::new());
     }
     v.sort_by_key(|s| s.m.len());
     let mut out = Set::new();
@@ -260,7 +268,7 @@ pub fn sintercard(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let n = match int(&a[1]) {
         Ok(n) if n <= 0 => return Reply::err("ERR numkeys should be greater than 0"),
         Ok(n) => n as usize,
-        Err(e) => return e,
+        Err(_) => return Reply::err("ERR numkeys should be greater than 0"),
     };
     if n > a.len() - 2 {
         return Reply::err("ERR Number of keys can't be greater than number of args");
@@ -292,9 +300,10 @@ pub fn smove(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(None) => return Reply::Int(0),
         Err(e) => return e,
     };
-    if let Err(e) = c.set_of(dst) {
-        return e;
-    }
+    let in_dst = match c.set_of(dst) {
+        Ok(d) => d.is_some_and(|d| d.contains(m)),
+        Err(e) => return e,
+    };
     if src == dst || !has {
         return Reply::Int(has as i64);
     }
@@ -302,6 +311,10 @@ pub fn smove(c: &mut Ctx, a: &[Bytes]) -> Reply {
         s.remove(m);
     }
     c.notify(note::SET, "srem", src);
+    // (already in the destination: it is not touched, as in Redis; WATCH on it does not fire)
+    if in_dst {
+        return Reply::Int(1);
+    }
     if let Ok(Some(s)) = c.set_mut(dst, true) {
         s.insert(m.clone());
     }

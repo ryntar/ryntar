@@ -132,6 +132,11 @@ fn read_records(path: &Path, truncate_tail: bool) -> io::Result<Vec<Vec<Bytes>>>
     Ok(out)
 }
 
+/// The records of a file written by [`Dump::write_to`](crate::Dump::write_to) or of a journal.
+pub fn records(path: &Path) -> io::Result<Vec<Vec<Bytes>>> {
+    read_records(path, false)
+}
+
 /// Drops a `MULTI` without its `EXEC` at the end (a transaction cut by a crash is not applied in part).
 fn drop_open_multi(v: &mut Vec<Vec<Bytes>>) {
     if let Some(p) = v.iter().rposition(|r| r[0].eq_ignore_ascii_case(b"multi")) {
@@ -163,6 +168,8 @@ impl Aof {
                 }
             }
         }
+        // (what follows came after the snapshot: the offsets of replication count it)
+        replay.push(vec![b"RYNTAR.JOURNAL".to_vec()]);
         let gens = journals(dir)?;
         let mut last = first_gen;
         let live: Vec<u64> = gens.iter().copied().filter(|&g| g >= first_gen).collect();
@@ -417,12 +424,9 @@ pub fn records_of(e: &Entry) -> Vec<Vec<Bytes>> {
         }
         Value::Stream(st) => {
             out.push(vec![b"RYNTAR.XNEW".to_vec(), k.clone()]);
-            for (id, f) in &st.entries {
+            for (id, f) in st.entries.range(..) {
                 let mut r = vec![b"XADD".to_vec(), k.clone(), id.fmt()];
-                for (a, b) in f {
-                    r.push(a.clone());
-                    r.push(b.clone());
-                }
+                r.extend(f.items().map(|x| x.to_vec()));
                 out.push(r);
             }
             out.push(vec![

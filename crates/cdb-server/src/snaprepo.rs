@@ -410,6 +410,9 @@ pub fn referenced(v: &J, used: &mut HashSet<String>) -> Option<()> {
     {
         return None;
     }
+    if let Some(b) = v["global"]["kv"]["blob"].as_str() {
+        used.insert(b.to_string());
+    }
     for idx in v["payload"].as_object()?.values() {
         for sh in idx["shards"].as_array()? {
             for f in sh["segs"].as_array()? {

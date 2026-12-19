@@ -29,8 +29,20 @@ pub const STREAMS_KEYS: u32 = 16;
 pub const ALL: u32 = 32;
 /// Written by the journal and snapshots only; clients cannot call it.
 pub const INTERNAL: u32 = 64;
+/// The keys are counted by the argument at `first` (numkeys) and follow it; `last` > 0: one more key there
+/// (the destination of the STORE forms).
+pub const NUMKEYS: u32 = 128;
+
+/// Calls, microseconds and failed calls of a command (`INFO commandstats`), counted without a shared lock.
+#[derive(Default)]
+pub struct Counts {
+    pub calls: std::sync::atomic::AtomicU64,
+    pub usec: std::sync::atomic::AtomicU64,
+    pub failed: std::sync::atomic::AtomicU64,
+}
 
 pub struct Spec {
+    pub counts: Counts,
     pub name: &'static str,
     /// Arguments with the name: exact when positive, at least `-arity` when negative.
     pub arity: i32,
@@ -47,6 +59,17 @@ impl Spec {
     }
     /// The positions of the keys in `argv`.
     pub fn keys(&self, argv: &[Bytes]) -> Vec<usize> {
+        if self.flags & NUMKEYS != 0 {
+            let at = self.first as usize;
+            let n = argv.get(at).and_then(|b| crate::num::parse_i64(b)).unwrap_or(0).max(0) as usize;
+            let mut v: Vec<usize> = if self.last > 0 {
+                vec![self.last as usize]
+            } else {
+                vec![]
+            };
+            v.extend((at + 1..argv.len()).take(n));
+            return v;
+        }
         if self.flags & STREAMS_KEYS != 0 {
             let Some(p) = argv.iter().position(|a| eq(a, "streams")) else {
                 return vec![];
@@ -76,6 +99,7 @@ impl Spec {
 macro_rules! spec {
     ($n:expr, $a:expr, $f:expr, $first:expr, $last:expr, $step:expr, $h:path) => {
         Spec {
+            counts: Counts::default(),
             name: $n,
             arity: $a,
             flags: $f,
@@ -125,6 +149,7 @@ fn table() -> Vec<Spec> {
         spec!("exists", -2, R, 1, -1, 1, k::exists),
         spec!("touch", -2, R, 1, -1, 1, k::touch),
         spec!("type", 2, R, 1, 1, 1, k::type_),
+        spec!("object", -2, R, 2, 2, 1, k::object),
         spec!("expire", -3, W, 1, 1, 1, k::expire),
         spec!("pexpire", -3, W, 1, 1, 1, k::pexpire),
         spec!("expireat", -3, W, 1, 1, 1, k::expireat),
@@ -166,7 +191,7 @@ fn table() -> Vec<Spec> {
         spec!("sinter", -2, R, 1, -1, 1, s::sinter),
         spec!("sunion", -2, R, 1, -1, 1, s::sunion),
         spec!("sdiff", -2, R, 1, -1, 1, s::sdiff),
-        spec!("sintercard", -3, R, 2, -1, 1, s::sintercard),
+        spec!("sintercard", -3, R | NUMKEYS, 1, 0, 1, s::sintercard),
         spec!("sinterstore", -3, WD, 1, -1, 1, s::sinterstore),
         spec!("sunionstore", -3, WD, 1, -1, 1, s::sunionstore),
         spec!("sdiffstore", -3, WD, 1, -1, 1, s::sdiffstore),
@@ -194,17 +219,17 @@ fn table() -> Vec<Spec> {
         spec!("zremrangebylex", 4, W, 1, 1, 1, z::zremrangebylex),
         spec!("zpopmin", -2, W, 1, 1, 1, z::zpopmin),
         spec!("zpopmax", -2, W, 1, 1, 1, z::zpopmax),
-        spec!("zunion", -3, R, 2, -1, 1, zm::zunion),
-        spec!("zinter", -3, R, 2, -1, 1, zm::zinter),
-        spec!("zdiff", -3, R, 2, -1, 1, zm::zdiff),
-        spec!("zunionstore", -4, WD, 1, -1, 1, zm::zunionstore),
-        spec!("zinterstore", -4, WD, 1, -1, 1, zm::zinterstore),
-        spec!("zdiffstore", -4, WD, 1, -1, 1, zm::zdiffstore),
-        spec!("zintercard", -3, R, 2, -1, 1, zm::zintercard),
+        spec!("zunion", -3, R | NUMKEYS, 1, 0, 1, zm::zunion),
+        spec!("zinter", -3, R | NUMKEYS, 1, 0, 1, zm::zinter),
+        spec!("zdiff", -3, R | NUMKEYS, 1, 0, 1, zm::zdiff),
+        spec!("zunionstore", -4, WD | NUMKEYS, 2, 1, 1, zm::zunionstore),
+        spec!("zinterstore", -4, WD | NUMKEYS, 2, 1, 1, zm::zinterstore),
+        spec!("zdiffstore", -4, WD | NUMKEYS, 2, 1, 1, zm::zdiffstore),
+        spec!("zintercard", -3, R | NUMKEYS, 1, 0, 1, zm::zintercard),
         spec!("zrangestore", -5, WD, 1, 2, 1, zm::zrangestore),
         spec!("zrandmember", -2, R, 1, 1, 1, zm::zrandmember),
-        spec!("zmpop", -4, W, 2, -1, 1, zm::zmpop),
-        spec!("bzmpop", -5, W | BLOCKING, 3, -1, 1, zm::bzmpop),
+        spec!("zmpop", -4, W | NUMKEYS, 1, 0, 1, zm::zmpop),
+        spec!("bzmpop", -5, W | BLOCKING | NUMKEYS, 2, 0, 1, zm::bzmpop),
         spec!("bzpopmin", -3, W | BLOCKING, 1, -2, 1, zm::bzpopmin),
         spec!("bzpopmax", -3, W | BLOCKING, 1, -2, 1, zm::bzpopmax),
         spec!("zscan", -3, R, 1, 1, 1, z::zscan),
@@ -228,8 +253,8 @@ fn table() -> Vec<Spec> {
         spec!("blpop", -3, W | BLOCKING, 1, -2, 1, l::blpop),
         spec!("brpop", -3, W | BLOCKING, 1, -2, 1, l::brpop),
         spec!("blmove", 6, WD | BLOCKING, 1, 2, 1, l::blmove),
-        spec!("lmpop", -4, W, 2, -1, 1, zm::lmpop),
-        spec!("blmpop", -5, W | BLOCKING, 3, -1, 1, zm::blmpop),
+        spec!("lmpop", -4, W | NUMKEYS, 1, 0, 1, zm::lmpop),
+        spec!("blmpop", -5, W | BLOCKING | NUMKEYS, 2, 0, 1, zm::blmpop),
         spec!("brpoplpush", 4, WD | BLOCKING, 1, 2, 1, l::brpoplpush),
         // streams
         spec!("xadd", -5, WD, 1, 1, 1, x::xadd),

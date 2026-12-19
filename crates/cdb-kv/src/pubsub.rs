@@ -67,6 +67,35 @@ impl Conn {
     }
 }
 
+/// Subscribers one thread writes to; past this a publication is written by several threads at once (each
+/// subscriber still gets the messages of one publisher in order: a publication ends when all are written).
+const PER_THREAD: usize = 512;
+
+/// Writes `m` (RESP2, RESP3) to every connection, in parallel for many.
+fn send_all(conns: &[Arc<Conn>], m: &[Vec<u8>; 2]) {
+    if conns.len() <= PER_THREAD {
+        for c in conns {
+            c.send(&m[c.v3() as usize]);
+        }
+        return;
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(conns.len().div_ceil(PER_THREAD))
+        .max(1);
+    let chunk = conns.len().div_ceil(threads);
+    std::thread::scope(|sc| {
+        for part in conns.chunks(chunk) {
+            sc.spawn(move || {
+                for c in part {
+                    c.send(&m[c.v3() as usize]);
+                }
+            });
+        }
+    });
+}
+
 #[derive(Default)]
 pub struct PubSub {
     channels: Mutex<HashMap<Bytes, Vec<Arc<Conn>>>>,
@@ -114,23 +143,29 @@ impl PubSub {
             let v = self.patterns.lock().unwrap_or_else(|p| p.into_inner());
             v.iter().filter(|(p, _)| glob::matches(p, ch)).cloned().collect()
         };
-        let mut n = 0;
-        for c in direct {
-            c.push(vec![
-                Reply::str("message"),
-                Reply::bulk(ch.to_vec()),
-                Reply::bulk(msg.to_vec()),
-            ]);
-            n += 1;
-        }
+        let n = (direct.len() + pats.len()) as i64;
+        // the message is encoded once for each protocol, not once per subscriber
+        let enc = |items: Vec<Reply>| {
+            let (mut two, mut three) = (Vec::new(), Vec::new());
+            resp::write(&mut two, &Reply::Push(items.clone()), false);
+            resp::write(&mut three, &Reply::Push(items), true);
+            [two, three]
+        };
+        let m = enc(vec![
+            Reply::str("message"),
+            Reply::bulk(ch.to_vec()),
+            Reply::bulk(msg.to_vec()),
+        ]);
+        send_all(&direct, &m);
+        // (patterns: a message per pattern, and patterns are few)
         for (p, c) in pats {
-            c.push(vec![
+            let pm = enc(vec![
                 Reply::str("pmessage"),
                 Reply::Bulk(p),
                 Reply::bulk(ch.to_vec()),
                 Reply::bulk(msg.to_vec()),
             ]);
-            n += 1;
+            c.send(&pm[c.v3() as usize]);
         }
         n
     }

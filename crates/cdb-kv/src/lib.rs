@@ -10,8 +10,11 @@ pub mod cmd;
 pub mod ctx;
 pub mod db;
 pub mod glob;
+pub mod log;
 pub mod num;
 pub mod pubsub;
+pub mod repl;
+pub mod replica;
 pub mod resp;
 mod session;
 pub mod stream;
@@ -26,7 +29,7 @@ use crate::pubsub::PubSub;
 use crate::resp::Reply;
 use crate::types::Bytes;
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -110,6 +113,12 @@ pub struct Config {
     pub maxclients: usize,
     /// Rewrite the journal into a snapshot once it is this large and twice the last snapshot (0: never).
     pub rewrite_min: u64,
+    /// Bytes of entries a stream keeps in memory; older ones go to segment files under `dir` (0: never).
+    pub stream_memory: usize,
+    /// Replicas that acknowledge a write before its reply, of those connected (as `WAIT` after each write).
+    pub min_replicas: usize,
+    /// The longest a reply waits for them.
+    pub replica_timeout: std::time::Duration,
 }
 
 impl Default for Config {
@@ -123,6 +132,9 @@ impl Default for Config {
             auth: None,
             maxclients: 10_000,
             rewrite_min: 64 << 20,
+            stream_memory: 64 << 20,
+            min_replicas: 0,
+            replica_timeout: std::time::Duration::from_secs(5),
         }
     }
 }
@@ -146,7 +158,7 @@ pub struct ClientInfo {
     pub addr: String,
     pub name: String,
     pub created: u64,
-    pub last_cmd: String,
+    pub last_cmd: Arc<Mutex<String>>,
     pub lib_name: String,
     pub lib_ver: String,
     pub proto: u8,
@@ -156,6 +168,10 @@ pub struct Kv {
     pub db: Db,
     pub ps: PubSub,
     pub blk: Waiters,
+    /// Where old stream entries go.
+    pub spill: log::Spill,
+    /// Replication: the backlog of a primary, the state of a replica.
+    pub repl: repl::Repl,
     pub aof: Option<Arc<Aof>>,
     maxmemory: AtomicUsize,
     policy: AtomicU8,
@@ -274,6 +290,8 @@ impl Kv {
         let kv = Arc::new(Kv {
             db: Db::new(),
             ps: PubSub::default(),
+            repl: repl::Repl::default(),
+            spill: log::Spill::new(cfg.dir.as_ref().map(|d| d.join("streams")), cfg.stream_memory)?,
             blk: Waiters::default(),
             aof,
             maxmemory: AtomicUsize::new(cfg.maxmemory),
@@ -296,7 +314,24 @@ impl Kv {
             ..Default::default()
         };
         let mut in_multi = false;
+        // the history of replication and its offset: from the snapshot, then the bytes of each record after it
+        let (mut rid, mut roff, mut counting) = (kv.repl.id(), 0u64, false);
         for r in replay {
+            if r[0] == b"RYNTAR.JOURNAL" {
+                counting = true;
+                continue;
+            }
+            if r[0] == b"RYNTAR.REPL" && r.len() == 3 {
+                rid = String::from_utf8_lossy(&r[1]).into_owned();
+                roff = std::str::from_utf8(&r[2])
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                continue;
+            }
+            if counting {
+                roff += repl::encoded_len(&r);
+            }
             if r[0].eq_ignore_ascii_case(b"multi") {
                 in_multi = true;
                 continue;
@@ -333,6 +368,7 @@ impl Kv {
                 ));
             }
         }
+        kv.repl.load(&rid, roff);
         kv.db.recount();
         Ok(kv)
     }
@@ -379,7 +415,7 @@ impl Kv {
         ix.iter().find(|(_, p)| key.starts_with(p)).map(|(n, _)| n.clone())
     }
 
-    fn meta_local(&self, k: &str, v: Option<String>) {
+    pub(crate) fn meta_local(&self, k: &str, v: Option<String>) {
         let mut m = self.meta.write().unwrap_or_else(|p| p.into_inner());
         match v {
             Some(v) => m.insert(k.to_string(), v),
@@ -421,14 +457,14 @@ impl Kv {
         self.indices.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    fn declare_index_local(&self, name: &str, prefix: &[u8]) {
+    pub(crate) fn declare_index_local(&self, name: &str, prefix: &[u8]) {
         let mut ix = self.indices.write().unwrap_or_else(|p| p.into_inner());
         ix.retain(|(n, _)| n != name);
         ix.push((name.to_string(), prefix.to_vec()));
         self.has_indices.store(true, Ordering::Relaxed);
     }
 
-    fn drop_index_local(&self, name: &str) {
+    pub(crate) fn drop_index_local(&self, name: &str) {
         let mut ix = self.indices.write().unwrap_or_else(|p| p.into_inner());
         ix.retain(|(n, _)| n != name);
         self.has_indices.store(!ix.is_empty(), Ordering::Relaxed);
@@ -499,6 +535,14 @@ impl Kv {
                     "NOPERM User has no permissions to run the '{}' command",
                     spec.name
                 )),
+                would_block: false,
+                retry_as: None,
+                seq: 0,
+            };
+        }
+        if spec.write() && !o.loading && self.repl.replica.load(Ordering::Relaxed) {
+            return Out {
+                reply: Reply::err("READONLY You can't write against a read only replica."),
                 would_block: false,
                 retry_as: None,
                 seq: 0,
@@ -612,11 +656,33 @@ impl Kv {
         sh.get(h, key).filter(|e| !e.expired(now)).map(|e| e.ver).unwrap_or(0)
     }
 
-    fn journal(&self, recs: &[Vec<Bytes>]) -> u64 {
+    pub(crate) fn journal(&self, recs: &[Vec<Bytes>]) -> u64 {
+        // (a replica's own records, keys it expires or evicts on reads, are not journaled: its journal is what
+        // its primary sent, and the offsets of replication are the bytes of its records)
+        if self.repl.replica.load(Ordering::Relaxed) {
+            return 0;
+        }
+        self.journal_fed(recs, true)
+    }
+
+    pub(crate) fn journal_fed(&self, recs: &[Vec<Bytes>], feed: bool) -> u64 {
         if recs.is_empty() {
             return 0;
         }
-        self.stats.dirty.fetch_add(recs.len() as u64, Ordering::Relaxed);
+        // (a delivery from a group counts once, as in Redis; the pending-entry updates it journals do not count)
+        let xpel = recs
+            .iter()
+            .filter(|r| r.first().is_some_and(|c| c == b"RYNTAR.XPEL"))
+            .count();
+        let n = if xpel > 0 && recs.iter().all(|r| r[0] == b"RYNTAR.XPEL" || r[0] == b"XGROUP") {
+            (recs.len() - xpel).min(1)
+        } else {
+            recs.len()
+        };
+        self.stats.dirty.fetch_add(n as u64, Ordering::Relaxed);
+        if feed {
+            self.repl.feed(recs);
+        }
         match &self.aof {
             Some(a) => a.append(recs),
             None => 0,
@@ -645,7 +711,8 @@ impl Kv {
                 self.ps.publish(&ch, &key);
             }
         }
-        if !fx.hashes.is_empty() {
+        // (the primary indexes hashes; a replica has the same index through it)
+        if !fx.hashes.is_empty() && !self.repl.replica.load(Ordering::Relaxed) {
             let h = self.hooks.read().unwrap_or_else(|p| p.into_inner()).clone();
             if let Some(h) = h {
                 h.hashes(fx.hashes);
@@ -730,6 +797,10 @@ impl Kv {
 
     /// Removes expired keys, a few per shard each tick (lazy expiry catches the rest when they are read).
     fn sweep(&self) {
+        // (a replica expires nothing itself: the primary's deletes come)
+        if self.repl.replica.load(Ordering::Relaxed) {
+            return;
+        }
         let now = now_ms();
         for i in 0..db::SHARDS {
             let h = (i as u64) << (64 - db::SHARD_BITS) | 1;
@@ -772,6 +843,75 @@ impl Kv {
     }
 
     /// Writes a snapshot now; the journal starts over after it.
+    /// The records of the declared indices and of the metadata (they come first in a snapshot).
+    pub(crate) fn meta_records(&self) -> Vec<Vec<Bytes>> {
+        let mut meta: Vec<Vec<Bytes>> = self
+            .indices()
+            .into_iter()
+            .map(|(n, p)| vec![b"RYNTAR.INDEX".to_vec(), n.into_bytes(), p])
+            .collect();
+        meta.extend(
+            self.meta()
+                .into_iter()
+                .map(|(k, v)| vec![b"RYNTAR.META".to_vec(), k.into_bytes(), v.into_bytes()]),
+        );
+        meta
+    }
+
+    /// The whole store at this moment, to be written out afterwards (the snapshots of ryntar take it): only
+    /// the capture holds the locks, the values are shared, not copied.
+    pub fn dump(&self) -> Dump {
+        let mut entries = Vec::new();
+        {
+            let mut lk = self.db.lock_all();
+            for g in lk.shards() {
+                entries.extend(g.snapshot());
+            }
+        }
+        Dump {
+            entries,
+            meta: self.meta_records(),
+        }
+    }
+
+    /// Replaces the whole store with the records of a dump (`restore` of a snapshot with its global state):
+    /// keys, declared indices and metadata. The new contents are journaled like any write. Returns the keys.
+    pub fn restore(self: &Arc<Self>, path: &std::path::Path) -> io::Result<usize> {
+        self.restore_as(path, &Opts::default())
+    }
+
+    /// `restore` with the options of its commands (a replica loads its primary's keys as a journal is read).
+    pub(crate) fn restore_as(self: &Arc<Self>, path: &std::path::Path, o: &Opts) -> io::Result<usize> {
+        let recs = aof::records(path)?;
+        let _ = self.run(&[b"FLUSHALL".to_vec()], o);
+        for (n, _) in self.indices() {
+            self.drop_index(&n);
+        }
+        for (k, _) in self.meta() {
+            self.del_meta(&k);
+        }
+        for r in recs {
+            match r.first().map(|c| c.as_slice()) {
+                Some(b"RYNTAR.SNAPSHOT") | None => {}
+                Some(b"RYNTAR.INDEX") if r.len() == 3 => {
+                    let _ = self.declare_index(&String::from_utf8_lossy(&r[1]), &r[2]);
+                }
+                Some(b"RYNTAR.META") if r.len() == 3 => {
+                    self.set_meta(&String::from_utf8_lossy(&r[1]), &String::from_utf8_lossy(&r[2]));
+                }
+                Some(_) => {
+                    // (internal records of streams, RYNTAR.XPEL and the like, run as when a journal is read)
+                    let out = self.run(&r, o);
+                    if let Reply::Err(e) = &out.reply {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("kv restore: {e}")));
+                    }
+                    self.wait_durable(out.seq);
+                }
+            }
+        }
+        Ok(self.db.len())
+    }
+
     pub fn rewrite(self: &Arc<Self>, wait: bool) -> Result<(), String> {
         let Some(aof) = self.aof.clone() else {
             return Err("ERR the journal is off (no data directory)".into());
@@ -779,7 +919,7 @@ impl Kv {
         if aof.rewriting.swap(true, Ordering::SeqCst) {
             return Err("ERR Background append only file rewriting already in progress".into());
         }
-        let (gen, entries) = {
+        let (gen, entries, repl_rec) = {
             let mut lk = self.db.lock_all();
             let gen = match aof.rotate() {
                 Ok(g) => g,
@@ -792,18 +932,15 @@ impl Kv {
             for g in lk.shards() {
                 v.extend(g.snapshot());
             }
-            (gen, v)
+            let r = vec![
+                b"RYNTAR.REPL".to_vec(),
+                self.repl.id().into_bytes(),
+                self.repl.end().to_string().into_bytes(),
+            ];
+            (gen, v, r)
         };
-        let mut meta: Vec<Vec<Bytes>> = self
-            .indices()
-            .into_iter()
-            .map(|(n, p)| vec![b"RYNTAR.INDEX".to_vec(), n.into_bytes(), p])
-            .collect();
-        meta.extend(
-            self.meta()
-                .into_iter()
-                .map(|(k, v)| vec![b"RYNTAR.META".to_vec(), k.into_bytes(), v.into_bytes()]),
-        );
+        let mut meta = vec![repl_rec];
+        meta.extend(self.meta_records());
         let me = self.clone();
         let job = move || {
             let r = aof.write_snapshot(gen, entries, meta);
@@ -843,6 +980,41 @@ impl Kv {
         let out = self.run(&argv, &Opts::default());
         self.wait_durable(out.seq);
         out.reply
+    }
+}
+
+/// A capture of the whole store ([`Kv::dump`]).
+pub struct Dump {
+    entries: Vec<db::Entry>,
+    meta: Vec<Vec<Bytes>>,
+}
+
+impl Dump {
+    pub fn keys(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Writes the dump as RESP records, those a snapshot of the journal holds; returns the bytes written.
+    /// Keys that expired since the capture are written with their expiry and go when they are read back.
+    pub fn write_to(&self, w: &mut dyn Write) -> io::Result<u64> {
+        let mut n = 0u64;
+        let mut buf = Vec::new();
+        for r in &self.meta {
+            resp::encode_cmd(&mut buf, r);
+        }
+        for e in &self.entries {
+            for r in aof::records_of(e) {
+                resp::encode_cmd(&mut buf, &r);
+            }
+            if buf.len() >= 1 << 16 {
+                w.write_all(&buf)?;
+                n += buf.len() as u64;
+                buf.clear();
+            }
+        }
+        w.write_all(&buf)?;
+        n += buf.len() as u64;
+        Ok(n)
     }
 }
 

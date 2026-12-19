@@ -52,7 +52,7 @@ fn pop(c: &mut Ctx, a: &[Bytes], left: bool) -> Reply {
             Ok(n) => Some(n),
             Err(e) => return e,
         },
-        _ => return syntax(),
+        _ => return super::wrong_args(if left { "lpop" } else { "rpop" }),
     };
     match c.list_of(&a[1]) {
         Ok(None) => return if n.is_some() { Reply::NilArray } else { Reply::Nil },
@@ -137,6 +137,15 @@ pub fn lset(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::err("ERR index out of range");
     };
     if let Ok(Some(l)) = c.list_mut(&a[1], false) {
+        // (Redis checks the listpack limit as if the value were appended, before it replaces)
+        if !l.quick {
+            let (sz, count) = crate::types::limits::list_node_limit();
+            let bytes = l.lp_bytes() + a[3].len();
+            l.quick = match sz {
+                Some(s) => bytes > s,
+                None => bytes > 8192 || l.len() + 1 > count,
+            };
+        }
         l[i] = a[3].clone();
     }
     c.notify(note::LIST, "lset", &a[1]);
@@ -186,7 +195,7 @@ pub fn lrem(c: &mut Ctx, a: &[Bytes]) -> Reply {
         k.reverse();
         k.into()
     };
-    *l = keep;
+    l.v = keep;
     if removed > 0 {
         c.notify(note::LIST, "lrem", &a[1]);
     }
@@ -397,10 +406,21 @@ pub fn rpoplpush(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 /// The timeout of a blocking command, in seconds (0: forever).
 pub fn timeout(b: &[u8]) -> Result<f64, Reply> {
-    match parse_f64(b) {
+    // (strtold of Redis reads hexadecimal too)
+    let hex = || {
+        let t = std::str::from_utf8(b).ok()?;
+        let h = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))?;
+        u64::from_str_radix(h, 16).ok().map(|v| v as f64)
+    };
+    match parse_f64(b).or_else(hex) {
+        Some(t) if t.is_nan() => Err(Reply::err("ERR timeout is not a float or out of range")),
         Some(t) if t < 0.0 => Err(Reply::err("ERR timeout is negative")),
-        Some(t) if t.is_finite() && t * 1000.0 < i64::MAX as f64 => Ok(t),
-        _ => Err(Reply::err("ERR timeout is not a float or out of range")),
+        // (the deadline is now + timeout in ms, a long long)
+        Some(t) if t * 1000.0 + crate::now_ms() as f64 >= i64::MAX as f64 => {
+            Err(Reply::err("ERR timeout is out of range"))
+        }
+        Some(t) => Ok(t),
+        None => Err(Reply::err("ERR timeout is not a float or out of range")),
     }
 }
 

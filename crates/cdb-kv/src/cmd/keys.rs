@@ -211,3 +211,40 @@ pub fn copy(c: &mut Ctx, a: &[Bytes]) -> Reply {
     c.notify(note::GENERIC, "copy_to", dst);
     Reply::Int(1)
 }
+
+/// OBJECT ENCODING / REFCOUNT / IDLETIME / FREQ / HELP: read without touching the key.
+pub fn object(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let sub = String::from_utf8_lossy(&a[1]).to_ascii_lowercase();
+    if sub == "help" {
+        return Reply::Array(
+            [
+                "OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                "ENCODING <key>",
+                "FREQ <key>",
+                "IDLETIME <key>",
+                "REFCOUNT <key>",
+                "HELP",
+            ]
+            .iter()
+            .map(|x| Reply::Simple(x.to_string()))
+            .collect(),
+        );
+    }
+    if a.len() != 3 || !matches!(sub.as_str(), "encoding" | "refcount" | "idletime" | "freq") {
+        return Reply::err(format!(
+            "ERR unknown subcommand or wrong number of arguments for '{}'. Try OBJECT HELP.",
+            String::from_utf8_lossy(&a[1])
+        ));
+    }
+    let lfu = c.kv.lfu();
+    let now_s = (c.now / 1000) as u32;
+    let Some(e) = c.peek(&a[2]) else { return Reply::Nil };
+    match sub.as_str() {
+        "encoding" => Reply::str(e.val.encoding()),
+        "refcount" => Reply::Int(1),
+        "idletime" if lfu => Reply::err("ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust."),
+        "idletime" => Reply::Int(now_s.saturating_sub(e.lru) as i64),
+        "freq" if !lfu => Reply::err("ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust."),
+        _ => Reply::Int(e.freq as i64),
+    }
+}

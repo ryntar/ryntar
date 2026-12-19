@@ -50,6 +50,8 @@ pub struct Server {
     pub cluster_uuid: String,
     /// snapshots and restores under way
     pub snaps: crate::snapshot::State,
+    /// the kv module, when it is on: snapshots with the global state include its keys
+    pub kv: std::sync::OnceLock<Arc<cdb_kv::Kv>>,
     /// the catalog as it was last written to disk
     saved: Mutex<String>,
 }
@@ -328,6 +330,7 @@ impl Server {
             pits: Mutex::new(HashMap::new()),
             scrolls: Mutex::new(HashMap::new()),
             node: std::sync::OnceLock::new(),
+            kv: std::sync::OnceLock::new(),
             cluster_uuid: util::uuid(),
             snaps: Default::default(),
             saved: Mutex::new(String::new()),

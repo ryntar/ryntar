@@ -9,14 +9,10 @@ fn bad_id() -> Reply {
     Reply::err("ERR Invalid stream ID specified as stream command argument")
 }
 
-fn entry(id: Sid, f: Option<&Vec<(Bytes, Bytes)>>) -> Reply {
+fn entry(id: Sid, f: Option<&crate::stream::Fields>) -> Reply {
     match f {
         Some(f) => {
-            let mut v = Vec::with_capacity(f.len() * 2);
-            for (a, b) in f {
-                v.push(Reply::Bulk(a.clone()));
-                v.push(Reply::Bulk(b.clone()));
-            }
+            let v: Vec<Reply> = f.items().map(|x| Reply::Bulk(x.to_vec())).collect();
             Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Array(v)])
         }
         None => Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Nil]),
@@ -50,7 +46,8 @@ fn parse_trim(a: &[Bytes], mut i: usize) -> Result<(Trim, usize), Reply> {
         maxlen: None,
         minid: None,
         approx,
-        limit: 0,
+        // (not given: the default of Redis, see Stream::trim)
+        limit: usize::MAX,
     };
     if by_len {
         let n = int(&a[i])?;
@@ -59,7 +56,7 @@ fn parse_trim(a: &[Bytes], mut i: usize) -> Result<(Trim, usize), Reply> {
         }
         t.maxlen = Some(n as usize);
     } else {
-        t.minid = Some(Sid::parse(&a[i], 0).ok_or_else(bad_id)?);
+        t.minid = Some(Sid::parse_loose(&a[i], 0).ok_or_else(bad_id)?);
     }
     i += 1;
     if i + 1 < a.len() && eq(&a[i], "limit") {
@@ -102,7 +99,7 @@ pub fn xadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return wrong_args("xadd");
     }
     let idarg = &a[i];
-    let fields: Vec<(Bytes, Bytes)> = a[i + 1..].chunks(2).map(|p| (p[0].clone(), p[1].clone())).collect();
+    let fields = crate::stream::Fields::of(&a[i + 1..]);
     // the id: `*`, `ms-*` or `ms-seq`
     enum Want {
         Auto,
@@ -133,6 +130,7 @@ pub fn xadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
         _ => {}
     }
     let now = c.now as u64;
+    let kv = c.kv;
     let Ok(Some(st)) = c.stream_mut(&a[1], true) else {
         return syntax();
     };
@@ -150,15 +148,13 @@ pub fn xadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Some(id) = id else {
         return Reply::err("ERR The ID specified in XADD is equal or smaller than the target stream top item");
     };
-    st.add(id, fields.clone());
-    if let Some(t) = &trim {
-        st.trim(t.maxlen, t.minid, t.approx, t.limit);
-    }
     // the journal gets the id that was made, and a trim by the result
     let mut rec = vec![b"XADD".to_vec(), a[1].clone(), id.fmt()];
-    for (f, v) in fields {
-        rec.push(f);
-        rec.push(v);
+    rec.extend(a[i + 1..].iter().cloned());
+    st.add(id, fields);
+    st.entries.spill(&kv.spill);
+    if let Some(t) = &trim {
+        st.trim(t.maxlen, t.minid, t.approx, t.limit);
     }
     let cut = trim_record(&a[1], st);
     c.journal(rec);
@@ -235,9 +231,9 @@ fn xrange_generic(c: &mut Ctx, a: &[Bytes], rev: bool) -> Reply {
     }
     let r = st.entries.range(s..=e);
     let v: Vec<Reply> = if rev {
-        r.rev().take(n).map(|(id, f)| entry(*id, Some(f))).collect()
+        r.rev().take(n).map(|(id, f)| entry(id, Some(&f))).collect()
     } else {
-        r.take(n).map(|(id, f)| entry(*id, Some(f))).collect()
+        r.take(n).map(|(id, f)| entry(id, Some(&f))).collect()
     };
     Reply::Array(v)
 }
@@ -398,7 +394,7 @@ pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
             after.push((st.map(|s| s.last).unwrap_or_default(), false));
             resolved = true;
         } else if id == b"+" {
-            match st.and_then(|s| s.entries.keys().next_back().copied()) {
+            match st.and_then(|s| s.entries.last_id()) {
                 Some(last) => after.push((last.prev().unwrap_or(Sid::MIN), true)),
                 None => after.push((Sid::MIN, false)),
             }
@@ -418,7 +414,7 @@ pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
             .entries
             .range(start..)
             .take(take)
-            .map(|(id, f)| entry(*id, Some(f)))
+            .map(|(id, f)| entry(id, Some(&f)))
             .collect();
         if !v.is_empty() {
             out.push((k.clone(), v));
@@ -485,6 +481,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let now = c.now;
     let mut out = Vec::new();
     let mut recs: Vec<Vec<Bytes>> = Vec::new();
+    let mut new_consumers: Vec<Bytes> = Vec::new();
     for (k, want) in keys.iter().zip(&wants) {
         if want.is_none() && !(c.no_block || c.kv.blk.first(k, c.client)) {
             continue;
@@ -502,6 +499,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 g.clone(),
                 cons.clone(),
             ]);
+            new_consumers.push(k.clone());
         }
         match want {
             Some(after) => {
@@ -517,7 +515,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                             .collect()
                     })
                     .unwrap_or_default();
-                let v: Vec<Reply> = ids.iter().map(|id| entry(*id, st.entries.get(id))).collect();
+                let v: Vec<Reply> = ids.iter().map(|id| entry(*id, st.entries.get(id).as_deref())).collect();
                 // (a delivery again: its time and count change, as in Redis)
                 for id in &ids {
                     if let Some(p) = grp.pel.get_mut(id) {
@@ -538,7 +536,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
             None => {
                 let start = grp.last.next().unwrap_or(Sid::MAX);
-                let ids: Vec<Sid> = st.entries.range(start..).take(o.count).map(|(id, _)| *id).collect();
+                let ids: Vec<Sid> = st.entries.ids(start..).take(o.count).collect();
                 if !ids.is_empty() {
                     let mut v = Vec::new();
                     for id in &ids {
@@ -555,7 +553,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                                 b"1".to_vec(),
                             ]);
                         }
-                        v.push(entry(*id, st.entries.get(id)));
+                        v.push(entry(*id, st.entries.get(id).as_deref()));
                     }
                     if let Some(cc) = grp.consumers.get_mut(&cons) {
                         cc.active = now;
@@ -574,6 +572,9 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
         }
         st.groups[gi] = grp;
+    }
+    for k in &new_consumers {
+        c.notify(note::STREAM, "xgroup-createconsumer", k);
     }
     c.custom_journal = true;
     c.fx.journal.extend(recs);
@@ -597,6 +598,9 @@ fn needs_key() -> Reply {
 
 pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let sub = String::from_utf8_lossy(&a[1]).to_ascii_lowercase();
+    if sub == "help" && a.len() != 2 {
+        return Reply::err("ERR wrong number of arguments for 'xgroup|help' command");
+    }
     if sub == "help" {
         return Reply::Array(
             [
@@ -663,7 +667,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             let id = if a[4] == b"$" {
                 st.last
             } else {
-                match Sid::parse(&a[4], 0) {
+                match Sid::parse_loose(&a[4], 0) {
                     Some(s) => s,
                     None => return bad_id(),
                 }
@@ -715,7 +719,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             let id = if a[4] == b"$" {
                 st.last
             } else {
-                match Sid::parse(&a[4], 0) {
+                match Sid::parse_loose(&a[4], 0) {
                     Some(s) => s,
                     None => return bad_id(),
                 }
@@ -977,7 +981,8 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     let mut g = std::mem::take(&mut st.groups[gi]);
     let mut recs = Vec::new();
-    if g.consumer(cons, now).1 {
+    let created = g.consumer(cons, now).1;
+    if created {
         recs.push(vec![
             b"XGROUP".to_vec(),
             b"CREATECONSUMER".to_vec(),
@@ -1039,10 +1044,13 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         out.push(if justid {
             Reply::Bulk(id.fmt())
         } else {
-            entry(id, st.entries.get(&id))
+            entry(id, st.entries.get(&id).as_deref())
         });
     }
     st.groups[gi] = g;
+    if created {
+        c.notify(note::STREAM, "xgroup-createconsumer", key);
+    }
     c.custom_journal = true;
     c.fx.journal.extend(recs);
     Reply::Array(out)
@@ -1089,7 +1097,8 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return nogroup(key, gname, "");
     };
     let mut recs = Vec::new();
-    if g.consumer(cons, now).1 {
+    let created = g.consumer(cons, now).1;
+    if created {
         recs.push(vec![
             b"XGROUP".to_vec(),
             b"CREATECONSUMER".to_vec(),
@@ -1098,49 +1107,52 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
             cons.clone(),
         ]);
     }
+    // as Redis: `n` bounds the reply, deleted entries included; at most 10 PEL entries are looked at per one
     let mut attempts = n * 10;
+    let mut budget = n;
     let (mut out, mut deleted) = (Vec::new(), Vec::new());
-    let mut next = Sid::MIN;
     let cand: Vec<(Sid, crate::stream::Pend)> = g.pel.range(start..).map(|(i, p)| (*i, p.clone())).collect();
     let mut it = cand.into_iter().peekable();
-    while let Some((id, p)) = it.next() {
-        if attempts == 0 || out.len() >= n {
-            next = id;
-            break;
-        }
+    while attempts > 0 && budget > 0 {
+        let Some((id, p)) = it.next() else { break };
         attempts -= 1;
         if !st.entries.contains_key(&id) {
             g.ack(id);
             recs.push(vec![b"XACK".to_vec(), key.clone(), gname.clone(), id.fmt()]);
             deleted.push(Reply::Bulk(id.fmt()));
-        } else if now - p.time >= min_idle {
-            let count = if justid { p.count } else { p.count + 1 };
-            g.assign(id, cons, now, count);
-            recs.push(vec![
-                b"RYNTAR.XPEL".to_vec(),
-                key.clone(),
-                gname.clone(),
-                cons.clone(),
-                id.fmt(),
-                num(now),
-                num(count),
-            ]);
-            if let Some(cc) = g.consumers.get_mut(cons) {
-                cc.active = now;
-            }
-            out.push(if justid {
-                Reply::Bulk(id.fmt())
-            } else {
-                entry(id, st.entries.get(&id))
-            });
+            budget -= 1;
+            continue;
         }
-        if out.len() >= n || attempts == 0 {
-            next = it.peek().map(|(i, _)| *i).unwrap_or(Sid::MIN);
-            break;
+        if min_idle > 0 && now - p.time < min_idle {
+            continue;
         }
+        let count = if justid { p.count } else { p.count + 1 };
+        g.assign(id, cons, now, count);
+        recs.push(vec![
+            b"RYNTAR.XPEL".to_vec(),
+            key.clone(),
+            gname.clone(),
+            cons.clone(),
+            id.fmt(),
+            num(now),
+            num(count),
+        ]);
+        if let Some(cc) = g.consumers.get_mut(cons) {
+            cc.active = now;
+        }
+        out.push(if justid {
+            Reply::Bulk(id.fmt())
+        } else {
+            entry(id, st.entries.get(&id).as_deref())
+        });
+        budget -= 1;
     }
+    let next = it.peek().map(|(i, _)| *i).unwrap_or(Sid::MIN);
     if let Some(slot) = st.groups.get_mut(gname) {
         *slot = g;
+    }
+    if created {
+        c.notify(note::STREAM, "xgroup-createconsumer", key);
     }
     c.custom_journal = true;
     c.fx.journal.extend(recs);
@@ -1149,6 +1161,9 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let sub = String::from_utf8_lossy(&a[1]).to_ascii_lowercase();
+    if sub == "help" && a.len() != 2 {
+        return Reply::err("ERR wrong number of arguments for 'xinfo|help' command");
+    }
     if sub == "help" {
         return Reply::Array(
             [
@@ -1182,21 +1197,130 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let s = |x: &str| Reply::str(x);
+    // XINFO STREAM key FULL [COUNT n]
+    let mut full = None;
+    if sub == "stream" && a.len() > 3 {
+        let syntax_err = || {
+            Reply::err(format!(
+                "ERR unknown subcommand or wrong number of arguments for '{}'. Try XINFO HELP.",
+                String::from_utf8_lossy(&a[1])
+            ))
+        };
+        if (a.len() != 4 && a.len() != 6) || !eq(&a[3], "full") || (a.len() == 6 && !eq(&a[4], "count")) {
+            return syntax_err();
+        }
+        let mut n = 10i64;
+        if a.len() == 6 {
+            n = match int(&a[5]) {
+                Ok(v) if v < 0 => 10,
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+        }
+        full = Some(n as usize);
+    }
     match sub.as_str() {
+        "stream" if full.is_some() => {
+            let n = full.unwrap_or(10);
+            let lim = |len: usize| if n == 0 { len } else { n.min(len) };
+            let nodes = st.nodes.len() as i64;
+            let mut names: Vec<&Bytes> = st.groups.keys().collect();
+            names.sort();
+            let groups = names
+                .into_iter()
+                .map(|gn| {
+                    let g = &st.groups[gn];
+                    let pend = g
+                        .pel
+                        .iter()
+                        .take(lim(g.pel.len()))
+                        .map(|(id, p)| {
+                            Reply::Array(vec![
+                                Reply::Bulk(id.fmt()),
+                                Reply::Bulk(p.consumer.clone()),
+                                Reply::Int(p.time),
+                                Reply::Int(p.count as i64),
+                            ])
+                        })
+                        .collect();
+                    let mut cn: Vec<&Bytes> = g.consumers.keys().collect();
+                    cn.sort();
+                    let consumers = cn
+                        .into_iter()
+                        .map(|name| {
+                            let cc = &g.consumers[name];
+                            let cp = cc
+                                .pel
+                                .iter()
+                                .take(lim(cc.pel.len()))
+                                .map(|id| {
+                                    let p = g.pel.get(id);
+                                    Reply::Array(vec![
+                                        Reply::Bulk(id.fmt()),
+                                        Reply::Int(p.map_or(0, |p| p.time)),
+                                        Reply::Int(p.map_or(0, |p| p.count as i64)),
+                                    ])
+                                })
+                                .collect();
+                            Reply::Map(vec![
+                                (s("name"), Reply::Bulk(name.clone())),
+                                (s("seen-time"), Reply::Int(cc.seen)),
+                                (s("active-time"), Reply::Int(cc.active)),
+                                (s("pel-count"), Reply::Int(cc.pel.len() as i64)),
+                                (s("pending"), Reply::Array(cp)),
+                            ])
+                        })
+                        .collect();
+                    Reply::Map(vec![
+                        (s("name"), Reply::Bulk(gn.clone())),
+                        (s("last-delivered-id"), Reply::Bulk(g.last.fmt())),
+                        (
+                            s("entries-read"),
+                            if g.read == INVALID {
+                                Reply::Nil
+                            } else {
+                                Reply::Int(g.read)
+                            },
+                        ),
+                        (s("lag"), st.lag(g).map(Reply::Int).unwrap_or(Reply::Nil)),
+                        (s("pel-count"), Reply::Int(g.pel.len() as i64)),
+                        (s("pending"), Reply::Array(pend)),
+                        (s("consumers"), Reply::Array(consumers)),
+                    ])
+                })
+                .collect();
+            let entries = st
+                .entries
+                .range(..)
+                .take(lim(st.entries.len()))
+                .map(|(i, f)| entry(i, Some(&f)))
+                .collect();
+            Reply::Map(vec![
+                (s("length"), Reply::Int(st.len() as i64)),
+                (s("radix-tree-keys"), Reply::Int(nodes)),
+                (s("radix-tree-nodes"), Reply::Int(nodes + 1)),
+                (s("last-generated-id"), Reply::Bulk(st.last.fmt())),
+                (s("max-deleted-entry-id"), Reply::Bulk(st.max_deleted.fmt())),
+                (s("entries-added"), Reply::Int(st.added as i64)),
+                (s("recorded-first-entry-id"), Reply::Bulk(st.first().fmt())),
+                (s("entries"), Reply::Array(entries)),
+                (s("groups"), Reply::Array(groups)),
+            ])
+        }
         "stream" => {
             let first = st
                 .entries
-                .iter()
+                .range(..)
                 .next()
-                .map(|(i, f)| entry(*i, Some(f)))
+                .map(|(i, f)| entry(i, Some(&f)))
                 .unwrap_or(Reply::Nil);
             let last = st
                 .entries
-                .iter()
+                .range(..)
                 .next_back()
-                .map(|(i, f)| entry(*i, Some(f)))
+                .map(|(i, f)| entry(i, Some(&f)))
                 .unwrap_or(Reply::Nil);
-            let nodes = st.len().div_ceil(100) as i64;
+            let nodes = st.nodes.len() as i64;
             Reply::Map(vec![
                 (s("length"), Reply::Int(st.len() as i64)),
                 (s("radix-tree-keys"), Reply::Int(nodes)),
@@ -1210,9 +1334,10 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 (s("last-entry"), last),
             ])
         }
+        // (by name: Redis keeps groups and consumers in a radix tree)
         "groups" => Reply::Array(
-            st.groups
-                .iter()
+            sorted(st.groups.iter())
+                .into_iter()
                 .map(|(n, g)| {
                     Reply::Map(vec![
                         (s("name"), Reply::Bulk(n.clone())),
@@ -1241,8 +1366,8 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 ));
             };
             Reply::Array(
-                g.consumers
-                    .iter()
+                sorted(g.consumers.iter())
+                    .into_iter()
                     .map(|(n, cc)| {
                         Reply::Map(vec![
                             (s("name"), Reply::Bulk(n.clone())),
@@ -1295,14 +1420,16 @@ pub fn xsetid(c: &mut Ctx, a: &[Bytes]) -> Reply {
         if id < m {
             return Reply::err("ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id");
         }
+    } else if id < st.max_deleted {
+        return Reply::err("ERR The ID specified in XSETID is smaller than current max_deleted_entry_id");
     }
     if let Some(n) = added {
         if (st.len() as u64) > n {
             return Reply::err("ERR The entries_added specified in XSETID is smaller than the target stream length");
         }
     }
-    if let Some(top) = st.entries.keys().next_back() {
-        if id < *top {
+    if let Some(top) = st.entries.last_id() {
+        if id < top {
             return Reply::err("ERR The ID specified in XSETID is smaller than the target stream top item");
         }
     }
@@ -1340,4 +1467,11 @@ pub fn xnew(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(_) => Reply::Ok,
         Err(e) => e,
     }
+}
+
+/// The entries of a map of groups or consumers by name, as Redis's radix tree lists them.
+fn sorted<'a, V>(it: impl Iterator<Item = (&'a Bytes, &'a V)>) -> Vec<(&'a Bytes, &'a V)> {
+    let mut v: Vec<_> = it.collect();
+    v.sort_by(|a, b| a.0.cmp(b.0));
+    v
 }

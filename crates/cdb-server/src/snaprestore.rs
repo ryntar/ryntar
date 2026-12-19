@@ -1199,6 +1199,33 @@ pub(crate) fn sweep_cluster(srv: &Server) -> EsResult<()> {
 
 // ------------------------------------------------------------------ global state
 
+/// The keys of the kv module replace those there are, when the snapshot has them and the module is on.
+fn restore_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
+    let (Some(blob), Some(kv)) = (g["kv"]["blob"].as_str(), srv.kv.get()) else {
+        return Ok(());
+    };
+    let fail = |e: std::io::Error| {
+        EsError::new(
+            500,
+            "snapshot_restore_exception",
+            format!("restoring the kv keys failed: {e}"),
+        )
+    };
+    let Some((_, mut r)) = st.open(blob)? else {
+        return Err(EsError::new(
+            500,
+            "snapshot_restore_exception",
+            format!("the kv keys of the snapshot are missing: {blob}"),
+        ));
+    };
+    let tmp = crate::snapshot::TempFile::new("kv-restore");
+    let mut f = std::fs::File::create_new(&tmp.0).map_err(fail)?;
+    std::io::copy(&mut r, &mut f).map_err(fail)?;
+    drop(f);
+    kv.restore(&tmp.0).map_err(fail)?;
+    Ok(())
+}
+
 /// Applies the cluster-wide part of a snapshot as Elasticsearch does: the persistent settings and each kind of
 /// document are replaced as a whole, legacy templates are added to those there are.
 fn restore_global(srv: &Server, g: &J) -> EsResult<()> {
@@ -1339,6 +1366,7 @@ fn run(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> EsResult
     }
     if let Some(g) = &plan.global {
         restore_global(srv, g)?;
+        restore_kv(srv, st, g)?;
     }
     cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "snapshot restored"; snapshot = plan.at.as_str(), indices = plan.indices.len() as u64);
     Ok(())

@@ -351,6 +351,11 @@ pub fn zrandmember(c: &mut Ctx, a: &[Bytes]) -> Reply {
         },
         _ => return syntax(),
     };
+    if let Some(n) = n {
+        if n == i64::MIN || (withscores && n.unsigned_abs() > (i64::MAX / 2) as u64) {
+            return Reply::err("ERR value is out of range");
+        }
+    }
     let v3 = c.v3;
     let z = match c.zset_of(&a[1]) {
         Ok(Some(z)) => z,
@@ -368,9 +373,6 @@ pub fn zrandmember(c: &mut Ctx, a: &[Bytes]) -> Reply {
             pairs(idx.into_iter().map(|i| all[i].clone()).collect(), withscores, v3)
         }
         Some(n) => {
-            if n.unsigned_abs() > (i64::MAX as u64) / 2 {
-                return Reply::err("ERR value is out of range");
-            }
             let k = n.unsigned_abs().min(1 << 24) as usize;
             pairs(
                 (0..k).map(|_| all[crate::rand_below(len)].clone()).collect(),
