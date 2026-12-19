@@ -16,6 +16,7 @@ pub mod pubsub;
 pub mod repl;
 pub mod replica;
 pub mod resp;
+mod script;
 mod session;
 pub mod stream;
 pub mod types;
@@ -32,13 +33,16 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// The version of Redis whose answers are matched (`redis_version` of `INFO`, `HELLO`).
 pub const REDIS_VERSION: &str = "7.4.0";
+
+/// `min-replicas-to-write`: writes are refused with fewer replicas attached (0: never).
+pub(crate) static MIN_TO_WRITE: AtomicUsize = AtomicUsize::new(0);
 
 /// Checks a user and a password; Some(may write) when they are right.
 pub type AuthFn = dyn Fn(&str, &str) -> Option<bool> + Send + Sync;
@@ -189,6 +193,20 @@ pub struct Kv {
     pub cfg: Config,
     pub stop: Arc<AtomicBool>,
     pub port: AtomicU32,
+    /// The Lua interpreter of scripts, started on the first one.
+    lua: Mutex<Option<script::Engine>>,
+    /// Changes of the libraries of functions in the metadata.
+    lua_gen: AtomicU64,
+    script_kill: AtomicBool,
+    script_busy: AtomicBool,
+    script_wrote: AtomicBool,
+    /// When the running script started, and whether it is a function.
+    script_start: AtomicI64,
+    script_fn: AtomicBool,
+    /// The running script (name, command) and the counts of libraries and functions, for FUNCTION STATS
+    /// while the interpreter is busy.
+    script_desc: Mutex<(String, Vec<Bytes>)>,
+    lua_counts: Mutex<(usize, usize)>,
 }
 
 /// Milliseconds since the epoch.
@@ -316,6 +334,15 @@ impl Kv {
             cfg,
             stop: Arc::new(AtomicBool::new(false)),
             port: AtomicU32::new(0),
+            lua: Mutex::new(None),
+            lua_gen: AtomicU64::new(0),
+            script_kill: AtomicBool::new(false),
+            script_busy: AtomicBool::new(false),
+            script_wrote: AtomicBool::new(false),
+            script_start: AtomicI64::new(0),
+            script_fn: AtomicBool::new(false),
+            script_desc: Mutex::new((String::new(), Vec::new())),
+            lua_counts: Mutex::new((0, 0)),
         });
         let o = Opts {
             loading: true,
@@ -424,6 +451,9 @@ impl Kv {
     }
 
     pub(crate) fn meta_local(&self, k: &str, v: Option<String>) {
+        if k.starts_with(script::LIB_PREFIX) {
+            self.lua_gen.fetch_add(1, Ordering::AcqRel);
+        }
         let mut m = self.meta.write().unwrap_or_else(|p| p.into_inner());
         match v {
             Some(v) => m.insert(k.to_string(), v),
@@ -548,6 +578,16 @@ impl Kv {
                 seq: 0,
             };
         }
+        if spec.write() && !o.loading {
+            if let Some(e) = self.no_replicas() {
+                return Out {
+                    reply: e,
+                    would_block: false,
+                    retry_as: None,
+                    seq: 0,
+                };
+            }
+        }
         if spec.write() && !o.loading && self.repl.replica.load(Ordering::Relaxed) {
             return Out {
                 reply: Reply::err("READONLY You can't write against a read only replica."),
@@ -626,6 +666,10 @@ impl Kv {
                 replies.push(unknown_command(argv));
                 continue;
             };
+            if let Some(e) = spec.write().then(|| self.no_replicas()).flatten() {
+                replies.push(e);
+                continue;
+            }
             if spec.write() && o.read_only {
                 replies.push(Reply::err(format!(
                     "NOPERM User has no permissions to run the '{}' command",
@@ -729,6 +773,13 @@ impl Kv {
         if fx.wake {
             self.blk.wake();
         }
+    }
+
+    /// NOREPLICAS when `min-replicas-to-write` asks for more replicas than are attached.
+    pub(crate) fn no_replicas(&self) -> Option<Reply> {
+        let n = MIN_TO_WRITE.load(Ordering::Relaxed);
+        (n > 0 && !self.repl.replica.load(Ordering::Relaxed) && self.repl.replicas().len() < n)
+            .then(|| Reply::err("NOREPLICAS Not enough good replicas to write."))
     }
 
     pub fn over_limit(&self) -> bool {

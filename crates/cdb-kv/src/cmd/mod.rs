@@ -11,6 +11,7 @@ pub mod hash;
 pub mod keys;
 pub mod list;
 pub mod set;
+pub mod sort;
 pub mod stream;
 pub mod string;
 pub mod zmulti;
@@ -117,7 +118,8 @@ const R: u32 = READONLY;
 
 fn table() -> Vec<Spec> {
     use self::{
-        global as g, hash as h, keys as k, list as l, set as s, stream as x, string as st, zmulti as zm, zset as z,
+        global as g, hash as h, keys as k, list as l, set as s, sort as so, stream as x, string as st, zmulti as zm,
+        zset as z,
     };
     vec![
         // strings
@@ -274,6 +276,9 @@ fn table() -> Vec<Spec> {
         spec!("xsetid", -3, W, 1, 1, 1, x::xsetid),
         // the whole keyspace
         spec!("keys", 2, R | ALL, 0, 0, 1, g::keys),
+        // (BY and GET read any key: every shard is held)
+        spec!("sort", -2, WD | ALL, 1, 1, 1, so::sort),
+        spec!("sort_ro", -2, R | ALL, 1, 1, 1, so::sort_ro),
         spec!("scan", -2, R | ALL, 0, 0, 1, g::scan),
         spec!("dbsize", 1, R | ALL, 0, 0, 1, g::dbsize),
         spec!("randomkey", 1, R | ALL, 0, 0, 1, g::randomkey),

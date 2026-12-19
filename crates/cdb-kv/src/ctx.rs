@@ -124,6 +124,8 @@ pub struct Ctx<'a> {
     pub retry_as: Option<Vec<Bytes>>,
     /// The command wrote its own journal records: the command itself is not journaled.
     pub custom_journal: bool,
+    /// Called from a Lua script (SORT orders what it would leave unordered, as Redis does there).
+    pub script: bool,
     pub fx: Effects,
     touched: Vec<Bytes>,
 }
@@ -141,6 +143,7 @@ impl<'a> Ctx<'a> {
             v3: false,
             retry_as: None,
             custom_journal: false,
+            script: false,
             fx: Effects::default(),
             touched: Vec::new(),
         }

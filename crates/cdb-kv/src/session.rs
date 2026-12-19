@@ -227,6 +227,24 @@ impl Session {
             self.reply(out, &Reply::err("NOAUTH Authentication required."));
             return Flow::Go;
         }
+        if let Some(busy) = self.kv.script_too_long(busy_threshold()) {
+            let sub = argv
+                .get(1)
+                .map(|x| String::from_utf8_lossy(x).to_ascii_lowercase())
+                .unwrap_or_default();
+            let allowed = match name.as_str() {
+                "script" | "function" => matches!(sub.as_str(), "kill" | "stats"),
+                "shutdown" | "auth" | "hello" | "quit" | "reset" | "multi" | "discard" | "watch" | "unwatch" => true,
+                _ => false,
+            };
+            if !allowed {
+                if self.multi.is_some() {
+                    self.multi_err = true;
+                }
+                self.reply(out, &busy);
+                return Flow::Go;
+            }
+        }
         if self.multi.is_some() && matches!(name.as_str(), "save" | "shutdown" | "sync" | "psync") {
             self.multi_err = true;
             self.reply(out, &Reply::err("ERR Command not allowed inside a transaction"));
@@ -579,6 +597,22 @@ impl Session {
     fn session_cmd(&mut self, name: &str, a: &[Bytes], out: &mut Vec<u8>) -> Option<Reply> {
         let s = |x: &[u8]| String::from_utf8_lossy(x).to_string();
         Some(match name {
+            "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" => {
+                let r = self.kv.script(a, &self.opts(false));
+                self.seq = self.seq.max(r.seq);
+                r.reply
+            }
+            "script" => self.kv.script_cmd(a),
+            "function" => {
+                let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
+                if self.read_only && matches!(sub.as_str(), "load" | "delete" | "flush" | "restore") {
+                    Reply::err("NOPERM User has no permissions to run the 'function' command")
+                } else {
+                    let (r, seq) = self.kv.function_cmd(a);
+                    self.seq = self.seq.max(seq);
+                    r
+                }
+            }
             "auth" => match a.len() {
                 2 | 3 => {
                     if self.kv.cfg.auth.is_none() {
@@ -897,6 +931,14 @@ fn is_other_command(name: &[u8]) -> bool {
             | "wait"
             | "client"
             | "select"
+            | "eval"
+            | "evalsha"
+            | "eval_ro"
+            | "evalsha_ro"
+            | "fcall"
+            | "fcall_ro"
+            | "script"
+            | "function"
             | "slowlog"
             | "memory"
             | "lolwut"
@@ -974,6 +1016,15 @@ fn cpu() -> [f64; 4] {
 
 /// `INFO [section ...]`: none or `default` for the usual sections, `all`/`everything` for every one.
 fn info(kv: &Kv, want: &[String]) -> String {
+    let lua = if want.is_empty()
+        || want
+            .iter()
+            .any(|w| matches!(w.as_str(), "memory" | "all" | "everything" | "default"))
+    {
+        kv.lua_stats()
+    } else {
+        (0, 0, 0, 0, 0)
+    };
     let replica = kv.repl.replica.load(Ordering::Relaxed);
     let replicas = kv.repl.replicas();
     let primary = kv.repl.primary.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -1041,6 +1092,13 @@ fn info(kv: &Kv, want: &[String]) -> String {
                 ("maxmemory".into(), kv.maxmemory().to_string()),
                 ("maxmemory_human".into(), human(kv.maxmemory())),
                 ("maxmemory_policy".into(), kv.policy().name().into()),
+                ("used_memory_lua".into(), lua.0.to_string()),
+                ("used_memory_vm_eval".into(), lua.0.to_string()),
+                ("used_memory_scripts_eval".into(), lua.1.to_string()),
+                ("number_of_cached_scripts".into(), lua.2.to_string()),
+                ("number_of_functions".into(), lua.3.to_string()),
+                ("number_of_libraries".into(), lua.4.to_string()),
+                ("used_memory_vm_functions".into(), lua.0.to_string()),
             ],
         ),
         (
@@ -1199,9 +1257,21 @@ const CONFIGS: [&str; 10] = [
     "maxmemory-samples",
 ];
 
+/// `busy-reply-threshold`: how long a script runs before other clients get BUSY (milliseconds).
+fn busy_threshold() -> i64 {
+    KEPT.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|(k, _)| *k == "busy-reply-threshold")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(5000)
+}
+
 /// Settings accepted and kept, without effect here (the Redis test suite and client libraries set them).
 static KEPT: std::sync::Mutex<Vec<(&'static str, String)>> = std::sync::Mutex::new(Vec::new());
-const KEPT_DEFAULTS: [(&str, &str); 12] = [
+const KEPT_DEFAULTS: [(&str, &str); 14] = [
+    ("min-replicas-to-write", "0"),
+    ("min-replicas-max-lag", "10"),
     ("list-compress-depth", "0"),
     ("proto-max-bulk-len", "536870912"),
     ("client-query-buffer-limit", "1073741824"),
@@ -1239,6 +1309,12 @@ fn keep(name: &str, v: &str) -> bool {
     let Some((n, _)) = KEPT_DEFAULTS.iter().find(|(n, _)| *n == name) else {
         return false;
     };
+    if *n == "min-replicas-to-write" {
+        match v.parse::<usize>() {
+            Ok(m) => crate::MIN_TO_WRITE.store(m, Ordering::Relaxed),
+            Err(_) => return false,
+        }
+    }
     let mut k = KEPT.lock().unwrap_or_else(|p| p.into_inner());
     k.retain(|(x, _)| x != n);
     k.push((n, v.to_string()));
@@ -1480,6 +1556,19 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                             .map(|i| Reply::Bulk(a[2 + i].clone()))
                             .collect(),
                     ),
+                    // (scripts: the keys follow their number)
+                    None if matches!(
+                        String::from_utf8_lossy(&a[2]).to_ascii_lowercase().as_str(),
+                        "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro"
+                    ) && a.len() >= 5 =>
+                    {
+                        match crate::num::parse_i64(&a[4]) {
+                            Some(n) if n >= 0 && (n as usize) <= a.len() - 5 => {
+                                Reply::bulks(a[5..5 + n as usize].to_vec())
+                            }
+                            _ => Reply::err("ERR Invalid arguments specified for command"),
+                        }
+                    }
                     None => Reply::err("ERR Invalid command specified"),
                 },
                 _ => Reply::err(format!("ERR unknown subcommand '{sub}'. Try COMMAND HELP.")),
@@ -1539,13 +1628,20 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             }
         }
         "swapdb" | "move" => Reply::err("ERR DB index is out of range"),
-        // (no functions can exist: flushing them is a no-op, listing them gives nothing)
-        "function" if a.len() >= 2 && matches!(s(&a[1]).to_ascii_lowercase().as_str(), "flush") => Reply::Ok,
-        "function" if a.len() >= 2 && matches!(s(&a[1]).to_ascii_lowercase().as_str(), "list") => Reply::Array(vec![]),
-        "script" if a.len() == 2 && s(&a[1]).eq_ignore_ascii_case("flush") => Reply::Ok,
-        "shutdown" | "debug" | "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "script" | "function" | "fcall"
-        | "fcall_ro" | "module" | "acl" | "cluster" | "readonly" | "readwrite" | "failover" | "migrate" | "restore"
-        | "dump" | "sort" | "sort_ro" => Reply::err(format!("ERR '{name}' is not supported by this server")),
+        // (the HTTP API and stream sinks: scripts run as for a client)
+        "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" if !_client => {
+            let r = kv.script(a, &Opts::default());
+            kv.wait_durable(r.seq);
+            r.reply
+        }
+        "script" if !_client => kv.script_cmd(a),
+        "function" if !_client => {
+            let (r, seq) = kv.function_cmd(a);
+            kv.wait_durable(seq);
+            r
+        }
+        "shutdown" | "debug" | "module" | "acl" | "cluster" | "readonly" | "readwrite" | "failover" | "migrate"
+        | "restore" | "dump" => Reply::err(format!("ERR '{name}' is not supported by this server")),
         _ => return None,
     })
 }

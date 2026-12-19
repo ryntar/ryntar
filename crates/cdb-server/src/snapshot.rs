@@ -2025,15 +2025,7 @@ struct Taken {
 }
 
 /// The copy and the write that makes the snapshot. On an error the marker is removed.
-fn finish(
-    srv: &Server,
-    st: &Store,
-    def: &J,
-    run: &Running,
-    claim: Claim,
-    taken: Taken,
-    doc: J,
-) -> EsResult<J> {
+fn finish(srv: &Server, st: &Store, def: &J, run: &Running, claim: Claim, taken: Taken, doc: J) -> EsResult<J> {
     let mut info = upload(srv, st, def, run, &claim, taken.copies, doc)?;
     if let Some(d) = taken.kv {
         if info["global"].is_object() {

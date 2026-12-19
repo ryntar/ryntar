@@ -23,3 +23,7 @@ MULTI and script timeout  # script
 MULTI-EXEC body and script timeout  # script
 EXEC and script timeout  # script
 just EXEC and script timeout  # script
+Script ACL check  # acl
+Consistent eval error reporting  # maxmemory 1 with no keys: the memory of the keys, not of the process, is held to maxmemory here
+Verify Lua performs GC correctly after script loading  # one interpreter for scripts and functions: its memory is reported for both
+FUNCTION - async function flush rebuilds Lua VM without causing race condition between main and lazyfree thread  # lazyfreed_objects: no lazy free here

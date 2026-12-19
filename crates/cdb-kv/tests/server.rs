@@ -559,3 +559,76 @@ fn a_replica_follows_its_primary_and_takes_over() {
     let _ = std::fs::remove_dir_all(&dp);
     let _ = std::fs::remove_dir_all(&dr);
 }
+
+#[test]
+fn lua_scripts_and_functions_run_atomically_and_survive_a_restart() {
+    let d = tmpdir("lua");
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    let inc = "local v = redis.call('INCRBY', KEYS[1], ARGV[1]) redis.call('RPUSH', KEYS[2], v) return v";
+    assert_eq!(c.cmd(&["EVAL", inc, "2", "n", "log", "5"]), V::I(5));
+    let sha = match c.cmd(&["SCRIPT", "LOAD", inc]) {
+        V::B(x) => String::from_utf8(x).unwrap(),
+        v => panic!("{v:?}"),
+    };
+    assert_eq!(c.cmd(&["EVALSHA", &sha, "2", "n", "log", "2"]), V::I(7));
+    assert_eq!(c.cmd(&["LRANGE", "log", "0", "-1"]), arr(&["5", "7"]));
+    // errors of commands, pcall, the sandbox, read-only scripts
+    assert!(
+        matches!(c.cmd(&["EVAL", "return redis.call('LPUSH', KEYS[1])", "1", "x"]), V::E(e) if e.contains("Wrong number of args"))
+    );
+    assert_eq!(
+        c.cmd(&[
+            "EVAL",
+            "local r = redis.pcall('INCR', KEYS[1]) return r['err']",
+            "1",
+            "log"
+        ]),
+        b("WRONGTYPE Operation against a key holding the wrong kind of value")
+    );
+    assert!(matches!(c.cmd(&["EVAL", "x = 1", "0"]), V::E(e) if e.contains("readonly table")));
+    assert!(
+        matches!(c.cmd(&["EVAL_RO", "return redis.call('SET', 'a', 1)", "0"]), V::E(e) if e.contains("read-only scripts"))
+    );
+    assert_eq!(
+        c.cmd(&[
+            "EVAL",
+            "return cjson.encode(cjson.decode(ARGV[1]))",
+            "0",
+            "[1,2,{\"a\":\"b\"}]"
+        ]),
+        b("[1,2,{\"a\":\"b\"}]")
+    );
+    assert_eq!(
+        c.cmd(&["EVAL", "return cmsgpack.unpack(cmsgpack.pack({1,2,3}))[3]", "0"]),
+        V::I(3)
+    );
+    assert_eq!(c.cmd(&["EVAL", "return bit.band(0xff, 0x0f)", "0"]), V::I(15));
+    let lib = "#!lua name=counters\nredis.register_function('bump', function(keys, args) return redis.call('INCR', keys[1]) end)\nredis.register_function{function_name='peek', callback=function(keys) return redis.call('GET', keys[1]) end, flags={'no-writes'}}";
+    assert_eq!(c.cmd(&["FUNCTION", "LOAD", lib]), b("counters"));
+    assert_eq!(c.cmd(&["FCALL", "bump", "1", "f"]), V::I(1));
+    assert_eq!(c.cmd(&["FCALL_RO", "PEEK", "1", "f"]), b("1"));
+    assert!(matches!(c.cmd(&["FCALL_RO", "bump", "1", "f"]), V::E(e) if e.contains("write flag")));
+    // SORT, also from a script
+    c.cmd(&["RPUSH", "nums", "3", "1", "2"]);
+    c.cmd(&["SET", "w_1", "30"]);
+    c.cmd(&["SET", "w_2", "10"]);
+    c.cmd(&["SET", "w_3", "20"]);
+    assert_eq!(
+        c.cmd(&["SORT", "nums", "BY", "w_*", "GET", "#", "GET", "w_*"]),
+        arr(&["2", "10", "3", "20", "1", "30"])
+    );
+    assert_eq!(
+        c.cmd(&["EVAL", "return redis.call('SORT', KEYS[1], 'DESC')", "1", "nums"]),
+        arr(&["3", "2", "1"])
+    );
+    s.stop();
+    // the library is in the journal; the scripts' writes are there as their effects
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(c.cmd(&["GET", "n"]), b("7"));
+    assert_eq!(c.cmd(&["FCALL", "bump", "1", "f"]), V::I(2));
+    assert!(matches!(c.cmd(&["EVALSHA", &sha, "0"]), V::E(e) if e.starts_with("NOSCRIPT")));
+    s.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}
