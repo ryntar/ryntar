@@ -4100,7 +4100,7 @@ mod tests {
         let form = scan_form(Some(&col));
         assert!(form.graph.is_none());
         assert_eq!(
-            form.quant.as_ref().map(|q| q.clone()),
+            form.quant.clone(),
             Some(quantize(&floats, w)),
             "the form the graph will have"
         );

@@ -698,7 +698,7 @@ fn writers(
                 let mut i = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     i += 1;
-                    let r = if i % 2 == 0 {
+                    let r = if i.is_multiple_of(2) {
                         redis(kv[at], &["INCR", &format!("c{w}")])
                     } else {
                         redis(kv[at], &["XADD", &format!("s{w}"), "*", "i", &i.to_string()])

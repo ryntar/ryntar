@@ -838,14 +838,20 @@ fn shards_move_clients_and_a_proxy_routes_them() {
     p.kv.set_cluster(Some(view("p")));
     // ("foo" is in slot 12182: shard b)
     let mut ca = Cli::new(sa.addr);
-    assert_eq!(ca.cmd(&["SET", "foo", "1"]), V::E(format!("MOVED 12182 127.0.0.1:{}", sb.addr.port())));
+    assert_eq!(
+        ca.cmd(&["SET", "foo", "1"]),
+        V::E(format!("MOVED 12182 127.0.0.1:{}", sb.addr.port()))
+    );
     assert!(matches!(ca.cmd(&["MSET", "foo", "1", "bar", "2"]), V::E(e) if e.starts_with("CROSSSLOT")));
     let mut cp = Cli::new(p.addr);
     assert_eq!(cp.cmd(&["SET", "foo", "1"]), V::S("OK".into()));
     assert_eq!(Cli::new(sb.addr).cmd(&["GET", "foo"]), b("1"));
     // (one command with keys of both shards, split by the proxy)
     assert_eq!(cp.cmd(&["MSET", "a1", "x", "b1", "y", "c1", "z"]), V::S("OK".into()));
-    assert_eq!(cp.cmd(&["MGET", "c1", "nokey", "a1", "b1"]), V::A(vec![b("z"), V::Nil, b("x"), b("y")]));
+    assert_eq!(
+        cp.cmd(&["MGET", "c1", "nokey", "a1", "b1"]),
+        V::A(vec![b("z"), V::Nil, b("x"), b("y")])
+    );
     assert_eq!(cp.cmd(&["DBSIZE"]), V::I(4));
     assert_eq!(cp.cmd(&["DEL", "a1", "b1", "c1", "nokey"]), V::I(3));
     // a transaction on the slot of its keys
@@ -887,7 +893,10 @@ fn every_node_answers_as_a_sentinel() {
         epoch: 1,
     }));
     let mut c = Cli::new(s.addr);
-    assert_eq!(c.cmd(&["SENTINEL", "get-master-addr-by-name", "ryntar"]), arr(&["127.0.0.1", "7001"]));
+    assert_eq!(
+        c.cmd(&["SENTINEL", "get-master-addr-by-name", "ryntar"]),
+        arr(&["127.0.0.1", "7001"])
+    );
     assert_eq!(c.cmd(&["SENTINEL", "get-master-addr-by-name", "other"]), V::Nil);
     assert!(matches!(c.cmd(&["SENTINEL", "replicas", "ryntar"]), V::A(r) if r.len() == 1));
     let mut sub = Cli::new(s.addr);

@@ -217,6 +217,7 @@ pub(crate) struct GeoLeaf {
 
 /// How often each path ran (tests: the geo oracle prints them).
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 pub(crate) mod cov {
     use std::sync::atomic::{AtomicU64, Ordering};
     pub static LEAVES: AtomicU64 = AtomicU64::new(0);

@@ -2989,7 +2989,7 @@ impl GeoGen {
             r,
             pts: Vec::new(),
             centers,
-            full_loc2: seed % 2 == 0,
+            full_loc2: seed.is_multiple_of(2),
         }
     }
 
