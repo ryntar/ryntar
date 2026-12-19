@@ -161,11 +161,10 @@ impl Session {
             self.kv.wait_durable(self.seq);
             self.seq = 0;
             // (writes wait for replicas too, as many as asked of those there are)
+            let fed = crate::repl::Repl::take_fed();
             let want = self.kv.cfg.min_replicas.min(self.kv.repl.replicas().len());
-            if want > 0 {
-                self.kv
-                    .repl
-                    .wait(self.kv.repl.end(), want, Some(self.kv.cfg.replica_timeout));
+            if want > 0 && fed > 0 {
+                self.kv.repl.wait(fed, want, Some(self.kv.cfg.replica_timeout));
             }
         }
         let ok = self.conn.send(out);

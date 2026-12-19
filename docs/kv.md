@@ -208,12 +208,14 @@ others, kv and Redis one after the other, twice (2026-12-19):
 | `XADD`, 100 streams | 472 thousand/s | 410–419 thousand/s |
 | `XREVRANGE ... COUNT 10` | 311 thousand/s | 192 thousand/s |
 | `XREADGROUP ... COUNT 10` | 366 thousand/s | 274 thousand/s |
-| `MSET` of 10 keys (`redis-benchmark`) | 157–162 thousand/s | 291–292 thousand/s |
+| `MSET` of 10 keys (`redis-benchmark`) | 236 thousand/s (2026-12-20) | 286 thousand/s |
 | `MGET` of 10 keys | 237–241 thousand/s | 291–292 thousand/s |
 | `PUBLISH` to 10,000 subscribers, delay p50 / p99 | 26 / 61 ms | 24–25 / 59–66 ms |
 
-kv runs a thread per connection. Give it whole CPUs (a cpuset, or the static CPU manager policy of the
-kubelet) rather than a CPU quota: under a quota of two CPUs on a machine with more, the threads use the
-quota up early in each period, and kv does less than Redis (229 against 416 thousand/s, with 50 ms stalls
-at p99.9). Memory is higher than Redis's for streams (about 460 MB against 235 MB for 2.3 million entries
-of 100 bytes). The numbers vary between runs; compare only runs made side by side.
+kv runs a thread per connection. Under a CPU quota (`--cpus 2` on a machine with more) it keeps the
+connection threads on as many CPUs as the quota allows, the least busy ones (`KV_NO_CPU_FIT` turns this
+off): 593 thousand/s and p99.9 0.37 ms against 426 thousand/s for Redis (2026-12-20; before, 229 thousand/s
+with 50 ms stalls). Memory is higher than Redis's for streams (347–399 MB against 229 MB for 2 million
+entries of 100 bytes). With `--kv-appendfsync always` one node does 43–48 thousand `SET`/s (Redis 52–57);
+in a cluster of three, where a write waits for a replica's disk too, 7–21 thousand/s with p50 2–4 ms on the
+Mac's disk (2026-12-20). The numbers vary between runs; compare only runs made side by side.

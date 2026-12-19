@@ -98,6 +98,11 @@ impl Repl {
 
     /// Adds records (called under the locks of the keys they change, so their order is that of the changes).
     /// Before a replica has connected only the offset moves.
+    /// The end of the records this thread fed since the last call; 0: none.
+    pub fn take_fed() -> u64 {
+        FED.with(|f| f.replace(0))
+    }
+
     pub fn feed(&self, recs: &[Vec<Bytes>]) {
         if !self.on.load(Relaxed) {
             let n: u64 = recs.iter().map(|r| encoded_len(r)).sum();
@@ -114,6 +119,9 @@ impl Repl {
         }
         let mut st = lock(&self.st);
         st.buf.extend(b);
+        // (what a write of this thread waits for on replicas: its own records, not those of later writers)
+        let end = st.end();
+        FED.with(|f| f.set(f.get().max(end)));
         let over = st.buf.len().saturating_sub(BACKLOG);
         if over > 0 {
             st.buf.drain(..over);
@@ -244,4 +252,9 @@ impl Repl {
         *lock(&self.primary) = None;
         self.linked.store(false, Relaxed);
     }
+}
+
+thread_local! {
+    /// The end of the backlog after the last records this thread fed (`Repl::take_fed`).
+    static FED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
