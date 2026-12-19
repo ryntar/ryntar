@@ -80,6 +80,11 @@ impl Ctl {
     }
 
     /// Whether a command waits now: every one under PAUSE ALL, those that may write under PAUSE WRITE.
+    /// A pause was set (cheap: read before working out whether a command may write).
+    pub fn pause_on(&self) -> bool {
+        self.pause_end.load(Ordering::Relaxed) != 0
+    }
+
     pub fn paused_for(&self, may_write: bool) -> bool {
         let end = self.pause_end.load(Ordering::Relaxed);
         if end == 0 {

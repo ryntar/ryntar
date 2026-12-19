@@ -363,8 +363,16 @@ static TABLE: OnceLock<HashMap<&'static str, Spec>> = OnceLock::new();
 
 pub fn lookup(name: &[u8]) -> Option<&'static Spec> {
     let t = TABLE.get_or_init(|| table().into_iter().map(|s| (s.name, s)).collect());
-    let n = String::from_utf8_lossy(name).to_ascii_lowercase();
-    t.get(n.as_str())
+    // (lower case on the stack: no allocation for each command)
+    let mut buf = [0u8; 32];
+    if name.len() > buf.len() {
+        return None;
+    }
+    for (d, s) in buf.iter_mut().zip(name) {
+        *d = s.to_ascii_lowercase();
+    }
+    let n = std::str::from_utf8(&buf[..name.len()]).ok()?;
+    t.get(n)
 }
 
 pub fn all() -> Vec<&'static Spec> {

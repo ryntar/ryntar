@@ -342,7 +342,10 @@ impl Session {
             self.reply(out, &Reply::err("ERR Command not allowed inside a transaction"));
             return Flow::Go;
         }
-        if self.kv.ctl.paused_for(self.may_write(&name, &argv)) && !self.wait_pause(&name, &argv) {
+        if self.kv.ctl.pause_on()
+            && self.kv.ctl.paused_for(self.may_write(&name, &argv))
+            && !self.wait_pause(&name, &argv)
+        {
             return Flow::Close;
         }
         if self.multi.is_some() && !matches!(name.as_str(), "exec" | "discard" | "multi" | "watch" | "quit" | "reset") {

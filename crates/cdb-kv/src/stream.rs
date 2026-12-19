@@ -176,32 +176,12 @@ impl Fields {
 
     /// Fields and values, one after the other.
     pub fn items(&self) -> impl Iterator<Item = &[u8]> {
-        let b = &self.0;
-        let mut at = 0;
-        std::iter::from_fn(move || {
-            if at >= b.len() {
-                return None;
-            }
-            let (mut n, mut shift) = (0usize, 0);
-            loop {
-                let byte = b[at];
-                at += 1;
-                n |= ((byte & 0x7f) as usize) << shift;
-                shift += 7;
-                if byte & 0x80 == 0 {
-                    break;
-                }
-            }
-            let s = &b[at..at + n];
-            at += n;
-            Some(s)
-        })
+        items(&self.0)
     }
 
     /// (field, value) pairs.
     pub fn pairs(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        let mut it = self.items();
-        std::iter::from_fn(move || Some((it.next()?, it.next()?)))
+        pairs(&self.0)
     }
 
     pub(crate) fn from_raw(b: Box<[u8]>) -> Fields {
@@ -212,10 +192,43 @@ impl Fields {
         &self.0
     }
 
+    pub(crate) fn into_raw(self) -> Vec<u8> {
+        self.0.into_vec()
+    }
+
     /// Bytes of the packed form.
     pub fn size(&self) -> usize {
         self.0.len()
     }
+}
+
+/// The fields and values in a packed form, one after the other.
+pub fn items(b: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        if at >= b.len() {
+            return None;
+        }
+        let (mut n, mut shift) = (0usize, 0);
+        loop {
+            let byte = b[at];
+            at += 1;
+            n |= ((byte & 0x7f) as usize) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let s = &b[at..at + n];
+        at += n;
+        Some(s)
+    })
+}
+
+/// (field, value) pairs of the packed form.
+pub fn pairs(b: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut it = items(b);
+    std::iter::from_fn(move || Some((it.next()?, it.next()?)))
 }
 
 /// `stream-node-max-entries` and `stream-node-max-bytes`: when a node of the radix tree of Redis is full.

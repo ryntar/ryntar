@@ -432,7 +432,7 @@ pub fn records_of(e: &Entry) -> Vec<Vec<Bytes>> {
             out.push(vec![b"RYNTAR.XNEW".to_vec(), k.clone()]);
             for (id, f) in st.entries.range(..) {
                 let mut r = vec![b"XADD".to_vec(), k.clone(), id.fmt()];
-                r.extend(f.items().map(|x| x.to_vec()));
+                r.extend(crate::stream::items(&f).map(|x| x.to_vec()));
                 out.push(r);
             }
             out.push(vec![
