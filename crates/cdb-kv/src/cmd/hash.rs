@@ -1,0 +1,252 @@
+//! Hashes.
+use super::{cursor, float, int, scan_opts, wrong_args};
+use crate::ctx::{note, Ctx};
+use crate::glob;
+use crate::num::{fmt_human, parse_f64, parse_i64};
+use crate::resp::Reply;
+use crate::types::Bytes;
+
+pub fn hset(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if a.len() % 2 == 1 {
+        return wrong_args("hset");
+    }
+    match c.hash_mut(&a[1], true) {
+        Ok(Some(h)) => {
+            let n = a[2..].chunks(2).filter(|p| h.insert(p[0].clone(), p[1].clone())).count();
+            c.notify(note::HASH, "hset", &a[1]);
+            Reply::Int(n as i64)
+        }
+        Ok(None) => Reply::Int(0),
+        Err(e) => e,
+    }
+}
+
+pub fn hmset(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if a.len() % 2 == 1 {
+        return wrong_args("hmset");
+    }
+    match hset(c, a) {
+        Reply::Int(_) => Reply::Ok,
+        e => e,
+    }
+}
+
+pub fn hsetnx(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if let Ok(Some(h)) = c.hash_of(&a[1]) {
+        if h.m.contains_key(&a[2]) {
+            return Reply::Int(0);
+        }
+    }
+    match c.hash_mut(&a[1], true) {
+        Ok(Some(h)) => {
+            h.insert(a[2].clone(), a[3].clone());
+            c.notify(note::HASH, "hset", &a[1]);
+            Reply::Int(1)
+        }
+        Ok(None) => Reply::Int(0),
+        Err(e) => e,
+    }
+}
+
+pub fn hget(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.hash_of(&a[1]) {
+        Ok(h) => Reply::opt(h.and_then(|h| h.m.get(&a[2]).cloned())),
+        Err(e) => e,
+    }
+}
+
+pub fn hmget(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.hash_of(&a[1]) {
+        Ok(h) => Reply::Array(a[2..].iter().map(|f| Reply::opt(h.and_then(|h| h.m.get(f).cloned()))).collect()),
+        Err(e) => e,
+    }
+}
+
+pub fn hgetall(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.hash_of(&a[1]) {
+        Ok(h) => Reply::Map(
+            h.map(|h| h.m.iter().map(|(k, v)| (Reply::bulk(k.clone()), Reply::bulk(v.clone()))).collect())
+                .unwrap_or_default(),
+        ),
+        Err(e) => e,
+    }
+}
+
+pub fn hdel(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.hash_mut(&a[1], false) {
+        Ok(Some(h)) => {
+            let n = a[2..].iter().filter(|f| h.remove(f)).count();
+            if n > 0 {
+                c.notify(note::HASH, "hdel", &a[1]);
+            }
+            Reply::Int(n as i64)
+        }
+        Ok(None) => Reply::Int(0),
+        Err(e) => e,
+    }
+}
+
+pub fn hexists(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.hash_of(&a[1]) {
+        Ok(h) => Reply::Int(h.map(|h| h.m.contains_key(&a[2])).unwrap_or(false) as i64),
+        Err(e) => e,
+    }
+}
+
+pub fn hincrby(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let by = match int(&a[3]) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let cur = match c.hash_of(&a[1]) {
+        Ok(h) => match h.and_then(|h| h.m.get(&a[2])) {
+            Some(v) => match parse_i64(v) {
+                Some(n) => n,
+                None => return Reply::err("ERR hash value is not an integer"),
+            },
+            None => 0,
+        },
+        Err(e) => return e,
+    };
+    let Some(n) = cur.checked_add(by) else {
+        return Reply::err("ERR increment or decrement would overflow");
+    };
+    if let Ok(Some(h)) = c.hash_mut(&a[1], true) {
+        h.insert(a[2].clone(), n.to_string().into_bytes());
+    }
+    c.notify(note::HASH, "hincrby", &a[1]);
+    Reply::Int(n)
+}
+
+pub fn hincrbyfloat(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let by = match float(&a[3]) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let cur = match c.hash_of(&a[1]) {
+        Ok(h) => match h.and_then(|h| h.m.get(&a[2])) {
+            Some(v) => match parse_f64(v) {
+                Some(n) => n,
+                None => return Reply::err("ERR hash value is not a float"),
+            },
+            None => 0.0,
+        },
+        Err(e) => return e,
+    };
+    let n = cur + by;
+    if !n.is_finite() {
+        return Reply::err("ERR increment would produce NaN or Infinity");
+    }
+    let s = fmt_human(n).into_bytes();
+    if let Ok(Some(h)) = c.hash_mut(&a[1], true) {
+        h.insert(a[2].clone(), s.clone());
+    }
+    c.journal(vec![b"HSET".to_vec(), a[1].clone(), a[2].clone(), s.clone()]);
+    c.notify(note::HASH, "hincrbyfloat", &a[1]);
+    Reply::Bulk(s)
+}
+
+pub fn hlen(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.hash_of(&a[1]) {
+        Ok(h) => Reply::Int(h.map(|h| h.m.len()).unwrap_or(0) as i64),
+        Err(e) => e,
+    }
+}
+
+pub fn hkeys(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.hash_of(&a[1]) {
+        Ok(h) => Reply::bulks(h.map(|h| h.m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default()),
+        Err(e) => e,
+    }
+}
+
+pub fn hvals(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.hash_of(&a[1]) {
+        Ok(h) => Reply::bulks(h.map(|h| h.m.values().cloned().collect::<Vec<_>>()).unwrap_or_default()),
+        Err(e) => e,
+    }
+}
+
+pub fn hstrlen(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.hash_of(&a[1]) {
+        Ok(h) => Reply::Int(h.and_then(|h| h.m.get(&a[2])).map(|v| v.len()).unwrap_or(0) as i64),
+        Err(e) => e,
+    }
+}
+
+/// `HSCAN`: all of the hash in one reply (a cursor of 0), as Redis does it for compact hashes.
+pub fn hscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if let Err(e) = cursor(&a[2]) {
+        return e;
+    }
+    let o = match scan_opts(&a[3..], false) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    match c.hash_of(&a[1]) {
+        Ok(h) => {
+            let mut out = Vec::new();
+            for (k, v) in h.map(|h| h.m.iter().collect::<Vec<_>>()).unwrap_or_default() {
+                if o.pattern.as_ref().map(|p| glob::matches(p, k)).unwrap_or(true) {
+                    out.push(Reply::bulk(k.clone()));
+                    if !o.novalues {
+                        out.push(Reply::bulk(v.clone()));
+                    }
+                }
+            }
+            Reply::Array(vec![Reply::str("0"), Reply::Array(out)])
+        }
+        Err(e) => e,
+    }
+}
+
+pub fn hrandfield(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let (count, withvalues) = match a.len() {
+        2 => (None, false),
+        3 => match int(&a[2]) {
+            Ok(n) => (Some(n), false),
+            Err(e) => return e,
+        },
+        4 if super::eq(&a[3], "withvalues") => match int(&a[2]) {
+            Ok(n) => (Some(n), true),
+            Err(e) => return e,
+        },
+        _ => return super::syntax(),
+    };
+    let v3 = c.v3;
+    let h = match c.hash_of(&a[1]) {
+        Ok(Some(h)) => h,
+        Ok(None) => return if count.is_some() { Reply::Array(vec![]) } else { Reply::Nil },
+        Err(e) => return e,
+    };
+    let n = h.m.len();
+    let pick = |i: usize| h.m.get_index(i).map(|(k, v)| (k.clone(), v.clone()));
+    let Some(count) = count else {
+        return Reply::opt(pick(crate::rand_below(n)).map(|(k, _)| k));
+    };
+    let mut idx: Vec<usize> = if count >= 0 {
+        let mut all: Vec<usize> = (0..n).collect();
+        crate::shuffle(&mut all);
+        all.truncate(count as usize);
+        all
+    } else {
+        (0..count.unsigned_abs().min(1 << 24) as usize).map(|_| crate::rand_below(n)).collect()
+    };
+    if count >= 0 {
+        idx.sort_unstable();
+    }
+    let mut out = Vec::new();
+    for i in idx {
+        if let Some((k, v)) = pick(i) {
+            if withvalues && v3 {
+                out.push(Reply::Array(vec![Reply::Bulk(k), Reply::Bulk(v)]));
+            } else {
+                out.push(Reply::Bulk(k));
+                if withvalues {
+                    out.push(Reply::Bulk(v));
+                }
+            }
+        }
+    }
+    Reply::Array(out)
+}

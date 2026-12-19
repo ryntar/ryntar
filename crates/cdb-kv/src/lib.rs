@@ -1,0 +1,814 @@
+//! ryntar kv: keys in memory, pub/sub and queues, spoken over the Redis protocol (RESP2 and RESP3), so that
+//! Redis clients work unchanged. Off unless a listening address is given.
+//!
+//! A supported command answers as Redis 7 answers; an unsupported one gets an error. Keys live in 64 shards,
+//! each under its own lock: commands on different keys run in parallel, a command on several keys holds their
+//! shards (in one order, so they cannot deadlock), `MULTI`/`EXEC` and whole-keyspace commands hold all of them.
+pub mod aof;
+pub mod block;
+pub mod cmd;
+pub mod ctx;
+pub mod db;
+pub mod glob;
+pub mod num;
+pub mod pubsub;
+pub mod resp;
+mod session;
+pub mod stream;
+pub mod types;
+
+use crate::aof::{Aof, Fsync};
+use crate::block::Waiters;
+use crate::cmd::Spec;
+use crate::ctx::{note, Ctx, Effects, HashChange};
+use crate::db::Db;
+use crate::pubsub::PubSub;
+use crate::resp::Reply;
+use crate::types::Bytes;
+use std::collections::BTreeMap;
+use std::io;
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// The version of Redis whose answers are matched (`redis_version` of `INFO`, `HELLO`).
+pub const REDIS_VERSION: &str = "7.4.0";
+
+/// Checks a user and a password; Some(may write) when they are right.
+pub type AuthFn = dyn Fn(&str, &str) -> Option<bool> + Send + Sync;
+
+/// Receives the changes of hashes under the prefix of a declared index, after the command.
+pub trait Hooks: Send + Sync {
+    fn hashes(&self, changes: Vec<HashChange>);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Policy {
+    NoEviction = 0,
+    AllKeysLru,
+    VolatileLru,
+    AllKeysLfu,
+    VolatileLfu,
+    AllKeysRandom,
+    VolatileRandom,
+    VolatileTtl,
+}
+
+impl Policy {
+    const ALL: [(Policy, &'static str); 8] = [
+        (Policy::NoEviction, "noeviction"),
+        (Policy::AllKeysLru, "allkeys-lru"),
+        (Policy::VolatileLru, "volatile-lru"),
+        (Policy::AllKeysLfu, "allkeys-lfu"),
+        (Policy::VolatileLfu, "volatile-lfu"),
+        (Policy::AllKeysRandom, "allkeys-random"),
+        (Policy::VolatileRandom, "volatile-random"),
+        (Policy::VolatileTtl, "volatile-ttl"),
+    ];
+    pub fn parse(s: &str) -> Option<Policy> {
+        Policy::ALL.iter().find(|(_, n)| n.eq_ignore_ascii_case(s)).map(|(p, _)| *p)
+    }
+    pub fn name(self) -> &'static str {
+        Policy::ALL.iter().find(|(p, _)| *p == self).map(|(_, n)| *n).unwrap_or("noeviction")
+    }
+    fn from_u8(v: u8) -> Policy {
+        Policy::ALL.get(v as usize).map(|(p, _)| *p).unwrap_or(Policy::NoEviction)
+    }
+    fn volatile(self) -> bool {
+        matches!(self, Policy::VolatileLru | Policy::VolatileLfu | Policy::VolatileRandom | Policy::VolatileTtl)
+    }
+}
+
+#[derive(Clone)]
+pub struct Config {
+    /// `host:port` to listen on.
+    pub addr: String,
+    /// Memory for keys in bytes; 0: no limit.
+    pub maxmemory: usize,
+    pub policy: Policy,
+    /// Directory of the journal and snapshots; None: memory only.
+    pub dir: Option<PathBuf>,
+    pub fsync: Fsync,
+    /// Users; None: no authentication.
+    pub auth: Option<Arc<AuthFn>>,
+    pub maxclients: usize,
+    /// Rewrite the journal into a snapshot once it is this large and twice the last snapshot (0: never).
+    pub rewrite_min: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            addr: "127.0.0.1:6379".into(),
+            maxmemory: 0,
+            policy: Policy::NoEviction,
+            dir: None,
+            fsync: Fsync::EverySec,
+            auth: None,
+            maxclients: 10_000,
+            rewrite_min: 64 << 20,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub commands: AtomicU64,
+    pub connections: AtomicU64,
+    pub rejected: AtomicU64,
+    pub expired: AtomicU64,
+    pub evicted: AtomicU64,
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
+    /// Changes since the last snapshot.
+    pub dirty: AtomicU64,
+}
+
+/// What `CLIENT LIST` shows of a connection.
+#[derive(Clone, Debug, Default)]
+pub struct ClientInfo {
+    pub addr: String,
+    pub name: String,
+    pub created: u64,
+    pub last_cmd: String,
+    pub lib_name: String,
+    pub lib_ver: String,
+    pub proto: u8,
+}
+
+pub struct Kv {
+    pub db: Db,
+    pub ps: PubSub,
+    pub blk: Waiters,
+    pub aof: Option<Arc<Aof>>,
+    maxmemory: AtomicUsize,
+    policy: AtomicU8,
+    notify: AtomicU32,
+    pub stats: Stats,
+    pub start: Instant,
+    pub clients: Mutex<BTreeMap<u64, ClientInfo>>,
+    next_client: AtomicU64,
+    /// Declared indices of hashes: name and key prefix.
+    indices: RwLock<Vec<(String, Bytes)>>,
+    has_indices: AtomicBool,
+    hooks: RwLock<Option<Arc<dyn Hooks>>>,
+    pub cfg: Config,
+    pub stop: Arc<AtomicBool>,
+    pub port: AtomicU32,
+}
+
+/// Milliseconds since the epoch.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+thread_local! {
+    static RNG: std::cell::Cell<u64> = std::cell::Cell::new({
+        use std::hash::BuildHasher;
+        std::collections::hash_map::RandomState::new().hash_one(now_ms()) | 1
+    });
+}
+
+pub fn rand_u64() -> u64 {
+    RNG.with(|r| {
+        let mut x = r.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        r.set(x);
+        x
+    })
+}
+
+pub fn rand_below(n: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        (rand_u64() % n as u64) as usize
+    }
+}
+
+pub fn rand_f64() -> f64 {
+    (rand_u64() >> 11) as f64 / (1u64 << 53) as f64
+}
+
+pub fn shuffle<T>(v: &mut [T]) {
+    for i in (1..v.len()).rev() {
+        v.swap(i, rand_below(i + 1));
+    }
+}
+
+/// How a command is run.
+#[derive(Clone, Copy, Default)]
+pub struct Opts {
+    pub client: u64,
+    pub v3: bool,
+    /// May wait (a blocking command outside `MULTI`).
+    pub may_block: bool,
+    pub loading: bool,
+    pub read_only: bool,
+}
+
+/// What running a command gave.
+pub struct Out {
+    pub reply: Reply,
+    pub would_block: bool,
+    pub retry_as: Option<Vec<Bytes>>,
+    /// Journal record to wait for (`appendfsync always`).
+    pub seq: u64,
+}
+
+pub fn unknown_command(argv: &[Bytes]) -> Reply {
+    let mut s = format!("ERR unknown command '{}', with args beginning with: ", trunc(&argv[0]));
+    for a in argv.iter().skip(1) {
+        s.push_str(&format!("'{}' ", trunc(a)));
+    }
+    Reply::err(s)
+}
+
+fn trunc(b: &[u8]) -> String {
+    let s = String::from_utf8_lossy(b);
+    s.chars().take(128).collect()
+}
+
+/// Arity of `argv` against the spec.
+pub fn arity_ok(spec: &Spec, n: usize) -> bool {
+    if spec.arity >= 0 {
+        n == spec.arity as usize
+    } else {
+        n >= (-spec.arity) as usize
+    }
+}
+
+impl Kv {
+    /// Opens the store: replays the journal of `cfg.dir`, if any.
+    pub fn open(cfg: Config) -> io::Result<Arc<Kv>> {
+        let (aof, replay) = match &cfg.dir {
+            Some(d) => {
+                let (a, r) = Aof::open(d, cfg.fsync)?;
+                (Some(a), r)
+            }
+            None => (None, Vec::new()),
+        };
+        let kv = Arc::new(Kv {
+            db: Db::new(),
+            ps: PubSub::default(),
+            blk: Waiters::default(),
+            aof,
+            maxmemory: AtomicUsize::new(cfg.maxmemory),
+            policy: AtomicU8::new(cfg.policy as u8),
+            notify: AtomicU32::new(0),
+            stats: Stats::default(),
+            start: Instant::now(),
+            clients: Mutex::new(BTreeMap::new()),
+            next_client: AtomicU64::new(1),
+            indices: RwLock::new(Vec::new()),
+            has_indices: AtomicBool::new(false),
+            hooks: RwLock::new(None),
+            cfg,
+            stop: Arc::new(AtomicBool::new(false)),
+            port: AtomicU32::new(0),
+        });
+        let o = Opts { loading: true, ..Default::default() };
+        let mut in_multi = false;
+        for r in replay {
+            if r[0].eq_ignore_ascii_case(b"multi") {
+                in_multi = true;
+                continue;
+            }
+            if r[0].eq_ignore_ascii_case(b"exec") {
+                in_multi = false;
+                continue;
+            }
+            let _ = in_multi;
+            if r[0] == b"RYNTAR.INDEX" && r.len() == 3 {
+                kv.declare_index_local(&String::from_utf8_lossy(&r[1]), &r[2]);
+                continue;
+            }
+            if r[0] == b"RYNTAR.UNINDEX" && r.len() == 2 {
+                kv.drop_index_local(&String::from_utf8_lossy(&r[1]));
+                continue;
+            }
+            let out = kv.run(&r, &o);
+            if let Reply::Err(e) = &out.reply {
+                cdb_log(&format!("kv: journal record {} failed on replay: {e}", String::from_utf8_lossy(&r[0])));
+            }
+        }
+        kv.db.recount();
+        Ok(kv)
+    }
+
+    pub fn maxmemory(&self) -> usize {
+        self.maxmemory.load(Ordering::Relaxed)
+    }
+    pub fn set_maxmemory(&self, m: usize) {
+        self.maxmemory.store(m, Ordering::Relaxed);
+    }
+    pub fn policy(&self) -> Policy {
+        Policy::from_u8(self.policy.load(Ordering::Relaxed))
+    }
+    pub fn set_policy(&self, p: Policy) {
+        self.policy.store(p as u8, Ordering::Relaxed);
+    }
+    pub fn lfu(&self) -> bool {
+        matches!(self.policy(), Policy::AllKeysLfu | Policy::VolatileLfu)
+    }
+    pub fn notify_flags(&self) -> u32 {
+        self.notify.load(Ordering::Relaxed)
+    }
+    pub fn set_notify(&self, f: u32) {
+        self.notify.store(f, Ordering::Relaxed);
+    }
+    pub fn next_client_id(&self) -> u64 {
+        self.next_client.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn set_hooks(&self, h: Arc<dyn Hooks>) {
+        *self.hooks.write().unwrap_or_else(|p| p.into_inner()) = Some(h);
+    }
+
+    pub fn has_indices(&self) -> bool {
+        self.has_indices.load(Ordering::Relaxed)
+    }
+
+    /// The index whose prefix `key` has.
+    pub fn index_of(&self, key: &[u8]) -> Option<String> {
+        if !self.has_indices() {
+            return None;
+        }
+        let ix = self.indices.read().unwrap_or_else(|p| p.into_inner());
+        ix.iter().find(|(_, p)| key.starts_with(p)).map(|(n, _)| n.clone())
+    }
+
+    pub fn indices(&self) -> Vec<(String, Bytes)> {
+        self.indices.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn declare_index_local(&self, name: &str, prefix: &[u8]) {
+        let mut ix = self.indices.write().unwrap_or_else(|p| p.into_inner());
+        ix.retain(|(n, _)| n != name);
+        ix.push((name.to_string(), prefix.to_vec()));
+        self.has_indices.store(true, Ordering::Relaxed);
+    }
+
+    fn drop_index_local(&self, name: &str) {
+        let mut ix = self.indices.write().unwrap_or_else(|p| p.into_inner());
+        ix.retain(|(n, _)| n != name);
+        self.has_indices.store(!ix.is_empty(), Ordering::Relaxed);
+    }
+
+    /// Declares that hashes under `prefix` are documents of index `name`; returns the hashes there now.
+    pub fn declare_index(&self, name: &str, prefix: &[u8]) -> Vec<HashChange> {
+        {
+            // (under every lock: no write to a hash falls between the declaration and the copy)
+            let mut lk = self.db.lock_all();
+            self.declare_index_local(name, prefix);
+            if let Some(a) = &self.aof {
+                a.append(&[vec![b"RYNTAR.INDEX".to_vec(), name.as_bytes().to_vec(), prefix.to_vec()]]);
+            }
+            let now = now_ms();
+            let mut out = Vec::new();
+            for g in lk.shards() {
+                for e in g.all() {
+                    if e.key.starts_with(prefix) && !e.expired(now) {
+                        if let types::Value::Hash(h) = &*e.val {
+                            out.push(HashChange {
+                                index: name.to_string(),
+                                key: e.key.clone(),
+                                ver: e.ver,
+                                fields: Some(h.m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+                            });
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    pub fn drop_index(&self, name: &str) {
+        let _lk = self.db.lock_all();
+        self.drop_index_local(name);
+        if let Some(a) = &self.aof {
+            a.append(&[vec![b"RYNTAR.UNINDEX".to_vec(), name.as_bytes().to_vec()]]);
+        }
+    }
+
+    /// Runs one data command (one of the command table) under the locks of its keys.
+    pub fn run(&self, argv: &[Bytes], o: &Opts) -> Out {
+        let Some(spec) = cmd::lookup(&argv[0]) else {
+            return Out { reply: unknown_command(argv), would_block: false, retry_as: None, seq: 0 };
+        };
+        if !arity_ok(spec, argv.len()) {
+            return Out { reply: cmd::wrong_args(spec.name), would_block: false, retry_as: None, seq: 0 };
+        }
+        if spec.write() && o.read_only {
+            return Out {
+                reply: Reply::err(format!("NOPERM User has no permissions to run the '{}' command", spec.name)),
+                would_block: false,
+                retry_as: None,
+                seq: 0,
+            };
+        }
+        if spec.flags & cmd::DENYOOM != 0 && !o.loading {
+            if let Err(e) = self.make_room() {
+                return Out { reply: e, would_block: false, retry_as: None, seq: 0 };
+            }
+        }
+        let lk = if spec.flags & cmd::ALL != 0 {
+            self.db.lock_all()
+        } else {
+            let pos = spec.keys(argv);
+            let keys: Vec<&[u8]> = pos.iter().map(|&i| argv[i].as_slice()).collect();
+            self.db.lock(&keys)
+        };
+        let mut c = Ctx::new(self, lk, now_ms());
+        c.loading = o.loading;
+        c.no_block = !o.may_block;
+        c.client = o.client;
+        c.v3 = o.v3;
+        let reply = apply(&mut c, spec, argv);
+        let seq = if o.loading { 0 } else { self.journal(&c.fx.journal) };
+        let fx = std::mem::take(&mut c.fx);
+        let (would_block, retry_as) = (c.would_block, c.retry_as.take());
+        drop(c);
+        self.post(fx);
+        self.stats.commands.fetch_add(1, Ordering::Relaxed);
+        Out { reply, would_block, retry_as, seq }
+    }
+
+    /// Runs the commands of a transaction under every lock; None when a watched key changed.
+    pub fn run_multi(&self, cmds: &[Vec<Bytes>], watch: &[(Bytes, u64)], epoch: Option<u64>, o: &Opts) -> (Option<Vec<Reply>>, u64) {
+        let lk = self.db.lock_all();
+        let mut c = Ctx::new(self, lk, now_ms());
+        c.client = o.client;
+        c.v3 = o.v3;
+        c.no_block = true;
+        if epoch.is_some_and(|e| e != self.db.epoch.load(Ordering::Relaxed)) {
+            return (None, 0);
+        }
+        for (k, ver) in watch {
+            let now = c.peek(k).map(|e| e.ver).unwrap_or(0);
+            if now != *ver {
+                let fx = std::mem::take(&mut c.fx);
+                let seq = self.journal(&fx.journal);
+                drop(c);
+                self.post(fx);
+                return (None, seq);
+            }
+        }
+        let mut replies = Vec::with_capacity(cmds.len());
+        let mut recs: Vec<Vec<Bytes>> = Vec::new();
+        for argv in cmds {
+            let Some(spec) = cmd::lookup(&argv[0]) else {
+                replies.push(unknown_command(argv));
+                continue;
+            };
+            if spec.write() && o.read_only {
+                replies.push(Reply::err(format!("NOPERM User has no permissions to run the '{}' command", spec.name)));
+                continue;
+            }
+            if spec.flags & cmd::DENYOOM != 0 && self.over_limit() && self.policy() == Policy::NoEviction {
+                replies.push(oom());
+                continue;
+            }
+            let r = apply(&mut c, spec, argv);
+            recs.append(&mut c.fx.journal);
+            replies.push(r);
+            self.stats.commands.fetch_add(1, Ordering::Relaxed);
+        }
+        let seq = if recs.len() > 1 {
+            let mut all = vec![vec![b"MULTI".to_vec()]];
+            all.extend(recs);
+            all.push(vec![b"EXEC".to_vec()]);
+            self.journal(&all)
+        } else {
+            self.journal(&recs)
+        };
+        let fx = std::mem::take(&mut c.fx);
+        drop(c);
+        self.post(fx);
+        (Some(replies), seq)
+    }
+
+    /// The current version of `key` (`WATCH`): 0 when it is not there.
+    pub fn version(&self, key: &[u8]) -> u64 {
+        let h = self.db.hash(key);
+        let now = now_ms();
+        let sh = self.db.shard(Db::shard_of(h));
+        sh.get(h, key).filter(|e| !e.expired(now)).map(|e| e.ver).unwrap_or(0)
+    }
+
+    fn journal(&self, recs: &[Vec<Bytes>]) -> u64 {
+        if recs.is_empty() {
+            return 0;
+        }
+        self.stats.dirty.fetch_add(recs.len() as u64, Ordering::Relaxed);
+        match &self.aof {
+            Some(a) => a.append(recs),
+            None => 0,
+        }
+    }
+
+    /// Waits for the journal (`appendfsync always`).
+    pub fn wait_durable(&self, seq: u64) {
+        if let Some(a) = &self.aof {
+            a.wait(seq);
+        }
+    }
+
+    /// Effects of a command after its locks: notifications, index updates, blocked clients.
+    fn post(&self, fx: Effects) {
+        for (_, event, key) in fx.notes {
+            let f = self.notify_flags();
+            if f & note::KEYSPACE != 0 {
+                let mut ch = b"__keyspace@0__:".to_vec();
+                ch.extend_from_slice(&key);
+                self.ps.publish(&ch, event.as_bytes());
+            }
+            if f & note::KEYEVENT != 0 {
+                let mut ch = b"__keyevent@0__:".to_vec();
+                ch.extend_from_slice(event.as_bytes());
+                self.ps.publish(&ch, &key);
+            }
+        }
+        if !fx.hashes.is_empty() {
+            let h = self.hooks.read().unwrap_or_else(|p| p.into_inner()).clone();
+            if let Some(h) = h {
+                h.hashes(fx.hashes);
+            }
+        }
+        if fx.wake {
+            self.blk.wake();
+        }
+    }
+
+    pub fn over_limit(&self) -> bool {
+        let m = self.maxmemory();
+        m > 0 && self.db.used.load(Ordering::Relaxed) > m
+    }
+
+    /// Evicts keys by the policy until memory is under `maxmemory`; Err when it cannot.
+    pub fn make_room(&self) -> Result<(), Reply> {
+        let mut tries = 0;
+        while self.over_limit() {
+            let p = self.policy();
+            if p == Policy::NoEviction || tries > 64 {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return Err(oom());
+            }
+            tries += 1;
+            let Some(key) = self.victim(p) else {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return Err(oom());
+            };
+            let lk = self.db.lock(&[&key]);
+            let mut c = Ctx::new(self, lk, now_ms());
+            if c.del(&key) {
+                c.fx.journal.push(vec![b"DEL".to_vec(), key.clone()]);
+                c.notify(note::EVICTED, "evicted", &key);
+                self.stats.evicted.fetch_add(1, Ordering::Relaxed);
+            }
+            c.finish();
+            self.journal(&c.fx.journal);
+            let fx = std::mem::take(&mut c.fx);
+            drop(c);
+            self.post(fx);
+        }
+        Ok(())
+    }
+
+    /// A key to evict: the best of a few sampled ones, as Redis samples (`maxmemory-samples` 5).
+    fn victim(&self, p: Policy) -> Option<Bytes> {
+        let mut best: Option<(u64, Bytes)> = None;
+        let volatile = p.volatile();
+        for _ in 0..5 {
+            for _ in 0..16 {
+                let r = rand_u64();
+                let sh = self.db.shard(Db::shard_of(r));
+                if sh.count == 0 || volatile && sh.volatile == 0 {
+                    continue;
+                }
+                let pick = if volatile {
+                    sh.from(r).chain(sh.from(0)).map(|(_, e)| e).take(64).find(|e| e.exp != 0)
+                } else {
+                    sh.at_or_after(r)
+                };
+                let Some(e) = pick else { continue };
+                // the lower the score, the better to evict
+                let score = match p {
+                    Policy::AllKeysLru | Policy::VolatileLru => e.lru as u64,
+                    Policy::AllKeysLfu | Policy::VolatileLfu => e.freq as u64,
+                    Policy::VolatileTtl => e.exp as u64,
+                    _ => rand_u64(),
+                };
+                if best.as_ref().map(|(s, _)| score < *s).unwrap_or(true) {
+                    best = Some((score, e.key.clone()));
+                }
+                break;
+            }
+        }
+        best.map(|(_, k)| k)
+    }
+
+    /// Removes expired keys, a few per shard each tick (lazy expiry catches the rest when they are read).
+    fn sweep(&self) {
+        let now = now_ms();
+        for i in 0..db::SHARDS {
+            let h = (i as u64) << (64 - db::SHARD_BITS) | 1;
+            let keys: Vec<Bytes> = {
+                let mut sh = self.db.shard(i);
+                if sh.volatile == 0 {
+                    continue;
+                }
+                let from = sh.sweep.max(h);
+                let mut next = 0;
+                let mut v = Vec::new();
+                for (n, (hh, e)) in sh.from(from).enumerate() {
+                    if n >= 64 {
+                        next = hh;
+                        break;
+                    }
+                    if e.expired(now) {
+                        v.push(e.key.clone());
+                    }
+                }
+                sh.sweep = next;
+                v
+            };
+            if keys.is_empty() {
+                continue;
+            }
+            let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+            let lk = self.db.lock(&refs);
+            let mut c = Ctx::new(self, lk, now);
+            for k in &keys {
+                // (`exists` removes it, and records the removal, when it expired)
+                c.exists(k);
+            }
+            c.finish();
+            self.journal(&c.fx.journal);
+            let fx = std::mem::take(&mut c.fx);
+            drop(c);
+            self.post(fx);
+        }
+    }
+
+    /// Writes a snapshot now; the journal starts over after it.
+    pub fn rewrite(self: &Arc<Self>, wait: bool) -> Result<(), String> {
+        let Some(aof) = self.aof.clone() else { return Err("ERR the journal is off (no data directory)".into()) };
+        if aof.rewriting.swap(true, Ordering::SeqCst) {
+            return Err("ERR Background append only file rewriting already in progress".into());
+        }
+        let (gen, entries) = {
+            let mut lk = self.db.lock_all();
+            let gen = match aof.rotate() {
+                Ok(g) => g,
+                Err(e) => {
+                    aof.rewriting.store(false, Ordering::SeqCst);
+                    return Err(format!("ERR journal rotation failed: {e}"));
+                }
+            };
+            let mut v = Vec::new();
+            for g in lk.shards() {
+                v.extend(g.snapshot());
+            }
+            (gen, v)
+        };
+        let meta: Vec<Vec<Bytes>> = self.indices().into_iter().map(|(n, p)| vec![b"RYNTAR.INDEX".to_vec(), n.into_bytes(), p]).collect();
+        let me = self.clone();
+        let job = move || {
+            let r = aof.write_snapshot(gen, entries, meta);
+            aof.rewriting.store(false, Ordering::SeqCst);
+            match r {
+                Ok(()) => {
+                    me.stats.dirty.store(0, Ordering::Relaxed);
+                    Ok(())
+                }
+                Err(e) => {
+                    cdb_log(&format!("kv: snapshot failed: {e}"));
+                    Err(format!("ERR snapshot failed: {e}"))
+                }
+            }
+        };
+        if wait {
+            job()
+        } else {
+            let _ = std::thread::Builder::new().name("kv-snapshot".into()).spawn(move || {
+                let _ = job();
+            });
+            Ok(())
+        }
+    }
+
+    /// Runs a command as a trusted internal client (the HTTP API, stream sinks): no blocking, no authentication.
+    pub fn call(self: &Arc<Self>, argv: Vec<Bytes>) -> Reply {
+        if argv.is_empty() {
+            return Reply::err("ERR empty command");
+        }
+        if let Some(r) = session::admin(self, &argv, false) {
+            return r;
+        }
+        if cmd::lookup(&argv[0]).is_some_and(|s| s.flags & cmd::INTERNAL != 0) {
+            return unknown_command(&argv);
+        }
+        let out = self.run(&argv, &Opts::default());
+        self.wait_durable(out.seq);
+        out.reply
+    }
+}
+
+pub fn oom() -> Reply {
+    Reply::err("OOM command not allowed when used memory > 'maxmemory'.")
+}
+
+fn cdb_log(s: &str) {
+    eprintln!("{s}");
+}
+
+/// Runs `spec` in a context that holds its keys, and leaves the journal records in `c.fx.journal`.
+fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
+    c.custom_journal = false;
+    c.would_block = false;
+    let before = c.fx.journal.len();
+    let r = (spec.f)(c, argv);
+    let dirty = c.dirty();
+    c.finish();
+    if spec.write() && !r.is_err() && !c.custom_journal && dirty {
+        c.fx.journal.push(argv.to_vec());
+    }
+    if r.is_err() && c.custom_journal {
+        // (a command that failed recorded nothing it would apply; side records of expiry stay)
+        let _ = before;
+    }
+    r
+}
+
+/// A running server: the listener and its threads.
+pub struct Server {
+    pub kv: Arc<Kv>,
+    pub addr: SocketAddr,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Server {
+    /// Opens the store and starts serving on `cfg.addr`.
+    pub fn start(cfg: Config) -> io::Result<Server> {
+        let kv = Kv::open(cfg)?;
+        Server::serve(kv)
+    }
+
+    pub fn serve(kv: Arc<Kv>) -> io::Result<Server> {
+        let listener = TcpListener::bind(&kv.cfg.addr)?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        kv.port.store(addr.port() as u32, Ordering::Relaxed);
+        let mut threads = Vec::new();
+        if let Some(a) = kv.aof.clone() {
+            let stop = kv.stop.clone();
+            threads.push(std::thread::Builder::new().name("kv-journal".into()).spawn(move || a.writer(stop))?);
+        }
+        let k = kv.clone();
+        threads.push(std::thread::Builder::new().name("kv-cron".into()).spawn(move || cron(k))?);
+        let k = kv.clone();
+        threads.push(std::thread::Builder::new().name("kv-accept".into()).spawn(move || session::accept(k, listener))?);
+        Ok(Server { kv, addr, threads })
+    }
+
+    /// Stops accepting, writes the journal out and waits for the threads.
+    pub fn stop(self) {
+        self.kv.stop.store(true, Ordering::Relaxed);
+        self.kv.blk.wake();
+        for t in self.threads {
+            let _ = t.join();
+        }
+        if let Some(a) = &self.kv.aof {
+            let _ = a.flush(true);
+        }
+    }
+}
+
+/// Background work: expiry, automatic snapshots, memory accounting.
+fn cron(kv: Arc<Kv>) {
+    let mut tick = 0u64;
+    while !kv.stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+        tick += 1;
+        kv.sweep();
+        if tick % 50 == 0 {
+            kv.db.recount();
+        }
+        if let Some(a) = &kv.aof {
+            let size = a.journal_size();
+            let min = kv.cfg.rewrite_min;
+            if min > 0 && size >= min && size >= 2 * a.snapshot_size.load(Ordering::Relaxed) && !a.rewriting.load(Ordering::Relaxed) {
+                if let Err(e) = kv.rewrite(false) {
+                    cdb_log(&format!("kv: automatic snapshot: {e}"));
+                }
+            }
+        }
+    }
+}

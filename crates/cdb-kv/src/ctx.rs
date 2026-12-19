@@ -1,0 +1,403 @@
+//! What a command works with: the keys of the shards it holds, and the effects it leaves for after the locks
+//! (journal records are written while the locks are held, so that the journal has each key's changes in order).
+use crate::db::{Entry, Locked};
+use crate::resp::Reply;
+use crate::stream::Stream;
+use crate::types::{Bytes, Hash, Set, Value, ZSet};
+use crate::Kv;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// Classes of keyspace notifications (`notify-keyspace-events`).
+pub mod note {
+    pub const KEYSPACE: u32 = 1;
+    pub const KEYEVENT: u32 = 2;
+    pub const GENERIC: u32 = 4;
+    pub const STRING: u32 = 8;
+    pub const LIST: u32 = 16;
+    pub const SET: u32 = 32;
+    pub const HASH: u32 = 64;
+    pub const ZSET: u32 = 128;
+    pub const EXPIRED: u32 = 256;
+    pub const EVICTED: u32 = 512;
+    pub const STREAM: u32 = 1024;
+    pub const MISS: u32 = 2048;
+    pub const NEW: u32 = 4096;
+    pub const ALL: u32 = GENERIC | STRING | LIST | SET | HASH | ZSET | EXPIRED | EVICTED | STREAM;
+
+    pub fn parse(s: &str) -> Option<u32> {
+        let mut f = 0;
+        for c in s.chars() {
+            f |= match c {
+                'A' => ALL,
+                'g' => GENERIC,
+                '$' => STRING,
+                'l' => LIST,
+                's' => SET,
+                'h' => HASH,
+                'z' => ZSET,
+                'x' => EXPIRED,
+                'e' => EVICTED,
+                'K' => KEYSPACE,
+                'E' => KEYEVENT,
+                't' => STREAM,
+                'm' => MISS,
+                'n' => NEW,
+                // (module events: none here)
+                'd' => 0,
+                _ => return None,
+            };
+        }
+        Some(f)
+    }
+
+    pub fn format(f: u32) -> String {
+        let mut s = String::new();
+        if f & ALL == ALL {
+            s.push('A');
+        } else {
+            for (b, c) in [(GENERIC, 'g'), (STRING, '$'), (LIST, 'l'), (SET, 's'), (HASH, 'h'), (ZSET, 'z'), (EXPIRED, 'x'), (EVICTED, 'e'), (STREAM, 't')] {
+                if f & b != 0 {
+                    s.push(c);
+                }
+            }
+        }
+        for (b, c) in [(KEYSPACE, 'K'), (KEYEVENT, 'E'), (MISS, 'm'), (NEW, 'n')] {
+            if f & b != 0 {
+                s.push(c);
+            }
+        }
+        s
+    }
+}
+
+pub const WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+
+pub fn wrongtype() -> Reply {
+    Reply::err(WRONGTYPE)
+}
+
+/// A hash under the prefix of a declared index changed: the document to index (None: delete it).
+pub struct HashChange {
+    pub index: String,
+    pub key: Bytes,
+    pub ver: u64,
+    pub fields: Option<Vec<(Bytes, Bytes)>>,
+}
+
+#[derive(Default)]
+pub struct Effects {
+    /// Records for the journal, in order.
+    pub journal: Vec<Vec<Bytes>>,
+    /// Keyspace notifications: class, event, key.
+    pub notes: Vec<(u32, &'static str, Bytes)>,
+    pub hashes: Vec<HashChange>,
+    /// Keys a blocked client may now find something in.
+    pub wake: bool,
+}
+
+pub struct Ctx<'a> {
+    pub kv: &'a Kv,
+    pub lk: Locked<'a>,
+    /// Milliseconds since the epoch, fixed for the command (as Redis fixes it per command).
+    pub now: i64,
+    /// Replaying the journal: nothing expires, nothing is journaled.
+    pub loading: bool,
+    /// Inside `EXEC`, or not allowed to wait: blocking commands answer at once.
+    pub no_block: bool,
+    /// Set by a blocking command that found nothing and may wait.
+    pub would_block: bool,
+    /// The client running the command (fair order of blocked clients).
+    pub client: u64,
+    /// The client speaks RESP3 (a few replies have another shape there).
+    pub v3: bool,
+    /// The command, rewritten for its next try (`XREAD ... $` waits for what comes after the ids seen first).
+    pub retry_as: Option<Vec<Bytes>>,
+    /// The command wrote its own journal records: the command itself is not journaled.
+    pub custom_journal: bool,
+    pub fx: Effects,
+    touched: Vec<Bytes>,
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(kv: &'a Kv, lk: Locked<'a>, now: i64) -> Ctx<'a> {
+        Ctx {
+            kv,
+            lk,
+            now,
+            loading: false,
+            no_block: true,
+            would_block: false,
+            client: 0,
+            v3: false,
+            retry_as: None,
+            custom_journal: false,
+            fx: Effects::default(),
+            touched: Vec::new(),
+        }
+    }
+
+    fn clock(&self) -> u32 {
+        (self.now / 1000) as u32
+    }
+
+    /// Removes `key` if it expired; false when it is not there afterwards.
+    fn live(&mut self, h: u64, key: &[u8]) -> bool {
+        let now = self.now;
+        let loading = self.loading;
+        let sh = self.lk.shard(h);
+        match sh.get(h, key) {
+            None => false,
+            Some(e) if !loading && e.expired(now) => {
+                sh.remove(h, key);
+                self.expired(key);
+                false
+            }
+            Some(_) => true,
+        }
+    }
+
+    /// Effects of a key removed by its expiry.
+    pub fn expired(&mut self, key: &[u8]) {
+        self.kv.stats.expired.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fx.journal.push(vec![b"DEL".to_vec(), key.to_vec()]);
+        self.notify(note::EXPIRED, "expired", key);
+        self.hash_gone(key);
+    }
+
+    fn hash_gone(&mut self, key: &[u8]) {
+        if let Some(ix) = self.kv.index_of(key) {
+            self.fx.hashes.push(HashChange { index: ix, key: key.to_vec(), ver: self.kv.db.next_ver(), fields: None });
+        }
+    }
+
+    pub fn notify(&mut self, class: u32, event: &'static str, key: &[u8]) {
+        let f = self.kv.notify_flags();
+        if !self.loading && f & class != 0 && f & (note::KEYSPACE | note::KEYEVENT) != 0 {
+            self.fx.notes.push((class, event, key.to_vec()));
+        }
+    }
+
+    /// Marks `key` modified: a new version, memory counted again, empty aggregates removed (in `finish`).
+    pub fn touch(&mut self, key: &[u8]) {
+        if !self.touched.iter().any(|k| k == key) {
+            self.touched.push(key.to_vec());
+        }
+        self.fx.wake = true;
+    }
+
+    pub fn dirty(&self) -> bool {
+        !self.touched.is_empty()
+    }
+
+    pub fn entry(&mut self, key: &[u8]) -> Option<&Entry> {
+        let h = self.kv.db.hash(key);
+        if !self.live(h, key) {
+            return None;
+        }
+        let clock = self.clock();
+        let lfu = self.kv.lfu();
+        let e = self.lk.shard(h).get_mut(h, key)?;
+        touch_access(e, clock, lfu);
+        Some(e)
+    }
+
+    /// The entry without counting an access (`TTL`, `TYPE` count it in Redis too, but `OBJECT` does not).
+    pub fn peek(&mut self, key: &[u8]) -> Option<&Entry> {
+        let h = self.kv.db.hash(key);
+        if !self.live(h, key) {
+            return None;
+        }
+        self.lk.shard(h).get(h, key)
+    }
+
+    pub fn exists(&mut self, key: &[u8]) -> bool {
+        self.peek(key).is_some()
+    }
+
+    pub fn get(&mut self, key: &[u8]) -> Option<&Value> {
+        let kv = self.kv;
+        let hit = self.entry(key).map(|e| &*e.val);
+        let st = &kv.stats;
+        if hit.is_some() {
+            st.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            st.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        hit
+    }
+
+    /// The entry, to be modified (marks it touched).
+    pub fn entry_mut(&mut self, key: &[u8]) -> Option<&mut Entry> {
+        let h = self.kv.db.hash(key);
+        if !self.live(h, key) {
+            return None;
+        }
+        self.touch(key);
+        let clock = self.clock();
+        let lfu = self.kv.lfu();
+        let e = self.lk.shard(h).get_mut(h, key)?;
+        touch_access(e, clock, lfu);
+        Some(e)
+    }
+
+    pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut Value> {
+        self.entry_mut(key).map(|e| Arc::make_mut(&mut e.val))
+    }
+
+    /// Puts `v` under `key` in place of what was there, with expiry `exp` (0: none).
+    pub fn put(&mut self, key: &[u8], v: Value, exp: i64) {
+        let h = self.kv.db.hash(key);
+        let e = Entry::new(key.to_vec(), v, exp, self.kv.db.next_ver(), self.clock());
+        self.lk.shard(h).insert(h, e);
+        self.touch(key);
+    }
+
+    /// Replaces the value and keeps the expiry.
+    pub fn put_keep_ttl(&mut self, key: &[u8], v: Value) {
+        let exp = self.peek(key).map(|e| e.exp).unwrap_or(0);
+        self.put(key, v, exp);
+    }
+
+    pub fn del(&mut self, key: &[u8]) -> bool {
+        let h = self.kv.db.hash(key);
+        if !self.live(h, key) {
+            return false;
+        }
+        let gone = self.lk.shard(h).remove(h, key).is_some();
+        if gone {
+            self.touch(key);
+            self.hash_gone(key);
+        }
+        gone
+    }
+
+    /// Takes the entry out (`RENAME`, `MOVE`-like commands).
+    pub fn take(&mut self, key: &[u8]) -> Option<Entry> {
+        let h = self.kv.db.hash(key);
+        if !self.live(h, key) {
+            return None;
+        }
+        let e = self.lk.shard(h).remove(h, key);
+        if e.is_some() {
+            self.touch(key);
+            self.hash_gone(key);
+        }
+        e
+    }
+
+    /// Puts a whole entry back under `key` (a new version).
+    pub fn put_entry(&mut self, key: &[u8], mut e: Entry) {
+        let h = self.kv.db.hash(key);
+        e.key = key.to_vec();
+        e.ver = self.kv.db.next_ver();
+        e.mem = key.len() + 96 + e.val.mem();
+        self.lk.shard(h).insert(h, e);
+        self.touch(key);
+    }
+
+    /// Sets or clears the expiry of an existing key; false when the key is not there.
+    pub fn set_exp(&mut self, key: &[u8], exp: i64) -> bool {
+        let h = self.kv.db.hash(key);
+        if !self.live(h, key) {
+            return false;
+        }
+        let sh = self.lk.shard(h);
+        let Some(e) = sh.get_mut(h, key) else { return false };
+        let old = e.exp;
+        e.exp = exp;
+        let m = e.mem;
+        sh.account(m, m, old, exp);
+        self.touch(key);
+        true
+    }
+
+    /// Applies what the touched keys need: versions, memory, removal of empty aggregates, index updates.
+    pub fn finish(&mut self) {
+        let touched = std::mem::take(&mut self.touched);
+        for key in touched {
+            let h = self.kv.db.hash(&key);
+            let ver = self.kv.db.next_ver();
+            let sh = self.lk.shard(h);
+            let Some(e) = sh.get_mut(h, &key) else { continue };
+            if e.val.is_empty_aggregate() {
+                sh.remove(h, &key);
+                self.hash_gone(&key);
+                self.notify(note::GENERIC, "del", &key);
+                continue;
+            }
+            e.ver = ver;
+            let (old, exp) = (e.mem, e.exp);
+            e.mem = key.len() + 96 + e.val.mem();
+            let new = e.mem;
+            let fields = match &*e.val {
+                Value::Hash(hh) => Some(hh.m.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()),
+                _ => None,
+            };
+            sh.account(old, new, exp, exp);
+            if let Some(ix) = self.kv.index_of(&key) {
+                self.fx.hashes.push(HashChange { index: ix, key: key.clone(), ver, fields });
+            }
+        }
+        self.lk.settle(&self.kv.db.used);
+    }
+
+    /// The journal record of this command, written in place of the command itself.
+    pub fn journal(&mut self, rec: Vec<Bytes>) {
+        self.custom_journal = true;
+        self.fx.journal.push(rec);
+    }
+}
+
+fn touch_access(e: &mut Entry, clock: u32, lfu: bool) {
+    if lfu {
+        let min = clock / 60;
+        let periods = min.saturating_sub(e.lru);
+        e.freq = e.freq.saturating_sub(periods.min(255) as u8);
+        e.lru = min;
+        if e.freq < 255 {
+            let base = e.freq.saturating_sub(5) as f64;
+            let p = 1.0 / (base * 10.0 + 1.0);
+            if crate::rand_f64() < p {
+                e.freq += 1;
+            }
+        }
+    } else {
+        e.lru = clock;
+    }
+}
+
+/// Typed access: `Ok(None)` when the key is missing, `Err` (`WRONGTYPE`) when it holds another type.
+macro_rules! typed {
+    ($get:ident, $get_mut:ident, $variant:ident, $t:ty, $new:expr) => {
+        impl<'a> Ctx<'a> {
+            pub fn $get(&mut self, key: &[u8]) -> Result<Option<&$t>, Reply> {
+                match self.get(key) {
+                    None => Ok(None),
+                    Some(Value::$variant(x)) => Ok(Some(x)),
+                    Some(_) => Err(wrongtype()),
+                }
+            }
+            /// With `create`, a missing key gets an empty value (removed again if it stays empty).
+            pub fn $get_mut(&mut self, key: &[u8], create: bool) -> Result<Option<&mut $t>, Reply> {
+                match self.peek(key).map(|e| matches!(&*e.val, Value::$variant(_))) {
+                    Some(false) => return Err(wrongtype()),
+                    None if !create => return Ok(None),
+                    None => self.put(key, Value::$variant($new), 0),
+                    Some(true) => {}
+                }
+                match self.get_mut(key) {
+                    Some(Value::$variant(x)) => Ok(Some(x)),
+                    _ => Ok(None),
+                }
+            }
+        }
+    };
+}
+
+typed!(str_of, str_mut, Str, Bytes, Vec::new());
+typed!(list_of, list_mut, List, VecDeque<Bytes>, VecDeque::new());
+typed!(hash_of, hash_mut, Hash, Hash, Hash::new());
+typed!(set_of, set_mut, Set, Set, Set::new());
+typed!(zset_of, zset_mut, ZSet, ZSet, ZSet::default());
+typed!(stream_of, stream_mut, Stream, Box<Stream>, Box::default());
