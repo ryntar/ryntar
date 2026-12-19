@@ -168,6 +168,8 @@ impl Aof {
                 }
             }
         }
+        // (what follows came after the snapshot: the offsets of replication count it)
+        replay.push(vec![b"RYNTAR.JOURNAL".to_vec()]);
         let gens = journals(dir)?;
         let mut last = first_gen;
         let live: Vec<u64> = gens.iter().copied().filter(|&g| g >= first_gen).collect();

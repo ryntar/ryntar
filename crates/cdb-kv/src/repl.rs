@@ -62,6 +62,16 @@ impl Default for Repl {
     }
 }
 
+/// The bytes of a record as the journal and replicas get it.
+pub fn encoded_len(r: &[Bytes]) -> u64 {
+    let digits = |n: usize| n.to_string().len() as u64;
+    let mut n = 3 + digits(r.len());
+    for a in r {
+        n += 5 + digits(a.len()) + a.len() as u64;
+    }
+    n
+}
+
 /// 40 hex digits, as the replication ids of Redis.
 pub fn new_id() -> String {
     format!("{:016x}{:016x}{:08x}", crate::rand_u64(), crate::rand_u64(), crate::rand_u64() as u32)
@@ -82,9 +92,16 @@ impl Repl {
     }
 
     /// Adds records (called under the locks of the keys they change, so their order is that of the changes).
+    /// Before a replica has connected only the offset moves.
     pub fn feed(&self, recs: &[Vec<Bytes>]) {
         if !self.on.load(Relaxed) {
-            return;
+            let n: u64 = recs.iter().map(|r| encoded_len(r)).sum();
+            let mut st = lock(&self.st);
+            // (`on` is read again under the lock: a replica may have just begun)
+            if !self.on.load(Relaxed) {
+                st.start += n;
+                return;
+            }
         }
         let mut b = Vec::new();
         for r in recs {
@@ -109,13 +126,22 @@ impl Repl {
     }
 
     /// Can a replica continue from `off` of history `id`?
+    /// Starts keeping records (if a replica may continue at all).
     pub fn can_continue(&self, id: &str, off: u64) -> bool {
         let st = lock(&self.st);
-        if !self.on.load(Relaxed) || off < st.start || off > st.end() {
+        if off < st.start || off > st.end() {
             return false;
         }
+        self.on.store(true, Relaxed);
         let prev = lock(&self.prev);
         *lock(&self.id) == id || (!prev.0.is_empty() && prev.0 == id && off <= prev.1)
+    }
+
+    /// The history and offset the journal ends at, after a restart.
+    pub fn load(&self, id: &str, off: u64) {
+        *lock(&self.id) = id.to_string();
+        lock(&self.st).start = off;
+        self.applied.store(off, Relaxed);
     }
 
     /// A replica continues with the records of history `id` (its primary's, after a promotion there).

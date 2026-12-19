@@ -314,7 +314,21 @@ impl Kv {
             ..Default::default()
         };
         let mut in_multi = false;
+        // the history of replication and its offset: from the snapshot, then the bytes of each record after it
+        let (mut rid, mut roff, mut counting) = (kv.repl.id(), 0u64, false);
         for r in replay {
+            if r[0] == b"RYNTAR.JOURNAL" {
+                counting = true;
+                continue;
+            }
+            if r[0] == b"RYNTAR.REPL" && r.len() == 3 {
+                rid = String::from_utf8_lossy(&r[1]).into_owned();
+                roff = std::str::from_utf8(&r[2]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+                continue;
+            }
+            if counting {
+                roff += repl::encoded_len(&r);
+            }
             if r[0].eq_ignore_ascii_case(b"multi") {
                 in_multi = true;
                 continue;
@@ -351,6 +365,7 @@ impl Kv {
                 ));
             }
         }
+        kv.repl.load(&rid, roff);
         kv.db.recount();
         Ok(kv)
     }
@@ -522,6 +537,14 @@ impl Kv {
                 seq: 0,
             };
         }
+        if spec.write() && !o.loading && self.repl.replica.load(Ordering::Relaxed) {
+            return Out {
+                reply: Reply::err("READONLY You can't write against a read only replica."),
+                would_block: false,
+                retry_as: None,
+                seq: 0,
+            };
+        }
         if spec.flags & cmd::DENYOOM != 0 && !o.loading {
             if let Err(e) = self.make_room() {
                 return Out {
@@ -631,9 +654,12 @@ impl Kv {
     }
 
     pub(crate) fn journal(&self, recs: &[Vec<Bytes>]) -> u64 {
-        // (a replica's own records, keys it expires or evicts, stay out of what its replicas get: its offsets
-        // stay those of its primary)
-        self.journal_fed(recs, !self.repl.replica.load(Ordering::Relaxed))
+        // (a replica's own records, keys it expires or evicts on reads, are not journaled: its journal is what
+        // its primary sent, and the offsets of replication are the bytes of its records)
+        if self.repl.replica.load(Ordering::Relaxed) {
+            return 0;
+        }
+        self.journal_fed(recs, true)
     }
 
     pub(crate) fn journal_fed(&self, recs: &[Vec<Bytes>], feed: bool) -> u64 {
@@ -765,6 +791,10 @@ impl Kv {
 
     /// Removes expired keys, a few per shard each tick (lazy expiry catches the rest when they are read).
     fn sweep(&self) {
+        // (a replica expires nothing itself: the primary's deletes come)
+        if self.repl.replica.load(Ordering::Relaxed) {
+            return;
+        }
         let now = now_ms();
         for i in 0..db::SHARDS {
             let h = (i as u64) << (64 - db::SHARD_BITS) | 1;
@@ -841,8 +871,13 @@ impl Kv {
     /// Replaces the whole store with the records of a dump (`restore` of a snapshot with its global state):
     /// keys, declared indices and metadata. The new contents are journaled like any write. Returns the keys.
     pub fn restore(self: &Arc<Self>, path: &std::path::Path) -> io::Result<usize> {
+        self.restore_as(path, &Opts::default())
+    }
+
+    /// `restore` with the options of its commands (a replica loads its primary's keys as a journal is read).
+    pub(crate) fn restore_as(self: &Arc<Self>, path: &std::path::Path, o: &Opts) -> io::Result<usize> {
         let recs = aof::records(path)?;
-        let _ = self.call(vec![b"FLUSHALL".to_vec()]);
+        let _ = self.run(&[b"FLUSHALL".to_vec()], o);
         for (n, _) in self.indices() {
             self.drop_index(&n);
         }
@@ -860,7 +895,7 @@ impl Kv {
                 }
                 Some(_) => {
                     // (internal records of streams, RYNTAR.XPEL and the like, run as when a journal is read)
-                    let out = self.run(&r, &Opts::default());
+                    let out = self.run(&r, o);
                     if let Reply::Err(e) = &out.reply {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("kv restore: {e}")));
                     }
@@ -878,7 +913,7 @@ impl Kv {
         if aof.rewriting.swap(true, Ordering::SeqCst) {
             return Err("ERR Background append only file rewriting already in progress".into());
         }
-        let (gen, entries) = {
+        let (gen, entries, repl_rec) = {
             let mut lk = self.db.lock_all();
             let gen = match aof.rotate() {
                 Ok(g) => g,
@@ -891,9 +926,15 @@ impl Kv {
             for g in lk.shards() {
                 v.extend(g.snapshot());
             }
-            (gen, v)
+            let r = vec![
+                b"RYNTAR.REPL".to_vec(),
+                self.repl.id().into_bytes(),
+                self.repl.end().to_string().into_bytes(),
+            ];
+            (gen, v, r)
         };
-        let meta = self.meta_records();
+        let mut meta = vec![repl_rec];
+        meta.extend(self.meta_records());
         let me = self.clone();
         let job = move || {
             let r = aof.write_snapshot(gen, entries, meta);

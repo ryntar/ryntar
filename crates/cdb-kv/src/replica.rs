@@ -161,8 +161,16 @@ impl Kv {
                 let mut crlf = [0u8; 2];
                 r.read_exact(&mut crlf).map_err(e)?;
                 drop(f);
-                self.restore(&tmp.0).map_err(e)?;
+                let o2 = Opts {
+                    loading: true,
+                    ..Default::default()
+                };
+                self.restore_as(&tmp.0, &o2).map_err(e)?;
                 self.repl.reset(id, o);
+                // (a snapshot with the history and offset: the journal of a replica starts from it)
+                if self.aof.is_some() {
+                    self.rewrite(true).map_err(|x| x.to_string())?;
+                }
                 crate::cdb_log(&format!("kv: replica of {primary}: {} keys taken", self.db.len()));
                 o
             }

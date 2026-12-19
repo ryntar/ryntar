@@ -519,10 +519,26 @@ fn a_replica_follows_its_primary_and_takes_over() {
     p.stop();
     r.kv.repl.promote();
     assert_eq!(cr.cmd(&["INCR", "n"]), V::I(201));
-    // and keeps them over a restart
+    // and keeps them over a restart, with the offset of replication
+    let offset = |c: &mut Cli| {
+        let t = match c.cmd(&["INFO", "replication"]) {
+            V::B(b) => String::from_utf8(b).unwrap(),
+            V::D(s) => s,
+            o => panic!("{o:?}"),
+        };
+        t.lines()
+            .find_map(|l| l.strip_prefix("master_repl_offset:"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let before = offset(&mut cr);
+    assert!(before > 0);
     r.stop();
     let r = start(Some(dr.clone()));
     let mut cr = Cli::new(r.addr);
+    assert_eq!(offset(&mut cr), before);
     assert_eq!(cr.cmd(&["GET", "n"]), b("201"));
     assert_eq!(cr.cmd(&["LLEN", "l"]), V::I(200));
     r.stop();
