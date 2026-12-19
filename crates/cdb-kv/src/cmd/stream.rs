@@ -130,6 +130,7 @@ pub fn xadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
         _ => {}
     }
     let now = c.now as u64;
+    let kv = c.kv;
     let Ok(Some(st)) = c.stream_mut(&a[1], true) else {
         return syntax();
     };
@@ -151,6 +152,7 @@ pub fn xadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut rec = vec![b"XADD".to_vec(), a[1].clone(), id.fmt()];
     rec.extend(a[i + 1..].iter().cloned());
     st.add(id, fields);
+    st.entries.spill(&kv.spill);
     if let Some(t) = &trim {
         st.trim(t.maxlen, t.minid, t.approx, t.limit);
     }
@@ -229,9 +231,9 @@ fn xrange_generic(c: &mut Ctx, a: &[Bytes], rev: bool) -> Reply {
     }
     let r = st.entries.range(s..=e);
     let v: Vec<Reply> = if rev {
-        r.rev().take(n).map(|(id, f)| entry(*id, Some(f))).collect()
+        r.rev().take(n).map(|(id, f)| entry(id, Some(&f))).collect()
     } else {
-        r.take(n).map(|(id, f)| entry(*id, Some(f))).collect()
+        r.take(n).map(|(id, f)| entry(id, Some(&f))).collect()
     };
     Reply::Array(v)
 }
@@ -392,7 +394,7 @@ pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
             after.push((st.map(|s| s.last).unwrap_or_default(), false));
             resolved = true;
         } else if id == b"+" {
-            match st.and_then(|s| s.entries.keys().next_back().copied()) {
+            match st.and_then(|s| s.entries.last_id()) {
                 Some(last) => after.push((last.prev().unwrap_or(Sid::MIN), true)),
                 None => after.push((Sid::MIN, false)),
             }
@@ -412,7 +414,7 @@ pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
             .entries
             .range(start..)
             .take(take)
-            .map(|(id, f)| entry(*id, Some(f)))
+            .map(|(id, f)| entry(id, Some(&f)))
             .collect();
         if !v.is_empty() {
             out.push((k.clone(), v));
@@ -513,7 +515,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                             .collect()
                     })
                     .unwrap_or_default();
-                let v: Vec<Reply> = ids.iter().map(|id| entry(*id, st.entries.get(id))).collect();
+                let v: Vec<Reply> = ids.iter().map(|id| entry(*id, st.entries.get(id).as_deref())).collect();
                 // (a delivery again: its time and count change, as in Redis)
                 for id in &ids {
                     if let Some(p) = grp.pel.get_mut(id) {
@@ -534,7 +536,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
             None => {
                 let start = grp.last.next().unwrap_or(Sid::MAX);
-                let ids: Vec<Sid> = st.entries.range(start..).take(o.count).map(|(id, _)| *id).collect();
+                let ids: Vec<Sid> = st.entries.ids(start..).take(o.count).collect();
                 if !ids.is_empty() {
                     let mut v = Vec::new();
                     for id in &ids {
@@ -551,7 +553,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                                 b"1".to_vec(),
                             ]);
                         }
-                        v.push(entry(*id, st.entries.get(id)));
+                        v.push(entry(*id, st.entries.get(id).as_deref()));
                     }
                     if let Some(cc) = grp.consumers.get_mut(&cons) {
                         cc.active = now;
@@ -1042,7 +1044,7 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         out.push(if justid {
             Reply::Bulk(id.fmt())
         } else {
-            entry(id, st.entries.get(&id))
+            entry(id, st.entries.get(&id).as_deref())
         });
     }
     st.groups[gi] = g;
@@ -1141,7 +1143,7 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         out.push(if justid {
             Reply::Bulk(id.fmt())
         } else {
-            entry(id, st.entries.get(&id))
+            entry(id, st.entries.get(&id).as_deref())
         });
         budget -= 1;
     }
@@ -1285,9 +1287,9 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 .collect();
             let entries = st
                 .entries
-                .iter()
+                .range(..)
                 .take(lim(st.entries.len()))
-                .map(|(i, f)| entry(*i, Some(f)))
+                .map(|(i, f)| entry(i, Some(&f)))
                 .collect();
             Reply::Map(vec![
                 (s("length"), Reply::Int(st.len() as i64)),
@@ -1304,15 +1306,15 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
         "stream" => {
             let first = st
                 .entries
-                .iter()
+                .range(..)
                 .next()
-                .map(|(i, f)| entry(*i, Some(f)))
+                .map(|(i, f)| entry(i, Some(&f)))
                 .unwrap_or(Reply::Nil);
             let last = st
                 .entries
-                .iter()
+                .range(..)
                 .next_back()
-                .map(|(i, f)| entry(*i, Some(f)))
+                .map(|(i, f)| entry(i, Some(&f)))
                 .unwrap_or(Reply::Nil);
             let nodes = st.nodes.len() as i64;
             Reply::Map(vec![
@@ -1422,8 +1424,8 @@ pub fn xsetid(c: &mut Ctx, a: &[Bytes]) -> Reply {
             return Reply::err("ERR The entries_added specified in XSETID is smaller than the target stream length");
         }
     }
-    if let Some(top) = st.entries.keys().next_back() {
-        if id < *top {
+    if let Some(top) = st.entries.last_id() {
+        if id < top {
             return Reply::err("ERR The ID specified in XSETID is smaller than the target stream top item");
         }
     }

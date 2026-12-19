@@ -204,6 +204,14 @@ impl Fields {
         std::iter::from_fn(move || Some((it.next()?, it.next()?)))
     }
 
+    pub(crate) fn from_raw(b: Box<[u8]>) -> Fields {
+        Fields(b)
+    }
+
+    pub(crate) fn raw(&self) -> &[u8] {
+        &self.0
+    }
+
     /// Bytes of the packed form.
     pub fn size(&self) -> usize {
         self.0.len()
@@ -226,7 +234,7 @@ pub struct Node {
 
 #[derive(Clone, Debug, Default)]
 pub struct Stream {
-    pub entries: BTreeMap<Sid, Fields>,
+    pub entries: crate::log::Log,
     /// The nodes in id order (an approximate trim removes whole nodes).
     pub nodes: std::collections::VecDeque<Node>,
     pub last: Sid,
@@ -243,24 +251,11 @@ impl Stream {
         self.entries.is_empty()
     }
     pub fn first(&self) -> Sid {
-        self.entries.keys().next().copied().unwrap_or_default()
+        self.entries.first_id().unwrap_or_default()
     }
     pub fn mem(&self) -> usize {
-        let n = self.entries.len();
-        let sample: Vec<usize> = self
-            .entries
-            .values()
-            .take(8)
-            // (the packed fields with the allocator's rounding, and the entry's place in the tree)
-            .map(|f| f.size().next_multiple_of(16) + 40)
-            .collect();
-        let avg = if sample.is_empty() {
-            0
-        } else {
-            sample.iter().sum::<usize>() / sample.len()
-        };
         let pel: usize = self.groups.values().map(|g| g.pel.len() * 64).sum();
-        avg * n + pel + 128
+        self.entries.mem() + pel + 128
     }
 
     /// The next automatic id at time `now` (`*`), or with a given millisecond part (`ms-*`).
@@ -327,7 +322,7 @@ impl Stream {
     }
 
     pub fn delete(&mut self, id: Sid) -> bool {
-        if self.entries.remove(&id).is_some() {
+        if self.entries.remove(&id) {
             // (a node whose entries are all deleted goes away, as in Redis)
             if let Some(k) = self.node_of(id) {
                 self.nodes[k].live -= 1;
@@ -437,7 +432,7 @@ impl Stream {
             };
             if whole {
                 let first = Sid::MIN;
-                let ids: Vec<Sid> = self.entries.range(first..=n.last).map(|(id, _)| *id).collect();
+                let ids: Vec<Sid> = self.entries.ids(first..=n.last).collect();
                 for id in &ids {
                     self.entries.remove(id);
                 }
@@ -449,7 +444,7 @@ impl Stream {
                 break;
             }
             // entries of this node one by one
-            let ids: Vec<Sid> = self.entries.range(..=n.last).map(|(id, _)| *id).collect();
+            let ids: Vec<Sid> = self.entries.ids(..=n.last).collect();
             let mut cut = 0;
             for id in ids {
                 let stop = match (maxlen, minid) {

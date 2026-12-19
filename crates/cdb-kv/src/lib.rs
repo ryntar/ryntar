@@ -10,6 +10,7 @@ pub mod cmd;
 pub mod ctx;
 pub mod db;
 pub mod glob;
+pub mod log;
 pub mod num;
 pub mod pubsub;
 pub mod resp;
@@ -110,6 +111,8 @@ pub struct Config {
     pub maxclients: usize,
     /// Rewrite the journal into a snapshot once it is this large and twice the last snapshot (0: never).
     pub rewrite_min: u64,
+    /// Bytes of entries a stream keeps in memory; older ones go to segment files under `dir` (0: never).
+    pub stream_memory: usize,
 }
 
 impl Default for Config {
@@ -123,6 +126,7 @@ impl Default for Config {
             auth: None,
             maxclients: 10_000,
             rewrite_min: 64 << 20,
+            stream_memory: 64 << 20,
         }
     }
 }
@@ -156,6 +160,8 @@ pub struct Kv {
     pub db: Db,
     pub ps: PubSub,
     pub blk: Waiters,
+    /// Where old stream entries go.
+    pub spill: log::Spill,
     pub aof: Option<Arc<Aof>>,
     maxmemory: AtomicUsize,
     policy: AtomicU8,
@@ -274,6 +280,7 @@ impl Kv {
         let kv = Arc::new(Kv {
             db: Db::new(),
             ps: PubSub::default(),
+            spill: log::Spill::new(cfg.dir.as_ref().map(|d| d.join("streams")), cfg.stream_memory)?,
             blk: Waiters::default(),
             aof,
             maxmemory: AtomicUsize::new(cfg.maxmemory),
