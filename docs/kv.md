@@ -73,6 +73,9 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 ### Not supported
 
 - Lua and functions (`EVAL`, `FCALL`): libraries built on scripts (BullMQ, some lock libraries) do not run.
+  redis-py's `Redis.lock()` releases its lock with a script: take a lock with `SET key token NX PX ms`
+  instead. Checked with redis-py 8.2.1 and ioredis 6.2.0: cache, sessions, counters, rate limits, locks
+  with `SET NX`, leaderboards, `WATCH`, pipelines, blocking queues, streams, pub/sub and RESP3 work.
 - Databases other than 0 (`SELECT 1`, `MOVE`, `SWAPDB`), `OBJECT`, `DUMP`/`RESTORE`, `SORT`, `MIGRATE`.
 - Bitmaps, HyperLogLog, geo commands, the JSON and search modules of Redis.
 - Replication to or from a Redis (`REPLICAOF`, `PSYNC`), Redis Cluster and Sentinel. kv refuses to start in
