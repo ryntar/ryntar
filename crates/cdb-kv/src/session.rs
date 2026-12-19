@@ -75,6 +75,8 @@ struct Session {
     seq: u64,
     /// `SELECT`.
     db: u32,
+    /// `CLIENT KILL` named this client: it closes after its reply.
+    close_after: bool,
 }
 
 impl Session {
@@ -91,10 +93,13 @@ impl Session {
                 created: crate::aof::now_secs(),
                 proto: 2,
                 last_cmd: last_cmd.clone(),
+                user: "default".into(),
+                laddr: sock.local_addr().map(|a| a.to_string()).unwrap_or_default(),
                 ..Default::default()
             },
         );
         let authed = kv.cfg.auth.is_none();
+        kv.ctl.add_conn(conn.clone());
         Ok(Session {
             last_cmd,
             reply_off: Default::default(),
@@ -113,10 +118,12 @@ impl Session {
             psubs: BTreeSet::new(),
             seq: 0,
             db: 0,
+            close_after: false,
         })
     }
 
     fn close(&mut self) {
+        self.kv.ctl.remove_conn(self.id);
         for c in std::mem::take(&mut self.subs) {
             self.kv.ps.unsubscribe(&c, self.id);
         }
@@ -159,7 +166,9 @@ impl Session {
                 match resp::parse(&buf[at..]) {
                     Parsed::Cmd(argv, n) => {
                         at += n;
-                        if let Flow::Close = self.handle(argv, &mut out) {
+                        let flow = self.handle(argv, &mut out);
+                        self.after_command(&mut out);
+                        if matches!(flow, Flow::Close) || self.close_after {
                             self.flush(&mut out);
                             return;
                         }
@@ -223,10 +232,89 @@ impl Session {
         }
     }
 
+    /// After a command: invalidation messages for keys it wrote come after its reply.
+    fn after_command(&mut self, out: &mut Vec<u8>) {
+        for keys in self.kv.ctl.take_later(self.id) {
+            if let Some((c, items)) = self.kv.ctl.later_message(self.id, keys) {
+                if c.id == self.id {
+                    resp::write(out, &Reply::Push(items), self.v3);
+                } else {
+                    c.push(items);
+                }
+            }
+        }
+    }
+
+    /// Whether a command may write or be replicated (`CLIENT PAUSE WRITE` holds it).
+    fn may_write(&self, name: &str, argv: &[Bytes]) -> bool {
+        match name {
+            "exec" => self.multi.as_ref().is_some_and(|q| {
+                q.iter().any(|a| {
+                    let n = String::from_utf8_lossy(&a[0]).to_ascii_lowercase();
+                    n != "exec" && self.may_write(&n, a)
+                })
+            }),
+            "publish" | "spublish" | "pfcount" => true,
+            "eval" | "evalsha" | "fcall" => self.kv.script_may_write(argv),
+            "function" => argv.get(1).is_some_and(|s| {
+                matches!(
+                    String::from_utf8_lossy(s).to_ascii_lowercase().as_str(),
+                    "load" | "delete" | "flush" | "restore"
+                )
+            }),
+            _ => cmd::lookup(&argv[0]).is_some_and(|s| s.flags & cmd::WRITE != 0),
+        }
+    }
+
+    /// Waits while clients are paused for this command; false when the client went away meanwhile.
+    fn wait_pause(&self, name: &str, argv: &[Bytes]) -> bool {
+        // (commands that end a pause, or are needed to see it, go through: as in Redis, which exempts none,
+        // a client may still get stuck behind CLIENT PAUSE ALL that it gave itself)
+        let w = self.may_write(name, argv);
+        self.kv.ctl.paused.fetch_add(1, Ordering::Relaxed);
+        let mut ok = true;
+        while self.kv.ctl.paused_for(w) {
+            if self.kv.stop.load(Ordering::Relaxed) || self.gone() {
+                ok = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.kv.ctl.paused.fetch_sub(1, Ordering::Relaxed);
+        ok
+    }
+
     fn handle(&mut self, argv: Vec<Bytes>, out: &mut Vec<u8>) -> Flow {
         let name = String::from_utf8_lossy(&argv[0]).to_ascii_lowercase();
         // (the client's own slot: the registry of all clients is not locked for every command)
-        name.clone_into(&mut self.last_cmd.lock().unwrap_or_else(|p| p.into_inner()));
+        {
+            let mut l = self.last_cmd.lock().unwrap_or_else(|p| p.into_inner());
+            name.clone_into(&mut l);
+            // (container commands show their subcommand: client|list)
+            if matches!(
+                name.as_str(),
+                "client"
+                    | "config"
+                    | "object"
+                    | "memory"
+                    | "script"
+                    | "function"
+                    | "command"
+                    | "xinfo"
+                    | "xgroup"
+                    | "pubsub"
+                    | "cluster"
+                    | "acl"
+                    | "latency"
+                    | "slowlog"
+                    | "module"
+            ) {
+                if let Some(sub) = argv.get(1) {
+                    l.push('|');
+                    l.push_str(&String::from_utf8_lossy(sub).to_ascii_lowercase());
+                }
+            }
+        }
         if !self.authed && !matches!(name.as_str(), "auth" | "hello" | "quit" | "reset") {
             self.reply(out, &Reply::err("NOAUTH Authentication required."));
             return Flow::Go;
@@ -253,6 +341,9 @@ impl Session {
             self.multi_err = true;
             self.reply(out, &Reply::err("ERR Command not allowed inside a transaction"));
             return Flow::Go;
+        }
+        if self.kv.ctl.paused_for(self.may_write(&name, &argv)) && !self.wait_pause(&name, &argv) {
+            return Flow::Close;
         }
         if self.multi.is_some() && !matches!(name.as_str(), "exec" | "discard" | "multi" | "watch" | "quit" | "reset") {
             return self.queue(argv, out);
@@ -296,11 +387,30 @@ impl Session {
                     return Flow::Close;
                 }
                 let addr = self.sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+                if let Some(c) = self
+                    .kv
+                    .clients
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_mut(&self.id)
+                {
+                    c.replica = true;
+                }
                 crate::replica::serve(&self.kv, &self.sock, self.id, addr, &argv[1], &argv[2]);
                 return Flow::Close;
             }
             "subscribe" | "psubscribe" | "unsubscribe" | "punsubscribe" => {
                 self.pubsub(&name, &argv, out);
+                let any = !self.subs.is_empty() || !self.psubs.is_empty();
+                if let Some(c) = self
+                    .kv
+                    .clients
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_mut(&self.id)
+                {
+                    c.pubsub = any;
+                }
                 return Flow::Go;
             }
             "ping" if subscribed && !self.v3 => {
@@ -364,6 +474,14 @@ impl Session {
         self.seq = self.seq.max(o.seq);
         if spec.flags & cmd::WRITE != 0 {
             self.kv.blk.settle();
+        }
+        if self.kv.ctl.tracks() {
+            if spec.flags & cmd::WRITE == 0 && !r_is_err(&o.reply) {
+                let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
+                self.kv.ctl.read(self.id, &keys, false);
+            } else {
+                self.kv.ctl.command_done(self.id);
+            }
         }
         let r = crate::dbs::unmap(&name, o.reply);
         self.reply(out, &r);
@@ -615,6 +733,15 @@ impl Session {
             Some(can_write) => {
                 self.authed = true;
                 self.read_only = !can_write;
+                if let Some(c) = self
+                    .kv
+                    .clients
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_mut(&self.id)
+                {
+                    c.user = user.to_string();
+                }
                 true
             }
             None => false,
@@ -827,6 +954,197 @@ impl Session {
         ])
     }
 
+    /// CLIENT KILL addr, or CLIENT KILL with filters (ID, TYPE, USER, ADDR, LADDR, SKIPME, MAXAGE).
+    fn client_kill(&mut self, a: &[Bytes]) -> Reply {
+        let st = |x: &[u8]| String::from_utf8_lossy(x).to_string();
+        let old = a.len() == 3;
+        let (mut id, mut kind, mut user, mut addr, mut laddr) = (None, None, None, None, None);
+        let (mut skipme, mut maxage) = (true, None::<u64>);
+        if old {
+            addr = Some(st(&a[2]));
+        } else {
+            let mut i = 2;
+            while i < a.len() {
+                if i + 1 >= a.len() {
+                    return cmd::syntax();
+                }
+                let v = &a[i + 1];
+                match String::from_utf8_lossy(&a[i]).to_ascii_lowercase().as_str() {
+                    "id" => match crate::num::parse_i64(v) {
+                        Some(n) if n > 0 => id = Some(n as u64),
+                        _ => return Reply::err("ERR client-id should be greater than 0"),
+                    },
+                    "type" => {
+                        let t = st(v).to_ascii_lowercase();
+                        if !matches!(t.as_str(), "normal" | "master" | "replica" | "slave" | "pubsub") {
+                            return Reply::err(format!("ERR Unknown client type '{}'", st(v)));
+                        }
+                        kind = Some(if t == "slave" { "replica".to_string() } else { t });
+                    }
+                    "user" => {
+                        let u = st(v);
+                        let known = u == "default"
+                            || self
+                                .kv
+                                .clients
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .values()
+                                .any(|c| c.user == u);
+                        if !known {
+                            return Reply::err(format!("ERR No such user '{u}'"));
+                        }
+                        user = Some(u);
+                    }
+                    "addr" => addr = Some(st(v)),
+                    "laddr" => laddr = Some(st(v)),
+                    "skipme" => match st(v).to_ascii_lowercase().as_str() {
+                        "yes" => skipme = true,
+                        "no" => skipme = false,
+                        _ => return cmd::syntax(),
+                    },
+                    "maxage" => match crate::num::parse_i64(v) {
+                        Some(n) if n >= 0 => maxage = Some(n as u64),
+                        Some(_) => return Reply::err("ERR maxage should be greater than 0"),
+                        None => return Reply::err("ERR value is not an integer or out of range"),
+                    },
+                    _ => return cmd::syntax(),
+                }
+                i += 2;
+            }
+        }
+        let now = crate::aof::now_secs();
+        let victims: Vec<u64> = {
+            let clients = self.kv.clients.lock().unwrap_or_else(|p| p.into_inner());
+            clients
+                .iter()
+                .filter(|(cid, c)| {
+                    let k = if c.replica {
+                        "replica"
+                    } else if c.pubsub {
+                        "pubsub"
+                    } else {
+                        "normal"
+                    };
+                    (!skipme || **cid != self.id || old)
+                        && id.is_none_or(|x| x == **cid)
+                        && kind.as_deref().is_none_or(|x| x == k)
+                        && user.as_deref().is_none_or(|x| x == c.user)
+                        && addr.as_deref().is_none_or(|x| x == c.addr)
+                        && laddr.as_deref().is_none_or(|x| x == c.laddr)
+                        && maxage.is_none_or(|m| now.saturating_sub(c.created) >= m)
+                })
+                .map(|(cid, _)| *cid)
+                .collect()
+        };
+        for v in &victims {
+            if *v == self.id {
+                self.close_after = true;
+                continue;
+            }
+            if let Some(c) = self.kv.ctl.conn(*v) {
+                c.kill();
+            }
+            self.kv.clients.lock().unwrap_or_else(|p| p.into_inner()).remove(v);
+        }
+        if old {
+            if victims.is_empty() {
+                Reply::err("ERR No such client")
+            } else {
+                Reply::Ok
+            }
+        } else {
+            Reply::Int(victims.len() as i64)
+        }
+    }
+
+    fn client_tracking(&mut self, a: &[Bytes]) -> Reply {
+        let mut t = crate::clients::Track::default();
+        let mut i = 3;
+        while i < a.len() {
+            let more = i + 1 < a.len();
+            match String::from_utf8_lossy(&a[i]).to_ascii_lowercase().as_str() {
+                "redirect" if more => {
+                    i += 1;
+                    if t.redirect != 0 {
+                        return Reply::err("ERR A client can only redirect to a single other client");
+                    }
+                    let Some(r) = crate::num::parse_i64(&a[i]) else {
+                        return cmd::not_int();
+                    };
+                    if r as u64 != self.id && self.kv.ctl.conn(r as u64).is_none() {
+                        return Reply::err("ERR The client ID you want redirect to does not exist");
+                    }
+                    t.redirect = r as u64;
+                }
+                "bcast" => t.bcast = true,
+                "optin" => t.optin = true,
+                "optout" => t.optout = true,
+                "noloop" => t.noloop = true,
+                "prefix" if more => {
+                    i += 1;
+                    t.prefixes.push(a[i].clone());
+                }
+                _ => return cmd::syntax(),
+            }
+            i += 1;
+        }
+        match String::from_utf8_lossy(&a[2]).to_ascii_lowercase().as_str() {
+            "on" => {
+                if !t.bcast && !t.prefixes.is_empty() {
+                    return Reply::err("ERR PREFIX option requires BCAST mode to be enabled");
+                }
+                let old = self.kv.ctl.tracking_of(self.id);
+                if let Some(o) = &old {
+                    if o.bcast != t.bcast {
+                        return Reply::err("ERR You can't switch BCAST mode on/off before disabling tracking for this client, and then re-enabling it with a different mode.");
+                    }
+                }
+                if t.bcast && (t.optin || t.optout) {
+                    return Reply::err("ERR OPTIN and OPTOUT are not compatible with BCAST");
+                }
+                if t.optin && t.optout {
+                    return Reply::err("ERR You can't specify both OPTIN mode and OPTOUT mode");
+                }
+                if let Some(o) = &old {
+                    if (t.optin && o.optout) || (t.optout && o.optin) {
+                        return Reply::err("ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then re-enabling it with a different mode.");
+                    }
+                }
+                if t.bcast {
+                    let have: Vec<Bytes> = old.as_ref().map(|o| o.prefixes.clone()).unwrap_or_default();
+                    let show = |x: &[u8]| String::from_utf8_lossy(x).to_string();
+                    for (j, p) in t.prefixes.iter().enumerate() {
+                        if let Some(h) = have.iter().find(|h| *h != p && (h.starts_with(p) || p.starts_with(h))) {
+                            return Reply::err(format!("ERR Prefix '{}' overlaps with an existing prefix '{}'. Prefixes for a single client must not overlap.", show(p), show(h)));
+                        }
+                        if let Some(q) = t.prefixes[j + 1..]
+                            .iter()
+                            .find(|q| q.starts_with(p) || p.starts_with(q))
+                        {
+                            return Reply::err(format!("ERR Prefix '{}' overlaps with another provided prefix '{}'. Prefixes for a single client must not overlap.", show(p), show(q)));
+                        }
+                    }
+                    if t.prefixes.is_empty() {
+                        t.prefixes.push(Vec::new());
+                    }
+                    for h in have {
+                        if !t.prefixes.contains(&h) {
+                            t.prefixes.push(h);
+                        }
+                    }
+                }
+                self.kv.ctl.track(self.id, t);
+                Reply::Ok
+            }
+            "off" => {
+                self.kv.ctl.untrack(self.id);
+                Reply::Ok
+            }
+            _ => cmd::syntax(),
+        }
+    }
+
     fn client(&mut self, a: &[Bytes]) -> Reply {
         if a.len() < 2 {
             return cmd::wrong_args("client");
@@ -834,14 +1152,22 @@ impl Session {
         let sub = String::from_utf8_lossy(&a[1]).to_ascii_lowercase();
         let mut clients = self.kv.clients.lock().unwrap_or_else(|p| p.into_inner());
         let me = self.id;
+        // (the query buffer of this client holds the command it runs now)
+        let qbuf: usize = format!("*{}\r\n", a.len()).len()
+            + a.iter()
+                .map(|x| format!("${}\r\n", x.len()).len() + x.len() + 2)
+                .sum::<usize>();
         let line = |id: u64, c: &ClientInfo| {
             format!(
-                "id={id} addr={} laddr=- fd=0 name={} age={} idle=0 flags=N db={} sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user=default redir=-1 resp={} lib-name={} lib-ver={}",
+                "id={id} addr={} laddr={} fd=0 name={} age={} idle=0 flags=N db={} sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf={} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user={} redir=-1 resp={} lib-name={} lib-ver={}",
                 c.addr,
+                c.laddr,
                 c.name,
                 crate::aof::now_secs().saturating_sub(c.created),
                 c.db,
+                if id == me { qbuf } else { 0 },
                 c.last_cmd.lock().unwrap_or_else(|p| p.into_inner()),
+                c.user,
                 c.proto,
                 c.lib_name,
                 c.lib_ver
@@ -865,6 +1191,12 @@ impl Session {
             },
             "setinfo" if a.len() == 4 => {
                 let v = String::from_utf8_lossy(&a[3]).to_string();
+                if v.bytes().any(|c| !(b'!'..=b'~').contains(&c)) {
+                    return Reply::err(format!(
+                        "ERR {} cannot contain spaces, newlines or special characters.",
+                        String::from_utf8_lossy(&a[2]).to_ascii_lowercase()
+                    ));
+                }
                 let Some(c) = clients.get_mut(&me) else {
                     return Reply::Ok;
                 };
@@ -886,7 +1218,12 @@ impl Session {
                 Reply::Verbatim(s)
             }
             "info" => Reply::Verbatim(clients.get(&me).map(|c| line(me, c) + "\n").unwrap_or_default()),
-            "no-evict" | "no-touch" if a.len() == 3 => Reply::Ok,
+            "no-evict" | "no-touch" if a.len() == 3 => {
+                match String::from_utf8_lossy(&a[2]).to_ascii_lowercase().as_str() {
+                    "on" | "off" => Reply::Ok,
+                    _ => cmd::syntax(),
+                }
+            }
             "help" => Reply::Array(
                 [
                     "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
@@ -933,10 +1270,111 @@ impl Session {
                 }
                 _ => cmd::syntax(),
             },
-            "kill" | "pause" | "unpause" | "tracking" | "caching" | "trackinginfo" | "getredir" => Reply::err(format!(
-                "ERR CLIENT {} is not supported by this server",
-                sub.to_ascii_uppercase()
-            )),
+            "kill" if a.len() >= 3 => {
+                drop(clients);
+                self.client_kill(a)
+            }
+            "pause" if a.len() == 3 || a.len() == 4 => {
+                let Some(t) = crate::num::parse_i64(&a[2]) else {
+                    return Reply::err("ERR timeout is not an integer or out of range");
+                };
+                if t < 0 {
+                    return Reply::err("ERR timeout is negative");
+                }
+                let all = match a.get(3).map(|m| String::from_utf8_lossy(m).to_ascii_lowercase()) {
+                    None => true,
+                    Some(m) if m == "all" => true,
+                    Some(m) if m == "write" => false,
+                    Some(_) => return cmd::syntax(),
+                };
+                self.kv.ctl.pause(crate::now_ms().saturating_add(t), all);
+                Reply::Ok
+            }
+            "unpause" if a.len() == 2 => {
+                self.kv.ctl.unpause();
+                Reply::Ok
+            }
+            "tracking" if a.len() >= 3 => {
+                drop(clients);
+                self.client_tracking(a)
+            }
+            "caching" if a.len() == 3 => {
+                let Some(t) = self.kv.ctl.tracking_of(me) else {
+                    return Reply::err("ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled");
+                };
+                match String::from_utf8_lossy(&a[2]).to_ascii_lowercase().as_str() {
+                    "yes" if t.optin => self.kv.ctl.set_caching(me, Some(true)),
+                    "yes" => {
+                        return Reply::err(
+                            "ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.",
+                        )
+                    }
+                    "no" if t.optout => self.kv.ctl.set_caching(me, Some(false)),
+                    "no" => {
+                        return Reply::err(
+                            "ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.",
+                        )
+                    }
+                    _ => return cmd::syntax(),
+                }
+                Reply::Ok
+            }
+            "getredir" if a.len() == 2 => match self.kv.ctl.tracking_of(me) {
+                Some(t) => Reply::Int(t.redirect as i64),
+                None => Reply::Int(-1),
+            },
+            "trackinginfo" if a.len() == 2 => {
+                let t = self.kv.ctl.tracking_of(me);
+                let mut flags = Vec::new();
+                match &t {
+                    None => flags.push("off"),
+                    Some(t) => {
+                        flags.push("on");
+                        if t.bcast {
+                            flags.push("bcast");
+                        }
+                        if t.optin {
+                            flags.push("optin");
+                            if t.caching == Some(true) {
+                                flags.push("caching-yes");
+                            }
+                        }
+                        if t.optout {
+                            flags.push("optout");
+                            if t.caching == Some(false) {
+                                flags.push("caching-no");
+                            }
+                        }
+                        if t.noloop {
+                            flags.push("noloop");
+                        }
+                        if t.broken {
+                            flags.push("broken_redirect");
+                        }
+                    }
+                }
+                Reply::Map(vec![
+                    (
+                        Reply::str("flags"),
+                        Reply::Set(flags.into_iter().map(Reply::str).collect()),
+                    ),
+                    (
+                        Reply::str("redirect"),
+                        Reply::Int(t.as_ref().map(|t| t.redirect as i64).unwrap_or(-1)),
+                    ),
+                    (
+                        Reply::str("prefixes"),
+                        Reply::Array(
+                            t.map(|t| t.prefixes.into_iter().map(Reply::Bulk).collect())
+                                .unwrap_or_default(),
+                        ),
+                    ),
+                ])
+            }
+            "kill" | "tracking" | "caching" | "pause" | "unpause" | "getredir" | "trackinginfo" | "setname"
+            | "setinfo" | "unblock" | "reply" | "no-evict" | "no-touch" => {
+                Reply::err(format!("ERR wrong number of arguments for 'client|{sub}' command"))
+            }
             _ => Reply::err(format!(
                 "ERR unknown subcommand or wrong number of arguments for '{}'. Try CLIENT HELP.",
                 String::from_utf8_lossy(&a[1])
@@ -1132,8 +1570,10 @@ fn info(kv: &Kv, want: &[String]) -> String {
                 ("maxclients".into(), kv.cfg.maxclients.to_string()),
                 (
                     "blocked_clients".into(),
-                    kv.blk.count.load(Ordering::Relaxed).to_string(),
+                    (kv.blk.count.load(Ordering::Relaxed) + kv.ctl.paused.load(Ordering::Relaxed)).to_string(),
                 ),
+                ("tracking_clients".into(), kv.ctl.stats().3.to_string()),
+                ("pubsub_clients".into(), "0".into()),
                 ("total_blocking_keys".into(), kv.blk.key_counts().0.to_string()),
                 ("total_blocking_keys_on_nokey".into(), kv.blk.key_counts().1.to_string()),
             ],
@@ -1200,6 +1640,9 @@ fn info(kv: &Kv, want: &[String]) -> String {
                 ("rejected_connections".into(), "0".into()),
                 ("expired_keys".into(), ld(&st.expired).to_string()),
                 ("evicted_keys".into(), ld(&st.evicted).to_string()),
+                ("tracking_total_keys".into(), kv.ctl.stats().0.to_string()),
+                ("tracking_total_items".into(), kv.ctl.stats().1.to_string()),
+                ("tracking_total_prefixes".into(), kv.ctl.stats().2.to_string()),
                 ("keyspace_hits".into(), ld(&st.hits).to_string()),
                 ("keyspace_misses".into(), ld(&st.misses).to_string()),
                 ("pubsub_channels".into(), kv.ps.channel_count().to_string()),
@@ -1322,7 +1765,8 @@ fn busy_threshold() -> i64 {
 
 /// Settings accepted and kept, without effect here (the Redis test suite and client libraries set them).
 static KEPT: std::sync::Mutex<Vec<(&'static str, String)>> = std::sync::Mutex::new(Vec::new());
-const KEPT_DEFAULTS: [(&str, &str); 15] = [
+const KEPT_DEFAULTS: [(&str, &str); 16] = [
+    ("tracking-table-max-keys", "1000000"),
     ("hll-sparse-max-bytes", "3000"),
     ("min-replicas-to-write", "0"),
     ("min-replicas-max-lag", "10"),
@@ -1712,4 +2156,8 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
         }
         _ => return None,
     })
+}
+
+fn r_is_err(r: &Reply) -> bool {
+    matches!(r, Reply::Err(_))
 }

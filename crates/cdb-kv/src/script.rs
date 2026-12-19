@@ -1411,6 +1411,25 @@ impl Kv {
     }
 
     /// `EVAL`, `EVALSHA`, `FCALL` and their `_RO` forms.
+    /// Whether an EVAL/EVALSHA/FCALL may write (`CLIENT PAUSE WRITE` holds it): unless `*_RO` or the script
+    /// declares no-writes.
+    pub(crate) fn script_may_write(&self, argv: &[Bytes]) -> bool {
+        let name = s(&argv[0]).to_ascii_lowercase();
+        if name.ends_with("_ro") || argv.len() < 2 {
+            return false;
+        }
+        let mut g = self.engine();
+        let Some(e) = g.as_mut() else { return true };
+        let flags = if name.starts_with("fcall") {
+            e.funcs.get(&s(&argv[1]).to_ascii_lowercase()).map(|x| x.flags)
+        } else if name.starts_with("evalsha") {
+            e.scripts.get(&s(&argv[1]).to_ascii_lowercase()).map(|x| x.0)
+        } else {
+            e.compile(&argv[1]).ok().map(|sha| e.scripts[&sha].0)
+        };
+        !flags.is_some_and(|f| f & DECLARED != 0 && f & NO_WRITES != 0)
+    }
+
     pub fn script(&self, argv: &[Bytes], o: &Opts) -> Out {
         let out = |reply| Out {
             reply,
@@ -2093,6 +2112,11 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
                 rr.c.script = true;
                 let argv = crate::dbs::map(rr.c.db, spec, argv.clone());
                 let reply = crate::dbs::unmap(spec.name, apply(&mut rr.c, spec, &argv));
+                // (keys read by a script are tracked for its client)
+                if spec.flags & cmd::WRITE == 0 && rr.kv.ctl.tracks() && !reply.is_err() {
+                    let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
+                    rr.kv.ctl.read(rr.o.client, &keys, true);
+                }
                 if spec.write() && !rr.c.fx.journal.is_empty() {
                     rr.kv.script_wrote.store(true, Ordering::Relaxed);
                 }
@@ -2100,6 +2124,9 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
             }
         },
         None => match name.as_str() {
+            "publish" if argv.len() == 3 && r.flags & NO_WRITES != 0 => {
+                Reply::err("ERR Write commands are not allowed from read-only scripts.")
+            }
             "publish" if argv.len() == 3 => Reply::Int(r.kv.ps.publish(&argv[1], &argv[2])),
             "ping" if argv.len() <= 2 => match argv.get(1) {
                 Some(m) => Reply::Bulk(m.clone()),

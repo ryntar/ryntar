@@ -6,6 +6,7 @@
 //! shards (in one order, so they cannot deadlock), `MULTI`/`EXEC` and whole-keyspace commands hold all of them.
 pub mod aof;
 pub mod block;
+pub mod clients;
 pub mod cmd;
 pub mod ctx;
 pub mod db;
@@ -169,11 +170,20 @@ pub struct ClientInfo {
     pub proto: u8,
     /// `SELECT`.
     pub db: u32,
+    /// The user it authenticated as.
+    pub user: String,
+    pub laddr: String,
+    /// Subscribed to channels or patterns (`CLIENT KILL TYPE pubsub`).
+    pub pubsub: bool,
+    /// A replica that took the connection over.
+    pub replica: bool,
 }
 
 pub struct Kv {
     pub db: Db,
     pub ps: PubSub,
+    /// Kill, pause and tracking of clients.
+    pub ctl: clients::Ctl,
     pub blk: Waiters,
     /// Where old stream entries go.
     pub spill: log::Spill,
@@ -321,6 +331,7 @@ impl Kv {
         let kv = Arc::new(Kv {
             db: Db::new(),
             ps: PubSub::default(),
+            ctl: clients::Ctl::default(),
             repl: repl::Repl::default(),
             spill: log::Spill::new(cfg.dir.as_ref().map(|d| d.join("streams")), cfg.stream_memory)?,
             blk: Waiters::default(),
@@ -689,6 +700,10 @@ impl Kv {
                 continue;
             }
             let r = apply(&mut c, spec, argv);
+            if spec.flags & cmd::WRITE == 0 && self.ctl.tracks() && !r.is_err() {
+                let keys: Vec<Bytes> = spec.keys(argv).into_iter().map(|i| argv[i].clone()).collect();
+                self.ctl.read(o.client, &keys, false);
+            }
             recs.append(&mut c.fx.journal);
             replies.push(r);
             self.stats.commands.fetch_add(1, Ordering::Relaxed);
@@ -757,6 +772,11 @@ impl Kv {
 
     /// Effects of a command after its locks: notifications, index updates, blocked clients.
     fn post(&self, fx: Effects) {
+        if fx.flushed {
+            self.ctl.flushed(fx.by);
+        } else if !fx.modified.is_empty() {
+            self.ctl.changed(&fx.modified, fx.by);
+        }
         for (_, event, key) in fx.notes {
             let f = self.notify_flags();
             let (db, key) = dbs::split(&key);

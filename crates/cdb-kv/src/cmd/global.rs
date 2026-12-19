@@ -164,8 +164,10 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
         c.custom_journal = true;
         c.kv.db.epoch.fetch_add(1, Ordering::Relaxed);
         c.fx.wake = true;
+        c.fx.flushed = true;
         return Reply::Ok;
     }
+    c.fx.flushed = true;
     let mut gone = Vec::new();
     let indexed = c.kv.has_indices();
     for g in c.lk.shards() {

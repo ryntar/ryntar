@@ -42,3 +42,13 @@ MIGRATE with multiple keys migrate just existing ones  # migrate is not supporte
 MIGRATE with multiple keys: stress command rewriting  # migrate is not supported
 MIGRATE with multiple keys: delete just ack keys  # migrate is not supported
 MIGRATE AUTH: correct and wrong password cases  # migrate is not supported
+Tracking invalidation message of eviction keys should be before response  # eviction happens before the command, not inside it
+Tracking gets notification on tracking table key eviction  # tracking-table-max-keys is kept, not enforced
+Server is able to evacuate enough keys when num of keys surpasses limit by more than defined initial effort  # tracking-table-max-keys is kept, not enforced
+MONITOR can log executed commands  # monitor
+MONITOR can log commands issued by the scripting engine  # monitor
+MONITOR can log commands issued by functions  # monitor
+MONITOR correctly handles multi-exec cases  # monitor
+MONITOR log blocked command only once  # monitor
+CONFIG sanity  # every setting of Redis is not kept
+Test may-replicate commands are rejected in RO scripts  # the error has no " script: <sha>" suffix

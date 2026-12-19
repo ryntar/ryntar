@@ -323,5 +323,6 @@ pub fn swapdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     c.kv.db.epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     c.fx.wake = true;
+    c.fx.flushed = true;
     Reply::Ok
 }
