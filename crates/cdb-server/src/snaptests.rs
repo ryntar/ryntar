@@ -1244,6 +1244,29 @@ fn decode(s: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
+/// The object name (from the JSON metadata part) and the bytes (the second part) of a multipart upload.
+fn multipart_object(body: &[u8]) -> (String, Vec<u8>) {
+    let line_end = body.windows(2).position(|w| w == b"\r\n").unwrap();
+    let delim = [b"\r\n", &body[..line_end]].concat();
+    let parts: Vec<&[u8]> = {
+        let mut v = Vec::new();
+        let mut rest = &body[line_end..];
+        while let Some(p) = rest.windows(delim.len()).position(|w| w == delim.as_slice()) {
+            v.push(&rest[..p]);
+            rest = &rest[p + delim.len()..];
+        }
+        v
+    };
+    // each part (after its boundary line): headers, a blank line, content
+    let content = |p: &[u8]| -> Vec<u8> {
+        let at = p.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        p[at + 4..].to_vec()
+    };
+    let meta: serde_json::Value = serde_json::from_slice(&content(parts[0]))
+        .unwrap_or_else(|e| panic!("{e}: {:?}", String::from_utf8_lossy(body)));
+    (meta["name"].as_str().unwrap().to_string(), content(parts[1]))
+}
+
 fn parse_query(q: &str) -> BTreeMap<String, String> {
     q.split('&')
         .filter(|x| !x.is_empty())
@@ -1696,7 +1719,10 @@ impl FakeGcs {
             return answer("409 Conflict", b"{}", all);
         }
         if method == "POST" && path == format!("/upload{listing}") {
-            let name = q["name"].clone();
+            let (name, body) = match q.get("uploadType").map(String::as_str) {
+                Some("multipart") => multipart_object(&body),
+                _ => (q["name"].clone(), body),
+            };
             if q.get("ifGenerationMatch").is_some_and(|g| g == "0") && objects.contains_key(&name) {
                 return answer("412 Precondition Failed", b"{}", all);
             }

@@ -732,21 +732,22 @@ impl ObjectStore for GcsStore {
         Ok(())
     }
     /// `ifGenerationMatch=0`: the upload succeeds only if no live object has this name (412 otherwise).
+    /// A multipart upload (metadata, then the bytes): fake-gcs-server ignores the condition on a media upload
+    /// and overwrites the object, GCS honours it on both.
     fn put_if_absent(&self, name: &str, data: &[u8]) -> EsResult<bool> {
         validate_name(name)?;
         let url = format!(
-            "{}/upload/storage/v1/b/{}/o?uploadType=media&ifGenerationMatch=0&name={}",
-            self.base,
-            self.bucket,
-            enc(&self.full(name))
+            "{}/upload/storage/v1/b/{}/o?uploadType=multipart&ifGenerationMatch=0",
+            self.base, self.bucket
         );
+        let (ctype, body) = gcs_multipart(&self.full(name), data);
         let mut calls = 0u32;
         let created = self.retry("put", || {
             calls += 1;
             match self
                 .auth(self.agent.post(&url))
-                .set("Content-Type", "application/octet-stream")
-                .send_bytes(data)
+                .set("Content-Type", &ctype)
+                .send_bytes(&body)
             {
                 Ok(_) => Ok(true),
                 Err(ureq::Error::Status(412, _)) => Ok(false),
@@ -869,19 +870,30 @@ impl ObjectStore for GcsStore {
     fn list_sized(&self, prefix: &str) -> EsResult<Vec<(String, u64)>> {
         validate_prefix(prefix)?;
         let mut out = Vec::new();
-        let mut token: Option<String> = None;
+        const PAGE: usize = 1000;
+        enum Page {
+            Token(String),
+            /// fake-gcs-server ends a full page without a nextPageToken (the rest of the listing would be
+            /// lost): the next page starts after the last name
+            After(String),
+        }
+        let mut token: Option<Page> = None;
         loop {
             let mut url = format!(
-                "{}/storage/v1/b/{}/o?prefix={}&maxResults=1000",
+                "{}/storage/v1/b/{}/o?prefix={}&maxResults={PAGE}",
                 self.base,
                 self.bucket,
                 enc(&self.full(prefix))
             );
-            if let Some(t) = &token {
-                url.push_str(&format!("&pageToken={}", enc(t)));
+            match &token {
+                Some(Page::Token(t)) => url.push_str(&format!("&pageToken={}", enc(t))),
+                Some(Page::After(last)) => url.push_str(&format!("&startOffset={}", enc(&format!("{last}\0")))),
+                None => {}
             }
             let v: serde_json::Value = self.retry("list", || json_body(self.auth(self.agent.get(&url)).call()?))?;
-            for it in v["items"].as_array().into_iter().flatten() {
+            let items = v["items"].as_array().map_or(&[][..], |a| a.as_slice());
+            let last = items.last().and_then(|it| it["name"].as_str()).map(String::from);
+            for it in items {
                 if let Some(n) = it["name"].as_str() {
                     let n = if self.prefix.is_empty() {
                         n
@@ -896,7 +908,11 @@ impl ObjectStore for GcsStore {
                     out.push((n.to_string(), size));
                 }
             }
-            token = v["nextPageToken"].as_str().map(String::from);
+            token = match (v["nextPageToken"].as_str(), last) {
+                (Some(t), _) => Some(Page::Token(t.to_string())),
+                (None, Some(l)) if self.emulator && items.len() >= PAGE => Some(Page::After(l)),
+                _ => None,
+            };
             if token.is_none() {
                 break;
             }
@@ -918,6 +934,23 @@ impl ObjectStore for GcsStore {
 }
 
 /// Emulator endpoint from the operator's environment (`STORAGE_EMULATOR_HOST`, with or without a scheme).
+/// The body of a GCS multipart upload of `data` as the object `name`, with its content type.
+fn gcs_multipart(name: &str, data: &[u8]) -> (String, Vec<u8>) {
+    // a boundary that the bytes do not contain
+    let mut b = format!("ryntar-{}", crate::util::uuid());
+    while data.windows(b.len()).any(|w| w == b.as_bytes()) {
+        b = format!("ryntar-{}", crate::util::uuid());
+    }
+    let mut body = format!(
+        "--{b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n--{b}\r\nContent-Type: application/octet-stream\r\n\r\n",
+        serde_json::json!({ "name": name })
+    )
+    .into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    (format!("multipart/related; boundary={b}"), body)
+}
+
 fn env_emulator() -> Option<String> {
     std::env::var("STORAGE_EMULATOR_HOST")
         .ok()

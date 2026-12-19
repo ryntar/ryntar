@@ -327,17 +327,25 @@ pub fn fill_inner_hits(srv: &Server, target: &str, out: &mut J, specs: &[InnerSp
             let link = if s.children {
                 json!({"term": {format!("{}#{}", s.field, s.parent): id}})
             } else {
-                // the hit's parent, from its join field
-                let src = srv
-                    .dispatch(
-                        "GET",
-                        &format!("/{index}/_doc/{}", crate::util::url_encode(&id)),
-                        vec![],
-                        &J::Null,
-                    )
-                    .ok()
-                    .map(|d| d["_source"].clone())
-                    .unwrap_or(J::Null);
+                // the hit's parent, from its join field (in the hit, or read with the hit's routing)
+                let src = match h.get("_source").filter(|x| x.get(&s.field).is_some()) {
+                    Some(x) => x.clone(),
+                    None => {
+                        let routing: Vec<(String, String)> = h["_routing"]
+                            .as_str()
+                            .map(|r| vec![("routing".to_string(), r.to_string())])
+                            .unwrap_or_default();
+                        srv.dispatch(
+                            "GET",
+                            &format!("/{index}/_doc/{}", crate::util::url_encode(&id)),
+                            routing,
+                            &J::Null,
+                        )
+                        .ok()
+                        .map(|d| d["_source"].clone())
+                        .unwrap_or(J::Null)
+                    }
+                };
                 match src.get(&s.field).and_then(|j| j.get("parent")) {
                     Some(p) => {
                         json!({"ids": {"values": [p.as_str().map(String::from).unwrap_or_else(|| p.to_string())]}})

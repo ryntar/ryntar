@@ -1094,7 +1094,14 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
             Err(ReadErr::Closed) => return,
             Err(ReadErr::Busy(e)) => {
                 let body = serde_json::to_vec(&e.to_json()).unwrap_or_default();
-                let _ = write_response(&mut r.get_mut().s, "GET", false, None, Response::json(e.status, body), false);
+                let _ = write_response(
+                    &mut r.get_mut().s,
+                    "GET",
+                    false,
+                    None,
+                    Response::json(e.status, body),
+                    false,
+                );
                 return;
             }
             Err(e) => {
@@ -1740,12 +1747,17 @@ pub fn media_error(req: &Request) -> Option<Response> {
         if a.is_some() != c.is_some() {
             return header_error(
                 both,
-                status(format!("{required}. Accept={}, Content-Type={}", raw(&accept), raw(&ctype))),
+                status(format!(
+                    "{required}. Accept={}, Content-Type={}",
+                    raw(&accept),
+                    raw(&ctype)
+                )),
             );
         }
         if !ctype.as_ref().is_some_and(|m| m.readable()) {
             let given = req.header("content-type").unwrap_or("");
-            let body = serde_json::json!({"error": format!("Content-Type header [{given}] is not supported"), "status": 406});
+            let body =
+                serde_json::json!({"error": format!("Content-Type header [{given}] is not supported"), "status": 406});
             let mut r = Response::json(406, crate::util_fmt::to_vec(&body));
             r.content_type = REFUSED_MEDIA;
             return Some(r);
@@ -1823,7 +1835,9 @@ impl Media {
         let mut elements = lower.split(';');
         let first = elements.next().unwrap_or("");
         let tchar = |s: &str| {
-            !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
         };
         let parts: Vec<&str> = first.split('/').collect();
         if !(parts.len() == 2 && tchar(parts[0].trim()) && tchar(parts[1].trim())) {
@@ -1892,11 +1906,17 @@ mod media_tests {
     fn headers_as_elasticsearch_reads_them() {
         let json = ("Content-Type", "application/json");
         assert_eq!(ask(&[json], "{}"), None);
-        assert_eq!(ask(&[("Content-Type", "application/x-ndjson; charset=UTF-8")], "{}"), None);
+        assert_eq!(
+            ask(&[("Content-Type", "application/x-ndjson; charset=UTF-8")], "{}"),
+            None
+        );
         assert_eq!(ask(&[], ""), None);
         let (s, b) = ask(&[("Accept", ""), json], "{}").unwrap();
         assert_eq!(s, 400);
-        assert!(b.contains("headers [Accept]") && b.contains("Header [Accept] cannot be empty."), "{b}");
+        assert!(
+            b.contains("headers [Accept]") && b.contains("Header [Accept] cannot be empty."),
+            "{b}"
+        );
         let (_, b) = ask(&[("Content-Type", "nonsense")], "{}").unwrap();
         assert!(b.contains("invalid media-type [nonsense]"), "{b}");
         let v9 = "application/vnd.elasticsearch+json; compatible-with=9";
@@ -1910,10 +1930,23 @@ mod media_tests {
         let v8 = "application/vnd.elasticsearch+json; compatible-with=8";
         let (_, b) = ask(&[("Accept", v9), ("Content-Type", v8)], "{}").unwrap();
         assert!(b.contains("must match"), "{b}");
-        let (_, b) = ask(&[("Accept", "application/vnd.elasticsearch+json; compatible-with=7")], "").unwrap();
-        assert!(b.contains("but found 7") && b.contains("headers [Content-Type, Accept]"), "{b}");
+        let (_, b) = ask(
+            &[("Accept", "application/vnd.elasticsearch+json; compatible-with=7")],
+            "",
+        )
+        .unwrap();
+        assert!(
+            b.contains("but found 7") && b.contains("headers [Content-Type, Accept]"),
+            "{b}"
+        );
         let (s, b) = ask(&[], "{}").unwrap();
-        assert_eq!((s, b.as_str()), (406, r#"{"error":"Content-Type header [] is not supported","status":406}"#));
+        assert_eq!(
+            (s, b.as_str()),
+            (
+                406,
+                r#"{"error":"Content-Type header [] is not supported","status":406}"#
+            )
+        );
         assert_eq!(ask(&[("Content-Type", "text/plain")], "{}").unwrap().0, 406);
         // a list in Accept is not read
         assert_eq!(ask(&[("Accept", "text/plain, application/json"), json], "{}"), None);

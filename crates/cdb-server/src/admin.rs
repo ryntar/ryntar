@@ -16,9 +16,10 @@ pub fn mark_started() {
     let _ = &*STARTED;
 }
 
-/// What one index holds on this node.
-struct IndexNumbers {
-    docs: u64,
+/// What one index (or one shard copy) holds on this node.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub(crate) struct IndexNumbers {
+    pub(crate) docs: u64,
     deleted: u64,
     bytes: u64,
     segments: u64,
@@ -45,7 +46,7 @@ impl IndexNumbers {
 }
 
 /// What each shard of an index holds on this node.
-fn shard_numbers(i: &Index) -> Vec<IndexNumbers> {
+pub(crate) fn shard_numbers(i: &Index) -> Vec<IndexNumbers> {
     i.shards
         .iter()
         .map(|s| {
@@ -71,7 +72,11 @@ fn numbers(_srv: &Server, i: &Index) -> IndexNumbers {
 
 /// (store bytes, largest primary shard in bytes, most documents of a primary shard) of an index.
 pub(crate) fn rollover_numbers(_srv: &Server, i: &Index) -> (u64, u64, u64) {
-    let shards = shard_numbers(i);
+    rollover_numbers_of(&shard_numbers(i))
+}
+
+/// Total size, largest primary shard size and largest primary shard document count.
+pub(crate) fn rollover_numbers_of(shards: &[IndexNumbers]) -> (u64, u64, u64) {
     let total = shards.iter().map(|s| s.bytes).sum();
     let size = shards.iter().map(|s| s.bytes).max().unwrap_or(0);
     let docs = shards.iter().map(|s| s.docs).max().unwrap_or(0);
@@ -258,6 +263,18 @@ fn node_indices_stats(n: &IndexNumbers, shards: u64) -> J {
 /// `GET /_stats`, `/_stats/{metric}`, `/{index}/_stats`, `/{index}/_stats/{metric}`; `level` is `cluster`,
 /// `indices` (the default) or `shards`.
 pub fn stats(srv: &Server, req: &Request, expr: Option<&str>, metric: Option<&str>) -> EsResult<Response> {
+    stats_with(srv, req, expr, metric, &|i| Ok(shard_numbers(i)))
+}
+
+/// `_stats` with the numbers of every shard of an index taken from `numbers` (in cluster mode, from the
+/// nodes that hold the primaries).
+pub(crate) fn stats_with(
+    srv: &Server,
+    req: &Request,
+    expr: Option<&str>,
+    metric: Option<&str>,
+    numbers: &dyn Fn(&Index) -> EsResult<Vec<IndexNumbers>>,
+) -> EsResult<Response> {
     let level = req.param("level").unwrap_or("indices");
     if !["cluster", "indices", "shards"].contains(&level) {
         return Err(EsError::illegal(format!(
@@ -308,7 +325,7 @@ pub fn stats(srv: &Server, req: &Request, expr: Option<&str>, metric: Option<&st
     let mut indices = Map::new();
     let mut shard_total = 0u64;
     for i in &list {
-        let per_shard = shard_numbers(i);
+        let per_shard = numbers(i)?;
         let mut n = IndexNumbers::ZERO;
         per_shard.iter().for_each(|s| n.add(s));
         let shards = i.shard_count() as u64;

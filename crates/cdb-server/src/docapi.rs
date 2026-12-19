@@ -269,9 +269,7 @@ pub fn validate(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Re
     };
     let query = match body.get("query") {
         None => json!({"match_all": {}}),
-        Some(q) if !q.is_object() => {
-            return unread(EsError::parsing("query malformed, must start with start_object"))
-        }
+        Some(q) if !q.is_object() => return unread(EsError::parsing("query malformed, must start with start_object")),
         Some(q) => q.clone(),
     };
     let parsed = match crate::query::parse(&query) {

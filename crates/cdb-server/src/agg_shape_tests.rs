@@ -963,3 +963,116 @@ fn places_of_aggregation_errors() {
         );
     }
 }
+
+/// How the results of several shards add up: compensated sums of the shards' plain doubles for `sum`, `rate`,
+/// `weighted_avg`, and for a `geo_centroid` plain sums of every shard's centroid times its count.
+#[test]
+fn sums_over_shards_as_elasticsearch_adds_them() {
+    let docs: Vec<J> = (0..900u32)
+        .map(|i| {
+            let x = i.wrapping_mul(2_654_435_761);
+            let (v, w) = (f64::from(x % 100_003) / 100.0, f64::from(x / 7 % 97) / 10.0);
+            json!({"v": v, "w": w, "vw": v * w, "k": format!("k{}", x % 5),
+                "g": {"lat": f64::from(x % 17_001) / 100.0 - 85.0, "lon": f64::from(x / 3 % 35_001) / 100.0 - 175.0},
+                "d": format!("2024-{:02}-11T00:00:00Z", x / 11 % 12 + 1)})
+        })
+        .collect();
+    let double = json!({"type": "double"});
+    let props = json!({"v": double, "w": double, "vw": double, "k": {"type": "keyword"}, "g": {"type": "geo_point"},
+        "d": {"type": "date"}});
+    let s = index("ix", 4, props, &docs);
+    let metrics = json!({
+        "wa": {"weighted_avg": {"value": {"field": "v"}, "weight": {"field": "w"}}},
+        "vw": {"sum": {"field": "vw"}}, "sw": {"sum": {"field": "w"}}, "sv": {"sum": {"field": "v"}},
+        "g": {"geo_centroid": {"field": "g"}}});
+    let mut monthly = metrics.clone();
+    monthly["r"] = json!({"rate": {"field": "v", "unit": "month"}});
+    let mut aggs = metrics.clone();
+    aggs["k"] = json!({"terms": {"field": "k", "order": {"_key": "asc"}}, "aggs": metrics});
+    aggs["m"] = json!({"date_histogram": {"field": "d", "calendar_interval": "month"}, "aggs": monthly});
+    let body = json!({"size": 0, "aggs": aggs});
+    let all = ok(&s, "ix", body.clone());
+    let f = |x: &J| x.as_f64().unwrap();
+    let weighted = |b: &J| assert_eq!(f(&b["wa"]["value"]), f(&b["vw"]["value"]) / f(&b["sw"]["value"]), "{b}");
+    weighted(&all);
+    for b in all["k"]["buckets"].as_array().unwrap() {
+        weighted(b);
+    }
+    for b in all["m"]["buckets"].as_array().unwrap() {
+        weighted(b);
+        assert_eq!(b["r"]["value"], b["sv"]["value"], "{b}");
+    }
+    let (mut sum, mut lat, mut n) = (crate::aggs::Kahan::default(), 0.0, 0.0);
+    for shard in 0..4 {
+        let path = format!("/ix/_search?preference=_shards:{shard}");
+        let (st, r) = http(&s, "POST", &path, body.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        let a = &r["aggregations"];
+        sum.add(f(&a["sv"]["value"]));
+        lat += f(&a["g"]["count"]) * f(&a["g"]["location"]["lat"]);
+        n += f(&a["g"]["count"]);
+    }
+    assert_eq!(n, 900.0);
+    assert_eq!(f(&all["sv"]["value"]), sum.value);
+    assert_eq!(f(&all["g"]["location"]["lat"]), lat / n);
+}
+
+#[test]
+fn date_stats_print_null_for_a_sum_past_the_range_of_a_long() {
+    // ten million dates of 2013 sum to about 1.4e19, more than a long holds: ES prints that sum as null
+    let docs: Vec<J> = (0..1200).map(|_| json!({"d": 8_000_000_000_000_000i64})).collect();
+    let s = index("dsum", 1, json!({"d": {"type": "date"}}), &docs);
+    let r = ok(&s, "dsum", json!({"size": 0, "aggs": {"s": {"stats": {"field": "d"}}}}));
+    assert_eq!(r["s"]["sum_as_string"], J::Null, "{r}");
+    assert!(r["s"]["min_as_string"].is_string(), "{r}");
+    let r = ok(
+        &s,
+        "dsum",
+        json!({"size": 0, "query": {"range": {"d": {"lt": 10}}}, "aggs": {"s": {"stats": {"field": "d"}}}}),
+    );
+    assert_eq!(r["s"]["count"], json!(0));
+}
+
+#[test]
+fn composite_over_more_keys_than_a_shard_holds_keeps_its_page() {
+    // more distinct keys than a shard state is cut at (65536): the shard keeps only what can be on the page,
+    // as Elasticsearch's queue does, and the page is the same as without a cut
+    let n: i64 = 70_000;
+    let value = |i: i64| (i * 7_919) % 69_000;
+    let docs: Vec<J> = (0..n).map(|i| json!({"n": value(i), "v": 1})).collect();
+    let s = index("cmany", 1, json!({"n": {"type": "long"}, "v": {"type": "long"}}), &docs);
+    let mut counts: std::collections::BTreeMap<i64, u64> = Default::default();
+    for i in 0..n {
+        *counts.entry(value(i)).or_default() += 1;
+    }
+    for (order, after) in [("asc", None), ("desc", None), ("asc", Some(500))] {
+        let mut comp = json!({"size": 10, "sources": [{"n": {"terms": {"field": "n", "order": order}}}]});
+        if let Some(a) = after {
+            comp["after"] = json!({"n": a});
+        }
+        let r = ok(
+            &s,
+            "cmany",
+            json!({"size": 0, "aggs": {"c": {"composite": comp, "aggs": {"s": {"sum": {"field": "v"}}}}}}),
+        );
+        let got: Vec<(i64, u64, f64)> = r["c"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["key"]["n"].as_i64().unwrap(),
+                    b["doc_count"].as_u64().unwrap(),
+                    b["s"]["value"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        let keys: Vec<(&i64, &u64)> = match (order, after) {
+            ("desc", _) => counts.iter().rev().take(10).collect(),
+            (_, Some(a)) => counts.range(a + 1..).take(10).collect(),
+            _ => counts.iter().take(10).collect(),
+        };
+        let want: Vec<(i64, u64, f64)> = keys.into_iter().map(|(k, c)| (*k, *c, *c as f64)).collect();
+        assert_eq!(got, want, "{order} {after:?}");
+    }
+}

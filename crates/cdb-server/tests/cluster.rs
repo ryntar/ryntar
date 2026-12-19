@@ -207,10 +207,18 @@ fn a_filtered_alias_hides_its_documents_on_every_node() {
         }
         // an id that looks like one of the cluster is judged as such; one Elasticsearch could not read is refused
         // as it refuses it
-        let (_, r) = c.try_call(n, "POST", "/_search/scroll", r#"{"scroll_id":"cdbS00"}"#).unwrap();
+        let (_, r) = c
+            .try_call(n, "POST", "/_search/scroll", r#"{"scroll_id":"cdbS00"}"#)
+            .unwrap();
         assert_ne!(r["error"]["reason"], json!("Cannot parse scroll id"), "{r}");
-        let (status, r) = c.try_call(n, "POST", "/_search/scroll", r#"{"scroll_id":"abc"}"#).unwrap();
-        assert_eq!((status, &r["error"]["reason"]), (400, &json!("Cannot parse scroll id")), "{r}");
+        let (status, r) = c
+            .try_call(n, "POST", "/_search/scroll", r#"{"scroll_id":"abc"}"#)
+            .unwrap();
+        assert_eq!(
+            (status, &r["error"]["reason"]),
+            (400, &json!("Cannot parse scroll id")),
+            "{r}"
+        );
         let pit = c.call(n, "POST", &format!("/{a}/_pit?keep_alive=1m"), "")["id"].clone();
         for more in [json!({}), json!({"query": {"match_all": {}}})] {
             let mut b = more.clone();
@@ -285,4 +293,319 @@ fn changes_by_query_stay_inside_a_filtered_alias() {
         let want: Vec<_> = (1..=12).map(|i| (i, if i % 2 == 1 { 7 } else { 0 })).collect();
         assert_eq!(c.docs(&name), want, "{path}");
     }
+}
+
+/// Searches that read more than the matching documents: percolation, suggestions, statistics of the index.
+#[test]
+fn percolate_suggest_and_stats_cover_every_shard() {
+    let c = Cluster::start("misc");
+    let m = r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"mappings":{"properties":{"q":{"type":"percolator"},"t":{"type":"text"},"k":{"type":"keyword"}}}}"#;
+    c.call(0, "PUT", "/p", m);
+    let mut docs = String::new();
+    for i in 1..=12 {
+        docs += &format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n");
+        docs += &json!({"q": {"match": {"t": format!("w{i}")}}, "t": format!("w{i} apple"), "k": format!("k{i}")})
+            .to_string();
+        docs += "\n";
+    }
+    let r = c.call(1, "POST", "/p/_bulk?refresh=true", &docs);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    for n in 0..3 {
+        let r = c.call(
+            n,
+            "POST",
+            "/p/_search",
+            r#"{"query":{"percolate":{"field":"q","document":{"t":"w3 w7 w11"}}}}"#,
+        );
+        assert_eq!(ids(&r), [3, 7, 11], "{r}");
+        let r = c.call(
+            n,
+            "POST",
+            "/p/_search",
+            r#"{"size":0,"suggest":{"s":{"text":"appel","term":{"field":"t"}}}}"#,
+        );
+        let opts = &r["suggest"]["s"][0]["options"];
+        assert_eq!(opts[0]["text"], json!("apple"), "{r}");
+        assert_eq!(opts[0]["freq"], json!(12), "{r}");
+        let r = c.call(n, "GET", "/p/_stats/docs", "");
+        assert_eq!(r["_all"]["primaries"]["docs"]["count"], json!(12), "{r}");
+        assert_eq!(r["indices"]["p"]["primaries"]["docs"]["count"], json!(12), "{r}");
+        assert_eq!(r["_shards"]["total"], json!(6), "{r}");
+    }
+}
+
+/// The block API changes the setting on every node: a write through any node is refused, and allowed again.
+#[test]
+fn an_index_block_holds_on_every_node() {
+    let c = Cluster::start("block");
+    c.filtered("b");
+    let r = c.call(0, "PUT", "/b/_block/write", "");
+    assert_eq!(r["indices"], json!([{"name": "b", "blocked": true}]), "{r}");
+    for n in 0..3 {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (status, r) = c.try_call(n, "PUT", "/b/_doc/99", r#"{"k":"z"}"#).expect("an answer");
+            if status == 403 {
+                assert_eq!(r["error"]["type"], json!("cluster_block_exception"), "{r}");
+                break;
+            }
+            assert!(Instant::now() < end, "node {n} still writes: {status} {r}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let r = c.call(1, "DELETE", "/b/_block/write", "");
+    assert_eq!(r["indices"], json!([{"name": "b", "unblocked": true}]), "{r}");
+    let end = Instant::now() + Duration::from_secs(20);
+    while c.try_call(2, "PUT", "/b/_doc/99", r#"{"k":"z"}"#).map(|r| r.0) != Some(201) {
+        assert!(Instant::now() < end, "the block stayed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Rollover of an alias: the conditions see the documents of every node, the new index takes the alias.
+#[test]
+fn an_alias_rolls_over_on_the_numbers_of_all_nodes() {
+    let c = Cluster::start("rollover");
+    c.call(
+        0,
+        "PUT",
+        "/logs-000001",
+        r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"aliases":{"logs":{"is_write_index":true}}}"#,
+    );
+    let docs: String = (1..=12)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    c.call(1, "POST", "/logs/_bulk?refresh=true", &docs);
+    let r = c.call(2, "POST", "/logs/_rollover", r#"{"conditions":{"max_docs":13}}"#);
+    assert_eq!(
+        (&r["rolled_over"], &r["conditions"]["[max_docs: 13]"]),
+        (&json!(false), &json!(false)),
+        "{r}"
+    );
+    let r = c.call(2, "POST", "/logs/_rollover", r#"{"conditions":{"max_docs":12}}"#);
+    assert_eq!(
+        (&r["rolled_over"], &r["new_index"]),
+        (&json!(true), &json!("logs-000002")),
+        "{r}"
+    );
+    for n in 0..3 {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let r = c.call(n, "PUT", "/logs/_doc/x", r#"{"n":0}"#);
+            if r["_index"] == json!("logs-000002") {
+                break;
+            }
+            assert!(Instant::now() < end, "node {n} writes to {r}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// A data stream made by the first write, written and read through every node, rolled over and deleted.
+#[test]
+fn a_data_stream_works_through_every_node() {
+    let c = Cluster::start("stream");
+    c.call(
+        0,
+        "PUT",
+        "/_index_template/t",
+        r#"{"index_patterns":["logs-*"],"data_stream":{},"template":{"settings":{"number_of_shards":3,"number_of_replicas":0}}}"#,
+    );
+    let (status, r) = c
+        .try_call(1, "PUT", "/logs-a/_doc/1", r#"{"@timestamp":"2026-01-01"}"#)
+        .expect("an answer");
+    assert_eq!(status, 400, "{r}");
+    let mut docs = String::new();
+    for i in 1..=9 {
+        docs += &format!("{{\"create\":{{}}}}\n{{\"@timestamp\":\"2026-01-0{i}\",\"n\":{i}}}\n");
+    }
+    let r = c.call(1, "POST", "/logs-a/_bulk?refresh=true", &docs);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    let (status, _) = c
+        .try_call(2, "POST", "/logs-a/_doc?refresh=true", r#"{"n":0}"#)
+        .expect("an answer");
+    assert_eq!(status, 400);
+    for n in 0..3 {
+        assert_eq!(c.call(n, "POST", "/logs-a/_count", "")["count"], json!(9));
+        let d = c.call(n, "GET", "/_data_stream/logs-a", "");
+        assert_eq!(d["data_streams"][0]["generation"], json!(1), "{d}");
+    }
+    let r = c.call(0, "POST", "/logs-a/_rollover", r#"{"conditions":{"max_docs":9}}"#);
+    assert_eq!(r["rolled_over"], json!(true), "{r}");
+    let r = c.call(
+        2,
+        "POST",
+        "/logs-a/_doc?refresh=true&op_type=create",
+        r#"{"@timestamp":"2026-02-01"}"#,
+    );
+    assert!(r["_index"].as_str().is_some_and(|i| i.ends_with("-000002")), "{r}");
+    for n in 0..3 {
+        assert_eq!(c.call(n, "POST", "/logs-a/_count", "")["count"], json!(10));
+    }
+    c.call(1, "DELETE", "/_data_stream/logs-a", "");
+    for n in 0..3 {
+        let end = Instant::now() + Duration::from_secs(20);
+        while c.try_call(n, "POST", "/logs-a/_count", "").map(|r| r.0) != Some(404) {
+            assert!(Instant::now() < end, "node {n} still sees the stream");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// A lifecycle policy runs once for the cluster: the index rolls over on the documents of every node.
+#[test]
+fn a_lifecycle_policy_rolls_over_in_a_cluster() {
+    let c = Cluster::start("ilm");
+    c.call(
+        0,
+        "PUT",
+        "/_cluster/settings",
+        r#"{"persistent":{"indices.lifecycle.poll_interval":"1s"}}"#,
+    );
+    c.call(
+        1,
+        "PUT",
+        "/_ilm/policy/p",
+        r#"{"policy":{"phases":{"hot":{"actions":{"rollover":{"max_docs":6}}}}}}"#,
+    );
+    c.call(
+        2,
+        "PUT",
+        "/ilm-000001",
+        r#"{"settings":{"number_of_shards":3,"number_of_replicas":0,"index.lifecycle.name":"p","index.lifecycle.rollover_alias":"ilm"},"aliases":{"ilm":{"is_write_index":true}}}"#,
+    );
+    let docs: String = (1..=6)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    c.call(0, "POST", "/ilm/_bulk?refresh=true", &docs);
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let r = c.call(1, "GET", "/ilm-000001/_ilm/explain", "");
+        let e = &r["indices"]["ilm-000001"];
+        if e["action"] == json!("complete") && e["phase"] == json!("hot") {
+            break;
+        }
+        if Instant::now() > end {
+            for i in 0..3 {
+                let l = std::fs::read_to_string(c.dir.join(format!("n{i}.log"))).unwrap_or_default();
+                eprintln!("== n{i}\n{}", l.lines().rev().take(8).collect::<Vec<_>>().join("\n"));
+            }
+            panic!("no rollover: {r}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    for n in 0..3 {
+        let r = c.call(n, "PUT", "/ilm/_doc/x", r#"{"n":0}"#);
+        assert_eq!(r["_index"], json!("ilm-000002"), "{r}");
+        let s = c.call(n, "GET", "/ilm-000001/_settings", "");
+        assert_eq!(
+            s["ilm-000001"]["settings"]["index"]["lifecycle"]["indexing_complete"],
+            json!("true"),
+            "{s}"
+        );
+    }
+}
+
+/// Parents and children found through each other, with their inner hits, asked of every node.
+#[test]
+fn join_queries_give_inner_hits_on_every_node() {
+    let c = Cluster::start("join");
+    c.call(
+        0,
+        "PUT",
+        "/j",
+        r#"{"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"rel":{"type":"join","relations":{"q":"a"}},"t":{"type":"keyword"}}}}"#,
+    );
+    let mut docs = String::new();
+    for p in 1..=3 {
+        docs += &format!("{{\"index\":{{\"_id\":\"q{p}\"}}}}\n{{\"rel\":\"q\",\"t\":\"q{p}\"}}\n");
+        for a in 1..=p {
+            docs += &format!(
+                "{{\"index\":{{\"_id\":\"a{p}{a}\",\"routing\":\"q{p}\"}}}}\n{{\"rel\":{{\"name\":\"a\",\"parent\":\"q{p}\"}},\"t\":\"x\"}}\n"
+            );
+        }
+    }
+    let r = c.call(1, "POST", "/j/_bulk?refresh=true", &docs);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    for n in 0..3 {
+        let r = c.call(
+            n,
+            "POST",
+            "/j/_search",
+            r#"{"query":{"has_child":{"type":"a","query":{"term":{"t":"x"}},"inner_hits":{}}},"sort":["_doc"]}"#,
+        );
+        let mut got: Vec<(String, u64)> = hits(&r)
+            .map(|h| {
+                (
+                    h["_id"].as_str().unwrap_or_default().to_string(),
+                    h["inner_hits"]["a"]["hits"]["total"]["value"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        got.sort();
+        assert_eq!(got, [("q1".into(), 1), ("q2".into(), 2), ("q3".into(), 3)], "{r}");
+        let r = c.call(
+            n,
+            "POST",
+            "/j/_search",
+            r#"{"query":{"has_parent":{"parent_type":"q","query":{"term":{"t":"q2"}},"inner_hits":{}}}}"#,
+        );
+        assert_eq!(r["hits"]["total"]["value"], json!(2), "{r}");
+        for h in hits(&r) {
+            assert_eq!(h["inner_hits"]["q"]["hits"]["hits"][0]["_id"], json!("q2"), "{r}");
+        }
+    }
+}
+
+/// Search contexts pinned on each node, from /_prometheus/metrics.
+fn search_contexts(c: &Cluster, node: usize) -> u64 {
+    let body = ureq::get(&format!("http://127.0.0.1:{}/_prometheus/metrics", c.ports[node]))
+        .call()
+        .ok()
+        .and_then(|r| r.into_string().ok())
+        .unwrap_or_default();
+    body.lines()
+        .find(|l| l.contains("node_search_contexts") && !l.starts_with('#'))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0) as u64
+}
+
+#[test]
+fn finished_searches_release_their_contexts_on_every_node() {
+    let c = Cluster::start("ctx");
+    c.filtered("cx");
+    for n in 0..3 {
+        for body in [
+            r#"{"query":{"term":{"k":"x"}}}"#,
+            r#"{"size":0,"aggs":{"k":{"terms":{"field":"k"}}}}"#,
+            r#"{"size":1,"sort":["_doc"]}"#,
+        ] {
+            for _ in 0..20 {
+                c.call(n, "POST", "/cx/_search", body);
+            }
+        }
+    }
+    // the remote releases are sent off the request path
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left: Vec<u64> = (0..3).map(|n| search_contexts(&c, n)).collect();
+        if left.iter().all(|&x| x == 0) {
+            break;
+        }
+        assert!(Instant::now() < end, "search contexts left pinned: {left:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // a scroll keeps its own contexts
+    let r = c.call(0, "POST", "/cx/_search?scroll=1m&size=2", "{}");
+    assert!(r["_scroll_id"].is_string(), "{r}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!((0..3).map(|n| search_contexts(&c, n)).sum::<u64>() > 0);
+    let r = c.call(
+        0,
+        "POST",
+        "/_search/scroll",
+        &json!({"scroll":"1m","scroll_id":r["_scroll_id"]}).to_string(),
+    );
+    assert_eq!(r["hits"]["hits"].as_array().map(|a| a.len()), Some(2), "{r}");
 }

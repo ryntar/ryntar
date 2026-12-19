@@ -567,6 +567,9 @@ impl ColLeaf {
 
     fn verify_set(&self, s: &RoaringBitmap) -> EsResult<RoaringBitmap> {
         let mut v = self.verifier().expect("column leaves verify");
+        if let Some(m) = v.matches_of(s)? {
+            return Ok(m);
+        }
         let mut out = RoaringBitmap::new();
         for r in s.iter().take_while(|&r| r < self.rows) {
             if v.matches(r)? {
@@ -658,6 +661,80 @@ impl Verifier for ColVerifier<'_> {
             None => false,
         })
     }
+
+    /// Block by block: a block whose values all lie inside or all outside the intervals is answered from its
+    /// metadata, of the others the values of the rows are gathered.
+    fn matches_of(&mut self, acc: &RoaringBitmap) -> EsResult<Option<RoaringBitmap>> {
+        if self.mv.is_some() {
+            return Ok(None);
+        }
+        let (col, ivs, ty) = (self.cur.col(), self.ivs, self.ty);
+        let (mut vi, mut vf, mut vc, mut valid) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let out = by_block(acc, col, |b, base, rows, out| {
+            let m = col.block_meta(b);
+            if m.null_count as usize >= col.rows_in_block(b) {
+                return Ok(());
+            }
+            let Some((lo, hi)) = block_keys(ty, m) else {
+                return Ok(());
+            };
+            if !overlaps(ivs, lo, hi) {
+                return Ok(());
+            }
+            if m.null_count == 0 && !m.has_nan && contains(ivs, lo, hi) {
+                out.extend(rows.iter().map(|i| base + i));
+                return Ok(());
+            }
+            match ty {
+                ColType::I64 => {
+                    col.gather_i64(b, rows, &mut vi, &mut valid)?;
+                    pick(rows, base, &valid, out, |i| in_ivs(ivs, vi[i]));
+                }
+                ColType::F64 => {
+                    col.gather_f64(b, rows, &mut vf, &mut valid)?;
+                    pick(rows, base, &valid, out, |i| in_ivs(ivs, fkey(vf[i])));
+                }
+                ColType::Keyword => {
+                    col.gather_codes(b, rows, &mut vc, &mut valid)?;
+                    pick(rows, base, &valid, out, |i| in_ivs(ivs, vc[i] as i64));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(Some(out))
+    }
+}
+
+/// `f(block, its first row, the rows of `acc` in it as offsets, the rows found)` for every block of `col` with rows
+/// of `acc` (rows past the column's are left out): the rows `f` adds, which must ascend.
+pub(super) fn by_block(
+    acc: &RoaringBitmap,
+    col: &Col,
+    mut f: impl FnMut(usize, u32, &[u32], &mut Vec<u32>) -> EsResult<()>,
+) -> EsResult<RoaringBitmap> {
+    let (br, end) = (col.block_rows() as u32, col.rows());
+    let (mut rows, mut out): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+    let mut it = acc.iter().take_while(|r| *r < end).peekable();
+    while let Some(&first) = it.peek() {
+        let b = first / br;
+        let base = b * br;
+        rows.clear();
+        while let Some(r) = it.next_if(|r| r - base < br) {
+            rows.push(r - base);
+        }
+        f(b as usize, base, &rows, &mut out)?;
+    }
+    RoaringBitmap::from_sorted_iter(out).map_err(|e| EsError::new(500, "exception", e.to_string()))
+}
+
+/// The rows among `rows` that are valid and pass `test`.
+#[inline]
+fn pick(rows: &[u32], base: u32, valid: &[u64], out: &mut Vec<u32>, test: impl Fn(usize) -> bool) {
+    out.extend(
+        rows.iter()
+            .filter(|&&i| valid[i as usize >> 6] >> (i & 63) & 1 == 1 && test(i as usize))
+            .map(|i| base + i),
+    );
 }
 
 impl Clause for ColLeaf {

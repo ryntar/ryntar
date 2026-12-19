@@ -665,6 +665,199 @@ impl EncodedBlock {
         }
     }
 
+    /// The rows of `rows` (ascending, below the row count) that have a value, as `f(row, index in the value
+    /// vector)`; the bits of `rows` in `valid` are set or cleared, the other bits are left as they are.
+    #[inline]
+    fn select(&self, rows: &[u32], valid: &mut [u64], mut f: impl FnMut(usize, usize)) {
+        let set = |valid: &mut [u64], r: u32| valid[r as usize >> 6] |= 1u64 << (r & 63);
+        let clear = |valid: &mut [u64], r: u32| valid[r as usize >> 6] &= !(1u64 << (r & 63));
+        match &self.presence {
+            Presence::All => {
+                for &r in rows {
+                    set(valid, r);
+                    f(r as usize, r as usize);
+                }
+            }
+            Presence::None => rows.iter().for_each(|&r| clear(valid, r)),
+            Presence::Bitmap(bm) => {
+                let words = bm.words();
+                for &r in rows {
+                    if words[r as usize >> 6] >> (r & 63) & 1 == 1 {
+                        set(valid, r);
+                        f(r as usize, r as usize);
+                    } else {
+                        clear(valid, r);
+                    }
+                }
+            }
+            Presence::Compact { bm, ranks } => {
+                let words = bm.words();
+                for &r in rows {
+                    let (w, bit) = (words[r as usize >> 6], 1u64 << (r & 63));
+                    if w & bit != 0 {
+                        set(valid, r);
+                        f(
+                            r as usize,
+                            ranks[r as usize >> 6] as usize + (w & (bit - 1)).count_ones() as usize,
+                        );
+                    } else {
+                        clear(valid, r);
+                    }
+                }
+            }
+            Presence::Sparse(pos) => {
+                let mut k = 0usize;
+                for &r in rows {
+                    while k < pos.len() && pos[k] < r {
+                        k += 1;
+                    }
+                    if pos.get(k) == Some(&r) {
+                        set(valid, r);
+                        f(r as usize, k);
+                    } else {
+                        clear(valid, r);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The values of an integer access structure (see [`Self::fast_i`]) for the rows `rows`, put through `f` into
+    /// the slots of their rows. `false`: the structure has no random access (nothing was written).
+    #[inline]
+    fn gather_fast<T>(
+        &self,
+        fast: &Fast,
+        rows: &[u32],
+        out: &mut [T],
+        valid: &mut [u64],
+        f: impl Fn(i64) -> T + Copy,
+    ) -> bool {
+        match fast {
+            Fast::ConstI(v) => self.select(rows, valid, |r, _| out[r] = f(*v)),
+            Fast::ForI { min, width, off } => {
+                let (data, width, min) = (&self.raw[*off..], *width, *min);
+                self.select(rows, valid, |r, i| {
+                    out[r] = f((bitpack::get(data, width, i) as i64).wrapping_add(min))
+                });
+            }
+            Fast::RleI { ends, values } => {
+                // the value indexes ascend with the rows: the run is looked for from the last one on
+                let mut k = 0usize;
+                self.select(rows, valid, |r, i| {
+                    if ends[k] as usize <= i {
+                        k += ends[k..].partition_point(|e| *e as usize <= i);
+                    }
+                    out[r] = f(values[k]);
+                });
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn check_rows(&self, rows: &[u32], out: usize, valid: usize) -> Result<()> {
+        debug_assert!(rows.windows(2).all(|w| w[0] < w[1]));
+        let top = rows.last().map_or(0, |r| *r as usize + 1);
+        if top > self.rows || out < self.rows || valid < self.rows.div_ceil(64) {
+            return Err(Error::InvalidArgument(format!(
+                "gather of row {top} of {} into {out} slots",
+                self.rows
+            )));
+        }
+        Ok(())
+    }
+
+    /// The values of the rows `rows` (ascending) of an integer block, each put through `f` into the slot of its
+    /// row: `out[r]` and bit `r` of `valid` are what a decode of the whole block and [`Self::validity_into`] give
+    /// for a row `r` of `rows`; slots of other rows and of nulls are left as they are. `out` holds a slot, and
+    /// `valid` a bit, for every row of the block. Costs the selected rows, not the block (delta blocks are
+    /// unpacked once, see [`Self::get_i64`]).
+    pub fn gather_int<T>(
+        &self,
+        rows: &[u32],
+        out: &mut [T],
+        valid: &mut [u64],
+        f: impl Fn(i64) -> T + Copy,
+    ) -> Result<()> {
+        if self.kind != Kind::I64 {
+            return Err(Error::InvalidArgument("gather_int on a double block".into()));
+        }
+        self.check_rows(rows, out.len(), valid.len())?;
+        if matches!(self.presence, Presence::None) {
+            self.select(rows, valid, |_, _| {});
+        } else if !self.gather_fast(&self.fast, rows, out, valid, f) {
+            if let Decoded::I(v) = self.decoded()? {
+                self.select(rows, valid, |r, i| out[r] = f(v[i]));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::gather_int`] of a double block, or of an integer block converted to doubles.
+    pub fn gather_f64(&self, rows: &[u32], out: &mut [f64], valid: &mut [u64]) -> Result<()> {
+        if self.kind == Kind::I64 {
+            return self.gather_int(rows, out, valid, |v| v as f64);
+        }
+        self.check_rows(rows, out.len(), valid.len())?;
+        if matches!(self.presence, Presence::None) {
+            self.select(rows, valid, |_, _| {});
+            return Ok(());
+        }
+        let done = match &self.fast {
+            Fast::Alp {
+                pow,
+                inner,
+                exc_pos,
+                exc_bits,
+            } => {
+                let pow = *pow;
+                let done = self.gather_fast(inner, rows, out, valid, |v| v as f64 / pow);
+                if done && !exc_pos.is_empty() {
+                    // the exceptions among the rows: both lists ascend
+                    let mut k = 0usize;
+                    self.select(rows, valid, |r, i| {
+                        while k < exc_pos.len() && (exc_pos[k] as usize) < i {
+                            k += 1;
+                        }
+                        if exc_pos.get(k).is_some_and(|p| *p as usize == i) {
+                            out[r] = f64::from_bits(exc_bits[k]);
+                        }
+                    });
+                }
+                done
+            }
+            Fast::RawF(off) => {
+                let data = &self.raw[*off..*off + self.nvals * 8];
+                self.select(rows, valid, |r, i| {
+                    let mut t = [0u8; 8];
+                    t.copy_from_slice(&data[i * 8..i * 8 + 8]);
+                    out[r] = f64::from_bits(u64::from_le_bytes(t));
+                });
+                true
+            }
+            Fast::BssF(off) => {
+                let (n, data) = (self.nvals, &self.raw[*off..*off + self.nvals * 8]);
+                self.select(rows, valid, |r, i| {
+                    let mut t = [0u8; 8];
+                    for (k, x) in t.iter_mut().enumerate() {
+                        *x = data[k * n + i];
+                    }
+                    out[r] = f64::from_bits(u64::from_le_bytes(t));
+                });
+                true
+            }
+            Fast::BitsI(inner) => self.gather_fast(inner, rows, out, valid, |v| f64::from_bits(v as u64)),
+            _ => false,
+        };
+        if !done {
+            if let Decoded::F(v) = self.decoded()? {
+                self.select(rows, valid, |r, i| out[r] = v[i]);
+            }
+        }
+        Ok(())
+    }
+
     /// Spread the `nvals` decoded values in `out` over the block's rows (null slots zero), in place.
     fn scatter<T: Copy + Default>(&self, out: &mut Vec<T>) {
         match &self.presence {
@@ -1091,6 +1284,45 @@ mod access_tests {
             assert!(blk.decode_i64(&mut Vec::new()).is_err() && blk.decode_u32(&mut Vec::new()).is_err());
         }
         assert!(blk.get_f64(rows).unwrap().is_none() && !blk.is_valid(rows));
+        // gathers of some rows: the slots and bits of those rows as the decodes have them, the others untouched
+        let words = words_of(blk.validity(), rows);
+        for step in [1usize, 2, 7, 97, 5000] {
+            for first in [0, step / 2, rows - 1] {
+                let sel: Vec<u32> = (first..rows).step_by(step).map(|r| r as u32).collect();
+                for init in [0u64, !0] {
+                    let mut v = vec![init; rows.div_ceil(64)];
+                    let mut f = vec![f64::from_bits(7); rows];
+                    blk.gather_f64(&sel, &mut f, &mut v).unwrap();
+                    let mut picked = vec![false; rows];
+                    for &r in &sel {
+                        let r = r as usize;
+                        picked[r] = true;
+                        assert_eq!(
+                            v[r >> 6] >> (r & 63) & 1,
+                            words[r >> 6] >> (r & 63) & 1,
+                            "{what} bit {r}"
+                        );
+                        let want = if valid[r] { a[r].to_bits() } else { 7 };
+                        assert_eq!(f[r].to_bits(), want, "{what} gather_f64 {r} step {step}");
+                    }
+                    for r in (0..rows).filter(|r| !picked[*r]) {
+                        assert_eq!((v[r >> 6] >> (r & 63) & 1, f[r].to_bits()), (init & 1, 7), "{what} {r}");
+                    }
+                    let mut i = vec![7i64; rows];
+                    if kind == Kind::I64 {
+                        blk.gather_int(&sel, &mut i, &mut v, |x| x).unwrap();
+                        for &r in &sel {
+                            assert_eq!(i[r as usize], pts_i[r as usize].unwrap_or(7), "{what} gather_int {r}");
+                        }
+                    } else {
+                        assert!(blk.gather_int(&sel, &mut i, &mut v, |x| x).is_err());
+                    }
+                }
+            }
+        }
+        assert!(blk
+            .gather_f64(&[rows as u32], &mut vec![0.0; rows], &mut vec![0; rows.div_ceil(64)])
+            .is_err());
         format!("{}/{}", blk.presence_name(), blk.fast.name())
     }
 

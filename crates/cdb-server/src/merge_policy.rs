@@ -25,6 +25,10 @@ pub const MAX_DELETED_FRACTION: f64 = 0.2;
 /// The share of deleted rows that makes a segment worth rewriting on its own.
 const REWRITE_DELETED_FRACTION: f64 = 0.1;
 
+/// Sources of one forced merge at most (Lucene's `maxMergeAtOnceExplicit`): each source keeps its column files
+/// open while the merge runs, so a shard of thousands of segments is merged in rounds, not all at once.
+pub const FORCED_SOURCES_MAX: usize = 30;
+
 /// Background merging is on unless `RYNTAR_BACKGROUND_MERGE=false` (for measurements and for diagnosing).
 pub fn enabled() -> bool {
     std::env::var("RYNTAR_BACKGROUND_MERGE").map_or(true, |v| v != "false")
@@ -201,7 +205,7 @@ pub fn pick_forced(segs: &[SegSize], max: usize, max_rows: u64, clean: bool) -> 
         let mut picked: Vec<usize> = Vec::new();
         for i in order {
             total += segs[i].live;
-            if total > max_rows {
+            if total > max_rows || picked.len() == FORCED_SOURCES_MAX {
                 break;
             }
             picked.push(i);
@@ -219,6 +223,25 @@ pub fn pick_forced(segs: &[SegSize], max: usize, max_rows: u64, clean: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forced_merge_of_many_segments_goes_in_rounds() {
+        // (a bulk load without refreshes: one small segment per bulk request)
+        let mut segs: Vec<SegSize> = (0..1379).map(|_| full(7_000)).collect();
+        let mut merges = 0;
+        while let Some(p) = pick_forced(&segs, 1, u64::MAX, true) {
+            assert!(p.len() <= FORCED_SOURCES_MAX);
+            let live: u64 = p.iter().map(|i| segs[*i].live).sum();
+            for i in p.iter().rev() {
+                segs.remove(*i);
+            }
+            segs.push(full(live));
+            merges += 1;
+        }
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].live, 1379 * 7_000);
+        assert!(merges < 60, "{merges} merges");
+    }
 
     #[test]
     fn a_forced_merge_goes_as_far_as_memory_allows() {

@@ -783,6 +783,9 @@ impl Node {
             g.push(("node_shard_copies", vec![("role", "replica".into())], r as f64));
             g.push(("node_shard_copies", vec![("role", "recovering".into())], rec as f64));
         }
+        if let Ok(c) = self.ctxs.lock() {
+            g.push(("node_search_contexts", vec![], c.map.len() as f64));
+        }
         g
     }
 
@@ -866,7 +869,17 @@ impl Node {
     }
 
     fn post(&self, addr: &str, path: &str, body: &J) -> EsResult<J> {
-        let r = self.req(addr, path).send_string(&body.to_string());
+        self.post_timeout(addr, path, body, None)
+    }
+
+    /// `post` with its own overall timeout in place of the agent's 60 s (shard refresh and force merge of a
+    /// large shard take longer; Elasticsearch waits for them without a limit).
+    fn post_timeout(&self, addr: &str, path: &str, body: &J, timeout: Option<Duration>) -> EsResult<J> {
+        let mut q = self.req(addr, path);
+        if let Some(t) = timeout {
+            q = q.timeout(t);
+        }
+        let r = q.send_string(&body.to_string());
         match r {
             Ok(resp) => serde_json::from_str(&resp.into_string().map_err(err500)?).map_err(err500),
             Err(ureq::Error::Status(code, resp)) => {
@@ -1249,6 +1262,8 @@ impl Node {
                 }
             }
             cat.aliases = s.aliases.clone();
+            // (data streams and other cluster-wide documents are read through the catalog too)
+            cat.meta = s.meta.clone();
         }
         // shard copies of this node
         let me = self.conf.id.clone();
@@ -1928,6 +1943,44 @@ struct Remote<'a> {
 }
 
 impl Remote<'_> {
+    /// The term and phrase suggestions of every shard, each asked of a node that holds a started copy.
+    fn collect_suggest(&self, sg: &J) -> EsResult<Vec<J>> {
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..self.shards.len())
+                .map(|i| {
+                    sc.spawn(move || {
+                        let rs = &self.shards[i];
+                        let body = json!({"uuid": rs.uuid, "shard": rs.shard, "suggest": sg});
+                        let mut last = EsError::new(
+                            503,
+                            "no_shard_available_action_exception",
+                            format!("[{}][{}] no started copies", rs.index, rs.shard),
+                        );
+                        for n in self.order(i) {
+                            let res = if n == self.node.conf.id {
+                                self.node.shard_suggest(&body)
+                            } else {
+                                match self.node.node_addr(&n) {
+                                    Some(addr) => self.node.post(&addr, "/_internal/shard/suggest", &body),
+                                    None => continue,
+                                }
+                            };
+                            match res {
+                                Ok(v) => return Ok(v),
+                                Err(e) if e.status == 400 => return Err(e),
+                                Err(e) => last = e,
+                            }
+                        }
+                        Err(last)
+                    })
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(err500("suggest panicked"))))
+                .collect()
+        })
+    }
+
     /// The DFS phase: each shard's term statistics for the query, summed (as Elasticsearch's
     /// `dfs_query_then_fetch` does before the query phase).
     fn collect_dfs(&self) -> EsResult<J> {
@@ -1992,6 +2045,36 @@ impl Remote<'_> {
             c.insert(0, me);
         }
         c
+    }
+}
+
+/// A finished search releases the snapshots its query phase pinned on each node at once, as Elasticsearch frees
+/// its search contexts, instead of leaving them until they expire: under a steady load the expiring pins
+/// reached the node's context limit and every search failed with too_many_scroll_contexts_exception.
+impl Drop for Remote<'_> {
+    fn drop(&mut self) {
+        let used = match self.used.get_mut() {
+            Ok(u) => std::mem::take(u),
+            Err(_) => return,
+        };
+        let mut by_node: HashMap<String, Vec<String>> = HashMap::new();
+        for (_, (n, tok)) in used {
+            if !tok.is_empty() {
+                by_node.entry(n).or_default().push(tok);
+            }
+        }
+        for (n, toks) in by_node {
+            if n == self.node.conf.id {
+                self.node.free_ctxs(&toks);
+            } else if let Some(addr) = self.node.node_addr(&n) {
+                let r = self.node.req(&addr, "/_internal/shard/free");
+                let body = json!({"tokens": toks}).to_string();
+                // off the request path; a lost release only leaves the pins to expire
+                let _ = std::thread::Builder::new().name("free-ctx".into()).spawn(move || {
+                    let _ = r.send_string(&body);
+                });
+            }
+        }
     }
 }
 
@@ -2303,6 +2386,40 @@ impl Node {
         self.shard_query_with(b, None)
     }
 
+    /// The documents, size and segments of one shard copy of this node.
+    pub fn shard_numbers(&self, b: &J) -> EsResult<J> {
+        let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
+        let sh = b["shard"].as_u64().unwrap_or(0) as usize;
+        let all = crate::admin::shard_numbers(&i);
+        all.get(sh)
+            .map(|x| serde_json::to_value(x).unwrap_or(J::Null))
+            .ok_or_else(|| EsError::new(404, "shard_not_found_exception", format!("[{}][{sh}]", i.name)))
+    }
+
+    /// The term and phrase suggestions of one shard copy of this node.
+    pub fn shard_suggest(&self, b: &J) -> EsResult<J> {
+        let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
+        let sh = b["shard"].as_u64().unwrap_or(0) as u32;
+        let started = self
+            .copies
+            .lock()
+            .map(|c| c.get(&(i.uuid.clone(), sh)).is_some_and(|c| c.started))
+            .unwrap_or(false);
+        if !started {
+            return Err(EsError::new(
+                503,
+                "shard_not_available_exception",
+                format!("[{}][{sh}] copy not started on [{}]", i.name, self.conf.id),
+            ));
+        }
+        let t = crate::search::Target {
+            snap: i.shards[sh as usize].snapshot(),
+            shard: sh,
+            index: i.clone(),
+        };
+        crate::suggest::run(&self.server, &i.name, &b["suggest"], None, &[t])
+    }
+
     /// The DFS phase on a shard: the query runs and the term statistics it looks up come back.
     pub fn shard_dfs(&self, b: &J) -> EsResult<crate::query::DfsStats> {
         let c = Arc::new(Mutex::new(crate::query::DfsStats::default()));
@@ -2375,13 +2492,27 @@ impl Node {
             b["k"].as_u64().unwrap_or(10) as usize,
             after.as_ref(),
         )?;
+        // no hits asked (size 0, aggregations only): no fetch phase follows, nothing to pin
+        if b["k"].as_u64() == Some(0) {
+            return Ok((r, String::new()));
+        }
         let tok = util::new_id();
-        // the fetch phase follows within the same request: a short-lived pin of the snapshot that was searched
+        // the fetch phase follows within the same request: a short-lived pin of the snapshot that was searched,
+        // released by the coordinator when the search is over (`free_ctxs`), or expiring after 60 s
         self.ctxs
             .lock()
             .map_err(err500)?
             .insert(tok.clone(), index, shard, snap, Duration::from_secs(60))?;
         Ok((r, tok))
+    }
+
+    /// Releases the fetch-phase pins of a finished search.
+    fn free_ctxs(&self, toks: &[String]) {
+        if let Ok(mut m) = self.ctxs.lock() {
+            for t in toks {
+                m.map.remove(t);
+            }
+        }
     }
 
     pub fn shard_fetch(&self, b: &J) -> EsResult<Vec<J>> {
@@ -2487,6 +2618,13 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
     if parts.first() == Some(&"_snapshot") {
         return crate::snapshot::route(&n.server, req, parts);
     }
+    // the temporary index of a `percolate` query lives on the node that rewrites the query only
+    if parts
+        .first()
+        .is_some_and(|p| p.starts_with(crate::percolate::TEMP_PREFIX))
+    {
+        return None;
+    }
     let m = req.method.as_str();
     let r = match (m, parts) {
         ("POST", ["_internal", "raft", what]) => {
@@ -2532,9 +2670,20 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             }),
             Err(e) => Err(e),
         },
+        ("GET", ["_stats"]) => cluster_stats(n, req, None, None),
+        ("GET", ["_stats", metric]) => cluster_stats(n, req, None, Some(metric)),
+        ("GET", [idx, "_stats"]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), None),
+        ("GET", [idx, "_stats", metric]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), Some(metric)),
+        ("POST", ["_internal", "shard", "numbers"]) => n.shard_numbers(&body(req)).and_then(ok),
+        ("POST", ["_internal", "shard", "suggest"]) => n.shard_suggest(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "dfs"]) => n
             .shard_dfs(&body(req))
             .and_then(|st| ok(serde_json::to_value(st).unwrap_or(J::Null))),
+        ("POST", ["_internal", "shard", "free"]) => {
+            let toks: Vec<String> = serde_json::from_value(body(req)["tokens"].clone()).unwrap_or_default();
+            n.free_ctxs(&toks);
+            ok(json!({"acknowledged": true}))
+        }
         ("POST", ["_internal", "shard", "fetch"]) => n.shard_fetch(&body(req)).and_then(|h| ok(J::Array(h))),
         ("POST", ["_internal", "shard", "bulk"]) => shard_bulk_once(n, &body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "replicate"]) => replica_ops(n, &body(req)).and_then(ok),
@@ -2636,11 +2785,11 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         }
         // ---- client APIs that work differently in a cluster
         // (not carried over to the cluster yet: refused rather than applied on one node only)
-        (_, ["_data_stream", ..]) => Err(EsError::unsupported("data streams in cluster mode")),
-        (_, [_, "_rollover", ..]) => Err(EsError::unsupported("rollover in cluster mode")),
-        (_, [_, "_block", _]) => Err(EsError::unsupported(
-            "the index block API in cluster mode (use index.blocks.* settings)",
-        )),
+        (_, ["_data_stream", ..]) => n.server.route_local(req),
+        ("POST", [target, "_rollover"]) => rollover(n, req, target, None),
+        ("POST", [target, "_rollover", new]) => rollover(n, req, target, Some(new)),
+        ("PUT", [idx, "_block", block]) => set_block(n, idx, block, true),
+        ("DELETE", [idx, "_block", block]) => set_block(n, idx, block, false),
         ("PUT", [idx]) if !idx.starts_with('_') => create_index(n, idx, req),
         ("DELETE", [idx]) if !idx.starts_with('_') => delete_index(n, idx),
         ("PUT" | "POST", [idx, "_mapping"]) => put_mapping(n, idx, req),
@@ -2784,6 +2933,22 @@ fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
     n.propose_sync(json!({"op": "create_index", "name": name, "meta": meta}))
 }
 
+/// Creates an index through the cluster state and waits for its primaries (for features of the server).
+pub(crate) fn create_index_for(n: &Node, name: &str, body: &J) -> EsResult<Arc<Index>> {
+    crate::api::valid_index_name(name)?;
+    let r = create_index_cmd(n, name, body)?;
+    if !created(name, &r)? {
+        return Err(EsError::exists(name, r["uuid"].as_str().unwrap_or("")));
+    }
+    wait_primaries(n, name, Duration::from_secs(30));
+    n.server
+        .cat()
+        .indices
+        .get(name)
+        .cloned()
+        .ok_or_else(|| EsError::index_not_found(name))
+}
+
 fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
     let b: J = if req.body.iter().all(|c| c.is_ascii_whitespace()) {
         J::Null
@@ -2808,7 +2973,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
     ok(json!({"acknowledged": true, "shards_acknowledged": true, "index": name}))
 }
 
-fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
+pub(crate) fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
     util::check_destructive(expr)?;
     let list = n.server.cat().resolve(expr, true)?;
     if list.is_empty() && !expr.contains('*') {
@@ -2856,6 +3021,51 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         n.propose_sync(json!({"op": "settings_update", "name": i.name, "update": b}))?;
     }
     ok(json!({"acknowledged": true}))
+}
+
+/// A settings change of one index through the cluster state, validated on the local copy first.
+pub(crate) fn update_settings(n: &Node, i: &Index, update: &J) -> EsResult<()> {
+    let mut s = i.settings.read().map_err(err500)?.clone();
+    s.update(update)?;
+    n.propose_sync(json!({"op": "settings_update", "name": i.name, "update": update}))?;
+    Ok(())
+}
+
+/// The document count and rollover numbers of an index, from the nodes of its primaries.
+pub(crate) fn rollover_measure(n: &Node, i: &Index) -> EsResult<(u64, (u64, u64, u64))> {
+    let shards = cluster_numbers(n, i)?;
+    Ok((
+        shards.iter().map(|s| s.docs).sum(),
+        crate::admin::rollover_numbers_of(&shards),
+    ))
+}
+
+/// `PUT|DELETE /{index}/_block/{block}`: the setting `index.blocks.{block}` through the cluster state.
+fn set_block(n: &Node, expr: &str, block: &str, on: bool) -> EsResult<Response> {
+    if !matches!(
+        block,
+        "write" | "read_only" | "read_only_allow_delete" | "metadata" | "read"
+    ) {
+        return Err(EsError::illegal(format!("No block found with name {block}")));
+    }
+    if block == "read" && on {
+        return Err(EsError::unsupported("the index read block (index.blocks.read)"));
+    }
+    let mut out = Vec::new();
+    for i in n.server.cat().resolve(expr, false)? {
+        let update = json!({ format!("index.blocks.{block}"): if on { json!(true) } else { J::Null } });
+        update_settings(n, &i, &update)?;
+        out.push(if on {
+            json!({"name": i.name, "blocked": true})
+        } else {
+            json!({"name": i.name, "unblocked": true})
+        });
+    }
+    if on {
+        ok(json!({"acknowledged": true, "shards_acknowledged": true, "indices": out}))
+    } else {
+        ok(json!({"acknowledged": true, "indices": out}))
+    }
 }
 
 /// `_reload_search_analyzers`: this node reads the files, and all nodes take them from the cluster state.
@@ -3002,16 +3212,21 @@ struct WOp {
     routing: Option<String>,
 }
 
-fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
+fn write_index(n: &Node, name: &str, create: bool, source: Option<&[u8]>) -> EsResult<Arc<Index>> {
     crate::scope::check_write(&n.server, name)?;
-    let i = write_index_unchecked(n, name)?;
+    let i = write_index_unchecked(n, name, create, source)?;
     i.check_write_block()?;
     Ok(i)
 }
 
-fn write_index_unchecked(n: &Node, name: &str) -> EsResult<Arc<Index>> {
-    if crate::datastream::get(&n.server, name).is_some() || n.server.templates().data_stream_template(name).is_some() {
-        return Err(EsError::unsupported("data streams in cluster mode"));
+/// Whether writes to `name` go to a data stream (one that exists, or one a template would create).
+fn is_stream(n: &Node, name: &str) -> bool {
+    crate::datastream::get(&n.server, name).is_some() || n.server.templates().data_stream_template(name).is_some()
+}
+
+fn write_index_unchecked(n: &Node, name: &str, create: bool, source: Option<&[u8]>) -> EsResult<Arc<Index>> {
+    if let Some(i) = crate::datastream::write_index(&n.server, name, create, source)? {
+        return Ok(i);
     }
     if let Some(i) = n.server.cat().write_index(name)? {
         return Ok(i);
@@ -3444,10 +3659,12 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
                 }
             }
         }
+        // (a data stream judges each document: its action and `@timestamp`)
         let target = match resolved.get(&idx) {
+            _ if is_stream(n, &idx) => write_index(n, &idx, action == "create", Some(&src)),
             Some(r) => r.clone(),
             None => {
-                let r = write_index(n, &idx);
+                let r = write_index(n, &idx, action == "create", None);
                 resolved.insert(idx.clone(), r.clone());
                 r
             }
@@ -3538,8 +3755,8 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
             }
         }
     }
-    let index = write_index(n, &target.0)?;
     let create = create || req.param("op_type") == Some("create");
+    let index = write_index(n, &target.0, create, Some(&src))?;
     let id = target.1.unwrap_or_else(util::new_id);
     let op = WOp {
         pos: 0,
@@ -3583,7 +3800,7 @@ fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
 }
 
 fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
-    let index = write_index(n, idx)?;
+    let index = write_index(n, idx, false, None)?;
     let op = WOp {
         pos: 0,
         action: "update".into(),
@@ -3703,6 +3920,9 @@ fn get_source(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response
     ok(source)
 }
 
+/// Overall timeout of an internal shard refresh or force merge.
+const SHARD_OP_TIMEOUT: Duration = Duration::from_secs(3600);
+
 fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
     let list = n.server.cat().resolve(expr, true)?;
     let s = n.sm.get();
@@ -3725,7 +3945,7 @@ fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
     let errs: Vec<EsError> = std::thread::scope(|sc| {
         let hs: Vec<_> = jobs
             .into_iter()
-            .map(|(a, b)| sc.spawn(move || n.post(&a, path, &b)))
+            .map(|(a, b)| sc.spawn(move || n.post_timeout(&a, path, &b, Some(SHARD_OP_TIMEOUT))))
             .collect();
         hs.into_iter()
             .filter_map(|h| h.join().ok().and_then(|r| r.err()))
@@ -3753,12 +3973,12 @@ fn forcemerge(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
     let mut b = n.server.search_body(req)?;
-    if join_inner_hits(&b) {
-        return Err(EsError::unsupported(
-            "inner_hits of has_child / has_parent queries in cluster mode",
-        ));
-    }
-    crate::rewrite::rewrite(&n.server, &mut b, idx.copied())?;
+    // (the inner hits of join queries this rewrite asks for; those of enclosing searches are kept aside)
+    let saved_inner = crate::join::take_inner();
+    let rewritten = crate::rewrite::rewrite(&n.server, &mut b, idx.copied());
+    let inner = crate::join::take_inner();
+    crate::join::restore_inner(saved_inner);
+    let rewritten = rewritten?;
     let pit_context = match b.get("pit") {
         Some(p) if idx.is_none() => Some(decode_pit(p["id"].as_str().unwrap_or(""))?),
         _ => None,
@@ -3770,6 +3990,13 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     };
     if let Some(f) = seen {
         crate::index::filter_search(&mut b, &f);
+    }
+    let suggest = b.as_object_mut().and_then(|o| o.remove("suggest"));
+    // a request with suggestions and no query finds no hits (Elasticsearch runs only the suggesters)
+    if suggest.is_some() && b.get("query").is_none() {
+        if let Some(o) = b.as_object_mut() {
+            o.insert("query".into(), json!({"match_none": {}}));
+        }
     }
     let had_knn = b.get("knn").is_some_and(|k| !k.is_null());
     let with_query = b.get("query").is_some();
@@ -3850,23 +4077,147 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         if dfs {
             exec.dfs = Some(exec.collect_dfs()?);
         }
-        search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?.0
+        let o = search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?.0;
+        match &suggest {
+            Some(sg) => with_suggestions(n, &exec, idx.copied().unwrap_or("_all"), sg, &b, o)?,
+            None => o,
+        }
     };
     if let Some(p) = pit {
         out["pit_id"] = p["id"].clone();
     }
+    crate::percolate::fill_hits(&mut out, &rewritten.slots);
+    crate::join::fill_inner_hits(&n.server, idx.copied().unwrap_or("_all"), &mut out, &inner)?;
     ok(crate::api::with_took_first(out, t0))
 }
 
-/// Whether a request asks for `inner_hits` of a join query.
-fn join_inner_hits(v: &J) -> bool {
-    match v {
-        J::Object(o) => o.iter().any(|(k, x)| {
-            (matches!(k.as_str(), "has_child" | "has_parent") && x.get("inner_hits").is_some()) || join_inner_hits(x)
-        }),
-        J::Array(a) => a.iter().any(join_inner_hits),
-        _ => false,
+/// The numbers of every shard of an index, each from the node of its primary.
+fn cluster_numbers(n: &Node, i: &crate::index::Index) -> EsResult<Vec<crate::admin::IndexNumbers>> {
+    let s = n.sm.get();
+    let Some(im) = s.indices.get(&i.name) else {
+        return Ok(crate::admin::shard_numbers(i));
+    };
+    let here = crate::admin::shard_numbers(i);
+    let mut out = Vec::with_capacity(im.routing.len());
+    for (sh, r) in im.routing.iter().enumerate() {
+        let body = json!({"uuid": i.uuid, "shard": sh});
+        let got = match r.primary.as_deref() {
+            Some(p) if p != n.conf.id => n
+                .node_addr(p)
+                .ok_or_else(|| EsError::new(503, "node_not_connected_exception", format!("node [{p}] left")))
+                .and_then(|a| n.post(&a, "/_internal/shard/numbers", &body))
+                .and_then(|v| serde_json::from_value(v).map_err(err500))?,
+            _ => here.get(sh).cloned().ok_or_else(|| err500("shard numbers"))?,
+        };
+        out.push(got);
     }
+    Ok(out)
+}
+
+/// `_stats` of a cluster: the numbers of every shard come from the node of its primary.
+fn cluster_stats(n: &Node, req: &Request, idx: Option<&&str>, metric: Option<&&str>) -> EsResult<Response> {
+    crate::admin::stats_with(&n.server, req, idx.copied(), metric.copied(), &|i| {
+        cluster_numbers(n, i)
+    })
+}
+
+/// `POST <alias>/_rollover[/<new>]` in a cluster: the conditions are judged on the numbers of all nodes,
+/// the new index is created and the alias moved through the cluster state.
+fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResult<Response> {
+    let body = body(req);
+    let conditions = crate::datastream::parse_conditions(&body)?;
+    if crate::datastream::get(&n.server, target).is_some() {
+        if new.is_some() {
+            return Err(EsError::illegal(
+                "new index name is not supported for data stream rollover",
+            ));
+        }
+        return ok(crate::datastream::rollover_with(
+            &n.server,
+            target,
+            req.param("dry_run") == Some("true"),
+            &conditions,
+            &|w| rollover_measure(n, w),
+        )?);
+    }
+    let cat = n.server.cat();
+    if !cat.aliases.contains_key(target) {
+        if cat.indices.contains_key(target) {
+            return Err(EsError::illegal(
+                "rollover target is a [concrete index] but one of [alias,data_stream] was expected",
+            ));
+        }
+        return Err(EsError::new(
+            404,
+            "resource_not_found_exception",
+            format!("rollover target [{target}] does not exist"),
+        ));
+    }
+    drop(cat);
+    let dry_run = req.param("dry_run") == Some("true");
+    let (old, explicit_write) = crate::datastream::write_of(&n.server, target)?;
+    let new = match new {
+        Some(x) => x.to_string(),
+        None => crate::datastream::next_name(&old)?,
+    };
+    let write = n.server.cat().indices.get(&old).cloned();
+    let numbers = match &write {
+        Some(w) => {
+            let (docs, numbers) = rollover_measure(n, w)?;
+            Some((w.as_ref(), docs, numbers))
+        }
+        None => None,
+    };
+    let (go, results) = crate::datastream::conditions_met_with(numbers, &conditions);
+    let done = !dry_run && go;
+    if done {
+        let mut create = serde_json::Map::new();
+        for k in ["settings", "mappings", "aliases"] {
+            if let Some(v) = body.get(k) {
+                create.insert(k.into(), v.clone());
+            }
+        }
+        let create = J::Object(create);
+        crate::api::valid_index_name(&new)?;
+        let r = create_index_cmd(n, &new, &create)?;
+        if !created(&new, &r)? {
+            return Err(EsError::exists(&new, r["uuid"].as_str().unwrap_or("")));
+        }
+        wait_primaries(n, &new, Duration::from_secs(30));
+        crate::datastream::move_alias(&n.server, target, &old, &new, explicit_write);
+        n.server.aliases_changed()?;
+    }
+    ok(json!({
+        "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,
+        "rolled_over": done, "dry_run": dry_run, "lazy": false, "conditions": results
+    }))
+}
+
+/// Adds the `suggest` section to a search answer: term and phrase suggestions of every shard reduced as
+/// Elasticsearch reduces them, completion suggestions from searches of the coordinator.
+fn with_suggestions(n: &Node, exec: &Remote, index: &str, sg: &J, b: &J, mut out: J) -> EsResult<J> {
+    let (shard, other) = crate::suggest::split_by_shard(sg);
+    let mut all = serde_json::Map::new();
+    if let Some(s) = &shard {
+        let parts = exec.collect_suggest(s)?;
+        if let J::Object(m) = crate::suggest::reduce(s, parts) {
+            all.extend(m);
+        }
+    }
+    if let Some(o) = &other {
+        if let J::Object(m) = crate::suggest::run(&n.server, index, o, b.get("_source"), &[])? {
+            all.extend(m);
+        }
+    }
+    // in the order of the request
+    let mut ordered = serde_json::Map::new();
+    for k in sg.as_object().into_iter().flat_map(|o| o.keys()) {
+        if let Some(v) = all.remove(k) {
+            ordered.insert(k.clone(), v);
+        }
+    }
+    out["suggest"] = J::Object(ordered);
+    Ok(out)
 }
 
 /// The `knn` section of a search in cluster mode. The segments of the shards are on other nodes, so each

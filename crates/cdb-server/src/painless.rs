@@ -7,7 +7,7 @@
 //! `continue`, `return`, ternary and elvis operators, null-safe access (`?.`), list and map literals,
 //! `new ArrayList()` / `new HashMap()`, lambdas of one parameter where a method takes one (`removeIf`),
 //! and the common methods of strings, lists, maps and numbers. Values are JSON values; lists and maps are
-//! shared by reference, as in Painless.
+//! shared by reference, as in Painless. Sets are refused: a JSON value cannot keep one.
 use crate::error::{EsError, EsResult};
 use serde_json::{Map, Value as J};
 use std::cell::RefCell;
@@ -1250,7 +1250,13 @@ impl Run {
                 static_call(class, name, &vals)?
             }
             Expr::New(ty, args) => match ty.as_str() {
-                "ArrayList" | "LinkedList" | "HashSet" | "TreeSet" | "LinkedHashSet" => match args.first() {
+                // a set would be a list here, and add() would keep duplicates: a wrong answer, so a refusal
+                "HashSet" | "TreeSet" | "LinkedHashSet" => {
+                    return Err(EsError::illegal(format!(
+                        "not supported by this server: [new {ty}] in a painless script"
+                    )))
+                }
+                "ArrayList" | "LinkedList" => match args.first() {
                     Some(a) => match self.eval(a)? {
                         V::List(l) => V::list(l.borrow().clone()),
                         _ => V::list(vec![]),
@@ -1833,6 +1839,16 @@ pub fn parse(def: &J) -> EsResult<(Program, J)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_set_is_refused_rather_than_kept_as_a_list_with_duplicates() {
+        for ty in ["HashSet", "TreeSet", "LinkedHashSet"] {
+            let p = compile(&format!("def s = new {ty}(); s.add(1); s.add(1); return s.size()")).unwrap();
+            let e = p.run(vec![]).unwrap_err();
+            assert_eq!((e.status, e.typ.as_str()), (400, "illegal_argument_exception"), "{ty}");
+            assert!(e.reason.contains("not supported by this server"), "{}", e.reason);
+        }
+    }
 
     fn run(src: &str, ctx: J, params: J) -> J {
         let c = V::from_json(&ctx);

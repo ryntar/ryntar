@@ -312,7 +312,7 @@ fn sampling_type(d: &AggDef) -> (&'static str, bool) {
             ext::XDef::TopMetrics { .. } => ("top_metrics", true),
             ext::XDef::Sampler { diverse: None, .. } => ("sampler", false),
             ext::XDef::Sampler { .. } => ("diversified_sampler", false),
-            ext::XDef::SigTerms(_) => ("significant_terms", true),
+            ext::XDef::SigTerms(_) => (x.type_name(), true),
             ext::XDef::AutoDate(_) => ("auto_date_histogram", true),
             ext::XDef::GeoDistance(_) => ("geo_distance", true),
             ext::XDef::GeoGrid(_) => (x.type_name(), true),
@@ -435,7 +435,7 @@ fn scale_state(d: &AggDef, s: &mut St, p: f64) {
             h.values_mut().for_each(subs);
             parts.iter_mut().flat_map(|p| p.iter_mut()).for_each(|(_, b)| subs(b));
         }
-        (_, St::Comp(map)) | (_, St::MTerms(map, ..)) => map.values_mut().for_each(subs),
+        (_, St::Comp(map, _)) | (_, St::MTerms(map, ..)) => map.values_mut().for_each(subs),
         (Kind::X(x), St::X(st)) => match (&**x, &mut **st) {
             // `rate`: its sum (`scaleUp(double)`)
             (ext::XDef::Stats(_), ext::XSt::Stats(xstats::SSt::Rate { sum })) => {

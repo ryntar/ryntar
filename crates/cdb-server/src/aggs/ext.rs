@@ -72,11 +72,16 @@ fn zero_deltas(defs: &[AggDef], states: &mut [St]) {
                 m.sum.delta = 0.0;
                 m.sum_sq.delta = 0.0;
             }
+            St::Nums(acc) => {
+                if let Kind::Nums { op, .. } = &d.kind {
+                    op.sent(acc);
+                }
+            }
             St::Terms { buckets, .. } => buckets.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
             St::One(b) | St::Rev(b, _) => zero_deltas(&d.subs, &mut b.subs),
             St::Many(bs) => bs.iter_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
             St::Hist(h, _) => h.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
-            St::Comp(map) | St::MTerms(map, ..) => map.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
+            St::Comp(map, _) | St::MTerms(map, ..) => map.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
             St::X(x) => match &mut **x {
                 XSt::Buckets(map) => map.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
                 XSt::Sampler { bucket, .. } => zero_deltas(&d.subs, &mut bucket.subs),
@@ -89,6 +94,7 @@ fn zero_deltas(defs: &[AggDef], states: &mut [St]) {
                 XSt::Auto(auto) => auto.buckets_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
                 XSt::Vwh(v) => v.buckets_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
                 XSt::Random(b) => zero_deltas(&d.subs, &mut b.subs),
+                XSt::Stats(super::xstats::SSt::Rate { sum }) => sum.delta = 0.0,
                 XSt::TopM { .. } | XSt::Stats(_) => {}
             },
             _ => {}
@@ -170,6 +176,8 @@ pub struct SigDef {
     heuristic: sig::Heuristic,
     /// `execution_hint: map`
     map: bool,
+    /// `significant_text`: the `_source` fields the text is read from (the field itself when empty)
+    text: Option<Vec<String>>,
 }
 
 /// What makes a sample diverse: at most `per_value` documents with the same value of `field`.
@@ -240,6 +248,7 @@ impl XDef {
             XDef::TopMetrics { .. } => "top_metrics",
             XDef::Sampler { diverse: None, .. } => "sampler",
             XDef::Sampler { .. } => "diversified_sampler",
+            XDef::SigTerms(def) if def.text.is_some() => "significant_text",
             XDef::SigTerms(_) => "significant_terms",
             XDef::AutoDate(_) => "auto_date_histogram",
             XDef::GeoDistance(_) => "geo_distance",
@@ -580,11 +589,14 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
         "random_sampler" => XDef::Random(rsampler::RsDef::parse(v)?),
         "geo_distance" => XDef::GeoDistance(geoagg::DistDef::parse(name, v)?),
         "geohash_grid" | "geotile_grid" | "geohex_grid" => XDef::GeoGrid(geoagg::GridDef::parse(kind, name, v)?),
-        "significant_terms" => {
+        "significant_terms" | "significant_text" => {
+            let text = kind == "significant_text";
             known_fields(
                 kind,
                 v,
                 &[
+                    "filter_duplicate_text",
+                    "source_fields",
                     "field",
                     "size",
                     "shard_size",
@@ -621,6 +633,17 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                     },
                 }
             };
+            if !text && (v.get("filter_duplicate_text").is_some() || v.get("source_fields").is_some()) {
+                return Err(EsError::x_content(format!("[{kind}] unknown field [source_fields]")));
+            }
+            if text && v.get("filter_duplicate_text").and_then(|x| x.as_bool()) == Some(true) {
+                return Err(EsError::unsupported(
+                    "[significant_text] with [filter_duplicate_text: true]",
+                ));
+            }
+            if text && v.get("background_filter").is_some() {
+                return Err(EsError::unsupported("[significant_text] with a [background_filter]"));
+            }
             let size = count("size", 1)?.unwrap_or(10) as usize;
             let min_doc_count = count("min_doc_count", 0)?.unwrap_or(3);
             let map = match v.get("execution_hint").and_then(|h| h.as_str()) {
@@ -650,6 +673,11 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 },
                 heuristic: sig::Heuristic::parse(v)?,
                 map,
+                text: text.then(|| match v.get("source_fields") {
+                    Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+                    Some(J::String(x)) => vec![x.clone()],
+                    _ => Vec::new(),
+                }),
             })
         }
         other => match xstats::parse(other, name, v, subs)? {
@@ -713,6 +741,8 @@ pub struct XPrep {
     /// nothing here (the sampler counts nothing then)
     sample: Option<RoaringBitmap>,
     noop: bool,
+    /// `significant_text`: the analyzer of the field and the `_source` paths of the text
+    text: Option<(Arc<crate::analysis::Analyzer>, Vec<String>)>,
 }
 
 pub(super) use crate::fielddata::disabled as fielddata_error;
@@ -791,6 +821,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         missing_f64: None,
         sample: None,
         noop: false,
+        text: None,
     };
     let column = |p: &mut XPrep, f: &FieldDef| -> EsResult<()> {
         (p.dv, p.multi) = column_of(ctx, st, f).map(|(dv, multi)| (Some(dv), multi))?;
@@ -948,6 +979,26 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
             if def.sampled().is_some() {
                 let hash = def.shard_seed.unwrap_or_else(|| rsampler::shard_random_seed(ctx));
                 p.sample = Some(def.sample(hash, st.seg.rows));
+            }
+        }
+        XDef::SigTerms(def) if def.text.is_some() => {
+            p.unmapped = true;
+            if let (Some(f), Some(paths)) = (ctx.mapping.get(&def.field), &def.text) {
+                let analyzer = match &f.ty {
+                    FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => {
+                        ctx.index.analyzers.get(analyzer)?
+                    }
+                    FType::Keyword { .. } => ctx.index.analyzers.get("keyword")?,
+                    _ => return Err(unsupported_field(f, x.type_name())),
+                };
+                let paths = if paths.is_empty() {
+                    vec![def.field.clone()]
+                } else {
+                    paths.clone()
+                };
+                p.unmapped = false;
+                p.text = Some((analyzer, paths));
+                p.filter = sig_filter(def, f, &d.name)?;
             }
         }
         XDef::SigTerms(def) => {
@@ -1246,11 +1297,15 @@ pub(super) fn collect(
                 return Ok(());
             }
             sig.subset += 1;
-            let mut keys = match xp.dv.as_deref() {
-                Some(dv) => row_terms(dv, xp.multi.as_deref(), row),
-                None => Vec::new(),
+            let keys = match (&xp.text, xp.dv.as_deref()) {
+                (Some((analyzer, paths)), _) => text_terms(analyzer, paths, &st.seg.source(row)?),
+                (None, Some(dv)) => {
+                    let mut keys = row_terms(dv, xp.multi.as_deref(), row);
+                    keys.dedup();
+                    keys
+                }
+                (None, None) => Vec::new(),
             };
-            keys.dedup();
             for k in keys {
                 if xp.filter.as_ref().is_some_and(|f| !f.accepts(&k)) {
                     continue;
@@ -1641,7 +1696,7 @@ pub(super) fn replay_all<'d>(
                     replay_all(&d.subs, &mut b.subs, ctx, w)?;
                 }
             }
-            St::Comp(map) | St::MTerms(map, ..) => {
+            St::Comp(map, _) | St::MTerms(map, ..) => {
                 w.many = true;
                 for b in map.values_mut() {
                     replay_all(&d.subs, &mut b.subs, ctx, w)?;
@@ -1767,6 +1822,10 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
         };
         bg.superset += if filtered { counted.len() } else { st.seg.rows as u64 };
         let Some(f) = field else { continue };
+        if def.text.is_some() {
+            // (the frequencies of a text are those of its index, asked for the terms a shard sends)
+            continue;
+        }
         match &f.nested {
             None => {
                 let (dv, multi) = column_of(ctx, st, f)?;
@@ -1806,6 +1865,46 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
     bg.terms.sort();
     bg.terms.dedup();
     Ok(bg)
+}
+
+/// `significant_text`: the terms of the text of a document, each once, in the order they come.
+fn text_terms(analyzer: &crate::analysis::Analyzer, paths: &[String], raw: &[u8]) -> Vec<TKey> {
+    fn values<'a>(j: &'a J, parts: &[&str], out: &mut Vec<&'a str>) {
+        match (j, parts.split_first()) {
+            (J::Array(a), _) => a.iter().for_each(|x| values(x, parts, out)),
+            (J::String(s), None) => out.push(s),
+            (J::Object(m), Some((first, rest))) => {
+                if let Some(x) = m.get(*first) {
+                    values(x, rest, out);
+                }
+                // (a dotted name written as one key)
+                for n in 1..parts.len() {
+                    if let Some(x) = m.get(&parts[..=n].join(".")) {
+                        values(x, &parts[n + 1..], out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let Ok(src) = serde_json::from_slice::<J>(raw) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for path in paths {
+        let parts: Vec<&str> = path.split('.').collect();
+        let mut texts = Vec::new();
+        values(&src, &parts, &mut texts);
+        for t in texts {
+            for tok in analyzer.analyze(t) {
+                if seen.insert(tok.term.clone()) {
+                    out.push(TKey::S(tok.term.as_str().into()));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What a shard sends for a `significant_terms`: its `shard_size` best terms by the score they have on the
@@ -1849,7 +1948,10 @@ fn sig_shard<'d>(d: &'d AggDef, def: &SigDef, sig: &mut SigSt, ctx: &ShardCtx<'_
         if b.count < def.shard_min_doc_count {
             continue;
         }
-        let freq = bg.freq.get(k).copied().unwrap_or(0);
+        let freq = match (&def.text, field, k) {
+            (Some(_), Some(f), TKey::S(t)) => ctx.doc_freq(f, t)?,
+            _ => bg.freq.get(k).copied().unwrap_or(0),
+        };
         let score = def.heuristic.score(b.count, sig.subset, freq, bg.superset)?;
         heap.insert_with_overflow((score, i, freq), keep);
     }

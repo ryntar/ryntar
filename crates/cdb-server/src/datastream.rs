@@ -69,7 +69,7 @@ fn create_backing(srv: &Server, name: &str, index: &str) -> EsResult<Arc<Index>>
     if let Some(J::Object(p)) = props {
         p.entry("@timestamp").or_insert_with(|| json!({"type": "date"}));
     }
-    srv.create_index_inner(index, &body)
+    srv.create_index_shared(index, &body)
 }
 
 /// Creates the stream `name`; its template must exist and declare `data_stream`.
@@ -292,8 +292,9 @@ impl Condition {
     }
 
     /// Whether the write index meets the condition.
-    fn met(&self, srv: &Server, index: &crate::index::Index) -> bool {
-        let (bytes, shard_bytes, shard_docs) = crate::admin::rollover_numbers(srv, index);
+    /// Whether the condition holds for an index of `docs` documents and the given rollover numbers.
+    fn met_with(&self, index: &crate::index::Index, docs: u64, numbers: (u64, u64, u64)) -> bool {
+        let (bytes, shard_bytes, shard_docs) = numbers;
         let age = {
             let created: u128 = index
                 .settings
@@ -303,7 +304,7 @@ impl Condition {
             crate::util::now_ms().saturating_sub(created) as u64
         };
         let v = match self.name.trim_start_matches("max_").trim_start_matches("min_") {
-            "docs" => index.doc_count(),
+            "docs" => docs,
             "primary_shard_docs" => shard_docs,
             "age" => age,
             "size" => bytes,
@@ -320,6 +321,21 @@ pub fn conditions_met(
     srv: &Server,
     index: Option<&crate::index::Index>,
     conditions: &[Condition],
+) -> EsResult<(bool, serde_json::Map<String, J>)> {
+    let numbers = match index {
+        Some(w) if !conditions.is_empty() => {
+            let (docs, n) = srv.rollover_measure(w)?;
+            Some((w, docs, n))
+        }
+        _ => None,
+    };
+    Ok(conditions_met_with(numbers, conditions))
+}
+
+/// `conditions_met` with the numbers of the index given (in cluster mode, gathered from the nodes).
+pub fn conditions_met_with(
+    index: Option<(&crate::index::Index, u64, (u64, u64, u64))>,
+    conditions: &[Condition],
 ) -> (bool, serde_json::Map<String, J>) {
     let mut results = serde_json::Map::new();
     if conditions.is_empty() {
@@ -328,7 +344,7 @@ pub fn conditions_met(
     let met: Vec<(bool, bool)> = conditions
         .iter()
         .map(|c| {
-            let m = index.is_some_and(|w| c.met(srv, w));
+            let m = index.is_some_and(|(w, docs, n)| c.met_with(w, docs, n));
             results.insert(c.key(), J::Bool(m));
             (c.name.starts_with("max_"), m)
         })
@@ -337,8 +353,49 @@ pub fn conditions_met(
     (go, results)
 }
 
+/// The write index of an alias and whether the alias names it as such (a single member is the write index
+/// without being named one).
+pub fn write_of(srv: &Server, alias: &str) -> EsResult<(String, bool)> {
+    let cat = srv.cat();
+    let members = cat.aliases.get(alias).ok_or_else(|| {
+        EsError::new(
+            404,
+            "resource_not_found_exception",
+            format!("rollover target [{alias}] does not exist"),
+        )
+    })?;
+    let write = members
+        .iter()
+        .find(|(_, m)| m.is_write == Some(true))
+        .map(|(i, _)| i.clone());
+    match write {
+        Some(w) => Ok((w, true)),
+        None if members.len() == 1 => Ok((members.keys().next().cloned().unwrap_or_default(), false)),
+        None => Err(EsError::illegal(format!(
+            "rollover target [{alias}] does not point to a write index"
+        ))),
+    }
+}
+
+/// Moves an alias from the old write index to the new one, in the catalog of this node.
+pub fn move_alias(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool) {
+    let mut cat = srv.cat_mut();
+    if let Some(members) = cat.aliases.get_mut(alias) {
+        let mut meta = members.get(old).cloned().unwrap_or_default();
+        if explicit_write {
+            if let Some(m) = members.get_mut(old) {
+                m.is_write = Some(false);
+            }
+        } else {
+            members.remove(old);
+        }
+        meta.is_write = if explicit_write { Some(true) } else { None };
+        members.insert(new.to_string(), meta);
+    }
+}
+
 /// The index an alias rolls over to: the number at the end of the name, plus one, in six digits.
-fn next_name(old: &str) -> EsResult<String> {
+pub fn next_name(old: &str) -> EsResult<String> {
     let bad = || EsError::illegal(format!("index name [{old}] does not match pattern '^.*-\\d+$'"));
     let (prefix, n) = old.rsplit_once('-').ok_or_else(bad)?;
     if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
@@ -358,35 +415,20 @@ pub fn rollover_alias(
     dry_run: bool,
     conditions: &[Condition],
 ) -> EsResult<J> {
-    let (old, explicit_write) = {
-        let cat = srv.cat();
-        let members = cat.aliases.get(alias).ok_or_else(|| {
-            EsError::new(
-                404,
-                "resource_not_found_exception",
-                format!("rollover target [{alias}] does not exist"),
-            )
-        })?;
-        let write = members
-            .iter()
-            .find(|(_, m)| m.is_write == Some(true))
-            .map(|(i, _)| i.clone());
-        match write {
-            Some(w) => (w, true),
-            None if members.len() == 1 => (members.keys().next().cloned().unwrap_or_default(), false),
-            None => {
-                return Err(EsError::illegal(format!(
-                    "rollover target [{alias}] does not point to a write index"
-                )))
-            }
-        }
-    };
+    let (old, explicit_write) = write_of(srv, alias)?;
     let new = match new_name {
         Some(n) => n.to_string(),
         None => next_name(&old)?,
     };
     let write = srv.cat().indices.get(&old).cloned();
-    let (go, results) = conditions_met(srv, write.as_deref(), conditions);
+    let numbers = match &write {
+        Some(w) if !conditions.is_empty() => {
+            let (docs, n) = srv.rollover_measure(w)?;
+            Some((w.as_ref(), docs, n))
+        }
+        _ => None,
+    };
+    let (go, results) = conditions_met_with(numbers, conditions);
     let done = !dry_run && go;
     if done {
         let mut create = serde_json::Map::new();
@@ -395,20 +437,9 @@ pub fn rollover_alias(
                 create.insert(k.into(), v.clone());
             }
         }
-        srv.create_index_inner(&new, &J::Object(create))?;
-        let mut cat = srv.cat_mut();
-        if let Some(members) = cat.aliases.get_mut(alias) {
-            let mut meta = members.get(&old).cloned().unwrap_or_default();
-            if explicit_write {
-                if let Some(m) = members.get_mut(&old) {
-                    m.is_write = Some(false);
-                }
-            } else {
-                members.remove(&old);
-            }
-            meta.is_write = if explicit_write { Some(true) } else { None };
-            members.insert(new.clone(), meta);
-        }
+        srv.create_index_shared(&new, &J::Object(create))?;
+        move_alias(srv, alias, &old, &new, explicit_write);
+        srv.aliases_changed()?;
     }
     Ok(json!({
         "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,
@@ -419,13 +450,32 @@ pub fn rollover_alias(
 /// `POST <stream>/_rollover`: a new backing index becomes the write index (when the conditions, if any, are
 /// met: one of the `max_*` ones and all of the `min_*` ones).
 pub fn rollover(srv: &Server, name: &str, dry_run: bool, conditions: &[Condition]) -> EsResult<J> {
+    rollover_with(srv, name, dry_run, conditions, &|w| srv.rollover_measure(w))
+}
+
+/// `rollover` with the numbers of the write index taken from `measure` (in cluster mode, from the nodes).
+#[allow(clippy::type_complexity)]
+pub fn rollover_with(
+    srv: &Server,
+    name: &str,
+    dry_run: bool,
+    conditions: &[Condition],
+    measure: &dyn Fn(&Index) -> EsResult<(u64, (u64, u64, u64))>,
+) -> EsResult<J> {
     let ds = get(srv, name).ok_or_else(|| EsError::index_not_found(name))?;
     let mut indices = indices_of(&ds);
     let old = indices.last().cloned().unwrap_or_default();
     let generation = ds["generation"].as_u64().unwrap_or(1) + 1;
     let new = backing_name(name, generation);
     let write = srv.cat().indices.get(&old).cloned();
-    let (go, results) = conditions_met(srv, write.as_deref(), conditions);
+    let numbers = match &write {
+        Some(w) if !conditions.is_empty() => {
+            let (docs, n) = measure(w)?;
+            Some((w.as_ref(), docs, n))
+        }
+        _ => None,
+    };
+    let (go, results) = conditions_met_with(numbers, conditions);
     if !dry_run && go {
         create_backing(srv, name, &new)?;
         indices.push(new.clone());
@@ -497,7 +547,7 @@ pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
     for (name, ds) in names {
         let list = indices_of(&ds).join(",");
         if !list.is_empty() {
-            srv.delete_index(&list)?;
+            srv.delete_index_shared(&list)?;
         }
         srv.meta_delete(SECTION, &name)?;
     }

@@ -96,7 +96,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
 | tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` | yes, for the one operation that can run in the background: `_forcemerge?wait_for_completion=false`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_tasks/_cancel`, `_cat/tasks`, `wait_for_completion=false` of `_reindex` / `_update_by_query` / `_delete_by_query` — no |
-| ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step. In cluster mode `index.lifecycle.name` is refused |
+| ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`POST /_query`) | a subset, see "ES\|QL" |
 
@@ -473,6 +473,15 @@ is exact — linear interpolation between the two closest ranks; beyond that a t
 bounded size, whose answers are approximate and, as in Elasticsearch, not bit-identical between runs with a
 different shard layout.
 
+Sums (`sum`, `avg`, `stats`, `extended_stats`, `weighted_avg`, `t_test`, `rate`, `geo_centroid`) are added as
+Elasticsearch adds them: one compensated sum per shard over its rows in order, then the plain results of the
+shards in the order Elasticsearch reduces them. The last digit can still differ when the rows lie differently in the two stores, and
+where Elasticsearch searches a shard in several slices at once (two or more large segments, more than 50,000
+rows to a slice): it then reduces the slices first, which rounds once more and lists sibling aggregations in
+the order of a Java hash map. The slices depend on the merges, the processors and the load of the node, so
+Elasticsearch itself answers differently from one node to the next; this server always answers as a shard
+searched in one slice, which is also what a shard merged to one segment gives.
+
 Dates in aggregation responses (`key_as_string`, `from_as_string`, `value_as_string`, the keys of a
 `multi_terms`) are printed by the `format` of the aggregation, else by the format of the field's mapping; the
 bounds of a `date_range` without a `format` are read by the format of the field. An unknown pattern letter in a
@@ -494,10 +503,12 @@ reference does, to the bit, including its errors for the invalid unit and interv
 difference: a `string_stats` distribution counts UTF-16 units, as the reference does, but a lone surrogate (half
 of an emoji) is printed as U+FFFD, and two such halves share that one key.
 
-Refused with a clear error (400 `not supported by this server`): `significant_text`, `random_sampler`,
-`variable_width_histogram`, `adjacency_matrix`,
-`scripted_metric`, scripts in `string_stats` / `rate`, `cumulative_cardinality`,
-`moving_percentiles`, `time_series`, scripts in place of a field, the `hdr` percentile
+`significant_text` reads the text of every document of the bucket from `_source` (the field, or
+`source_fields`), analyzes it with the field's analyzer and takes each term once per document; the background
+frequencies are the document frequencies of the field's index. Its `filter_duplicate_text: true` and
+`background_filter` are refused.
+
+Refused with a clear error (400 `not supported by this server`): scripts in `string_stats` / `rate`, `time_series`, scripts in place of a field, the `hdr` percentile
 method, custom `moving_fn` scripts, the `geotile_grid` composite source, and in a `top_hits`: `highlight`,
 `explain`, `track_scores`, and `fields` / `docvalue_fields` for hits that are nested objects. The aggregations
 Elasticsearch gives only under a paid licence (`geo_line`, `categorize_text`,
@@ -817,9 +828,11 @@ time, error rate, store size and segment count are real.
    in a field parse error).
 5. **Cluster mode** (`--masters`) places replicas and survives the loss of a data node (ADR-0032). A single
    node keeps `number_of_replicas` > 0 unassigned and reports `yellow`, as single-node ES does. Cross-cluster
-   features are absent in both modes. In a cluster `_stats`, `_cluster/stats`, `_cat/shards/{index}`, `_cat/segments`
-   and the statistics of `_termvectors` cover the node that is asked, and `percolate` queries and `suggest` are not
-   available.
+   features are absent in both modes. In a cluster `_stats` takes the numbers of every shard from the node of its
+   primary; `percolate` queries, `suggest` (term and phrase suggestions of every shard reduced as Elasticsearch
+   reduces them), data streams, rollover, the `_block` API and index lifecycle policies (run by the leader) work as
+   on a single node. `_cluster/stats`, `_cat/shards/{index}`, `_cat/segments` and the statistics of `_termvectors`
+   cover the node that is asked.
 6. **Results with several segments in a shard**: the metric summation order is the same as ES's for one segment;
    after `_forcemerge?max_num_segments=1` (as in the bench) the match is exact when the merged segment keeps
    the documents in the order they were indexed. Floating-point sums of sub-aggregations reduced over several

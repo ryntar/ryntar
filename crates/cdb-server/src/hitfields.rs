@@ -322,6 +322,8 @@ fn typed_value(f: &FieldDef, v: &J, format: Option<&str>) -> Option<J> {
         },
         FType::Long | FType::Integer | FType::Short | FType::Byte => match v {
             J::Number(n) if n.is_i64() || n.is_u64() => v.clone(),
+            // a whole number written as a string keeps all its digits (a double would round past 2^53)
+            J::String(t) if t.trim().parse::<i64>().is_ok() => J::from(t.trim().parse::<i64>().ok()?),
             other => J::from(num_of(other)?.trunc() as i64),
         },
         FType::Double => f64_json(num_of(v)?),
@@ -955,6 +957,22 @@ pub fn describe(q: &Q) -> String {
 mod tests {
     use super::*;
     use crate::mapping::Mapping;
+
+    #[test]
+    fn a_long_written_as_a_string_keeps_all_its_digits() {
+        let mapping = Mapping::from_json(&json!({"properties": {"n": {"type": "long"}}})).unwrap();
+        let src = json!({"n": ["9110818468285196899", "-2461439046089301801", " 12 ", "7.9"]});
+        let reqs = [FieldReq {
+            pattern: "n".into(),
+            format: None,
+        }];
+        let mut out = Map::new();
+        source_fields(&mapping, &src, &reqs, false, &mut out, &mut Map::new()).unwrap();
+        assert_eq!(
+            J::Object(out),
+            json!({"n": [9_110_818_468_285_196_899i64, -2_461_439_046_089_301_801i64, 12, 7]})
+        );
+    }
 
     #[test]
     fn fields_are_read_from_source_by_mapped_type() {

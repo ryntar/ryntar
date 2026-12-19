@@ -440,14 +440,14 @@ pub enum Kind {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NumsOp {
-    /// [Σ value·weight, Σ weight]
+    /// [Σ value·weight, Σ weight, their compensations]
     WeightedAvg,
     /// [top, bottom, positive left, positive right, negative left, negative right]
     GeoBounds,
-    /// [Σ lat, Σ lon, count]
+    /// Σ lat, Σ lon, count and more: see [`NumsOp::start`]
     GeoCentroid,
     /// `t_test`: type (0 paired, 1 homoscedastic, 2 heteroscedastic) and tails; paired [n, Σd, Σd²],
-    /// otherwise [n, Σ, Σ²] of `a` then of `b`
+    /// otherwise [n, Σ, Σ²] of `a` then of `b`; then the compensations of the sums
     TTest(u8, u8),
 }
 
@@ -545,14 +545,26 @@ fn t_p_value(t: f64, df: f64, tails: u8) -> f64 {
 
 /// The value of a `t_test` from its sums.
 fn t_test_value(kind: u8, tails: u8, acc: &[f64]) -> J {
-    let var = |n: f64, s: f64, q: f64| (q - s * s / n) / (n - 1.0);
+    // (the steps in the order of `PairedTTestState` and `UnpairedTTestState`, for the same last digits)
+    let var = |n: f64, s: f64, q: f64| {
+        let v = (q - s * s / n) / (n - 1.0);
+        if v < 0.0 {
+            0.0
+        } else {
+            v
+        }
+    };
     let (t, df) = if kind == 0 {
         let (n, s, q) = (acc[0], acc[1], acc[2]);
         if n < 2.0 {
             return J::Null;
         }
         let m = s / n;
-        (m / (var(n, s, q) / n).sqrt(), n - 1.0)
+        let variance = (q - s * s / n) / n;
+        if variance <= 0.0 {
+            return if m == 0.0 { J::Null } else { json!(0.0) };
+        }
+        (m / (variance.sqrt() / (n - 1.0).sqrt()), n - 1.0)
     } else {
         let (n1, s1, q1, n2, s2, q2) = (acc[0], acc[1], acc[2], acc[3], acc[4], acc[5]);
         if n1 < 2.0 || n2 < 2.0 {
@@ -589,16 +601,28 @@ fn compensated_add(s: &mut [f64], v: f64) {
     s[0] = t;
 }
 
+/// [`compensated_add`] to the sum at `sum` whose compensation is at `comp`.
+#[inline]
+fn compensated_at(acc: &mut [f64], sum: usize, comp: usize, v: f64) {
+    let mut s = [acc[sum], acc[comp]];
+    compensated_add(&mut s, v);
+    acc[sum] = s[0];
+    acc[comp] = s[1];
+}
+
 impl NumsOp {
     fn start(self) -> Vec<f64> {
         let (hi, lo) = (f64::INFINITY, f64::NEG_INFINITY);
         match self {
-            NumsOp::WeightedAvg => vec![0.0, 0.0],
-            NumsOp::TTest(..) => vec![0.0; 6],
+            // the sum of the weighted values, the sum of the weights, and the compensation of each
+            NumsOp::WeightedAvg => vec![0.0; 4],
+            // count, sum and sum of squares of both sides, then the compensations of these sums
+            NumsOp::TTest(..) => vec![0.0; 10],
             NumsOp::GeoBounds => vec![lo, hi, hi, lo, hi, lo],
             // latitude sum and its compensation, longitude sum and its compensation, count
             // (and the dimension the sums are of, and the sum of the weights: a shape field weighs its lines
-            // by length and its polygons by area, and only the highest dimension counts)
+            // by length and its polygons by area, and only the highest dimension counts; `centroid_add` appends
+            // the compensation of the weights, which also tells the states of a shape field from those of points)
             NumsOp::GeoCentroid => vec![0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0],
         }
     }
@@ -608,26 +632,26 @@ impl NumsOp {
     fn add(self, acc: &mut [f64], a: f64, b: f64) {
         match self {
             NumsOp::WeightedAvg => {
-                acc[0] += a * b;
-                acc[1] += b;
+                compensated_at(acc, 0, 2, a * b);
+                compensated_at(acc, 1, 3, b);
             }
             NumsOp::TTest(0, _) => {
                 let d = a - b;
                 acc[0] += 1.0;
-                acc[1] += d;
-                acc[2] += d * d;
+                compensated_at(acc, 1, 6, d);
+                compensated_at(acc, 2, 7, d * d);
             }
             NumsOp::TTest(..) => {
                 // (a missing side comes as NaN)
                 if !a.is_nan() {
                     acc[0] += 1.0;
-                    acc[1] += a;
-                    acc[2] += a * a;
+                    compensated_at(acc, 1, 6, a);
+                    compensated_at(acc, 2, 7, a * a);
                 }
                 if !b.is_nan() {
                     acc[3] += 1.0;
-                    acc[4] += b;
-                    acc[5] += b * b;
+                    compensated_at(acc, 4, 8, b);
+                    compensated_at(acc, 5, 9, b * b);
                 }
             }
             NumsOp::GeoBounds => {
@@ -655,19 +679,51 @@ impl NumsOp {
         }
     }
 
-    fn merge(self, acc: &mut [f64], other: &[f64]) {
+    /// Adds the state of another shard as Elasticsearch's reducers do: compensated sums of what the shards sent,
+    /// which is without their compensations ([`NumsOp::sent`]), and for a centroid plain sums.
+    fn merge(self, acc: &mut Vec<f64>, other: &[f64]) {
         match self {
-            NumsOp::WeightedAvg | NumsOp::TTest(..) => acc.iter_mut().zip(other).for_each(|(x, y)| *x += y),
-            NumsOp::GeoCentroid => {
-                let count = acc[4] + other[4];
-                if other[5] > acc[5] {
-                    acc.copy_from_slice(other);
-                } else if other[5] == acc[5] {
-                    compensated_add(&mut acc[0..2], other[0]);
-                    compensated_add(&mut acc[2..4], other[2]);
-                    acc[6] += other[6];
+            NumsOp::WeightedAvg => {
+                compensated_at(acc, 0, 2, other[0]);
+                compensated_at(acc, 1, 3, other[1]);
+            }
+            NumsOp::TTest(..) => {
+                acc[0] += other[0];
+                acc[3] += other[3];
+                for (sum, comp) in [(1, 6), (2, 7), (4, 8), (5, 9)] {
+                    compensated_at(acc, sum, comp, other[sum]);
                 }
-                acc[4] = count;
+            }
+            NumsOp::GeoCentroid if other.len() > 7 => {
+                // shapes: only those of the highest dimension count, also in `count`
+                if other[4] == 0.0 || other[6] <= 0.0 || other[5] < acc[5] {
+                    return;
+                }
+                if other[5] > acc[5] {
+                    *acc = other.to_vec();
+                } else {
+                    for i in [0, 2, 4, 6] {
+                        acc[i] += other[i];
+                    }
+                }
+            }
+            NumsOp::GeoCentroid => {
+                // points: a shard sent its centroid and its count
+                if other[4] == 0.0 {
+                    return;
+                }
+                let mut other = other.to_vec();
+                for s in [&mut *acc, &mut other] {
+                    if s[6] == 1.0 {
+                        s[0] *= s[4];
+                        s[2] *= s[4];
+                        s[6] = s[4];
+                    }
+                }
+                for i in [0, 2, 4, 6] {
+                    acc[i] += other[i];
+                }
+                acc[5] = other[5];
             }
             NumsOp::GeoBounds => {
                 for (i, (x, y)) in acc.iter_mut().zip(other).enumerate() {
@@ -677,20 +733,51 @@ impl NumsOp {
             }
         }
     }
+
+    /// Leaves of the state what Elasticsearch sends to the next reduce: sums without their compensations, and of
+    /// the points of a `geo_centroid` the centroid itself (as sums of weight 1) with the count.
+    fn sent(self, acc: &mut [f64]) {
+        match self {
+            NumsOp::WeightedAvg => acc[2..].fill(0.0),
+            NumsOp::TTest(..) => acc[6..].fill(0.0),
+            NumsOp::GeoCentroid => {
+                acc[1] = 0.0;
+                acc[3] = 0.0;
+                if acc.len() > 7 {
+                    acc[7] = 0.0;
+                } else if acc[6] > 0.0 {
+                    acc[0] /= acc[6];
+                    acc[2] /= acc[6];
+                    acc[6] = 1.0;
+                }
+            }
+            NumsOp::GeoBounds => {}
+        }
+    }
+
+    /// A reduce that had this state alone: Elasticsearch multiplies the centroid of points by the count and
+    /// divides it again, which can change its last digit.
+    fn alone(self, acc: &mut [f64]) {
+        if self == NumsOp::GeoCentroid && acc.len() == 7 && acc[6] == 1.0 {
+            acc[0] = acc[0] * acc[4] / acc[4];
+            acc[2] = acc[2] * acc[4] / acc[4];
+        }
+    }
 }
 
 /// One shape of a `geo_centroid`: `lat`, `lon` are its weighted sums, `w` their weight, of dimension `dim`.
-fn centroid_add(acc: &mut [f64], dim: u8, w: f64, lat: f64, lon: f64) {
+fn centroid_add(acc: &mut Vec<f64>, dim: u8, w: f64, lat: f64, lon: f64) {
     let dim = dim as f64;
+    acc.resize(8, 0.0);
     if dim > acc[5] {
         acc[0..4].fill(0.0);
-        acc[6] = 0.0;
+        acc[6..8].fill(0.0);
         acc[5] = dim;
     }
     if dim == acc[5] {
         compensated_add(&mut acc[0..2], lat);
         compensated_add(&mut acc[2..4], lon);
-        acc[6] += w;
+        compensated_add(&mut acc[6..8], w);
     }
     acc[4] += 1.0;
 }
@@ -2904,6 +2991,17 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 crate::datemath::check_format(f).map_err(EsError::illegal)?;
             }
         }
+        // (pipelines that walk the buckets of a histogram in order)
+        let sequential = matches!(kind, Kind::Histogram { .. })
+            || matches!(&kind, Kind::X(x) if matches!(&**x, ext::XDef::AutoDate(_)));
+        if !sequential {
+            if let Some((sub, what)) = subs.iter().find_map(|s| match &s.kind {
+                Kind::Pipe(p) => p.sequential_name().map(|w| (s, w)),
+                _ => None,
+            }) {
+                return Err(EsError::new(400, "action_request_validation_exception", format!("Validation Failed: 1: {what} aggregation [{}] must have a histogram, date_histogram or auto_date_histogram as parent;", sub.name)));
+            }
+        }
         out.push(AggDef {
             name: name.clone(),
             kind,
@@ -3005,12 +3103,60 @@ pub type BMap = indexmap::IndexMap<TKey, Bucket, rustc_hash::FxBuildHasher>;
 /// Composite buckets by key (one optional value per source).
 pub type CompMap = HashMap<Vec<Option<TKey>>, Bucket, rustc_hash::FxBuildHasher>;
 
+/// A `composite` shard state that grew past [`comp_prune_at`] keeps only the buckets that can be on the page,
+/// as Elasticsearch's queue of `size` keys does: those after `after`, the first `size`. `key` is the last of
+/// them (`None`: fewer than `size` were left); a key past it, or not after `after`, can never be on the page
+/// and is not collected.
+#[derive(Clone, Debug, Default)]
+pub struct CompCut {
+    pub key: Option<Vec<Option<TKey>>>,
+}
+
+/// The number of buckets at which a `composite` shard state is cut to its page.
+fn comp_prune_at(size: usize) -> usize {
+    size.saturating_mul(4)
+        .clamp(1 << 16, limits::MAX_SHARD_HISTOGRAM_BUCKETS)
+}
+
+/// Whether a key not yet in a cut `composite` state can be on the page.
+fn comp_admits(
+    sources: &[CompSource],
+    cut: &Option<Box<CompCut>>,
+    after: Option<&Map<String, J>>,
+    key: &[Option<TKey>],
+) -> bool {
+    let Some(c) = cut else { return true };
+    if c.key.as_deref().is_some_and(|m| cmp_comp(sources, key, m).is_gt()) {
+        return false;
+    }
+    after.is_none_or(|a| comp_is_after(sources, key, a))
+}
+
+/// Cuts a `composite` state to the buckets that can be on its page (see [`CompCut`]).
+fn comp_prune(
+    sources: &[CompSource],
+    map: &mut CompMap,
+    cut: &mut Option<Box<CompCut>>,
+    after: Option<&Map<String, J>>,
+    size: usize,
+) {
+    let page = comp_page(sources, std::mem::take(map), after, size);
+    let key = if page.len() == size {
+        page.last().map(|(k, _)| k.clone())
+    } else {
+        None
+    };
+    *cut = Some(Box::new(CompCut { key }));
+    *map = page.into_iter().collect();
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum St {
     Met(Met),
     Ext(crate::aggmath::ExtMet),
     Pct(crate::aggmath::Digest),
-    Comp(CompMap),
+    /// the buckets of a `composite` (or `ip_prefix`), and where a shard cut them while collecting
+    Comp(CompMap, #[serde(skip)] Option<Box<CompCut>>),
     /// `multi_terms`: the buckets; once a shard has cut them, the documents of the buckets it left out and
     /// its bound on the error of a count (`u64::MAX` — unknown)
     MTerms(CompMap, u64, u64),
@@ -3076,11 +3222,20 @@ impl Card {
 
     /// [`Card::add_arc`] of a borrowed value.
     pub fn add_str(&mut self, precision: u32, s: &str) {
-        if crate::ip::key_addr(s).is_some() {
-            self.keys.insert(TKey::S(Arc::from(s)));
-        } else {
-            self.add_hash(precision, crate::hll::murmur3_128_h1(s.as_bytes()));
+        match Card::hash_of(s) {
+            Some(h) => self.add_hash(precision, h),
+            None => {
+                self.keys.insert(TKey::S(Arc::from(s)));
+            }
         }
+    }
+
+    /// The hash [`Card::add_str`] takes of a value now, `None` for the form of a stored `ip` key.
+    #[inline]
+    fn hash_of(s: &str) -> Option<u64> {
+        crate::ip::key_addr(s)
+            .is_none()
+            .then(|| crate::hll::murmur3_128_h1(s.as_bytes()))
     }
 
     /// A number by the bits of its key (`TKey::I` of a long, `TKey::F` of a double): hashed as the estimate
@@ -3153,7 +3308,7 @@ fn new_state(d: &AggDef) -> St {
         ),
         Kind::Histogram { .. } => St::Hist(BTreeMap::new(), Vec::new()),
         Kind::TopHits { .. } => St::Top(Vec::new(), 0),
-        Kind::Composite { .. } | Kind::IpPrefix { .. } => St::Comp(CompMap::default()),
+        Kind::Composite { .. } | Kind::IpPrefix { .. } => St::Comp(CompMap::default(), None),
         Kind::MultiTerms { .. } => St::MTerms(CompMap::default(), 0, 0),
         Kind::Nums { op, .. } => St::Nums(op.start()),
         Kind::BucketScript { .. } | Kind::BucketSort { .. } | Kind::Pipe(_) => St::None,
@@ -4301,7 +4456,8 @@ fn collect_rare(
             }
         }
         (Kind::MultiTerms { sources, .. }, St::MTerms(map, ..)) => {
-            collect_combos(d, sources, p, map, row, score, ctx, st)?;
+            // (a multi_terms orders by count: it cannot be cut while collecting, and refuses too many buckets)
+            collect_combos(d, sources, (usize::MAX, None), p, (map, &mut None), row, score, ctx, st)?;
         }
         (Kind::IpRange { ranges, missing, .. }, St::Many(bs)) => {
             // a document is counted once in every range one of its addresses falls into
@@ -4331,7 +4487,7 @@ fn collect_rare(
                 missing,
                 ..
             },
-            St::Comp(map),
+            St::Comp(map, _),
         ) => {
             // the networks of the document's addresses, in the order of the addresses; a network repeated by
             // the next address counts once
@@ -4372,8 +4528,10 @@ fn collect_rare(
 fn collect_combos(
     d: &AggDef,
     sources: &[CompSource],
+    // (`usize::MAX`: not a page, never cut)
+    (size, after): (usize, Option<&Map<String, J>>),
     p: &mut Prep,
-    map: &mut CompMap,
+    (map, cut): (&mut CompMap, &mut Option<Box<CompCut>>),
     row: u32,
     score: f32,
     ctx: &ShardCtx<'_>,
@@ -4397,8 +4555,25 @@ fn collect_combos(
     let mut at = vec![0usize; keys.len()];
     loop {
         let key: Vec<Option<TKey>> = at.iter().zip(&keys).map(|(i, k)| k[*i].clone()).collect();
-        if map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
+        if size == usize::MAX && map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
             return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+        }
+        if size != usize::MAX && !map.contains_key(&key) {
+            if !comp_admits(sources, cut, after, &key) {
+                if !advance(&mut at, &keys) {
+                    return Ok(());
+                }
+                continue;
+            }
+            if map.len() >= comp_prune_at(size) {
+                comp_prune(sources, map, cut, after, size);
+                if !comp_admits(sources, cut, after, &key) {
+                    if !advance(&mut at, &keys) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            }
         }
         let b = map.entry(key).or_insert_with(|| Bucket {
             count: 0,
@@ -4408,18 +4583,25 @@ fn collect_combos(
         for (i, sd) in d.subs.iter().enumerate() {
             collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
         }
-        let mut pos = keys.len();
-        loop {
-            if pos == 0 {
-                return Ok(());
-            }
-            pos -= 1;
-            at[pos] += 1;
-            if at[pos] < keys[pos].len() {
-                break;
-            }
-            at[pos] = 0;
+        if !advance(&mut at, &keys) {
+            return Ok(());
         }
+    }
+}
+
+/// The next combination of `collect_combos`, the last source varying fastest; `false` after the last one.
+fn advance(at: &mut [usize], keys: &[Vec<Option<TKey>>]) -> bool {
+    let mut pos = keys.len();
+    loop {
+        if pos == 0 {
+            return false;
+        }
+        pos -= 1;
+        at[pos] += 1;
+        if at[pos] < keys[pos].len() {
+            return true;
+        }
+        at[pos] = 0;
     }
 }
 
@@ -4437,7 +4619,9 @@ fn collect_special(
 ) -> EsResult<()> {
     let r = row as usize;
     match (&d.kind, s) {
-        (Kind::Composite { sources, .. }, St::Comp(map)) => collect_combos(d, sources, p, map, row, score, ctx, st)?,
+        (Kind::Composite { sources, size, after }, St::Comp(map, cut)) => {
+            collect_combos(d, sources, (*size, after.as_ref()), p, (map, cut), row, score, ctx, st)?
+        }
         (Kind::Cardinality { missing, .. }, St::Card(Card { keys: set, .. })) => {
             let Some(first) = key_of(p, r) else {
                 // the value of a document without one: of the type the column holds
@@ -5160,7 +5344,7 @@ fn collect_primary(
                 m.count += 1;
             }
         }
-        (Kind::Composite { sources, .. }, St::Comp(map)) => {
+        (Kind::Composite { sources, size, after }, St::Comp(map, cut)) => {
             let mut key: Vec<Option<TKey>> = Vec::with_capacity(sources.len());
             for (s, dv) in sources.iter().zip(&p.comp) {
                 match s.key(dv, r) {
@@ -5170,8 +5354,16 @@ fn collect_primary(
                     None => return Ok(()),
                 }
             }
-            if map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
-                return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+            if !map.contains_key(&key) {
+                if !comp_admits(sources, cut, after.as_ref(), &key) {
+                    return Ok(());
+                }
+                if map.len() >= comp_prune_at(*size) {
+                    comp_prune(sources, map, cut, after.as_ref(), *size);
+                    if !comp_admits(sources, cut, after.as_ref(), &key) {
+                        return Ok(());
+                    }
+                }
             }
             let b = map.entry(key).or_insert_with(|| Bucket {
                 count: 0,
@@ -5546,7 +5738,7 @@ impl ShardAggs {
             if matches!(d.kind, Kind::Global(_)) {
                 return Ok(false);
             }
-            let Some(p) = block::plan_root(d, ctx, st)? else {
+            let Some(p) = block::plan_root(d, ctx, st, u64::MAX)? else {
                 return Ok(false);
             };
             match block::count_key_range(p, st, kr, n)? {
@@ -5582,7 +5774,13 @@ impl ShardAggs {
         let mut plans: Vec<Option<block::Planned>> = Vec::with_capacity(self.defs.len());
         for d in &self.defs {
             plans.push(match ctx.new_exec && !self.wants_zero {
-                true => block::plan_root(d, ctx, st)?,
+                true => {
+                    let sel = match d.kind {
+                        Kind::Global(_) => u64::MAX,
+                        _ => docs.len(),
+                    };
+                    block::plan_root(d, ctx, st, sel)?
+                }
                 false => None,
             });
         }
@@ -5614,6 +5812,29 @@ impl ShardAggs {
         }
         // (`global`: every live row of the segment, not only those the query matched)
         let mut live: Option<RoaringBitmap> = None;
+        let picked = block::Rows::new(docs);
+        // root aggregations do not depend on each other: those of a large selection run on the current pool,
+        // each over the rows in order
+        let n = plans.iter().flatten().count();
+        let threads = rayon::current_num_threads();
+        if n > 1 && threads > 1 && block::spare_threads(ctx) && docs.len().saturating_mul(n as u64) >= block::PAR_VALUES
+        {
+            use rayon::prelude::*;
+            let mode = crate::exec::Mode::current();
+            let mut work = Vec::with_capacity(n);
+            for ((b, d), s) in plans.iter_mut().zip(&self.defs).zip(self.states.iter_mut()) {
+                if !matches!(d.kind, Kind::Global(_)) {
+                    work.extend(b.take().map(|b| (b, d, s)));
+                }
+            }
+            let each = work.len().div_ceil(threads);
+            let done: Vec<EsResult<()>> = work
+                .into_par_iter()
+                .with_min_len(each)
+                .map(|(b, d, s)| mode.run(|| block::run_root(b, d, s, ctx, st, &picked, kr)))
+                .collect();
+            done.into_iter().collect::<EsResult<()>>()?;
+        }
         for (i, b) in plans.into_iter().enumerate() {
             if let Some(b) = b {
                 if matches!(self.defs[i].kind, Kind::Global(_)) {
@@ -5621,10 +5842,18 @@ impl ShardAggs {
                         Some(l) => l,
                         l => l.insert(global_rows(&self.defs[i], ctx, st)?),
                     };
-                    block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, all, None)?;
+                    block::run_root(
+                        b,
+                        &self.defs[i],
+                        &mut self.states[i],
+                        ctx,
+                        st,
+                        &block::Rows::new(all),
+                        None,
+                    )?;
                     continue;
                 }
-                block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, docs, kr)?;
+                block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, &picked, kr)?;
             }
         }
         for (i, g) in geo.into_iter().enumerate() {
@@ -5813,7 +6042,7 @@ impl ShardAggs {
                         *error = shard_error(order, list.len(), keep, single, 0);
                         *map = list.into_iter().collect();
                     }
-                    (Kind::Composite { sources, size, after }, St::Comp(map)) => {
+                    (Kind::Composite { sources, size, after }, St::Comp(map, _)) => {
                         // a shard sends only what can be on the page: its first `size` buckets after `after`
                         let mut page = comp_page(sources, std::mem::take(map), after.as_ref(), *size);
                         for (_, b) in page.iter_mut() {
@@ -5821,7 +6050,7 @@ impl ShardAggs {
                         }
                         *map = page.into_iter().collect();
                     }
-                    (Kind::IpPrefix { .. }, St::Comp(map)) => {
+                    (Kind::IpPrefix { .. }, St::Comp(map, _)) => {
                         for b in map.values_mut() {
                             walk(&d.subs, &mut b.subs, single);
                         }
@@ -5846,6 +6075,7 @@ impl ShardAggs {
                         m.sum.delta = 0.0;
                         m.sum_sq.delta = 0.0;
                     }
+                    (Kind::Nums { op, .. }, St::Nums(acc)) => op.sent(acc),
                     _ => {}
                 }
             }
@@ -6103,7 +6333,23 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
             a.max = a.max.max(b.max);
         }
         (St::Card(a), St::Card(b)) => a.merge(b),
-        (St::Comp(a), St::Comp(b)) => {
+        (St::Comp(a, cut_a), St::Comp(b, cut_b)) => {
+            // states cut while collecting (segments of one shard): a key past either cut is incomplete
+            let b = match (&d.kind, cut_a.is_some() || cut_b.is_some()) {
+                (Kind::Composite { sources, .. }, true) => {
+                    let last = |c: &Option<Box<CompCut>>| c.as_ref().and_then(|c| c.key.clone());
+                    let key = match (last(cut_a), last(&cut_b)) {
+                        (Some(x), Some(y)) => Some(if cmp_comp(sources, &x, &y).is_le() { x } else { y }),
+                        (x, y) => x.or(y),
+                    };
+                    let keep = |k: &[Option<TKey>]| key.as_deref().is_none_or(|m| cmp_comp(sources, k, m).is_le());
+                    a.retain(|k, _| keep(k));
+                    let b: CompMap = b.into_iter().filter(|(k, _)| keep(k)).collect();
+                    *cut_a = Some(Box::new(CompCut { key }));
+                    b
+                }
+                _ => b,
+            };
             for (k, bucket) in b {
                 match a.get_mut(&k) {
                     Some(mine) => merge_bucket(&d.subs, mine, bucket, true),
@@ -6176,6 +6422,207 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
             *seen += more;
         }
         (St::X(a), St::X(b)) => ext::merge(d, a, *b),
+        _ => {}
+    }
+}
+
+thread_local! {
+    /// While a reduce renders aggregations for a `cumulative_cardinality`: the sets of the cardinalities it
+    /// rendered, which their output points to by number under [`KEPT_CARD`].
+    static KEPT_CARDS: std::cell::RefCell<Option<Vec<Kept>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The state of a rendered aggregation that a pipeline reads.
+#[derive(Clone)]
+enum Kept {
+    Card(Card, u32, bool),
+    /// a digest with the percents of its aggregation and the compression
+    Pct(crate::aggmath::Digest, Vec<f64>),
+}
+
+/// The key of a cardinality's output that holds the number of its kept set (removed before the response).
+const KEPT_CARD: &str = "\u{0}card";
+
+/// Keeps the set of a rendered cardinality when a `cumulative_cardinality` will read it.
+fn keep_card(j: &mut J, card: Card, precision: u32, ip: bool) {
+    KEPT_CARDS.with(|k| {
+        if let Some(v) = k.borrow_mut().as_mut() {
+            j[KEPT_CARD] = json!(v.len());
+            v.push(Kept::Card(card, precision, ip));
+        }
+    });
+}
+
+thread_local! {
+    /// The class names of the metrics of a reduce, by aggregation name (for the errors of pipelines).
+    static KEPT_TYPES: std::cell::RefCell<HashMap<String, String>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Keeps the digest of rendered percentiles when a `moving_percentiles` will read it.
+fn keep_pct(j: &mut J, dg: &crate::aggmath::Digest, points: &[f64]) {
+    KEPT_CARDS.with(|k| {
+        if let Some(v) = k.borrow_mut().as_mut() {
+            j[KEPT_CARD] = json!(v.len());
+            v.push(Kept::Pct(dg.clone(), points.to_vec()));
+        }
+    });
+}
+
+/// The kept state of the aggregation at `path` below a bucket; `what` names the kind it must be.
+fn kept_at(b: &Map<String, J>, path: &str, what: &str) -> EsResult<Option<Kept>> {
+    let mut at: Option<&J> = None;
+    for (i, part) in path.split('>').enumerate() {
+        at = if i == 0 {
+            b.get(part)
+        } else {
+            at.and_then(|x| x.get(part))
+        };
+    }
+    let n = at.and_then(|at| at.get(KEPT_CARD)).and_then(|x| x.as_u64());
+    let kept = n.and_then(|n| KEPT_CARDS.with(|k| k.borrow().as_ref().and_then(|v| v.get(n as usize).cloned())));
+    let ok = matches!(
+        (&kept, what),
+        (Some(Kept::Card(..)), "cardinality") | (Some(Kept::Pct(..)), "percentiles")
+    );
+    if !ok {
+        // (Elasticsearch names the class of the value it found)
+        let last = path.rsplit('>').next().unwrap_or(path);
+        let class = match (last, at) {
+            ("_count", _) => "Long".to_string(),
+            (_, Some(J::Object(m))) if m.contains_key("values") => "InternalTDigestPercentiles".into(),
+            _ => KEPT_TYPES
+                .with(|t| t.borrow().get(last).cloned())
+                .unwrap_or_else(|| "InternalNumericMetricsAggregation".into()),
+        };
+        let (typ, reason) = match what {
+            "cardinality" => (
+                "invalid_path",
+                format!("buckets_path must reference a cardinality aggregation, got: [{class}] at aggregation [{last}]"),
+            ),
+            _ => (
+                "illegal_argument_exception",
+                format!(
+                    "buckets_path must reference a percentiles percentiles aggregation, got: [{class}] at aggregation [{last}]"
+                ),
+            ),
+        };
+        return Err(EsError::reduce_failure(EsError::new(400, typ, reason)));
+    }
+    Ok(kept)
+}
+
+/// The kept set of the cardinality at `path` below a bucket.
+pub(crate) fn kept_card(b: &Map<String, J>, path: &str) -> EsResult<(Card, u32, bool)> {
+    match kept_at(b, path, "cardinality")? {
+        Some(Kept::Card(c, p, ip)) => Ok((c, p, ip)),
+        _ => Err(EsError::reduce_failure(EsError::new(
+            400,
+            "aggregation_execution_exception",
+            format!("buckets_path must reference a cardinality aggregation, got: [{path}]"),
+        ))),
+    }
+}
+
+/// `moving_percentiles`: for every bucket the percentiles of the digests of the buckets in its window, keyed or
+/// as a list.
+pub(crate) fn moving_percentiles(
+    buckets: &mut [Map<String, J>],
+    name: &str,
+    path: &str,
+    window: usize,
+    shift: i64,
+    keyed: bool,
+) -> EsResult<()> {
+    let mut digests = Vec::with_capacity(buckets.len());
+    let mut points: Vec<f64> = Vec::new();
+    for b in buckets.iter() {
+        match kept_at(b, path, "percentiles")? {
+            Some(Kept::Pct(dg, p)) => {
+                points = p;
+                digests.push(Some(dg));
+            }
+            _ => digests.push(None),
+        }
+    }
+    let n = buckets.len() as i64;
+    let clamp = |i: i64| i.clamp(0, n) as usize;
+    for (i, b) in buckets.iter_mut().enumerate() {
+        let (from, to) = (clamp(i as i64 - window as i64 + shift), clamp(i as i64 + shift));
+        let mut state: Option<crate::aggmath::Digest> = None;
+        for d in digests[from..to.max(from)].iter().flatten() {
+            match &mut state {
+                Some(s) => s.merge(d.clone()),
+                None => state = Some(d.clone()),
+            }
+        }
+        // (a bucket whose window has no digest gets no value)
+        let Some(state) = state.as_mut() else { continue };
+        let mut map = Map::new();
+        let mut list = Vec::new();
+        for p in &points {
+            let v = state.quantile(*p / 100.0);
+            let value = v.filter(|x| x.is_finite()).map_or(J::Null, num_json);
+            if keyed {
+                map.insert(crate::util_fmt::java_double_string(*p), value);
+            } else {
+                list.push(json!({"key": num_json(*p), "value": value}));
+            }
+        }
+        b.insert(
+            name.to_string(),
+            json!({"values": if keyed { J::Object(map) } else { J::Array(list) }}),
+        );
+    }
+    Ok(())
+}
+
+/// The union of the sets of cardinalities, bucket after bucket.
+pub(crate) struct CardUnion {
+    card: Card,
+    precision: u32,
+    ip: bool,
+}
+
+impl CardUnion {
+    pub(crate) fn new(first: &(Card, u32, bool)) -> CardUnion {
+        CardUnion {
+            card: Card::default(),
+            precision: first.1,
+            ip: first.2,
+        }
+    }
+
+    pub(crate) fn add(&mut self, (c, ..): (Card, u32, bool)) {
+        self.card.keys.extend(c.keys);
+        if let Some(h) = c.hll {
+            match &mut self.card.hll {
+                Some(mine) => mine.merge(*h),
+                None => self.card.hll = Some(h),
+            }
+        }
+    }
+
+    pub(crate) fn estimate(&self) -> u64 {
+        card_estimate(&self.card, self.precision, self.ip)
+    }
+}
+
+/// Whether an aggregation of `defs` (at any depth) is a `cumulative_cardinality`.
+fn wants_kept_cards(defs: &[AggDef]) -> bool {
+    defs.iter().any(|d| {
+        matches!(&d.kind, Kind::Pipe(p) if matches!(p.op, crate::pipeline::Op::CumulativeCardinality | crate::pipeline::Op::MovingPercentiles { .. }))
+            || wants_kept_cards(&d.subs)
+    })
+}
+
+/// Removes the numbers of kept sets from an output.
+fn drop_kept_cards(j: &mut J) {
+    match j {
+        J::Object(m) => {
+            m.remove(KEPT_CARD);
+            m.values_mut().for_each(drop_kept_cards);
+        }
+        J::Array(a) => a.iter_mut().for_each(drop_kept_cards),
         _ => {}
     }
 }
@@ -6344,7 +6791,7 @@ fn finalize(d: &AggDef, s: &mut St) {
         St::Hist(h, _) => h.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
         St::One(b) | St::Rev(b, _) => finalize_subs(&d.subs, &mut b.subs),
         St::Many(bs) => bs.iter_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
-        St::Comp(map) | St::MTerms(map, ..) => map.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
+        St::Comp(map, _) | St::MTerms(map, ..) => map.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
         St::X(x) => ext::finalize(d, x),
         _ => {}
     }
@@ -6542,7 +6989,14 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             let fty = ty(field);
             let date = matches!(fty, Some(FType::Date { .. }));
             let format = date_format(d.format.as_deref(), fty.as_ref());
-            let fmt_date = |v: f64| date_text(format, v as i64);
+            // a value past the range of a long (the sum of many dates) is printed as null, as ES does
+            let fmt_date = |v: f64| {
+                if v.is_finite() && v.abs() < 9.223_372_036_854_775e18 {
+                    J::String(date_text(format, v as i64))
+                } else {
+                    J::Null
+                }
+            };
             let some = m.count > 0;
             match kind {
                 MetricKind::Sum if date => json!({"value": m.sum.value, "value_as_string": fmt_date(m.sum.value)}),
@@ -6583,8 +7037,12 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 }
             }
         }
-        (Kind::Cardinality { precision, ip, .. }, St::Card(c)) => json!({"value": card_estimate(&c, *precision, *ip)}),
-        (Kind::Composite { sources, size, after }, St::Comp(map)) => {
+        (Kind::Cardinality { precision, ip, .. }, St::Card(c)) => {
+            let mut j = json!({"value": card_estimate(&c, *precision, *ip)});
+            keep_card(&mut j, c, *precision, *ip);
+            j
+        }
+        (Kind::Composite { sources, size, after }, St::Comp(map, _)) => {
             let page = comp_page(sources, map, after.as_ref(), *size);
             cx.budget.add(page.len())?;
             let key_json = |k: &[Option<TKey>]| -> J {
@@ -6765,6 +7223,8 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             },
             St::Pct(mut dg),
         ) => {
+            // (only for a `moving_percentiles`: a copy of the digest)
+            let kept = (!*ranks && KEPT_CARDS.with(|k| k.borrow().is_some())).then(|| dg.clone());
             // percentiles of a date field are dates; ranks are always percents
             let fty = ty(field);
             let date = !*ranks && matches!(fty, Some(FType::Date { .. }));
@@ -6796,7 +7256,11 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     list.push(J::Object(o));
                 }
             }
-            json!({"values": if *keyed { J::Object(map) } else { J::Array(list) }})
+            let mut j = json!({"values": if *keyed { J::Object(map) } else { J::Array(list) }});
+            if let Some(dg) = kept {
+                keep_pct(&mut j, &dg, points);
+            }
+            j
         }
         (
             Kind::Terms {
@@ -7007,7 +7471,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 min_doc_count,
                 ..
             },
-            St::Comp(map),
+            St::Comp(map, _),
         ) => {
             // networks in address order: their keys are fixed-width hex
             let mut list: Vec<(Arc<str>, Bucket)> = map
@@ -7487,6 +7951,8 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
         for (i, st) in s.states.into_iter().enumerate() {
             match (&mut card_parts[i], st) {
                 (Some(parts), St::Card(set)) => parts.push(set),
+                // (the reduce of one answer leaves its metrics as they are)
+                (_, st @ St::Nums(_)) if n == 1 => states[i] = st,
                 (_, st) => merge_state(&defs[i], &mut states[i], st, false),
             }
         }
@@ -7496,13 +7962,63 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
     }
     bind_ip(&mut defs, &|f| types.get(f).cloned())?;
     finalize_subs(&defs, &mut states);
-    let cx = RenderCx::new(&types, limits::max_buckets(), n);
+    let keep = wants_kept_cards(&defs);
+    if keep {
+        fn classes(defs: &[AggDef], out: &mut HashMap<String, String>) {
+            for d in defs {
+                let c = match &d.kind {
+                    Kind::Metric { kind, .. } => match kind {
+                        MetricKind::Sum => "Sum",
+                        MetricKind::Min => "Min",
+                        MetricKind::Max => "Max",
+                        MetricKind::Avg => "InternalAvg",
+                        MetricKind::ValueCount => "InternalValueCount",
+                        MetricKind::Stats => "InternalStats",
+                    },
+                    Kind::Cardinality { .. } => "InternalCardinality",
+                    _ => "",
+                };
+                if !c.is_empty() {
+                    out.insert(d.name.clone(), c.into());
+                }
+                classes(&d.subs, out);
+            }
+        }
+        KEPT_TYPES.with(|t| {
+            let mut t = t.borrow_mut();
+            t.clear();
+            classes(&defs, &mut t);
+        });
+    }
+    KEPT_CARDS.with(|k| *k.borrow_mut() = keep.then(Vec::new));
+    let out = reduce_render(&defs, states, card_parts, &types, n);
+    KEPT_CARDS.with(|k| *k.borrow_mut() = None);
+    let mut out = out?;
+    if keep {
+        drop_kept_cards(&mut out);
+    }
+    Ok(out)
+}
+
+fn reduce_render(
+    defs: &[AggDef],
+    states: Vec<St>,
+    card_parts: Vec<Option<Vec<Card>>>,
+    types: &HashMap<String, FType>,
+    n: usize,
+) -> EsResult<J> {
+    let cx = RenderCx::new(types, limits::max_buckets(), n);
     let mut rendered: Vec<(&str, J)> = Vec::with_capacity(defs.len());
     for ((d, s), parts) in defs.iter().zip(states).zip(card_parts) {
         if let (Kind::Cardinality { precision, ip, .. }, Some(parts)) = (&d.kind, parts) {
             let card = card_estimate_parts(&parts, *precision, *ip);
             rendered.push((&d.name, render_with(d, s, &cx, Some(card))?));
             continue;
+        }
+        if let Kind::Pipe(p) = &d.kind {
+            if let Some(what) = p.sequential_name() {
+                return Err(EsError::new(400, "action_request_validation_exception", format!("Validation Failed: 1: {what} aggregation [{}] must have a histogram, date_histogram or auto_date_histogram as parent but doesn't have a parent;", d.name)));
+            }
         }
         if is_parent_pipeline(&d.kind) {
             return Err(EsError::new(400, "action_request_validation_exception", format!("Validation Failed: 1: bucket_script aggregation [{}] must be declared inside of another aggregation;", d.name)));
@@ -7527,7 +8043,7 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
             out.insert(k.to_string(), v);
         }
     }
-    sibling_pipelines(&defs, &mut out)?;
+    sibling_pipelines(defs, &mut out)?;
     Ok(J::Object(out))
 }
 
@@ -7627,6 +8143,71 @@ impl ShardAggs {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn states_of_nums_over_shards() {
+        let vals: Vec<f64> = (0..500u32)
+            .map(|i| f64::from(i.wrapping_mul(7919) % 10_007) / 100.0)
+            .collect();
+        // `t_test`: the sums of an `extended_stats` of each side
+        let op = NumsOp::TTest(2, 2);
+        let (mut all, mut a, mut b) = (
+            op.start(),
+            crate::aggmath::ExtMet::default(),
+            crate::aggmath::ExtMet::default(),
+        );
+        for shard in vals.chunks(130) {
+            let mut acc = op.start();
+            let (mut x, mut y) = (crate::aggmath::ExtMet::default(), crate::aggmath::ExtMet::default());
+            for v in shard {
+                op.add(&mut acc, *v, v * 0.7);
+                x.add(*v);
+                y.add(v * 0.7);
+            }
+            op.sent(&mut acc);
+            op.merge(&mut all, &acc);
+            a.merge(&x);
+            b.merge(&y);
+        }
+        let want = [500.0, a.sum.value, a.sum_sq.value, 500.0, b.sum.value, b.sum_sq.value];
+        assert_eq!(all[..6], want);
+        // shapes: the shards of a lower dimension do not count, the weights are compensated sums
+        let op = NumsOp::GeoCentroid;
+        let state = |shapes: &[(u8, f64, f64)]| {
+            let mut acc = op.start();
+            for &(dim, w, lat) in shapes {
+                centroid_add(&mut acc, dim, w, w * lat, w);
+            }
+            op.sent(&mut acc);
+            acc
+        };
+        let mut all = op.start();
+        for s in [
+            state(&[(0, 1.0, 5.0)]),
+            state(&[]),
+            state(&[(1, 2.0, 3.0), (0, 1.0, 9.0)]),
+            state(&[(0, 1.0, 1.0)]),
+            state(&[(1, 2.0, 5.0)]),
+        ] {
+            op.merge(&mut all, &s);
+        }
+        assert_eq!((all[0] / all[6], all[4]), (4.0, 3.0));
+        let mut w = crate::aggs::Kahan::default();
+        (0..10).for_each(|_| w.add(0.1));
+        assert_eq!(state(&[(1, 0.1, 1.0); 10])[6], w.value);
+        // points: one shard keeps its centroid, a reduce of it alone multiplies and divides
+        let mut acc = op.start();
+        vals.iter().take(49).for_each(|v| op.add(&mut acc, *v / 2.0, *v));
+        let q = acc[0] / acc[6];
+        op.sent(&mut acc);
+        op.sent(&mut acc);
+        assert_eq!((acc[0], acc[4], acc[6]), (q, 49.0, 1.0));
+        let mut one = op.start();
+        op.merge(&mut one, &acc);
+        op.alone(&mut acc);
+        assert_eq!(one[0] / one[6], acc[0]);
+        assert_eq!(acc[0], q * 49.0 / 49.0);
+    }
 
     #[test]
     fn cardinality_of_shard_sets_equals_that_of_their_union() {

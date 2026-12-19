@@ -21,7 +21,7 @@
 //! sub-aggregations). Not modelled, since it depends on the processors and segments of the node: a large shard is
 //! searched in concurrent slices, whose results are reduced on the shard first, one more pass for all of it.
 
-use super::{is_pipeline, AggDef, Bucket, Kind, RenderCx, St};
+use super::{is_pipeline, AggDef, Bucket, Kind, NumsOp, RenderCx, St};
 use crate::aggs::ext::XSt;
 use std::rc::Rc;
 
@@ -89,9 +89,20 @@ pub(super) enum Buckets {
     Terms,
 }
 
-/// Whether some order below a bucket with the sub-aggregations `subs` depends on its reduces.
+/// Whether some order below a bucket with the sub-aggregations `subs`, or the last digit of a centroid
+/// ([`NumsOp::alone`]), depends on its reduces.
 fn matters(subs: &[AggDef]) -> bool {
-    subs.iter().filter(|d| !is_pipeline(&d.kind)).nth(1).is_some() || subs.iter().any(|d| matters(&d.subs))
+    let centroid = |d: &AggDef| {
+        matches!(
+            d.kind,
+            Kind::Nums {
+                op: NumsOp::GeoCentroid,
+                ..
+            }
+        )
+    };
+    subs.iter().filter(|d| !is_pipeline(&d.kind)).nth(1).is_some()
+        || subs.iter().any(|d| centroid(d) || matters(&d.subs))
 }
 
 /// The reduces noted at a bucket, as one more state after those of its sub-aggregations. A bucket without the
@@ -131,7 +142,7 @@ pub(super) fn again(subs: &[AggDef], b: &mut Bucket) {
         match s {
             St::Terms { buckets, .. } => buckets.values_mut().for_each(each),
             St::Hist(h, _) => h.values_mut().for_each(each),
-            St::Comp(m) | St::MTerms(m, ..) => m.values_mut().for_each(each),
+            St::Comp(m, _) | St::MTerms(m, ..) => m.values_mut().for_each(each),
             St::One(b) | St::Rev(b, _) => each(b),
             St::Many(bs) => bs.iter_mut().for_each(each),
             St::X(x) => match &mut **x {
@@ -167,6 +178,13 @@ pub(super) fn order(
     let below = passes.with(Pass::Keep, Pass::One);
     if kind == Buckets::Terms {
         passes = passes.with(Pass::One, Pass::Keep);
+    }
+    if passes.iter().any(|p| p != Pass::Keep) {
+        for (d, s) in subs.iter().zip(states.iter_mut()) {
+            if let (Kind::Nums { op, .. }, St::Nums(acc)) = (&d.kind, s) {
+                op.alone(acc);
+            }
+        }
     }
     if subs.iter().filter(|d| !is_pipeline(&d.kind)).nth(1).is_none() || passes.iter().all(|p| p == Pass::Keep) {
         return (None, below);

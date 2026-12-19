@@ -59,6 +59,12 @@ const EXACT: f64 = 9_007_199_254_740_992.0;
 const NONE: u32 = u32::MAX;
 /// At most this many ordinals per table (dense tables are allocated per segment and part).
 const MAX_ORDS: u64 = 1 << 22;
+/// A block is decoded as a whole when at least one in this many of its rows is wanted, else the wanted values are
+/// gathered one by one (a gathered value costs about as much as eight decoded ones).
+const GATHER: usize = 8;
+/// A `terms` over keywords numbers its buckets as they are met, instead of one ordinal per dictionary value, when
+/// the dictionary holds more than this many values per selected row.
+const FEW: u64 = 2;
 /// A segment is cut into parts of at least this many blocks for parallel collection (tests: small
 /// segments of small blocks get parts too).
 #[cfg(not(test))]
@@ -87,6 +93,10 @@ pub(crate) mod cov {
     pub static AUTO_RANGE: AtomicU64 = AtomicU64::new(0);
     pub static WIDE: AtomicU64 = AtomicU64::new(0);
     pub static ROOT_CARD: AtomicU64 = AtomicU64::new(0);
+    pub static GATHERED: AtomicU64 = AtomicU64::new(0);
+    pub static FEW_KEYS: AtomicU64 = AtomicU64::new(0);
+    pub static FEW_CARD: AtomicU64 = AtomicU64::new(0);
+    pub static TABLES_SPLIT: AtomicU64 = AtomicU64::new(0);
     pub fn bump(c: &AtomicU64) {
         c.fetch_add(1, Ordering::Relaxed);
     }
@@ -95,7 +105,8 @@ pub(crate) mod cov {
         format!(
             "block aggs: {} tables ({} in parallel parts), {} trees, {} nested, {} auto ({} on a key range without rows), {} left to legacy; \
              {} one-bucket blocks, {} metric blocks from statistics, {} integer sums ({} retried), {} double sums, \
-             {} piecewise keys, {} wide keys, {} histograms counted on the value index ({} without rows), {} keyword terms counted on it",
+             {} piecewise keys, {} wide keys, {} histograms counted on the value index ({} without rows), {} keyword terms counted on it; \
+             {} blocks gathered, {} tables over few keywords, {} root cardinalities of few rows, {} tables split by metrics",
             g(&TABLES),
             g(&TABLES_PAR),
             g(&TREES),
@@ -112,7 +123,11 @@ pub(crate) mod cov {
             g(&WIDE),
             g(&VIX_COUNTS),
             g(&VIX_NO_ROWS),
-            g(&VIX_TERMS)
+            g(&VIX_TERMS),
+            g(&GATHERED),
+            g(&FEW_KEYS),
+            g(&FEW_CARD),
+            g(&TABLES_SPLIT)
         )
     }
 }
@@ -136,8 +151,9 @@ pub(super) struct Planned<'a>(Plan<'a>);
 /// The block-mode plan of the root aggregation `d` in one segment, `None` when block mode does not cover it
 /// there (the caller collects it the legacy way). Nothing is collected yet: errors of the plan are the
 /// legacy preparation's (a filter's query, a nested path).
-pub(super) fn plan_root<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Option<Planned<'a>>> {
-    let p = plan(d, ctx, st, true)?;
+/// `sel`: how many rows of the segment will be collected (`u64::MAX`: not known).
+pub(super) fn plan_root<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState, sel: u64) -> EsResult<Option<Planned<'a>>> {
+    let p = plan(d, ctx, st, true, sel)?;
     if p.is_none() {
         bump!(LEGACY);
     }
@@ -151,7 +167,7 @@ pub(super) fn run_root(
     s: &mut St,
     ctx: &ShardCtx<'_>,
     st: &SegState,
-    docs: &RoaringBitmap,
+    docs: &Rows,
     kr: Option<crate::exec::KeyRange>,
 ) -> EsResult<()> {
     run(p.0, d, s, ctx, st, docs, kr)
@@ -223,7 +239,7 @@ fn run(
     s: &mut St,
     ctx: &ShardCtx<'_>,
     st: &SegState,
-    docs: &RoaringBitmap,
+    docs: &Rows,
     kr: Option<crate::exec::KeyRange>,
 ) -> EsResult<()> {
     if docs.is_empty() {
@@ -259,7 +275,7 @@ fn run(
 
 /// Compiles a root aggregation (`root`; below a `nested` aggregation its sub-aggregations compile as roots
 /// of the table of objects too) for a segment, `None` when block mode does not cover it there.
-fn plan<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState, root: bool) -> EsResult<Option<Plan<'a>>> {
+fn plan<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState, root: bool, sel: u64) -> EsResult<Option<Plan<'a>>> {
     if let (Kind::Nested { path }, true) = (&d.kind, root) {
         return NestedPlan::compile(d, path, ctx, st);
     }
@@ -289,6 +305,7 @@ fn plan<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState, root: bool) -> EsResu
                         None => return Ok(None),
                     }
                 }
+                let keyer = keyer.for_rows(sel);
                 let n = keyer.ords();
                 return Ok(Some(Plan::Table(Table::new(Some(keyer), accs, n))));
             }
@@ -385,14 +402,89 @@ struct Sel<'a> {
     all: bool,
 }
 
+/// From this many values (selected rows times metrics) of a segment on, the metrics are collected on several threads
+/// (tests: a few, so that small segments take the path).
+pub(super) const PAR_VALUES: u64 = if cfg!(test) { 64 } else { 8192 };
+
+/// Whether the pool has threads beyond one per shard of the index: the shards of a search run at the same time,
+/// so only then do the metrics of one segment gain from running apart (each of them walks the rows again).
+pub(super) fn spare_threads(ctx: &ShardCtx<'_>) -> bool {
+    rayon::current_num_threads() > ctx.index.shards.len()
+}
+
+/// Up to this many selected rows of a segment are listed once for all its aggregations.
+const MAX_LISTED: u64 = 1 << 16;
+
+/// ... and only when fewer than one row in this many of the segment is selected.
+const LIST_SHARE: u64 = 8;
+
+/// The selected rows of a segment, shared by the root aggregations over them.
+pub(super) struct Rows<'a> {
+    docs: &'a RoaringBitmap,
+    listed: std::sync::OnceLock<Listed>,
+}
+
+/// The selected rows block by block: (block, where its rows are in `rows`), the rows as offsets in their block.
+struct Listed {
+    blocks: Vec<(u32, Range<u32>)>,
+    rows: Vec<u32>,
+}
+
+impl Listed {
+    fn of(docs: &RoaringBitmap, geo: &Geo) -> Listed {
+        let mut rows: Vec<u32> = Vec::with_capacity(docs.len() as usize);
+        docs.iter().for_each(|r| rows.push(r));
+        let mut blocks: Vec<(u32, Range<u32>)> = Vec::new();
+        let mut i = 0;
+        while i < rows.len() {
+            let b = rows[i] as usize / geo.br;
+            let (lo, hi) = geo.span(b);
+            let start = i;
+            while i < rows.len() && rows[i] < hi {
+                rows[i] -= lo;
+                i += 1;
+            }
+            blocks.push((b as u32, start as u32..i as u32));
+        }
+        Listed { blocks, rows }
+    }
+}
+
+impl<'a> Rows<'a> {
+    pub(super) fn new(docs: &'a RoaringBitmap) -> Rows<'a> {
+        Rows {
+            docs,
+            listed: Default::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for Rows<'_> {
+    type Target = RoaringBitmap;
+    fn deref(&self) -> &RoaringBitmap {
+        self.docs
+    }
+}
+
 /// `f(block, selection)` for every block of `blocks` with selected rows, in order. A block's selection is
 /// counted from the bitmap's containers; only a partly selected block lists its rows.
-fn walk(
-    docs: &RoaringBitmap,
-    geo: &Geo,
-    blocks: Range<usize>,
-    f: &mut dyn FnMut(usize, Sel) -> EsResult<()>,
-) -> EsResult<()> {
+fn walk(docs: &Rows, geo: &Geo, blocks: Range<usize>, f: &mut dyn FnMut(usize, Sel) -> EsResult<()>) -> EsResult<()> {
+    // (only a sparse selection: a dense one is walked block by block, its full blocks without a list)
+    if docs.len() <= MAX_LISTED && docs.len().saturating_mul(LIST_SHARE) < u64::from(geo.rows) {
+        let l = docs.listed.get_or_init(|| Listed::of(docs, geo));
+        let from = l.blocks.partition_point(|x| (x.0 as usize) < blocks.start);
+        for (b, rg) in &l.blocks[from..] {
+            let b = *b as usize;
+            if b >= blocks.end {
+                break;
+            }
+            let rows = &l.rows[rg.start as usize..rg.end as usize];
+            let (lo, hi) = geo.span(b);
+            let all = rows.len() == (hi - lo) as usize;
+            f(b, Sel { rows, all })?;
+        }
+        return Ok(());
+    }
     let iota: Vec<u32> = (0..geo.br as u32).collect();
     let mut buf: Vec<u32> = Vec::with_capacity(geo.br);
     let mut b = blocks.start;
@@ -443,7 +535,10 @@ struct Reader {
     col: Col,
     seg: Arc<Seg>,
     want: As,
+    /// the block decoded as a whole
     at: usize,
+    /// the block some rows were gathered of, and how many so far
+    got: (usize, usize),
     i: Vec<i64>,
     f: Vec<f64>,
     c: Vec<u32>,
@@ -457,6 +552,7 @@ impl Reader {
             seg: seg.clone(),
             want,
             at: usize::MAX,
+            got: (usize::MAX, 0),
             i: Vec::new(),
             f: Vec::new(),
             c: Vec::new(),
@@ -486,6 +582,29 @@ impl Reader {
             self.at = b;
         }
         Ok(())
+    }
+    /// The values of the rows `rows` (ascending) of block `b`: only these may be read afterwards, until the next
+    /// load. A block of which few rows are wanted is not decoded: their values are gathered. Further rows of
+    /// the same block (the groups of a tree) are added up, and the block is decoded when they become many.
+    fn load_rows(&mut self, b: usize, rows: &[u32]) -> EsResult<()> {
+        if self.at == b {
+            return Ok(());
+        }
+        if self.got.0 != b {
+            self.got = (b, 0);
+        }
+        self.got.1 += rows.len();
+        let n = self.col.rows_in_block(b);
+        if self.want == As::V || self.got.1 * GATHER >= n {
+            return self.load(b);
+        }
+        bump!(GATHERED);
+        self.at = usize::MAX;
+        match self.want {
+            As::I => self.col.gather_i64(b, rows, &mut self.i, &mut self.valid),
+            As::F => self.col.gather_f64(b, rows, &mut self.f, &mut self.valid),
+            As::C | As::V => self.col.gather_codes(b, rows, &mut self.c, &mut self.valid),
+        }
     }
     #[inline(always)]
     fn ok(&self, r: u32) -> bool {
@@ -567,6 +686,15 @@ enum Keyer {
         r: Reader,
         missing: u32,
         missing_key: Option<TKey>,
+    },
+    /// keyword `terms` over few rows: ordinals in the order the codes are met (`codes[o]` the code of ordinal
+    /// `o`, the dictionary's length for the key `missing_key` of the rows without a value)
+    Few {
+        r: Reader,
+        missing: u32,
+        missing_key: Option<TKey>,
+        map: FxHashMap<u32, u32>,
+        codes: Vec<u32>,
     },
     /// `terms` over numbers: ordinals in the order the values are met
     Num {
@@ -818,6 +946,33 @@ impl Keyer {
         })
     }
 
+    /// These keys for a selection of `sel` rows: tables over every value of a large dictionary cost more than
+    /// the few rows that fall into them.
+    fn for_rows(self, sel: u64) -> Keyer {
+        match self {
+            Keyer::Code {
+                r,
+                missing,
+                missing_key,
+            } if sel.saturating_mul(FEW) < r.col.dict().len() as u64 => {
+                bump!(FEW_KEYS);
+                Keyer::Few {
+                    r,
+                    missing,
+                    missing_key,
+                    map: FxHashMap::default(),
+                    codes: Vec::new(),
+                }
+            }
+            k => k,
+        }
+    }
+
+    /// Ordinals are given to keys as they are met (the tables grow with them).
+    fn grows(&self) -> bool {
+        matches!(self, Keyer::Num { .. } | Keyer::Wide { .. } | Keyer::Few { .. })
+    }
+
     /// The same keys with buffers of its own (for a part collected on another thread); `None` for keys
     /// given in the order values are met, whose ordinals would differ between parts.
     fn fresh(&self) -> EsResult<Option<Keyer>> {
@@ -831,7 +986,7 @@ impl Keyer {
                 missing: *missing,
                 missing_key: missing_key.clone(),
             },
-            Keyer::Num { .. } | Keyer::Wide { .. } => return Ok(None),
+            Keyer::Num { .. } | Keyer::Wide { .. } | Keyer::Few { .. } => return Ok(None),
             Keyer::Fixed {
                 r,
                 interval,
@@ -863,11 +1018,49 @@ impl Keyer {
         }))
     }
 
+    /// The same keys, nothing collected yet, with buffers of their own, for a second walk over the same rows
+    /// ([`Table::split`]): keys numbered as they are met get the same ordinals in both walks.
+    fn twin(&self) -> EsResult<Option<Keyer>> {
+        Ok(Some(match self {
+            Keyer::Few {
+                r,
+                missing,
+                missing_key,
+                map,
+                codes,
+            } => Keyer::Few {
+                r: r.fresh()?,
+                missing: *missing,
+                missing_key: missing_key.clone(),
+                map: map.clone(),
+                codes: codes.clone(),
+            },
+            Keyer::Num {
+                r,
+                float,
+                map,
+                keys,
+                missing,
+                last,
+            } => Keyer::Num {
+                r: r.fresh()?,
+                float: *float,
+                map: map.clone(),
+                keys: keys.clone(),
+                missing: *missing,
+                last: *last,
+            },
+            Keyer::Wide { .. } => return Ok(None),
+            k => return k.fresh(),
+        }))
+    }
+
     /// Number of ordinals (an upper bound for keys met as they come).
     fn ords(&self) -> usize {
         match self {
             Keyer::Code { r, missing_key, .. } => r.col.dict().len() as usize + missing_key.is_some() as usize,
             Keyer::Num { keys, .. } => keys.len(),
+            Keyer::Few { codes, .. } => codes.len(),
             Keyer::Fixed { n, .. } => *n as usize,
             Keyer::Wide { d, qs, .. } => *d as usize + qs.len(),
             Keyer::Pieces { p, .. } => p.keys.len(),
@@ -885,6 +1078,16 @@ impl Keyer {
                     GKey::T(missing_key.clone().ok_or_else(|| internal("no missing key"))?)
                 } else {
                     GKey::T(TKey::S(Arc::from(r.col.dict().get_str(o)?)))
+                }
+            }
+            Keyer::Few {
+                r, missing_key, codes, ..
+            } => {
+                let c = codes[o as usize];
+                if c >= r.col.dict().len() {
+                    GKey::T(missing_key.clone().ok_or_else(|| internal("no missing key"))?)
+                } else {
+                    GKey::T(TKey::S(Arc::from(r.col.dict().get_str(c)?)))
                 }
             }
             Keyer::Num { keys, .. } => GKey::T(keys[o as usize].clone()),
@@ -924,7 +1127,7 @@ impl Keyer {
                         Assign::One(*missing)
                     });
                 }
-                r.load(b)?;
+                r.load_rows(b, sel.rows)?;
                 sc.ords.clear();
                 if m.null_count == 0 {
                     sc.ords.extend(sel.rows.iter().map(|&i| r.c[i as usize]));
@@ -935,6 +1138,40 @@ impl Keyer {
                 }
                 Ok(Assign::Rows)
             }
+            Keyer::Few {
+                r, missing, map, codes, ..
+            } => {
+                let m = *r.meta(b);
+                let mut ord = |c: u32| -> u32 {
+                    if c == NONE {
+                        return NONE;
+                    }
+                    let next = codes.len() as u32;
+                    let o = *map.entry(c).or_insert(next);
+                    if o == next {
+                        codes.push(c);
+                    }
+                    o
+                };
+                if m.null_count == 0 && m.has_minmax && m.min == m.max {
+                    return Ok(Assign::One(ord(m.min as u32)));
+                }
+                if r.empty(b) {
+                    return Ok(match *missing {
+                        NONE => Assign::Nothing,
+                        c => Assign::One(ord(c)),
+                    });
+                }
+                r.load_rows(b, sel.rows)?;
+                let miss = *missing;
+                sc.ords.clear();
+                sc.ords.extend(
+                    sel.rows
+                        .iter()
+                        .map(|&i| ord(if r.ok(i) { r.c[i as usize] } else { miss })),
+                );
+                Ok(Assign::Rows)
+            }
             Keyer::Num {
                 r,
                 float,
@@ -943,7 +1180,7 @@ impl Keyer {
                 missing,
                 last,
             } => {
-                r.load(b)?;
+                r.load_rows(b, sel.rows)?;
                 sc.ords.clear();
                 for &i in sel.rows {
                     if !r.ok(i) {
@@ -992,13 +1229,13 @@ impl Keyer {
                         bump!(ONE_BUCKET_BLOCKS);
                         return Ok(Assign::One(o as u32));
                     }
-                    r.load(b)?;
+                    r.load_rows(b, sel.rows)?;
                     sc.ords.clear();
                     sc.ords
                         .extend(sel.rows.iter().map(|&i| if r.ok(i) { o as u32 } else { NONE }));
                     return Ok(Assign::Rows);
                 }
-                r.load(b)?;
+                r.load_rows(b, sel.rows)?;
                 sc.ords.clear();
                 sc.ords.reserve(n);
                 for &i in sel.rows {
@@ -1044,12 +1281,12 @@ impl Keyer {
                         bump!(ONE_BUCKET_BLOCKS);
                         return Ok(Assign::One(o));
                     }
-                    r.load(b)?;
+                    r.load_rows(b, sel.rows)?;
                     sc.ords.clear();
                     sc.ords.extend(sel.rows.iter().map(|&i| if r.ok(i) { o } else { NONE }));
                     return Ok(Assign::Rows);
                 }
-                r.load(b)?;
+                r.load_rows(b, sel.rows)?;
                 sc.ords.clear();
                 sc.ords.reserve(n);
                 for &i in sel.rows {
@@ -1069,12 +1306,12 @@ impl Keyer {
                         bump!(ONE_BUCKET_BLOCKS);
                         return Ok(Assign::One(o));
                     }
-                    r.load(b)?;
+                    r.load_rows(b, sel.rows)?;
                     sc.ords.clear();
                     sc.ords.extend(sel.rows.iter().map(|&i| if r.ok(i) { o } else { NONE }));
                     return Ok(Assign::Rows);
                 }
-                r.load(b)?;
+                r.load_rows(b, sel.rows)?;
                 sc.ords.clear();
                 sc.ords.reserve(n);
                 for &i in sel.rows {
@@ -1109,7 +1346,7 @@ impl Keyer {
                         continue;
                     }
                     if !loaded {
-                        r.load(b)?;
+                        r.load_rows(b, sel.rows)?;
                         loaded = true;
                     }
                     for &i in sel.rows {
@@ -1157,7 +1394,7 @@ impl Keyer {
                 if r.meta(b).null_count == 0 {
                     return Ok(Assign::Nothing);
                 }
-                r.load(b)?;
+                r.load_rows(b, sel.rows)?;
                 sc.ords.clear();
                 sc.ords.extend(sel.rows.iter().map(|&i| if r.ok(i) { NONE } else { 0 }));
                 Ok(Assign::Rows)
@@ -1537,7 +1774,7 @@ impl Acc {
                 if r.empty(b) && missing.is_none() {
                     return Ok(());
                 }
-                r.load(b)?;
+                r.load_rows(b, rows)?;
                 let (mut c, mut s, mut lo, mut hi) = (0u64, 0i64, i64::MAX, i64::MIN);
                 for &i in rows {
                     let v = if r.ok(i) {
@@ -1574,7 +1811,7 @@ impl Acc {
                 if r.empty(b) && missing.is_none() {
                     return Ok(());
                 }
-                r.load(b)?;
+                r.load_rows(b, rows)?;
                 let m = &mut mets[oi];
                 if r.meta(b).null_count == 0 {
                     met_add_run(m, *kind, &r.f, rows);
@@ -1595,7 +1832,7 @@ impl Acc {
                     cnt[oi] += rows.len() as u64;
                     return Ok(());
                 }
-                r.load(b)?;
+                r.load_rows(b, rows)?;
                 cnt[oi] += rows.iter().filter(|&&i| r.ok(i)).count() as u64;
             }
             Acc::Card { r, kw, float, seen, .. } => {
@@ -1607,7 +1844,7 @@ impl Acc {
                     seen.insert((o, m.min));
                     return Ok(());
                 }
-                r.load(b)?;
+                r.load_rows(b, rows)?;
                 for &i in rows {
                     if r.ok(i) {
                         seen.insert((o, card_bits(r, *kw, *float, i)));
@@ -1635,29 +1872,19 @@ impl Acc {
                 if r.empty(b) && missing.is_none() {
                     return Ok(());
                 }
-                r.load(b)?;
-                let count_only = *kind == MetricKind::ValueCount;
+                r.load_rows(b, rows)?;
                 let nulls = r.meta(b).null_count > 0;
-                for (k, &i) in rows.iter().enumerate() {
-                    let o = ords[k];
-                    if o == NONE {
-                        continue;
-                    }
-                    let v = if !nulls || r.ok(i) {
-                        r.i[i as usize]
-                    } else {
-                        match missing {
-                            Some(x) => *x,
-                            None => continue,
-                        }
-                    };
-                    let o = o as usize;
-                    cnt[o] += 1;
-                    if !count_only {
-                        sum[o] += v;
-                        min[o] = min[o].min(v);
-                        max[o] = max[o].max(v);
-                    }
+                let vals = IntRows {
+                    vals: &r.i,
+                    valid: nulls.then_some(&r.valid[..]),
+                    missing: *missing,
+                    rows,
+                    ords,
+                };
+                match kind {
+                    MetricKind::ValueCount => vals.add::<false, false>(cnt, sum, min, max),
+                    MetricKind::Sum | MetricKind::Avg => vals.add::<true, false>(cnt, sum, min, max),
+                    _ => vals.add::<true, true>(cnt, sum, min, max),
                 }
             }
             Acc::Float {
@@ -1667,7 +1894,7 @@ impl Acc {
                 mets,
                 init,
             } => {
-                r.load(b)?;
+                r.load_rows(b, rows)?;
                 for (k, &i) in rows.iter().enumerate() {
                     let o = ords[k];
                     if o == NONE {
@@ -1685,7 +1912,7 @@ impl Acc {
             Acc::Valid { r, all, cnt } => {
                 let nulls = !*all && r.meta(b).null_count > 0;
                 if nulls {
-                    r.load(b)?;
+                    r.load_rows(b, rows)?;
                 }
                 for (k, &i) in rows.iter().enumerate() {
                     let o = ords[k];
@@ -1698,7 +1925,7 @@ impl Acc {
                 if r.empty(b) {
                     return Ok(());
                 }
-                r.load(b)?;
+                r.load_rows(b, rows)?;
                 for (k, &i) in rows.iter().enumerate() {
                     let o = ords[k];
                     if o != NONE && r.ok(i) {
@@ -1830,6 +2057,8 @@ fn card_add(card: &mut Card, r: &Reader, kw: bool, precision: u32, bits: u64) ->
 pub(super) struct Table {
     keyer: Option<Keyer>,
     accs: Vec<Acc>,
+    /// the place of `accs[0]` among the sub-aggregations (a table split off another one: [`Table::split`])
+    first: usize,
     cnt: Vec<u64>,
 }
 
@@ -1841,8 +2070,34 @@ impl Table {
         Table {
             keyer,
             accs,
+            first: 0,
             cnt: vec![0; n],
         }
+    }
+
+    /// Splits the second half of the accumulators off into a table of their own with the same keys. Each
+    /// accumulator still sees every row in order, so the two tables can be collected at the same time and
+    /// hold what one would ([`Table::join`]).
+    fn split(&mut self) -> EsResult<Option<Table>> {
+        let keyer = match &self.keyer {
+            None => return Ok(None),
+            Some(k) => match k.twin()? {
+                Some(k) => Some(k),
+                None => return Ok(None),
+            },
+        };
+        let first = self.accs.len().div_ceil(2);
+        Ok(Some(Table {
+            keyer,
+            accs: self.accs.split_off(first),
+            first,
+            cnt: vec![0; self.cnt.len()],
+        }))
+    }
+
+    fn join(&mut self, other: Table) {
+        debug_assert_eq!(self.cnt, other.cnt);
+        self.accs.extend(other.accs);
     }
 
     fn order_free(&self) -> bool {
@@ -1863,22 +2118,22 @@ impl Table {
 
     /// Collects blocks `blocks` of the selection. `base`: the state a double accumulator continues from
     /// (the root's, as it stands before this segment).
-    fn collect(
-        &mut self,
-        d: &AggDef,
-        docs: &RoaringBitmap,
-        geo: &Geo,
-        blocks: Range<usize>,
-        base: Option<&St>,
-    ) -> EsResult<()> {
+    fn collect(&mut self, docs: &Rows, geo: &Geo, blocks: Range<usize>, base: Option<&St>) -> EsResult<()> {
         let mut sc = Scratch::default();
-        let Table { keyer, accs, cnt } = self;
+        let Table {
+            keyer,
+            accs,
+            first,
+            cnt,
+        } = self;
+        // the buckets double accumulators continue from, by ordinal: looked up once, not once per accumulator
+        let known: std::cell::RefCell<FxHashMap<u32, Option<&Bucket>>> = Default::default();
         walk(docs, geo, blocks, &mut |b, sel| {
             let a = match keyer.as_mut() {
                 None => Assign::One(0),
                 Some(k) => k.assign(b, sel, geo, &mut sc)?,
             };
-            if let Some(k @ (Keyer::Num { .. } | Keyer::Wide { .. })) = keyer.as_ref() {
+            if let Some(k) = keyer.as_ref().filter(|k| k.grows()) {
                 // keys met as they come: grow the tables
                 let n = k.ords();
                 if n > cnt.len() {
@@ -1888,7 +2143,7 @@ impl Table {
             }
             let keyer = keyer.as_ref();
             for (j, acc) in accs.iter_mut().enumerate() {
-                let carry = |o: u32| carry_met(d, j, keyer, o, base);
+                let carry = |o: u32| carry_met(*first + j, keyer, o, base, &known);
                 match &a {
                     Assign::Nothing => {}
                     Assign::One(o) => acc.add_one(b, *o, sel.rows, sel.all, &carry)?,
@@ -1904,11 +2159,7 @@ impl Table {
                 Assign::Nothing => {}
                 Assign::One(o) => cnt[o as usize] += sel.rows.len() as u64,
                 Assign::Rows => {
-                    for &o in &sc.ords {
-                        if o != NONE {
-                            cnt[o as usize] += 1;
-                        }
-                    }
+                    count_rows(&sc.ords, cnt);
                 }
                 Assign::Groups => {
                     for (o, rg, _) in &sc.groups {
@@ -1971,19 +2222,27 @@ impl Table {
             }
             return a.write(0, s);
         };
-        // cardinality sets per ordinal
-        let mut cards: Vec<FxHashMap<u32, Vec<u64>>> = Vec::new();
+        // cardinality values per ordinal
+        let mut cards: Vec<FxHashMap<u32, Vec<CardVal>>> = Vec::with_capacity(self.accs.len());
         for a in &self.accs {
-            let mut by: FxHashMap<u32, Vec<u64>> = FxHashMap::default();
-            if let Acc::Card { seen, .. } = a {
-                for &(o, bits) in seen {
-                    by.entry(o).or_default().push(bits);
-                }
-            }
-            cards.push(by);
+            cards.push(match a {
+                Acc::Card { r, kw, seen, .. } => card_values(r, *kw, seen)?,
+                _ => FxHashMap::default(),
+            });
         }
         // keyword codes the `include` rules out form no bucket anyway (the missing bucket is past the codes)
         let all = 0..self.cnt.len();
+        if let Keyer::Few { r, codes, .. } = k {
+            // buckets are made in the order of their codes, as below
+            let n = r.col.dict().len();
+            let (lo, hi) = code_range(d, r)?.unwrap_or((0, n));
+            let mut by: Vec<(u32, usize)> = codes.iter().copied().zip(0..).collect();
+            by.retain(|&(c, _)| c >= n || (lo..hi).contains(&c));
+            by.sort_unstable();
+            return by
+                .into_iter()
+                .try_for_each(|(_, o)| self.write_bucket(o, k, &mut cards, d, s));
+        }
         let (head, tail) = match k {
             Keyer::Code { r, .. } => match code_range(d, r)? {
                 Some((lo, hi)) => {
@@ -1994,40 +2253,204 @@ impl Table {
             },
             _ => (all, 0..0),
         };
-        for o in head.chain(tail) {
-            let c = self.cnt[o];
-            if c == 0 {
+        head.chain(tail)
+            .try_for_each(|o| self.write_bucket(o, k, &mut cards, d, s))
+    }
+
+    /// Writes ordinal `o` back into its bucket, if a row fell into it.
+    fn write_bucket(
+        &self,
+        o: usize,
+        k: &Keyer,
+        cards: &mut [FxHashMap<u32, Vec<CardVal>>],
+        d: &AggDef,
+        s: &mut St,
+    ) -> EsResult<()> {
+        let c = self.cnt[o];
+        if c == 0 {
+            return Ok(());
+        }
+        let b = bucket_mut(d, s, k.key(o as u32)?)?;
+        b.count += c;
+        for (j, a) in self.accs.iter().enumerate() {
+            if let Acc::Card { precision, .. } = a {
+                if let (St::Card(card), Some(vals)) = (&mut b.subs[j], cards[j].remove(&(o as u32))) {
+                    vals.into_iter().for_each(|v| v.add_to(card, *precision));
+                }
                 continue;
             }
-            let b = bucket_mut(d, s, k.key(o as u32)?)?;
-            b.count += c;
-            for (j, a) in self.accs.iter().enumerate() {
-                if let Acc::Card { r, kw, precision, .. } = a {
-                    if let (St::Card(card), Some(bits)) = (&mut b.subs[j], cards[j].get(&(o as u32))) {
-                        for &x in bits {
-                            card_add(card, r, *kw, *precision, x)?;
-                        }
-                    }
-                    continue;
-                }
-                a.write(o, &mut b.subs[j])?;
-            }
+            a.write(o, &mut b.subs[j])?;
         }
         Ok(())
     }
 }
 
+/// A value of a `cardinality`, read from the segment's dictionary and hashed ([`Card::add_str`]).
+#[derive(Clone)]
+enum CardVal {
+    Hash(u64),
+    Key(TKey),
+}
+
+impl CardVal {
+    fn of(s: &str) -> CardVal {
+        match Card::hash_of(s) {
+            Some(h) => CardVal::Hash(h),
+            None => CardVal::Key(TKey::S(Arc::from(s))),
+        }
+    }
+    fn add_to(self, card: &mut Card, precision: u32) {
+        match self {
+            CardVal::Hash(h) => card.add_hash(precision, h),
+            CardVal::Key(k) => {
+                card.keys.insert(k);
+            }
+        }
+    }
+}
+
+/// `f` of the dictionary values with the codes `codes` (ascending, repeats allowed), each chunk of the dictionary
+/// looked up once.
+fn for_codes(col: &Col, codes: impl Iterator<Item = u32>, mut f: impl FnMut(u32, &str)) -> EsResult<()> {
+    let (dict, per) = (col.dict(), cdb_format::SegmentReader::dict_chunk_len());
+    let mut at: Option<(usize, Arc<cdb_format::StrVec>)> = None;
+    for c in codes {
+        let (ci, i) = (c as usize / per, c as usize % per);
+        let chunk = match &at {
+            Some((x, chunk)) if *x == ci => chunk,
+            _ => &at.insert((ci, dict.chunk(ci)?)).1,
+        };
+        if i >= chunk.len() {
+            return Err(internal("dictionary code out of range"));
+        }
+        f(c, &String::from_utf8_lossy(chunk.get(i)));
+    }
+    Ok(())
+}
+
+/// The values seen per ordinal, the dictionary read in the order of the codes.
+fn card_values(r: &Reader, kw: bool, seen: &FxHashSet<(u32, u64)>) -> EsResult<FxHashMap<u32, Vec<CardVal>>> {
+    let mut by: FxHashMap<u32, Vec<CardVal>> = FxHashMap::default();
+    if !kw {
+        for &(o, bits) in seen {
+            let v = CardVal::Hash(crate::hll::mix64(bits));
+            by.entry(o).or_default().push(v);
+        }
+        return Ok(by);
+    }
+    let mut pairs: Vec<(u32, u32)> = seen.iter().map(|&(o, c)| (c as u32, o)).collect();
+    pairs.sort_unstable();
+    let mut codes: Vec<u32> = pairs.iter().map(|p| p.0).collect();
+    codes.dedup();
+    let mut i = 0;
+    for_codes(&r.col, codes.into_iter(), |c, s| {
+        let v = CardVal::of(s);
+        while i < pairs.len() && pairs[i].0 == c {
+            by.entry(pairs[i].1).or_default().push(v.clone());
+            i += 1;
+        }
+    })?;
+    Ok(by)
+}
+
+/// The integers of the selected rows of a block and the ordinals of these rows. The loops over them are functions
+/// of their own, with every table a local slice: inside `Acc::add_rows` the compiler reads the address and the
+/// length of each table again for every row, and their speed depended on the code around them.
+struct IntRows<'a> {
+    vals: &'a [i64],
+    /// `None`: every row has a value
+    valid: Option<&'a [u64]>,
+    missing: Option<i64>,
+    rows: &'a [u32],
+    ords: &'a [u32],
+}
+
+impl IntRows<'_> {
+    /// `SUM`: the values are added up; `EXT`: their extremes are kept too (read for `min`, `max` and `stats` only).
+    #[inline(never)]
+    fn add<const SUM: bool, const EXT: bool>(
+        &self,
+        cnt: &mut [u64],
+        sum: &mut [i64],
+        min: &mut [i64],
+        max: &mut [i64],
+    ) {
+        let n = cnt.len();
+        let (sum, min, max) = (&mut sum[..n], &mut min[..n], &mut max[..n]);
+        let (vals, missing) = (self.vals, self.missing);
+        let mut put = |o: u32, v: i64| {
+            let o = o as usize;
+            cnt[o] += 1;
+            if SUM {
+                sum[o] += v;
+            }
+            if EXT {
+                min[o] = min[o].min(v);
+                max[o] = max[o].max(v);
+            }
+        };
+        match self.valid {
+            None => {
+                for (&i, &o) in self.rows.iter().zip(self.ords) {
+                    if o != NONE {
+                        put(o, vals[i as usize]);
+                    }
+                }
+            }
+            Some(valid) => {
+                for (&i, &o) in self.rows.iter().zip(self.ords) {
+                    if o == NONE {
+                        continue;
+                    }
+                    if (valid[(i >> 6) as usize] >> (i & 63)) & 1 == 1 {
+                        put(o, vals[i as usize]);
+                    } else if let Some(x) = missing {
+                        put(o, x);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Counts every row in the table of its ordinal.
+#[inline(never)]
+fn count_rows(ords: &[u32], cnt: &mut [u64]) {
+    for &o in ords {
+        if o != NONE {
+            cnt[o as usize] += 1;
+        }
+    }
+}
+
 /// The state a double accumulator of sub-aggregation `j` (`keyer` some) or of the root continues from for
-/// ordinal `o`: the bucket's as it stands before the segment, a new one for a bucket not made yet.
-fn carry_met(d: &AggDef, j: usize, keyer: Option<&Keyer>, o: u32, base: Option<&St>) -> EsResult<Met> {
+/// ordinal `o`: the bucket's as it stands before the segment, a new one for a bucket not made yet. `known`: the
+/// buckets looked up so far.
+fn carry_met<'s>(
+    j: usize,
+    keyer: Option<&Keyer>,
+    o: u32,
+    base: Option<&'s St>,
+    known: &std::cell::RefCell<FxHashMap<u32, Option<&'s Bucket>>>,
+) -> EsResult<Met> {
     let Some(base) = base else {
         return Err(internal("a double sum without its state"));
     };
     let st = match keyer {
         None => Some(base),
-        Some(k) => bucket_of(base, &k.key(o)?).map(|b| &b.subs[j]),
+        Some(k) => {
+            let mut known = known.borrow_mut();
+            let b = match known.get(&o) {
+                Some(b) => *b,
+                None => {
+                    let b = bucket_of(base, &k.key(o)?);
+                    known.insert(o, b);
+                    b
+                }
+            };
+            b.map(|b| &b.subs[j])
+        }
     };
-    let _ = d;
     Ok(match st {
         Some(St::Met(m)) => m.clone(),
         _ => Met::default(),
@@ -2468,13 +2891,39 @@ fn root_keyword_cardinality(
     Ok(())
 }
 
+/// Selections below one row in this many read the codes of a root `cardinality` from the blocks instead of the whole
+/// column ([`few_keyword_cardinality`]).
+const CARD_FEW: u64 = 16;
+
+/// [`root_keyword_cardinality`] over few rows of the segment: their codes from the column's blocks, the values from
+/// the chunks of the dictionary that hold them; nothing is read or kept for the column as a whole.
+fn few_keyword_cardinality(t: &mut Table, card: &mut Card, docs: &Rows, geo: &Geo) -> EsResult<()> {
+    bump!(FEW_CARD);
+    let [Acc::Card { r, precision, .. }] = t.accs.as_mut_slice() else {
+        return Err(internal("a cardinality expected"));
+    };
+    let precision = *precision;
+    let mut codes: Vec<u32> = Vec::with_capacity(docs.len() as usize);
+    walk(docs, geo, 0..geo.blocks, &mut |b, sel| {
+        if r.empty(b) {
+            return Ok(());
+        }
+        r.load_rows(b, sel.rows)?;
+        codes.extend(sel.rows.iter().filter(|&&i| r.ok(i)).map(|&i| r.c[i as usize]));
+        Ok(())
+    })?;
+    codes.sort_unstable();
+    codes.dedup();
+    for_codes(&r.col, codes.into_iter(), |_, s| card.add_str(precision, s))
+}
+
 fn run_table(
     mut t: Table,
     d: &AggDef,
     s: &mut St,
     ctx: &ShardCtx<'_>,
     st: &SegState,
-    docs: &RoaringBitmap,
+    docs: &Rows,
     geo: &Geo,
 ) -> EsResult<()> {
     bump!(TABLES);
@@ -2486,6 +2935,9 @@ fn run_table(
         St::Card(card),
     ) = (&t.keyer, t.accs.as_slice(), &mut *s)
     {
+        if docs.len().saturating_mul(CARD_FEW) < st.seg.rows as u64 {
+            return few_keyword_cardinality(&mut t, card, docs, geo);
+        }
         return root_keyword_cardinality(r.col.id(), *precision, card, st, docs);
     }
     let threads = rayon::current_num_threads().max(1);
@@ -2508,7 +2960,7 @@ fn run_table(
             let mut all: Vec<&mut Table> = std::iter::once(first).chain(tables.iter_mut()).collect();
             all.par_iter_mut().enumerate().try_for_each(|(i, tab)| {
                 let blocks = (i * per).min(geo.blocks)..((i + 1) * per).min(geo.blocks);
-                mode.run(|| tab.collect(d, docs, geo, blocks, None))
+                mode.run(|| tab.collect(docs, geo, blocks, None))
             })?;
             for x in tables {
                 t.absorb(x);
@@ -2516,8 +2968,22 @@ fn run_table(
             done = true;
         }
     }
+    if !done && spare_threads(ctx) && t.accs.len() > 1 && docs.len() * t.accs.len() as u64 >= PAR_VALUES {
+        // the accumulators on two threads, the rows in order for each of them
+        if let Some(mut other) = t.split()? {
+            bump!(TABLES_SPLIT);
+            let mode = crate::exec::Mode::current();
+            let base = &*s;
+            let part = |t: &mut Table| mode.run(|| t.collect(docs, geo, 0..geo.blocks, Some(base)));
+            let (a, b) = rayon::join(|| part(&mut t), || part(&mut other));
+            a?;
+            b?;
+            t.join(other);
+            done = true;
+        }
+    }
     if !done {
-        t.collect(d, docs, geo, 0..geo.blocks, Some(&*s))?;
+        t.collect(docs, geo, 0..geo.blocks, Some(&*s))?;
     }
     if !t.fits(d, s)? {
         // a sum could leave the exact integers: this segment again, row by row in doubles
@@ -2533,7 +2999,7 @@ fn run_table(
         };
         let n = keyer.as_ref().map_or(1, Keyer::ords);
         t = Table::new(keyer, accs, n);
-        t.collect(d, docs, geo, 0..geo.blocks, Some(&*s))?;
+        t.collect(docs, geo, 0..geo.blocks, Some(&*s))?;
     }
     t.write(d, s)
 }
@@ -2645,7 +3111,7 @@ fn leaf_into(acc: &mut Acc, s: &mut St, b: usize, sel: Sel) -> EsResult<()> {
             if r.empty(b) && missing.is_none() {
                 return Ok(());
             }
-            r.load(b)?;
+            r.load_rows(b, sel.rows)?;
             if r.meta(b).null_count == 0 {
                 met_add_run(m, *kind, &r.f, sel.rows);
                 return Ok(());
@@ -2661,7 +3127,7 @@ fn leaf_into(acc: &mut Acc, s: &mut St, b: usize, sel: Sel) -> EsResult<()> {
                 m.count += sel.rows.len() as u64;
                 return Ok(());
             }
-            r.load(b)?;
+            r.load_rows(b, sel.rows)?;
             m.count += sel.rows.iter().filter(|&&i| r.ok(i)).count() as u64;
             Ok(())
         }
@@ -2678,7 +3144,7 @@ fn leaf_into(acc: &mut Acc, s: &mut St, b: usize, sel: Sel) -> EsResult<()> {
             if r.empty(b) {
                 return Ok(());
             }
-            r.load(b)?;
+            r.load_rows(b, sel.rows)?;
             let mut bits: Vec<u64> = sel
                 .rows
                 .iter()
@@ -2723,7 +3189,7 @@ impl<'a> NestedPlan<'a> {
         };
         let mut plans = Vec::with_capacity(d.subs.len());
         for sd in &d.subs {
-            match plan(sd, &level.ctx, &level.st, true)? {
+            match plan(sd, &level.ctx, &level.st, true, u64::MAX)? {
                 Some(p) => plans.push(p),
                 None => return Ok(None),
             }
@@ -2758,6 +3224,7 @@ impl<'a> NestedPlan<'a> {
             }
         }
         b.count += objs.len();
+        let objs = Rows::new(&objs);
         for ((sd, p), ss) in d.subs.iter().zip(self.plans).zip(b.subs.iter_mut()) {
             run(p, sd, ss, &level.ctx, &level.st, &objs, None)?;
         }
@@ -2857,7 +3324,7 @@ impl AutoPlan {
         Ok(())
     }
 
-    fn run(mut self, d: &AggDef, s: &mut St, docs: &RoaringBitmap, geo: &Geo) -> EsResult<()> {
+    fn run(mut self, d: &AggDef, s: &mut St, docs: &Rows, geo: &Geo) -> EsResult<()> {
         bump!(AUTO);
         let St::X(x) = s else {
             return Err(internal("auto_date_histogram state"));
@@ -2890,7 +3357,7 @@ impl AutoPlan {
             if r.empty(b) && missing.is_none() {
                 return Ok(());
             }
-            r.load(b)?;
+            r.load_rows(b, sel.rows)?;
             for &i in sel.rows {
                 let v = if r.ok(i) {
                     if float {

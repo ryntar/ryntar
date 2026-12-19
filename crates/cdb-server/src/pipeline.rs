@@ -71,6 +71,14 @@ impl Gap {
 #[derive(Debug)]
 pub enum Op {
     CumulativeSum,
+    /// the distinct values of a `cardinality` of every bucket so far
+    CumulativeCardinality,
+    /// the percentiles of the digests of the buckets in a window
+    MovingPercentiles {
+        window: usize,
+        shift: i64,
+        keyed: bool,
+    },
     /// `unit` in milliseconds adds `normalized_value`
     Derivative {
         unit_ms: Option<f64>,
@@ -124,6 +132,15 @@ impl Pipe {
     pub fn is_sibling(&self) -> bool {
         matches!(self.op, Op::Sibling(_))
     }
+
+    /// The name of a pipeline that must sit in a histogram (it walks the buckets in order and reads states).
+    pub fn sequential_name(&self) -> Option<&'static str> {
+        match self.op {
+            Op::CumulativeCardinality => Some("cumulative_cardinality"),
+            Op::MovingPercentiles { .. } => Some("moving_percentiles"),
+            _ => None,
+        }
+    }
 }
 
 fn single_path(kind: &str, v: &J) -> EsResult<String> {
@@ -144,6 +161,31 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
     let gap = Gap::parse(v)?;
     let op = match kind {
         "cumulative_sum" => Op::CumulativeSum,
+        "cumulative_cardinality" => Op::CumulativeCardinality,
+        "moving_percentiles" => {
+            for k in v.as_object().into_iter().flat_map(|o| o.keys()) {
+                if !matches!(
+                    k.as_str(),
+                    "buckets_path" | "window" | "shift" | "gap_policy" | "format"
+                ) {
+                    return Err(
+                        EsError::x_content(format!("[{{pos}}] [moving_percentiles] unknown field [{k}]")).at_key(k),
+                    );
+                }
+            }
+            let window = v
+                .get("window")
+                .and_then(|x| x.as_i64())
+                .ok_or_else(|| EsError::request("Required [window]"))?;
+            if window <= 0 {
+                return Err(EsError::illegal("[window] must be a positive, non-zero integer."));
+            }
+            Op::MovingPercentiles {
+                window: window as usize,
+                shift: v.get("shift").and_then(|x| x.as_i64()).unwrap_or(0),
+                keyed: true,
+            }
+        }
         "derivative" => Op::Derivative {
             unit_ms: match v.get("unit").and_then(|x| x.as_str()) {
                 None => None,
@@ -389,6 +431,19 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
         buckets.retain(|_| it.next().unwrap_or(false));
         return Ok(());
     }
+    if let Op::MovingPercentiles { window, shift, keyed } = p.op {
+        return crate::aggs::moving_percentiles(buckets, name, &p.path, window, shift, keyed);
+    }
+    if let Op::CumulativeCardinality = p.op {
+        let mut union: Option<crate::aggs::CardUnion> = None;
+        for b in buckets.iter_mut() {
+            let card = crate::aggs::kept_card(b, &p.path)?;
+            let u = union.get_or_insert_with(|| crate::aggs::CardUnion::new(&card));
+            u.add(card);
+            b.insert(name.to_string(), json!({ "value": u.estimate() }));
+        }
+        return Ok(());
+    }
     // (these two do not read the `gap_policy`)
     let gap = match &p.op {
         Op::CumulativeSum => Gap::Zeros,
@@ -471,7 +526,7 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
                 set(i, json!({ "value": num(x) }));
             }
         }
-        Op::Selector(..) | Op::Sibling(_) => {}
+        Op::Selector(..) | Op::Sibling(_) | Op::CumulativeCardinality | Op::MovingPercentiles { .. } => {}
     }
     Ok(())
 }
