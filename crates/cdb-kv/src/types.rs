@@ -245,7 +245,7 @@ impl Value {
             Value::Set(s) => sample(s.m.len(), s.m.iter().map(|k| k.len() + 40)),
             Value::ZSet(z) => sample(z.len(), z.by_member.keys().map(|k| 2 * k.len() + 96)),
             Value::Stream(st) => st.mem(),
-            Value::Json(j) => j.mem(),
+            Value::Json(j) => j.mem_estimate(),
         }
     }
 }

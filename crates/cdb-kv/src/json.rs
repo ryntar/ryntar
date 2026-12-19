@@ -49,6 +49,37 @@ impl J {
         }
     }
 
+    /// `mem` from a few elements of each large array and object: what a write recomputes, so a write into
+    /// a large document does not walk all of it.
+    pub fn mem_estimate(&self) -> usize {
+        self.est(0)
+    }
+
+    fn est(&self, depth: usize) -> usize {
+        const FEW: usize = 8;
+        if depth > 16 {
+            return 64;
+        }
+        // (FEW of n, evenly spread, scaled to n)
+        let spread = |n: usize, at: &dyn Fn(usize) -> usize| -> usize {
+            if n <= 2 * FEW {
+                return (0..n).map(at).sum();
+            }
+            let step = n / FEW;
+            let s: usize = (0..FEW).map(|i| at(i * step)).sum();
+            s * n / FEW
+        };
+        match self {
+            J::Arr(a) => 24 + spread(a.len(), &|i| a[i].est(depth + 1)),
+            J::Obj(o) => {
+                48 + spread(o.len(), &|i| {
+                    o.get_index(i).map_or(0, |(k, v)| 24 + k.len() + v.est(depth + 1))
+                })
+            }
+            x => x.mem(),
+        }
+    }
+
     pub fn to_text(&self) -> String {
         let mut o = String::new();
         self.write(&mut o, &Fmt::default(), 0);

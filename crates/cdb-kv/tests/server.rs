@@ -740,3 +740,67 @@ fn json_documents_and_search_indexes_survive_a_restart() {
     s.stop();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn search_follows_writes_deletes_expiry_and_transactions() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let ids = |c: &mut Cli, q: &str| c.cmd(&["FT.SEARCH", "i", q, "NOCONTENT", "SORTBY", "n"]);
+    c.cmd(&[
+        "FT.CREATE",
+        "i",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "d:",
+        "SCHEMA",
+        "t",
+        "TEXT",
+        "g",
+        "TAG",
+        "n",
+        "NUMERIC",
+        "SORTABLE",
+    ]);
+    for i in 0..50 {
+        c.cmd(&[
+            "HSET",
+            &format!("d:{i}"),
+            "t",
+            if i % 2 == 0 { "red apple" } else { "green pear" },
+            "g",
+            &format!("g{}", i % 5),
+            "n",
+            &i.to_string(),
+        ]);
+    }
+    let count = |c: &mut Cli, q: &str| match c.cmd(&["FT.SEARCH", "i", q, "LIMIT", "0", "0"]) {
+        V::A(v) => v[0].clone(),
+        x => panic!("{x:?}"),
+    };
+    assert_eq!(count(&mut c, "apple"), V::I(25));
+    assert_eq!(count(&mut c, "@g:{g1}"), V::I(10));
+    assert_eq!(count(&mut c, "@n:[10 19]"), V::I(10));
+    assert_eq!(count(&mut c, "@n:[-0 0]"), V::I(1));
+    // (a write, a delete, an expiry are seen by the next query)
+    c.cmd(&["HSET", "d:1", "t", "apple"]);
+    c.cmd(&["DEL", "d:2"]);
+    c.cmd(&["PEXPIRE", "d:4", "1"]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(count(&mut c, "apple"), V::I(24));
+    assert_eq!(
+        ids(&mut c, "@n:[0 4]"),
+        V::A(vec![V::I(3), b("d:0"), b("d:1"), b("d:3")])
+    );
+    // (inside MULTI the search sees the transaction's own write)
+    c.cmd(&["MULTI"]);
+    c.cmd(&["HSET", "d:100", "t", "apple", "n", "100"]);
+    c.cmd(&["FT.SEARCH", "i", "@n:[100 100]", "NOCONTENT"]);
+    assert_eq!(c.cmd(&["EXEC"]), V::A(vec![V::I(2), V::A(vec![V::I(1), b("d:100")])]));
+    // (a key that stops being a document leaves; a new prefix-less key is not one)
+    c.cmd(&["HSET", "d:3", "n", "not-a-number"]);
+    c.cmd(&["HSET", "x:1", "t", "apple"]);
+    assert_eq!(count(&mut c, "green"), V::I(23));
+    s.stop();
+}

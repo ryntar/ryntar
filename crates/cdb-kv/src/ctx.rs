@@ -185,6 +185,14 @@ impl<'a> Ctx<'a> {
             self.fx.modified.push(key.to_vec());
         }
         self.fx.journal.push(vec![b"DEL".to_vec(), key.to_vec()]);
+        if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) {
+            // (search indexes drop it at their next query)
+            self.kv
+                .ft
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .touched(&[key.to_vec()]);
+        }
         self.notify(note::EXPIRED, "expired", key);
         self.hash_gone(key);
     }
@@ -347,6 +355,11 @@ impl<'a> Ctx<'a> {
         sh.account(m, m, old, exp);
         self.touch(key);
         true
+    }
+
+    /// Keys this command (or transaction, or script) changed so far.
+    pub fn pending(&self) -> &[Bytes] {
+        &self.touched
     }
 
     /// Applies what the touched keys need: versions, memory, removal of empty aggregates, index updates.
