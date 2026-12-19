@@ -74,7 +74,12 @@ pub fn encoded_len(r: &[Bytes]) -> u64 {
 
 /// 40 hex digits, as the replication ids of Redis.
 pub fn new_id() -> String {
-    format!("{:016x}{:016x}{:08x}", crate::rand_u64(), crate::rand_u64(), crate::rand_u64() as u32)
+    format!(
+        "{:016x}{:016x}{:08x}",
+        crate::rand_u64(),
+        crate::rand_u64(),
+        crate::rand_u64() as u32
+    )
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

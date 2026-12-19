@@ -62,7 +62,11 @@ impl Spec {
         if self.flags & NUMKEYS != 0 {
             let at = self.first as usize;
             let n = argv.get(at).and_then(|b| crate::num::parse_i64(b)).unwrap_or(0).max(0) as usize;
-            let mut v: Vec<usize> = if self.last > 0 { vec![self.last as usize] } else { vec![] };
+            let mut v: Vec<usize> = if self.last > 0 {
+                vec![self.last as usize]
+            } else {
+                vec![]
+            };
             v.extend((at + 1..argv.len()).take(n));
             return v;
         }

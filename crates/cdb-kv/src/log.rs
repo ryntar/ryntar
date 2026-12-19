@@ -218,7 +218,9 @@ impl Log {
     /// The ids in `r`, without reading any file.
     pub fn ids<R: RangeBounds<Sid>>(&self, r: R) -> impl DoubleEndedIterator<Item = Sid> + '_ {
         let (lo, hi) = (r.start_bound().cloned(), r.end_bound().cloned());
-        let cold = self.cold_parts(lo, hi).flat_map(|(seg, rg)| seg.ids[rg].iter().copied());
+        let cold = self
+            .cold_parts(lo, hi)
+            .flat_map(|(seg, rg)| seg.ids[rg].iter().copied());
         cold.chain(self.hot.range((lo, hi)).map(|(id, _)| *id))
     }
 
@@ -231,11 +233,15 @@ impl Log {
     ) -> impl DoubleEndedIterator<Item = (&Seg, std::ops::Range<usize>)> + '_ {
         // (segments wholly before the start are skipped at once)
         let from = match lo {
-            Bound::Included(x) | Bound::Excluded(x) => self.cold.partition_point(|s| s.ids.last().is_some_and(|l| *l < x)),
+            Bound::Included(x) | Bound::Excluded(x) => {
+                self.cold.partition_point(|s| s.ids.last().is_some_and(|l| *l < x))
+            }
             Bound::Unbounded => 0,
         };
         let to = match hi {
-            Bound::Included(x) | Bound::Excluded(x) => self.cold.partition_point(|s| s.ids.first().is_some_and(|f| *f <= x)),
+            Bound::Included(x) | Bound::Excluded(x) => {
+                self.cold.partition_point(|s| s.ids.first().is_some_and(|f| *f <= x))
+            }
             Bound::Unbounded => self.cold.len(),
         };
         self.cold[from..to.max(from)]
@@ -247,7 +253,7 @@ impl Log {
     /// Bytes per entry of the entries in memory, from a few of them, and what files cost in memory.
     pub fn mem(&self) -> usize {
         let n = self.hot.len();
-        let avg = if n == 0 { 0 } else { self.hot_bytes / n };
+        let avg = self.hot_bytes.checked_div(n).unwrap_or(0);
         // (the packed fields with the allocator's rounding, and the entry's place in the tree)
         n * (avg.next_multiple_of(16) + 40) + self.cold_len * 28 + self.cold.len() * 96
     }

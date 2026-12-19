@@ -302,7 +302,12 @@ impl Stream {
         if new_node {
             // (the master entry: the field names of the first entry)
             let master: usize = fields.pairs().map(|(f, _)| f.len() + 2).sum::<usize>() + 16;
-            self.nodes.push_back(Node { last: id, live: 0, total: 0, bytes: 7 + master });
+            self.nodes.push_back(Node {
+                last: id,
+                live: 0,
+                total: 0,
+                bytes: 7 + master,
+            });
         }
         if let Some(n) = self.nodes.back_mut() {
             n.last = id;

@@ -135,7 +135,9 @@ impl Session {
             // (writes wait for replicas too, as many as asked of those there are)
             let want = self.kv.cfg.min_replicas.min(self.kv.repl.replicas().len());
             if want > 0 {
-                self.kv.repl.wait(self.kv.repl.end(), want, Some(self.kv.cfg.replica_timeout));
+                self.kv
+                    .repl
+                    .wait(self.kv.repl.end(), want, Some(self.kv.cfg.replica_timeout));
             }
         }
         let ok = self.conn.send(out);
@@ -316,7 +318,10 @@ impl Session {
             }
         }
         if spec.flags & cmd::WRITE != 0 && self.kv.repl.replica.load(Ordering::Relaxed) {
-            self.reply(out, &Reply::err("READONLY You can't write against a read only replica."));
+            self.reply(
+                out,
+                &Reply::err("READONLY You can't write against a read only replica."),
+            );
             return Flow::Go;
         }
         let t0 = Instant::now();
@@ -412,10 +417,11 @@ impl Session {
             "xread" => (keys, b"stream"),
             _ => return false,
         };
-        src.iter().any(|k| match self.kv.call(vec![b"TYPE".to_vec(), k.clone()]) {
-            Reply::Simple(t) => t.as_bytes() != want && t != "none",
-            _ => false,
-        })
+        src.iter()
+            .any(|k| match self.kv.call(vec![b"TYPE".to_vec(), k.clone()]) {
+                Reply::Simple(t) => t.as_bytes() != want && t != "none",
+                _ => false,
+            })
     }
 
     /// The client closed the connection (checked while it waits).
@@ -722,7 +728,14 @@ impl Session {
             (s("proto"), Reply::Int(proto)),
             (s("id"), Reply::Int(self.id as i64)),
             (s("mode"), s("standalone")),
-            (s("role"), s(if self.kv.repl.replica.load(Ordering::Relaxed) { "replica" } else { "master" })),
+            (
+                s("role"),
+                s(if self.kv.repl.replica.load(Ordering::Relaxed) {
+                    "replica"
+                } else {
+                    "master"
+                }),
+            ),
             (s("modules"), Reply::Array(vec![])),
         ])
     }
@@ -832,8 +845,7 @@ impl Session {
                 }
                 _ => cmd::syntax(),
             },
-            "kill" | "pause" | "unpause" | "tracking" | "caching" | "trackinginfo"
-            | "getredir" => Reply::err(format!(
+            "kill" | "pause" | "unpause" | "tracking" | "caching" | "trackinginfo" | "getredir" => Reply::err(format!(
                 "ERR CLIENT {} is not supported by this server",
                 sub.to_ascii_uppercase()
             )),
@@ -931,7 +943,6 @@ fn parse_size(s: &str) -> Option<usize> {
 /// Error replies by their code (`INFO errorstats`).
 static ERRORS: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
 
-
 fn count_spec(spec: &cmd::Spec, r: &Reply, us: u64) {
     let c = &spec.counts;
     c.calls.fetch_add(1, Ordering::Relaxed);
@@ -944,7 +955,11 @@ fn count_spec(spec: &cmd::Spec, r: &Reply, us: u64) {
 fn count_error(e: &str) {
     let code = e.split(' ').next().unwrap_or("ERR");
     let code: String = code.chars().take(128).collect();
-    *ERRORS.lock().unwrap_or_else(|p| p.into_inner()).entry(code).or_default() += 1;
+    *ERRORS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(code)
+        .or_default() += 1;
 }
 
 /// Seconds of CPU of this process and of its children, user and system (`/proc/self/stat`; 0 elsewhere).
@@ -970,8 +985,12 @@ fn info(kv: &Kv, want: &[String]) -> String {
     let (keys, expires) = (kv.db.len(), kv.db.volatile());
     let aof = kv.aof.as_ref();
     // (copied first: a guard taken inside the vec! below would live to its end)
-    let errors: Vec<(String, u64)> =
-        ERRORS.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(k, n)| (k.clone(), *n)).collect();
+    let errors: Vec<(String, u64)> = ERRORS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|(k, n)| (k.clone(), *n))
+        .collect();
     let mut commands: BTreeMap<String, [u64; 4]> = BTreeMap::new();
     for s in cmd::all() {
         let c = &s.counts;
@@ -1062,7 +1081,10 @@ fn info(kv: &Kv, want: &[String]) -> String {
             vec![
                 ("total_connections_received".into(), ld(&st.connections).to_string()),
                 ("total_commands_processed".into(), ld(&st.commands).to_string()),
-                ("total_error_replies".into(), errors.iter().map(|(_, n)| n).sum::<u64>().to_string()),
+                (
+                    "total_error_replies".into(),
+                    errors.iter().map(|(_, n)| n).sum::<u64>().to_string(),
+                ),
                 ("rejected_connections".into(), "0".into()),
                 ("expired_keys".into(), ld(&st.expired).to_string()),
                 ("evicted_keys".into(), ld(&st.evicted).to_string()),
@@ -1088,28 +1110,33 @@ fn info(kv: &Kv, want: &[String]) -> String {
                     ("master_port".to_string(), port.to_string()),
                     (
                         "master_link_status".to_string(),
-                        if kv.repl.linked.load(Ordering::Relaxed) { "up" } else { "down" }.to_string(),
+                        if kv.repl.linked.load(Ordering::Relaxed) {
+                            "up"
+                        } else {
+                            "down"
+                        }
+                        .to_string(),
                     ),
                 ]
             }))
             .chain(replicas.iter().enumerate().map(|(i, (a, o))| {
                 let (h, port) = a.rsplit_once(':').unwrap_or((a.as_str(), ""));
-                (format!("slave{i}"), format!("ip={h},port={port},state=online,offset={o},lag=0"))
+                (
+                    format!("slave{i}"),
+                    format!("ip={h},port={port},state=online,offset={o},lag=0"),
+                )
             }))
             .collect(),
         ),
-        (
-            "CPU",
-            {
-                let [u, s, cu, cs] = cpu();
-                vec![
-                    ("used_cpu_sys".into(), format!("{s:.6}")),
-                    ("used_cpu_user".into(), format!("{u:.6}")),
-                    ("used_cpu_sys_children".into(), format!("{cs:.6}")),
-                    ("used_cpu_user_children".into(), format!("{cu:.6}")),
-                ]
-            },
-        ),
+        ("CPU", {
+            let [u, s, cu, cs] = cpu();
+            vec![
+                ("used_cpu_sys".into(), format!("{s:.6}")),
+                ("used_cpu_user".into(), format!("{u:.6}")),
+                ("used_cpu_sys_children".into(), format!("{cs:.6}")),
+                ("used_cpu_user_children".into(), format!("{cu:.6}")),
+            ]
+        }),
         (
             "Commandstats",
             commands
@@ -1200,14 +1227,18 @@ const ALIASES: [(&str, &str); 6] = [
 
 fn kept(name: &str) -> Option<String> {
     let k = KEPT.lock().unwrap_or_else(|p| p.into_inner());
-    k.iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, v)| v.clone())
-        .or_else(|| KEPT_DEFAULTS.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string()))
+    k.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).or_else(|| {
+        KEPT_DEFAULTS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.to_string())
+    })
 }
 
 fn keep(name: &str, v: &str) -> bool {
-    let Some((n, _)) = KEPT_DEFAULTS.iter().find(|(n, _)| *n == name) else { return false };
+    let Some((n, _)) = KEPT_DEFAULTS.iter().find(|(n, _)| *n == name) else {
+        return false;
+    };
     let mut k = KEPT.lock().unwrap_or_else(|p| p.into_inner());
     k.retain(|(x, _)| x != n);
     k.push((n, v.to_string()));
@@ -1218,7 +1249,11 @@ fn keep(name: &str, v: &str) -> bool {
 fn config_names() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = CONFIGS.to_vec();
     v.extend(crate::types::limits::NAMES);
-    v.extend(["list-max-listpack-size", "stream-node-max-entries", "stream-node-max-bytes"]);
+    v.extend([
+        "list-max-listpack-size",
+        "stream-node-max-entries",
+        "stream-node-max-bytes",
+    ]);
     v.extend(KEPT_DEFAULTS.iter().map(|(n, _)| *n));
     v.extend(ALIASES.iter().map(|(a, _)| *a));
     v
@@ -1243,7 +1278,9 @@ fn config_get(kv: &Kv, p: &str) -> String {
         "list-max-listpack-size" => crate::types::limits::LIST_SIZE.load(Ordering::Relaxed).to_string(),
         "stream-node-max-entries" => crate::stream::NODE_MAX_ENTRIES.load(Ordering::Relaxed).to_string(),
         "stream-node-max-bytes" => crate::stream::NODE_MAX_BYTES.load(Ordering::Relaxed).to_string(),
-        k => crate::types::limits::by_name(k).map(|a| a.load(Ordering::Relaxed).to_string()).unwrap_or_default(),
+        k => crate::types::limits::by_name(k)
+            .map(|a| a.load(Ordering::Relaxed).to_string())
+            .unwrap_or_default(),
     }
 }
 
@@ -1300,7 +1337,10 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             ])
         }
         "info" => {
-            let want: Vec<String> = a[1..].iter().map(|x| String::from_utf8_lossy(x).to_ascii_lowercase()).collect();
+            let want: Vec<String> = a[1..]
+                .iter()
+                .map(|x| String::from_utf8_lossy(x).to_ascii_lowercase())
+                .collect();
             Reply::Verbatim(info(kv, &want))
         }
         "publish" => match a.len() {
@@ -1341,7 +1381,10 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                 "set" if a.len() >= 4 && a.len().is_multiple_of(2) => {
                     for p in a[2..].chunks(2) {
                         let (k, v) = (s(&p[0]).to_ascii_lowercase(), s(&p[1]));
-                        let k = ALIASES.iter().find(|(x, _)| *x == k).map_or(k.clone(), |(_, n)| n.to_string());
+                        let k = ALIASES
+                            .iter()
+                            .find(|(x, _)| *x == k)
+                            .map_or(k.clone(), |(_, n)| n.to_string());
                         let bad = || {
                             Reply::err(format!("ERR CONFIG SET failed (possibly related to argument '{k}') - argument couldn't be parsed into an integer"))
                         };

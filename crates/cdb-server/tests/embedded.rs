@@ -602,7 +602,13 @@ fn snapshots_with_the_global_state_keep_the_kv_keys() {
     resp(&mut c, &["SET", "later", "z"]);
     resp(&mut c, &["DEL", "h"]);
     // without the global state the keys stay as they are
-    let (st, r) = call(&server, None, "POST", "/_snapshot/r/without/_restore?wait_for_completion=true", "{}");
+    let (st, r) = call(
+        &server,
+        None,
+        "POST",
+        "/_snapshot/r/without/_restore?wait_for_completion=true",
+        "{}",
+    );
     assert_eq!(st, 200, "{r}");
     assert_eq!(resp(&mut c, &["GET", "a"]), "$1\r\n2\r\n");
     let (st, r) = call(
@@ -621,7 +627,10 @@ fn snapshots_with_the_global_state_keep_the_kv_keys() {
     // the blob is kept while the snapshot is, and goes with it
     let blobs = || {
         std::fs::read_dir(repo.0.join("r").join("blobs"))
-            .map(|d| d.filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("kv~")).count())
+            .map(|d| {
+                d.filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("kv~"))
+                    .count()
+            })
             .unwrap_or(0)
     };
     assert_eq!(blobs(), 1);

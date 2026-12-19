@@ -438,7 +438,13 @@ macro_rules! typed {
 }
 
 typed!(str_of, str_mut, Str, Bytes, Vec::new());
-typed!(list_of, list_mut, List, crate::types::List, crate::types::List::default());
+typed!(
+    list_of,
+    list_mut,
+    List,
+    crate::types::List,
+    crate::types::List::default()
+);
 typed!(hash_of, hash_mut, Hash, Hash, Hash::new());
 typed!(set_of, set_mut, Set, Set, Set::new());
 typed!(zset_of, zset_mut, ZSet, ZSet, ZSet::default());

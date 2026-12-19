@@ -323,7 +323,10 @@ impl Kv {
             }
             if r[0] == b"RYNTAR.REPL" && r.len() == 3 {
                 rid = String::from_utf8_lossy(&r[1]).into_owned();
-                roff = std::str::from_utf8(&r[2]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+                roff = std::str::from_utf8(&r[2])
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
                 continue;
             }
             if counting {
@@ -667,7 +670,10 @@ impl Kv {
             return 0;
         }
         // (a delivery from a group counts once, as in Redis; the pending-entry updates it journals do not count)
-        let xpel = recs.iter().filter(|r| r.first().is_some_and(|c| c == b"RYNTAR.XPEL")).count();
+        let xpel = recs
+            .iter()
+            .filter(|r| r.first().is_some_and(|c| c == b"RYNTAR.XPEL"))
+            .count();
         let n = if xpel > 0 && recs.iter().all(|r| r[0] == b"RYNTAR.XPEL" || r[0] == b"XGROUP") {
             (recs.len() - xpel).min(1)
         } else {

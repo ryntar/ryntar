@@ -74,7 +74,11 @@ impl List {
             };
             self.quick = over;
         } else {
-            let (s, c) = if fresh { (sz, count) } else { (sz.map(|s| s / 2), count / 2) };
+            let (s, c) = if fresh {
+                (sz, count)
+            } else {
+                (sz.map(|s| s / 2), count / 2)
+            };
             let under = match s {
                 Some(s) => bytes <= s,
                 None => self.v.len() <= c && bytes <= 8192,
@@ -172,8 +176,20 @@ impl Value {
                     "raw"
                 }
             }
-            Value::List(l) => if l.quick { "quicklist" } else { "listpack" },
-            Value::Hash(h) => if h.packed { "listpack" } else { "hashtable" },
+            Value::List(l) => {
+                if l.quick {
+                    "quicklist"
+                } else {
+                    "listpack"
+                }
+            }
+            Value::Hash(h) => {
+                if h.packed {
+                    "listpack"
+                } else {
+                    "hashtable"
+                }
+            }
             Value::Set(s) => {
                 if s.ints {
                     "intset"
@@ -183,7 +199,13 @@ impl Value {
                     "hashtable"
                 }
             }
-            Value::ZSet(z) => if z.big { "skiplist" } else { "listpack" },
+            Value::ZSet(z) => {
+                if z.big {
+                    "skiplist"
+                } else {
+                    "listpack"
+                }
+            }
             Value::Stream(_) => "stream",
         }
     }
@@ -362,7 +384,8 @@ impl ZSet {
     }
     /// Sets the score of `m`; true when `m` is new.
     pub fn insert(&mut self, m: Bytes, s: f64) -> bool {
-        if m.len() > lim(&ZSET_VALUE) || self.by_member.len() >= lim(&ZSET_ENTRIES) && !self.by_member.contains_key(&m) {
+        if m.len() > lim(&ZSET_VALUE) || self.by_member.len() >= lim(&ZSET_ENTRIES) && !self.by_member.contains_key(&m)
+        {
             self.big = true;
         }
         match self.by_member.insert(m.clone(), s) {

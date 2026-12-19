@@ -635,7 +635,8 @@ fn finished_searches_release_their_contexts_on_every_node() {
 fn redis(port: u16, args: &[&str]) -> Result<String, String> {
     use std::io::{BufRead, BufReader, Write};
     let s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
-    s.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
     let mut b = format!("*{}\r\n", args.len());
     for a in args {
         b.push_str(&format!("${}\r\n{a}\r\n", a.len()));
@@ -677,7 +678,10 @@ fn wait_primary(c: &Cluster, alive: &[usize], what: &str) -> usize {
 
 /// Writers of counters and stream entries, each with a log of what was acknowledged; they move to the node
 /// that takes writes when theirs refuses or goes.
-fn writers(kv: Vec<u16>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Vec<std::thread::JoinHandle<(u64, Vec<String>)>> {
+fn writers(
+    kv: Vec<u16>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<std::thread::JoinHandle<(u64, Vec<String>)>> {
     (0..4)
         .map(|w| {
             let (kv, stop) = (kv.clone(), stop.clone());
@@ -716,7 +720,10 @@ fn check_writes(what: &str, port: u16, results: &[(u64, Vec<String>)]) {
                 .iter()
                 .filter(|id| redis(port, &["XRANGE", &format!("s{w}"), id, id]).unwrap() != "*1")
                 .collect();
-            panic!("{what}: writer {w}: {} entries acknowledged, {len} kept; gone: {gone:?}", ids.len());
+            panic!(
+                "{what}: writer {w}: {} entries acknowledged, {len} kept; gone: {gone:?}",
+                ids.len()
+            );
         }
         if let Some(last) = ids.last() {
             let r = redis(port, &["XRANGE", &format!("s{w}"), last, last]).unwrap();
@@ -735,7 +742,10 @@ fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
         assert!(r.starts_with("-READONLY"), "{r}");
     }
     for i in 0..300 {
-        assert_eq!(redis(c.kv[p], &["SET", &format!("k{i}"), &i.to_string()]).unwrap(), "+OK");
+        assert_eq!(
+            redis(c.kv[p], &["SET", &format!("k{i}"), &i.to_string()]).unwrap(),
+            "+OK"
+        );
     }
     // kill -9 of the primary under writes: in `always` a write is acknowledged once a replica has it
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -751,7 +761,10 @@ fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
     std::thread::sleep(Duration::from_secs(3));
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let results: Vec<(u64, Vec<String>)> = w.into_iter().map(|h| h.join().unwrap()).collect();
-    assert!(results.iter().all(|r| r.0 > 0 && !r.1.is_empty()), "the writers wrote nothing");
+    assert!(
+        results.iter().all(|r| r.0 > 0 && !r.1.is_empty()),
+        "the writers wrote nothing"
+    );
     check_writes("after the kill", c.kv[q], &results);
     for i in 0..300 {
         assert_eq!(redis(c.kv[q], &["GET", &format!("k{i}")]).unwrap(), i.to_string());
@@ -759,7 +772,10 @@ fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
     let t0 = Instant::now();
     assert_eq!(redis(c.kv[q], &["SET", "after", "y"]).unwrap(), "+OK");
     while (0..3).any(|i| redis(c.kv[i], &["GET", "after"]).unwrap_or_default() != "y") {
-        assert!(t0.elapsed() < Duration::from_secs(30), "a replica does not follow the new primary");
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "a replica does not follow the new primary"
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
     let r = redis(c.kv[p], &["SET", "x", "1"]).unwrap();

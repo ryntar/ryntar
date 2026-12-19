@@ -1276,7 +1276,11 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
                         (s("last-delivered-id"), Reply::Bulk(g.last.fmt())),
                         (
                             s("entries-read"),
-                            if g.read == INVALID { Reply::Nil } else { Reply::Int(g.read) },
+                            if g.read == INVALID {
+                                Reply::Nil
+                            } else {
+                                Reply::Int(g.read)
+                            },
                         ),
                         (s("lag"), st.lag(g).map(Reply::Int).unwrap_or(Reply::Nil)),
                         (s("pel-count"), Reply::Int(g.pel.len() as i64)),

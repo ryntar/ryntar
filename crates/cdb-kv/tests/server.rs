@@ -327,17 +327,29 @@ fn long_streams_move_to_segment_files() {
             .count()
     };
     assert!(files() > 1, "no segment files");
-    let entry = |i: u32| V::A(vec![b(&format!("{i}-0")), arr(&["f", &format!("value-{i:04}"), "g", "x"])]);
+    let entry = |i: u32| {
+        V::A(vec![
+            b(&format!("{i}-0")),
+            arr(&["f", &format!("value-{i:04}"), "g", "x"]),
+        ])
+    };
     assert_eq!(c.cmd(&["XLEN", "st"]), V::I(n as i64));
     assert_eq!(c.cmd(&["XRANGE", "st", "1", "2"]), V::A(vec![entry(1), entry(2)]));
-    assert_eq!(c.cmd(&["XREVRANGE", "st", "+", "-", "COUNT", "1"]), V::A(vec![entry(n)]));
-    let V::A(all) = c.cmd(&["XRANGE", "st", "-", "+"]) else { panic!() };
+    assert_eq!(
+        c.cmd(&["XREVRANGE", "st", "+", "-", "COUNT", "1"]),
+        V::A(vec![entry(n)])
+    );
+    let V::A(all) = c.cmd(&["XRANGE", "st", "-", "+"]) else {
+        panic!()
+    };
     assert_eq!(all, (1..=n).map(entry).collect::<Vec<_>>());
     // deletes and trims reach the entries in files
     assert_eq!(c.cmd(&["XDEL", "st", "3-0", "4-0"]), V::I(2));
     assert_eq!(c.cmd(&["XRANGE", "st", "2", "5"]), V::A(vec![entry(2), entry(5)]));
     c.cmd(&["XGROUP", "CREATE", "st", "g", "0"]);
-    let V::A(r) = c.cmd(&["XREADGROUP", "GROUP", "g", "c", "COUNT", "2", "STREAMS", "st", ">"]) else { panic!() };
+    let V::A(r) = c.cmd(&["XREADGROUP", "GROUP", "g", "c", "COUNT", "2", "STREAMS", "st", ">"]) else {
+        panic!()
+    };
     assert_eq!(r[0], V::A(vec![b("st"), V::A(vec![entry(1), entry(2)])]));
     assert_eq!(c.cmd(&["XTRIM", "st", "MINID", "100"]), V::I(97));
     assert_eq!(c.cmd(&["XLEN", "st"]), V::I(n as i64 - 99));
@@ -346,7 +358,9 @@ fn long_streams_move_to_segment_files() {
     let s = start_small();
     let mut c = Cli::new(s.addr);
     assert_eq!(c.cmd(&["XLEN", "st"]), V::I(n as i64 - 99));
-    let V::A(all) = c.cmd(&["XRANGE", "st", "-", "+"]) else { panic!() };
+    let V::A(all) = c.cmd(&["XRANGE", "st", "-", "+"]) else {
+        panic!()
+    };
     assert_eq!(all, (100..=n).map(entry).collect::<Vec<_>>());
     assert!(files() > 1);
     c.cmd(&["DEL", "st"]);

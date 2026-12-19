@@ -416,7 +416,9 @@ pub fn timeout(b: &[u8]) -> Result<f64, Reply> {
         Some(t) if t.is_nan() => Err(Reply::err("ERR timeout is not a float or out of range")),
         Some(t) if t < 0.0 => Err(Reply::err("ERR timeout is negative")),
         // (the deadline is now + timeout in ms, a long long)
-        Some(t) if t * 1000.0 + crate::now_ms() as f64 >= i64::MAX as f64 => Err(Reply::err("ERR timeout is out of range")),
+        Some(t) if t * 1000.0 + crate::now_ms() as f64 >= i64::MAX as f64 => {
+            Err(Reply::err("ERR timeout is out of range"))
+        }
         Some(t) => Ok(t),
         None => Err(Reply::err("ERR timeout is not a float or out of range")),
     }

@@ -151,7 +151,11 @@ impl PubSub {
             resp::write(&mut three, &Reply::Push(items), true);
             [two, three]
         };
-        let m = enc(vec![Reply::str("message"), Reply::bulk(ch.to_vec()), Reply::bulk(msg.to_vec())]);
+        let m = enc(vec![
+            Reply::str("message"),
+            Reply::bulk(ch.to_vec()),
+            Reply::bulk(msg.to_vec()),
+        ]);
         send_all(&direct, &m);
         // (patterns: a message per pattern, and patterns are few)
         for (p, c) in pats {

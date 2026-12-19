@@ -119,7 +119,10 @@ impl Kv {
         let mut line = String::new();
         if let Some((u, p)) = auth {
             let mut b = Vec::new();
-            resp::encode_cmd(&mut b, &[b"AUTH".to_vec(), u.as_bytes().to_vec(), p.as_bytes().to_vec()]);
+            resp::encode_cmd(
+                &mut b,
+                &[b"AUTH".to_vec(), u.as_bytes().to_vec(), p.as_bytes().to_vec()],
+            );
             w.write_all(&b).map_err(e)?;
             r.read_line(&mut line).map_err(e)?;
             if !line.starts_with("+OK") {
@@ -212,7 +215,10 @@ impl Kv {
             }
             buf.drain(..at);
             // acknowledged at once in `always` (the primary may be waiting), else every 100 ms
-            let always = self.aof.as_ref().is_some_and(|a| a.fsync() == crate::aof::Fsync::Always);
+            let always = self
+                .aof
+                .as_ref()
+                .is_some_and(|a| a.fsync() == crate::aof::Fsync::Always);
             if off != acked && (always || last_ack.elapsed() >= Duration::from_millis(100)) {
                 self.wait_durable(seq);
                 let mut b = Vec::new();
@@ -234,7 +240,9 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
     let _ = w.set_write_timeout(Some(Duration::from_secs(30)));
     let mut off = match off.filter(|o| kv.repl.can_continue(&id, *o)) {
         Some(o) => {
-            if w.write_all(format!("+CONTINUE {} {o}\r\n", kv.repl.id()).as_bytes()).is_err() {
+            if w.write_all(format!("+CONTINUE {} {o}\r\n", kv.repl.id()).as_bytes())
+                .is_err()
+            {
                 return;
             }
             o

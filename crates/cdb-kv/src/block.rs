@@ -82,10 +82,18 @@ impl Waiters {
 
     /// `CLIENT UNBLOCK`: false when `client` does not wait.
     pub fn unblock(&self, client: u64, error: bool) -> bool {
-        if !self.tried.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&client) {
+        if !self
+            .tried
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&client)
+        {
             return false;
         }
-        self.unblock.lock().unwrap_or_else(|p| p.into_inner()).insert(client, error);
+        self.unblock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(client, error);
         let mut g = self.gen.lock().unwrap_or_else(|p| p.into_inner());
         *g += 1;
         self.cv.notify_all();
@@ -135,7 +143,11 @@ impl Waiters {
             if now >= end {
                 return;
             }
-            t = self.settled.wait_timeout(t, end - now).unwrap_or_else(|p| p.into_inner()).0;
+            t = self
+                .settled
+                .wait_timeout(t, end - now)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
     }
 

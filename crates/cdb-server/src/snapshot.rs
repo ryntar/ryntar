@@ -1987,7 +1987,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     let copies = capture(srv, &run, &list, pins.as_ref())?;
     drop(list);
     if wait {
-        let res = finish(srv, &st, &def, &run, claim, copies, doc, kv);
+        let res = finish(srv, &st, &def, &run, claim, Taken { copies, kv }, doc);
         drop(pins);
         drop(reg);
         after(srv, rname, &st, &def, res.is_ok());
@@ -2003,7 +2003,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
             run: run2.clone(),
             moved: false,
         };
-        let res = finish(srv, &st, &def, &run2, claim, copies, doc, kv);
+        let res = finish(srv, &st, &def, &run2, claim, Taken { copies, kv }, doc);
         drop(pins);
         drop(reg);
         if let Err(e) = &res {
@@ -2018,6 +2018,12 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     ok(json!({"accepted": true}))
 }
 
+/// What a snapshot took at its moment: the copies of the shards and the keys of the kv module.
+struct Taken {
+    copies: Vec<IndexCopy>,
+    kv: Option<cdb_kv::Dump>,
+}
+
 /// The copy and the write that makes the snapshot. On an error the marker is removed.
 fn finish(
     srv: &Server,
@@ -2025,12 +2031,11 @@ fn finish(
     def: &J,
     run: &Running,
     claim: Claim,
-    copies: Vec<IndexCopy>,
+    taken: Taken,
     doc: J,
-    kv: Option<cdb_kv::Dump>,
 ) -> EsResult<J> {
-    let mut info = upload(srv, st, def, run, &claim, copies, doc)?;
-    if let Some(d) = kv {
+    let mut info = upload(srv, st, def, run, &claim, taken.copies, doc)?;
+    if let Some(d) = taken.kv {
         if info["global"].is_object() {
             info["global"]["kv"] = put_kv(st, &run.uuid, &d)?;
         }

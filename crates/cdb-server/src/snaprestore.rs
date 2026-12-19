@@ -1204,9 +1204,19 @@ fn restore_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
     let (Some(blob), Some(kv)) = (g["kv"]["blob"].as_str(), srv.kv.get()) else {
         return Ok(());
     };
-    let fail = |e: std::io::Error| EsError::new(500, "snapshot_restore_exception", format!("restoring the kv keys failed: {e}"));
+    let fail = |e: std::io::Error| {
+        EsError::new(
+            500,
+            "snapshot_restore_exception",
+            format!("restoring the kv keys failed: {e}"),
+        )
+    };
     let Some((_, mut r)) = st.open(blob)? else {
-        return Err(EsError::new(500, "snapshot_restore_exception", format!("the kv keys of the snapshot are missing: {blob}")));
+        return Err(EsError::new(
+            500,
+            "snapshot_restore_exception",
+            format!("the kv keys of the snapshot are missing: {blob}"),
+        ));
     };
     let tmp = crate::snapshot::TempFile::new("kv-restore");
     let mut f = std::fs::File::create_new(&tmp.0).map_err(fail)?;

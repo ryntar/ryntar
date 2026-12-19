@@ -327,7 +327,10 @@ fn offset_of(addr: &str, auth: Option<&(String, String)>) -> Option<u64> {
     let mut w = s.try_clone().ok()?;
     let mut b = Vec::new();
     if let Some((u, p)) = auth {
-        cdb_kv::resp::encode_cmd(&mut b, &[b"AUTH".to_vec(), u.as_bytes().to_vec(), p.as_bytes().to_vec()]);
+        cdb_kv::resp::encode_cmd(
+            &mut b,
+            &[b"AUTH".to_vec(), u.as_bytes().to_vec(), p.as_bytes().to_vec()],
+        );
     }
     cdb_kv::resp::encode_cmd(&mut b, &[b"INFO".to_vec(), b"replication".to_vec()]);
     w.write_all(&b).ok()?;
@@ -365,9 +368,15 @@ fn cluster(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, port: u16, auth: Option<(Strin
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(300));
         let Some(c) = core.upgrade() else { break };
-        let Some(node) = c.api().node.get().cloned() else { continue };
+        let Some(node) = c.api().node.get().cloned() else {
+            continue;
+        };
         drop(c);
-        let host = node.conf.addr.rsplit_once(':').map_or(node.conf.addr.as_str(), |(h, _)| h);
+        let host = node
+            .conf
+            .addr
+            .rsplit_once(':')
+            .map_or(node.conf.addr.as_str(), |(h, _)| h);
         let _ = node.kv_addr.set(format!("{host}:{port}"));
         let me = node.conf.id.clone();
         let s = node.sm.get();
