@@ -232,7 +232,7 @@ pub fn parse_credentials(text: &str) -> Result<Vec<Credential>, String> {
 }
 
 /// Comparison whose duration does not depend on where the inputs differ.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 

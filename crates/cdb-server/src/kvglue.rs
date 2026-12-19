@@ -19,11 +19,6 @@ use std::time::Duration;
 /// in proportion, off the parts of it that were set.
 pub fn carve_memory(cfg: &mut Config) -> Result<(), Error> {
     let Some(k) = cfg.kv.clone() else { return Ok(()) };
-    if cfg.cluster.is_some() {
-        return Err(Error::Config(
-            "the kv module (--kv-addr) does not work in cluster mode yet".into(),
-        ));
-    }
     let full = Memory::of(cfg)?.limit;
     let kv = k.maxmemory.unwrap_or(full / 4);
     if kv + (64 << 20) > full {
@@ -69,11 +64,20 @@ impl Running {
     }
 }
 
-fn auth_fn() -> Option<Arc<cdb_kv::AuthFn>> {
+/// The user nodes of a cluster replicate with; its password is the cluster secret.
+const CLUSTER_USER: &str = "_ryntar_cluster";
+
+fn auth_fn(secret: Option<String>) -> Option<Arc<cdb_kv::AuthFn>> {
     if !auth::clients_enabled() {
         return None;
     }
-    Some(Arc::new(|user: &str, pass: &str| {
+    Some(Arc::new(move |user: &str, pass: &str| {
+        if user == CLUSTER_USER {
+            return match &secret {
+                Some(s) if crate::auth::ct_eq(s.as_bytes(), pass.as_bytes()) => Some(true),
+                _ => None,
+            };
+        }
         auth::verify(user, pass).map(|r| r >= Role::Write)
     }))
 }
@@ -282,6 +286,13 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
     let mut started: Vec<String> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         let Some(c) = core.upgrade() else { return };
+        // (sinks run on the primary: a replica follows its groups)
+        if kv.repl.replica.load(Ordering::Relaxed) {
+            started.clear();
+            drop(c);
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
         let mut moved = 0;
         for s in sinks_of(&kv) {
             let first = !started.contains(&s.name);
@@ -305,6 +316,117 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
     }
 }
 
+// --- cluster ---
+
+/// The offset of the records a kv module at `addr` has (`INFO replication`), None when it does not answer.
+fn offset_of(addr: &str, auth: Option<&(String, String)>) -> Option<u64> {
+    use std::io::{BufRead, BufReader, Write};
+    let sa = std::net::ToSocketAddrs::to_socket_addrs(addr).ok()?.next()?;
+    let s = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(1)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let mut w = s.try_clone().ok()?;
+    let mut b = Vec::new();
+    if let Some((u, p)) = auth {
+        cdb_kv::resp::encode_cmd(&mut b, &[b"AUTH".to_vec(), u.as_bytes().to_vec(), p.as_bytes().to_vec()]);
+    }
+    cdb_kv::resp::encode_cmd(&mut b, &[b"INFO".to_vec(), b"replication".to_vec()]);
+    w.write_all(&b).ok()?;
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    if auth.is_some() {
+        r.read_line(&mut line).ok()?;
+        if !line.starts_with("+OK") {
+            return None;
+        }
+    }
+    for _ in 0..64 {
+        line.clear();
+        if r.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if let Some(v) = line.trim().strip_prefix("master_repl_offset:") {
+            return v.parse().ok();
+        }
+    }
+    None
+}
+
+/// The kv module of a cluster node: one node is the primary, chosen by the leader of the masters and kept in
+/// the cluster state; the others replicate from it. When the primary's node is gone, the leader chooses the
+/// node with the most records, the replica that acknowledged the most writes.
+fn cluster(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, port: u16, auth: Option<(String, String)>, stop: Arc<AtomicBool>) {
+    let mut follow: Option<(String, Arc<AtomicBool>, JoinHandle<()>)> = None;
+    let end = |f: &mut Option<(String, Arc<AtomicBool>, JoinHandle<()>)>| {
+        if let Some((_, s, h)) = f.take() {
+            s.store(true, Ordering::Relaxed);
+            let _ = h.join();
+        }
+    };
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(300));
+        let Some(c) = core.upgrade() else { break };
+        let Some(node) = c.api().node.get().cloned() else { continue };
+        drop(c);
+        let host = node.conf.addr.rsplit_once(':').map_or(node.conf.addr.as_str(), |(h, _)| h);
+        let _ = node.kv_addr.set(format!("{host}:{port}"));
+        let me = node.conf.id.clone();
+        let s = node.sm.get();
+        let primary = s
+            .meta
+            .get("kv")
+            .and_then(|m| m.get("primary"))
+            .and_then(|v| v["node"].as_str())
+            .map(String::from);
+        if node.raft.as_ref().is_some_and(|r| r.is_leader()) {
+            let ok = primary
+                .as_ref()
+                .and_then(|p| s.nodes.get(p))
+                .is_some_and(|n| n.alive && !n.kv.is_empty());
+            if !ok {
+                let best = s
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.alive && !n.kv.is_empty())
+                    .filter_map(|(name, n)| Some((offset_of(&n.kv, auth.as_ref())?, name.clone())))
+                    .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+                if let Some((off, name)) = best {
+                    cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), offset = off, previous = primary.as_deref().unwrap_or(""));
+                    let _ = node.server.meta_put("kv", "primary", json!({"node": name}));
+                }
+            }
+        }
+        match primary {
+            Some(p) if p == me => {
+                if kv.repl.replica.load(Ordering::Relaxed) {
+                    end(&mut follow);
+                    kv.repl.promote();
+                    cdb_common::log!(Module::Core, Level::Info, "kv primary on this node"; offset = kv.repl.end());
+                }
+            }
+            Some(p) => {
+                let Some(addr) = s.nodes.get(&p).map(|n| n.kv.clone()).filter(|a| !a.is_empty()) else {
+                    continue;
+                };
+                if follow.as_ref().is_some_and(|f| f.0 == addr && !f.2.is_finished()) {
+                    continue;
+                }
+                end(&mut follow);
+                kv.repl.replica.store(true, Ordering::Relaxed);
+                let (k2, a2, au, flag) = (kv.clone(), addr.clone(), auth.clone(), Arc::new(AtomicBool::new(false)));
+                let f2 = flag.clone();
+                if let Ok(h) = std::thread::Builder::new()
+                    .name("kv-replica".into())
+                    .spawn(move || k2.replicate(a2, au, f2))
+                {
+                    follow = Some((addr, flag, h));
+                }
+            }
+            None => {}
+        }
+    }
+    end(&mut follow);
+}
+
 /// Starts the module of `k`, with the data directory of `cfg`.
 pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Error> {
     let bad = |what: &str, v: &str| Error::Config(format!("kv {what}: unknown value [{v}]"));
@@ -316,11 +438,17 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         policy,
         dir: k.persist.then(|| cfg.data_dir.join("kv")),
         fsync,
-        auth: auth_fn(),
+        auth: auth_fn(cfg.cluster_secret.clone()),
         maxclients: k.maxclients,
+        // (in a cluster a write in `always` is acknowledged once a replica has it too)
+        min_replicas: usize::from(cfg.cluster.is_some() && fsync == cdb_kv::aof::Fsync::Always),
         ..Default::default()
     };
     let kv = cdb_kv::Kv::open(kcfg).map_err(|e| Error::Start(format!("kv: {e}")))?;
+    if cfg.cluster.is_some() {
+        // (a node takes writes only once the cluster made it the primary)
+        kv.repl.replica.store(true, Ordering::Relaxed);
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     kv.set_hooks(Arc::new(Indexer(Mutex::new(tx))));
@@ -341,6 +469,18 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     );
     let server =
         cdb_kv::Server::serve(kv.clone()).map_err(|e| Error::Listen(format!("listen {} (kv): {e}", k.addr)))?;
+    if cfg.cluster.is_some() {
+        let (k2, w, st, port) = (kv.clone(), Arc::downgrade(core), stop.clone(), server.addr.port());
+        let auth = auth::clients_enabled()
+            .then(|| cfg.cluster_secret.clone().map(|s| (CLUSTER_USER.to_string(), s)))
+            .flatten();
+        threads.push(
+            std::thread::Builder::new()
+                .name("kv-cluster".into())
+                .spawn(move || cluster(k2, w, port, auth, st))
+                .map_err(|e| Error::Start(e.to_string()))?,
+        );
+    }
     let _ = core.set_kv(kv);
     cdb_common::log!(Module::Core, Level::Info, "kv listening (Redis protocol)"; addr = server.addr.to_string().as_str(), maxmemory = k.maxmemory.unwrap_or(0) as u64, persist = k.persist);
     Ok(Running {

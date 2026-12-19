@@ -78,7 +78,7 @@ impl Kv {
                 }
             }
         }
-        let seq = self.journal(&[r]);
+        let seq = self.journal_fed(&[r], true);
         self.blk.settle();
         seq
     }

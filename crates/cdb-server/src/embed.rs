@@ -42,6 +42,10 @@ pub(crate) struct Core {
 }
 
 impl Core {
+    pub(crate) fn api(&self) -> &Arc<api::Server> {
+        &self.api
+    }
+
     pub(crate) fn set_kv(&self, kv: Arc<cdb_kv::Kv>) -> Result<(), Arc<cdb_kv::Kv>> {
         self.api.kv.set(kv)
     }

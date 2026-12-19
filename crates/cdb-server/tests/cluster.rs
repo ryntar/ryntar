@@ -11,6 +11,8 @@ struct Cluster {
     nodes: Vec<Child>,
     ports: Vec<u16>,
     dir: PathBuf,
+    /// The kv ports, when the nodes run the kv module.
+    kv: Vec<u16>,
 }
 
 impl Drop for Cluster {
@@ -25,19 +27,28 @@ impl Drop for Cluster {
 
 impl Cluster {
     fn start(name: &str) -> Cluster {
+        Cluster::start_with(name, false)
+    }
+
+    fn start_with(name: &str, kv: bool) -> Cluster {
         let dir = std::env::temp_dir().join(format!("ryntar-cluster-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("store")).expect("directory");
         // (all three are bound at once, so that they differ)
-        let free: Vec<_> = (0..3)
+        let free: Vec<_> = (0..if kv { 6 } else { 3 })
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("a free port"))
             .collect();
         let ports: Vec<u16> = free.iter().map(|l| l.local_addr().expect("address").port()).collect();
         drop(free);
+        let (ports, kv) = (ports[..3].to_vec(), ports[3..].to_vec());
         let masters: Vec<String> = (0..3).map(|i| format!("n{i}=127.0.0.1:{}", ports[i])).collect();
         let nodes = (0..3)
             .map(|i| {
                 let log = std::fs::File::create(dir.join(format!("n{i}.log"))).expect("log");
-                Command::new(env!("CARGO_BIN_EXE_ryntar-server"))
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_ryntar-server"));
+                if let Some(p) = kv.get(i) {
+                    cmd.args(["--kv-addr", &format!("127.0.0.1:{p}"), "--kv-appendfsync", "always"]);
+                }
+                cmd
                     .args(["--http-addr", &format!("127.0.0.1:{}", ports[i])])
                     .args(["--advertise", &format!("127.0.0.1:{}", ports[i])])
                     .args(["--node-id", &format!("n{i}"), "--masters", &masters.join(",")])
@@ -52,7 +63,7 @@ impl Cluster {
                     .expect("start of a node")
             })
             .collect();
-        let c = Cluster { nodes, ports, dir };
+        let c = Cluster { nodes, ports, dir, kv };
         let end = Instant::now() + Duration::from_secs(60);
         while !(0..3).all(|n| {
             c.try_call(n, "GET", "/_cluster/health", "")
@@ -608,4 +619,82 @@ fn finished_searches_release_their_contexts_on_every_node() {
         &json!({"scroll":"1m","scroll_id":r["_scroll_id"]}).to_string(),
     );
     assert_eq!(r["hits"]["hits"].as_array().map(|a| a.len()), Some(2), "{r}");
+}
+
+/// One command over the Redis protocol; the reply as its first line, or the error.
+fn redis(port: u16, args: &[&str]) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Write};
+    let s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    let mut b = format!("*{}\r\n", args.len());
+    for a in args {
+        b.push_str(&format!("${}\r\n{a}\r\n", a.len()));
+    }
+    (&s).write_all(b.as_bytes()).map_err(|e| e.to_string())?;
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    r.read_line(&mut line).map_err(|e| e.to_string())?;
+    if let Some(n) = line.strip_prefix('$').and_then(|n| n.trim().parse::<i64>().ok()) {
+        if n < 0 {
+            return Ok("(nil)".into());
+        }
+        let mut v = String::new();
+        r.read_line(&mut v).map_err(|e| e.to_string())?;
+        return Ok(v.trim_end().to_string());
+    }
+    Ok(line.trim_end().to_string())
+}
+
+fn kv_primary(c: &Cluster, alive: &[usize]) -> Option<usize> {
+    alive.iter().copied().find(|&i| {
+        redis(c.kv[i], &["INFO", "replication"]).is_ok_and(|_| true)
+            && redis(c.kv[i], &["SET", "probe", "1"]).is_ok_and(|r| r == "+OK")
+    })
+}
+
+#[test]
+fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
+    let mut c = Cluster::start_with("kv", true);
+    let t0 = Instant::now();
+    let p = loop {
+        if let Some(p) = kv_primary(&c, &[0, 1, 2]) {
+            break p;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "no kv primary");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    // the others are replicas
+    for i in (0..3).filter(|&i| i != p) {
+        let r = redis(c.kv[i], &["SET", "x", "1"]).unwrap();
+        assert!(r.starts_with("-READONLY"), "{r}");
+    }
+    for i in 0..300 {
+        assert_eq!(redis(c.kv[p], &["SET", &format!("k{i}"), &i.to_string()]).unwrap(), "+OK");
+    }
+    assert_eq!(redis(c.kv[p], &["INCRBY", "n", "300"]).unwrap(), ":300");
+    // writes in `always` are acknowledged once a replica has them: they survive the loss of the primary
+    let _ = c.nodes[p].kill();
+    let _ = c.nodes[p].wait();
+    let rest: Vec<usize> = (0..3).filter(|&i| i != p).collect();
+    let t0 = Instant::now();
+    let q = loop {
+        if let Some(q) = kv_primary(&c, &rest) {
+            break q;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(60), "no new kv primary");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert_eq!(redis(c.kv[q], &["GET", "n"]).unwrap(), "300");
+    for i in 0..300 {
+        assert_eq!(redis(c.kv[q], &["GET", &format!("k{i}")]).unwrap(), i.to_string());
+    }
+    // the other node follows the new primary
+    let o = rest.into_iter().find(|&i| i != q).unwrap();
+    assert_eq!(redis(c.kv[q], &["SET", "after", "y"]).unwrap(), "+OK");
+    let t0 = Instant::now();
+    while redis(c.kv[o], &["GET", "after"]).unwrap_or_default() != "y" {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the replica does not follow the new primary");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = &mut c;
 }

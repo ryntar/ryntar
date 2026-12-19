@@ -631,6 +631,12 @@ impl Kv {
     }
 
     pub(crate) fn journal(&self, recs: &[Vec<Bytes>]) -> u64 {
+        // (a replica's own records, keys it expires or evicts, stay out of what its replicas get: its offsets
+        // stay those of its primary)
+        self.journal_fed(recs, !self.repl.replica.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn journal_fed(&self, recs: &[Vec<Bytes>], feed: bool) -> u64 {
         if recs.is_empty() {
             return 0;
         }
@@ -642,7 +648,9 @@ impl Kv {
             recs.len()
         };
         self.stats.dirty.fetch_add(n as u64, Ordering::Relaxed);
-        self.repl.feed(recs);
+        if feed {
+            self.repl.feed(recs);
+        }
         match &self.aof {
             Some(a) => a.append(recs),
             None => 0,
@@ -671,7 +679,8 @@ impl Kv {
                 self.ps.publish(&ch, &key);
             }
         }
-        if !fx.hashes.is_empty() {
+        // (the primary indexes hashes; a replica has the same index through it)
+        if !fx.hashes.is_empty() && !self.repl.replica.load(Ordering::Relaxed) {
             let h = self.hooks.read().unwrap_or_else(|p| p.into_inner()).clone();
             if let Some(h) = h {
                 h.hashes(fx.hashes);
