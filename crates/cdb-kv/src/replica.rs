@@ -9,8 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn temp_path(what: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("ryntar-kv-{what}-{:016x}", crate::rand_u64()))
+impl Kv {
+    /// A file for a transfer: in the data directory (the root file system of a container may be read-only),
+    /// else in the temporary directory of the system.
+    pub fn temp_path(&self, what: &str) -> std::path::PathBuf {
+        let dir = self.cfg.dir.clone().unwrap_or_else(std::env::temp_dir);
+        dir.join(format!("tmp-{what}-{:016x}", crate::rand_u64()))
+    }
 }
 
 struct Removed(std::path::PathBuf);
@@ -155,7 +160,7 @@ impl Kv {
                     .strip_prefix('$')
                     .and_then(|n| n.parse().ok())
                     .ok_or("a bad dump header")?;
-                let tmp = Removed(temp_path("sync"));
+                let tmp = Removed(self.temp_path("sync"));
                 let mut f = std::fs::File::create_new(&tmp.0).map_err(e)?;
                 let n = std::io::copy(&mut (&mut r).take(len), &mut f).map_err(e)?;
                 if n != len {
@@ -249,14 +254,20 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
         }
         None => {
             let (dump, o, id) = kv.begin_sync();
-            let tmp = Removed(temp_path("dump"));
+            let tmp = Removed(kv.temp_path("dump"));
             let len = (|| -> std::io::Result<u64> {
                 let mut f = std::io::BufWriter::new(std::fs::File::create_new(&tmp.0)?);
                 let n = dump.write_to(&mut f)?;
                 f.flush()?;
                 Ok(n)
             })();
-            let Ok(len) = len else { return };
+            let len = match len {
+                Ok(n) => n,
+                Err(e) => {
+                    crate::cdb_log(&format!("kv: the dump for a replica cannot be written: {e}"));
+                    return;
+                }
+            };
             drop(dump);
             let sent = (|| -> std::io::Result<()> {
                 w.write_all(format!("+FULL {id} {o}\r\n${len}\r\n").as_bytes())?;

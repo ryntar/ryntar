@@ -2037,7 +2037,7 @@ fn finish(
     let mut info = upload(srv, st, def, run, &claim, taken.copies, doc)?;
     if let Some(d) = taken.kv {
         if info["global"].is_object() {
-            info["global"]["kv"] = put_kv(st, &run.uuid, &d)?;
+            info["global"]["kv"] = put_kv(srv, st, &run.uuid, &d)?;
         }
     }
     let mut blobs = HashSet::new();
@@ -2062,8 +2062,9 @@ fn finish(
 pub(crate) struct TempFile(pub std::path::PathBuf);
 
 impl TempFile {
-    pub(crate) fn new(what: &str) -> TempFile {
-        TempFile(std::env::temp_dir().join(format!("ryntar-{what}-{}", crate::util::new_id())))
+    /// In the data directory of the kv module (the root file system of a container may be read-only).
+    pub(crate) fn new(kv: &cdb_kv::Kv, what: &str) -> TempFile {
+        TempFile(kv.temp_path(what))
     }
 }
 
@@ -2074,9 +2075,12 @@ impl Drop for TempFile {
 }
 
 /// Writes the keys of the kv module as one blob of the repository: the commands that make them again.
-fn put_kv(st: &Store, uuid: &str, d: &cdb_kv::Dump) -> EsResult<J> {
+fn put_kv(srv: &Server, st: &Store, uuid: &str, d: &cdb_kv::Dump) -> EsResult<J> {
     let fail = |e: std::io::Error| EsError::new(500, "snapshot_exception", format!("writing the kv keys failed: {e}"));
-    let tmp = TempFile::new("kv-snapshot");
+    let Some(kv) = srv.kv.get() else {
+        return Ok(J::Null);
+    };
+    let tmp = TempFile::new(kv, "kv-snapshot");
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

@@ -361,9 +361,12 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
     let auth = auth::clients_enabled()
         .then(|| auth::cluster_secret().map(|s| (CLUSTER_USER.to_string(), s)))
         .flatten();
+    // (a choice waits for every live kv node to say its offset, at most this long)
+    let mut unsure_since: Option<std::time::Instant> = None;
     while !node.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(500));
         if !node.raft.as_ref().is_some_and(|r| r.is_leader()) {
+            unsure_since = None;
             continue;
         }
         let s = node.sm.get();
@@ -378,13 +381,25 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
             .and_then(|p| s.nodes.get(p))
             .is_some_and(|n| n.alive && !n.kv.is_empty());
         if ok {
+            unsure_since = None;
             continue;
         }
-        let best = s
+        let live: Vec<(String, Option<u64>)> = s
             .nodes
             .iter()
             .filter(|(_, n)| n.alive && !n.kv.is_empty())
-            .filter_map(|(name, n)| Some((offset_of(&n.kv, auth.as_ref())?, name.clone())))
+            .map(|(name, n)| (name.clone(), offset_of(&n.kv, auth.as_ref())))
+            .collect();
+        if live.iter().any(|(_, o)| o.is_none()) {
+            let t = *unsure_since.get_or_insert_with(std::time::Instant::now);
+            if t.elapsed() < Duration::from_secs(30) {
+                continue;
+            }
+        }
+        unsure_since = None;
+        let best = live
+            .into_iter()
+            .filter_map(|(name, o)| Some((o?, name)))
             .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         if let Some((off, name)) = best {
             cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), offset = off, previous = primary.as_deref().unwrap_or(""));

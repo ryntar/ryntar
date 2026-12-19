@@ -1218,7 +1218,7 @@ fn restore_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
             format!("the kv keys of the snapshot are missing: {blob}"),
         ));
     };
-    let tmp = crate::snapshot::TempFile::new("kv-restore");
+    let tmp = crate::snapshot::TempFile::new(kv, "kv-restore");
     let mut f = std::fs::File::create_new(&tmp.0).map_err(fail)?;
     std::io::copy(&mut r, &mut f).map_err(fail)?;
     drop(f);

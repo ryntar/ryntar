@@ -282,6 +282,14 @@ impl Kv {
     pub fn open(cfg: Config) -> io::Result<Arc<Kv>> {
         let (aof, replay) = match &cfg.dir {
             Some(d) => {
+                // (files of transfers a crash left)
+                if let Ok(rd) = std::fs::read_dir(d) {
+                    for e in rd.flatten() {
+                        if e.file_name().to_string_lossy().starts_with("tmp-") {
+                            let _ = std::fs::remove_file(e.path());
+                        }
+                    }
+                }
                 let (a, r) = Aof::open(d, cfg.fsync)?;
                 (Some(a), r)
             }
