@@ -28,6 +28,7 @@ fn lookup(c: &mut Ctx, pat: &[u8], elem: &[u8]) -> Option<Bytes> {
     let mut key = pat[..star].to_vec();
     key.extend_from_slice(elem);
     key.extend_from_slice(mid);
+    let key = crate::dbs::key(c.db, &key);
     match (c.get(&key), field) {
         (Some(Value::Str(s)), None) => Some(s.clone()),
         (Some(Value::Hash(h)), Some(f)) => h.m.get(f).cloned(),
@@ -80,7 +81,7 @@ fn run(c: &mut Ctx, a: &[Bytes], read_only: bool) -> Reply {
         None => Vec::new(),
         Some(Value::List(l)) => l.iter().cloned().collect(),
         Some(Value::Set(s)) => {
-            if dont_sort && in_script {
+            if dont_sort && (in_script || store.is_some()) {
                 dont_sort = false;
                 alpha = true;
                 by = None;
@@ -162,10 +163,19 @@ fn run(c: &mut Ctx, a: &[Bytes], read_only: bool) -> Reply {
         }
         out
     };
-    match store {
+    // (the destination is a name of the client's database)
+    let store = store.map(|d| crate::dbs::key(c.db, d));
+    match store.as_ref() {
         None => Reply::Array(out.into_iter().map(Reply::opt).collect()),
         Some(dst) => {
             let n = out.len();
+            // (journaled as what it wrote: BY and GET read keys of the client's database)
+            c.journal(vec![b"DEL".to_vec(), dst.clone()]);
+            for ch in out.chunks(256) {
+                let mut r = vec![b"RPUSH".to_vec(), dst.clone()];
+                r.extend(ch.iter().map(|x| x.clone().unwrap_or_default()));
+                c.journal(r);
+            }
             if n == 0 {
                 if c.del(dst) {
                     c.notify(note::GENERIC, "del", dst);

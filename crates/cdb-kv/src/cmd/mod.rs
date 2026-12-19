@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub mod bits;
+pub mod dump;
 pub mod geo;
 pub mod global;
 pub mod hash;
@@ -166,7 +167,12 @@ fn table() -> Vec<Spec> {
         spec!("persist", 2, W, 1, 1, 1, k::persist),
         spec!("rename", 3, W, 1, 2, 1, k::rename),
         spec!("renamenx", 3, W, 1, 2, 1, k::renamenx),
-        spec!("copy", -3, WD, 1, 2, 1, k::copy),
+        // (COPY ... DB and MOVE reach a key of another database: every shard is held)
+        spec!("copy", -3, WD | ALL, 1, 2, 1, k::copy),
+        spec!("move", 3, W | ALL, 1, 1, 1, k::move_),
+        spec!("dump", 2, R, 1, 1, 1, dump::dump),
+        spec!("restore", -4, WD, 1, 1, 1, dump::restore),
+        spec!("swapdb", 3, W | ALL, 0, 0, 1, k::swapdb),
         // hashes
         spec!("hset", -4, WD, 1, 1, 1, h::hset),
         spec!("hmset", -4, WD, 1, 1, 1, h::hmset),

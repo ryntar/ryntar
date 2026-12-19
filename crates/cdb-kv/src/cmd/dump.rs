@@ -1,0 +1,213 @@
+//! `DUMP` and `RESTORE`. The payload is the commands that make the value again (as the snapshots hold it),
+//! framed as Redis frames its own: the body, the 2-byte format version and a CRC64 (Jones) of both. Payloads
+//! of this server go between its instances; those of Redis are refused as a bad format.
+use super::{eq, syntax};
+use crate::aof::records_of;
+use crate::ctx::{note, Ctx};
+use crate::num::parse_i64;
+use crate::resp::Reply;
+use crate::types::Bytes;
+
+const MAGIC: &[u8; 4] = b"RYKV";
+/// The RDB version of Redis 7.4, which the frame carries.
+const VERSION: u16 = 12;
+
+/// CRC64 with the Jones polynomial, reflected, as `crc64` of Redis.
+pub fn crc64(mut crc: u64, data: &[u8]) -> u64 {
+    const POLY: u64 = 0x95ac_9329_ac4b_c9b5;
+    for &b in data {
+        crc ^= b as u64;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ POLY } else { crc >> 1 };
+        }
+    }
+    crc
+}
+
+fn put(o: &mut Vec<u8>, b: &[u8]) {
+    o.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    o.extend_from_slice(b);
+}
+
+/// The position of the key in a record of `records_of`.
+fn key_pos(rec: &[Bytes]) -> usize {
+    if rec[0] == b"XGROUP" {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn dump(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let Some(e) = c.peek(&a[1]) else {
+        return Reply::Nil;
+    };
+    let mut e = e.clone();
+    e.exp = 0;
+    let recs = records_of(&e);
+    let mut o = MAGIC.to_vec();
+    o.extend_from_slice(&(recs.len() as u32).to_le_bytes());
+    for r in &recs {
+        let p = key_pos(r);
+        o.extend_from_slice(&(r.len() as u32).to_le_bytes());
+        o.extend_from_slice(&(p as u32).to_le_bytes());
+        for (i, x) in r.iter().enumerate() {
+            if i != p {
+                put(&mut o, x);
+            }
+        }
+    }
+    o.extend_from_slice(&VERSION.to_le_bytes());
+    let crc = crc64(0, &o);
+    o.extend_from_slice(&crc.to_le_bytes());
+    Reply::Bulk(o)
+}
+
+/// The records of a payload, with `key` in them; Err with the reply when the payload is not good.
+fn parse(p: &[u8], key: &[u8]) -> Result<Vec<Vec<Bytes>>, Reply> {
+    let bad = || Reply::err("ERR DUMP payload version or checksum are wrong");
+    if p.len() < 10 {
+        return Err(bad());
+    }
+    let (body, foot) = p.split_at(p.len() - 10);
+    let ver = u16::from_le_bytes([foot[0], foot[1]]);
+    let crc = u64::from_le_bytes(foot[2..10].try_into().unwrap());
+    if ver > VERSION || crc64(0, &p[..p.len() - 8]) != crc {
+        return Err(bad());
+    }
+    let fmt = || Reply::err("ERR Bad data format");
+    if body.len() < 8 || &body[..4] != MAGIC {
+        return Err(fmt());
+    }
+    let mut at = 4;
+    let u32_at = |at: &mut usize| -> Result<usize, Reply> {
+        let v = body.get(*at..*at + 4).ok_or_else(fmt)?;
+        *at += 4;
+        Ok(u32::from_le_bytes(v.try_into().unwrap()) as usize)
+    };
+    let n = u32_at(&mut at)?;
+    let mut out = Vec::with_capacity(n.min(1 << 16));
+    for _ in 0..n {
+        let len = u32_at(&mut at)?;
+        let kp = u32_at(&mut at)?;
+        if len < 2 || kp >= len {
+            return Err(fmt());
+        }
+        let mut r = Vec::with_capacity(len);
+        for i in 0..len {
+            if i == kp {
+                r.push(key.to_vec());
+                continue;
+            }
+            let l = u32_at(&mut at)?;
+            let x = body.get(at..at + l).ok_or_else(fmt)?;
+            at += l;
+            r.push(x.to_vec());
+        }
+        out.push(r);
+    }
+    if at != body.len() {
+        return Err(fmt());
+    }
+    Ok(out)
+}
+
+pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let key = &a[1];
+    let Some(ttl) = parse_i64(&a[2]) else {
+        return super::not_int();
+    };
+    let (mut replace, mut absttl) = (false, false);
+    let (mut idle, mut freq): (Option<i64>, Option<i64>) = (None, None);
+    let mut i = 4;
+    while i < a.len() {
+        if eq(&a[i], "replace") {
+            replace = true;
+        } else if eq(&a[i], "absttl") {
+            absttl = true;
+        } else if eq(&a[i], "idletime") && i + 1 < a.len() && freq.is_none() {
+            match parse_i64(&a[i + 1]) {
+                Some(v) if v >= 0 => idle = Some(v),
+                Some(_) => return Reply::err("ERR Invalid IDLETIME value, must be >= 0"),
+                None => return super::not_int(),
+            }
+            i += 1;
+        } else if eq(&a[i], "freq") && i + 1 < a.len() && idle.is_none() {
+            match parse_i64(&a[i + 1]) {
+                Some(v) if (0..=255).contains(&v) => freq = Some(v),
+                Some(_) => return Reply::err("ERR Invalid FREQ value, must be >= 0 and <= 255"),
+                None => return super::not_int(),
+            }
+            i += 1;
+        } else {
+            return syntax();
+        }
+        i += 1;
+    }
+    if !replace && c.exists(key) {
+        return Reply::err("BUSYKEY Target key name already exists.");
+    }
+    if ttl < 0 {
+        return Reply::err("ERR Invalid TTL value, must be >= 0");
+    }
+    let recs = match parse(&a[3], key) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let exp = match (ttl, absttl) {
+        (0, _) => 0,
+        (t, true) => t,
+        (t, false) => c.now.saturating_add(t),
+    };
+    c.custom_journal = true;
+    let existed = c.del(key);
+    if exp != 0 && exp <= c.now && !c.loading {
+        // (already expired: not stored; an existing key that REPLACE named goes)
+        if existed {
+            c.journal(vec![b"DEL".to_vec(), key.clone()]);
+            c.notify(note::GENERIC, "del", key);
+        }
+        return Reply::Ok;
+    }
+    let base = c.fx.journal.len();
+    let mut ok = true;
+    for r in &recs {
+        let Some(spec) = super::lookup(&r[0]) else {
+            ok = false;
+            break;
+        };
+        if (spec.f)(c, r).is_err() {
+            ok = false;
+            break;
+        }
+    }
+    c.fx.journal.truncate(base);
+    if !ok || !c.exists(key) {
+        c.del(key);
+        return Reply::err("ERR Bad data format");
+    }
+    if exp != 0 {
+        c.set_exp(key, exp);
+    }
+    if let Some(e) = {
+        let h = c.kv.db.hash(key);
+        c.lk.shard(h).get_mut(h, key)
+    } {
+        if let Some(s) = idle {
+            let now_s = (c.now / 1000) as u32;
+            e.lru = now_s.saturating_sub(s as u32);
+        }
+        if let Some(f) = freq {
+            e.freq = f as u8;
+        }
+    }
+    c.journal(vec![b"DEL".to_vec(), key.clone()]);
+    for r in recs {
+        c.journal(r);
+    }
+    if exp != 0 {
+        c.journal(vec![b"PEXPIREAT".to_vec(), key.clone(), exp.to_string().into_bytes()]);
+    }
+    c.notify(note::GENERIC, "restore", key);
+    Reply::Ok
+}

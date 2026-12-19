@@ -73,6 +73,8 @@ struct Session {
     subs: BTreeSet<Bytes>,
     psubs: BTreeSet<Bytes>,
     seq: u64,
+    /// `SELECT`.
+    db: u32,
 }
 
 impl Session {
@@ -110,6 +112,7 @@ impl Session {
             subs: BTreeSet::new(),
             psubs: BTreeSet::new(),
             seq: 0,
+            db: 0,
         })
     }
 
@@ -216,6 +219,7 @@ impl Session {
             may_block,
             loading: false,
             read_only: self.read_only,
+            db: self.db,
         }
     }
 
@@ -310,6 +314,13 @@ impl Session {
             self.reply(out, &r);
             return Flow::Go;
         }
+        let argv = if self.db != 0 && name == "memory" && argv.len() >= 3 {
+            let mut v = argv;
+            v[2] = crate::dbs::key(self.db, &v[2]);
+            v
+        } else {
+            argv
+        };
         if let Some(r) = admin(&self.kv, &argv, true) {
             self.reply(out, &r);
             return Flow::Go;
@@ -318,6 +329,11 @@ impl Session {
             self.reply(out, &unknown_command(&argv));
             return Flow::Go;
         };
+        let argv = if arity_ok(spec, argv.len()) {
+            crate::dbs::map(self.db, spec, argv)
+        } else {
+            argv
+        };
         if spec.flags & cmd::BLOCKING != 0 && arity_ok(spec, argv.len()) {
             if let Some(t) = block_timeout(&name, &argv) {
                 // replies before this one go out first: the client may wait long
@@ -325,7 +341,7 @@ impl Session {
                     return Flow::Close;
                 }
                 let t0 = Instant::now();
-                return match self.block(spec, argv, t, &name) {
+                return match self.block(spec, argv, t, &name).map(|r| crate::dbs::unmap(&name, r)) {
                     Some(r) => {
                         count_spec(spec, &r, t0.elapsed().as_micros() as u64);
                         self.reply(out, &r);
@@ -349,7 +365,8 @@ impl Session {
         if spec.flags & cmd::WRITE != 0 {
             self.kv.blk.settle();
         }
-        self.reply(out, &o.reply);
+        let r = crate::dbs::unmap(&name, o.reply);
+        self.reply(out, &r);
         Flow::Go
     }
 
@@ -501,10 +518,21 @@ impl Session {
                 .unwrap_or(q.len());
             if j > i || first {
                 let (w, e): (&[(Bytes, u64)], Option<u64>) = if first { (&watch, None) } else { (&[], None) };
-                let (r, seq) = self.kv.run_multi(&q[i..j], w, e, &self.opts(false));
+                let run: Vec<Vec<Bytes>> = q[i..j]
+                    .iter()
+                    .map(|a| match cmd::lookup(&a[0]).filter(|s| arity_ok(s, a.len())) {
+                        Some(s) => crate::dbs::map(self.db, s, a.clone()),
+                        None => a.clone(),
+                    })
+                    .collect();
+                let (r, seq) = self.kv.run_multi(&run, w, e, &self.opts(false));
                 self.seq = self.seq.max(seq);
                 match r {
-                    Some(r) => replies.extend(r),
+                    Some(r) => replies.extend(
+                        r.into_iter()
+                            .zip(&q[i..j])
+                            .map(|(r, a)| crate::dbs::unmap(&String::from_utf8_lossy(&a[0]).to_ascii_lowercase(), r)),
+                    ),
                     None => return Reply::NilArray,
                 }
                 first = false;
@@ -634,10 +662,24 @@ impl Session {
             },
             "hello" => return Some(self.hello(a)),
             "select" => match a.len() {
-                2 => match crate::num::parse_i64(&a[1]) {
-                    Some(0) => Reply::Ok,
-                    Some(_) => Reply::err("ERR DB index is out of range"),
-                    None => cmd::not_int(),
+                2 => match crate::dbs::index(&a[1]) {
+                    Ok(n) => {
+                        self.db = n;
+                        if n != 0 {
+                            crate::dbs::mark_used();
+                        }
+                        if let Some(c) = self
+                            .kv
+                            .clients
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get_mut(&self.id)
+                        {
+                            c.db = n;
+                        }
+                        Reply::Ok
+                    }
+                    Err(e) => e,
                 },
                 _ => cmd::wrong_args("select"),
             },
@@ -654,6 +696,16 @@ impl Session {
                 self.v3 = false;
                 self.conn.v3.store(false, Ordering::Relaxed);
                 self.authed = self.kv.cfg.auth.is_none();
+                self.db = 0;
+                if let Some(c) = self
+                    .kv
+                    .clients
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_mut(&self.id)
+                {
+                    c.db = 0;
+                }
                 Reply::Simple("RESET".into())
             }
             "multi" => {
@@ -685,6 +737,7 @@ impl Session {
                     cmd::wrong_args("watch")
                 } else {
                     for k in &a[1..] {
+                        let k = &crate::dbs::key(self.db, k);
                         if !self.watch.iter().any(|(w, _)| w == k) {
                             let v = self.kv.version(k);
                             self.watch.push((k.clone(), v));
@@ -783,10 +836,11 @@ impl Session {
         let me = self.id;
         let line = |id: u64, c: &ClientInfo| {
             format!(
-                "id={id} addr={} laddr=- fd=0 name={} age={} idle=0 flags=N db=0 sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user=default redir=-1 resp={} lib-name={} lib-ver={}",
+                "id={id} addr={} laddr=- fd=0 name={} age={} idle=0 flags=N db={} sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user=default redir=-1 resp={} lib-name={} lib-ver={}",
                 c.addr,
                 c.name,
                 crate::aof::now_secs().saturating_sub(c.created),
+                c.db,
                 c.last_cmd.lock().unwrap_or_else(|p| p.into_inner()),
                 c.proto,
                 c.lib_name,
@@ -1215,14 +1269,13 @@ fn info(kv: &Kv, want: &[String]) -> String {
                 .map(|(k, n)| (format!("errorstat_{k}"), format!("count={n}")))
                 .collect(),
         ),
-        (
-            "Keyspace",
-            if keys > 0 {
-                vec![("db0".into(), format!("keys={keys},expires={expires},avg_ttl=0"))]
-            } else {
-                vec![]
-            },
-        ),
+        ("Keyspace", {
+            let _ = (keys, expires);
+            crate::dbs::counts(kv)
+                .into_iter()
+                .map(|(d, k, e)| (format!("db{d}"), format!("keys={k},expires={e},avg_ttl=0")))
+                .collect()
+        }),
     ];
     let default = want.is_empty() || want.iter().any(|w| w == "default");
     let all = want.iter().any(|w| w == "all" || w == "everything");
@@ -1354,7 +1407,7 @@ fn config_get(kv: &Kv, p: &str) -> String {
         "appendonly" => if kv.aof.is_some() { "yes" } else { "no" }.into(),
         "appendfsync" => kv.aof.as_ref().map(|a| a.fsync().name()).unwrap_or("everysec").into(),
         "save" => String::new(),
-        "databases" => "1".into(),
+        "databases" => crate::dbs::COUNT.to_string(),
         "maxclients" => kv.cfg.maxclients.to_string(),
         "timeout" => "0".into(),
         "maxmemory-samples" => "5".into(),
@@ -1557,12 +1610,20 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                 ),
                 "docs" => Reply::Map(vec![]),
                 "getkeys" if a.len() >= 3 => match cmd::lookup(&a[2]) {
-                    Some(sp) => Reply::Array(
-                        sp.keys(&a[2..])
+                    Some(sp) => {
+                        let mut ks: Vec<Reply> = sp
+                            .keys(&a[2..])
                             .into_iter()
                             .map(|i| Reply::Bulk(a[2 + i].clone()))
-                            .collect(),
-                    ),
+                            .collect();
+                        // (the STORE key of SORT is an option)
+                        if sp.name == "sort" {
+                            if let Some(i) = (4..a.len().saturating_sub(1)).rev().find(|&i| cmd::eq(&a[i], "store")) {
+                                ks.push(Reply::Bulk(a[i + 1].clone()));
+                            }
+                        }
+                        Reply::Array(ks)
+                    }
                     // (scripts: the keys follow their number)
                     None if matches!(
                         String::from_utf8_lossy(&a[2]).to_ascii_lowercase().as_str(),
@@ -1634,7 +1695,6 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                 _ => Reply::err(format!("ERR unknown subcommand '{sub}'. Try MEMORY HELP.")),
             }
         }
-        "swapdb" | "move" => Reply::err("ERR DB index is out of range"),
         // (the HTTP API and stream sinks: scripts run as for a client)
         "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" if !_client => {
             let r = kv.script(a, &Opts::default());
@@ -1647,8 +1707,9 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             kv.wait_durable(seq);
             r
         }
-        "shutdown" | "debug" | "module" | "acl" | "cluster" | "readonly" | "readwrite" | "failover" | "migrate"
-        | "restore" | "dump" => Reply::err(format!("ERR '{name}' is not supported by this server")),
+        "shutdown" | "debug" | "module" | "acl" | "cluster" | "readonly" | "readwrite" | "failover" | "migrate" => {
+            Reply::err(format!("ERR '{name}' is not supported by this server"))
+        }
         _ => return None,
     })
 }

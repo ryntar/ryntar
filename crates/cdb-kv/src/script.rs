@@ -1514,6 +1514,8 @@ impl Kv {
                 _ => return out(Reply::err("NOSCRIPT No matching script. Please use EVAL.")),
             }
         };
+        let mut c = c;
+        c.db = o.db;
         let run = RefCell::new(Run {
             c,
             kv: self,
@@ -2089,7 +2091,8 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
                 let rr = &mut *r;
                 rr.c.v3 = rr.resp3;
                 rr.c.script = true;
-                let reply = apply(&mut rr.c, spec, &argv);
+                let argv = crate::dbs::map(rr.c.db, spec, argv.clone());
+                let reply = crate::dbs::unmap(spec.name, apply(&mut rr.c, spec, &argv));
                 if spec.write() && !rr.c.fx.journal.is_empty() {
                     rr.kv.script_wrote.store(true, Ordering::Relaxed);
                 }
@@ -2116,10 +2119,16 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
             // (a script does not wait: the replicas that have the writes so far)
             "wait" if argv.len() == 3 => Reply::Int(0),
             "waitaof" if argv.len() == 4 => Reply::Array(vec![Reply::Int(0), Reply::Int(0)]),
-            "select" if argv.len() == 2 => match int_arg(&argv[1]) {
-                Some(0) => Reply::Ok,
-                Some(_) => Reply::err("ERR DB index is out of range"),
-                None => Reply::err("ERR value is not an integer or out of range"),
+            // (the database of the script only: the client keeps its own)
+            "select" if argv.len() == 2 => match crate::dbs::index(&argv[1]) {
+                Ok(n) => {
+                    r.c.db = n;
+                    if n != 0 {
+                        crate::dbs::mark_used();
+                    }
+                    Reply::Ok
+                }
+                Err(e) => e,
             },
             "publish" | "ping" | "echo" | "time" | "wait" | "waitaof" | "select" => {
                 Reply::err("ERR Wrong number of args calling Redis command from script")

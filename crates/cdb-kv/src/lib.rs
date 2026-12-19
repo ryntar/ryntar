@@ -9,6 +9,7 @@ pub mod block;
 pub mod cmd;
 pub mod ctx;
 pub mod db;
+pub mod dbs;
 pub mod glob;
 pub mod log;
 pub mod num;
@@ -166,6 +167,8 @@ pub struct ClientInfo {
     pub lib_name: String,
     pub lib_ver: String,
     pub proto: u8,
+    /// `SELECT`.
+    pub db: u32,
 }
 
 pub struct Kv {
@@ -262,6 +265,8 @@ pub struct Opts {
     pub may_block: bool,
     pub loading: bool,
     pub read_only: bool,
+    /// The database (`SELECT`) of the client.
+    pub db: u32,
 }
 
 /// What running a command gave.
@@ -618,6 +623,7 @@ impl Kv {
         c.no_block = !o.may_block;
         c.client = o.client;
         c.v3 = o.v3;
+        c.db = o.db;
         let reply = apply(&mut c, spec, argv);
         let seq = if o.loading { 0 } else { self.journal(&c.fx.journal) };
         let fx = std::mem::take(&mut c.fx);
@@ -645,6 +651,7 @@ impl Kv {
         let mut c = Ctx::new(self, lk, now_ms());
         c.client = o.client;
         c.v3 = o.v3;
+        c.db = o.db;
         c.no_block = true;
         if epoch.is_some_and(|e| e != self.db.epoch.load(Ordering::Relaxed)) {
             return (None, 0);
@@ -752,15 +759,16 @@ impl Kv {
     fn post(&self, fx: Effects) {
         for (_, event, key) in fx.notes {
             let f = self.notify_flags();
+            let (db, key) = dbs::split(&key);
             if f & note::KEYSPACE != 0 {
-                let mut ch = b"__keyspace@0__:".to_vec();
-                ch.extend_from_slice(&key);
+                let mut ch = format!("__keyspace@{db}__:").into_bytes();
+                ch.extend_from_slice(key);
                 self.ps.publish(&ch, event.as_bytes());
             }
             if f & note::KEYEVENT != 0 {
-                let mut ch = b"__keyevent@0__:".to_vec();
+                let mut ch = format!("__keyevent@{db}__:").into_bytes();
                 ch.extend_from_slice(event.as_bytes());
-                self.ps.publish(&ch, &key);
+                self.ps.publish(&ch, key);
             }
         }
         // (the primary indexes hashes; a replica has the same index through it)

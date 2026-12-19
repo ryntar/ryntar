@@ -126,6 +126,8 @@ pub struct Ctx<'a> {
     pub custom_journal: bool,
     /// Called from a Lua script (SORT orders what it would leave unordered, as Redis does there).
     pub script: bool,
+    /// The database of the client (`SELECT`): the keys in `argv` are already its stored names.
+    pub db: u32,
     pub fx: Effects,
     touched: Vec<Bytes>,
 }
@@ -144,6 +146,7 @@ impl<'a> Ctx<'a> {
             retry_as: None,
             custom_journal: false,
             script: false,
+            db: 0,
             fx: Effects::default(),
             touched: Vec::new(),
         }

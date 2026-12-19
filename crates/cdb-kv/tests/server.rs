@@ -632,3 +632,52 @@ fn lua_scripts_and_functions_run_atomically_and_survive_a_restart() {
     s.stop();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn databases_move_swap_dump_and_restore_survive_a_restart() {
+    let d = tmpdir("dbs");
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SET", "k", "zero"]);
+    assert_eq!(c.cmd(&["SELECT", "3"]), V::S("OK".into()));
+    assert_eq!(c.cmd(&["GET", "k"]), V::Nil);
+    c.cmd(&["SET", "k", "three"]);
+    c.cmd(&["RPUSH", "l", "a", "b"]);
+    assert_eq!(c.cmd(&["DBSIZE"]), V::I(2));
+    match c.cmd(&["KEYS", "*"]) {
+        V::A(mut v) => {
+            v.sort_by_key(|x| format!("{x:?}"));
+            assert_eq!(V::A(v), arr(&["k", "l"]));
+        }
+        x => panic!("{x:?}"),
+    }
+    assert_eq!(c.cmd(&["MOVE", "l", "5"]), V::I(1));
+    assert_eq!(c.cmd(&["EXISTS", "l"]), V::I(0));
+    let dump = match c.cmd(&["DUMP", "k"]) {
+        V::B(x) => x,
+        x => panic!("{x:?}"),
+    };
+    assert!(matches!(c.cmd(&["RESTORE", "k2", "0", "junk-payload"]), V::E(e) if e.contains("checksum")));
+    // RESTORE with the binary payload
+    let mut o = b"*4\r\n$7\r\nRESTORE\r\n$2\r\nk3\r\n$1\r\n0\r\n".to_vec();
+    o.extend_from_slice(format!("${}\r\n", dump.len()).as_bytes());
+    o.extend_from_slice(&dump);
+    o.extend_from_slice(b"\r\n");
+    c.w.write_all(&o).unwrap();
+    assert_eq!(c.read(), V::S("OK".into()));
+    assert_eq!(c.cmd(&["GET", "k3"]), b("three"));
+    assert_eq!(c.cmd(&["SWAPDB", "0", "3"]), V::S("OK".into()));
+    assert_eq!(c.cmd(&["GET", "k"]), b("zero"));
+    c.cmd(&["SELECT", "0"]);
+    assert_eq!(c.cmd(&["GET", "k"]), b("three"));
+    s.stop();
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(c.cmd(&["GET", "k3"]), b("three"));
+    c.cmd(&["SELECT", "5"]);
+    assert_eq!(c.cmd(&["LRANGE", "l", "0", "-1"]), arr(&["a", "b"]));
+    c.cmd(&["SELECT", "3"]);
+    assert_eq!(c.cmd(&["GET", "k"]), b("zero"));
+    s.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}

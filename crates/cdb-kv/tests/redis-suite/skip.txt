@@ -27,3 +27,18 @@ Script ACL check  # acl
 Consistent eval error reporting  # maxmemory 1 with no keys: the memory of the keys, not of the process, is held to maxmemory here
 Verify Lua performs GC correctly after script loading  # one interpreter for scripts and functions: its memory is reported for both
 FUNCTION - async function flush rebuilds Lua VM without causing race condition between main and lazyfree thread  # lazyfreed_objects: no lazy free here
+MIGRATE is caching connections  # migrate is not supported
+MIGRATE cached connections are released after some time  # migrate is not supported
+MIGRATE is able to migrate a key between two instances  # migrate is not supported
+MIGRATE is able to copy a key between two instances  # migrate is not supported
+MIGRATE will not overwrite existing keys, unless REPLACE is used  # migrate is not supported
+MIGRATE propagates TTL correctly  # migrate is not supported
+MIGRATE can correctly transfer large values  # migrate is not supported
+MIGRATE can correctly transfer hashes  # migrate is not supported
+MIGRATE timeout actually works  # migrate is not supported
+MIGRATE can migrate multiple keys at once  # migrate is not supported
+MIGRATE with multiple keys must have empty key arg  # migrate is not supported
+MIGRATE with multiple keys migrate just existing ones  # migrate is not supported
+MIGRATE with multiple keys: stress command rewriting  # migrate is not supported
+MIGRATE with multiple keys: delete just ack keys  # migrate is not supported
+MIGRATE AUTH: correct and wrong password cases  # migrate is not supported
