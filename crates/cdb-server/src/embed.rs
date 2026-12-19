@@ -343,6 +343,39 @@ pub(crate) fn nap(time: Duration, end: &AtomicBool) -> bool {
 }
 
 /// `reached`: the state of the process if the start fails.
+/// How long a server waits for the data directory to be released by the process before it.
+const NODE_LOCK_WAIT: Duration = Duration::from_secs(300);
+
+/// One process per data directory, as Elasticsearch's `node.lock`: in Kubernetes a pod deleted with
+/// `--force --grace-period=0` is replaced at once while its process is still draining on the same volume, and two
+/// processes over one directory lost acknowledged writes (prod-test kill_two_nodes). The new process waits for the
+/// old one to exit.
+fn lock_data_dir(
+    storage: &dyn cdb_format::storage::Storage,
+    data: &std::path::Path,
+) -> Result<Box<dyn std::any::Any + Send + Sync>, Error> {
+    let end = Instant::now() + NODE_LOCK_WAIT;
+    let mut said = None::<Instant>;
+    loop {
+        match storage.lock_exclusive("node.lock") {
+            Ok(l) => return Ok(l),
+            Err(cdb_common::Error::Unavailable(_)) if Instant::now() < end => {
+                if said.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "data directory is locked by another process, waiting"; dir = data.display().to_string().as_str());
+                    said = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => {
+                return Err(Error::Start(format!(
+                    "data dir {}: {e} (another ryntar-server uses it)",
+                    data.display()
+                )))
+            }
+        }
+    }
+}
+
 fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, Error> {
     let memory = Memory::of(&cfg)?;
     init_auth(&mut cfg)?;
@@ -370,6 +403,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     // data persists across restarts: catalog + shard manifests (ADR-0027)
     let storage: Arc<dyn cdb_format::storage::Storage> =
         Arc::new(cdb_format::storage::LocalFs::new(&data).map_err(|e| Error::Start(format!("data dir: {e}")))?);
+    let node_lock = lock_data_dir(storage.as_ref(), &data)?;
     // server memory quotas (ADR-0030): the structure cache (columns, text indices) gets 45% of the limit,
     // the raw block cache at most 15% (it is needed mainly for _source and one-off decoding)
     index::STRUCTS.cap.store(memory.limit * 45 / 100, Ordering::Relaxed);
@@ -419,6 +453,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         grace: cfg.drain_timeout,
         clustered: cfg.cluster.is_some(),
         open: true,
+        _node_lock: node_lock,
     };
     let started = server.run(&cfg, memory.limit, tls);
     if let Err(e) = started {
@@ -448,6 +483,8 @@ pub struct Server {
     grace: Duration,
     clustered: bool,
     open: bool,
+    /// held while the server lives (dropped after `Drop::drop`, when everything is written out)
+    _node_lock: Box<dyn std::any::Any + Send + Sync>,
 }
 
 /// Stops a server from another thread, a signal handler's for example: [`Server::stop_handle`].
@@ -832,5 +869,35 @@ impl Drop for Server {
                 cdb_common::log!(Module::Core, Level::Error, "shutdown is not clean"; error = e.to_string().as_str());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod node_lock_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_server_waits_for_the_data_directory() {
+        let dir = std::env::temp_dir().join(format!("ryntar-node-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = cdb_format::storage::LocalFs::new(&dir).unwrap();
+        let first = lock_data_dir(&st, &dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = dir.clone();
+        let t = std::thread::spawn(move || {
+            let st = cdb_format::storage::LocalFs::new(&d).unwrap();
+            let l = lock_data_dir(&st, &d);
+            tx.send(()).unwrap();
+            l.map(|_| ())
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(700)).is_err(),
+            "the second lock did not wait"
+        );
+        drop(first);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the second lock after the first was released");
+        t.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
