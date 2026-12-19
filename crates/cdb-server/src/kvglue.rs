@@ -341,7 +341,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     );
     let server =
         cdb_kv::Server::serve(kv.clone()).map_err(|e| Error::Listen(format!("listen {} (kv): {e}", k.addr)))?;
-    let _ = core.kv.set(kv);
+    let _ = core.set_kv(kv);
     cdb_common::log!(Module::Core, Level::Info, "kv listening (Redis protocol)"; addr = server.addr.to_string().as_str(), maxmemory = k.maxmemory.unwrap_or(0) as u64, persist = k.persist);
     Ok(Running {
         server: Some(server),
@@ -409,7 +409,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
     if first != "_kv" && first != "_queue" {
         return None;
     }
-    let Some(kv) = core.kv.get().cloned() else {
+    let Some(kv) = core.kv() else {
         return Some(err(
             400,
             "illegal_argument_exception",

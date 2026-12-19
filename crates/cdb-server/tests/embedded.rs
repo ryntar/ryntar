@@ -567,6 +567,70 @@ fn resp(c: &mut std::net::TcpStream, args: &[&str]) -> String {
 }
 
 #[test]
+fn snapshots_with_the_global_state_keep_the_kv_keys() {
+    let _one = alone();
+    let (dir, repo) = (Dir::new("kv-snap"), Dir::new("kv-snap-repo"));
+    std::fs::create_dir_all(&repo.0).unwrap();
+    let mut cfg = Config {
+        path_repo: vec![repo.0.to_str().unwrap().into()],
+        ..config(&dir.0)
+    };
+    cfg.kv = Some(cdb_server::KvConfig {
+        addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    });
+    let server = Server::builder(cfg).start().unwrap();
+    let mut c = std::net::TcpStream::connect(server.kv_addr().unwrap()).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    resp(&mut c, &["SET", "a", "1"]);
+    resp(&mut c, &["HSET", "h", "f", "v"]);
+    resp(&mut c, &["RPUSH", "q", "x", "y"]);
+    resp(&mut c, &["XADD", "s", "1-1", "k", "v"]);
+    let def = json!({"type": "fs", "settings": {"location": repo.0.join("r")}}).to_string();
+    assert_eq!(call(&server, None, "PUT", "/_snapshot/r", &def).0, 200);
+    let (st, r) = call(&server, None, "PUT", "/_snapshot/r/with?wait_for_completion=true", "");
+    assert_eq!(st, 200, "{r}");
+    let (st, r) = call(
+        &server,
+        None,
+        "PUT",
+        "/_snapshot/r/without?wait_for_completion=true",
+        r#"{"include_global_state":false}"#,
+    );
+    assert_eq!(st, 200, "{r}");
+    resp(&mut c, &["SET", "a", "2"]);
+    resp(&mut c, &["SET", "later", "z"]);
+    resp(&mut c, &["DEL", "h"]);
+    // without the global state the keys stay as they are
+    let (st, r) = call(&server, None, "POST", "/_snapshot/r/without/_restore?wait_for_completion=true", "{}");
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(resp(&mut c, &["GET", "a"]), "$1\r\n2\r\n");
+    let (st, r) = call(
+        &server,
+        None,
+        "POST",
+        "/_snapshot/r/with/_restore?wait_for_completion=true",
+        r#"{"indices":"-*","include_global_state":true}"#,
+    );
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(resp(&mut c, &["GET", "a"]), "$1\r\n1\r\n");
+    assert_eq!(resp(&mut c, &["EXISTS", "later"]), ":0\r\n");
+    assert_eq!(resp(&mut c, &["HGET", "h", "f"]), "$1\r\nv\r\n");
+    assert_eq!(resp(&mut c, &["LLEN", "q"]), ":2\r\n");
+    assert_eq!(resp(&mut c, &["XLEN", "s"]), ":1\r\n");
+    // the blob is kept while the snapshot is, and goes with it
+    let blobs = || {
+        std::fs::read_dir(repo.0.join("r").join("blobs"))
+            .map(|d| d.filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("kv~")).count())
+            .unwrap_or(0)
+    };
+    assert_eq!(blobs(), 1);
+    assert_eq!(call(&server, None, "DELETE", "/_snapshot/r/with", "").0, 200);
+    assert_eq!(blobs(), 0);
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn the_kv_module_speaks_redis_and_feeds_the_search() {
     let _one = alone();
     let dir = Dir::new("kv");

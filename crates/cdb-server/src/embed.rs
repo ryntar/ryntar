@@ -39,11 +39,18 @@ pub(crate) struct Core {
     calls: AtomicUsize,
     /// such requests are refused: the server has shut down
     closed: AtomicBool,
-    /// the kv module, when it is on (`/_kv`, `/_queue`)
-    pub(crate) kv: std::sync::OnceLock<Arc<cdb_kv::Kv>>,
 }
 
 impl Core {
+    pub(crate) fn set_kv(&self, kv: Arc<cdb_kv::Kv>) -> Result<(), Arc<cdb_kv::Kv>> {
+        self.api.kv.set(kv)
+    }
+
+    /// The kv module, when it is on (`/_kv`, `/_queue`).
+    pub(crate) fn kv(&self) -> Option<Arc<cdb_kv::Kv>> {
+        self.api.kv.get().cloned()
+    }
+
     /// A request of the program ([`Database::request`], which has checked the role).
     pub fn execute(&self, req: &http::Request) -> http::Response {
         struct Call<'a>(&'a AtomicUsize);
@@ -451,7 +458,6 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         routes,
         calls: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
-        kv: std::sync::OnceLock::new(),
     });
     let mut server = Server {
         core,

@@ -1972,6 +1972,8 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     if global {
         doc["global"] = global_state(srv);
     }
+    // the keys of the kv module belong to the global state; taken at the same moment as the shards
+    let kv = if global { srv.kv.get().map(|k| k.dump()) } else { None };
     if !streams.is_empty() {
         let all = srv.meta("data_streams");
         let defs: Map<String, J> = streams
@@ -1985,7 +1987,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     let copies = capture(srv, &run, &list, pins.as_ref())?;
     drop(list);
     if wait {
-        let res = finish(srv, &st, &def, &run, claim, copies, doc);
+        let res = finish(srv, &st, &def, &run, claim, copies, doc, kv);
         drop(pins);
         drop(reg);
         after(srv, rname, &st, &def, res.is_ok());
@@ -2001,7 +2003,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
             run: run2.clone(),
             moved: false,
         };
-        let res = finish(srv, &st, &def, &run2, claim, copies, doc);
+        let res = finish(srv, &st, &def, &run2, claim, copies, doc, kv);
         drop(pins);
         drop(reg);
         if let Err(e) = &res {
@@ -2025,8 +2027,14 @@ fn finish(
     claim: Claim,
     copies: Vec<IndexCopy>,
     doc: J,
+    kv: Option<cdb_kv::Dump>,
 ) -> EsResult<J> {
-    let info = upload(srv, st, def, run, &claim, copies, doc)?;
+    let mut info = upload(srv, st, def, run, &claim, copies, doc)?;
+    if let Some(d) = kv {
+        if info["global"].is_object() {
+            info["global"]["kv"] = put_kv(st, &run.uuid, &d)?;
+        }
+    }
     let mut blobs = HashSet::new();
     repo::referenced(&info, &mut blobs);
     claim.finish(&info, &blobs).map_err(|e| {
@@ -2043,6 +2051,43 @@ fn finish(
         files_reused = info["stats"]["files_reused"].as_u64().unwrap_or(0),
         bytes_copied = info["stats"]["bytes_copied"].as_u64().unwrap_or(0));
     Ok(info)
+}
+
+/// A file in the temporary directory, removed when dropped.
+pub(crate) struct TempFile(pub std::path::PathBuf);
+
+impl TempFile {
+    pub(crate) fn new(what: &str) -> TempFile {
+        TempFile(std::env::temp_dir().join(format!("ryntar-{what}-{}", crate::util::new_id())))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Writes the keys of the kv module as one blob of the repository: the commands that make them again.
+fn put_kv(st: &Store, uuid: &str, d: &cdb_kv::Dump) -> EsResult<J> {
+    let fail = |e: std::io::Error| EsError::new(500, "snapshot_exception", format!("writing the kv keys failed: {e}"));
+    let tmp = TempFile::new("kv-snapshot");
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&tmp.0)
+        .map_err(fail)?;
+    let len = {
+        let mut w = std::io::BufWriter::new(&mut f);
+        let n = d.write_to(&mut w).map_err(fail)?;
+        std::io::Write::flush(&mut w).map_err(fail)?;
+        n
+    };
+    std::io::Seek::rewind(&mut f).map_err(fail)?;
+    let blob = repo::blob_name(&format!("kv~{uuid}"), "resp");
+    st.put_stream(&blob, &mut f, len)?;
+    Ok(json!({"blob": blob, "keys": d.keys(), "size_in_bytes": len}))
 }
 
 fn collect_now(srv: &Server, rname: &str, st: &Store) {
