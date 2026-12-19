@@ -32,6 +32,33 @@ once it passes 64 MB and twice the size of the last snapshot, or on `BGREWRITEAO
 loses nothing that was acknowledged in `always` mode, and at most about a second in `everysec`
 (`scripts/kv-kill.py` checks both).
 
+Streams longer than 64 MB of entries keep the older entries in segment files under `<data dir>/kv/streams`
+and only their ids in memory (28 bytes an entry), so a stream may be larger than memory; reads of old
+entries then go to disk. The files are a spill, not a record: the journal and snapshots hold every entry.
+
+Snapshots of ryntar with `include_global_state` (the default) take the keys of kv as well, at the same
+moment as the shards; a restore with `include_global_state: true` replaces the keys with those of the
+snapshot.
+
+## In a cluster
+
+Every node started with `--kv-addr` runs kv; all of them use the same port. One node is the primary: the
+cluster chooses it and keeps the choice in its state. The others are replicas: they take the primary's
+keys and then each write, and answer writes with `READONLY You can't write against a read only replica.`,
+as Redis replicas do. Clients connect to the primary; `INFO replication` and `ROLE` on any node say which
+one it is (`master_host`, `master_port`).
+
+When the primary's node is gone, the cluster makes the node with the most writes the primary within a few
+seconds, and the others follow it. With `--kv-appendfsync always` a write is acknowledged once it is on
+the primary's disk and on one replica, so a kill of the primary loses nothing acknowledged
+(`tests/cluster.rs` `the_kv_module_fails_over_without_losing_acknowledged_writes`: writers through a kill
+-9 of the primary, its return as a replica and a restart of all nodes). With `everysec` replicas follow a
+few milliseconds behind, and a failover may lose those. `WAIT numreplicas timeout` waits for replicas as in
+Redis.
+
+All keys are on the primary: kv in a cluster gives failover, not more memory or more writes than one node.
+Nodes replicate as the user `_ryntar_cluster` with the cluster secret as its password.
+
 ## Users
 
 When the server has users (`RYNTAR_USERS_FILE` and the like), kv asks for them: `AUTH user password`, or
@@ -92,8 +119,8 @@ below (`DUMP`/`RESTORE`, `SORT`, bitmaps, scripts). Units about the server itsel
 - Databases other than 0 (`SELECT 1`, `MOVE`, `SWAPDB`), `DUMP`/`RESTORE`, `SORT`, `MIGRATE`.
 - `CLIENT KILL`, `CLIENT TRACKING` (client-side caching), `CLIENT PAUSE`, `LATENCY`, `DEBUG`.
 - Bitmaps, HyperLogLog, geo commands, the JSON and search modules of Redis.
-- Replication to or from a Redis (`REPLICAOF`, `PSYNC`), Redis Cluster and Sentinel. kv refuses to start in
-  cluster mode of ryntar for now.
+- Replication to or from a Redis (`REPLICAOF`, `PSYNC`), Redis Cluster and Sentinel. Replication between
+  ryntar nodes is described under "In a cluster".
 - `INCRBYFLOAT` and `HINCRBYFLOAT` compute with 64-bit doubles: past 17 significant digits Redis (long double)
   may answer with more digits.
 - A `BYLEX` range over members of different scores: undefined in Redis, and the results differ.
@@ -142,9 +169,21 @@ Reading needs the role `read`, writing `write`, declaring indices and sinks `adm
 
 ## Speed
 
-`redis-benchmark` with 50 clients, both servers in containers with 2 CPUs and 512 MB on one machine,
-interleaved: `GET`, `SET`, `INCR`, `LPUSH`, `RPOP`, `SADD`, `HSET` run at the same rate as Redis without
-pipelining (120–245 thousand per second against 160–215 thousand for Redis in the same runs), and as fast
-or faster with 16 commands per pipeline in most runs. Commands over many keys are slower: `MSET` of 10 keys
-runs at about half the rate of Redis. The numbers vary between runs on a shared machine; compare only runs
-made side by side.
+Measured against Redis 7.4 on one machine, each server alone in a container on two CPUs, the client on two
+others, kv and Redis one after the other, twice (2026-12-19):
+
+| | kv | Redis |
+|---|---|---|
+| `memtier_benchmark`, 50 connections, `SET`:`GET` 1:10, 100 bytes | 588 thousand/s, p99 0.21 ms, p99.9 0.39 ms | 421–426 thousand/s, p99 0.20 ms, p99.9 3.1 ms |
+| `XADD`, 100 streams | 472 thousand/s | 410–419 thousand/s |
+| `XREVRANGE ... COUNT 10` | 311 thousand/s | 192 thousand/s |
+| `XREADGROUP ... COUNT 10` | 366 thousand/s | 274 thousand/s |
+| `MSET` of 10 keys (`redis-benchmark`) | 157–162 thousand/s | 291–292 thousand/s |
+| `MGET` of 10 keys | 237–241 thousand/s | 291–292 thousand/s |
+| `PUBLISH` to 10,000 subscribers, delay p50 / p99 | 26 / 61 ms | 24–25 / 59–66 ms |
+
+kv runs a thread per connection. Give it whole CPUs (a cpuset, or the static CPU manager policy of the
+kubelet) rather than a CPU quota: under a quota of two CPUs on a machine with more, the threads use the
+quota up early in each period, and kv does less than Redis (229 against 416 thousand/s, with 50 ms stalls
+at p99.9). Memory is higher than Redis's for streams (about 460 MB against 235 MB for 2.3 million entries
+of 100 bytes). The numbers vary between runs; compare only runs made side by side.
