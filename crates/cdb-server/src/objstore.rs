@@ -870,19 +870,30 @@ impl ObjectStore for GcsStore {
     fn list_sized(&self, prefix: &str) -> EsResult<Vec<(String, u64)>> {
         validate_prefix(prefix)?;
         let mut out = Vec::new();
-        let mut token: Option<String> = None;
+        const PAGE: usize = 1000;
+        enum Page {
+            Token(String),
+            /// fake-gcs-server ends a full page without a nextPageToken (the rest of the listing would be
+            /// lost): the next page starts after the last name
+            After(String),
+        }
+        let mut token: Option<Page> = None;
         loop {
             let mut url = format!(
-                "{}/storage/v1/b/{}/o?prefix={}&maxResults=1000",
+                "{}/storage/v1/b/{}/o?prefix={}&maxResults={PAGE}",
                 self.base,
                 self.bucket,
                 enc(&self.full(prefix))
             );
-            if let Some(t) = &token {
-                url.push_str(&format!("&pageToken={}", enc(t)));
+            match &token {
+                Some(Page::Token(t)) => url.push_str(&format!("&pageToken={}", enc(t))),
+                Some(Page::After(last)) => url.push_str(&format!("&startOffset={}", enc(&format!("{last}\0")))),
+                None => {}
             }
             let v: serde_json::Value = self.retry("list", || json_body(self.auth(self.agent.get(&url)).call()?))?;
-            for it in v["items"].as_array().into_iter().flatten() {
+            let items = v["items"].as_array().map_or(&[][..], |a| a.as_slice());
+            let last = items.last().and_then(|it| it["name"].as_str()).map(String::from);
+            for it in items {
                 if let Some(n) = it["name"].as_str() {
                     let n = if self.prefix.is_empty() {
                         n
@@ -897,7 +908,11 @@ impl ObjectStore for GcsStore {
                     out.push((n.to_string(), size));
                 }
             }
-            token = v["nextPageToken"].as_str().map(String::from);
+            token = match (v["nextPageToken"].as_str(), last) {
+                (Some(t), _) => Some(Page::Token(t.to_string())),
+                (None, Some(l)) if self.emulator && items.len() >= PAGE => Some(Page::After(l)),
+                _ => None,
+            };
             if token.is_none() {
                 break;
             }
