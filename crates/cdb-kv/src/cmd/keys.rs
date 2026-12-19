@@ -177,15 +177,15 @@ pub fn renamenx(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn copy(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let (src, dst) = (&a[1], &a[2]);
+    let mut to_db = None;
     let mut replace = false;
     let mut i = 3;
     while i < a.len() {
         if eq(&a[i], "replace") {
             replace = true;
         } else if eq(&a[i], "db") && i + 1 < a.len() {
-            match int(&a[i + 1]) {
-                Ok(0) => {}
-                Ok(_) => return Reply::err("ERR DB index is out of range"),
+            match crate::dbs::index(&a[i + 1]) {
+                Ok(n) => to_db = Some(n),
                 Err(e) => return e,
             }
             i += 1;
@@ -194,6 +194,14 @@ pub fn copy(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         i += 1;
     }
+    // (the keys are stored names of the client's database; DB names another one)
+    let dst = &match to_db {
+        Some(n) => {
+            crate::dbs::mark_used();
+            crate::dbs::key(n, crate::dbs::user(dst))
+        }
+        None => dst.clone(),
+    };
     if src == dst {
         return Reply::err("ERR source and destination objects are the same");
     }
@@ -247,4 +255,74 @@ pub fn object(c: &mut Ctx, a: &[Bytes]) -> Reply {
         "freq" if !lfu => Reply::err("ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust."),
         _ => Reply::Int(e.freq as i64),
     }
+}
+
+/// MOVE key db: the key goes to another database unless one is there already.
+pub fn move_(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let to = match crate::dbs::index(&a[2]) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let (from, name) = crate::dbs::split(&a[1]);
+    if from == to {
+        return Reply::err("ERR source and destination objects are the same");
+    }
+    crate::dbs::mark_used();
+    let dst = crate::dbs::key(to, name);
+    if !c.exists(&a[1]) || c.exists(&dst) {
+        return Reply::Int(0);
+    }
+    let Some(e) = c.take(&a[1]) else {
+        return Reply::Int(0);
+    };
+    c.put_entry(&dst, e);
+    c.notify(note::GENERIC, "move_from", &a[1]);
+    c.notify(note::GENERIC, "move_to", &dst);
+    Reply::Int(1)
+}
+
+/// SWAPDB a b: every key of one database goes to the other.
+pub fn swapdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let Some(x) = crate::num::parse_i64(&a[1]) else {
+        return Reply::err("ERR invalid first DB index");
+    };
+    let Some(y) = crate::num::parse_i64(&a[2]) else {
+        return Reply::err("ERR invalid second DB index");
+    };
+    let n = crate::dbs::COUNT as i64;
+    if !(0..n).contains(&x) || !(0..n).contains(&y) {
+        return Reply::err("ERR DB index is out of range");
+    }
+    let (x, y) = (x as u32, y as u32);
+    if x == y {
+        return Reply::Ok;
+    }
+    crate::dbs::mark_used();
+    let ks: Vec<Bytes> =
+        c.lk.shards()
+            .flat_map(|g| {
+                g.all()
+                    .filter(|e| {
+                        let d = crate::dbs::of(&e.key);
+                        d == x || d == y
+                    })
+                    .map(|e| e.key.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+    let mut moved = Vec::with_capacity(ks.len());
+    for k in &ks {
+        if let Some(e) = c.take(k) {
+            moved.push((k.clone(), e));
+        }
+    }
+    for (k, e) in moved {
+        let (d, name) = crate::dbs::split(&k);
+        let nk = crate::dbs::key(if d == x { y } else { x }, name);
+        c.put_entry(&nk, e);
+    }
+    c.kv.db.epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    c.fx.wake = true;
+    c.fx.flushed = true;
+    Reply::Ok
 }

@@ -2,6 +2,7 @@
 use super::{cursor, eq, scan_opts, syntax};
 use crate::ctx::Ctx;
 use crate::db::{Db, SHARDS, SHARD_BITS};
+use crate::dbs;
 use crate::glob;
 use crate::resp::Reply;
 use crate::types::Bytes;
@@ -9,12 +10,17 @@ use std::sync::atomic::Ordering;
 
 pub fn keys(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let now = c.now;
+    let db = c.db;
     let all = a[1] == b"*";
     let mut out = Vec::new();
     for g in c.lk.shards() {
         for e in g.all() {
-            if !e.expired(now) && (all || glob::matches(&a[1], &e.key)) {
-                out.push(Reply::Bulk(e.key.clone()));
+            if e.expired(now) || !dbs::is_of(db, &e.key) {
+                continue;
+            }
+            let k = dbs::user(&e.key);
+            if all || glob::matches(&a[1], k) {
+                out.push(Reply::Bulk(k.to_vec()));
             }
         }
     }
@@ -31,6 +37,7 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let now = c.now;
+    let db = c.db;
     let mut out = Vec::new();
     let mut visited = 0usize;
     let mut next = 0u64;
@@ -53,11 +60,12 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
             visited += 1;
             last_h = Some(h);
-            if e.expired(now) {
+            if e.expired(now) || !dbs::is_of(db, &e.key) {
                 continue;
             }
+            let k = dbs::user(&e.key);
             if let Some(p) = &o.pattern {
-                if !glob::matches(p, &e.key) {
+                if !glob::matches(p, k) {
                     continue;
                 }
             }
@@ -66,7 +74,7 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     continue;
                 }
             }
-            out.push(Reply::Bulk(e.key.clone()));
+            out.push(Reply::Bulk(k.to_vec()));
         }
         if i + 1 == SHARDS {
             next = 0;
@@ -76,11 +84,36 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn dbsize(c: &mut Ctx, _a: &[Bytes]) -> Reply {
+    if dbs::used() {
+        let (db, now) = (c.db, c.now);
+        return Reply::Int(
+            c.lk.shards()
+                .map(|g| g.all().filter(|e| dbs::of(&e.key) == db && !e.expired(now)).count())
+                .sum::<usize>() as i64,
+        );
+    }
     Reply::Int(c.lk.shards().map(|g| g.count).sum::<usize>() as i64)
 }
 
 pub fn randomkey(c: &mut Ctx, _a: &[Bytes]) -> Reply {
     let now = c.now;
+    if dbs::used() {
+        // (a random key of this database: one of them, picked from a list)
+        let db = c.db;
+        let ks: Vec<Bytes> =
+            c.lk.shards()
+                .flat_map(|g| {
+                    g.all()
+                        .filter(|e| dbs::of(&e.key) == db && !e.expired(now))
+                        .map(|e| dbs::user(&e.key).to_vec())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        if ks.is_empty() {
+            return Reply::Nil;
+        }
+        return Reply::Bulk(ks[(crate::rand_u64() % ks.len() as u64) as usize].clone());
+    }
     let total: usize = c.lk.shards().map(|g| g.count).sum();
     if total == 0 {
         return Reply::Nil;
@@ -108,6 +141,35 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
         2 if eq(&a[1], "async") || eq(&a[1], "sync") => {}
         _ => return syntax(),
     }
+    if dbs::used() && eq(&a[0], "flushdb") {
+        // one database: its keys go one by one, journaled as DEL
+        let db = c.db;
+        let ks: Vec<Bytes> =
+            c.lk.shards()
+                .flat_map(|g| {
+                    g.all()
+                        .filter(|e| dbs::of(&e.key) == db)
+                        .map(|e| e.key.clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        for ch in ks.chunks(256) {
+            for k in ch {
+                c.del(k);
+            }
+            let mut rec = vec![b"DEL".to_vec()];
+            rec.extend(ch.iter().cloned());
+            c.journal(rec);
+        }
+        c.custom_journal = true;
+        c.kv.db.epoch.fetch_add(1, Ordering::Relaxed);
+        c.fx.wake = true;
+        c.fx.flushed = true;
+        crate::cmd::search::drop_all(c);
+        return Reply::Ok;
+    }
+    c.fx.flushed = true;
+    crate::cmd::search::drop_all(c);
     let mut gone = Vec::new();
     let indexed = c.kv.has_indices();
     for g in c.lk.shards() {

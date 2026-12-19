@@ -103,6 +103,12 @@ pub struct Effects {
     pub hashes: Vec<HashChange>,
     /// Keys a blocked client may now find something in.
     pub wake: bool,
+    /// Keys written or gone, for clients that track them (only while some client tracks).
+    pub modified: Vec<Bytes>,
+    /// Every key went (`FLUSHALL`, `FLUSHDB`, `SWAPDB`).
+    pub flushed: bool,
+    /// The client that ran the command.
+    pub by: u64,
 }
 
 pub struct Ctx<'a> {
@@ -124,6 +130,10 @@ pub struct Ctx<'a> {
     pub retry_as: Option<Vec<Bytes>>,
     /// The command wrote its own journal records: the command itself is not journaled.
     pub custom_journal: bool,
+    /// Called from a Lua script (SORT orders what it would leave unordered, as Redis does there).
+    pub script: bool,
+    /// The database of the client (`SELECT`): the keys in `argv` are already its stored names.
+    pub db: u32,
     pub fx: Effects,
     touched: Vec<Bytes>,
 }
@@ -141,6 +151,8 @@ impl<'a> Ctx<'a> {
             v3: false,
             retry_as: None,
             custom_journal: false,
+            script: false,
+            db: 0,
             fx: Effects::default(),
             touched: Vec::new(),
         }
@@ -169,7 +181,18 @@ impl<'a> Ctx<'a> {
     /// Effects of a key removed by its expiry.
     pub fn expired(&mut self, key: &[u8]) {
         self.kv.stats.expired.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.kv.ctl.tracks() {
+            self.fx.modified.push(key.to_vec());
+        }
         self.fx.journal.push(vec![b"DEL".to_vec(), key.to_vec()]);
+        if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) {
+            // (search indexes drop it at their next query)
+            self.kv
+                .ft
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .touched(&[key.to_vec()]);
+        }
         self.notify(note::EXPIRED, "expired", key);
         self.hash_gone(key);
     }
@@ -334,9 +357,21 @@ impl<'a> Ctx<'a> {
         true
     }
 
+    /// Keys this command (or transaction, or script) changed so far.
+    pub fn pending(&self) -> &[Bytes] {
+        &self.touched
+    }
+
     /// Applies what the touched keys need: versions, memory, removal of empty aggregates, index updates.
     pub fn finish(&mut self) {
         let touched = std::mem::take(&mut self.touched);
+        self.fx.by = self.client;
+        if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) && !touched.is_empty() {
+            self.kv.ft.lock().unwrap_or_else(|p| p.into_inner()).touched(&touched);
+        }
+        if self.kv.ctl.tracks() {
+            self.fx.modified.extend(touched.iter().cloned());
+        }
         for key in touched {
             let h = self.kv.db.hash(&key);
             let ver = self.kv.db.next_ver();

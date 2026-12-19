@@ -559,3 +559,359 @@ fn a_replica_follows_its_primary_and_takes_over() {
     let _ = std::fs::remove_dir_all(&dp);
     let _ = std::fs::remove_dir_all(&dr);
 }
+
+#[test]
+fn lua_scripts_and_functions_run_atomically_and_survive_a_restart() {
+    let d = tmpdir("lua");
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    let inc = "local v = redis.call('INCRBY', KEYS[1], ARGV[1]) redis.call('RPUSH', KEYS[2], v) return v";
+    assert_eq!(c.cmd(&["EVAL", inc, "2", "n", "log", "5"]), V::I(5));
+    let sha = match c.cmd(&["SCRIPT", "LOAD", inc]) {
+        V::B(x) => String::from_utf8(x).unwrap(),
+        v => panic!("{v:?}"),
+    };
+    assert_eq!(c.cmd(&["EVALSHA", &sha, "2", "n", "log", "2"]), V::I(7));
+    assert_eq!(c.cmd(&["LRANGE", "log", "0", "-1"]), arr(&["5", "7"]));
+    // errors of commands, pcall, the sandbox, read-only scripts
+    assert!(
+        matches!(c.cmd(&["EVAL", "return redis.call('LPUSH', KEYS[1])", "1", "x"]), V::E(e) if e.contains("Wrong number of args"))
+    );
+    assert_eq!(
+        c.cmd(&[
+            "EVAL",
+            "local r = redis.pcall('INCR', KEYS[1]) return r['err']",
+            "1",
+            "log"
+        ]),
+        b("WRONGTYPE Operation against a key holding the wrong kind of value")
+    );
+    assert!(matches!(c.cmd(&["EVAL", "x = 1", "0"]), V::E(e) if e.contains("readonly table")));
+    assert!(
+        matches!(c.cmd(&["EVAL_RO", "return redis.call('SET', 'a', 1)", "0"]), V::E(e) if e.contains("read-only scripts"))
+    );
+    assert_eq!(
+        c.cmd(&[
+            "EVAL",
+            "return cjson.encode(cjson.decode(ARGV[1]))",
+            "0",
+            "[1,2,{\"a\":\"b\"}]"
+        ]),
+        b("[1,2,{\"a\":\"b\"}]")
+    );
+    assert_eq!(
+        c.cmd(&["EVAL", "return cmsgpack.unpack(cmsgpack.pack({1,2,3}))[3]", "0"]),
+        V::I(3)
+    );
+    assert_eq!(c.cmd(&["EVAL", "return bit.band(0xff, 0x0f)", "0"]), V::I(15));
+    let lib = "#!lua name=counters\nredis.register_function('bump', function(keys, args) return redis.call('INCR', keys[1]) end)\nredis.register_function{function_name='peek', callback=function(keys) return redis.call('GET', keys[1]) end, flags={'no-writes'}}";
+    assert_eq!(c.cmd(&["FUNCTION", "LOAD", lib]), b("counters"));
+    assert_eq!(c.cmd(&["FCALL", "bump", "1", "f"]), V::I(1));
+    assert_eq!(c.cmd(&["FCALL_RO", "PEEK", "1", "f"]), b("1"));
+    assert!(matches!(c.cmd(&["FCALL_RO", "bump", "1", "f"]), V::E(e) if e.contains("write flag")));
+    // SORT, also from a script
+    c.cmd(&["RPUSH", "nums", "3", "1", "2"]);
+    c.cmd(&["SET", "w_1", "30"]);
+    c.cmd(&["SET", "w_2", "10"]);
+    c.cmd(&["SET", "w_3", "20"]);
+    assert_eq!(
+        c.cmd(&["SORT", "nums", "BY", "w_*", "GET", "#", "GET", "w_*"]),
+        arr(&["2", "10", "3", "20", "1", "30"])
+    );
+    assert_eq!(
+        c.cmd(&["EVAL", "return redis.call('SORT', KEYS[1], 'DESC')", "1", "nums"]),
+        arr(&["3", "2", "1"])
+    );
+    s.stop();
+    // the library is in the journal; the scripts' writes are there as their effects
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(c.cmd(&["GET", "n"]), b("7"));
+    assert_eq!(c.cmd(&["FCALL", "bump", "1", "f"]), V::I(2));
+    assert!(matches!(c.cmd(&["EVALSHA", &sha, "0"]), V::E(e) if e.starts_with("NOSCRIPT")));
+    s.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn databases_move_swap_dump_and_restore_survive_a_restart() {
+    let d = tmpdir("dbs");
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SET", "k", "zero"]);
+    assert_eq!(c.cmd(&["SELECT", "3"]), V::S("OK".into()));
+    assert_eq!(c.cmd(&["GET", "k"]), V::Nil);
+    c.cmd(&["SET", "k", "three"]);
+    c.cmd(&["RPUSH", "l", "a", "b"]);
+    assert_eq!(c.cmd(&["DBSIZE"]), V::I(2));
+    match c.cmd(&["KEYS", "*"]) {
+        V::A(mut v) => {
+            v.sort_by_key(|x| format!("{x:?}"));
+            assert_eq!(V::A(v), arr(&["k", "l"]));
+        }
+        x => panic!("{x:?}"),
+    }
+    assert_eq!(c.cmd(&["MOVE", "l", "5"]), V::I(1));
+    assert_eq!(c.cmd(&["EXISTS", "l"]), V::I(0));
+    let dump = match c.cmd(&["DUMP", "k"]) {
+        V::B(x) => x,
+        x => panic!("{x:?}"),
+    };
+    assert!(matches!(c.cmd(&["RESTORE", "k2", "0", "junk-payload"]), V::E(e) if e.contains("checksum")));
+    // RESTORE with the binary payload
+    let mut o = b"*4\r\n$7\r\nRESTORE\r\n$2\r\nk3\r\n$1\r\n0\r\n".to_vec();
+    o.extend_from_slice(format!("${}\r\n", dump.len()).as_bytes());
+    o.extend_from_slice(&dump);
+    o.extend_from_slice(b"\r\n");
+    c.w.write_all(&o).unwrap();
+    assert_eq!(c.read(), V::S("OK".into()));
+    assert_eq!(c.cmd(&["GET", "k3"]), b("three"));
+    assert_eq!(c.cmd(&["SWAPDB", "0", "3"]), V::S("OK".into()));
+    assert_eq!(c.cmd(&["GET", "k"]), b("zero"));
+    c.cmd(&["SELECT", "0"]);
+    assert_eq!(c.cmd(&["GET", "k"]), b("three"));
+    s.stop();
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(c.cmd(&["GET", "k3"]), b("three"));
+    c.cmd(&["SELECT", "5"]);
+    assert_eq!(c.cmd(&["LRANGE", "l", "0", "-1"]), arr(&["a", "b"]));
+    c.cmd(&["SELECT", "3"]);
+    assert_eq!(c.cmd(&["GET", "k"]), b("zero"));
+    s.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn json_documents_and_search_indexes_survive_a_restart() {
+    let d = tmpdir("ftjson");
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(
+        c.cmd(&["JSON.SET", "doc:1", "$", r#"{"name":"Alice","tags":["x"],"n":1}"#]),
+        V::S("OK".into())
+    );
+    assert_eq!(c.cmd(&["JSON.NUMINCRBY", "doc:1", "$.n", "2"]), b("[3]"));
+    assert_eq!(
+        c.cmd(&["JSON.ARRAPPEND", "doc:1", "$.tags", r#""y""#]),
+        V::A(vec![V::I(2)])
+    );
+    assert_eq!(
+        c.cmd(&[
+            "FT.CREATE",
+            "people",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "p:",
+            "SCHEMA",
+            "name",
+            "TEXT",
+            "age",
+            "NUMERIC"
+        ]),
+        V::S("OK".into())
+    );
+    c.cmd(&["HSET", "p:1", "name", "running dogs", "age", "30"]);
+    c.cmd(&["HSET", "p:2", "name", "a cat", "age", "5"]);
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "people", "run", "NOCONTENT"]),
+        V::A(vec![V::I(1), b("p:1")])
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "people", "@age:[0 10]", "NOCONTENT"]),
+        V::A(vec![V::I(1), b("p:2")])
+    );
+    s.stop();
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(
+        c.cmd(&["JSON.GET", "doc:1"]),
+        b(r#"{"name":"Alice","tags":["x","y"],"n":3}"#)
+    );
+    assert_eq!(c.cmd(&["TYPE", "doc:1"]), V::S("ReJSON-RL".into()));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "people", "dog", "NOCONTENT"]),
+        V::A(vec![V::I(1), b("p:1")])
+    );
+    c.cmd(&["FLUSHALL"]);
+    assert!(matches!(c.cmd(&["FT.SEARCH", "people", "*"]), V::E(e) if e.contains("no such index")));
+    s.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn search_follows_writes_deletes_expiry_and_transactions() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let ids = |c: &mut Cli, q: &str| c.cmd(&["FT.SEARCH", "i", q, "NOCONTENT", "SORTBY", "n"]);
+    c.cmd(&[
+        "FT.CREATE",
+        "i",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "d:",
+        "SCHEMA",
+        "t",
+        "TEXT",
+        "g",
+        "TAG",
+        "n",
+        "NUMERIC",
+        "SORTABLE",
+    ]);
+    for i in 0..50 {
+        c.cmd(&[
+            "HSET",
+            &format!("d:{i}"),
+            "t",
+            if i % 2 == 0 { "red apple" } else { "green pear" },
+            "g",
+            &format!("g{}", i % 5),
+            "n",
+            &i.to_string(),
+        ]);
+    }
+    let count = |c: &mut Cli, q: &str| match c.cmd(&["FT.SEARCH", "i", q, "LIMIT", "0", "0"]) {
+        V::A(v) => v[0].clone(),
+        x => panic!("{x:?}"),
+    };
+    assert_eq!(count(&mut c, "apple"), V::I(25));
+    assert_eq!(count(&mut c, "@g:{g1}"), V::I(10));
+    assert_eq!(count(&mut c, "@n:[10 19]"), V::I(10));
+    assert_eq!(count(&mut c, "@n:[-0 0]"), V::I(1));
+    // (a write, a delete, an expiry are seen by the next query)
+    c.cmd(&["HSET", "d:1", "t", "apple"]);
+    c.cmd(&["DEL", "d:2"]);
+    c.cmd(&["PEXPIRE", "d:4", "1"]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(count(&mut c, "apple"), V::I(24));
+    assert_eq!(
+        ids(&mut c, "@n:[0 4]"),
+        V::A(vec![V::I(3), b("d:0"), b("d:1"), b("d:3")])
+    );
+    // (inside MULTI the search sees the transaction's own write)
+    c.cmd(&["MULTI"]);
+    c.cmd(&["HSET", "d:100", "t", "apple", "n", "100"]);
+    c.cmd(&["FT.SEARCH", "i", "@n:[100 100]", "NOCONTENT"]);
+    assert_eq!(c.cmd(&["EXEC"]), V::A(vec![V::I(2), V::A(vec![V::I(1), b("d:100")])]));
+    // (a key that stops being a document leaves; a new prefix-less key is not one)
+    c.cmd(&["HSET", "d:3", "n", "not-a-number"]);
+    c.cmd(&["HSET", "x:1", "t", "apple"]);
+    assert_eq!(count(&mut c, "green"), V::I(23));
+    s.stop();
+}
+
+#[test]
+fn shards_move_clients_and_a_proxy_routes_them() {
+    use cdb_kv::cluster::{Node, Shard, View};
+    let (sa, sb, p) = (start(None), start(None), start(None));
+    let node = |id: &str, s: &Server| Node {
+        id: id.into(),
+        host: "127.0.0.1".into(),
+        port: s.addr.port(),
+        offset: 0,
+    };
+    let view = |me: &str| View {
+        shards: vec![
+            Shard {
+                slots: vec![(0, 8191)],
+                primary: Some(node("a", &sa)),
+                replicas: vec![],
+            },
+            Shard {
+                slots: vec![(8192, 16383)],
+                primary: Some(node("b", &sb)),
+                replicas: vec![],
+            },
+        ],
+        me: me.into(),
+        epoch: 1,
+        extra: vec![node("p", &p)],
+    };
+    sa.kv.set_cluster(Some(view("a")));
+    sb.kv.set_cluster(Some(view("b")));
+    p.kv.proxy.store(true, std::sync::atomic::Ordering::Relaxed);
+    p.kv.set_cluster(Some(view("p")));
+    // ("foo" is in slot 12182: shard b)
+    let mut ca = Cli::new(sa.addr);
+    assert_eq!(
+        ca.cmd(&["SET", "foo", "1"]),
+        V::E(format!("MOVED 12182 127.0.0.1:{}", sb.addr.port()))
+    );
+    assert!(matches!(ca.cmd(&["MSET", "foo", "1", "bar", "2"]), V::E(e) if e.starts_with("CROSSSLOT")));
+    let mut cp = Cli::new(p.addr);
+    assert_eq!(cp.cmd(&["SET", "foo", "1"]), V::S("OK".into()));
+    assert_eq!(Cli::new(sb.addr).cmd(&["GET", "foo"]), b("1"));
+    // (one command with keys of both shards, split by the proxy)
+    assert_eq!(cp.cmd(&["MSET", "a1", "x", "b1", "y", "c1", "z"]), V::S("OK".into()));
+    assert_eq!(
+        cp.cmd(&["MGET", "c1", "nokey", "a1", "b1"]),
+        V::A(vec![b("z"), V::Nil, b("x"), b("y")])
+    );
+    assert_eq!(cp.cmd(&["DBSIZE"]), V::I(4));
+    assert_eq!(cp.cmd(&["DEL", "a1", "b1", "c1", "nokey"]), V::I(3));
+    // a transaction on the slot of its keys
+    assert_eq!(cp.cmd(&["MULTI"]), V::S("OK".into()));
+    assert_eq!(cp.cmd(&["SET", "{u}x", "1"]), V::S("QUEUED".into()));
+    assert_eq!(cp.cmd(&["INCR", "{u}x"]), V::S("QUEUED".into()));
+    assert_eq!(cp.cmd(&["EXEC"]), V::A(vec![V::S("OK".into()), V::I(2)]));
+    // a blocked pop waits on the shard and is served by a push through the proxy
+    let addr = p.addr;
+    let t = std::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(cp.cmd(&["RPUSH", "q", "job"]), V::I(1));
+    assert_eq!(t.join().unwrap(), arr(&["q", "job"]));
+    // a message published on a shard reaches a subscriber of the proxy
+    let mut sub = Cli::new(p.addr);
+    sub.cmd(&["SUBSCRIBE", "news"]);
+    std::thread::sleep(Duration::from_millis(100));
+    Cli::new(sa.addr).cmd(&["PUBLISH", "news", "hi"]);
+    assert_eq!(sub.read(), arr(&["message", "news", "hi"]));
+    assert_eq!(cp.cmd(&["FLUSHALL"]), V::S("OK".into()));
+    assert_eq!(cp.cmd(&["DBSIZE"]), V::I(0));
+}
+
+#[test]
+fn every_node_answers_as_a_sentinel() {
+    use cdb_kv::sentinel::{Addr, View};
+    let s = start(None);
+    let ad = |id: &str, port: u16| Addr {
+        id: id.into(),
+        host: "127.0.0.1".into(),
+        port,
+    };
+    s.kv.set_sentinel(Some(View {
+        name: "ryntar".into(),
+        primary: Some(ad("a", 7001)),
+        replicas: vec![ad("b", 7002)],
+        sentinels: vec![ad("a", 7001), ad("b", 7002)],
+        me: "a".into(),
+        epoch: 1,
+    }));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(
+        c.cmd(&["SENTINEL", "get-master-addr-by-name", "ryntar"]),
+        arr(&["127.0.0.1", "7001"])
+    );
+    assert_eq!(c.cmd(&["SENTINEL", "get-master-addr-by-name", "other"]), V::Nil);
+    assert!(matches!(c.cmd(&["SENTINEL", "replicas", "ryntar"]), V::A(r) if r.len() == 1));
+    let mut sub = Cli::new(s.addr);
+    sub.cmd(&["SUBSCRIBE", "+switch-master"]);
+    std::thread::sleep(Duration::from_millis(100));
+    s.kv.set_sentinel(Some(View {
+        name: "ryntar".into(),
+        primary: Some(ad("b", 7002)),
+        replicas: vec![ad("a", 7001)],
+        sentinels: vec![ad("a", 7001), ad("b", 7002)],
+        me: "a".into(),
+        epoch: 2,
+    }));
+    assert_eq!(
+        sub.read(),
+        arr(&["message", "+switch-master", "ryntar 127.0.0.1 7001 127.0.0.1 7002"])
+    );
+}

@@ -82,26 +82,30 @@ impl Shard {
         if e.exp != 0 {
             self.volatile += 1;
         }
-        let old = match self.map.remove(&h) {
-            None => {
-                self.map.insert(h, Bucket::One(e));
+        // (one walk of the tree: an overwrite replaces the entry in its bucket)
+        let old = match self.map.entry(h) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(Bucket::One(e));
                 None
             }
-            Some(Bucket::One(o)) => {
-                if o.key == e.key {
-                    self.map.insert(h, Bucket::One(e));
-                    Some(o)
-                } else {
-                    self.map.insert(h, Bucket::Many(vec![o, e]));
+            std::collections::btree_map::Entry::Occupied(mut o) => match o.get_mut() {
+                Bucket::One(x) if x.key == e.key => Some(std::mem::replace(x, e)),
+                Bucket::One(_) => {
+                    let Bucket::One(x) = o.insert(Bucket::Many(Vec::new())) else {
+                        unreachable!()
+                    };
+                    if let Bucket::Many(v) = o.get_mut() {
+                        v.push(x);
+                        v.push(e);
+                    }
                     None
                 }
-            }
-            Some(Bucket::Many(mut v)) => {
-                let old = v.iter().position(|x| x.key == e.key).map(|i| v.swap_remove(i));
-                v.push(e);
-                self.map.insert(h, Bucket::Many(v));
-                old
-            }
+                Bucket::Many(v) => {
+                    let old = v.iter().position(|x| x.key == e.key).map(|i| v.swap_remove(i));
+                    v.push(e);
+                    old
+                }
+            },
         };
         if let Some(o) = &old {
             self.forget(o);

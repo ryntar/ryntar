@@ -6,11 +6,18 @@ use crate::types::Bytes;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+pub mod bits;
+pub mod dump;
+pub mod geo;
 pub mod global;
 pub mod hash;
+pub mod hll;
+pub mod json;
 pub mod keys;
 pub mod list;
+pub mod search;
 pub mod set;
+pub mod sort;
 pub mod stream;
 pub mod string;
 pub mod zmulti;
@@ -117,7 +124,8 @@ const R: u32 = READONLY;
 
 fn table() -> Vec<Spec> {
     use self::{
-        global as g, hash as h, keys as k, list as l, set as s, stream as x, string as st, zmulti as zm, zset as z,
+        bits as b, geo as ge, global as g, hash as h, hll as hl, json as j, keys as k, list as l, search as ft,
+        set as s, sort as so, stream as x, string as st, zmulti as zm, zset as z,
     };
     vec![
         // strings
@@ -161,7 +169,12 @@ fn table() -> Vec<Spec> {
         spec!("persist", 2, W, 1, 1, 1, k::persist),
         spec!("rename", 3, W, 1, 2, 1, k::rename),
         spec!("renamenx", 3, W, 1, 2, 1, k::renamenx),
-        spec!("copy", -3, WD, 1, 2, 1, k::copy),
+        // (COPY ... DB and MOVE reach a key of another database: every shard is held)
+        spec!("copy", -3, WD | ALL, 1, 2, 1, k::copy),
+        spec!("move", 3, W | ALL, 1, 1, 1, k::move_),
+        spec!("dump", 2, R, 1, 1, 1, dump::dump),
+        spec!("restore", -4, WD, 1, 1, 1, dump::restore),
+        spec!("swapdb", 3, W | ALL, 0, 0, 1, k::swapdb),
         // hashes
         spec!("hset", -4, WD, 1, 1, 1, h::hset),
         spec!("hmset", -4, WD, 1, 1, 1, h::hmset),
@@ -274,11 +287,72 @@ fn table() -> Vec<Spec> {
         spec!("xsetid", -3, W, 1, 1, 1, x::xsetid),
         // the whole keyspace
         spec!("keys", 2, R | ALL, 0, 0, 1, g::keys),
+        // bits and HyperLogLog (strings)
+        spec!("setbit", 4, WD, 1, 1, 1, b::setbit),
+        spec!("getbit", 3, R, 1, 1, 1, b::getbit),
+        spec!("bitcount", -2, R, 1, 1, 1, b::bitcount),
+        spec!("bitpos", -3, R, 1, 1, 1, b::bitpos),
+        spec!("bitop", -4, WD, 2, -1, 1, b::bitop),
+        spec!("bitfield", -2, WD, 1, 1, 1, b::bitfield),
+        spec!("bitfield_ro", -2, R, 1, 1, 1, b::bitfield_ro),
+        spec!("pfadd", -2, WD, 1, 1, 1, hl::pfadd),
+        spec!("pfcount", -2, R, 1, -1, 1, hl::pfcount),
+        spec!("pfmerge", -2, WD, 1, -1, 1, hl::pfmerge),
+        spec!("pfdebug", 3, W, 2, 2, 1, hl::pfdebug),
+        spec!("pfselftest", 1, R, 0, 0, 1, hl::pfselftest),
+        // geo (sorted sets); GEORADIUS may STORE into any key: every shard is held
+        spec!("geoadd", -5, WD, 1, 1, 1, ge::geoadd),
+        spec!("geohash", -2, R, 1, 1, 1, ge::geohash),
+        spec!("geopos", -2, R, 1, 1, 1, ge::geopos),
+        spec!("geodist", -4, R, 1, 1, 1, ge::geodist),
+        spec!("georadius", -6, WD | ALL, 1, 1, 1, ge::georadius),
+        spec!("georadius_ro", -6, R, 1, 1, 1, ge::georadius_ro),
+        spec!("georadiusbymember", -5, WD | ALL, 1, 1, 1, ge::georadiusbymember),
+        spec!("georadiusbymember_ro", -5, R, 1, 1, 1, ge::georadiusbymember_ro),
+        spec!("geosearch", -7, R, 1, 1, 1, ge::geosearch),
+        spec!("geosearchstore", -8, WD, 1, 2, 1, ge::geosearchstore),
+        // (BY and GET read any key: every shard is held)
+        spec!("sort", -2, WD | ALL, 1, 1, 1, so::sort),
+        spec!("sort_ro", -2, R | ALL, 1, 1, 1, so::sort_ro),
         spec!("scan", -2, R | ALL, 0, 0, 1, g::scan),
         spec!("dbsize", 1, R | ALL, 0, 0, 1, g::dbsize),
         spec!("randomkey", 1, R | ALL, 0, 0, 1, g::randomkey),
         spec!("flushdb", -1, W | ALL, 0, 0, 1, g::flushdb),
         spec!("flushall", -1, W | ALL, 0, 0, 1, g::flushdb),
+        // JSON documents (the RedisJSON module)
+        spec!("json.set", -4, WD, 1, 1, 1, j::set),
+        spec!("json.mset", -4, WD, 1, -1, 3, j::mset),
+        spec!("json.get", -2, R, 1, 1, 1, j::get),
+        spec!("json.mget", -3, R, 1, -2, 1, j::mget),
+        spec!("json.del", -2, W, 1, 1, 1, j::del),
+        spec!("json.forget", -2, W, 1, 1, 1, j::del),
+        spec!("json.type", -2, R, 1, 1, 1, j::type_),
+        spec!("json.numincrby", 4, W, 1, 1, 1, j::numincrby),
+        spec!("json.nummultby", 4, W, 1, 1, 1, j::nummultby),
+        spec!("json.strappend", -3, WD, 1, 1, 1, j::strappend),
+        spec!("json.strlen", -2, R, 1, 1, 1, j::strlen),
+        spec!("json.arrappend", -4, WD, 1, 1, 1, j::arrappend),
+        spec!("json.arrindex", -4, R, 1, 1, 1, j::arrindex),
+        spec!("json.arrinsert", -5, WD, 1, 1, 1, j::arrinsert),
+        spec!("json.arrlen", -2, R, 1, 1, 1, j::arrlen),
+        spec!("json.arrpop", -2, W, 1, 1, 1, j::arrpop),
+        spec!("json.arrtrim", 5, W, 1, 1, 1, j::arrtrim),
+        spec!("json.objkeys", -2, R, 1, 1, 1, j::objkeys),
+        spec!("json.objlen", -2, R, 1, 1, 1, j::objlen),
+        spec!("json.toggle", 3, W, 1, 1, 1, j::toggle),
+        spec!("json.clear", -2, W, 1, 1, 1, j::clear),
+        spec!("json.merge", 4, WD, 1, 1, 1, j::merge),
+        spec!("json.resp", -2, R, 1, 1, 1, j::resp_),
+        spec!("json.debug", -2, R, 2, 2, 1, j::debug),
+        // search (the RediSearch module): queries read every shard
+        spec!("ft.create", -5, W | ALL, 0, 0, 1, ft::create),
+        spec!("ft.search", -3, R | ALL, 0, 0, 1, ft::search),
+        spec!("ft.aggregate", -3, R | ALL, 0, 0, 1, ft::aggregate),
+        spec!("ft.info", 2, R | ALL, 0, 0, 1, ft::info),
+        spec!("ft.dropindex", -2, W | ALL, 0, 0, 1, ft::dropindex),
+        spec!("ft._list", 1, R | ALL, 0, 0, 1, ft::list),
+        spec!("ft.alter", -5, W | ALL, 0, 0, 1, ft::alter),
+        spec!("ft.tagvals", 3, R | ALL, 0, 0, 1, ft::tagvals),
         // records only the journal and snapshots write
         spec!("ryntar.xpel", 7, W | INTERNAL, 1, 1, 1, x::xpel),
         spec!("ryntar.xnew", 2, W | INTERNAL, 1, 1, 1, x::xnew),
@@ -289,8 +363,16 @@ static TABLE: OnceLock<HashMap<&'static str, Spec>> = OnceLock::new();
 
 pub fn lookup(name: &[u8]) -> Option<&'static Spec> {
     let t = TABLE.get_or_init(|| table().into_iter().map(|s| (s.name, s)).collect());
-    let n = String::from_utf8_lossy(name).to_ascii_lowercase();
-    t.get(n.as_str())
+    // (lower case on the stack: no allocation for each command)
+    let mut buf = [0u8; 32];
+    if name.len() > buf.len() {
+        return None;
+    }
+    for (d, s) in buf.iter_mut().zip(name) {
+        *d = s.to_ascii_lowercase();
+    }
+    let n = std::str::from_utf8(&buf[..name.len()]).ok()?;
+    t.get(n)
 }
 
 pub fn all() -> Vec<&'static Spec> {

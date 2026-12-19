@@ -5873,7 +5873,7 @@ mod shard_claim_tests {
                 let runs: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
                 let run = |i: usize| {
                     // some shards take a while, so that helpers find work
-                    if i % 3 == 0 {
+                    if i.is_multiple_of(3) {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                     runs[i].fetch_add(1, Ordering::Relaxed);

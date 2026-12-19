@@ -4,7 +4,6 @@
 //! every entry, and the files are removed when the store opens.
 use crate::stream::{Fields, Sid};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::ops::{Bound, RangeBounds};
@@ -99,17 +98,7 @@ struct Seg {
 
 impl Seg {
     fn bounds(&self, lo: Bound<&Sid>, hi: Bound<&Sid>) -> std::ops::Range<usize> {
-        let a = match lo {
-            Bound::Included(x) => self.ids.partition_point(|i| i < x),
-            Bound::Excluded(x) => self.ids.partition_point(|i| i <= x),
-            Bound::Unbounded => 0,
-        };
-        let b = match hi {
-            Bound::Included(x) => self.ids.partition_point(|i| i <= x),
-            Bound::Excluded(x) => self.ids.partition_point(|i| i < x),
-            Bound::Unbounded => self.ids.len(),
-        };
-        a..b.max(a)
+        bounds(&self.ids, lo, hi)
     }
 
     fn fields(&self, k: usize) -> Fields {
@@ -117,13 +106,251 @@ impl Seg {
     }
 }
 
+/// A vector of plain values in memory of the system allocator, whatever the global one is. Blocks of streams
+/// live long and are made by many connection threads: with a per-thread allocator (mimalloc) they leave
+/// pages of every thread partly used, and memory came to 1.7 times what the system allocator takes.
+struct SysVec<T: Copy> {
+    ptr: std::ptr::NonNull<T>,
+    len: usize,
+    cap: usize,
+}
+
+// (owns its values, which are Copy and Send)
+unsafe impl<T: Copy + Send> Send for SysVec<T> {}
+unsafe impl<T: Copy + Sync> Sync for SysVec<T> {}
+
+impl<T: Copy> SysVec<T> {
+    fn new() -> Self {
+        SysVec {
+            ptr: std::ptr::NonNull::dangling(),
+            len: 0,
+            cap: 0,
+        }
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn capacity(&self) -> usize {
+        self.cap
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    fn layout(cap: usize) -> std::alloc::Layout {
+        std::alloc::Layout::array::<T>(cap).expect("a block of a stream past the address space")
+    }
+    /// Makes the capacity exactly `cap` (at least the length).
+    fn set_cap(&mut self, cap: usize) {
+        use std::alloc::{GlobalAlloc, System};
+        let cap = cap.max(self.len);
+        if cap == self.cap || std::mem::size_of::<T>() == 0 {
+            return;
+        }
+        // SAFETY: ptr was allocated by System with the layout of `self.cap` (when cap > 0); the new size is
+        // non-zero; the first `len` values are kept by realloc.
+        let p = unsafe {
+            if cap == 0 {
+                System.dealloc(self.ptr.as_ptr().cast(), Self::layout(self.cap));
+                self.ptr = std::ptr::NonNull::dangling();
+                self.cap = 0;
+                return;
+            } else if self.cap == 0 {
+                System.alloc(Self::layout(cap))
+            } else {
+                System.realloc(
+                    self.ptr.as_ptr().cast(),
+                    Self::layout(self.cap),
+                    Self::layout(cap).size(),
+                )
+            }
+        };
+        match std::ptr::NonNull::new(p.cast::<T>()) {
+            Some(p) => self.ptr = p,
+            None => std::alloc::handle_alloc_error(Self::layout(cap)),
+        }
+        self.cap = cap;
+    }
+    fn reserve_exact(&mut self, more: usize) {
+        if self.len + more > self.cap {
+            self.set_cap(self.len + more);
+        }
+    }
+    fn shrink_to_fit(&mut self) {
+        self.set_cap(self.len);
+    }
+    fn push(&mut self, v: T) {
+        if self.len == self.cap {
+            self.set_cap((self.cap * 2).max(4));
+        }
+        // SAFETY: len < cap, inside the allocation.
+        unsafe { self.ptr.as_ptr().add(self.len).write(v) };
+        self.len += 1;
+    }
+    fn extend_from_slice(&mut self, s: &[T]) {
+        if self.len + s.len() > self.cap {
+            self.set_cap((self.cap * 2).max(self.len + s.len()));
+        }
+        // SAFETY: room for s.len() values after len; s does not overlap our allocation (we hand out only
+        // shared slices, never while we are borrowed mutably).
+        unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr.as_ptr().add(self.len), s.len()) };
+        self.len += s.len();
+    }
+    fn remove(&mut self, k: usize) -> T {
+        assert!(k < self.len);
+        let v = self[k];
+        // SAFETY: k < len; moves the tail one place down.
+        unsafe {
+            let p = self.ptr.as_ptr().add(k);
+            std::ptr::copy(p.add(1), p, self.len - k - 1);
+        }
+        self.len -= 1;
+        v
+    }
+    fn last(&self) -> Option<&T> {
+        self.as_slice().last()
+    }
+    fn first(&self) -> Option<&T> {
+        self.as_slice().first()
+    }
+    fn as_slice(&self) -> &[T] {
+        // SAFETY: the first len values are written; a dangling pointer is fine for an empty slice.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<T: Copy> std::ops::Deref for SysVec<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy> Drop for SysVec<T> {
+    fn drop(&mut self) {
+        self.set_cap(0);
+    }
+}
+
+impl<T: Copy> Default for SysVec<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Copy> Clone for SysVec<T> {
+    fn clone(&self) -> Self {
+        let mut v = SysVec::new();
+        v.set_cap(self.len);
+        v.extend_from_slice(self);
+        v
+    }
+}
+
+impl<T: Copy + std::fmt::Debug> std::fmt::Debug for SysVec<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// Entries in memory, in id order: their packed fields one after another in one buffer. A delete only drops
+/// the entry from the lists; the bytes go when the block is compacted.
+#[derive(Clone, Debug, Default)]
+struct Block {
+    ids: SysVec<Sid>,
+    at: SysVec<u32>,
+    len: SysVec<u32>,
+    data: SysVec<u8>,
+    /// Bytes of deleted entries in `data`.
+    dead: usize,
+}
+
+/// The size past which a new block is begun.
+const BLOCK_BYTES: usize = 64 << 10;
+
+impl Block {
+    fn bounds(&self, lo: Bound<&Sid>, hi: Bound<&Sid>) -> std::ops::Range<usize> {
+        bounds(&self.ids, lo, hi)
+    }
+    fn fields(&self, k: usize) -> &[u8] {
+        let a = self.at[k] as usize;
+        &self.data[a..a + self.len[k] as usize]
+    }
+    fn push(&mut self, id: Sid, f: &[u8]) {
+        // (small blocks grow by doubling, then take the whole block size at once: one large buffer a block,
+        // never grown again, wastes less memory with the allocator than a chain of reallocations)
+        let need = self.data.len() + f.len();
+        if need > self.data.capacity() {
+            let cap = if need <= 4096 {
+                need.next_power_of_two().max(256)
+            } else {
+                need.max(BLOCK_BYTES + 4096)
+            };
+            self.data.reserve_exact(cap - self.data.len());
+        }
+        if self.ids.len() == self.ids.capacity() {
+            let n = self.ids.len();
+            let more = if n < 64 { n.max(4) } else { (n / 2).max(64) };
+            self.ids.reserve_exact(more);
+            self.at.reserve_exact(more);
+            self.len.reserve_exact(more);
+        }
+        self.ids.push(id);
+        self.at.push(self.data.len() as u32);
+        self.len.push(f.len() as u32);
+        self.data.extend_from_slice(f);
+    }
+    fn remove(&mut self, k: usize) {
+        self.ids.remove(k);
+        self.at.remove(k);
+        self.dead += self.len.remove(k) as usize;
+        if self.dead > self.data.len() / 2 {
+            let mut b = Block::default();
+            for k in 0..self.ids.len() {
+                b.push(self.ids[k], self.fields(k));
+            }
+            b.shrink();
+            *self = b;
+        }
+    }
+    /// A full block gives back what it does not use.
+    fn shrink(&mut self) {
+        if self.data.capacity() - self.data.len() > self.data.capacity() / 8 {
+            self.ids.shrink_to_fit();
+            self.at.shrink_to_fit();
+            self.len.shrink_to_fit();
+            self.data.shrink_to_fit();
+        }
+    }
+    fn mem(&self) -> usize {
+        self.ids.capacity() * 16 + (self.at.capacity() + self.len.capacity()) * 4 + self.data.capacity() + 120
+    }
+}
+
+fn bounds(ids: &[Sid], lo: Bound<&Sid>, hi: Bound<&Sid>) -> std::ops::Range<usize> {
+    let a = match lo {
+        Bound::Included(x) => ids.partition_point(|i| i < x),
+        Bound::Excluded(x) => ids.partition_point(|i| i <= x),
+        Bound::Unbounded => 0,
+    };
+    let b = match hi {
+        Bound::Included(x) => ids.partition_point(|i| i <= x),
+        Bound::Excluded(x) => ids.partition_point(|i| i < x),
+        Bound::Unbounded => ids.len(),
+    };
+    a..b.max(a)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Log {
     /// Older entries, in files; all of them before those in memory.
     cold: Vec<Seg>,
     cold_len: usize,
-    hot: BTreeMap<Sid, Fields>,
+    hot: Vec<Block>,
+    hot_len: usize,
+    /// Bytes of the live fields in memory.
     hot_bytes: usize,
+    /// Memory of the blocks but the last, which is still growing.
+    hot_mem: usize,
 }
 
 impl PartialEq for Log {
@@ -134,7 +361,7 @@ impl PartialEq for Log {
 
 impl Log {
     pub fn len(&self) -> usize {
-        self.cold_len + self.hot.len()
+        self.cold_len + self.hot_len
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -143,29 +370,90 @@ impl Log {
     pub fn cold_len(&self) -> usize {
         self.cold_len
     }
+    fn hot_first(&self) -> Option<Sid> {
+        self.hot.first().and_then(|b| b.ids.first().copied())
+    }
     pub fn first_id(&self) -> Option<Sid> {
         match self.cold.first() {
             Some(s) => s.ids.first().copied(),
-            None => self.hot.keys().next().copied(),
+            None => self.hot_first(),
         }
     }
     pub fn last_id(&self) -> Option<Sid> {
-        match self.hot.keys().next_back() {
+        match self.hot.last().and_then(|b| b.ids.last()) {
             Some(id) => Some(*id),
             None => self.cold.last().and_then(|s| s.ids.last().copied()),
         }
     }
 
-    /// Adds an entry with an id above all there are.
-    pub fn insert(&mut self, id: Sid, f: Fields) {
-        self.hot_bytes += f.size();
-        if let Some(old) = self.hot.insert(id, f) {
-            self.hot_bytes -= old.size();
+    /// The block that holds `id` or would, and the place in it.
+    fn hot_at(&self, id: &Sid) -> Option<(usize, Result<usize, usize>)> {
+        if self.hot.is_empty() {
+            return None;
         }
+        let b = self
+            .hot
+            .partition_point(|b| b.ids.last().is_some_and(|l| l < id))
+            .min(self.hot.len() - 1);
+        Some((b, self.hot[b].ids.binary_search(id)))
+    }
+
+    /// Adds an entry; ids come in rising order (one at or below the last replaces or goes in its place).
+    pub fn insert(&mut self, id: Sid, f: Fields) {
+        let f = f.raw();
+        self.hot_bytes += f.len();
+        if self.last_id().is_none_or(|l| id > l) {
+            if self.hot.last().is_none_or(|b| b.data.len() >= BLOCK_BYTES) {
+                if let Some(b) = self.hot.last_mut() {
+                    b.shrink();
+                    self.hot_mem += b.mem();
+                }
+                self.hot.push(Block::default());
+            }
+            if let Some(b) = self.hot.last_mut() {
+                b.push(id, f);
+            }
+            self.hot_len += 1;
+            return;
+        }
+        // (out of order: rebuild the block with the entry in its place)
+        let (bi, at) = match self.hot_at(&id) {
+            Some(x) => x,
+            None => {
+                self.hot.push(Block::default());
+                (0, Err(0))
+            }
+        };
+        let old = &self.hot[bi];
+        let last = bi + 1 < self.hot.len();
+        let mut b = Block::default();
+        for k in 0..old.ids.len() {
+            if at == Err(k) {
+                b.push(id, f);
+            }
+            if at == Ok(k) {
+                b.push(id, f);
+                self.hot_bytes -= old.len[k] as usize;
+            } else {
+                b.push(old.ids[k], old.fields(k));
+            }
+        }
+        if at == Err(old.ids.len()) {
+            b.push(id, f);
+        }
+        if at.is_err() {
+            self.hot_len += 1;
+        }
+        if last {
+            self.hot_mem -= old.mem();
+            b.shrink();
+            self.hot_mem += b.mem();
+        }
+        self.hot[bi] = b;
     }
 
     fn seg_of(&self, id: &Sid) -> Option<(usize, usize)> {
-        if self.hot.keys().next().is_some_and(|h| id >= h) {
+        if self.hot_first().is_some_and(|h| *id >= h) {
             return None;
         }
         let s = self.cold.partition_point(|s| s.ids.last().is_some_and(|l| l < id));
@@ -175,8 +463,22 @@ impl Log {
     }
 
     pub fn remove(&mut self, id: &Sid) -> bool {
-        if let Some(f) = self.hot.remove(id) {
-            self.hot_bytes -= f.size();
+        if let Some((bi, Ok(k))) = self.hot_at(id) {
+            let last = bi + 1 == self.hot.len();
+            let b = &mut self.hot[bi];
+            let before = b.mem();
+            self.hot_bytes -= b.len[k] as usize;
+            b.remove(k);
+            self.hot_len -= 1;
+            if !last {
+                self.hot_mem = self.hot_mem - before + b.mem();
+            }
+            if b.ids.is_empty() {
+                if !last {
+                    self.hot_mem -= b.mem();
+                }
+                self.hot.remove(bi);
+            }
             return true;
         }
         let Some((s, k)) = self.seg_of(id) else {
@@ -194,24 +496,26 @@ impl Log {
     }
 
     pub fn contains_key(&self, id: &Sid) -> bool {
-        self.hot.contains_key(id) || self.seg_of(id).is_some()
+        matches!(self.hot_at(id), Some((_, Ok(_)))) || self.seg_of(id).is_some()
     }
 
-    pub fn get(&self, id: &Sid) -> Option<Cow<'_, Fields>> {
-        if let Some(f) = self.hot.get(id) {
-            return Some(Cow::Borrowed(f));
+    pub fn get(&self, id: &Sid) -> Option<Cow<'_, [u8]>> {
+        if let Some((b, Ok(k))) = self.hot_at(id) {
+            return Some(Cow::Borrowed(self.hot[b].fields(k)));
         }
         let (s, k) = self.seg_of(id)?;
-        Some(Cow::Owned(self.cold[s].fields(k)))
+        Some(Cow::Owned(self.cold[s].fields(k).into_raw()))
     }
 
     /// Entries with ids in `r`, in order; those in files are read as they are reached.
-    pub fn range<R: RangeBounds<Sid>>(&self, r: R) -> impl DoubleEndedIterator<Item = (Sid, Cow<'_, Fields>)> + '_ {
+    pub fn range<R: RangeBounds<Sid>>(&self, r: R) -> impl DoubleEndedIterator<Item = (Sid, Cow<'_, [u8]>)> + '_ {
         let (lo, hi) = (r.start_bound().cloned(), r.end_bound().cloned());
         let cold = self
             .cold_parts(lo, hi)
-            .flat_map(|(seg, rg)| rg.map(move |k| (seg.ids[k], Cow::Owned(seg.fields(k)))));
-        let hot = self.hot.range((lo, hi)).map(|(id, f)| (*id, Cow::Borrowed(f)));
+            .flat_map(|(seg, rg)| rg.map(move |k| (seg.ids[k], Cow::Owned(seg.fields(k).into_raw()))));
+        let hot = self
+            .hot_parts(lo, hi)
+            .flat_map(|(b, rg)| rg.map(move |k| (b.ids[k], Cow::Borrowed(b.fields(k)))));
         cold.chain(hot)
     }
 
@@ -221,7 +525,31 @@ impl Log {
         let cold = self
             .cold_parts(lo, hi)
             .flat_map(|(seg, rg)| seg.ids[rg].iter().copied());
-        cold.chain(self.hot.range((lo, hi)).map(|(id, _)| *id))
+        let hot = self.hot_parts(lo, hi).flat_map(|(b, rg)| b.ids[rg].iter().copied());
+        cold.chain(hot)
+    }
+
+    fn hot_parts(
+        &self,
+        lo: Bound<Sid>,
+        hi: Bound<Sid>,
+    ) -> impl DoubleEndedIterator<Item = (&Block, std::ops::Range<usize>)> + '_ {
+        let from = match lo {
+            Bound::Included(x) | Bound::Excluded(x) => {
+                self.hot.partition_point(|b| b.ids.last().is_some_and(|l| *l < x))
+            }
+            Bound::Unbounded => 0,
+        };
+        let to = match hi {
+            Bound::Included(x) | Bound::Excluded(x) => {
+                self.hot.partition_point(|b| b.ids.first().is_some_and(|f| *f <= x))
+            }
+            Bound::Unbounded => self.hot.len(),
+        };
+        self.hot[from..to.max(from)]
+            .iter()
+            .map(move |b| (b, b.bounds(lo.as_ref(), hi.as_ref())))
+            .filter(|(_, r)| !r.is_empty())
     }
 
     /// The segments with entries in the range, each with the part of it; found as they are reached, so a
@@ -250,20 +578,25 @@ impl Log {
             .filter(|(_, r)| !r.is_empty())
     }
 
-    /// Bytes per entry of the entries in memory, from a few of them, and what files cost in memory.
+    /// Memory of the entries in memory, and what files cost in memory.
     pub fn mem(&self) -> usize {
-        let n = self.hot.len();
-        let avg = self.hot_bytes.checked_div(n).unwrap_or(0);
-        // (the packed fields with the allocator's rounding, and the entry's place in the tree)
-        n * (avg.next_multiple_of(16) + 40) + self.cold_len * 28 + self.cold.len() * 96
+        self.hot_mem + self.hot.last().map_or(0, Block::mem) + self.cold_len * 28 + self.cold.len() * 96
     }
 
     /// Moves the oldest half of the entries in memory to a file when they take more than the set size.
     pub fn spill(&mut self, sp: &Spill) {
         let max = sp.hot_max.load(Relaxed);
         let Some(dir) = &sp.dir else { return };
-        if max == 0 || self.hot_bytes <= max || self.hot.len() < 2 {
+        if max == 0 || self.hot_bytes <= max || self.hot_len < 2 {
             return;
+        }
+        // (a growing block that holds it all is closed, so that it can go)
+        if self.hot.len() < 2 {
+            if let Some(b) = self.hot.last_mut() {
+                b.shrink();
+                self.hot_mem += b.mem();
+            }
+            self.hot.push(Block::default());
         }
         let path = dir.join(format!("{:016x}.seg", sp.seq.fetch_add(1, Relaxed)));
         let file = match File::options().read(true).write(true).create_new(true).open(&path) {
@@ -277,31 +610,39 @@ impl Log {
         let goal = self.hot_bytes / 2;
         let (mut ids, mut at, mut len) = (Vec::new(), Vec::new(), Vec::new());
         let mut w = io::BufWriter::with_capacity(1 << 20, &file.file);
-        let (mut pos, mut moved) = (0u64, 0usize);
-        for (id, f) in &self.hot {
+        let (mut pos, mut moved, mut blocks) = (0u64, 0usize, 0usize);
+        // (whole blocks, the oldest first; the last one, still growing, stays)
+        for b in &self.hot[..self.hot.len() - 1] {
             if moved >= goal {
                 break;
             }
-            if let Err(e) = w.write_all(f.raw()) {
-                eprintln!("kv: writing a stream segment failed: {e}");
-                return;
+            for k in 0..b.ids.len() {
+                let f = b.fields(k);
+                if let Err(e) = w.write_all(f) {
+                    eprintln!("kv: writing a stream segment failed: {e}");
+                    return;
+                }
+                ids.push(b.ids[k]);
+                at.push(pos);
+                len.push(f.len() as u32);
+                pos += f.len() as u64;
+                moved += f.len();
             }
-            ids.push(*id);
-            at.push(pos);
-            len.push(f.size() as u32);
-            pos += f.size() as u64;
-            moved += f.size();
+            blocks += 1;
         }
         if let Err(e) = w.flush() {
             eprintln!("kv: writing a stream segment failed: {e}");
             return;
         }
         drop(w);
-        for id in &ids {
-            if let Some(f) = self.hot.remove(id) {
-                self.hot_bytes -= f.size();
-            }
+        if blocks == 0 {
+            return;
         }
+        for b in self.hot.drain(..blocks) {
+            self.hot_mem -= b.mem();
+        }
+        self.hot_len -= ids.len();
+        self.hot_bytes -= moved;
         self.cold_len += ids.len();
         self.cold.push(Seg {
             file: Arc::new(file),
@@ -309,5 +650,64 @@ impl Log {
             at,
             len,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(i: u64) -> Fields {
+        Fields::of(&[
+            b"f".to_vec(),
+            format!("value-{i}").repeat((i % 7) as usize + 1).into_bytes(),
+        ])
+    }
+
+    #[test]
+    fn blocks_keep_order_through_inserts_deletes_and_ranges() {
+        let mut l = Log::default();
+        let n = 5000u64;
+        for i in (1..=n).filter(|i| i % 10 != 3) {
+            l.insert(Sid::new(i, 0), f(i));
+        }
+        assert!(l.hot.len() > 1, "one block only");
+        // (out of order: into its place, and a replacement)
+        for i in (3..=n).step_by(10) {
+            l.insert(Sid::new(i, 0), f(i));
+        }
+        l.insert(Sid::new(7, 0), f(7));
+        assert_eq!(l.len(), n as usize);
+        let all: Vec<u64> = l.ids(..).map(|s| s.ms).collect();
+        assert_eq!(all, (1..=n).collect::<Vec<_>>());
+        // (deletes of most of a block compact it)
+        for i in 1..=n {
+            if i % 4 != 0 {
+                assert!(l.remove(&Sid::new(i, 0)));
+            }
+        }
+        assert!(!l.remove(&Sid::new(1, 0)));
+        assert_eq!(l.len(), (n / 4) as usize);
+        assert_eq!(
+            l.hot_bytes,
+            (1..=n).filter(|i| i % 4 == 0).map(|i| f(i).size()).sum::<usize>()
+        );
+        for i in (4..=n).step_by(4) {
+            assert_eq!(l.get(&Sid::new(i, 0)).as_deref(), Some(f(i).raw()));
+            assert!(l.contains_key(&Sid::new(i, 0)));
+            assert!(!l.contains_key(&Sid::new(i - 1, 0)));
+        }
+        let back: Vec<u64> = l
+            .range(Sid::new(10, 0)..=Sid::new(4000, 0))
+            .rev()
+            .take(3)
+            .map(|(s, _)| s.ms)
+            .collect();
+        assert_eq!(back, vec![4000, 3996, 3992]);
+        assert_eq!(l.first_id(), Some(Sid::new(4, 0)));
+        assert_eq!(l.last_id(), Some(Sid::new(n, 0)));
+        assert!(l.mem() >= l.hot_bytes);
+        let c = l.clone();
+        assert!(c == l);
     }
 }

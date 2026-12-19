@@ -9,10 +9,10 @@ fn bad_id() -> Reply {
     Reply::err("ERR Invalid stream ID specified as stream command argument")
 }
 
-fn entry(id: Sid, f: Option<&crate::stream::Fields>) -> Reply {
+fn entry(id: Sid, f: Option<&[u8]>) -> Reply {
     match f {
         Some(f) => {
-            let v: Vec<Reply> = f.items().map(|x| Reply::Bulk(x.to_vec())).collect();
+            let v: Vec<Reply> = crate::stream::items(f).map(|x| Reply::Bulk(x.to_vec())).collect();
             Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Array(v)])
         }
         None => Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Nil]),
@@ -231,9 +231,9 @@ fn xrange_generic(c: &mut Ctx, a: &[Bytes], rev: bool) -> Reply {
     }
     let r = st.entries.range(s..=e);
     let v: Vec<Reply> = if rev {
-        r.rev().take(n).map(|(id, f)| entry(id, Some(&f))).collect()
+        r.rev().take(n).map(|(id, f)| entry(id, Some(&f[..]))).collect()
     } else {
-        r.take(n).map(|(id, f)| entry(id, Some(&f))).collect()
+        r.take(n).map(|(id, f)| entry(id, Some(&f[..]))).collect()
     };
     Reply::Array(v)
 }
@@ -414,7 +414,7 @@ pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
             .entries
             .range(start..)
             .take(take)
-            .map(|(id, f)| entry(id, Some(&f)))
+            .map(|(id, f)| entry(id, Some(&f[..])))
             .collect();
         if !v.is_empty() {
             out.push((k.clone(), v));

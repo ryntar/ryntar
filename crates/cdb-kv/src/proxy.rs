@@ -1,0 +1,172 @@
+//! A node of the cluster that holds no keys (a coordinator) answers clients that do not speak Redis Cluster:
+//! a command with keys goes to the primary of the shard of its slot, over a connection of this client's own
+//! (so blocking commands, `WATCH` and transactions keep their meaning), and the reply comes back as it is.
+//! Commands without keys run here, but those about all keys: `FLUSHALL`, `FLUSHDB`, `FUNCTION` and `SCRIPT
+//! LOAD` go to every primary, `DBSIZE` and `KEYS` add up their answers.
+use crate::cluster::View;
+use crate::types::Bytes;
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+/// The length of the first whole RESP value in `b`; None: not all there yet.
+pub fn value_len(b: &[u8]) -> Option<usize> {
+    let line = |at: usize| -> Option<(usize, &[u8])> {
+        let e = b[at..].windows(2).position(|w| w == b"\r\n")?;
+        Some((at + e + 2, &b[at + 1..at + e]))
+    };
+    let num = |s: &[u8]| std::str::from_utf8(s).ok()?.parse::<i64>().ok();
+    fn many(b: &[u8], mut at: usize, n: i64) -> Option<usize> {
+        for _ in 0..n.max(0) {
+            at += value_len(&b[at..])?;
+        }
+        Some(at)
+    }
+    let t = *b.first()?;
+    let (end, body) = line(0)?;
+    match t {
+        b'+' | b'-' | b':' | b',' | b'#' | b'_' | b'(' => Some(end),
+        b'$' | b'=' | b'!' => {
+            let n = num(body)?;
+            if n < 0 {
+                return Some(end);
+            }
+            let e = end + n as usize + 2;
+            (b.len() >= e).then_some(e)
+        }
+        b'*' | b'~' | b'>' => many(b, end, num(body)?),
+        b'%' => many(b, end, num(body)? * 2),
+        b'|' => {
+            // (attributes come before the value they describe)
+            let at = many(b, end, num(body)? * 2)?;
+            Some(at + value_len(&b[at..])?)
+        }
+        _ => None,
+    }
+}
+
+struct Up {
+    s: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl Up {
+    fn read_values(&mut self, n: usize) -> io::Result<Vec<Vec<u8>>> {
+        let mut out = Vec::with_capacity(n);
+        let mut tmp = [0u8; 16 << 10];
+        while out.len() < n {
+            if let Some(l) = value_len(&self.buf) {
+                out.push(self.buf.drain(..l).collect());
+                continue;
+            }
+            let r = self.s.read(&mut tmp)?;
+            if r == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.buf.extend_from_slice(&tmp[..r]);
+        }
+        Ok(out)
+    }
+}
+
+/// The connections of one client to the primaries.
+#[derive(Default)]
+pub struct Upstreams {
+    conns: HashMap<String, Up>,
+    v3: bool,
+}
+
+impl Upstreams {
+    fn conn(&mut self, kv: &crate::Kv, addr: &str, v3: bool) -> io::Result<&mut Up> {
+        if self.v3 != v3 {
+            self.conns.clear();
+            self.v3 = v3;
+        }
+        if !self.conns.contains_key(addr) {
+            let sa = std::net::ToSocketAddrs::to_socket_addrs(addr)?
+                .next()
+                .ok_or(io::ErrorKind::AddrNotAvailable)?;
+            let s = TcpStream::connect_timeout(&sa, Duration::from_secs(2))?;
+            let _ = s.set_nodelay(true);
+            let mut up = Up { s, buf: Vec::new() };
+            let mut b = Vec::new();
+            let mut n = 0;
+            if let Some((u, p)) = kv.cluster_auth.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                crate::resp::encode_cmd(&mut b, &[b"AUTH".to_vec(), u.into_bytes(), p.into_bytes()]);
+                n += 1;
+            }
+            if v3 {
+                crate::resp::encode_cmd(&mut b, &[b"HELLO".to_vec(), b"3".to_vec()]);
+                n += 1;
+            }
+            if n > 0 {
+                up.s.write_all(&b)?;
+                for r in up.read_values(n)? {
+                    if r.first() == Some(&b'-') {
+                        return Err(io::Error::other(String::from_utf8_lossy(&r).trim().to_string()));
+                    }
+                }
+            }
+            self.conns.insert(addr.to_string(), up);
+        }
+        self.conns.get_mut(addr).ok_or(io::ErrorKind::NotConnected.into())
+    }
+
+    /// Sends `cmds` to `addr` and returns their replies, as they came.
+    pub fn call(&mut self, kv: &crate::Kv, addr: &str, v3: bool, cmds: &[Vec<Bytes>]) -> io::Result<Vec<Vec<u8>>> {
+        let r = (|| {
+            let up = self.conn(kv, addr, v3)?;
+            let mut b = Vec::new();
+            for c in cmds {
+                crate::resp::encode_cmd(&mut b, c);
+            }
+            up.s.write_all(&b)?;
+            up.read_values(cmds.len())
+        })();
+        if r.is_err() {
+            // (a broken connection is made again by the next command)
+            self.conns.remove(addr);
+        }
+        r
+    }
+
+    /// `UNWATCH` on every connection there is.
+    pub fn unwatch(&mut self, kv: &crate::Kv) {
+        let addrs: Vec<String> = self.conns.keys().cloned().collect();
+        for a in addrs {
+            let _ = self.call(kv, &a, self.v3, &[vec![b"UNWATCH".to_vec()]]);
+        }
+    }
+}
+
+/// The primaries of all shards.
+pub fn primaries(v: &View) -> Vec<String> {
+    v.shards
+        .iter()
+        .filter_map(|s| s.primary.as_ref().map(|p| p.addr()))
+        .collect()
+}
+
+/// An error reply, as RESP.
+pub fn err(e: impl std::fmt::Display) -> Vec<u8> {
+    format!("-{}\r\n", e.to_string().replace(['\r', '\n'], " ")).into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::value_len;
+
+    #[test]
+    fn values_are_found_whole() {
+        assert_eq!(value_len(b"+OK\r\n+x"), Some(5));
+        assert_eq!(value_len(b"$3\r\nabc\r\n"), Some(9));
+        assert_eq!(value_len(b"$3\r\nab"), None);
+        assert_eq!(value_len(b"$-1\r\n"), Some(5));
+        assert_eq!(value_len(b"*2\r\n:1\r\n$1\r\nx\r\n:9"), Some(15));
+        assert_eq!(value_len(b"*2\r\n:1\r\n"), None);
+        assert_eq!(value_len(b"%1\r\n+a\r\n:1\r\n"), Some(12));
+        assert_eq!(value_len(b"*-1\r\n"), Some(5));
+        assert_eq!(value_len(b"|1\r\n+k\r\n+v\r\n:5\r\n"), Some(16));
+    }
+}

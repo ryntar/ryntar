@@ -1,0 +1,861 @@
+//! `JSON.*`: the commands of the RedisJSON module on JSON documents (`crate::json`). A JSONPath (`$...`)
+//! selects any number of values and the reply has one item for each; a legacy path (`.a.b`) selects one and
+//! the reply is that item, or an error when there is none.
+use crate::cmd::{self, eq};
+use crate::ctx::Ctx;
+use crate::json::{self, at, at_mut, Fmt, Path, Step, J};
+use crate::resp::Reply;
+use crate::types::{Bytes, Value};
+
+fn path_of(a: &[Bytes], i: usize) -> Result<Path, Reply> {
+    match a.get(i) {
+        None => Ok(Path::root()),
+        Some(p) => Path::parse(p).map_err(|e| Reply::err(format!("ERR {e}"))),
+    }
+}
+
+fn value_of(t: &[u8]) -> Result<J, Reply> {
+    json::parse(t).map_err(Reply::Err)
+}
+
+fn wrong_key() -> Reply {
+    Reply::err("Existing key has wrong Redis type")
+}
+
+fn missing(p: &Path) -> Reply {
+    Reply::err(format!("ERR Path '{}' does not exist", p.text))
+}
+
+fn no_key() -> Reply {
+    Reply::err("ERR could not perform this operation on a key that doesn't exist")
+}
+
+fn expected(what: &str, v: &J) -> String {
+    format!(
+        "WRONGTYPE wrong type of path value - expected {what} but found {}",
+        v.type_name()
+    )
+}
+
+/// The document at `key`: `Ok(None)` when the key is missing.
+fn doc<'c>(c: &'c mut Ctx, key: &[u8]) -> Result<Option<&'c J>, Reply> {
+    match c.get(key) {
+        None => Ok(None),
+        Some(Value::Json(j)) => Ok(Some(j)),
+        Some(_) => Err(wrong_key()),
+    }
+}
+
+fn doc_mut<'c>(c: &'c mut Ctx, key: &[u8]) -> Result<Option<&'c mut J>, Reply> {
+    match c.peek(key).map(|e| matches!(&*e.val, Value::Json(_))) {
+        None => return Ok(None),
+        Some(false) => return Err(wrong_key()),
+        Some(true) => {}
+    }
+    match c.get_mut(key) {
+        Some(Value::Json(j)) => Ok(Some(j)),
+        _ => Ok(None),
+    }
+}
+
+fn text(v: &J) -> Reply {
+    Reply::Bulk(v.to_text().into_bytes())
+}
+
+/// A read of every value the path selects: `f` gives the item, or the error of a legacy path.
+fn read_each(c: &mut Ctx, a: &[Bytes], nil_if_absent: bool, f: impl Fn(&J) -> Result<Reply, String>) -> Reply {
+    read_any(c, a, nil_if_absent, None, f)
+}
+
+/// The error of a legacy path that selects nothing or a value of another type, as RedisJSON words it for
+/// some commands: (the path as given rather than as `$...`, what the value should be).
+type Bad = Option<(bool, &'static str)>;
+
+fn bad_path(p: &Path, b: (bool, &str)) -> String {
+    let t = if b.0 { &p.orig } else { &p.text };
+    format!("ERR Path '{t}' does not exist or not {}", b.1)
+}
+
+fn read_each_or(c: &mut Ctx, a: &[Bytes], bad: Bad, f: impl Fn(&J) -> Result<Reply, String>) -> Reply {
+    read_any(c, a, false, bad, f)
+}
+
+fn write_each_or(
+    c: &mut Ctx,
+    key: &[u8],
+    p: &Path,
+    bad: Bad,
+    f: impl FnMut(&mut J) -> Result<Reply, String>,
+) -> Result<Vec<Result<Reply, String>>, Reply> {
+    let r = write_each(c, key, p, f);
+    let Some(b) = bad else { return r };
+    match r {
+        Err(Reply::Err(e)) if e.contains("does not exist") => Err(Reply::Err(bad_path(p, b))),
+        Ok(items) if p.legacy => Ok(items
+            .into_iter()
+            .map(|x| x.map_err(|e| if e.is_empty() { bad_path(p, b) } else { e }))
+            .collect()),
+        r => r,
+    }
+}
+
+fn read_any(c: &mut Ctx, a: &[Bytes], nil_if_absent: bool, bad: Bad, f: impl Fn(&J) -> Result<Reply, String>) -> Reply {
+    let p = match path_of(a, 2) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let root = match doc(c, &a[1]) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Reply::Nil,
+        Err(e) => return e,
+    };
+    let found = p.find(root);
+    if p.legacy {
+        return match found.first().and_then(|q| at(root, q)) {
+            None if nil_if_absent => Reply::Nil,
+            None => match bad {
+                // (ARRLEN: the path as given; OBJKEYS, OBJLEN: no value)
+                Some((true, _)) => Reply::err(format!("ERR Path '{}' does not exist", p.orig)),
+                Some(_) => Reply::Nil,
+                None => missing(&p),
+            },
+            Some(v) => f(v).unwrap_or_else(|e| match bad {
+                Some(b) if e.is_empty() => Reply::Err(bad_path(&p, b)),
+                _ => Reply::Err(e),
+            }),
+        };
+    }
+    Reply::Array(
+        found
+            .iter()
+            .filter_map(|q| at(root, q))
+            .map(|v| f(v).unwrap_or(Reply::Nil))
+            .collect(),
+    )
+}
+
+/// A change of every value the path selects; the items (None: the value has another type) and whether the
+/// path is legacy. The error of a legacy path comes back as the only item.
+fn write_each(
+    c: &mut Ctx,
+    key: &[u8],
+    p: &Path,
+    mut f: impl FnMut(&mut J) -> Result<Reply, String>,
+) -> Result<Vec<Result<Reply, String>>, Reply> {
+    let root = match doc_mut(c, key)? {
+        Some(r) => r,
+        None => return Err(no_key()),
+    };
+    let found = p.find(root);
+    if p.legacy && found.is_empty() {
+        return Err(missing(p));
+    }
+    let mut out = Vec::new();
+    for q in &found {
+        if let Some(v) = at_mut(root, q) {
+            out.push(f(v));
+        }
+    }
+    Ok(out)
+}
+
+/// The reply of a change: a legacy path gives its one item (or error), a JSONPath an array of them.
+fn shaped(p: &Path, items: Vec<Result<Reply, String>>) -> Reply {
+    if p.legacy {
+        return match items.into_iter().next() {
+            Some(Ok(r)) => r,
+            Some(Err(e)) => Reply::Err(e),
+            None => Reply::Nil,
+        };
+    }
+    Reply::Array(items.into_iter().map(|r| r.unwrap_or(Reply::Nil)).collect())
+}
+
+/// Sets `v` at the path; Ok(false) when nothing was set (NX/XX, or no parent).
+fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result<bool, Reply> {
+    let exists = match c.peek(key) {
+        None => false,
+        Some(e) if matches!(&*e.val, Value::Json(_)) => true,
+        Some(_) => return Err(wrong_key()),
+    };
+    if !exists {
+        if !p.is_root() {
+            return Err(Reply::err("ERR new objects must be created at the root"));
+        }
+        if xx {
+            return Ok(false);
+        }
+        c.put(key, Value::Json(Box::new(v)), 0);
+        return Ok(true);
+    }
+    if p.is_root() {
+        if nx {
+            return Ok(false);
+        }
+        let Some(root) = doc_mut(c, key)? else { return Ok(false) };
+        *root = v;
+        return Ok(true);
+    }
+    // (find before taking the value for writing: a SET that sets nothing leaves the key untouched)
+    let (found, parents, name) = {
+        let Some(root) = doc(c, key)? else { return Ok(false) };
+        let found = p.find(root);
+        let (parents, name) = match (found.is_empty(), p.parent_and_key()) {
+            (true, Some((pp, name))) => {
+                let ps: Vec<Vec<Step>> = pp
+                    .find(root)
+                    .into_iter()
+                    .filter(|q| matches!(at(root, q), Some(J::Obj(_))))
+                    .collect();
+                (ps, name)
+            }
+            _ => (Vec::new(), String::new()),
+        };
+        (found, parents, name)
+    };
+    if !found.is_empty() {
+        if nx {
+            return Ok(false);
+        }
+        let Some(root) = doc_mut(c, key)? else { return Ok(false) };
+        for q in &found {
+            if let Some(x) = at_mut(root, q) {
+                *x = v.clone();
+            }
+        }
+        return Ok(true);
+    }
+    if xx || parents.is_empty() {
+        return Ok(false);
+    }
+    let Some(root) = doc_mut(c, key)? else { return Ok(false) };
+    for q in &parents {
+        if let Some(J::Obj(m)) = at_mut(root, q) {
+            m.insert(name.clone(), v.clone());
+        }
+    }
+    Ok(true)
+}
+
+pub fn set(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let (mut nx, mut xx) = (false, false);
+    for o in &a[4..] {
+        if eq(o, "nx") && !xx {
+            nx = true;
+        } else if eq(o, "xx") && !nx {
+            xx = true;
+        } else {
+            return cmd::syntax();
+        }
+    }
+    let p = match path_of(a, 2) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let v = match value_of(&a[3]) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match set_at(c, &a[1], &p, v, nx, xx) {
+        Ok(true) => Reply::Ok,
+        Ok(false) => Reply::Nil,
+        Err(e) => e,
+    }
+}
+
+pub fn mset(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if !(a.len() - 1).is_multiple_of(3) {
+        return cmd::wrong_args("json.mset");
+    }
+    let mut todo = Vec::new();
+    for t in a[1..].chunks(3) {
+        let p = match path_of(t, 1) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let v = match value_of(&t[2]) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        match c.peek(&t[0]) {
+            Some(e) if !matches!(&*e.val, Value::Json(_)) => return wrong_key(),
+            None if !p.is_root() => return Reply::err("ERR new objects must be created at the root"),
+            _ => {}
+        }
+        todo.push((t[0].clone(), p, v));
+    }
+    for (k, p, v) in todo {
+        if let Err(e) = set_at(c, &k, &p, v, false, false) {
+            return e;
+        }
+    }
+    Reply::Ok
+}
+
+pub fn get(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let mut f = Fmt::default();
+    let mut i = 2;
+    let mut paths: Vec<(Bytes, Path)> = Vec::new();
+    while i < a.len() {
+        let w = &a[i];
+        let opt = |x: &str| eq(w, x) && i + 1 < a.len();
+        if opt("indent") {
+            f.indent = String::from_utf8_lossy(&a[i + 1]).to_string();
+            i += 2;
+        } else if opt("newline") {
+            f.newline = String::from_utf8_lossy(&a[i + 1]).to_string();
+            i += 2;
+        } else if opt("space") {
+            f.space = String::from_utf8_lossy(&a[i + 1]).to_string();
+            i += 2;
+        } else if eq(w, "noescape") {
+            i += 1;
+        } else {
+            match Path::parse(w) {
+                Ok(p) => paths.push((w.clone(), p)),
+                Err(e) => return Reply::err(format!("ERR {e}")),
+            }
+            i += 1;
+        }
+    }
+    let root = match doc(c, &a[1]) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Reply::Nil,
+        Err(e) => return e,
+    };
+    let out = |v: &J| {
+        let mut s = String::new();
+        v.write(&mut s, &f, 0);
+        Reply::Bulk(s.into_bytes())
+    };
+    let all = |p: &Path| J::Arr(p.find(root).iter().filter_map(|q| at(root, q).cloned()).collect());
+    if paths.is_empty() {
+        return out(root);
+    }
+    if paths.len() == 1 {
+        let p = &paths[0].1;
+        if !p.legacy {
+            return out(&all(p));
+        }
+        return match p.find(root).first().and_then(|q| at(root, q)) {
+            Some(v) => out(v),
+            None => missing(p),
+        };
+    }
+    let legacy = paths.iter().all(|(_, p)| p.legacy);
+    let mut m = indexmap::IndexMap::new();
+    for (t, p) in &paths {
+        let v = if legacy {
+            match p.find(root).first().and_then(|q| at(root, q)) {
+                Some(v) => v.clone(),
+                None => return missing(p),
+            }
+        } else {
+            all(p)
+        };
+        m.insert(String::from_utf8_lossy(t).to_string(), v);
+    }
+    // (in the order given: RedisJSON's follows a hash)
+    out(&J::Obj(m))
+}
+
+pub fn mget(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let p = match path_of(a, a.len() - 1) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let mut out = Vec::new();
+    for k in &a[1..a.len() - 1] {
+        let r = match c.get(k) {
+            Some(Value::Json(root)) => {
+                let found = p.find(root);
+                if p.legacy {
+                    found.first().and_then(|q| at(root, q)).map(text).unwrap_or(Reply::Nil)
+                } else {
+                    text(&J::Arr(found.iter().filter_map(|q| at(root, q).cloned()).collect()))
+                }
+            }
+            _ => Reply::Nil,
+        };
+        out.push(r);
+    }
+    Reply::Array(out)
+}
+
+pub fn del(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if a.len() > 3 {
+        return cmd::wrong_args(&cmd::name(a));
+    }
+    let p = match path_of(a, 2) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match c.peek(&a[1]) {
+        None => return Reply::Int(0),
+        Some(e) if !matches!(&*e.val, Value::Json(_)) => return wrong_key(),
+        _ => {}
+    }
+    if p.is_root() {
+        return Reply::Int(c.del(&a[1]) as i64);
+    }
+    let found = match doc(c, &a[1]) {
+        Ok(Some(r)) => p.find(r),
+        Ok(None) => return Reply::Int(0),
+        Err(e) => return e,
+    };
+    if found.is_empty() {
+        return Reply::Int(0);
+    }
+    let Ok(Some(root)) = doc_mut(c, &a[1]) else {
+        return Reply::Int(0);
+    };
+    let mut n = 0;
+    // (last first: removing an element does not move the ones still to remove)
+    for q in found.iter().rev() {
+        let Some((last, parent)) = q.split_last() else { continue };
+        match (at_mut(root, parent), last) {
+            (Some(J::Obj(m)), Step::Key(k)) => {
+                // (as RedisJSON removes a key: the last key takes its place)
+                if m.swap_remove(k).is_some() {
+                    n += 1;
+                }
+            }
+            (Some(J::Arr(v)), Step::Idx(i)) if *i < v.len() => {
+                v.remove(*i);
+                n += 1;
+            }
+            _ => {}
+        }
+    }
+    Reply::Int(n)
+}
+
+pub fn type_(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    read_each(c, a, true, |v| Ok(Reply::Bulk(v.type_name().as_bytes().to_vec())))
+}
+
+pub fn strlen(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    read_each(c, a, false, |v| match v {
+        J::Str(s) => Ok(Reply::Int(s.len() as i64)),
+        _ => Err(expected("string", v)),
+    })
+}
+
+pub fn arrlen(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    read_each_or(c, a, Some((true, "an array")), |v| match v {
+        J::Arr(x) => Ok(Reply::Int(x.len() as i64)),
+        _ => Err(String::new()),
+    })
+}
+
+pub fn objlen(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    read_each(c, a, true, |v| match v {
+        J::Obj(m) => Ok(Reply::Int(m.len() as i64)),
+        _ => Err(expected("object", v)),
+    })
+}
+
+pub fn objkeys(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    read_each_or(c, a, Some((false, "an object")), |v| match v {
+        J::Obj(m) => Ok(Reply::Array(
+            m.keys().map(|k| Reply::Bulk(k.clone().into_bytes())).collect(),
+        )),
+        _ => Err(String::new()),
+    })
+}
+
+pub fn arrindex(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if a.len() > 6 {
+        return cmd::wrong_args("json.arrindex");
+    }
+    let needle = match value_of(&a[3]) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let num = |i: usize| match a.get(i) {
+        None => Ok(0),
+        Some(b) => cmd::int(b),
+    };
+    let (start, stop) = match (num(4), num(5)) {
+        (Ok(s), Ok(e)) => (s, e),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    read_each(c, &a[..3], false, |v| match v {
+        J::Arr(x) => {
+            let len = x.len() as i64;
+            let fix = |i: i64| if i < 0 { (len + i).max(0) } else { i.min(len) };
+            let s = fix(start);
+            let e = if stop == 0 { len } else { fix(stop) };
+            let at = (s..e).find(|&i| x[i as usize] == needle);
+            Ok(Reply::Int(at.unwrap_or(-1)))
+        }
+        _ => Err(expected("array", v)),
+    })
+}
+
+fn num_op(c: &mut Ctx, a: &[Bytes], mul: bool) -> Reply {
+    let p = match path_of(a, 2) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let by = match value_of(&a[3]) {
+        Ok(v @ (J::Int(_) | J::Float(_))) => v,
+        Ok(_) => {
+            return Reply::err(format!(
+                "ERR Path '{}' does not exist or does not contains a number",
+                p.text
+            ))
+        }
+        Err(e) => return e,
+    };
+    let ptext = p.text.clone();
+    let items = match write_each(c, &a[1], &p, |v| {
+        let r = match (&*v, &by) {
+            (J::Int(x), J::Int(y)) => {
+                let r = if mul { x.checked_mul(*y) } else { x.checked_add(*y) };
+                match r {
+                    Some(r) => J::Int(r),
+                    None => J::Float(if mul {
+                        *x as f64 * *y as f64
+                    } else {
+                        *x as f64 + *y as f64
+                    }),
+                }
+            }
+            (x, y) => match (x.num(), y.num()) {
+                (Some(x), Some(y)) => J::Float(if mul { x * y } else { x + y }),
+                _ => {
+                    return Err(format!(
+                        "ERR Path '{}' does not exist or does not contains a number",
+                        ptext
+                    ))
+                }
+            },
+        };
+        if let J::Float(f) = r {
+            if !f.is_finite() {
+                return Err("ERR result is an infinite number".into());
+            }
+        }
+        *v = r.clone();
+        Ok(text(&r))
+    }) {
+        Ok(x) => x,
+        Err(Reply::Err(e)) if e.contains("does not exist") => {
+            return Reply::err(format!(
+                "ERR Path '{}' does not exist or does not contains a number",
+                p.text
+            ))
+        }
+        Err(e) => return e,
+    };
+    if p.legacy {
+        return shaped(&p, items);
+    }
+    // (a JSONPath gives one text: the new values, null where there was no number)
+    let vals: Vec<J> = items
+        .into_iter()
+        .map(|r| match r {
+            Ok(Reply::Bulk(b)) => json::parse(&b).unwrap_or(J::Null),
+            _ => J::Null,
+        })
+        .collect();
+    text(&J::Arr(vals))
+}
+
+pub fn numincrby(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    num_op(c, a, false)
+}
+
+pub fn nummultby(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    num_op(c, a, true)
+}
+
+pub fn strappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let (p, val) = match a.len() {
+        3 => (Path::root(), &a[2]),
+        4 => match path_of(a, 2) {
+            Ok(p) => (p, &a[3]),
+            Err(e) => return e,
+        },
+        _ => return cmd::wrong_args("json.strappend"),
+    };
+    let add = match value_of(val) {
+        Ok(J::Str(s)) => s,
+        Ok(_) => {
+            return Reply::err(format!(
+                "WRONGTYPE wrong type of path value - expected string but found {}",
+                String::from_utf8_lossy(val)
+            ))
+        }
+        Err(e) => return e,
+    };
+    match write_each_or(c, &a[1], &p, Some((false, "a string")), |v| match v {
+        J::Str(s) => {
+            s.push_str(&add);
+            Ok(Reply::Int(s.len() as i64))
+        }
+        _ => Err(String::new()),
+    }) {
+        Ok(items) => shaped(&p, items),
+        Err(e) => e,
+    }
+}
+
+fn values(a: &[Bytes]) -> Result<Vec<J>, Reply> {
+    a.iter().map(|t| value_of(t)).collect()
+}
+
+pub fn arrappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let p = match path_of(a, 2) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let vs = match values(&a[3..]) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match write_each_or(c, &a[1], &p, Some((true, "an array")), |v| match v {
+        J::Arr(x) => {
+            x.extend(vs.iter().cloned());
+            Ok(Reply::Int(x.len() as i64))
+        }
+        _ => Err(String::new()),
+    }) {
+        Ok(items) => shaped(&p, items),
+        Err(e) => e,
+    }
+}
+
+pub fn arrinsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let p = match path_of(a, 2) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let idx = match cmd::int(&a[3]) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let vs = match values(&a[4..]) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match write_each_or(c, &a[1], &p, Some((false, "an array")), |v| match v {
+        J::Arr(x) => {
+            let len = x.len() as i64;
+            let i = if idx < 0 { len + idx } else { idx };
+            if i < 0 || i > len {
+                return Err("ERR index out of bounds".into());
+            }
+            let i = i as usize;
+            x.splice(i..i, vs.iter().cloned());
+            Ok(Reply::Int(x.len() as i64))
+        }
+        _ => Err(String::new()),
+    }) {
+        Ok(items) => shaped(&p, items),
+        Err(e) => e,
+    }
+}
+
+pub fn arrpop(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if a.len() > 4 {
+        return cmd::wrong_args("json.arrpop");
+    }
+    let p = match path_of(a, 2) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let idx = match a.get(3).map(|b| cmd::int(b)) {
+        None => -1,
+        Some(Ok(i)) => i,
+        Some(Err(e)) => return e,
+    };
+    match write_each_or(c, &a[1], &p, Some((false, "an array")), |v| match v {
+        J::Arr(x) if x.is_empty() => Ok(Reply::Nil),
+        J::Arr(x) => {
+            let len = x.len() as i64;
+            let i = if idx < 0 { (len + idx).max(0) } else { idx.min(len - 1) };
+            Ok(text(&x.remove(i as usize)))
+        }
+        _ => Err(String::new()),
+    }) {
+        Ok(items) => shaped(&p, items),
+        Err(e) => e,
+    }
+}
+
+pub fn arrtrim(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let p = match path_of(a, 2) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let (s, e) = match (cmd::int(&a[3]), cmd::int(&a[4])) {
+        (Ok(s), Ok(e)) => (s, e),
+        (Err(x), _) | (_, Err(x)) => return x,
+    };
+    match write_each_or(c, &a[1], &p, Some((false, "an array")), |v| match v {
+        J::Arr(x) => {
+            match cmd::range(s, e, x.len()) {
+                Some((s, e)) => {
+                    x.truncate(e + 1);
+                    x.drain(..s);
+                }
+                None => x.clear(),
+            }
+            Ok(Reply::Int(x.len() as i64))
+        }
+        _ => Err(String::new()),
+    }) {
+        Ok(items) => shaped(&p, items),
+        Err(e) => e,
+    }
+}
+
+pub fn toggle(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let p = match path_of(a, 2) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let legacy = p.legacy;
+    match write_each_or(c, &a[1], &p, Some((false, "a bool")), |v| match v {
+        J::Bool(b) => {
+            *b = !*b;
+            Ok(if legacy {
+                Reply::Bulk(if *b { b"true".to_vec() } else { b"false".to_vec() })
+            } else {
+                Reply::Int(*b as i64)
+            })
+        }
+        _ => Err(String::new()),
+    }) {
+        Ok(items) => shaped(&p, items),
+        Err(e) => e,
+    }
+}
+
+pub fn clear(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if a.len() > 3 {
+        return cmd::wrong_args("json.clear");
+    }
+    let p = match path_of(a, 2) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let mut n = 0;
+    let r = write_each(c, &a[1], &p, |v| {
+        match v {
+            J::Arr(x) if !x.is_empty() => x.clear(),
+            J::Obj(m) if !m.is_empty() => m.clear(),
+            J::Int(i) if *i != 0 => *i = 0,
+            J::Float(f) if *f != 0.0 => *v = J::Int(0),
+            _ => return Ok(Reply::Nil),
+        }
+        n += 1;
+        Ok(Reply::Nil)
+    });
+    match r {
+        Ok(_) => Reply::Int(n),
+        Err(e) => e,
+    }
+}
+
+pub fn merge(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let p = match path_of(a, 2) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let patch = match value_of(&a[3]) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let exists = match c.peek(&a[1]) {
+        None => false,
+        Some(e) if matches!(&*e.val, Value::Json(_)) => true,
+        Some(_) => return wrong_key(),
+    };
+    if !exists {
+        if !p.is_root() {
+            return Reply::err("ERR new objects must be created at the root");
+        }
+        let mut v = J::Null;
+        json::merge(&mut v, &patch);
+        c.put(&a[1], Value::Json(Box::new(v)), 0);
+        return Reply::Ok;
+    }
+    let found = match doc(c, &a[1]) {
+        Ok(Some(r)) => p.find(r),
+        _ => Vec::new(),
+    };
+    if found.is_empty() {
+        // (a new key in the parent objects, as JSON.SET adds it)
+        let mut v = J::Null;
+        json::merge(&mut v, &patch);
+        return match set_at(c, &a[1], &p, v, false, false) {
+            Ok(_) => Reply::Ok,
+            Err(e) => e,
+        };
+    }
+    let Ok(Some(root)) = doc_mut(c, &a[1]) else {
+        return Reply::Ok;
+    };
+    for q in &found {
+        if let Some(x) = at_mut(root, q) {
+            json::merge(x, &patch);
+        }
+    }
+    Reply::Ok
+}
+
+fn resp(v: &J) -> Reply {
+    match v {
+        J::Null => Reply::Nil,
+        J::Bool(b) => Reply::Simple(if *b { "true" } else { "false" }.into()),
+        J::Int(i) => Reply::Int(*i),
+        J::UInt(i) => Reply::Bulk(i.to_string().into_bytes()),
+        J::Float(f) => Reply::Bulk(f.to_string().into_bytes()),
+        J::Str(s) => Reply::Bulk(s.clone().into_bytes()),
+        J::Arr(a) => {
+            let mut o = vec![Reply::Simple("[".into())];
+            o.extend(a.iter().map(resp));
+            Reply::Array(o)
+        }
+        J::Obj(m) => {
+            let mut o = vec![Reply::Simple("{".into())];
+            for (k, x) in m {
+                o.push(Reply::Bulk(k.clone().into_bytes()));
+                o.push(resp(x));
+            }
+            Reply::Array(o)
+        }
+    }
+}
+
+pub fn resp_(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if a.len() > 3 {
+        return cmd::wrong_args("json.resp");
+    }
+    read_each(c, a, false, |v| Ok(resp(v)))
+}
+
+pub fn debug(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if eq(&a[1], "help") {
+        return Reply::Array(
+            [
+                "MEMORY <key> [path] - reports memory usage",
+                "HELP                - this message",
+            ]
+            .iter()
+            .map(|s| Reply::Bulk(s.as_bytes().to_vec()))
+            .collect(),
+        );
+    }
+    if !eq(&a[1], "memory") || a.len() < 3 || a.len() > 4 {
+        return Reply::err("ERR unknown subcommand - try `JSON.DEBUG HELP`");
+    }
+    let r = read_each(c, &a[1..], false, |v| Ok(Reply::Int(v.mem() as i64)));
+    match r {
+        Reply::Nil => Reply::Int(0),
+        r => r,
+    }
+}

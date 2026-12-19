@@ -21,6 +21,8 @@ ryntar-server --kv-addr 127.0.0.1:6379
 | `--kv-appendfsync` | `RYNTAR_KV_APPENDFSYNC` | `everysec` | `always`: a write is acknowledged once it is on disk; `no`: the system decides |
 | `--kv-persist` | `RYNTAR_KV_PERSIST` | `true` | `false`: memory only |
 | `--kv-maxclients` | `RYNTAR_KV_MAXCLIENTS` | `10000` | |
+| `--kv-shards` | `RYNTAR_KV_SHARDS` | `1` | in a cluster: the keys are split in this many shards by hash slot, see below |
+| `--kv-sentinel-name` | `RYNTAR_KV_SENTINEL_NAME` | `ryntar` | the name of the primary for Sentinel clients (one shard) |
 
 The memory of kv is carved out of the server's `memory_limit`: with `--memory-limit 4gb` and the default,
 search gets 3 GB and kv 1 GB. When kv is full, writes fail with the Redis error
@@ -56,7 +58,35 @@ the primary's disk and on one replica, so a kill of the primary loses nothing ac
 few milliseconds behind, and a failover may lose those. `WAIT numreplicas timeout` waits for replicas as in
 Redis.
 
-All keys are on the primary: kv in a cluster gives failover, not more memory or more writes than one node.
+With one shard (the default) all keys are on the primary: kv in a cluster gives failover, not more memory
+or more writes than one node. Clients that find the primary through Sentinels (redis-py `Sentinel`, Jedis
+`JedisSentinelPool`, Lettuce `RedisURI.sentinel`) can be given any nodes as Sentinels: every node answers
+`SENTINEL get-master-addr-by-name`, `masters`, `master`, `replicas`, `sentinels`, `myid` and `ckquorum`
+for the name `--kv-sentinel-name`, and publishes `+switch-master` on a failover.
+
+### Shards
+
+With `--kv-shards N` (N > 1, the same on every node) the 16384 hash slots of Redis Cluster are split in N
+even ranges, and each data node with kv holds the keys of one shard: the cluster puts a new node in the
+shard with the fewest nodes, and chooses a primary per shard, as above. Each shard fails over on its own;
+with `always` an acknowledged write is on its primary and one replica of its shard, so give each shard two
+nodes or more.
+
+Redis Cluster clients (`redis-cli -c`, redis-py `RedisCluster`, Jedis `JedisCluster`, Lettuce
+`RedisClusterClient`, go-redis `ClusterClient`) work as with Redis: `CLUSTER SLOTS`, `SHARDS`, `NODES`,
+`INFO`, `MYID`, `KEYSLOT`, `COUNTKEYSINSLOT` and `GETKEYSINSLOT`; a key of another shard is answered with
+`MOVED <slot> <host:port>`, keys of several slots in one command with `CROSSSLOT`, a shard without a
+primary with `CLUSTERDOWN`; hash tags (`{user1}:a`) keep keys in one slot; `READONLY` lets a replica
+answer reads; `SELECT` other than 0 is refused, as in Redis Cluster. `PUBLISH` reaches subscribers on all
+nodes. Slots are not moved between shards: the number of shards is fixed when the cluster first starts.
+
+Nodes without the `data` role (coordinators) that run kv hold no keys: they are a proxy for clients that do
+not speak Redis Cluster. A command with keys goes to the primary of its shard, over connections of that
+client of their own, so blocking pops, `WATCH` and `MULTI` keep their meaning (a transaction stays on the
+slot of its first key); `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` and `TOUCH` with keys of several shards
+are split and their replies put together (not atomic, as in other Redis proxies); `FLUSHALL`, `FLUSHDB`,
+`SCRIPT LOAD` and `FUNCTION LOAD` go to every primary, `DBSIZE` and `KEYS` add up the shards. `SCAN`,
+`RANDOMKEY` and `FT.*` are refused there: use a cluster client or a node of a shard.
 Nodes replicate as the user `_ryntar_cluster` with the cluster secret as its password.
 
 ## Users
@@ -178,12 +208,14 @@ others, kv and Redis one after the other, twice (2026-12-19):
 | `XADD`, 100 streams | 472 thousand/s | 410–419 thousand/s |
 | `XREVRANGE ... COUNT 10` | 311 thousand/s | 192 thousand/s |
 | `XREADGROUP ... COUNT 10` | 366 thousand/s | 274 thousand/s |
-| `MSET` of 10 keys (`redis-benchmark`) | 157–162 thousand/s | 291–292 thousand/s |
+| `MSET` of 10 keys (`redis-benchmark`) | 236 thousand/s (2026-12-20) | 286 thousand/s |
 | `MGET` of 10 keys | 237–241 thousand/s | 291–292 thousand/s |
 | `PUBLISH` to 10,000 subscribers, delay p50 / p99 | 26 / 61 ms | 24–25 / 59–66 ms |
 
-kv runs a thread per connection. Give it whole CPUs (a cpuset, or the static CPU manager policy of the
-kubelet) rather than a CPU quota: under a quota of two CPUs on a machine with more, the threads use the
-quota up early in each period, and kv does less than Redis (229 against 416 thousand/s, with 50 ms stalls
-at p99.9). Memory is higher than Redis's for streams (about 460 MB against 235 MB for 2.3 million entries
-of 100 bytes). The numbers vary between runs; compare only runs made side by side.
+kv runs a thread per connection. Under a CPU quota (`--cpus 2` on a machine with more) it keeps the
+connection threads on as many CPUs as the quota allows, the least busy ones (`KV_NO_CPU_FIT` turns this
+off): 593 thousand/s and p99.9 0.37 ms against 426 thousand/s for Redis (2026-12-20; before, 229 thousand/s
+with 50 ms stalls). Memory is higher than Redis's for streams (347–399 MB against 229 MB for 2 million
+entries of 100 bytes). With `--kv-appendfsync always` one node does 43–48 thousand `SET`/s (Redis 52–57);
+in a cluster of three, where a write waits for a replica's disk too, 7–21 thousand/s with p50 2–4 ms on the
+Mac's disk (2026-12-20). The numbers vary between runs; compare only runs made side by side.

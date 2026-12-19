@@ -7,6 +7,16 @@ description = "Key-value store, pub/sub and queues of ryntar, spoken over the Re
 
 [dependencies]
 indexmap = "2"
+mlua = { version = "0.11", features = ["lua51", "vendored", "send"] }
+serde_json.workspace = true
+rustc-hash = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+# (the allocator of ryntar-server, for the kv-server example that is compared with Redis)
+mimalloc.workspace = true
 
 [lints]
 workspace = true

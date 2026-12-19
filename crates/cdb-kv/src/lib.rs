@@ -6,17 +6,26 @@
 //! shards (in one order, so they cannot deadlock), `MULTI`/`EXEC` and whole-keyspace commands hold all of them.
 pub mod aof;
 pub mod block;
+pub mod clients;
+pub mod cluster;
 pub mod cmd;
+pub mod cpufit;
 pub mod ctx;
 pub mod db;
+pub mod dbs;
 pub mod glob;
+pub mod json;
 pub mod log;
 pub mod num;
+pub mod proxy;
 pub mod pubsub;
 pub mod repl;
 pub mod replica;
 pub mod resp;
+mod script;
+pub mod sentinel;
 mod session;
+pub mod snowball;
 pub mod stream;
 pub mod types;
 
@@ -32,13 +41,16 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// The version of Redis whose answers are matched (`redis_version` of `INFO`, `HELLO`).
 pub const REDIS_VERSION: &str = "7.4.0";
+
+/// `min-replicas-to-write`: writes are refused with fewer replicas attached (0: never).
+pub(crate) static MIN_TO_WRITE: AtomicUsize = AtomicUsize::new(0);
 
 /// Checks a user and a password; Some(may write) when they are right.
 pub type AuthFn = dyn Fn(&str, &str) -> Option<bool> + Send + Sync;
@@ -162,11 +174,22 @@ pub struct ClientInfo {
     pub lib_name: String,
     pub lib_ver: String,
     pub proto: u8,
+    /// `SELECT`.
+    pub db: u32,
+    /// The user it authenticated as.
+    pub user: String,
+    pub laddr: String,
+    /// Subscribed to channels or patterns (`CLIENT KILL TYPE pubsub`).
+    pub pubsub: bool,
+    /// A replica that took the connection over.
+    pub replica: bool,
 }
 
 pub struct Kv {
     pub db: Db,
     pub ps: PubSub,
+    /// Kill, pause and tracking of clients.
+    pub ctl: clients::Ctl,
     pub blk: Waiters,
     /// Where old stream entries go.
     pub spill: log::Spill,
@@ -189,6 +212,37 @@ pub struct Kv {
     pub cfg: Config,
     pub stop: Arc<AtomicBool>,
     pub port: AtomicU32,
+    /// The Lua interpreter of scripts, started on the first one.
+    lua: Mutex<Option<script::Engine>>,
+    /// Changes of the libraries of functions in the metadata.
+    lua_gen: AtomicU64,
+    /// The indexes of `FT.*` and the ids of their documents.
+    pub ft: Mutex<cmd::search::Ft>,
+    /// Some index of `FT.*` exists: writes give documents new ids.
+    pub ft_on: AtomicBool,
+    /// Shards by hash slot (`cluster.rs`); read on each command when `cluster_on`.
+    cluster_view: RwLock<Option<Arc<cluster::View>>>,
+    cluster_on: AtomicBool,
+    /// Messages published here, for the primaries of the other shards.
+    pub pub_out: Mutex<std::collections::VecDeque<(Bytes, Bytes)>>,
+    /// The user and password this node uses on the others (the cluster's).
+    pub cluster_auth: Mutex<Option<(String, String)>>,
+    /// This node holds no keys: commands with keys go to the primaries of their shards (`proxy.rs`).
+    pub proxy: AtomicBool,
+    /// What this node answers as a Sentinel.
+    sentinel_view: RwLock<Option<sentinel::View>>,
+    sentinel_on: AtomicBool,
+    pub(crate) pub_fwd: std::sync::Once,
+    script_kill: AtomicBool,
+    script_busy: AtomicBool,
+    script_wrote: AtomicBool,
+    /// When the running script started, and whether it is a function.
+    script_start: AtomicI64,
+    script_fn: AtomicBool,
+    /// The running script (name, command) and the counts of libraries and functions, for FUNCTION STATS
+    /// while the interpreter is busy.
+    script_desc: Mutex<(String, Vec<Bytes>)>,
+    lua_counts: Mutex<(usize, usize)>,
 }
 
 /// Milliseconds since the epoch.
@@ -244,6 +298,8 @@ pub struct Opts {
     pub may_block: bool,
     pub loading: bool,
     pub read_only: bool,
+    /// The database (`SELECT`) of the client.
+    pub db: u32,
 }
 
 /// What running a command gave.
@@ -298,6 +354,7 @@ impl Kv {
         let kv = Arc::new(Kv {
             db: Db::new(),
             ps: PubSub::default(),
+            ctl: clients::Ctl::default(),
             repl: repl::Repl::default(),
             spill: log::Spill::new(cfg.dir.as_ref().map(|d| d.join("streams")), cfg.stream_memory)?,
             blk: Waiters::default(),
@@ -316,6 +373,25 @@ impl Kv {
             cfg,
             stop: Arc::new(AtomicBool::new(false)),
             port: AtomicU32::new(0),
+            lua: Mutex::new(None),
+            lua_gen: AtomicU64::new(0),
+            ft: Mutex::new(cmd::search::Ft::default()),
+            ft_on: AtomicBool::new(false),
+            cluster_view: RwLock::new(None),
+            cluster_on: AtomicBool::new(false),
+            pub_out: Mutex::new(std::collections::VecDeque::new()),
+            cluster_auth: Mutex::new(None),
+            proxy: AtomicBool::new(false),
+            sentinel_view: RwLock::new(None),
+            sentinel_on: AtomicBool::new(false),
+            pub_fwd: std::sync::Once::new(),
+            script_kill: AtomicBool::new(false),
+            script_busy: AtomicBool::new(false),
+            script_wrote: AtomicBool::new(false),
+            script_start: AtomicI64::new(0),
+            script_fn: AtomicBool::new(false),
+            script_desc: Mutex::new((String::new(), Vec::new())),
+            lua_counts: Mutex::new((0, 0)),
         });
         let o = Opts {
             loading: true,
@@ -424,6 +500,14 @@ impl Kv {
     }
 
     pub(crate) fn meta_local(&self, k: &str, v: Option<String>) {
+        if k.starts_with(script::LIB_PREFIX) {
+            self.lua_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(name) = k.strip_prefix(cmd::search::META_PREFIX) {
+            let mut ft = self.ft.lock().unwrap_or_else(|p| p.into_inner());
+            cmd::search::load(&mut ft, name, v.as_deref());
+            self.ft_on.store(!ft.idx.is_empty(), Ordering::Release);
+        }
         let mut m = self.meta.write().unwrap_or_else(|p| p.into_inner());
         match v {
             Some(v) => m.insert(k.to_string(), v),
@@ -548,6 +632,16 @@ impl Kv {
                 seq: 0,
             };
         }
+        if spec.write() && !o.loading {
+            if let Some(e) = self.no_replicas() {
+                return Out {
+                    reply: e,
+                    would_block: false,
+                    retry_as: None,
+                    seq: 0,
+                };
+            }
+        }
         if spec.write() && !o.loading && self.repl.replica.load(Ordering::Relaxed) {
             return Out {
                 reply: Reply::err("READONLY You can't write against a read only replica."),
@@ -578,6 +672,7 @@ impl Kv {
         c.no_block = !o.may_block;
         c.client = o.client;
         c.v3 = o.v3;
+        c.db = o.db;
         let reply = apply(&mut c, spec, argv);
         let seq = if o.loading { 0 } else { self.journal(&c.fx.journal) };
         let fx = std::mem::take(&mut c.fx);
@@ -605,6 +700,7 @@ impl Kv {
         let mut c = Ctx::new(self, lk, now_ms());
         c.client = o.client;
         c.v3 = o.v3;
+        c.db = o.db;
         c.no_block = true;
         if epoch.is_some_and(|e| e != self.db.epoch.load(Ordering::Relaxed)) {
             return (None, 0);
@@ -626,6 +722,10 @@ impl Kv {
                 replies.push(unknown_command(argv));
                 continue;
             };
+            if let Some(e) = spec.write().then(|| self.no_replicas()).flatten() {
+                replies.push(e);
+                continue;
+            }
             if spec.write() && o.read_only {
                 replies.push(Reply::err(format!(
                     "NOPERM User has no permissions to run the '{}' command",
@@ -638,6 +738,10 @@ impl Kv {
                 continue;
             }
             let r = apply(&mut c, spec, argv);
+            if spec.flags & cmd::WRITE == 0 && self.ctl.tracks() && !r.is_err() {
+                let keys: Vec<Bytes> = spec.keys(argv).into_iter().map(|i| argv[i].clone()).collect();
+                self.ctl.read(o.client, &keys, false);
+            }
             recs.append(&mut c.fx.journal);
             replies.push(r);
             self.stats.commands.fetch_add(1, Ordering::Relaxed);
@@ -706,17 +810,23 @@ impl Kv {
 
     /// Effects of a command after its locks: notifications, index updates, blocked clients.
     fn post(&self, fx: Effects) {
+        if fx.flushed {
+            self.ctl.flushed(fx.by);
+        } else if !fx.modified.is_empty() {
+            self.ctl.changed(&fx.modified, fx.by);
+        }
         for (_, event, key) in fx.notes {
             let f = self.notify_flags();
+            let (db, key) = dbs::split(&key);
             if f & note::KEYSPACE != 0 {
-                let mut ch = b"__keyspace@0__:".to_vec();
-                ch.extend_from_slice(&key);
+                let mut ch = format!("__keyspace@{db}__:").into_bytes();
+                ch.extend_from_slice(key);
                 self.ps.publish(&ch, event.as_bytes());
             }
             if f & note::KEYEVENT != 0 {
-                let mut ch = b"__keyevent@0__:".to_vec();
+                let mut ch = format!("__keyevent@{db}__:").into_bytes();
                 ch.extend_from_slice(event.as_bytes());
-                self.ps.publish(&ch, &key);
+                self.ps.publish(&ch, key);
             }
         }
         // (the primary indexes hashes; a replica has the same index through it)
@@ -729,6 +839,13 @@ impl Kv {
         if fx.wake {
             self.blk.wake();
         }
+    }
+
+    /// NOREPLICAS when `min-replicas-to-write` asks for more replicas than are attached.
+    pub(crate) fn no_replicas(&self) -> Option<Reply> {
+        let n = MIN_TO_WRITE.load(Ordering::Relaxed);
+        (n > 0 && !self.repl.replica.load(Ordering::Relaxed) && self.repl.replicas().len() < n)
+            .then(|| Reply::err("NOREPLICAS Not enough good replicas to write."))
     }
 
     pub fn over_limit(&self) -> bool {
@@ -995,6 +1112,34 @@ impl Kv {
 pub struct Dump {
     entries: Vec<db::Entry>,
     meta: Vec<Vec<Bytes>>,
+}
+
+impl Kv {
+    /// PUBLISH of a client here: to the subscribers here, and in a cluster to the other nodes.
+    pub fn publish(&self, ch: &[u8], msg: &[u8]) -> i64 {
+        let n = self.ps.publish(ch, msg);
+        if self.cluster_on.load(Ordering::Relaxed) {
+            cluster::fanout::push(self, ch, msg);
+        }
+        n
+    }
+
+    /// Up to `max` keys of database 0 in hash slot `s`.
+    pub fn keys_in_slot(&self, s: u16, max: usize) -> Vec<Bytes> {
+        let now = now_ms();
+        let mut out = Vec::new();
+        for i in 0..db::SHARDS {
+            for e in self.db.shard(i).all() {
+                if out.len() >= max {
+                    return out;
+                }
+                if !e.expired(now) && dbs::of(&e.key) == 0 && cluster::slot(&e.key) == s {
+                    out.push(e.key.clone());
+                }
+            }
+        }
+        out
+    }
 }
 
 impl Dump {
