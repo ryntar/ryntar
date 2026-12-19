@@ -6888,7 +6888,14 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             let fty = ty(field);
             let date = matches!(fty, Some(FType::Date { .. }));
             let format = date_format(d.format.as_deref(), fty.as_ref());
-            let fmt_date = |v: f64| date_text(format, v as i64);
+            // a value past the range of a long (the sum of many dates) is printed as null, as ES does
+            let fmt_date = |v: f64| {
+                if v.is_finite() && v.abs() < 9.223_372_036_854_775e18 {
+                    J::String(date_text(format, v as i64))
+                } else {
+                    J::Null
+                }
+            };
             let some = m.count > 0;
             match kind {
                 MetricKind::Sum if date => json!({"value": m.sum.value, "value_as_string": fmt_date(m.sum.value)}),

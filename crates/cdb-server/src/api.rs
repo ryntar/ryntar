@@ -3185,6 +3185,10 @@ impl Server {
         crate::joinagg::fill(self, idx.copied().unwrap_or("_all"), &mut out, &joins)?;
         crate::join::fill_inner_hits(self, idx.copied().unwrap_or("_all"), &mut out, &inner)?;
         if let Some(sg) = &suggest {
+            // (suggesters run beside the query: ES does not count with its early-stopping collector then)
+            if let Some(o) = out.as_object_mut() {
+                o.shift_remove("terminated_early");
+            }
             out["suggest"] =
                 crate::suggest::run(self, idx.copied().unwrap_or("_all"), sg, body.get("_source"), &targets)?;
         }
@@ -7133,6 +7137,21 @@ mod server_tests {
             (&json!(false), &json!(6))
         );
         assert!(search(json!({})).1.get("terminated_early").is_none());
+        // an exact count with no hits and no aggregations: ES says it did not stop early
+        for body in [
+            json!({"size": 0, "track_total_hits": true}),
+            json!({"size": 0, "track_total_hits": 2147483647}),
+        ] {
+            assert_eq!(search(body).1["terminated_early"], json!(false));
+        }
+        for body in [
+            json!({"size": 0}),
+            json!({"size": 0, "track_total_hits": 100}),
+            json!({"size": 1, "track_total_hits": true}),
+            json!({"size": 0, "track_total_hits": true, "aggs": {}}),
+        ] {
+            assert!(search(body.clone()).1.get("terminated_early").is_none(), "{body}");
+        }
         // explain: the term weight in Lucene's wording, value equal to the score
         let (_, r) = search(json!({"explain": true, "size": 1, "query": {"match": {"t": "fox"}}}));
         let h = &r["hits"]["hits"][0];

@@ -4170,6 +4170,9 @@ pub fn search_with(
     out.insert("timed_out".into(), J::Bool(timed_out));
     if req.terminate_after > 0 {
         out.insert("terminated_early".into(), J::Bool(terminated));
+    } else if req.size == 0 && req.track_total.is_some_and(|t| t >= i32::MAX as u64) && req.aggs.is_none() {
+        // an exact count and nothing else: ES counts it with a collector that may stop early, and says it did not
+        out.insert("terminated_early".into(), J::Bool(false));
     }
     out.insert(
         "_shards".into(),

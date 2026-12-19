@@ -1016,3 +1016,19 @@ fn sums_over_shards_as_elasticsearch_adds_them() {
     assert_eq!(f(&all["sv"]["value"]), sum.value);
     assert_eq!(f(&all["g"]["location"]["lat"]), lat / n);
 }
+
+#[test]
+fn date_stats_print_null_for_a_sum_past_the_range_of_a_long() {
+    // ten million dates of 2013 sum to about 1.4e19, more than a long holds: ES prints that sum as null
+    let docs: Vec<J> = (0..1200).map(|_| json!({"d": 8_000_000_000_000_000i64})).collect();
+    let s = index("dsum", 1, json!({"d": {"type": "date"}}), &docs);
+    let r = ok(&s, "dsum", json!({"size": 0, "aggs": {"s": {"stats": {"field": "d"}}}}));
+    assert_eq!(r["s"]["sum_as_string"], J::Null, "{r}");
+    assert!(r["s"]["min_as_string"].is_string(), "{r}");
+    let r = ok(
+        &s,
+        "dsum",
+        json!({"size": 0, "query": {"range": {"d": {"lt": 10}}}, "aggs": {"s": {"stats": {"field": "d"}}}}),
+    );
+    assert_eq!(r["s"]["count"], json!(0));
+}
