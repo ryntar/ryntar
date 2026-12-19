@@ -56,7 +56,17 @@ pub mod note {
         if f & ALL == ALL {
             s.push('A');
         } else {
-            for (b, c) in [(GENERIC, 'g'), (STRING, '$'), (LIST, 'l'), (SET, 's'), (HASH, 'h'), (ZSET, 'z'), (EXPIRED, 'x'), (EVICTED, 'e'), (STREAM, 't')] {
+            for (b, c) in [
+                (GENERIC, 'g'),
+                (STRING, '$'),
+                (LIST, 'l'),
+                (SET, 's'),
+                (HASH, 'h'),
+                (ZSET, 'z'),
+                (EXPIRED, 'x'),
+                (EVICTED, 'e'),
+                (STREAM, 't'),
+            ] {
                 if f & b != 0 {
                     s.push(c);
                 }
@@ -167,7 +177,12 @@ impl<'a> Ctx<'a> {
 
     fn hash_gone(&mut self, key: &[u8]) {
         if let Some(ix) = self.kv.index_of(key) {
-            self.fx.hashes.push(HashChange { index: ix, key: key.to_vec(), ver: self.kv.db.next_ver(), fields: None });
+            self.fx.hashes.push(HashChange {
+                index: ix,
+                key: key.to_vec(),
+                ver: self.kv.db.next_ver(),
+                fields: None,
+            });
         }
     }
 
@@ -330,13 +345,24 @@ impl<'a> Ctx<'a> {
             let (old, exp) = (e.mem, e.exp);
             e.mem = key.len() + 96 + e.val.mem();
             let new = e.mem;
-            let fields = match &*e.val {
-                Value::Hash(hh) => Some(hh.m.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()),
+            let ix = match &*e.val {
+                Value::Hash(_) => self.kv.index_of(&key),
+                _ => None,
+            };
+            let fields = match (&ix, &*e.val) {
+                (Some(_), Value::Hash(hh)) => {
+                    Some(hh.m.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>())
+                }
                 _ => None,
             };
             sh.account(old, new, exp, exp);
-            if let Some(ix) = self.kv.index_of(&key) {
-                self.fx.hashes.push(HashChange { index: ix, key: key.clone(), ver, fields });
+            if let Some(ix) = ix {
+                self.fx.hashes.push(HashChange {
+                    index: ix,
+                    key: key.clone(),
+                    ver,
+                    fields,
+                });
             }
         }
         self.lk.settle(&self.kv.db.used);

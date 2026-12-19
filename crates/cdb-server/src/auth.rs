@@ -412,6 +412,17 @@ fn client_credential(req: &Request) -> Option<&'static Credential> {
 /// Decides whether the request may proceed: the credential it came with (`None`: client authentication is off, or
 /// a node-to-node request), or the rejection to send. `need` is the role the request needs when that is not
 /// decided by its path (a route of the embedding program).
+/// The role of a user and its password, for clients of the kv module (constant-time over all users).
+pub fn verify(name: &str, secret: &str) -> Option<Role> {
+    let mut found = None;
+    for c in &get().credentials {
+        if ct_eq(c.name.as_bytes(), name.as_bytes()) & ct_eq(c.secret.as_bytes(), secret.as_bytes()) {
+            found = Some(c.role);
+        }
+    }
+    found
+}
+
 pub fn check(req: &Request, need: Option<Role>) -> Result<Option<&'static Credential>, Response> {
     let path = req.path.trim_start_matches('/');
     let first = path.split('/').next().unwrap_or("");

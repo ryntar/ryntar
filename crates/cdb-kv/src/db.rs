@@ -30,7 +30,15 @@ pub struct Entry {
 impl Entry {
     pub fn new(key: Bytes, val: Value, exp: i64, ver: u64, lru: u32) -> Entry {
         let mem = key.len() + 96 + val.mem();
-        Entry { key, val: Arc::new(val), exp, ver, lru, freq: 5, mem }
+        Entry {
+            key,
+            val: Arc::new(val),
+            exp,
+            ver,
+            lru,
+            freq: 5,
+            mem,
+        }
     }
     pub fn expired(&self, now: i64) -> bool {
         self.exp != 0 && self.exp <= now
@@ -164,7 +172,9 @@ impl Shard {
         // (a large keyspace is freed on another thread, as FLUSHALL ASYNC does)
         let old = std::mem::take(&mut self.map);
         if old.len() > 10_000 {
-            let _ = std::thread::Builder::new().name("kv-free".into()).spawn(move || drop(old));
+            let _ = std::thread::Builder::new()
+                .name("kv-free".into())
+                .spawn(move || drop(old));
         }
     }
     /// A copy whose values are shared, for a snapshot.
@@ -264,7 +274,9 @@ impl<'a> Locked<'a> {
         } else {
             let d = self.start - now;
             let mut cur = used.load(Ordering::Relaxed);
-            while let Err(x) = used.compare_exchange_weak(cur, cur.saturating_sub(d), Ordering::Relaxed, Ordering::Relaxed) {
+            while let Err(x) =
+                used.compare_exchange_weak(cur, cur.saturating_sub(d), Ordering::Relaxed, Ordering::Relaxed)
+            {
                 cur = x;
             }
         }

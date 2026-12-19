@@ -35,7 +35,13 @@ pub fn srem(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn smembers(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.set_of(&a[1]) {
-        Ok(s) => Reply::Set(s.map(|s| s.members()).unwrap_or_default().into_iter().map(Reply::Bulk).collect()),
+        Ok(s) => Reply::Set(
+            s.map(|s| s.members())
+                .unwrap_or_default()
+                .into_iter()
+                .map(Reply::Bulk)
+                .collect(),
+        ),
         Err(e) => e,
     }
 }
@@ -49,7 +55,12 @@ pub fn sismember(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn smismember(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.set_of(&a[1]) {
-        Ok(s) => Reply::Array(a[2..].iter().map(|m| Reply::Int(s.map(|s| s.contains(m)).unwrap_or(false) as i64)).collect()),
+        Ok(s) => Reply::Array(
+            a[2..]
+                .iter()
+                .map(|m| Reply::Int(s.map(|s| s.contains(m)).unwrap_or(false) as i64))
+                .collect(),
+        ),
         Err(e) => e,
     }
 }
@@ -119,7 +130,12 @@ pub fn srandmember(c: &mut Ctx, a: &[Bytes]) -> Reply {
             let mut idx: Vec<usize> = (0..len).collect();
             crate::shuffle(&mut idx);
             idx.truncate(n as usize);
-            Reply::Array(idx.into_iter().filter_map(|i| s.m.get_index(i).cloned()).map(Reply::Bulk).collect())
+            Reply::Array(
+                idx.into_iter()
+                    .filter_map(|i| s.m.get_index(i).cloned())
+                    .map(Reply::Bulk)
+                    .collect(),
+            )
         }
         Some(n) => Reply::Array(
             (0..n.unsigned_abs().min(1 << 24))

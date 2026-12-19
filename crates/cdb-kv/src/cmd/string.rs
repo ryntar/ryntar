@@ -78,7 +78,13 @@ pub fn set(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     let exists = old.is_some();
     let ok = !(nx && exists || xx && !exists);
-    let reply = if get { Reply::opt(old) } else if ok { Reply::Ok } else { Reply::Nil };
+    let reply = if get {
+        Reply::opt(old)
+    } else if ok {
+        Reply::Ok
+    } else {
+        Reply::Nil
+    };
     if !ok {
         return reply;
     }
@@ -125,7 +131,13 @@ fn setex_generic(c: &mut Ctx, a: &[Bytes], unit: &str, name: &str) -> Reply {
         Err(e) => return e,
     };
     c.put(&a[1], Value::Str(a[3].clone()), t);
-    c.journal(vec![b"SET".to_vec(), a[1].clone(), a[3].clone(), b"PXAT".to_vec(), ms(t)]);
+    c.journal(vec![
+        b"SET".to_vec(),
+        a[1].clone(),
+        a[3].clone(),
+        b"PXAT".to_vec(),
+        ms(t),
+    ]);
     c.notify(note::STRING, "set", &a[1]);
     c.notify(note::GENERIC, "expire", &a[1]);
     Reply::Ok
@@ -224,7 +236,7 @@ pub fn mget(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn mset(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    if a.len() % 2 == 0 {
+    if a.len().is_multiple_of(2) {
         return super::wrong_args("mset");
     }
     for p in a[1..].chunks(2) {
@@ -235,7 +247,7 @@ pub fn mset(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn msetnx(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    if a.len() % 2 == 0 {
+    if a.len().is_multiple_of(2) {
         return super::wrong_args("msetnx");
     }
     if a[1..].chunks(2).any(|p| c.exists(&p[0])) {
@@ -338,7 +350,9 @@ pub fn incrbyfloat(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn getrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    let (Ok(s), Ok(e)) = (int(&a[2]), int(&a[3])) else { return not_int() };
+    let (Ok(s), Ok(e)) = (int(&a[2]), int(&a[3])) else {
+        return not_int();
+    };
     let v = match get_str(c, &a[1]) {
         Ok(Some(v)) => v,
         Ok(None) => return Reply::bulk(Vec::new()),
@@ -378,7 +392,9 @@ pub fn setrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if off + a[3].len() > MAX_BULK {
         return Reply::err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
     }
-    let Ok(Some(s)) = c.str_mut(&a[1], true) else { return syntax() };
+    let Ok(Some(s)) = c.str_mut(&a[1], true) else {
+        return syntax();
+    };
     if s.len() < off + a[3].len() {
         s.resize(off + a[3].len(), 0);
     }

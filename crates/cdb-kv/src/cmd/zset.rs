@@ -11,7 +11,12 @@ fn pairs(items: Vec<(Bytes, f64)>, withscores: bool, v3: bool) -> Reply {
         return Reply::Array(items.into_iter().map(|(m, _)| Reply::Bulk(m)).collect());
     }
     if v3 {
-        return Reply::Array(items.into_iter().map(|(m, s)| Reply::Array(vec![Reply::Bulk(m), Reply::Double(s)])).collect());
+        return Reply::Array(
+            items
+                .into_iter()
+                .map(|(m, s)| Reply::Array(vec![Reply::Bulk(m), Reply::Double(s)]))
+                .collect(),
+        );
     }
     let mut v = Vec::with_capacity(items.len() * 2);
     for (m, s) in items {
@@ -70,7 +75,9 @@ pub fn zadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if xx && !exists {
         return if incr { Reply::Nil } else { Reply::Int(0) };
     }
-    let Ok(Some(z)) = c.zset_mut(&a[1], true) else { return syntax() };
+    let Ok(Some(z)) = c.zset_mut(&a[1], true) else {
+        return syntax();
+    };
     let (mut added, mut changed) = (0, 0);
     let mut last: Option<f64> = None;
     for (s, m) in items {
@@ -154,7 +161,12 @@ pub fn zscore(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn zmscore(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.zset_of(&a[1]) {
-        Ok(z) => Reply::Array(a[2..].iter().map(|m| z.and_then(|z| z.score(m)).map(Reply::Double).unwrap_or(Reply::Nil)).collect()),
+        Ok(z) => Reply::Array(
+            a[2..]
+                .iter()
+                .map(|m| z.and_then(|z| z.score(m)).map(Reply::Double).unwrap_or(Reply::Nil))
+                .collect(),
+        ),
         Err(e) => e,
     }
 }
@@ -176,7 +188,11 @@ struct SRange {
 }
 
 fn bound(b: &[u8]) -> Option<(f64, bool)> {
-    let (ex, v) = if b.first() == Some(&b'(') { (true, &b[1..]) } else { (false, b) };
+    let (ex, v) = if b.first() == Some(&b'(') {
+        (true, &b[1..])
+    } else {
+        (false, b)
+    };
     parse_f64(v).map(|f| (f, ex))
 }
 
@@ -255,21 +271,40 @@ impl LRange {
 
 fn by_score(z: &ZSet, r: SRange, rev: bool) -> Vec<(Bytes, f64)> {
     if rev {
-        z.iter().rev().skip_while(|(_, s)| !r.le_max(*s)).take_while(|(_, s)| r.ge_min(*s)).map(|(m, s)| (m.clone(), s)).collect()
+        z.iter()
+            .rev()
+            .skip_while(|(_, s)| !r.le_max(*s))
+            .take_while(|(_, s)| r.ge_min(*s))
+            .map(|(m, s)| (m.clone(), s))
+            .collect()
     } else {
-        z.iter().skip_while(|(_, s)| !r.ge_min(*s)).take_while(|(_, s)| r.le_max(*s)).map(|(m, s)| (m.clone(), s)).collect()
+        z.iter()
+            .skip_while(|(_, s)| !r.ge_min(*s))
+            .take_while(|(_, s)| r.le_max(*s))
+            .map(|(m, s)| (m.clone(), s))
+            .collect()
     }
 }
 
 fn by_lex(z: &ZSet, r: &LRange, rev: bool) -> Vec<(Bytes, f64)> {
     // (lexicographic ranges assume equal scores, as in Redis: members are filtered in score order)
-    let it: Box<dyn Iterator<Item = (&Bytes, f64)>> = if rev { Box::new(z.iter().rev()) } else { Box::new(z.iter()) };
+    let it: Box<dyn Iterator<Item = (&Bytes, f64)>> = if rev {
+        Box::new(z.iter().rev())
+    } else {
+        Box::new(z.iter())
+    };
     it.filter(|(m, _)| r.has(m)).map(|(m, s)| (m.clone(), s)).collect()
 }
 
 fn by_rank(z: &ZSet, start: i64, stop: i64, rev: bool) -> Vec<(Bytes, f64)> {
-    let Some((s, e)) = super::range(start, stop, z.len()) else { return vec![] };
-    let it: Box<dyn Iterator<Item = (&Bytes, f64)>> = if rev { Box::new(z.iter().rev()) } else { Box::new(z.iter()) };
+    let Some((s, e)) = super::range(start, stop, z.len()) else {
+        return vec![];
+    };
+    let it: Box<dyn Iterator<Item = (&Bytes, f64)>> = if rev {
+        Box::new(z.iter().rev())
+    } else {
+        Box::new(z.iter())
+    };
     it.skip(s).take(e - s + 1).map(|(m, s)| (m.clone(), s)).collect()
 }
 
@@ -298,7 +333,17 @@ enum By {
 }
 
 /// ZRANGE and its older forms, all in one.
-fn range_generic(c: &mut Ctx, key: &[u8], lo: &[u8], hi: &[u8], opts: &[Bytes], mut by: By, mut rev: bool, old: bool) -> Reply {
+#[allow(clippy::too_many_arguments)]
+fn range_generic(
+    c: &mut Ctx,
+    key: &[u8],
+    lo: &[u8],
+    hi: &[u8],
+    opts: &[Bytes],
+    mut by: By,
+    mut rev: bool,
+    old: bool,
+) -> Reply {
     let (mut withscores, mut lim) = (false, None);
     let mut i = 0;
     while i < opts.len() {
@@ -339,7 +384,9 @@ fn range_generic(c: &mut Ctx, key: &[u8], lo: &[u8], hi: &[u8], opts: &[Bytes], 
     };
     let items = match by {
         By::Rank => {
-            let (Ok(s), Ok(e)) = (int(lo), int(hi)) else { return super::not_int() };
+            let (Ok(s), Ok(e)) = (int(lo), int(hi)) else {
+                return super::not_int();
+            };
             z.map(|z| by_rank(z, s, e, rev)).unwrap_or_default()
         }
         By::Score => {
@@ -416,7 +463,10 @@ fn rank_generic(c: &mut Ctx, a: &[Bytes], rev: bool) -> Reply {
         Ok(z) => z,
         Err(e) => return e,
     };
-    let hit = z.and_then(|z| z.rank(&a[2]).map(|r| (if rev { z.len() - 1 - r } else { r }, z.score(&a[2]).unwrap_or(0.0))));
+    let hit = z.and_then(|z| {
+        z.rank(&a[2])
+            .map(|r| (if rev { z.len() - 1 - r } else { r }, z.score(&a[2]).unwrap_or(0.0)))
+    });
     match (hit, withscore) {
         (Some((r, _)), false) => Reply::Int(r as i64),
         (Some((r, s)), true) => Reply::Array(vec![Reply::Int(r as i64), Reply::Double(s)]),
@@ -459,7 +509,9 @@ pub fn zremrangebyscore(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn zremrangebyrank(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    let (Ok(s), Ok(e)) = (int(&a[2]), int(&a[3])) else { return super::not_int() };
+    let (Ok(s), Ok(e)) = (int(&a[2]), int(&a[3])) else {
+        return super::not_int();
+    };
     let items = match c.zset_of(&a[1]) {
         Ok(z) => z.map(|z| by_rank(z, s, e, false)).unwrap_or_default(),
         Err(e) => return e,
@@ -533,7 +585,10 @@ pub fn zscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.zset_of(&a[1]) {
         Ok(z) => {
             let mut v = Vec::new();
-            for (m, s) in z.map(|z| z.iter().map(|(m, s)| (m.clone(), s)).collect::<Vec<_>>()).unwrap_or_default() {
+            for (m, s) in z
+                .map(|z| z.iter().map(|(m, s)| (m.clone(), s)).collect::<Vec<_>>())
+                .unwrap_or_default()
+            {
                 if o.pattern.as_ref().map(|p| glob::matches(p, &m)).unwrap_or(true) {
                     v.push(Reply::Bulk(m));
                     v.push(Reply::str(&fmt_f64(s)));

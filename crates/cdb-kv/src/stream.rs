@@ -12,7 +12,10 @@ pub struct Sid {
 
 impl Sid {
     pub const MIN: Sid = Sid { ms: 0, seq: 0 };
-    pub const MAX: Sid = Sid { ms: u64::MAX, seq: u64::MAX };
+    pub const MAX: Sid = Sid {
+        ms: u64::MAX,
+        seq: u64::MAX,
+    };
 
     pub fn new(ms: u64, seq: u64) -> Sid {
         Sid { ms, seq }
@@ -93,7 +96,11 @@ pub struct Group {
 impl Group {
     pub fn consumer(&mut self, name: &[u8], now: i64) -> (&mut Consumer, bool) {
         let created = !self.consumers.contains_key(name);
-        let c = self.consumers.entry(name.to_vec()).or_insert_with(|| Consumer { seen: now, active: -1, pel: BTreeSet::new() });
+        let c = self.consumers.entry(name.to_vec()).or_insert_with(|| Consumer {
+            seen: now,
+            active: -1,
+            pel: BTreeSet::new(),
+        });
         c.seen = now;
         (c, created)
     }
@@ -107,8 +114,19 @@ impl Group {
                 }
             }
         }
-        self.pel.insert(id, Pend { consumer: consumer.to_vec(), time, count });
-        let c = self.consumers.entry(consumer.to_vec()).or_insert_with(|| Consumer { seen: time, active: -1, pel: BTreeSet::new() });
+        self.pel.insert(
+            id,
+            Pend {
+                consumer: consumer.to_vec(),
+                time,
+                count,
+            },
+        );
+        let c = self.consumers.entry(consumer.to_vec()).or_insert_with(|| Consumer {
+            seen: time,
+            active: -1,
+            pel: BTreeSet::new(),
+        });
         c.pel.insert(id);
     }
     pub fn ack(&mut self, id: Sid) -> bool {
@@ -145,8 +163,17 @@ impl Stream {
     }
     pub fn mem(&self) -> usize {
         let n = self.entries.len();
-        let sample: Vec<usize> = self.entries.values().take(8).map(|f| f.iter().map(|(a, b)| a.len() + b.len() + 16).sum::<usize>() + 48).collect();
-        let avg = if sample.is_empty() { 0 } else { sample.iter().sum::<usize>() / sample.len() };
+        let sample: Vec<usize> = self
+            .entries
+            .values()
+            .take(8)
+            .map(|f| f.iter().map(|(a, b)| a.len() + b.len() + 16).sum::<usize>() + 48)
+            .collect();
+        let avg = if sample.is_empty() {
+            0
+        } else {
+            sample.iter().sum::<usize>() / sample.len()
+        };
         let pel: usize = self.groups.values().map(|g| g.pel.len() * 64).sum();
         avg * n + pel + 128
     }

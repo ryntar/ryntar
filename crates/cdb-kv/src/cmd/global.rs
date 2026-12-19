@@ -39,7 +39,11 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
         if i < first {
             continue;
         }
-        let from = if i == first { cur } else { (i as u64) << (64 - SHARD_BITS) };
+        let from = if i == first {
+            cur
+        } else {
+            (i as u64) << (64 - SHARD_BITS)
+        };
         let mut last_h = None;
         for (h, e) in g.from(from) {
             // whole buckets: entries of one hash come in the same reply
@@ -114,7 +118,12 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     for k in gone {
         if let Some(ix) = c.kv.index_of(&k) {
-            c.fx.hashes.push(crate::ctx::HashChange { index: ix, key: k, ver: c.kv.db.next_ver(), fields: None });
+            c.fx.hashes.push(crate::ctx::HashChange {
+                index: ix,
+                key: k,
+                ver: c.kv.db.next_ver(),
+                fields: None,
+            });
         }
     }
     c.kv.db.epoch.fetch_add(1, Ordering::Relaxed);

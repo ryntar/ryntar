@@ -55,7 +55,9 @@ fn expire_generic(c: &mut Ctx, a: &[Bytes], base: i64, unit: i64, name: &str) ->
     let Some(when) = n.checked_mul(unit).and_then(|w| w.checked_add(base)) else {
         return Reply::err(format!("ERR invalid expire time in '{name}' command"));
     };
-    let Some(cur) = c.peek(&a[1]).map(|e| e.exp) else { return Reply::Int(0) };
+    let Some(cur) = c.peek(&a[1]).map(|e| e.exp) else {
+        return Reply::Int(0);
+    };
     if nx && cur != 0 || xx && cur == 0 || gt && (cur == 0 || when <= cur) || lt && cur != 0 && when >= cur {
         return Reply::Int(0);
     }
@@ -149,7 +151,9 @@ fn rename_generic(c: &mut Ctx, a: &[Bytes], nx: bool) -> Reply {
     if nx && c.exists(dst) {
         return Reply::Int(0);
     }
-    let Some(e) = c.take(src) else { return Reply::err("ERR no such key") };
+    let Some(e) = c.take(src) else {
+        return Reply::err("ERR no such key");
+    };
     if c.del(dst) {
         c.notify(note::GENERIC, "del", dst);
     }
@@ -193,7 +197,9 @@ pub fn copy(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if src == dst {
         return Reply::err("ERR source and destination objects are the same");
     }
-    let Some(e) = c.peek(src).cloned() else { return Reply::Int(0) };
+    let Some(e) = c.peek(src).cloned() else {
+        return Reply::Int(0);
+    };
     if c.exists(dst) {
         if !replace {
             return Reply::Int(0);

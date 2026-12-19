@@ -59,7 +59,9 @@ fn pop(c: &mut Ctx, a: &[Bytes], left: bool) -> Reply {
         Err(e) => return e,
         _ => {}
     }
-    let Ok(Some(l)) = c.list_mut(&a[1], false) else { return Reply::Nil };
+    let Ok(Some(l)) = c.list_mut(&a[1], false) else {
+        return Reply::Nil;
+    };
     let k = n.unwrap_or(1).min(l.len());
     let mut out = Vec::with_capacity(k);
     for _ in 0..k {
@@ -91,7 +93,9 @@ pub fn llen(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn lrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    let (Ok(s), Ok(e)) = (int(&a[2]), int(&a[3])) else { return super::not_int() };
+    let (Ok(s), Ok(e)) = (int(&a[2]), int(&a[3])) else {
+        return super::not_int();
+    };
     match c.list_of(&a[1]) {
         Ok(Some(l)) => match super::range(s, e, l.len()) {
             Some((s, e)) => Reply::bulks(l.range(s..=e).cloned().collect::<Vec<_>>()),
@@ -129,7 +133,9 @@ pub fn lset(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(None) => return Reply::err("ERR no such key"),
         Err(e) => return e,
     };
-    let Some(i) = index(i, len) else { return Reply::err("ERR index out of range") };
+    let Some(i) = index(i, len) else {
+        return Reply::err("ERR index out of range");
+    };
     if let Ok(Some(l)) = c.list_mut(&a[1], false) {
         l[i] = a[3].clone();
     }
@@ -147,7 +153,9 @@ pub fn lrem(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(_) => return Reply::Int(0),
         Err(e) => return e,
     }
-    let Ok(Some(l)) = c.list_mut(&a[1], false) else { return Reply::Int(0) };
+    let Ok(Some(l)) = c.list_mut(&a[1], false) else {
+        return Reply::Int(0);
+    };
     let limit = if n == 0 { usize::MAX } else { n.unsigned_abs() as usize };
     let mut removed = 0;
     let v: Vec<Bytes> = l.drain(..).collect();
@@ -186,13 +194,17 @@ pub fn lrem(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn ltrim(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    let (Ok(s), Ok(e)) = (int(&a[2]), int(&a[3])) else { return super::not_int() };
+    let (Ok(s), Ok(e)) = (int(&a[2]), int(&a[3])) else {
+        return super::not_int();
+    };
     match c.list_of(&a[1]) {
         Ok(None) => return Reply::Ok,
         Err(e) => return e,
         _ => {}
     }
-    let Ok(Some(l)) = c.list_mut(&a[1], false) else { return Reply::Ok };
+    let Ok(Some(l)) = c.list_mut(&a[1], false) else {
+        return Reply::Ok;
+    };
     match super::range(s, e, l.len()) {
         Some((s, e)) => {
             l.truncate(e + 1);
@@ -218,7 +230,9 @@ pub fn linsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let Some(p) = pos else { return Reply::Int(-1) };
-    let Ok(Some(l)) = c.list_mut(&a[1], false) else { return Reply::Int(0) };
+    let Ok(Some(l)) = c.list_mut(&a[1], false) else {
+        return Reply::Int(0);
+    };
     l.insert(if before { p } else { p + 1 }, a[4].clone());
     let n = l.len();
     c.notify(note::LIST, "linsert", &a[1]);
@@ -261,7 +275,13 @@ pub fn lpos(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     let l = match c.list_of(&a[1]) {
         Ok(Some(l)) => l,
-        Ok(None) => return if cnt.is_some() { Reply::Array(vec![]) } else { Reply::Nil },
+        Ok(None) => {
+            return if cnt.is_some() {
+                Reply::Array(vec![])
+            } else {
+                Reply::Nil
+            }
+        }
         Err(e) => return e,
     };
     let len = l.len();
@@ -272,7 +292,11 @@ pub fn lpos(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     let mut skip = rank.unsigned_abs() as usize - 1;
     let mut out = Vec::new();
-    let idx: Box<dyn Iterator<Item = usize>> = if rank > 0 { Box::new(0..len) } else { Box::new((0..len).rev()) };
+    let idx: Box<dyn Iterator<Item = usize>> = if rank > 0 {
+        Box::new(0..len)
+    } else {
+        Box::new((0..len).rev())
+    };
     for (seen, i) in idx.enumerate() {
         if maxlen > 0 && seen >= maxlen {
             break;
@@ -310,12 +334,17 @@ fn move_one(c: &mut Ctx, src: &Bytes, dst: &Bytes, from_left: bool, to_left: boo
         Some(l) if !l.is_empty() => {}
         _ => return Ok(None),
     }
-    match c.peek(dst).map(|e| matches!(&*e.val, Value::List(_))) {
-        Some(false) => return Err(wrongtype()),
-        _ => {}
+    if let Some(false) = c.peek(dst).map(|e| matches!(&*e.val, Value::List(_))) {
+        return Err(wrongtype());
     }
     let v = match c.list_mut(src, false)? {
-        Some(l) => if from_left { l.pop_front() } else { l.pop_back() },
+        Some(l) => {
+            if from_left {
+                l.pop_front()
+            } else {
+                l.pop_back()
+            }
+        }
         None => None,
     };
     let Some(v) = v else { return Ok(None) };
@@ -329,12 +358,20 @@ fn move_one(c: &mut Ctx, src: &Bytes, dst: &Bytes, from_left: bool, to_left: boo
     }
     c.notify(note::LIST, if to_left { "lpush" } else { "rpush" }, dst);
     let w = |l: bool| if l { b"LEFT".to_vec() } else { b"RIGHT".to_vec() };
-    c.journal(vec![b"LMOVE".to_vec(), src.clone(), dst.clone(), w(from_left), w(to_left)]);
+    c.journal(vec![
+        b"LMOVE".to_vec(),
+        src.clone(),
+        dst.clone(),
+        w(from_left),
+        w(to_left),
+    ]);
     Ok(Some(v))
 }
 
 pub fn lmove(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    let (Some(f), Some(t)) = (side(&a[3]), side(&a[4])) else { return syntax() };
+    let (Some(f), Some(t)) = (side(&a[3]), side(&a[4])) else {
+        return syntax();
+    };
     match move_one(c, &a[1], &a[2], f, t) {
         Ok(v) => {
             if v.is_none() {
@@ -384,7 +421,13 @@ fn bpop(c: &mut Ctx, a: &[Bytes], left: bool) -> Reply {
             Err(e) => return e,
         }
         let v = match c.list_mut(k, false) {
-            Ok(Some(l)) => if left { l.pop_front() } else { l.pop_back() },
+            Ok(Some(l)) => {
+                if left {
+                    l.pop_front()
+                } else {
+                    l.pop_back()
+                }
+            }
             _ => None,
         };
         if let Some(v) = v {
@@ -428,7 +471,9 @@ fn bmove(c: &mut Ctx, src: &Bytes, dst: &Bytes, f: bool, t: bool, to: &[u8]) -> 
 }
 
 pub fn blmove(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    let (Some(f), Some(t)) = (side(&a[3]), side(&a[4])) else { return syntax() };
+    let (Some(f), Some(t)) = (side(&a[3]), side(&a[4])) else {
+        return syntax();
+    };
     bmove(c, &a[1], &a[2], f, t, &a[5])
 }
 

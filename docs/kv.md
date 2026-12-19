@@ -1,0 +1,133 @@
+# ryntar kv: keys, queues and pub/sub over the Redis protocol
+
+ryntar kv is a key-value store with lists, hashes, sets, sorted sets, streams, transactions and pub/sub. It
+lives inside `ryntar-server` and speaks the Redis protocol (RESP2 and RESP3), so `redis-cli`, redis-py,
+ioredis and other client libraries connect to it with no changes. It is **compatible with the Redis
+protocol**; it is not Redis.
+
+It is off unless you turn it on:
+
+```sh
+ryntar-server --kv-addr 127.0.0.1:6379
+```
+
+## Settings
+
+| Flag | Variable | Default | |
+|---|---|---|---|
+| `--kv-addr` | `RYNTAR_KV_ADDR` | off | `host:port` of the Redis protocol |
+| `--kv-maxmemory` | `RYNTAR_KV_MAXMEMORY` | a quarter of `memory_limit` | memory for keys; it comes off `memory_limit` |
+| `--kv-maxmemory-policy` | `RYNTAR_KV_MAXMEMORY_POLICY` | `noeviction` | also `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl` |
+| `--kv-appendfsync` | `RYNTAR_KV_APPENDFSYNC` | `everysec` | `always`: a write is acknowledged once it is on disk; `no`: the system decides |
+| `--kv-persist` | `RYNTAR_KV_PERSIST` | `true` | `false`: memory only |
+| `--kv-maxclients` | `RYNTAR_KV_MAXCLIENTS` | `10000` | |
+
+The memory of kv is carved out of the server's `memory_limit`: with `--memory-limit 4gb` and the default,
+search gets 3 GB and kv 1 GB. When kv is full, writes fail with the Redis error
+`OOM command not allowed when used memory > 'maxmemory'.`, or keys are evicted, as the policy says.
+
+Data lives in `<data dir>/kv`: a journal of write commands (`journal.<n>.resp`) and a snapshot
+(`snapshot.resp`), both in the Redis protocol. The journal is rewritten into a snapshot in the background
+once it passes 64 MB and twice the size of the last snapshot, or on `BGREWRITEAOF`. A kill -9 under load
+loses nothing that was acknowledged in `always` mode, and at most about a second in `everysec`
+(`scripts/kv-kill.py` checks both).
+
+## Users
+
+When the server has users (`RYNTAR_USERS_FILE` and the like), kv asks for them: `AUTH user password`, or
+`AUTH password` for the users `default` and then `elastic`. Users with the role `read` or `monitor` may run
+only commands that do not write (`NOPERM` otherwise); `write` and `admin` may run everything.
+
+## Commands
+
+The replies are those of Redis 7.4, byte for byte: `scripts/kv-diff.py` sends
+`crates/cdb-kv/tests/diff/cases.txt` (some 540 commands with their edge cases, RESP2 and RESP3) to Redis and
+to ryntar and compares the raw replies. The order of members in hashes and sets follows the compact
+encodings of Redis (insertion order up to 128 entries, sorted integers in small sets) as Redis does.
+
+- **Strings:** `GET SET (NX XX GET EX PX EXAT PXAT KEEPTTL) SETNX SETEX PSETEX GETSET GETDEL GETEX MGET MSET
+  MSETNX APPEND STRLEN INCR DECR INCRBY DECRBY INCRBYFLOAT GETRANGE SUBSTR SETRANGE LCS`
+- **Keys:** `DEL UNLINK EXISTS TYPE EXPIRE PEXPIRE EXPIREAT PEXPIREAT (NX XX GT LT) TTL PTTL EXPIRETIME
+  PEXPIRETIME PERSIST RENAME RENAMENX COPY TOUCH KEYS SCAN RANDOMKEY DBSIZE FLUSHDB FLUSHALL`
+- **Hashes:** `HSET HSETNX HMSET HGET HMGET HGETALL HDEL HEXISTS HLEN HKEYS HVALS HSTRLEN HINCRBY
+  HINCRBYFLOAT HRANDFIELD HSCAN`
+- **Sets:** `SADD SREM SMEMBERS SISMEMBER SMISMEMBER SCARD SPOP SRANDMEMBER SMOVE SINTER SINTERCARD
+  SINTERSTORE SUNION SUNIONSTORE SDIFF SDIFFSTORE SSCAN`
+- **Sorted sets:** `ZADD (NX XX GT LT CH INCR) ZINCRBY ZREM ZSCORE ZMSCORE ZCARD ZCOUNT ZLEXCOUNT ZRANK
+  ZREVRANK ZRANGE (BYSCORE BYLEX REV LIMIT WITHSCORES) ZREVRANGE ZRANGEBYSCORE ZREVRANGEBYSCORE ZRANGEBYLEX
+  ZREVRANGEBYLEX ZRANGESTORE ZREMRANGEBYSCORE ZREMRANGEBYRANK ZREMRANGEBYLEX ZPOPMIN ZPOPMAX ZMPOP BZPOPMIN
+  BZPOPMAX BZMPOP ZUNION ZINTER ZDIFF ZUNIONSTORE ZINTERSTORE ZDIFFSTORE ZINTERCARD ZRANDMEMBER ZSCAN`
+- **Lists and simple queues:** `LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LINDEX LSET LINSERT LPOS LREM
+  LTRIM LMOVE RPOPLPUSH LMPOP BLPOP BRPOP BLMOVE BRPOPLPUSH BLMPOP`. Blocked clients are served first come,
+  first served.
+- **Streams:** `XADD (NOMKSTREAM MAXLEN MINID LIMIT) XLEN XRANGE XREVRANGE XDEL XTRIM XREAD (BLOCK)
+  XREADGROUP XGROUP (CREATE SETID DESTROY CREATECONSUMER DELCONSUMER) XACK XPENDING XCLAIM XAUTOCLAIM XINFO
+  XSETID`
+- **Transactions:** `MULTI EXEC DISCARD WATCH UNWATCH`
+- **Pub/Sub:** `SUBSCRIBE UNSUBSCRIBE PSUBSCRIBE PUNSUBSCRIBE PUBLISH PUBSUB`, RESP3 pushes, keyspace
+  notifications (`notify-keyspace-events`, expiry and eviction events included).
+- **Connection and server:** `PING ECHO AUTH HELLO SELECT 0 RESET QUIT CLIENT (ID SETNAME GETNAME LIST INFO
+  KILL NO-EVICT ...) INFO CONFIG GET/SET/RESETSTAT COMMAND TIME DBSIZE LASTSAVE SAVE BGSAVE BGREWRITEAOF WAIT
+  WAITAOF SLOWLOG MEMORY USAGE`
+
+### Not supported
+
+- Lua and functions (`EVAL`, `FCALL`): libraries built on scripts (BullMQ, some lock libraries) do not run.
+- Databases other than 0 (`SELECT 1`, `MOVE`, `SWAPDB`), `OBJECT`, `DUMP`/`RESTORE`, `SORT`, `MIGRATE`.
+- Bitmaps, HyperLogLog, geo commands, the JSON and search modules of Redis.
+- Replication to or from a Redis (`REPLICAOF`, `PSYNC`), Redis Cluster and Sentinel. kv refuses to start in
+  cluster mode of ryntar for now.
+- `INCRBYFLOAT` and `HINCRBYFLOAT` compute with 64-bit doubles: past 17 significant digits Redis (long double)
+  may answer with more digits.
+- A `BYLEX` range over members of different scores: undefined in Redis, and the results differ.
+
+## What only ryntar has
+
+**Hashes as search documents.** Declare a key prefix as an index; every hash under it becomes a document,
+kept up to date as the hash changes or is deleted, and searchable with the Elasticsearch query DSL:
+
+```sh
+curl -XPUT localhost:9200/_kv/_index/users -H 'content-type: application/json' -d '{"prefix":"user:"}'
+redis-cli HSET user:1 name Ann city Oslo
+curl 'localhost:9200/users/_search?q=city:Oslo'
+```
+
+Each document carries the version of its key (external versioning), so a late update never overwrites a
+newer one. The hashes that exist when the index is declared are indexed at once.
+
+**A stream into an index.** A sink reads a stream with a consumer group and bulk-indexes its entries; an
+entry is acknowledged once its document is in, so a crash between the two sends it again under the same id.
+An entry with a single field `doc` holding a JSON object becomes that object; otherwise the fields are the
+document.
+
+```sh
+curl -XPUT localhost:9200/_kv/_sink/events -H 'content-type: application/json' \
+  -d '{"stream":"events","index":"events"}'
+redis-cli XADD events '*' doc '{"type":"click","user":1}'
+```
+
+Declarations of indices and sinks are kept in the journal and outlive restarts. `GET /_kv/_index`,
+`GET /_kv/_sink`, `DELETE /_kv/_index/{name}`, `DELETE /_kv/_sink/{name}`.
+
+**HTTP, for places where a second port is unwelcome.**
+
+| Request | |
+|---|---|
+| `GET /_kv/{key}` | the value of a string key (404 when there is none) |
+| `PUT /_kv/{key}?ttl=10m` | sets it, with an optional time to live |
+| `DELETE /_kv/{key}` | |
+| `POST /_kv/_command` | any command as a JSON array, `["HGETALL","user:1"]`; the reply as JSON |
+| `POST /_queue/{name}` | appends the body to a list |
+| `POST /_queue/{name}/_pop` | takes the first element (204 when the queue is empty) |
+| `GET /_queue/{name}` | the length |
+
+Reading needs the role `read`, writing `write`, declaring indices and sinks `admin`.
+
+## Speed
+
+`redis-benchmark` with 50 clients, both servers in containers with 2 CPUs and 512 MB on one machine,
+interleaved: `GET`, `SET`, `INCR`, `LPUSH`, `RPOP`, `SADD`, `HSET` run at the same rate as Redis without
+pipelining (120–245 thousand per second against 160–215 thousand for Redis in the same runs), and as fast
+or faster with 16 commands per pipeline in most runs. Commands over many keys are slower: `MSET` of 10 keys
+runs at about half the rate of Redis. The numbers vary between runs on a shared machine; compare only runs
+made side by side.

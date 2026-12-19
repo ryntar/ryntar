@@ -39,6 +39,8 @@ pub(crate) struct Core {
     calls: AtomicUsize,
     /// such requests are refused: the server has shut down
     closed: AtomicBool,
+    /// the kv module, when it is on (`/_kv`, `/_queue`)
+    pub(crate) kv: std::sync::OnceLock<Arc<cdb_kv::Kv>>,
 }
 
 impl Core {
@@ -82,13 +84,16 @@ impl Core {
             self.routes.find(req)
         };
         // (the headers are checked as Elasticsearch checks them for its API, not for the routes of the program)
-        if matches!(own, Found::Nothing) {
+        // (bodies of /_kv and /_queue are raw values, of any media type)
+        if matches!(own, Found::Nothing) && !crate::kvglue::is_kv_path(&req.path) {
             if let Some(refused) = http::media_error(req) {
                 return refused;
             }
         }
         let need = match &own {
             Found::Route(r, _) => Some(r.role),
+            // (the kv module checks the role of each operation itself)
+            Found::Nothing if crate::kvglue::is_kv_path(&req.path) => Some(Role::None),
             _ => None,
         };
         let caller = match auth::check(req, need) {
@@ -102,6 +107,11 @@ impl Core {
                 return denied;
             }
         };
+        if matches!(own, Found::Nothing) {
+            if let Some(r) = crate::kvglue::http(self, req, caller.map_or(Role::Admin, |c| c.role)) {
+                return r;
+            }
+        }
         if req.path == "/_prometheus/metrics" {
             let mut out = String::new();
             cdb_common::metrics::METRICS
@@ -377,6 +387,7 @@ fn lock_data_dir(
 }
 
 fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, Error> {
+    crate::kvglue::carve_memory(&mut cfg)?;
     let memory = Memory::of(&cfg)?;
     init_auth(&mut cfg)?;
     let tls = tls::start(cfg.tls.as_ref(), cfg.cluster.is_some())?;
@@ -440,6 +451,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         routes,
         calls: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
+        kv: std::sync::OnceLock::new(),
     });
     let mut server = Server {
         core,
@@ -453,9 +465,13 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         grace: cfg.drain_timeout,
         clustered: cfg.cluster.is_some(),
         open: true,
+        kv: None,
         _node_lock: node_lock,
     };
-    let started = server.run(&cfg, memory.limit, tls);
+    let started = server.run(&cfg, memory.limit, tls).and_then(|()| match &cfg.kv {
+        Some(k) => crate::kvglue::start(k, &cfg, &server.core).map(|r| server.kv = Some(r)),
+        None => Ok(()),
+    });
     if let Err(e) = started {
         // nothing was served: there is nothing to write out
         if server.close(false).is_err() || server.clustered {
@@ -483,6 +499,8 @@ pub struct Server {
     grace: Duration,
     clustered: bool,
     open: bool,
+    /// the kv module (stopped first when the server closes)
+    kv: Option<crate::kvglue::Running>,
     /// held while the server lives (dropped after `Drop::drop`, when everything is written out)
     _node_lock: Box<dyn std::any::Any + Send + Sync>,
 }
@@ -510,6 +528,11 @@ impl Server {
     /// The address listened on, with the port chosen if port 0 was asked for.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The address of the kv module (the Redis protocol), when it is on.
+    pub fn kv_addr(&self) -> Option<SocketAddr> {
+        self.kv.as_ref().map(|k| k.addr())
     }
 
     /// The database for work of the program that no client asked for (setting up indices, periodic jobs), with
@@ -750,6 +773,9 @@ impl Server {
     fn close(&mut self, flush: bool) -> Result<(), Error> {
         if !std::mem::replace(&mut self.open, false) {
             return Ok(());
+        }
+        if let Some(k) = self.kv.take() {
+            k.stop();
         }
         let deadline = Instant::now() + self.grace;
         let mut left: Vec<String> = Vec::new();

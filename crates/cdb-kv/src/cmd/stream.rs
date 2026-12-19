@@ -46,7 +46,12 @@ fn parse_trim(a: &[Bytes], mut i: usize) -> Result<(Trim, usize), Reply> {
     if i >= a.len() {
         return Err(syntax());
     }
-    let mut t = Trim { maxlen: None, minid: None, approx, limit: 0 };
+    let mut t = Trim {
+        maxlen: None,
+        minid: None,
+        approx,
+        limit: 0,
+    };
     if by_len {
         let n = int(&a[i])?;
         if n < 0 {
@@ -63,7 +68,9 @@ fn parse_trim(a: &[Bytes], mut i: usize) -> Result<(Trim, usize), Reply> {
             return Err(Reply::err("ERR The LIMIT argument must be >= 0."));
         }
         if !approx {
-            return Err(Reply::err("ERR syntax error, LIMIT cannot be used without the special ~ option"));
+            return Err(Reply::err(
+                "ERR syntax error, LIMIT cannot be used without the special ~ option",
+            ));
         }
         t.limit = l as usize;
         i += 2;
@@ -91,7 +98,7 @@ pub fn xadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
             break;
         }
     }
-    if i >= a.len() || (a.len() - i - 1) % 2 != 0 || a.len() - i - 1 == 0 {
+    if i >= a.len() || !(a.len() - i - 1).is_multiple_of(2) || a.len() - i - 1 == 0 {
         return wrong_args("xadd");
     }
     let idarg = &a[i];
@@ -126,7 +133,9 @@ pub fn xadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
         _ => {}
     }
     let now = c.now as u64;
-    let Ok(Some(st)) = c.stream_mut(&a[1], true) else { return syntax() };
+    let Ok(Some(st)) = c.stream_mut(&a[1], true) else {
+        return syntax();
+    };
     let id = match want {
         Want::Auto => st.next_id(now, None),
         Want::AutoSeq(ms) => {
@@ -189,7 +198,12 @@ fn range_bound(b: &[u8], start: bool) -> Result<Sid, Reply> {
     if let Some(r) = b.strip_prefix(b"(") {
         let s = Sid::parse(r, if start { 0 } else { u64::MAX }).ok_or_else(bad_id)?;
         let v = if start { s.next() } else { s.prev() };
-        return v.ok_or_else(|| Reply::err(format!("ERR invalid {} ID for the interval", if start { "start" } else { "end" })));
+        return v.ok_or_else(|| {
+            Reply::err(format!(
+                "ERR invalid {} ID for the interval",
+                if start { "start" } else { "end" }
+            ))
+        });
     }
     Sid::parse(b, if start { 0 } else { u64::MAX }).ok_or_else(bad_id)
 }
@@ -249,7 +263,9 @@ pub fn xdel(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(_) => return Reply::Int(0),
         Err(e) => return e,
     }
-    let Ok(Some(st)) = c.stream_mut(&a[1], false) else { return Reply::Int(0) };
+    let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
+        return Reply::Int(0);
+    };
     let n = ids.iter().filter(|i| st.delete(**i)).count();
     c.notify(note::STREAM, "xdel", &a[1]);
     Reply::Int(n as i64)
@@ -271,7 +287,9 @@ pub fn xtrim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(None) => return Reply::Int(0),
         Err(e) => return e,
     }
-    let Ok(Some(st)) = c.stream_mut(&a[1], false) else { return Reply::Int(0) };
+    let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
+        return Reply::Int(0);
+    };
     let n = st.trim(t.maxlen, t.minid, t.approx, t.limit);
     let cut = trim_record(&a[1], st);
     if n > 0 {
@@ -285,9 +303,11 @@ pub fn xtrim(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 /// The streams part of XREAD and XREADGROUP: keys and ids after `STREAMS`.
 fn streams_args<'b>(a: &'b [Bytes], cmd: &str) -> Result<(&'b [Bytes], &'b [Bytes]), Reply> {
-    let Some(p) = a.iter().position(|x| eq(x, "streams")) else { return Err(syntax()) };
+    let Some(p) = a.iter().position(|x| eq(x, "streams")) else {
+        return Err(syntax());
+    };
     let rest = &a[p + 1..];
-    if rest.is_empty() || rest.len() % 2 != 0 {
+    if rest.is_empty() || !rest.len().is_multiple_of(2) {
         return Err(Reply::err(format!(
             "ERR Unbalanced '{cmd}' list of streams: for each stream key an ID or '{}' must be specified.",
             if cmd == "xread" { "$" } else { ">" }
@@ -299,9 +319,17 @@ fn streams_args<'b>(a: &'b [Bytes], cmd: &str) -> Result<(&'b [Bytes], &'b [Byte
 
 fn read_reply(c: &Ctx, out: Vec<(Bytes, Vec<Reply>)>) -> Reply {
     if c.v3 {
-        Reply::Map(out.into_iter().map(|(k, v)| (Reply::Bulk(k), Reply::Array(v))).collect())
+        Reply::Map(
+            out.into_iter()
+                .map(|(k, v)| (Reply::Bulk(k), Reply::Array(v)))
+                .collect(),
+        )
     } else {
-        Reply::Array(out.into_iter().map(|(k, v)| Reply::Array(vec![Reply::Bulk(k), Reply::Array(v)])).collect())
+        Reply::Array(
+            out.into_iter()
+                .map(|(k, v)| Reply::Array(vec![Reply::Bulk(k), Reply::Array(v)]))
+                .collect(),
+        )
     }
 }
 
@@ -314,7 +342,12 @@ struct ReadOpts {
 }
 
 fn read_opts(a: &[Bytes], group: bool) -> Result<ReadOpts, Reply> {
-    let mut o = ReadOpts { count: usize::MAX, block: None, group: None, noack: false };
+    let mut o = ReadOpts {
+        count: usize::MAX,
+        block: None,
+        group: None,
+        noack: false,
+    };
     let mut i = 1;
     while i < a.len() && !eq(&a[i], "streams") {
         if eq(&a[i], "count") && i + 1 < a.len() {
@@ -381,7 +414,12 @@ pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
         let Ok(Some(st)) = c.stream_of(k) else { continue };
         let Some(start) = from.next() else { continue };
         let take = if *last_only { 1 } else { o.count };
-        let v: Vec<Reply> = st.entries.range(start..).take(take).map(|(id, f)| entry(*id, Some(f))).collect();
+        let v: Vec<Reply> = st
+            .entries
+            .range(start..)
+            .take(take)
+            .map(|(id, f)| entry(*id, Some(f)))
+            .collect();
         if !v.is_empty() {
             out.push((k.clone(), v));
         }
@@ -408,7 +446,11 @@ fn nogroup(key: &[u8], g: &[u8], cmd: &str) -> Reply {
         "NOGROUP No such key '{}' or consumer group '{}'{}",
         String::from_utf8_lossy(key),
         String::from_utf8_lossy(g),
-        if cmd.is_empty() { String::new() } else { format!(" in {cmd} with GROUP option") }
+        if cmd.is_empty() {
+            String::new()
+        } else {
+            format!(" in {cmd} with GROUP option")
+        }
     ))
 }
 
@@ -421,7 +463,9 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(x) => x,
         Err(e) => return e,
     };
-    let Some((g, cons)) = o.group.clone() else { return syntax() };
+    let Some((g, cons)) = o.group.clone() else {
+        return syntax();
+    };
     let mut wants = Vec::new();
     for (k, id) in keys.iter().zip(ids) {
         match c.stream_of(k) {
@@ -451,13 +495,45 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
         let mut grp = std::mem::take(&mut st.groups[gi]);
         let created = grp.consumer(&cons, now).1;
         if created {
-            recs.push(vec![b"XGROUP".to_vec(), b"CREATECONSUMER".to_vec(), k.clone(), g.clone(), cons.clone()]);
+            recs.push(vec![
+                b"XGROUP".to_vec(),
+                b"CREATECONSUMER".to_vec(),
+                k.clone(),
+                g.clone(),
+                cons.clone(),
+            ]);
         }
         match want {
             Some(after) => {
                 // the consumer's own pending entries after `after`
-                let ids: Vec<Sid> = grp.consumers.get(&cons).map(|cc| cc.pel.range(after.next().unwrap_or(Sid::MAX)..).take(o.count).copied().collect()).unwrap_or_default();
+                let ids: Vec<Sid> = grp
+                    .consumers
+                    .get(&cons)
+                    .map(|cc| {
+                        cc.pel
+                            .range(after.next().unwrap_or(Sid::MAX)..)
+                            .take(o.count)
+                            .copied()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let v: Vec<Reply> = ids.iter().map(|id| entry(*id, st.entries.get(id))).collect();
+                // (a delivery again: its time and count change, as in Redis)
+                for id in &ids {
+                    if let Some(p) = grp.pel.get_mut(id) {
+                        p.time = now;
+                        p.count += 1;
+                        recs.push(vec![
+                            b"RYNTAR.XPEL".to_vec(),
+                            k.clone(),
+                            g.clone(),
+                            cons.clone(),
+                            id.fmt(),
+                            num(now),
+                            num(p.count),
+                        ]);
+                    }
+                }
                 out.push((k.clone(), v));
             }
             None => {
@@ -469,14 +545,30 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                         st.advance(&mut grp, *id);
                         if !o.noack {
                             grp.assign(*id, &cons, now, 1);
-                            recs.push(vec![b"RYNTAR.XPEL".to_vec(), k.clone(), g.clone(), cons.clone(), id.fmt(), num(now), b"1".to_vec()]);
+                            recs.push(vec![
+                                b"RYNTAR.XPEL".to_vec(),
+                                k.clone(),
+                                g.clone(),
+                                cons.clone(),
+                                id.fmt(),
+                                num(now),
+                                b"1".to_vec(),
+                            ]);
                         }
                         v.push(entry(*id, st.entries.get(id)));
                     }
                     if let Some(cc) = grp.consumers.get_mut(&cons) {
                         cc.active = now;
                     }
-                    recs.push(vec![b"XGROUP".to_vec(), b"SETID".to_vec(), k.clone(), g.clone(), grp.last.fmt(), b"ENTRIESREAD".to_vec(), num(grp.read)]);
+                    recs.push(vec![
+                        b"XGROUP".to_vec(),
+                        b"SETID".to_vec(),
+                        k.clone(),
+                        g.clone(),
+                        grp.last.fmt(),
+                        b"ENTRIESREAD".to_vec(),
+                        num(grp.read),
+                    ]);
                     out.push((k.clone(), v));
                 }
             }
@@ -526,10 +618,18 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
         "setid" => a.len() >= 5,
         "destroy" => a.len() == 4,
         "createconsumer" | "delconsumer" => a.len() == 5,
-        _ => return Reply::err(format!("ERR unknown subcommand '{}'. Try XGROUP HELP.", String::from_utf8_lossy(&a[1]))),
+        _ => {
+            return Reply::err(format!(
+                "ERR unknown subcommand '{}'. Try XGROUP HELP.",
+                String::from_utf8_lossy(&a[1])
+            ))
+        }
     };
     if !arity_ok {
-        return Reply::err(format!("ERR unknown subcommand or wrong number of arguments for '{}'. Try XGROUP HELP.", String::from_utf8_lossy(&a[1])));
+        return Reply::err(format!(
+            "ERR unknown subcommand or wrong number of arguments for '{}'. Try XGROUP HELP.",
+            String::from_utf8_lossy(&a[1])
+        ));
     }
     let (key, g) = (&a[2], &a[3]);
     let now = c.now;
@@ -557,7 +657,9 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 Err(e) => return e,
                 _ => {}
             }
-            let Ok(Some(st)) = c.stream_mut(key, true) else { return syntax() };
+            let Ok(Some(st)) = c.stream_mut(key, true) else {
+                return syntax();
+            };
             let id = if a[4] == b"$" {
                 st.last
             } else {
@@ -569,8 +671,24 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             if st.groups.contains_key(g) {
                 return Reply::err("BUSYGROUP Consumer Group name already exists");
             }
-            st.groups.insert(g.clone(), Group { last: id, read, ..Default::default() });
-            c.journal(vec![b"XGROUP".to_vec(), b"CREATE".to_vec(), key.clone(), g.clone(), id.fmt(), b"MKSTREAM".to_vec(), b"ENTRIESREAD".to_vec(), num(read)]);
+            st.groups.insert(
+                g.clone(),
+                Group {
+                    last: id,
+                    read,
+                    ..Default::default()
+                },
+            );
+            c.journal(vec![
+                b"XGROUP".to_vec(),
+                b"CREATE".to_vec(),
+                key.clone(),
+                g.clone(),
+                id.fmt(),
+                b"MKSTREAM".to_vec(),
+                b"ENTRIESREAD".to_vec(),
+                num(read),
+            ]);
             c.notify(note::STREAM, "xgroup-create", key);
             Reply::Ok
         }
@@ -591,7 +709,9 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 Err(e) => return e,
                 _ => {}
             }
-            let Ok(Some(st)) = c.stream_mut(key, false) else { return needs_key() };
+            let Ok(Some(st)) = c.stream_mut(key, false) else {
+                return needs_key();
+            };
             let id = if a[4] == b"$" {
                 st.last
             } else {
@@ -601,11 +721,23 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 }
             };
             let Some(grp) = group_mut(st, g) else {
-                return Reply::err(format!("NOGROUP No such consumer group '{}' for key name '{}'", String::from_utf8_lossy(g), String::from_utf8_lossy(key)));
+                return Reply::err(format!(
+                    "NOGROUP No such consumer group '{}' for key name '{}'",
+                    String::from_utf8_lossy(g),
+                    String::from_utf8_lossy(key)
+                ));
             };
             grp.last = id;
             grp.read = read;
-            c.journal(vec![b"XGROUP".to_vec(), b"SETID".to_vec(), key.clone(), g.clone(), id.fmt(), b"ENTRIESREAD".to_vec(), num(read)]);
+            c.journal(vec![
+                b"XGROUP".to_vec(),
+                b"SETID".to_vec(),
+                key.clone(),
+                g.clone(),
+                id.fmt(),
+                b"ENTRIESREAD".to_vec(),
+                num(read),
+            ]);
             c.notify(note::STREAM, "xgroup-setid", key);
             Reply::Ok
         }
@@ -627,13 +759,21 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 Ok(None) => return needs_key(),
                 Err(e) => return e,
                 Ok(Some(st)) if !st.groups.contains_key(g) => {
-                    return Reply::err(format!("NOGROUP No such consumer group '{}' for key name '{}'", String::from_utf8_lossy(g), String::from_utf8_lossy(key)));
+                    return Reply::err(format!(
+                        "NOGROUP No such consumer group '{}' for key name '{}'",
+                        String::from_utf8_lossy(g),
+                        String::from_utf8_lossy(key)
+                    ));
                 }
                 _ => {}
             }
             let cons = &a[4];
-            let Ok(Some(st)) = c.stream_mut(key, false) else { return needs_key() };
-            let Some(grp) = group_mut(st, g) else { return Reply::Int(0) };
+            let Ok(Some(st)) = c.stream_mut(key, false) else {
+                return needs_key();
+            };
+            let Some(grp) = group_mut(st, g) else {
+                return Reply::Int(0);
+            };
             if sub == "createconsumer" {
                 if grp.consumers.contains_key(cons) {
                     c.custom_journal = true;
@@ -643,7 +783,11 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 c.notify(note::STREAM, "xgroup-createconsumer", key);
                 Reply::Int(1)
             } else {
-                let pending: Vec<Sid> = grp.consumers.get(cons).map(|cc| cc.pel.iter().copied().collect()).unwrap_or_default();
+                let pending: Vec<Sid> = grp
+                    .consumers
+                    .get(cons)
+                    .map(|cc| cc.pel.iter().copied().collect())
+                    .unwrap_or_default();
                 if !grp.consumers.contains_key(cons) {
                     c.custom_journal = true;
                     return Reply::Int(0);
@@ -669,12 +813,21 @@ pub fn xack(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
     }
     match c.stream_of(&a[1]) {
-        Ok(Some(st)) if st.groups.get(&a[2]).map(|g| ids.iter().any(|i| g.pel.contains_key(i))).unwrap_or(false) => {}
+        Ok(Some(st))
+            if st
+                .groups
+                .get(&a[2])
+                .map(|g| ids.iter().any(|i| g.pel.contains_key(i)))
+                .unwrap_or(false) => {}
         Ok(_) => return Reply::Int(0),
         Err(e) => return e,
     }
-    let Ok(Some(st)) = c.stream_mut(&a[1], false) else { return Reply::Int(0) };
-    let Some(g) = group_mut(st, &a[2]) else { return Reply::Int(0) };
+    let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
+        return Reply::Int(0);
+    };
+    let Some(g) = group_mut(st, &a[2]) else {
+        return Reply::Int(0);
+    };
     Reply::Int(ids.iter().filter(|i| g.ack(**i)).count() as i64)
 }
 
@@ -686,7 +839,9 @@ pub fn xpending(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(None) => return nogroup(key, gname, ""),
         Err(e) => return e,
     };
-    let Some(g) = st.groups.get(gname) else { return nogroup(key, gname, "") };
+    let Some(g) = st.groups.get(gname) else {
+        return nogroup(key, gname, "");
+    };
     if a.len() == 3 {
         if g.pel.is_empty() {
             return Reply::Array(vec![Reply::Int(0), Reply::Nil, Reply::Nil, Reply::NilArray]);
@@ -699,7 +854,12 @@ pub fn xpending(c: &mut Ctx, a: &[Bytes]) -> Reply {
             .filter(|(_, cc)| !cc.pel.is_empty())
             .map(|(n, cc)| Reply::Array(vec![Reply::Bulk(n.clone()), Reply::Bulk(num(cc.pel.len()))]))
             .collect();
-        return Reply::Array(vec![Reply::Int(g.pel.len() as i64), Reply::Bulk(min.fmt()), Reply::Bulk(max.fmt()), Reply::Array(per)]);
+        return Reply::Array(vec![
+            Reply::Int(g.pel.len() as i64),
+            Reply::Bulk(min.fmt()),
+            Reply::Bulk(max.fmt()),
+            Reply::Array(per),
+        ]);
     }
     let mut i = 3;
     let mut idle = 0i64;
@@ -735,7 +895,14 @@ pub fn xpending(c: &mut Ctx, a: &[Bytes]) -> Reply {
         .filter(|(_, p)| who.map(|w| &p.consumer == w).unwrap_or(true))
         .filter(|(_, p)| now - p.time >= idle)
         .take(n)
-        .map(|(id, p)| Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Bulk(p.consumer.clone()), Reply::Int((now - p.time).max(0)), Reply::Int(p.count as i64)]))
+        .map(|(id, p)| {
+            Reply::Array(vec![
+                Reply::Bulk(id.fmt()),
+                Reply::Bulk(p.consumer.clone()),
+                Reply::Int((now - p.time).max(0)),
+                Reply::Int(p.count as i64),
+            ])
+        })
         .collect();
     Reply::Array(v)
 }
@@ -766,7 +933,12 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         } else if (eq(o, "idle") || eq(o, "time") || eq(o, "retrycount")) && i + 1 < a.len() {
             let v = match int(&a[i + 1]) {
                 Ok(v) => v,
-                Err(_) => return Reply::err(format!("ERR Invalid {} option argument for XCLAIM", String::from_utf8_lossy(o).to_ascii_uppercase())),
+                Err(_) => {
+                    return Reply::err(format!(
+                        "ERR Invalid {} option argument for XCLAIM",
+                        String::from_utf8_lossy(o).to_ascii_uppercase()
+                    ))
+                }
             };
             if eq(o, "idle") {
                 time = Some(now - v);
@@ -783,7 +955,10 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
             i += 1;
         } else {
-            return Reply::err(format!("ERR Unrecognized XCLAIM option '{}'", String::from_utf8_lossy(o)));
+            return Reply::err(format!(
+                "ERR Unrecognized XCLAIM option '{}'",
+                String::from_utf8_lossy(o)
+            ));
         }
         i += 1;
     }
@@ -793,18 +968,36 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(_) => return nogroup(key, gname, ""),
         Err(e) => return e,
     }
-    let Ok(Some(st)) = c.stream_mut(key, false) else { return nogroup(key, gname, "") };
+    let Ok(Some(st)) = c.stream_mut(key, false) else {
+        return nogroup(key, gname, "");
+    };
     let st: &mut Stream = st;
-    let Some(gi) = st.groups.get_index_of(gname) else { return nogroup(key, gname, "") };
+    let Some(gi) = st.groups.get_index_of(gname) else {
+        return nogroup(key, gname, "");
+    };
     let mut g = std::mem::take(&mut st.groups[gi]);
     let mut recs = Vec::new();
     if g.consumer(cons, now).1 {
-        recs.push(vec![b"XGROUP".to_vec(), b"CREATECONSUMER".to_vec(), key.clone(), gname.clone(), cons.clone()]);
+        recs.push(vec![
+            b"XGROUP".to_vec(),
+            b"CREATECONSUMER".to_vec(),
+            key.clone(),
+            gname.clone(),
+            cons.clone(),
+        ]);
     }
     if let Some(l) = lastid {
         if l > g.last {
             g.last = l;
-            recs.push(vec![b"XGROUP".to_vec(), b"SETID".to_vec(), key.clone(), gname.clone(), l.fmt(), b"ENTRIESREAD".to_vec(), num(g.read)]);
+            recs.push(vec![
+                b"XGROUP".to_vec(),
+                b"SETID".to_vec(),
+                key.clone(),
+                gname.clone(),
+                l.fmt(),
+                b"ENTRIESREAD".to_vec(),
+                num(g.read),
+            ]);
         }
     }
     let mut out = Vec::new();
@@ -813,7 +1006,11 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         let pend = g.pel.get(&id).cloned();
         let pend = match pend {
             Some(p) => p,
-            None if force && exists => crate::stream::Pend { consumer: cons.clone(), time: now, count: 0 },
+            None if force && exists => crate::stream::Pend {
+                consumer: cons.clone(),
+                time: now,
+                count: 0,
+            },
             None => continue,
         };
         if !exists {
@@ -827,11 +1024,23 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         let count = retry.unwrap_or(if justid { pend.count } else { pend.count + 1 });
         g.assign(id, cons, time, count);
-        recs.push(vec![b"RYNTAR.XPEL".to_vec(), key.clone(), gname.clone(), cons.clone(), id.fmt(), num(time), num(count)]);
+        recs.push(vec![
+            b"RYNTAR.XPEL".to_vec(),
+            key.clone(),
+            gname.clone(),
+            cons.clone(),
+            id.fmt(),
+            num(time),
+            num(count),
+        ]);
         if let Some(cc) = g.consumers.get_mut(cons) {
             cc.active = now;
         }
-        out.push(if justid { Reply::Bulk(id.fmt()) } else { entry(id, st.entries.get(&id)) });
+        out.push(if justid {
+            Reply::Bulk(id.fmt())
+        } else {
+            entry(id, st.entries.get(&id))
+        });
     }
     st.groups[gi] = g;
     c.custom_journal = true;
@@ -854,7 +1063,7 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
     while i < a.len() {
         if eq(&a[i], "count") && i + 1 < a.len() {
             n = match int(&a[i + 1]) {
-                Ok(v) if v >= 1 && v <= i64::MAX / 10 => v as usize,
+                Ok(v) if (1..=i64::MAX / 10).contains(&v) => v as usize,
                 Ok(_) => return Reply::err("ERR COUNT must be > 0"),
                 Err(e) => return e,
             };
@@ -872,12 +1081,22 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(_) => return nogroup(key, gname, ""),
         Err(e) => return e,
     }
-    let Ok(Some(st)) = c.stream_mut(key, false) else { return nogroup(key, gname, "") };
+    let Ok(Some(st)) = c.stream_mut(key, false) else {
+        return nogroup(key, gname, "");
+    };
     let st: &mut Stream = st;
-    let Some(mut g) = st.groups.get(gname).cloned() else { return nogroup(key, gname, "") };
+    let Some(mut g) = st.groups.get(gname).cloned() else {
+        return nogroup(key, gname, "");
+    };
     let mut recs = Vec::new();
     if g.consumer(cons, now).1 {
-        recs.push(vec![b"XGROUP".to_vec(), b"CREATECONSUMER".to_vec(), key.clone(), gname.clone(), cons.clone()]);
+        recs.push(vec![
+            b"XGROUP".to_vec(),
+            b"CREATECONSUMER".to_vec(),
+            key.clone(),
+            gname.clone(),
+            cons.clone(),
+        ]);
     }
     let mut attempts = n * 10;
     let (mut out, mut deleted) = (Vec::new(), Vec::new());
@@ -897,11 +1116,23 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         } else if now - p.time >= min_idle {
             let count = if justid { p.count } else { p.count + 1 };
             g.assign(id, cons, now, count);
-            recs.push(vec![b"RYNTAR.XPEL".to_vec(), key.clone(), gname.clone(), cons.clone(), id.fmt(), num(now), num(count)]);
+            recs.push(vec![
+                b"RYNTAR.XPEL".to_vec(),
+                key.clone(),
+                gname.clone(),
+                cons.clone(),
+                id.fmt(),
+                num(now),
+                num(count),
+            ]);
             if let Some(cc) = g.consumers.get_mut(cons) {
                 cc.active = now;
             }
-            out.push(if justid { Reply::Bulk(id.fmt()) } else { entry(id, st.entries.get(&id)) });
+            out.push(if justid {
+                Reply::Bulk(id.fmt())
+            } else {
+                entry(id, st.entries.get(&id))
+            });
         }
         if out.len() >= n || attempts == 0 {
             next = it.peek().map(|(i, _)| *i).unwrap_or(Sid::MIN);
@@ -933,10 +1164,16 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
         );
     }
     if !matches!(sub.as_str(), "stream" | "groups" | "consumers") {
-        return Reply::err(format!("ERR unknown subcommand '{}'. Try XINFO HELP.", String::from_utf8_lossy(&a[1])));
+        return Reply::err(format!(
+            "ERR unknown subcommand '{}'. Try XINFO HELP.",
+            String::from_utf8_lossy(&a[1])
+        ));
     }
     if a.len() < 3 || (sub == "consumers" && a.len() != 4) {
-        return Reply::err(format!("ERR unknown subcommand or wrong number of arguments for '{}'. Try XINFO HELP.", String::from_utf8_lossy(&a[1])));
+        return Reply::err(format!(
+            "ERR unknown subcommand or wrong number of arguments for '{}'. Try XINFO HELP.",
+            String::from_utf8_lossy(&a[1])
+        ));
     }
     let now = c.now;
     let st = match c.stream_of(&a[2]) {
@@ -947,8 +1184,18 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let s = |x: &str| Reply::str(x);
     match sub.as_str() {
         "stream" => {
-            let first = st.entries.iter().next().map(|(i, f)| entry(*i, Some(f))).unwrap_or(Reply::Nil);
-            let last = st.entries.iter().next_back().map(|(i, f)| entry(*i, Some(f))).unwrap_or(Reply::Nil);
+            let first = st
+                .entries
+                .iter()
+                .next()
+                .map(|(i, f)| entry(*i, Some(f)))
+                .unwrap_or(Reply::Nil);
+            let last = st
+                .entries
+                .iter()
+                .next_back()
+                .map(|(i, f)| entry(*i, Some(f)))
+                .unwrap_or(Reply::Nil);
             let nodes = st.len().div_ceil(100) as i64;
             Reply::Map(vec![
                 (s("length"), Reply::Int(st.len() as i64)),
@@ -972,7 +1219,14 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
                         (s("consumers"), Reply::Int(g.consumers.len() as i64)),
                         (s("pending"), Reply::Int(g.pel.len() as i64)),
                         (s("last-delivered-id"), Reply::Bulk(g.last.fmt())),
-                        (s("entries-read"), if g.read == INVALID { Reply::Nil } else { Reply::Int(g.read) }),
+                        (
+                            s("entries-read"),
+                            if g.read == INVALID {
+                                Reply::Nil
+                            } else {
+                                Reply::Int(g.read)
+                            },
+                        ),
                         (s("lag"), st.lag(g).map(Reply::Int).unwrap_or(Reply::Nil)),
                     ])
                 })
@@ -980,7 +1234,11 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
         ),
         _ => {
             let Some(g) = st.groups.get(&a[3]) else {
-                return Reply::err(format!("NOGROUP No such consumer group '{}' for key name '{}'", String::from_utf8_lossy(&a[3]), String::from_utf8_lossy(&a[2])));
+                return Reply::err(format!(
+                    "NOGROUP No such consumer group '{}' for key name '{}'",
+                    String::from_utf8_lossy(&a[3]),
+                    String::from_utf8_lossy(&a[2])
+                ));
             };
             Reply::Array(
                 g.consumers
@@ -990,7 +1248,10 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
                             (s("name"), Reply::Bulk(n.clone())),
                             (s("pending"), Reply::Int(cc.pel.len() as i64)),
                             (s("idle"), Reply::Int((now - cc.seen).max(0))),
-                            (s("inactive"), Reply::Int(if cc.active < 0 { -1 } else { (now - cc.active).max(0) })),
+                            (
+                                s("inactive"),
+                                Reply::Int(if cc.active < 0 { -1 } else { (now - cc.active).max(0) }),
+                            ),
                         ])
                     })
                     .collect(),
@@ -1000,7 +1261,9 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn xsetid(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    let Some(id) = Sid::parse(&a[2], 0) else { return bad_id() };
+    let Some(id) = Sid::parse(&a[2], 0) else {
+        return bad_id();
+    };
     let (mut added, mut maxdel) = (None, None);
     let mut i = 3;
     while i < a.len() {
@@ -1025,7 +1288,9 @@ pub fn xsetid(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
         _ => {}
     }
-    let Ok(Some(st)) = c.stream_mut(&a[1], false) else { return Reply::err("ERR no such key") };
+    let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
+        return Reply::err("ERR no such key");
+    };
     if let Some(m) = maxdel {
         if id < m {
             return Reply::err("ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id");
@@ -1054,8 +1319,12 @@ pub fn xsetid(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 /// `RYNTAR.XPEL key group consumer id time count`: a pending entry, as the journal records deliveries and claims.
 pub fn xpel(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    let (Some(id), Ok(time), Ok(count)) = (Sid::parse(&a[4], 0), int(&a[5]), int(&a[6])) else { return syntax() };
-    let Ok(Some(st)) = c.stream_mut(&a[1], false) else { return Reply::Ok };
+    let (Some(id), Ok(time), Ok(count)) = (Sid::parse(&a[4], 0), int(&a[5]), int(&a[6])) else {
+        return syntax();
+    };
+    let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
+        return Reply::Ok;
+    };
     if let Some(g) = st.groups.get_mut(&a[2]) {
         g.assign(id, &a[3], time, count.max(0) as u64);
         if let Some(cc) = g.consumers.get_mut(&a[3]) {

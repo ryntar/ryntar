@@ -69,16 +69,29 @@ impl Policy {
         (Policy::VolatileTtl, "volatile-ttl"),
     ];
     pub fn parse(s: &str) -> Option<Policy> {
-        Policy::ALL.iter().find(|(_, n)| n.eq_ignore_ascii_case(s)).map(|(p, _)| *p)
+        Policy::ALL
+            .iter()
+            .find(|(_, n)| n.eq_ignore_ascii_case(s))
+            .map(|(p, _)| *p)
     }
     pub fn name(self) -> &'static str {
-        Policy::ALL.iter().find(|(p, _)| *p == self).map(|(_, n)| *n).unwrap_or("noeviction")
+        Policy::ALL
+            .iter()
+            .find(|(p, _)| *p == self)
+            .map(|(_, n)| *n)
+            .unwrap_or("noeviction")
     }
     fn from_u8(v: u8) -> Policy {
-        Policy::ALL.get(v as usize).map(|(p, _)| *p).unwrap_or(Policy::NoEviction)
+        Policy::ALL
+            .get(v as usize)
+            .map(|(p, _)| *p)
+            .unwrap_or(Policy::NoEviction)
     }
     fn volatile(self) -> bool {
-        matches!(self, Policy::VolatileLru | Policy::VolatileLfu | Policy::VolatileRandom | Policy::VolatileTtl)
+        matches!(
+            self,
+            Policy::VolatileLru | Policy::VolatileLfu | Policy::VolatileRandom | Policy::VolatileTtl
+        )
     }
 }
 
@@ -154,6 +167,8 @@ pub struct Kv {
     /// Declared indices of hashes: name and key prefix.
     indices: RwLock<Vec<(String, Bytes)>>,
     has_indices: AtomicBool,
+    /// Settings of the embedding program (stream sinks), journaled with the data.
+    meta: RwLock<BTreeMap<String, String>>,
     hooks: RwLock<Option<Arc<dyn Hooks>>>,
     pub cfg: Config,
     pub stop: Arc<AtomicBool>,
@@ -162,7 +177,10 @@ pub struct Kv {
 
 /// Milliseconds since the epoch.
 pub fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 thread_local! {
@@ -267,12 +285,16 @@ impl Kv {
             next_client: AtomicU64::new(1),
             indices: RwLock::new(Vec::new()),
             has_indices: AtomicBool::new(false),
+            meta: RwLock::new(BTreeMap::new()),
             hooks: RwLock::new(None),
             cfg,
             stop: Arc::new(AtomicBool::new(false)),
             port: AtomicU32::new(0),
         });
-        let o = Opts { loading: true, ..Default::default() };
+        let o = Opts {
+            loading: true,
+            ..Default::default()
+        };
         let mut in_multi = false;
         for r in replay {
             if r[0].eq_ignore_ascii_case(b"multi") {
@@ -288,13 +310,27 @@ impl Kv {
                 kv.declare_index_local(&String::from_utf8_lossy(&r[1]), &r[2]);
                 continue;
             }
+            if r[0] == b"RYNTAR.META" && r.len() == 3 {
+                kv.meta_local(
+                    &String::from_utf8_lossy(&r[1]),
+                    Some(String::from_utf8_lossy(&r[2]).into_owned()),
+                );
+                continue;
+            }
+            if r[0] == b"RYNTAR.UNMETA" && r.len() == 2 {
+                kv.meta_local(&String::from_utf8_lossy(&r[1]), None);
+                continue;
+            }
             if r[0] == b"RYNTAR.UNINDEX" && r.len() == 2 {
                 kv.drop_index_local(&String::from_utf8_lossy(&r[1]));
                 continue;
             }
             let out = kv.run(&r, &o);
             if let Reply::Err(e) = &out.reply {
-                cdb_log(&format!("kv: journal record {} failed on replay: {e}", String::from_utf8_lossy(&r[0])));
+                cdb_log(&format!(
+                    "kv: journal record {} failed on replay: {e}",
+                    String::from_utf8_lossy(&r[0])
+                ));
             }
         }
         kv.db.recount();
@@ -343,6 +379,44 @@ impl Kv {
         ix.iter().find(|(_, p)| key.starts_with(p)).map(|(n, _)| n.clone())
     }
 
+    fn meta_local(&self, k: &str, v: Option<String>) {
+        let mut m = self.meta.write().unwrap_or_else(|p| p.into_inner());
+        match v {
+            Some(v) => m.insert(k.to_string(), v),
+            None => m.remove(k),
+        };
+    }
+
+    /// The settings of the embedding program.
+    pub fn meta(&self) -> Vec<(String, String)> {
+        self.meta
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn set_meta(&self, k: &str, v: &str) {
+        let _lk = self.db.lock_all();
+        self.meta_local(k, Some(v.to_string()));
+        if let Some(a) = &self.aof {
+            a.append(&[vec![
+                b"RYNTAR.META".to_vec(),
+                k.as_bytes().to_vec(),
+                v.as_bytes().to_vec(),
+            ]]);
+        }
+    }
+
+    pub fn del_meta(&self, k: &str) {
+        let _lk = self.db.lock_all();
+        self.meta_local(k, None);
+        if let Some(a) = &self.aof {
+            a.append(&[vec![b"RYNTAR.UNMETA".to_vec(), k.as_bytes().to_vec()]]);
+        }
+    }
+
     pub fn indices(&self) -> Vec<(String, Bytes)> {
         self.indices.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -367,7 +441,11 @@ impl Kv {
             let mut lk = self.db.lock_all();
             self.declare_index_local(name, prefix);
             if let Some(a) = &self.aof {
-                a.append(&[vec![b"RYNTAR.INDEX".to_vec(), name.as_bytes().to_vec(), prefix.to_vec()]]);
+                a.append(&[vec![
+                    b"RYNTAR.INDEX".to_vec(),
+                    name.as_bytes().to_vec(),
+                    prefix.to_vec(),
+                ]]);
             }
             let now = now_ms();
             let mut out = Vec::new();
@@ -400,14 +478,27 @@ impl Kv {
     /// Runs one data command (one of the command table) under the locks of its keys.
     pub fn run(&self, argv: &[Bytes], o: &Opts) -> Out {
         let Some(spec) = cmd::lookup(&argv[0]) else {
-            return Out { reply: unknown_command(argv), would_block: false, retry_as: None, seq: 0 };
+            return Out {
+                reply: unknown_command(argv),
+                would_block: false,
+                retry_as: None,
+                seq: 0,
+            };
         };
         if !arity_ok(spec, argv.len()) {
-            return Out { reply: cmd::wrong_args(spec.name), would_block: false, retry_as: None, seq: 0 };
+            return Out {
+                reply: cmd::wrong_args(spec.name),
+                would_block: false,
+                retry_as: None,
+                seq: 0,
+            };
         }
         if spec.write() && o.read_only {
             return Out {
-                reply: Reply::err(format!("NOPERM User has no permissions to run the '{}' command", spec.name)),
+                reply: Reply::err(format!(
+                    "NOPERM User has no permissions to run the '{}' command",
+                    spec.name
+                )),
                 would_block: false,
                 retry_as: None,
                 seq: 0,
@@ -415,7 +506,12 @@ impl Kv {
         }
         if spec.flags & cmd::DENYOOM != 0 && !o.loading {
             if let Err(e) = self.make_room() {
-                return Out { reply: e, would_block: false, retry_as: None, seq: 0 };
+                return Out {
+                    reply: e,
+                    would_block: false,
+                    retry_as: None,
+                    seq: 0,
+                };
             }
         }
         let lk = if spec.flags & cmd::ALL != 0 {
@@ -437,11 +533,22 @@ impl Kv {
         drop(c);
         self.post(fx);
         self.stats.commands.fetch_add(1, Ordering::Relaxed);
-        Out { reply, would_block, retry_as, seq }
+        Out {
+            reply,
+            would_block,
+            retry_as,
+            seq,
+        }
     }
 
     /// Runs the commands of a transaction under every lock; None when a watched key changed.
-    pub fn run_multi(&self, cmds: &[Vec<Bytes>], watch: &[(Bytes, u64)], epoch: Option<u64>, o: &Opts) -> (Option<Vec<Reply>>, u64) {
+    pub fn run_multi(
+        &self,
+        cmds: &[Vec<Bytes>],
+        watch: &[(Bytes, u64)],
+        epoch: Option<u64>,
+        o: &Opts,
+    ) -> (Option<Vec<Reply>>, u64) {
         let lk = self.db.lock_all();
         let mut c = Ctx::new(self, lk, now_ms());
         c.client = o.client;
@@ -468,7 +575,10 @@ impl Kv {
                 continue;
             };
             if spec.write() && o.read_only {
-                replies.push(Reply::err(format!("NOPERM User has no permissions to run the '{}' command", spec.name)));
+                replies.push(Reply::err(format!(
+                    "NOPERM User has no permissions to run the '{}' command",
+                    spec.name
+                )));
                 continue;
             }
             if spec.flags & cmd::DENYOOM != 0 && self.over_limit() && self.policy() == Policy::NoEviction {
@@ -593,7 +703,11 @@ impl Kv {
                     continue;
                 }
                 let pick = if volatile {
-                    sh.from(r).chain(sh.from(0)).map(|(_, e)| e).take(64).find(|e| e.exp != 0)
+                    sh.from(r)
+                        .chain(sh.from(0))
+                        .map(|(_, e)| e)
+                        .take(64)
+                        .find(|e| e.exp != 0)
                 } else {
                     sh.at_or_after(r)
                 };
@@ -659,7 +773,9 @@ impl Kv {
 
     /// Writes a snapshot now; the journal starts over after it.
     pub fn rewrite(self: &Arc<Self>, wait: bool) -> Result<(), String> {
-        let Some(aof) = self.aof.clone() else { return Err("ERR the journal is off (no data directory)".into()) };
+        let Some(aof) = self.aof.clone() else {
+            return Err("ERR the journal is off (no data directory)".into());
+        };
         if aof.rewriting.swap(true, Ordering::SeqCst) {
             return Err("ERR Background append only file rewriting already in progress".into());
         }
@@ -678,7 +794,16 @@ impl Kv {
             }
             (gen, v)
         };
-        let meta: Vec<Vec<Bytes>> = self.indices().into_iter().map(|(n, p)| vec![b"RYNTAR.INDEX".to_vec(), n.into_bytes(), p]).collect();
+        let mut meta: Vec<Vec<Bytes>> = self
+            .indices()
+            .into_iter()
+            .map(|(n, p)| vec![b"RYNTAR.INDEX".to_vec(), n.into_bytes(), p])
+            .collect();
+        meta.extend(
+            self.meta()
+                .into_iter()
+                .map(|(k, v)| vec![b"RYNTAR.META".to_vec(), k.into_bytes(), v.into_bytes()]),
+        );
         let me = self.clone();
         let job = move || {
             let r = aof.write_snapshot(gen, entries, meta);
@@ -769,12 +894,24 @@ impl Server {
         let mut threads = Vec::new();
         if let Some(a) = kv.aof.clone() {
             let stop = kv.stop.clone();
-            threads.push(std::thread::Builder::new().name("kv-journal".into()).spawn(move || a.writer(stop))?);
+            threads.push(
+                std::thread::Builder::new()
+                    .name("kv-journal".into())
+                    .spawn(move || a.writer(stop))?,
+            );
         }
         let k = kv.clone();
-        threads.push(std::thread::Builder::new().name("kv-cron".into()).spawn(move || cron(k))?);
+        threads.push(
+            std::thread::Builder::new()
+                .name("kv-cron".into())
+                .spawn(move || cron(k))?,
+        );
         let k = kv.clone();
-        threads.push(std::thread::Builder::new().name("kv-accept".into()).spawn(move || session::accept(k, listener))?);
+        threads.push(
+            std::thread::Builder::new()
+                .name("kv-accept".into())
+                .spawn(move || session::accept(k, listener))?,
+        );
         Ok(Server { kv, addr, threads })
     }
 
@@ -798,13 +935,17 @@ fn cron(kv: Arc<Kv>) {
         std::thread::sleep(Duration::from_millis(100));
         tick += 1;
         kv.sweep();
-        if tick % 50 == 0 {
+        if tick.is_multiple_of(50) {
             kv.db.recount();
         }
         if let Some(a) = &kv.aof {
             let size = a.journal_size();
             let min = kv.cfg.rewrite_min;
-            if min > 0 && size >= min && size >= 2 * a.snapshot_size.load(Ordering::Relaxed) && !a.rewriting.load(Ordering::Relaxed) {
+            if min > 0
+                && size >= min
+                && size >= 2 * a.snapshot_size.load(Ordering::Relaxed)
+                && !a.rewriting.load(Ordering::Relaxed)
+            {
                 if let Err(e) = kv.rewrite(false) {
                     cdb_log(&format!("kv: automatic snapshot: {e}"));
                 }

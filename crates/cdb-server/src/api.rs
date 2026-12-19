@@ -1737,10 +1737,38 @@ impl Server {
     fn refresh(&self, expr: Option<&&str>) -> EsResult<Response> {
         let list = self.cat().resolve(expr.copied().unwrap_or("_all"), true)?;
         let n: usize = list.iter().map(|i| i.shard_count() as usize).sum();
-        let results: Vec<EsResult<()>> = self.pool.install(|| {
-            use rayon::prelude::*;
-            list.par_iter().map(|i| i.refresh()).collect()
-        });
+        // (in threads of their own, not in the search pool: refreshes there, with bulks beside them, could take
+        // up every thread of the pool and wait for good; tests/embedded.rs `bulks_and_refreshes_side_by_side`)
+        let results: Vec<EsResult<()>> = if list.len() > 1 {
+            let threads = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .min(list.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let out: Vec<std::sync::Mutex<Option<EsResult<()>>>> =
+                list.iter().map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|sc| {
+                for _ in 0..threads {
+                    sc.spawn(|| loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(i) = list.get(k) else { break };
+                        let r = i.refresh();
+                        if let Ok(mut slot) = out[k].lock() {
+                            *slot = Some(r);
+                        }
+                    });
+                }
+            });
+            out.into_iter()
+                .map(|m| {
+                    m.into_inner()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| Err(EsError::new(500, "exception", "refresh panicked")))
+                })
+                .collect()
+        } else {
+            list.iter().map(|i| i.refresh()).collect()
+        };
         for r in results {
             r?;
         }

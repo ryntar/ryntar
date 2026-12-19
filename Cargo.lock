@@ -288,6 +288,7 @@ dependencies = [
  "cdb-common",
  "cdb-engine",
  "cdb-format",
+ "cdb-kv",
  "crc32fast",
  "flate2",
  "h3o",

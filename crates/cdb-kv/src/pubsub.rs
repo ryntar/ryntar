@@ -18,7 +18,12 @@ pub struct Conn {
 
 impl Conn {
     pub fn new(id: u64, s: Option<TcpStream>) -> Conn {
-        Conn { id, w: Mutex::new(s), v3: AtomicBool::new(false), dead: AtomicBool::new(false) }
+        Conn {
+            id,
+            w: Mutex::new(s),
+            v3: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+        }
     }
 
     pub fn v3(&self) -> bool {
@@ -98,18 +103,33 @@ impl PubSub {
 
     /// Sends `msg` to the subscribers of `ch`; returns how many got it.
     pub fn publish(&self, ch: &[u8], msg: &[u8]) -> i64 {
-        let direct: Vec<Arc<Conn>> = self.channels.lock().unwrap_or_else(|p| p.into_inner()).get(ch).cloned().unwrap_or_default();
+        let direct: Vec<Arc<Conn>> = self
+            .channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(ch)
+            .cloned()
+            .unwrap_or_default();
         let pats: Vec<(Bytes, Arc<Conn>)> = {
             let v = self.patterns.lock().unwrap_or_else(|p| p.into_inner());
             v.iter().filter(|(p, _)| glob::matches(p, ch)).cloned().collect()
         };
         let mut n = 0;
         for c in direct {
-            c.push(vec![Reply::str("message"), Reply::bulk(ch.to_vec()), Reply::bulk(msg.to_vec())]);
+            c.push(vec![
+                Reply::str("message"),
+                Reply::bulk(ch.to_vec()),
+                Reply::bulk(msg.to_vec()),
+            ]);
             n += 1;
         }
         for (p, c) in pats {
-            c.push(vec![Reply::str("pmessage"), Reply::Bulk(p), Reply::bulk(ch.to_vec()), Reply::bulk(msg.to_vec())]);
+            c.push(vec![
+                Reply::str("pmessage"),
+                Reply::Bulk(p),
+                Reply::bulk(ch.to_vec()),
+                Reply::bulk(msg.to_vec()),
+            ]);
             n += 1;
         }
         n
@@ -118,12 +138,21 @@ impl PubSub {
     /// Channels with subscribers, matching `pat` when given.
     pub fn channels(&self, pat: Option<&[u8]>) -> Vec<Bytes> {
         let m = self.channels.lock().unwrap_or_else(|p| p.into_inner());
-        let mut v: Vec<Bytes> = m.keys().filter(|k| pat.map(|p| glob::matches(p, k)).unwrap_or(true)).cloned().collect();
+        let mut v: Vec<Bytes> = m
+            .keys()
+            .filter(|k| pat.map(|p| glob::matches(p, k)).unwrap_or(true))
+            .cloned()
+            .collect();
         v.sort();
         v
     }
     pub fn numsub(&self, ch: &[u8]) -> i64 {
-        self.channels.lock().unwrap_or_else(|p| p.into_inner()).get(ch).map(|v| v.len()).unwrap_or(0) as i64
+        self.channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(ch)
+            .map(|v| v.len())
+            .unwrap_or(0) as i64
     }
     pub fn numpat(&self) -> i64 {
         let v = self.patterns.lock().unwrap_or_else(|p| p.into_inner());

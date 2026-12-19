@@ -112,6 +112,38 @@ pub struct Config {
     pub drain_timeout: Duration,
     /// Cluster mode. Default: a single node.
     pub cluster: Option<ClusterConfig>,
+    /// The kv module (the Redis protocol). Default: off.
+    pub kv: Option<KvConfig>,
+}
+
+/// The kv module: keys in memory, pub/sub and queues over the Redis protocol, on a port of its own.
+#[derive(Clone, Debug)]
+pub struct KvConfig {
+    /// `host:port` of the Redis protocol (`--kv-addr`, `RYNTAR_KV_ADDR`).
+    pub addr: String,
+    /// Memory for keys in bytes; it comes off `memory_limit`. Default: a quarter of `memory_limit`.
+    pub maxmemory: Option<usize>,
+    /// `noeviction` (default), `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`,
+    /// `volatile-random`, `volatile-ttl`.
+    pub policy: String,
+    /// `always`, `everysec` (default) or `no`.
+    pub appendfsync: String,
+    /// A journal and snapshots in `<data dir>/kv` (default); false: memory only.
+    pub persist: bool,
+    pub maxclients: usize,
+}
+
+impl Default for KvConfig {
+    fn default() -> Self {
+        KvConfig {
+            addr: "127.0.0.1:6379".into(),
+            maxmemory: None,
+            policy: "noeviction".into(),
+            appendfsync: "everysec".into(),
+            persist: true,
+            maxclients: 10_000,
+        }
+    }
 }
 
 /// (The cluster secret and the secrets of the credentials stay out of debug output.)
@@ -156,6 +188,7 @@ impl Default for Config {
             service_name: "ryntar".into(),
             drain_timeout: Duration::from_secs(120),
             cluster: None,
+            kv: None,
         }
     }
 }
@@ -396,6 +429,18 @@ impl Config {
             service_name: get("service-name", "RYNTAR_SERVICE_NAME", &d.service_name),
             drain_timeout: Duration::from_secs(num("drain-timeout-s", "RYNTAR_DRAIN_TIMEOUT_S", 120) as u64),
             cluster,
+            kv: {
+                let addr = get("kv-addr", "RYNTAR_KV_ADDR", "");
+                let k = KvConfig::default();
+                (!addr.trim().is_empty()).then(|| KvConfig {
+                    addr: addr.trim().to_string(),
+                    maxmemory: parse_size(&get("kv-maxmemory", "RYNTAR_KV_MAXMEMORY", "")).map(|v| v as usize),
+                    policy: get("kv-maxmemory-policy", "RYNTAR_KV_MAXMEMORY_POLICY", &k.policy),
+                    appendfsync: get("kv-appendfsync", "RYNTAR_KV_APPENDFSYNC", &k.appendfsync),
+                    persist: get("kv-persist", "RYNTAR_KV_PERSIST", "true") != "false",
+                    maxclients: num("kv-maxclients", "RYNTAR_KV_MAXCLIENTS", k.maxclients as u64),
+                })
+            },
         })
     }
 }

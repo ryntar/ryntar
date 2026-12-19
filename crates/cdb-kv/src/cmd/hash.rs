@@ -12,7 +12,10 @@ pub fn hset(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     match c.hash_mut(&a[1], true) {
         Ok(Some(h)) => {
-            let n = a[2..].chunks(2).filter(|p| h.insert(p[0].clone(), p[1].clone())).count();
+            let n = a[2..]
+                .chunks(2)
+                .filter(|p| h.insert(p[0].clone(), p[1].clone()))
+                .count();
             c.notify(note::HASH, "hset", &a[1]);
             Reply::Int(n as i64)
         }
@@ -57,7 +60,12 @@ pub fn hget(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn hmget(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
-        Ok(h) => Reply::Array(a[2..].iter().map(|f| Reply::opt(h.and_then(|h| h.m.get(f).cloned()))).collect()),
+        Ok(h) => Reply::Array(
+            a[2..]
+                .iter()
+                .map(|f| Reply::opt(h.and_then(|h| h.m.get(f).cloned())))
+                .collect(),
+        ),
         Err(e) => e,
     }
 }
@@ -65,8 +73,12 @@ pub fn hmget(c: &mut Ctx, a: &[Bytes]) -> Reply {
 pub fn hgetall(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
         Ok(h) => Reply::Map(
-            h.map(|h| h.m.iter().map(|(k, v)| (Reply::bulk(k.clone()), Reply::bulk(v.clone()))).collect())
-                .unwrap_or_default(),
+            h.map(|h| {
+                h.m.iter()
+                    .map(|(k, v)| (Reply::bulk(k.clone()), Reply::bulk(v.clone())))
+                    .collect()
+            })
+            .unwrap_or_default(),
         ),
         Err(e) => e,
     }
@@ -216,7 +228,13 @@ pub fn hrandfield(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let v3 = c.v3;
     let h = match c.hash_of(&a[1]) {
         Ok(Some(h)) => h,
-        Ok(None) => return if count.is_some() { Reply::Array(vec![]) } else { Reply::Nil },
+        Ok(None) => {
+            return if count.is_some() {
+                Reply::Array(vec![])
+            } else {
+                Reply::Nil
+            }
+        }
         Err(e) => return e,
     };
     let n = h.m.len();
@@ -230,7 +248,9 @@ pub fn hrandfield(c: &mut Ctx, a: &[Bytes]) -> Reply {
         all.truncate(count as usize);
         all
     } else {
-        (0..count.unsigned_abs().min(1 << 24) as usize).map(|_| crate::rand_below(n)).collect()
+        (0..count.unsigned_abs().min(1 << 24) as usize)
+            .map(|_| crate::rand_below(n))
+            .collect()
     };
     if count >= 0 {
         idx.sort_unstable();

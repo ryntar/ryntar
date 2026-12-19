@@ -28,13 +28,16 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
                 }
                 open.fetch_add(1, Ordering::Relaxed);
                 let (k, o) = (kv.clone(), open.clone());
-                let spawned = std::thread::Builder::new().name("kv-conn".into()).stack_size(1 << 20).spawn(move || {
-                    if let Ok(mut sess) = Session::new(k, s, addr.to_string()) {
-                        sess.run();
-                        sess.close();
-                    }
-                    o.fetch_sub(1, Ordering::Relaxed);
-                });
+                let spawned = std::thread::Builder::new()
+                    .name("kv-conn".into())
+                    .stack_size(1 << 20)
+                    .spawn(move || {
+                        if let Ok(mut sess) = Session::new(k, s, addr.to_string()) {
+                            sess.run();
+                            sess.close();
+                        }
+                        o.fetch_sub(1, Ordering::Relaxed);
+                    });
                 if spawned.is_err() {
                     open.fetch_sub(1, Ordering::Relaxed);
                 }
@@ -73,10 +76,15 @@ impl Session {
         let w = sock.try_clone()?;
         let _ = w.set_write_timeout(Some(Duration::from_secs(10)));
         let conn = Arc::new(Conn::new(id, Some(w)));
-        kv.clients
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id, ClientInfo { addr, created: crate::aof::now_secs(), proto: 2, ..Default::default() });
+        kv.clients.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            id,
+            ClientInfo {
+                addr,
+                created: crate::aof::now_secs(),
+                proto: 2,
+                ..Default::default()
+            },
+        );
         let authed = kv.cfg.auth.is_none();
         Ok(Session {
             kv,
@@ -103,7 +111,11 @@ impl Session {
         for p in std::mem::take(&mut self.psubs) {
             self.kv.ps.punsubscribe(&p, self.id);
         }
-        self.kv.clients.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.id);
+        self.kv
+            .clients
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.id);
         self.conn.kill();
     }
 
@@ -152,7 +164,12 @@ impl Session {
             match self.sock.read(&mut tmp) {
                 Ok(0) => return,
                 Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
                     if self.kv.stop.load(Ordering::Relaxed) {
                         return;
                     }
@@ -167,12 +184,24 @@ impl Session {
     }
 
     fn opts(&self, may_block: bool) -> Opts {
-        Opts { client: self.id, v3: self.v3, may_block, loading: false, read_only: self.read_only }
+        Opts {
+            client: self.id,
+            v3: self.v3,
+            may_block,
+            loading: false,
+            read_only: self.read_only,
+        }
     }
 
     fn handle(&mut self, argv: Vec<Bytes>, out: &mut Vec<u8>) -> Flow {
         let name = String::from_utf8_lossy(&argv[0]).to_ascii_lowercase();
-        if let Some(info) = self.kv.clients.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&self.id) {
+        if let Some(info) = self
+            .kv
+            .clients
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&self.id)
+        {
             info.last_cmd = name.clone();
         }
         if !self.authed && !matches!(name.as_str(), "auth" | "hello" | "quit" | "reset") {
@@ -183,7 +212,21 @@ impl Session {
             return self.queue(argv, out);
         }
         let subscribed = !self.subs.is_empty() || !self.psubs.is_empty();
-        if subscribed && !self.v3 && !matches!(name.as_str(), "subscribe" | "psubscribe" | "unsubscribe" | "punsubscribe" | "ping" | "quit" | "reset" | "ssubscribe" | "sunsubscribe") {
+        if subscribed
+            && !self.v3
+            && !matches!(
+                name.as_str(),
+                "subscribe"
+                    | "psubscribe"
+                    | "unsubscribe"
+                    | "punsubscribe"
+                    | "ping"
+                    | "quit"
+                    | "reset"
+                    | "ssubscribe"
+                    | "sunsubscribe"
+            )
+        {
             self.reply(
                 out,
                 &Reply::err(format!(
@@ -243,11 +286,11 @@ impl Session {
 
     /// A blocking command: tries, waits for a write, tries again, until it gets something or `t` ms pass
     /// (0: forever). None when the client went away meanwhile.
-    fn block(&mut self, spec: &cmd::Spec, mut argv: Vec<Bytes>, t: u64, name: &str) -> Option<Reply> {
+    fn block(&mut self, spec: &cmd::Spec, mut argv: Vec<Bytes>, t: u64, _name: &str) -> Option<Reply> {
         let deadline = (t > 0).then(|| Instant::now() + Duration::from_millis(t));
         let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
         let mut registered = false;
-        let timeout_reply = if matches!(name, "blmove" | "brpoplpush") { Reply::Nil } else { Reply::NilArray };
+        let timeout_reply = Reply::NilArray;
         let done = |s: &mut Session, reg: bool| {
             if reg {
                 s.kv.blk.unregister(&keys, s.id);
@@ -281,7 +324,11 @@ impl Session {
             };
             if self.kv.stop.load(Ordering::Relaxed) || self.gone() {
                 done(self, registered);
-                return if self.kv.stop.load(Ordering::Relaxed) { Some(timeout_reply) } else { None };
+                return if self.kv.stop.load(Ordering::Relaxed) {
+                    Some(timeout_reply)
+                } else {
+                    None
+                };
             }
             self.kv.blk.wait(gen, left.min(Duration::from_millis(100)));
         }
@@ -329,7 +376,9 @@ impl Session {
     }
 
     fn exec(&mut self, out: &mut Vec<u8>) -> Reply {
-        let Some(q) = self.multi.take() else { return Reply::err("ERR EXEC without MULTI") };
+        let Some(q) = self.multi.take() else {
+            return Reply::err("ERR EXEC without MULTI");
+        };
         let watch = std::mem::take(&mut self.watch);
         let epoch = self.watch_epoch.take();
         if std::mem::take(&mut self.multi_err) {
@@ -340,7 +389,9 @@ impl Session {
         let mut first = true;
         while i < q.len() {
             // a run of data commands goes under every lock at once
-            let j = (i..q.len()).find(|&j| cmd::lookup(&q[j][0]).is_none()).unwrap_or(q.len());
+            let j = (i..q.len())
+                .find(|&j| cmd::lookup(&q[j][0]).is_none())
+                .unwrap_or(q.len());
             if j > i || first {
                 let (w, e): (&[(Bytes, u64)], Option<u64>) = if first { (&watch, epoch) } else { (&[], None) };
                 let (r, seq) = self.kv.run_multi(&q[i..j], w, e, &self.opts(false));
@@ -375,7 +426,11 @@ impl Session {
             return;
         }
         if unsub && targets.is_empty() {
-            targets = if pattern { self.psubs.iter().cloned().collect() } else { self.subs.iter().cloned().collect() };
+            targets = if pattern {
+                self.psubs.iter().cloned().collect()
+            } else {
+                self.subs.iter().cloned().collect()
+            };
             if targets.is_empty() {
                 let n = (self.subs.len() + self.psubs.len()) as i64;
                 self.push(out, vec![Reply::str(&kind), Reply::Nil, Reply::Int(n)]);
@@ -416,7 +471,11 @@ impl Session {
 
     fn try_auth(&mut self, user: &str, pass: &str) -> bool {
         let Some(f) = self.kv.cfg.auth.clone() else { return true };
-        let r = if user == "default" { f("default", pass).or_else(|| f("elastic", pass)) } else { f(user, pass) };
+        let r = if user == "default" {
+            f("default", pass).or_else(|| f("elastic", pass))
+        } else {
+            f(user, pass)
+        };
         match r {
             Some(can_write) => {
                 self.authed = true;
@@ -436,7 +495,11 @@ impl Session {
                     if self.kv.cfg.auth.is_none() {
                         Reply::err("ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?")
                     } else {
-                        let (u, p) = if a.len() == 2 { ("default".to_string(), s(&a[1])) } else { (s(&a[1]), s(&a[2])) };
+                        let (u, p) = if a.len() == 2 {
+                            ("default".to_string(), s(&a[1]))
+                        } else {
+                            (s(&a[1]), s(&a[2]))
+                        };
                         if self.try_auth(&u, &p) {
                             Reply::Ok
                         } else {
@@ -514,7 +577,9 @@ impl Session {
                 Reply::Ok
             }
             "client" => self.client(a),
-            "monitor" | "sync" | "psync" | "replicaof" | "slaveof" => Reply::err(format!("ERR '{name}' is not supported by this server")),
+            "monitor" | "sync" | "psync" | "replicaof" | "slaveof" => {
+                Reply::err(format!("ERR '{name}' is not supported by this server"))
+            }
             _ => return None,
         })
     }
@@ -533,7 +598,10 @@ impl Session {
         let mut setname = None;
         while i < a.len() {
             if eq(&a[i], "auth") && i + 2 < a.len() {
-                let (u, p) = (String::from_utf8_lossy(&a[i + 1]).to_string(), String::from_utf8_lossy(&a[i + 2]).to_string());
+                let (u, p) = (
+                    String::from_utf8_lossy(&a[i + 1]).to_string(),
+                    String::from_utf8_lossy(&a[i + 2]).to_string(),
+                );
                 if self.kv.cfg.auth.is_some() && !self.try_auth(&u, &p) {
                     return Reply::err("WRONGPASS invalid username-password pair or user is disabled.");
                 }
@@ -542,7 +610,10 @@ impl Session {
                 setname = Some(String::from_utf8_lossy(&a[i + 1]).to_string());
                 i += 2;
             } else {
-                return Reply::err(format!("ERR Syntax error in HELLO option '{}'", String::from_utf8_lossy(&a[i])));
+                return Reply::err(format!(
+                    "ERR Syntax error in HELLO option '{}'",
+                    String::from_utf8_lossy(&a[i])
+                ));
             }
         }
         if !self.authed {
@@ -550,7 +621,13 @@ impl Session {
         }
         self.v3 = proto == 3;
         self.conn.v3.store(self.v3, Ordering::Relaxed);
-        if let Some(info) = self.kv.clients.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&self.id) {
+        if let Some(info) = self
+            .kv
+            .clients
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&self.id)
+        {
             info.proto = proto as u8;
             if let Some(n) = setname {
                 info.name = n;
@@ -605,7 +682,9 @@ impl Session {
             },
             "setinfo" if a.len() == 4 => {
                 let v = String::from_utf8_lossy(&a[3]).to_string();
-                let Some(c) = clients.get_mut(&me) else { return Reply::Ok };
+                let Some(c) = clients.get_mut(&me) else {
+                    return Reply::Ok;
+                };
                 if eq(&a[2], "lib-name") {
                     c.lib_name = v;
                 } else if eq(&a[2], "lib-ver") {
@@ -626,15 +705,29 @@ impl Session {
             "info" => Reply::Verbatim(clients.get(&me).map(|c| line(me, c) + "\n").unwrap_or_default()),
             "no-evict" | "no-touch" if a.len() == 3 => Reply::Ok,
             "help" => Reply::Array(
-                ["CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:", "GETNAME", "ID", "INFO", "LIST", "SETNAME <name>", "SETINFO <option> <value>", "HELP"]
-                    .iter()
-                    .map(|s| Reply::Simple(s.to_string()))
-                    .collect(),
+                [
+                    "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                    "GETNAME",
+                    "ID",
+                    "INFO",
+                    "LIST",
+                    "SETNAME <name>",
+                    "SETINFO <option> <value>",
+                    "HELP",
+                ]
+                .iter()
+                .map(|s| Reply::Simple(s.to_string()))
+                .collect(),
             ),
-            "kill" | "pause" | "unpause" | "tracking" | "caching" | "reply" | "unblock" | "trackinginfo" | "getredir" => {
-                Reply::err(format!("ERR CLIENT {} is not supported by this server", sub.to_ascii_uppercase()))
-            }
-            _ => Reply::err(format!("ERR unknown subcommand or wrong number of arguments for '{}'. Try CLIENT HELP.", String::from_utf8_lossy(&a[1]))),
+            "kill" | "pause" | "unpause" | "tracking" | "caching" | "reply" | "unblock" | "trackinginfo"
+            | "getredir" => Reply::err(format!(
+                "ERR CLIENT {} is not supported by this server",
+                sub.to_ascii_uppercase()
+            )),
+            _ => Reply::err(format!(
+                "ERR unknown subcommand or wrong number of arguments for '{}'. Try CLIENT HELP.",
+                String::from_utf8_lossy(&a[1])
+            )),
         }
     }
 }
@@ -662,7 +755,26 @@ fn is_other_command(name: &[u8]) -> bool {
     let n = String::from_utf8_lossy(name).to_ascii_lowercase();
     matches!(
         n.as_str(),
-        "ping" | "echo" | "info" | "config" | "command" | "time" | "publish" | "pubsub" | "lastsave" | "save" | "bgsave" | "bgrewriteaof" | "wait" | "client" | "select" | "slowlog" | "memory" | "object" | "lolwut" | "dbsize_"
+        "ping"
+            | "echo"
+            | "info"
+            | "config"
+            | "command"
+            | "time"
+            | "publish"
+            | "pubsub"
+            | "lastsave"
+            | "save"
+            | "bgsave"
+            | "bgrewriteaof"
+            | "wait"
+            | "client"
+            | "select"
+            | "slowlog"
+            | "memory"
+            | "object"
+            | "lolwut"
+            | "dbsize_"
     )
 }
 
@@ -717,7 +829,10 @@ fn info(kv: &Kv, section: Option<&str>) -> String {
                 ("redis_version".into(), REDIS_VERSION.into()),
                 ("ryntar_version".into(), env!("CARGO_PKG_VERSION").into()),
                 ("redis_mode".into(), "standalone".into()),
-                ("os".into(), format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+                (
+                    "os".into(),
+                    format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+                ),
                 ("arch_bits".into(), "64".into()),
                 ("process_id".into(), std::process::id().to_string()),
                 ("tcp_port".into(), kv.port.load(Ordering::Relaxed).to_string()),
@@ -727,7 +842,14 @@ fn info(kv: &Kv, section: Option<&str>) -> String {
         ),
         (
             "Clients",
-            vec![("connected_clients".into(), clients.to_string()), ("maxclients".into(), kv.cfg.maxclients.to_string()), ("blocked_clients".into(), kv.blk.count.load(Ordering::Relaxed).to_string())],
+            vec![
+                ("connected_clients".into(), clients.to_string()),
+                ("maxclients".into(), kv.cfg.maxclients.to_string()),
+                (
+                    "blocked_clients".into(),
+                    kv.blk.count.load(Ordering::Relaxed).to_string(),
+                ),
+            ],
         ),
         (
             "Memory",
@@ -745,11 +867,31 @@ fn info(kv: &Kv, section: Option<&str>) -> String {
                 ("loading".into(), "0".into()),
                 ("rdb_changes_since_last_save".into(), ld(&st.dirty).to_string()),
                 ("rdb_bgsave_in_progress".into(), "0".into()),
-                ("rdb_last_save_time".into(), aof.map(|a| a.last_save.load(Ordering::Relaxed)).unwrap_or(0).to_string()),
+                (
+                    "rdb_last_save_time".into(),
+                    aof.map(|a| a.last_save.load(Ordering::Relaxed))
+                        .unwrap_or(0)
+                        .to_string(),
+                ),
                 ("aof_enabled".into(), (aof.is_some() as u8).to_string()),
-                ("aof_rewrite_in_progress".into(), aof.map(|a| a.rewriting.load(Ordering::Relaxed) as u8).unwrap_or(0).to_string()),
-                ("aof_last_write_status".into(), if aof.is_some_and(|a| a.failed.load(Ordering::Relaxed)) { "err".into() } else { "ok".into() }),
-                ("aof_current_size".into(), aof.map(|a| a.journal_size()).unwrap_or(0).to_string()),
+                (
+                    "aof_rewrite_in_progress".into(),
+                    aof.map(|a| a.rewriting.load(Ordering::Relaxed) as u8)
+                        .unwrap_or(0)
+                        .to_string(),
+                ),
+                (
+                    "aof_last_write_status".into(),
+                    if aof.is_some_and(|a| a.failed.load(Ordering::Relaxed)) {
+                        "err".into()
+                    } else {
+                        "ok".into()
+                    },
+                ),
+                (
+                    "aof_current_size".into(),
+                    aof.map(|a| a.journal_size()).unwrap_or(0).to_string(),
+                ),
             ],
         ),
         (
@@ -766,8 +908,21 @@ fn info(kv: &Kv, section: Option<&str>) -> String {
                 ("pubsub_patterns".into(), kv.ps.numpat().to_string()),
             ],
         ),
-        ("Replication", vec![("role".into(), "master".into()), ("connected_slaves".into(), "0".into())]),
-        ("Keyspace", if keys > 0 { vec![("db0".into(), format!("keys={keys},expires={expires},avg_ttl=0"))] } else { vec![] }),
+        (
+            "Replication",
+            vec![
+                ("role".into(), "master".into()),
+                ("connected_slaves".into(), "0".into()),
+            ],
+        ),
+        (
+            "Keyspace",
+            if keys > 0 {
+                vec![("db0".into(), format!("keys={keys},expires={expires},avg_ttl=0"))]
+            } else {
+                vec![]
+            },
+        ),
     ];
     let want = section.map(|s| s.to_ascii_lowercase());
     let mut s = String::new();
@@ -788,7 +943,18 @@ fn info(kv: &Kv, section: Option<&str>) -> String {
     s
 }
 
-const CONFIGS: [&str; 10] = ["maxmemory", "maxmemory-policy", "notify-keyspace-events", "appendonly", "appendfsync", "save", "databases", "maxclients", "timeout", "maxmemory-samples"];
+const CONFIGS: [&str; 10] = [
+    "maxmemory",
+    "maxmemory-policy",
+    "notify-keyspace-events",
+    "appendonly",
+    "appendfsync",
+    "save",
+    "databases",
+    "maxclients",
+    "timeout",
+    "maxmemory-samples",
+];
 
 fn config_get(kv: &Kv, p: &str) -> String {
     match p {
@@ -849,10 +1015,19 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             _ => cmd::wrong_args("echo"),
         },
         "time" => {
-            let us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
-            Reply::Array(vec![Reply::str(&(us / 1_000_000).to_string()), Reply::str(&(us % 1_000_000).to_string())])
+            let us = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0);
+            Reply::Array(vec![
+                Reply::str(&(us / 1_000_000).to_string()),
+                Reply::str(&(us % 1_000_000).to_string()),
+            ])
         }
-        "info" => Reply::Verbatim(info(kv, a.get(1).map(|x| String::from_utf8_lossy(x).to_string()).as_deref())),
+        "info" => Reply::Verbatim(info(
+            kv,
+            a.get(1).map(|x| String::from_utf8_lossy(x).to_string()).as_deref(),
+        )),
         "publish" => match a.len() {
             3 => Reply::Int(kv.ps.publish(&a[1], &a[2])),
             _ => cmd::wrong_args("publish"),
@@ -861,7 +1036,12 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
             match sub.as_str() {
                 "channels" => Reply::bulks(kv.ps.channels(a.get(2).map(|x| x.as_slice()))),
-                "numsub" => Reply::Map(a[2..].iter().map(|c| (Reply::Bulk(c.clone()), Reply::Int(kv.ps.numsub(c)))).collect()),
+                "numsub" => Reply::Map(
+                    a[2..]
+                        .iter()
+                        .map(|c| (Reply::Bulk(c.clone()), Reply::Int(kv.ps.numsub(c))))
+                        .collect(),
+                ),
                 "numpat" => Reply::Int(kv.ps.numpat()),
                 _ => Reply::err(format!("ERR unknown subcommand '{}'. Try PUBSUB HELP.", sub)),
             }
@@ -874,17 +1054,21 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                     for p in &a[2..] {
                         let p = s(p).to_ascii_lowercase();
                         for c in CONFIGS {
-                            if crate::glob::matches(p.as_bytes(), c.as_bytes()) && !m.iter().any(|(k, _): &(Reply, Reply)| *k == Reply::str(c)) {
+                            if crate::glob::matches(p.as_bytes(), c.as_bytes())
+                                && !m.iter().any(|(k, _): &(Reply, Reply)| *k == Reply::str(c))
+                            {
                                 m.push((Reply::str(c), Reply::str(&config_get(kv, c))));
                             }
                         }
                     }
                     Reply::Map(m)
                 }
-                "set" if a.len() >= 4 && a.len() % 2 == 0 => {
+                "set" if a.len() >= 4 && a.len().is_multiple_of(2) => {
                     for p in a[2..].chunks(2) {
                         let (k, v) = (s(&p[0]).to_ascii_lowercase(), s(&p[1]));
-                        let bad = || Reply::err(format!("ERR CONFIG SET failed (possibly related to argument '{k}') - argument couldn't be parsed into an integer"));
+                        let bad = || {
+                            Reply::err(format!("ERR CONFIG SET failed (possibly related to argument '{k}') - argument couldn't be parsed into an integer"))
+                        };
                         match k.as_str() {
                             "maxmemory" => match parse_size(&v) {
                                 Some(m) => kv.set_maxmemory(m),
@@ -910,34 +1094,70 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                     Reply::Ok
                 }
                 "resetstat" => {
-                    for c in [&kv.stats.commands, &kv.stats.expired, &kv.stats.evicted, &kv.stats.hits, &kv.stats.misses] {
+                    for c in [
+                        &kv.stats.commands,
+                        &kv.stats.expired,
+                        &kv.stats.evicted,
+                        &kv.stats.hits,
+                        &kv.stats.misses,
+                    ] {
                         c.store(0, Ordering::Relaxed);
                     }
                     Reply::Ok
                 }
                 "rewrite" => Reply::err("ERR The server is running without a config file"),
-                _ => Reply::err(format!("ERR unknown subcommand or wrong number of arguments for '{}'. Try CONFIG HELP.", a.get(1).map(|x| s(x)).unwrap_or_default())),
+                _ => Reply::err(format!(
+                    "ERR unknown subcommand or wrong number of arguments for '{}'. Try CONFIG HELP.",
+                    a.get(1).map(|x| s(x)).unwrap_or_default()
+                )),
             }
         }
         "command" => {
             let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
-            let specs: Vec<&cmd::Spec> = cmd::all().into_iter().filter(|s| s.flags & cmd::INTERNAL == 0).collect();
+            let specs: Vec<&cmd::Spec> = cmd::all()
+                .into_iter()
+                .filter(|s| s.flags & cmd::INTERNAL == 0)
+                .collect();
             match sub.as_str() {
                 "" => Reply::Array(specs.iter().map(|s| command_entry(s)).collect()),
                 "count" => Reply::Int(specs.len() as i64),
                 "list" => Reply::Array(specs.iter().map(|s| Reply::str(s.name)).collect()),
-                "info" => Reply::Array(a[2..].iter().map(|n| cmd::lookup(n).filter(|s| s.flags & cmd::INTERNAL == 0).map(command_entry).unwrap_or(Reply::Nil)).collect()),
+                "info" => Reply::Array(
+                    a[2..]
+                        .iter()
+                        .map(|n| {
+                            cmd::lookup(n)
+                                .filter(|s| s.flags & cmd::INTERNAL == 0)
+                                .map(command_entry)
+                                .unwrap_or(Reply::Nil)
+                        })
+                        .collect(),
+                ),
                 "docs" => Reply::Map(vec![]),
                 "getkeys" if a.len() >= 3 => match cmd::lookup(&a[2]) {
-                    Some(sp) => Reply::Array(sp.keys(&a[2..]).into_iter().map(|i| Reply::Bulk(a[2 + i].clone())).collect()),
+                    Some(sp) => Reply::Array(
+                        sp.keys(&a[2..])
+                            .into_iter()
+                            .map(|i| Reply::Bulk(a[2 + i].clone()))
+                            .collect(),
+                    ),
                     None => Reply::err("ERR Invalid command specified"),
                 },
                 _ => Reply::err(format!("ERR unknown subcommand '{sub}'. Try COMMAND HELP.")),
             }
         }
-        "lastsave" => Reply::Int(kv.aof.as_ref().map(|a| a.last_save.load(Ordering::Relaxed)).unwrap_or(0) as i64),
+        "lastsave" => Reply::Int(
+            kv.aof
+                .as_ref()
+                .map(|a| a.last_save.load(Ordering::Relaxed))
+                .unwrap_or(0) as i64,
+        ),
         "bgrewriteaof" | "bgsave" => match kv.rewrite(false) {
-            Ok(()) => Reply::Simple(if name == "bgsave" { "Background saving started".into() } else { "Background append only file rewriting started".into() }),
+            Ok(()) => Reply::Simple(if name == "bgsave" {
+                "Background saving started".into()
+            } else {
+                "Background append only file rewriting started".into()
+            }),
             Err(e) => Reply::err(e),
         },
         "save" => match kv.rewrite(true) {
@@ -970,9 +1190,9 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             }
         }
         "swapdb" | "move" => Reply::err("ERR DB index is out of range"),
-        "shutdown" | "debug" | "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "script" | "function" | "fcall" | "fcall_ro" | "module" | "acl" | "cluster" | "readonly" | "readwrite" | "failover" | "migrate" | "restore" | "dump" | "object" | "sort" | "sort_ro" => {
-            Reply::err(format!("ERR '{name}' is not supported by this server"))
-        }
+        "shutdown" | "debug" | "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "script" | "function" | "fcall"
+        | "fcall_ro" | "module" | "acl" | "cluster" | "readonly" | "readwrite" | "failover" | "migrate" | "restore"
+        | "dump" | "object" | "sort" | "sort_ro" => Reply::err(format!("ERR '{name}' is not supported by this server")),
         _ => return None,
     })
 }

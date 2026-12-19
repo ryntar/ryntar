@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
 enum V {
     S(String),
     E(String),
@@ -37,7 +38,10 @@ impl Cli {
     fn new(addr: std::net::SocketAddr) -> Cli {
         let s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        Cli { r: BufReader::new(s.try_clone().unwrap()), w: s }
+        Cli {
+            r: BufReader::new(s.try_clone().unwrap()),
+            w: s,
+        }
     }
     fn send(&mut self, args: &[&str]) {
         let mut o = format!("*{}\r\n", args.len()).into_bytes();
@@ -95,7 +99,12 @@ impl Cli {
 }
 
 fn start(dir: Option<PathBuf>) -> Server {
-    let cfg = Config { addr: "127.0.0.1:0".into(), dir, fsync: Fsync::Always, ..Default::default() };
+    let cfg = Config {
+        addr: "127.0.0.1:0".into(),
+        dir,
+        fsync: Fsync::Always,
+        ..Default::default()
+    };
     Server::start(cfg).unwrap()
 }
 
@@ -116,7 +125,10 @@ fn strings_counters_and_expiry() {
     assert_eq!(c.cmd(&["SET", "k", "w", "XX", "GET"]), b("v"));
     assert_eq!(c.cmd(&["INCR", "n"]), V::I(1));
     assert_eq!(c.cmd(&["INCRBY", "n", "41"]), V::I(42));
-    assert_eq!(c.cmd(&["INCR", "k"]), V::E("ERR value is not an integer or out of range".into()));
+    assert_eq!(
+        c.cmd(&["INCR", "k"]),
+        V::E("ERR value is not an integer or out of range".into())
+    );
     assert_eq!(c.cmd(&["INCRBYFLOAT", "f", "10.5"]), b("10.5"));
     assert_eq!(c.cmd(&["INCRBYFLOAT", "f", "0.1"]), b("10.6"));
     assert_eq!(c.cmd(&["SET", "t", "x", "PX", "50"]), V::S("OK".into()));
@@ -127,9 +139,18 @@ fn strings_counters_and_expiry() {
     assert_eq!(c.cmd(&["MSET", "a", "1", "b", "2"]), V::S("OK".into()));
     assert_eq!(c.cmd(&["MGET", "a", "b", "zz"]), V::A(vec![b("1"), b("2"), V::Nil]));
     assert_eq!(c.cmd(&["GETRANGE", "k", "0", "-100"]), b("w"));
-    assert_eq!(c.cmd(&["LPUSH", "k", "x"]), V::E("WRONGTYPE Operation against a key holding the wrong kind of value".into()));
-    assert_eq!(c.cmd(&["NOSUCH", "a"]), V::E("ERR unknown command 'NOSUCH', with args beginning with: 'a' ".into()));
-    assert_eq!(c.cmd(&["GET"]), V::E("ERR wrong number of arguments for 'get' command".into()));
+    assert_eq!(
+        c.cmd(&["LPUSH", "k", "x"]),
+        V::E("WRONGTYPE Operation against a key holding the wrong kind of value".into())
+    );
+    assert_eq!(
+        c.cmd(&["NOSUCH", "a"]),
+        V::E("ERR unknown command 'NOSUCH', with args beginning with: 'a' ".into())
+    );
+    assert_eq!(
+        c.cmd(&["GET"]),
+        V::E("ERR wrong number of arguments for 'get' command".into())
+    );
     s.stop();
 }
 
@@ -145,8 +166,14 @@ fn aggregates_keep_redis_order() {
     c.cmd(&["SADD", "s", "x"]);
     assert_eq!(c.cmd(&["SMEMBERS", "s"]), arr(&["1", "2", "3", "x"]));
     c.cmd(&["ZADD", "z", "2", "b", "1", "a", "2", "c"]);
-    assert_eq!(c.cmd(&["ZRANGE", "z", "0", "-1", "WITHSCORES"]), arr(&["a", "1", "b", "2", "c", "2"]));
-    assert_eq!(c.cmd(&["ZRANGE", "z", "(1", "+inf", "BYSCORE", "LIMIT", "1", "1"]), arr(&["c"]));
+    assert_eq!(
+        c.cmd(&["ZRANGE", "z", "0", "-1", "WITHSCORES"]),
+        arr(&["a", "1", "b", "2", "c", "2"])
+    );
+    assert_eq!(
+        c.cmd(&["ZRANGE", "z", "(1", "+inf", "BYSCORE", "LIMIT", "1", "1"]),
+        arr(&["c"])
+    );
     assert_eq!(c.cmd(&["ZREVRANK", "z", "a"]), V::I(2));
     assert_eq!(c.cmd(&["ZSCORE", "z", "b"]), b("2"));
     c.cmd(&["RPUSH", "l", "a", "b", "c", "b"]);
@@ -177,8 +204,14 @@ fn transactions_and_watch() {
     a.cmd(&["INCR", "x"]);
     assert_eq!(a.cmd(&["EXEC"]), V::Nil);
     a.cmd(&["MULTI"]);
-    assert_eq!(a.cmd(&["GET"]), V::E("ERR wrong number of arguments for 'get' command".into()));
-    assert_eq!(a.cmd(&["EXEC"]), V::E("EXECABORT Transaction discarded because of previous errors.".into()));
+    assert_eq!(
+        a.cmd(&["GET"]),
+        V::E("ERR wrong number of arguments for 'get' command".into())
+    );
+    assert_eq!(
+        a.cmd(&["EXEC"]),
+        V::E("EXECABORT Transaction discarded because of previous errors.".into())
+    );
     s.stop();
 }
 
@@ -205,14 +238,20 @@ fn blocked_pops_are_served_in_order() {
 fn pubsub_and_keyspace_events() {
     let s = start(None);
     let mut sub = Cli::new(s.addr);
-    assert_eq!(sub.cmd(&["SUBSCRIBE", "ch"]), V::A(vec![b("subscribe"), b("ch"), V::I(1)]));
+    assert_eq!(
+        sub.cmd(&["SUBSCRIBE", "ch"]),
+        V::A(vec![b("subscribe"), b("ch"), V::I(1)])
+    );
     sub.cmd(&["PSUBSCRIBE", "__keyevent@0__:*"]);
     let mut c = Cli::new(s.addr);
     assert_eq!(c.cmd(&["PUBLISH", "ch", "hi"]), V::I(1));
     assert_eq!(sub.read(), arr(&["message", "ch", "hi"]));
     c.cmd(&["CONFIG", "SET", "notify-keyspace-events", "Ex"]);
     c.cmd(&["SET", "gone", "1", "PX", "10"]);
-    assert_eq!(sub.read(), arr(&["pmessage", "__keyevent@0__:*", "__keyevent@0__:expired", "gone"]));
+    assert_eq!(
+        sub.read(),
+        arr(&["pmessage", "__keyevent@0__:*", "__keyevent@0__:expired", "gone"])
+    );
     assert_eq!(
         sub.cmd(&["GET", "x"]),
         V::E("ERR Can't execute 'get': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context".into())
@@ -225,13 +264,25 @@ fn streams_with_consumer_groups() {
     let s = start(None);
     let mut c = Cli::new(s.addr);
     assert_eq!(c.cmd(&["XADD", "st", "1-1", "f", "v"]), b("1-1"));
-    assert_eq!(c.cmd(&["XADD", "st", "1-1", "f", "v"]), V::E("ERR The ID specified in XADD is equal or smaller than the target stream top item".into()));
+    assert_eq!(
+        c.cmd(&["XADD", "st", "1-1", "f", "v"]),
+        V::E("ERR The ID specified in XADD is equal or smaller than the target stream top item".into())
+    );
     assert_eq!(c.cmd(&["XADD", "st", "1-*", "f", "w"]), b("1-2"));
     assert_eq!(c.cmd(&["XGROUP", "CREATE", "st", "g", "0"]), V::S("OK".into()));
     let r = c.cmd(&["XREADGROUP", "GROUP", "g", "alice", "COUNT", "1", "STREAMS", "st", ">"]);
-    assert_eq!(r, V::A(vec![V::A(vec![b("st"), V::A(vec![V::A(vec![b("1-1"), arr(&["f", "v"])])])])]));
+    assert_eq!(
+        r,
+        V::A(vec![V::A(vec![
+            b("st"),
+            V::A(vec![V::A(vec![b("1-1"), arr(&["f", "v"])])])
+        ])])
+    );
     let p = c.cmd(&["XPENDING", "st", "g"]);
-    assert_eq!(p, V::A(vec![V::I(1), b("1-1"), b("1-1"), V::A(vec![arr(&["alice", "1"])])]));
+    assert_eq!(
+        p,
+        V::A(vec![V::I(1), b("1-1"), b("1-1"), V::A(vec![arr(&["alice", "1"])])])
+    );
     assert_eq!(c.cmd(&["XACK", "st", "g", "1-1"]), V::I(1));
     let r = c.cmd(&["XAUTOCLAIM", "st", "g", "bob", "0", "0"]);
     assert_eq!(r, V::A(vec![b("0-0"), V::A(vec![]), V::A(vec![])]));
@@ -240,7 +291,13 @@ fn streams_with_consumer_groups() {
     let waiter = std::thread::spawn(move || Cli::new(addr).cmd(&["XREAD", "BLOCK", "5000", "STREAMS", "st", "$"]));
     std::thread::sleep(Duration::from_millis(150));
     c.cmd(&["XADD", "st", "5-0", "k", "new"]);
-    assert_eq!(waiter.join().unwrap(), V::A(vec![V::A(vec![b("st"), V::A(vec![V::A(vec![b("5-0"), arr(&["k", "new"])])])])]));
+    assert_eq!(
+        waiter.join().unwrap(),
+        V::A(vec![V::A(vec![
+            b("st"),
+            V::A(vec![V::A(vec![b("5-0"), arr(&["k", "new"])])])
+        ])])
+    );
     s.stop();
 }
 
@@ -276,7 +333,11 @@ fn the_journal_and_snapshots_survive_a_restart() {
 
 #[test]
 fn memory_limit_evicts_or_refuses() {
-    let cfg = Config { addr: "127.0.0.1:0".into(), maxmemory: 200_000, ..Default::default() };
+    let cfg = Config {
+        addr: "127.0.0.1:0".into(),
+        maxmemory: 200_000,
+        ..Default::default()
+    };
     let s = Server::start(cfg).unwrap();
     let mut c = Cli::new(s.addr);
     let big = "x".repeat(1000);
@@ -300,11 +361,18 @@ fn memory_limit_evicts_or_refuses() {
 #[test]
 fn passwords_are_checked() {
     let auth: Arc<cdb_kv::AuthFn> = Arc::new(|u: &str, p: &str| (u == "elastic" && p == "secret").then_some(true));
-    let cfg = Config { addr: "127.0.0.1:0".into(), auth: Some(auth), ..Default::default() };
+    let cfg = Config {
+        addr: "127.0.0.1:0".into(),
+        auth: Some(auth),
+        ..Default::default()
+    };
     let s = Server::start(cfg).unwrap();
     let mut c = Cli::new(s.addr);
     assert_eq!(c.cmd(&["GET", "a"]), V::E("NOAUTH Authentication required.".into()));
-    assert_eq!(c.cmd(&["AUTH", "wrong"]), V::E("WRONGPASS invalid username-password pair or user is disabled.".into()));
+    assert_eq!(
+        c.cmd(&["AUTH", "wrong"]),
+        V::E("WRONGPASS invalid username-password pair or user is disabled.".into())
+    );
     assert_eq!(c.cmd(&["AUTH", "secret"]), V::S("OK".into()));
     assert_eq!(c.cmd(&["GET", "a"]), V::Nil);
     s.stop();
@@ -320,7 +388,9 @@ fn scan_returns_every_key_once_the_cursor_ends() {
     let mut seen = std::collections::HashSet::new();
     let mut cur = "0".to_string();
     loop {
-        let V::A(r) = c.cmd(&["SCAN", &cur, "COUNT", "37"]) else { panic!() };
+        let V::A(r) = c.cmd(&["SCAN", &cur, "COUNT", "37"]) else {
+            panic!()
+        };
         let V::B(next) = &r[0] else { panic!() };
         let V::A(keys) = &r[1] else { panic!() };
         for k in keys {
@@ -335,12 +405,4 @@ fn scan_returns_every_key_once_the_cursor_ends() {
     }
     assert_eq!(seen.len(), 500);
     s.stop();
-}
-
-#[allow(dead_code)]
-fn unused(v: V) -> V {
-    match v {
-        V::P(x) => V::A(x),
-        o => o,
-    }
 }

@@ -70,7 +70,11 @@ fn m(mut p: &[u8], mut s: &[u8], nocase: bool, depth: u32) -> bool {
                             std::mem::swap(&mut a, &mut b);
                         }
                         let c = if nocase { s[0].to_ascii_lowercase() } else { s[0] };
-                        let (a2, b2) = if nocase { (a.to_ascii_lowercase(), b.to_ascii_lowercase()) } else { (a, b) };
+                        let (a2, b2) = if nocase {
+                            (a.to_ascii_lowercase(), b.to_ascii_lowercase())
+                        } else {
+                            (a, b)
+                        };
                         if c >= a2 && c <= b2 {
                             hit = true;
                         }

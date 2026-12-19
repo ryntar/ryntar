@@ -102,6 +102,7 @@ mod join;
 mod joinagg;
 mod kstem;
 mod kuromoji;
+mod kvglue;
 mod langstem;
 mod lattice;
 mod mapping;
@@ -175,7 +176,7 @@ pub use auth::{Credential, Role};
 pub use embed::{Builder, Server, StopHandle};
 pub use http::Limits as HttpLimits;
 pub use routes::{encode_segment, Database, Request, Response};
-pub use settings::{init_logging, ClusterConfig, Config, Error, TlsConfig};
+pub use settings::{init_logging, ClusterConfig, Config, Error, KvConfig, TlsConfig};
 
 /// The Elasticsearch version the server pretends to be (the test bench reference).
 pub(crate) const ES_VERSION: &str = "9.5.7";

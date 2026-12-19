@@ -13,6 +13,7 @@ pub mod list;
 pub mod set;
 pub mod stream;
 pub mod string;
+pub mod zmulti;
 pub mod zset;
 
 pub type Handler = fn(&mut Ctx, &[Bytes]) -> Reply;
@@ -47,7 +48,9 @@ impl Spec {
     /// The positions of the keys in `argv`.
     pub fn keys(&self, argv: &[Bytes]) -> Vec<usize> {
         if self.flags & STREAMS_KEYS != 0 {
-            let Some(p) = argv.iter().position(|a| eq(a, "streams")) else { return vec![] };
+            let Some(p) = argv.iter().position(|a| eq(a, "streams")) else {
+                return vec![];
+            };
             let n = (argv.len() - p - 1) / 2;
             return (p + 1..p + 1 + n).collect();
         }
@@ -55,7 +58,11 @@ impl Spec {
             return vec![];
         }
         let n = argv.len() as i32;
-        let last = if self.last < 0 { n + self.last } else { self.last.min(n - 1) };
+        let last = if self.last < 0 {
+            n + self.last
+        } else {
+            self.last.min(n - 1)
+        };
         let mut v = Vec::new();
         let mut i = self.first;
         while i <= last && i < n {
@@ -68,7 +75,15 @@ impl Spec {
 
 macro_rules! spec {
     ($n:expr, $a:expr, $f:expr, $first:expr, $last:expr, $step:expr, $h:path) => {
-        Spec { name: $n, arity: $a, flags: $f, first: $first, last: $last, step: $step, f: $h }
+        Spec {
+            name: $n,
+            arity: $a,
+            flags: $f,
+            first: $first,
+            last: $last,
+            step: $step,
+            f: $h,
+        }
     };
 }
 
@@ -77,7 +92,9 @@ const WD: u32 = WRITE | DENYOOM;
 const R: u32 = READONLY;
 
 fn table() -> Vec<Spec> {
-    use self::{global as g, hash as h, keys as k, list as l, set as s, stream as x, string as st, zset as z};
+    use self::{
+        global as g, hash as h, keys as k, list as l, set as s, stream as x, string as st, zmulti as zm, zset as z,
+    };
     vec![
         // strings
         spec!("get", 2, R, 1, 1, 1, st::get),
@@ -100,6 +117,7 @@ fn table() -> Vec<Spec> {
         spec!("incrbyfloat", 3, WD, 1, 1, 1, st::incrbyfloat),
         spec!("getrange", 4, R, 1, 1, 1, st::getrange),
         spec!("substr", 4, R, 1, 1, 1, st::getrange),
+        spec!("lcs", -3, R, 1, 2, 1, zm::lcs),
         spec!("setrange", 4, WD, 1, 1, 1, st::setrange),
         // keys
         spec!("del", -2, W, 1, -1, 1, k::del),
@@ -176,6 +194,19 @@ fn table() -> Vec<Spec> {
         spec!("zremrangebylex", 4, W, 1, 1, 1, z::zremrangebylex),
         spec!("zpopmin", -2, W, 1, 1, 1, z::zpopmin),
         spec!("zpopmax", -2, W, 1, 1, 1, z::zpopmax),
+        spec!("zunion", -3, R, 2, -1, 1, zm::zunion),
+        spec!("zinter", -3, R, 2, -1, 1, zm::zinter),
+        spec!("zdiff", -3, R, 2, -1, 1, zm::zdiff),
+        spec!("zunionstore", -4, WD, 1, -1, 1, zm::zunionstore),
+        spec!("zinterstore", -4, WD, 1, -1, 1, zm::zinterstore),
+        spec!("zdiffstore", -4, WD, 1, -1, 1, zm::zdiffstore),
+        spec!("zintercard", -3, R, 2, -1, 1, zm::zintercard),
+        spec!("zrangestore", -5, WD, 1, 2, 1, zm::zrangestore),
+        spec!("zrandmember", -2, R, 1, 1, 1, zm::zrandmember),
+        spec!("zmpop", -4, W, 2, -1, 1, zm::zmpop),
+        spec!("bzmpop", -5, W | BLOCKING, 3, -1, 1, zm::bzmpop),
+        spec!("bzpopmin", -3, W | BLOCKING, 1, -2, 1, zm::bzpopmin),
+        spec!("bzpopmax", -3, W | BLOCKING, 1, -2, 1, zm::bzpopmax),
         spec!("zscan", -3, R, 1, 1, 1, z::zscan),
         // lists
         spec!("lpush", -3, WD, 1, 1, 1, l::lpush),
@@ -197,6 +228,8 @@ fn table() -> Vec<Spec> {
         spec!("blpop", -3, W | BLOCKING, 1, -2, 1, l::blpop),
         spec!("brpop", -3, W | BLOCKING, 1, -2, 1, l::brpop),
         spec!("blmove", 6, WD | BLOCKING, 1, 2, 1, l::blmove),
+        spec!("lmpop", -4, W, 2, -1, 1, zm::lmpop),
+        spec!("blmpop", -5, W | BLOCKING, 3, -1, 1, zm::blmpop),
         spec!("brpoplpush", 4, WD | BLOCKING, 1, 2, 1, l::brpoplpush),
         // streams
         spec!("xadd", -5, WD, 1, 1, 1, x::xadd),
@@ -279,7 +312,10 @@ pub fn float(b: &[u8]) -> Result<f64, Reply> {
 }
 
 pub fn wrong_args(name: &str) -> Reply {
-    Reply::err(format!("ERR wrong number of arguments for '{}' command", name.to_ascii_lowercase()))
+    Reply::err(format!(
+        "ERR wrong number of arguments for '{}' command",
+        name.to_ascii_lowercase()
+    ))
 }
 
 pub fn name(argv: &[Bytes]) -> String {
@@ -312,7 +348,12 @@ pub struct ScanOpts {
 }
 
 pub fn scan_opts(args: &[Bytes], allow_type: bool) -> Result<ScanOpts, Reply> {
-    let mut o = ScanOpts { pattern: None, count: 10, type_: None, novalues: false };
+    let mut o = ScanOpts {
+        pattern: None,
+        count: 10,
+        type_: None,
+        novalues: false,
+    };
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -340,5 +381,8 @@ pub fn scan_opts(args: &[Bytes], allow_type: bool) -> Result<ScanOpts, Reply> {
 }
 
 pub fn cursor(b: &[u8]) -> Result<u64, Reply> {
-    std::str::from_utf8(b).ok().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| Reply::err("ERR invalid cursor"))
+    std::str::from_utf8(b)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| Reply::err("ERR invalid cursor"))
 }

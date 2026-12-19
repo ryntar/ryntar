@@ -16,6 +16,7 @@ cdb-common.workspace = true
 cdb-codec.workspace = true
 cdb-format.workspace = true
 cdb-engine.workspace = true
+cdb-kv = { path = "../cdb-kv" }
 roaring.workspace = true
 rayon.workspace = true
 signal-hook.workspace = true

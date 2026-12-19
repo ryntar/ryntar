@@ -85,7 +85,11 @@ fn journals(dir: &Path) -> io::Result<Vec<u64>> {
     let mut v = Vec::new();
     for e in fs::read_dir(dir)? {
         let n = e?.file_name().to_string_lossy().to_string();
-        if let Some(g) = n.strip_prefix("journal.").and_then(|r| r.strip_suffix(".resp")).and_then(|g| g.parse().ok()) {
+        if let Some(g) = n
+            .strip_prefix("journal.")
+            .and_then(|r| r.strip_suffix(".resp"))
+            .and_then(|g| g.parse().ok())
+        {
             v.push(g);
         }
     }
@@ -112,9 +116,17 @@ fn read_records(path: &Path, truncate_tail: bool) -> io::Result<Vec<Vec<Bytes>>>
                     OpenOptions::new().write(true).open(path)?.set_len(at as u64)?;
                     break;
                 }
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: cut off at byte {at}", path.display())));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: cut off at byte {at}", path.display()),
+                ));
             }
-            Parsed::Error(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e} at byte {at}", path.display()))),
+            Parsed::Error(e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: {e} at byte {at}", path.display()),
+                ))
+            }
         }
     }
     Ok(out)
@@ -142,7 +154,10 @@ impl Aof {
             let recs = read_records(&snap, false)?;
             for r in recs {
                 if r[0] == b"RYNTAR.SNAPSHOT" && r.len() == 2 {
-                    first_gen = std::str::from_utf8(&r[1]).ok().and_then(|g| g.parse().ok()).unwrap_or(1);
+                    first_gen = std::str::from_utf8(&r[1])
+                        .ok()
+                        .and_then(|g| g.parse().ok())
+                        .unwrap_or(1);
                 } else {
                     replay.push(r);
                 }
@@ -168,7 +183,13 @@ impl Aof {
         let aof = Arc::new(Aof {
             dir: dir.to_path_buf(),
             fsync: AtomicU8::new(fsync as u8),
-            st: Mutex::new(State { file, gen: last, buf: Vec::new(), seq: 0, size }),
+            st: Mutex::new(State {
+                file,
+                gen: last,
+                buf: Vec::new(),
+                seq: 0,
+                size,
+            }),
             more: Condvar::new(),
             wlock: Mutex::new(()),
             synced: Mutex::new(0),
@@ -212,7 +233,9 @@ impl Aof {
             return;
         }
         let g = self.synced.lock().unwrap_or_else(|p| p.into_inner());
-        let _g = self.done.wait_while(g, |s| *s < seq && !self.failed.load(Ordering::Relaxed));
+        let _g = self
+            .done
+            .wait_while(g, |s| *s < seq && !self.failed.load(Ordering::Relaxed));
     }
 
     /// The writer thread: runs until `stop`, then writes what is left.
@@ -223,7 +246,11 @@ impl Aof {
             {
                 let st = self.st.lock().unwrap_or_else(|p| p.into_inner());
                 if st.buf.is_empty() && !stopping {
-                    let wait = if self.fsync() == Fsync::Always { Duration::from_millis(100) } else { Duration::from_millis(10) };
+                    let wait = if self.fsync() == Fsync::Always {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_millis(10)
+                    };
                     let _ = self.more.wait_timeout(st, wait);
                 }
             }
@@ -277,7 +304,10 @@ impl Aof {
         st.file.write_all(&buf)?;
         st.file.sync_data()?;
         let gen = st.gen + 1;
-        st.file = OpenOptions::new().create(true).append(true).open(journal_path(&self.dir, gen))?;
+        st.file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(journal_path(&self.dir, gen))?;
         st.gen = gen;
         st.size = 0;
         let seq = st.seq;
@@ -319,7 +349,8 @@ impl Aof {
         if let Ok(d) = File::open(&self.dir) {
             let _ = d.sync_all();
         }
-        self.snapshot_size.store(fs::metadata(&dst).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
+        self.snapshot_size
+            .store(fs::metadata(&dst).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
         self.last_save.store(now_secs(), Ordering::Relaxed);
         for g in journals(&self.dir)?.into_iter().filter(|&g| g < gen) {
             let _ = fs::remove_file(journal_path(&self.dir, g));
@@ -329,7 +360,10 @@ impl Aof {
 }
 
 pub fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn n(x: impl ToString) -> Bytes {
@@ -391,14 +425,44 @@ pub fn records_of(e: &Entry) -> Vec<Vec<Bytes>> {
                 }
                 out.push(r);
             }
-            out.push(vec![b"XSETID".to_vec(), k.clone(), st.last.fmt(), b"ENTRIESADDED".to_vec(), n(st.added), b"MAXDELETEDID".to_vec(), st.max_deleted.fmt()]);
+            out.push(vec![
+                b"XSETID".to_vec(),
+                k.clone(),
+                st.last.fmt(),
+                b"ENTRIESADDED".to_vec(),
+                n(st.added),
+                b"MAXDELETEDID".to_vec(),
+                st.max_deleted.fmt(),
+            ]);
             for (g, grp) in &st.groups {
-                out.push(vec![b"XGROUP".to_vec(), b"CREATE".to_vec(), k.clone(), g.clone(), grp.last.fmt(), b"ENTRIESREAD".to_vec(), n(grp.read)]);
+                out.push(vec![
+                    b"XGROUP".to_vec(),
+                    b"CREATE".to_vec(),
+                    k.clone(),
+                    g.clone(),
+                    grp.last.fmt(),
+                    b"ENTRIESREAD".to_vec(),
+                    n(grp.read),
+                ]);
                 for c in grp.consumers.keys() {
-                    out.push(vec![b"XGROUP".to_vec(), b"CREATECONSUMER".to_vec(), k.clone(), g.clone(), c.clone()]);
+                    out.push(vec![
+                        b"XGROUP".to_vec(),
+                        b"CREATECONSUMER".to_vec(),
+                        k.clone(),
+                        g.clone(),
+                        c.clone(),
+                    ]);
                 }
                 for (id, p) in &grp.pel {
-                    out.push(vec![b"RYNTAR.XPEL".to_vec(), k.clone(), g.clone(), p.consumer.clone(), id.fmt(), n(p.time), n(p.count)]);
+                    out.push(vec![
+                        b"RYNTAR.XPEL".to_vec(),
+                        k.clone(),
+                        g.clone(),
+                        p.consumer.clone(),
+                        id.fmt(),
+                        n(p.time),
+                        n(p.count),
+                    ]);
                 }
             }
         }

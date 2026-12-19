@@ -16,7 +16,11 @@ pub fn parse_i64(b: &[u8]) -> Option<i64> {
             return None;
         }
         let x = (c - b'0') as i64;
-        v = if neg { v.checked_mul(10)?.checked_sub(x)? } else { v.checked_mul(10)?.checked_add(x)? };
+        v = if neg {
+            v.checked_mul(10)?.checked_sub(x)?
+        } else {
+            v.checked_mul(10)?.checked_add(x)?
+        };
     }
     Some(v)
 }
@@ -72,8 +76,9 @@ pub fn fmt_f64(x: f64) -> String {
     if x.is_infinite() {
         return if x > 0.0 { "inf".into() } else { "-inf".into() };
     }
-    if x == 0.0 {
-        return if x.is_sign_negative() { "-0".into() } else { "0".into() };
+    // (integers print as integers, as d2string does through double2ll: -0 is 0)
+    if x.fract() == 0.0 && x.abs() <= (i64::MAX / 2) as f64 {
+        return (x as i64).to_string();
     }
     let neg = x < 0.0;
     let (digits, k) = shortest(x.abs());
@@ -141,7 +146,11 @@ pub fn fmt_human(x: f64) -> String {
         // past 17 decimals Redis rounds (`%.17Lf`)
         let r = format!("{x:.17}");
         let r = r.trim_end_matches('0').trim_end_matches('.');
-        return if r == "-0" || r.is_empty() { "0".into() } else { r.to_string() };
+        return if r == "-0" || r.is_empty() {
+            "0".into()
+        } else {
+            r.to_string()
+        };
     }
     let nd = digits.len();
     if nd <= dec {
@@ -168,7 +177,17 @@ mod tests {
         assert_eq!(parse_i64(b"-12"), Some(-12));
         assert_eq!(parse_i64(b"9223372036854775807"), Some(i64::MAX));
         assert_eq!(parse_i64(b"-9223372036854775808"), Some(i64::MIN));
-        for bad in [&b""[..], b"01", b"+1", b" 1", b"1 ", b"-0", b"9223372036854775808", b"1a", b"-"] {
+        for bad in [
+            &b""[..],
+            b"01",
+            b"+1",
+            b" 1",
+            b"1 ",
+            b"-0",
+            b"9223372036854775808",
+            b"1a",
+            b"-",
+        ] {
             assert_eq!(parse_i64(bad), None, "{:?}", std::str::from_utf8(bad));
         }
     }

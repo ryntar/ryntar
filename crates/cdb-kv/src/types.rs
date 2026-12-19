@@ -3,7 +3,7 @@
 use crate::num::parse_i64;
 use indexmap::{IndexMap, IndexSet};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 pub type Bytes = Vec<u8>;
 
@@ -41,13 +41,13 @@ impl Value {
             Value::List(l) => l.is_empty(),
             Value::Hash(h) => h.m.is_empty(),
             Value::Set(s) => s.m.is_empty(),
-            Value::ZSet(z) => z.len() == 0,
+            Value::ZSet(z) => z.is_empty(),
         }
     }
 
     /// Memory of the value, estimated from a few of its elements: kept O(1) so that each write can update it.
     pub fn mem(&self) -> usize {
-        fn sample<'a, I: Iterator<Item = usize>>(n: usize, it: I) -> usize {
+        fn sample<I: Iterator<Item = usize>>(n: usize, it: I) -> usize {
             if n == 0 {
                 return 0;
             }
@@ -56,18 +56,14 @@ impl Value {
                 s += x;
                 k += 1;
             }
-            if k == 0 {
-                0
-            } else {
-                s / k * n
-            }
+            s.checked_div(k).map_or(0, |avg| avg * n)
         }
         48 + match self {
             Value::Str(b) => b.capacity(),
             Value::List(l) => sample(l.len(), l.iter().map(|x| x.len() + 32)),
             Value::Hash(h) => sample(h.m.len(), h.m.iter().map(|(k, v)| k.len() + v.len() + 64)),
             Value::Set(s) => sample(s.m.len(), s.m.iter().map(|k| k.len() + 40)),
-            Value::ZSet(z) => sample(z.len(), z.by_member.iter().map(|(k, _)| 2 * k.len() + 96)),
+            Value::ZSet(z) => sample(z.len(), z.by_member.keys().map(|k| 2 * k.len() + 96)),
             Value::Stream(st) => st.mem(),
         }
     }
@@ -82,7 +78,10 @@ pub struct Hash {
 
 impl Hash {
     pub fn new() -> Hash {
-        Hash { m: IndexMap::new(), packed: true }
+        Hash {
+            m: IndexMap::new(),
+            packed: true,
+        }
     }
     pub fn insert(&mut self, k: Bytes, v: Bytes) -> bool {
         if k.len() > LISTPACK_VALUE || v.len() > LISTPACK_VALUE {
@@ -113,7 +112,11 @@ pub struct Set {
 
 impl Set {
     pub fn new() -> Set {
-        Set { m: IndexSet::new(), ints: true, packed: true }
+        Set {
+            m: IndexSet::new(),
+            ints: true,
+            packed: true,
+        }
     }
     pub fn insert(&mut self, k: Bytes) -> bool {
         if self.m.contains(&k) {
@@ -195,6 +198,9 @@ impl ZSet {
     pub fn len(&self) -> usize {
         self.by_member.len()
     }
+    pub fn is_empty(&self) -> bool {
+        self.by_member.is_empty()
+    }
     pub fn score(&self, m: &[u8]) -> Option<f64> {
         self.by_member.get(m).copied()
     }
@@ -230,6 +236,3 @@ impl ZSet {
         self.by_score.iter().map(|(s, m)| (m, s.0))
     }
 }
-
-/// An ordered map that also serves `BTreeMap` users (streams) — re-exported for them.
-pub type Ordered<K, V> = BTreeMap<K, V>;

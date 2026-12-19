@@ -64,7 +64,10 @@ pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
         Reply::Simple(s) => line(out, b'+', s.as_bytes()),
         Reply::Err(s) => {
             // (a line break would end the error early and desynchronize the client)
-            let s: String = s.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect();
+            let s: String = s
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .collect();
             line(out, b'-', s.as_bytes())
         }
         Reply::Int(i) => line(out, b':', i.to_string().as_bytes()),
@@ -253,7 +256,9 @@ pub fn split_args(l: &[u8]) -> Option<Vec<Vec<u8>>> {
                     }
                     match l[i] {
                         b'\\' if i + 3 < l.len() && l[i + 1] == b'x' => {
-                            let h = std::str::from_utf8(&l[i + 2..i + 4]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+                            let h = std::str::from_utf8(&l[i + 2..i + 4])
+                                .ok()
+                                .and_then(|h| u8::from_str_radix(h, 16).ok());
                             match h {
                                 Some(v) => {
                                     cur.push(v);
@@ -345,7 +350,10 @@ mod tests {
         assert_eq!(parse(b), Parsed::Cmd(vec![b"GET".to_vec(), b"k".to_vec()], b.len()));
         assert_eq!(parse(&b[..10]), Parsed::Incomplete);
         assert_eq!(parse(b"PING\r\n"), Parsed::Cmd(vec![b"PING".to_vec()], 6));
-        assert_eq!(parse(b"set k \"a b\"\n"), Parsed::Cmd(vec![b"set".to_vec(), b"k".to_vec(), b"a b".to_vec()], 12));
+        assert_eq!(
+            parse(b"set k \"a b\"\n"),
+            Parsed::Cmd(vec![b"set".to_vec(), b"k".to_vec(), b"a b".to_vec()], 12)
+        );
         assert_eq!(parse(b"\r\n"), Parsed::Skip(2));
         assert!(matches!(parse(b"*x\r\n"), Parsed::Error(_)));
     }
