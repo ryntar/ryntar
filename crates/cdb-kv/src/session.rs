@@ -1269,7 +1269,8 @@ fn busy_threshold() -> i64 {
 
 /// Settings accepted and kept, without effect here (the Redis test suite and client libraries set them).
 static KEPT: std::sync::Mutex<Vec<(&'static str, String)>> = std::sync::Mutex::new(Vec::new());
-const KEPT_DEFAULTS: [(&str, &str); 14] = [
+const KEPT_DEFAULTS: [(&str, &str); 15] = [
+    ("hll-sparse-max-bytes", "3000"),
     ("min-replicas-to-write", "0"),
     ("min-replicas-max-lag", "10"),
     ("list-compress-depth", "0"),
@@ -1309,6 +1310,12 @@ fn keep(name: &str, v: &str) -> bool {
     let Some((n, _)) = KEPT_DEFAULTS.iter().find(|(n, _)| *n == name) else {
         return false;
     };
+    if *n == "hll-sparse-max-bytes" {
+        match v.parse::<usize>() {
+            Ok(m) => crate::cmd::hll::SPARSE_MAX.store(m, Ordering::Relaxed),
+            Err(_) => return false,
+        }
+    }
     if *n == "min-replicas-to-write" {
         match v.parse::<usize>() {
             Ok(m) => crate::MIN_TO_WRITE.store(m, Ordering::Relaxed),

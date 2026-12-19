@@ -6,8 +6,11 @@ use crate::types::Bytes;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+pub mod bits;
+pub mod geo;
 pub mod global;
 pub mod hash;
+pub mod hll;
 pub mod keys;
 pub mod list;
 pub mod set;
@@ -118,8 +121,8 @@ const R: u32 = READONLY;
 
 fn table() -> Vec<Spec> {
     use self::{
-        global as g, hash as h, keys as k, list as l, set as s, sort as so, stream as x, string as st, zmulti as zm,
-        zset as z,
+        bits as b, geo as ge, global as g, hash as h, hll as hl, keys as k, list as l, set as s, sort as so,
+        stream as x, string as st, zmulti as zm, zset as z,
     };
     vec![
         // strings
@@ -276,6 +279,30 @@ fn table() -> Vec<Spec> {
         spec!("xsetid", -3, W, 1, 1, 1, x::xsetid),
         // the whole keyspace
         spec!("keys", 2, R | ALL, 0, 0, 1, g::keys),
+        // bits and HyperLogLog (strings)
+        spec!("setbit", 4, WD, 1, 1, 1, b::setbit),
+        spec!("getbit", 3, R, 1, 1, 1, b::getbit),
+        spec!("bitcount", -2, R, 1, 1, 1, b::bitcount),
+        spec!("bitpos", -3, R, 1, 1, 1, b::bitpos),
+        spec!("bitop", -4, WD, 2, -1, 1, b::bitop),
+        spec!("bitfield", -2, WD, 1, 1, 1, b::bitfield),
+        spec!("bitfield_ro", -2, R, 1, 1, 1, b::bitfield_ro),
+        spec!("pfadd", -2, WD, 1, 1, 1, hl::pfadd),
+        spec!("pfcount", -2, R, 1, -1, 1, hl::pfcount),
+        spec!("pfmerge", -2, WD, 1, -1, 1, hl::pfmerge),
+        spec!("pfdebug", 3, W, 2, 2, 1, hl::pfdebug),
+        spec!("pfselftest", 1, R, 0, 0, 1, hl::pfselftest),
+        // geo (sorted sets); GEORADIUS may STORE into any key: every shard is held
+        spec!("geoadd", -5, WD, 1, 1, 1, ge::geoadd),
+        spec!("geohash", -2, R, 1, 1, 1, ge::geohash),
+        spec!("geopos", -2, R, 1, 1, 1, ge::geopos),
+        spec!("geodist", -4, R, 1, 1, 1, ge::geodist),
+        spec!("georadius", -6, WD | ALL, 1, 1, 1, ge::georadius),
+        spec!("georadius_ro", -6, R, 1, 1, 1, ge::georadius_ro),
+        spec!("georadiusbymember", -5, WD | ALL, 1, 1, 1, ge::georadiusbymember),
+        spec!("georadiusbymember_ro", -5, R, 1, 1, 1, ge::georadiusbymember_ro),
+        spec!("geosearch", -7, R, 1, 1, 1, ge::geosearch),
+        spec!("geosearchstore", -8, WD, 1, 2, 1, ge::geosearchstore),
         // (BY and GET read any key: every shard is held)
         spec!("sort", -2, WD | ALL, 1, 1, 1, so::sort),
         spec!("sort_ro", -2, R | ALL, 1, 1, 1, so::sort_ro),

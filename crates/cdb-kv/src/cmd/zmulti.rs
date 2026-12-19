@@ -185,7 +185,7 @@ fn compute(c: &mut Ctx, p: &Parsed, op: Op) -> Result<Vec<(Bytes, f64)>, Reply> 
     Ok(v)
 }
 
-fn store(c: &mut Ctx, dst: &[u8], items: Vec<(Bytes, f64)>, event: &'static str) -> Reply {
+pub(crate) fn store(c: &mut Ctx, dst: &[u8], items: Vec<(Bytes, f64)>, event: &'static str) -> Reply {
     let n = items.len();
     if n == 0 {
         if c.del(dst) {

@@ -267,6 +267,13 @@ fn to_lua(lua: &Lua, r: Reply, v3: bool) -> mlua::Result<Value> {
             }
         }
         Reply::Verbatim(x) => Value::String(lua.create_string(x)?),
+        Reply::DoubleText(x) => {
+            if v3 {
+                tbl("double", Value::Number(x.parse().unwrap_or(0.0)))?
+            } else {
+                Value::String(lua.create_string(x)?)
+            }
+        }
     })
 }
 

@@ -18,6 +18,8 @@ pub enum Reply {
     Map(Vec<(Reply, Reply)>),
     Set(Vec<Reply>),
     Double(f64),
+    /// A double written as given (`GEOPOS`): `,` in RESP3, a bulk string in RESP2.
+    DoubleText(String),
     /// An out-of-band message (pub/sub): `>` in RESP3, an array in RESP2.
     Push(Vec<Reply>),
     /// Text of `INFO` and the like: `=` (verbatim, `txt`) in RESP3, a bulk string in RESP2.
@@ -108,6 +110,13 @@ pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
         }
         Reply::Double(d) => {
             let s = fmt_f64(*d);
+            if v3 {
+                line(out, b',', s.as_bytes())
+            } else {
+                bulk(out, s.as_bytes())
+            }
+        }
+        Reply::DoubleText(s) => {
             if v3 {
                 line(out, b',', s.as_bytes())
             } else {
