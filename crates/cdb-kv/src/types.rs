@@ -148,6 +148,8 @@ pub enum Value {
     Set(Set),
     ZSet(ZSet),
     Stream(Box<crate::stream::Stream>),
+    /// A document of `JSON.*` (the type of the RedisJSON module).
+    Json(Box<crate::json::J>),
 }
 
 impl Value {
@@ -159,6 +161,7 @@ impl Value {
             Value::Set(_) => "set",
             Value::ZSet(_) => "zset",
             Value::Stream(_) => "stream",
+            Value::Json(_) => "ReJSON-RL",
         }
     }
 
@@ -207,13 +210,14 @@ impl Value {
                 }
             }
             Value::Stream(_) => "stream",
+            Value::Json(_) => "raw",
         }
     }
 
     /// An aggregate with nothing in it: Redis removes the key.
     pub fn is_empty_aggregate(&self) -> bool {
         match self {
-            Value::Str(_) | Value::Stream(_) => false,
+            Value::Str(_) | Value::Stream(_) | Value::Json(_) => false,
             Value::List(l) => l.is_empty(),
             Value::Hash(h) => h.m.is_empty(),
             Value::Set(s) => s.m.is_empty(),
@@ -241,6 +245,7 @@ impl Value {
             Value::Set(s) => sample(s.m.len(), s.m.iter().map(|k| k.len() + 40)),
             Value::ZSet(z) => sample(z.len(), z.by_member.keys().map(|k| 2 * k.len() + 96)),
             Value::Stream(st) => st.mem(),
+            Value::Json(j) => j.mem(),
         }
     }
 }

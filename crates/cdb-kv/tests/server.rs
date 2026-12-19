@@ -681,3 +681,62 @@ fn databases_move_swap_dump_and_restore_survive_a_restart() {
     s.stop();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn json_documents_and_search_indexes_survive_a_restart() {
+    let d = tmpdir("ftjson");
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(
+        c.cmd(&["JSON.SET", "doc:1", "$", r#"{"name":"Alice","tags":["x"],"n":1}"#]),
+        V::S("OK".into())
+    );
+    assert_eq!(c.cmd(&["JSON.NUMINCRBY", "doc:1", "$.n", "2"]), b("[3]"));
+    assert_eq!(
+        c.cmd(&["JSON.ARRAPPEND", "doc:1", "$.tags", r#""y""#]),
+        V::A(vec![V::I(2)])
+    );
+    assert_eq!(
+        c.cmd(&[
+            "FT.CREATE",
+            "people",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "p:",
+            "SCHEMA",
+            "name",
+            "TEXT",
+            "age",
+            "NUMERIC"
+        ]),
+        V::S("OK".into())
+    );
+    c.cmd(&["HSET", "p:1", "name", "running dogs", "age", "30"]);
+    c.cmd(&["HSET", "p:2", "name", "a cat", "age", "5"]);
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "people", "run", "NOCONTENT"]),
+        V::A(vec![V::I(1), b("p:1")])
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "people", "@age:[0 10]", "NOCONTENT"]),
+        V::A(vec![V::I(1), b("p:2")])
+    );
+    s.stop();
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(
+        c.cmd(&["JSON.GET", "doc:1"]),
+        b(r#"{"name":"Alice","tags":["x","y"],"n":3}"#)
+    );
+    assert_eq!(c.cmd(&["TYPE", "doc:1"]), V::S("ReJSON-RL".into()));
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "people", "dog", "NOCONTENT"]),
+        V::A(vec![V::I(1), b("p:1")])
+    );
+    c.cmd(&["FLUSHALL"]);
+    assert!(matches!(c.cmd(&["FT.SEARCH", "people", "*"]), V::E(e) if e.contains("no such index")));
+    s.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -155,7 +155,7 @@ fn lat_distance(a: f64, b: f64) -> f64 {
     EARTH_R * ((b * D_R) - (a * D_R)).abs()
 }
 
-fn distance(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+pub fn distance(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
     let (lon1r, lon2r) = (lon1 * D_R, lon2 * D_R);
     let v = ((lon2r - lon1r) / 2.0).sin();
     if v == 0.0 {

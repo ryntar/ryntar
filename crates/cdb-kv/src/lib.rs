@@ -12,6 +12,7 @@ pub mod ctx;
 pub mod db;
 pub mod dbs;
 pub mod glob;
+pub mod json;
 pub mod log;
 pub mod num;
 pub mod pubsub;
@@ -20,6 +21,7 @@ pub mod replica;
 pub mod resp;
 mod script;
 mod session;
+pub mod snowball;
 pub mod stream;
 pub mod types;
 
@@ -210,6 +212,10 @@ pub struct Kv {
     lua: Mutex<Option<script::Engine>>,
     /// Changes of the libraries of functions in the metadata.
     lua_gen: AtomicU64,
+    /// The indexes of `FT.*` and the ids of their documents.
+    pub ft: Mutex<cmd::search::Ft>,
+    /// Some index of `FT.*` exists: writes give documents new ids.
+    pub ft_on: AtomicBool,
     script_kill: AtomicBool,
     script_busy: AtomicBool,
     script_wrote: AtomicBool,
@@ -352,6 +358,8 @@ impl Kv {
             port: AtomicU32::new(0),
             lua: Mutex::new(None),
             lua_gen: AtomicU64::new(0),
+            ft: Mutex::new(cmd::search::Ft::default()),
+            ft_on: AtomicBool::new(false),
             script_kill: AtomicBool::new(false),
             script_busy: AtomicBool::new(false),
             script_wrote: AtomicBool::new(false),
@@ -469,6 +477,11 @@ impl Kv {
     pub(crate) fn meta_local(&self, k: &str, v: Option<String>) {
         if k.starts_with(script::LIB_PREFIX) {
             self.lua_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(name) = k.strip_prefix(cmd::search::META_PREFIX) {
+            let mut ft = self.ft.lock().unwrap_or_else(|p| p.into_inner());
+            cmd::search::load(&mut ft, name, v.as_deref());
+            self.ft_on.store(!ft.idx.is_empty(), Ordering::Release);
         }
         let mut m = self.meta.write().unwrap_or_else(|p| p.into_inner());
         match v {

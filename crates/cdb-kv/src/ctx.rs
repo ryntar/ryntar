@@ -353,6 +353,9 @@ impl<'a> Ctx<'a> {
     pub fn finish(&mut self) {
         let touched = std::mem::take(&mut self.touched);
         self.fx.by = self.client;
+        if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) && !touched.is_empty() {
+            self.kv.ft.lock().unwrap_or_else(|p| p.into_inner()).touched(&touched);
+        }
         if self.kv.ctl.tracks() {
             self.fx.modified.extend(touched.iter().cloned());
         }

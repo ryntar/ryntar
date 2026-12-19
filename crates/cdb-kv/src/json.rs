@@ -1,0 +1,1028 @@
+//! JSON values for the `JSON.*` commands (as the RedisJSON module has them): a parser that keeps the order
+//! of object keys and tells integers from floats, the compact and the indented output, and JSONPath with the
+//! legacy path syntax (`.a.b[0]`).
+use indexmap::IndexMap;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum J {
+    Null,
+    Bool(bool),
+    Int(i64),
+    /// An integer above `i64::MAX`.
+    UInt(u64),
+    Float(f64),
+    Str(String),
+    Arr(Vec<J>),
+    Obj(IndexMap<String, J>),
+}
+
+impl J {
+    /// The type as `JSON.TYPE` names it.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            J::Null => "null",
+            J::Bool(_) => "boolean",
+            J::Int(_) | J::UInt(_) => "integer",
+            J::Float(_) => "number",
+            J::Str(_) => "string",
+            J::Arr(_) => "array",
+            J::Obj(_) => "object",
+        }
+    }
+
+    pub fn num(&self) -> Option<f64> {
+        match self {
+            J::Int(i) => Some(*i as f64),
+            J::UInt(i) => Some(*i as f64),
+            J::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+
+    /// Memory, estimated as RedisJSON's `JSON.DEBUG MEMORY` counts it, roughly.
+    pub fn mem(&self) -> usize {
+        match self {
+            J::Null | J::Bool(_) | J::Int(_) | J::UInt(_) | J::Float(_) => 8,
+            J::Str(s) => 24 + s.len(),
+            J::Arr(a) => 24 + a.iter().map(J::mem).sum::<usize>(),
+            J::Obj(o) => 48 + o.iter().map(|(k, v)| 24 + k.len() + v.mem()).sum::<usize>(),
+        }
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut o = String::new();
+        self.write(&mut o, &Fmt::default(), 0);
+        o
+    }
+
+    pub fn write(&self, o: &mut String, f: &Fmt, depth: usize) {
+        match self {
+            J::Null => o.push_str("null"),
+            J::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
+            J::Int(i) => o.push_str(&i.to_string()),
+            J::UInt(i) => o.push_str(&i.to_string()),
+            J::Float(x) => o.push_str(&fmt_float(*x)),
+            J::Str(s) => quote(o, s),
+            J::Arr(a) => {
+                o.push('[');
+                for (i, v) in a.iter().enumerate() {
+                    if i > 0 {
+                        o.push(',');
+                    }
+                    f.line(o, depth + 1);
+                    v.write(o, f, depth + 1);
+                }
+                if !a.is_empty() {
+                    f.line(o, depth);
+                }
+                o.push(']');
+            }
+            J::Obj(m) => {
+                o.push('{');
+                for (i, (k, v)) in m.iter().enumerate() {
+                    if i > 0 {
+                        o.push(',');
+                    }
+                    f.line(o, depth + 1);
+                    quote(o, k);
+                    o.push(':');
+                    o.push_str(&f.space);
+                    v.write(o, f, depth + 1);
+                }
+                if !m.is_empty() {
+                    f.line(o, depth);
+                }
+                o.push('}');
+            }
+        }
+    }
+}
+
+/// `JSON.GET` formatting: INDENT, NEWLINE, SPACE.
+#[derive(Default)]
+pub struct Fmt {
+    pub indent: String,
+    pub newline: String,
+    pub space: String,
+}
+
+impl Fmt {
+    fn line(&self, o: &mut String, depth: usize) {
+        o.push_str(&self.newline);
+        for _ in 0..depth {
+            o.push_str(&self.indent);
+        }
+    }
+}
+
+pub fn fmt_float(x: f64) -> String {
+    let s = format!("{x:?}");
+    // (the shortest form that reads back, as serde_json prints it: 3.0, 1e16, 1.5e-7)
+    if let Some((m, e)) = s.split_once('e') {
+        let m = m.strip_suffix(".0").unwrap_or(m);
+        return format!("{m}e{e}");
+    }
+    s
+}
+
+fn quote(o: &mut String, s: &str) {
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            '\u{8}' => o.push_str("\\b"),
+            '\u{c}' => o.push_str("\\f"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+}
+
+/// Parses a JSON text; the error is in the words of serde_json, which RedisJSON shows.
+pub fn parse(t: &[u8]) -> Result<J, String> {
+    let s = std::str::from_utf8(t).map_err(|_| "invalid UTF-8".to_string())?;
+    let mut p = P {
+        s: s.as_bytes(),
+        i: 0,
+        depth: 0,
+    };
+    if s.is_empty() {
+        return Err("EOF while parsing a value at line 1 column 0".into());
+    }
+    p.ws();
+    let v = p.value()?;
+    // (RedisJSON reads one value and ignores what follows it)
+    Ok(v)
+}
+
+struct P<'a> {
+    s: &'a [u8],
+    i: usize,
+    depth: usize,
+}
+
+impl P<'_> {
+    fn err(&self, what: &str) -> String {
+        let before = &self.s[..self.i.min(self.s.len())];
+        let line = before.iter().filter(|&&c| c == b'\n').count() + 1;
+        let col = before.iter().rev().take_while(|&&c| c != b'\n').count() + 1;
+        format!("{what} at line {line} column {col}")
+    }
+
+    /// An error at the end of the text: serde_json gives the column of the last character.
+    fn eof(&self, what: &str) -> String {
+        let line = self.s.iter().filter(|&&c| c == b'\n').count() + 1;
+        let col = self.s.iter().rev().take_while(|&&c| c != b'\n').count();
+        format!("{what} at line {line} column {col}")
+    }
+
+    fn ident(&mut self, w: &str, v: J) -> Result<J, String> {
+        for &c in w.as_bytes() {
+            match self.s.get(self.i) {
+                None => return Err(self.eof("EOF while parsing a value")),
+                Some(&x) if x == c => self.i += 1,
+                Some(_) => return Err(self.err("expected ident")),
+            }
+        }
+        Ok(v)
+    }
+
+    fn ws(&mut self) {
+        while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, w: &str) -> bool {
+        if self.s[self.i..].starts_with(w.as_bytes()) {
+            self.i += w.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn value(&mut self) -> Result<J, String> {
+        let Some(&c) = self.s.get(self.i) else {
+            return Err(self.eof("EOF while parsing a value"));
+        };
+        match c {
+            b'n' => self.ident("null", J::Null),
+            b't' => self.ident("true", J::Bool(true)),
+            b'f' => self.ident("false", J::Bool(false)),
+            b'"' => Ok(J::Str(self.string()?)),
+            b'-' | b'0'..=b'9' => self.number(),
+            b'[' => {
+                self.nest()?;
+                self.i += 1;
+                let mut a = Vec::new();
+                self.ws();
+                if self.eat("]") {
+                    self.depth -= 1;
+                    return Ok(J::Arr(a));
+                }
+                loop {
+                    self.ws();
+                    if !a.is_empty() && self.s.get(self.i) == Some(&b']') {
+                        return Err(self.err("trailing comma"));
+                    }
+                    a.push(self.value()?);
+                    self.ws();
+                    if self.eat(",") {
+                        continue;
+                    }
+                    if self.eat("]") {
+                        break;
+                    }
+                    if self.i >= self.s.len() {
+                        return Err(self.eof("EOF while parsing a list"));
+                    }
+                    return Err(self.err("expected `,` or `]`"));
+                }
+                self.depth -= 1;
+                Ok(J::Arr(a))
+            }
+            b'{' => {
+                self.nest()?;
+                self.i += 1;
+                let mut m = IndexMap::new();
+                self.ws();
+                if self.eat("}") {
+                    self.depth -= 1;
+                    return Ok(J::Obj(m));
+                }
+                loop {
+                    self.ws();
+                    if self.i >= self.s.len() {
+                        return Err(self.eof("EOF while parsing an object"));
+                    }
+                    if !m.is_empty() && self.s.get(self.i) == Some(&b'}') {
+                        return Err(self.err("trailing comma"));
+                    }
+                    if self.s.get(self.i) != Some(&b'"') {
+                        return Err(self.err("key must be a string"));
+                    }
+                    let k = self.string()?;
+                    self.ws();
+                    if !self.eat(":") {
+                        if self.i >= self.s.len() {
+                            return Err(self.eof("EOF while parsing an object"));
+                        }
+                        return Err(self.err("expected `:`"));
+                    }
+                    self.ws();
+                    let v = self.value()?;
+                    m.insert(k, v);
+                    self.ws();
+                    if self.eat(",") {
+                        continue;
+                    }
+                    if self.eat("}") {
+                        break;
+                    }
+                    if self.i >= self.s.len() {
+                        return Err(self.eof("EOF while parsing an object"));
+                    }
+                    return Err(self.err("expected `,` or `}`"));
+                }
+                self.depth -= 1;
+                Ok(J::Obj(m))
+            }
+            _ => Err(self.err("expected value")),
+        }
+    }
+
+    fn nest(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > 128 {
+            return Err(self.err("recursion limit exceeded"));
+        }
+        Ok(())
+    }
+
+    fn number(&mut self) -> Result<J, String> {
+        let st = self.i;
+        if self.s[self.i] == b'-' {
+            self.i += 1;
+        }
+        let digits = |p: &mut Self| {
+            let a = p.i;
+            while p.i < p.s.len() && p.s[p.i].is_ascii_digit() {
+                p.i += 1;
+            }
+            p.i - a
+        };
+        let int_start = self.i;
+        if self.s.get(int_start) == Some(&b'0') && self.s.get(int_start + 1).is_some_and(|c| c.is_ascii_digit()) {
+            self.i = int_start + 1;
+            return Err(self.err("invalid number"));
+        }
+        if digits(self) == 0 {
+            if self.i >= self.s.len() {
+                return Err(self.eof("EOF while parsing a value"));
+            }
+            return Err(self.err("invalid number"));
+        }
+        let mut float = false;
+        if self.s.get(self.i) == Some(&b'.') {
+            self.i += 1;
+            float = true;
+            if digits(self) == 0 {
+                if self.i >= self.s.len() {
+                    return Err(self.eof("EOF while parsing a value"));
+                }
+                return Err(self.err("invalid number"));
+            }
+        }
+        if matches!(self.s.get(self.i), Some(b'e' | b'E')) {
+            self.i += 1;
+            float = true;
+            if matches!(self.s.get(self.i), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if digits(self) == 0 {
+                return Err(self.err("invalid number"));
+            }
+        }
+        let t = std::str::from_utf8(&self.s[st..self.i]).unwrap_or("0");
+        if !float {
+            if let Ok(i) = t.parse::<i64>() {
+                return Ok(J::Int(i));
+            }
+            if let Ok(i) = t.parse::<u64>() {
+                return Ok(J::UInt(i));
+            }
+        }
+        match t.parse::<f64>() {
+            Ok(f) if f.is_finite() => Ok(J::Float(f)),
+            _ => Err(self.err("number out of range")),
+        }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.i += 1;
+        let mut o: Vec<u8> = Vec::new();
+        loop {
+            let Some(&c) = self.s.get(self.i) else {
+                return Err(self.eof("EOF while parsing a string"));
+            };
+            self.i += 1;
+            match c {
+                b'"' => break,
+                b'\\' => {
+                    let Some(&e) = self.s.get(self.i) else {
+                        return Err(self.err("EOF while parsing a string"));
+                    };
+                    self.i += 1;
+                    match e {
+                        b'"' => o.push(b'"'),
+                        b'\\' => o.push(b'\\'),
+                        b'/' => o.push(b'/'),
+                        b'b' => o.push(8),
+                        b'f' => o.push(12),
+                        b'n' => o.push(b'\n'),
+                        b'r' => o.push(b'\r'),
+                        b't' => o.push(b'\t'),
+                        b'u' => {
+                            let mut cp = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&cp) {
+                                if !self.eat("\\u") {
+                                    return Err(self.err("unexpected end of hex escape"));
+                                }
+                                let lo = self.hex4()?;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return Err(self.err("lone leading surrogate in hex escape"));
+                                }
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            }
+                            let ch = char::from_u32(cp).ok_or_else(|| self.err("invalid unicode code point"))?;
+                            let mut b = [0u8; 4];
+                            o.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
+                        }
+                        _ => return Err(self.err("invalid escape")),
+                    }
+                }
+                c if c < 0x20 => {
+                    return Err(self.err("control character (\\u0000-\\u001F) found while parsing a string"))
+                }
+                c => o.push(c),
+            }
+        }
+        String::from_utf8(o).map_err(|_| self.err("invalid unicode"))
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let h = self
+            .s
+            .get(self.i..self.i + 4)
+            .ok_or_else(|| self.err("EOF while parsing a string"))?;
+        let v = std::str::from_utf8(h)
+            .ok()
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .ok_or_else(|| self.err("invalid escape"))?;
+        self.i += 4;
+        Ok(v)
+    }
+}
+
+// ---- paths ----
+
+/// A step from a value to one of its children.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Key(String),
+    Idx(usize),
+}
+
+#[derive(Clone, Debug)]
+enum Sel {
+    Name(String),
+    Index(i64),
+    Wild,
+    Slice(Option<i64>, Option<i64>, i64),
+    Names(Vec<String>),
+    Indices(Vec<i64>),
+    Filter(Box<Expr>),
+}
+
+#[derive(Clone, Debug)]
+enum Seg {
+    Child(Sel),
+    Desc(Sel),
+}
+
+#[derive(Clone, Debug)]
+enum Expr {
+    Or(Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Cmp(Operand, &'static str, Operand),
+    Exists(Operand),
+}
+
+#[derive(Clone, Debug)]
+enum Operand {
+    Rel(Vec<Seg>),
+    Abs(Vec<Seg>),
+    Lit(J),
+}
+
+/// A compiled path: JSONPath (`$...`) or the legacy syntax, which gives one value.
+#[derive(Clone, Debug)]
+pub struct Path {
+    segs: Vec<Seg>,
+    pub legacy: bool,
+    /// The path as `$...`, and as given.
+    pub text: String,
+    pub orig: String,
+}
+
+impl Path {
+    pub fn parse(t: &[u8]) -> Result<Path, String> {
+        let s = String::from_utf8_lossy(t).to_string();
+        let (legacy, body) = if let Some(rest) = s.strip_prefix('$') {
+            (false, rest.to_string())
+        } else if s == "." {
+            (true, String::new())
+        } else if s.starts_with('.') || s.starts_with('[') {
+            (true, s.clone())
+        } else {
+            (true, format!(".{s}"))
+        };
+        let mut q = Q {
+            s: body.as_bytes(),
+            i: 0,
+        };
+        let segs = q.segs(false)?;
+        if q.i < q.s.len() {
+            return Err(format!("Error occurred on position {}", q.i + 1));
+        }
+        let text = if legacy { format!("${body}") } else { s.clone() };
+        Ok(Path {
+            segs,
+            legacy,
+            text,
+            orig: s,
+        })
+    }
+
+    pub fn root() -> Path {
+        Path {
+            segs: Vec::new(),
+            legacy: true,
+            text: "$".into(),
+            orig: ".".into(),
+        }
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.segs.is_empty()
+    }
+
+    /// The paths of the values it selects, in document order.
+    pub fn find(&self, root: &J) -> Vec<Vec<Step>> {
+        let mut out = Vec::new();
+        walk(root, root, &self.segs, &mut Vec::new(), &mut out);
+        if self.legacy {
+            out.truncate(1);
+        }
+        out
+    }
+
+    /// The parent path and the name of a key it would add (when the last step names one key).
+    pub fn parent_and_key(&self) -> Option<(Path, String)> {
+        match self.segs.last()? {
+            Seg::Child(Sel::Name(n)) => Some((
+                Path {
+                    segs: self.segs[..self.segs.len() - 1].to_vec(),
+                    legacy: self.legacy,
+                    text: String::new(),
+                    orig: String::new(),
+                },
+                n.clone(),
+            )),
+            _ => None,
+        }
+    }
+}
+
+pub fn at<'a>(root: &'a J, p: &[Step]) -> Option<&'a J> {
+    let mut v = root;
+    for s in p {
+        v = match (s, v) {
+            (Step::Key(k), J::Obj(m)) => m.get(k)?,
+            (Step::Idx(i), J::Arr(a)) => a.get(*i)?,
+            _ => return None,
+        };
+    }
+    Some(v)
+}
+
+pub fn at_mut<'a>(root: &'a mut J, p: &[Step]) -> Option<&'a mut J> {
+    let mut v = root;
+    for s in p {
+        v = match (s, v) {
+            (Step::Key(k), J::Obj(m)) => m.get_mut(k)?,
+            (Step::Idx(i), J::Arr(a)) => a.get_mut(*i)?,
+            _ => return None,
+        };
+    }
+    Some(v)
+}
+
+fn walk(root: &J, v: &J, segs: &[Seg], cur: &mut Vec<Step>, out: &mut Vec<Vec<Step>>) {
+    let Some((seg, rest)) = segs.split_first() else {
+        out.push(cur.clone());
+        return;
+    };
+    match seg {
+        Seg::Child(sel) => {
+            for st in select(root, v, sel) {
+                let child = match at(v, std::slice::from_ref(&st)) {
+                    Some(c) => c,
+                    None => continue,
+                };
+                cur.push(st);
+                walk(root, child, rest, cur, out);
+                cur.pop();
+            }
+        }
+        Seg::Desc(sel) => {
+            // (the value itself and every value under it, in pre-order)
+            let mut stack: Vec<(Vec<Step>, &J)> = vec![(Vec::new(), v)];
+            let mut order: Vec<(Vec<Step>, &J)> = Vec::new();
+            while let Some((p, x)) = stack.pop() {
+                order.push((p.clone(), x));
+                let mut kids: Vec<(Vec<Step>, &J)> = Vec::new();
+                match x {
+                    J::Arr(a) => {
+                        for (i, c) in a.iter().enumerate() {
+                            let mut q = p.clone();
+                            q.push(Step::Idx(i));
+                            kids.push((q, c));
+                        }
+                    }
+                    J::Obj(m) => {
+                        for (k, c) in m {
+                            let mut q = p.clone();
+                            q.push(Step::Key(k.clone()));
+                            kids.push((q, c));
+                        }
+                    }
+                    _ => {}
+                }
+                stack.extend(kids.into_iter().rev());
+            }
+            for (p, x) in order {
+                for st in select(root, x, sel) {
+                    let Some(child) = at(x, std::slice::from_ref(&st)) else {
+                        continue;
+                    };
+                    let n = cur.len();
+                    cur.extend(p.iter().cloned());
+                    cur.push(st);
+                    walk(root, child, rest, cur, out);
+                    cur.truncate(n);
+                }
+            }
+        }
+    }
+}
+
+fn norm(i: i64, len: usize) -> Option<usize> {
+    let j = if i < 0 { len as i64 + i } else { i };
+    (0..len as i64).contains(&j).then_some(j as usize)
+}
+
+fn select(root: &J, v: &J, sel: &Sel) -> Vec<Step> {
+    match (sel, v) {
+        (Sel::Name(n), J::Obj(m)) if m.contains_key(n) => vec![Step::Key(n.clone())],
+        (Sel::Names(ns), J::Obj(m)) => ns
+            .iter()
+            .filter(|n| m.contains_key(*n))
+            .map(|n| Step::Key(n.clone()))
+            .collect(),
+        (Sel::Index(i), J::Arr(a)) => norm(*i, a.len()).map(Step::Idx).into_iter().collect(),
+        (Sel::Indices(is), J::Arr(a)) => is.iter().filter_map(|i| norm(*i, a.len())).map(Step::Idx).collect(),
+        (Sel::Wild, J::Arr(a)) => (0..a.len()).map(Step::Idx).collect(),
+        (Sel::Wild, J::Obj(m)) => m.keys().map(|k| Step::Key(k.clone())).collect(),
+        (Sel::Slice(s, e, st), J::Arr(a)) => {
+            let len = a.len() as i64;
+            let fix = |x: i64| if x < 0 { (len + x).max(0) } else { x.min(len) };
+            let (s, e) = (fix(s.unwrap_or(0)), fix(e.unwrap_or(len)));
+            let step = (*st).max(1);
+            (s..e).step_by(step as usize).map(|i| Step::Idx(i as usize)).collect()
+        }
+        (Sel::Filter(f), J::Arr(a)) => (0..a.len()).filter(|&i| eval(root, &a[i], f)).map(Step::Idx).collect(),
+        (Sel::Filter(f), J::Obj(m)) => m
+            .iter()
+            .filter(|(_, x)| eval(root, x, f))
+            .map(|(k, _)| Step::Key(k.clone()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn operand<'a>(root: &'a J, cur: &'a J, o: &'a Operand) -> Option<std::borrow::Cow<'a, J>> {
+    match o {
+        Operand::Lit(j) => Some(std::borrow::Cow::Borrowed(j)),
+        Operand::Rel(segs) | Operand::Abs(segs) => {
+            let base = if matches!(o, Operand::Rel(_)) { cur } else { root };
+            let mut out = Vec::new();
+            walk(root, base, segs, &mut Vec::new(), &mut out);
+            let p = out.into_iter().next()?;
+            at(base, &p).map(std::borrow::Cow::Borrowed)
+        }
+    }
+}
+
+fn eval(root: &J, cur: &J, e: &Expr) -> bool {
+    match e {
+        Expr::Or(a, b) => eval(root, cur, a) || eval(root, cur, b),
+        Expr::And(a, b) => eval(root, cur, a) && eval(root, cur, b),
+        Expr::Exists(o) => operand(root, cur, o).is_some(),
+        Expr::Cmp(a, op, b) => {
+            let (Some(x), Some(y)) = (operand(root, cur, a), operand(root, cur, b)) else {
+                return *op == "!=";
+            };
+            let ord = match (x.num(), y.num()) {
+                (Some(p), Some(q)) => p.partial_cmp(&q),
+                _ => match (&*x, &*y) {
+                    (J::Str(p), J::Str(q)) => Some(p.cmp(q)),
+                    (p, q) if p == q => Some(std::cmp::Ordering::Equal),
+                    _ => None,
+                },
+            };
+            use std::cmp::Ordering::*;
+            match *op {
+                "==" => ord == Some(Equal),
+                "!=" => ord != Some(Equal),
+                "<" => ord == Some(Less),
+                "<=" => matches!(ord, Some(Less | Equal)),
+                ">" => ord == Some(Greater),
+                ">=" => matches!(ord, Some(Greater | Equal)),
+                _ => false,
+            }
+        }
+    }
+}
+
+struct Q<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Q<'_> {
+    fn bad(&self) -> String {
+        format!("Error occurred on position {}", self.i + 1)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    fn ws(&mut self) {
+        while self.peek() == Some(b' ') {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, w: &str) -> bool {
+        if self.s[self.i..].starts_with(w.as_bytes()) {
+            self.i += w.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Segments up to the end, or (inside a filter) up to what is not a path.
+    fn segs(&mut self, inner: bool) -> Result<Vec<Seg>, String> {
+        let mut v = Vec::new();
+        loop {
+            match self.peek() {
+                Some(b'.') if self.s.get(self.i + 1) == Some(&b'.') => {
+                    self.i += 2;
+                    if self.peek() == Some(b'[') {
+                        let sel = self.bracket()?;
+                        v.push(Seg::Desc(sel));
+                    } else {
+                        let sel = self.dot_name(inner)?;
+                        v.push(Seg::Desc(sel));
+                    }
+                }
+                Some(b'.') => {
+                    self.i += 1;
+                    let sel = self.dot_name(inner)?;
+                    v.push(Seg::Child(sel));
+                }
+                Some(b'[') => {
+                    let sel = self.bracket()?;
+                    v.push(Seg::Child(sel));
+                }
+                _ => return Ok(v),
+            }
+        }
+    }
+
+    fn dot_name(&mut self, inner: bool) -> Result<Sel, String> {
+        if self.eat("*") {
+            return Ok(Sel::Wild);
+        }
+        let st = self.i;
+        while let Some(c) = self.peek() {
+            let stop = c == b'.' || c == b'[' || (inner && (c == b' ' || c == b')' || b"=!<>&|".contains(&c)));
+            if stop {
+                break;
+            }
+            self.i += 1;
+        }
+        if self.i == st {
+            return Err(self.bad());
+        }
+        Ok(Sel::Name(String::from_utf8_lossy(&self.s[st..self.i]).to_string()))
+    }
+
+    fn int(&mut self) -> Option<i64> {
+        let st = self.i;
+        if self.peek() == Some(b'-') {
+            self.i += 1;
+        }
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.i += 1;
+        }
+        let r = std::str::from_utf8(&self.s[st..self.i]).ok()?.parse().ok();
+        if r.is_none() {
+            self.i = st;
+        }
+        r
+    }
+
+    fn quoted(&mut self) -> Result<String, String> {
+        let q = self.peek().ok_or_else(|| self.bad())?;
+        self.i += 1;
+        let mut o = Vec::new();
+        loop {
+            let c = self.peek().ok_or_else(|| self.bad())?;
+            self.i += 1;
+            if c == q {
+                break;
+            }
+            if c == b'\\' {
+                let e = self.peek().ok_or_else(|| self.bad())?;
+                self.i += 1;
+                o.push(e);
+                continue;
+            }
+            o.push(c);
+        }
+        Ok(String::from_utf8_lossy(&o).to_string())
+    }
+
+    fn bracket(&mut self) -> Result<Sel, String> {
+        self.i += 1;
+        self.ws();
+        let sel = match self.peek() {
+            Some(b'*') => {
+                self.i += 1;
+                Sel::Wild
+            }
+            Some(b'\'' | b'"') => {
+                let mut ns = vec![self.quoted()?];
+                self.ws();
+                while self.eat(",") {
+                    self.ws();
+                    ns.push(self.quoted()?);
+                    self.ws();
+                }
+                if ns.len() == 1 {
+                    Sel::Name(ns.pop().unwrap_or_default())
+                } else {
+                    Sel::Names(ns)
+                }
+            }
+            Some(b'?') => {
+                self.i += 1;
+                self.ws();
+                if !self.eat("(") {
+                    return Err(self.bad());
+                }
+                let e = self.or()?;
+                self.ws();
+                if !self.eat(")") {
+                    return Err(self.bad());
+                }
+                Sel::Filter(Box::new(e))
+            }
+            _ => {
+                let a = self.int();
+                self.ws();
+                if self.eat(":") {
+                    self.ws();
+                    let b = self.int();
+                    self.ws();
+                    let step = if self.eat(":") {
+                        self.ws();
+                        self.int().unwrap_or(1)
+                    } else {
+                        1
+                    };
+                    Sel::Slice(a, b, step)
+                } else {
+                    let a = a.ok_or_else(|| self.bad())?;
+                    let mut is = vec![a];
+                    while self.eat(",") {
+                        self.ws();
+                        is.push(self.int().ok_or_else(|| self.bad())?);
+                        self.ws();
+                    }
+                    if is.len() == 1 {
+                        Sel::Index(a)
+                    } else {
+                        Sel::Indices(is)
+                    }
+                }
+            }
+        };
+        self.ws();
+        if !self.eat("]") {
+            return Err(self.bad());
+        }
+        Ok(sel)
+    }
+
+    fn or(&mut self) -> Result<Expr, String> {
+        let mut a = self.and()?;
+        loop {
+            self.ws();
+            if self.eat("||") {
+                let b = self.and()?;
+                a = Expr::Or(Box::new(a), Box::new(b));
+            } else {
+                return Ok(a);
+            }
+        }
+    }
+
+    fn and(&mut self) -> Result<Expr, String> {
+        let mut a = self.unary()?;
+        loop {
+            self.ws();
+            if self.eat("&&") {
+                let b = self.unary()?;
+                a = Expr::And(Box::new(a), Box::new(b));
+            } else {
+                return Ok(a);
+            }
+        }
+    }
+
+    fn unary(&mut self) -> Result<Expr, String> {
+        self.ws();
+        if self.eat("(") {
+            let e = self.or()?;
+            self.ws();
+            if !self.eat(")") {
+                return Err(self.bad());
+            }
+            return Ok(e);
+        }
+        let a = self.operand()?;
+        self.ws();
+        for op in ["==", "!=", "<=", ">=", "<", ">"] {
+            if self.eat(op) {
+                self.ws();
+                let b = self.operand()?;
+                return Ok(Expr::Cmp(a, op, b));
+            }
+        }
+        Ok(Expr::Exists(a))
+    }
+
+    fn operand(&mut self) -> Result<Operand, String> {
+        self.ws();
+        match self.peek() {
+            Some(b'@') => {
+                self.i += 1;
+                Ok(Operand::Rel(self.segs(true)?))
+            }
+            Some(b'$') => {
+                self.i += 1;
+                Ok(Operand::Abs(self.segs(true)?))
+            }
+            Some(b'\'' | b'"') => Ok(Operand::Lit(J::Str(self.quoted()?))),
+            _ => {
+                let st = self.i;
+                while self
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || b"+-.".contains(&c))
+                {
+                    self.i += 1;
+                }
+                parse(&self.s[st..self.i]).map(Operand::Lit).map_err(|_| self.bad())
+            }
+        }
+    }
+}
+
+/// RFC 7396 merge patch (`JSON.MERGE`).
+pub fn merge(target: &mut J, patch: &J) {
+    match patch {
+        J::Obj(p) => {
+            if !matches!(target, J::Obj(_)) {
+                *target = J::Obj(IndexMap::new());
+            }
+            if let J::Obj(t) = target {
+                for (k, v) in p {
+                    if *v == J::Null {
+                        t.swap_remove(k);
+                    } else {
+                        merge(t.entry(k.clone()).or_insert(J::Null), v);
+                    }
+                }
+            }
+        }
+        _ => *target = patch.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> J {
+        parse(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn round_trip() {
+        let t = r#"{"b":1,"a":[1.5,2.0,"x\n",null,true],"c":{}}"#;
+        assert_eq!(p(t).to_text(), t);
+        assert_eq!(p("1e3").to_text(), "1000.0");
+        assert_eq!(p("12345678901234567890").to_text(), "12345678901234567890");
+    }
+
+    #[test]
+    fn paths() {
+        let d = p(r#"{"a":{"b":[1,2,3]},"c":[{"b":4},{"b":5,"x":1}]}"#);
+        let got = |s: &str| {
+            let path = Path::parse(s.as_bytes()).unwrap();
+            path.find(&d)
+                .iter()
+                .map(|q| at(&d, q).unwrap().to_text())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(got("$..b"), vec!["[1,2,3]", "4", "5"]);
+        assert_eq!(got("$.a.b[-1]"), vec!["3"]);
+        assert_eq!(got("$.a.b[0:2]"), vec!["1", "2"]);
+        assert_eq!(got("$.c[?(@.b>4)].x"), vec!["1"]);
+        assert_eq!(got(".a.b"), vec!["[1,2,3]"]);
+        assert_eq!(got("a.b[1]"), vec!["2"]);
+        assert_eq!(got("$.c[*].b"), vec!["4", "5"]);
+        assert_eq!(got("$['a']['b'][0]"), vec!["1"]);
+    }
+}

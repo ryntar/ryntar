@@ -12,8 +12,10 @@ pub mod geo;
 pub mod global;
 pub mod hash;
 pub mod hll;
+pub mod json;
 pub mod keys;
 pub mod list;
+pub mod search;
 pub mod set;
 pub mod sort;
 pub mod stream;
@@ -122,8 +124,8 @@ const R: u32 = READONLY;
 
 fn table() -> Vec<Spec> {
     use self::{
-        bits as b, geo as ge, global as g, hash as h, hll as hl, keys as k, list as l, set as s, sort as so,
-        stream as x, string as st, zmulti as zm, zset as z,
+        bits as b, geo as ge, global as g, hash as h, hll as hl, json as j, keys as k, list as l, search as ft,
+        set as s, sort as so, stream as x, string as st, zmulti as zm, zset as z,
     };
     vec![
         // strings
@@ -317,6 +319,40 @@ fn table() -> Vec<Spec> {
         spec!("randomkey", 1, R | ALL, 0, 0, 1, g::randomkey),
         spec!("flushdb", -1, W | ALL, 0, 0, 1, g::flushdb),
         spec!("flushall", -1, W | ALL, 0, 0, 1, g::flushdb),
+        // JSON documents (the RedisJSON module)
+        spec!("json.set", -4, WD, 1, 1, 1, j::set),
+        spec!("json.mset", -4, WD, 1, -1, 3, j::mset),
+        spec!("json.get", -2, R, 1, 1, 1, j::get),
+        spec!("json.mget", -3, R, 1, -2, 1, j::mget),
+        spec!("json.del", -2, W, 1, 1, 1, j::del),
+        spec!("json.forget", -2, W, 1, 1, 1, j::del),
+        spec!("json.type", -2, R, 1, 1, 1, j::type_),
+        spec!("json.numincrby", 4, W, 1, 1, 1, j::numincrby),
+        spec!("json.nummultby", 4, W, 1, 1, 1, j::nummultby),
+        spec!("json.strappend", -3, WD, 1, 1, 1, j::strappend),
+        spec!("json.strlen", -2, R, 1, 1, 1, j::strlen),
+        spec!("json.arrappend", -4, WD, 1, 1, 1, j::arrappend),
+        spec!("json.arrindex", -4, R, 1, 1, 1, j::arrindex),
+        spec!("json.arrinsert", -5, WD, 1, 1, 1, j::arrinsert),
+        spec!("json.arrlen", -2, R, 1, 1, 1, j::arrlen),
+        spec!("json.arrpop", -2, W, 1, 1, 1, j::arrpop),
+        spec!("json.arrtrim", 5, W, 1, 1, 1, j::arrtrim),
+        spec!("json.objkeys", -2, R, 1, 1, 1, j::objkeys),
+        spec!("json.objlen", -2, R, 1, 1, 1, j::objlen),
+        spec!("json.toggle", 3, W, 1, 1, 1, j::toggle),
+        spec!("json.clear", -2, W, 1, 1, 1, j::clear),
+        spec!("json.merge", 4, WD, 1, 1, 1, j::merge),
+        spec!("json.resp", -2, R, 1, 1, 1, j::resp_),
+        spec!("json.debug", -2, R, 2, 2, 1, j::debug),
+        // search (the RediSearch module): queries read every shard
+        spec!("ft.create", -5, W | ALL, 0, 0, 1, ft::create),
+        spec!("ft.search", -3, R | ALL, 0, 0, 1, ft::search),
+        spec!("ft.aggregate", -3, R | ALL, 0, 0, 1, ft::aggregate),
+        spec!("ft.info", 2, R | ALL, 0, 0, 1, ft::info),
+        spec!("ft.dropindex", -2, W | ALL, 0, 0, 1, ft::dropindex),
+        spec!("ft._list", 1, R | ALL, 0, 0, 1, ft::list),
+        spec!("ft.alter", -5, W | ALL, 0, 0, 1, ft::alter),
+        spec!("ft.tagvals", 3, R | ALL, 0, 0, 1, ft::tagvals),
         // records only the journal and snapshots write
         spec!("ryntar.xpel", 7, W | INTERNAL, 1, 1, 1, x::xpel),
         spec!("ryntar.xnew", 2, W | INTERNAL, 1, 1, 1, x::xnew),
