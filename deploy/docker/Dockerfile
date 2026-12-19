@@ -12,7 +12,7 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
     CARGO_PROFILE_RELEASE_STRIP=symbols
 WORKDIR /src
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,id=ryntar-target-${TARGETARCH} \
     T=$([ "$TARGETARCH" = "amd64" ] && echo x86_64-unknown-linux-gnu || echo aarch64-unknown-linux-gnu) && \
     cargo build --locked --release -p cdb-server --target $T && \
