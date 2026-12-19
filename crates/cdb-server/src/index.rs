@@ -5225,9 +5225,9 @@ impl Index {
         (bytes as f64 / Self::merge_bytes_per_row(segs)) as u64
     }
 
-    /// The segments a `_forcemerge` to `max` merges next; `None`: done. All of them, unless that is more than
-    /// the memory of the node can hold: then as many of the small ones as fit at a time, which may leave more
-    /// than `max` segments.
+    /// The segments a `_forcemerge` to `max` merges next; `None`: done. All of them, unless they are more than
+    /// [`FORCED_SOURCES_MAX`](crate::merge_policy::FORCED_SOURCES_MAX) or more than the memory of the node can
+    /// hold: then the smallest ones, as many as fit at a time; memory may leave more than `max` segments.
     fn forced_pick(&self, segs: &[SegState], max: usize) -> Option<Vec<usize>> {
         let need = segs.len() > max.max(1) || segs.iter().any(|s| s.deletes.is_some()) && max == 1;
         if !need || segs.is_empty() {
@@ -5235,7 +5235,9 @@ impl Index {
         }
         let sizes = Self::merge_sizes(segs);
         let max_rows = self.merge_rows_max(segs);
-        if sizes.iter().map(|s| s.live).sum::<u64>() <= max_rows {
+        if segs.len() <= crate::merge_policy::FORCED_SOURCES_MAX
+            && sizes.iter().map(|s| s.live).sum::<u64>() <= max_rows
+        {
             return Some((0..segs.len()).collect());
         }
         let next = crate::merge_policy::pick_forced(&sizes, max, max_rows, max == 1);
