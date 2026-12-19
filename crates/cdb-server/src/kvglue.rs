@@ -354,62 +354,213 @@ fn offset_of(addr: &str, auth: Option<&(String, String)>) -> Option<u64> {
     None
 }
 
-/// The leader of the masters chooses the primary of the kv modules and keeps it in the cluster state: when
-/// there is none, or its node is gone, the node with the most records (the replica that acknowledged the
-/// most writes). Runs on every cluster node; only the leader acts.
+/// Shards of kv in the cluster state (`kv` → `shards`): their number, and the shard of each node that holds
+/// keys. One shard (no entry): every kv node holds all keys, as before shards.
+fn layout(s: &crate::cluster::CState) -> (usize, std::collections::BTreeMap<String, usize>) {
+    let Some(l) = s.meta.get("kv").and_then(|m| m.get("shards")) else {
+        return (1, Default::default());
+    };
+    let count = l["count"].as_u64().unwrap_or(1).max(1) as usize;
+    let members = l["members"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_u64()? as usize)))
+                .collect()
+        })
+        .unwrap_or_default();
+    (count, members)
+}
+
+/// The name of the primary entry of a shard: `primary` with one shard, `primary.<i>` with several.
+fn primary_key(count: usize, shard: usize) -> String {
+    if count == 1 {
+        "primary".into()
+    } else {
+        format!("primary.{shard}")
+    }
+}
+
+fn primary_of(s: &crate::cluster::CState, key: &str) -> Option<String> {
+    s.meta
+        .get("kv")
+        .and_then(|m| m.get(key))
+        .and_then(|v| v["node"].as_str())
+        .map(String::from)
+}
+
+/// The slots of shard `i` of `count`, evenly.
+fn slots_of(i: usize, count: usize) -> (u16, u16) {
+    let n = cdb_kv::cluster::SLOTS as usize;
+    ((i * n / count) as u16, ((i + 1) * n / count - 1) as u16)
+}
+
+/// The leader of the masters puts each data node with kv in a shard (the one with the fewest nodes; a node
+/// stays in its shard) and chooses the primary of each shard, keeping both in the cluster state: when a shard
+/// has no primary, or its node is gone, the node of the shard with the most records (the replica that
+/// acknowledged the most writes). Runs on every cluster node; only the leader acts.
 pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
     let auth = auth::clients_enabled()
         .then(|| auth::cluster_secret().map(|s| (CLUSTER_USER.to_string(), s)))
         .flatten();
-    // (a choice waits for every live kv node to say its offset, at most this long)
-    let mut unsure_since: Option<std::time::Instant> = None;
+    // (a choice waits for every live kv node of the shard to say its offset, at most this long)
+    let mut unsure_since: std::collections::HashMap<usize, std::time::Instant> = Default::default();
     while !node.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(500));
         if !node.raft.as_ref().is_some_and(|r| r.is_leader()) {
-            unsure_since = None;
+            unsure_since.clear();
             continue;
         }
         let s = node.sm.get();
-        let primary = s
-            .meta
-            .get("kv")
-            .and_then(|m| m.get("primary"))
-            .and_then(|v| v["node"].as_str())
-            .map(String::from);
-        let ok = primary
-            .as_ref()
-            .and_then(|p| s.nodes.get(p))
-            .is_some_and(|n| n.alive && !n.kv.is_empty());
-        if ok {
-            unsure_since = None;
-            continue;
-        }
-        let live: Vec<(String, Option<u64>)> = s
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.alive && !n.kv.is_empty())
-            .map(|(name, n)| (name.clone(), offset_of(&n.kv, auth.as_ref())))
-            .collect();
-        if live.iter().any(|(_, o)| o.is_none()) {
-            let t = *unsure_since.get_or_insert_with(std::time::Instant::now);
-            if t.elapsed() < Duration::from_secs(30) {
+        let (count, mut members) = layout(&s);
+        if count > 1 {
+            let before = members.clone();
+            members.retain(|n, i| s.nodes.contains_key(n) && *i < count);
+            for (name, n) in &s.nodes {
+                if n.alive && n.data && !n.kv.is_empty() && !members.contains_key(name) {
+                    let mut sizes = vec![0usize; count];
+                    for i in members.values() {
+                        sizes[*i] += 1;
+                    }
+                    let i = (0..count).min_by_key(|&i| (sizes[i], i)).unwrap_or(0);
+                    cdb_common::log!(Module::Core, Level::Info, "kv node put in a shard"; node = name.as_str(), shard = i as u64);
+                    members.insert(name.clone(), i);
+                }
+            }
+            if members != before {
+                let _ = node
+                    .server
+                    .meta_put("kv", "shards", json!({"count": count, "members": members}));
                 continue;
             }
         }
-        unsure_since = None;
-        let best = live
-            .into_iter()
-            .filter_map(|(name, o)| Some((o?, name)))
-            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-        if let Some((off, name)) = best {
-            cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), offset = off, previous = primary.as_deref().unwrap_or(""));
-            let _ = node.server.meta_put("kv", "primary", json!({"node": name}));
+        for shard in 0..count {
+            let key = primary_key(count, shard);
+            let in_shard = |name: &String| count == 1 || members.get(name) == Some(&shard);
+            let primary = primary_of(&s, &key);
+            let ok = primary
+                .as_ref()
+                .and_then(|p| s.nodes.get(p).map(|n| (p, n)))
+                .is_some_and(|(p, n)| n.alive && !n.kv.is_empty() && in_shard(p));
+            if ok {
+                unsure_since.remove(&shard);
+                continue;
+            }
+            let live: Vec<(String, Option<u64>)> = s
+                .nodes
+                .iter()
+                .filter(|(name, n)| n.alive && !n.kv.is_empty() && in_shard(name))
+                .map(|(name, n)| (name.clone(), offset_of(&n.kv, auth.as_ref())))
+                .collect();
+            if live.iter().any(|(_, o)| o.is_none()) {
+                let t = *unsure_since.entry(shard).or_insert_with(std::time::Instant::now);
+                if t.elapsed() < Duration::from_secs(30) {
+                    continue;
+                }
+            }
+            unsure_since.remove(&shard);
+            let best = live
+                .into_iter()
+                .filter_map(|(name, o)| Some((o?, name)))
+                .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+            if let Some((off, name)) = best {
+                cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), shard = shard as u64, offset = off, previous = primary.as_deref().unwrap_or(""));
+                let _ = node.server.meta_put("kv", &key, json!({"node": name}));
+            }
         }
     }
 }
 
-/// The kv module of a cluster node: the primary the cluster chose takes writes, the others replicate from it.
-fn cluster(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, port: u16, auth: Option<(String, String)>, stop: Arc<AtomicBool>) {
+/// `host:port` as a node of a view; None when it is not one.
+fn addr_node(name: &str, addr: &str) -> Option<cdb_kv::cluster::Node> {
+    let (h, p) = addr.rsplit_once(':')?;
+    Some(cdb_kv::cluster::Node {
+        id: cdb_kv::cluster::node_id(name),
+        host: h.to_string(),
+        port: p.parse().ok()?,
+        offset: 0,
+    })
+}
+
+/// What clients of the kv module of this node see: the shards and their slots (several shards), or the
+/// primary and its replicas as Sentinels tell them (one shard).
+fn views(
+    s: &crate::cluster::CState,
+    me: &str,
+    count: usize,
+    members: &std::collections::BTreeMap<String, usize>,
+    sentinel_name: &str,
+) -> (Option<cdb_kv::cluster::View>, Option<cdb_kv::sentinel::View>) {
+    let live = |name: &String| s.nodes.get(name).filter(|n| n.alive && !n.kv.is_empty());
+    if count > 1 {
+        let mut shards = Vec::new();
+        for i in 0..count {
+            let p = primary_of(s, &primary_key(count, i));
+            let primary = p.as_ref().and_then(|p| live(p).and_then(|n| addr_node(p, &n.kv)));
+            let replicas = members
+                .iter()
+                .filter(|(n, j)| **j == i && Some(*n) != p.as_ref())
+                .filter_map(|(n, _)| live(n).and_then(|x| addr_node(n, &x.kv)))
+                .collect();
+            shards.push(cdb_kv::cluster::Shard {
+                slots: vec![slots_of(i, count)],
+                primary,
+                replicas,
+            });
+        }
+        let extra = s
+            .nodes
+            .iter()
+            .filter(|(name, n)| n.alive && !n.kv.is_empty() && !members.contains_key(*name))
+            .filter_map(|(name, n)| addr_node(name, &n.kv))
+            .collect();
+        let view = cdb_kv::cluster::View {
+            shards,
+            me: cdb_kv::cluster::node_id(me),
+            epoch: 1,
+            extra,
+        };
+        return (Some(view), None);
+    }
+    let p = primary_of(s, "primary");
+    let sent = |name: &String, n: &crate::cluster::NodeInfo| {
+        addr_node(name, &n.kv).map(|x| cdb_kv::sentinel::Addr {
+            id: x.id,
+            host: x.host,
+            port: x.port,
+        })
+    };
+    let all: Vec<(&String, &crate::cluster::NodeInfo)> =
+        s.nodes.iter().filter(|(_, n)| n.alive && !n.kv.is_empty()).collect();
+    let view = cdb_kv::sentinel::View {
+        name: sentinel_name.to_string(),
+        primary: p
+            .as_ref()
+            .and_then(|p| all.iter().find(|(n, _)| *n == p))
+            .and_then(|(n, x)| sent(n, x)),
+        replicas: all
+            .iter()
+            .filter(|(n, _)| Some(*n) != p.as_ref())
+            .filter_map(|(n, x)| sent(n, x))
+            .collect(),
+        sentinels: all.iter().filter_map(|(n, x)| sent(n, x)).collect(),
+        me: cdb_kv::cluster::node_id(me),
+        epoch: 1,
+    };
+    (None, Some(view))
+}
+
+/// The kv module of a cluster node: the primary the cluster chose for its shard takes writes, the others of
+/// the shard replicate from it; a node without data (a coordinator) is, with several shards, a proxy to them.
+fn cluster(
+    kv: Arc<cdb_kv::Kv>,
+    core: Weak<Core>,
+    port: u16,
+    auth: Option<(String, String)>,
+    want_shards: usize,
+    sentinel_name: String,
+    stop: Arc<AtomicBool>,
+) {
     let mut follow: Option<(String, Arc<AtomicBool>, JoinHandle<()>)> = None;
     let end = |f: &mut Option<(String, Arc<AtomicBool>, JoinHandle<()>)>| {
         if let Some((_, s, h)) = f.take() {
@@ -417,6 +568,8 @@ fn cluster(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, port: u16, auth: Option<(Strin
             let _ = h.join();
         }
     };
+    *kv.cluster_auth.lock().unwrap_or_else(|p| p.into_inner()) = auth.clone();
+    let mut warned = false;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(300));
         let Some(c) = core.upgrade() else { break };
@@ -432,12 +585,32 @@ fn cluster(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, port: u16, auth: Option<(Strin
         let _ = node.kv_addr.set(format!("{host}:{port}"));
         let me = node.conf.id.clone();
         let s = node.sm.get();
-        let primary = s
-            .meta
-            .get("kv")
-            .and_then(|m| m.get("primary"))
-            .and_then(|v| v["node"].as_str())
-            .map(String::from);
+        let (count, members) = layout(&s);
+        if want_shards > 1 && s.meta.get("kv").and_then(|m| m.get("shards")).is_none() {
+            // (the first kv node with shards in its settings writes their number)
+            let _ = node
+                .server
+                .meta_put("kv", "shards", json!({"count": want_shards, "members": {}}));
+            continue;
+        }
+        if count != want_shards && !warned {
+            warned = true;
+            cdb_common::log!(Module::Core, Level::Warn, "kv shards of the cluster differ from this node's settings; the cluster's count is used"; cluster = count as u64, settings = want_shards as u64);
+        }
+        let (cv, sv) = views(&s, &me, count, &members, &sentinel_name);
+        kv.set_cluster(cv);
+        kv.set_sentinel(sv);
+        let proxy = count > 1 && !node.conf.data;
+        kv.proxy.store(proxy, Ordering::Relaxed);
+        if proxy {
+            end(&mut follow);
+            continue;
+        }
+        let primary = if count == 1 {
+            primary_of(&s, "primary")
+        } else {
+            members.get(&me).and_then(|i| primary_of(&s, &primary_key(count, *i)))
+        };
         match primary {
             Some(p) if p == me => {
                 if kv.repl.replica.load(Ordering::Relaxed) {
@@ -514,13 +687,14 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         cdb_kv::Server::serve(kv.clone()).map_err(|e| Error::Listen(format!("listen {} (kv): {e}", k.addr)))?;
     if cfg.cluster.is_some() {
         let (k2, w, st, port) = (kv.clone(), Arc::downgrade(core), stop.clone(), server.addr.port());
+        let (shards, sname) = (k.shards, k.sentinel_name.clone());
         let auth = auth::clients_enabled()
             .then(|| cfg.cluster_secret.clone().map(|s| (CLUSTER_USER.to_string(), s)))
             .flatten();
         threads.push(
             std::thread::Builder::new()
                 .name("kv-cluster".into())
-                .spawn(move || cluster(k2, w, port, auth, st))
+                .spawn(move || cluster(k2, w, port, auth, shards, sname, st))
                 .map_err(|e| Error::Start(e.to_string()))?,
         );
     }
@@ -557,6 +731,7 @@ pub fn reply_json(r: &Reply) -> J {
                 .collect(),
         ),
         Reply::Double(d) => json!(d),
+        Reply::DoubleText(t) => t.parse::<f64>().map_or_else(|_| json!(t), |d| json!(d)),
     }
 }
 

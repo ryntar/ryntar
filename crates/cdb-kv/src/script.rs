@@ -2127,7 +2127,7 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
             "publish" if argv.len() == 3 && r.flags & NO_WRITES != 0 => {
                 Reply::err("ERR Write commands are not allowed from read-only scripts.")
             }
-            "publish" if argv.len() == 3 => Reply::Int(r.kv.ps.publish(&argv[1], &argv[2])),
+            "publish" if argv.len() == 3 => Reply::Int(r.kv.publish(&argv[1], &argv[2])),
             "ping" if argv.len() <= 2 => match argv.get(1) {
                 Some(m) => Reply::Bulk(m.clone()),
                 None => Reply::Simple("PONG".into()),

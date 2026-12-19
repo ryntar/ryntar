@@ -7,6 +7,7 @@
 pub mod aof;
 pub mod block;
 pub mod clients;
+pub mod cluster;
 pub mod cmd;
 pub mod cpufit;
 pub mod ctx;
@@ -16,11 +17,13 @@ pub mod glob;
 pub mod json;
 pub mod log;
 pub mod num;
+pub mod proxy;
 pub mod pubsub;
 pub mod repl;
 pub mod replica;
 pub mod resp;
 mod script;
+pub mod sentinel;
 mod session;
 pub mod snowball;
 pub mod stream;
@@ -217,6 +220,19 @@ pub struct Kv {
     pub ft: Mutex<cmd::search::Ft>,
     /// Some index of `FT.*` exists: writes give documents new ids.
     pub ft_on: AtomicBool,
+    /// Shards by hash slot (`cluster.rs`); read on each command when `cluster_on`.
+    cluster_view: RwLock<Option<Arc<cluster::View>>>,
+    cluster_on: AtomicBool,
+    /// Messages published here, for the primaries of the other shards.
+    pub pub_out: Mutex<std::collections::VecDeque<(Bytes, Bytes)>>,
+    /// The user and password this node uses on the others (the cluster's).
+    pub cluster_auth: Mutex<Option<(String, String)>>,
+    /// This node holds no keys: commands with keys go to the primaries of their shards (`proxy.rs`).
+    pub proxy: AtomicBool,
+    /// What this node answers as a Sentinel.
+    sentinel_view: RwLock<Option<sentinel::View>>,
+    sentinel_on: AtomicBool,
+    pub(crate) pub_fwd: std::sync::Once,
     script_kill: AtomicBool,
     script_busy: AtomicBool,
     script_wrote: AtomicBool,
@@ -361,6 +377,14 @@ impl Kv {
             lua_gen: AtomicU64::new(0),
             ft: Mutex::new(cmd::search::Ft::default()),
             ft_on: AtomicBool::new(false),
+            cluster_view: RwLock::new(None),
+            cluster_on: AtomicBool::new(false),
+            pub_out: Mutex::new(std::collections::VecDeque::new()),
+            cluster_auth: Mutex::new(None),
+            proxy: AtomicBool::new(false),
+            sentinel_view: RwLock::new(None),
+            sentinel_on: AtomicBool::new(false),
+            pub_fwd: std::sync::Once::new(),
             script_kill: AtomicBool::new(false),
             script_busy: AtomicBool::new(false),
             script_wrote: AtomicBool::new(false),
@@ -1088,6 +1112,34 @@ impl Kv {
 pub struct Dump {
     entries: Vec<db::Entry>,
     meta: Vec<Vec<Bytes>>,
+}
+
+impl Kv {
+    /// PUBLISH of a client here: to the subscribers here, and in a cluster to the other nodes.
+    pub fn publish(&self, ch: &[u8], msg: &[u8]) -> i64 {
+        let n = self.ps.publish(ch, msg);
+        if self.cluster_on.load(Ordering::Relaxed) {
+            cluster::fanout::push(self, ch, msg);
+        }
+        n
+    }
+
+    /// Up to `max` keys of database 0 in hash slot `s`.
+    pub fn keys_in_slot(&self, s: u16, max: usize) -> Vec<Bytes> {
+        let now = now_ms();
+        let mut out = Vec::new();
+        for i in 0..db::SHARDS {
+            for e in self.db.shard(i).all() {
+                if out.len() >= max {
+                    return out;
+                }
+                if !e.expired(now) && dbs::of(&e.key) == 0 && cluster::slot(&e.key) == s {
+                    out.push(e.key.clone());
+                }
+            }
+        }
+        out
+    }
 }
 
 impl Dump {

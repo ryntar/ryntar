@@ -13,6 +13,8 @@ struct Cluster {
     dir: PathBuf,
     /// The kv ports, when the nodes run the kv module.
     kv: Vec<u16>,
+    /// More settings of the kv module.
+    kv_args: Vec<String>,
 }
 
 impl Drop for Cluster {
@@ -31,6 +33,10 @@ impl Cluster {
     }
 
     fn start_with(name: &str, kv: bool) -> Cluster {
+        Cluster::start_kv(name, kv, &[])
+    }
+
+    fn start_kv(name: &str, kv: bool, kv_args: &[&str]) -> Cluster {
         let dir = std::env::temp_dir().join(format!("ryntar-cluster-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("store")).expect("directory");
         // (all three are bound at once, so that they differ)
@@ -45,6 +51,7 @@ impl Cluster {
             ports,
             dir,
             kv,
+            kv_args: kv_args.iter().map(|a| a.to_string()).collect(),
         };
         c.nodes = (0..3).map(|i| c.spawn(i)).collect();
         let end = Instant::now() + Duration::from_secs(60);
@@ -78,6 +85,7 @@ impl Cluster {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ryntar-server"));
         if let Some(p) = kv.get(i) {
             cmd.args(["--kv-addr", &format!("127.0.0.1:{p}"), "--kv-appendfsync", "always"]);
+            cmd.args(&self.kv_args);
         }
         cmd.args(["--http-addr", &format!("127.0.0.1:{}", ports[i])])
             .args(["--advertise", &format!("127.0.0.1:{}", ports[i])])
@@ -789,4 +797,65 @@ fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
     let r = wait_primary(&c, &[0, 1, 2], "after a restart of all");
     check_writes("after a restart of all", c.kv[r], &results);
     assert_eq!(redis(c.kv[r], &["GET", "after"]).unwrap(), "y");
+}
+
+/// The reply of `port` to `args`, following `MOVED` once.
+fn redis_routed(port: u16, args: &[&str]) -> Result<String, String> {
+    let r = redis(port, args)?;
+    match r.strip_prefix("-MOVED ") {
+        Some(m) => {
+            let p = m
+                .rsplit(':')
+                .next()
+                .and_then(|p| p.trim().parse::<u16>().ok())
+                .ok_or("a bad MOVED")?;
+            redis(p, args)
+        }
+        None => Ok(r),
+    }
+}
+
+#[test]
+fn kv_shards_split_the_slots_and_route_clients() {
+    let c = Cluster::start_kv("kvshards", true, &["--kv-shards", "2"]);
+    // (both shards get a primary, and every node says so)
+    let t0 = Instant::now();
+    loop {
+        // (the first line of CLUSTER INFO; an error while the node is not in shards yet)
+        let ok = (0..3).all(|i| redis(c.kv[i], &["CLUSTER", "INFO"]).is_ok_and(|r| r == "cluster_state:ok"))
+            && (0..3).all(|i| {
+                let r = redis_routed(c.kv[i], &["SET", &format!("probe{i}"), "1"]);
+                r.as_deref() == Ok("+OK")
+            });
+        if ok {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(60), "the kv shards did not start");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // a key of the other shard is MOVED, and the node named takes it
+    let mut moved = 0;
+    for i in 0..60 {
+        let k = format!("key{i}");
+        let r = redis(c.kv[0], &["SET", &k, &i.to_string()]).unwrap();
+        if r.starts_with("-MOVED ") {
+            moved += 1;
+        }
+        assert_eq!(redis_routed(c.kv[0], &["SET", &k, &i.to_string()]).unwrap(), "+OK");
+    }
+    assert!(moved > 0 && moved < 60, "keys of both shards: {moved} of 60 moved");
+    for i in 0..60 {
+        for n in 0..3 {
+            let r = redis_routed(c.kv[n], &["GET", &format!("key{i}")]);
+            // (a replica answers MOVED to its primary as well, so the value comes from the primary)
+            assert_eq!(r.unwrap(), i.to_string(), "key{i} from node {n}");
+        }
+    }
+    // keys of two slots in one command
+    let r = redis(c.kv[0], &["MSET", "{a}1", "x", "{b}1", "y"]).unwrap();
+    assert!(r.starts_with("-CROSSSLOT") || r.starts_with("-MOVED"), "{r}");
+    assert_eq!(
+        redis_routed(c.kv[0], &["MSET", "{a}1", "x", "{a}2", "y"]).unwrap(),
+        "+OK"
+    );
 }

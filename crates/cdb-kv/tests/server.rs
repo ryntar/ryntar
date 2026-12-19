@@ -804,3 +804,105 @@ fn search_follows_writes_deletes_expiry_and_transactions() {
     assert_eq!(count(&mut c, "green"), V::I(23));
     s.stop();
 }
+
+#[test]
+fn shards_move_clients_and_a_proxy_routes_them() {
+    use cdb_kv::cluster::{Node, Shard, View};
+    let (sa, sb, p) = (start(None), start(None), start(None));
+    let node = |id: &str, s: &Server| Node {
+        id: id.into(),
+        host: "127.0.0.1".into(),
+        port: s.addr.port(),
+        offset: 0,
+    };
+    let view = |me: &str| View {
+        shards: vec![
+            Shard {
+                slots: vec![(0, 8191)],
+                primary: Some(node("a", &sa)),
+                replicas: vec![],
+            },
+            Shard {
+                slots: vec![(8192, 16383)],
+                primary: Some(node("b", &sb)),
+                replicas: vec![],
+            },
+        ],
+        me: me.into(),
+        epoch: 1,
+        extra: vec![node("p", &p)],
+    };
+    sa.kv.set_cluster(Some(view("a")));
+    sb.kv.set_cluster(Some(view("b")));
+    p.kv.proxy.store(true, std::sync::atomic::Ordering::Relaxed);
+    p.kv.set_cluster(Some(view("p")));
+    // ("foo" is in slot 12182: shard b)
+    let mut ca = Cli::new(sa.addr);
+    assert_eq!(ca.cmd(&["SET", "foo", "1"]), V::E(format!("MOVED 12182 127.0.0.1:{}", sb.addr.port())));
+    assert!(matches!(ca.cmd(&["MSET", "foo", "1", "bar", "2"]), V::E(e) if e.starts_with("CROSSSLOT")));
+    let mut cp = Cli::new(p.addr);
+    assert_eq!(cp.cmd(&["SET", "foo", "1"]), V::S("OK".into()));
+    assert_eq!(Cli::new(sb.addr).cmd(&["GET", "foo"]), b("1"));
+    // (one command with keys of both shards, split by the proxy)
+    assert_eq!(cp.cmd(&["MSET", "a1", "x", "b1", "y", "c1", "z"]), V::S("OK".into()));
+    assert_eq!(cp.cmd(&["MGET", "c1", "nokey", "a1", "b1"]), V::A(vec![b("z"), V::Nil, b("x"), b("y")]));
+    assert_eq!(cp.cmd(&["DBSIZE"]), V::I(4));
+    assert_eq!(cp.cmd(&["DEL", "a1", "b1", "c1", "nokey"]), V::I(3));
+    // a transaction on the slot of its keys
+    assert_eq!(cp.cmd(&["MULTI"]), V::S("OK".into()));
+    assert_eq!(cp.cmd(&["SET", "{u}x", "1"]), V::S("QUEUED".into()));
+    assert_eq!(cp.cmd(&["INCR", "{u}x"]), V::S("QUEUED".into()));
+    assert_eq!(cp.cmd(&["EXEC"]), V::A(vec![V::S("OK".into()), V::I(2)]));
+    // a blocked pop waits on the shard and is served by a push through the proxy
+    let addr = p.addr;
+    let t = std::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(cp.cmd(&["RPUSH", "q", "job"]), V::I(1));
+    assert_eq!(t.join().unwrap(), arr(&["q", "job"]));
+    // a message published on a shard reaches a subscriber of the proxy
+    let mut sub = Cli::new(p.addr);
+    sub.cmd(&["SUBSCRIBE", "news"]);
+    std::thread::sleep(Duration::from_millis(100));
+    Cli::new(sa.addr).cmd(&["PUBLISH", "news", "hi"]);
+    assert_eq!(sub.read(), arr(&["message", "news", "hi"]));
+    assert_eq!(cp.cmd(&["FLUSHALL"]), V::S("OK".into()));
+    assert_eq!(cp.cmd(&["DBSIZE"]), V::I(0));
+}
+
+#[test]
+fn every_node_answers_as_a_sentinel() {
+    use cdb_kv::sentinel::{Addr, View};
+    let s = start(None);
+    let ad = |id: &str, port: u16| Addr {
+        id: id.into(),
+        host: "127.0.0.1".into(),
+        port,
+    };
+    s.kv.set_sentinel(Some(View {
+        name: "ryntar".into(),
+        primary: Some(ad("a", 7001)),
+        replicas: vec![ad("b", 7002)],
+        sentinels: vec![ad("a", 7001), ad("b", 7002)],
+        me: "a".into(),
+        epoch: 1,
+    }));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(c.cmd(&["SENTINEL", "get-master-addr-by-name", "ryntar"]), arr(&["127.0.0.1", "7001"]));
+    assert_eq!(c.cmd(&["SENTINEL", "get-master-addr-by-name", "other"]), V::Nil);
+    assert!(matches!(c.cmd(&["SENTINEL", "replicas", "ryntar"]), V::A(r) if r.len() == 1));
+    let mut sub = Cli::new(s.addr);
+    sub.cmd(&["SUBSCRIBE", "+switch-master"]);
+    std::thread::sleep(Duration::from_millis(100));
+    s.kv.set_sentinel(Some(View {
+        name: "ryntar".into(),
+        primary: Some(ad("b", 7002)),
+        replicas: vec![ad("a", 7001)],
+        sentinels: vec![ad("a", 7001), ad("b", 7002)],
+        me: "a".into(),
+        epoch: 2,
+    }));
+    assert_eq!(
+        sub.read(),
+        arr(&["message", "+switch-master", "ryntar 127.0.0.1 7001 127.0.0.1 7002"])
+    );
+}

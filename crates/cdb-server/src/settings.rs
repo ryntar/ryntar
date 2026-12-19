@@ -131,6 +131,11 @@ pub struct KvConfig {
     /// A journal and snapshots in `<data dir>/kv` (default); false: memory only.
     pub persist: bool,
     pub maxclients: usize,
+    /// Shards of the keys in a cluster (`--kv-shards`): each data node holds the slots of one shard; 1
+    /// (default): every node holds all keys, one of them takes writes.
+    pub shards: usize,
+    /// The name of the primary for Sentinel clients (`--kv-sentinel-name`), with one shard.
+    pub sentinel_name: String,
 }
 
 impl Default for KvConfig {
@@ -142,6 +147,8 @@ impl Default for KvConfig {
             appendfsync: "everysec".into(),
             persist: true,
             maxclients: 10_000,
+            shards: 1,
+            sentinel_name: "ryntar".into(),
         }
     }
 }
@@ -439,6 +446,8 @@ impl Config {
                     appendfsync: get("kv-appendfsync", "RYNTAR_KV_APPENDFSYNC", &k.appendfsync),
                     persist: get("kv-persist", "RYNTAR_KV_PERSIST", "true") != "false",
                     maxclients: num("kv-maxclients", "RYNTAR_KV_MAXCLIENTS", k.maxclients as u64),
+                    shards: num("kv-shards", "RYNTAR_KV_SHARDS", 1).clamp(1, 1024),
+                    sentinel_name: get("kv-sentinel-name", "RYNTAR_KV_SENTINEL_NAME", &k.sentinel_name),
                 })
             },
         })
