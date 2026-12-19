@@ -54,6 +54,8 @@ enum Flow {
 }
 
 struct Session {
+    /// The name of the last command, shown by `CLIENT LIST`.
+    last_cmd: Arc<std::sync::Mutex<String>>,
     /// `CLIENT REPLY OFF`: replies are not sent (pushes are).
     reply_off: std::cell::Cell<bool>,
     /// Replies still to drop (`CLIENT REPLY SKIP`: its own and the next one).
@@ -79,17 +81,20 @@ impl Session {
         let w = sock.try_clone()?;
         let _ = w.set_write_timeout(Some(Duration::from_secs(10)));
         let conn = Arc::new(Conn::new(id, Some(w)));
+        let last_cmd: Arc<std::sync::Mutex<String>> = Default::default();
         kv.clients.lock().unwrap_or_else(|p| p.into_inner()).insert(
             id,
             ClientInfo {
                 addr,
                 created: crate::aof::now_secs(),
                 proto: 2,
+                last_cmd: last_cmd.clone(),
                 ..Default::default()
             },
         );
         let authed = kv.cfg.auth.is_none();
         Ok(Session {
+            last_cmd,
             reply_off: Default::default(),
             reply_skip: Default::default(),
             kv,
@@ -209,15 +214,8 @@ impl Session {
 
     fn handle(&mut self, argv: Vec<Bytes>, out: &mut Vec<u8>) -> Flow {
         let name = String::from_utf8_lossy(&argv[0]).to_ascii_lowercase();
-        if let Some(info) = self
-            .kv
-            .clients
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_mut(&self.id)
-        {
-            info.last_cmd = name.clone();
-        }
+        // (the client's own slot: the registry of all clients is not locked for every command)
+        name.clone_into(&mut self.last_cmd.lock().unwrap_or_else(|p| p.into_inner()));
         if !self.authed && !matches!(name.as_str(), "auth" | "hello" | "quit" | "reset") {
             self.reply(out, &Reply::err("NOAUTH Authentication required."));
             return Flow::Go;
@@ -291,7 +289,7 @@ impl Session {
                 let t0 = Instant::now();
                 return match self.block(spec, argv, t, &name) {
                     Some(r) => {
-                        count_command(&name, &r, false, t0.elapsed().as_micros() as u64);
+                        count_spec(spec, &r, t0.elapsed().as_micros() as u64);
                         self.reply(out, &r);
                         Flow::Go
                     }
@@ -301,7 +299,7 @@ impl Session {
         }
         let t0 = Instant::now();
         let o = self.kv.run(&argv, &self.opts(false));
-        count_command(&name, &o.reply, false, t0.elapsed().as_micros() as u64);
+        count_spec(spec, &o.reply, t0.elapsed().as_micros() as u64);
         self.seq = self.seq.max(o.seq);
         if spec.flags & cmd::WRITE != 0 {
             self.kv.blk.settle();
@@ -720,7 +718,7 @@ impl Session {
                 c.addr,
                 c.name,
                 crate::aof::now_secs().saturating_sub(c.created),
-                c.last_cmd,
+                c.last_cmd.lock().unwrap_or_else(|p| p.into_inner()),
                 c.proto,
                 c.lib_name,
                 c.lib_ver
@@ -911,20 +909,13 @@ fn parse_size(s: &str) -> Option<usize> {
 /// Error replies by their code (`INFO errorstats`).
 static ERRORS: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
 
-/// Per command: calls, microseconds, rejected calls, failed calls (`INFO commandstats`).
-static COMMANDS: std::sync::Mutex<BTreeMap<String, [u64; 4]>> = std::sync::Mutex::new(BTreeMap::new());
 
-fn count_command(name: &str, r: &Reply, rejected: bool, us: u64) {
-    let mut m = COMMANDS.lock().unwrap_or_else(|p| p.into_inner());
-    let e = m.entry(name.to_string()).or_default();
-    if rejected {
-        e[2] += 1;
-        return;
-    }
-    e[0] += 1;
-    e[1] += us;
+fn count_spec(spec: &cmd::Spec, r: &Reply, us: u64) {
+    let c = &spec.counts;
+    c.calls.fetch_add(1, Ordering::Relaxed);
+    c.usec.fetch_add(us, Ordering::Relaxed);
     if matches!(r, Reply::Err(_)) {
-        e[3] += 1;
+        c.failed.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -956,8 +947,17 @@ fn info(kv: &Kv, want: &[String]) -> String {
     // (copied first: a guard taken inside the vec! below would live to its end)
     let errors: Vec<(String, u64)> =
         ERRORS.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(k, n)| (k.clone(), *n)).collect();
-    let commands: Vec<(String, [u64; 4])> =
-        COMMANDS.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect();
+    let mut commands: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+    for s in cmd::all() {
+        let c = &s.counts;
+        let n = c.calls.load(Ordering::Relaxed);
+        if n > 0 {
+            let e = commands.entry(s.name.to_string()).or_default();
+            e[0] += n;
+            e[1] += c.usec.load(Ordering::Relaxed);
+            e[3] += c.failed.load(Ordering::Relaxed);
+        }
+    }
     let sections: Vec<(&str, Vec<(String, String)>)> = vec![
         (
             "Server",
@@ -1342,7 +1342,11 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                 }
                 "resetstat" => {
                     ERRORS.lock().unwrap_or_else(|p| p.into_inner()).clear();
-                    COMMANDS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+                    for s in cmd::all() {
+                        s.counts.calls.store(0, Ordering::Relaxed);
+                        s.counts.usec.store(0, Ordering::Relaxed);
+                        s.counts.failed.store(0, Ordering::Relaxed);
+                    }
                     for c in [
                         &kv.stats.commands,
                         &kv.stats.expired,

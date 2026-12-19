@@ -1,4 +1,5 @@
-//! The kv module alone, for comparisons with Redis: `kv-server [ADDR] [DIR] [always|everysec|no]`.
+//! The kv module alone, for comparisons with Redis: `kv-server [ADDR] [DIR] [always|everysec|no]`
+//! (`KV_MAXCLIENTS` sets the most connections, 10000 by default).
 fn main() {
     let mut args = std::env::args().skip(1);
     let addr = args.next().unwrap_or_else(|| "127.0.0.1:6379".into());
@@ -7,12 +8,15 @@ fn main() {
         .next()
         .and_then(|f| cdb_kv::aof::Fsync::parse(&f))
         .unwrap_or(cdb_kv::aof::Fsync::EverySec);
-    let cfg = cdb_kv::Config {
+    let mut cfg = cdb_kv::Config {
         addr,
         dir,
         fsync,
         ..Default::default()
     };
+    if let Some(n) = std::env::var("KV_MAXCLIENTS").ok().and_then(|v| v.parse().ok()) {
+        cfg.maxclients = n;
+    }
     let s = cdb_kv::Server::start(cfg).expect("start");
     eprintln!("kv listening on {}", s.addr);
     loop {

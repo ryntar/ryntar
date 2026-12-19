@@ -33,7 +33,16 @@ pub const INTERNAL: u32 = 64;
 /// (the destination of the STORE forms).
 pub const NUMKEYS: u32 = 128;
 
+/// Calls, microseconds and failed calls of a command (`INFO commandstats`), counted without a shared lock.
+#[derive(Default)]
+pub struct Counts {
+    pub calls: std::sync::atomic::AtomicU64,
+    pub usec: std::sync::atomic::AtomicU64,
+    pub failed: std::sync::atomic::AtomicU64,
+}
+
 pub struct Spec {
+    pub counts: Counts,
     pub name: &'static str,
     /// Arguments with the name: exact when positive, at least `-arity` when negative.
     pub arity: i32,
@@ -86,6 +95,7 @@ impl Spec {
 macro_rules! spec {
     ($n:expr, $a:expr, $f:expr, $first:expr, $last:expr, $step:expr, $h:path) => {
         Spec {
+            counts: Counts::default(),
             name: $n,
             arity: $a,
             flags: $f,

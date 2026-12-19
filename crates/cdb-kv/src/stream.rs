@@ -150,6 +150,66 @@ impl Group {
     }
 }
 
+/// The fields and values of an entry, packed in one allocation: each as a varint length and its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fields(Box<[u8]>);
+
+impl Fields {
+    /// From the field and value arguments of `XADD` (pairs).
+    pub fn of(args: &[Bytes]) -> Fields {
+        let mut b = Vec::with_capacity(args.iter().map(|a| a.len() + 2).sum());
+        for a in args {
+            let mut n = a.len();
+            loop {
+                let byte = (n & 0x7f) as u8;
+                n >>= 7;
+                if n == 0 {
+                    b.push(byte);
+                    break;
+                }
+                b.push(byte | 0x80);
+            }
+            b.extend_from_slice(a);
+        }
+        Fields(b.into_boxed_slice())
+    }
+
+    /// Fields and values, one after the other.
+    pub fn items(&self) -> impl Iterator<Item = &[u8]> {
+        let b = &self.0;
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            if at >= b.len() {
+                return None;
+            }
+            let (mut n, mut shift) = (0usize, 0);
+            loop {
+                let byte = b[at];
+                at += 1;
+                n |= ((byte & 0x7f) as usize) << shift;
+                shift += 7;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+            }
+            let s = &b[at..at + n];
+            at += n;
+            Some(s)
+        })
+    }
+
+    /// (field, value) pairs.
+    pub fn pairs(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let mut it = self.items();
+        std::iter::from_fn(move || Some((it.next()?, it.next()?)))
+    }
+
+    /// Bytes of the packed form.
+    pub fn size(&self) -> usize {
+        self.0.len()
+    }
+}
+
 /// `stream-node-max-entries` and `stream-node-max-bytes`: when a node of the radix tree of Redis is full.
 pub static NODE_MAX_ENTRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(100);
 pub static NODE_MAX_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4096);
@@ -166,7 +226,7 @@ pub struct Node {
 
 #[derive(Clone, Debug, Default)]
 pub struct Stream {
-    pub entries: BTreeMap<Sid, Vec<(Bytes, Bytes)>>,
+    pub entries: BTreeMap<Sid, Fields>,
     /// The nodes in id order (an approximate trim removes whole nodes).
     pub nodes: std::collections::VecDeque<Node>,
     pub last: Sid,
@@ -191,7 +251,8 @@ impl Stream {
             .entries
             .values()
             .take(8)
-            .map(|f| f.iter().map(|(a, b)| a.len() + b.len() + 16).sum::<usize>() + 48)
+            // (the packed fields with the allocator's rounding, and the entry's place in the tree)
+            .map(|f| f.size().next_multiple_of(16) + 40)
             .collect();
         let avg = if sample.is_empty() {
             0
@@ -228,11 +289,12 @@ impl Stream {
         }
     }
 
-    pub fn add(&mut self, id: Sid, fields: Vec<(Bytes, Bytes)>) {
+    pub fn add(&mut self, id: Sid, fields: Fields) {
         use std::sync::atomic::Ordering::Relaxed;
-        let data: usize = fields.iter().map(|(f, v)| f.len() + v.len()).sum();
+        let data: usize = fields.items().map(|x| x.len()).sum();
+        let n = fields.items().count() / 2;
         // (a listpack entry: the fields with a byte or two of header each, the id deltas and the flags)
-        let size = data + fields.len() * 4 + 8;
+        let size = data + n * 4 + 8;
         let max_bytes = match NODE_MAX_BYTES.load(Relaxed) {
             0 => 1 << 30,
             b => b,
@@ -244,7 +306,7 @@ impl Stream {
         };
         if new_node {
             // (the master entry: the field names of the first entry)
-            let master: usize = fields.iter().map(|(f, _)| f.len() + 2).sum::<usize>() + 16;
+            let master: usize = fields.pairs().map(|(f, _)| f.len() + 2).sum::<usize>() + 16;
             self.nodes.push_back(Node { last: id, live: 0, total: 0, bytes: 7 + master });
         }
         if let Some(n) = self.nodes.back_mut() {

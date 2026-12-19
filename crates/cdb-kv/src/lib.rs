@@ -26,7 +26,7 @@ use crate::pubsub::PubSub;
 use crate::resp::Reply;
 use crate::types::Bytes;
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -146,7 +146,7 @@ pub struct ClientInfo {
     pub addr: String,
     pub name: String,
     pub created: u64,
-    pub last_cmd: String,
+    pub last_cmd: Arc<Mutex<String>>,
     pub lib_name: String,
     pub lib_ver: String,
     pub proto: u8,
@@ -779,6 +779,70 @@ impl Kv {
     }
 
     /// Writes a snapshot now; the journal starts over after it.
+    /// The records of the declared indices and of the metadata (they come first in a snapshot).
+    fn meta_records(&self) -> Vec<Vec<Bytes>> {
+        let mut meta: Vec<Vec<Bytes>> = self
+            .indices()
+            .into_iter()
+            .map(|(n, p)| vec![b"RYNTAR.INDEX".to_vec(), n.into_bytes(), p])
+            .collect();
+        meta.extend(
+            self.meta()
+                .into_iter()
+                .map(|(k, v)| vec![b"RYNTAR.META".to_vec(), k.into_bytes(), v.into_bytes()]),
+        );
+        meta
+    }
+
+    /// The whole store at this moment, to be written out afterwards (the snapshots of ryntar take it): only
+    /// the capture holds the locks, the values are shared, not copied.
+    pub fn dump(&self) -> Dump {
+        let mut entries = Vec::new();
+        {
+            let mut lk = self.db.lock_all();
+            for g in lk.shards() {
+                entries.extend(g.snapshot());
+            }
+        }
+        Dump {
+            entries,
+            meta: self.meta_records(),
+        }
+    }
+
+    /// Replaces the whole store with the records of a dump (`restore` of a snapshot with its global state):
+    /// keys, declared indices and metadata. The new contents are journaled like any write. Returns the keys.
+    pub fn restore(self: &Arc<Self>, path: &std::path::Path) -> io::Result<usize> {
+        let recs = aof::records(path)?;
+        let _ = self.call(vec![b"FLUSHALL".to_vec()]);
+        for (n, _) in self.indices() {
+            self.drop_index(&n);
+        }
+        for (k, _) in self.meta() {
+            self.del_meta(&k);
+        }
+        for r in recs {
+            match r.first().map(|c| c.as_slice()) {
+                Some(b"RYNTAR.SNAPSHOT") | None => {}
+                Some(b"RYNTAR.INDEX") if r.len() == 3 => {
+                    let _ = self.declare_index(&String::from_utf8_lossy(&r[1]), &r[2]);
+                }
+                Some(b"RYNTAR.META") if r.len() == 3 => {
+                    self.set_meta(&String::from_utf8_lossy(&r[1]), &String::from_utf8_lossy(&r[2]));
+                }
+                Some(_) => {
+                    // (internal records of streams, RYNTAR.XPEL and the like, run as when a journal is read)
+                    let out = self.run(&r, &Opts::default());
+                    if let Reply::Err(e) = &out.reply {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("kv restore: {e}")));
+                    }
+                    self.wait_durable(out.seq);
+                }
+            }
+        }
+        Ok(self.db.len())
+    }
+
     pub fn rewrite(self: &Arc<Self>, wait: bool) -> Result<(), String> {
         let Some(aof) = self.aof.clone() else {
             return Err("ERR the journal is off (no data directory)".into());
@@ -801,16 +865,7 @@ impl Kv {
             }
             (gen, v)
         };
-        let mut meta: Vec<Vec<Bytes>> = self
-            .indices()
-            .into_iter()
-            .map(|(n, p)| vec![b"RYNTAR.INDEX".to_vec(), n.into_bytes(), p])
-            .collect();
-        meta.extend(
-            self.meta()
-                .into_iter()
-                .map(|(k, v)| vec![b"RYNTAR.META".to_vec(), k.into_bytes(), v.into_bytes()]),
-        );
+        let meta = self.meta_records();
         let me = self.clone();
         let job = move || {
             let r = aof.write_snapshot(gen, entries, meta);
@@ -850,6 +905,41 @@ impl Kv {
         let out = self.run(&argv, &Opts::default());
         self.wait_durable(out.seq);
         out.reply
+    }
+}
+
+/// A capture of the whole store ([`Kv::dump`]).
+pub struct Dump {
+    entries: Vec<db::Entry>,
+    meta: Vec<Vec<Bytes>>,
+}
+
+impl Dump {
+    pub fn keys(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Writes the dump as RESP records, those a snapshot of the journal holds; returns the bytes written.
+    /// Keys that expired since the capture are written with their expiry and go when they are read back.
+    pub fn write_to(&self, w: &mut dyn Write) -> io::Result<u64> {
+        let mut n = 0u64;
+        let mut buf = Vec::new();
+        for r in &self.meta {
+            resp::encode_cmd(&mut buf, r);
+        }
+        for e in &self.entries {
+            for r in aof::records_of(e) {
+                resp::encode_cmd(&mut buf, &r);
+            }
+            if buf.len() >= 1 << 16 {
+                w.write_all(&buf)?;
+                n += buf.len() as u64;
+                buf.clear();
+            }
+        }
+        w.write_all(&buf)?;
+        n += buf.len() as u64;
+        Ok(n)
     }
 }
 

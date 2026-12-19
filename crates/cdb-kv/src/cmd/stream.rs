@@ -9,14 +9,10 @@ fn bad_id() -> Reply {
     Reply::err("ERR Invalid stream ID specified as stream command argument")
 }
 
-fn entry(id: Sid, f: Option<&Vec<(Bytes, Bytes)>>) -> Reply {
+fn entry(id: Sid, f: Option<&crate::stream::Fields>) -> Reply {
     match f {
         Some(f) => {
-            let mut v = Vec::with_capacity(f.len() * 2);
-            for (a, b) in f {
-                v.push(Reply::Bulk(a.clone()));
-                v.push(Reply::Bulk(b.clone()));
-            }
+            let v: Vec<Reply> = f.items().map(|x| Reply::Bulk(x.to_vec())).collect();
             Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Array(v)])
         }
         None => Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Nil]),
@@ -103,7 +99,7 @@ pub fn xadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return wrong_args("xadd");
     }
     let idarg = &a[i];
-    let fields: Vec<(Bytes, Bytes)> = a[i + 1..].chunks(2).map(|p| (p[0].clone(), p[1].clone())).collect();
+    let fields = crate::stream::Fields::of(&a[i + 1..]);
     // the id: `*`, `ms-*` or `ms-seq`
     enum Want {
         Auto,
@@ -151,15 +147,12 @@ pub fn xadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Some(id) = id else {
         return Reply::err("ERR The ID specified in XADD is equal or smaller than the target stream top item");
     };
-    st.add(id, fields.clone());
-    if let Some(t) = &trim {
-        st.trim(t.maxlen, t.minid, t.approx, t.limit);
-    }
     // the journal gets the id that was made, and a trim by the result
     let mut rec = vec![b"XADD".to_vec(), a[1].clone(), id.fmt()];
-    for (f, v) in fields {
-        rec.push(f);
-        rec.push(v);
+    rec.extend(a[i + 1..].iter().cloned());
+    st.add(id, fields);
+    if let Some(t) = &trim {
+        st.trim(t.maxlen, t.minid, t.approx, t.limit);
     }
     let cut = trim_record(&a[1], st);
     c.journal(rec);
