@@ -142,7 +142,7 @@ pub(super) fn again(subs: &[AggDef], b: &mut Bucket) {
         match s {
             St::Terms { buckets, .. } => buckets.values_mut().for_each(each),
             St::Hist(h, _) => h.values_mut().for_each(each),
-            St::Comp(m) | St::MTerms(m, ..) => m.values_mut().for_each(each),
+            St::Comp(m, _) | St::MTerms(m, ..) => m.values_mut().for_each(each),
             St::One(b) | St::Rev(b, _) => each(b),
             St::Many(bs) => bs.iter_mut().for_each(each),
             St::X(x) => match &mut **x {

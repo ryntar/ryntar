@@ -1032,3 +1032,47 @@ fn date_stats_print_null_for_a_sum_past_the_range_of_a_long() {
     );
     assert_eq!(r["s"]["count"], json!(0));
 }
+
+#[test]
+fn composite_over_more_keys_than_a_shard_holds_keeps_its_page() {
+    // more distinct keys than a shard state is cut at (65536): the shard keeps only what can be on the page,
+    // as Elasticsearch's queue does, and the page is the same as without a cut
+    let n: i64 = 70_000;
+    let value = |i: i64| (i * 7_919) % 69_000;
+    let docs: Vec<J> = (0..n).map(|i| json!({"n": value(i), "v": 1})).collect();
+    let s = index("cmany", 1, json!({"n": {"type": "long"}, "v": {"type": "long"}}), &docs);
+    let mut counts: std::collections::BTreeMap<i64, u64> = Default::default();
+    for i in 0..n {
+        *counts.entry(value(i)).or_default() += 1;
+    }
+    for (order, after) in [("asc", None), ("desc", None), ("asc", Some(500))] {
+        let mut comp = json!({"size": 10, "sources": [{"n": {"terms": {"field": "n", "order": order}}}]});
+        if let Some(a) = after {
+            comp["after"] = json!({"n": a});
+        }
+        let r = ok(
+            &s,
+            "cmany",
+            json!({"size": 0, "aggs": {"c": {"composite": comp, "aggs": {"s": {"sum": {"field": "v"}}}}}}),
+        );
+        let got: Vec<(i64, u64, f64)> = r["c"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["key"]["n"].as_i64().unwrap(),
+                    b["doc_count"].as_u64().unwrap(),
+                    b["s"]["value"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        let keys: Vec<(&i64, &u64)> = match (order, after) {
+            ("desc", _) => counts.iter().rev().take(10).collect(),
+            (_, Some(a)) => counts.range(a + 1..).take(10).collect(),
+            _ => counts.iter().take(10).collect(),
+        };
+        let want: Vec<(i64, u64, f64)> = keys.into_iter().map(|(k, c)| (*k, *c, *c as f64)).collect();
+        assert_eq!(got, want, "{order} {after:?}");
+    }
+}

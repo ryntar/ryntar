@@ -81,7 +81,7 @@ fn zero_deltas(defs: &[AggDef], states: &mut [St]) {
             St::One(b) | St::Rev(b, _) => zero_deltas(&d.subs, &mut b.subs),
             St::Many(bs) => bs.iter_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
             St::Hist(h, _) => h.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
-            St::Comp(map) | St::MTerms(map, ..) => map.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
+            St::Comp(map, _) | St::MTerms(map, ..) => map.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
             St::X(x) => match &mut **x {
                 XSt::Buckets(map) => map.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
                 XSt::Sampler { bucket, .. } => zero_deltas(&d.subs, &mut bucket.subs),
@@ -1696,7 +1696,7 @@ pub(super) fn replay_all<'d>(
                     replay_all(&d.subs, &mut b.subs, ctx, w)?;
                 }
             }
-            St::Comp(map) | St::MTerms(map, ..) => {
+            St::Comp(map, _) | St::MTerms(map, ..) => {
                 w.many = true;
                 for b in map.values_mut() {
                     replay_all(&d.subs, &mut b.subs, ctx, w)?;

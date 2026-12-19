@@ -435,7 +435,7 @@ fn scale_state(d: &AggDef, s: &mut St, p: f64) {
             h.values_mut().for_each(subs);
             parts.iter_mut().flat_map(|p| p.iter_mut()).for_each(|(_, b)| subs(b));
         }
-        (_, St::Comp(map)) | (_, St::MTerms(map, ..)) => map.values_mut().for_each(subs),
+        (_, St::Comp(map, _)) | (_, St::MTerms(map, ..)) => map.values_mut().for_each(subs),
         (Kind::X(x), St::X(st)) => match (&**x, &mut **st) {
             // `rate`: its sum (`scaleUp(double)`)
             (ext::XDef::Stats(_), ext::XSt::Stats(xstats::SSt::Rate { sum })) => {

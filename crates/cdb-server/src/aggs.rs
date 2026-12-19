@@ -3103,12 +3103,60 @@ pub type BMap = indexmap::IndexMap<TKey, Bucket, rustc_hash::FxBuildHasher>;
 /// Composite buckets by key (one optional value per source).
 pub type CompMap = HashMap<Vec<Option<TKey>>, Bucket, rustc_hash::FxBuildHasher>;
 
+/// A `composite` shard state that grew past [`comp_prune_at`] keeps only the buckets that can be on the page,
+/// as Elasticsearch's queue of `size` keys does: those after `after`, the first `size`. `key` is the last of
+/// them (`None`: fewer than `size` were left); a key past it, or not after `after`, can never be on the page
+/// and is not collected.
+#[derive(Clone, Debug, Default)]
+pub struct CompCut {
+    pub key: Option<Vec<Option<TKey>>>,
+}
+
+/// The number of buckets at which a `composite` shard state is cut to its page.
+fn comp_prune_at(size: usize) -> usize {
+    size.saturating_mul(4)
+        .clamp(1 << 16, limits::MAX_SHARD_HISTOGRAM_BUCKETS)
+}
+
+/// Whether a key not yet in a cut `composite` state can be on the page.
+fn comp_admits(
+    sources: &[CompSource],
+    cut: &Option<Box<CompCut>>,
+    after: Option<&Map<String, J>>,
+    key: &[Option<TKey>],
+) -> bool {
+    let Some(c) = cut else { return true };
+    if c.key.as_deref().is_some_and(|m| cmp_comp(sources, key, m).is_gt()) {
+        return false;
+    }
+    after.is_none_or(|a| comp_is_after(sources, key, a))
+}
+
+/// Cuts a `composite` state to the buckets that can be on its page (see [`CompCut`]).
+fn comp_prune(
+    sources: &[CompSource],
+    map: &mut CompMap,
+    cut: &mut Option<Box<CompCut>>,
+    after: Option<&Map<String, J>>,
+    size: usize,
+) {
+    let page = comp_page(sources, std::mem::take(map), after, size);
+    let key = if page.len() == size {
+        page.last().map(|(k, _)| k.clone())
+    } else {
+        None
+    };
+    *cut = Some(Box::new(CompCut { key }));
+    *map = page.into_iter().collect();
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum St {
     Met(Met),
     Ext(crate::aggmath::ExtMet),
     Pct(crate::aggmath::Digest),
-    Comp(CompMap),
+    /// the buckets of a `composite` (or `ip_prefix`), and where a shard cut them while collecting
+    Comp(CompMap, #[serde(skip)] Option<Box<CompCut>>),
     /// `multi_terms`: the buckets; once a shard has cut them, the documents of the buckets it left out and
     /// its bound on the error of a count (`u64::MAX` — unknown)
     MTerms(CompMap, u64, u64),
@@ -3260,7 +3308,7 @@ fn new_state(d: &AggDef) -> St {
         ),
         Kind::Histogram { .. } => St::Hist(BTreeMap::new(), Vec::new()),
         Kind::TopHits { .. } => St::Top(Vec::new(), 0),
-        Kind::Composite { .. } | Kind::IpPrefix { .. } => St::Comp(CompMap::default()),
+        Kind::Composite { .. } | Kind::IpPrefix { .. } => St::Comp(CompMap::default(), None),
         Kind::MultiTerms { .. } => St::MTerms(CompMap::default(), 0, 0),
         Kind::Nums { op, .. } => St::Nums(op.start()),
         Kind::BucketScript { .. } | Kind::BucketSort { .. } | Kind::Pipe(_) => St::None,
@@ -4408,7 +4456,8 @@ fn collect_rare(
             }
         }
         (Kind::MultiTerms { sources, .. }, St::MTerms(map, ..)) => {
-            collect_combos(d, sources, p, map, row, score, ctx, st)?;
+            // (a multi_terms orders by count: it cannot be cut while collecting, and refuses too many buckets)
+            collect_combos(d, sources, (usize::MAX, None), p, (map, &mut None), row, score, ctx, st)?;
         }
         (Kind::IpRange { ranges, missing, .. }, St::Many(bs)) => {
             // a document is counted once in every range one of its addresses falls into
@@ -4438,7 +4487,7 @@ fn collect_rare(
                 missing,
                 ..
             },
-            St::Comp(map),
+            St::Comp(map, _),
         ) => {
             // the networks of the document's addresses, in the order of the addresses; a network repeated by
             // the next address counts once
@@ -4479,8 +4528,10 @@ fn collect_rare(
 fn collect_combos(
     d: &AggDef,
     sources: &[CompSource],
+    // (`usize::MAX`: not a page, never cut)
+    (size, after): (usize, Option<&Map<String, J>>),
     p: &mut Prep,
-    map: &mut CompMap,
+    (map, cut): (&mut CompMap, &mut Option<Box<CompCut>>),
     row: u32,
     score: f32,
     ctx: &ShardCtx<'_>,
@@ -4504,8 +4555,25 @@ fn collect_combos(
     let mut at = vec![0usize; keys.len()];
     loop {
         let key: Vec<Option<TKey>> = at.iter().zip(&keys).map(|(i, k)| k[*i].clone()).collect();
-        if map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
+        if size == usize::MAX && map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
             return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+        }
+        if size != usize::MAX && !map.contains_key(&key) {
+            if !comp_admits(sources, cut, after, &key) {
+                if !advance(&mut at, &keys) {
+                    return Ok(());
+                }
+                continue;
+            }
+            if map.len() >= comp_prune_at(size) {
+                comp_prune(sources, map, cut, after, size);
+                if !comp_admits(sources, cut, after, &key) {
+                    if !advance(&mut at, &keys) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            }
         }
         let b = map.entry(key).or_insert_with(|| Bucket {
             count: 0,
@@ -4515,18 +4583,25 @@ fn collect_combos(
         for (i, sd) in d.subs.iter().enumerate() {
             collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
         }
-        let mut pos = keys.len();
-        loop {
-            if pos == 0 {
-                return Ok(());
-            }
-            pos -= 1;
-            at[pos] += 1;
-            if at[pos] < keys[pos].len() {
-                break;
-            }
-            at[pos] = 0;
+        if !advance(&mut at, &keys) {
+            return Ok(());
         }
+    }
+}
+
+/// The next combination of `collect_combos`, the last source varying fastest; `false` after the last one.
+fn advance(at: &mut [usize], keys: &[Vec<Option<TKey>>]) -> bool {
+    let mut pos = keys.len();
+    loop {
+        if pos == 0 {
+            return false;
+        }
+        pos -= 1;
+        at[pos] += 1;
+        if at[pos] < keys[pos].len() {
+            return true;
+        }
+        at[pos] = 0;
     }
 }
 
@@ -4544,7 +4619,9 @@ fn collect_special(
 ) -> EsResult<()> {
     let r = row as usize;
     match (&d.kind, s) {
-        (Kind::Composite { sources, .. }, St::Comp(map)) => collect_combos(d, sources, p, map, row, score, ctx, st)?,
+        (Kind::Composite { sources, size, after }, St::Comp(map, cut)) => {
+            collect_combos(d, sources, (*size, after.as_ref()), p, (map, cut), row, score, ctx, st)?
+        }
         (Kind::Cardinality { missing, .. }, St::Card(Card { keys: set, .. })) => {
             let Some(first) = key_of(p, r) else {
                 // the value of a document without one: of the type the column holds
@@ -5267,7 +5344,7 @@ fn collect_primary(
                 m.count += 1;
             }
         }
-        (Kind::Composite { sources, .. }, St::Comp(map)) => {
+        (Kind::Composite { sources, size, after }, St::Comp(map, cut)) => {
             let mut key: Vec<Option<TKey>> = Vec::with_capacity(sources.len());
             for (s, dv) in sources.iter().zip(&p.comp) {
                 match s.key(dv, r) {
@@ -5277,8 +5354,16 @@ fn collect_primary(
                     None => return Ok(()),
                 }
             }
-            if map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
-                return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+            if !map.contains_key(&key) {
+                if !comp_admits(sources, cut, after.as_ref(), &key) {
+                    return Ok(());
+                }
+                if map.len() >= comp_prune_at(*size) {
+                    comp_prune(sources, map, cut, after.as_ref(), *size);
+                    if !comp_admits(sources, cut, after.as_ref(), &key) {
+                        return Ok(());
+                    }
+                }
             }
             let b = map.entry(key).or_insert_with(|| Bucket {
                 count: 0,
@@ -5957,7 +6042,7 @@ impl ShardAggs {
                         *error = shard_error(order, list.len(), keep, single, 0);
                         *map = list.into_iter().collect();
                     }
-                    (Kind::Composite { sources, size, after }, St::Comp(map)) => {
+                    (Kind::Composite { sources, size, after }, St::Comp(map, _)) => {
                         // a shard sends only what can be on the page: its first `size` buckets after `after`
                         let mut page = comp_page(sources, std::mem::take(map), after.as_ref(), *size);
                         for (_, b) in page.iter_mut() {
@@ -5965,7 +6050,7 @@ impl ShardAggs {
                         }
                         *map = page.into_iter().collect();
                     }
-                    (Kind::IpPrefix { .. }, St::Comp(map)) => {
+                    (Kind::IpPrefix { .. }, St::Comp(map, _)) => {
                         for b in map.values_mut() {
                             walk(&d.subs, &mut b.subs, single);
                         }
@@ -6248,7 +6333,23 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
             a.max = a.max.max(b.max);
         }
         (St::Card(a), St::Card(b)) => a.merge(b),
-        (St::Comp(a), St::Comp(b)) => {
+        (St::Comp(a, cut_a), St::Comp(b, cut_b)) => {
+            // states cut while collecting (segments of one shard): a key past either cut is incomplete
+            let b = match (&d.kind, cut_a.is_some() || cut_b.is_some()) {
+                (Kind::Composite { sources, .. }, true) => {
+                    let last = |c: &Option<Box<CompCut>>| c.as_ref().and_then(|c| c.key.clone());
+                    let key = match (last(cut_a), last(&cut_b)) {
+                        (Some(x), Some(y)) => Some(if cmp_comp(sources, &x, &y).is_le() { x } else { y }),
+                        (x, y) => x.or(y),
+                    };
+                    let keep = |k: &[Option<TKey>]| key.as_deref().is_none_or(|m| cmp_comp(sources, k, m).is_le());
+                    a.retain(|k, _| keep(k));
+                    let b: CompMap = b.into_iter().filter(|(k, _)| keep(k)).collect();
+                    *cut_a = Some(Box::new(CompCut { key }));
+                    b
+                }
+                _ => b,
+            };
             for (k, bucket) in b {
                 match a.get_mut(&k) {
                     Some(mine) => merge_bucket(&d.subs, mine, bucket, true),
@@ -6690,7 +6791,7 @@ fn finalize(d: &AggDef, s: &mut St) {
         St::Hist(h, _) => h.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
         St::One(b) | St::Rev(b, _) => finalize_subs(&d.subs, &mut b.subs),
         St::Many(bs) => bs.iter_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
-        St::Comp(map) | St::MTerms(map, ..) => map.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
+        St::Comp(map, _) | St::MTerms(map, ..) => map.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
         St::X(x) => ext::finalize(d, x),
         _ => {}
     }
@@ -6941,7 +7042,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             keep_card(&mut j, c, *precision, *ip);
             j
         }
-        (Kind::Composite { sources, size, after }, St::Comp(map)) => {
+        (Kind::Composite { sources, size, after }, St::Comp(map, _)) => {
             let page = comp_page(sources, map, after.as_ref(), *size);
             cx.budget.add(page.len())?;
             let key_json = |k: &[Option<TKey>]| -> J {
@@ -7370,7 +7471,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 min_doc_count,
                 ..
             },
-            St::Comp(map),
+            St::Comp(map, _),
         ) => {
             // networks in address order: their keys are fixed-width hex
             let mut list: Vec<(Arc<str>, Bucket)> = map
