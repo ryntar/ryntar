@@ -1435,30 +1435,37 @@ impl R<'_> {
         if kids.len() <= 1 {
             return 1.0;
         }
-        let with: Vec<Vec<u32>> = kids
-            .iter()
-            .filter(|k| k.has_offsets())
-            .map(|k| {
-                let mut v = Vec::new();
-                k.offsets(&mut v);
-                v.sort_unstable();
-                v
-            })
-            .collect();
-        let mut dist: i64 = 0;
-        for w in with.windows(2) {
-            let (a, b) = (&w[0], &w[1]);
-            let (mut i, mut j) = (0, 0);
-            let mut cd = (b[0] as i64 - a[0] as i64).abs();
-            while cd > 1 && i < a.len() && j < b.len() {
-                cd = cd.min((b[j] as i64 - a[i] as i64).abs());
-                if b[j] > a[i] {
-                    i += 1;
-                } else {
-                    j += 1;
+        // (a term's positions are in rising order already: they are taken as they are; no list is made)
+        fn offs<'b>(k: &'b R<'_>) -> std::borrow::Cow<'b, [u32]> {
+            match k {
+                R::Term { pos, .. } => std::borrow::Cow::Borrowed(*pos),
+                _ => {
+                    let mut v = Vec::new();
+                    k.offsets(&mut v);
+                    v.sort_unstable();
+                    std::borrow::Cow::Owned(v)
                 }
             }
-            dist += cd * cd;
+        }
+        let mut dist: i64 = 0;
+        let mut prev: Option<std::borrow::Cow<'_, [u32]>> = None;
+        for k in kids.iter().filter(|k| k.has_offsets()) {
+            let cur = offs(k);
+            if let Some(a) = &prev {
+                let b = &cur;
+                let (mut i, mut j) = (0, 0);
+                let mut cd = (b[0] as i64 - a[0] as i64).abs();
+                while cd > 1 && i < a.len() && j < b.len() {
+                    cd = cd.min((b[j] as i64 - a[i] as i64).abs());
+                    if b[j] > a[i] {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                dist += cd * cd;
+            }
+            prev = Some(cur);
         }
         // (an int in RediSearch: the root is truncated)
         if dist != 0 {
@@ -1549,8 +1556,14 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats) -> Option<R<'a>> {
     match n {
         Node::Token { t, mask, .. } => term(d, st, t, *mask),
         Node::Union(kids) => {
-            let m: Vec<R> = kids.iter().filter_map(|k| eval(k, d, st)).collect();
-            (!m.is_empty()).then_some(R::Agg { kids: m })
+            let mut m: Vec<R> = kids.iter().filter_map(|k| eval(k, d, st)).collect();
+            // (one term alone scores as an aggregate of it does; an aggregate kid would not: the slop of
+            // the union's parent would see its kids)
+            match m.len() {
+                0 => None,
+                1 if matches!(m[0], R::Term { .. }) => m.pop(),
+                _ => Some(R::Agg { kids: m }),
+            }
         }
         Node::Phrase { kids, exact } => {
             let mut m = Vec::new();
@@ -1688,17 +1701,44 @@ fn run_query(c: &mut Ctx, ix: &Index, q: &str, verbatim: bool, stop: bool) -> Re
     Ok(with_docs(c, ix, |ds, st| scored(&node, ds, st)))
 }
 
+/// The union of two rising lists of ids.
+fn merge(a: &[u64], b: &[u64]) -> Vec<u64> {
+    if a.is_empty() {
+        return b.to_vec();
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
 /// The ids of the documents that may match, in rising order, from the posting lists; None: any may.
 fn candidates(n: &Node, st: &Stats) -> Option<Vec<u64>> {
     match n {
         Node::Token { t, .. } => Some(st.post.get(t).cloned().unwrap_or_default()),
         Node::Union(kids) => {
-            let mut all = Vec::new();
+            let mut all: Vec<u64> = Vec::new();
             for k in kids {
-                all.extend(candidates(k, st)?);
+                all = merge(&all, &candidates(k, st)?);
             }
-            all.sort_unstable();
-            all.dedup();
             Some(all)
         }
         Node::Phrase { kids, .. } => {
@@ -1745,11 +1785,12 @@ fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats) -> Vec<(Arc<Doc
     let mut out = Vec::new();
     let some: Vec<&Arc<Doc>>;
     let docs: Box<dyn Iterator<Item = &Arc<Doc>>> = match candidates(node, st) {
-        Some(ids) => {
+        // (most of the documents: going through all of them is cheaper than looking each up)
+        Some(ids) if ids.len() < ds.len() / 4 => {
             some = ids.iter().filter_map(|id| ds.get(id)).collect();
             Box::new(some.into_iter())
         }
-        None => Box::new(ds.values()),
+        _ => Box::new(ds.values()),
     };
     for d in docs {
         if let Some(r) = eval(node, d, st) {
