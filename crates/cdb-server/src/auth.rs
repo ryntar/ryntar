@@ -236,6 +236,11 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// The cluster secret, when there is one.
+pub(crate) fn cluster_secret() -> Option<String> {
+    get().cluster_secret.clone()
+}
+
 /// Adds the cluster secret to an outgoing node-to-node request.
 pub fn sign(r: ureq::Request) -> ureq::Request {
     match &get().cluster_secret {

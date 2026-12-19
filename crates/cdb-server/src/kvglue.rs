@@ -354,9 +354,46 @@ fn offset_of(addr: &str, auth: Option<&(String, String)>) -> Option<u64> {
     None
 }
 
-/// The kv module of a cluster node: one node is the primary, chosen by the leader of the masters and kept in
-/// the cluster state; the others replicate from it. When the primary's node is gone, the leader chooses the
-/// node with the most records, the replica that acknowledged the most writes.
+/// The leader of the masters chooses the primary of the kv modules and keeps it in the cluster state: when
+/// there is none, or its node is gone, the node with the most records (the replica that acknowledged the
+/// most writes). Runs on every cluster node; only the leader acts.
+pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
+    let auth = auth::clients_enabled()
+        .then(|| auth::cluster_secret().map(|s| (CLUSTER_USER.to_string(), s)))
+        .flatten();
+    while !node.stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(500));
+        if !node.raft.as_ref().is_some_and(|r| r.is_leader()) {
+            continue;
+        }
+        let s = node.sm.get();
+        let primary = s
+            .meta
+            .get("kv")
+            .and_then(|m| m.get("primary"))
+            .and_then(|v| v["node"].as_str())
+            .map(String::from);
+        let ok = primary
+            .as_ref()
+            .and_then(|p| s.nodes.get(p))
+            .is_some_and(|n| n.alive && !n.kv.is_empty());
+        if ok {
+            continue;
+        }
+        let best = s
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.alive && !n.kv.is_empty())
+            .filter_map(|(name, n)| Some((offset_of(&n.kv, auth.as_ref())?, name.clone())))
+            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        if let Some((off, name)) = best {
+            cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), offset = off, previous = primary.as_deref().unwrap_or(""));
+            let _ = node.server.meta_put("kv", "primary", json!({"node": name}));
+        }
+    }
+}
+
+/// The kv module of a cluster node: the primary the cluster chose takes writes, the others replicate from it.
 fn cluster(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, port: u16, auth: Option<(String, String)>, stop: Arc<AtomicBool>) {
     let mut follow: Option<(String, Arc<AtomicBool>, JoinHandle<()>)> = None;
     let end = |f: &mut Option<(String, Arc<AtomicBool>, JoinHandle<()>)>| {
@@ -386,24 +423,6 @@ fn cluster(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, port: u16, auth: Option<(Strin
             .and_then(|m| m.get("primary"))
             .and_then(|v| v["node"].as_str())
             .map(String::from);
-        if node.raft.as_ref().is_some_and(|r| r.is_leader()) {
-            let ok = primary
-                .as_ref()
-                .and_then(|p| s.nodes.get(p))
-                .is_some_and(|n| n.alive && !n.kv.is_empty());
-            if !ok {
-                let best = s
-                    .nodes
-                    .iter()
-                    .filter(|(_, n)| n.alive && !n.kv.is_empty())
-                    .filter_map(|(name, n)| Some((offset_of(&n.kv, auth.as_ref())?, name.clone())))
-                    .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-                if let Some((off, name)) = best {
-                    cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), offset = off, previous = primary.as_deref().unwrap_or(""));
-                    let _ = node.server.meta_put("kv", "primary", json!({"node": name}));
-                }
-            }
-        }
         match primary {
             Some(p) if p == me => {
                 if kv.repl.replica.load(Ordering::Relaxed) {

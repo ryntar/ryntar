@@ -844,6 +844,7 @@ impl Node {
             ("leader", Node::leader_loop),
             ("refresher", Node::refresh_loop),
             ("merger", Node::merge_loop),
+            ("kv-elect", Node::kv_elect_loop),
         ] {
             let n = node.clone();
             std::thread::Builder::new()
@@ -1049,6 +1050,11 @@ impl Node {
     }
 
     // ------------------------------------------------------------ background loops
+
+    /// The leader chooses the primary of the kv modules (on whatever node the leader is).
+    fn kv_elect_loop(self: Arc<Self>) {
+        crate::kvglue::elect(self)
+    }
 
     fn join_loop(self: Arc<Self>) {
         while !self.stop.load(Ordering::Relaxed) {

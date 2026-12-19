@@ -34,6 +34,16 @@ data:
   # mandatory spreading of copies across Kubernetes nodes
   podAntiAffinity: required
 
+# The kv module (Redis protocol, docs/kv.md) on the data nodes: one primary chosen by the cluster, the
+# others replicas; clients reach a node by <release>-data-N.<release>-data:<port> and write to the primary.
+kv:
+  enabled: false
+  port: 6379
+  # always: a write is acknowledged once it is on disk on the primary and on a replica
+  appendfsync: always
+  # memory for keys, off the server's memory limit (default: a quarter of it)
+  maxmemory: ""
+
 coordinator:
   # dedicated coordinators without data (0 means the role runs on data nodes)
   replicas: 0
