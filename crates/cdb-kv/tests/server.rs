@@ -460,3 +460,72 @@ fn scan_returns_every_key_once_the_cursor_ends() {
     assert_eq!(seen.len(), 500);
     s.stop();
 }
+
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let t0 = Instant::now();
+    while !f() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_replica_follows_its_primary_and_takes_over() {
+    let (dp, dr) = (tmpdir("primary"), tmpdir("replica"));
+    let p = start(Some(dp.clone()));
+    let r = start(Some(dr.clone()));
+    let mut cp = Cli::new(p.addr);
+    let mut cr = Cli::new(r.addr);
+    cp.cmd(&["SET", "before", "1"]);
+    cp.cmd(&["XADD", "st", "1-1", "f", "v"]);
+    cp.cmd(&["XGROUP", "CREATE", "st", "g", "0"]);
+    // the replica takes the keys there are, then each write
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let follow = |stop: Arc<std::sync::atomic::AtomicBool>| {
+        let (kv, addr) = (r.kv.clone(), p.addr.to_string());
+        std::thread::spawn(move || kv.replicate(addr, None, stop))
+    };
+    let t = follow(stop.clone());
+    until("the full sync", || cr.cmd(&["GET", "before"]) == b("1"));
+    for i in 0..200 {
+        cp.cmd(&["INCR", "n"]);
+        cp.cmd(&["RPUSH", "l", &i.to_string()]);
+    }
+    cp.cmd(&["MULTI"]);
+    cp.cmd(&["HSET", "h", "a", "1"]);
+    cp.cmd(&["EXPIRE", "h", "1000"]);
+    cp.cmd(&["EXEC"]);
+    cp.cmd(&["XREADGROUP", "GROUP", "g", "c", "STREAMS", "st", ">"]);
+    assert_eq!(cp.cmd(&["WAIT", "1", "5000"]), V::I(1));
+    assert_eq!(cr.cmd(&["GET", "n"]), b("200"));
+    assert_eq!(cr.cmd(&["LLEN", "l"]), V::I(200));
+    assert!(matches!(cr.cmd(&["TTL", "h"]), V::I(t) if t > 990));
+    assert!(matches!(cr.cmd(&["XPENDING", "st", "g"]), V::A(v) if v[0] == V::I(1)));
+    assert_eq!(
+        cr.cmd(&["SET", "x", "1"]),
+        V::E("READONLY You can't write against a read only replica.".into())
+    );
+    // a short break: the replica continues from the backlog
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    t.join().unwrap();
+    cp.cmd(&["SET", "during", "2"]);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = follow(stop.clone());
+    until("the records of the break", || cr.cmd(&["GET", "during"]) == b("2"));
+    assert_eq!(cr.cmd(&["GET", "n"]), b("200"));
+    // the primary goes, the replica becomes the primary and takes writes
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    t.join().unwrap();
+    p.stop();
+    r.kv.repl.promote();
+    assert_eq!(cr.cmd(&["INCR", "n"]), V::I(201));
+    // and keeps them over a restart
+    r.stop();
+    let r = start(Some(dr.clone()));
+    let mut cr = Cli::new(r.addr);
+    assert_eq!(cr.cmd(&["GET", "n"]), b("201"));
+    assert_eq!(cr.cmd(&["LLEN", "l"]), V::I(200));
+    r.stop();
+    let _ = std::fs::remove_dir_all(&dp);
+    let _ = std::fs::remove_dir_all(&dr);
+}

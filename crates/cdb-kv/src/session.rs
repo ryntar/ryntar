@@ -132,6 +132,11 @@ impl Session {
         if self.seq > 0 {
             self.kv.wait_durable(self.seq);
             self.seq = 0;
+            // (writes wait for replicas too, as many as asked of those there are)
+            let want = self.kv.cfg.min_replicas.min(self.kv.repl.replicas().len());
+            if want > 0 {
+                self.kv.repl.wait(self.kv.repl.end(), want, Some(self.kv.cfg.replica_timeout));
+            }
         }
         let ok = self.conn.send(out);
         out.clear();
@@ -257,6 +262,19 @@ impl Session {
                 self.reply(out, &Reply::Ok);
                 return Flow::Close;
             }
+            // a replica takes this connection over
+            "ryntar.sync" if argv.len() == 3 => {
+                if self.read_only {
+                    self.reply(out, &Reply::err("NOPERM this user cannot replicate"));
+                    return Flow::Go;
+                }
+                if !self.flush(out) {
+                    return Flow::Close;
+                }
+                let addr = self.sock.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+                crate::replica::serve(&self.kv, &self.sock, self.id, addr, &argv[1], &argv[2]);
+                return Flow::Close;
+            }
             "subscribe" | "psubscribe" | "unsubscribe" | "punsubscribe" => {
                 self.pubsub(&name, &argv, out);
                 return Flow::Go;
@@ -296,6 +314,10 @@ impl Session {
                     None => Flow::Close,
                 };
             }
+        }
+        if spec.flags & cmd::WRITE != 0 && self.kv.repl.replica.load(Ordering::Relaxed) {
+            self.reply(out, &Reply::err("READONLY You can't write against a read only replica."));
+            return Flow::Go;
         }
         let t0 = Instant::now();
         let o = self.kv.run(&argv, &self.opts(false));
@@ -700,7 +722,7 @@ impl Session {
             (s("proto"), Reply::Int(proto)),
             (s("id"), Reply::Int(self.id as i64)),
             (s("mode"), s("standalone")),
-            (s("role"), s("master")),
+            (s("role"), s(if self.kv.repl.replica.load(Ordering::Relaxed) { "replica" } else { "master" })),
             (s("modules"), Reply::Array(vec![])),
         ])
     }
@@ -937,6 +959,9 @@ fn cpu() -> [f64; 4] {
 
 /// `INFO [section ...]`: none or `default` for the usual sections, `all`/`everything` for every one.
 fn info(kv: &Kv, want: &[String]) -> String {
+    let replica = kv.repl.replica.load(Ordering::Relaxed);
+    let replicas = kv.repl.replicas();
+    let primary = kv.repl.primary.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let up = kv.start.elapsed().as_secs();
     let used = kv.db.used.load(Ordering::Relaxed);
     let st = &kv.stats;
@@ -1050,10 +1075,28 @@ fn info(kv: &Kv, want: &[String]) -> String {
         (
             "Replication",
             vec![
-                ("role".into(), "master".into()),
-                ("connected_slaves".into(), "0".into()),
-                ("master_repl_offset".into(), "0".into()),
-            ],
+                ("role".into(), if replica { "slave" } else { "master" }.into()),
+                ("connected_slaves".into(), replicas.len().to_string()),
+                ("master_replid".into(), kv.repl.id()),
+                ("master_repl_offset".into(), kv.repl.end().to_string()),
+            ]
+            .into_iter()
+            .chain(primary.iter().flat_map(|p| {
+                let (h, port) = p.rsplit_once(':').unwrap_or((p.as_str(), ""));
+                [
+                    ("master_host".to_string(), h.to_string()),
+                    ("master_port".to_string(), port.to_string()),
+                    (
+                        "master_link_status".to_string(),
+                        if kv.repl.linked.load(Ordering::Relaxed) { "up" } else { "down" }.to_string(),
+                    ),
+                ]
+            }))
+            .chain(replicas.iter().enumerate().map(|(i, (a, o))| {
+                let (h, port) = a.rsplit_once(':').unwrap_or((a.as_str(), ""));
+                (format!("slave{i}"), format!("ip={h},port={port},state=online,offset={o},lag=0"))
+            }))
+            .collect(),
         ),
         (
             "CPU",
@@ -1417,7 +1460,17 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             Ok(()) => Reply::Ok,
             Err(e) => Reply::err(e),
         },
-        "wait" => Reply::Int(0),
+        "wait" => {
+            let num = |i: usize| a.get(i).and_then(|x| std::str::from_utf8(x).ok()?.parse::<i64>().ok());
+            match (a.len(), num(1), num(2)) {
+                (3, Some(n), Some(t)) if n >= 0 && t >= 0 => {
+                    let t = (t > 0).then(|| Duration::from_millis(t as u64));
+                    Reply::Int(kv.repl.wait(kv.repl.end(), n as usize, t) as i64)
+                }
+                (3, _, _) => Reply::err("ERR value is out of range, must be positive"),
+                _ => Reply::err("ERR wrong number of arguments for 'wait' command"),
+            }
+        }
         "waitaof" => Reply::Array(vec![Reply::Int(kv.aof.is_some() as i64), Reply::Int(0)]),
         "slowlog" => {
             let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();

@@ -13,6 +13,8 @@ pub mod glob;
 pub mod log;
 pub mod num;
 pub mod pubsub;
+pub mod repl;
+pub mod replica;
 pub mod resp;
 mod session;
 pub mod stream;
@@ -113,6 +115,10 @@ pub struct Config {
     pub rewrite_min: u64,
     /// Bytes of entries a stream keeps in memory; older ones go to segment files under `dir` (0: never).
     pub stream_memory: usize,
+    /// Replicas that acknowledge a write before its reply, of those connected (as `WAIT` after each write).
+    pub min_replicas: usize,
+    /// The longest a reply waits for them.
+    pub replica_timeout: std::time::Duration,
 }
 
 impl Default for Config {
@@ -127,6 +133,8 @@ impl Default for Config {
             maxclients: 10_000,
             rewrite_min: 64 << 20,
             stream_memory: 64 << 20,
+            min_replicas: 0,
+            replica_timeout: std::time::Duration::from_secs(5),
         }
     }
 }
@@ -162,6 +170,8 @@ pub struct Kv {
     pub blk: Waiters,
     /// Where old stream entries go.
     pub spill: log::Spill,
+    /// Replication: the backlog of a primary, the state of a replica.
+    pub repl: repl::Repl,
     pub aof: Option<Arc<Aof>>,
     maxmemory: AtomicUsize,
     policy: AtomicU8,
@@ -280,6 +290,7 @@ impl Kv {
         let kv = Arc::new(Kv {
             db: Db::new(),
             ps: PubSub::default(),
+            repl: repl::Repl::default(),
             spill: log::Spill::new(cfg.dir.as_ref().map(|d| d.join("streams")), cfg.stream_memory)?,
             blk: Waiters::default(),
             aof,
@@ -386,7 +397,7 @@ impl Kv {
         ix.iter().find(|(_, p)| key.starts_with(p)).map(|(n, _)| n.clone())
     }
 
-    fn meta_local(&self, k: &str, v: Option<String>) {
+    pub(crate) fn meta_local(&self, k: &str, v: Option<String>) {
         let mut m = self.meta.write().unwrap_or_else(|p| p.into_inner());
         match v {
             Some(v) => m.insert(k.to_string(), v),
@@ -428,14 +439,14 @@ impl Kv {
         self.indices.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    fn declare_index_local(&self, name: &str, prefix: &[u8]) {
+    pub(crate) fn declare_index_local(&self, name: &str, prefix: &[u8]) {
         let mut ix = self.indices.write().unwrap_or_else(|p| p.into_inner());
         ix.retain(|(n, _)| n != name);
         ix.push((name.to_string(), prefix.to_vec()));
         self.has_indices.store(true, Ordering::Relaxed);
     }
 
-    fn drop_index_local(&self, name: &str) {
+    pub(crate) fn drop_index_local(&self, name: &str) {
         let mut ix = self.indices.write().unwrap_or_else(|p| p.into_inner());
         ix.retain(|(n, _)| n != name);
         self.has_indices.store(!ix.is_empty(), Ordering::Relaxed);
@@ -619,7 +630,7 @@ impl Kv {
         sh.get(h, key).filter(|e| !e.expired(now)).map(|e| e.ver).unwrap_or(0)
     }
 
-    fn journal(&self, recs: &[Vec<Bytes>]) -> u64 {
+    pub(crate) fn journal(&self, recs: &[Vec<Bytes>]) -> u64 {
         if recs.is_empty() {
             return 0;
         }
@@ -631,6 +642,7 @@ impl Kv {
             recs.len()
         };
         self.stats.dirty.fetch_add(n as u64, Ordering::Relaxed);
+        self.repl.feed(recs);
         match &self.aof {
             Some(a) => a.append(recs),
             None => 0,
@@ -787,7 +799,7 @@ impl Kv {
 
     /// Writes a snapshot now; the journal starts over after it.
     /// The records of the declared indices and of the metadata (they come first in a snapshot).
-    fn meta_records(&self) -> Vec<Vec<Bytes>> {
+    pub(crate) fn meta_records(&self) -> Vec<Vec<Bytes>> {
         let mut meta: Vec<Vec<Bytes>> = self
             .indices()
             .into_iter()
