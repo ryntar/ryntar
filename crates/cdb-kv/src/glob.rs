@@ -1,11 +1,11 @@
 //! Glob patterns of `KEYS`, `SCAN MATCH` and `PSUBSCRIBE`, as Redis matches them (`stringmatchlen`).
 
 pub fn matches(pat: &[u8], s: &[u8]) -> bool {
-    m(pat, s, false, 0)
+    m(pat, s, false, 0, &mut false)
 }
 
 pub fn matches_nocase(pat: &[u8], s: &[u8]) -> bool {
-    m(pat, s, true, 0)
+    m(pat, s, true, 0, &mut false)
 }
 
 fn eq(a: u8, b: u8, nocase: bool) -> bool {
@@ -16,7 +16,9 @@ fn eq(a: u8, b: u8, nocase: bool) -> bool {
     }
 }
 
-fn m(mut p: &[u8], mut s: &[u8], nocase: bool, depth: u32) -> bool {
+/// `skip`: the rest of the pattern after a star matched nowhere in the rest of the string, so no earlier star
+/// needs to try longer matches (`skipLongerMatches` of Redis: patterns of many stars stay linear).
+fn m(mut p: &[u8], mut s: &[u8], nocase: bool, depth: u32, skip: &mut bool) -> bool {
     // (a pattern of many stars could take exponential time; Redis bounds the nesting the same way)
     if depth > 1000 {
         return false;
@@ -31,10 +33,14 @@ fn m(mut p: &[u8], mut s: &[u8], nocase: bool, depth: u32) -> bool {
                     return true;
                 }
                 for i in 0..=s.len() {
-                    if m(&p[1..], &s[i..], nocase, depth + 1) {
+                    if m(&p[1..], &s[i..], nocase, depth + 1, skip) {
                         return true;
                     }
+                    if *skip {
+                        return false;
+                    }
                 }
+                *skip = true;
                 return false;
             }
             b'?' => {

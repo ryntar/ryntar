@@ -616,7 +616,14 @@ impl Kv {
         if recs.is_empty() {
             return 0;
         }
-        self.stats.dirty.fetch_add(recs.len() as u64, Ordering::Relaxed);
+        // (a delivery from a group counts once, as in Redis; the pending-entry updates it journals do not count)
+        let xpel = recs.iter().filter(|r| r.first().is_some_and(|c| c == b"RYNTAR.XPEL")).count();
+        let n = if xpel > 0 && recs.iter().all(|r| r[0] == b"RYNTAR.XPEL" || r[0] == b"XGROUP") {
+            (recs.len() - xpel).min(1)
+        } else {
+            recs.len()
+        };
+        self.stats.dirty.fetch_add(n as u64, Ordering::Relaxed);
         match &self.aof {
             Some(a) => a.append(recs),
             None => 0,

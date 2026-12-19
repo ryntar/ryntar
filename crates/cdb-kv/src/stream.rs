@@ -45,6 +45,14 @@ impl Sid {
         }
     }
     /// `ms-seq`, or `ms` alone with `missing` as the sequence.
+    /// As `parse`, and `-` / `+` for the smallest and the largest id (the non-strict parse of Redis).
+    pub fn parse_loose(b: &[u8], missing: u64) -> Option<Sid> {
+        match b {
+            b"-" => Some(Sid::MIN),
+            b"+" => Some(Sid::MAX),
+            _ => Sid::parse(b, missing),
+        }
+    }
     pub fn parse(b: &[u8], missing: u64) -> Option<Sid> {
         let s = std::str::from_utf8(b).ok()?;
         let (ms, seq) = match s.split_once('-') {
@@ -142,9 +150,25 @@ impl Group {
     }
 }
 
+/// `stream-node-max-entries` and `stream-node-max-bytes`: when a node of the radix tree of Redis is full.
+pub static NODE_MAX_ENTRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(100);
+pub static NODE_MAX_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4096);
+
+/// A node of the radix tree of Redis, as far as trimming sees it: its last id, the entries in it (live, and
+/// with the deleted ones), an estimate of its listpack bytes.
+#[derive(Clone, Debug, Default)]
+pub struct Node {
+    pub last: Sid,
+    pub live: usize,
+    pub total: usize,
+    pub bytes: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Stream {
     pub entries: BTreeMap<Sid, Vec<(Bytes, Bytes)>>,
+    /// The nodes in id order (an approximate trim removes whole nodes).
+    pub nodes: std::collections::VecDeque<Node>,
     pub last: Sid,
     pub max_deleted: Sid,
     pub added: u64,
@@ -205,13 +229,50 @@ impl Stream {
     }
 
     pub fn add(&mut self, id: Sid, fields: Vec<(Bytes, Bytes)>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let data: usize = fields.iter().map(|(f, v)| f.len() + v.len()).sum();
+        // (a listpack entry: the fields with a byte or two of header each, the id deltas and the flags)
+        let size = data + fields.len() * 4 + 8;
+        let max_bytes = match NODE_MAX_BYTES.load(Relaxed) {
+            0 => 1 << 30,
+            b => b,
+        };
+        let max_entries = NODE_MAX_ENTRIES.load(Relaxed);
+        let new_node = match self.nodes.back() {
+            None => true,
+            Some(n) => n.bytes + data >= max_bytes || (max_entries > 0 && n.total >= max_entries),
+        };
+        if new_node {
+            // (the master entry: the field names of the first entry)
+            let master: usize = fields.iter().map(|(f, _)| f.len() + 2).sum::<usize>() + 16;
+            self.nodes.push_back(Node { last: id, live: 0, total: 0, bytes: 7 + master });
+        }
+        if let Some(n) = self.nodes.back_mut() {
+            n.last = id;
+            n.live += 1;
+            n.total += 1;
+            n.bytes += size;
+        }
         self.entries.insert(id, fields);
         self.last = id;
         self.added += 1;
     }
 
+    /// The index of the node `id` is in.
+    fn node_of(&self, id: Sid) -> Option<usize> {
+        let k = self.nodes.partition_point(|n| n.last < id);
+        (k < self.nodes.len()).then_some(k)
+    }
+
     pub fn delete(&mut self, id: Sid) -> bool {
         if self.entries.remove(&id).is_some() {
+            // (a node whose entries are all deleted goes away, as in Redis)
+            if let Some(k) = self.node_of(id) {
+                self.nodes[k].live -= 1;
+                if self.nodes[k].live == 0 {
+                    self.nodes.remove(k);
+                }
+            }
             if id > self.max_deleted {
                 self.max_deleted = id;
             }
@@ -240,6 +301,10 @@ impl Stream {
         if id == self.last {
             return self.added as i64;
         }
+        // (fragmented between `id` and the last id)
+        if !id.is_zero() && id < self.max_deleted && !self.entries.is_empty() {
+            return INVALID;
+        }
         if id > self.last {
             return INVALID;
         }
@@ -256,8 +321,12 @@ impl Stream {
 
     /// Lag of a group (`streamReplyWithCGLag`); None when unknown.
     pub fn lag(&self, g: &Group) -> Option<i64> {
-        if self.added == 0 {
+        if self.added == 0 || self.entries.is_empty() {
             return Some(0);
+        }
+        let first = self.first();
+        if g.last < first && self.max_deleted < first {
+            return Some(self.entries.len() as i64);
         }
         if g.read != INVALID && !self.tombstones_after(g.last) {
             return Some(self.added as i64 - g.read);
@@ -269,7 +338,7 @@ impl Stream {
     /// Delivery of entry `id` to group `g` moves its counters (`streamReplyWithRange` with a group).
     pub fn advance(&self, g: &mut Group, id: Sid) {
         if id > g.last {
-            if g.read != INVALID && !self.tombstones_after(id) {
+            if g.read != INVALID && !self.tombstones_after(g.last) {
                 g.read += 1;
             } else if self.added > 0 {
                 g.read = self.distance(id);
@@ -278,27 +347,70 @@ impl Stream {
         }
     }
 
-    /// Removes the oldest entries: by count (`MAXLEN`) or below an id (`MINID`). `approx` trims whole nodes of
-    /// 100 entries only, as Redis's radix tree does when entries come in order; `limit` 0: no limit.
+    /// Removes the oldest entries: by count (`MAXLEN`) or below an id (`MINID`), as `streamTrim` does: whole
+    /// nodes while they fit; with `approx` it stops at the first node that does not, else it deletes entries
+    /// of that node one by one. `limit`: the most entries an approximate trim removes (`usize::MAX`: the
+    /// default of Redis, 100 nodes; 0: none).
     pub fn trim(&mut self, maxlen: Option<usize>, minid: Option<Sid>, approx: bool, limit: usize) -> usize {
-        let mut drop = 0usize;
-        if let Some(m) = maxlen {
-            drop = self.entries.len().saturating_sub(m);
-        } else if let Some(min) = minid {
-            drop = self.entries.range(..min).count();
+        use std::sync::atomic::Ordering::Relaxed;
+        let limit = if !approx {
+            0
+        } else if limit == usize::MAX {
+            match NODE_MAX_ENTRIES.load(Relaxed) {
+                0 => 10_000,
+                n => 100 * n,
+            }
+        } else {
+            limit
+        };
+        let mut deleted = 0usize;
+        while let Some(n) = self.nodes.front() {
+            if limit > 0 && deleted + n.live > limit {
+                break;
+            }
+            let whole = match (maxlen, minid) {
+                (Some(m), _) => self.entries.len() - n.live >= m,
+                (None, Some(min)) => n.last < min,
+                _ => false,
+            };
+            if whole {
+                let first = Sid::MIN;
+                let ids: Vec<Sid> = self.entries.range(first..=n.last).map(|(id, _)| *id).collect();
+                for id in &ids {
+                    self.entries.remove(id);
+                }
+                deleted += ids.len();
+                self.nodes.pop_front();
+                continue;
+            }
+            if approx {
+                break;
+            }
+            // entries of this node one by one
+            let ids: Vec<Sid> = self.entries.range(..=n.last).map(|(id, _)| *id).collect();
+            let mut cut = 0;
+            for id in ids {
+                let stop = match (maxlen, minid) {
+                    (Some(m), _) => self.entries.len() <= m,
+                    (None, Some(min)) => id >= min,
+                    _ => true,
+                };
+                if stop {
+                    break;
+                }
+                self.entries.remove(&id);
+                cut += 1;
+            }
+            if let Some(n) = self.nodes.front_mut() {
+                n.live -= cut;
+                if n.live == 0 {
+                    self.nodes.pop_front();
+                }
+            }
+            deleted += cut;
+            break;
         }
-        if approx {
-            drop = drop / 100 * 100;
-            let lim = if limit == 0 { 100 * 10 } else { limit };
-            drop = drop.min(lim / 100 * 100);
-        } else if limit > 0 {
-            drop = drop.min(limit);
-        }
-        let ids: Vec<Sid> = self.entries.keys().take(drop).copied().collect();
         // (trimming from the head leaves the counters valid: Redis does not move max-deleted-entry-id)
-        for id in &ids {
-            self.entries.remove(id);
-        }
-        ids.len()
+        deleted
     }
 }

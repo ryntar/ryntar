@@ -6,7 +6,7 @@ use crate::pubsub::Conn;
 use crate::resp::{self, Parsed, Reply};
 use crate::types::Bytes;
 use crate::{arity_ok, now_ms, unknown_command, ClientInfo, Kv, Opts, Policy, REDIS_VERSION};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -54,6 +54,10 @@ enum Flow {
 }
 
 struct Session {
+    /// `CLIENT REPLY OFF`: replies are not sent (pushes are).
+    reply_off: std::cell::Cell<bool>,
+    /// Replies still to drop (`CLIENT REPLY SKIP`: its own and the next one).
+    reply_skip: std::cell::Cell<u8>,
     kv: Arc<Kv>,
     id: u64,
     sock: TcpStream,
@@ -64,7 +68,6 @@ struct Session {
     multi: Option<Vec<Vec<Bytes>>>,
     multi_err: bool,
     watch: Vec<(Bytes, u64)>,
-    watch_epoch: Option<u64>,
     subs: BTreeSet<Bytes>,
     psubs: BTreeSet<Bytes>,
     seq: u64,
@@ -87,6 +90,8 @@ impl Session {
         );
         let authed = kv.cfg.auth.is_none();
         Ok(Session {
+            reply_off: Default::default(),
+            reply_skip: Default::default(),
             kv,
             id,
             sock,
@@ -97,7 +102,6 @@ impl Session {
             multi: None,
             multi_err: false,
             watch: Vec::new(),
-            watch_epoch: None,
             subs: BTreeSet::new(),
             psubs: BTreeSet::new(),
             seq: 0,
@@ -180,6 +184,16 @@ impl Session {
     }
 
     fn reply(&self, out: &mut Vec<u8>, r: &Reply) {
+        if let Reply::Err(e) = r {
+            count_error(e);
+        }
+        if self.reply_skip.get() > 0 {
+            self.reply_skip.set(self.reply_skip.get() - 1);
+            return;
+        }
+        if self.reply_off.get() {
+            return;
+        }
         resp::write(out, r, self.v3);
     }
 
@@ -206,6 +220,11 @@ impl Session {
         }
         if !self.authed && !matches!(name.as_str(), "auth" | "hello" | "quit" | "reset") {
             self.reply(out, &Reply::err("NOAUTH Authentication required."));
+            return Flow::Go;
+        }
+        if self.multi.is_some() && matches!(name.as_str(), "save" | "shutdown" | "sync" | "psync") {
+            self.multi_err = true;
+            self.reply(out, &Reply::err("ERR Command not allowed inside a transaction"));
             return Flow::Go;
         }
         if self.multi.is_some() && !matches!(name.as_str(), "exec" | "discard" | "multi" | "watch" | "quit" | "reset") {
@@ -269,8 +288,10 @@ impl Session {
                 if !self.flush(out) {
                     return Flow::Close;
                 }
+                let t0 = Instant::now();
                 return match self.block(spec, argv, t, &name) {
                     Some(r) => {
+                        count_command(&name, &r, false, t0.elapsed().as_micros() as u64);
                         self.reply(out, &r);
                         Flow::Go
                     }
@@ -278,8 +299,13 @@ impl Session {
                 };
             }
         }
+        let t0 = Instant::now();
         let o = self.kv.run(&argv, &self.opts(false));
+        count_command(&name, &o.reply, false, t0.elapsed().as_micros() as u64);
         self.seq = self.seq.max(o.seq);
+        if spec.flags & cmd::WRITE != 0 {
+            self.kv.blk.settle();
+        }
         self.reply(out, &o.reply);
         Flow::Go
     }
@@ -291,15 +317,25 @@ impl Session {
         let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
         let mut registered = false;
         let timeout_reply = Reply::NilArray;
+        let nokey = _name == "xreadgroup";
         let done = |s: &mut Session, reg: bool| {
             if reg {
+                if nokey {
+                    s.kv.blk.add_nokey(&keys, -1);
+                }
                 s.kv.blk.unregister(&keys, s.id);
             }
         };
         loop {
             let gen = self.kv.blk.generation();
             let o = self.kv.run(&argv, &self.opts(true));
-            if !o.would_block {
+            if registered {
+                self.kv.blk.tried(self.id, gen);
+            }
+            // (a key that changed type while the client waited does not wake it: Redis serves only the
+            // keys of the type it waits for)
+            let wrong = registered && o.reply.is_wrongtype() && self.source_changed_type(&keys, _name);
+            if !o.would_block && !wrong {
                 done(self, registered);
                 self.seq = self.seq.max(o.seq);
                 return Some(o.reply);
@@ -309,6 +345,10 @@ impl Session {
             }
             if !registered {
                 self.kv.blk.register(&keys, self.id);
+                if nokey {
+                    self.kv.blk.add_nokey(&keys, 1);
+                }
+                self.kv.blk.tried(self.id, gen);
                 registered = true;
             }
             let left = match deadline {
@@ -322,6 +362,14 @@ impl Session {
                 }
                 None => Duration::from_millis(100),
             };
+            if let Some(err) = self.kv.blk.take_unblock(self.id) {
+                done(self, registered);
+                return Some(if err {
+                    Reply::err("UNBLOCKED client unblocked via CLIENT UNBLOCK")
+                } else {
+                    timeout_reply
+                });
+            }
             if self.kv.stop.load(Ordering::Relaxed) || self.gone() {
                 done(self, registered);
                 return if self.kv.stop.load(Ordering::Relaxed) {
@@ -332,6 +380,22 @@ impl Session {
             }
             self.kv.blk.wait(gen, left.min(Duration::from_millis(100)));
         }
+    }
+
+    /// Whether a key a blocked client takes from holds another type now (not the destination of BLMOVE).
+    fn source_changed_type(&self, keys: &[Bytes], name: &str) -> bool {
+        let (src, want): (&[Bytes], &[u8]) = match name {
+            "blmove" | "brpoplpush" => (&keys[..1.min(keys.len())], b"list"),
+            "blpop" | "brpop" | "blmpop" => (keys, b"list"),
+            "bzpopmin" | "bzpopmax" | "bzmpop" => (keys, b"zset"),
+            // (XREADGROUP gets the error: its group is gone with the stream)
+            "xread" => (keys, b"stream"),
+            _ => return false,
+        };
+        src.iter().any(|k| match self.kv.call(vec![b"TYPE".to_vec(), k.clone()]) {
+            Reply::Simple(t) => t.as_bytes() != want && t != "none",
+            _ => false,
+        })
     }
 
     /// The client closed the connection (checked while it waits).
@@ -380,7 +444,6 @@ impl Session {
             return Reply::err("ERR EXEC without MULTI");
         };
         let watch = std::mem::take(&mut self.watch);
-        let epoch = self.watch_epoch.take();
         if std::mem::take(&mut self.multi_err) {
             return Reply::err("EXECABORT Transaction discarded because of previous errors.");
         }
@@ -393,7 +456,7 @@ impl Session {
                 .find(|&j| cmd::lookup(&q[j][0]).is_none())
                 .unwrap_or(q.len());
             if j > i || first {
-                let (w, e): (&[(Bytes, u64)], Option<u64>) = if first { (&watch, epoch) } else { (&[], None) };
+                let (w, e): (&[(Bytes, u64)], Option<u64>) = if first { (&watch, None) } else { (&[], None) };
                 let (r, seq) = self.kv.run_multi(&q[i..j], w, e, &self.opts(false));
                 self.seq = self.seq.max(seq);
                 match r {
@@ -522,7 +585,6 @@ impl Session {
                 self.multi = None;
                 self.multi_err = false;
                 self.watch.clear();
-                self.watch_epoch = None;
                 for c in std::mem::take(&mut self.subs) {
                     self.kv.ps.unsubscribe(&c, self.id);
                 }
@@ -542,14 +604,17 @@ impl Session {
                     Reply::Ok
                 }
             }
-            "exec" => self.exec(out),
+            "exec" => {
+                let r = self.exec(out);
+                self.kv.blk.settle();
+                r
+            }
             "discard" => {
                 if self.multi.take().is_none() {
                     Reply::err("ERR DISCARD without MULTI")
                 } else {
                     self.multi_err = false;
                     self.watch.clear();
-                    self.watch_epoch = None;
                     Reply::Ok
                 }
             }
@@ -565,15 +630,12 @@ impl Session {
                             self.watch.push((k.clone(), v));
                         }
                     }
-                    if self.watch_epoch.is_none() {
-                        self.watch_epoch = Some(self.kv.db.epoch.load(Ordering::Relaxed));
-                    }
+                    // (a FLUSHALL touches only the watched keys it removes, as in Redis 7: the versions show it)
                     Reply::Ok
                 }
             }
             "unwatch" => {
                 self.watch.clear();
-                self.watch_epoch = None;
                 Reply::Ok
             }
             "client" => self.client(a),
@@ -719,7 +781,38 @@ impl Session {
                 .map(|s| Reply::Simple(s.to_string()))
                 .collect(),
             ),
-            "kill" | "pause" | "unpause" | "tracking" | "caching" | "reply" | "unblock" | "trackinginfo"
+            "unblock" if a.len() == 3 || a.len() == 4 => {
+                let mode = a.get(3).map(|m| String::from_utf8_lossy(m).to_ascii_lowercase());
+                let error = match mode.as_deref() {
+                    None | Some("timeout") => false,
+                    Some("error") => true,
+                    Some(_) => return Reply::err("ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR"),
+                };
+                match crate::num::parse_i64(&a[2]) {
+                    Some(id) if id >= 0 => Reply::Int(self.kv.blk.unblock(id as u64, error) as i64),
+                    _ => Reply::err("ERR value is not an integer or out of range"),
+                }
+            }
+            "reply" if a.len() == 3 => match String::from_utf8_lossy(&a[2]).to_ascii_lowercase().as_str() {
+                "on" => {
+                    self.reply_off.set(false);
+                    self.reply_skip.set(0);
+                    Reply::Ok
+                }
+                "off" => {
+                    self.reply_off.set(true);
+                    Reply::Ok
+                }
+                "skip" => {
+                    // (this reply and the next one)
+                    if !self.reply_off.get() {
+                        self.reply_skip.set(2);
+                    }
+                    Reply::Ok
+                }
+                _ => cmd::syntax(),
+            },
+            "kill" | "pause" | "unpause" | "tracking" | "caching" | "trackinginfo"
             | "getredir" => Reply::err(format!(
                 "ERR CLIENT {} is not supported by this server",
                 sub.to_ascii_uppercase()
@@ -740,6 +833,8 @@ fn block_timeout(name: &str, a: &[Bytes]) -> Option<u64> {
         "blpop" | "brpop" => secs(&a[a.len() - 1]),
         "blmove" => secs(&a[5]),
         "brpoplpush" => secs(&a[3]),
+        "bzpopmin" | "bzpopmax" => secs(&a[a.len() - 1]),
+        "bzmpop" | "blmpop" => secs(&a[1]),
         "xread" | "xreadgroup" => {
             let p = a.iter().position(|x| eq(x, "streams")).unwrap_or(a.len());
             let b = a[..p].iter().position(|x| eq(x, "block"))?;
@@ -772,7 +867,6 @@ fn is_other_command(name: &[u8]) -> bool {
             | "select"
             | "slowlog"
             | "memory"
-            | "object"
             | "lolwut"
             | "dbsize_"
     )
@@ -814,7 +908,44 @@ fn parse_size(s: &str) -> Option<usize> {
     n.parse::<usize>().ok()?.checked_mul(m)
 }
 
-fn info(kv: &Kv, section: Option<&str>) -> String {
+/// Error replies by their code (`INFO errorstats`).
+static ERRORS: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Per command: calls, microseconds, rejected calls, failed calls (`INFO commandstats`).
+static COMMANDS: std::sync::Mutex<BTreeMap<String, [u64; 4]>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn count_command(name: &str, r: &Reply, rejected: bool, us: u64) {
+    let mut m = COMMANDS.lock().unwrap_or_else(|p| p.into_inner());
+    let e = m.entry(name.to_string()).or_default();
+    if rejected {
+        e[2] += 1;
+        return;
+    }
+    e[0] += 1;
+    e[1] += us;
+    if matches!(r, Reply::Err(_)) {
+        e[3] += 1;
+    }
+}
+
+fn count_error(e: &str) {
+    let code = e.split(' ').next().unwrap_or("ERR");
+    let code: String = code.chars().take(128).collect();
+    *ERRORS.lock().unwrap_or_else(|p| p.into_inner()).entry(code).or_default() += 1;
+}
+
+/// Seconds of CPU of this process and of its children, user and system (`/proc/self/stat`; 0 elsewhere).
+fn cpu() -> [f64; 4] {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // (fields after the name in parentheses: utime stime cutime cstime are the 12th to the 15th of them)
+    let rest = stat.rsplit_once(')').map(|(_, r)| r).unwrap_or("");
+    let f: Vec<f64> = rest.split_whitespace().map(|x| x.parse().unwrap_or(0.0)).collect();
+    let t = |i: usize| f.get(i).copied().unwrap_or(0.0) / 100.0;
+    [t(11), t(12), t(13), t(14)]
+}
+
+/// `INFO [section ...]`: none or `default` for the usual sections, `all`/`everything` for every one.
+fn info(kv: &Kv, want: &[String]) -> String {
     let up = kv.start.elapsed().as_secs();
     let used = kv.db.used.load(Ordering::Relaxed);
     let st = &kv.stats;
@@ -822,6 +953,11 @@ fn info(kv: &Kv, section: Option<&str>) -> String {
     let clients = kv.clients.lock().map(|c| c.len()).unwrap_or(0);
     let (keys, expires) = (kv.db.len(), kv.db.volatile());
     let aof = kv.aof.as_ref();
+    // (copied first: a guard taken inside the vec! below would live to its end)
+    let errors: Vec<(String, u64)> =
+        ERRORS.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(k, n)| (k.clone(), *n)).collect();
+    let commands: Vec<(String, [u64; 4])> =
+        COMMANDS.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect();
     let sections: Vec<(&str, Vec<(String, String)>)> = vec![
         (
             "Server",
@@ -849,6 +985,8 @@ fn info(kv: &Kv, section: Option<&str>) -> String {
                     "blocked_clients".into(),
                     kv.blk.count.load(Ordering::Relaxed).to_string(),
                 ),
+                ("total_blocking_keys".into(), kv.blk.key_counts().0.to_string()),
+                ("total_blocking_keys_on_nokey".into(), kv.blk.key_counts().1.to_string()),
             ],
         ),
         (
@@ -899,6 +1037,7 @@ fn info(kv: &Kv, section: Option<&str>) -> String {
             vec![
                 ("total_connections_received".into(), ld(&st.connections).to_string()),
                 ("total_commands_processed".into(), ld(&st.commands).to_string()),
+                ("total_error_replies".into(), errors.iter().map(|(_, n)| n).sum::<u64>().to_string()),
                 ("rejected_connections".into(), "0".into()),
                 ("expired_keys".into(), ld(&st.expired).to_string()),
                 ("evicted_keys".into(), ld(&st.evicted).to_string()),
@@ -913,7 +1052,40 @@ fn info(kv: &Kv, section: Option<&str>) -> String {
             vec![
                 ("role".into(), "master".into()),
                 ("connected_slaves".into(), "0".into()),
+                ("master_repl_offset".into(), "0".into()),
             ],
+        ),
+        (
+            "CPU",
+            {
+                let [u, s, cu, cs] = cpu();
+                vec![
+                    ("used_cpu_sys".into(), format!("{s:.6}")),
+                    ("used_cpu_user".into(), format!("{u:.6}")),
+                    ("used_cpu_sys_children".into(), format!("{cs:.6}")),
+                    ("used_cpu_user_children".into(), format!("{cu:.6}")),
+                ]
+            },
+        ),
+        (
+            "Commandstats",
+            commands
+                .iter()
+                .map(|(k, [n, us, rej, fail])| {
+                    let per = if *n > 0 { *us as f64 / *n as f64 } else { 0.0 };
+                    (
+                        format!("cmdstat_{k}"),
+                        format!("calls={n},usec={us},usec_per_call={per:.2},rejected_calls={rej},failed_calls={fail}"),
+                    )
+                })
+                .collect(),
+        ),
+        (
+            "Errorstats",
+            errors
+                .iter()
+                .map(|(k, n)| (format!("errorstat_{k}"), format!("count={n}")))
+                .collect(),
         ),
         (
             "Keyspace",
@@ -924,13 +1096,14 @@ fn info(kv: &Kv, section: Option<&str>) -> String {
             },
         ),
     ];
-    let want = section.map(|s| s.to_ascii_lowercase());
+    let default = want.is_empty() || want.iter().any(|w| w == "default");
+    let all = want.iter().any(|w| w == "all" || w == "everything");
     let mut s = String::new();
     for (name, kvs) in sections {
-        if let Some(w) = &want {
-            if w != "all" && w != "everything" && w != "default" && *w != name.to_ascii_lowercase() {
-                continue;
-            }
+        let lname = name.to_ascii_lowercase();
+        let extra = name == "Errorstats" || name == "Commandstats";
+        if !(all || (default && !extra) || want.contains(&lname)) {
+            continue;
         }
         if !s.is_empty() {
             s.push_str("\r\n");
@@ -956,7 +1129,63 @@ const CONFIGS: [&str; 10] = [
     "maxmemory-samples",
 ];
 
+/// Settings accepted and kept, without effect here (the Redis test suite and client libraries set them).
+static KEPT: std::sync::Mutex<Vec<(&'static str, String)>> = std::sync::Mutex::new(Vec::new());
+const KEPT_DEFAULTS: [(&str, &str); 12] = [
+    ("list-compress-depth", "0"),
+    ("proto-max-bulk-len", "536870912"),
+    ("client-query-buffer-limit", "1073741824"),
+    ("sanitize-dump-payload", "no"),
+    ("lazyfree-lazy-server-del", "no"),
+    ("lazyfree-lazy-user-del", "no"),
+    ("lazyfree-lazy-expire", "no"),
+    ("lazyfree-lazy-eviction", "no"),
+    ("rdb-key-save-delay", "0"),
+    ("propagation-error-behavior", "ignore"),
+    ("hz", "10"),
+    ("busy-reply-threshold", "5000"),
+];
+/// Old names of settings, and the names they stand for.
+const ALIASES: [(&str, &str); 6] = [
+    ("hash-max-ziplist-entries", "hash-max-listpack-entries"),
+    ("hash-max-ziplist-value", "hash-max-listpack-value"),
+    ("zset-max-ziplist-entries", "zset-max-listpack-entries"),
+    ("zset-max-ziplist-value", "zset-max-listpack-value"),
+    ("list-max-ziplist-size", "list-max-listpack-size"),
+    ("lua-time-limit", "busy-reply-threshold"),
+];
+
+fn kept(name: &str) -> Option<String> {
+    let k = KEPT.lock().unwrap_or_else(|p| p.into_inner());
+    k.iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| v.clone())
+        .or_else(|| KEPT_DEFAULTS.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string()))
+}
+
+fn keep(name: &str, v: &str) -> bool {
+    let Some((n, _)) = KEPT_DEFAULTS.iter().find(|(n, _)| *n == name) else { return false };
+    let mut k = KEPT.lock().unwrap_or_else(|p| p.into_inner());
+    k.retain(|(x, _)| x != n);
+    k.push((n, v.to_string()));
+    true
+}
+
+/// Every name `CONFIG GET` knows.
+fn config_names() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = CONFIGS.to_vec();
+    v.extend(crate::types::limits::NAMES);
+    v.extend(["list-max-listpack-size", "stream-node-max-entries", "stream-node-max-bytes"]);
+    v.extend(KEPT_DEFAULTS.iter().map(|(n, _)| *n));
+    v.extend(ALIASES.iter().map(|(a, _)| *a));
+    v
+}
+
 fn config_get(kv: &Kv, p: &str) -> String {
+    let p = ALIASES.iter().find(|(a, _)| *a == p).map_or(p, |(_, n)| n);
+    if let Some(v) = kept(p) {
+        return v;
+    }
     match p {
         "maxmemory" => kv.maxmemory().to_string(),
         "maxmemory-policy" => kv.policy().name().into(),
@@ -968,7 +1197,10 @@ fn config_get(kv: &Kv, p: &str) -> String {
         "maxclients" => kv.cfg.maxclients.to_string(),
         "timeout" => "0".into(),
         "maxmemory-samples" => "5".into(),
-        _ => String::new(),
+        "list-max-listpack-size" => crate::types::limits::LIST_SIZE.load(Ordering::Relaxed).to_string(),
+        "stream-node-max-entries" => crate::stream::NODE_MAX_ENTRIES.load(Ordering::Relaxed).to_string(),
+        "stream-node-max-bytes" => crate::stream::NODE_MAX_BYTES.load(Ordering::Relaxed).to_string(),
+        k => crate::types::limits::by_name(k).map(|a| a.load(Ordering::Relaxed).to_string()).unwrap_or_default(),
     }
 }
 
@@ -1024,10 +1256,10 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                 Reply::str(&(us % 1_000_000).to_string()),
             ])
         }
-        "info" => Reply::Verbatim(info(
-            kv,
-            a.get(1).map(|x| String::from_utf8_lossy(x).to_string()).as_deref(),
-        )),
+        "info" => {
+            let want: Vec<String> = a[1..].iter().map(|x| String::from_utf8_lossy(x).to_ascii_lowercase()).collect();
+            Reply::Verbatim(info(kv, &want))
+        }
         "publish" => match a.len() {
             3 => Reply::Int(kv.ps.publish(&a[1], &a[2])),
             _ => cmd::wrong_args("publish"),
@@ -1053,7 +1285,7 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                     let mut m = Vec::new();
                     for p in &a[2..] {
                         let p = s(p).to_ascii_lowercase();
-                        for c in CONFIGS {
+                        for c in config_names() {
                             if crate::glob::matches(p.as_bytes(), c.as_bytes())
                                 && !m.iter().any(|(k, _): &(Reply, Reply)| *k == Reply::str(c))
                             {
@@ -1066,6 +1298,7 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                 "set" if a.len() >= 4 && a.len().is_multiple_of(2) => {
                     for p in a[2..].chunks(2) {
                         let (k, v) = (s(&p[0]).to_ascii_lowercase(), s(&p[1]));
+                        let k = ALIASES.iter().find(|(x, _)| *x == k).map_or(k.clone(), |(_, n)| n.to_string());
                         let bad = || {
                             Reply::err(format!("ERR CONFIG SET failed (possibly related to argument '{k}') - argument couldn't be parsed into an integer"))
                         };
@@ -1088,12 +1321,28 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                                 (None, _) => return Some(Reply::err(format!("ERR CONFIG SET failed (possibly related to argument '{k}') - argument(s) must be one of the following: always, everysec, no"))),
                             },
                             "save" | "timeout" | "maxmemory-samples" | "appendonly" => {}
+                            "stream-node-max-entries" | "stream-node-max-bytes" => match parse_size(&v) {
+                                Some(n) if k == "stream-node-max-entries" => crate::stream::NODE_MAX_ENTRIES.store(n, Ordering::Relaxed),
+                                Some(n) => crate::stream::NODE_MAX_BYTES.store(n, Ordering::Relaxed),
+                                None => return Some(bad()),
+                            },
+                            k2 if keep(k2, &v) => {}
+                            "list-max-listpack-size" => match v.parse::<i64>() {
+                                Ok(n) => crate::types::limits::LIST_SIZE.store(n, Ordering::Relaxed),
+                                _ => return Some(bad()),
+                            },
+                            k2 if crate::types::limits::by_name(k2).is_some() => match v.parse::<usize>() {
+                                Ok(n) => crate::types::limits::by_name(k2).unwrap().store(n, Ordering::Relaxed),
+                                Err(_) => return Some(bad()),
+                            },
                             _ => return Some(Reply::err(format!("ERR Unknown option or number of arguments for CONFIG SET - '{k}'"))),
                         }
                     }
                     Reply::Ok
                 }
                 "resetstat" => {
+                    ERRORS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+                    COMMANDS.lock().unwrap_or_else(|p| p.into_inner()).clear();
                     for c in [
                         &kv.stats.commands,
                         &kv.stats.expired,
@@ -1190,9 +1439,13 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             }
         }
         "swapdb" | "move" => Reply::err("ERR DB index is out of range"),
+        // (no functions can exist: flushing them is a no-op, listing them gives nothing)
+        "function" if a.len() >= 2 && matches!(s(&a[1]).to_ascii_lowercase().as_str(), "flush") => Reply::Ok,
+        "function" if a.len() >= 2 && matches!(s(&a[1]).to_ascii_lowercase().as_str(), "list") => Reply::Array(vec![]),
+        "script" if a.len() == 2 && s(&a[1]).eq_ignore_ascii_case("flush") => Reply::Ok,
         "shutdown" | "debug" | "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "script" | "function" | "fcall"
         | "fcall_ro" | "module" | "acl" | "cluster" | "readonly" | "readwrite" | "failover" | "migrate" | "restore"
-        | "dump" | "object" | "sort" | "sort_ro" => Reply::err(format!("ERR '{name}' is not supported by this server")),
+        | "dump" | "sort" | "sort_ro" => Reply::err(format!("ERR '{name}' is not supported by this server")),
         _ => return None,
     })
 }

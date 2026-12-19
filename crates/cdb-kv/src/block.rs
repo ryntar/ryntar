@@ -9,6 +9,13 @@ use std::time::Duration;
 #[derive(Default)]
 pub struct Waiters {
     queues: Mutex<HashMap<Bytes, VecDeque<u64>>>,
+    /// Clients of `XREADGROUP` per key: they wait for the key to go too (`total_blocking_keys_on_nokey`).
+    nokey: Mutex<HashMap<Bytes, usize>>,
+    /// `CLIENT UNBLOCK` asked for: client, with an error (else as a timeout).
+    unblock: Mutex<HashMap<u64, bool>>,
+    /// The generation each blocked client last tried at.
+    tried: Mutex<HashMap<u64, u64>>,
+    settled: Condvar,
     gen: Mutex<u64>,
     cv: Condvar,
     /// Clients blocked now.
@@ -49,8 +56,45 @@ impl Waiters {
             }
         }
         self.count.fetch_sub(1, Ordering::Relaxed);
+        self.tried.lock().unwrap_or_else(|p| p.into_inner()).remove(&client);
+        self.settled.notify_all();
         // (the next in line may take now)
         self.wake();
+    }
+
+    pub fn add_nokey(&self, keys: &[Bytes], by: isize) {
+        let mut m = self.nokey.lock().unwrap_or_else(|p| p.into_inner());
+        for k in keys {
+            let n = m.entry(k.clone()).or_default();
+            *n = (*n as isize + by).max(0) as usize;
+            if *n == 0 {
+                m.remove(k);
+            }
+        }
+    }
+
+    /// `total_blocking_keys` and `total_blocking_keys_on_nokey` of `INFO clients`.
+    pub fn key_counts(&self) -> (usize, usize) {
+        let a = self.queues.lock().unwrap_or_else(|p| p.into_inner()).len();
+        let b = self.nokey.lock().unwrap_or_else(|p| p.into_inner()).len();
+        (a, b)
+    }
+
+    /// `CLIENT UNBLOCK`: false when `client` does not wait.
+    pub fn unblock(&self, client: u64, error: bool) -> bool {
+        if !self.tried.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&client) {
+            return false;
+        }
+        self.unblock.lock().unwrap_or_else(|p| p.into_inner()).insert(client, error);
+        let mut g = self.gen.lock().unwrap_or_else(|p| p.into_inner());
+        *g += 1;
+        self.cv.notify_all();
+        true
+    }
+
+    /// Whether `client` was unblocked, and with an error.
+    pub fn take_unblock(&self, client: u64) -> Option<bool> {
+        self.unblock.lock().unwrap_or_else(|p| p.into_inner()).remove(&client)
     }
 
     pub fn generation(&self) -> u64 {
@@ -65,6 +109,34 @@ impl Waiters {
         let mut g = self.gen.lock().unwrap_or_else(|p| p.into_inner());
         *g += 1;
         self.cv.notify_all();
+    }
+
+    /// A blocked client tried again after generation `gen`.
+    pub fn tried(&self, client: u64, gen: u64) {
+        self.tried.lock().unwrap_or_else(|p| p.into_inner()).insert(client, gen);
+        self.settled.notify_all();
+    }
+
+    /// After a write: waits until every blocked client tried again since it (and since the writes those
+    /// made), so the writer's next command sees what they took, as Redis serves them before it replies.
+    /// At most 200 ms: a client that does not get to run does not hold the writer.
+    pub fn settle(&self) {
+        if self.count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let end = std::time::Instant::now() + Duration::from_millis(200);
+        let mut t = self.tried.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            let g = self.generation();
+            if t.values().all(|&s| s >= g) {
+                return;
+            }
+            let now = std::time::Instant::now();
+            if now >= end {
+                return;
+            }
+            t = self.settled.wait_timeout(t, end - now).unwrap_or_else(|p| p.into_inner()).0;
+        }
     }
 
     /// Waits until something was written since generation `seen`, at most `d`.

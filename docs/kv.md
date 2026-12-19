@@ -67,8 +67,21 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 - **Pub/Sub:** `SUBSCRIBE UNSUBSCRIBE PSUBSCRIBE PUNSUBSCRIBE PUBLISH PUBSUB`, RESP3 pushes, keyspace
   notifications (`notify-keyspace-events`, expiry and eviction events included).
 - **Connection and server:** `PING ECHO AUTH HELLO SELECT 0 RESET QUIT CLIENT (ID SETNAME GETNAME LIST INFO
-  KILL NO-EVICT ...) INFO CONFIG GET/SET/RESETSTAT COMMAND TIME DBSIZE LASTSAVE SAVE BGSAVE BGREWRITEAOF WAIT
-  WAITAOF SLOWLOG MEMORY USAGE`
+  REPLY UNBLOCK NO-EVICT ...) INFO (several sections, commandstats, errorstats) CONFIG GET/SET/RESETSTAT COMMAND
+  TIME DBSIZE LASTSAVE SAVE BGSAVE BGREWRITEAOF WAIT WAITAOF SLOWLOG MEMORY USAGE OBJECT (ENCODING FREQ
+  IDLETIME REFCOUNT)`. `OBJECT ENCODING` names the encoding Redis would use for the value (listpack,
+  quicklist, intset, hashtable, skiplist...), following the `*-max-listpack-*` settings, which `CONFIG SET`
+  takes; kv keeps every value in one form of its own.
+
+### The test suite of Redis
+
+`scripts/kv-redis-tests.sh REDIS_SRC KV_BINARY` runs units of the Tcl test suite of Redis 7.4 against kv
+(`--host`, so the tests that need to start or debug a server are left out by the suite itself). Passing in
+full: `type/incr string hash set zset list list-2 list-3 stream stream-cgroups`, `keyspace`, `expire`,
+`multi`, `pubsub`, `pubsubshard`, `protocol`, `info`, `info-command`, `auth` — some 1170 tests. Skipped by
+name, with the reasons, in `crates/cdb-kv/tests/redis-suite/skip.txt`: those that use commands from the list
+below (`DUMP`/`RESTORE`, `SORT`, bitmaps, scripts). Units about the server itself (`introspection`,
+`tracking`, `querybuf`, `latency-monitor`, `CLIENT KILL`) are not run: kv does not have these.
 
 ### Not supported
 
@@ -76,7 +89,8 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
   redis-py's `Redis.lock()` releases its lock with a script: take a lock with `SET key token NX PX ms`
   instead. Checked with redis-py 8.2.1 and ioredis 6.2.0: cache, sessions, counters, rate limits, locks
   with `SET NX`, leaderboards, `WATCH`, pipelines, blocking queues, streams, pub/sub and RESP3 work.
-- Databases other than 0 (`SELECT 1`, `MOVE`, `SWAPDB`), `OBJECT`, `DUMP`/`RESTORE`, `SORT`, `MIGRATE`.
+- Databases other than 0 (`SELECT 1`, `MOVE`, `SWAPDB`), `DUMP`/`RESTORE`, `SORT`, `MIGRATE`.
+- `CLIENT KILL`, `CLIENT TRACKING` (client-side caching), `CLIENT PAUSE`, `LATENCY`, `DEBUG`.
 - Bitmaps, HyperLogLog, geo commands, the JSON and search modules of Redis.
 - Replication to or from a Redis (`REPLICAOF`, `PSYNC`), Redis Cluster and Sentinel. kv refuses to start in
   cluster mode of ryntar for now.

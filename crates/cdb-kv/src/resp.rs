@@ -25,6 +25,9 @@ pub enum Reply {
 }
 
 impl Reply {
+    pub fn is_wrongtype(&self) -> bool {
+        matches!(self, Reply::Err(e) if e.starts_with("WRONGTYPE"))
+    }
     pub fn err(msg: impl Into<String>) -> Reply {
         Reply::Err(msg.into())
     }

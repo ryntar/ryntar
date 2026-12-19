@@ -269,6 +269,7 @@ pub fn append(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.str_mut(&a[1], true) {
         Ok(Some(s)) => {
             s.extend_from_slice(&a[2]);
+            s.reserve(1);
             let n = s.len();
             c.notify(note::STRING, "append", &a[1]);
             Reply::Int(n as i64)
@@ -399,6 +400,8 @@ pub fn setrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
         s.resize(off + a[3].len(), 0);
     }
     s[off..off + a[3].len()].copy_from_slice(&a[3]);
+    // (raw, as Redis leaves a string it changed in place: see Value::encoding)
+    s.reserve(1);
     let n = s.len();
     c.notify(note::STRING, "setrange", &a[1]);
     Reply::Int(n as i64)

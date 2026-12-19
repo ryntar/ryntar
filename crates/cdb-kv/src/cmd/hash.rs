@@ -132,6 +132,7 @@ pub fn hincrby(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn hincrbyfloat(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let by = match float(&a[3]) {
+        Ok(n) if !n.is_finite() => return Reply::err("ERR value is NaN or Infinity"),
         Ok(n) => n,
         Err(e) => return e,
     };
@@ -225,6 +226,11 @@ pub fn hrandfield(c: &mut Ctx, a: &[Bytes]) -> Reply {
         },
         _ => return super::syntax(),
     };
+    if let Some(n) = count {
+        if n == i64::MIN || (withvalues && n.unsigned_abs() > (i64::MAX / 2) as u64) {
+            return Reply::err("ERR value is out of range");
+        }
+    }
     let v3 = c.v3;
     let h = match c.hash_of(&a[1]) {
         Ok(Some(h)) => h,
