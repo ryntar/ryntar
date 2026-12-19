@@ -8,6 +8,7 @@ pub mod aof;
 pub mod block;
 pub mod clients;
 pub mod cmd;
+pub mod cpufit;
 pub mod ctx;
 pub mod db;
 pub mod dbs;

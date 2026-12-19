@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub fn accept(kv: Arc<Kv>, l: TcpListener) {
+    crate::cpufit::start(kv.clone());
+    let mut gen = 0;
     let open = Arc::new(AtomicUsize::new(0));
     while !kv.stop.load(Ordering::Relaxed) {
         match l.accept() {
@@ -42,7 +44,11 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
                     open.fetch_sub(1, Ordering::Relaxed);
                 }
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                // (new connection threads inherit the CPUs of this one)
+                crate::cpufit::follow(&mut gen);
+                std::thread::sleep(Duration::from_millis(5))
+            }
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
@@ -54,6 +60,8 @@ enum Flow {
 }
 
 struct Session {
+    /// The CPU set of this thread as of `cpufit` generation.
+    cpus: u64,
     /// The name of the last command, shown by `CLIENT LIST`.
     last_cmd: Arc<std::sync::Mutex<String>>,
     /// `CLIENT REPLY OFF`: replies are not sent (pushes are).
@@ -101,6 +109,7 @@ impl Session {
         let authed = kv.cfg.auth.is_none();
         kv.ctl.add_conn(conn.clone());
         Ok(Session {
+            cpus: 0,
             last_cmd,
             reply_off: Default::default(),
             reply_skip: Default::default(),
@@ -189,6 +198,7 @@ impl Session {
             if self.conn.is_dead() {
                 return;
             }
+            crate::cpufit::follow(&mut self.cpus);
             match self.sock.read(&mut tmp) {
                 Ok(0) => return,
                 Ok(n) => buf.extend_from_slice(&tmp[..n]),
