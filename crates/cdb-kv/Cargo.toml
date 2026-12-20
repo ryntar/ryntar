@@ -10,8 +10,6 @@ indexmap = "2"
 mlua = { version = "0.11", features = ["lua51", "vendored", "send"] }
 serde_json.workspace = true
 rustc-hash = "2"
-
-[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]
