@@ -36,7 +36,9 @@ fn parse_dir(path: &str, b: &[u8]) -> Result<Dir> {
         return Err(corrupt(path, "not a pack"));
     }
     let at = u64::from_le_bytes(b[b.len() - 16..b.len() - 8].try_into().unwrap_or_default()) as usize;
-    let mut d = b.get(at..b.len() - 16).ok_or_else(|| corrupt(path, "directory out of the file"))?;
+    let mut d = b
+        .get(at..b.len() - 16)
+        .ok_or_else(|| corrupt(path, "directory out of the file"))?;
     let mut take = |n: usize| -> Result<&[u8]> {
         if d.len() < n {
             return Err(corrupt(path, "directory cut short"));
@@ -49,7 +51,9 @@ fn parse_dir(path: &str, b: &[u8]) -> Result<Dir> {
     let mut dir = Dir::with_capacity(count);
     for _ in 0..count {
         let n = u16::from_le_bytes(take(2)?.try_into().unwrap_or_default()) as usize;
-        let name = std::str::from_utf8(take(n)?).map_err(|_| corrupt(path, "member name"))?.to_string();
+        let name = std::str::from_utf8(take(n)?)
+            .map_err(|_| corrupt(path, "member name"))?
+            .to_string();
         let off = u64::from_le_bytes(take(8)?.try_into().unwrap_or_default());
         let len = u64::from_le_bytes(take(8)?.try_into().unwrap_or_default());
         if off.checked_add(len).is_none_or(|e| e > at as u64) {
@@ -133,11 +137,16 @@ impl ReadAt for SliceRead {
     }
 }
 
+/// A mapped pack with its directory.
+type Pack = Arc<(Arc<dyn Mapped>, Dir)>;
+/// A member: the mapping of its pack, its offset and its length.
+type Member = (Arc<dyn Mapped>, u64, u64);
+
 /// A storage that reads the members of packs as files of their own (see the module).
 pub struct PackFs<S: Storage> {
     inner: S,
     /// base → its pack (mapped, with its directory); None: the base has no pack.
-    packs: RwLock<HashMap<String, Option<Arc<(Arc<dyn Mapped>, Dir)>>>>,
+    packs: RwLock<HashMap<String, Option<Pack>>>,
 }
 
 impl<S: Storage> PackFs<S> {
@@ -162,8 +171,10 @@ impl<S: Storage> PackFs<S> {
     }
 
     /// The pack member of `path`: (the pack's mapping, offset, length); None when it is no member.
-    fn member(&self, path: &str) -> Result<Option<(Arc<dyn Mapped>, u64, u64)>> {
-        let Some((base, suffix)) = split(path) else { return Ok(None) };
+    fn member(&self, path: &str) -> Result<Option<Member>> {
+        let Some((base, suffix)) = split(path) else {
+            return Ok(None);
+        };
         if suffix == EXT || suffix.ends_with(".tmp") {
             return Ok(None);
         }

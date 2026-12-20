@@ -795,3 +795,135 @@ fn bulks_and_refreshes_side_by_side() {
     assert!(t0.elapsed() < Duration::from_secs(60));
     server.shutdown().unwrap();
 }
+
+/// One `tools/call` of the MCP tool `run`: (isError, text).
+fn mcp_run(server: &Server, user: Option<&str>, code: &str) -> (bool, String) {
+    let msg = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "run", "arguments": {"code": code}}});
+    let (s, v) = call(server, user, "POST", "/_mcp", &msg.to_string());
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["id"], 7);
+    let r = &v["result"];
+    (
+        r["isError"].as_bool().unwrap(),
+        r["content"][0]["text"].as_str().unwrap().to_string(),
+    )
+}
+
+#[test]
+fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
+    let _one = alone();
+    let dir = Dir::new("mcp");
+    // off by default
+    {
+        let server = Server::builder(config(&dir.0)).start().unwrap();
+        assert_eq!(call(&server, None, "POST", "/_mcp", "{}").0, 400);
+        server.shutdown().unwrap();
+    }
+    let mut cfg = Config {
+        credentials: vec![
+            credential("reader", Role::Read),
+            credential("shop", Role::None).on(Role::Write, ["orders-*"]),
+            credential("root", Role::Admin),
+        ],
+        mcp: Some(cdb_server::McpConfig {
+            timeout: Duration::from_millis(1500),
+            memory: 32 << 20,
+            max_ops: 20,
+        }),
+        ..config(&dir.0)
+    };
+    cfg.kv = Some(cdb_server::KvConfig {
+        addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    });
+    let server = Server::builder(cfg).start().unwrap();
+    let root = Some("root");
+    // the protocol
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}});
+    let (s, v) = call(&server, root, "POST", "/_mcp", &init.to_string());
+    assert_eq!((s, &v["result"]["protocolVersion"]), (200, &json!("2025-03-26")), "{v}");
+    assert_eq!(v["result"]["serverInfo"]["name"], "ryntar");
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    assert_eq!(call(&server, root, "POST", "/_mcp", &note.to_string()).0, 202);
+    let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    let (_, v) = call(&server, root, "POST", "/_mcp", &list.to_string());
+    assert_eq!(v["result"]["tools"][0]["name"], "run");
+    let bad = json!({"jsonrpc": "2.0", "id": 3, "method": "nope"});
+    assert_eq!(
+        call(&server, root, "POST", "/_mcp", &bad.to_string()).1["error"]["code"],
+        -32601
+    );
+    assert_eq!(call(&server, None, "POST", "/_mcp", &list.to_string()).0, 401);
+    // several operations in one call, only the result comes back
+    let (err, text) = mcp_run(
+        &server,
+        root,
+        r#"
+        for (let i = 0; i < 5; i++) index("orders-1", {n: i, kind: i % 2 ? "odd" : "even"}, "d" + i);
+        es("POST", "/orders-1/_refresh");
+        const r = search("orders-1", {size: 0, aggs: {k: {terms: {field: "kind.keyword"}}}});
+        redis("SET", "last", r.hits.total.value);
+        console.log("buckets", r.aggregations.k.buckets.length);
+        return {total: Number(redis("GET", "last")), kinds: r.aggregations.k.buckets.map(b => b.key)};
+        "#,
+    );
+    assert!(!err, "{text}");
+    let (res, log) = text.split_once("\n--- log\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(res).unwrap(),
+        json!({"total": 5, "kinds": ["even", "odd"]})
+    );
+    assert_eq!(log, "buckets 2");
+    // errors of the API reach the program, which may catch them
+    let (err, text) = mcp_run(
+        &server,
+        root,
+        r#"try { es("GET", "/missing/_doc/1"); } catch (e) { return e.status; }"#,
+    );
+    assert_eq!((err, text.as_str()), (false, "404"));
+    let (err, text) = mcp_run(&server, root, "throw new Error('mine')");
+    assert!(err && text.starts_with("mine"), "{text}");
+    // the caller's permissions apply to every operation
+    let (err, text) = mcp_run(
+        &server,
+        Some("reader"),
+        r#"return search("orders-1", {size: 0}).hits.total.value"#,
+    );
+    assert_eq!((err, text.as_str()), (false, "5"));
+    let (err, text) = mcp_run(&server, Some("reader"), r#"index("orders-1", {n: 9})"#);
+    assert!(err && text.contains("403"), "{text}");
+    let (err, text) = mcp_run(&server, Some("reader"), r#"redis("SET", "x", "1")"#);
+    assert!(err && text.contains("Write"), "{text}");
+    assert!(!mcp_run(&server, root, r#"index("secret", {n: 1}, "s")"#).0);
+    let (err, text) = mcp_run(
+        &server,
+        Some("shop"),
+        r#"index("orders-2", {n: 1}); return search("secret", {})"#,
+    );
+    assert!(err && text.contains("403"), "{text}");
+    // limits: operations, time, memory; the sandbox has no host access
+    let (err, text) = mcp_run(&server, root, r#"for (;;) redis("PING")"#);
+    assert!(err && text.contains("at most 20 operations"), "{text}");
+    let t = Instant::now();
+    let (err, text) = mcp_run(&server, root, "for (;;) {}");
+    assert!(err && text.contains("out of time"), "{text}");
+    assert!(t.elapsed() < Duration::from_secs(5));
+    let (err, text) = mcp_run(
+        &server,
+        root,
+        "return [typeof require, typeof std, typeof os, typeof fetch]",
+    );
+    assert_eq!(
+        (err, text.as_str()),
+        (false, r#"["undefined","undefined","undefined","undefined"]"#)
+    );
+    let (err, _) = mcp_run(&server, root, "const a = []; for (;;) a.push('x'.repeat(1000))");
+    assert!(err);
+    let (err, text) = mcp_run(&server, root, "return 1 + 1");
+    assert_eq!((err, text.as_str()), (false, "2"));
+    // the server still answers
+    assert_eq!(count(&server, "orders-1"), 5);
+    server.shutdown().unwrap();
+}

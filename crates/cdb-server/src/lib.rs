@@ -107,6 +107,7 @@ mod langstem;
 mod lattice;
 mod mapping;
 mod marks;
+mod mcp;
 mod memgov;
 mod merge_policy;
 mod mlt;
@@ -176,7 +177,7 @@ pub use auth::{Credential, Role};
 pub use embed::{Builder, Server, StopHandle};
 pub use http::Limits as HttpLimits;
 pub use routes::{encode_segment, Database, Request, Response};
-pub use settings::{init_logging, ClusterConfig, Config, Error, KvConfig, TlsConfig};
+pub use settings::{init_logging, ClusterConfig, Config, Error, KvConfig, McpConfig, TlsConfig};
 
 /// The Elasticsearch version the server pretends to be (the test bench reference).
 pub(crate) const ES_VERSION: &str = "9.5.7";
