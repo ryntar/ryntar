@@ -7722,6 +7722,8 @@ mod server_tests {
             assert_eq!(call(&s, "PUT", "/_cluster/settings", &body).0, status, "{v}");
             let want = (v == "\"1h\"").then(|| std::time::Duration::from_secs(3600));
             if status == 200 {
+                // (the settings in force are applied when the next request is routed)
+                call(&s, "GET", "/_cluster/settings", "");
                 assert_eq!(crate::query::limits::default_search_timeout(), want, "{v}");
             }
         }
