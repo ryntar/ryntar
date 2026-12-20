@@ -9,18 +9,33 @@ use cdb_common::log::{Level, Module};
 use cdb_kv::ctx::HashChange;
 use cdb_kv::resp::Reply;
 use serde_json::{json, Value as J};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// Gives the kv module its memory: `maxmemory` (default a quarter of the limit) comes off the server's limit and,
-/// in proportion, off the parts of it that were set.
+/// Gives the kv module its memory. With `maxmemory` set, it comes off the server's limit and, in proportion, off
+/// the parts of it that were set. Without, the module and the search share the limit: see [`balance`].
 pub fn carve_memory(cfg: &mut Config) -> Result<(), Error> {
     let Some(k) = cfg.kv.clone() else { return Ok(()) };
     let full = Memory::of(cfg)?.limit;
-    let kv = k.maxmemory.unwrap_or(full / 4);
+    let Some(kv) = k.maxmemory else {
+        // shared: the keys may take all but the floor of the search, the caches of the search give way to them
+        // (`balance`); memory_limit stays whole
+        let floor = search_floor(full);
+        if floor + (64 << 20) > full {
+            return Err(Error::Config(format!(
+                "memory_limit ({full} bytes) is too small for the kv module next to the search"
+            )));
+        }
+        SHARED.store(full, Ordering::Relaxed);
+        if let Some(k) = cfg.kv.as_mut() {
+            k.maxmemory = Some(full - floor);
+        }
+        return Ok(());
+    };
+    SHARED.store(0, Ordering::Relaxed);
     if kv + (64 << 20) > full {
         return Err(Error::Config(format!(
             "kv maxmemory ({kv} bytes) leaves less than 64MB of memory_limit ({full} bytes)"
@@ -36,6 +51,44 @@ pub fn carve_memory(cfg: &mut Config) -> Result<(), Error> {
         k.maxmemory = Some(kv);
     }
     Ok(())
+}
+
+/// memory_limit when the kv module and the search share it (no `--kv-maxmemory`), else 0.
+static SHARED: AtomicUsize = AtomicUsize::new(0);
+
+/// What the search keeps of a shared memory_limit whatever the keys hold: 18%, at least 64MB.
+pub fn search_floor(full: usize) -> usize {
+    (full / 100 * 18).max(64 << 20)
+}
+
+/// The share of a shared memory_limit the search may hold while the keys hold `kv_used`: the rest, never less
+/// than the floor.
+pub fn search_room(full: usize, kv_used: usize) -> usize {
+    full.saturating_sub(kv_used).max(search_floor(full))
+}
+
+/// Shared memory: every 200 ms the caches of the search are fitted into what the keys leave. Their caps follow
+/// the room in proportion (the structure cache 45% of it, as of a whole limit), and what they hold above it is
+/// evicted, the block cache first.
+fn balance(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, full: usize, stop: Arc<AtomicBool>) {
+    let structs_cap = crate::index::STRUCTS.cap.load(Ordering::Relaxed);
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(200));
+        let Some(core) = core.upgrade() else { return };
+        let room = search_room(full, kv.used_memory());
+        let cap = (structs_cap as u128 * room as u128 / full as u128) as usize;
+        crate::index::STRUCTS.cap.store(cap, Ordering::Relaxed);
+        // (the caches of the search: 60% of their room, as of a whole limit: structures 45, blocks 15)
+        let caches = room / 100 * 60;
+        let cache = &core.api().cache;
+        let held = cache.bytes() + crate::index::STRUCTS.stats().1;
+        if held > caches {
+            let n = cache.shrink(held - caches);
+            if n < held - caches {
+                crate::index::STRUCTS.shrink(held - caches - n);
+            }
+        }
+    }
 }
 
 /// The running module.
@@ -905,6 +958,16 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
                 .map_err(|e| Error::Start(e.to_string()))?,
         );
     }
+    let full = SHARED.load(Ordering::Relaxed);
+    if full > 0 {
+        let (k2, w, st) = (kv.clone(), Arc::downgrade(core), stop.clone());
+        threads.push(
+            std::thread::Builder::new()
+                .name("kv-memory".into())
+                .spawn(move || balance(k2, w, full, st))
+                .map_err(|e| Error::Start(e.to_string()))?,
+        );
+    }
     let _ = core.set_kv(kv);
     cdb_common::log!(Module::Core, Level::Info, "kv listening (Redis protocol)"; addr = server.addr.to_string().as_str(), maxmemory = k.maxmemory.unwrap_or(0) as u64, persist = k.persist);
     Ok(Running {
@@ -1203,4 +1266,19 @@ fn shards_api(core: &Arc<Core>, body: Option<&[u8]>) -> Response {
         .collect();
     let even = owners(&table) == owners(&even_table(count));
     out(200, json!({"count": count, "balanced": even, "shards": shards}))
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn the_search_keeps_its_floor_of_a_shared_limit() {
+        let full = 1000 << 20;
+        assert_eq!(search_floor(full), full / 100 * 18);
+        assert_eq!(search_floor(200 << 20), 64 << 20);
+        assert_eq!(search_room(full, 0), full);
+        assert_eq!(search_room(full, 300 << 20), 700 << 20);
+        assert_eq!(search_room(full, full), search_floor(full));
+    }
 }

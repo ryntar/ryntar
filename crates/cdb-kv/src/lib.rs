@@ -852,6 +852,11 @@ impl Kv {
             .then(|| Reply::err("NOREPLICAS Not enough good replicas to write."))
     }
 
+    /// Bytes the keys hold now (as `INFO memory` counts them).
+    pub fn used_memory(&self) -> usize {
+        self.db.used.load(Ordering::Relaxed)
+    }
+
     pub fn over_limit(&self) -> bool {
         let m = self.maxmemory();
         m > 0 && self.db.used.load(Ordering::Relaxed) > m

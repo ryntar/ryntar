@@ -927,3 +927,43 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
     assert_eq!(count(&server, "orders-1"), 5);
     server.shutdown().unwrap();
 }
+
+#[test]
+fn kv_and_search_share_memory_unless_kv_maxmemory_is_set() {
+    let _one = alone();
+    let info_max = |server: &Server| {
+        let mut c = std::net::TcpStream::connect(server.kv_addr().unwrap()).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let info = resp(&mut c, &["INFO", "memory"]);
+        let line = info.lines().find(|l| l.starts_with("maxmemory:")).unwrap().to_string();
+        line["maxmemory:".len()..].trim().parse::<usize>().unwrap()
+    };
+    let dir = Dir::new("kvshare");
+    let full = 512usize << 20;
+    for (max, want) in [(None, full - full / 100 * 18), (Some(100usize << 20), 100 << 20)] {
+        let mut cfg = Config {
+            memory_limit: Some(full),
+            ..config(&dir.0)
+        };
+        cfg.kv = Some(cdb_server::KvConfig {
+            addr: "127.0.0.1:0".into(),
+            maxmemory: max,
+            ..Default::default()
+        });
+        let server = Server::builder(cfg).start().unwrap();
+        assert_eq!(info_max(&server), want);
+        // keys well past the old quarter of the limit fit in the shared memory, and the search still answers
+        if max.is_none() {
+            let mut c = std::net::TcpStream::connect(server.kv_addr().unwrap()).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let v = "x".repeat(1 << 20);
+            for i in 0..200 {
+                assert_eq!(resp(&mut c, &["SET", &format!("k{i}"), &v]), "+OK\r\n");
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(call(&server, None, "PUT", "/i/_doc/1?refresh=true", "{}").0, 201);
+            assert_eq!(count(&server, "i"), 1);
+        }
+        server.shutdown().unwrap();
+    }
+}

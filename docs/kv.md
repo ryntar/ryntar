@@ -16,13 +16,19 @@ ryntar-server --kv-addr 127.0.0.1:6379
 | Flag | Variable | Default | |
 |---|---|---|---|
 | `--kv-addr` | `RYNTAR_KV_ADDR` | off | `host:port` of the Redis protocol |
-| `--kv-maxmemory` | `RYNTAR_KV_MAXMEMORY` | a quarter of `memory_limit` | memory for keys; it comes off `memory_limit` |
+| `--kv-maxmemory` | `RYNTAR_KV_MAXMEMORY` | shared (see below) | memory for keys; when set, it comes off `memory_limit` |
 | `--kv-maxmemory-policy` | `RYNTAR_KV_MAXMEMORY_POLICY` | `noeviction` | also `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl` |
 | `--kv-appendfsync` | `RYNTAR_KV_APPENDFSYNC` | `everysec` | `always`: a write is acknowledged once it is on disk; `no`: the system decides |
 | `--kv-persist` | `RYNTAR_KV_PERSIST` | `true` | `false`: memory only |
 | `--kv-maxclients` | `RYNTAR_KV_MAXCLIENTS` | `10000` | |
 | `--kv-shards` | `RYNTAR_KV_SHARDS` | `1` | in a cluster: the keys are split in this many shards by hash slot, see below |
 | `--kv-sentinel-name` | `RYNTAR_KV_SENTINEL_NAME` | `ryntar` | the name of the primary for Sentinel clients (one shard) |
+
+**Shared memory.** Without `--kv-maxmemory` the keys and the search share `memory_limit`, so it need not be
+split by hand: the keys may take all of it but the floor of the search (18%, at least 64MB; `INFO memory`
+shows that as `maxmemory`), and the caches of the search take what the keys leave. Every 200 ms the caps of the
+search caches follow what the keys hold, and what the caches hold above their share is evicted. With
+`--kv-maxmemory` the split is fixed as before: that much comes off `memory_limit`.
 
 The memory of kv is carved out of the server's `memory_limit`: with `--memory-limit 4gb` and the default,
 search gets 3 GB and kv 1 GB. When kv is full, writes fail with the Redis error
