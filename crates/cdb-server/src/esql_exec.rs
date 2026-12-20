@@ -608,12 +608,22 @@ impl Pts {
     }
 
     /// `f(row, point)` for every row of `docs` in row order (`None`: no point).
-    fn each(&self, docs: &RoaringBitmap, mut f: impl FnMut(u32, Option<(f64, f64)>)) -> EsResult<()> {
+    fn each(&self, docs: &RoaringBitmap, f: impl FnMut(u32, Option<(f64, f64)>)) -> EsResult<()> {
+        self.each_in(docs, 0..u32::MAX, f)
+    }
+
+    /// [`Pts::each`] for the rows of `docs` in `rows`.
+    fn each_in(
+        &self,
+        docs: &RoaringBitmap,
+        rows: std::ops::Range<u32>,
+        mut f: impl FnMut(u32, Option<(f64, f64)>),
+    ) -> EsResult<()> {
         if let Some((a, b)) = &self.dense {
             let (Dv::F { vals: la, valid: va }, Dv::F { vals: lo, valid: vo }) = (&**a, &**b) else {
                 unreachable!("dense columns are of doubles");
             };
-            for r in docs.iter() {
+            for r in docs.range(rows) {
                 let i = r as usize;
                 let ok = i < la.len()
                     && i < lo.len()
@@ -624,19 +634,19 @@ impl Pts {
             return Ok(());
         }
         let (Some(la), Some(lo)) = (&self.lat, &self.lon) else {
-            docs.iter().for_each(|r| f(r, None));
+            docs.range(rows).for_each(|r| f(r, None));
             return Ok(());
         };
         let br = la.block_rows() as u32;
         let (mut lav, mut lov, mut va, mut vo) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut ca, mut co) = (la.cursor(), lo.cursor());
-        let (Some(first), Some(last)) = (docs.min(), docs.max()) else {
+        let (Some(first), Some(last)) = (docs.range(rows.clone()).next(), docs.range(rows.clone()).next_back()) else {
             return Ok(());
         };
         for b in first / br..=(last / br).min(la.blocks().saturating_sub(1) as u32) {
             let start = b * br;
             let n = la.rows_in_block(b as usize) as u32;
-            let range = start..start + n;
+            let range = start.max(rows.start)..(start + n).min(rows.end);
             let k = docs.range_cardinality(range.clone());
             if k == 0 {
                 continue;
@@ -887,12 +897,43 @@ struct Sums {
     n: u64,
 }
 
+/// Rows from which a segment's sums are split over several threads, and rows of one part (a whole number of
+/// blocks): a large segment would otherwise keep one thread busy while the others wait.
+const PAR_ROWS: u64 = 1 << 14;
+const PART_ROWS: u32 = 1 << 16;
+
+/// The sums of the points of `docs`. They are exact integers, so the parts can be added in any order.
 fn sums(st: &SegState, col: u32, docs: &RoaringBitmap) -> EsResult<Sums> {
+    use rayon::prelude::*;
     let pts = Pts::open_once(st, col)?;
+    let (Some(first), Some(last)) = (docs.min(), docs.max()) else {
+        return Ok(Sums::default());
+    };
+    if docs.len() < PAR_ROWS {
+        return sums_in(&pts, docs, first..last + 1);
+    }
+    let br = pts.lat.as_ref().map_or(1, |c| c.block_rows() as u32).max(1);
+    let per = (PART_ROWS / br).max(1) * br;
+    let parts: Vec<std::ops::Range<u32>> = (first - first % per..=last)
+        .step_by(per as usize)
+        .map(|a| a.max(first)..a.saturating_add(per).min(last + 1))
+        .collect();
+    let done: Vec<EsResult<Sums>> = parts.par_iter().map(|r| sums_in(&pts, docs, r.clone())).collect();
+    let mut t = Sums::default();
+    for s in done {
+        let s = s?;
+        t.lat += s.lat;
+        t.lon += s.lon;
+        t.n += s.n;
+    }
+    Ok(t)
+}
+
+fn sums_in(pts: &Pts, docs: &RoaringBitmap, rows: std::ops::Range<u32>) -> EsResult<Sums> {
     let (mut a, mut b, mut n) = (0i128, 0i128, 0u64);
     let (mut pa, mut pb) = (0i64, 0i64);
     let mut k = 0u32;
-    pts.each(docs, |_, p| {
+    pts.each_in(docs, rows, |_, p| {
         if let Some((la, lo)) = p {
             let (ea, eo) = crate::geo::encode(la, lo);
             pa += ea as i64;
