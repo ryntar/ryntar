@@ -265,7 +265,11 @@ pub fn command(kv: &crate::Kv, a: &[Vec<u8>]) -> Reply {
                 .flat_map(|s| s.slots.iter())
                 .map(|&(x, y)| (y - x) as usize + 1)
                 .sum();
-            let ok = assigned == SLOTS as usize && v.shards.iter().all(|s| s.primary.is_some());
+            let ok = assigned == SLOTS as usize
+                && v.shards
+                    .iter()
+                    .filter(|s| !s.slots.is_empty())
+                    .all(|s| s.primary.is_some());
             let known: usize = v.shards.iter().map(|s| s.nodes().count()).sum();
             let lines = [
                 format!("cluster_state:{}", if ok { "ok" } else { "fail" }),

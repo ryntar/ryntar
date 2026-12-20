@@ -114,6 +114,29 @@ pub struct Config {
     pub cluster: Option<ClusterConfig>,
     /// The kv module (the Redis protocol). Default: off.
     pub kv: Option<KvConfig>,
+    /// The MCP endpoint `/_mcp` (scripts in a sandbox, `mcp.rs`). Default: off.
+    pub mcp: Option<McpConfig>,
+}
+
+/// The MCP endpoint: limits of one script call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpConfig {
+    /// wall time of a call (`--mcp-timeout-ms`, default 5000)
+    pub timeout: Duration,
+    /// memory of the script's interpreter (`--mcp-memory`, default 64mb)
+    pub memory: usize,
+    /// database operations a call may make (`--mcp-max-ops`, default 100)
+    pub max_ops: usize,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        McpConfig {
+            timeout: Duration::from_millis(5000),
+            memory: 64 << 20,
+            max_ops: 100,
+        }
+    }
 }
 
 /// The kv module: keys in memory, pub/sub and queues over the Redis protocol, on a port of its own.
@@ -196,6 +219,7 @@ impl Default for Config {
             drain_timeout: Duration::from_secs(120),
             cluster: None,
             kv: None,
+            mcp: None,
         }
     }
 }
@@ -436,6 +460,20 @@ impl Config {
             service_name: get("service-name", "RYNTAR_SERVICE_NAME", &d.service_name),
             drain_timeout: Duration::from_secs(num("drain-timeout-s", "RYNTAR_DRAIN_TIMEOUT_S", 120) as u64),
             cluster,
+            mcp: match (
+                args.iter().any(|a| a == "--mcp"),
+                get("mcp", "RYNTAR_MCP", "false").trim(),
+            ) {
+                (true, _) | (_, "true" | "1" | "on") => {
+                    let m = McpConfig::default();
+                    Some(McpConfig {
+                        timeout: Duration::from_millis(num("mcp-timeout-ms", "RYNTAR_MCP_TIMEOUT_MS", 5000) as u64),
+                        memory: size("mcp-memory", "RYNTAR_MCP_MEMORY", m.memory),
+                        max_ops: num("mcp-max-ops", "RYNTAR_MCP_MAX_OPS", 100),
+                    })
+                }
+                (false, _) => None,
+            },
             kv: {
                 let addr = get("kv-addr", "RYNTAR_KV_ADDR", "");
                 let k = KvConfig::default();

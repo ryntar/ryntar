@@ -859,3 +859,146 @@ fn kv_shards_split_the_slots_and_route_clients() {
         "+OK"
     );
 }
+
+#[test]
+fn stats_segments_and_term_vectors_cover_every_shard() {
+    let c = Cluster::start("stats");
+    let m =
+        r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"mappings":{"properties":{"t":{"type":"text"}}}}"#;
+    c.call(0, "PUT", "/tv", m);
+    let docs: String = (1..=30)
+        .map(|i| {
+            format!(
+                "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"t\":\"quick fox {}\"}}\n",
+                if i % 3 == 0 { "jumps" } else { "runs" }
+            )
+        })
+        .collect();
+    let r = c.call(1, "POST", "/tv/_bulk?refresh=true", &docs);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    for n in 0..3 {
+        let s = c.call(n, "GET", "/_cluster/stats", "");
+        assert_eq!(s["indices"]["docs"]["count"], json!(30), "node {n}: {s}");
+        assert_eq!(s["nodes"]["count"]["total"], json!(3), "node {n}");
+        assert_eq!(s["indices"]["shards"]["primaries"], json!(6), "node {n}");
+        let segs = c.call(n, "GET", "/_cat/segments/tv?format=json", "");
+        let docs: u64 = segs
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| r["docs.count"].as_str().unwrap_or("0").parse::<u64>().unwrap())
+            .sum();
+        assert_eq!(docs, 30, "node {n}: {segs}");
+        let g = c.call(n, "GET", "/tv/_segments", "");
+        assert_eq!(
+            g["indices"]["tv"]["shards"].as_object().map(|o| o.len()),
+            Some(6),
+            "node {n}"
+        );
+        let shards = c.call(n, "GET", "/_cat/shards/tv?format=json", "");
+        assert_eq!(shards.as_array().map(|a| a.len()), Some(6), "node {n}: {shards}");
+        let v = c.call(n, "GET", "/tv/_termvectors/3?term_statistics=true", "");
+        let t = &v["term_vectors"]["t"];
+        assert_eq!(t["field_statistics"]["doc_count"], json!(30), "node {n}: {v}");
+        assert_eq!(t["terms"]["jumps"]["doc_freq"], json!(10), "node {n}: {v}");
+        assert_eq!(t["terms"]["fox"]["ttf"], json!(30), "node {n}: {v}");
+    }
+}
+
+#[test]
+fn kv_shards_grow_and_their_slots_move_without_losing_keys() {
+    let c = Cluster::start_kv("kvgrow", true, &["--kv-shards", "2"]);
+    let t0 = Instant::now();
+    while !(0..3).all(|i| redis(c.kv[i], &["CLUSTER", "INFO"]).is_ok_and(|r| r == "cluster_state:ok")) {
+        assert!(t0.elapsed() < Duration::from_secs(60), "the kv shards did not start");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    for i in 0..300 {
+        let k = format!("key{i}");
+        assert_eq!(redis_routed(c.kv[0], &["SET", &k, &i.to_string()]).unwrap(), "+OK");
+    }
+    assert_eq!(
+        redis_routed(c.kv[0], &["SET", "ttl1", "x", "EX", "1000"]).unwrap(),
+        "+OK"
+    );
+    let r = c.call(0, "PUT", "/_kv/_shards", r#"{"count":3}"#);
+    assert_eq!(r["count"], json!(3), "{r}");
+    // writers keep going while slots move: TRYAGAIN is retried, as clients of Redis Cluster do
+    let kv = c.kv.clone();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let st = stop.clone();
+    let w = std::thread::spawn(move || {
+        let mut acked = 0u64;
+        let mut n = 0u64;
+        while !st.load(std::sync::atomic::Ordering::Relaxed) {
+            n += 1;
+            let k = format!("w{}", n % 50);
+            loop {
+                match redis_routed(kv[(n % 3) as usize], &["INCR", &k]) {
+                    Ok(r) if r.starts_with(':') => {
+                        acked += 1;
+                        break;
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        }
+        acked
+    });
+    let t0 = Instant::now();
+    loop {
+        let s = c.call(0, "GET", "/_kv/_shards", "");
+        if s["balanced"] == json!(true)
+            && s["shards"]
+                .as_array()
+                .is_some_and(|a| a.iter().all(|x| !x["primary"].is_null()))
+        {
+            break;
+        }
+        if t0.elapsed() > Duration::from_secs(120) {
+            for i in 0..3 {
+                let log = std::fs::read_to_string(c.dir.join(format!("n{i}.log"))).unwrap_or_default();
+                for l in log.lines().filter(|l| l.contains(" kv ") || l.contains("[kv")) {
+                    eprintln!("n{i}: {l}");
+                }
+            }
+            panic!("slots did not move: {s}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let acked = w.join().unwrap();
+    // (every node knows the new owners)
+    std::thread::sleep(Duration::from_secs(2));
+    for i in 0..300 {
+        for n in 0..3 {
+            assert_eq!(
+                redis_routed(c.kv[n], &["GET", &format!("key{i}")]).unwrap(),
+                i.to_string(),
+                "key{i} from node {n}"
+            );
+        }
+    }
+    let ttl: i64 = redis_routed(c.kv[1], &["TTL", "ttl1"])
+        .unwrap()
+        .trim_start_matches(':')
+        .parse()
+        .unwrap();
+    assert!(ttl > 900, "ttl {ttl}");
+    let mut total = 0u64;
+    for k in 0..50 {
+        let v = redis_routed(c.kv[2], &["GET", &format!("w{k}")]).unwrap();
+        total += v.parse::<u64>().unwrap_or(0);
+    }
+    assert_eq!(total, acked, "every acknowledged INCR is there");
+    // the keys of each slot are on one primary only
+    let s = c.call(0, "GET", "/_kv/_shards", "");
+    let slots: Vec<u64> = s["shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["slot_count"].as_u64().unwrap())
+        .collect();
+    assert_eq!(slots.iter().sum::<u64>(), 16384, "{s}");
+    assert!(slots.iter().all(|&n| n > 5000), "{s}");
+}

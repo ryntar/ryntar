@@ -79,6 +79,10 @@ pub trait Storage: Send + Sync + 'static {
     fn delete(&self, path: &str) -> Result<()>;
     /// All files under a directory prefix (recursively), paths relative to the storage root.
     fn list(&self, dir: &str) -> Result<Vec<String>>;
+    /// Reads the members of packs as files (`pack::PackFs`): segments may be written packed.
+    fn packs(&self) -> bool {
+        false
+    }
 
     /// Exclusive lock (lock file): protects the table directory from a second writing process.
     /// The returned object holds the lock until it is dropped. The default is a no-op.

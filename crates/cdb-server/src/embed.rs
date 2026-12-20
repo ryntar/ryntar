@@ -39,6 +39,8 @@ pub(crate) struct Core {
     calls: AtomicUsize,
     /// such requests are refused: the server has shut down
     closed: AtomicBool,
+    /// the MCP endpoint `/_mcp` (`mcp.rs`); None: off
+    pub(crate) mcp: Option<crate::settings::McpConfig>,
 }
 
 impl Core {
@@ -96,7 +98,8 @@ impl Core {
         };
         // (the headers are checked as Elasticsearch checks them for its API, not for the routes of the program)
         // (bodies of /_kv and /_queue are raw values, of any media type)
-        if matches!(own, Found::Nothing) && !crate::kvglue::is_kv_path(&req.path) {
+        let mcp = matches!(own, Found::Nothing) && crate::mcp::is_mcp_path(&req.path);
+        if matches!(own, Found::Nothing) && !crate::kvglue::is_kv_path(&req.path) && !mcp {
             if let Some(refused) = http::media_error(req) {
                 return refused;
             }
@@ -105,6 +108,8 @@ impl Core {
             Found::Route(r, _) => Some(r.role),
             // (the kv module checks the role of each operation itself)
             Found::Nothing if crate::kvglue::is_kv_path(&req.path) => Some(Role::None),
+            // (each operation of a script is checked with the caller's permissions)
+            Found::Nothing if mcp => Some(Role::None),
             _ => None,
         };
         let caller = match auth::check(req, need) {
@@ -122,6 +127,9 @@ impl Core {
             if let Some(r) = crate::kvglue::http(self, req, caller.map_or(Role::Admin, |c| c.role)) {
                 return r;
             }
+        }
+        if mcp {
+            return crate::mcp::http(self, req, caller);
         }
         if req.path == "/_prometheus/metrics" {
             let mut out = String::new();
@@ -423,8 +431,10 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     obs::set_slowlog_ms(cfg.slowlog_ms.unwrap_or(u64::MAX));
     obs::init_tracing(cfg.otlp_endpoint.take(), cfg.trace_sample, cfg.service_name.clone());
     // data persists across restarts: catalog + shard manifests (ADR-0027)
-    let storage: Arc<dyn cdb_format::storage::Storage> =
-        Arc::new(cdb_format::storage::LocalFs::new(&data).map_err(|e| Error::Start(format!("data dir: {e}")))?);
+    // (the part files of a segment are packed in one file: `cdb_format::pack`)
+    let storage: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::pack::PackFs::new(
+        cdb_format::storage::LocalFs::new(&data).map_err(|e| Error::Start(format!("data dir: {e}")))?,
+    ));
     let node_lock = lock_data_dir(storage.as_ref(), &data)?;
     // server memory quotas (ADR-0030): the structure cache (columns, text indices) gets 45% of the limit,
     // the raw block cache at most 15% (it is needed mainly for _source and one-off decoding)
@@ -462,6 +472,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         routes,
         calls: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
+        mcp: cfg.mcp.clone(),
     });
     let mut server = Server {
         core,

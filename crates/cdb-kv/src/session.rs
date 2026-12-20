@@ -60,6 +60,10 @@ enum Flow {
 }
 
 struct Session {
+    /// Authenticated as the cluster's own user (`Kv::cluster_auth`): may run the internal commands of resharding.
+    cluster_peer: bool,
+    /// The connection of a slot copy (`RYNTAR.IMPORTING`): its keys are taken whatever the slot's owner.
+    importing: bool,
     /// Connections to the primaries, on a node that holds no keys (`proxy.rs`).
     ups: crate::proxy::Upstreams,
     /// READONLY of a cluster client: a replica serves its reads.
@@ -115,6 +119,8 @@ impl Session {
         let authed = kv.cfg.auth.is_none();
         kv.ctl.add_conn(conn.clone());
         Ok(Session {
+            cluster_peer: false,
+            importing: false,
             ups: Default::default(),
             cluster_ro: false,
             multi_slot: None,
@@ -467,10 +473,29 @@ impl Session {
 
     /// The reply of `addr` to `argv`, as it came; an error reply when it cannot be reached.
     fn forward(&mut self, addr: &str, argv: &[Bytes]) -> Vec<u8> {
-        match self.ups.call(&self.kv, addr, self.v3, &[argv.to_vec()]) {
-            Ok(mut r) => r.pop().unwrap_or_default(),
-            Err(e) => crate::proxy::err(format!("CLUSTERDOWN the primary {addr} cannot be reached: {e}")),
+        // (a slot that moves to another shard answers TRYAGAIN for a moment: clients of a proxy do not know it)
+        for _ in 0..100 {
+            let r = match self.ups.call(&self.kv, addr, self.v3, &[argv.to_vec()]) {
+                Ok(mut r) => r.pop().unwrap_or_default(),
+                Err(e) => return crate::proxy::err(format!("CLUSTERDOWN the primary {addr} cannot be reached: {e}")),
+            };
+            if !r.starts_with(b"-TRYAGAIN") {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            // (the slot may belong to another shard by now)
+            if let Some(v) = self.kv.cluster() {
+                let keys = cmd::lookup(&argv[0]).map(|sp| sp.keys(argv)).unwrap_or_default();
+                if let Some(&k) = keys.first() {
+                    if let Some(p) = v.owner(crate::cluster::slot(&argv[k])).and_then(|o| o.primary.clone()) {
+                        if p.addr() != addr {
+                            return self.forward(&p.addr(), argv);
+                        }
+                    }
+                }
+            }
         }
+        crate::proxy::err("TRYAGAIN the slot is moving to another shard, try again")
     }
 
     /// Sent to every primary: the first error, or the first reply.
@@ -531,7 +556,7 @@ impl Session {
         use crate::cluster::Route;
         let spec = cmd::lookup(&argv[0])?;
         let keys = spec.keys(argv);
-        if keys.is_empty() || matches!(name, "exec" | "discard" | "multi") {
+        if self.importing || keys.is_empty() || matches!(name, "exec" | "discard" | "multi") {
             return None;
         }
         let mut slots: Vec<u16> = keys
@@ -541,6 +566,9 @@ impl Session {
             .collect();
         if self.multi.is_some() {
             slots.extend(self.multi_slot);
+        }
+        if spec.write() && slots.iter().any(|&s| self.kv.slot_moving(s)) {
+            return Some(Reply::err("TRYAGAIN the slot is moving to another shard, try again"));
         }
         match v.route(&slots, spec.write(), self.cluster_ro) {
             Route::Here => {
@@ -674,6 +702,22 @@ impl Session {
             "quit" => {
                 self.reply(out, &Reply::Ok);
                 return Flow::Close;
+            }
+            // (resharding: from the cluster's own user only)
+            "ryntar.migrate" | "ryntar.dropslots" | "ryntar.unblock" | "ryntar.importing"
+                if self.cluster_peer || self.kv.cfg.auth.is_none() =>
+            {
+                let r = match name.as_str() {
+                    "ryntar.importing" => {
+                        self.importing = true;
+                        Reply::Ok
+                    }
+                    "ryntar.migrate" => crate::migrate::migrate(&self.kv, &argv),
+                    "ryntar.dropslots" => crate::migrate::drop_slots(&self.kv, &argv),
+                    _ => crate::migrate::unblock(&self.kv, &argv),
+                };
+                self.reply(out, &r);
+                return Flow::Go;
             }
             // (a message published on another node of the cluster)
             "ryntar.publish" if argv.len() == 3 => {
@@ -937,6 +981,12 @@ impl Session {
         if std::mem::take(&mut self.multi_err) {
             return Reply::err("EXECABORT Transaction discarded because of previous errors.");
         }
+        // (the slot of the transaction began to move after its commands were queued)
+        if let Some(sl) = self.multi_slot.take() {
+            if self.kv.slot_moving(sl) && q.iter().any(|c| cmd::lookup(&c[0]).is_some_and(|sp| sp.write())) {
+                return Reply::err("TRYAGAIN the slot is moving to another shard, try again");
+            }
+        }
         let mut replies = Vec::with_capacity(q.len());
         let mut i = 0;
         let mut first = true;
@@ -1044,6 +1094,14 @@ impl Session {
             Some(can_write) => {
                 self.authed = true;
                 self.read_only = !can_write;
+                self.cluster_peer = can_write
+                    && self
+                        .kv
+                        .cluster_auth
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .is_some_and(|(u, _)| u == user);
                 if let Some(c) = self
                     .kv
                     .clients

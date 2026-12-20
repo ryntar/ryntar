@@ -61,6 +61,12 @@ A complete program: [crates/cdb-server/examples/own_route.rs](crates/cdb-server/
 paths, authentication and shutdown are in the documentation of the crate (`cargo doc -p cdb-server --lib --open`).
 For development, `cargo build --profile fast -p cdb-server` builds without link-time optimization.
 
+## MCP
+
+`--mcp` serves the Model Context Protocol at `/_mcp`: a tool that runs a short JavaScript program inside the
+database (QuickJS sandbox, the caller's permissions, limits of time, memory and operations), so that an agent
+can combine searches, Redis commands and writes in one call. See [docs/mcp.md](docs/mcp.md).
+
 ## Security
 
 The server binds to `127.0.0.1` by default. Cluster nodes authenticate each other with a shared secret

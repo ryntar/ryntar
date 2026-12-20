@@ -16,13 +16,19 @@ ryntar-server --kv-addr 127.0.0.1:6379
 | Flag | Variable | Default | |
 |---|---|---|---|
 | `--kv-addr` | `RYNTAR_KV_ADDR` | off | `host:port` of the Redis protocol |
-| `--kv-maxmemory` | `RYNTAR_KV_MAXMEMORY` | a quarter of `memory_limit` | memory for keys; it comes off `memory_limit` |
+| `--kv-maxmemory` | `RYNTAR_KV_MAXMEMORY` | shared (see below) | memory for keys; when set, it comes off `memory_limit` |
 | `--kv-maxmemory-policy` | `RYNTAR_KV_MAXMEMORY_POLICY` | `noeviction` | also `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl` |
 | `--kv-appendfsync` | `RYNTAR_KV_APPENDFSYNC` | `everysec` | `always`: a write is acknowledged once it is on disk; `no`: the system decides |
 | `--kv-persist` | `RYNTAR_KV_PERSIST` | `true` | `false`: memory only |
 | `--kv-maxclients` | `RYNTAR_KV_MAXCLIENTS` | `10000` | |
 | `--kv-shards` | `RYNTAR_KV_SHARDS` | `1` | in a cluster: the keys are split in this many shards by hash slot, see below |
 | `--kv-sentinel-name` | `RYNTAR_KV_SENTINEL_NAME` | `ryntar` | the name of the primary for Sentinel clients (one shard) |
+
+**Shared memory.** Without `--kv-maxmemory` the keys and the search share `memory_limit`, so it need not be
+split by hand: the keys may take all of it but the floor of the search (18%, at least 64MB; `INFO memory`
+shows that as `maxmemory`), and the caches of the search take what the keys leave. Every 200 ms the caps of the
+search caches follow what the keys hold, and what the caches hold above their share is evicted. With
+`--kv-maxmemory` the split is fixed as before: that much comes off `memory_limit`.
 
 The memory of kv is carved out of the server's `memory_limit`: with `--memory-limit 4gb` and the default,
 search gets 3 GB and kv 1 GB. When kv is full, writes fail with the Redis error
@@ -78,7 +84,16 @@ Redis Cluster clients (`redis-cli -c`, redis-py `RedisCluster`, Jedis `JedisClus
 `MOVED <slot> <host:port>`, keys of several slots in one command with `CROSSSLOT`, a shard without a
 primary with `CLUSTERDOWN`; hash tags (`{user1}:a`) keep keys in one slot; `READONLY` lets a replica
 answer reads; `SELECT` other than 0 is refused, as in Redis Cluster. `PUBLISH` reaches subscribers on all
-nodes. Slots are not moved between shards: the number of shards is fixed when the cluster first starts.
+nodes.
+
+More shards on a running cluster: `PUT /_kv/_shards {"count": N}` (admin; N larger than now). New shards take
+nodes that join, or a replica of the shard with the most nodes (it drops its keys first); then the leader moves
+slots to them a range of at most 256 at a time until the slots are split evenly. While a range is copied
+(`DUMP`/`RESTORE` with time to live, from primary to primary) writes to it answer `TRYAGAIN`, which Redis
+Cluster clients retry and the proxy retries itself; reads go on. Once the range is copied its new owner is
+written to the cluster state, and the old shard deletes the keys when it knows. `GET /_kv/_shards` shows the
+shards, their nodes and slots, and `balanced`. Fewer shards than now are refused, as is resharding a cluster
+started with one shard (all keys on every node).
 
 Nodes without the `data` role (coordinators) that run kv hold no keys: they are a proxy for clients that do
 not speak Redis Cluster. A command with keys goes to the primary of its shard, over connections of that
