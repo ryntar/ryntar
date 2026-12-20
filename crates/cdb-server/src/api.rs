@@ -7715,6 +7715,17 @@ mod server_tests {
         );
         assert_eq!(r["transient"], json!({}));
         assert!(r["defaults"]["search"]["max_buckets"].is_string());
+        // search.default_search_timeout: -1 (none) or a time value; a long one here, since the value in
+        // effect is one per process and other tests search meanwhile
+        for (v, status) in [("\"-1\"", 200), ("\"1h\"", 200), ("\"soon\"", 400), ("null", 200)] {
+            let body = format!(r#"{{"transient":{{"search.default_search_timeout":{v}}}}}"#);
+            assert_eq!(call(&s, "PUT", "/_cluster/settings", &body).0, status, "{v}");
+            let want = (v == "\"1h\"").then(|| std::time::Duration::from_secs(3600));
+            if status == 200 {
+                assert_eq!(crate::query::limits::default_search_timeout(), want, "{v}");
+            }
+        }
+        assert_eq!(r["defaults"]["search"]["default_search_timeout"], json!("-1"));
         assert_eq!(call(&s, "PUT", "/_cluster/settings", r#"{"bogus":{}}"#).0, 400);
         assert_eq!(call(&s, "PUT", "/_cluster/settings", "{}").0, 400);
         // the settings survive in the catalog
