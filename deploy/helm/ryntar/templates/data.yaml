@@ -78,7 +78,8 @@ spec:
                  "--advertise", "$(POD_NAME).{{ .Release.Name }}-data.{{ .Release.Namespace }}.svc:9200",
                  "--memory-limit", "{{ .Values.data.memoryFraction }}", "--drain-timeout-s", "{{ .Values.data.drainTimeoutSeconds }}"
                  {{- if .Values.kv.enabled }},
-                 "--kv-addr", "0.0.0.0:{{ .Values.kv.port }}", "--kv-appendfsync", "{{ .Values.kv.appendfsync }}"
+                 "--kv-addr", "0.0.0.0:{{ .Values.kv.port }}", "--kv-appendfsync", "{{ .Values.kv.appendfsync }}",
+                 "--kv-shards", "{{ .Values.kv.shards }}"
                  {{- if .Values.kv.maxmemory }}, "--kv-maxmemory", "{{ .Values.kv.maxmemory }}"{{- end }}
                  {{- end }}]
           env:
@@ -125,12 +126,19 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data", "--roles", "coordinator",
-                 "--advertise", "$(POD_IP):9200", "--memory-limit", "60%"]
+                 "--advertise", "$(POD_IP):9200", "--memory-limit", "60%"
+                 {{- if and .Values.kv.enabled (gt (int .Values.kv.shards) 1) }},
+                 "--kv-addr", "0.0.0.0:{{ .Values.kv.port }}", "--kv-shards", "{{ .Values.kv.shards }}"
+                 {{- end }}]
           env:
             - name: POD_IP
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
 {{ include "ryntar.env" . | indent 12 }}
-          ports: [{name: http, containerPort: 9200}]
+          ports:
+            - {name: http, containerPort: 9200}
+            {{- if and .Values.kv.enabled (gt (int .Values.kv.shards) 1) }}
+            - {name: kv, containerPort: {{ .Values.kv.port }}}
+            {{- end }}
 {{ include "ryntar.probes" . | indent 10 }}
           resources: {{ toYaml .Values.coordinator.resources | nindent 12 }}
           securityContext: {{ toYaml .Values.securityContext | nindent 12 }}
@@ -141,4 +149,15 @@ spec:
       volumes:
         - {name: data, emptyDir: {}}
 {{ include "ryntar.authVolume" . | indent 8 }}
+{{- end }}
+{{- if and .Values.kv.enabled (gt (int .Values.kv.shards) 1) (gt (int .Values.coordinator.replicas) 0) }}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: {{ .Release.Name }}-kv, labels: {app: ryntar}}
+spec:
+  # the kv proxies on the coordinators: clients that do not speak Redis Cluster
+  selector: {app: ryntar, role: coordinator}
+  ports:
+    - {name: kv, port: {{ .Values.kv.port }}, targetPort: kv}
 {{- end }}

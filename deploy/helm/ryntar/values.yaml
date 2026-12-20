@@ -34,8 +34,8 @@ data:
   # mandatory spreading of copies across Kubernetes nodes
   podAntiAffinity: required
 
-# The kv module (Redis protocol, docs/kv.md) on the data nodes: one primary chosen by the cluster, the
-# others replicas; clients reach a node by <release>-data-N.<release>-data:<port> and write to the primary.
+# The kv module (Redis protocol, docs/kv.md) on the data nodes: with one shard one primary chosen by the
+# cluster, the others replicas (any node answers as a Sentinel); clients reach a node by <release>-data-N.<release>-data:<port> and write to the primary.
 kv:
   enabled: false
   port: 6379
@@ -43,6 +43,10 @@ kv:
   appendfsync: always
   # memory for keys, off the server's memory limit (default: a quarter of it)
   maxmemory: ""
+  # shards by hash slot (docs/kv.md): each data node holds the keys of one shard; Redis Cluster clients follow
+  # MOVED. Give each shard two data nodes or more. Dedicated coordinators then run kv as a proxy to the shards,
+  # reached through the service <release>-kv. Fixed at the first start.
+  shards: 1
 
 coordinator:
   # dedicated coordinators without data (0 means the role runs on data nodes)
