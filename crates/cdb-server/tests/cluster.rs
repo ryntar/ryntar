@@ -906,7 +906,7 @@ fn stats_segments_and_term_vectors_cover_every_shard() {
 }
 
 #[test]
-fn kv_shards_grow_and_their_slots_move_without_losing_keys() {
+fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
     let c = Cluster::start_kv("kvgrow", true, &["--kv-shards", "2"]);
     let t0 = Instant::now();
     while !(0..3).all(|i| redis(c.kv[i], &["CLUSTER", "INFO"]).is_ok_and(|r| r == "cluster_state:ok")) {
@@ -1001,4 +1001,79 @@ fn kv_shards_grow_and_their_slots_move_without_losing_keys() {
         .collect();
     assert_eq!(slots.iter().sum::<u64>(), 16384, "{s}");
     assert!(slots.iter().all(|&n| n > 5000), "{s}");
+
+    // fewer shards: the slots of the shard that goes move to the others first, then its node joins them
+    let r = c.call(0, "PUT", "/_kv/_shards", r#"{"count":2}"#);
+    assert_eq!(r["acknowledged"], json!(true), "{r}");
+    let kv = c.kv.clone();
+    let st = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let st2 = st.clone();
+    let w = std::thread::spawn(move || {
+        let mut acked = 0u64;
+        let mut n = 0u64;
+        while !st2.load(std::sync::atomic::Ordering::Relaxed) {
+            n += 1;
+            let k = format!("w{}", n % 50);
+            loop {
+                match redis_routed(kv[(n % 3) as usize], &["INCR", &k]) {
+                    Ok(r) if r.starts_with(':') => {
+                        acked += 1;
+                        break;
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        }
+        acked
+    });
+    let t0 = Instant::now();
+    loop {
+        let s = c.call(0, "GET", "/_kv/_shards", "");
+        let ready = (0..3).all(|i| redis(c.kv[i], &["CLUSTER", "INFO"]).is_ok_and(|r| r == "cluster_state:ok"));
+        if s["count"] == json!(2)
+            && s["balanced"] == json!(true)
+            && ready
+            && s["shards"]
+                .as_array()
+                .is_some_and(|a| a.iter().all(|x| !x["primary"].is_null()))
+        {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(120),
+            "the shard was not removed: {s}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    st.store(true, std::sync::atomic::Ordering::Relaxed);
+    let acked2 = w.join().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    for i in 0..300 {
+        for n in 0..3 {
+            assert_eq!(
+                redis_routed(c.kv[n], &["GET", &format!("key{i}")]).unwrap(),
+                i.to_string(),
+                "key{i} from node {n} after the shrink"
+            );
+        }
+    }
+    let mut total2 = 0u64;
+    for k in 0..50 {
+        let v = redis_routed(c.kv[0], &["GET", &format!("w{k}")]).unwrap();
+        total2 += v.parse::<u64>().unwrap_or(0);
+    }
+    assert_eq!(
+        total2,
+        acked + acked2,
+        "every acknowledged INCR is there after the shrink"
+    );
+    let s = c.call(0, "GET", "/_kv/_shards", "");
+    let slots: Vec<u64> = s["shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["slot_count"].as_u64().unwrap())
+        .collect();
+    assert_eq!(slots, vec![8192, 8192], "{s}");
+    assert_eq!(c.try_call(0, "PUT", "/_kv/_shards", r#"{"count":1}"#).unwrap().0, 400);
 }

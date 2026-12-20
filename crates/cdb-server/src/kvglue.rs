@@ -425,6 +425,16 @@ fn layout(s: &crate::cluster::CState) -> (usize, std::collections::BTreeMap<Stri
     (count, members)
 }
 
+/// The number of shards a resharding goes to: `target` of `kv` → `shards` while shards are being removed (their
+/// slots move to the first `target` shards first), else `count`.
+fn target_of(s: &crate::cluster::CState, count: usize) -> usize {
+    s.meta
+        .get("kv")
+        .and_then(|m| m.get("shards"))
+        .and_then(|l| l["target"].as_u64())
+        .map_or(count, |t| (t as usize).clamp(1, count))
+}
+
 /// The name of the primary entry of a shard: `primary` with one shard, `primary.<i>` with several.
 fn primary_key(count: usize, shard: usize) -> String {
     if count == 1 {
@@ -493,15 +503,17 @@ fn table_of(o: &[usize]) -> Vec<(u16, u16, usize)> {
     t
 }
 
-/// The next range to move toward the even split of `count`: at most 256 slots with one owner now and one
-/// owner then, both with a live primary; with the addresses of the two primaries.
+/// The next range to move toward the even split of `target` shards (of the `count` there are): at most 256
+/// slots with one owner now and one owner then, both with a live primary; with the addresses of the two
+/// primaries.
 fn next_move(
     s: &crate::cluster::CState,
     count: usize,
+    target: usize,
     table: &[(u16, u16, usize)],
 ) -> Option<(u16, u16, usize, String, String)> {
     let now = owners(table);
-    let want = owners(&even_table(count));
+    let want = owners(&even_table(target));
     let addr = |i: usize| {
         let p = primary_of(s, &primary_key(count, i))?;
         s.nodes
@@ -534,7 +546,25 @@ fn next_move(
 fn reshard_step(node: &crate::cluster::Node, count: usize, auth: Option<&(String, String)>) -> bool {
     let s = node.sm.get();
     let table = slot_table(&s, count);
-    let Some((from, to, shard, src, dst)) = next_move(&s, count, &table) else {
+    let target = target_of(&s, count);
+    let Some((from, to, shard, src, dst)) = next_move(&s, count, target, &table) else {
+        if target < count && owners(&table) == owners(&even_table(target)) {
+            // (the shards being removed hold no slot: they go, their nodes join the others as replicas)
+            let (_, members) = layout(&s);
+            let slots: Vec<J> = table.iter().map(|&(a, b, i)| json!([a, b, i])).collect();
+            let done = node
+                .server
+                .meta_put(
+                    "kv",
+                    "shards",
+                    json!({"count": target, "members": members, "slots": slots}),
+                )
+                .is_ok();
+            if done {
+                cdb_common::log!(Module::Core, Level::Info, "kv shards removed"; count = target as u64, previous = count as u64);
+            }
+            return done;
+        }
         return false;
     };
     let (f, t) = (from.to_string(), to.to_string());
@@ -553,15 +583,11 @@ fn reshard_step(node: &crate::cluster::Node, count: usize, auth: Option<&(String
     }
     let slots: Vec<J> = table_of(&o).iter().map(|&(a, b, i)| json!([a, b, i])).collect();
     let (_, members) = layout(&s);
-    if node
-        .server
-        .meta_put(
-            "kv",
-            "shards",
-            json!({"count": count, "members": members, "slots": slots}),
-        )
-        .is_err()
-    {
+    let mut l = json!({"count": count, "members": members, "slots": slots});
+    if target < count {
+        l["target"] = json!(target);
+    }
+    if node.server.meta_put("kv", "shards", l).is_err() {
         let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t]);
         return false;
     }
@@ -1228,11 +1254,11 @@ fn shards_api(core: &Arc<Core>, body: Option<&[u8]>) -> Response {
             .ok()
             .and_then(|v| v["count"].as_u64())
             .unwrap_or(0) as usize;
-        if want < count || want > 1024 {
+        if !(2..=1024).contains(&want) {
             return err(
                 400,
                 "illegal_argument_exception",
-                format!("kv shards can grow from [{count}] up to 1024, not become [{want}]"),
+                format!("kv shards can be from 2 to 1024, not [{want}] (now [{count}])"),
             );
         }
         if count == 1 {
@@ -1246,11 +1272,13 @@ fn shards_api(core: &Arc<Core>, body: Option<&[u8]>) -> Response {
             .iter()
             .map(|&(a, b, i)| json!([a, b, i]))
             .collect();
-        if let Err(e) = node.server.meta_put(
-            "kv",
-            "shards",
-            json!({"count": want, "members": members, "slots": slots}),
-        ) {
+        // (fewer: the count stays until the slots of the shards that go have moved, see `reshard_step`)
+        let l = if want < count {
+            json!({"count": count, "target": want, "members": members, "slots": slots})
+        } else {
+            json!({"count": want, "members": members, "slots": slots})
+        };
+        if let Err(e) = node.server.meta_put("kv", "shards", l) {
             return err(500, &e.typ, e.reason);
         }
         return out(200, json!({"acknowledged": true, "count": want, "previous": count}));
@@ -1264,8 +1292,12 @@ fn shards_api(core: &Arc<Core>, body: Option<&[u8]>) -> Response {
             json!({"shard": i, "primary": primary_of(&s, &primary_key(count, i)), "nodes": nodes, "slots": slots, "slot_count": n})
         })
         .collect();
-    let even = owners(&table) == owners(&even_table(count));
-    out(200, json!({"count": count, "balanced": even, "shards": shards}))
+    let target = target_of(&s, count);
+    let even = target == count && owners(&table) == owners(&even_table(count));
+    out(
+        200,
+        json!({"count": count, "target": target, "balanced": even, "shards": shards}),
+    )
 }
 
 #[cfg(test)]

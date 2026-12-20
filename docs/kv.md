@@ -86,14 +86,18 @@ primary with `CLUSTERDOWN`; hash tags (`{user1}:a`) keep keys in one slot; `READ
 answer reads; `SELECT` other than 0 is refused, as in Redis Cluster. `PUBLISH` reaches subscribers on all
 nodes.
 
-More shards on a running cluster: `PUT /_kv/_shards {"count": N}` (admin; N larger than now). New shards take
+More shards on a running cluster: `PUT /_kv/_shards {"count": N}` (admin; N larger than now, up to 1024). New shards take
 nodes that join, or a replica of the shard with the most nodes (it drops its keys first); then the leader moves
 slots to them a range of at most 256 at a time until the slots are split evenly. While a range is copied
 (`DUMP`/`RESTORE` with time to live, from primary to primary) writes to it answer `TRYAGAIN`, which Redis
 Cluster clients retry and the proxy retries itself; reads go on. Once the range is copied its new owner is
 written to the cluster state, and the old shard deletes the keys when it knows. `GET /_kv/_shards` shows the
-shards, their nodes and slots, and `balanced`. Fewer shards than now are refused, as is resharding a cluster
-started with one shard (all keys on every node).
+shards, their nodes and slots, `target` and `balanced`.
+
+Fewer shards: `PUT /_kv/_shards {"count": N}` with N smaller than now (at least 2). The shards numbered N and
+up keep serving while their slots move to the first N, the same way and under the same load; once they hold no
+slot they are removed (`count` becomes N) and their nodes join the remaining shards as replicas. Going down to
+one shard is refused, as is resharding a cluster started with one shard (all keys on every node).
 
 Nodes without the `data` role (coordinators) that run kv hold no keys: they are a proxy for clients that do
 not speak Redis Cluster. A command with keys goes to the primary of its shard, over connections of that
