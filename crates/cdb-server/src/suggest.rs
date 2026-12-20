@@ -366,7 +366,7 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
                     }
                     let n = live_freq(i, st, tf)?;
                     if n > 0 {
-                        *cands.entry(cand.to_string()).or_default() += n;
+                        *cands.entry(cand).or_default() += n;
                     }
                 }
             }

@@ -613,10 +613,7 @@ impl Raft {
             let mut i = self.lock();
             if i.role == Role::Leader {
                 let t = i.p.term;
-                i.p.log.push(Entry {
-                    term: t,
-                    cmd: cmd.clone(),
-                });
+                i.p.log.push(Entry { term: t, cmd });
                 i.dirty = true;
                 if self.persist(&mut i).is_err() {
                     // not durable: the entry was never sent (the lock is held), drop it and stop leading

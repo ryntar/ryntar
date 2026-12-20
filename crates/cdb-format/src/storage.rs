@@ -452,8 +452,10 @@ impl Storage for LocalFs {
         io_ctx!(std::fs::rename(&f, &t), "rename {} -> {}", f.display(), t.display())?;
         if self.durable {
             if let Some(p) = t.parent() {
-                if let Ok(d) = File::open(p) {
-                    let _ = d.sync_all();
+                match File::open(p).and_then(|d| d.sync_all()) {
+                    // (a filesystem that cannot sync a directory: the rename is as durable as it makes it)
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) => {}
+                    r => io_ctx!(r, "fsync dir {}", p.display())?,
                 }
             }
         }

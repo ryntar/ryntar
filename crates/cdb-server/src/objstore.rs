@@ -19,7 +19,6 @@ pub trait ObjectStore: Send + Sync {
         self.list(prefix)
     }
     fn delete(&self, name: &str) -> EsResult<()>;
-    #[allow(dead_code)]
     fn describe(&self) -> String;
     /// Atomically creates the object only if it does not exist yet; `false` — it already exists (nothing is written).
     /// This is the primitive behind repository-level locks and exclusive snapshot names.
@@ -1411,11 +1410,6 @@ pub fn open_repo(kind: &str, settings: &serde_json::Value) -> EsResult<Arc<dyn O
         #[cfg(test)]
         RepoTarget::Test(st) => st,
     })
-}
-
-#[allow(dead_code)]
-pub fn crc(data: &[u8]) -> u32 {
-    crc32fast::hash(data)
 }
 
 #[cfg(test)]

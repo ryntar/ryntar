@@ -16,7 +16,6 @@ use std::time::Instant;
 #[derive(Clone)]
 pub struct Target {
     pub index: Arc<Index>,
-    #[allow(dead_code)]
     pub shard: u32,
     pub snap: Arc<ShardSnapshot>,
 }

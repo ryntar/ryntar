@@ -177,7 +177,7 @@ impl Kv {
                 self.repl.reset(id, o);
                 // (a snapshot with the history and offset: the journal of a replica starts from it)
                 if self.aof.is_some() {
-                    self.rewrite(true).map_err(|x| x.to_string())?;
+                    self.rewrite(true)?;
                 }
                 crate::cdb_log(&format!("kv: replica of {primary}: {} keys taken", self.db.len()));
                 o

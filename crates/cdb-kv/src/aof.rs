@@ -353,9 +353,7 @@ impl Aof {
         drop(f);
         let dst = self.dir.join("snapshot.resp");
         fs::rename(&tmp, &dst)?;
-        if let Ok(d) = File::open(&self.dir) {
-            let _ = d.sync_all();
-        }
+        sync_dir(&self.dir)?;
         self.snapshot_size
             .store(fs::metadata(&dst).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
         self.last_save.store(now_secs(), Ordering::Relaxed);
@@ -481,4 +479,13 @@ pub fn records_of(e: &Entry) -> Vec<Vec<Bytes>> {
         out.push(vec![b"PEXPIREAT".to_vec(), k.clone(), n(e.exp)]);
     }
     out
+}
+
+/// Makes the entries of a directory durable (after a rename into it). Filesystems that cannot sync a directory
+/// (`EINVAL`, `ENOTSUP`) are no error: there the rename is as durable as they make it.
+fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    match File::open(dir).and_then(|d| d.sync_all()) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) => Ok(()),
+        r => r,
+    }
 }

@@ -2940,7 +2940,6 @@ fn elision(articles: &str) -> Filter {
 
 /// A language whose default stop words are a list of Lucene's (`data/stopwords`).
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // (languages whose analyzers are still to come)
 enum Language {
     Russian,
     German,

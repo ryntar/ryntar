@@ -561,7 +561,7 @@ impl HitFields {
             found.retain(|v| field.is_none_or(|f| typed_value(f, v, None).is_none()));
             if !found.is_empty() {
                 let found = found.into_iter().cloned().collect();
-                self.ignored.insert(name.to_string(), J::Array(found));
+                self.ignored.insert(name.clone(), J::Array(found));
             }
         }
     }

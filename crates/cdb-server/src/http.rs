@@ -1029,7 +1029,7 @@ fn write_framed(
 pub fn error_body(status: u16, typ: &str, reason: &str) -> Vec<u8> {
     let e = serde_json::json!({"type": typ, "reason": reason});
     crate::util_fmt::to_vec(
-        &serde_json::json!({"error": {"root_cause": [e.clone()], "type": typ, "reason": reason}, "status": status}),
+        &serde_json::json!({"error": {"root_cause": [e], "type": typ, "reason": reason}, "status": status}),
     )
 }
 
