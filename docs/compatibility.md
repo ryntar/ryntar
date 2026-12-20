@@ -92,10 +92,10 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `preference=_shards:N` | yes |
 | `?q=` with `df`, `default_operator`, `analyzer`, `lenient` on `_search` and `_count` (replaces the query of the body) | yes |
 | `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); `wait_for_completion=false` and remote sources — no |
-| index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes; data streams — no |
+| index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes, including data streams (a template with `data_stream`, then `PUT _data_stream/{name}` or a first write) |
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
-| tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` | yes, for the one operation that can run in the background: `_forcemerge?wait_for_completion=false`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_tasks/_cancel`, `_cat/tasks`, `wait_for_completion=false` of `_reindex` / `_update_by_query` / `_delete_by_query` — no |
+| tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` | yes, for the one operation that can run in the background: `_forcemerge?wait_for_completion=false`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_cat/tasks` answers an empty table; `_tasks/_cancel` and `wait_for_completion=false` of `_reindex` / `_update_by_query` / `_delete_by_query` — no |
 | ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`POST /_query`) | a subset, see "ES\|QL" |
@@ -164,8 +164,10 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   nothing where ES fails the request; a year or year-month date of a bound that rounds up (`lte: 2020`)
   rounds to the end of the year or month, as for `date` fields here, where ES rounds to the end of the
   first day;
-* not supported — rejected at mapping time: `version`, `completion`,
-  `join`, `rank_feature(s)`, `percolator`, `histogram`, the Cartesian `point`;
+* also accepted: `percolator` (and the `percolate` query), `join` (and `has_child` / `has_parent` /
+  `parent_id`), `completion` (the `completion` suggester), `rank_feature` / `rank_features` (the
+  `rank_feature` query), `histogram`, `version`;
+* not supported — rejected at mapping time: the Cartesian `point`, `semantic_text`, `sparse_vector`;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
   `dynamic_templates` (`match`, `path_match`, `match_mapping_type`);
 * settings: `number_of_shards`, `number_of_replicas`, `refresh_interval` (including `-1` and `null`), `max_result_window`,
@@ -301,10 +303,13 @@ in every field it can be a value of. A syntax error is 400 `query_shard_exceptio
 `simple_query_string`: `+ | -`, `"phrase"`, `prefix*`, `( )`, `term~N`, `"phrase"~N`; `fields`,
 `default_operator`, `analyzer`, `lenient`, `minimum_should_match`; never a syntax error.
 
-Not supported — a "not supported" error: `has_child` / `has_parent` / `parent_id`,
-`percolate`, `rank_feature`, `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
-and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `simple_query_string`
-`flags` and `quote_field_suffix`.
+`has_child`, `has_parent`, `parent_id` (over a `join` field), `percolate` (over a `percolator` field) and
+`rank_feature` are served. `simple_query_string` accepts `flags` and `quote_field_suffix`; whether they change the
+result as in Elasticsearch has not been compared.
+
+Not supported — a "not supported" error: `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
+and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `semantic`,
+`sparse_vector`, `text_expansion`, `shape`.
 
 Where scores differ from Elasticsearch by construction: `combined_fields` finds the same documents but does not
 blend term statistics across fields (BM25F), nor does `cross_fields` over fields of different analyzers or types
@@ -578,6 +583,15 @@ resolve in request paths, bulk actions and the `_index` a pipeline sets.
 
 Not implemented (a pipeline that uses one is refused): `geoip`, `user_agent`, `redact`, `enrich`,
 `inference`, `attachment`, `circle`, `geo_grid`, `cef`, `set_security_user`.
+
+## Not served
+
+Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
+Basic licence, have no endpoint here. `_async_search`; `_transform`; `_security/*` (authenticate, users, API keys:
+credentials come from the credentials file); `_synonyms`; cross-cluster search (`cluster:index` names are read as
+ordinary index names, `_remote/info` is refused); `_tasks/_cancel`. Also not served: the `plain` and `fvh`
+highlighters, the `time_series` aggregation, the Cartesian `point` type. Kibana was not tried: `GET /` answers as
+Elasticsearch 9.5.7, but it relies on several of the APIs above.
 
 ## Text analysis
 

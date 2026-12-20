@@ -2545,9 +2545,8 @@ mod tests {
     }
 
     fn test_dir() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/vix-tests")
-            .join(crate::util::new_id())
+        // (the temporary directory: the source tree may be read-only)
+        std::env::temp_dir().join("ryntar-vix-tests").join(crate::util::new_id())
     }
 
     #[test]

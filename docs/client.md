@@ -164,7 +164,10 @@ Sorting by `_id` is refused by the server, as in Elasticsearch.
 
 ## Four rules that keep a page fast
 
-1. **Ask only for what the page shows**: the list of fields in `_source`, a sensible `size`.
+1. **Ask for a sensible `size`.** A list of fields in `_source` makes the response smaller, but the server then
+   has to take every document apart: on a page of 1000 documents of about 300 bytes it was slower than sending
+   them whole. Name fields when documents are large or the network is slow;
+   otherwise let the struct skip what it does not need.
 2. **Totals are computed by the server** (`aggs`), not by adding up documents in the site.
 3. **Read into structs, not into `serde_json::Value`.** Fields the struct does not name are skipped without
    being built.
