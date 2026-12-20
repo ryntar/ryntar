@@ -868,7 +868,7 @@ impl SearchReq {
                     Some(Instant::now() + d)
                 }
             }
-            (None, None) => None,
+            (None, None) => crate::query::limits::default_search_timeout().map(|d| Instant::now() + d),
         };
         let track_total = match o.get("track_total_hits") {
             Some(J::Bool(true)) => Some(u64::MAX),

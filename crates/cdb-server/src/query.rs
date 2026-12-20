@@ -38,6 +38,20 @@ pub mod limits {
     pub fn set_max_buckets(n: usize) {
         MAX_BUCKETS_NOW.store(n, std::sync::atomic::Ordering::Relaxed);
     }
+    /// `search.default_search_timeout` in effect, in milliseconds (0: none, the default `-1`); a dynamic cluster
+    /// setting, see `admin::sync_cluster_settings`.
+    static SEARCH_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    pub fn default_search_timeout() -> Option<std::time::Duration> {
+        match SEARCH_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            ms => Some(std::time::Duration::from_millis(ms)),
+        }
+    }
+    pub fn set_default_search_timeout(d: Option<std::time::Duration>) {
+        // (a timeout below a millisecond still has to be one: 0 means none)
+        let ms = d.map_or(0, |d| (d.as_millis() as u64).max(1));
+        SEARCH_TIMEOUT_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Buckets one histogram may hold on a shard while collecting. ES bounds this with the request
     /// circuit breaker; buckets below `min_doc_count` are dropped only at the final reduce, so the
     /// shard-side cap is deliberately above `MAX_BUCKETS`.

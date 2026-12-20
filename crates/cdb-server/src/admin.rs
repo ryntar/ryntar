@@ -536,6 +536,7 @@ pub fn cluster_settings_get(srv: &Server, req: &Request) -> EsResult<Response> {
     if req.flag("include_defaults") {
         let defaults = json!({
             "search.max_buckets": crate::query::limits::MAX_BUCKETS.to_string(),
+            "search.default_search_timeout": "-1",
             "indices.query.bool.max_clause_count": crate::query::limits::MAX_CLAUSE_COUNT.to_string(),
             "action.auto_create_index": "true",
             "action.destructive_requires_name": crate::util::destructive_requires_name().to_string(),
@@ -599,6 +600,14 @@ fn check_cluster_setting(section: &str, key: &str, value: &str) -> EsResult<()> 
     if NOOP_SETTING_PREFIXES.iter().any(|p| key.starts_with(p)) {
         return Ok(());
     }
+    if key == "search.default_search_timeout" {
+        if value != "-1" && crate::util::parse_duration(value).is_none() {
+            return Err(EsError::illegal(format!(
+                "failed to parse setting [{key}] with value [{value}] as a time value: unit is missing or unrecognized"
+            )));
+        }
+        return Ok(());
+    }
     if key == "search.max_buckets" {
         return match value.parse::<i64>() {
             Ok(n) if n >= 0 => Ok(()),
@@ -624,7 +633,8 @@ fn check_cluster_setting(section: &str, key: &str, value: &str) -> EsResult<()> 
     }
 }
 
-/// Applies the dynamic cluster settings this server implements (`search.max_buckets`), transient over
+/// Applies the dynamic cluster settings this server implements (`search.max_buckets`,
+/// `search.default_search_timeout`), transient over
 /// persistent over the default, from the cluster settings in force.
 pub fn sync_cluster_settings(srv: &Server) {
     let cs = srv.meta("cluster_settings");
@@ -633,6 +643,16 @@ pub fn sync_cluster_settings(srv: &Server) {
         .find_map(|s| cs.get(*s)?.get("search.max_buckets")?.as_str()?.parse::<usize>().ok())
         .unwrap_or(crate::query::limits::MAX_BUCKETS);
     crate::query::limits::set_max_buckets(n);
+    let t = ["transient", "persistent"]
+        .iter()
+        .find_map(|s| {
+            cs.get(*s)?
+                .get("search.default_search_timeout")?
+                .as_str()
+                .map(String::from)
+        })
+        .and_then(|v| crate::util::parse_duration(&v));
+    crate::query::limits::set_default_search_timeout(t);
 }
 
 /// `PUT /_cluster/settings`: settings are stored (and returned) as given; `null` removes one.
