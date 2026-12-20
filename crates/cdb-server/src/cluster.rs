@@ -608,7 +608,7 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
                         r.alloc.insert(minn.clone(), new_id());
                         r.replicas.push(minn.clone());
                         *load.entry(minn).or_default() += 1;
-                        *load.entry(maxn.clone()).or_default() -= 1;
+                        *load.entry(maxn).or_default() -= 1;
                         // the source will be removed once the new copy starts: mark the node as temporarily excess
                         r.started.retain(|_| true);
                     }
@@ -1169,7 +1169,7 @@ impl Node {
                 c.sweep(Instant::now(), false);
             }
             let list: Vec<Arc<Index>> = self.server.cat().indices.values().cloned().collect();
-            for i in list {
+            for i in &list {
                 let iv = i
                     .settings
                     .read()
@@ -1183,8 +1183,13 @@ impl Node {
                 }
                 *t = Instant::now();
                 for sh in self.local_primaries(&i.uuid) {
-                    let _ = self.publish(&i, sh);
+                    let _ = self.publish(i, sh);
                 }
+            }
+            // (deleted indices leave the map)
+            if last.len() > list.len() {
+                let live: std::collections::HashSet<&str> = list.iter().map(|i| i.uuid.as_str()).collect();
+                last.retain(|uuid, _| live.contains(uuid.as_str()));
             }
         }
     }
@@ -1485,7 +1490,6 @@ impl Node {
         Ok(())
     }
 
-    #[allow(dead_code)]
     fn latest_manifest(&self, uuid: &str, shard: u32) -> EsResult<Option<J>> {
         Ok(self.latest_manifest_named(uuid, shard)?.map(|x| x.1))
     }
@@ -1579,7 +1583,7 @@ impl Node {
         let mut up = self.uploaded.lock().map_err(err500)?;
         if let Ok(segs) = serde_json::from_value::<Vec<SegFile>>(m["segs"].clone()) {
             for f in segs {
-                up.insert(f.base.clone(), f.files.clone());
+                up.insert(f.base.clone(), f.files);
             }
         }
         Ok(())
@@ -1762,7 +1766,7 @@ impl Node {
                                 format!("short read of [{path}]: {} of {size}", cr.len),
                             ));
                         }
-                        fl.push((ext.to_string(), size, cr.hasher.finalize()));
+                        fl.push((ext, size, cr.hasher.finalize()));
                     }
                     self.uploaded
                         .lock()
@@ -1890,11 +1894,6 @@ impl Node {
             .lock()
             .map(|c| c.values().all(|c| c.started))
             .unwrap_or(false)
-    }
-
-    #[allow(dead_code)]
-    pub fn holds_copies(&self) -> usize {
-        self.copies.lock().map(|c| c.len()).unwrap_or(0)
     }
 
     /// Graceful shutdown: drain the node, wait for copies to move (or a timeout), then exit.
@@ -2083,12 +2082,42 @@ impl Drop for Remote<'_> {
             } else if let Some(addr) = self.node.node_addr(&n) {
                 let r = self.node.req(&addr, "/_internal/shard/free");
                 let body = json!({"tokens": toks}).to_string();
-                // off the request path; a lost release only leaves the pins to expire
-                let _ = std::thread::Builder::new().name("free-ctx".into()).spawn(move || {
-                    let _ = r.send_string(&body);
-                });
+                // off the request path, on one thread; a lost release only leaves the pins to expire
+                release_later(r, body);
             }
         }
+    }
+}
+
+/// Releases of search contexts on other nodes waiting for the thread that sends them.
+const RELEASES_QUEUED: usize = 1024;
+
+/// Sends a release of search contexts from one long-lived thread. With [`RELEASES_QUEUED`] waiting (a node
+/// that does not answer) it is dropped and counted: the pins it would release expire anyway.
+fn release_later(r: ureq::Request, body: String) {
+    use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+    static TX: std::sync::OnceLock<Option<SyncSender<(ureq::Request, String)>>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = sync_channel::<(ureq::Request, String)>(RELEASES_QUEUED);
+        std::thread::Builder::new()
+            .name("free-ctx".into())
+            .spawn(move || {
+                for (r, body) in rx {
+                    let _ = r.send_string(&body);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    let sent = match tx {
+        Some(tx) => match tx.try_send((r, body)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+        },
+        None => false,
+    };
+    if !sent {
+        crate::obs::count("search_context_releases_dropped_total", &[], 1);
     }
 }
 
@@ -3302,7 +3331,7 @@ fn cat_shards(n: &Node, req: &Request, only: Option<&&str>) -> EsResult<Response
                     "r"
                 };
                 let st = if r.is_started(&c) { "STARTED" } else { "INITIALIZING" };
-                rows.push(vec![name.clone(), sh.to_string(), p.into(), st.into(), c.clone()]);
+                rows.push(vec![name.clone(), sh.to_string(), p.into(), st.into(), c]);
             }
             for _ in r.replicas.len()..im.replicas as usize {
                 rows.push(vec![
@@ -4191,7 +4220,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
             node: n,
             shards,
             body: b.clone(),
-            params: params.clone(),
+            params,
             used: Mutex::new(HashMap::new()),
             dfs: None,
         };
@@ -4568,7 +4597,7 @@ fn pin(n: &Node, shards: Vec<RShard>, ms: u64) -> EsResult<Vec<RShard>> {
                 "/_internal/ctx/open",
                 &json!({"uuid": rs.uuid, "shard": rs.shard, "keep_alive_ms": ms}),
             ) {
-                rs.ctx = Some((c.clone(), v["id"].as_str().unwrap_or("").into()));
+                rs.ctx = Some((c, v["id"].as_str().unwrap_or("").into()));
                 done = true;
                 break;
             }
@@ -4822,13 +4851,13 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
         node: n,
         shards,
         body: body.clone(),
-        params: params.clone(),
+        params,
         used: Mutex::new(HashMap::new()),
         // (the statistics of the DFS phase of the first page)
         dfs: Some(st["dfs"].clone()).filter(|d| !d.is_null()),
     };
     let (mut out, page) = search::search_with(&exec, &sreq, &n.server.pool, true)?;
-    let mut next = st.clone();
+    let mut next = st;
     if let Some(last) = page.last() {
         next["cursor"] = encode_cursor(Some(last));
     }

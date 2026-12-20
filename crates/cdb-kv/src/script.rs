@@ -1071,7 +1071,7 @@ impl Engine {
                 })?,
             )?;
         }
-        let c = jcfg.clone();
+        let c = jcfg;
         cjson.raw_set(
             "encode_invalid_numbers",
             lua.create_function(move |_, v: Value| {

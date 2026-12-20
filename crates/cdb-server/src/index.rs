@@ -1299,7 +1299,6 @@ impl Seg {
     /// no index of the column — the column is not covered (`vixpart::covered`), no row of the segment has a
     /// value in it, or the segment was written before value indexes (it gets them when merged); readers fall
     /// back to the column then.
-    #[allow(dead_code)]
     pub fn vix(&self, col: u32) -> EsResult<Option<Arc<crate::vix::ValueIndex>>> {
         crate::vixpart::open_vix(self, col)
     }
@@ -2075,9 +2074,6 @@ pub struct OpOutcome {
     pub result: OpResult,
     pub version: u64,
     pub seq_no: u64,
-    /// operation shard (for debugging and future replication)
-    #[allow(dead_code)]
-    pub shard: u32,
 }
 
 fn json_f64(v: &J) -> Option<f64> {
@@ -2851,7 +2847,7 @@ impl Index {
                     Some((_, Val::S(given))) if given == value => {}
                     Some((_, got)) => {
                         let shown = match got {
-                            Val::S(s) => s.to_string(),
+                            Val::S(s) => s.clone(),
                             _ => String::new(),
                         };
                         return Err(EsError::doc_field(
@@ -3835,7 +3831,6 @@ impl Index {
                 result: if exists { OpResult::Updated } else { OpResult::Created },
                 version,
                 seq_no,
-                shard: sh,
             }),
         )
     }
@@ -3874,7 +3869,6 @@ impl Index {
                     result: OpResult::Deleted,
                     version: version + 1,
                     seq_no,
-                    shard: sh,
                 })
             }
             other => {
@@ -3883,7 +3877,6 @@ impl Index {
                     result: OpResult::NotFound,
                     version,
                     seq_no,
-                    shard: sh,
                 })
             }
         }
@@ -4788,7 +4781,7 @@ impl Index {
                     && i + c <= n
                     && rows[i..i + c]
                         .iter()
-                        .zip(br.clone())
+                        .zip(br)
                         .all(|(&(s2, r2), want)| s2 == si && r2 == want)
                 {
                     if let Some(stored) = seg.src.stored(b) {
@@ -6861,16 +6854,6 @@ impl Index {
             .collect()
     }
 
-    /// Last issued seq_no of the shard.
-    #[allow(dead_code)]
-    pub fn shard_seq(&self, shard: u32) -> u64 {
-        self.shards[shard as usize]
-            .write
-            .lock()
-            .map(|w| w.next_seq)
-            .unwrap_or(0)
-    }
-
     /// Replace the shard contents with a published set of segments (replica, recovery).
     /// The buffer keeps operations with seq_no greater than `upto` (they have not yet gone into segments).
     /// Documents in the shard buffer (not yet in segments).
@@ -6905,20 +6888,6 @@ impl Index {
             .write()
             .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot::new(vec![], ver));
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn install_segments(
-        &self,
-        shard: u32,
-        segs: Vec<(Seg, Vec<(u64, u64)>, Option<RoaringBitmap>)>,
-        upto: u64,
-    ) -> EsResult<()> {
-        self.install_shared_segments(
-            shard,
-            segs.into_iter().map(|(s, _, d)| (Arc::new(s), d)).collect(),
-            upto,
-        )
     }
 
     /// Same for already open segments (reused when applying a new manifest).

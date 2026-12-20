@@ -242,7 +242,7 @@ pub(crate) fn shard_error(e: EsError, targets: &[Target]) -> EsError {
         );
         let mut cause = serde_json::Map::new();
         cause.insert("type".into(), J::String(e.typ.clone()));
-        cause.insert("reason".into(), J::String(e.reason.clone()));
+        cause.insert("reason".into(), J::String(e.reason));
         q.extra.push(("caused_by".into(), J::Object(cause)));
         q
     } else {
@@ -1897,7 +1897,7 @@ impl Server {
             Some(g) if g != r.as_str() => Err(EsError::illegal(format!(
                 "Alias [{name}] has index routing associated with it [{r}], and was provided with routing value [{g}], rejecting operation"
             ))),
-            _ => Ok(Some(r.to_string())),
+            _ => Ok(Some((*r).clone())),
         }
     }
 
@@ -2136,14 +2136,12 @@ impl Server {
                     result: OpResult::Noop,
                     version: 0,
                     seq_no: 0,
-                    shard,
                 }),
             },
             crate::painless::Outcome::Noop => Ok(crate::index::OpOutcome {
                 result: OpResult::Noop,
                 version,
                 seq_no: current.as_ref().map_or(0, |c| c.1),
-                shard,
             }),
         }
     }
@@ -2270,7 +2268,6 @@ impl Server {
                         result: OpResult::Noop,
                         version: ver,
                         seq_no: seq,
-                        shard: index.shard_of(id, routing),
                     });
                 }
                 cur
@@ -3640,7 +3637,7 @@ impl Server {
             body.get("analyzer").and_then(|x| x.as_str()),
             body.get("field").and_then(|x| x.as_str()),
         ) {
-            _ if adhoc.is_some() => (adhoc.clone().ok_or_else(|| EsError::illegal("analyzer"))?, 0),
+            _ if adhoc.is_some() => (adhoc.ok_or_else(|| EsError::illegal("analyzer"))?, 0),
             (Some(i), _, Some(f)) => {
                 let index = self
                     .cat()
@@ -5013,7 +5010,6 @@ mod server_tests {
                 },
                 version: v["_version"].as_u64().unwrap(),
                 seq_no: v["_seq_no"].as_u64().unwrap(),
-                shard: 0,
             };
             let id = v["_id"].as_str().unwrap();
             let st = v["status"].as_u64().unwrap() as u16;

@@ -65,9 +65,6 @@ pub struct TextField {
     pub norms: Norms,
     pub doc_count: u64,
     pub sum_ttf: u64,
-    /// the analyzer is approximate (dictionary-based scripts), see compatibility.md
-    #[allow(dead_code)]
-    pub approximate: bool,
     /// rows where the field has a value (for exists)
     pub present: roaring::RoaringBitmap,
 }
@@ -1229,7 +1226,6 @@ impl TextField {
             norms: Norms { map, off, len },
             doc_count: file.doc_count,
             sum_ttf: file.sum_ttf,
-            approximate: file.approximate,
             present: file.present()?,
             file,
             postings: std::sync::Mutex::new(HashMap::new()),

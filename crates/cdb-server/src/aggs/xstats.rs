@@ -531,7 +531,7 @@ pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
     });
     match out {
         Ok(v) => parts.push(v),
-        Err(e) => *error = Some(e.reason.clone()),
+        Err(e) => *error = Some(e.reason),
     }
     *state = J::Null;
 }

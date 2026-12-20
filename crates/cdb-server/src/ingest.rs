@@ -525,7 +525,7 @@ fn run_processors(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 }
                 match cfg.get("on_failure").and_then(|x| x.as_array()) {
                     Some(handlers) => {
-                        let _ = set(doc, "_ingest.on_failure_message", J::String(e.reason.clone()));
+                        let _ = set(doc, "_ingest.on_failure_message", J::String(e.reason));
                         let _ = set(doc, "_ingest.on_failure_processor_type", J::String(kind.clone()));
                         if let Some(tag) = opt_str(cfg, "tag") {
                             let _ = set(doc, "_ingest.on_failure_processor_tag", J::String(tag.into()));
@@ -1070,7 +1070,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let original = text(v);
             let mut parts = uri_parts(&original).ok_or_else(|| failed(format!("unable to parse URI [{original}]")))?;
             if flag(cfg, "keep_original", true) {
-                parts.insert("original".into(), J::String(original.clone()));
+                parts.insert("original".into(), J::String(original));
             }
             set(doc, opt_str(cfg, "target_field").unwrap_or("url"), J::Object(parts))?;
             if flag(cfg, "remove_if_successful", false) {

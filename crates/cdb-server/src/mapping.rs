@@ -97,7 +97,6 @@ pub struct FieldDef {
     /// For search_as_you_type subfields: shingle size (2, 3) or 0; 255 — the prefix field.
     pub shingle: u8,
     /// `index: false` from the mapping (kept for output; search over such fields is not restricted)
-    #[allow(dead_code)]
     pub index: bool,
     /// The type as declared when it is stored as another one (`scaled_float` as a double, `wildcard` as a
     /// keyword, ...): `_mapping` prints the declared name.

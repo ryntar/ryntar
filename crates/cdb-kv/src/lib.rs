@@ -1257,7 +1257,9 @@ impl Server {
             let _ = t.join();
         }
         if let Some(a) = &self.kv.aof {
-            let _ = a.flush(true);
+            if let Err(e) = a.flush(true) {
+                eprintln!("kv: journal flush on stop failed: {e}");
+            }
         }
     }
 }

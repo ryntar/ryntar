@@ -1242,7 +1242,7 @@ impl SegmentReader {
             kw,
             dict_index: std::sync::OnceLock::new(),
         });
-        if self.metas[di].set(m.clone()).is_ok() {
+        if self.metas[di].set(m).is_ok() {
             self.pin(96 + nblocks * 40);
         }
         Ok(self.metas[di].get().cloned())

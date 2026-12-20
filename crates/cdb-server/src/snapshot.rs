@@ -307,7 +307,10 @@ pub(crate) fn identity(srv: &Server) -> Identity {
                 .filter(|s| !s.is_empty());
             let server = known.unwrap_or_else(|| {
                 let id = util::uuid();
-                let _ = srv.storage.put_atomic(FILE, id.as_bytes());
+                if let Err(e) = srv.storage.put_atomic(FILE, id.as_bytes()) {
+                    // (the id then changes with every restart, and snapshots look like another server's)
+                    cdb_common::log!(cdb_common::log::Module::Storage, cdb_common::log::Level::Warn, "server id not saved"; error = e.to_string().as_str());
+                }
                 id
             });
             let run = srv.node.get().map_or_else(util::uuid, |n| n.incarnation().to_string());
@@ -1936,7 +1939,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     let run = Arc::new(Running {
         repo: rname.into(),
         snap: snap.into(),
-        uuid: uuid.clone(),
+        uuid,
         start,
         partial,
         global,

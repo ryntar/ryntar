@@ -697,7 +697,9 @@ impl Server {
                 n.drain(grace);
             } else {
                 // single-node mode: flush buffers into segments and save the catalog
-                let _ = core.flush();
+                if let Err(e) = core.flush() {
+                    cdb_common::log!(Module::Core, Level::Warn, "flush on shutdown failed"; error = e.as_str());
+                }
             }
             stop.store(true, Ordering::Relaxed);
         })?);

@@ -479,7 +479,7 @@ pub fn rollover_with(
     if !dry_run && go {
         create_backing(srv, name, &new)?;
         indices.push(new.clone());
-        let mut next = ds.clone();
+        let mut next = ds;
         next["generation"] = json!(generation);
         next["indices"] = json!(indices);
         srv.meta_put(SECTION, name, next)?;

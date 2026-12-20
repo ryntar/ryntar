@@ -105,7 +105,7 @@ pub trait Clause: Send + Sync {
         0
     }
     /// Short name of the physical clause (profiles, tests).
-    #[allow(dead_code)] // (tests name the clause they report)
+    #[cfg_attr(not(test), allow(dead_code))] // (used by tests: they name the clause they report)
     fn name(&self) -> &'static str;
 }
 

@@ -4008,7 +4008,7 @@ impl<'a> ShardCtx<'a> {
                 }
             }
             Ok(Expansion {
-                terms: terms.into_iter().map(|t| (t.to_string(), 1.0)).collect(),
+                terms: terms.into_iter().map(|t| (t, 1.0)).collect(),
                 df: 0,
                 sum_idf,
                 doc_count: 0,
@@ -4982,7 +4982,7 @@ impl<'a> ShardCtx<'a> {
                 let mut terms: Vec<String> = Vec::new();
                 for s in &self.snap.segs {
                     let tf = s.seg.text_field(f, &self.index.analyzers)?;
-                    terms.extend(tf.prefix(prefix).take(max).map(|(_, s)| s.to_string()));
+                    terms.extend(tf.prefix(prefix).take(max).map(|(_, s)| s));
                 }
                 terms.sort_unstable();
                 terms.dedup();
