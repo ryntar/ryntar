@@ -2425,7 +2425,10 @@ impl Node {
             .get(path)
             .ok_or_else(|| EsError::illegal(format!("no field [{path}]")))?;
         let terms: Vec<String> = serde_json::from_value(b["terms"].clone()).unwrap_or_default();
-        let (fs, ts) = (b["field_stats"].as_bool().unwrap_or(true), b["term_stats"].as_bool().unwrap_or(false));
+        let (fs, ts) = (
+            b["field_stats"].as_bool().unwrap_or(true),
+            b["term_stats"].as_bool().unwrap_or(false),
+        );
         let (totals, per) = crate::docapi::text_stats(&i, std::iter::once(s), f, &terms, fs, ts)?;
         Ok(json!({"totals": [totals.0, totals.1, totals.2], "terms": per}))
     }
@@ -2446,10 +2449,13 @@ impl Node {
         let mut totals = (0u64, 0u64, 0u64);
         let mut per: std::collections::HashMap<String, (u64, u64)> = Default::default();
         for (sh, r) in im.routing.iter().enumerate() {
-            let p = r
-                .primary
-                .as_deref()
-                .ok_or_else(|| EsError::new(503, "no_shard_available_action_exception", format!("[{}][{sh}]", idx.name)))?;
+            let p = r.primary.as_deref().ok_or_else(|| {
+                EsError::new(
+                    503,
+                    "no_shard_available_action_exception",
+                    format!("[{}][{sh}]", idx.name),
+                )
+            })?;
             let body = json!({"uuid": idx.uuid, "shard": sh, "field": field, "terms": terms,
                               "field_stats": field_stats, "term_stats": term_stats});
             let v = if p == self.conf.id {
@@ -3274,7 +3280,14 @@ fn cat_shards(n: &Node, req: &Request, only: Option<&&str>) -> EsResult<Response
     let s = n.sm.get();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let wanted = match only {
-        Some(e) => Some(n.server.cat().resolve(e, true)?.iter().map(|i| i.name.clone()).collect::<Vec<String>>()),
+        Some(e) => Some(
+            n.server
+                .cat()
+                .resolve(e, true)?
+                .iter()
+                .map(|i| i.name.clone())
+                .collect::<Vec<String>>(),
+        ),
         None => None,
     };
     for (name, im) in &s.indices {
@@ -3292,7 +3305,13 @@ fn cat_shards(n: &Node, req: &Request, only: Option<&&str>) -> EsResult<Response
                 rows.push(vec![name.clone(), sh.to_string(), p.into(), st.into(), c.clone()]);
             }
             for _ in r.replicas.len()..im.replicas as usize {
-                rows.push(vec![name.clone(), sh.to_string(), "r".into(), "UNASSIGNED".into(), String::new()]);
+                rows.push(vec![
+                    name.clone(),
+                    sh.to_string(),
+                    "r".into(),
+                    "UNASSIGNED".into(),
+                    String::new(),
+                ]);
             }
         }
     }
@@ -4218,7 +4237,10 @@ fn cluster_numbers(n: &Node, i: &crate::index::Index) -> EsResult<Vec<crate::adm
 
 /// The segments of every shard of the indices of `expr`, from the node of its primary: (index, shard, node,
 /// segments as `Node::shard_segments` gives them).
-fn cluster_segments(n: &Node, expr: Option<&&str>) -> EsResult<(Vec<Arc<crate::index::Index>>, Vec<(String, usize, String, Vec<J>)>)> {
+fn cluster_segments(
+    n: &Node,
+    expr: Option<&&str>,
+) -> EsResult<(Vec<Arc<crate::index::Index>>, Vec<(String, usize, String, Vec<J>)>)> {
     let list = n.server.cat().resolve(expr.copied().unwrap_or("_all"), true)?;
     let s = n.sm.get();
     let mut out = Vec::new();
@@ -4245,7 +4267,10 @@ fn cat_segments(n: &Node, req: &Request, expr: Option<&&str>) -> EsResult<Respon
     let (_, all) = cluster_segments(n, expr)?;
     let mut rows = Vec::new();
     for (name, sh, node, segs) in all {
-        let ip = n.node_addr(&node).and_then(|a| a.rsplit_once(':').map(|x| x.0.to_string())).unwrap_or_default();
+        let ip = n
+            .node_addr(&node)
+            .and_then(|a| a.rsplit_once(':').map(|x| x.0.to_string()))
+            .unwrap_or_default();
         for g in segs {
             rows.push(crate::admin::segment_cat_row(&name, sh, &ip, &g));
         }

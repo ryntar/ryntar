@@ -16,6 +16,7 @@ pub mod dbs;
 pub mod glob;
 pub mod json;
 pub mod log;
+pub mod migrate;
 pub mod num;
 pub mod proxy;
 pub mod pubsub;
@@ -229,6 +230,8 @@ pub struct Kv {
     pub cluster_auth: Mutex<Option<(String, String)>>,
     /// This node holds no keys: commands with keys go to the primaries of their shards (`proxy.rs`).
     pub proxy: AtomicBool,
+    /// Slot ranges being copied to another shard: writes to them answer TRYAGAIN (`migrate.rs`).
+    pub(crate) moving: RwLock<Vec<(u16, u16)>>,
     /// What this node answers as a Sentinel.
     sentinel_view: RwLock<Option<sentinel::View>>,
     sentinel_on: AtomicBool,
@@ -382,6 +385,7 @@ impl Kv {
             pub_out: Mutex::new(std::collections::VecDeque::new()),
             cluster_auth: Mutex::new(None),
             proxy: AtomicBool::new(false),
+            moving: RwLock::new(Vec::new()),
             sentinel_view: RwLock::new(None),
             sentinel_on: AtomicBool::new(false),
             pub_fwd: std::sync::Once::new(),

@@ -389,6 +389,164 @@ fn primary_of(s: &crate::cluster::CState, key: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// Who has each slot: `(from, to, shard)` ranges in order. Kept in the state (`slots` of `kv` → `shards`)
+/// once a resharding began; before that the even split of `count`.
+fn slot_table(s: &crate::cluster::CState, count: usize) -> Vec<(u16, u16, usize)> {
+    let kept = s
+        .meta
+        .get("kv")
+        .and_then(|m| m.get("shards"))
+        .and_then(|l| l["slots"].as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| Some((r[0].as_u64()? as u16, r[1].as_u64()? as u16, r[2].as_u64()? as usize)))
+                .collect::<Vec<_>>()
+        });
+    match kept {
+        Some(t) if !t.is_empty() => t,
+        _ => even_table(count),
+    }
+}
+
+fn even_table(count: usize) -> Vec<(u16, u16, usize)> {
+    (0..count)
+        .map(|i| {
+            let (a, b) = slots_of(i, count);
+            (a, b, i)
+        })
+        .collect()
+}
+
+/// The shard of each slot, from a table.
+fn owners(t: &[(u16, u16, usize)]) -> Vec<usize> {
+    let mut o = vec![0usize; cdb_kv::cluster::SLOTS as usize];
+    for &(a, b, i) in t {
+        for x in a..=b {
+            o[x as usize] = i;
+        }
+    }
+    o
+}
+
+/// Ranges from the shard of each slot.
+fn table_of(o: &[usize]) -> Vec<(u16, u16, usize)> {
+    let mut t: Vec<(u16, u16, usize)> = Vec::new();
+    for (x, &i) in o.iter().enumerate() {
+        match t.last_mut() {
+            Some(l) if l.2 == i && l.1 as usize + 1 == x => l.1 = x as u16,
+            _ => t.push((x as u16, x as u16, i)),
+        }
+    }
+    t
+}
+
+/// The next range to move toward the even split of `count`: at most 256 slots with one owner now and one
+/// owner then, both with a live primary; with the addresses of the two primaries.
+fn next_move(
+    s: &crate::cluster::CState,
+    count: usize,
+    table: &[(u16, u16, usize)],
+) -> Option<(u16, u16, usize, String, String)> {
+    let now = owners(table);
+    let want = owners(&even_table(count));
+    let addr = |i: usize| {
+        let p = primary_of(s, &primary_key(count, i))?;
+        s.nodes
+            .get(&p)
+            .filter(|n| n.alive && !n.kv.is_empty())
+            .map(|n| n.kv.clone())
+    };
+    let mut x = 0usize;
+    while x < now.len() {
+        if now[x] == want[x] {
+            x += 1;
+            continue;
+        }
+        let (from, to) = (now[x], want[x]);
+        let mut y = x;
+        while y + 1 < now.len() && y + 1 - x < 256 && now[y + 1] == from && want[y + 1] == to {
+            y += 1;
+        }
+        if let (Some(a), Some(b)) = (addr(from), addr(to)) {
+            return Some((x as u16, y as u16, to, a, b));
+        }
+        x = y + 1;
+    }
+    None
+}
+
+/// One step of a resharding, on the leader: copies a range to its new shard, gives it to that shard in the
+/// state, and has the old shard delete its keys. False when there is nothing to move (or it failed: the
+/// next round tries again).
+fn reshard_step(node: &crate::cluster::Node, count: usize, auth: Option<&(String, String)>) -> bool {
+    let s = node.sm.get();
+    let table = slot_table(&s, count);
+    let Some((from, to, shard, src, dst)) = next_move(&s, count, &table) else {
+        return false;
+    };
+    let (f, t) = (from.to_string(), to.to_string());
+    let call = |addr: &str, argv: &[&str]| kv_call(addr, auth, argv, Duration::from_secs(600));
+    match call(&src, &["RYNTAR.MIGRATE", &dst, &f, &t]) {
+        Some(r) if r.starts_with(':') => {}
+        r => {
+            cdb_common::log!(Module::Core, Level::Warn, "kv slots not copied"; from = from as u64, to = to as u64, reply = r.unwrap_or_default().as_str());
+            let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t]);
+            return false;
+        }
+    }
+    let mut o = owners(&table);
+    for x in from..=to {
+        o[x as usize] = shard;
+    }
+    let slots: Vec<J> = table_of(&o).iter().map(|&(a, b, i)| json!([a, b, i])).collect();
+    let (_, members) = layout(&s);
+    if node
+        .server
+        .meta_put(
+            "kv",
+            "shards",
+            json!({"count": count, "members": members, "slots": slots}),
+        )
+        .is_err()
+    {
+        let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t]);
+        return false;
+    }
+    // (the old shard deletes the keys once its view has the new owner: see `cdb_kv::migrate::drop_slots`)
+    let r = call(&src, &["RYNTAR.DROPSLOTS", &f, &t]);
+    cdb_common::log!(Module::Core, Level::Info, "kv slots moved"; from = from as u64, to = to as u64, shard = shard as u64, deleted = r.unwrap_or_default().as_str());
+    true
+}
+
+/// The first line of the reply of a kv node to `argv` (after `AUTH` with `auth`); None when it cannot be reached.
+fn kv_call(addr: &str, auth: Option<&(String, String)>, argv: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::{BufRead, BufReader, Write};
+    let sa = std::net::ToSocketAddrs::to_socket_addrs(addr).ok()?.next()?;
+    let s = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(2)).ok()?;
+    s.set_read_timeout(Some(timeout)).ok()?;
+    let mut w = s.try_clone().ok()?;
+    let mut b = Vec::new();
+    if let Some((u, p)) = auth {
+        cdb_kv::resp::encode_cmd(
+            &mut b,
+            &[b"AUTH".to_vec(), u.as_bytes().to_vec(), p.as_bytes().to_vec()],
+        );
+    }
+    cdb_kv::resp::encode_cmd(&mut b, &argv.iter().map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>());
+    w.write_all(&b).ok()?;
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    if auth.is_some() {
+        r.read_line(&mut line).ok()?;
+        if !line.starts_with("+OK") {
+            return None;
+        }
+        line.clear();
+    }
+    r.read_line(&mut line).ok()?;
+    Some(line.trim_end().to_string())
+}
+
 /// The slots of shard `i` of `count`, evenly.
 fn slots_of(i: usize, count: usize) -> (u16, u16) {
     let n = cdb_kv::cluster::SLOTS as usize;
@@ -427,10 +585,38 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     members.insert(name.clone(), i);
                 }
             }
+            // (a new shard without nodes takes a replica of the shard with the most nodes)
+            let mut sizes = vec![0usize; count];
+            for i in members.values() {
+                sizes[*i] += 1;
+            }
+            if let (Some(empty), Some(big)) = (
+                (0..count).find(|&i| sizes[i] == 0),
+                (0..count)
+                    .filter(|&i| sizes[i] >= 2)
+                    .max_by_key(|&i| (sizes[i], std::cmp::Reverse(i))),
+            ) {
+                let p = primary_of(&s, &primary_key(count, big));
+                if let Some(name) = members
+                    .iter()
+                    .filter(|(n, i)| **i == big && Some(*n) != p.as_ref())
+                    .map(|(n, _)| n.clone())
+                    .next_back()
+                {
+                    cdb_common::log!(Module::Core, Level::Info, "kv node moved to a new shard"; node = name.as_str(), from = big as u64, to = empty as u64);
+                    members.insert(name, empty);
+                }
+            }
             if members != before {
-                let _ = node
-                    .server
-                    .meta_put("kv", "shards", json!({"count": count, "members": members}));
+                let mut l = s
+                    .meta
+                    .get("kv")
+                    .and_then(|m| m.get("shards"))
+                    .cloned()
+                    .unwrap_or(json!({}));
+                l["count"] = json!(count);
+                l["members"] = json!(members);
+                let _ = node.server.meta_put("kv", "shards", l);
                 continue;
             }
         }
@@ -468,6 +654,10 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 let _ = node.server.meta_put("kv", &key, json!({"node": name}));
             }
         }
+        if count > 1 {
+            // (one range at a time; a resharding goes on until the even split of `count` is reached)
+            reshard_step(&node, count, auth.as_ref());
+        }
     }
 }
 
@@ -493,6 +683,7 @@ fn views(
 ) -> (Option<cdb_kv::cluster::View>, Option<cdb_kv::sentinel::View>) {
     let live = |name: &String| s.nodes.get(name).filter(|n| n.alive && !n.kv.is_empty());
     if count > 1 {
+        let table = slot_table(s, count);
         let mut shards = Vec::new();
         for i in 0..count {
             let p = primary_of(s, &primary_key(count, i));
@@ -503,7 +694,7 @@ fn views(
                 .filter_map(|(n, _)| live(n).and_then(|x| addr_node(n, &x.kv)))
                 .collect();
             shards.push(cdb_kv::cluster::Shard {
-                slots: vec![slots_of(i, count)],
+                slots: table.iter().filter(|r| r.2 == i).map(|r| (r.0, r.1)).collect(),
                 primary,
                 replicas,
             });
@@ -570,6 +761,8 @@ fn cluster(
     };
     *kv.cluster_auth.lock().unwrap_or_else(|p| p.into_inner()) = auth.clone();
     let mut warned = false;
+    // (the shard of this node: one that moves to another shard starts it empty)
+    let mut my_shard: Option<usize> = None;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(300));
         let Some(c) = core.upgrade() else { break };
@@ -605,6 +798,20 @@ fn cluster(
         if proxy {
             end(&mut follow);
             continue;
+        }
+        if count > 1 {
+            let now = members.get(&me).copied();
+            if let (Some(a), Some(b)) = (my_shard, now) {
+                if a != b {
+                    end(&mut follow);
+                    kv.repl.replica.store(true, Ordering::Relaxed);
+                    let _ = kv.call(vec![b"FLUSHALL".to_vec()]);
+                    cdb_common::log!(Module::Core, Level::Info, "kv node in a new shard: its keys dropped"; from = a as u64, to = b as u64);
+                }
+            }
+            if now.is_some() {
+                my_shard = now;
+            }
         }
         let primary = if count == 1 {
             primary_of(&s, "primary")
@@ -776,7 +983,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
     };
     let m = req.method.as_str();
     let need = match (m, seg.get(1).map(|s| s.as_str())) {
-        (_, Some("_index" | "_sink")) if m != "GET" => Role::Admin,
+        (_, Some("_index" | "_sink" | "_shards")) if m != "GET" => Role::Admin,
         // (a writing command needs Write: checked with the command)
         ("POST", Some("_command")) => Role::Read,
         ("GET" | "HEAD", _) => Role::Read,
@@ -814,6 +1021,8 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             }
             kv_reply(kv.call(argv))
         }
+        ("GET", ["_kv", "_shards"]) => shards_api(core, None),
+        ("PUT", ["_kv", "_shards"]) => shards_api(core, Some(&req.body)),
         ("GET", ["_kv", "_index"]) => out(
             200,
             json!(kv
@@ -936,4 +1145,62 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             format!("no kv endpoint for [{m} {}]", req.path),
         ),
     })
+}
+
+/// `GET /_kv/_shards`: the shards of kv, their nodes and slots; `PUT /_kv/_shards {"count": N}`: more shards.
+/// New shards take nodes that join (or are without a shard) and then slots, a range at a time, until the
+/// slots are split evenly; fewer shards than now are refused.
+fn shards_api(core: &Arc<Core>, body: Option<&[u8]>) -> Response {
+    let Some(node) = core.api().node.get().cloned() else {
+        return err(
+            400,
+            "illegal_argument_exception",
+            "kv shards need a cluster (--masters)",
+        );
+    };
+    let s = node.sm.get();
+    let (count, members) = layout(&s);
+    if let Some(b) = body {
+        let want = serde_json::from_slice::<J>(b)
+            .ok()
+            .and_then(|v| v["count"].as_u64())
+            .unwrap_or(0) as usize;
+        if want < count || want > 1024 {
+            return err(
+                400,
+                "illegal_argument_exception",
+                format!("kv shards can grow from [{count}] up to 1024, not become [{want}]"),
+            );
+        }
+        if count == 1 {
+            return err(
+                400,
+                "illegal_argument_exception",
+                "one kv shard keeps all keys on every node: start the cluster with --kv-shards 2 or more to reshard",
+            );
+        }
+        let slots: Vec<J> = slot_table(&s, count)
+            .iter()
+            .map(|&(a, b, i)| json!([a, b, i]))
+            .collect();
+        if let Err(e) = node.server.meta_put(
+            "kv",
+            "shards",
+            json!({"count": want, "members": members, "slots": slots}),
+        ) {
+            return err(500, &e.typ, e.reason);
+        }
+        return out(200, json!({"acknowledged": true, "count": want, "previous": count}));
+    }
+    let table = slot_table(&s, count);
+    let shards: Vec<J> = (0..count)
+        .map(|i| {
+            let nodes: Vec<&String> = members.iter().filter(|(_, j)| **j == i).map(|(n, _)| n).collect();
+            let slots: Vec<J> = table.iter().filter(|r| r.2 == i).map(|r| json!([r.0, r.1])).collect();
+            let n: u64 = table.iter().filter(|r| r.2 == i).map(|r| (r.1 - r.0) as u64 + 1).sum();
+            json!({"shard": i, "primary": primary_of(&s, &primary_key(count, i)), "nodes": nodes, "slots": slots, "slot_count": n})
+        })
+        .collect();
+    let even = owners(&table) == owners(&even_table(count));
+    out(200, json!({"count": count, "balanced": even, "shards": shards}))
 }

@@ -400,7 +400,7 @@ pub fn segments(srv: &Server, expr: Option<&str>) -> EsResult<Response> {
         for s in &i.shards {
             shards.insert(
                 s.id.to_string(),
-                json!([segments_shard_json(&crate::obs::node_id(), &segment_rows(s))]),
+                json!([segments_shard_json(crate::obs::node_id(), &segment_rows(s))]),
             );
         }
         indices.insert(i.name.clone(), json!({ "shards": shards }));
@@ -859,7 +859,11 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
     let status = c.as_ref().map_or(if yellow { "yellow" } else { "green" }, |c| c.status);
     let (all_shards, primaries) = c.as_ref().map_or((shards, shards), |c| c.shards);
     let (nodes, data, master, coord) = c.as_ref().map_or((1, 1, 1, 0), |c| c.nodes);
-    let replication = if primaries == 0 { 0.0 } else { (all_shards - primaries) as f64 / primaries as f64 };
+    let replication = if primaries == 0 {
+        0.0
+    } else {
+        (all_shards - primaries) as f64 / primaries as f64
+    };
     ok(json!({
         "_nodes": {"total": nodes, "successful": nodes, "failed": 0},
         "cluster_name": srv.conf.cluster_name, "cluster_uuid": srv.cluster_uuid,
@@ -1525,20 +1529,6 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flat_settings_nest_by_dots() {
-        assert_eq!(
-            nest(&json!({"a.b.c": "1", "a.b.d": "2", "x": "3"})),
-            json!({"a": {"b": {"c": "1", "d": "2"}}, "x": "3"})
-        );
-        assert_eq!(hms(3_725), "01:02:05");
-    }
-}
-
 /// A row of `_cat/segments` from one of `segment_rows`.
 pub(crate) fn segment_cat_row(index: &str, shard: usize, ip: &str, g: &J) -> Vec<String> {
     let n = g["n"].as_u64().unwrap_or(0);
@@ -1582,3 +1572,18 @@ pub(crate) fn segments_table(req: &Request, rows: Vec<Vec<String>>) -> EsResult<
         rows,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_settings_nest_by_dots() {
+        assert_eq!(
+            nest(&json!({"a.b.c": "1", "a.b.d": "2", "x": "3"})),
+            json!({"a": {"b": {"c": "1", "d": "2"}}, "x": "3"})
+        );
+        assert_eq!(hms(3_725), "01:02:05");
+    }
+}
+
