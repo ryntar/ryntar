@@ -10,6 +10,7 @@
 # unit runs again (SKIP_LEARN=1), so the list says what was skipped and why only if you edit the reason in.
 set -e
 SRC=$1; BIN=$2; shift 2
+[ -x "$SRC/runtest" ] || { echo "$SRC: no runtest here (give the unpacked tree, e.g. .../redis-7.4.2)" >&2; exit 2; }
 UNITS=${*:-type/incr type/string type/hash type/set type/zset type/list type/list-2 type/list-3 type/stream type/stream-cgroups}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 SKIP=$HERE/crates/cdb-kv/tests/redis-suite/skip.txt
