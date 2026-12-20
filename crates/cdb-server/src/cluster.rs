@@ -2410,6 +2410,79 @@ impl Node {
             .ok_or_else(|| EsError::new(404, "shard_not_found_exception", format!("[{}][{sh}]", i.name)))
     }
 
+    /// Statistics of a text field over one shard copy of this node (`_termvectors`).
+    pub fn shard_text_stats(&self, b: &J) -> EsResult<J> {
+        let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
+        let sh = b["shard"].as_u64().unwrap_or(0) as usize;
+        let s = i
+            .shards
+            .get(sh)
+            .ok_or_else(|| EsError::new(404, "shard_not_found_exception", format!("[{}][{sh}]", i.name)))?;
+        let path = b["field"].as_str().unwrap_or("");
+        let mapping = i.mapping().clone();
+        let f = mapping
+            .fields
+            .get(path)
+            .ok_or_else(|| EsError::illegal(format!("no field [{path}]")))?;
+        let terms: Vec<String> = serde_json::from_value(b["terms"].clone()).unwrap_or_default();
+        let (fs, ts) = (b["field_stats"].as_bool().unwrap_or(true), b["term_stats"].as_bool().unwrap_or(false));
+        let (totals, per) = crate::docapi::text_stats(&i, std::iter::once(s), f, &terms, fs, ts)?;
+        Ok(json!({"totals": [totals.0, totals.1, totals.2], "terms": per}))
+    }
+
+    /// Statistics of a text field over every shard of `idx`, each from the node of its primary.
+    pub fn text_stats(
+        &self,
+        idx: &crate::index::Index,
+        field: &str,
+        terms: &[String],
+        field_stats: bool,
+        term_stats: bool,
+    ) -> EsResult<crate::docapi::TextStats> {
+        let s = self.sm.get();
+        let Some(im) = s.indices.get(&idx.name) else {
+            return Err(EsError::index_not_found(&idx.name));
+        };
+        let mut totals = (0u64, 0u64, 0u64);
+        let mut per: std::collections::HashMap<String, (u64, u64)> = Default::default();
+        for (sh, r) in im.routing.iter().enumerate() {
+            let p = r
+                .primary
+                .as_deref()
+                .ok_or_else(|| EsError::new(503, "no_shard_available_action_exception", format!("[{}][{sh}]", idx.name)))?;
+            let body = json!({"uuid": idx.uuid, "shard": sh, "field": field, "terms": terms,
+                              "field_stats": field_stats, "term_stats": term_stats});
+            let v = if p == self.conf.id {
+                self.shard_text_stats(&body)?
+            } else {
+                self.node_addr(p)
+                    .ok_or_else(|| EsError::new(503, "node_not_connected_exception", format!("node [{p}] left")))
+                    .and_then(|a| self.post(&a, "/_internal/shard/textstats", &body))?
+            };
+            let t = |k: usize| v["totals"][k].as_u64().unwrap_or(0);
+            totals = (totals.0 + t(0), totals.1 + t(1), totals.2 + t(2));
+            if let Some(m) = v["terms"].as_object() {
+                for (k, x) in m {
+                    let e = per.entry(k.clone()).or_default();
+                    e.0 += x[0].as_u64().unwrap_or(0);
+                    e.1 += x[1].as_u64().unwrap_or(0);
+                }
+            }
+        }
+        Ok((totals, per))
+    }
+
+    /// The segments of one shard copy of this node: `[{"n", "docs", "deleted", "bytes"}]`.
+    pub fn shard_segments(&self, b: &J) -> EsResult<J> {
+        let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
+        let sh = b["shard"].as_u64().unwrap_or(0) as usize;
+        let s = i
+            .shards
+            .get(sh)
+            .ok_or_else(|| EsError::new(404, "shard_not_found_exception", format!("[{}][{sh}]", i.name)))?;
+        Ok(J::Array(crate::admin::segment_rows(s)))
+    }
+
     /// The term and phrase suggestions of one shard copy of this node.
     pub fn shard_suggest(&self, b: &J) -> EsResult<J> {
         let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
@@ -2689,6 +2762,8 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("GET", [idx, "_stats"]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), None),
         ("GET", [idx, "_stats", metric]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), Some(metric)),
         ("POST", ["_internal", "shard", "numbers"]) => n.shard_numbers(&body(req)).and_then(ok),
+        ("POST", ["_internal", "shard", "segments"]) => n.shard_segments(&body(req)).and_then(ok),
+        ("POST", ["_internal", "shard", "textstats"]) => n.shard_text_stats(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "suggest"]) => n.shard_suggest(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "dfs"]) => n
             .shard_dfs(&body(req))
@@ -2827,7 +2902,13 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         (_, ["_cluster", "health", idx]) => health(n, req, Some(idx)),
         ("GET", ["_cluster", "state"]) => ok(shown_state(&n.sm.get())),
         ("GET", ["_cat", "nodes"]) => cat_nodes(n),
-        ("GET", ["_cat", "shards"]) => cat_shards(n),
+        ("GET", ["_cat", "segments"]) => cat_segments(n, req, None),
+        ("GET", ["_cat", "segments", idx]) => cat_segments(n, req, Some(idx)),
+        ("GET", ["_segments"]) => segments_api(n, None),
+        ("GET", [idx, "_segments"]) if !idx.starts_with('_') => segments_api(n, Some(idx)),
+        ("GET", ["_cat", "shards"]) => cat_shards(n, req, None),
+        ("GET", ["_cat", "shards", idx]) => cat_shards(n, req, Some(idx)),
+        ("GET", ["_cluster", "stats"] | ["_cluster", "stats", "nodes", _]) => cluster_wide_stats(n),
         ("GET", ["_cat", "indices"]) => cat_indices(n, req, None),
         ("GET", ["_cat", "indices", idx]) => cat_indices(n, req, Some(idx)),
         ("POST" | "GET", ["_search"]) => search(n, req, None),
@@ -3189,10 +3270,17 @@ fn cat_nodes(n: &Node) -> EsResult<Response> {
     Ok(Response::text(200, out))
 }
 
-fn cat_shards(n: &Node) -> EsResult<Response> {
+fn cat_shards(n: &Node, req: &Request, only: Option<&&str>) -> EsResult<Response> {
     let s = n.sm.get();
-    let mut out = String::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let wanted = match only {
+        Some(e) => Some(n.server.cat().resolve(e, true)?.iter().map(|i| i.name.clone()).collect::<Vec<String>>()),
+        None => None,
+    };
     for (name, im) in &s.indices {
+        if wanted.as_ref().is_some_and(|w: &Vec<String>| !w.contains(name)) {
+            continue;
+        }
         for (sh, r) in im.routing.iter().enumerate() {
             for c in r.copies() {
                 let p = if r.primary.as_deref() == Some(c.as_str()) {
@@ -3201,14 +3289,14 @@ fn cat_shards(n: &Node) -> EsResult<Response> {
                     "r"
                 };
                 let st = if r.is_started(&c) { "STARTED" } else { "INITIALIZING" };
-                out.push_str(&format!("{name} {sh} {p} {st} {c}\n"));
+                rows.push(vec![name.clone(), sh.to_string(), p.into(), st.into(), c.clone()]);
             }
             for _ in r.replicas.len()..im.replicas as usize {
-                out.push_str(&format!("{name} {sh} r UNASSIGNED\n"));
+                rows.push(vec![name.clone(), sh.to_string(), "r".into(), "UNASSIGNED".into(), String::new()]);
             }
         }
     }
-    Ok(Response::text(200, out))
+    crate::admin::table(req, &["index", "shard", "prirep", "state", "node"], rows)
 }
 
 // ---- write
@@ -4126,6 +4214,77 @@ fn cluster_numbers(n: &Node, i: &crate::index::Index) -> EsResult<Vec<crate::adm
         out.push(got);
     }
     Ok(out)
+}
+
+/// The segments of every shard of the indices of `expr`, from the node of its primary: (index, shard, node,
+/// segments as `Node::shard_segments` gives them).
+fn cluster_segments(n: &Node, expr: Option<&&str>) -> EsResult<(Vec<Arc<crate::index::Index>>, Vec<(String, usize, String, Vec<J>)>)> {
+    let list = n.server.cat().resolve(expr.copied().unwrap_or("_all"), true)?;
+    let s = n.sm.get();
+    let mut out = Vec::new();
+    for i in &list {
+        let Some(im) = s.indices.get(&i.name) else { continue };
+        for (sh, r) in im.routing.iter().enumerate() {
+            let Some(p) = r.primary.as_deref() else { continue };
+            let body = json!({"uuid": i.uuid, "shard": sh});
+            let segs = if p == n.conf.id {
+                n.shard_segments(&body)?
+            } else {
+                n.node_addr(p)
+                    .ok_or_else(|| EsError::new(503, "node_not_connected_exception", format!("node [{p}] left")))
+                    .and_then(|a| n.post(&a, "/_internal/shard/segments", &body))?
+            };
+            let segs = segs.as_array().cloned().unwrap_or_default();
+            out.push((i.name.clone(), sh, p.to_string(), segs));
+        }
+    }
+    Ok((list, out))
+}
+
+fn cat_segments(n: &Node, req: &Request, expr: Option<&&str>) -> EsResult<Response> {
+    let (_, all) = cluster_segments(n, expr)?;
+    let mut rows = Vec::new();
+    for (name, sh, node, segs) in all {
+        let ip = n.node_addr(&node).and_then(|a| a.rsplit_once(':').map(|x| x.0.to_string())).unwrap_or_default();
+        for g in segs {
+            rows.push(crate::admin::segment_cat_row(&name, sh, &ip, &g));
+        }
+    }
+    crate::admin::segments_table(req, rows)
+}
+
+fn segments_api(n: &Node, expr: Option<&&str>) -> EsResult<Response> {
+    let (list, all) = cluster_segments(n, expr)?;
+    let mut indices = serde_json::Map::new();
+    for (name, sh, node, segs) in all {
+        let e = indices.entry(name).or_insert_with(|| json!({"shards": {}}));
+        e["shards"][sh.to_string()] = json!([crate::admin::segments_shard_json(&node, &segs)]);
+    }
+    ok(json!({"_shards": crate::admin::shards_header(&list), "indices": indices}))
+}
+
+/// `_cluster/stats` of a cluster: documents and sizes of every shard from the node of its primary, the
+/// nodes and copies from the cluster state.
+fn cluster_wide_stats(n: &Node) -> EsResult<Response> {
+    let s = n.sm.get();
+    let (status, active_p, active, _, _) = s.health(None);
+    let live: Vec<&NodeInfo> = s.nodes.values().filter(|x| x.alive).collect();
+    let count = |f: &dyn Fn(&NodeInfo) -> bool| live.iter().filter(|x| f(x)).count() as u64;
+    let nodes = (
+        live.len() as u64,
+        count(&|x| x.data),
+        count(&|x| x.master),
+        count(&|x| !x.data && !x.master),
+    );
+    crate::admin::cluster_stats_with(
+        &n.server,
+        Some(crate::admin::ClusterNumbers {
+            numbers: &|i| cluster_numbers(n, i),
+            status,
+            shards: (active, active_p),
+            nodes,
+        }),
+    )
 }
 
 /// `_stats` of a cluster: the numbers of every shard come from the node of its primary.

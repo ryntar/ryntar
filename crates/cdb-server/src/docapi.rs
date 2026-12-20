@@ -885,30 +885,12 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
         }
         let mut field_out = Map::new();
         let stats = if field_stats || term_stats {
-            let snaps: Vec<_> = idx.shards.iter().map(|s| s.snapshot()).collect();
-            let (mut doc_count, mut sum_ttf, mut sum_df) = (0u64, 0u64, 0u64);
-            let mut per_term: std::collections::HashMap<&str, (u64, u64)> = Default::default();
-            for snap in &snaps {
-                for st in &snap.segs {
-                    let tf = st.seg.text_field(f, &idx.analyzers)?;
-                    doc_count += tf.doc_count;
-                    sum_ttf += tf.sum_ttf;
-                    if field_stats {
-                        for i in 0..tf.term_count() {
-                            sum_df += tf.try_posting(i)?.docs.len() as u64;
-                        }
-                    }
-                    if term_stats {
-                        for t in terms.keys() {
-                            if let Some(p) = tf.term(t) {
-                                let e = per_term.entry(t.as_str()).or_default();
-                                e.0 += p.docs.len() as u64;
-                                e.1 += p.freqs.iter().map(|x| *x as u64).sum::<u64>();
-                            }
-                        }
-                    }
-                }
-            }
+            let names: Vec<String> = terms.keys().cloned().collect();
+            let ((doc_count, sum_ttf, sum_df), per_term) = match srv.node.get() {
+                // (in a cluster the shards are on the nodes of their primaries)
+                Some(n) => n.text_stats(&idx, &f.path, &names, field_stats, term_stats)?,
+                None => text_stats(&idx, idx.shards.iter(), f, &names, field_stats, term_stats)?,
+            };
             if field_stats {
                 field_out.insert(
                     "field_statistics".into(),
@@ -916,9 +898,6 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
                 );
             }
             per_term
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v))
-                .collect::<std::collections::HashMap<_, _>>()
         } else {
             Default::default()
         };
@@ -966,4 +945,43 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
     out.insert("took".into(), json!(t0.elapsed().as_millis() as u64));
     out.insert("term_vectors".into(), J::Object(vectors));
     ok(J::Object(out))
+}
+
+/// Field and term statistics of a text field over `shards`: ((documents with the field, sum of term
+/// frequencies, sum of document frequencies), term → (document frequency, total term frequency)).
+pub(crate) type TextStats = ((u64, u64, u64), std::collections::HashMap<String, (u64, u64)>);
+
+pub(crate) fn text_stats<'a>(
+    idx: &crate::index::Index,
+    shards: impl Iterator<Item = &'a crate::index::Shard>,
+    f: &crate::mapping::FieldDef,
+    terms: &[String],
+    field_stats: bool,
+    term_stats: bool,
+) -> EsResult<TextStats> {
+    let (mut doc_count, mut sum_ttf, mut sum_df) = (0u64, 0u64, 0u64);
+    let mut per_term: std::collections::HashMap<String, (u64, u64)> = Default::default();
+    for sh in shards {
+        let snap = sh.snapshot();
+        for st in &snap.segs {
+            let tf = st.seg.text_field(f, &idx.analyzers)?;
+            doc_count += tf.doc_count;
+            sum_ttf += tf.sum_ttf;
+            if field_stats {
+                for i in 0..tf.term_count() {
+                    sum_df += tf.try_posting(i)?.docs.len() as u64;
+                }
+            }
+            if term_stats {
+                for t in terms {
+                    if let Some(p) = tf.term(t) {
+                        let e = per_term.entry(t.clone()).or_default();
+                        e.0 += p.docs.len() as u64;
+                        e.1 += p.freqs.iter().map(|x| *x as u64).sum::<u64>();
+                    }
+                }
+            }
+        }
+    }
+    Ok(((doc_count, sum_ttf, sum_df), per_term))
 }

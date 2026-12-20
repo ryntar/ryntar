@@ -859,3 +859,38 @@ fn kv_shards_split_the_slots_and_route_clients() {
         "+OK"
     );
 }
+
+#[test]
+fn stats_segments_and_term_vectors_cover_every_shard() {
+    let c = Cluster::start("stats");
+    let m = r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"mappings":{"properties":{"t":{"type":"text"}}}}"#;
+    c.call(0, "PUT", "/tv", m);
+    let docs: String = (1..=30)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"t\":\"quick fox {}\"}}\n", if i % 3 == 0 { "jumps" } else { "runs" }))
+        .collect();
+    let r = c.call(1, "POST", "/tv/_bulk?refresh=true", &docs);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    for n in 0..3 {
+        let s = c.call(n, "GET", "/_cluster/stats", "");
+        assert_eq!(s["indices"]["docs"]["count"], json!(30), "node {n}: {s}");
+        assert_eq!(s["nodes"]["count"]["total"], json!(3), "node {n}");
+        assert_eq!(s["indices"]["shards"]["primaries"], json!(6), "node {n}");
+        let segs = c.call(n, "GET", "/_cat/segments/tv?format=json", "");
+        let docs: u64 = segs
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| r["docs.count"].as_str().unwrap_or("0").parse::<u64>().unwrap())
+            .sum();
+        assert_eq!(docs, 30, "node {n}: {segs}");
+        let g = c.call(n, "GET", "/tv/_segments", "");
+        assert_eq!(g["indices"]["tv"]["shards"].as_object().map(|o| o.len()), Some(6), "node {n}");
+        let shards = c.call(n, "GET", "/_cat/shards/tv?format=json", "");
+        assert_eq!(shards.as_array().map(|a| a.len()), Some(6), "node {n}: {shards}");
+        let v = c.call(n, "GET", "/tv/_termvectors/3?term_statistics=true", "");
+        let t = &v["term_vectors"]["t"];
+        assert_eq!(t["field_statistics"]["doc_count"], json!(30), "node {n}: {v}");
+        assert_eq!(t["terms"]["jumps"]["doc_freq"], json!(10), "node {n}: {v}");
+        assert_eq!(t["terms"]["fox"]["ttf"], json!(30), "node {n}: {v}");
+    }
+}

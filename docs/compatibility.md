@@ -431,8 +431,8 @@ Differences from Elasticsearch:
 * a field with a quantised index type (the default `int8_hnsw` / `bbq_hnsw`, `int4_*`, `bbq_*`) is scored
   from the full vectors here; ES scores from the quantised ones unless it rescores, so its scores for such a
   field differ in the third or fourth digit;
-* **cluster mode**: the `knn` section of a search is refused (the `knn` query works: it is evaluated per
-  shard); the dimensions a first document gives a field without `dims` are recorded per node and not
+* **cluster mode**: the `knn` section of a search works (each clause finds its `k` nearest documents over all
+  shards first); only `profile` with it is refused; the dimensions a first document gives a field without `dims` are recorded per node and not
   published in the cluster mapping;
 * not supported (refused): `element_type: bfloat16`, `fields` and `copy_to` on a vector field,
   `query_vector_builder`, retrievers other than `knn` and `standard` (`rrf`, `linear`, rescorers; `rrf` needs
@@ -845,8 +845,8 @@ time, error rate, store size and segment count are real.
    features are absent in both modes. In a cluster `_stats` takes the numbers of every shard from the node of its
    primary; `percolate` queries, `suggest` (term and phrase suggestions of every shard reduced as Elasticsearch
    reduces them), data streams, rollover, the `_block` API and index lifecycle policies (run by the leader) work as
-   on a single node. `_cluster/stats`, `_cat/shards/{index}`, `_cat/segments` and the statistics of `_termvectors`
-   cover the node that is asked.
+   on a single node. `_cluster/stats`, `_segments`, `_cat/segments`, `_cat/shards[/{index}]` and the statistics of
+   `_termvectors` take every shard from the node of its primary.
 6. **Results with several segments in a shard**: the metric summation order is the same as ES's for one segment;
    after `_forcemerge?max_num_segments=1` (as in the bench) the match is exact when the merged segment keeps
    the documents in the order they were indexed. Floating-point sums of sub-aggregations reduced over several
