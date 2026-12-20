@@ -1027,8 +1027,11 @@ impl Drop for Seg {
         let _ = self
             .storage
             .delete(&seg_file(&self.base, self.child.as_deref(), "meta"));
-        // the files of the segment parts (ids, vectors, multi-values, text indexes, ...)
+        // the files of the segment parts (ids, vectors, multi-values, text indexes, ...), and their pack
         crate::segparts::remove_all(self);
+        if self.child.is_none() {
+            let _ = self.storage.delete(&format!("{}.{}", self.base, cdb_format::pack::EXT));
+        }
         let _ = self.storage.delete(&self.src_path);
         let _ = self.storage.delete(self.reader.path());
         self.cache.purge_file(self.reader.file_id());
@@ -4837,6 +4840,9 @@ impl Index {
             shapes: shapes.clone(),
         };
         let mb = encode_meta_r(&meta, &multi_markers(&multi), &vectors, &nested, &routing)?;
+        if child.is_none() {
+            pack_parts(self.storage.as_ref(), base)?;
+        }
         let mut mw = self.storage.create(&file("meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
@@ -5120,6 +5126,9 @@ impl Index {
             shapes: shapes.clone(),
         };
         let mb = encode_meta_r(&meta, &multi_markers(&multi), &vectors, &nested, &routing)?;
+        if child.is_none() {
+            pack_parts(self.storage.as_ref(), base)?;
+        }
         let mut mw = self.storage.create(&file("meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
@@ -7805,4 +7814,31 @@ mod pending_bound_tests {
         assert!(node_pending_over(2000, 1000, 600 << 20, budget));
         assert!(!node_pending_over(10 << 20, flush, usize::MAX, usize::MAX));
     }
+}
+
+/// Packs the part files of a new segment (its tables' included) into `{base}.pack`, before its meta file is
+/// written: the segment is not published yet, so readers see either the files or the pack. Core files
+/// (`.seg`, `.src`, `.meta`) stay files of their own.
+fn pack_parts(st: &dyn Storage, base: &str) -> EsResult<()> {
+    if !st.packs() {
+        return Ok(());
+    }
+    let dir = base.rsplit_once('/').map_or("", |x| x.0);
+    let prefix = format!("{base}.");
+    let mut suffixes: Vec<String> = st
+        .list(dir)?
+        .into_iter()
+        .filter_map(|f| f.strip_prefix(&prefix).map(String::from))
+        .filter(|s| {
+            !s.ends_with(".tmp")
+                && !s.ends_with("seg")
+                && !s.ends_with("src")
+                && !s.ends_with("meta")
+                && s != cdb_format::pack::EXT
+                && !s.contains('/')
+        })
+        .collect();
+    suffixes.sort();
+    cdb_format::pack::write_pack(st, base, &suffixes)?;
+    Ok(())
 }

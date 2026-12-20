@@ -16,6 +16,12 @@
 //! table of nested objects the suffix carries the table's tag (`n0mv3`): suffixes are always relative to the
 //! base of the segment the table belongs to, which is what cluster publication and `Seg::file_suffixes` list.
 //!
+//! Packs. Before the meta file of a new segment is written, its part files (all but `.seg`, `.src`, `.meta`) are
+//! packed into one file `{base}.pack` (`index::pack_parts`, `cdb_format::pack`): the server's storage reads a
+//! member as the file it was, so parts open their files by the same names. Segments written before packs, and
+//! files a part adds later (a text index built on first use), stay files of their own; a pack goes with its
+//! segment. On geonames this is 356 files instead of 2852, for 0.06% more bytes (members are page-aligned).
+//!
 //! Registered parts (in this order):
 //! - [`IdsPart`]: the id table `{base}.ids` (`idtable.rs`); documents only, nested tables have none.
 //! - [`VectorsPart`]: the vector file `{base}.vec` (`vectors.rs`).
