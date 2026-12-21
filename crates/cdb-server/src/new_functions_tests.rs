@@ -190,6 +190,7 @@ fn nearest_nested_objects() {
         );
         assert_eq!(r["hits"]["hits"][0]["fields"], json!({"p": [{"v": [3.0, 0.0]}]}));
     }
+    drop(first);
     // the objects of a deleted document are gone
     s.ok("DELETE", "/n/_doc/1?refresh=true", json!({}));
     let r = s.found("n", json!({"knn": knn("p.v", 1, json!({}))}));
