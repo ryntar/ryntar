@@ -167,6 +167,9 @@ impl Clause for ConstScore {
     fn as_key_range(&self) -> Option<KeyRange> {
         self.inner.as_key_range()
     }
+    fn geo_total(&self, st: &SegState, col: u32) -> EsResult<Option<crate::geototals::Total>> {
+        self.inner.geo_total(st, col)
+    }
     fn name(&self) -> &'static str {
         "constant_score"
     }

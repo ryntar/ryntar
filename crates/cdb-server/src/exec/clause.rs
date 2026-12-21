@@ -94,6 +94,11 @@ pub trait Clause: Send + Sync {
     fn as_key_range(&self) -> Option<KeyRange> {
         None
     }
+    /// The live matches in `st` and the total of their points in the `geo_point` field whose latitude column is
+    /// `col`, when the clause can tell them without its rows (a region of that field, by the geo index).
+    fn geo_total(&self, _st: &SegState, _col: u32) -> EsResult<Option<crate::geototals::Total>> {
+        Ok(None)
+    }
     /// The per-row scores a legacy evaluation computed for this clause, when it has no constant score (the
     /// caller that still needs dense scores takes them instead of evaluating the query a second time).
     fn take_scores(self: Box<Self>) -> Option<Vec<f32>> {

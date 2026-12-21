@@ -649,6 +649,8 @@ pub struct Found {
     pub range_entries: u64,
     /// rows of single entries in the region (unordered, a row may repeat)
     pub hits: Vec<u32>,
+    /// totals of the encoded latitudes and longitudes of `hits`
+    pub hit_sums: (i64, i64),
     /// rows of single entries that need the row's exact coordinates (unordered, may repeat)
     pub maybe: Vec<u32>,
 }
@@ -710,7 +712,11 @@ pub fn search(vx: &ValueIndex, r: &dyn Region) -> Found {
             Rel::Crosses if n <= SCAN || level >= 64 => vx.for_each(lo, hi, |k, row| {
                 let (la, lo) = point(k);
                 match r.test(la, lo) {
-                    Hit::In => f.hits.push(row),
+                    Hit::In => {
+                        f.hits.push(row);
+                        f.hit_sums.0 += la as i64;
+                        f.hit_sums.1 += lo as i64;
+                    }
                     Hit::Out => {}
                     Hit::Maybe => f.maybe.push(row),
                 }

@@ -375,3 +375,138 @@ fn series_groups_and_operators() {
     let q = |q: &str| s.ids("ts", json!({"query": {"query_string": {"query": q}}})).len();
     assert_eq!((q("h: h0"), q("h: (h0 OR h1)"), q("v: [2 TO 4]")), (3, 6, 3));
 }
+
+/// Centroids over whole segments, segments with deleted documents and parts of blocks: every answer is the sum of
+/// the points themselves, whichever of the totals of the blocks it could take.
+#[test]
+fn centroids_of_selections() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/c",
+        json!({"mappings": {"properties": {"loc": {"type": "geo_point"}, "n": {"type": "integer"}}}}),
+    );
+    // every 7th document has no point
+    let point = |d: u64| {
+        let v = vector(d, 2);
+        (d % 7 != 3).then(|| (v[0] as f64 * 170.0 - 85.0, v[1] as f64 * 350.0 - 175.0))
+    };
+    let docs = 40_000u64;
+    let all: Vec<(String, J)> = (0..docs)
+        .map(|d| match point(d) {
+            Some((lat, lon)) => (d.to_string(), json!({"n": d, "loc": {"lat": lat, "lon": lon}})),
+            None => (d.to_string(), json!({"n": d})),
+        })
+        .collect();
+    s.bulk("c", all.into_iter());
+    s.ok("POST", "/c/_forcemerge?max_num_segments=1", json!({}));
+    let check = |keep: &dyn Fn(u64) -> bool, filter: J, cond: &str| {
+        let (mut lat, mut lon, mut n) = (0i128, 0i128, 0u64);
+        for (a, o) in (0..docs).filter(|d| keep(*d)).filter_map(point) {
+            lat += crate::geo::enc_lat(a) as i128 * 45;
+            lon += crate::geo::enc_lon(o) as i128 * 90;
+            n += 1;
+        }
+        let mean = |t: i128| t as f64 / (1u64 << 30) as f64 / n as f64;
+        // (twice: the first answer may build the totals the second one takes)
+        for _ in 0..2 {
+            let r = s.ok(
+                "POST",
+                "/c/_search",
+                json!({"size": 0, "query": filter, "aggs": {"c": {"geo_centroid": {"field": "loc"}}}}),
+            );
+            let c = &r["aggregations"]["c"];
+            assert_eq!(c["count"], json!(n), "{cond}");
+            if n == 0 {
+                assert!(c.get("location").is_none(), "{cond}: {c}");
+                let r = s.ok(
+                    "POST",
+                    "/_query",
+                    json!({"query": format!("FROM c {cond} | STATS c = ST_CENTROID_AGG(loc), k = COUNT(loc)")}),
+                );
+                assert_eq!(r["values"], json!([[null, 0]]), "{cond}");
+                continue;
+            }
+            let near = |x: &J, y: f64| (x.as_f64().unwrap_or(f64::NAN) - y).abs() <= y.abs() * 4.0 * f64::EPSILON;
+            assert!(
+                near(&c["location"]["lat"], mean(lat)) && near(&c["location"]["lon"], mean(lon)),
+                "{cond}: {c} {} {}",
+                mean(lat),
+                mean(lon)
+            );
+            let r = s.ok(
+                "POST",
+                "/_query",
+                json!({"query": format!("FROM c {cond} | STATS c = ST_CENTROID_AGG(loc), k = COUNT(loc)")}),
+            );
+            assert_eq!(r["values"][0][1], json!(n), "{cond}");
+            assert_eq!(
+                r["values"][0][0],
+                json!(format!("POINT ({} {})", mean(lon), mean(lat))),
+                "{cond}"
+            );
+        }
+    };
+    let range = |a: u64, b: u64| json!({"range": {"n": {"gte": a, "lt": b}}});
+    let part = |a: u64, b: u64| format!("| WHERE n >= {a} AND n < {b}");
+    // a small selection before anything is built, then all, then parts of blocks
+    check(&|d| (100..160).contains(&d), range(100, 160), &part(100, 160));
+    check(&|_| true, json!({"match_all": {}}), "");
+    check(&|d| (100..160).contains(&d), range(100, 160), &part(100, 160));
+    check(&|d| (50..39_000).contains(&d), range(50, 39_000), &part(50, 39_000));
+    check(
+        &|d| (5000..23_456).contains(&d),
+        range(5000, 23_456),
+        &part(5000, 23_456),
+    );
+    // regions of the field itself: the geo index totals them
+    let boxes = [
+        (60.0, -120.0, -50.0, 130.0),
+        (10.0, 5.0, 8.0, 9.0),
+        (89.0, -179.0, -89.0, 179.0),
+    ];
+    let inside = |d: u64, (top, left, bottom, right): (f64, f64, f64, f64)| {
+        point(d).is_some_and(|(a, o)| a > bottom && a < top && o > left && o < right)
+    };
+    let regions = |live: &dyn Fn(u64) -> bool| {
+        for b in boxes {
+            let (t, l, d, r) = b;
+            let ring = json!([[[l, d], [r, d], [r, t], [l, t], [l, d]]]);
+            let wkt = format!("POLYGON(({l} {d}, {r} {d}, {r} {t}, {l} {t}, {l} {d}))");
+            for (relation, f, within) in [
+                ("intersects", "ST_INTERSECTS", true),
+                ("disjoint", "ST_DISJOINT", false),
+            ] {
+                check(
+                    &|x| live(x) && point(x).is_some() && inside(x, b) == within,
+                    json!({"geo_shape": {"loc": {"relation": relation, "shape": {"type": "polygon", "coordinates": ring}}}}),
+                    &format!("| WHERE {f}(loc, TO_GEOSHAPE(\"{wkt}\"))"),
+                );
+            }
+        }
+    };
+    regions(&|_| true);
+    // deleted documents are not in the totals
+    let gone = |d: u64| d.is_multiple_of(977) || (30_000..36_000).contains(&d);
+    let body: String = (0..docs)
+        .filter(|d| gone(*d))
+        .map(|d| format!("{}\n", json!({"delete": {"_id": d.to_string()}})))
+        .collect();
+    assert_eq!(s.call("POST", "/c/_bulk?refresh=true", &body).0, 200);
+    check(&|d| !gone(d), json!({"match_all": {}}), "");
+    check(
+        &|d| !gone(d) && (50..39_000).contains(&d),
+        range(50, 39_000),
+        &part(50, 39_000),
+    );
+    regions(&|d| !gone(d));
+    // a few deleted: taken off the totals of the index
+    s.ok("POST", "/c/_forcemerge?max_num_segments=1", json!({}));
+    let few = |d: u64| d.is_multiple_of(613);
+    let body: String = (0..docs)
+        .filter(|d| few(*d) && !gone(*d))
+        .map(|d| format!("{}\n", json!({"delete": {"_id": d.to_string()}})))
+        .collect();
+    assert_eq!(s.call("POST", "/c/_bulk?refresh=true", &body).0, 200);
+    regions(&|d| !gone(d) && !few(d));
+}

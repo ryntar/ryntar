@@ -255,6 +255,52 @@ fn more_of(p: &Planned, row: u32, mut f: impl FnMut(f64, f64)) {
     }
 }
 
+/// Collects a segment for the aggregations `defs`, when all of them are `geo_centroid`s whose points the query
+/// clause `c` can total without its rows (`exec::Clause::geo_total`): the live matches. `None`: nothing collected.
+pub(super) fn run_total(
+    defs: &[AggDef],
+    states: &mut [St],
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    c: &dyn crate::exec::Clause,
+) -> EsResult<Option<u64>> {
+    let mut totals = Vec::with_capacity(defs.len());
+    for (d, s) in defs.iter().zip(states.iter()) {
+        let Some(p) = plan(d, ctx, st)? else { return Ok(None) };
+        let (What::Nums(NumsOp::GeoCentroid), St::Nums(acc), None) = (&p.what, s, &p.more) else {
+            return Ok(None);
+        };
+        if exact_total(acc[0], acc[1]).is_none() || exact_total(acc[2], acc[3]).is_none() {
+            return Ok(None);
+        }
+        let Some(t) = c.geo_total(st, p.col)? else {
+            return Ok(None);
+        };
+        totals.push(t);
+    }
+    // (a clause that has a total matches rows with a point only, one point each)
+    let n = totals.first().map(|t| t.n);
+    for (t, s) in totals.into_iter().zip(states) {
+        if let St::Nums(acc) = s {
+            if let (Some(lat), Some(lon)) = (exact_total(acc[0], acc[1]), exact_total(acc[2], acc[3])) {
+                add_points(acc, (lat, lon), t.lat as i128, t.lon as i128, t.n);
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Adds `n` points whose encodings add up to `ya` and `xa` to a state whose exact sums are `at`.
+fn add_points(acc: &mut [f64], at: (i128, i128), ya: i128, xa: i128, n: u64) {
+    if n > 0 {
+        set_total(&mut acc[0..2], at.0 + ya * 45);
+        set_total(&mut acc[2..4], at.1 + xa * 90);
+        acc[4] += n as f64;
+        acc[5] = acc[5].max(0.0);
+        acc[6] += n as f64;
+    }
+}
+
 /// Collects the rows `docs` of the segment into `s`.
 pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) -> EsResult<()> {
     match (&p.what, &d.kind, s) {
@@ -464,15 +510,36 @@ fn centroid_sums(acc: &mut [f64], pts: &[(f64, f64)]) {
     acc[6] += pts.len() as f64;
 }
 
+static NO_ROWS: std::sync::LazyLock<RoaringBitmap> = std::sync::LazyLock::new(RoaringBitmap::new);
+
 /// The `geo_centroid` of the rows `docs` from a state whose sums are exact (`lat`, `lon`: their totals in units
 /// of 2⁻³⁰, see [`exact_total`]): every point's quantized coordinates are `enc_lat · 45` and `enc_lon · 90` such
 /// units, and every addition keeps the sums exact (totals far below 2⁶⁰), so the state the additions one by one
 /// leave is that of the integer total, whatever the order. The rows are summed in parallel parts.
 fn centroid_exact(p: &Planned, docs: &RoaringBitmap, acc: &mut [f64], lat: i128, lon: i128) -> EsResult<()> {
     let (mut ya, mut xa, mut n) = (0i128, 0i128, 0u64);
+    let firsts = crate::geototals::total(&p.seg, p.col, docs)?;
+    if let Some(t) = firsts {
+        (ya, xa, n) = (t.lat as i128, t.lon as i128, t.n);
+    }
+    let by_rows = match (firsts, &p.more) {
+        (Some(_), None) => false,
+        // (only the further points are left)
+        (Some(_), Some(_)) => {
+            for row in docs {
+                more_of(p, row, |a, b| {
+                    ya += crate::geo::enc_lat(a) as i128;
+                    xa += crate::geo::enc_lon(b) as i128;
+                    n += 1;
+                });
+            }
+            false
+        }
+        (None, _) => true,
+    };
     by_tasks(
         p,
-        docs,
+        if by_rows { docs } else { &NO_ROWS },
         |rows| {
             let (mut ya, mut xa, mut n) = (0i128, 0i128, 0u64);
             rows_in(p, docs, rows, |row, first| {
@@ -495,13 +562,7 @@ fn centroid_exact(p: &Planned, docs: &RoaringBitmap, acc: &mut [f64], lat: i128,
             n += k;
         },
     )?;
-    if n > 0 {
-        set_total(&mut acc[0..2], lat + ya * 45);
-        set_total(&mut acc[2..4], lon + xa * 90);
-        acc[4] += n as f64;
-        acc[5] = acc[5].max(0.0);
-        acc[6] += n as f64;
-    }
+    add_points(acc, (lat, lon), ya, xa, n);
     Ok(())
 }
 
