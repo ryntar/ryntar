@@ -282,6 +282,7 @@ fn sampling_type(d: &AggDef) -> (&'static str, bool) {
         | Kind::Composite { .. } => (agg_name(d), true),
         Kind::Missing { .. } => ("missing", false),
         Kind::IpPrefix { .. } => ("ip_prefix", false),
+        Kind::TimeSeries { .. } => ("time_series", false),
         Kind::Percentiles { shape, ranks, .. } => (
             match shape {
                 PctShape::Mad => "median_absolute_deviation",

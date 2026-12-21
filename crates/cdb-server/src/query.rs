@@ -115,6 +115,8 @@ pub enum Q {
         func: RankFn,
         boost: f32,
     },
+    /// `sparse_vector`: documents with a token of the query, scored by the sum of the products of the weights
+    Sparse(Arc<crate::sparse::SparseQ>),
     /// a query on a runtime field of the request (see `runtime`)
     Runtime {
         field: Arc<crate::runtime::RuntimeField>,
@@ -965,6 +967,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         "match_all" => Q::MatchAll(boost_of(body)),
         "match_none" => Q::MatchNone,
         "rank_feature" => parse_rank_feature(body)?,
+        "sparse_vector" => crate::sparse::parse(body)?,
+        "weighted_tokens" => crate::sparse::parse_weighted(body)?,
         "__runtime" => {
             let field = body["field"].as_str().unwrap_or("");
             let kind = body["kind"].as_str().unwrap_or("");
@@ -1920,8 +1924,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             )
         }
         "knn" => Q::Knn(Arc::new(crate::vectors::parse_knn(body, false)?.0)),
-        other @ ("has_child" | "has_parent" | "parent_id" | "percolate" | "semantic" | "sparse_vector"
-        | "text_expansion" | "shape") => return Err(EsError::unsupported(format!("query [{other}]"))),
+        other @ ("has_child" | "has_parent" | "parent_id" | "percolate" | "semantic" | "text_expansion" | "shape") => {
+            return Err(EsError::unsupported(format!("query [{other}]")))
+        }
         other => return Err(unknown_query(other)),
     })
 }
@@ -2405,6 +2410,9 @@ impl<'a> ShardCtx<'a> {
             }
         }
         if let Some(f) = q.searched_field().and_then(|f| self.field(f)) {
+            if let Some(e) = crate::sparse::refused(f, q) {
+                return Err(e);
+            }
             if f.declared.as_deref() == Some("histogram") {
                 let why = format!(
                     "[histogram] field do not support searching, use dedicated aggregations instead: [{}]",
@@ -2431,6 +2439,7 @@ impl<'a> ShardCtx<'a> {
             Q::IndexName { names, pattern, boost } if Q::index_name_matches(names, pattern, &self.index.name) => {
                 filt(all_rows(st), *boost)
             }
+            Q::Sparse(s) => crate::sparse::eval(self, st, s, need)?,
             Q::RankFeature { field, func, boost } => self.eval_rank_feature(st, field, *func, *boost, need)?,
             Q::Runtime { field, pred, boost } => {
                 let mut docs = RoaringBitmap::new();
@@ -3412,7 +3421,7 @@ impl<'a> ShardCtx<'a> {
             // a term over a keyword scores as BM25 without norms: the same for every document
             Q::Term { field, value, boost } if self.scope.is_none() && !field.starts_with('_') => {
                 match self.field(field) {
-                    Some(f) if matches!(f.ty, FType::Keyword { .. }) => {
+                    Some(f) if matches!(f.ty, FType::Keyword { .. }) && !f.is_opaque() => {
                         Some(self.keyword_term_score(field, value, *boost)?)
                     }
                     _ => None,

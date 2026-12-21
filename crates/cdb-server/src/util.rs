@@ -59,6 +59,46 @@ pub fn murmur3_x86_32(data: &[u8], seed: u32) -> i32 {
     h as i32
 }
 
+/// MurmurHash3 x64 128-bit: both halves.
+pub fn murmur3_x64_128(data: &[u8], seed: u64) -> (u64, u64) {
+    const C1: u64 = 0x87c3_7b91_1142_53d5;
+    const C2: u64 = 0x4cf5_ad43_2745_937f;
+    let mix1 = |k: u64| k.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+    let mix2 = |k: u64| k.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+    let word = |b: &[u8]| b.iter().rev().fold(0u64, |w, &x| w << 8 | x as u64);
+    let (mut h1, mut h2) = (seed, seed);
+    let mut blocks = data.chunks_exact(16);
+    for b in &mut blocks {
+        h1 ^= mix1(word(&b[..8]));
+        h1 = h1
+            .rotate_left(27)
+            .wrapping_add(h2)
+            .wrapping_mul(5)
+            .wrapping_add(0x52dc_e729);
+        h2 ^= mix2(word(&b[8..]));
+        h2 = h2
+            .rotate_left(31)
+            .wrapping_add(h1)
+            .wrapping_mul(5)
+            .wrapping_add(0x3849_5ab5);
+    }
+    let tail = blocks.remainder();
+    h2 ^= mix2(word(tail.get(8..).unwrap_or(&[])));
+    h1 ^= mix1(word(&tail[..tail.len().min(8)]));
+    h1 ^= data.len() as u64;
+    h2 ^= data.len() as u64;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    let fin = |mut k: u64| {
+        k = (k ^ k >> 33).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        k = (k ^ k >> 33).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        k ^ k >> 33
+    };
+    (h1, h2) = (fin(h1), fin(h2));
+    h1 = h1.wrapping_add(h2);
+    (h1, h2.wrapping_add(h1))
+}
+
 /// Default number of "routing shards" (like `MetadataCreateIndexService.calculateNumRoutingShards`).
 pub fn routing_num_shards(shards: u32) -> u32 {
     // ES 9.5.7 (the test bench reference): index.number_of_routing_shards defaults to number_of_shards

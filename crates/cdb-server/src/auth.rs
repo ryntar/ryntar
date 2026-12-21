@@ -312,6 +312,13 @@ pub fn required_role(method: &str, parts: &[&str]) -> Role {
 }
 
 fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
+    if endpoint == "_security" {
+        // who one is and what one may do is open to everyone, all else, reading included, to administrators
+        return match parts {
+            ["_security", "_authenticate"] | ["_security", "user", "_has_privileges"] => Role::None,
+            _ => Role::Admin,
+        };
+    }
     const READ_POST: &[&str] = &[
         "_search",
         "_msearch",
@@ -328,6 +335,7 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
         "_query",
         "_sql",
         "_eql",
+        "_render",
     ];
     const WRITE: &[&str] = &[
         "_bulk",
@@ -360,6 +368,9 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
         };
     }
     // POST bodies for reads
+    if endpoint == "_application" && parts.len() == 4 && matches!(parts[3], "_search" | "_render_query") {
+        return Role::Read;
+    }
     if READ_POST.contains(&endpoint) {
         return Role::Read;
     }
@@ -428,7 +439,27 @@ pub fn verify(name: &str, secret: &str) -> Option<Role> {
     found
 }
 
-pub fn check(req: &Request, need: Option<Role>) -> Result<Option<&'static Credential>, Response> {
+/// Whether the auth file has a user with this name.
+pub(crate) fn in_file(name: &str) -> bool {
+    get().credentials.iter().any(|c| c.name == name)
+}
+
+/// The name and the password of basic authentication.
+fn basic(req: &Request) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (scheme, value) = req.header("authorization")?.split_once(' ')?;
+    let mut name = base64_decode(value.trim()).filter(|_| scheme.eq_ignore_ascii_case("basic"))?;
+    let at = name.iter().position(|c| *c == b':')?;
+    let secret = name.split_off(at + 1);
+    name.truncate(at);
+    Some((name, secret))
+}
+
+/// `users`: finds a user that is not in the auth file by its name and password.
+pub fn check(
+    req: &Request,
+    need: Option<Role>,
+    users: impl Fn(&[u8], &[u8]) -> Option<&'static Credential>,
+) -> Result<Option<&'static Credential>, Response> {
     let path = req.path.trim_start_matches('/');
     let first = path.split('/').next().unwrap_or("");
     if first == "_internal" {
@@ -441,7 +472,12 @@ pub fn check(req: &Request, need: Option<Role>) -> Result<Option<&'static Creden
     if first == "_health" || !clients_enabled() {
         return Ok(None);
     }
-    let Some(cred) = client_credential(req) else {
+    let native = || {
+        let (name, secret) = basic(req)?;
+        let taken = std::str::from_utf8(&name).is_ok_and(in_file);
+        (!taken).then(|| users(&name, &secret)).flatten()
+    };
+    let Some(cred) = client_credential(req).or_else(native) else {
         let reason = if let Some(name) = basic_name(req) {
             format!("unable to authenticate user [{name}] for REST request [{}]", req.path)
         } else if req.header("authorization").is_some() {

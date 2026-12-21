@@ -179,6 +179,11 @@ impl FieldDef {
         std::borrow::Cow::Owned(out)
     }
 
+    /// A field whose column only marks the documents with a value: its queries read something else.
+    pub fn is_opaque(&self) -> bool {
+        matches!(self.declared.as_deref(), Some("histogram" | crate::sparse::TYPE))
+    }
+
     /// Type name as `_mapping` prints it.
     pub fn type_name(&self) -> &str {
         self.declared.as_deref().unwrap_or(self.ty.name())
@@ -464,7 +469,7 @@ impl Mapping {
             "geo_shape" | "shape" => FType::GeoShape,
             "ip" => FType::Ip,
             "version" => FType::Version,
-            "flattened" => FType::Keyword { ignore_above: None },
+            "flattened" | crate::sparse::TYPE => FType::Keyword { ignore_above: None },
             "token_count" => FType::Integer,
             "dense_vector" => FType::DenseVector(crate::vectors::parse_spec(path, v)?),
             "object" | "nested" | "binary" | "alias" => return Ok(None),
@@ -505,11 +510,6 @@ impl Mapping {
         } else {
             self.nested_scope(path)
         };
-        if nested.is_some() && matches!(ty, FType::DenseVector(_)) {
-            return Err(EsError::mapper_parsing(format!(
-                "not supported by this server: field [{path}] of type [dense_vector] inside a [nested] object"
-            )));
-        }
         self.fields.insert(
             path.to_string(),
             FieldDef {
@@ -830,7 +830,7 @@ impl Mapping {
                     self.apply_options(&path, v)?;
                     if matches!(
                         declared_type,
-                        "flattened" | "rank_features" | "histogram" | "join" | "percolator"
+                        "flattened" | "rank_features" | "histogram" | "join" | "percolator" | crate::sparse::TYPE
                     ) {
                         self.flattened.insert(path.clone());
                     }
@@ -969,6 +969,9 @@ impl Mapping {
             }
             if declared == "ip" {
                 ip_options(path, o, &mut def.extra)?;
+            }
+            if declared == crate::sparse::TYPE {
+                crate::sparse::mapping_options(path, o, &mut def.extra)?;
             }
             if declared == "completion" {
                 // printed with their defaults; other analysis than the default is not implemented

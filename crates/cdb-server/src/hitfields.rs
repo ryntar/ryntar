@@ -419,10 +419,7 @@ pub fn source_fields_at(
                     continue;
                 }
                 if !doc_values && f.nested.is_some() {
-                    if matches!(
-                        f.ty,
-                        FType::Range(_) | FType::GeoPoint | FType::GeoShape | FType::DenseVector(_)
-                    ) {
+                    if matches!(f.ty, FType::Range(_) | FType::GeoPoint | FType::GeoShape) {
                         return Err(EsError::illegal(format!(
                             "not supported by this server: [fields] of field [{}] of type [{}] inside a nested object",
                             f.path,
@@ -474,6 +471,15 @@ pub fn source_fields_at(
                     continue;
                 }
                 _ => {}
+            }
+            if crate::sparse::is_sparse(f) {
+                if doc_values {
+                    return Err(crate::search::rank_feature_no_values(crate::sparse::TYPE));
+                }
+                if let Some(v) = crate::sparse::read_all(src, source_path(f)) {
+                    out.insert(f.path.clone(), json!([v]));
+                }
+                continue;
             }
             let mut raw = Vec::new();
             if matches!(f.ty, FType::GeoPoint | FType::GeoShape) {
@@ -850,6 +856,7 @@ pub fn describe(q: &Q) -> String {
         Q::MatchAll(_) | Q::IndexName { .. } => "*:*".into(),
         Q::Runtime { field, .. } => format!("{}:runtime", field.name),
         Q::RankFeature { field, .. } => format!("FeatureQuery(field=_feature, feature={field})"),
+        Q::Sparse(s) => format!("{}:{}", s.field, crate::sparse::TYPE),
         Q::MatchNone => "MatchNoDocsQuery(\"\")".into(),
         Q::Term { field, value, .. } => format!("{field}:{}", text(value)),
         Q::Terms { field, values, .. } => {

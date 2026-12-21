@@ -5,12 +5,12 @@
 //! Supported: declarations (`def`, `int`, `long`, `double`, `float`, `boolean`, `String`, `List`, `Map`, `var`),
 //! assignment and compound assignment, `++` / `--`, `if` / `else`, `for`, for-each, `while`, `break`,
 //! `continue`, `return`, ternary and elvis operators, null-safe access (`?.`), list and map literals,
-//! `new ArrayList()` / `new HashMap()`, lambdas of one parameter where a method takes one (`removeIf`),
+//! `new ArrayList()` / `new HashMap()` / `new Random()`, lambdas of one parameter where a method takes one (`removeIf`),
 //! and the common methods of strings, lists, maps and numbers. Values are JSON values; lists and maps are
 //! shared by reference, as in Painless. Sets are refused: a JSON value cannot keep one.
 use crate::error::{EsError, EsResult};
 use serde_json::{Map, Value as J};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -33,6 +33,99 @@ pub enum V {
     Str(Rc<str>),
     List(Rc<RefCell<Vec<V>>>),
     Map(Rc<RefCell<indexmap::IndexMap<String, V>>>),
+    /// `java.util.Random`: only a script holds one, it has no JSON form
+    Rng(Rc<JavaRandom>),
+}
+
+/// The generator of `java.util.Random`: the same seed gives the same numbers as in Painless.
+#[derive(Debug)]
+pub struct JavaRandom {
+    seed: Cell<u64>,
+    gaussian: Cell<Option<f64>>,
+}
+
+impl JavaRandom {
+    const MUL: u64 = 0x5DEE_CE66D;
+    const MASK: u64 = (1 << 48) - 1;
+
+    fn new(seed: i64) -> Self {
+        JavaRandom {
+            seed: Cell::new((seed as u64 ^ Self::MUL) & Self::MASK),
+            gaussian: Cell::new(None),
+        }
+    }
+
+    /// `new Random()`: a seed of the operating system's entropy.
+    fn unseeded() -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        Self::new(std::collections::hash_map::RandomState::new().build_hasher().finish() as i64)
+    }
+
+    fn next(&self, bits: u32) -> i32 {
+        let s = self.seed.get().wrapping_mul(Self::MUL).wrapping_add(0xB) & Self::MASK;
+        self.seed.set(s);
+        (s >> (48 - bits)) as i32
+    }
+
+    fn int_below(&self, bound: i32) -> i32 {
+        let mut r = self.next(31);
+        let m = bound - 1;
+        if bound & m == 0 {
+            return ((bound as i64 * r as i64) >> 31) as i32;
+        }
+        let mut u = r;
+        loop {
+            r = u % bound;
+            if u.wrapping_sub(r).wrapping_add(m) >= 0 {
+                return r;
+            }
+            u = self.next(31);
+        }
+    }
+
+    fn long(&self) -> i64 {
+        ((self.next(32) as i64) << 32).wrapping_add(self.next(32) as i64)
+    }
+
+    fn double(&self) -> f64 {
+        (((self.next(26) as i64) << 27) + self.next(27) as i64) as f64 / (1u64 << 53) as f64
+    }
+
+    fn gaussian(&self) -> f64 {
+        if let Some(g) = self.gaussian.take() {
+            return g;
+        }
+        loop {
+            let (a, b) = (2.0 * self.double() - 1.0, 2.0 * self.double() - 1.0);
+            let s = a * a + b * b;
+            if s < 1.0 && s != 0.0 {
+                let m = (-2.0 * s.ln() / s).sqrt();
+                self.gaussian.set(Some(b * m));
+                return a * m;
+            }
+        }
+    }
+
+    fn call(&self, name: &str, a: &[V]) -> EsResult<Option<V>> {
+        Ok(Some(match (name, a) {
+            ("nextInt", []) => V::Int(self.next(32) as i64),
+            ("nextInt", [V::Int(n)]) => match i32::try_from(*n) {
+                Ok(n) if n > 0 => V::Int(self.int_below(n) as i64),
+                _ => return Err(err("bound must be positive")),
+            },
+            ("nextLong", []) => V::Int(self.long()),
+            ("nextDouble", []) => V::Num(self.double()),
+            ("nextFloat", []) => V::Num(crate::sparse::printed(self.next(24) as f32 / (1u32 << 24) as f32)),
+            ("nextBoolean", []) => V::Bool(self.next(1) != 0),
+            ("nextGaussian", []) => V::Num(self.gaussian()),
+            ("setSeed", [V::Int(n)]) => {
+                self.seed.set((*n as u64 ^ Self::MUL) & Self::MASK);
+                self.gaussian.set(None);
+                V::Null
+            }
+            _ => return Ok(None),
+        }))
+    }
 }
 
 impl V {
@@ -114,6 +207,7 @@ impl V {
                 path.pop();
                 J::Object(out)
             }
+            V::Rng(_) => return Err(err("cannot write a value of type [java.util.Random]")),
         })
     }
 
@@ -134,6 +228,7 @@ impl V {
             V::Str(_) => "String",
             V::List(_) => "List",
             V::Map(_) => "Map",
+            V::Rng(_) => "java.util.Random",
         }
     }
 
@@ -324,7 +419,7 @@ enum Lit {
     Str(Rc<str>),
 }
 
-const TYPES: [&str; 20] = [
+const TYPES: [&str; 21] = [
     "def",
     "var",
     "int",
@@ -341,6 +436,7 @@ const TYPES: [&str; 20] = [
     "ArrayList",
     "HashMap",
     "Object",
+    "Random",
     "Integer",
     "Long",
     "Double",
@@ -1274,6 +1370,13 @@ impl Run {
                     Some(a) => V::str(self.eval(a)?.text()),
                     None => V::str(""),
                 },
+                "Random" => V::Rng(Rc::new(match args.first() {
+                    Some(a) => match self.eval(a)? {
+                        V::Int(seed) => JavaRandom::new(seed),
+                        other => return Err(err(format!("cannot seed a Random with [{}]", other.type_name()))),
+                    },
+                    None => JavaRandom::unseeded(),
+                })),
                 other => return Err(err(format!("cannot create an object of type [{other}]"))),
             },
             Expr::ListLit(items) => V::list(items.iter().map(|i| self.eval(i)).collect::<EsResult<_>>()?),
@@ -1501,6 +1604,7 @@ impl Run {
                 "toString" => V::str(target.to_json().to_string()),
                 _ => return Err(unknown()),
             },
+            V::Rng(r) => r.call(name, &a)?.ok_or_else(unknown)?,
             V::Map(m) => match name {
                 "get" => m.borrow().get(arg(0)?.text().as_str()).cloned().unwrap_or(V::Null),
                 "getOrDefault" => m

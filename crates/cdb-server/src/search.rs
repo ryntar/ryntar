@@ -211,6 +211,8 @@ pub struct SearchReq {
     pub deadline: Option<Instant>,
     /// the `knn` section: nearest-vector clauses whose documents join those of `query` (see `vectors`)
     pub knn: Option<Arc<crate::vectors::KnnSearch>>,
+    /// a `retriever` that combines others (see `retrievers`)
+    pub rank: Option<Arc<crate::retrievers::Compound>>,
     /// `_source.exclude_vectors`: whether vectors are left out of `_source` (`None` — as the index is set up)
     pub exclude_vectors: Option<bool>,
     /// Term statistics are taken over all shards of an index instead of the shard alone (never set from a
@@ -541,6 +543,9 @@ impl SearchReq {
         let o = body
             .as_object()
             .ok_or_else(|| EsError::parsing("request body must be an object"))?;
+        // (a plain retriever is another spelling of `query` or of the `knn` section)
+        let plain = crate::retrievers::expand(o)?;
+        let o = plain.as_ref().unwrap_or(o);
         for k in o.keys() {
             if !matches!(
                 k.as_str(),
@@ -620,15 +625,7 @@ impl SearchReq {
             }
         }
         let param = |n: &str| params.iter().rev().find(|(k, _)| k == n).map(|(_, v)| v.clone());
-        // (a retriever is another spelling of `query` or of the `knn` section)
-        let retriever = match o.get("retriever") {
-            Some(r) => Some(crate::vectors::parse_retriever(r, o)?),
-            None => None,
-        };
-        let (query_def, knn_def) = match &retriever {
-            Some((q, k)) => (q.as_ref(), k.as_ref()),
-            None => (o.get("query"), o.get("knn")),
-        };
+        let (query_def, knn_def) = (o.get("query"), o.get("knn"));
         let query = match query_def {
             Some(q) => query::parse(q)?,
             None => Q::MatchAll(1.0),
@@ -661,7 +658,8 @@ impl SearchReq {
             }
         };
         let from = num("from", 0)?;
-        let size = num("size", 10)?;
+        let rank = crate::retrievers::compound(o, params)?;
+        let size = num("size", rank.as_ref().map_or(10, |r| r.window))?;
         let sort: Vec<SortSpec> = match o.get("sort") {
             None => vec![],
             Some(J::Array(a)) => a.iter().map(sort_items).collect::<EsResult<Vec<_>>>()?.concat(),
@@ -966,6 +964,7 @@ impl SearchReq {
                 Some(k) => crate::vectors::parse_section(k, size, query_def.is_some())?,
                 None => None,
             },
+            rank,
             exclude_vectors: match o.get("_source").and_then(|s| s.get("exclude_vectors")) {
                 Some(x) => Some(x == &J::Bool(true) || x.as_str() == Some("true")),
                 None => param("_source_exclude_vectors").map(|x| x == "true"),
@@ -1714,7 +1713,9 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                     None => s.desc,
                 };
                 let mv = if largest { multi.cloned() } else { None };
-                if let Some(t @ ("rank_feature" | "rank_features" | "histogram")) = f.declared.as_deref() {
+                if let Some(t @ ("rank_feature" | "rank_features" | "histogram" | crate::sparse::TYPE)) =
+                    f.declared.as_deref()
+                {
                     return Err(rank_feature_no_values(t));
                 }
                 let plan = match (&f.ty, mv) {
@@ -3931,6 +3932,9 @@ pub fn search_with(
     if let Some(knn) = &req.knn {
         return crate::vectors::search(exec, req, knn, pool, allow_partial);
     }
+    if let Some(rank) = &req.rank {
+        return crate::retrievers::search(exec, req, rank, pool, allow_partial);
+    }
     let mut specs = req.sort.clone();
     if specs.is_empty() {
         specs.push(SortSpec::score());
@@ -4238,6 +4242,7 @@ fn query_type(q: &Q) -> &'static str {
         Q::MatchAll(_) | Q::IndexName { .. } => "MatchAllDocsQuery",
         Q::Runtime { .. } => "StringScriptFieldTermQuery",
         Q::RankFeature { .. } => "FeatureQuery",
+        Q::Sparse(_) => "BooleanQuery",
         Q::MatchNone => "MatchNoDocsQuery",
         Q::Term { .. } => "TermQuery",
         Q::Terms { .. } => "TermInSetQuery",
@@ -4630,12 +4635,18 @@ fn fetch_part(
                 parsed = Some(parse(raw)?);
             }
             // an index with vector fields returns `_source` without them, or with them read back
-            let vectors =
-                if source_wanted && nest.is_none() && t.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
-                    crate::vectors::hit_source(t.index, raw, &req.source, req.exclude_vectors)?
-                } else {
-                    None
-                };
+            let vectors = if source_wanted && t.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
+                match nest {
+                    None => crate::vectors::hit_source(t.index, raw, &req.source, req.exclude_vectors)?,
+                    Some(level) => {
+                        let whole = level.wrap(serde_json::from_slice(raw).unwrap_or(J::Null)).to_string();
+                        crate::vectors::hit_source(t.index, whole.as_bytes(), &req.source, req.exclude_vectors)?
+                            .map(|v| level.unwrap(Some(v)))
+                    }
+                }
+            } else {
+                None
+            };
             if let Some(src) = vectors {
                 h.insert("_source".into(), src);
             } else if source_wanted {

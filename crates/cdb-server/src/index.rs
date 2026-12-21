@@ -1038,7 +1038,7 @@ impl Drop for Seg {
         self.cache.purge_file(self.reader.file_id() ^ 0x5352_4300);
         STRUCTS.purge(self.reader.file_id());
         if !self.vectors.is_empty() {
-            crate::vectors::drop_fresh(&self.base);
+            crate::vectors::drop_fresh(&self.vec_base());
         }
     }
 }
@@ -1290,6 +1290,11 @@ impl Seg {
         }
     }
 
+    /// The prefix of the names of the vector files (see `vectors`).
+    pub(crate) fn vec_base(&self) -> String {
+        format!("{}.{}", self.base, self.suffix(""))
+    }
+
     /// The storage the segment's files are in.
     pub(crate) fn storage(&self) -> &Arc<dyn Storage> {
         &self.storage
@@ -1327,7 +1332,7 @@ impl Seg {
                 if dir.len > 1 << 20 {
                     crate::memgov::check_room(dir.len as usize, "<vectors>")?;
                 }
-                let c = crate::vectors::read_col(&*self.storage, &self.base, dir)?;
+                let c = crate::vectors::read_col(&*self.storage, &self.vec_base(), dir)?;
                 let w = c.bytes();
                 Ok((c, w))
             })
@@ -1353,7 +1358,7 @@ impl Seg {
         if !crate::vectors::graph_expected(dir) {
             return Ok(None);
         }
-        if !self.storage.exists(&format!("{}.vgr", self.base))? {
+        if !self.storage.exists(&format!("{}vgr", self.vec_base()))? {
             // meanwhile the segment is scanned on the int8 form of its float vectors (no graph inside)
             return STRUCTS
                 .get_or_build((self.reader.file_id(), 15, col), || {
@@ -1367,12 +1372,12 @@ impl Seg {
         STRUCTS
             .get_or_build(key, || {
                 // (built after the flush and still in memory: neither the file nor the vectors are read again)
-                if let Some(g) = crate::vectors::take_fresh(&self.base, col) {
+                if let Some(g) = crate::vectors::take_fresh(&self.vec_base(), col) {
                     let w = g.bytes();
                     return Ok((g, w));
                 }
                 let vecs = self.vector_col(col)?;
-                let g = crate::vectors::read_graph(&*self.storage, &self.base, col, vecs.as_deref())?;
+                let g = crate::vectors::read_graph(&*self.storage, &self.vec_base(), col, vecs.as_deref())?;
                 let w = g.bytes();
                 Ok((g, w))
             })
@@ -1392,7 +1397,7 @@ impl Seg {
             Some(c) => Ok(Some(c)),
             None => Ok(Some(Arc::new(crate::vectors::read_col(
                 &*self.storage,
-                &self.base,
+                &self.vec_base(),
                 dir,
             )?))),
         }
@@ -1513,7 +1518,8 @@ impl Seg {
             let t = match self.load_text(f.col)? {
                 Some(t) => t,
                 None => {
-                    self.build_text(f, reg)?;
+                    // (the lock of the entry is held here)
+                    off_pool(|| self.build_text(f, reg))?;
                     self.load_text(f.col)?.ok_or_else(|| {
                         EsError::new(500, "exception", format!("text index of [{}] was not written", f.path))
                     })?
@@ -1522,6 +1528,26 @@ impl Seg {
             let w = t.bytes();
             let _ = t.cache_key.set(key);
             Ok((t, w))
+        })
+    }
+
+    /// The postings of a `sparse_vector` field.
+    pub fn sparse_col(&self, f: &FieldDef) -> EsResult<Arc<crate::sparse::SparseCol>> {
+        STRUCTS.get_or_build((self.reader.file_id(), 19, f.col), || {
+            // (the source of a nested object is the object; the lock of the entry is held here)
+            let path = match &self.child {
+                None => Some(f.source_path.as_str()),
+                Some(c) => f
+                    .source_path
+                    .strip_prefix(c.path.as_str())
+                    .and_then(|p| p.strip_prefix('.')),
+            };
+            let col = match path {
+                Some(p) => off_pool(|| crate::sparse::SparseCol::build(self, p))?,
+                None => crate::sparse::SparseCol::default(),
+            };
+            let w = col.bytes();
+            Ok((col, w))
         })
     }
 
@@ -1686,6 +1712,23 @@ fn build_threads() -> usize {
 fn env_count(name: &str) -> Option<usize> {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0)
 }
+/// Runs `f`, which hands work to a thread pool, for a caller that holds a lock. A thread of the search pool that waits
+/// for tasks takes other tasks of the pool meanwhile, and one of them may want the same lock: from such a thread `f`
+/// runs in a thread and a pool of its own, and the caller only blocks.
+fn off_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if rayon::current_thread_index().is_none() {
+        return f();
+    }
+    let run = || match rayon::ThreadPoolBuilder::new().num_threads(build_threads()).build() {
+        Ok(p) => p.install(f),
+        Err(_) => f(),
+    };
+    std::thread::scope(|s| match s.spawn(run).join() {
+        Ok(r) => r,
+        Err(panic) => std::panic::resume_unwind(panic),
+    })
+}
+
 /// Idle build pools kept for the next builds.
 static BUILD_POOLS: Mutex<Vec<rayon::ThreadPool>> = Mutex::new(Vec::new());
 
@@ -2401,7 +2444,10 @@ impl Index {
                 }
             }
         }
-        let has_vectors = mapping.fields.values().any(|f| matches!(f.ty, FType::DenseVector(_)));
+        let has_vectors = mapping
+            .fields
+            .values()
+            .any(|f| matches!(f.ty, FType::DenseVector(_)) || crate::sparse::is_sparse(f));
         mapping.vectors_in_source = crate::vectors::kept_in_source(&settings);
         let shards = (0..settings.shards)
             .map(|id| Shard {
@@ -3035,6 +3081,11 @@ impl Index {
                     self.index_value(&key, &J::Array(pairs), out)?;
                 }
                 return Ok(());
+            }
+            Some(crate::sparse::TYPE) => {
+                crate::sparse::check_value(root, v)?;
+                self.has_vectors.store(true, std::sync::atomic::Ordering::Relaxed);
+                return self.index_value(root, &J::String(String::new()), out);
             }
             Some("percolator") => {
                 // the query is kept in `_source`; one value marks the document for `exists`

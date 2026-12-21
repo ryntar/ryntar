@@ -527,11 +527,10 @@ impl Classic {
         let save = self.at;
         if !matches!(self.peek(), Some('(' | '"' | '[' | '{' | '/')) {
             let (name, _) = self.bare();
-            if !name.is_empty()
-                && self.peek() == Some(':')
-                && self.s.get(self.at + 1).is_some_and(|c| !c.is_whitespace())
-            {
-                self.at += 1;
+            // (Lucene's token manager skips whitespace on both sides of the colon: `message: fox` is a field too)
+            self.skip_ws();
+            if !name.is_empty() && self.eat(':') {
+                self.skip_ws();
                 if name == "_exists_" {
                     let (f, _) = self.bare();
                     return Ok((self.boost(Node::Exists(f))?, false));
@@ -1333,6 +1332,18 @@ mod tests {
     #[test]
     fn fields_groups_and_leaves() {
         assert_eq!(qs("title:fox", false).unwrap(), ft("title", "fox"));
+        // whitespace around the colon; the field covers the first word only
+        assert_eq!(qs("title: fox", false).unwrap(), ft("title", "fox"));
+        assert_eq!(qs("title :\tfox", false).unwrap(), ft("title", "fox"));
+        assert_eq!(
+            qs("title: quick brown fox", false).unwrap(),
+            Node::Bool(vec![(Should, ft("title", "quick")), (Should, t("brown fox"))])
+        );
+        assert_eq!(
+            qs("title: (quick OR brown)", false).unwrap(),
+            qs("title:(quick OR brown)", false).unwrap()
+        );
+        assert_eq!(qs("_exists_: title", false).unwrap(), Node::Exists("title".into()));
         assert_eq!(
             qs("title:(quick OR brown)", false).unwrap(),
             Node::Bool(vec![(Should, ft("title", "quick")), (Should, ft("title", "brown"))])
@@ -1446,7 +1457,7 @@ mod tests {
     #[test]
     fn syntax_errors() {
         for bad in [
-            "(a", "a)", r#""open"#, "n:[1 TO", "n:[1 5]", "a AND", "+", "/re", "a^x", "title:(a",
+            "(a", "a)", "a:", "a: ", ": a", r#""open"#, "n:[1 TO", "n:[1 5]", "a AND", "+", "/re", "a^x", "title:(a",
         ] {
             assert!(qs(bad, false).is_err(), "{bad}");
         }

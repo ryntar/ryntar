@@ -4472,6 +4472,10 @@ fn knn_by_id(n: &Node, req: &Request, idx: Option<&&str>, b: &mut J) -> EsResult
         let name = c.as_object_mut().and_then(|o| o.remove("_name"));
         let k = c.get("k").and_then(|k| k.as_u64()).map_or(size, |k| k as usize);
         c["k"] = json!(k);
+        if c.as_object_mut().and_then(|o| o.remove("inner_hits")).is_some() {
+            return Err(EsError::unsupported("[inner_hits] of a [knn] section in cluster mode"));
+        }
+        c[crate::vectors::SECTION] = json!(true);
         let sub = json!({"size": k, "_source": false, "track_total_hits": false, "query": {"knn": c}});
         let sreq = SearchReq::parse(&sub, &params)?;
         let exec = Remote {
