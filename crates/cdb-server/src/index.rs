@@ -1977,11 +1977,49 @@ impl Shard {
     }
 }
 
+/// The mapping of an index, replaced as a whole. Readers take a snapshot and hold no lock. A search used to hold the
+/// read lock while it waited for its tasks in the search pool, and a waiting pool thread takes other tasks: the parse
+/// of a bulk's document, which needs the same lock. With a writer queued between the two both waited for ever.
+pub struct MappingCell(RwLock<Arc<Mapping>>);
+
+impl MappingCell {
+    pub fn new(m: Mapping) -> Self {
+        MappingCell(RwLock::new(Arc::new(m)))
+    }
+
+    pub fn snapshot(&self) -> Arc<Mapping> {
+        self.0.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn write(&self) -> Result<MappingWrite<'_>, std::sync::PoisonError<MappingWrite<'_>>> {
+        match self.0.write() {
+            Ok(g) => Ok(MappingWrite(g)),
+            Err(p) => Err(std::sync::PoisonError::new(MappingWrite(p.into_inner()))),
+        }
+    }
+}
+
+/// The mapping under its write lock. The first change copies the mapping if a snapshot of it is in use.
+pub struct MappingWrite<'a>(std::sync::RwLockWriteGuard<'a, Arc<Mapping>>);
+
+impl std::ops::Deref for MappingWrite<'_> {
+    type Target = Mapping;
+    fn deref(&self) -> &Mapping {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for MappingWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Mapping {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 pub struct Index {
     pub name: String,
     pub uuid: String,
     pub settings: RwLock<Settings>,
-    pub mapping: RwLock<Mapping>,
+    pub mapping: MappingCell,
     pub analyzers: Registry,
     pub shards: Vec<Shard>,
     next_seg: AtomicU64,
@@ -2395,7 +2433,7 @@ impl Index {
             name: name.to_string(),
             uuid: settings.uuid.clone(),
             settings: RwLock::new(settings),
-            mapping: RwLock::new(mapping),
+            mapping: MappingCell::new(mapping),
             analyzers,
             shards,
             // unique across nodes and restarts: segments of a shard do not overlap after the primary copy changes
@@ -2428,11 +2466,15 @@ impl Index {
         self.shards.len() as u32
     }
 
-    pub fn mapping(&self) -> std::sync::RwLockReadGuard<'_, Mapping> {
-        match self.mapping.read() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
+    /// The mapping as it is now. No lock is held by the caller: see [`MappingCell`].
+    pub fn mapping(&self) -> Arc<Mapping> {
+        self.mapping.snapshot()
+    }
+
+    /// The mapping under its read lock, for the parse of one document: no reference count is touched per key.
+    /// Never hold it over work given to a thread pool.
+    fn mapping_brief(&self) -> impl std::ops::Deref<Target = Arc<Mapping>> + '_ {
+        self.mapping.0.read().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn doc_count(&self) -> u64 {
@@ -2479,7 +2521,7 @@ impl Index {
     pub(crate) fn parse_known(&self, root: &serde_json::Map<String, J>) -> EsResult<Option<ParsedDoc>> {
         let mut out = ParsedDoc::default();
         {
-            let m = self.mapping();
+            let m = self.mapping_brief();
             if !m.flattened.is_empty() {
                 return Ok(None);
             }
@@ -2638,7 +2680,7 @@ impl Index {
         let mut stack: Vec<(String, &serde_json::Map<String, J>)> = vec![(prefix, obj)];
         // most mappings have none of these: the checks then cost nothing per key
         let (has_disabled, has_flattened, has_nested) = {
-            let m = self.mapping();
+            let m = self.mapping_brief();
             (!m.disabled.is_empty(), !m.flattened.is_empty(), !m.nested.is_empty())
         };
         while let Some((prefix, obj)) = stack.pop() {
@@ -2649,32 +2691,31 @@ impl Index {
                     format!("{prefix}.{k}")
                 };
                 if has_nested {
-                    if self.mapping().nested.contains_key(&path) {
-                        if !(has_disabled && self.mapping().disabled.contains(&path)) {
+                    if self.mapping_brief().nested.contains_key(&path) {
+                        if !(has_disabled && self.mapping_brief().disabled.contains(&path)) {
                             self.index_nested(&path, v, out, scope, state, &mut stack)?;
                         }
                         continue;
                     }
                     // a second pass over a nested object takes the fields this level holds too
-                    if out.copying && self.mapping().get(&path).is_some_and(|f| !f.in_scope(scope)) {
+                    if out.copying && self.mapping_brief().get(&path).is_some_and(|f| !f.in_scope(scope)) {
                         continue;
                     }
                 }
                 // `enabled: false` and binary fields are kept in `_source` only
-                if has_disabled && self.mapping().disabled.contains(&path) {
+                if has_disabled && self.mapping_brief().disabled.contains(&path) {
                     continue;
                 }
-                if has_flattened && self.mapping().flattened.contains(&path) {
+                if has_flattened && self.mapping_brief().flattened.contains(&path) {
                     self.index_flattened(&path, v, out)?;
                     continue;
                 }
-                let known = self.mapping().get(&path).is_some();
+                let known = self.mapping_brief().get(&path).is_some();
                 if !known {
                     if let J::Object(o) = v {
                         let (mut as_field, mut as_nested) = (false, false);
-                        if self.mapping().objects.contains(&path)
-                            || !self.mapping().fields.keys().any(|f| f.starts_with(&format!("{path}.")))
-                        {
+                        let m = self.mapping();
+                        if m.objects.contains(&path) || !m.fields.keys().any(|f| f.starts_with(&format!("{path}."))) {
                             let mut m = self
                                 .mapping
                                 .write()
@@ -2699,7 +2740,7 @@ impl Index {
                         continue;
                     }
                     // a concrete value where the mapping has an object
-                    if self.mapping().objects.contains(&path) {
+                    if self.mapping_brief().objects.contains(&path) {
                         let concrete = match v {
                             J::Array(a) => a.iter().find(|x| !x.is_null() && !x.is_object()),
                             x if !x.is_object() => Some(x),
@@ -2727,9 +2768,8 @@ impl Index {
                         };
                         // An array of objects (type `object`, not `nested`) is flattened, as in Elasticsearch:
                         // every leaf field collects its values from all the objects.
-                        if self.mapping().objects.contains(&path)
-                            || !self.mapping().fields.keys().any(|f| f.starts_with(&format!("{path}.")))
-                        {
+                        let m = self.mapping();
+                        if m.objects.contains(&path) || !m.fields.keys().any(|f| f.starts_with(&format!("{path}."))) {
                             let mut m = self
                                 .mapping
                                 .write()
@@ -2780,11 +2820,11 @@ impl Index {
                 if let J::Object(o) = v {
                     // an object in place of a declared field (geo_point/geo_shape are parsed below)
                     let (ty, completion) = self
-                        .mapping()
+                        .mapping_brief()
                         .get(&path)
                         .map(|f| (Some(f.ty.clone()), f.declared.as_deref() == Some("completion")))
                         .unwrap_or((None, false));
-                    let declared = self.mapping().get(&path).and_then(|f| f.declared.clone());
+                    let declared = self.mapping_brief().get(&path).and_then(|f| f.declared.clone());
                     // a plain scalar field cannot take an object: its conversion raises the error
                     let scalar = declared.as_deref().is_none_or(|d| {
                         matches!(d, "scaled_float" | "wildcard" | "constant_keyword" | "unsigned_long")
@@ -2829,7 +2869,7 @@ impl Index {
 
     /// Completes a parsed document or nested object (`scope`): constants, the order of multiple values.
     fn finish_doc(&self, out: &mut ParsedDoc, scope: Option<&str>) -> EsResult<()> {
-        let m = self.mapping();
+        let m = self.mapping_brief();
         self.finish_with(&m, out, scope)
     }
 
@@ -2899,7 +2939,7 @@ impl Index {
             }
             return Ok(());
         }
-        let def = self.mapping().nested.get(path).cloned().unwrap_or_default();
+        let def = self.mapping_brief().nested.get(path).cloned().unwrap_or_default();
         let limit = crate::nested::objects_limit(&self.settings);
         for item in items {
             let o = match item {
@@ -2925,7 +2965,7 @@ impl Index {
             for (target, values) in std::mem::take(&mut child.up_copies) {
                 // a `copy_to` out of the object: into this level if the target is here, else further up
                 let here = self
-                    .mapping()
+                    .mapping_brief()
                     .get(&target)
                     .is_some_and(|t| t.nested.as_deref() == scope);
                 if here {
@@ -2971,7 +3011,7 @@ impl Index {
     /// A `flattened` object: every leaf is a keyword value of the field itself and of the hidden field of
     /// its key (`field.key.subkey`), which is created when the key is first seen.
     fn index_flattened(&self, root: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
-        let declared = self.mapping().get(root).and_then(|f| f.declared.clone());
+        let declared = self.mapping_brief().get(root).and_then(|f| f.declared.clone());
         match declared.as_deref() {
             Some("rank_features") => return self.index_rank_features(root, v, out),
             // (an object that is one value)
@@ -2991,7 +3031,7 @@ impl Index {
                     .map(|(v, c)| J::String(format!("{v:?} {}", c as i64)))
                     .collect();
                 let key = format!("{root}#hist");
-                if !pairs.is_empty() && self.mapping().get(&key).is_some() {
+                if !pairs.is_empty() && self.mapping_brief().get(&key).is_some() {
                     self.index_value(&key, &J::Array(pairs), out)?;
                 }
                 return Ok(());
@@ -3002,7 +3042,7 @@ impl Index {
                 return self.index_value(root, &J::String(String::new()), out);
             }
             Some("join") => {
-                let def = self.mapping().get(root).cloned();
+                let def = self.mapping_brief().get(root).cloned();
                 if let Some(def) = def {
                     let (name, parent) = crate::join::values(&def, v)?;
                     self.index_value(root, &J::String(name), out)?;
@@ -3040,7 +3080,7 @@ impl Index {
         }
         for (key, values) in by_key {
             if key != root {
-                if self.mapping().get(&key).is_none() {
+                if self.mapping_brief().get(&key).is_none() {
                     self.add_flattened_key(&key, root)?;
                 }
                 self.index_value(&key, &J::Array(values), out)?;
@@ -3093,7 +3133,7 @@ impl Index {
                 ), &format!("{root}.{k}"), x));
             }
             let key = format!("{root}.{k}");
-            if self.mapping().get(&key).is_none() {
+            if self.mapping_brief().get(&key).is_none() {
                 self.add_flattened_key(&key, root)?;
             }
             self.index_value(&key, x, out)?;
@@ -3133,7 +3173,7 @@ impl Index {
     /// Indexes a value into a field. `follow` — whether the field's own `copy_to` applies (a value that
     /// arrived by `copy_to` is not copied further).
     fn index_value_from(&self, path: &str, v: &J, out: &mut ParsedDoc, follow: bool) -> EsResult<()> {
-        let mapping = self.mapping();
+        let mapping = self.mapping_brief();
         let Some(f) = mapping.get(path) else { return Ok(()) };
         if follow && f.alias_of.is_some() {
             return Err(EsError::document_parsing(format!(
@@ -3199,7 +3239,7 @@ impl Index {
         if follow && !f.copy_to.is_empty() {
             let copied = J::Array(values.iter().map(|x| (*x).clone()).collect());
             for target in &f.copy_to {
-                if self.mapping().get(target).is_none() {
+                if self.mapping_brief().get(target).is_none() {
                     // an unmapped target is mapped by the first value it receives, like any new field
                     let mut m = self
                         .mapping
@@ -3213,7 +3253,7 @@ impl Index {
                         }
                     }
                 }
-                if f.nested.is_some() && self.mapping().get(target).is_some_and(|t| t.nested != f.nested) {
+                if f.nested.is_some() && self.mapping_brief().get(target).is_some_and(|t| t.nested != f.nested) {
                     // the target is at an enclosing level: delivered there once, by the object's own pass
                     if !out.copying {
                         out.up_copies.push((target.clone(), copied.clone()));

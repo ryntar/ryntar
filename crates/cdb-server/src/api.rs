@@ -3202,12 +3202,7 @@ impl Server {
         }
         .map_err(|e| shard_error(e, &targets))?;
         let c = crate::obs::clock(&trace);
-        let mapping_of = |name: &str| {
-            targets
-                .iter()
-                .find(|t| t.index.name == name)
-                .map(|t| std::sync::Arc::new(t.index.mapping().clone()))
-        };
+        let mapping_of = |name: &str| targets.iter().find(|t| t.index.name == name).map(|t| t.index.mapping());
         crate::runtime::fill_hits(&mut out, &runtime, &mapping_of, keep_source)?;
         crate::percolate::fill_hits(&mut out, &rewritten.slots);
         crate::joinagg::fill(self, idx.copied().unwrap_or("_all"), &mut out, &joins)?;
@@ -4118,6 +4113,57 @@ mod server_tests {
             node_name: "n".into(),
         };
         (Server::new(conf, storage, cache, pool, budget), dir)
+    }
+
+    /// A kNN search waits for its segments in the search pool, and its thread takes other tasks of the pool
+    /// meanwhile: here the parse of documents which add fields to the mapping. A search that holds the lock of the
+    /// mapping over that wait never ends, and neither does the bulk.
+    #[test]
+    fn a_knn_search_and_a_bulk_that_extends_the_mapping_do_not_wait_for_each_other() {
+        let (s, dir) = server();
+        let s = Arc::new(s);
+        let create = json!({"mappings": {"properties": {
+            "v": {"type": "dense_vector", "dims": 32, "similarity": "l2_norm"}}}});
+        assert_eq!(call(&s, "PUT", "/lk", &create.to_string()).0, 200);
+        let bulk = |s: &Server, tag: &str, docs: usize| {
+            let mut body = String::new();
+            for d in 0..docs {
+                let v: Vec<f32> = (0..32).map(|i| ((d * 31 + i * 7) % 97) as f32).collect();
+                let field = format!("f_{tag}_{}", d % 8);
+                body.push_str(&format!("{}\n{}\n", json!({"index": {}}), json!({"v": v, field: d})));
+            }
+            let (st, r) = call(s, "POST", "/lk/_bulk", &body);
+            assert_eq!((st, &r["errors"]), (200, &json!(false)), "{r}");
+        };
+        for k in 0..6 {
+            bulk(&s, &format!("s{k}"), 300);
+            assert_eq!(call(&s, "POST", "/lk/_refresh", "").0, 200);
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        let q: Vec<f32> = (0..32).map(|i| i as f32).collect();
+        let query = json!({"knn": {"field": "v", "query_vector": q, "k": 10, "num_candidates": 500}}).to_string();
+        for t in 0..4 {
+            let (s, done, query) = (s.clone(), done.clone(), query.clone());
+            std::thread::spawn(move || {
+                for round in 0..12 {
+                    if t < 2 {
+                        for _ in 0..8 {
+                            let (st, r) = call(&s, "POST", "/lk/_search?request_cache=false", &query);
+                            assert_eq!(st, 200, "{r}");
+                        }
+                    } else {
+                        bulk(&s, &format!("t{t}r{round}"), 64);
+                    }
+                }
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..4 {
+            finished
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the searches and the bulks end");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The hits of a search: ids in order, with their scores.

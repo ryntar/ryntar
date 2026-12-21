@@ -3128,7 +3128,7 @@ pub(crate) fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
 fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let b = body(req);
     for i in n.server.cat().resolve(expr, false)? {
-        let mut copy = i.mapping().clone();
+        let mut copy = (*i.mapping()).clone();
         copy.update(&b)?;
         let analysis = i.settings.read().map(|s| s.analysis.clone()).unwrap_or(J::Null);
         copy.resolve(&analysis)?;
@@ -3482,7 +3482,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
     let probe = Index::new(
         &index.name,
         index.settings.read().map_err(err500)?.clone(),
-        index.mapping().clone(),
+        (*index.mapping()).clone(),
         index.storage().clone(),
         n.server.cache.clone(),
     )?;

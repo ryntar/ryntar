@@ -984,7 +984,7 @@ fn local_meta(i: &Index) -> EsResult<IndexMeta> {
         created: s.creation.parse().unwrap_or(0),
         body: json!({"settings": s.raw}),
         settings_updates: vec![],
-        mapping: i.mapping().clone(),
+        mapping: (*i.mapping()).clone(),
         shards: i.shard_count(),
         replicas: s.replicas,
         routing: vec![],
