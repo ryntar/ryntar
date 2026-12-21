@@ -897,6 +897,16 @@ struct Sums {
     n: u64,
 }
 
+impl From<crate::geototals::Total> for Sums {
+    fn from(t: crate::geototals::Total) -> Sums {
+        Sums {
+            lat: t.lat as i128 * 45,
+            lon: t.lon as i128 * 90,
+            n: t.n,
+        }
+    }
+}
+
 /// Rows from which a segment's sums are split over several threads, and rows of one part (a whole number of
 /// blocks): a large segment would otherwise keep one thread busy while the others wait.
 const PAR_ROWS: u64 = 1 << 14;
@@ -905,6 +915,9 @@ const PART_ROWS: u32 = 1 << 16;
 /// The sums of the points of `docs`. They are exact integers, so the parts can be added in any order.
 fn sums(st: &SegState, col: u32, docs: &RoaringBitmap) -> EsResult<Sums> {
     use rayon::prelude::*;
+    if let Some(t) = crate::geototals::total(&st.seg, col, docs)? {
+        return Ok(t.into());
+    }
     let pts = Pts::open_once(st, col)?;
     let (Some(first), Some(last)) = (docs.min(), docs.max()) else {
         return Ok(Sums::default());
@@ -998,6 +1011,14 @@ fn stats(src: &Src, p: &Plan, an: &Analysis) -> EsResult<Option<Out>> {
     let parts = per_segment(src, |sh, _, st| -> EsResult<(u64, Vec<Sums>)> {
         if fields.is_empty() {
             return Ok((count(sh, st, exacts)?, Vec::new()));
+        }
+        // the points of one region of the only field read: totalled by the geo index
+        if let ([Exact::Geo { field, shape, mode }], [f]) = (exacts.as_slice(), fields.as_slice()) {
+            if let (true, Some(col)) = (field == f, sh.cols[*f]) {
+                if let Some(t) = geo_leaf(st, col, shape, *mode)?.geo_total(st, col)? {
+                    return Ok((t.n, vec![t.into()]));
+                }
+            }
         }
         let sel = select(sh, st, exacts)?;
         let mut out = Vec::with_capacity(fields.len());

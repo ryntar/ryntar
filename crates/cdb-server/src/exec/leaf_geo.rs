@@ -22,6 +22,7 @@ use super::leaf_basic::MatchNone;
 use crate::col::{Col, ColCursor};
 use crate::error::EsResult;
 use crate::geo;
+use crate::geototals::{self, Total};
 use crate::gix::{self, BoxRegion, CircleRegion, Found, HexRegion, PolyRegion, Region};
 use crate::index::SegState;
 use crate::multival::{MultiCol, MvVals};
@@ -197,6 +198,8 @@ fn row_answer(pred: &Pred, mode: Mode, pts: &Pts, row: u32, first: Option<(f64, 
 /// A geo query over one segment's `geo_point` field.
 pub(crate) struct GeoLeaf {
     rows: u32,
+    /// the latitude column of the field
+    col: u32,
     pred: Pred,
     mode: Mode,
     pts: Pts,
@@ -297,6 +300,7 @@ impl GeoLeaf {
         bump!(LEAVES);
         Ok(GeoLeaf {
             rows: seg.rows,
+            col,
             pred,
             mode,
             pts: Pts {
@@ -520,6 +524,23 @@ impl GeoLeaf {
         Ok(out)
     }
 
+    /// The total of the points of those of `rows` (each once) that match in `mode`; one point per row.
+    fn total_where(&self, mode: Mode, rows: impl Iterator<Item = u32>) -> EsResult<Total> {
+        let mut t = Total::default();
+        let (Some(lat), Some(lon)) = (&self.pts.lat, &self.pts.lon) else {
+            return Ok(t);
+        };
+        let (mut a, mut o) = (lat.cursor(), lon.cursor());
+        for r in rows {
+            if let (Some(y), Some(x)) = (a.f64(r)?, o.f64(r)?) {
+                if self.pred.test(y, x) != (mode == Mode::NotAny) {
+                    t.point(y, x);
+                }
+            }
+        }
+        Ok(t)
+    }
+
     fn verifier_of(&self, mode: Mode) -> GeoVerifier<'_> {
         GeoVerifier {
             leaf: self,
@@ -628,6 +649,34 @@ impl Clause for GeoLeaf {
 
     fn const_score(&self) -> Option<f32> {
         self.score
+    }
+
+    fn geo_total(&self, st: &SegState, col: u32) -> EsResult<Option<Total>> {
+        // (one point per row: an entry of the index is a row, and `All` is `Any`)
+        let Some(vx) = self.vx.as_deref().filter(|vx| col == self.col && !vx.multi()) else {
+            return Ok(None);
+        };
+        let dead = st.deletes.as_ref().filter(|d| !d.is_empty());
+        if dead.is_some_and(|d| d.len() * 16 > self.rows as u64) {
+            return Ok(None);
+        }
+        let f = self.found(vx);
+        let mut t = geototals::of_ranges(&st.seg, col, vx, &f.ranges, f.range_entries)?;
+        t.add(Total {
+            lat: f.hit_sums.0,
+            lon: f.hit_sums.1,
+            n: f.hits.len() as u64,
+        });
+        t.add(self.total_where(Mode::Any, f.maybe.iter().copied())?);
+        if self.mode == Mode::NotAny {
+            let any = t;
+            t = geototals::of_ranges(&st.seg, col, vx, &[(i64::MIN, i64::MAX)], vx.row_count())?;
+            t.sub(any);
+        }
+        if let Some(d) = dead {
+            t.sub(self.total_where(self.mode, d.iter())?);
+        }
+        Ok(Some(t))
     }
 
     fn name(&self) -> &'static str {

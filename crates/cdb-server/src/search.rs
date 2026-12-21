@@ -2710,14 +2710,25 @@ pub fn run_shard(
             && k == 0
             && !need_scores
             && req.post_filter.is_none()
-            && a.wants_key_range()
+            && (a.wants_key_range() || a.wants_geo_total())
         {
+            let geo = a.wants_geo_total();
             for (si, st) in segs.iter().enumerate() {
                 // (clauses not compiled up front are compiled here, and kept for the loop)
                 if clauses[si].is_none() {
                     clauses[si] = compile_seg(st);
                 }
                 let Some(Ok(c)) = &clauses[si] else { continue };
+                if geo {
+                    let _t = crate::obs::timer(&trace, 2, "seg.aggs", || seg_attrs(st));
+                    let Some(n) = a.collect_geo_total(&ctx, st, &**c)? else {
+                        continue;
+                    };
+                    total += n;
+                    counted[si] = true;
+                    clauses[si] = None;
+                    continue;
+                }
                 let Some(kr) = c.as_key_range() else { continue };
                 let _t = crate::obs::timer(&trace, 2, "seg.aggs", || seg_attrs(st));
                 let Some(n) = exec::exact_live_count(&**c, st)? else {

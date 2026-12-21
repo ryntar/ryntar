@@ -5755,6 +5755,37 @@ impl ShardAggs {
         })
     }
 
+    /// Every root aggregation is a `geo_centroid`, which some clauses answer without a row set
+    /// ([`ShardAggs::collect_geo_total`]).
+    pub fn wants_geo_total(&self) -> bool {
+        !self.defs.is_empty()
+            && self.defs.iter().all(|d| {
+                d.subs.is_empty()
+                    && matches!(
+                        d.kind,
+                        Kind::Nums {
+                            op: NumsOp::GeoCentroid,
+                            ..
+                        }
+                    )
+            })
+    }
+
+    /// Collects the live matches of `c` in a segment from the totals the clause can tell (`exec::Clause::geo_total`)
+    /// and gives their number. `None`: nothing was collected, the caller collects the rows.
+    pub fn collect_geo_total(
+        &mut self,
+        ctx: &ShardCtx<'_>,
+        st: &SegState,
+        c: &dyn crate::exec::Clause,
+    ) -> EsResult<Option<u64>> {
+        if self.wants_zero || !ctx.new_exec {
+            return Ok(None);
+        }
+        crate::memgov::check_search("<agg>")?;
+        geoblock::run_total(&self.defs, &mut self.states, ctx, st, c)
+    }
+
     /// Collects a segment whose query is exactly the rows with a key of a column in the range `kr`
     /// (`exec::Clause::as_key_range`), `n` of them live, from the value index or the column without a row
     /// set, when every root aggregation can (histograms and `auto_date_histogram` without sub-aggregations:

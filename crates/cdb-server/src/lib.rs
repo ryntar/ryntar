@@ -81,6 +81,7 @@ mod esql;
 mod exec;
 mod fielddata;
 mod geo;
+mod geototals;
 mod gix;
 mod graphquery;
 mod greekstem;
