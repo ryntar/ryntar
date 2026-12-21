@@ -151,7 +151,7 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
     }
     let mut shards = Vec::new();
     for i in &indices {
-        let m = i.mapping().clone();
+        let m = i.mapping();
         if m.declared
             .get("_source")
             .is_some_and(|s| s != &json!({"enabled": true}))
@@ -178,7 +178,7 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
             cols.push(Some(f.col));
         }
         let cols = Arc::new(cols);
-        let mapping = Arc::new(m);
+        let mapping = m;
         for s in &i.shards {
             let snap = s.snapshot();
             let mut bases = Vec::with_capacity(snap.segs.len());

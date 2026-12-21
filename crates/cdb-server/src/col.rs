@@ -652,7 +652,7 @@ mod tests {
     fn check_index(s: &Server, rng: &mut Rng, stage: &str) -> usize {
         let idx = s.catalog.read().unwrap().indices.get("t").cloned().unwrap();
         let cols: Vec<(&str, ColType, u32)> = {
-            let m = idx.mapping.read().unwrap();
+            let m = idx.mapping();
             FIELDS.iter().map(|(f, _, t)| (*f, *t, m.get(f).unwrap().col)).collect()
         };
         let snap = idx.shards[0].snapshot();
