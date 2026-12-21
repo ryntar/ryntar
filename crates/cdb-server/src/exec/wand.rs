@@ -148,9 +148,7 @@ fn text_field<'c>(ctx: &'c ShardCtx, field: &str) -> Option<&'c FieldDef> {
     if field.starts_with('_') || ctx.runtime_field(field).is_some() {
         return None;
     }
-    ctx.mapping
-        .get(field)
-        .filter(|f| f.ty.is_text() && f.declared.as_deref() != Some("histogram"))
+    ctx.mapping.get(field).filter(|f| f.ty.is_text() && !f.is_opaque())
 }
 
 /// A keyword field the scorers read: mapped as keyword, not shadowed by a runtime field.
@@ -160,7 +158,7 @@ fn keyword_field<'c>(ctx: &'c ShardCtx, field: &str) -> Option<&'c FieldDef> {
     }
     ctx.mapping
         .get(field)
-        .filter(|f| matches!(f.ty, FType::Keyword { .. }) && f.declared.as_deref() != Some("histogram"))
+        .filter(|f| matches!(f.ty, FType::Keyword { .. }) && !f.is_opaque())
 }
 
 fn term_node(ctx: &ShardCtx, f: &FieldDef, term: String, boost: f32, scored: bool) -> EsResult<Node> {
@@ -2079,7 +2077,7 @@ fn scored_topk_run(
     req: &SearchReq,
     k: usize,
 ) -> EsResult<Option<TopScored>> {
-    if k == 0 || req.knn.is_some() || req.dfs_collect.is_some() {
+    if k == 0 || req.knn.is_some() || req.rank.is_some() || req.dfs_collect.is_some() {
         return Ok(None);
     }
     // spans of level 2 (obs): the plan and binding of the shard, then each segment's scoring

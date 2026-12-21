@@ -421,6 +421,11 @@ pub enum Kind {
         /// as in `IpRange`
         missing: Option<J>,
     },
+    /// `time_series`: a bucket per time series (see `tseries`)
+    TimeSeries {
+        keyed: bool,
+        size: usize,
+    },
     /// the other pipeline aggregations (see `pipeline`)
     Pipe(Arc<crate::pipeline::Pipe>),
     /// `global`: every document of the index, whatever the query
@@ -1350,6 +1355,19 @@ fn parse_ip_range(v: &J) -> EsResult<Kind> {
         keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(false),
         missing: v.get("missing").filter(|m| !m.is_null()).cloned(),
     })
+}
+
+fn parse_time_series(v: &J) -> EsResult<Kind> {
+    let (mut keyed, mut size) = (true, crate::tseries::DEFAULT_SIZE);
+    for (k, x) in v.as_object().into_iter().flatten() {
+        let bad = || EsError::x_content(format!("[time_series] failed to parse field [{k}]"));
+        match k.as_str() {
+            "keyed" => keyed = x.as_bool().ok_or_else(bad)?,
+            "size" => size = x.as_u64().ok_or_else(bad)? as usize,
+            _ => return Err(EsError::x_content(format!("[time_series] unknown field [{k}]"))),
+        }
+    }
+    Ok(Kind::TimeSeries { keyed, size })
 }
 
 fn parse_ip_prefix(v: &J) -> EsResult<Kind> {
@@ -2768,6 +2786,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 },
                 "ip_range" => parse_ip_range(v)?,
                 "ip_prefix" => parse_ip_prefix(v)?,
+                "time_series" => parse_time_series(v)?,
                 "date_range" => {
                     let format = v.get("format").and_then(|x| x.as_str());
                     let opts = crate::datemath::DateOpts::new(format, v.get("time_zone").and_then(|x| x.as_str()))
@@ -3308,7 +3327,7 @@ fn new_state(d: &AggDef) -> St {
         ),
         Kind::Histogram { .. } => St::Hist(BTreeMap::new(), Vec::new()),
         Kind::TopHits { .. } => St::Top(Vec::new(), 0),
-        Kind::Composite { .. } | Kind::IpPrefix { .. } => St::Comp(CompMap::default(), None),
+        Kind::Composite { .. } | Kind::IpPrefix { .. } | Kind::TimeSeries { .. } => St::Comp(CompMap::default(), None),
         Kind::MultiTerms { .. } => St::MTerms(CompMap::default(), 0, 0),
         Kind::Nums { op, .. } => St::Nums(op.start()),
         Kind::BucketScript { .. } | Kind::BucketSort { .. } | Kind::Pipe(_) => St::None,
@@ -3762,7 +3781,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 _ => return Err(EsError::unsupported("this aggregation over a [histogram] field")),
             }
         }
-        if let Some(t @ ("rank_feature" | "rank_features")) = f.declared.as_deref() {
+        if let Some(t @ ("rank_feature" | "rank_features" | crate::sparse::TYPE)) = f.declared.as_deref() {
             return Err(crate::search::rank_feature_no_values(t));
         }
         if matches!(f.ty, FType::Ip) {
@@ -3896,6 +3915,9 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 }
             },
         }
+    }
+    if let Kind::TimeSeries { .. } = &d.kind {
+        comp.push(crate::tseries::column(ctx, st)?);
     }
     if let Kind::Composite { sources, .. } | Kind::MultiTerms { sources, .. } = &d.kind {
         for s in sources {
@@ -5374,6 +5396,23 @@ fn collect_primary(
                 collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
             }
         }
+        (Kind::TimeSeries { .. }, St::Comp(map, _)) => {
+            let Some(series) = p.comp.first().and_then(|dv| dv.str_arc(r)) else {
+                return Ok(());
+            };
+            let key = vec![Some(TKey::S(series))];
+            if map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
+                return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+            }
+            let b = map.entry(key).or_insert_with(|| Bucket {
+                count: 0,
+                subs: d.subs.iter().map(new_state).collect(),
+            });
+            b.count += 1;
+            for (i, sd) in d.subs.iter().enumerate() {
+                collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
+            }
+        }
         (Kind::ExtStats { missing, .. }, St::Ext(m)) => {
             let v =
                 p.dv.as_ref()
@@ -6049,6 +6088,22 @@ impl ShardAggs {
                             walk(&d.subs, &mut b.subs, single);
                         }
                         *map = page.into_iter().collect();
+                    }
+                    (Kind::TimeSeries { size, .. }, St::Comp(map, _)) => {
+                        // a shard sends its first series in the order of `_tsid`
+                        if map.len() > *size {
+                            let id = |k: &[Option<TKey>]| match k {
+                                [Some(TKey::S(s))] => crate::tseries::id_part(s).to_string(),
+                                _ => String::new(),
+                            };
+                            let mut list: Vec<_> = std::mem::take(map).into_iter().collect();
+                            list.sort_by_cached_key(|(k, _)| id(k));
+                            list.truncate(*size);
+                            *map = list.into_iter().collect();
+                        }
+                        for b in map.values_mut() {
+                            walk(&d.subs, &mut b.subs, single);
+                        }
                     }
                     (Kind::IpPrefix { .. }, St::Comp(map, _)) => {
                         for b in map.values_mut() {
@@ -7461,6 +7516,38 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 }
             }
             json!({"buckets": if *keyed { J::Object(km) } else { J::Array(arr) }})
+        }
+        (Kind::TimeSeries { keyed, size }, St::Comp(map, _)) => {
+            let mut list: Vec<(Arc<str>, Bucket)> = map
+                .into_iter()
+                .filter_map(|(mut k, b)| match k.pop() {
+                    Some(Some(TKey::S(s))) => Some((s, b)),
+                    _ => None,
+                })
+                .collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list.truncate(*size);
+            cx.budget.add(list.len())?;
+            let mut out = Vec::with_capacity(list.len());
+            for (series, b) in list {
+                let mut o = Map::new();
+                o.insert("key".into(), crate::tseries::key_part(&series));
+                o.insert("doc_count".into(), json!(b.count));
+                render_subs(d, b.subs, cx, &mut o)?;
+                out.push(o);
+            }
+            apply_pipelines(&d.subs, &mut out)?;
+            if !*keyed {
+                return Ok(json!({ "buckets": out }));
+            }
+            let named: Map<String, J> = out
+                .into_iter()
+                .map(|o| {
+                    let key = o.get("key").and_then(|k| k.as_object()).map(crate::tseries::key_text);
+                    (key.unwrap_or_default(), J::Object(o))
+                })
+                .collect();
+            json!({ "buckets": named })
         }
         (
             Kind::IpPrefix {

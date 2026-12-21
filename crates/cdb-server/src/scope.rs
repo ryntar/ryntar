@@ -185,6 +185,13 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         // ---- names in the body or in a context
         ["_bulk" | "_msearch" | "_mget" | "_reindex" | "_query" | "_sql" | "_pit"] | ["_sql", _] => Handler,
         ["_search", "scroll"] | ["_search", "scroll", _] => Handler,
+        // (the search of an application is a request of its own, on the indices the application names)
+        ["_application", "search_application", _, "_search"] => Handler,
+        ["_application", ..] | ["_query_rules", ..] => cluster,
+        ["_security", "_authenticate"] | ["_security", "user", "_has_privileges"] => Open,
+        ["_security", ..] => Cluster(Role::Admin),
+        ["_render", "template"] | ["_render", "template", _] => cluster,
+        ["_search", "template"] => Insert(0, Any),
         // ---- all indices
         ["_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => {
             Insert(0, Any)
@@ -205,6 +212,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_stats" | "_segments" | "_recovery" | "_mapping" | "_settings" | "_pit" | "_analyze"] => FIRST,
         [_, "_stats", _] | [_, "_cache", "clear"] | [_, "_validate", "query"] | [_, "_mapping", "field", _] => FIRST,
         [_, "_reload_search_analyzers"] => FIRST,
+        [_, "_search", "template"] => FIRST,
         [_, "_terms_enum"] | [_, "_eql", "search"] | [_, "_ilm", "explain" | "retry" | "remove"] => FIRST,
         [_, "_delete_by_query" | "_update_by_query"] | [_, "_block", _] | [_, "_ryntar", "termstats"] => FIRST,
         [_, "_doc"] | [_, "_doc" | "_create" | "_update" | "_source" | "_explain", _] => FIRST_ONE,
@@ -371,6 +379,7 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_index_template" | "_component_template" | "_template" => {
                 ("indices:admin/index_template/put", "manage_index_templates,manage,all")
             }
+            "_security" => ("cluster:admin/xpack/security", "manage_security,all"),
             _ if get => ("cluster:monitor", MONITOR),
             _ => ("cluster:admin", "manage,all"),
         },

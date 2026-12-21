@@ -526,7 +526,7 @@ impl Server {
         Ok(v)
     }
 
-    fn route(&self, req: &Request) -> EsResult<Response> {
+    pub(crate) fn route(&self, req: &Request) -> EsResult<Response> {
         // dynamic cluster settings may have changed on another node (cluster state) or by a request
         crate::admin::sync_cluster_settings(self);
         // date math index names (`<logs-{now/d}>`) in the first segment
@@ -738,6 +738,20 @@ impl Server {
             ("POST" | "GET", ["_search", "scroll"]) => self.scroll(req, None),
             ("POST" | "GET", ["_search", "scroll", id]) => self.scroll(req, Some(id)),
             ("DELETE", ["_search", "scroll"]) => self.clear_scroll(req, None),
+            ("POST" | "GET", ["_search", "template"] | [_, "_search", "template"]) => {
+                self.route(&crate::mustache::search_request(self, req)?)
+            }
+            ("POST" | "GET", ["_render", "template"]) => ok(crate::mustache::render_api(self, req, None)?),
+            ("POST" | "GET", ["_render", "template", id]) => ok(crate::mustache::render_api(self, req, Some(id))?),
+            (_, ["_security", rest @ ..]) => crate::rights::route(self, req, rest).unwrap_or_else(|| {
+                let why = format!("no handler found for uri [{}] and method [{}]", req.path, req.method);
+                Ok(Response::json(
+                    400,
+                    crate::util_fmt::to_vec(&json!({"error": why, "status": 400})),
+                ))
+            }),
+            (_, ["_query_rules", rest @ ..]) => crate::qrules::route(self, req, rest),
+            (_, ["_application", "search_application", rest @ ..]) => crate::searchapp::route(self, req, rest),
             ("DELETE", ["_search", "scroll", id]) => self.clear_scroll(req, Some(id)),
             ("POST", [idx, "_pit"]) => self.open_pit(req, idx),
             ("DELETE", ["_pit"]) => self.close_pit(req),
@@ -1124,6 +1138,19 @@ impl Server {
         match self.node.get() {
             Some(n) => n.sm.get().meta.get(section).cloned().unwrap_or_default(),
             None => self.cat().meta.get(section).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Reads one section in place, without the copy [`Server::meta`] makes. On a single node the catalog is locked
+    /// meanwhile: `f` must not go back to the server.
+    pub(crate) fn with_meta<T>(
+        &self,
+        section: &str,
+        f: impl FnOnce(Option<&std::collections::BTreeMap<String, J>>) -> T,
+    ) -> T {
+        match self.node.get() {
+            Some(n) => f(n.sm.get().meta.get(section)),
+            None => f(self.cat().meta.get(section)),
         }
     }
 
@@ -2154,22 +2181,29 @@ impl Server {
                 let script = body.get("script").filter(|s| s.is_object()).ok_or_else(|| {
                     EsError::parsing("[script] is required: {\"script\": {\"lang\": ..., \"source\": ...}}")
                 })?;
-                let source = script
-                    .get("source")
-                    .and_then(|x| x.as_str())
-                    .ok_or_else(|| EsError::illegal("must specify source for stored script"))?;
                 let lang = script.get("lang").and_then(|x| x.as_str()).unwrap_or("painless");
+                // (a search template may be given as the body itself)
+                let as_text = match script.get("source") {
+                    Some(o @ J::Object(_)) if lang == "mustache" => Some(o.to_string()),
+                    _ => None,
+                };
+                let source = as_text
+                    .as_deref()
+                    .or_else(|| script.get("source").and_then(|x| x.as_str()))
+                    .ok_or_else(|| EsError::illegal("must specify source for stored script"))?;
                 match lang {
                     // compile now: a script that cannot be compiled is not stored
                     "painless" => {
                         crate::painless::compile(source)?;
                     }
-                    "mustache" => {}
+                    "mustache" => crate::mustache::check(source)?,
                     other => return Err(EsError::illegal(format!("script_lang not supported [{other}]"))),
                 }
                 let mut stored = json!({"lang": lang, "source": source});
                 if let Some(o) = script.get("options") {
                     stored["options"] = o.clone();
+                } else if as_text.is_some() {
+                    stored["options"] = json!({"content_type": "application/json;charset=utf-8"});
                 }
                 self.meta_put("scripts", id, stored)?;
                 ok(json!({"acknowledged": true}))
@@ -3143,7 +3177,8 @@ impl Server {
         } && scroll.is_none()
             && pit.is_none()
             // (a `knn` section runs two shard phases under one request text)
-            && sreq.knn.is_none();
+            && sreq.knn.is_none()
+            && sreq.rank.is_none();
         let cache_key = cache_on.then(|| {
             let mut params: Vec<&(String, String)> = req.query.iter().filter(|(k, _)| k != "request_cache").collect();
             params.sort();

@@ -475,6 +475,15 @@ pub fn source_fields_at(
                 }
                 _ => {}
             }
+            if crate::sparse::is_sparse(f) {
+                if doc_values {
+                    return Err(crate::search::rank_feature_no_values(crate::sparse::TYPE));
+                }
+                if let Some(v) = crate::sparse::read_all(src, source_path(f)) {
+                    out.insert(f.path.clone(), json!([v]));
+                }
+                continue;
+            }
             let mut raw = Vec::new();
             if matches!(f.ty, FType::GeoPoint | FType::GeoShape) {
                 // a point or a shape is one value even when it is written as an array or an object
@@ -850,6 +859,7 @@ pub fn describe(q: &Q) -> String {
         Q::MatchAll(_) | Q::IndexName { .. } => "*:*".into(),
         Q::Runtime { field, .. } => format!("{}:runtime", field.name),
         Q::RankFeature { field, .. } => format!("FeatureQuery(field=_feature, feature={field})"),
+        Q::Sparse(s) => format!("{}:{}", s.field, crate::sparse::TYPE),
         Q::MatchNone => "MatchNoDocsQuery(\"\")".into(),
         Q::Term { field, value, .. } => format!("{field}:{}", text(value)),
         Q::Terms { field, values, .. } => {

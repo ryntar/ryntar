@@ -608,6 +608,18 @@ fn check_cluster_setting(section: &str, key: &str, value: &str) -> EsResult<()> 
         }
         return Ok(());
     }
+    if key == "xpack.applications.rules.max_rules_per_ruleset" {
+        return match value.parse::<i64>() {
+            Ok(n) if (1..=1000).contains(&n) => Ok(()),
+            Ok(n) => Err(EsError::illegal(format!(
+                "Failed to parse value [{n}] for setting [{key}] must be {}",
+                if n < 1 { ">= 1" } else { "<= 1000" }
+            ))),
+            Err(_) => Err(EsError::illegal(format!(
+                "Failed to parse value [{value}] for setting [{key}]"
+            ))),
+        };
+    }
     if key == "search.max_buckets" {
         return match value.parse::<i64>() {
             Ok(n) if n >= 0 => Ok(()),

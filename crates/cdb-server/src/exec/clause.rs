@@ -169,7 +169,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
         return super::leaf_nested::compile_nested(ctx, q, n, st, need);
     }
     if let Some(f) = q.searched_field().and_then(|f| ctx.mapping.get(f)) {
-        if f.declared.as_deref() == Some("histogram") {
+        if f.is_opaque() {
             return legacy();
         }
     }
@@ -427,7 +427,7 @@ fn keyword_plain(ctx: &ShardCtx, field: &str) -> bool {
         && ctx
             .mapping
             .get(field)
-            .is_some_and(|f| matches!(f.ty, FType::Keyword { .. }))
+            .is_some_and(|f| matches!(f.ty, FType::Keyword { .. }) && !f.is_opaque())
 }
 
 /// A field mapped as `text` whose multi-term queries (`prefix`, `wildcard`, `regexp`) the legacy evaluation
@@ -435,10 +435,7 @@ fn keyword_plain(ctx: &ShardCtx, field: &str) -> bool {
 pub(crate) fn text_plain(ctx: &ShardCtx, field: &str) -> bool {
     !field.starts_with('_')
         && ctx.runtime_field(field).is_none()
-        && ctx
-            .mapping
-            .get(field)
-            .is_some_and(|f| f.ty.is_text() && f.declared.as_deref() != Some("histogram"))
+        && ctx.mapping.get(field).is_some_and(|f| f.ty.is_text() && !f.is_opaque())
 }
 
 /// Segments whose pattern had more runs than intervals are made for (tests: that the path runs).
@@ -631,7 +628,7 @@ pub fn compile_pure(ctx: &ShardCtx, q: &Q) -> bool {
     let native = |field: &str| {
         !field.starts_with('_')
             && ctx.mapping.get(field).is_none_or(|f| {
-                f.declared.as_deref() != Some("histogram")
+                !f.is_opaque()
                     && (f.ty.is_keyword_column()
                         || f.ty.is_numeric()
                         || matches!(f.ty, FType::Date { .. } | FType::Boolean))
@@ -704,8 +701,7 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
     let native = |field: &str| {
         field != "_ignored"
             && ctx.mapping.get(field).is_none_or(|f| {
-                f.declared.as_deref() != Some("histogram")
-                    && !(f.ty.is_text() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)))
+                !f.is_opaque() && !(f.ty.is_text() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)))
             })
     };
     match q {
@@ -721,7 +717,7 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
                         .matching(field)
                         .into_iter()
                         .chain(ctx.mapping.matching(&format!("{field}.*")))
-                        .any(|f| f.ty.is_text() || f.declared.as_deref() == Some("histogram")))
+                        .any(|f| f.ty.is_text() || f.is_opaque()))
         }
         Q::Match { field, fuzz, .. } => {
             field == "_id"

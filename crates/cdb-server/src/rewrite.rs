@@ -4,6 +4,7 @@
 //!
 //! - `terms` lookup (`{"terms": {"field": {"index", "id", "path"}}}`) → the values at `path` of that document;
 //! - `more_like_this` items `{"_index", "_id"}` → the same item with the document body in `doc`;
+//! - `rule` → the organic query with the documents the matching query rules pin or exclude;
 //! - `geo_shape` with `indexed_shape` → the shape stored in that document.
 use crate::api::Server;
 use crate::error::{EsError, EsResult};
@@ -38,7 +39,14 @@ fn mentions(body: &J) -> bool {
             J::Object(o) => o.iter().any(|(k, x)| {
                 matches!(
                     k.as_str(),
-                    "more_like_this" | "indexed_shape" | "has_child" | "has_parent" | "parent_id" | "percolate"
+                    "more_like_this"
+                        | "indexed_shape"
+                        | "has_child"
+                        | "has_parent"
+                        | "parent_id"
+                        | "percolate"
+                        | "rule"
+                        | "rule_query"
                 ) || (k == "terms" && x.as_object().is_some_and(|t| t.values().any(|f| f.is_object())))
                     || walk(x)
             }),
@@ -63,7 +71,7 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
     if let Some(q) = body.get_mut("query") {
         percolate(srv, q, default_index, &mut out.slots, 0)?;
     }
-    for key in ["query", "post_filter"] {
+    for key in ["query", "post_filter", "retriever"] {
         if let Some(q) = body.get_mut(key) {
             query(srv, q, default_index, 0)?;
         }
@@ -179,6 +187,18 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
                 "has_parent" => crate::join::has_parent(srv, target, &x)?,
                 _ => crate::join::parent_id(srv, target, &x)?,
             };
+        }
+        // (a field may be called so too)
+        J::Object(o)
+            if o.len() == 1
+                && o.iter().any(|(k, x)| {
+                    matches!(k.as_str(), "rule" | "rule_query")
+                        && (x.get("organic").is_some() || x.get("ruleset_ids").is_some())
+                }) =>
+        {
+            let x = o.values().next().cloned().unwrap_or(J::Null);
+            *v = crate::qrules::rewrite(srv, &x)?;
+            query(srv, v, default_index, depth + 1)?;
         }
         J::Object(o) => {
             for (k, x) in o.iter_mut() {

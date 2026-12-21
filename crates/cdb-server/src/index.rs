@@ -1513,7 +1513,8 @@ impl Seg {
             let t = match self.load_text(f.col)? {
                 Some(t) => t,
                 None => {
-                    self.build_text(f, reg)?;
+                    // (the lock of the entry is held here)
+                    off_pool(|| self.build_text(f, reg))?;
                     self.load_text(f.col)?.ok_or_else(|| {
                         EsError::new(500, "exception", format!("text index of [{}] was not written", f.path))
                     })?
@@ -1522,6 +1523,26 @@ impl Seg {
             let w = t.bytes();
             let _ = t.cache_key.set(key);
             Ok((t, w))
+        })
+    }
+
+    /// The postings of a `sparse_vector` field.
+    pub fn sparse_col(&self, f: &FieldDef) -> EsResult<Arc<crate::sparse::SparseCol>> {
+        STRUCTS.get_or_build((self.reader.file_id(), 19, f.col), || {
+            // (the source of a nested object is the object; the lock of the entry is held here)
+            let path = match &self.child {
+                None => Some(f.source_path.as_str()),
+                Some(c) => f
+                    .source_path
+                    .strip_prefix(c.path.as_str())
+                    .and_then(|p| p.strip_prefix('.')),
+            };
+            let col = match path {
+                Some(p) => off_pool(|| crate::sparse::SparseCol::build(self, p))?,
+                None => crate::sparse::SparseCol::default(),
+            };
+            let w = col.bytes();
+            Ok((col, w))
         })
     }
 
@@ -1686,6 +1707,23 @@ fn build_threads() -> usize {
 fn env_count(name: &str) -> Option<usize> {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0)
 }
+/// Runs `f`, which hands work to a thread pool, for a caller that holds a lock. A thread of the search pool that waits
+/// for tasks takes other tasks of the pool meanwhile, and one of them may want the same lock: from such a thread `f`
+/// runs in a thread and a pool of its own, and the caller only blocks.
+fn off_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if rayon::current_thread_index().is_none() {
+        return f();
+    }
+    let run = || match rayon::ThreadPoolBuilder::new().num_threads(build_threads()).build() {
+        Ok(p) => p.install(f),
+        Err(_) => f(),
+    };
+    std::thread::scope(|s| match s.spawn(run).join() {
+        Ok(r) => r,
+        Err(panic) => std::panic::resume_unwind(panic),
+    })
+}
+
 /// Idle build pools kept for the next builds.
 static BUILD_POOLS: Mutex<Vec<rayon::ThreadPool>> = Mutex::new(Vec::new());
 
@@ -2401,7 +2439,10 @@ impl Index {
                 }
             }
         }
-        let has_vectors = mapping.fields.values().any(|f| matches!(f.ty, FType::DenseVector(_)));
+        let has_vectors = mapping
+            .fields
+            .values()
+            .any(|f| matches!(f.ty, FType::DenseVector(_)) || crate::sparse::is_sparse(f));
         mapping.vectors_in_source = crate::vectors::kept_in_source(&settings);
         let shards = (0..settings.shards)
             .map(|id| Shard {
@@ -3035,6 +3076,11 @@ impl Index {
                     self.index_value(&key, &J::Array(pairs), out)?;
                 }
                 return Ok(());
+            }
+            Some(crate::sparse::TYPE) => {
+                crate::sparse::check_value(root, v)?;
+                self.has_vectors.store(true, std::sync::atomic::Ordering::Relaxed);
+                return self.index_value(root, &J::String(String::new()), out);
             }
             Some("percolator") => {
                 // the query is kept in `_source`; one value marks the document for `exists`

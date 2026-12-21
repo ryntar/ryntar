@@ -112,7 +112,7 @@ impl Core {
             Found::Nothing if mcp => Some(Role::None),
             _ => None,
         };
-        let caller = match auth::check(req, need) {
+        let caller = match auth::check(req, need, |n, s| crate::rights::sign_in(&self.api, n, s)) {
             Ok(c) => c,
             Err(denied) => {
                 obs::count(

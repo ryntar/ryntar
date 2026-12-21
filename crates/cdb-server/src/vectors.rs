@@ -255,9 +255,9 @@ fn rescore_option(v: &J) -> EsResult<J> {
             "Failed to parse mapping: Invalid rescore_vector value. Missing required field oversample",
         )
     })?;
-    if over != 0.0 && !(1.0..=10.0).contains(&over) {
+    if over != 0.0 && (over.is_nan() || over < 1.0) {
         return Err(EsError::mapper_parsing(
-            "Failed to parse mapping: Invalid oversample value. Must be either 0 or between 1 and 10",
+            "Failed to parse mapping: Invalid oversample value. Must be either 0 or at least 1",
         ));
     }
     Ok(json!({"oversample": over}))
@@ -922,11 +922,14 @@ pub fn hit_source(index: &Index, raw: &[u8], filter: &SourceFilter, exclude: Opt
     if kept_in_source && exclude != Some(true) {
         return Ok(None);
     }
-    let fields: Vec<(&FieldDef, &VecSpec)> = mapping
+    // (without a `VecSpec`: a sparse vector)
+    let fields: Vec<(&FieldDef, Option<&VecSpec>)> = mapping
         .fields
         .values()
+        .filter(|f| f.alias_of.is_none())
         .filter_map(|f| match &f.ty {
-            FType::DenseVector(spec) if f.alias_of.is_none() => Some((f, spec)),
+            FType::DenseVector(spec) => Some((f, Some(spec))),
+            _ if crate::sparse::is_sparse(f) => Some((f, None)),
             _ => None,
         })
         .collect();
@@ -944,12 +947,15 @@ pub fn hit_source(index: &Index, raw: &[u8], filter: &SourceFilter, exclude: Opt
             .any(|p| crate::util::wildcard(p, &f.path) || f.path.starts_with(&format!("{p}.")));
         let strip = exclude.unwrap_or(true) && !named;
         // a vector that is not indexed, or of an index that keeps vectors, is in `_source` as written
-        let as_written = kept_in_source || spec.sim.is_none();
+        let as_written = kept_in_source || spec.is_some_and(|s| s.sim.is_none());
         edit_source(&mut src, &f.path, &mut |o, key| {
             let value = if strip || as_written {
                 None
             } else {
-                o.get(key).and_then(|v| rehydrate(spec, v))
+                o.get(key).and_then(|v| match spec {
+                    Some(spec) => rehydrate(spec, v),
+                    None => crate::sparse::read_back(v),
+                })
             };
             match value {
                 Some(v) => o[key] = v,
@@ -1198,7 +1204,7 @@ pub fn source_wants_vectors(index: &Index, filter: &SourceFilter, exclude: Optio
     }
     let mapping = index.mapping();
     mapping.fields.values().any(|f| {
-        matches!(f.ty, FType::DenseVector(_))
+        (matches!(f.ty, FType::DenseVector(_)) || crate::sparse::is_sparse(f))
             && includes
                 .iter()
                 .any(|p| crate::util::wildcard(p, &f.path) || f.path.starts_with(&format!("{p}.")))
@@ -2776,7 +2782,7 @@ pub fn parse_knn(body: &J, top: bool) -> EsResult<(KnnQ, Option<String>)> {
             "_name" => name = x.as_str().map(String::from),
             // every vector is scored exactly: there is nothing to score again
             "rescore_vector" => {
-                rescore_option(x).map_err(|e| EsError::illegal(e.reason))?;
+                rescore_option(x).map_err(|_| EsError::x_content("[knn] failed to parse field [rescore_vector]"))?;
             }
             // (without nested fields a nearest document has no inner hits)
             "inner_hits" if top => {}
@@ -3219,7 +3225,7 @@ pub(crate) fn knn_topk(
     shard_idx: usize,
     req: &SearchReq,
 ) -> EsResult<Option<crate::exec::wand::TopScored>> {
-    if req.knn.is_some() || req.dfs_collect.is_some() {
+    if req.knn.is_some() || req.rank.is_some() || req.dfs_collect.is_some() {
         return Ok(None);
     }
     let per_seg: Vec<Option<(&[u32], &[f32])>>;
@@ -3311,51 +3317,26 @@ pub fn parse_section(v: &J, size: usize, with_query: bool) -> EsResult<Option<Ar
     Ok((!clauses.is_empty()).then(|| Arc::new(KnnSearch { clauses, with_query })))
 }
 
-/// A `retriever` as the `query` and the `knn` section it stands for. Only the two plain retrievers exist
-/// here; the ones that combine result lists are refused.
-pub fn parse_retriever(r: &J, request: &Map<String, J>) -> EsResult<(Option<J>, Option<J>)> {
-    for other in [
-        "query",
-        "knn",
-        "search_after",
-        "terminate_after",
-        "sort",
-        "rescore",
-        "min_score",
-    ] {
-        if request.contains_key(other) {
-            return Err(EsError::new(
-                400,
-                "action_request_validation_exception",
-                format!("Validation Failed: 1: cannot specify [retriever] and [{other}];"),
-            ));
-        }
+/// Ranked documents of a first pass over the shards, with their scores, for the search proper to match.
+pub(crate) fn docs_of(exec: &dyn ShardExec, page: &[crate::search::Cand]) -> EsResult<KnnDocs> {
+    let mut docs = KnnDocs::default();
+    for c in page {
+        let seg = exec.seg_key(c.shard_idx, c.seg).ok_or_else(|| {
+            EsError::unsupported(
+                "the [knn] section of a search in cluster mode (the [knn] query of the query DSL is supported)",
+            )
+        })?;
+        let e = docs.segs.entry(seg).or_default();
+        e.0.push(c.row);
+        e.1.push(c.score);
     }
-    let o = r
-        .as_object()
-        .filter(|o| o.len() == 1)
-        .ok_or_else(|| EsError::x_content("[retriever] must be an object with one retriever"))?;
-    let (kind, body) = o.iter().next().map(|(k, v)| (k.as_str(), v)).unwrap_or(("", &J::Null));
-    match kind {
-        "standard" => {
-            let body = body
-                .as_object()
-                .ok_or_else(|| EsError::x_content("[standard] retriever must be an object"))?;
-            if let Some(k) = body.keys().find(|k| !matches!(k.as_str(), "query" | "filter")) {
-                return Err(EsError::unsupported(format!("[{k}] of a [standard] retriever")));
-            }
-            let query = body.get("query").cloned().unwrap_or(json!({"match_all": {}}));
-            Ok((
-                Some(match body.get("filter") {
-                    Some(f) => json!({"bool": {"must": [query], "filter": f}}),
-                    None => query,
-                }),
-                None,
-            ))
-        }
-        "knn" => Ok((None, Some(body.clone()))),
-        other => Err(EsError::unsupported(format!("retriever [{other}]"))),
+    for (rows, scores) in docs.segs.values_mut() {
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_unstable_by_key(|i| rows[*i]);
+        *rows = order.iter().map(|i| rows[*i]).collect();
+        *scores = order.iter().map(|i| scores[*i]).collect();
     }
+    Ok(docs)
 }
 
 /// A search with a `knn` section. Each clause first finds its `k` nearest documents over all shards (every
@@ -3413,19 +3394,7 @@ pub fn search(
         if let Some(scored) = scored {
             profiles.push((clause.clone(), first_out, scored));
         }
-        let mut docs = KnnDocs::default();
-        for c in &nearest {
-            let seg = exec.seg_key(c.shard_idx, c.seg).ok_or_else(unsupported)?;
-            let e = docs.segs.entry(seg).or_default();
-            e.0.push(c.row);
-            e.1.push(c.score);
-        }
-        for (rows, scores) in docs.segs.values_mut() {
-            let mut order: Vec<usize> = (0..rows.len()).collect();
-            order.sort_unstable_by_key(|i| rows[*i]);
-            *rows = order.iter().map(|i| rows[*i]).collect();
-            *scores = order.iter().map(|i| scores[*i]).collect();
-        }
+        let docs = docs_of(exec, &nearest)?;
         let q = Q::KnnDocs(Arc::new(docs));
         should.push(match name {
             Some(name) => Q::Named {

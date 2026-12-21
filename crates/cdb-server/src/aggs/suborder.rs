@@ -253,7 +253,7 @@ pub(super) fn of_kind(d: &AggDef) -> Buckets {
     match &d.kind {
         Kind::Terms { .. } | Kind::MultiTerms { .. } => Buckets::Terms,
         Kind::Filters { adjacency: Some(_), .. } | Kind::Histogram { .. } => Buckets::Keyed,
-        Kind::Composite { .. } | Kind::IpPrefix { .. } => Buckets::Keyed,
+        Kind::Composite { .. } | Kind::IpPrefix { .. } | Kind::TimeSeries { .. } => Buckets::Keyed,
         Kind::X(x) => x.bucket_order(),
         _ => Buckets::Fixed,
     }
