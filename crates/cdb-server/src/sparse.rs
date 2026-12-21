@@ -201,16 +201,14 @@ pub fn mapping_options(
     for (k, v) in o {
         match k.as_str() {
             "type" | "meta" => {}
-            // (values are read back from `_source`, stored or not; the default is not printed)
+            // (values are read back from `_source`, stored or not; the option is not printed)
             "store" => {
                 boolean(v).ok_or_else(|| {
                     fail(format!(
                         "Failed to parse value [{v}] as only [true] or [false] are allowed."
                     ))
                 })?;
-                if boolean(v) == Some(false) {
-                    extra.remove(k);
-                }
+                extra.remove(k);
             }
             "index_options" => {
                 if v.is_null() {

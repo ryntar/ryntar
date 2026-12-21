@@ -419,10 +419,7 @@ pub fn source_fields_at(
                     continue;
                 }
                 if !doc_values && f.nested.is_some() {
-                    if matches!(
-                        f.ty,
-                        FType::Range(_) | FType::GeoPoint | FType::GeoShape | FType::DenseVector(_)
-                    ) {
+                    if matches!(f.ty, FType::Range(_) | FType::GeoPoint | FType::GeoShape) {
                         return Err(EsError::illegal(format!(
                             "not supported by this server: [fields] of field [{}] of type [{}] inside a nested object",
                             f.path,

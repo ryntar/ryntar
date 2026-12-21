@@ -1038,7 +1038,7 @@ impl Drop for Seg {
         self.cache.purge_file(self.reader.file_id() ^ 0x5352_4300);
         STRUCTS.purge(self.reader.file_id());
         if !self.vectors.is_empty() {
-            crate::vectors::drop_fresh(&self.base);
+            crate::vectors::drop_fresh(&self.vec_base());
         }
     }
 }
@@ -1290,6 +1290,11 @@ impl Seg {
         }
     }
 
+    /// The prefix of the names of the vector files (see `vectors`).
+    pub(crate) fn vec_base(&self) -> String {
+        format!("{}.{}", self.base, self.suffix(""))
+    }
+
     /// The storage the segment's files are in.
     pub(crate) fn storage(&self) -> &Arc<dyn Storage> {
         &self.storage
@@ -1327,7 +1332,7 @@ impl Seg {
                 if dir.len > 1 << 20 {
                     crate::memgov::check_room(dir.len as usize, "<vectors>")?;
                 }
-                let c = crate::vectors::read_col(&*self.storage, &self.base, dir)?;
+                let c = crate::vectors::read_col(&*self.storage, &self.vec_base(), dir)?;
                 let w = c.bytes();
                 Ok((c, w))
             })
@@ -1353,7 +1358,7 @@ impl Seg {
         if !crate::vectors::graph_expected(dir) {
             return Ok(None);
         }
-        if !self.storage.exists(&format!("{}.vgr", self.base))? {
+        if !self.storage.exists(&format!("{}vgr", self.vec_base()))? {
             // meanwhile the segment is scanned on the int8 form of its float vectors (no graph inside)
             return STRUCTS
                 .get_or_build((self.reader.file_id(), 15, col), || {
@@ -1367,12 +1372,12 @@ impl Seg {
         STRUCTS
             .get_or_build(key, || {
                 // (built after the flush and still in memory: neither the file nor the vectors are read again)
-                if let Some(g) = crate::vectors::take_fresh(&self.base, col) {
+                if let Some(g) = crate::vectors::take_fresh(&self.vec_base(), col) {
                     let w = g.bytes();
                     return Ok((g, w));
                 }
                 let vecs = self.vector_col(col)?;
-                let g = crate::vectors::read_graph(&*self.storage, &self.base, col, vecs.as_deref())?;
+                let g = crate::vectors::read_graph(&*self.storage, &self.vec_base(), col, vecs.as_deref())?;
                 let w = g.bytes();
                 Ok((g, w))
             })
@@ -1392,7 +1397,7 @@ impl Seg {
             Some(c) => Ok(Some(c)),
             None => Ok(Some(Arc::new(crate::vectors::read_col(
                 &*self.storage,
-                &self.base,
+                &self.vec_base(),
                 dir,
             )?))),
         }

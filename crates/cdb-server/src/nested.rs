@@ -270,6 +270,8 @@ pub(crate) fn inside(path: &str, scope: Option<&str>) -> bool {
 /// Set on a [`ShardCtx`] whose segments are the tables of a nested path.
 pub struct Scope<'a> {
     pub path: String,
+    /// the enclosing nested path this level was entered from (`None` — the document)
+    pub up: Option<String>,
     /// the snapshot of the documents
     pub root: &'a ShardSnapshot,
     /// the segments of the documents of all shards, when term statistics are taken over them
@@ -321,6 +323,7 @@ impl<'a> ShardCtx<'a> {
         });
         ctx.scope = Some(Scope {
             path: path.to_string(),
+            up: self.scope_path().map(str::to_string),
             root,
             root_stats,
         });
@@ -521,13 +524,82 @@ fn parse_inner_hits(def: &J, path: &str, query: &Q) -> EsResult<InnerHits> {
             "",
         ));
     }
-    req.query = query.clone();
+    req.query = scored_whole(query);
     req.inner.clear();
     collect_inner(query, &mut req.inner);
     Ok(InnerHits {
         name: o.get("name").and_then(|n| n.as_str()).unwrap_or(path).to_string(),
         req,
     })
+}
+
+/// The `inner_hits` of a clause of the `knn` section, as a nested query without a path: the path (and the name,
+/// when none is given) are those of the field in the mapping of each index.
+pub fn knn_inner(def: &J, knn: &crate::vectors::KnnQ) -> EsResult<Arc<NestedQ>> {
+    let query = Q::Knn(Arc::new(knn.clone()));
+    let inner = parse_inner_hits(def, "", &query)
+        .map_err(|e| EsError::wrapped(e, "[knn] failed to parse field [inner_hits]"))?;
+    Ok(Arc::new(NestedQ {
+        path: String::new(),
+        query,
+        mode: ScoreMode::Max,
+        ignore_unmapped: true,
+        boost: 1.0,
+        inner_hits: Some(inner),
+    }))
+}
+
+/// The path of a nested query and the name of its `inner_hits` (see [`knn_inner`]).
+fn path_and_name<'q>(n: &'q NestedQ, ih: &'q InnerHits, mapping: &'q Mapping) -> (&'q str, &'q str) {
+    let path = match &n.query {
+        Q::Knn(k) if n.path.is_empty() => mapping.get(&k.field).and_then(|f| f.nested.as_deref()).unwrap_or(""),
+        _ => &n.path,
+    };
+    (path, if ih.name.is_empty() { path } else { &ih.name })
+}
+
+/// The query whose matches are the `inner_hits` of `q`: a search for the nearest objects matches only the best
+/// one of each document, its `inner_hits` are all of them, scored.
+fn scored_whole(q: &Q) -> Q {
+    fn has_knn(q: &Q) -> bool {
+        matches!(q, Q::Knn(_)) || q.children().into_iter().any(has_knn)
+    }
+    let all = |l: &[Q]| l.iter().map(scored_whole).collect::<Vec<Q>>();
+    match q {
+        Q::Knn(k) => Q::Knn(Arc::new(crate::vectors::KnnQ {
+            exact: true,
+            ..(**k).clone()
+        })),
+        q if !has_knn(q) => q.clone(),
+        Q::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            msm,
+            boost,
+        } => Q::Bool {
+            must: all(must),
+            filter: all(filter),
+            should: all(should),
+            must_not: all(must_not),
+            msm: msm.clone(),
+            boost: *boost,
+        },
+        Q::Named { name, query } => Q::Named {
+            name: name.clone(),
+            query: Box::new(scored_whole(query)),
+        },
+        Q::Nested(n) => Q::Nested(Arc::new(NestedQ {
+            path: n.path.clone(),
+            query: scored_whole(&n.query),
+            mode: n.mode,
+            ignore_unmapped: n.ignore_unmapped,
+            boost: n.boost,
+            inner_hits: None,
+        })),
+        other => other.clone(),
+    }
 }
 
 /// The nested queries with `inner_hits` of a query, down to (not into) the first nested query on every
@@ -596,40 +668,40 @@ pub fn check_request(req: &crate::search::SearchReq, mapping: &Mapping) -> EsRes
     if let Some(pf) = &req.post_filter {
         paths(pf, mapping, None)?;
     }
-    check_inner(&req.inner)
+    check_inner(&req.inner, mapping)
 }
 
 /// The sorts of the `inner_hits` of a nested query and of those inside it ([`crate::search::check_sorts`]).
 pub fn check_inner_sorts(ctx: &ShardCtx<'_>, n: &NestedQ) -> EsResult<()> {
     let Some(ih) = &n.inner_hits else { return Ok(()) };
     // (a nested object that is not there has no hits to sort)
-    if ctx.mapping.nested.contains_key(&n.path) {
+    if ctx.mapping.nested.contains_key(path_and_name(n, ih, ctx.mapping).0) {
         crate::search::check_sorts(ctx, &ih.req.sort)?;
     }
     ih.req.inner.iter().try_for_each(|n| check_inner_sorts(ctx, n))
 }
 
 /// Checks the `inner_hits` of a request on a shard: names are unique at a level, windows are bounded.
-fn check_inner(list: &[Arc<NestedQ>]) -> EsResult<()> {
+fn check_inner(list: &[Arc<NestedQ>], mapping: &Mapping) -> EsResult<()> {
     let mut seen: Vec<&str> = Vec::new();
     for n in list {
         let Some(ih) = &n.inner_hits else { continue };
-        if seen.contains(&ih.name.as_str()) {
+        let (_, name) = path_and_name(n, ih, mapping);
+        if seen.contains(&name) {
             return Err(EsError::illegal(format!(
-                "[inner_hits] already contains an entry for key [{}]",
-                ih.name
+                "[inner_hits] already contains an entry for key [{name}]"
             )));
         }
-        seen.push(&ih.name);
+        seen.push(name);
         let window = ih.req.from + ih.req.size;
         if window > crate::query::limits::MAX_INNER_RESULT_WINDOW {
             return Err(EsError::illegal(format!(
                 "Inner result window is too large, the inner hit definition's [{}]'s from + size must be less than or equal to: [{}] but was [{window}]. This limit can be set by changing the [index.max_inner_result_window] index level setting.",
-                ih.name,
+                name,
                 crate::query::limits::MAX_INNER_RESULT_WINDOW
             )));
         }
-        check_inner(&ih.req.inner)?;
+        check_inner(&ih.req.inner, mapping)?;
     }
     Ok(())
 }
@@ -886,12 +958,13 @@ pub(crate) fn inner_hits(
     let mut out = Map::new();
     for n in list {
         let Some(ih) = &n.inner_hits else { continue };
-        if !ctx.mapping.nested.contains_key(&n.path) {
+        let (path, name) = path_and_name(n, ih, ctx.mapping);
+        if !ctx.mapping.nested.contains_key(path) {
             continue;
         }
         let empty = json!({"hits": {"total": {"value": 0, "relation": "eq"}, "max_score": null, "hits": []}});
-        let Some(t) = ctx.table(&n.path, st)? else {
-            out.insert(ih.name.clone(), empty);
+        let Some(t) = ctx.table(path, st)? else {
+            out.insert(name.to_string(), empty);
             continue;
         };
         let key = (Arc::as_ptr(n) as usize, Arc::as_ptr(&t.st.seg) as usize);
@@ -901,8 +974,8 @@ pub(crate) fn inner_hits(
             None => {
                 // a constant-score inner query on the clause executor: only the objects of the hits are read
                 let mut r = None;
-                if t.ctx.new_exec && crate::exec::scope_const(&t.ctx, &n.query) {
-                    let c = crate::exec::compile(&t.ctx, &n.query, &t.st, true)?;
+                if t.ctx.new_exec && crate::exec::scope_const(&t.ctx, &ih.req.query) {
+                    let c = crate::exec::compile(&t.ctx, &ih.req.query, &t.st, true)?;
                     if c.const_score().is_some() {
                         #[cfg(test)]
                         crate::exec::topk::cov::bump(&crate::exec::topk::cov::INNER_CLAUSES);
@@ -911,7 +984,7 @@ pub(crate) fn inner_hits(
                 }
                 let r = match r {
                     Some(r) => r,
-                    None => Inner::Res(t.ctx.eval(&n.query, &t.st, true)?),
+                    None => Inner::Res(t.ctx.eval(&ih.req.query, &t.st, true)?),
                 };
                 let r = Arc::new(r);
                 cache.borrow_mut().insert(key, r.clone());
@@ -946,7 +1019,7 @@ pub(crate) fn inner_hits(
                 crate::search::nested_page(&t, shard, &rows, &|_| v, &ih.req, cache)?
             }
         };
-        out.insert(ih.name.clone(), page);
+        out.insert(name.to_string(), page);
     }
     Ok(out)
 }
@@ -1349,6 +1422,12 @@ pub(crate) fn group_fields(
                 let Some(rel) = source.strip_prefix(path).and_then(|r| r.strip_prefix('.')) else {
                     continue;
                 };
+                if let crate::mapping::FType::DenseVector(spec) = &f.ty {
+                    if let Some(v) = crate::vectors::object_value(spec, o, rel, mapping.vectors_in_source) {
+                        m.insert(f.path[path.len() + 1..].to_string(), v);
+                    }
+                    continue;
+                }
                 let mut raw = Vec::new();
                 match &f.null_value {
                     Some(null) => crate::hitfields::source_values_or(o, rel, null, &mut raw),
@@ -1532,16 +1611,20 @@ pub(crate) fn top_hit(
 ) -> EsResult<(String, J, J)> {
     let (id, nested) = identity(ctx, st, row)?;
     let object: J = serde_json::from_slice(raw).unwrap_or(J::Null);
+    let level = HitLevel {
+        path: ctx.scope_path().unwrap_or_default(),
+        ctx,
+    };
+    if ctx.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
+        let whole = level.wrap(object.clone()).to_string();
+        if let Some(v) = crate::vectors::hit_source(ctx.index, whole.as_bytes(), source, None)? {
+            return Ok((id, nested, level.unwrap(Some(v))));
+        }
+    }
     let src = match source {
         crate::search::SourceFilter::All => object,
         crate::search::SourceFilter::None => J::Null,
-        filter => {
-            let level = HitLevel {
-                path: ctx.scope_path().unwrap_or_default(),
-                ctx,
-            };
-            level.unwrap(crate::search::filter_source(&level.wrap(object), filter))
-        }
+        filter => level.unwrap(crate::search::filter_source(&level.wrap(object), filter)),
     };
     Ok((id, nested, src))
 }

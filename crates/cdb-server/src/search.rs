@@ -4635,12 +4635,18 @@ fn fetch_part(
                 parsed = Some(parse(raw)?);
             }
             // an index with vector fields returns `_source` without them, or with them read back
-            let vectors =
-                if source_wanted && nest.is_none() && t.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
-                    crate::vectors::hit_source(t.index, raw, &req.source, req.exclude_vectors)?
-                } else {
-                    None
-                };
+            let vectors = if source_wanted && t.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
+                match nest {
+                    None => crate::vectors::hit_source(t.index, raw, &req.source, req.exclude_vectors)?,
+                    Some(level) => {
+                        let whole = level.wrap(serde_json::from_slice(raw).unwrap_or(J::Null)).to_string();
+                        crate::vectors::hit_source(t.index, whole.as_bytes(), &req.source, req.exclude_vectors)?
+                            .map(|v| level.unwrap(Some(v)))
+                    }
+                }
+            } else {
+                None
+            };
             if let Some(src) = vectors {
                 h.insert("_source".into(), src);
             } else if source_wanted {

@@ -128,6 +128,9 @@ pub fn expand(request: &Map<String, J>) -> EsResult<Option<Map<String, J>>> {
         }
         "knn" => {
             let mut body = object(kind, body)?.clone();
+            if body.contains_key("inner_hits") {
+                return Err(EsError::x_content("[1:1] [knn] unknown field [inner_hits]"));
+            }
             if let Some(m) = body.shift_remove("min_score") {
                 out.insert("min_score".into(), m);
             }

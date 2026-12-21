@@ -115,6 +115,8 @@ mod multiterm;
 mod multival;
 mod mustache;
 mod nested;
+#[cfg(test)]
+mod new_functions_tests;
 mod nori;
 mod objstore;
 mod obs;

@@ -510,11 +510,6 @@ impl Mapping {
         } else {
             self.nested_scope(path)
         };
-        if nested.is_some() && matches!(ty, FType::DenseVector(_)) {
-            return Err(EsError::mapper_parsing(format!(
-                "not supported by this server: field [{path}] of type [dense_vector] inside a [nested] object"
-            )));
-        }
         self.fields.insert(
             path.to_string(),
             FieldDef {
