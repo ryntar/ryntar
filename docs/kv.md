@@ -30,8 +30,7 @@ shows that as `maxmemory`), and the caches of the search take what the keys leav
 search caches follow what the keys hold, and what the caches hold above their share is evicted. With
 `--kv-maxmemory` the split is fixed as before: that much comes off `memory_limit`.
 
-The memory of kv is carved out of the server's `memory_limit`: with `--memory-limit 4gb` and the default,
-search gets 3 GB and kv 1 GB. When kv is full, writes fail with the Redis error
+When kv is full, writes fail with the Redis error
 `OOM command not allowed when used memory > 'maxmemory'.`, or keys are evicted, as the policy says.
 
 Data lives in `<data dir>/kv`: a journal of write commands (`journal.<n>.resp`) and a snapshot
@@ -142,8 +141,15 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 - **Transactions:** `MULTI EXEC DISCARD WATCH UNWATCH`
 - **Pub/Sub:** `SUBSCRIBE UNSUBSCRIBE PSUBSCRIBE PUNSUBSCRIBE PUBLISH PUBSUB`, RESP3 pushes, keyspace
   notifications (`notify-keyspace-events`, expiry and eviction events included).
-- **Connection and server:** `PING ECHO AUTH HELLO SELECT 0 RESET QUIT CLIENT (ID SETNAME GETNAME LIST INFO
-  REPLY UNBLOCK NO-EVICT ...) INFO (several sections, commandstats, errorstats) CONFIG GET/SET/RESETSTAT COMMAND
+- **Bitmaps, HyperLogLog, geo:** `SETBIT GETBIT BITCOUNT BITPOS BITOP BITFIELD BITFIELD_RO`, `PFADD PFCOUNT
+  PFMERGE`, `GEOADD GEOHASH GEOPOS GEODIST GEORADIUS GEORADIUSBYMEMBER (and _RO) GEOSEARCH GEOSEARCHSTORE`
+- **Scripts:** `EVAL EVALSHA SCRIPT FUNCTION FCALL` and their `_RO` forms (Lua)
+- **Databases and copies of values:** `SELECT 0..15 MOVE SWAPDB COPY ... DB`, `DUMP RESTORE`, `SORT SORT_RO`
+- **JSON:** the `JSON.*` commands of RedisJSON, with JSONPath and the legacy paths
+- **Search:** `FT.CREATE SEARCH AGGREGATE INFO DROPINDEX ALTER TAGVALS _LIST` of RediSearch 2.10 (dialect 1, TFIDF
+  scores)
+- **Connection and server:** `PING ECHO AUTH HELLO RESET QUIT CLIENT (ID SETNAME GETNAME LIST INFO
+  REPLY UNBLOCK NO-EVICT KILL PAUSE UNPAUSE TRACKING CACHING ...) INFO (several sections, commandstats, errorstats) CONFIG GET/SET/RESETSTAT COMMAND
   TIME DBSIZE LASTSAVE SAVE BGSAVE BGREWRITEAOF WAIT WAITAOF SLOWLOG MEMORY USAGE OBJECT (ENCODING FREQ
   IDLETIME REFCOUNT)`. `OBJECT ENCODING` names the encoding Redis would use for the value (listpack,
   quicklist, intset, hashtable, skiplist...), following the `*-max-listpack-*` settings, which `CONFIG SET`
@@ -155,21 +161,14 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 (`--host`, so the tests that need to start or debug a server are left out by the suite itself). Passing in
 full: `type/incr string hash set zset list list-2 list-3 stream stream-cgroups`, `keyspace`, `expire`,
 `multi`, `pubsub`, `pubsubshard`, `protocol`, `info`, `info-command`, `auth` — some 1170 tests. Skipped by
-name, with the reasons, in `crates/cdb-kv/tests/redis-suite/skip.txt`: those that use commands from the list
-below (`DUMP`/`RESTORE`, `SORT`, bitmaps, scripts). Units about the server itself (`introspection`,
-`tracking`, `querybuf`, `latency-monitor`, `CLIENT KILL`) are not run: kv does not have these.
+name, with the reasons: `crates/cdb-kv/tests/redis-suite/skip.txt`.
 
 ### Not supported
 
-- Lua and functions (`EVAL`, `FCALL`): libraries built on scripts (BullMQ, some lock libraries) do not run.
-  redis-py's `Redis.lock()` releases its lock with a script: take a lock with `SET key token NX PX ms`
-  instead. Checked with redis-py 8.2.1 and ioredis 6.2.0: cache, sessions, counters, rate limits, locks
-  with `SET NX`, leaderboards, `WATCH`, pipelines, blocking queues, streams, pub/sub and RESP3 work.
-- Databases other than 0 (`SELECT 1`, `MOVE`, `SWAPDB`), `DUMP`/`RESTORE`, `SORT`, `MIGRATE`.
-- `CLIENT KILL`, `CLIENT TRACKING` (client-side caching), `CLIENT PAUSE`, `LATENCY`, `DEBUG`.
-- Bitmaps, HyperLogLog, geo commands, the JSON and search modules of Redis.
-- Replication to or from a Redis (`REPLICAOF`, `PSYNC`), Redis Cluster and Sentinel. Replication between
-  ryntar nodes is described under "In a cluster".
+- `MIGRATE`, `MONITOR`, `DEBUG`, `ACL`, `MODULE`.
+- Replication to or from a Redis (`REPLICAOF`, `PSYNC`). Replication between ryntar nodes is described under
+  "In a cluster".
+- In search: dialects other than 1 and scorers other than TFIDF.
 - `INCRBYFLOAT` and `HINCRBYFLOAT` compute with 64-bit doubles: past 17 significant digits Redis (long double)
   may answer with more digits.
 - A `BYLEX` range over members of different scores: undefined in Redis, and the results differ.

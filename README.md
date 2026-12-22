@@ -61,6 +61,12 @@ A complete program: [crates/cdb-server/examples/own_route.rs](crates/cdb-server/
 paths, authentication and shutdown are in the documentation of the crate (`cargo doc -p cdb-server --lib --open`).
 For development, `cargo build --profile fast -p cdb-server` builds without link-time optimization.
 
+## Redis protocol
+
+`--kv-addr 127.0.0.1:6379` serves keys, hashes, lists, sets, sorted sets, streams, pub/sub, Lua scripts, JSON and search
+commands over the Redis protocol, from the same process and the same memory limit; off by default. What is
+supported and the measurements against Redis: [docs/kv.md](docs/kv.md).
+
 ## MCP
 
 `--mcp` serves the Model Context Protocol at `/_mcp`: a tool that runs a short JavaScript program inside the
