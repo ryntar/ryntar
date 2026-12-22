@@ -978,6 +978,52 @@ fn redis_routed(port: u16, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Three nodes and two shards: one of the shards has a single node. A clean stop of it, as in an upgrade one node at a
+/// time, must not give its shard to a node without the records.
+#[test]
+fn a_kv_shard_waits_for_its_only_node() {
+    let mut c = Cluster::start_kv("kvonly", true, &["--kv-shards", "2"]);
+    wait_writable(&c);
+    let shard_of_one = |c: &Cluster, ask: usize| -> Option<usize> {
+        let (_, s) = c.try_call(ask, "GET", "/_kv/_shards", "")?;
+        let shards = s["shards"].as_array()?;
+        let one = shards
+            .iter()
+            .find(|x| x["nodes"].as_array().is_some_and(|n| n.len() == 1))?;
+        (shards
+            .iter()
+            .map(|x| x["nodes"].as_array().map_or(0, Vec::len))
+            .sum::<usize>()
+            == 3)
+            .then_some(())?;
+        one["primary"].as_str()?[1..].parse().ok()
+    };
+    for round in 0..2 {
+        for i in 0..100 {
+            let r = redis_routed(c.kv[0], &["SET", &format!("r{round}k{i}"), &i.to_string()]);
+            assert_eq!(r.unwrap(), "+OK");
+        }
+        // (the history of the primaries gets into the state)
+        std::thread::sleep(Duration::from_secs(4));
+        let n = shard_of_one(&c, 0).expect("a shard of one node");
+        let ok = Command::new("sh")
+            .args(["-c", &format!("kill -TERM {}", c.nodes[n].id())])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "kill -TERM");
+        c.nodes[n].wait().expect("the node ends");
+        std::thread::sleep(Duration::from_secs(6));
+        c.nodes[n] = c.spawn(n);
+        wait_writable(&c);
+        for r in 0..=round {
+            for i in 0..100 {
+                let got = redis_routed(c.kv[(n + 1) % 3], &["GET", &format!("r{r}k{i}")]);
+                assert_eq!(got.unwrap(), i.to_string(), "r{r}k{i} after the stop of n{n}");
+            }
+        }
+    }
+}
+
 #[test]
 fn kv_shards_split_the_slots_and_route_clients() {
     let c = Cluster::start_kv("kvshards", true, &["--kv-shards", "2"]);

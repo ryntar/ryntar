@@ -538,6 +538,8 @@ struct Records {
     off: u64,
     /// The history before its last promotion; None: a version that does not tell.
     before: Option<String>,
+    /// It follows another node (one chosen as the primary has a new history once it does so no more).
+    replica: bool,
 }
 
 /// None when the module at `addr` does not answer.
@@ -564,11 +566,14 @@ fn records_of(addr: &str, auth: Option<&(String, String)>) -> Option<Records> {
             return None;
         }
     }
-    let (mut id, mut before) = (String::new(), None);
+    let (mut id, mut before, mut replica) = (String::new(), None, false);
     for _ in 0..64 {
         line.clear();
         if r.read_line(&mut line).ok()? == 0 {
             return None;
+        }
+        if line.trim() == "role:slave" {
+            replica = true;
         }
         if let Some(v) = line.trim().strip_prefix("master_replid:") {
             id = v.to_string();
@@ -581,6 +586,7 @@ fn records_of(addr: &str, auth: Option<&(String, String)>) -> Option<Records> {
                 id,
                 off: v.parse().ok()?,
                 before,
+                replica,
             });
         }
     }
@@ -1023,6 +1029,9 @@ const LEASE: Duration = Duration::from_secs(5);
 /// How long the leader waits before it gives the shard of an unreachable primary to another node: the lease, and the
 /// time a leader that was cut off with that primary may go on renewing it (it steps down after 3 s).
 const TAKE_OVER: Duration = Duration::from_secs(9);
+/// How long the leader waits for the last node with the records of a shard to come back (a restart, an upgrade, a pod
+/// that moves with its disk) before the shard goes on without them on a node that has none.
+const COME_BACK: Duration = Duration::from_secs(600);
 
 /// Whether kv node `id` may take writes: asked of the leader, which has to see the node alive and the primary of a
 /// shard.
@@ -1115,12 +1124,15 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
     // (when the primary of a shard was first found gone, and when its history was last looked up)
     let mut gone_since: std::collections::HashMap<usize, std::time::Instant> = Default::default();
     let mut known: std::collections::HashMap<usize, std::time::Instant> = Default::default();
+    // (since when no live node has the records of a shard)
+    let mut away_since: std::collections::HashMap<usize, std::time::Instant> = Default::default();
     let mut moving: Option<JoinHandle<()>> = None;
     while !node.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(500));
         if !node.raft.as_ref().is_some_and(|r| r.is_leader()) {
             unsure_since.clear();
             gone_since.clear();
+            away_since.clear();
             continue;
         }
         let entry = SHARDS.lock().unwrap_or_else(|p| p.into_inner());
@@ -1131,7 +1143,18 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
         let (count, mut members) = layout(&s);
         if count > 1 {
             let before = members.clone();
-            members.retain(|n, i| s.nodes.contains_key(n) && *i < count);
+            // (a primary that left keeps its shard until another node with its records takes over, or it is given up:
+            // a node that stops for a restart leaves the state at once)
+            let alive = |n: &String| s.nodes.get(n).is_some_and(|x| x.alive && !x.kv.is_empty());
+            members.retain(|n, i| {
+                let away = !alive(n) && primary_of(&s, &primary_key(count, *i)).as_ref() == Some(n);
+                *i < count
+                    && if away {
+                        away_since.get(i).is_none_or(|t| t.elapsed() < COME_BACK)
+                    } else {
+                        s.nodes.contains_key(n)
+                    }
+            });
             for (name, n) in &s.nodes {
                 if n.alive && n.data && !n.kv.is_empty() && !members.contains_key(name) {
                     let mut sizes = vec![0usize; count];
@@ -1148,10 +1171,14 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
             for i in members.values() {
                 sizes[*i] += 1;
             }
+            // (only from a shard whose primary is there: else the replica may be the last one with the records)
+            let led = |i: usize| {
+                primary_of(&s, &primary_key(count, i)).is_some_and(|p| alive(&p) && members.get(&p) == Some(&i))
+            };
             if let (Some(empty), Some(big)) = (
                 (0..count).find(|&i| sizes[i] == 0),
                 (0..count)
-                    .filter(|&i| sizes[i] >= 2)
+                    .filter(|&i| sizes[i] >= 2 && led(i))
                     .max_by_key(|&i| (sizes[i], std::cmp::Reverse(i))),
             ) {
                 let p = primary_of(&s, &primary_key(count, big));
@@ -1193,12 +1220,13 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
             if ok {
                 unsure_since.remove(&shard);
                 gone_since.remove(&shard);
+                away_since.remove(&shard);
                 // (the history of its records is kept: only nodes that have it can follow the primary)
-                if known.get(&shard).is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                if history.is_empty() || known.get(&shard).is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                     known.insert(shard, std::time::Instant::now());
                     let p = primary.as_deref().unwrap_or("");
                     let now = s.nodes.get(p).and_then(|n| records_of(&n.kv, auth.as_ref()));
-                    if let Some(r) = now.filter(|r| r.id != history && !r.id.is_empty()) {
+                    if let Some(r) = now.filter(|r| r.id != history && !r.id.is_empty() && !r.replica) {
                         // (a primary without a journal that restarted has none of the records: a replica that has
                         // them takes its place)
                         lost = !history.is_empty()
@@ -1246,7 +1274,23 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 .into_iter()
                 .filter_map(|(name, o)| o.map(|r| (!history.is_empty() && r.id == history, r.off, name)))
                 .max_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(b.2.cmp(&a.2)));
+            // (the former primary may come back with the records: a node without them would drop them all. One that
+            // is in another shard by now has them no more)
+            let may_return = primary.as_ref().is_some_and(|p| {
+                members.get(p) == Some(&shard) || count == 1 && !s.nodes.get(p).is_some_and(|n| n.alive)
+            });
+            if !best.as_ref().is_some_and(|b| b.0) && !history.is_empty() && (may_return || lost) {
+                let first = !away_since.contains_key(&shard);
+                let t = *away_since.entry(shard).or_insert_with(std::time::Instant::now);
+                if first {
+                    cdb_common::log!(Module::Core, Level::Warn, "kv: the only node with the records of a shard is away; the shard waits for it"; shard = shard as u64, node = primary.as_deref().unwrap_or(""), seconds = COME_BACK.as_secs());
+                }
+                if t.elapsed() < COME_BACK {
+                    continue;
+                }
+            }
             if let Some((same, off, name)) = best {
+                away_since.remove(&shard);
                 if !same && !history.is_empty() {
                     cdb_common::log!(Module::Core, Level::Warn, "kv: no node has the records of the former primary"; shard = shard as u64);
                 }

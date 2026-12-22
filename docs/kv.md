@@ -83,6 +83,11 @@ shard with the fewest nodes, and chooses a primary per shard, as above. Each sha
 with `always` an acknowledged write is on its primary and one replica of its shard, so give each shard two
 nodes or more.
 
+A shard with a single node (three nodes and two shards, for instance) has no replica to take over. While that node is
+away, for a restart or an upgrade, its slots answer `CLUSTERDOWN`, and the cluster waits 10 minutes for it to come
+back with its keys. After that the shard goes on, empty, on another node. Give each shard two nodes to upgrade without
+such a pause.
+
 Redis Cluster clients (`redis-cli -c`, redis-py `RedisCluster`, Jedis `JedisCluster`, Lettuce
 `RedisClusterClient`, go-redis `ClusterClient`) work as with Redis: `CLUSTER SLOTS`, `SHARDS`, `NODES`,
 `INFO`, `MYID`, `KEYSLOT`, `COUNTKEYSINSLOT` and `GETKEYSINSLOT`; a key of another shard is answered with
