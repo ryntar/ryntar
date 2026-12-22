@@ -12,6 +12,8 @@ const MAX: usize = 256;
 pub struct Ranked {
     /// None of them is empty.
     chunks: Vec<Vec<Item>>,
+    /// The score of the last member of each chunk, side by side: a search reads these, and a chunk only for a tie.
+    ends: Vec<Score>,
     len: usize,
 }
 
@@ -30,8 +32,19 @@ impl Ranked {
 
     /// The chunk where (s, m) is or belongs.
     fn chunk(&self, s: Score, m: &[u8]) -> usize {
-        self.chunks
-            .partition_point(|c| c.last().is_some_and(|x| cmp(x, s, m) == Ordering::Less))
+        let mut c = self.ends.partition_point(|e| *e < s);
+        if self.ends.get(c) == Some(&s) {
+            let ties = self.ends[c..].partition_point(|e| *e == s);
+            c += self.chunks[c..c + ties].partition_point(|v| v.last().is_some_and(|x| cmp(x, s, m) == Ordering::Less));
+        }
+        c
+    }
+
+    /// After a change of chunk `c`, which is not empty.
+    fn set_end(&mut self, c: usize) {
+        if let Some(x) = self.chunks[c].last() {
+            self.ends[c] = x.0;
+        }
     }
 
     pub fn insert(&mut self, s: Score, m: Bytes) {
@@ -40,9 +53,11 @@ impl Ranked {
             // (after every member: into the last chunk, or a new one, which keeps chunks filled in order full)
             if self.chunks.last().is_none_or(|x| x.len() >= MAX) {
                 self.chunks.push(Vec::new());
+                self.ends.push(s);
             }
             c = self.chunks.len() - 1;
             self.chunks[c].push((s, m));
+            self.ends[c] = s;
             self.len += 1;
             return;
         }
@@ -52,12 +67,15 @@ impl Ranked {
         if self.chunks[c].len() >= MAX {
             let right = self.chunks[c].split_off(MAX / 2);
             self.chunks.insert(c + 1, right);
+            self.ends.insert(c + 1, self.ends[c]);
+            self.set_end(c);
             if i > MAX / 2 {
                 c += 1;
                 i -= MAX / 2;
             }
         }
         self.chunks[c].insert(i, (s, m));
+        self.set_end(c);
         self.len += 1;
     }
 
@@ -71,7 +89,11 @@ impl Ranked {
         let n = self.chunks[c].len();
         if n == 0 {
             self.chunks.remove(c);
-        } else if n < MAX / 4 {
+            self.ends.remove(c);
+            return true;
+        }
+        self.set_end(c);
+        if n < MAX / 4 {
             // (with a neighbour that has room for it)
             let fits = |o: usize| self.chunks.get(o).is_some_and(|x| x.len() + n <= MAX / 2);
             let left = match c {
@@ -81,7 +103,9 @@ impl Ranked {
             };
             if let Some(l) = left {
                 let mut r = self.chunks.remove(l + 1);
+                self.ends.remove(l + 1);
                 self.chunks[l].append(&mut r);
+                self.set_end(l);
             }
         }
         true
@@ -172,6 +196,11 @@ mod tests {
                 }
             }
             assert_eq!(r.len(), b.len());
+            assert!(r
+                .chunks
+                .iter()
+                .map(|c| c.last().map(|x| x.0))
+                .eq(r.ends.iter().map(|e| Some(*e))));
             if step % 997 == 0 {
                 let v: Vec<&Item> = b.iter().collect();
                 assert_eq!(r.iter().collect::<Vec<_>>(), v);

@@ -251,11 +251,8 @@ impl Value {
                 h.m.get_index(i).map_or(0, |(k, v)| k.len() + v.len() + 64)
             }),
             Value::Set(s) => sample(s.m.len(), |i| s.m.get_index(i).map_or(0, |k| k.len() + 40)),
-            // (in the order of their hashes: the first are as good as any)
-            Value::ZSet(z) => {
-                let some: usize = z.by_member.keys().take(MANY).map(|k| 2 * k.len() + 96).sum();
-                some * z.len() / z.len().clamp(1, MANY)
-            }
+            // (counted: each member is somewhere else in memory, and looking at a few after every write is slow)
+            Value::ZSet(z) => 2 * z.bytes + 96 * z.len(),
             Value::Stream(st) => st.mem(),
             Value::Json(j) => j.mem_estimate(),
         }
@@ -383,8 +380,10 @@ impl Ord for Score {
 /// A sorted set: members by (score, member), and the score of each member.
 #[derive(Clone, Debug, Default)]
 pub struct ZSet {
-    pub by_member: HashMap<Bytes, f64>,
+    by_member: HashMap<Bytes, f64>,
     pub by_score: crate::ranked::Ranked,
+    /// The lengths of the members, added up.
+    bytes: usize,
     /// Redis would keep it as a skiplist (it has been past the listpack limits); for OBJECT ENCODING only.
     pub big: bool,
 }
@@ -417,6 +416,7 @@ impl ZSet {
                 false
             }
             None => {
+                self.bytes += m.len();
                 self.by_score.insert(Score(s), m);
                 true
             }
@@ -425,6 +425,7 @@ impl ZSet {
     pub fn remove(&mut self, m: &[u8]) -> bool {
         match self.by_member.remove(m) {
             Some(s) => {
+                self.bytes -= m.len();
                 self.by_score.remove(Score(s), m);
                 true
             }
@@ -438,5 +439,23 @@ impl ZSet {
     }
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&Bytes, f64)> {
         self.by_score.iter().map(|(s, m)| (m, s.0))
+    }
+}
+
+#[cfg(test)]
+mod zset_tests {
+    use super::*;
+
+    #[test]
+    fn memory_follows_the_members() {
+        let mut z = ZSet::default();
+        for i in 0..1000 {
+            z.insert(format!("m{}", i % 700).into_bytes(), i as f64);
+        }
+        for i in 0..300 {
+            z.remove(format!("m{}", i * 3).as_bytes());
+        }
+        let want: usize = z.iter().map(|(m, _)| 2 * m.len() + 96).sum();
+        assert_eq!(Value::ZSet(z).mem(), 48 + want);
     }
 }
