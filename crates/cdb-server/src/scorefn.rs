@@ -578,6 +578,24 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
     })
 }
 
+impl Modifier {
+    #[inline]
+    fn of(self, v: f64) -> f64 {
+        match self {
+            Modifier::None => v,
+            Modifier::Log => v.log10(),
+            Modifier::Log1p => (v + 1.0).log10(),
+            Modifier::Log2p => (v + 2.0).log10(),
+            Modifier::Ln => v.ln(),
+            Modifier::Ln1p => v.ln_1p(),
+            Modifier::Ln2p => (v + 2.0).ln(),
+            Modifier::Square => v * v,
+            Modifier::Sqrt => v.sqrt(),
+            Modifier::Reciprocal => 1.0 / v,
+        }
+    }
+}
+
 impl Bound<'_> {
     /// The value of the function for a row (before its weight).
     /// `quick`: the value of a script computed ahead for the row (see [`crate::script::Fast::eval_many`]).
@@ -596,18 +614,7 @@ impl Bound<'_> {
                     (None, Some(m)) => *m,
                     (None, None) => return Err(EsError::illegal(format!("Missing value for field [{field}]"))),
                 } * factor;
-                match modifier {
-                    Modifier::None => v,
-                    Modifier::Log => v.log10(),
-                    Modifier::Log1p => (v + 1.0).log10(),
-                    Modifier::Log2p => (v + 2.0).log10(),
-                    Modifier::Ln => v.ln(),
-                    Modifier::Ln1p => v.ln_1p(),
-                    Modifier::Ln2p => (v + 2.0).ln(),
-                    Modifier::Square => v * v,
-                    Modifier::Sqrt => v.sqrt(),
-                    Modifier::Reciprocal => 1.0 / v,
-                }
+                modifier.of(v)
             }
             Bound::Script(binding, fast, s) => match quick
                 .or_else(|| fast.as_ref().and_then(|f| f.eval(row, query_score as f64)))
@@ -714,7 +721,7 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
             scores: need.then_some(scores),
         });
     }
-    if let Some(scores) = script_only(fs, &bound, &base.docs, base.scores.as_deref(), rows) {
+    if let Some(scores) = arithmetic_only(fs, &bound, &base.docs, base.scores.as_deref(), rows) {
         return Ok(Res {
             docs: base.docs,
             scores: need.then_some(scores),
@@ -792,9 +799,10 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
     })
 }
 
-/// The scores of `function_score` over all rows of a segment with one script that compiles to arithmetic and no filter:
-/// the same arithmetic as the general loop, in parallel parts. `None` where a row needs the interpreter, too.
-fn script_only(
+/// The scores of `function_score` over all rows of a segment with one function and no filter, a
+/// `field_value_factor` or a script that compiles to arithmetic: as the general loop has them, in parallel parts. `None`
+/// also where a row needs the interpreter or an error.
+fn arithmetic_only(
     fs: &FunctionScore,
     bound: &[(Option<RoaringBitmap>, Option<f32>, Bound<'_>)],
     docs: &RoaringBitmap,
@@ -803,9 +811,12 @@ fn script_only(
 ) -> Option<Vec<f32>> {
     use rayon::prelude::*;
     const PART: usize = 1 << 12;
-    let [(None, weight, Bound::Script(_, Some(f), _))] = bound else {
+    let [(None, weight, one)] = bound else {
         return None;
     };
+    if !matches!(one, Bound::Script(_, Some(_), _) | Bound::Field { .. }) {
+        return None;
+    }
     if fs.min_score.is_some() || docs.len() != rows as u64 || rows < 4 * PART {
         return None;
     }
@@ -814,10 +825,23 @@ fn script_only(
     let part = |(p, out): (usize, &mut [f32])| -> Option<()> {
         for (i, out) in out.chunks_mut(512).enumerate() {
             let from = p * PART + i * 512;
-            let chunk: Vec<u32> = (from as u32..(from + out.len()) as u32).collect();
             let of = |row: usize| base.map_or(1.0, |s| s[row]);
             let qs: Vec<f64> = (from..from + out.len()).map(|r| of(r) as f64).collect();
-            let vals = f.eval_many(&chunk, &qs);
+            let vals: Vec<Option<f64>> = match one {
+                Bound::Script(_, Some(f), _) => {
+                    f.eval_many(&(from as u32..(from + out.len()) as u32).collect::<Vec<u32>>(), &qs)
+                }
+                Bound::Field {
+                    dv,
+                    factor,
+                    modifier,
+                    missing,
+                    ..
+                } => (from..from + out.len())
+                    .map(|r| dv.f64(r).or(*missing).map(|v| modifier.of(v * factor)))
+                    .collect(),
+                _ => return None,
+            };
             for ((s, v), qs) in out.iter_mut().zip(vals).zip(qs) {
                 // one function: score_mode combines nothing (`avg` divides by its own weight)
                 let factor = match fs.score_mode {

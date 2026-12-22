@@ -662,6 +662,27 @@ fn scripts_over_whole_segments_score_as_row_by_row() {
             assert_eq!(x["hits"], y["hits"], "{lang} {mode}");
         }
     }
+    for modifier in ["none", "log2p", "sqrt", "reciprocal"] {
+        let q = |filter: Option<J>| {
+            let mut f =
+                json!({"field_value_factor": {"field": "m", "factor": 1.2, "modifier": modifier, "missing": 3}});
+            if let Some(q) = filter {
+                f["filter"] = q;
+            }
+            json!({"size": 200, "query": {"function_score": {"query": {"match_all": {}}, "functions": [f],
+                "max_boost": 12}}})
+        };
+        let x = call("POST", "/s/_search", &q(None).to_string());
+        let y = call("POST", "/s/_search", &q(Some(json!({"match_all": {}}))).to_string());
+        assert_eq!((x.0, y.0), (200, 200), "{}", x.1);
+        assert_eq!(x.1["hits"], y.1["hits"], "{modifier}");
+    }
+    let q = json!({"query": {"function_score": {"query": {"match_all": {}}, "field_value_factor": {"field": "m"}}}});
+    let (status, r) = call("POST", "/s/_search", &q.to_string());
+    assert!(
+        status == 400 && r.to_string().contains("Missing value for field [m]"),
+        "{r}"
+    );
     // a document without the value: the error of the script, as before
     let q = json!({"query": {"function_score": {"query": {"match_all": {}},
         "script_score": {"script": "doc['m'].value"}}}});
