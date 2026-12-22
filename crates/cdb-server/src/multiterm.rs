@@ -18,6 +18,8 @@ pub const MAX_REGEX_LENGTH: usize = 1000;
 const REGEX_SIZE_LIMIT: usize = 8 << 20;
 
 #[derive(Clone, Debug)]
+// (a pattern has a few of them; the searcher is large on x86-64 only)
+#[allow(clippy::large_enum_variant)]
 enum Tok {
     /// literal bytes, and a searcher for them (where a `*` before them may resume)
     Lit(Vec<u8>, memchr::memmem::Finder<'static>),
