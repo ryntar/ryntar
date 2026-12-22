@@ -1290,7 +1290,7 @@ impl Node {
         {
             let mut cat = self.server.cat_mut();
             cat.indices
-                .retain(|n, i| s.indices.get(n).is_some_and(|m| m.uuid == i.uuid));
+                .retain(|n, i| s.indices.get(n).is_some_and(|m| m.uuid == i.uuid) || crate::percolate::is_live(n));
             for (name, im) in &s.indices {
                 match cat.indices.get(name) {
                     Some(i) => {

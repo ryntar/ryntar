@@ -72,6 +72,8 @@ impl J {
         if depth > 16 {
             return 64;
         }
+        // (every value takes its place in the array or the object, whatever it is)
+        const PLACE: usize = std::mem::size_of::<J>();
         // (FEW of n, evenly spread, scaled to n)
         let spread = |n: usize, at: &dyn Fn(usize) -> usize| -> usize {
             if n <= 2 * FEW {
@@ -82,13 +84,15 @@ impl J {
             s * n / FEW
         };
         match self {
-            J::Arr(a) => 24 + spread(a.len(), &|i| a[i].est(depth + 1)),
+            J::Arr(a) => 24 + spread(a.len(), &|i| PLACE + a[i].est(depth + 1)),
             J::Obj(o) => {
                 48 + spread(o.len(), &|i| {
-                    o.get_index(i).map_or(0, |(k, v)| 24 + k.len() + v.est(depth + 1))
+                    o.get_index(i)
+                        .map_or(0, |(k, v)| PLACE + 40 + k.len() + v.est(depth + 1))
                 })
             }
-            x => x.mem(),
+            J::Str(s) => s.len(),
+            _ => 0,
         }
     }
 
@@ -150,6 +154,29 @@ pub struct Fmt {
 }
 
 impl Fmt {
+    /// The bytes this formatting adds to `v`.
+    pub fn adds(&self, v: &J, depth: usize) -> usize {
+        if self.newline.is_empty() && self.indent.is_empty() && self.space.is_empty() {
+            return 0;
+        }
+        let line = |d: usize| self.newline.len() + d * self.indent.len();
+        let all = |n: usize, kids: usize| {
+            if n == 0 {
+                0
+            } else {
+                n * line(depth + 1) + line(depth) + kids
+            }
+        };
+        match v {
+            J::Arr(a) => all(a.len(), a.iter().map(|x| self.adds(x, depth + 1)).sum()),
+            J::Obj(o) => all(
+                o.len(),
+                o.values().map(|x| self.space.len() + self.adds(x, depth + 1)).sum(),
+            ),
+            _ => 0,
+        }
+    }
+
     fn line(&self, o: &mut String, depth: usize) {
         o.push_str(&self.newline);
         for _ in 0..depth {
@@ -568,12 +595,16 @@ impl Path {
         self.segs.is_empty()
     }
 
-    /// The paths of the values it selects, in document order.
+    /// The paths of the values it selects, in document order. None of them when that takes more work or memory than a
+    /// command may use: see [`too_many`].
     pub fn find(&self, root: &J) -> Vec<Vec<Step>> {
         let mut out = Vec::new();
-        walk(root, root, &self.segs, &mut Vec::new(), &mut out);
-        if self.legacy {
-            out.truncate(1);
+        LEFT.set(WORK);
+        let max = if self.legacy { 1 } else { usize::MAX };
+        walk(root, root, &self.segs, &mut Vec::new(), &mut out, max);
+        if LEFT.get() == 0 {
+            TOO_MANY.set(true);
+            return Vec::new();
         }
         out
     }
@@ -619,61 +650,72 @@ pub fn at_mut<'a>(root: &'a mut J, p: &[Step]) -> Option<&'a mut J> {
     Some(v)
 }
 
-fn walk(root: &J, v: &J, segs: &[Seg], cur: &mut Vec<Step>, out: &mut Vec<Vec<Step>>) {
+/// The work one path may take: values looked at, and four for each step of the paths it gives.
+const WORK: usize = 1 << 26;
+
+thread_local! {
+    static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(WORK) };
+    static TOO_MANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a path of this thread selected too much since the last call (`$..*..*..*`).
+pub fn too_many() -> bool {
+    TOO_MANY.replace(false)
+}
+
+/// The work goes on: false once there was too much of it.
+fn work(n: usize) -> bool {
+    let l = LEFT.get().saturating_sub(n);
+    LEFT.set(l);
+    l > 0
+}
+
+/// Stops at `max` paths.
+fn walk(root: &J, v: &J, segs: &[Seg], cur: &mut Vec<Step>, out: &mut Vec<Vec<Step>>, max: usize) {
     let Some((seg, rest)) = segs.split_first() else {
-        out.push(cur.clone());
+        if work(4 * (cur.len() + 1)) {
+            out.push(cur.clone());
+        }
         return;
     };
     match seg {
-        Seg::Child(sel) => {
-            for st in select(root, v, sel) {
-                let child = match at(v, std::slice::from_ref(&st)) {
-                    Some(c) => c,
-                    None => continue,
-                };
-                cur.push(st);
-                walk(root, child, rest, cur, out);
-                cur.pop();
+        Seg::Child(sel) => children(root, v, sel, rest, cur, out, max),
+        // (the value itself and every value under it, in pre-order)
+        Seg::Desc(sel) => {
+            children(root, v, sel, rest, cur, out, max);
+            let mut under = |st: Step, c: &J| {
+                if out.len() < max && LEFT.get() > 0 && matches!(c, J::Arr(_) | J::Obj(_)) {
+                    cur.push(st);
+                    walk(root, c, segs, cur, out, max);
+                    cur.pop();
+                }
+            };
+            match v {
+                J::Arr(a) => a.iter().enumerate().for_each(|(i, c)| under(Step::Idx(i), c)),
+                J::Obj(m) => m.iter().for_each(|(k, c)| under(Step::Key(k.clone()), c)),
+                _ => {}
             }
         }
-        Seg::Desc(sel) => {
-            // (the value itself and every value under it, in pre-order)
-            let mut stack: Vec<(Vec<Step>, &J)> = vec![(Vec::new(), v)];
-            let mut order: Vec<(Vec<Step>, &J)> = Vec::new();
-            while let Some((p, x)) = stack.pop() {
-                order.push((p.clone(), x));
-                let mut kids: Vec<(Vec<Step>, &J)> = Vec::new();
-                match x {
-                    J::Arr(a) => {
-                        for (i, c) in a.iter().enumerate() {
-                            let mut q = p.clone();
-                            q.push(Step::Idx(i));
-                            kids.push((q, c));
-                        }
-                    }
-                    J::Obj(m) => {
-                        for (k, c) in m {
-                            let mut q = p.clone();
-                            q.push(Step::Key(k.clone()));
-                            kids.push((q, c));
-                        }
-                    }
-                    _ => {}
-                }
-                stack.extend(kids.into_iter().rev());
-            }
-            for (p, x) in order {
-                for st in select(root, x, sel) {
-                    let Some(child) = at(x, std::slice::from_ref(&st)) else {
-                        continue;
-                    };
-                    let n = cur.len();
-                    cur.extend(p.iter().cloned());
-                    cur.push(st);
-                    walk(root, child, rest, cur, out);
-                    cur.truncate(n);
-                }
-            }
+    }
+}
+
+fn children(root: &J, v: &J, sel: &Sel, rest: &[Seg], cur: &mut Vec<Step>, out: &mut Vec<Vec<Step>>, max: usize) {
+    if !work(1) {
+        return;
+    }
+    let sts = select(root, v, sel);
+    if !work(sts.len()) {
+        return;
+    }
+    for st in sts {
+        let Some(child) = at(v, std::slice::from_ref(&st)) else {
+            continue;
+        };
+        cur.push(st);
+        walk(root, child, rest, cur, out, max);
+        cur.pop();
+        if out.len() >= max || LEFT.get() == 0 {
+            return;
         }
     }
 }
@@ -718,7 +760,7 @@ fn operand<'a>(root: &'a J, cur: &'a J, o: &'a Operand) -> Option<std::borrow::C
         Operand::Rel(segs) | Operand::Abs(segs) => {
             let base = if matches!(o, Operand::Rel(_)) { cur } else { root };
             let mut out = Vec::new();
-            walk(root, base, segs, &mut Vec::new(), &mut out);
+            walk(root, base, segs, &mut Vec::new(), &mut out, 1);
             let p = out.into_iter().next()?;
             at(base, &p).map(std::borrow::Cow::Borrowed)
         }

@@ -311,6 +311,16 @@ pub fn mset(c: &mut Ctx, a: &[Bytes]) -> Reply {
     Reply::Ok
 }
 
+/// The values `p` selects in `root`, as an array; None when they (one can be in another) take more than `room`.
+fn all(root: &J, p: &Path, room: &mut usize) -> Option<J> {
+    let mut out = Vec::new();
+    for v in p.find(root).iter().filter_map(|q| at(root, q)) {
+        *room = room.checked_sub(v.mem())?;
+        out.push(v.clone());
+    }
+    Some(J::Arr(out))
+}
+
 pub fn get(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut f = Fmt::default();
     let mut i = 2;
@@ -343,18 +353,24 @@ pub fn get(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let out = |v: &J| {
+        if f.adds(v, 0) > super::MAX_REPLY {
+            return super::too_large();
+        }
         let mut s = String::new();
         v.write(&mut s, &f, 0);
         Reply::Bulk(s.into_bytes())
     };
-    let all = |p: &Path| J::Arr(p.find(root).iter().filter_map(|q| at(root, q).cloned()).collect());
+    let mut room = super::MAX_REPLY;
     if paths.is_empty() {
         return out(root);
     }
     if paths.len() == 1 {
         let p = &paths[0].1;
         if !p.legacy {
-            return out(&all(p));
+            return match all(root, p, &mut room) {
+                Some(v) => out(&v),
+                None => super::too_large(),
+            };
         }
         return match p.find(root).first().and_then(|q| at(root, q)) {
             Some(v) => out(v),
@@ -370,7 +386,10 @@ pub fn get(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 None => return missing(p),
             }
         } else {
-            all(p)
+            match all(root, p, &mut room) {
+                Some(v) => v,
+                None => return super::too_large(),
+            }
         };
         m.insert(String::from_utf8_lossy(t).to_string(), v);
     }
@@ -384,16 +403,14 @@ pub fn mget(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let mut out = Vec::new();
+    let mut room = super::MAX_REPLY;
     for k in &a[1..a.len() - 1] {
         let r = match c.get(k) {
-            Some(Value::Json(root)) => {
-                let found = p.find(root);
-                if p.legacy {
-                    found.first().and_then(|q| at(root, q)).map(text).unwrap_or(Reply::Nil)
-                } else {
-                    text(&J::Arr(found.iter().filter_map(|q| at(root, q).cloned()).collect()))
-                }
-            }
+            Some(Value::Json(root)) => match all(root, &p, &mut room) {
+                Some(J::Arr(v)) if p.legacy => v.first().map(text).unwrap_or(Reply::Nil),
+                Some(v) => text(&v),
+                None => return super::too_large(),
+            },
             _ => Reply::Nil,
         };
         out.push(r);
@@ -429,8 +446,22 @@ pub fn del(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::Int(0);
     };
     let mut n = 0;
-    // (last first: removing an element does not move the ones still to remove)
-    for q in found.iter().rev() {
+    // (the last elements of an array first: removing one does not move those still to remove; and nothing under a
+    // value that goes itself, as RedisJSON does)
+    let mut found = found;
+    found.sort_by(|x, y| {
+        let steps = x.iter().zip(y).map(|s| match s {
+            (Step::Key(a), Step::Key(b)) => a.cmp(b),
+            (Step::Idx(a), Step::Idx(b)) => b.cmp(a),
+            (Step::Idx(_), Step::Key(_)) => std::cmp::Ordering::Less,
+            (Step::Key(_), Step::Idx(_)) => std::cmp::Ordering::Greater,
+        });
+        steps
+            .fold(std::cmp::Ordering::Equal, |o, s| o.then(s))
+            .then(x.len().cmp(&y.len()))
+    });
+    found.dedup_by(|x, kept| x.starts_with(kept));
+    for q in &found {
         let Some((last, parent)) = q.split_last() else { continue };
         match (at_mut(root, parent), last) {
             (Some(J::Obj(m)), Step::Key(k)) => {

@@ -254,9 +254,15 @@ pub fn hrandfield(c: &mut Ctx, a: &[Bytes]) -> Reply {
         all.truncate(count as usize);
         all
     } else {
-        (0..count.unsigned_abs().min(1 << 24) as usize)
-            .map(|_| crate::rand_below(n))
-            .collect()
+        let one = || {
+            let i = crate::rand_below(n);
+            let (k, v) = h.m.get_index(i)?;
+            Some((i, k.len() + if withvalues { v.len() + 32 } else { 0 }))
+        };
+        match super::picks(count.unsigned_abs(), one) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
     };
     if count >= 0 {
         idx.sort_unstable();

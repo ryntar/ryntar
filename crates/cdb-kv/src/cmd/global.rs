@@ -184,7 +184,7 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 index: ix,
                 key: k,
                 ver: c.kv.db.next_ver(),
-                fields: None,
+                gone: true,
             });
         }
     }

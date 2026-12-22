@@ -99,6 +99,18 @@ impl Spec {
             v.push(i as usize);
             i += self.step.max(1);
         }
+        // (the key a command may be told to store its result under)
+        let stores = match self.name {
+            "sort" => 2,
+            "georadius" => 6,
+            "georadiusbymember" => 5,
+            _ => return v,
+        };
+        for i in stores..argv.len().saturating_sub(1) {
+            if eq(&argv[i], "store") || self.name != "sort" && eq(&argv[i], "storedist") {
+                v.push(i + 1);
+            }
+        }
         v
     }
 }
@@ -116,6 +128,27 @@ macro_rules! spec {
             f: $h,
         }
     };
+}
+
+/// The largest reply of a command that repeats what it reads as often as it is asked to.
+pub(crate) const MAX_REPLY: usize = 512 << 20;
+
+pub(crate) fn too_large() -> Reply {
+    Reply::err("ERR the reply would be larger than 512MB")
+}
+
+/// `n` picks of `f`, each with its size.
+pub(crate) fn picks<T>(n: u64, mut f: impl FnMut() -> Option<(T, usize)>) -> Result<Vec<T>, Reply> {
+    let (mut v, mut size) = (Vec::new(), 0);
+    for _ in 0..n {
+        let Some((x, len)) = f() else { break };
+        size += len + 32;
+        if size > MAX_REPLY {
+            return Err(too_large());
+        }
+        v.push(x);
+    }
+    Ok(v)
 }
 
 const W: u32 = WRITE;

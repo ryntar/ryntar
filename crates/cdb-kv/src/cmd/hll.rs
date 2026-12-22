@@ -263,6 +263,9 @@ fn sparse_set(s: &mut Bytes, index: usize, count: u8) -> i32 {
             }
         }
         let oldlen = if xzero { 2 } else { 1 };
+        if p + oldlen > s.len() {
+            return -1;
+        }
         if seq.len() > oldlen && s.len() + seq.len() - oldlen > max_bytes {
             return promote(s, index, count);
         }

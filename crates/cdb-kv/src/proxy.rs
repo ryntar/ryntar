@@ -11,40 +11,54 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+/// Finds the end of a RESP value in a buffer that grows: what was looked at once is not looked at again.
+#[derive(Default)]
+struct Scan {
+    /// Where the next value of those `left` begins.
+    at: usize,
+    left: u64,
+    begun: bool,
+}
+
+impl Scan {
+    /// The length of the first whole value of `b`; None: not all there yet.
+    fn end(&mut self, b: &[u8]) -> Option<usize> {
+        if !self.begun {
+            (self.begun, self.left, self.at) = (true, 1, 0);
+        }
+        while self.left > 0 {
+            let line = b.get(self.at..)?;
+            let e = line.windows(2).position(|w| w == b"\r\n")?;
+            let n = || std::str::from_utf8(&line[1..e]).ok()?.parse::<i64>().ok();
+            let mut next = self.at + e + 2;
+            let mut more = 0u64;
+            match line[0] {
+                b'+' | b'-' | b':' | b',' | b'#' | b'_' | b'(' => {}
+                b'$' | b'=' | b'!' => {
+                    if let Ok(n) = usize::try_from(n()?) {
+                        next += n + 2;
+                        if b.len() < next {
+                            return None;
+                        }
+                    }
+                }
+                b'*' | b'~' | b'>' => more = n()?.max(0) as u64,
+                b'%' => more = 2 * n()?.max(0) as u64,
+                // (attributes come before the value they describe)
+                b'|' => more = 2 * n()?.max(0) as u64 + 1,
+                _ => return None,
+            }
+            self.at = next;
+            self.left = self.left - 1 + more;
+        }
+        self.begun = false;
+        Some(self.at)
+    }
+}
+
 /// The length of the first whole RESP value in `b`; None: not all there yet.
 pub fn value_len(b: &[u8]) -> Option<usize> {
-    let line = |at: usize| -> Option<(usize, &[u8])> {
-        let e = b[at..].windows(2).position(|w| w == b"\r\n")?;
-        Some((at + e + 2, &b[at + 1..at + e]))
-    };
-    let num = |s: &[u8]| std::str::from_utf8(s).ok()?.parse::<i64>().ok();
-    fn many(b: &[u8], mut at: usize, n: i64) -> Option<usize> {
-        for _ in 0..n.max(0) {
-            at += value_len(&b[at..])?;
-        }
-        Some(at)
-    }
-    let t = *b.first()?;
-    let (end, body) = line(0)?;
-    match t {
-        b'+' | b'-' | b':' | b',' | b'#' | b'_' | b'(' => Some(end),
-        b'$' | b'=' | b'!' => {
-            let n = num(body)?;
-            if n < 0 {
-                return Some(end);
-            }
-            let e = end + n as usize + 2;
-            (b.len() >= e).then_some(e)
-        }
-        b'*' | b'~' | b'>' => many(b, end, num(body)?),
-        b'%' => many(b, end, num(body)? * 2),
-        b'|' => {
-            // (attributes come before the value they describe)
-            let at = many(b, end, num(body)? * 2)?;
-            Some(at + value_len(&b[at..])?)
-        }
-        _ => None,
-    }
+    Scan::default().end(b)
 }
 
 /// A whole RESP2 value as a reply.
@@ -82,6 +96,7 @@ pub fn reply(b: &[u8]) -> Option<Reply> {
 struct Up {
     s: TcpStream,
     buf: Vec<u8>,
+    scan: Scan,
 }
 
 impl Up {
@@ -90,7 +105,7 @@ impl Up {
         let mut out = Vec::with_capacity(n);
         let mut tmp = [0u8; 16 << 10];
         while out.len() < n {
-            if let Some(l) = value_len(&self.buf) {
+            if let Some(l) = self.scan.end(&self.buf) {
                 out.push(self.buf.drain(..l).collect());
                 continue;
             }
@@ -151,7 +166,11 @@ impl Upstreams {
             let _ = s.set_nodelay(true);
             s.set_read_timeout(Some(Duration::from_millis(250)))?;
             keep_alive(&s);
-            let mut up = Up { s, buf: Vec::new() };
+            let mut up = Up {
+                s,
+                buf: Vec::new(),
+                scan: Scan::default(),
+            };
             let mut b = Vec::new();
             let mut n = 0;
             if let Some((u, p)) = kv.cluster_auth.lock().unwrap_or_else(|p| p.into_inner()).clone() {

@@ -142,49 +142,57 @@ pub fn srandmember(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     .collect(),
             )
         }
-        Some(n) => Reply::Array(
-            (0..n.unsigned_abs().min(1 << 24))
-                .filter_map(|_| s.m.get_index(crate::rand_below(len)).cloned())
-                .map(Reply::Bulk)
-                .collect(),
-        ),
+        Some(n) => {
+            let one = || {
+                s.m.get_index(crate::rand_below(len))
+                    .map(|m| (Reply::Bulk(m.clone()), m.len()))
+            };
+            super::picks(n.unsigned_abs(), one).map_or_else(|e| e, Reply::Array)
+        }
+    }
+}
+
+/// A set as it is in the store (not a copy).
+struct SetRef(std::sync::Arc<Value>);
+
+impl std::ops::Deref for SetRef {
+    type Target = Set;
+    fn deref(&self) -> &Set {
+        match &*self.0 {
+            Value::Set(s) => s,
+            _ => unreachable!("only sets are put here"),
+        }
     }
 }
 
 /// The sets under `keys`, in order; None stands for a missing key. Stops at the first key of another type.
-fn sets(c: &mut Ctx, keys: &[Bytes]) -> Result<Vec<Option<Set>>, Reply> {
+fn sets(c: &mut Ctx, keys: &[Bytes]) -> Result<Vec<Option<SetRef>>, Reply> {
     let mut v = Vec::new();
     for k in keys {
-        match c.get(k) {
+        match c.shared(k) {
             None => v.push(None),
-            Some(Value::Set(s)) => v.push(Some(s.clone())),
+            Some(x) if matches!(&*x, Value::Set(_)) => v.push(Some(SetRef(x))),
             Some(_) => return Err(wrongtype()),
         }
     }
     Ok(v)
 }
 
-fn inter(c: &mut Ctx, keys: &[Bytes]) -> Result<Set, Reply> {
-    let mut v = Vec::new();
-    let mut empty = false;
-    for k in keys {
-        match c.get(k) {
-            // a missing key: the result is empty, but the types of the other keys are still checked
-            None => empty = true,
-            Some(Value::Set(s)) if !empty => v.push(s.clone()),
-            Some(Value::Set(_)) => {}
-            Some(_) => return Err(wrongtype()),
-        }
-    }
-    if empty {
+/// `limit`: enough members (0: all).
+fn inter(c: &mut Ctx, keys: &[Bytes], limit: usize) -> Result<Set, Reply> {
+    // (a missing key: the result is empty, but the types of the other keys are still checked)
+    let Some(mut v) = sets(c, keys)?.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(Set::new());
-    }
+    };
     v.sort_by_key(|s| s.m.len());
     let mut out = Set::new();
     if let Some((first, rest)) = v.split_first() {
         for m in first.members() {
             if rest.iter().all(|s| s.contains(&m)) {
                 out.insert(m);
+                if out.m.len() == limit {
+                    break;
+                }
             }
         }
     }
@@ -222,7 +230,7 @@ fn reply_set(r: Result<Set, Reply>) -> Reply {
 }
 
 pub fn sinter(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    reply_set(inter(c, &a[1..]))
+    reply_set(inter(c, &a[1..], 0))
 }
 
 pub fn sunion(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -252,7 +260,7 @@ fn store(c: &mut Ctx, dst: &Bytes, r: Result<Set, Reply>, event: &'static str) -
 }
 
 pub fn sinterstore(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    let r = inter(c, &a[2..]);
+    let r = inter(c, &a[2..], 0);
     store(c, &a[1], r, "sinterstore")
 }
 
@@ -286,11 +294,8 @@ pub fn sintercard(c: &mut Ctx, a: &[Bytes]) -> Reply {
             Err(_) => return Reply::err("ERR LIMIT can't be negative"),
         };
     }
-    match inter(c, &a[2..2 + n]) {
-        Ok(s) => {
-            let k = s.m.len();
-            Reply::Int(if limit > 0 { k.min(limit) } else { k } as i64)
-        }
+    match inter(c, &a[2..2 + n], limit) {
+        Ok(s) => Reply::Int(s.m.len() as i64),
         Err(e) => e,
     }
 }

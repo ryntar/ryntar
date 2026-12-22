@@ -64,6 +64,8 @@ pub struct Ft {
     pub idx: indexmap::IndexMap<String, Index>,
     ids: HashMap<Bytes, u64>,
     next: u64,
+    /// How many ids make [`tidy`] look for those of keys that are gone.
+    tidy_at: usize,
     /// The documents of each index as last built, brought up to date by each query.
     cache: HashMap<String, Cache>,
 }
@@ -214,6 +216,36 @@ impl Ft {
     pub fn forget(&mut self, name: &str) {
         self.cache.remove(name);
     }
+}
+
+/// Forgets the ids of keys that are gone: every write gives its key one, the last one too.
+pub(crate) fn tidy(kv: &crate::Kv) {
+    let lock = || kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+    let ids: Vec<(Bytes, u64)> = {
+        let mut ft = lock();
+        if ft.idx.is_empty() {
+            ft.ids = HashMap::new();
+        }
+        if ft.ids.len() <= ft.tidy_at.max(1000) {
+            return;
+        }
+        ft.ids.iter().map(|(k, i)| (k.clone(), *i)).collect()
+    };
+    // (the locks of the keys come before that of the indexes everywhere)
+    let gone: Vec<(Bytes, u64)> = ids
+        .into_iter()
+        .filter(|(k, _)| {
+            let h = kv.db.hash(k);
+            kv.db.shard(crate::db::Db::shard_of(h)).get(h, k).is_none()
+        })
+        .collect();
+    let mut ft = lock();
+    for (k, i) in gone {
+        if ft.ids.get(&k) == Some(&i) {
+            ft.ids.remove(&k);
+        }
+    }
+    ft.tidy_at = 2 * ft.ids.len();
 }
 
 fn doc_id(ids: &mut HashMap<Bytes, u64>, next: &mut u64, k: &[u8]) -> u64 {
@@ -1591,12 +1623,15 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats) -> Option<R<'a>> {
                     .map(|r| {
                         let mut v = Vec::new();
                         r.offsets(&mut v);
+                        v.sort_unstable();
                         v
                     })
                     .collect();
-                let ok = pos[0]
-                    .iter()
-                    .any(|&p| pos.iter().enumerate().all(|(i, v)| v.contains(&(p + i as u32))));
+                let ok = pos[0].iter().any(|&p| {
+                    pos.iter()
+                        .enumerate()
+                        .all(|(i, v)| v.binary_search(&(p + i as u32)).is_ok())
+                });
                 if !ok {
                     return None;
                 }
@@ -2101,6 +2136,7 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     if let Some(ks) = &inkeys {
+        let ks: HashSet<&Bytes> = ks.iter().collect();
         hits.retain(|(d, _)| ks.contains(&d.key));
     }
     for (fi, lo, le, hi, he) in &filters {

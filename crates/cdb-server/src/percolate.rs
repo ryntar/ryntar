@@ -30,7 +30,20 @@ struct TempIndex<'a> {
 impl Drop for TempIndex<'_> {
     fn drop(&mut self) {
         let _ = self.srv.delete_index(&self.name);
+        live().remove(&self.name);
     }
+}
+
+/// The temporary indices of the queries that run now.
+fn live() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static LIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    LIVE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Whether `name` is the temporary index of a query that runs on this node: the cluster state does not have it.
+pub fn is_live(name: &str) -> bool {
+    name.starts_with(TEMP_PREFIX) && live().contains(name)
 }
 
 /// The name prefix of the temporary indices documents are percolated in.
@@ -268,8 +281,9 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
     let analysis = settings[&first.name]["settings"]["index"]["analysis"].clone();
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let temp = format!(
-        "{TEMP_PREFIX}{}-{}",
+        "{TEMP_PREFIX}{}-{}-{}",
         std::process::id(),
+        crate::util::now_ms(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
     let mut create = json!({"mappings": props, "settings": {"index": {"number_of_shards": 1, "number_of_replicas": 0, "hidden": true}}});
@@ -281,11 +295,12 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         .read()
         .map(|s| (s.analysis_version, s.analysis_files.clone()))
         .ok();
-    srv.create_index_like(&temp, &create, analysis_of)?;
+    live().insert(temp.clone());
     let guard = TempIndex {
         srv,
         name: temp.clone(),
     };
+    srv.create_index_like(&temp, &create, analysis_of)?;
     let result = crate::scope::with_names([temp.clone()], || -> EsResult<J> {
         for (slot, d) in docs.iter().enumerate() {
             let (status, v) = srv.call("PUT", &format!("/{temp}/_doc/{slot}"), vec![], d);

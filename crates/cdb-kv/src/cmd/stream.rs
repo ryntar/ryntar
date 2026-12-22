@@ -482,7 +482,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut out = Vec::new();
     let mut recs: Vec<Vec<Bytes>> = Vec::new();
     let mut new_consumers: Vec<Bytes> = Vec::new();
-    let wake = c.fx.wake;
+    let woken = c.fx.woken.len();
     for (k, want) in keys.iter().zip(&wants) {
         if want.is_none() && !(c.no_block || c.kv.blk.first(k, c.client)) {
             continue;
@@ -579,7 +579,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     // (nothing changed: the clients that wait, this one too, need not look again)
     if recs.is_empty() && out.is_empty() {
-        c.fx.wake = wake;
+        c.fx.woken.truncate(woken);
     }
     c.custom_journal = true;
     c.fx.journal.extend(recs);

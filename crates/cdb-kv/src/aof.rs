@@ -450,8 +450,12 @@ impl Aof {
         f.write_all(&buf)?;
         for e in entries {
             buf.clear();
+            crate::log::read_failed();
             for r in records_of(&e) {
                 resp::encode_cmd(&mut buf, &r);
+            }
+            if crate::log::read_failed() {
+                return Err(io::Error::other("an entry of a stream cannot be read"));
             }
             f.write_all(&buf)?;
         }

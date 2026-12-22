@@ -69,6 +69,8 @@ struct Session {
     ups: crate::proxy::Upstreams,
     /// READONLY of a cluster client: a replica serves its reads.
     cluster_ro: bool,
+    /// The state of the slots the command was routed in (`Opts::slots`).
+    slots: u64,
     /// The slot of the keys of the transaction so far (cluster).
     multi_slot: Option<u16>,
     /// The CPU set of this thread as of `cpufit` generation.
@@ -124,6 +126,7 @@ impl Session {
             importing: false,
             ups: Default::default(),
             cluster_ro: false,
+            slots: 0,
             multi_slot: None,
             cpus: 0,
             last_cmd,
@@ -169,7 +172,7 @@ impl Session {
             self.seq = 0;
             // (writes wait for replicas too, as many as asked of those there are)
             let fed = crate::repl::Repl::take_fed();
-            let want = self.kv.cfg.min_replicas.min(self.kv.repl.replicas().len());
+            let want = self.kv.cfg.min_replicas.min(self.kv.repl.ready());
             let taken =
                 want == 0 || fed == 0 || self.kv.repl.wait(fed, want, Some(self.kv.cfg.replica_timeout)) >= want;
             if !safe || !taken {
@@ -209,6 +212,10 @@ impl Session {
                         self.after_command(&mut out);
                         if matches!(flow, Flow::Close) || self.close_after {
                             self.flush(&mut out);
+                            return;
+                        }
+                        // (the replies of a long pipeline go out as they come)
+                        if out.len() > 1 << 20 && !self.flush(&mut out) {
                             return;
                         }
                     }
@@ -269,6 +276,7 @@ impl Session {
             loading: false,
             read_only: self.read_only,
             db: self.db,
+            slots: (!self.importing && self.kv.cluster_on.load(Ordering::Relaxed)).then_some(self.slots),
         }
     }
 
@@ -627,6 +635,11 @@ impl Session {
             .filter_map(|&i| argv.get(i))
             .map(|k| crate::cluster::slot(k))
             .collect();
+        if let Some(o) = slots.first().and_then(|&s| sort_elsewhere(name, argv, s)) {
+            return Some(Reply::err(format!(
+                "ERR {o} option of SORT denied in cluster mode when keys formed by the pattern may be in different slots."
+            )));
+        }
         if self.multi.is_some() {
             slots.extend(self.multi_slot);
         }
@@ -720,6 +733,7 @@ impl Session {
             self.reply(out, &Reply::err("ERR Command not allowed inside a transaction"));
             return Flow::Go;
         }
+        self.slots = self.kv.slots_gen.load(Ordering::Acquire);
         if let Some(v) = self.kv.cluster() {
             if let Some(r) = self.cluster_route(&v, &name, &argv) {
                 if self.multi.is_some() {
@@ -914,73 +928,90 @@ impl Session {
 
     /// A blocking command: tries, waits for a write, tries again, until it gets something or `t` ms pass
     /// (0: forever). None when the client went away meanwhile.
-    fn block(&mut self, spec: &cmd::Spec, mut argv: Vec<Bytes>, t: u64, _name: &str) -> Option<Reply> {
+    fn block(&mut self, spec: &cmd::Spec, mut argv: Vec<Bytes>, t: u64, name: &str) -> Option<Reply> {
+        /// The place in the queues, given back however the wait ends.
+        struct Waiting {
+            kv: Arc<Kv>,
+            keys: Vec<Bytes>,
+            id: u64,
+            nokey: bool,
+        }
+        impl Drop for Waiting {
+            fn drop(&mut self) {
+                self.kv.blk.unregister(&self.keys, self.id, self.nokey);
+            }
+        }
         let deadline = (t > 0).then(|| Instant::now() + Duration::from_millis(t));
         let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
-        let mut registered = false;
         let timeout_reply = Reply::NilArray;
-        let nokey = _name == "xreadgroup";
-        let done = |s: &mut Session, reg: bool| {
-            if reg {
-                if nokey {
-                    s.kv.blk.add_nokey(&keys, -1);
-                }
-                s.kv.blk.unregister(&keys, s.id);
-            }
-        };
+        let kv = self.kv.clone();
+        let mut waiting: Option<Waiting> = None;
         loop {
-            let gen = self.kv.blk.generation();
-            let o = self.kv.run(&argv, &self.opts(true));
-            if registered {
-                self.kv.blk.tried(self.id, gen);
-            }
-            // (a key that changed type while the client waited does not wake it: Redis serves only the
-            // keys of the type it waits for)
-            let wrong = registered && o.reply.is_wrongtype() && self.source_changed_type(&keys, _name);
-            if !o.would_block && !wrong {
-                done(self, registered);
-                self.seq = self.seq.max(o.seq);
-                return Some(o.reply);
-            }
-            if let Some(r) = o.retry_as {
-                argv = r;
-            }
-            if !registered {
-                self.kv.blk.register(&keys, self.id);
-                if nokey {
-                    self.kv.blk.add_nokey(&keys, 1);
+            let seen = kv.blk.asked(self.id);
+            // (the slot may have gone to another shard meanwhile)
+            self.slots = kv.slots_gen.load(Ordering::Acquire);
+            let elsewhere = match (&waiting, kv.cluster()) {
+                (Some(_), Some(v)) if !kv.proxy.load(Ordering::Relaxed) => self.cluster_route(&v, name, &argv),
+                _ => None,
+            };
+            let mut moving = false;
+            if let Some(r) = elsewhere {
+                moving = matches!(&r, Reply::Err(e) if e.starts_with("TRYAGAIN"));
+                if !moving {
+                    return Some(r);
                 }
-                self.kv.blk.tried(self.id, gen);
-                registered = true;
+            }
+            if !moving {
+                let o = kv.run(&argv, &self.opts(true));
+                // (a key that changed type while the client waited does not wake it: Redis serves only the
+                // keys of the type it waits for)
+                let wrong = waiting.is_some() && o.reply.is_wrongtype() && self.source_changed_type(&keys, name);
+                let moved = waiting.is_some() && matches!(&o.reply, Reply::Err(e) if e.starts_with("TRYAGAIN"));
+                if !o.would_block && !wrong && !moved {
+                    self.seq = self.seq.max(o.seq);
+                    return Some(o.reply);
+                }
+                if let Some(r) = o.retry_as {
+                    argv = r;
+                }
+            }
+            kv.blk.tried(self.id, seen);
+            if waiting.is_none() {
+                let nokey = name == "xreadgroup";
+                kv.blk.register(&keys, self.id, nokey);
+                waiting = Some(Waiting {
+                    kv: kv.clone(),
+                    keys: keys.clone(),
+                    id: self.id,
+                    nokey,
+                });
+                // (once more: a write just before did not know of this client)
+                continue;
             }
             let left = match deadline {
                 Some(d) => {
                     let now = Instant::now();
                     if now >= d {
-                        done(self, registered);
                         return Some(timeout_reply);
                     }
                     d - now
                 }
                 None => Duration::from_millis(100),
             };
-            if let Some(err) = self.kv.blk.take_unblock(self.id) {
-                done(self, registered);
+            if let Some(err) = kv.blk.take_unblock(self.id) {
                 return Some(if err {
                     Reply::err("UNBLOCKED client unblocked via CLIENT UNBLOCK")
                 } else {
                     timeout_reply
                 });
             }
-            if self.kv.stop.load(Ordering::Relaxed) || self.gone() {
-                done(self, registered);
-                return if self.kv.stop.load(Ordering::Relaxed) {
-                    Some(timeout_reply)
-                } else {
-                    None
-                };
+            if kv.stop.load(Ordering::Relaxed) {
+                return Some(timeout_reply);
             }
-            self.kv.blk.wait(gen, left.min(Duration::from_millis(100)));
+            if self.gone() {
+                return None;
+            }
+            kv.blk.wait(self.id, left.min(Duration::from_millis(100)));
         }
     }
 
@@ -1079,49 +1110,74 @@ impl Session {
         if std::mem::take(&mut self.multi_err) {
             return Reply::err("EXECABORT Transaction discarded because of previous errors.");
         }
-        // (the slot of the transaction began to move after its commands were queued)
-        if let Some(sl) = self.multi_slot.take() {
-            if self.kv.slot_moving(sl) && q.iter().any(|c| cmd::lookup(&c[0]).is_some_and(|sp| sp.write())) {
-                return Reply::err("TRYAGAIN the slot is moving to another shard, try again");
+        let writes = q
+            .iter()
+            .any(|c| self.may_write(&String::from_utf8_lossy(&c[0]).to_ascii_lowercase(), c));
+        // (the slot of the transaction moved, or began to, after its commands were queued)
+        if let (Some(sl), Some(v)) = (self.multi_slot.take(), self.kv.cluster()) {
+            match v.route(&[sl], writes, self.cluster_ro) {
+                crate::cluster::Route::Here if writes && self.kv.slot_moving(sl) => {
+                    return Reply::err("TRYAGAIN the slot is moving to another shard, try again");
+                }
+                crate::cluster::Route::Moved(s, a) => return Reply::err(format!("MOVED {s} {a}")),
+                crate::cluster::Route::Down => return Reply::err("CLUSTERDOWN Hash slot not served"),
+                _ => {}
             }
         }
+        // (these run with the data commands around them, under one lock of all keys; the few that need locks of their
+        // own, as DBSIZE or FUNCTION, run between two such parts)
+        const TOGETHER: &[&str] = &["publish", "spublish", "ping", "echo", "time", "select", "wait"];
+        let names: Vec<String> = q
+            .iter()
+            .map(|c| String::from_utf8_lossy(&c[0]).to_ascii_lowercase())
+            .collect();
+        let together =
+            |j: usize| cmd::lookup(&q[j][0]).is_some() || is_script(&names[j]) || TOGETHER.contains(&names[j].as_str());
+        let kv = self.kv.clone();
         let mut replies = Vec::with_capacity(q.len());
         let mut i = 0;
         let mut first = true;
-        while i < q.len() {
-            // a run of data commands goes under every lock at once
-            let j = (i..q.len())
-                .find(|&j| cmd::lookup(&q[j][0]).is_none())
-                .unwrap_or(q.len());
+        while i < q.len() || first {
+            let j = (i..q.len()).find(|&j| !together(j)).unwrap_or(q.len());
             if j > i || first {
-                let (w, e): (&[(Bytes, u64)], Option<u64>) = if first { (&watch, None) } else { (&[], None) };
-                let run: Vec<Vec<Bytes>> = q[i..j]
+                let watch: &[(Bytes, u64)] = if first { &watch } else { &[] };
+                let grows = q[i..j]
                     .iter()
-                    .map(|a| match cmd::lookup(&a[0]).filter(|s| arity_ok(s, a.len())) {
-                        Some(s) => crate::dbs::map(self.db, s, a.clone()),
-                        None => a.clone(),
-                    })
-                    .collect();
-                let (r, seq) = self.kv.run_multi(&run, w, e, &self.opts(false));
+                    .any(|a| cmd::lookup(&a[0]).is_some_and(|s| s.flags & cmd::DENYOOM != 0) || is_script_cmd(a));
+                let o = self.opts(false);
+                let mut step = |n: usize| {
+                    let a = &q[i + n];
+                    let name = names[i + n].as_str();
+                    if let Some(s) = cmd::lookup(&a[0]) {
+                        let a = if arity_ok(s, a.len()) {
+                            crate::dbs::map(self.db, s, a.clone())
+                        } else {
+                            a.clone()
+                        };
+                        crate::Step::Data(a, self.db)
+                    } else if is_script(name) {
+                        crate::Step::Script(a.clone(), self.db)
+                    } else if name == "wait" {
+                        // (in a transaction it says how many there are and does not wait)
+                        crate::Step::Done(wait(&self.kv, a, Some(Duration::ZERO), &|| false))
+                    } else {
+                        crate::Step::Done(match self.session_cmd(name, a, out) {
+                            Some(r) => r,
+                            None => admin(&self.kv, a, true).unwrap_or_else(|| unknown_command(a)),
+                        })
+                    }
+                };
+                let (r, seq) = kv.run_multi(j - i, &mut step, (grows, writes), watch, &o);
                 self.seq = self.seq.max(seq);
-                match r {
-                    Some(r) => replies.extend(
-                        r.into_iter()
-                            .zip(&q[i..j])
-                            .map(|(r, a)| crate::dbs::unmap(&String::from_utf8_lossy(&a[0]).to_ascii_lowercase(), r)),
-                    ),
-                    None => return Reply::NilArray,
-                }
+                let Some(r) = r else { return Reply::NilArray };
+                replies.extend(r.into_iter().zip(&names[i..j]).map(|(r, n)| crate::dbs::unmap(n, r)));
                 first = false;
             }
             if j < q.len() {
-                let argv = q[j].clone();
-                let name = String::from_utf8_lossy(&argv[0]).to_ascii_lowercase();
-                let r = match self.session_cmd(&name, &argv, out) {
+                replies.push(match self.session_cmd(&names[j], &q[j], out) {
                     Some(r) => r,
-                    None => admin(&self.kv, &argv, true).unwrap_or_else(|| unknown_command(&argv)),
-                };
-                replies.push(r);
+                    None => admin(&self.kv, &q[j], true).unwrap_or_else(|| unknown_command(&q[j])),
+                });
             }
             i = j + 1;
         }
@@ -1224,6 +1280,7 @@ impl Session {
                 self.seq = self.seq.max(r.seq);
                 r.reply
             }
+            "wait" => wait(&self.kv, a, None, &|| self.gone()),
             "script" => self.kv.script_cmd(a),
             "function" => {
                 let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
@@ -2170,6 +2227,7 @@ fn info(kv: &Kv, want: &[String]) -> String {
                 ("role".into(), if replica { "slave" } else { "master" }.into()),
                 ("connected_slaves".into(), replicas.len().to_string()),
                 ("master_replid".into(), kv.repl.id()),
+                ("master_replid2".into(), kv.repl.id2()),
                 ("master_repl_offset".into(), kv.repl.end().to_string()),
             ]
             .into_iter()
@@ -2623,17 +2681,8 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             Ok(()) => Reply::Ok,
             Err(e) => Reply::err(e),
         },
-        "wait" => {
-            let num = |i: usize| a.get(i).and_then(|x| std::str::from_utf8(x).ok()?.parse::<i64>().ok());
-            match (a.len(), num(1), num(2)) {
-                (3, Some(n), Some(t)) if n >= 0 && t >= 0 => {
-                    let t = (t > 0).then(|| Duration::from_millis(t as u64));
-                    Reply::Int(kv.repl.wait(kv.repl.end(), n as usize, t) as i64)
-                }
-                (3, _, _) => Reply::err("ERR value is out of range, must be positive"),
-                _ => Reply::err("ERR wrong number of arguments for 'wait' command"),
-            }
-        }
+        // (over HTTP nobody can go away: a minute at most)
+        "wait" => wait(kv, a, Some(Duration::from_secs(60)), &|| false),
         "waitaof" => Reply::Array(vec![Reply::Int(kv.aof.is_some() as i64), Reply::Int(0)]),
         "slowlog" => {
             let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
@@ -2677,4 +2726,65 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
 
 fn r_is_err(r: &Reply) -> bool {
     matches!(r, Reply::Err(_))
+}
+
+fn is_script(name: &str) -> bool {
+    matches!(
+        name,
+        "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro"
+    )
+}
+
+fn is_script_cmd(a: &[Bytes]) -> bool {
+    is_script(&String::from_utf8_lossy(&a[0]).to_ascii_lowercase())
+}
+
+/// `WAIT numreplicas timeout`: at most `cap`, and only while the client is there.
+fn wait(kv: &Kv, a: &[Bytes], cap: Option<Duration>, gone: &dyn Fn() -> bool) -> Reply {
+    let num = |i: usize| a.get(i).and_then(|x| std::str::from_utf8(x).ok()?.parse::<i64>().ok());
+    let (n, t) = match (a.len(), num(1), num(2)) {
+        (3, Some(n), Some(t)) if n >= 0 && t >= 0 => (n as usize, t as u64),
+        (3, _, _) => return Reply::err("ERR value is out of range, must be positive"),
+        _ => return Reply::err("ERR wrong number of arguments for 'wait' command"),
+    };
+    let asked = (t > 0).then(|| Duration::from_millis(t));
+    let max = match (asked, cap) {
+        (Some(a), Some(c)) => Some(a.min(c)),
+        (a, c) => a.or(c),
+    };
+    let (t0, off) = (Instant::now(), kv.repl.end());
+    loop {
+        let left = max.map(|m| m.saturating_sub(t0.elapsed()));
+        let slice = left.unwrap_or(Duration::MAX).min(Duration::from_millis(100));
+        let have = kv.repl.wait(off, n, Some(slice));
+        if have >= n || left.is_some_and(|l| l.is_zero()) || kv.stop.load(Ordering::Relaxed) || gone() {
+            return Reply::Int(have as i64);
+        }
+    }
+}
+
+/// The option of a `SORT` whose pattern may name keys of other slots than `slot` (as Redis finds it out).
+fn sort_elsewhere(name: &str, a: &[Bytes], slot: u16) -> Option<&'static str> {
+    if !matches!(name, "sort" | "sort_ro") {
+        return None;
+    }
+    let other = |p: &[u8]| {
+        let tag = p.iter().position(|&c| c == b'{').and_then(|i| {
+            let j = i + p[i..].iter().position(|&c| c == b'}')?;
+            (j > i + 1 && !p[..j].iter().any(|c| b"*?[\\".contains(c))).then(|| crate::cluster::slot(p))
+        });
+        p.contains(&b'*') && tag != Some(slot)
+    };
+    let mut i = 2;
+    while i + 1 < a.len() {
+        let o = [(b"by".as_slice(), "BY"), (b"get".as_slice(), "GET")]
+            .into_iter()
+            .find(|(w, _)| a[i].eq_ignore_ascii_case(w));
+        match o {
+            Some((_, o)) if other(&a[i + 1]) => return Some(o),
+            Some(_) => i += 2,
+            None => i += 1,
+        }
+    }
+    None
 }

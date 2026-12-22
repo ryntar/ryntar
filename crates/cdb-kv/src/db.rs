@@ -238,6 +238,10 @@ impl Db {
     pub fn renew_versions(&self) {
         self.ver.fetch_max(now_us(), Ordering::Relaxed);
     }
+    /// Versions follow the clock: those of a new primary are above those the former one gave.
+    pub fn follow_clock(&self) {
+        self.ver.fetch_max(now_us(), Ordering::Relaxed);
+    }
     pub fn next_ver(&self) -> u64 {
         self.ver.fetch_add(1, Ordering::Relaxed)
     }

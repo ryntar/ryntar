@@ -3,7 +3,7 @@
 use crate::num::parse_i64;
 use indexmap::{IndexMap, IndexSet};
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 pub type Bytes = Vec<u8>;
 
@@ -384,7 +384,7 @@ impl Ord for Score {
 #[derive(Clone, Debug, Default)]
 pub struct ZSet {
     pub by_member: HashMap<Bytes, f64>,
-    pub by_score: BTreeSet<(Score, Bytes)>,
+    pub by_score: crate::ranked::Ranked,
     /// Redis would keep it as a skiplist (it has been past the listpack limits); for OBJECT ENCODING only.
     pub big: bool,
 }
@@ -407,12 +407,17 @@ impl ZSet {
         }
         match self.by_member.insert(m.clone(), s) {
             Some(old) => {
-                self.by_score.remove(&(Score(old), m.clone()));
-                self.by_score.insert((Score(s), m));
+                if Score(old) != Score(s) {
+                    self.by_score.remove(Score(old), &m);
+                    self.by_score.insert(Score(s), m);
+                } else {
+                    // (-0 does not replace 0)
+                    self.by_member.insert(m, old);
+                }
                 false
             }
             None => {
-                self.by_score.insert((Score(s), m));
+                self.by_score.insert(Score(s), m);
                 true
             }
         }
@@ -420,7 +425,7 @@ impl ZSet {
     pub fn remove(&mut self, m: &[u8]) -> bool {
         match self.by_member.remove(m) {
             Some(s) => {
-                self.by_score.remove(&(Score(s), m.to_vec()));
+                self.by_score.remove(Score(s), m);
                 true
             }
             None => false,
@@ -429,7 +434,7 @@ impl ZSet {
     /// The rank of `m` from the lowest score.
     pub fn rank(&self, m: &[u8]) -> Option<usize> {
         let s = self.score(m)?;
-        Some(self.by_score.range(..(Score(s), m.to_vec())).count())
+        Some(self.by_score.rank(Score(s), m))
     }
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&Bytes, f64)> {
         self.by_score.iter().map(|(s, m)| (m, s.0))

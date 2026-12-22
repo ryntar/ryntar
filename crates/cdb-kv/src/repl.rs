@@ -18,6 +18,8 @@ struct St {
     buf: VecDeque<u8>,
     /// Replicas by connection: their address and the offset they acknowledged.
     replicas: BTreeMap<u64, (String, u64)>,
+    /// Those of them that take their keys still: they acknowledge nothing yet.
+    loading: std::collections::BTreeSet<u64>,
 }
 
 impl St {
@@ -89,6 +91,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Repl {
     pub fn id(&self) -> String {
         lock(&self.id).clone()
+    }
+
+    /// The history before the last promotion.
+    pub fn id2(&self) -> String {
+        lock(&self.prev).0.clone()
     }
 
     /// The offset after the last record.
@@ -203,19 +210,36 @@ impl Repl {
         Some(st.end())
     }
 
-    pub fn attach(&self, conn: u64, addr: String, off: u64) {
-        lock(&self.st).replicas.insert(conn, (addr, off));
+    /// `loading`: until its first acknowledgement.
+    pub fn attach(&self, conn: u64, addr: String, off: u64, loading: bool) {
+        let mut st = lock(&self.st);
+        st.replicas.insert(conn, (addr, off));
+        if loading {
+            st.loading.insert(conn);
+        }
+    }
+
+    /// How many replicas acknowledge records now.
+    pub fn ready(&self) -> usize {
+        let st = lock(&self.st);
+        st.replicas.len() - st.loading.len()
     }
 
     pub fn detach(&self, conn: u64) {
-        lock(&self.st).replicas.remove(&conn);
+        let mut st = lock(&self.st);
+        st.replicas.remove(&conn);
+        st.loading.remove(&conn);
+        drop(st);
         self.acked.notify_all();
     }
 
     pub fn ack(&self, conn: u64, off: u64) {
-        if let Some(r) = lock(&self.st).replicas.get_mut(&conn) {
+        let mut st = lock(&self.st);
+        if let Some(r) = st.replicas.get_mut(&conn) {
             r.1 = r.1.max(off);
         }
+        st.loading.remove(&conn);
+        drop(st);
         self.acked.notify_all();
     }
 

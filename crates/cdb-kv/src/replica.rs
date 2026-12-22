@@ -5,7 +5,7 @@ use crate::types::Bytes;
 use crate::{Dump, Kv, Opts};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,7 @@ impl Kv {
             let _lk = self.db.lock_all();
             self.repl.demote();
         }
+        self.forget_moves();
         let o = Opts {
             loading: true,
             ..Default::default()
@@ -153,11 +154,24 @@ impl Kv {
         stop: &AtomicBool,
     ) -> Result<(), String> {
         let e = |x: std::io::Error| x.to_string();
-        let s = TcpStream::connect(primary).map_err(e)?;
+        let sa = std::net::ToSocketAddrs::to_socket_addrs(primary)
+            .map_err(e)?
+            .next()
+            .ok_or("no address")?;
+        let s = TcpStream::connect_timeout(&sa, Duration::from_secs(2)).map_err(e)?;
         s.set_nodelay(true).map_err(e)?;
-        s.set_read_timeout(Some(Duration::from_secs(10))).map_err(e)?;
+        s.set_read_timeout(Some(Duration::from_millis(200))).map_err(e)?;
+        s.set_write_timeout(Some(Duration::from_secs(10))).map_err(e)?;
         let mut w = s.try_clone().map_err(e)?;
-        let mut r = BufReader::with_capacity(1 << 20, s);
+        let over = || stop.load(Relaxed) || self.stop.load(Relaxed);
+        let mut r = BufReader::with_capacity(
+            1 << 20,
+            Link {
+                s,
+                patience: Some(Duration::from_secs(10)),
+                over: &over,
+            },
+        );
         let mut line = String::new();
         if let Some((u, p)) = auth {
             let mut b = Vec::new();
@@ -221,8 +235,21 @@ impl Kv {
                 self.restore_as(std::slice::from_ref(&tmp.0), &o2).map_err(e)?;
                 self.repl.reset(id, o);
                 // (a snapshot with the history and offset: the journal of a replica starts from it)
-                if self.aof.is_some() {
-                    self.rewrite(true)?;
+                if let Some(aof) = &self.aof {
+                    // (one that runs already is of the state before: a replica with the new offset and the old keys on
+                    // disk would continue from there after a restart)
+                    loop {
+                        while aof.rewriting.load(Relaxed) {
+                            if over() {
+                                return Ok(());
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        match self.rewrite(true) {
+                            Err(e) if e.contains("already in progress") => {}
+                            r => break r?,
+                        }
+                    }
                 }
                 crate::cdb_log(&format!("kv: replica of {primary}: {} keys taken", self.db.len()));
                 o
@@ -230,7 +257,17 @@ impl Kv {
             _ => return Err(format!("RYNTAR.SYNC: {head_line}")),
         };
         self.repl.linked.store(true, Relaxed);
-        let _ = r.get_ref().set_read_timeout(Some(Duration::from_millis(100)));
+        r.get_mut().patience = None;
+        let _ = r.get_ref().s.set_read_timeout(Some(Duration::from_millis(100)));
+        // (the keys are taken: records may come, and a sign of life when there are none. A primary that knows no such
+        // signs ignores this)
+        let mut b = Vec::new();
+        resp::encode_cmd(
+            &mut b,
+            &[b"RYNTAR.ACK".to_vec(), off.to_string().into_bytes(), b"BEAT".to_vec()],
+        );
+        w.write_all(&b).map_err(e)?;
+        let (mut heard, mut beats) = (Instant::now(), false);
         let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
         let mut tmp = vec![0u8; 256 << 10];
         let mut last_ack = Instant::now();
@@ -242,12 +279,25 @@ impl Kv {
             }
             match r.read(&mut tmp) {
                 Ok(0) => return Err("the primary closed the connection".into()),
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                Err(x) if matches!(x.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Ok(n) => {
+                    heard = Instant::now();
+                    buf.extend_from_slice(&tmp[..n])
+                }
+                Err(x) if matches!(x.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if beats && heard.elapsed() > SILENCE {
+                        return Err("nothing was heard of the primary for a while".into());
+                    }
+                }
                 Err(x) => return Err(x.to_string()),
             }
             let mut at = 0;
             loop {
+                // (a sign of life between two records is no part of them)
+                if buf.get(at) == Some(&b'\n') {
+                    at += 1;
+                    beats = true;
+                    continue;
+                }
                 match resp::parse_record(&buf[at..]) {
                     Parsed::Cmd(argv, n) => {
                         at += n;
@@ -269,7 +319,9 @@ impl Kv {
                 .aof
                 .as_ref()
                 .is_some_and(|a| a.fsync() == crate::aof::Fsync::Always);
-            if off != acked && (always || last_ack.elapsed() >= Duration::from_millis(100)) {
+            if off != acked && (always || last_ack.elapsed() >= Duration::from_millis(100))
+                || last_ack.elapsed() >= Duration::from_secs(1)
+            {
                 if !self.wait_durable(seq) {
                     return Err("the journal of this replica cannot be written".into());
                 }
@@ -283,8 +335,139 @@ impl Kv {
     }
 }
 
-/// How often the primary tells a replica that its dump is still being written.
+/// How often the primary gives a sign of life when it has nothing to send.
 const KEEPALIVE: Duration = Duration::from_secs(3);
+/// A link that is silent for so long is dead.
+const SILENCE: Duration = Duration::from_secs(15);
+
+/// The connection of a replica to its primary: a read waits as long as `patience`, but ends when the replica does.
+struct Link<'a> {
+    s: TcpStream,
+    /// None: a read ends at the timeout of the socket.
+    patience: Option<Duration>,
+    over: &'a dyn Fn() -> bool,
+}
+
+impl Read for Link<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let t0 = Instant::now();
+        loop {
+            match (self.s.read(b), self.patience) {
+                (Err(e), Some(p))
+                    if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+                {
+                    if (self.over)() {
+                        return Err(std::io::Error::other("the replica stops"));
+                    }
+                    if t0.elapsed() > p {
+                        return Err(e);
+                    }
+                }
+                (r, _) => return r,
+            }
+        }
+    }
+}
+
+/// Writes `b` to a replica that may not read for up to `patience`: it takes its keys, say.
+fn send(kv: &Kv, w: &mut TcpStream, mut b: &[u8], patience: Duration) -> std::io::Result<()> {
+    let mut t = Instant::now();
+    while !b.is_empty() {
+        match w.write(b) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                b = &b[n..];
+                t = Instant::now();
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if t.elapsed() > patience || kv.stop.load(Relaxed) {
+                    return Err(e);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// The records that come while a replica takes the keys, in a file: more of them than the backlog holds may come.
+struct Spool {
+    file: Removed,
+    /// Bytes in the file; `u64::MAX`: it failed.
+    len: Arc<AtomicU64>,
+    done: Arc<AtomicBool>,
+    job: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Spool {
+    fn start(kv: &Arc<Kv>, from: u64) -> std::io::Result<Spool> {
+        let file = Removed(kv.temp_path("records"));
+        let mut f = std::fs::File::create_new(&file.0)?;
+        let (len, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (kv, l, d) = (kv.clone(), len.clone(), done.clone());
+        let job = std::thread::Builder::new()
+            .name("kv-repl-spool".into())
+            .spawn(move || {
+                let mut out = Vec::new();
+                let mut off = from;
+                while !d.load(Relaxed) && !kv.stop.load(Relaxed) {
+                    out.clear();
+                    let end = kv.repl.read(off, &mut out, Duration::from_millis(50));
+                    match end.filter(|_| f.write_all(&out).is_ok()) {
+                        Some(end) => off = end,
+                        None => return l.store(u64::MAX, Relaxed),
+                    }
+                    l.store(off - from, std::sync::atomic::Ordering::Release);
+                }
+            })?;
+        Ok(Spool {
+            file,
+            len,
+            done,
+            job: Some(job),
+        })
+    }
+
+    /// Sends what came and comes until the replica has all of it; how much that was.
+    fn send(mut self, kv: &Kv, w: &mut TcpStream) -> std::io::Result<u64> {
+        let mut f = std::fs::File::open(&self.file.0)?;
+        let mut sent = 0;
+        let mut b = vec![0u8; 1 << 20];
+        loop {
+            let len = self.len.load(std::sync::atomic::Ordering::Acquire);
+            if len == u64::MAX {
+                return Err(std::io::Error::other("the records were not kept"));
+            }
+            if sent == len {
+                match self.job.take() {
+                    None => return Ok(sent),
+                    Some(j) => {
+                        self.done.store(true, Relaxed);
+                        let _ = j.join();
+                    }
+                }
+                continue;
+            }
+            let n = (len - sent).min(b.len() as u64) as usize;
+            f.read_exact(&mut b[..n])?;
+            send(kv, w, &b[..n], LOADING)?;
+            sent += n as u64;
+        }
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        self.done.store(true, Relaxed);
+        if let Some(j) = self.job.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// How long a replica may take to load a dump: it reads nothing meanwhile.
+const LOADING: Duration = Duration::from_secs(1800);
 
 /// The primary's end of `RYNTAR.SYNC`: sends the keys unless the replica can continue, then the records as
 /// they come, and reads the replica's acknowledgements. Returns when the replica goes away.
@@ -292,18 +475,26 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
     let id = String::from_utf8_lossy(id).into_owned();
     let off: Option<u64> = std::str::from_utf8(off).ok().and_then(|s| s.parse().ok());
     let Ok(mut w) = sock.try_clone() else { return };
-    let _ = w.set_write_timeout(Some(Duration::from_secs(30)));
+    let _ = w.set_write_timeout(Some(Duration::from_secs(1)));
+    const PATIENCE: Duration = Duration::from_secs(30);
+    let mut spool = None;
     let mut off = match off.filter(|o| kv.repl.can_continue(&id, *o)) {
         Some(o) => {
-            if w.write_all(format!("+CONTINUE {} {o}\r\n", kv.repl.id()).as_bytes())
-                .is_err()
-            {
+            let head = format!("+CONTINUE {} {o}\r\n", kv.repl.id());
+            if send(kv, &mut w, head.as_bytes(), PATIENCE).is_err() {
                 return;
             }
             o
         }
         None => {
             let (dump, o, id) = kv.begin_sync();
+            spool = match Spool::start(kv, o) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    crate::cdb_log(&format!("kv: the records for a new replica cannot be kept: {e}"));
+                    return;
+                }
+            };
             let tmp = Removed(kv.temp_path("dump"));
             let write = || -> std::io::Result<u64> {
                 let mut f = std::io::BufWriter::new(std::fs::File::create_new(&tmp.0)?);
@@ -319,7 +510,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
                     std::thread::sleep(Duration::from_millis(5));
                     if t.elapsed() >= KEEPALIVE {
                         t = Instant::now();
-                        let _ = w.write_all(b"\n");
+                        let _ = send(kv, &mut w, b"\n", PATIENCE);
                     }
                 }
                 job.join()
@@ -334,9 +525,17 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             };
             drop(dump);
             let sent = (|| -> std::io::Result<()> {
-                w.write_all(format!("+FULL {id} {o}\r\n${len}\r\n").as_bytes())?;
-                std::io::copy(&mut std::fs::File::open(&tmp.0)?, &mut w)?;
-                w.write_all(b"\r\n")
+                send(kv, &mut w, format!("+FULL {id} {o}\r\n${len}\r\n").as_bytes(), PATIENCE)?;
+                let mut f = std::fs::File::open(&tmp.0)?;
+                let mut b = vec![0u8; 1 << 20];
+                loop {
+                    let n = f.read(&mut b)?;
+                    if n == 0 {
+                        break;
+                    }
+                    send(kv, &mut w, &b[..n], PATIENCE)?;
+                }
+                send(kv, &mut w, b"\r\n", PATIENCE)
             })();
             if sent.is_err() {
                 return;
@@ -344,11 +543,13 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             o
         }
     };
-    kv.repl.attach(conn, addr, off);
+    kv.repl.attach(conn, addr, off, spool.is_some());
     let gone = Arc::new(AtomicBool::new(false));
+    // (the replica understands signs of life: they are no part of the records)
+    let beat = Arc::new(AtomicBool::new(false));
     // the acknowledgements, on the same connection
     let reader = {
-        let (kv, gone) = (kv.clone(), gone.clone());
+        let (kv, gone, beat) = (kv.clone(), gone.clone(), beat.clone());
         let Ok(mut r) = sock.try_clone() else {
             kv.repl.detach(conn);
             return;
@@ -357,41 +558,68 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
         std::thread::Builder::new().name("kv-repl-acks".into()).spawn(move || {
             let mut buf = Vec::new();
             let mut tmp = [0u8; 4096];
+            let mut heard = Instant::now();
             while !gone.load(Relaxed) && !kv.stop.load(Relaxed) {
                 match r.read(&mut tmp) {
                     Ok(0) => break,
-                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Ok(n) => {
+                        heard = Instant::now();
+                        buf.extend_from_slice(&tmp[..n])
+                    }
                     Err(x) if matches!(x.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                        continue
+                        // (it acknowledges every second; a slow disk may hold it up)
+                        if beat.load(Relaxed) && heard.elapsed() > 4 * SILENCE {
+                            break;
+                        }
+                        continue;
                     }
                     Err(_) => break,
                 }
                 let mut at = 0;
                 while let Parsed::Cmd(argv, n) = resp::parse(&buf[at..]) {
                     at += n;
-                    if argv.len() == 2 && argv[0].eq_ignore_ascii_case(b"ryntar.ack") {
+                    if argv.len() >= 2 && argv[0].eq_ignore_ascii_case(b"ryntar.ack") {
                         if let Some(o) = std::str::from_utf8(&argv[1]).ok().and_then(|s| s.parse().ok()) {
                             kv.repl.ack(conn, o);
+                        }
+                        if argv.get(2).is_some_and(|x| x == b"BEAT") {
+                            beat.store(true, Relaxed);
                         }
                     }
                 }
                 buf.drain(..at);
             }
             gone.store(true, Relaxed);
+            let _ = r.shutdown(std::net::Shutdown::Both);
         })
     };
+    let mut ok = true;
+    if let Some(s) = spool.take() {
+        match s.send(kv, &mut w) {
+            Ok(n) => off += n,
+            Err(e) => {
+                crate::cdb_log(&format!("kv: a replica did not take its keys: {e}"));
+                ok = false;
+            }
+        }
+    }
     let mut out = Vec::with_capacity(1 << 20);
-    while !gone.load(Relaxed) && !kv.stop.load(Relaxed) {
+    let mut last = Instant::now();
+    while ok && !gone.load(Relaxed) && !kv.stop.load(Relaxed) {
         out.clear();
         match kv.repl.read(off, &mut out, Duration::from_millis(100)) {
             Some(end) => {
-                if !out.is_empty() && w.write_all(&out).is_err() {
-                    break;
+                if out.is_empty() && beat.load(Relaxed) && last.elapsed() >= KEEPALIVE {
+                    out.push(b'\n');
+                }
+                if !out.is_empty() {
+                    last = Instant::now();
+                    ok = send(kv, &mut w, &out, PATIENCE).is_ok();
                 }
                 off = end;
             }
             // (fell out of the backlog: the replica takes the keys again)
-            None => break,
+            None => ok = false,
         }
     }
     gone.store(true, Relaxed);

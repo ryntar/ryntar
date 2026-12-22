@@ -20,6 +20,7 @@ pub mod migrate;
 pub mod num;
 pub mod proxy;
 pub mod pubsub;
+pub mod ranked;
 pub mod repl;
 pub mod replica;
 pub mod resp;
@@ -249,6 +250,10 @@ pub struct Kv {
     lease: Mutex<Option<Lease>>,
     /// Slot ranges being copied to another shard: writes to them answer TRYAGAIN (`migrate.rs`).
     pub(crate) moving: RwLock<Vec<(u16, u16)>>,
+    /// When the copy of the ranges in `moving` ended.
+    pub(crate) copied: Mutex<Vec<((u16, u16), std::time::Instant)>>,
+    /// Goes up when slots begin or end to move, or the owner of some changes.
+    pub(crate) slots_gen: AtomicU64,
     /// What this node answers as a Sentinel.
     sentinel_view: RwLock<Option<sentinel::View>>,
     sentinel_on: AtomicBool,
@@ -320,6 +325,9 @@ pub struct Opts {
     pub read_only: bool,
     /// The database (`SELECT`) of the client.
     pub db: u32,
+    /// The state of the slots ([`Kv::slots_gen`]) in which the command was found to belong here: a write is refused
+    /// when they changed before it had its locks.
+    pub slots: Option<u64>,
 }
 
 /// What running a command gave.
@@ -329,6 +337,20 @@ pub struct Out {
     pub retry_as: Option<Vec<Bytes>>,
     /// Journal record to wait for (`appendfsync always`).
     pub seq: u64,
+}
+
+fn moved_since() -> Reply {
+    Reply::err("TRYAGAIN the slot is moving to another shard, try again")
+}
+
+/// A command of a transaction, as [`Kv::run_multi`] takes it.
+pub enum Step {
+    /// One of the table, with its keys as they are stored, in this database.
+    Data(Vec<Bytes>, u32),
+    /// `EVAL`, `FCALL` and the like.
+    Script(Vec<Bytes>, u32),
+    /// Already done: it needs no key.
+    Done(Reply),
 }
 
 pub fn unknown_command(argv: &[Bytes]) -> Reply {
@@ -405,6 +427,8 @@ impl Kv {
             proxy: AtomicBool::new(false),
             lease: Mutex::new(None),
             moving: RwLock::new(Vec::new()),
+            copied: Mutex::default(),
+            slots_gen: AtomicU64::new(0),
             sentinel_view: RwLock::new(None),
             sentinel_on: AtomicBool::new(false),
             pub_fwd: std::sync::Once::new(),
@@ -593,18 +617,54 @@ impl Kv {
             for g in lk.shards() {
                 for e in g.all() {
                     if e.key.starts_with(prefix) && !e.expired(now) {
-                        if let types::Value::Hash(h) = &*e.val {
+                        if let types::Value::Hash(_) = &*e.val {
                             out.push(HashChange {
                                 index: name.to_string(),
                                 key: e.key.clone(),
                                 ver: e.ver,
-                                fields: Some(h.m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
+                                gone: false,
                             });
                         }
                     }
                 }
             }
             out
+        }
+    }
+
+    /// The hashes of the declared indices whose version is `since` or later (versions are times in microseconds):
+    /// what an index may lack after a crash or a change of the primary.
+    pub fn hashes_since(&self, since: u64) -> Vec<HashChange> {
+        let mut out = Vec::new();
+        if !self.has_indices() {
+            return out;
+        }
+        for i in 0..db::SHARDS {
+            let sh = self.db.shard(i);
+            for e in sh.all() {
+                if e.ver >= since && matches!(&*e.val, types::Value::Hash(_)) {
+                    if let Some(index) = self.index_of(&e.key) {
+                        out.push(HashChange {
+                            index,
+                            key: e.key.clone(),
+                            ver: e.ver,
+                            gone: false,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The hash under `key` now, and its version.
+    pub fn hash_doc(&self, key: &[u8]) -> Option<(Vec<(Bytes, Bytes)>, u64)> {
+        let h = self.db.hash(key);
+        let sh = self.db.shard(Db::shard_of(h));
+        let e = sh.get(h, key)?;
+        match &*e.val {
+            types::Value::Hash(x) => Some((x.m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(), e.ver)),
+            _ => None,
         }
     }
 
@@ -678,6 +738,14 @@ impl Kv {
             let keys: Vec<&[u8]> = pos.iter().map(|&i| argv[i].as_slice()).collect();
             self.db.lock(&keys)
         };
+        if spec.write() && self.slots_moved(o) {
+            return Out {
+                reply: moved_since(),
+                would_block: false,
+                retry_as: None,
+                seq: 0,
+            };
+        }
         let mut c = Ctx::new(self, lk, now_ms());
         c.loading = o.loading;
         c.no_block = !o.may_block;
@@ -699,25 +767,29 @@ impl Kv {
         }
     }
 
-    /// Runs the commands of a transaction under every lock; None when a watched key changed.
+    fn slots_moved(&self, o: &Opts) -> bool {
+        !o.loading && o.slots.is_some_and(|g| g != self.slots_gen.load(Ordering::Acquire))
+    }
+
+    /// Runs `n` commands of a transaction under every lock, those `step` gives (which must not take a lock of the
+    /// store); None when a watched key changed. `grows`: one of them may need more memory, `writes`: may write.
     pub fn run_multi(
         &self,
-        cmds: &[Vec<Bytes>],
+        n: usize,
+        step: &mut dyn FnMut(usize) -> Step,
+        (grows, writes): (bool, bool),
         watch: &[(Bytes, u64)],
-        epoch: Option<u64>,
         o: &Opts,
     ) -> (Option<Vec<Reply>>, u64) {
         // (keys are evicted before the transaction: it holds every lock)
-        let grows = |a: &Vec<Bytes>| cmd::lookup(&a[0]).is_some_and(|s| s.flags & cmd::DENYOOM != 0);
-        let full = cmds.iter().any(grows) && self.make_room().is_err();
+        let full = grows && self.make_room().is_err();
         let lk = self.db.lock_all();
         let mut c = Ctx::new(self, lk, now_ms());
         c.client = o.client;
         c.v3 = o.v3;
-        c.db = o.db;
         c.no_block = true;
-        if epoch.is_some_and(|e| e != self.db.epoch.load(Ordering::Relaxed)) {
-            return (None, 0);
+        if writes && self.slots_moved(o) {
+            return (Some(vec![moved_since(); n]), 0);
         }
         for (k, ver) in watch {
             let now = c.peek(k).map(|e| e.ver).unwrap_or(0);
@@ -729,11 +801,30 @@ impl Kv {
                 return (None, seq);
             }
         }
-        let mut replies = Vec::with_capacity(cmds.len());
+        let mut replies = Vec::with_capacity(n);
         let mut recs: Vec<Vec<Bytes>> = Vec::new();
-        for argv in cmds {
+        for i in 0..n {
+            let argv = match step(i) {
+                Step::Done(r) => {
+                    replies.push(r);
+                    continue;
+                }
+                Step::Script(argv, db) => {
+                    c.db = db;
+                    let (r, back) = self.script_in(Some(c), &argv, &Opts { db, ..*o });
+                    c = back.unwrap_or_else(|| unreachable!("a script gives its locks back"));
+                    c.v3 = o.v3;
+                    recs.append(&mut c.fx.journal);
+                    replies.push(r);
+                    continue;
+                }
+                Step::Data(argv, db) => {
+                    c.db = db;
+                    argv
+                }
+            };
             let Some(spec) = cmd::lookup(&argv[0]) else {
-                replies.push(unknown_command(argv));
+                replies.push(unknown_command(&argv));
                 continue;
             };
             if spec.write() && self.repl.replica.load(Ordering::Relaxed) {
@@ -755,9 +846,9 @@ impl Kv {
                 replies.push(oom());
                 continue;
             }
-            let r = apply(&mut c, spec, argv);
+            let r = apply(&mut c, spec, &argv);
             if spec.flags & cmd::WRITE == 0 && self.ctl.tracks() && !r.is_err() {
-                let keys: Vec<Bytes> = spec.keys(argv).into_iter().map(|i| argv[i].clone()).collect();
+                let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
                 self.ctl.read(o.client, &keys, false);
             }
             recs.append(&mut c.fx.journal);
@@ -861,8 +952,9 @@ impl Kv {
             }
         }
         if fx.wake {
-            self.blk.wake();
+            self.blk.wake_all();
         }
+        self.blk.wake(&fx.woken);
     }
 
     /// This node may take writes as a primary for `time` from `asked` (and `asked_ms`, the wall clock then): when the
@@ -907,17 +999,24 @@ impl Kv {
 
     /// Evicts keys by the policy until memory is under `maxmemory`; Err when it cannot.
     pub fn make_room(&self) -> Result<(), Reply> {
-        let mut tries = 0;
+        let t0 = std::time::Instant::now();
+        let mut n = 0u32;
         while self.over_limit() {
             let p = self.policy();
-            if p == Policy::NoEviction || tries > 64 {
+            let full = || {
                 self.stats.rejected.fetch_add(1, Ordering::Relaxed);
-                return Err(oom());
+                Err(oom())
+            };
+            if p == Policy::NoEviction {
+                return full();
             }
-            tries += 1;
+            // (a command does not wait longer for room: the next ones go on with it, as in Redis)
+            n += 1;
+            if n.is_multiple_of(64) && t0.elapsed() > Duration::from_millis(50) {
+                break;
+            }
             let Some(key) = self.victim(p) else {
-                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
-                return Err(oom());
+                return full();
             };
             let lk = self.db.lock(&[&key]);
             let mut c = Ctx::new(self, lk, now_ms());
@@ -967,6 +1066,17 @@ impl Kv {
                     best = Some((score, e.key.clone()));
                 }
                 break;
+            }
+        }
+        if best.is_none() {
+            // (few keys in many shards: chance missed them)
+            let from = Db::shard_of(rand_u64());
+            for i in 0..db::SHARDS {
+                let sh = self.db.shard((from + i) % db::SHARDS);
+                let mut all = sh.all().filter(|e| !volatile || e.exp != 0);
+                if let Some(e) = all.next() {
+                    return Some(e.key.clone());
+                }
             }
         }
         best.map(|(_, k)| k)
@@ -1214,7 +1324,7 @@ impl Kv {
         }
         let r = self.call(argv);
         let fed = repl::Repl::take_fed();
-        let want = self.cfg.min_replicas.min(self.repl.replicas().len());
+        let want = self.cfg.min_replicas.min(self.repl.ready());
         if want > 0 && fed > 0 && self.repl.wait(fed, want, Some(self.cfg.replica_timeout)) < want {
             return Reply::err("NOREPLICAS the write reached no replica in time: it may be lost");
         }
@@ -1291,8 +1401,12 @@ impl Dump {
             resp::encode_cmd(&mut buf, r);
         }
         for e in &self.entries {
+            log::read_failed();
             for r in aof::records_of(e) {
                 resp::encode_cmd(&mut buf, &r);
+            }
+            if log::read_failed() {
+                return Err(io::Error::other("an entry of a stream cannot be read"));
             }
             if buf.len() >= 1 << 16 {
                 w.write_all(&buf)?;
@@ -1319,7 +1433,10 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     c.custom_journal = false;
     c.would_block = false;
     let before = c.fx.journal.len();
-    let r = (spec.f)(c, argv);
+    let mut r = (spec.f)(c, argv);
+    if spec.name.starts_with("json.") && json::too_many() {
+        r = Reply::err("ERR the path selects too many values");
+    }
     let dirty = c.dirty();
     c.finish();
     if spec.write() && !r.is_err() && !c.custom_journal && dirty {
@@ -1378,7 +1495,7 @@ impl Server {
     /// Stops accepting, writes the journal out and waits for the threads.
     pub fn stop(self) {
         self.kv.stop.store(true, Ordering::Relaxed);
-        self.kv.blk.wake();
+        self.kv.blk.wake_all();
         for t in self.threads {
             let _ = t.join();
         }
@@ -1396,7 +1513,11 @@ fn cron(kv: Arc<Kv>) {
     while !kv.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
         tick += 1;
+        kv.db.follow_clock();
         kv.sweep();
+        if tick.is_multiple_of(100) && kv.ft_on.load(Ordering::Acquire) {
+            cmd::search::tidy(&kv);
+        }
         if tick.is_multiple_of(50) {
             kv.db.recount();
         }

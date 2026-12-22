@@ -268,6 +268,17 @@ impl Raft {
         self.lock().role == Role::Leader
     }
 
+    /// Whether it is the leader for sure: a majority answered what it asked within the last [`LEADERLESS`]. One whose
+    /// process stood still finds out only later that there is another.
+    pub fn leads_now(&self) -> bool {
+        let i = self.lock();
+        i.role == Role::Leader && self.answered(&i) >= self.quorum()
+    }
+
+    fn answered(&self, i: &Inner) -> usize {
+        1 + i.heard.values().filter(|t| t.elapsed() < LEADERLESS).count()
+    }
+
     // ------------------------------------------------------------ main loop
 
     fn run(self: Arc<Self>) {
@@ -413,8 +424,7 @@ impl Raft {
         if i.role != Role::Leader {
             return;
         }
-        let n = 1 + i.heard.values().filter(|t| t.elapsed() < LEADERLESS).count();
-        if n < self.quorum() {
+        if self.answered(&i) < self.quorum() {
             cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "raft: the majority does not answer, no longer the leader"; term = i.p.term);
             i.role = Role::Follower;
             i.leader = None;
@@ -438,6 +448,8 @@ impl Raft {
             };
             (i.p.term, req)
         };
+        // (the answer tells how it was when this was asked: it may be read long after)
+        let asked = Instant::now();
         let Some(r) = self.rpc(addr, "append", &req) else {
             return;
         };
@@ -451,7 +463,7 @@ impl Raft {
         if i.role != Role::Leader || i.p.term != term {
             return;
         }
-        i.heard.insert(pid.to_string(), Instant::now());
+        i.heard.insert(pid.to_string(), asked);
         let m = r["match"].as_u64().unwrap_or(0).min(i.last_index());
         if r["ok"].as_bool() == Some(true) {
             // replies may arrive out of order: the match index only grows
@@ -1113,6 +1125,7 @@ mod tests {
         for t in r.lock().heard.values_mut() {
             *t = Instant::now().checked_sub(LEADERLESS).unwrap();
         }
+        assert!(r.is_leader() && !r.leads_now());
         r.check_majority();
         assert!(!r.is_leader() && r.leader().is_none());
         let _ = std::fs::remove_dir_all(dir);

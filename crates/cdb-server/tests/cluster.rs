@@ -471,6 +471,7 @@ fn a_snapshot_has_the_keys_of_every_kv_shard() {
         assert!(t0.elapsed() < Duration::from_secs(60), "the kv shards did not start");
         std::thread::sleep(Duration::from_millis(300));
     }
+    wait_writable(&c);
     for i in 0..100 {
         let r = redis_routed(c.kv[0], &["SET", &format!("key{i}"), &i.to_string()]);
         assert_eq!(r.unwrap(), "+OK");
@@ -919,6 +920,15 @@ fn a_kv_primary_that_was_frozen_acknowledges_no_lost_writes() {
     }
 }
 
+/// A primary takes writes once the masters gave it a lease, a moment after it has its slots.
+fn wait_writable(c: &Cluster) {
+    let t0 = Instant::now();
+    while !(0..20).all(|i| redis_routed(c.kv[0], &["SET", &format!("key{i}"), "0"]).is_ok_and(|r| r == "+OK")) {
+        assert!(t0.elapsed() < Duration::from_secs(60), "the primaries take no writes");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 /// The reply of `port` to `args`, following `MOVED` once.
 fn redis_routed(port: u16, args: &[&str]) -> Result<String, String> {
     let r = redis(port, args)?;
@@ -1033,6 +1043,7 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
         assert!(t0.elapsed() < Duration::from_secs(60), "the kv shards did not start");
         std::thread::sleep(Duration::from_millis(300));
     }
+    wait_writable(&c);
     for i in 0..300 {
         let k = format!("key{i}");
         assert_eq!(redis_routed(c.kv[0], &["SET", &k, &i.to_string()]).unwrap(), "+OK");

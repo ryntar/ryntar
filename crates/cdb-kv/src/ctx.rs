@@ -86,12 +86,15 @@ pub fn wrongtype() -> Reply {
     Reply::err(WRONGTYPE)
 }
 
-/// A hash under the prefix of a declared index changed: the document to index (None: delete it).
+/// A hash under the prefix of a declared index changed: its document is made when it is indexed
+/// ([`crate::Kv::hash_doc`]), so that a queue of changes holds keys only.
+#[derive(Clone, Debug)]
 pub struct HashChange {
     pub index: String,
     pub key: Bytes,
     pub ver: u64,
-    pub fields: Option<Vec<(Bytes, Bytes)>>,
+    /// The key went.
+    pub gone: bool,
 }
 
 #[derive(Default)]
@@ -101,7 +104,9 @@ pub struct Effects {
     /// Keyspace notifications: class, event, key.
     pub notes: Vec<(u32, &'static str, Bytes)>,
     pub hashes: Vec<HashChange>,
-    /// Keys a blocked client may now find something in.
+    /// Keys written while clients are blocked: those that wait for them try again.
+    pub woken: Vec<Bytes>,
+    /// Every blocked client tries again.
     pub wake: bool,
     /// Keys written or gone, for clients that track them (only while some client tracks).
     pub modified: Vec<Bytes>,
@@ -171,6 +176,12 @@ impl<'a> Ctx<'a> {
         let sh = self.lk.shard(h);
         match sh.get(h, key) {
             None => false,
+            // (a replica removes nothing itself: the primary may have given the key more time)
+            Some(e)
+                if !loading && e.expired(now) && self.kv.repl.replica.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                false
+            }
             Some(e) if !loading && e.expired(now) => {
                 sh.remove(h, key);
                 self.expired(key);
@@ -205,7 +216,7 @@ impl<'a> Ctx<'a> {
                 index: ix,
                 key: key.to_vec(),
                 ver: self.kv.db.next_ver(),
-                fields: None,
+                gone: true,
             });
         }
     }
@@ -234,8 +245,10 @@ impl<'a> Ctx<'a> {
                 self.touched_set.insert(key.to_vec());
             }
             self.touched.push(key.to_vec());
+            if self.kv.blk.count.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                self.fx.woken.push(key.to_vec());
+            }
         }
-        self.fx.wake = true;
     }
 
     pub fn dirty(&self) -> bool {
@@ -277,6 +290,12 @@ impl<'a> Ctx<'a> {
             st.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         hit
+    }
+
+    /// The value itself, not a copy: a command may go on with it while it changes other keys.
+    pub fn shared(&mut self, key: &[u8]) -> Option<Arc<Value>> {
+        self.get(key)?;
+        self.peek(key).map(|e| e.val.clone())
     }
 
     /// The entry, to be modified (marks it touched).
@@ -415,19 +434,13 @@ impl<'a> Ctx<'a> {
                 Value::Hash(_) => self.kv.index_of(&key),
                 _ => None,
             };
-            let fields = match (&ix, &*e.val) {
-                (Some(_), Value::Hash(hh)) => {
-                    Some(hh.m.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>())
-                }
-                _ => None,
-            };
             sh.account(old, new, exp, exp);
             if let Some(ix) = ix {
                 self.fx.hashes.push(HashChange {
                     index: ix,
                     key: key.clone(),
                     ver,
-                    fields,
+                    gone: false,
                 });
             }
         }

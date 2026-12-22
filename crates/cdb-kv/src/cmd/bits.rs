@@ -230,36 +230,40 @@ pub fn bitop(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if op == "not" && a.len() != 4 {
         return Reply::err("ERR BITOP NOT must be called with a single source key.");
     }
-    let mut srcs: Vec<Option<Bytes>> = Vec::with_capacity(a.len() - 3);
-    for k in &a[3..] {
-        match read(c, k) {
-            Ok(v) => srcs.push(v.cloned()),
+    // (one source at a time, none is copied; a shorter one goes on with zero bytes)
+    let mut out: Bytes = Vec::new();
+    for (i, k) in a[3..].iter().enumerate() {
+        let src: &[u8] = match read(c, k) {
+            Ok(v) => v.map_or(&[], |v| v.as_slice()),
             Err(e) => return e,
+        };
+        if i == 0 {
+            out = src.to_vec();
+            if op == "not" {
+                out.iter_mut().for_each(|x| *x = !*x);
+            }
+            continue;
+        }
+        if out.len() < src.len() {
+            out.resize(src.len(), 0);
+        }
+        let (head, tail) = out.split_at_mut(src.len());
+        match op.as_str() {
+            "and" => {
+                head.iter_mut().zip(src).for_each(|(x, y)| *x &= y);
+                tail.fill(0);
+            }
+            "or" => head.iter_mut().zip(src).for_each(|(x, y)| *x |= y),
+            _ => head.iter_mut().zip(src).for_each(|(x, y)| *x ^= y),
         }
     }
-    let max = srcs
-        .iter()
-        .map(|s| s.as_ref().map_or(0, |s| s.len()))
-        .max()
-        .unwrap_or(0);
+    let max = out.len();
     let dst = &a[2];
     if max == 0 {
         if c.del(dst) {
             c.notify(note::GENERIC, "del", dst);
         }
         return Reply::Int(0);
-    }
-    let byte = |s: &Option<Bytes>, i: usize| s.as_ref().and_then(|s| s.get(i)).copied().unwrap_or(0);
-    let mut out = vec![0u8; max];
-    for (i, o) in out.iter_mut().enumerate() {
-        let mut v = byte(&srcs[0], i);
-        match op.as_str() {
-            "not" => v = !v,
-            "and" => srcs[1..].iter().for_each(|s| v &= byte(s, i)),
-            "or" => srcs[1..].iter().for_each(|s| v |= byte(s, i)),
-            _ => srcs[1..].iter().for_each(|s| v ^= byte(s, i)),
-        }
-        *o = v;
     }
     c.del(dst);
     c.put(dst, Value::Str(out), 0);

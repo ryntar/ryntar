@@ -58,6 +58,7 @@ pub(crate) struct Engine {
     /// Cached scripts: their flags and code; the compiled ones are in `script_fns` by their SHA1 (mlua has
     /// room for only a few thousand references to Lua values: tables of Lua keep them).
     scripts: HashMap<String, (u32, Vec<u8>)>,
+    script_bytes: usize,
     script_fns: Table,
     funcs: HashMap<String, Func>,
     /// The functions of the libraries by name.
@@ -287,7 +288,17 @@ fn seq(lua: &Lua, a: Vec<Reply>, v3: bool) -> mlua::Result<Value> {
 
 /// What a script returned, as a reply.
 fn from_lua(v: &Value, v3: bool) -> Reply {
-    from_lua_at(v, v3, 0)
+    LEFT.set(cmd::MAX_REPLY);
+    let r = from_lua_at(v, v3, 0);
+    if LEFT.get() == 0 {
+        return cmd::too_large();
+    }
+    r
+}
+
+thread_local! {
+    /// The bytes the reply being made may still take: a table that holds itself twice makes one without end.
+    static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
@@ -296,6 +307,17 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
         return Reply::err("ERR reached lua stack limit");
     }
     let _ = v3;
+    let size = match v {
+        Value::String(x) => 32 + x.as_bytes().len(),
+        // (what it takes, and for the time: a script holds every key)
+        Value::Table(_) => 256,
+        _ => 32,
+    };
+    let left = LEFT.get().saturating_sub(size);
+    LEFT.set(left);
+    if left == 0 {
+        return Reply::Nil;
+    }
     match v {
         Value::Nil => Reply::Nil,
         Value::Boolean(false) => Reply::Nil,
@@ -339,6 +361,9 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
                 match t.raw_get::<Value>(i) {
                     Ok(Value::Nil) | Err(_) => break,
                     Ok(x) => out.push(from_lua_at(&x, v3, depth + 1)),
+                }
+                if LEFT.get() == 0 {
+                    break;
                 }
                 i += 1;
             }
@@ -399,6 +424,9 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
         }
         out.push(b'"');
     };
+    if out.len() > cmd::MAX_REPLY {
+        return Err(lerr("the result is larger than 512MB"));
+    }
     match v {
         Value::Nil => out.extend_from_slice(b"null"),
         Value::LightUserData(p) if p.0.is_null() => out.extend_from_slice(b"null"),
@@ -556,6 +584,9 @@ fn mp_pack(out: &mut Vec<u8>, v: &Value, depth: usize) -> mlua::Result<()> {
     if depth >= 16 && matches!(v, Value::Table(_)) {
         out.push(0xc0);
         return Ok(());
+    }
+    if out.len() > cmd::MAX_REPLY {
+        return Err(lerr("the result is larger than 512MB"));
     }
     match v {
         Value::Boolean(b) => out.push(if *b { 0xc3 } else { 0xc2 }),
@@ -1240,6 +1271,7 @@ impl Engine {
             lua,
             gen: u64::MAX,
             scripts: HashMap::new(),
+            script_bytes: 0,
             script_fns,
             funcs: HashMap::new(),
             fn_tab,
@@ -1264,9 +1296,11 @@ impl Engine {
             .set_environment(self.env.clone())
             .into_function()
             .map_err(|e| format!("ERR Error compiling script (new function): {}", err_text(&e)))?;
-        // (at most this many scripts are kept)
-        if self.scripts.len() >= 100_000 {
+        // (at most this many scripts are kept, and bytes of them)
+        self.script_bytes += body.len();
+        if self.scripts.len() >= 100_000 || self.script_bytes > 64 << 20 {
             self.flush_scripts();
+            self.script_bytes = body.len();
         }
         self.script_fns
             .raw_set(sha.as_str(), f)
@@ -1277,6 +1311,7 @@ impl Engine {
 
     fn flush_scripts(&mut self) {
         self.scripts.clear();
+        self.script_bytes = 0;
         if let Ok(t) = self.lua.create_table() {
             self.script_fns = t;
         }
@@ -1405,7 +1440,15 @@ impl Kv {
         let mut g = self.lua.lock().unwrap_or_else(|p| p.into_inner());
         if g.is_none() {
             match Engine::new() {
-                Ok(e) => *g = Some(e),
+                Ok(e) => {
+                    // (scripts have a limit of their own: half of maxmemory, 1GB at most)
+                    let max = match self.maxmemory() {
+                        0 => 1 << 30,
+                        m => (m / 2).clamp(64 << 20, 1 << 30),
+                    };
+                    let _ = e.lua.set_memory_limit(max);
+                    *g = Some(e)
+                }
                 Err(e) => crate::cdb_log(&format!("kv: the Lua interpreter cannot start: {e}")),
             }
         }
@@ -1436,29 +1479,56 @@ impl Kv {
     }
 
     pub fn script(&self, argv: &[Bytes], o: &Opts) -> Out {
-        let out = |reply| Out {
+        let (reply, c) = self.script_in(None, argv, o);
+        let mut seq = 0;
+        if let Some(mut c) = c {
+            let recs = std::mem::take(&mut c.fx.journal);
+            seq = if recs.len() > 1 {
+                let mut all = vec![vec![b"MULTI".to_vec()]];
+                all.extend(recs);
+                all.push(vec![b"EXEC".to_vec()]);
+                self.journal(&all)
+            } else {
+                self.journal(&recs)
+            };
+            let fx = std::mem::take(&mut c.fx);
+            drop(c);
+            self.post(fx);
+        }
+        Out {
             reply,
             would_block: false,
             retry_as: None,
-            seq: 0,
-        };
+            seq,
+        }
+    }
+
+    /// Runs a script under the locks of `held` (a transaction), or takes every lock; its reply, and the locks with
+    /// what is to be journaled. Without `held` there are none when it did not run.
+    pub(crate) fn script_in<'k>(&'k self, held: Option<Ctx<'k>>, argv: &[Bytes], o: &Opts) -> (Reply, Option<Ctx<'k>>) {
+        let mut held = held;
+        macro_rules! out {
+            ($r:expr) => {
+                return ($r, held.take())
+            };
+        }
         let name = s(&argv[0]).to_ascii_lowercase();
         if argv.len() < 3 {
-            return out(cmd::wrong_args(&name));
+            out!(cmd::wrong_args(&name));
         }
         let ro = name.ends_with("_ro");
         let Some(numkeys) = int_arg(&argv[2]) else {
-            return out(Reply::err(if name.starts_with("fcall") {
+            out!(Reply::err(if name.starts_with("fcall") {
                 "ERR Bad number of keys provided"
             } else {
                 "ERR value is not an integer or out of range"
             }));
         };
         if numkeys < 0 {
-            return out(Reply::err("ERR Number of keys can't be negative"));
+            out!(Reply::err("ERR Number of keys can't be negative"));
         }
         if numkeys as usize > argv.len() - 3 {
-            return out(Reply::err("ERR Number of keys can't be greater than number of args"));
+            out!(Reply::err("ERR Number of keys can't be greater than number of args"));
         }
         let keys = &argv[3..3 + numkeys as usize];
         let args = &argv[3 + numkeys as usize..];
@@ -1467,7 +1537,7 @@ impl Kv {
         let mut flags = {
             let mut g = self.engine();
             let Some(e) = g.as_mut() else {
-                return out(Reply::err("ERR the Lua interpreter is not available"));
+                out!(Reply::err("ERR the Lua interpreter is not available"));
             };
             let r = if fcall {
                 let f = s(&argv[1]).to_ascii_lowercase();
@@ -1486,12 +1556,12 @@ impl Kv {
             };
             match r {
                 Ok(f) => f,
-                Err(m) => return out(Reply::Err(m)),
+                Err(m) => out!(Reply::Err(m)),
             }
         };
         if ro {
             if flags & DECLARED != 0 && flags & NO_WRITES == 0 {
-                return out(Reply::err(
+                out!(Reply::err(
                     "ERR Can not execute a script with write flag using *_ro command.",
                 ));
             }
@@ -1500,32 +1570,42 @@ impl Kv {
         let replica = self.repl.replica.load(Ordering::Relaxed);
         if flags & DECLARED != 0 && flags & NO_WRITES == 0 {
             if replica {
-                return out(Reply::err("READONLY You can't write against a read only replica."));
+                out!(Reply::err("READONLY You can't write against a read only replica."));
             }
             if let Some(e) = self.no_writes() {
-                return out(e);
+                out!(e);
             }
             if flags & ALLOW_OOM == 0 {
-                if let Err(r) = self.make_room() {
-                    return out(r);
+                // (a transaction made room before it took the locks)
+                let room = match &held {
+                    None => self.make_room(),
+                    Some(_) if self.over_limit() => Err(crate::oom()),
+                    Some(_) => Ok(()),
+                };
+                if let Err(r) = room {
+                    out!(r);
                 }
             }
-        } else if flags & NO_WRITES == 0 && self.over_limit() {
+        } else if held.is_none() && flags & NO_WRITES == 0 && self.over_limit() {
             let _ = self.make_room();
         }
-        let lk = self.db.lock_all();
-        let mut c = Ctx::new(self, lk, now_ms());
+        let mut c = match held.take() {
+            Some(c) => c,
+            None => Ctx::new(self, self.db.lock_all(), now_ms()),
+        };
         c.client = o.client;
         c.v3 = false;
         c.no_block = true;
+        // (the records of the transaction so far are its caller's)
+        held = Some(c);
         let mut g = self.engine();
         let Some(e) = g.as_mut() else {
-            return out(Reply::err("ERR the Lua interpreter is not available"));
+            out!(Reply::err("ERR the Lua interpreter is not available"));
         };
         let (f, sha) = if fcall {
             match e.fn_tab.raw_get::<Value>(s(&argv[1]).to_ascii_lowercase()) {
                 Ok(Value::Function(f)) => (f, s(&argv[1])),
-                _ => return out(Reply::err("ERR Function not found")),
+                _ => out!(Reply::err("ERR Function not found")),
             }
         } else {
             let sha = if name.starts_with("evalsha") {
@@ -1535,10 +1615,12 @@ impl Kv {
             };
             match e.script_fns.raw_get::<Value>(sha.as_str()) {
                 Ok(Value::Function(f)) => (f, sha),
-                _ => return out(Reply::err("NOSCRIPT No matching script. Please use EVAL.")),
+                _ => out!(Reply::err("NOSCRIPT No matching script. Please use EVAL.")),
             }
         };
-        let mut c = c;
+        let Some(mut c) = held.take() else {
+            unreachable!("the locks were taken above")
+        };
         c.db = o.db;
         let run = RefCell::new(Run {
             c,
@@ -1559,26 +1641,10 @@ impl Kv {
         .unwrap_or_else(|_| Reply::err("ERR the script failed inside the interpreter"));
         self.script_busy.store(false, Ordering::Relaxed);
         drop(g);
-        let mut run = run.into_inner();
-        let recs = std::mem::take(&mut run.c.fx.journal);
-        let seq = if recs.len() > 1 {
-            let mut all = vec![vec![b"MULTI".to_vec()]];
-            all.extend(recs);
-            all.push(vec![b"EXEC".to_vec()]);
-            self.journal(&all)
-        } else {
-            self.journal(&recs)
-        };
-        let fx = std::mem::take(&mut run.c.fx);
-        drop(run);
-        self.post(fx);
         self.stats.commands.fetch_add(1, Ordering::Relaxed);
-        Out {
-            reply,
-            would_block: false,
-            retry_as: None,
-            seq,
-        }
+        let mut c = run.into_inner().c;
+        c.script = false;
+        (reply, Some(c))
     }
 
     /// `SCRIPT ...`.

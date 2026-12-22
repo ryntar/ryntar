@@ -7,7 +7,9 @@
 use crate::resp::Reply;
 use crate::types::Bytes;
 use crate::Kv;
+use std::sync::atomic::Ordering::AcqRel;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 impl Kv {
     /// Whether a write to slot `s` must wait: the slot is being copied to another shard.
@@ -17,9 +19,24 @@ impl Kv {
     }
 
     fn block(&self, from: u16, to: u16) {
-        let mut m = self.moving.write().unwrap_or_else(|p| p.into_inner());
-        if !m.contains(&(from, to)) {
-            m.push((from, to));
+        {
+            let mut m = self.moving.write().unwrap_or_else(|p| p.into_inner());
+            if !m.contains(&(from, to)) {
+                m.push((from, to));
+            }
+        }
+        self.copied(from, to, false);
+        self.slots_gen.fetch_add(1, AcqRel);
+        // (writes that were let in before run to their end here; those that still wait for a lock see that the
+        // slots changed: `Opts::slots`)
+        drop(self.db.lock_all());
+    }
+
+    fn copied(&self, from: u16, to: u16, done: bool) {
+        let mut c = self.copied.lock().unwrap_or_else(|p| p.into_inner());
+        c.retain(|x| x.0 != (from, to));
+        if done {
+            c.push(((from, to), Instant::now()));
         }
     }
 
@@ -28,6 +45,37 @@ impl Kv {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|&r| r != (from, to));
+        self.copied(from, to, false);
+        self.slots_gen.fetch_add(1, AcqRel);
+    }
+
+    fn mine(&self, from: u16) -> bool {
+        self.cluster()
+            .is_some_and(|v| v.owner(from).is_some_and(|o| o.nodes().any(|(n, _)| n.id == v.me)))
+    }
+
+    /// Ends moves that nobody ended: the leader of the masters that ran them is gone, or could not reach this node.
+    /// Called now and then on the primary of a shard.
+    pub fn settle_moves(self: &Arc<Self>) {
+        let c = self.copied.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for ((from, to), at) in c {
+            if !self.mine(from) {
+                if at.elapsed() > Duration::from_secs(10) {
+                    delete(self, from, to);
+                    self.unblock(from, to);
+                }
+            // (long after the leader may still give the slots away)
+            } else if at.elapsed() > Duration::from_secs(120) {
+                self.unblock(from, to);
+            }
+        }
+    }
+
+    /// A node that is no primary moves nothing.
+    pub fn forget_moves(&self) {
+        self.moving.write().unwrap_or_else(|p| p.into_inner()).clear();
+        self.copied.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.slots_gen.fetch_add(1, AcqRel);
     }
 }
 
@@ -54,8 +102,16 @@ pub fn migrate(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
         return Reply::err("ERR RYNTAR.MIGRATE <host:port> <from> <to>");
     };
     kv.block(from, to);
-    // (a write that was running when the block began settles before the keys are read)
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    let r = copy(kv, &addr, from, to);
+    if r.is_err() {
+        kv.unblock(from, to);
+    } else {
+        kv.copied(from, to, true);
+    }
+    r
+}
+
+fn copy(kv: &Arc<Kv>, addr: &str, from: u16, to: u16) -> Reply {
     let mut ups = crate::proxy::Upstreams::default();
     // (what an earlier copy that failed left there: keys deleted here since would come back)
     let clear = vec![
@@ -63,7 +119,7 @@ pub fn migrate(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
         from.to_string().into_bytes(),
         to.to_string().into_bytes(),
     ];
-    match ups.call(kv, &addr, false, &[clear]) {
+    match ups.call(kv, addr, false, &[clear]) {
         Ok(r) if r[0].first() != Some(&b'-') => {}
         Ok(r) => return Reply::err(format!("ERR copy to {addr}: {}", String::from_utf8_lossy(&r[0]).trim())),
         Err(e) => return Reply::err(format!("ERR copy to {addr}: {e}")),
@@ -94,7 +150,7 @@ pub fn migrate(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
         }
         // (the shard that takes the keys does not own their slots yet)
         cmds.insert(0, vec![b"RYNTAR.IMPORTING".to_vec()]);
-        match ups.call(kv, &addr, false, &cmds) {
+        match ups.call(kv, addr, false, &cmds) {
             Ok(rs) => {
                 if let Some(e) = rs.iter().find(|r| r.first() == Some(&b'-')) {
                     return Reply::err(format!("ERR copy to {addr}: {}", String::from_utf8_lossy(e).trim()));
@@ -140,15 +196,15 @@ pub fn drop_slots(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
         return Reply::err("ERR RYNTAR.DROPSLOTS <from> <to>");
     };
     // (writes stay blocked until this node knows the new owner: before, it would take them for keys it drops)
-    let t0 = std::time::Instant::now();
-    while kv.cluster().is_some_and(|v| {
-        v.owner(from)
-            .is_some_and(|o| o.primary.iter().chain(o.replicas.iter()).any(|n| n.id == v.me))
-    }) {
-        if t0.elapsed() > std::time::Duration::from_secs(30) {
+    let t0 = Instant::now();
+    while kv.cluster().is_some() && kv.mine(from) {
+        if t0.elapsed() > Duration::from_secs(30) {
             return Reply::err("ERR this node still has the slots: try again");
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if kv.repl.replica.load(std::sync::atomic::Ordering::Relaxed) {
+        return Reply::err("READONLY this node is no longer the primary of the shard");
     }
     let n = delete(kv, from, to);
     kv.unblock(from, to);

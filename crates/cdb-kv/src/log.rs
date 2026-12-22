@@ -54,6 +54,16 @@ impl Drop for SegFile {
     }
 }
 
+thread_local! {
+    static FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether an entry could not be read on this thread since the last call: a snapshot without it must not take the
+/// place of one that has it.
+pub fn read_failed() -> bool {
+    FAILED.replace(false)
+}
+
 impl SegFile {
     fn read(&self, at: u64, len: u32) -> Fields {
         let mut b = vec![0u8; len as usize];
@@ -82,6 +92,7 @@ impl SegFile {
             // (the file is ours and was written whole; a read error leaves the entry without fields)
             eprintln!("kv: reading a stream segment {} failed: {e}", self.path.display());
             b.clear();
+            FAILED.set(true);
         }
         Fields::from_raw(b.into_boxed_slice())
     }

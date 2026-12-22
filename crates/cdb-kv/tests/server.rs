@@ -1182,3 +1182,182 @@ fn users_who_may_only_read_and_clients_not_signed_in() {
     assert_eq!(c.cmd(&["GET", "f"]), b("6"));
     s.stop();
 }
+
+/// Everything of a transaction happens at once, scripts and messages too.
+#[test]
+fn nothing_comes_between_the_commands_of_a_transaction() {
+    let s = start(None);
+    let (addr, stop) = (s.addr, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let mut c = Cli::new(addr);
+    let st = stop.clone();
+    let other = std::thread::spawn(move || {
+        let mut c = Cli::new(addr);
+        while !st.load(std::sync::atomic::Ordering::Relaxed) {
+            c.cmd(&["INCR", "n"]);
+        }
+    });
+    for _ in 0..300 {
+        c.cmd(&["MULTI"]);
+        c.cmd(&["GET", "n"]);
+        c.cmd(&[
+            "EVAL",
+            "redis.call('SET','e',KEYS[1]) return redis.call('GET',KEYS[1])",
+            "1",
+            "n",
+        ]);
+        c.cmd(&["PUBLISH", "ch", "m"]);
+        c.cmd(&["PING"]);
+        c.cmd(&["WAIT", "3", "0"]);
+        c.cmd(&["GET", "n"]);
+        let V::A(v) = c.cmd(&["EXEC"]) else { panic!() };
+        assert_eq!((v.len(), &v[0], &v[0]), (6, &v[1], &v[5]));
+        assert_eq!((&v[2], &v[3], &v[4]), (&V::I(0), &V::S("PONG".into()), &V::I(0)));
+    }
+    // (a watched key is checked also when a script comes first)
+    c.cmd(&["WATCH", "n"]);
+    c.cmd(&["MULTI"]);
+    c.cmd(&["EVAL", "return redis.call('SET','never','1')", "1", "never"]);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(c.cmd(&["EXEC"]), V::Nil);
+    assert_eq!(c.cmd(&["EXISTS", "never"]), V::I(0));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    other.join().unwrap();
+    s.stop();
+}
+
+/// Blocked clients of one key do not hold the writers of others, and each gets what it waits for.
+#[test]
+fn blocked_clients_wake_for_their_own_keys() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let mut waiting: Vec<Cli> = (0..50).map(|_| Cli::new(s.addr)).collect();
+    for (i, w) in waiting.iter_mut().enumerate() {
+        w.send(&["BLPOP", &format!("q{i}"), "0"]);
+    }
+    until(
+        "the clients to block",
+        || matches!(c.cmd(&["INFO", "clients"]), V::B(v) if String::from_utf8_lossy(&v).contains("blocked_clients:50")),
+    );
+    let t0 = Instant::now();
+    for i in 0..2000 {
+        c.cmd(&["SET", "other", &i.to_string()]);
+    }
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    for (i, w) in waiting.iter_mut().enumerate() {
+        let k = format!("q{i}");
+        assert_eq!(c.cmd(&["RPUSH", &k, "x"]), V::I(1));
+        // (it was served before the writer had its answer)
+        assert_eq!(c.cmd(&["LLEN", &k]), V::I(0));
+        assert_eq!(w.read(), arr(&[&k, "x"]));
+    }
+    s.stop();
+}
+
+#[test]
+fn replies_have_a_limit_and_deletes_find_their_elements() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let big = "x".repeat(1 << 20);
+    c.cmd(&["HSET", "h", "f", &big]);
+    c.cmd(&["SADD", "s", &big]);
+    c.cmd(&["ZADD", "z", "1", &big]);
+    for cmd in [
+        ["HRANDFIELD", "h", "-1000000", "WITHVALUES"].as_slice(),
+        &["SRANDMEMBER", "s", "-1000000"],
+        &["ZRANDMEMBER", "z", "-1000000"],
+    ] {
+        assert!(matches!(c.cmd(cmd), V::E(e) if e.contains("512MB")), "{}", cmd[0]);
+    }
+    assert!(matches!(c.cmd(&["HRANDFIELD", "h", "-3"]), V::A(v) if v.len() == 3));
+    let long = "local s=string.rep('x',1048576) local t={} for i=1,600 do t[i]=s end return t";
+    assert!(matches!(c.cmd(&["EVAL", long, "0"]), V::E(e) if e.contains("512MB")));
+    c.cmd(&["JSON.SET", "j", "$", "[0,1,2,3,4,[5,6]]"]);
+    assert_eq!(c.cmd(&["JSON.DEL", "j", "$[3,0,0,5]"]), V::I(3));
+    assert_eq!(c.cmd(&["JSON.GET", "j", "$"]), b("[[1,2,4]]"));
+    // (a path with more ways through the document than there is memory for)
+    let deep = format!("{}1{}", "[".repeat(100), "]".repeat(100));
+    c.cmd(&["JSON.SET", "deep", "$", &deep]);
+    let path = "$..*..*..*..*..*..*";
+    assert!(matches!(c.cmd(&["JSON.GET", "deep", path]), V::E(e) if e.contains("too many")));
+    assert!(matches!(c.cmd(&["JSON.GET", "deep", "$..*"]), V::B(_)));
+    // (every element once more for each level around it, and the spaces before it)
+    let wide = format!("{}{}{}", "[".repeat(100), vec!["1"; 20000].join(","), "]".repeat(100));
+    c.cmd(&["JSON.SET", "wide", "$", &wide]);
+    let indent = "x".repeat(1000);
+    assert!(matches!(c.cmd(&["JSON.GET", "wide", "INDENT", &indent]), V::E(e) if e.contains("512MB")));
+    assert!(matches!(c.cmd(&["JSON.GET", "wide", "INDENT", " "]), V::B(_)));
+    c.cmd(&["SET", "a", "abc"]);
+    c.cmd(&["SET", "b", "z"]);
+    assert_eq!(c.cmd(&["BITOP", "AND", "d", "a", "b"]), V::I(3));
+    assert_eq!(c.cmd(&["GET", "d"]), b("`\0\0"));
+    assert_eq!(c.cmd(&["BITOP", "OR", "a", "b", "a"]), V::I(3));
+    assert_eq!(c.cmd(&["GET", "a"]), b("{bc"));
+    s.stop();
+}
+
+#[test]
+fn sorted_set_ranges_seek() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for i in 0..1000 {
+        c.cmd(&["ZADD", "z", &(i / 2).to_string(), &format!("m{i:04}")]);
+        c.cmd(&["ZADD", "l", "0", &format!("m{i:04}")]);
+    }
+    let q = ["ZRANGE", "z", "(100", "200", "BYSCORE", "LIMIT", "3", "2"];
+    assert_eq!(c.cmd(&q), arr(&["m0205", "m0206"]));
+    let q = ["ZREVRANGEBYSCORE", "z", "+inf", "-inf", "LIMIT", "1", "2"];
+    assert_eq!(c.cmd(&q), arr(&["m0998", "m0997"]));
+    let q = ["ZREVRANGEBYSCORE", "z", "10", "(8", "LIMIT", "2", "-1"];
+    assert_eq!(c.cmd(&q), arr(&["m0019", "m0018"]));
+    assert_eq!(c.cmd(&["ZCOUNT", "z", "(10", "(12"]), V::I(2));
+    assert_eq!(c.cmd(&["ZCOUNT", "z", "12", "10"]), V::I(0));
+    assert_eq!(c.cmd(&["ZRANK", "z", "m0777"]), V::I(777));
+    assert_eq!(c.cmd(&["ZREVRANK", "z", "m0777"]), V::I(222));
+    assert_eq!(c.cmd(&["ZREVRANGE", "z", "1", "2"]), arr(&["m0998", "m0997"]));
+    assert_eq!(c.cmd(&["ZLEXCOUNT", "l", "[m0100", "(m0200"]), V::I(100));
+    let q = ["ZREVRANGEBYLEX", "l", "(m0010", "-", "LIMIT", "1", "2"];
+    assert_eq!(c.cmd(&q), arr(&["m0008", "m0007"]));
+    assert_eq!(c.cmd(&["ZREMRANGEBYLEX", "l", "[m0000", "(m0990"]), V::I(990));
+    assert_eq!(c.cmd(&["ZRANGE", "l", "0", "1"]), arr(&["m0990", "m0991"]));
+    s.stop();
+}
+
+/// More is written during a full sync than the backlog holds; and a replica that falls silent is dropped.
+#[test]
+fn a_full_sync_ends_however_much_is_written_meanwhile() {
+    let (p, r) = (start(None), start(None));
+    let mut c = Cli::new(p.addr);
+    let big = "v".repeat(1 << 20);
+    for i in 0..60 {
+        c.cmd(&["SET", &format!("k{i}"), &big]);
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
+    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    until("the sync to begin", || {
+        p.kv.repl.on.load(std::sync::atomic::Ordering::Relaxed)
+    });
+    for i in 0..150 {
+        c.cmd(&["SET", &format!("w{}", i % 10), &big]);
+    }
+    c.cmd(&["SET", "last", "1"]);
+    until("the replica to have all", || {
+        r.kv.repl.applied.load(std::sync::atomic::Ordering::Relaxed) == p.kv.repl.end()
+    });
+    let mut cr = Cli::new(r.addr);
+    assert_eq!(cr.cmd(&["GET", "last"]), b("1"));
+    assert_eq!(cr.cmd(&["DBSIZE"]), V::I(71));
+    assert_eq!(p.kv.repl.replicas().len(), 1);
+    // (signs of life are no records)
+    std::thread::sleep(Duration::from_millis(3500));
+    c.cmd(&["SET", "after", "2"]);
+    assert_eq!(c.cmd(&["WAIT", "1", "3000"]), V::I(1));
+    assert_eq!(cr.cmd(&["GET", "after"]), b("2"));
+    assert_eq!(r.kv.repl.end(), p.kv.repl.end());
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let t0 = Instant::now();
+    t.join().unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    r.stop();
+    p.stop();
+}

@@ -234,7 +234,18 @@ impl crate::Kv {
             return;
         }
         self.cluster_on.store(v.is_some(), Ordering::Release);
+        // (a write that was routed by the old view and still waits for its locks is routed again)
+        let owners = |v: Option<&View>| {
+            v.map(|v| {
+                let id = |s: &Shard| s.primary.as_ref().map(|n| n.id.clone());
+                v.shards.iter().map(|s| (s.slots.clone(), id(s))).collect::<Vec<_>>()
+            })
+        };
+        let changed = owners(g.as_deref()) != owners(v.as_ref());
         *g = v.map(std::sync::Arc::new);
+        if changed {
+            self.slots_gen.fetch_add(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -504,9 +515,27 @@ pub mod fanout {
         Some(s)
     }
 
+    /// Batches a node may be behind by: one that is stuck loses messages (as subscribers that do not read do in
+    /// Redis), and the others get theirs.
+    const BEHIND: usize = 256;
+
+    /// Sends what comes to the node at `a`, until the other end of `rx` goes.
+    fn sender(kv: Arc<crate::Kv>, a: String, rx: std::sync::mpsc::Receiver<Arc<Vec<u8>>>) {
+        let mut conn: Option<TcpStream> = None;
+        while let Ok(b) = rx.recv() {
+            if conn.is_none() {
+                let auth = kv.cluster_auth.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                conn = connect(&a, auth.as_ref());
+            }
+            if conn.as_mut().is_some_and(|s| s.write_all(&b).is_err()) {
+                conn = None;
+            }
+        }
+    }
+
     /// Runs until the store stops.
     pub fn run(kv: Arc<crate::Kv>) {
-        let mut conns: HashMap<String, TcpStream> = HashMap::new();
+        let mut conns: HashMap<String, std::sync::mpsc::SyncSender<Arc<Vec<u8>>>> = HashMap::new();
         while !kv.stop.load(Ordering::Relaxed) {
             let batch: Vec<(Vec<u8>, Vec<u8>)> = {
                 let q = kv.pub_out.lock().unwrap_or_else(|p| p.into_inner());
@@ -527,7 +556,7 @@ pub mod fanout {
             for (ch, msg) in &batch {
                 crate::resp::encode_cmd(&mut b, &[b"RYNTAR.PUBLISH".to_vec(), ch.clone(), msg.clone()]);
             }
-            let auth = kv.cluster_auth.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let b = Arc::new(b);
             let others: Vec<String> = v
                 .shards
                 .iter()
@@ -538,17 +567,15 @@ pub mod fanout {
                 .collect();
             conns.retain(|a, _| others.contains(a));
             for a in others {
-                if !conns.contains_key(&a) {
-                    match connect(&a, auth.as_ref()) {
-                        Some(s) => {
-                            conns.insert(a.clone(), s);
-                        }
-                        None => continue,
-                    }
-                }
-                if conns.get_mut(&a).is_some_and(|s| s.write_all(&b).is_err()) {
-                    conns.remove(&a);
-                }
+                let tx = conns.entry(a).or_insert_with_key(|a| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(BEHIND);
+                    let (kv, a) = (kv.clone(), a.clone());
+                    let _ = std::thread::Builder::new()
+                        .name("kv-pubfwd-w".into())
+                        .spawn(move || sender(kv, a, rx));
+                    tx
+                });
+                let _ = tx.try_send(b.clone());
             }
         }
     }
