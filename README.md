@@ -1,126 +1,100 @@
-# ryntar — analytical DB core and ES-compatible server
+<div align="center">
 
-A library (internal Rust API), the `ryntar` binary for running and benchmarking, and **`ryntar-server`**, an HTTP server
-compatible with the Elasticsearch 9.5.7 REST API (a subset): a Go application using `go-elasticsearch` switches to it
-by changing only the address.
+<img src="docs/img/logo.svg" alt="" width="72" height="72">
+
+# Ryntar
+
+**Elasticsearch-compatible search server in Rust: 4.7× faster, on a fraction of the memory.**
+
+[**Website**](https://ryntar.com/) · [**Documentation**](https://ryntar.com/docs/) · [**Benchmarks**](https://ryntar.com/benchmarks/) · [**Live demo**](https://ryntar.com/demo/)
+
+[![Release](https://img.shields.io/github/v/release/ryntar/ryntar?color=1f9d68)](https://github.com/ryntar/ryntar/releases)
+[![Docker pulls](https://img.shields.io/docker/pulls/ryntar/ryntar?color=1f9d68)](https://hub.docker.com/r/ryntar/ryntar)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-1f9d68)](LICENSE)
+
+</div>
+
+Ryntar is an open-source search and analytics server. It speaks the Elasticsearch 9 REST API, so you keep your
+clients and queries and change only the address.
+
+- **Fast.** 4.7× lower median latency than Elasticsearch 9.5.7 over 144 operations.
+- **Small.** 6 MB of memory when idle, runs from 256 MB. One binary, no JVM, a 36 MB Docker image.
+- **Capable.** Full text, aggregations, geo, vectors, ES|QL, snapshots, clusters with replicas.
+- **More than search.** Optional [Redis protocol](https://ryntar.com/docs/redis/) and
+  [MCP for AI agents](https://ryntar.com/docs/mcp/) in the same process.
 
 ## Quick start
 
 ```bash
 docker run -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.3.0
-curl -s localhost:9200/
 ```
 
-Images for linux/amd64 and linux/arm64, about 31 MB to download.
-
-## Speed against Elasticsearch
-
-![Elasticsearch vs Ryntar: median search p50 by query group, ms](docs/img/ryntar-vs-es.png)
-
-Rally, seven tracks (geonames, pmc, http_logs, nested, geopoint, dense_vector, nyc_taxis), 2026-12-21: both engines
-on the same machine, one after the other, with a 4 GB memory limit, Elasticsearch 9.5.7. Of 157 operations 141 have
-p50, p90 and throughput not worse than Elasticsearch, 5 are worse, 11 cannot be compared (Elasticsearch returned errors
-or Rally recorded no latency). Median search p50: 1.68 ms against 5.47 ms, without the 15 operations where ryntar is
-more than 20 times faster. Slower than Elasticsearch: nested queries, p50 20.5 against 18.7 ms, and with `inner_hits`
-21.5 against 19.4 ms. All five: [release notes for 1.3.0](https://github.com/ryntar/ryntar/releases/tag/v1.3.0).
-
-## ryntar-server from source
+Add a document and find it:
 
 ```bash
-cargo build --release -p cdb-server
-target/release/ryntar-server --http-addr 127.0.0.1:9200 --data-dir ./data --memory-limit 4GB
-curl -s localhost:9200/            # {"version":{"number":"9.5.7",...},"tagline":"You Know, for Search"}
+curl -X POST 'localhost:9200/products/_doc?refresh=true' \
+  -H 'content-type: application/json' -d '{"title": "Trail running shoes"}'
+
+curl 'localhost:9200/products/_search?q=title:shoes'
 ```
 
-Without credentials the API is open to everyone who reaches the port: set some before the server listens on another
-address than this one ([docs/security.md](docs/security.md)).
+Already have an application? Change the address in its Elasticsearch client (Go, Python, Java, JavaScript, PHP):
 
-Switching a Go application only requires changing the address:
-
-```go
-es, _ := elasticsearch.NewClient(elasticsearch.Config{Addresses: []string{"http://ryntar-host:9200"}})
+```python
+es = Elasticsearch("http://localhost:9200")
 ```
 
-Any Elasticsearch client works the same way (Python, Java, JavaScript, curl).
+More ways to run it: [Docker](https://ryntar.com/docs/docker/) ·
+[Kubernetes](https://ryntar.com/docs/kubernetes/) · [binary or source](https://ryntar.com/docs/installation/)
 
-Memory: the server stays within its container's memory from 256 MB on; below that it starts with a warning.
-Measured minimum per workload and how to check it: [docs/memory.md](docs/memory.md).
-What is supported and how it differs from Elasticsearch: [docs/compatibility.md](docs/compatibility.md).
+## Benchmarks
 
-## Inside another program
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/latency-dark.svg">
+  <img src="docs/img/latency-light.svg" alt="Median latency by type of query, Ryntar against Elasticsearch" width="820">
+</picture>
 
-The crate `cdb-server` is also a library: a Rust program can start the server in its own process, add HTTP routes of
-its own next to the Elasticsearch API, and query the database from them without a network round trip. One server runs
-in a process at a time. The program then contains ryntar, so its licence (AGPL-3.0) applies to the whole.
+Seven Rally tracks, both engines on the same machine with 4 GB of memory each, 21 December 2026. Of 157 operations,
+141 are no worse than Elasticsearch in p50, p90 and throughput, 5 are worse and 11 cannot be compared. The main loss
+is nested queries: 20.5 ms against 18.7 ms.
 
-```rust
-let server = Server::builder(Config { data_dir: "./data".into(), ..Config::default() })
-    .route("GET", "/shop/products/{id}", |req| {
-        let id = encode_segment(req.path_param("id").unwrap_or_default());
-        req.database().request("GET", &format!("/products/_doc/{id}"), "")
-    })
-    .start()?;
-```
+[All results](https://ryntar.com/benchmarks/) ·
+[every operation](https://ryntar.com/benchmarks/operations/) ·
+[how we measure](https://ryntar.com/benchmarks/methodology/) ·
+[scripts and raw data](https://github.com/ryntar/bench)
 
-A complete program: [crates/cdb-server/examples/own_route.rs](crates/cdb-server/examples/own_route.rs); the rules for
-paths, authentication and shutdown are in the documentation of the crate (`cargo doc -p cdb-server --lib --open`).
-For development, `cargo build --profile fast -p cdb-server` builds without link-time optimization.
+## Before production
 
-## Redis protocol
+- **Compatibility.** Most of the API is covered, not all of it:
+  [what is supported](https://ryntar.com/docs/compatibility/) and the [known limits](https://ryntar.com/docs/limits/).
+- **Security.** Without credentials the API is open to everyone who reaches the port. Set
+  [users and TLS](https://ryntar.com/docs/security/) before you expose it.
+- **Durability.** A crash of a single server can lose the writes of the last second. A
+  [cluster](https://ryntar.com/docs/cluster/) with replicas keeps them.
 
-`--kv-addr 127.0.0.1:6379` serves keys, hashes, lists, sets, sorted sets, streams, pub/sub, Lua scripts, JSON and search
-commands over the Redis protocol, from the same process and the same memory limit; off by default. What is
-supported and the measurements against Redis: [docs/kv.md](docs/kv.md).
+## Documentation
 
-## MCP
-
-`--mcp` serves the Model Context Protocol at `/_mcp`: a tool that runs a short JavaScript program inside the
-database (QuickJS sandbox, the caller's permissions, limits of time, memory and operations), so that an agent
-can combine searches, Redis commands and writes in one call. See [docs/mcp.md](docs/mcp.md).
-
-## Security
-
-The server binds to `127.0.0.1` by default. Cluster nodes authenticate each other with a shared secret
-(`RYNTAR_CLUSTER_SECRET_FILE`, mandatory in cluster mode); client authentication with roles is optional
-(`RYNTAR_AUTH_FILE`, `RYNTAR_PASSWORD`), and so is TLS (`RYNTAR_TLS_CERT`, `RYNTAR_TLS_KEY`). Details and limits: [docs/security.md](docs/security.md).
-
-## Deployment
-
-* Docker image: [deploy/docker](deploy/docker) (`ryntar/ryntar` on Docker Hub);
-* Kubernetes: Helm chart [deploy/helm/ryntar](deploy/helm/ryntar), local kind setup [deploy/kind](deploy/kind);
-* monitoring: Prometheus/Grafana/Jaeger install [deploy/monitoring](deploy/monitoring), dashboards
-  [deploy/grafana](deploy/grafana), alerts [deploy/alerts](deploy/alerts).
-
-## Core
-
-Design decisions are recorded in [docs/adr/](docs/adr/): segment format, codecs, caches, the query executor, text,
-spatial and vector indexes, sharding and replication. Benchmark scripts and raw Rally results:
-[ryntar/bench](https://github.com/ryntar/bench).
-
-```bash
-cargo test --workspace
-cargo build --release -p cdb-cli && target/release/ryntar help
-```
-
-| crate | purpose |
+| | |
 |---|---|
-| `cdb-common` | errors, configuration, logger, metrics, memory budget |
-| `cdb-codec` | column codecs, bitmaps, blocks with skipping, SIMD kernels |
-| `cdb-format` | storage, segments, block cache, manifests |
-| `cdb-engine` | expressions, scanning, top-N, aggregations, tables, sharding, replication |
-| `cdb-cli` | the `ryntar` binary: `config`, `serve`, `gen`, `compact`, `bench` |
-| `cdb-server` | the `ryntar-server` binary and its library: Elasticsearch REST API on top of the core |
+| **Start** | [Quick start](https://ryntar.com/docs/quickstart/) · [Migrate from Elasticsearch](https://ryntar.com/docs/migrate-from-elasticsearch/) · [FAQ](https://ryntar.com/docs/faq/) |
+| **Use** | [Search](https://ryntar.com/docs/search/) · [Aggregations](https://ryntar.com/docs/aggregations/) · [Vectors](https://ryntar.com/docs/vector-search/) · [Redis](https://ryntar.com/docs/redis/) · [MCP](https://ryntar.com/docs/mcp/) |
+| **Operate** | [Configuration](https://ryntar.com/docs/configuration/) · [Memory](https://ryntar.com/docs/memory/) · [Monitoring](https://ryntar.com/docs/monitoring/) · [Snapshots](https://ryntar.com/docs/snapshots/) · [Upgrades](https://ryntar.com/docs/upgrades/) |
+| **Develop** | [Build and crates](docs/development.md) · [Embed in a Rust program](https://ryntar.com/docs/embedding/) · [Design decisions](docs/adr/) |
+
+Questions and ideas: [Discussions](https://github.com/ryntar/ryntar/discussions). A problem or a difference from
+Elasticsearch: [open an issue](https://github.com/ryntar/ryntar/issues). A security problem:
+[report it privately](https://github.com/ryntar/ryntar/security/advisories/new).
 
 ## License
 
-ryntar is licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). You may use,
+Ryntar is licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). You may use,
 modify and redistribute it; if you distribute a modified version or run it as a network service, you must make
 your changes available under the same license. Commercial licenses under other terms are available from the
 author.
 
 Third-party material and its terms: [NOTICE](NOTICE), [THIRD-PARTY.md](THIRD-PARTY.md).
 
-**Name.** "ryntar" is the name of this project. Forks and modified versions must use a different name and must
+**Name.** "Ryntar" is the name of this project. Forks and modified versions must use a different name and must
 not suggest that they are the original project or endorsed by it.
 
-Elasticsearch is a trademark of Elasticsearch B.V., registered in the U.S. and in other countries. ryntar is not affiliated with or endorsed by Elastic.
+Elasticsearch is a trademark of Elasticsearch B.V., registered in the U.S. and in other countries. Ryntar is not affiliated with or endorsed by Elastic.
