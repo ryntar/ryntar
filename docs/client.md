@@ -191,6 +191,10 @@ and copies it only when it has (`\"`, `\n`, `é`). A plain `&'a str` fails on su
 
 Mark a field that may be absent in a document as `Option<T>` or `#[serde(default)]`.
 
+Limits of a call: 10 s to connect, 120 s for the whole request; `Client::with_http` takes a `reqwest::Client` with others.
+`scan` fails with `Server` (503, `partial_result`) when a page lacks shards or timed out, instead of leaving documents
+out; `Page::failed_shards` tells the same of a search. An index expression with `/`, `?`, `#`, `%` or a space is `Usage`.
+
 ## What the client does not do
 
 - It does not embed the database and does not read its files: every call is an HTTP request.
@@ -207,7 +211,6 @@ masters on one Kubernetes node:
 
 ```
 helm install ryntar deploy/helm/ryntar -n ryntar-demo --create-namespace \
-  --set image.repository=ryntar/ryntar --set image.tag=1.1.0 \
   --set master.replicas=1 --set data.replicas=2 --set data.roles=data \
   --set data.podAntiAffinity=preferred --set coordinator.replicas=1 \
   --set service.type=NodePort --set networkPolicy.enabled=false --set slowlogMs=0 \

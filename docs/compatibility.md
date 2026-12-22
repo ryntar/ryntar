@@ -65,6 +65,9 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | aggregation on a text field, script errors | 400 `search_phase_execution_exception` with the cause in `root_cause` |
 | query memory budget exceeded | 429 `circuit_breaking_exception` |
 | queue overflow | 429 `es_rejected_execution_exception` |
+| writes while a full buffer cannot be written to disk | 429 `es_rejected_execution_exception` |
+| a shard query between data nodes of different versions | 503 `node_version_exception`: update the data nodes together |
+| a negative `boost`; numbers outside their type in settings, `retry_on_conflict`, `fetch_size`, date math | 400, as in ES |
 | unsupported (see below) | 400 `illegal_argument_exception`, `reason` starts with `not supported by this server` |
 
 ## API
@@ -88,7 +91,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_search` GET/POST, `_count`, `_msearch` | yes |
 | PIT: `POST /{index}/_pit?keep_alive`, search with `pit`, `DELETE /_pit` | yes |
 | scroll: `?scroll=`, `POST /_search/scroll`, `DELETE /_search/scroll` (including `_all`) | yes; pages are continued by cursor, so a deep scroll costs the same per page as a shallow one |
-| `_analyze` (analyzer, field, tokenizer + filter) | yes |
+| `_analyze` (analyzer, field, tokenizer + filter) | yes, up to `index.analyze.max_token_count` tokens (10,000) |
 | `preference=_shards:N` | yes |
 | `?q=` with `df`, `default_operator`, `analyzer`, `lenient` on `_search` and `_count` (replaces the query of the body) | yes |
 | `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); `wait_for_completion=false` and remote sources — no |
@@ -169,6 +172,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `rank_feature` query), `sparse_vector` (the `sparse_vector` query with `query_vector`), `histogram`, `version`;
 * not supported — rejected at mapping time: the Cartesian `point`, `semantic_text`;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
+  `dynamic: runtime` is refused; a field keeps its type and its analyzer once it is mapped (400, as in ES);
   `dynamic_templates` (`match`, `path_match`, `match_mapping_type`);
 * settings: `number_of_shards`, `number_of_replicas`, `refresh_interval` (including `-1` and `null`), `max_result_window`,
   `mapping.total_fields.limit`, `index.sort.*`, `analysis` (custom analyzers, tokenizers, filters);
@@ -209,6 +213,7 @@ guarantees: `docs/adr/0043-snapshots.md`.
   process to the next.
 * `include_global_state` covers the persistent cluster settings, index and component templates, legacy templates,
   ingest pipelines, ILM policies and stored scripts.
+* A snapshot that is being restored cannot be deleted (503); retention leaves it for the next run.
 * An index that is being copied cannot be deleted (`snapshot_in_progress_exception`) unless the snapshot has
   `partial: true`, as in Elasticsearch.
 * A shard whose files cannot be read makes the snapshot `PARTIAL` and is listed under `failures`.
@@ -597,7 +602,8 @@ through indexing with every way of naming a pipeline. The newer processors have 
 resolve in request paths, bulk actions and the `_index` a pipeline sets.
 
 Not implemented (a pipeline that uses one is refused): `geoip`, `user_agent`, `redact`, `enrich`,
-`inference`, `attachment`, `circle`, `geo_grid`, `cef`, `set_security_user`.
+`inference`, `attachment`, `circle`, `geo_grid`, `cef`, `set_security_user`. Processors may be nested 100 deep, called
+pipelines included.
 
 ## Not served
 
@@ -882,7 +888,10 @@ time, error rate, store size and segment count are real.
 7. **Stricter than Elasticsearch by design**: HTTP framing (see the HTTP table), deadlines for slow clients, the
    limit on open points in time, and the role required for an unclassified write endpoint (`admin`).
    A document id may contain a slash when it is sent encoded (`%2F`), as in Elasticsearch.
-8. **Durability**: data persists across restarts (catalog and shard manifests, ADR-0027); in cluster mode every
+8. **Unknown query parameters** are ignored; Elasticsearch refuses them with 400.
+9. **`version` fields**: pre-release versions in which one identifier continues another with a hyphen
+   (`1.0.0-a.b` and `1.0.0-a-b`) sort the other way round.
+10. **Durability**: data persists across restarts (catalog and shard manifests, ADR-0027); in cluster mode every
    acknowledged bulk is journaled in the object store before the response (ADR-0032).
 
 ### Mapping and `geo_shape` notes (2026-12-05)

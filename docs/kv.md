@@ -58,13 +58,16 @@ keys and then each write, and answer writes with `READONLY You can't write again
 as Redis replicas do. Clients connect to the primary; `INFO replication` and `ROLE` on any node say which
 one it is (`master_host`, `master_port`).
 
-When the primary's node is gone, the cluster makes the node with the most writes the primary within a few
-seconds, and the others follow it. With `--kv-appendfsync always` a write is acknowledged once it is on
+A primary takes writes only while it holds a lease of the cluster's masters (5 seconds, renewed all the time): cut
+off from them, it answers writes with `NOREPLICAS Not enough good replicas to write.`. When the primary's node is gone,
+the cluster waits 9 seconds, so that no lease of it is left, and then makes the node with the most writes the primary;
+the others follow it. With `--kv-appendfsync always` a write is acknowledged once it is on
 the primary's disk and on one replica, so a kill of the primary loses nothing acknowledged
 (`tests/cluster.rs` `the_kv_module_fails_over_without_losing_acknowledged_writes`: writers through a kill
 -9 of the primary, its return as a replica and a restart of all nodes). With `everysec` replicas follow a
 few milliseconds behind, and a failover may lose those. `WAIT numreplicas timeout` waits for replicas as in
-Redis.
+Redis, over HTTP too. A write that reached no replica in time in `always` mode is answered with `NOREPLICAS the write
+reached no replica in time: it may be lost`.
 
 With one shard (the default) all keys are on the primary: kv in a cluster gives failover, not more memory
 or more writes than one node. Clients that find the primary through Sentinels (redis-py `Sentinel`, Jedis
@@ -108,13 +111,19 @@ slot of its first key); `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` and `TOUCH` wi
 are split and their replies put together (not atomic, as in other Redis proxies); `FLUSHALL`, `FLUSHDB`,
 `SCRIPT LOAD` and `FUNCTION LOAD` go to every primary, `DBSIZE` and `KEYS` add up the shards. `SCAN`,
 `RANDOMKEY` and `FT.*` are refused there: use a cluster client or a node of a shard.
-Nodes replicate as the user `_ryntar_cluster` with the cluster secret as its password.
+`SORT` with `BY` or `GET` patterns that may lead to other slots is refused, as in Redis Cluster.
+
+Nodes replicate as the user `_ryntar_cluster` with the cluster secret as its password; when kv asks for users, no
+other user may take the keys that way.
 
 ## Users
 
 When the server has users (`RYNTAR_USERS_FILE` and the like), kv asks for them: `AUTH user password`, or
-`AUTH password` for the users `default` and then `elastic`. Users with the role `read` or `monitor` may run
-only commands that do not write (`NOPERM` otherwise); `write` and `admin` may run everything.
+`AUTH password` for the users `default` and then `elastic`. A user needs a role everywhere: roles on some indices alone
+say nothing about keys, so such a user cannot log in to kv. Users with the role `read` or `monitor` may run only
+commands that do not write; `CONFIG SET`, `SAVE`, `BGREWRITEAOF`, `PUBLISH`, `CLIENT KILL`, `SCRIPT FLUSH`, `FUNCTION
+LOAD` and the like are writes in this sense (`NOPERM` otherwise), also inside scripts and transactions. `write` and
+`admin` may run everything.
 
 ## Commands
 
@@ -158,6 +167,16 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
   quicklist, intset, hashtable, skiplist...), following the `*-max-listpack-*` settings, which `CONFIG SET`
   takes; kv keeps every value in one form of its own.
 
+### Limits and errors
+
+- A value, a reply, the result of a script and the matches of a JSON path take at most 512 MB each.
+- `HSCAN` and `SSCAN` return about `COUNT` members of a large value per call, with a cursor; `ZSCAN` returns a
+  whole sorted set at once, whatever `COUNT` says.
+- A subscriber that does not read loses its connection once 32 MB wait for it. Publishers never wait for subscribers.
+- When the journal cannot be written (a full disk), writes are answered with `MISCONF Errors writing to the AOF file`
+  until it can be written again; reads go on.
+- `EXEC` runs its commands in one piece: no other client sees a part of them.
+
 ### The test suite of Redis
 
 `scripts/kv-redis-tests.sh REDIS_SRC KV_BINARY` runs units of the Tcl test suite of Redis 7.4 against kv
@@ -188,10 +207,13 @@ curl 'localhost:9200/users/_search?q=city:Oslo'
 ```
 
 Each document carries the version of its key (external versioning), so a late update never overwrites a
-newer one. The hashes that exist when the index is declared are indexed at once.
+newer one. The hashes that exist when the index is declared are indexed at once; the answer counts them in `indexed`,
+and those the index does not take (a value that does not fit the mapping) in `refused`, with the first errors.
 
 **A stream into an index.** A sink reads a stream with a consumer group and bulk-indexes its entries; an
 entry is acknowledged once its document is in, so a crash between the two sends it again under the same id.
+An entry the index will never take goes to the stream `<stream>:failed:<sink>` (the last 10,000 or so) with `sink`,
+`id`, `error` and its fields, and the sink goes on; while the index is busy or away the entries wait.
 An entry with a single field `doc` holding a JSON object becomes that object; otherwise the fields are the
 document.
 
@@ -216,7 +238,9 @@ Declarations of indices and sinks are kept in the journal and outlive restarts. 
 | `POST /_queue/{name}/_pop` | takes the first element (204 when the queue is empty) |
 | `GET /_queue/{name}` | the length |
 
-Reading needs the role `read`, writing `write`, declaring indices and sinks `admin`.
+Reading needs the role `read`, writing `write`, declaring indices and sinks `admin`. With shards any node takes the
+request and sends it to the shard of the key. Web pages of other origins may not call these paths unless
+`--allowed-origins` names them ([security.md](security.md#calls-from-web-pages)).
 
 ## Speed
 
