@@ -230,8 +230,7 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         (None, None, Some(id)) => {
             let index = o.get("index").and_then(|i| i.as_str()).unwrap_or(target);
             let id = id.as_str().map(String::from).unwrap_or_else(|| id.to_string());
-            // (as those of a GET: a document of another version is a conflict)
-            let params = ["routing", "preference", "version"]
+            let params = ["routing", "preference"]
                 .into_iter()
                 .filter_map(|k| o.get(k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v)))
                 .map(|(k, v)| (k, v.as_str().map(String::from).unwrap_or_else(|| v.to_string())))
@@ -248,6 +247,16 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
             );
             if status != 200 {
                 return Err(crate::docapi::error_of(status, &v));
+            }
+            if let Some(want) = o.get("version").and_then(|v| crate::mapping::num(Some(v))) {
+                let now = v["_version"].as_u64().unwrap_or(0);
+                if now != want {
+                    return Err(EsError::new(
+                        409,
+                        "version_conflict_engine_exception",
+                        format!("[{id}]: version conflict, current version [{now}] is different than the one provided [{want}]"),
+                    ));
+                }
             }
             vec![v["_source"].clone()]
         }

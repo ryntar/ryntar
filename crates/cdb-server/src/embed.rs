@@ -43,22 +43,21 @@ pub(crate) struct Core {
     pub(crate) mcp: Option<crate::settings::McpConfig>,
     /// see [`Config::allowed_origins`]
     origins: Vec<String>,
+    /// only programs of this machine reach the HTTP listener
+    loopback: bool,
 }
 
 /// Whether the page of a browser may send this request. A page of any site can send a POST to a server in the reach
 /// of its reader (without being able to read the answer), and with the name of its own site pointed at the server's
 /// address it is even taken for a page of the server. The Elasticsearch API is safe by its content type; `/_mcp`, `/_kv`
 /// and `/_queue` take any body.
-fn origin_allowed(req: &http::Request, allowed: &[String], users: bool) -> bool {
-    let Some(origin) = req.header("origin") else {
-        // (not a browser, or no POST of another site)
-        return true;
-    };
-    if allowed.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
+fn origin_allowed(req: &http::Request, allowed: &[String], users: bool, loopback: bool) -> bool {
+    let origin = req.header("origin");
+    if origin.is_some_and(|o| allowed.iter().any(|a| a.eq_ignore_ascii_case(o))) {
         return true;
     }
-    let (Some((_, site)), Some(host)) = (origin.split_once("://"), req.header("host")) else {
-        return false;
+    let Some(host) = req.header("host") else {
+        return origin.is_none();
     };
     let port = |h: &str| {
         h.rsplit_once(':')
@@ -70,6 +69,19 @@ fn origin_allowed(req: &http::Request, allowed: &[String], users: bool) -> bool 
     };
     let own =
         name.eq_ignore_ascii_case("localhost") || name.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok();
+    let Some(origin) = origin else {
+        // (not a browser, or a GET of a page of the server: of one whose name was pointed at this machine too, which
+        // could read the answer. Who listens on this machine only is called by a name of it)
+        let named = || {
+            allowed
+                .iter()
+                .any(|a| a.split_once("://").is_some_and(|(_, s)| s.eq_ignore_ascii_case(host)))
+        };
+        return own || users || !loopback || named();
+    };
+    let Some((_, site)) = origin.split_once("://") else {
+        return false;
+    };
     // (with users a page of another site has no password to send)
     site.eq_ignore_ascii_case(host) && (own || users)
 }
@@ -136,7 +148,7 @@ impl Core {
             }
         }
         let raw = mcp || matches!(own, Found::Nothing) && crate::kvglue::is_kv_path(&req.path);
-        if raw && !origin_allowed(req, &self.origins, auth::clients_enabled()) {
+        if raw && !origin_allowed(req, &self.origins, auth::clients_enabled(), self.loopback) {
             let why = "pages of this origin may not call the server (--allowed-origins)";
             return http::Response::json(403, http::error_body(403, "security_exception", why));
         }
@@ -532,6 +544,10 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         closed: AtomicBool::new(false),
         mcp: cfg.mcp.clone(),
         origins: cfg.allowed_origins.clone(),
+        loopback: cfg.http_addr.rsplit_once(':').is_some_and(|(h, _)| {
+            let ip = h.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+            h.eq_ignore_ascii_case("localhost") || ip.is_ok_and(|ip| ip.is_loopback())
+        }),
     });
     let mut server = Server {
         core,
@@ -1032,8 +1048,13 @@ mod origin_tests {
                 .collect(),
             body: vec![],
         };
-        let ok = |host, origin, users| origin_allowed(&req(host, origin), &["https://app.example".into()], users);
+        let ok = |host, origin, users| origin_allowed(&req(host, origin), &["https://app.example".into()], users, true);
         assert!(ok("localhost:9200", None, false));
+        // (a page of a name that was pointed at this machine; one that is allowed; a listener others reach)
+        assert!(!ok("evil.example:9200", None, false));
+        assert!(ok("evil.example:9200", None, true));
+        assert!(ok("app.example", None, false));
+        assert!(origin_allowed(&req("db.svc:9200", None), &[], false, false));
         assert!(ok("localhost:9200", Some("http://localhost:9200"), false));
         assert!(ok("127.0.0.1:9200", Some("http://127.0.0.1:9200"), false));
         assert!(ok("[::1]:9200", Some("http://[::1]:9200"), false));

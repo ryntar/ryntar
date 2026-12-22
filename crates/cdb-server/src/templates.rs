@@ -225,6 +225,13 @@ impl Templates {
         if !body.is_object() {
             return Err(EsError::parsing("template body must be an object"));
         }
+        // (two of these are compared step by step while the catalog is locked; no index has a longer name)
+        if let Some(p) = patterns(&body).iter().find(|p| p.len() > 255) {
+            let start: String = p.chars().take(40).collect();
+            return Err(invalid(format!(
+                "index_template [{name}] invalid, cause [index pattern [{start}...] is longer than 255 bytes]"
+            )));
+        }
         if create && self.map(kind).contains_key(name) {
             return Err(EsError::illegal(format!(
                 "{} [{name}] already exists",

@@ -73,6 +73,9 @@ fn parse_dir(path: &str, b: &[u8]) -> Result<Dir> {
         if crc != crc32fast::hash(whole).to_le_bytes() {
             return Err(corrupt(path, "directory checksum"));
         }
+    } else if !d.is_empty() {
+        // (a number of members that is too small)
+        return Err(corrupt(path, "something after the last member"));
     }
     Ok(dir)
 }
@@ -247,7 +250,7 @@ impl<S: Storage> Storage for PackFs<S> {
     fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         if !self.own(path)? {
             if let Some((m, off, l)) = self.member(path)? {
-                if offset + len as u64 > l {
+                if offset.checked_add(len as u64).is_none_or(|e| e > l) {
                     return Err(corrupt(path, "read past the end"));
                 }
                 let a = (off + offset) as usize;

@@ -265,7 +265,119 @@ impl Default for ClusterConfig {
     }
 }
 
+/// The options of the server besides those of `cdb_common` (`--name`, `RYNTAR_NAME`): name, what it is.
+const FLAGS: &[(&str, &str)] = &[
+    ("http-addr", "address of the HTTP API, 127.0.0.1:9200"),
+    ("http-max-body", "largest request body, 100MB"),
+    ("http-max-inflight", "requests that run at once, 64"),
+    ("http-queue", "requests that wait for a place, 1000"),
+    ("http-queue-timeout-ms", "how long they wait, 30000"),
+    ("http-idle-timeout-s", "how long a connection may be idle, 300"),
+    ("http-max-connections", "open connections, 4096"),
+    ("http-header-timeout-s", "time for the headers of a request, 30"),
+    ("http-body-timeout-s", "time for a body beside its size, 30"),
+    ("http-min-body-rate", "slowest upload, bytes a second"),
+    ("http-write-timeout-s", "time a client may take to read, 60"),
+    ("tls-cert", "certificate (PEM): the server speaks HTTPS"),
+    ("tls-key", "its key (PEM)"),
+    ("tls-client-ca", "only clients with a certificate of this CA"),
+    ("tls-ca", "CA of the other nodes"),
+    ("password-file", "file with the password of the user [elastic]"),
+    ("auth-file", "file with users: name:role:password"),
+    ("allowed-origins", "sites whose pages may call /_kv, /_queue and /_mcp"),
+    ("cluster-name", "name of the cluster"),
+    ("node-name", "name of the node"),
+    (
+        "masters",
+        "cluster mode: id=host:port of the master nodes, comma-separated",
+    ),
+    ("node-id", "id of this node"),
+    ("advertise", "address other nodes reach this one at"),
+    ("zone", "availability zone of the node"),
+    ("roles", "master,data,coordinator"),
+    ("store", "object store of the cluster"),
+    (
+        "wal",
+        "store | off: acknowledged writes are journaled in the object store",
+    ),
+    ("cluster-secret-file", "file with the secret the nodes share"),
+    ("path-repo", "directories fs repositories may be in, comma-separated"),
+    ("path-conf", "directory of analysis files"),
+    ("gcs-endpoints", "endpoints a gcs repository may name"),
+    ("s3-endpoints", "endpoints an s3 repository may name"),
+    ("slowlog-ms", "requests slower than this are logged"),
+    ("otlp-endpoint", "where traces go (OTLP over HTTP)"),
+    ("trace-sample", "share of the requests traced, 0 to 1"),
+    ("service-name", "name of the service in traces"),
+    ("drain-timeout-s", "how long a stop waits for running requests, 120"),
+    ("mcp", "true: the MCP endpoint /_mcp"),
+    ("mcp-timeout-ms", "time of an MCP program, 5000"),
+    ("mcp-memory", "memory of an MCP program"),
+    ("mcp-max-ops", "calls an MCP program may make, 100"),
+    ("kv-addr", "address of the Redis protocol; without it kv is off"),
+    (
+        "kv-maxmemory",
+        "memory of kv; without it kv shares the memory of the caches",
+    ),
+    ("kv-maxmemory-policy", "what is evicted, as in Redis"),
+    ("kv-appendfsync", "always | everysec | no"),
+    ("kv-persist", "false: keys are in memory only"),
+    ("kv-maxclients", "connections of kv"),
+    ("kv-shards", "shards of kv in a cluster, 1"),
+    ("kv-sentinel-name", "name of the primary for Sentinel clients"),
+];
+
+/// The text of `--help`.
+pub fn help() -> String {
+    let mut out = String::from(
+        "ryntar-server [--option value | --option=value ...]\n\nEvery option is also read from the environment: --http-addr is RYNTAR_HTTP_ADDR.\n\n",
+    );
+    let mut line = |name: &str, what: &str| out.push_str(&format!("  --{name:<26}{what}\n"));
+    line("config", "configuration file (TOML)");
+    for (name, default, what) in cdb_common::config::OPTIONS {
+        let default = if default.is_empty() {
+            String::new()
+        } else {
+            format!(" (default {default})")
+        };
+        line(&name.replace('_', "-"), &format!("{what}{default}"));
+    }
+    for (name, what) in FLAGS {
+        line(name, what);
+    }
+    out
+}
+
+/// Refuses what is no option: the server would start without the limit or the users it was meant to have.
+fn check_names(args: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        let Some(a) = args[i].strip_prefix("--") else {
+            return Err(format!("unexpected argument [{}] (see --help)", args[i]));
+        };
+        let (name, value) = a.split_once('=').map_or((a, None), |(n, v)| (n, Some(v)));
+        let common = name.replace('-', "_");
+        let known = common == "config"
+            || FLAGS.iter().any(|f| f.0 == name)
+            || cdb_common::config::OPTIONS.iter().any(|o| o.0 == common);
+        if !known {
+            return Err(format!("unknown option --{name} (see --help)"));
+        }
+        i += 1;
+        if value.is_none() {
+            match args.get(i) {
+                // (`--mcp` alone turns it on)
+                next if name == "mcp" && next.is_none_or(|v| v.starts_with("--")) => {}
+                None => return Err(format!("option --{name} requires a value")),
+                Some(_) => i += 1,
+            }
+        }
+    }
+    Ok(())
+}
+
 fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
+    debug_assert!(FLAGS.iter().any(|f| f.0 == name), "{name} is not in FLAGS");
     let mut i = 0;
     while i < rest.len() {
         if let Some(v) = rest[i].strip_prefix(&format!("--{name}=")) {
@@ -398,15 +510,33 @@ pub fn init_logging(args: &[String]) -> Result<(), Error> {
 
 impl Config {
     /// The settings `ryntar-server` would take from the command line `args` (without the program name), the
-    /// `RYNTAR_*` variables and the configuration file they name. Unknown flags are ignored, as there. The log
+    /// `RYNTAR_*` variables and the configuration file they name. Unknown options are errors, as there. The log
     /// settings are not part of them: see [`init_logging`].
     pub fn from_args(args: &[String]) -> Result<Config, Error> {
+        check_names(args).map_err(Error::Config)?;
         let core = core_config(args)?;
         let get = |name: &str, env: &str, default: &str| flag(args, name, env, default);
-        let num =
-            |name: &str, env: &str, default: u64| get(name, env, "").parse::<u64>().ok().unwrap_or(default) as usize;
-        let size =
-            |name: &str, env: &str, default: usize| parse_size(&get(name, env, "")).map_or(default, |v| v as usize);
+        // (the first value that cannot be read: a limit with a typo in it must not become the default)
+        let unread = std::cell::RefCell::new(None);
+        let read = |name: &str, env: &str, what: &str, parse: &dyn Fn(&str) -> Option<u64>| -> Option<usize> {
+            let v = get(name, env, "");
+            let v = v.trim();
+            if v.is_empty() {
+                return None;
+            }
+            let n = parse(v).and_then(|n| usize::try_from(n).ok());
+            if n.is_none() {
+                unread
+                    .borrow_mut()
+                    .get_or_insert(format!("--{name} / {env}: expected {what}, got '{v}'"));
+            }
+            n
+        };
+        let num = |name: &str, env: &str, default: u64| {
+            read(name, env, "an integer ≥ 0", &|v| v.parse().ok()).unwrap_or(default as usize)
+        };
+        let size_of = |name: &str, env: &str| read(name, env, "a size such as 512MB", &|v| parse_size(v));
+        let size = |name: &str, env: &str, default: usize| size_of(name, env).unwrap_or(default);
         let list = |name: &str, env: &str| -> Vec<String> {
             get(name, env, "")
                 .split(',')
@@ -462,7 +592,7 @@ impl Config {
             .filter(|s| !s.is_empty())
             .map(|b| format!("{}/v1/traces", b.trim_end_matches('/')));
         let otel_ratio = std::env::var("OTEL_TRACES_SAMPLER_ARG").unwrap_or_else(|_| "0".into());
-        Ok(Config {
+        let config = Config {
             http_addr: get("http-addr", "RYNTAR_HTTP_ADDR", &d.http_addr),
             tls: tls_config(&get)?,
             data_dir: core.data_dir,
@@ -483,7 +613,10 @@ impl Config {
             path_conf: Some(get("path-conf", "RYNTAR_PATH_CONF", "").trim())
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from),
-            slowlog_ms: get("slowlog-ms", "RYNTAR_SLOWLOG_MS", "").parse().ok(),
+            slowlog_ms: read("slowlog-ms", "RYNTAR_SLOWLOG_MS", "an integer ≥ 0", &|v| {
+                v.parse().ok()
+            })
+            .map(|v| v as u64),
             otlp_endpoint: Some(get(
                 "otlp-endpoint",
                 "RYNTAR_OTLP_ENDPOINT",
@@ -522,7 +655,7 @@ impl Config {
                 let k = KvConfig::default();
                 (!addr.trim().is_empty()).then(|| KvConfig {
                     addr: addr.trim().to_string(),
-                    maxmemory: parse_size(&get("kv-maxmemory", "RYNTAR_KV_MAXMEMORY", "")).map(|v| v as usize),
+                    maxmemory: size_of("kv-maxmemory", "RYNTAR_KV_MAXMEMORY"),
                     policy: get("kv-maxmemory-policy", "RYNTAR_KV_MAXMEMORY_POLICY", &k.policy),
                     appendfsync: get("kv-appendfsync", "RYNTAR_KV_APPENDFSYNC", &k.appendfsync),
                     persist: get("kv-persist", "RYNTAR_KV_PERSIST", "true") != "false",
@@ -531,7 +664,11 @@ impl Config {
                     sentinel_name: get("kv-sentinel-name", "RYNTAR_KV_SENTINEL_NAME", &k.sentinel_name),
                 })
             },
-        })
+        };
+        match unread.into_inner() {
+            Some(e) => Err(Error::Config(e)),
+            None => Ok(config),
+        }
     }
 }
 
@@ -625,7 +762,6 @@ mod tests {
             "--http-max-body=1KB",
             "--http-queue",
             "7",
-            "--http-idle-timeout-s=bad",
             "--slowlog-ms=0",
             "--path-repo=/a, /b,",
             "--s3-endpoints=http://minio:9000",
@@ -645,6 +781,24 @@ mod tests {
             Err(Error::Config(m)) if m.starts_with("cluster mode requires")
         ));
         assert!(Config::from_args(&args(&["--memory-limit=1MB"])).is_err());
+        for (wrong, says) in [
+            (&["--http-idle-timeout-s=bad"][..], "expected an integer"),
+            (&["--http-max-body", "10 apples"], "expected a size"),
+            (&["--memory-limt", "4GB"], "unknown option --memory-limt"),
+            (&["--auth-fle=/x"], "unknown option --auth-fle"),
+            (&["0.0.0.0:9200"], "unexpected argument"),
+            (&["--node-name"], "requires a value"),
+        ] {
+            assert!(
+                matches!(Config::from_args(&args(wrong)), Err(Error::Config(m)) if m.contains(says)),
+                "{wrong:?}"
+            );
+        }
+        assert!(Config::from_args(&args(&["--mcp", "--node-name", "a"]))
+            .unwrap()
+            .mcp
+            .is_some());
+        assert!(help().contains("--memory-limit ") && help().contains("--kv-addr "));
         let tls = Config::from_args(&args(&["--tls-cert=/c.pem", "--tls-key", "/k.pem", "--tls-ca=/ca.pem"]))
             .unwrap()
             .tls;

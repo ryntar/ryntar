@@ -619,7 +619,7 @@ impl Mapping {
                     Some(J::Bool(false)) => Some(Dynamic::False),
                     Some(J::String(s)) if s == "true" => Some(Dynamic::True),
                     Some(J::String(s)) if s == "false" => Some(Dynamic::False),
-                    Some(J::String(s)) if s == "strict" => Some(Dynamic::Strict),
+                    Some(J::String(s)) if s.eq_ignore_ascii_case("strict") => Some(Dynamic::Strict),
                     _ => None,
                 };
                 if let Some(d) = d {
@@ -813,6 +813,9 @@ impl Mapping {
                     // an object; its options (or the whole definition of a binary field) are kept for output
                     let mut opts = v.as_object().cloned().unwrap_or_default();
                     opts.remove("properties");
+                    if let Some(d) = opts.get("dynamic").filter(|_| declared_type == "object") {
+                        object_dynamic(name, d)?;
+                    }
                     if declared_type == "binary" || opts.get("enabled") == Some(&J::Bool(false)) {
                         self.disabled.insert(path.clone());
                     }
@@ -840,7 +843,7 @@ impl Mapping {
                         _ => String::new(),
                     };
                     if let Some(old) = self.fields.get(&path) {
-                        unchanged(&path, old, declared_type, &ty)?;
+                        unchanged(&path, old, declared_type, &ty, v)?;
                     }
                     self.add_field(&path, ty, &path, 0)?;
                     self.apply_options(&path, v)?;
@@ -890,6 +893,10 @@ impl Mapping {
                             if let Some(st) = Self::parse_type(&sp, sv)? {
                                 if matches!(st, FType::DenseVector(_)) {
                                     return Err(crate::vectors::no_multifield(sub));
+                                }
+                                if let Some(old) = self.fields.get(&sp) {
+                                    let of = sv.get("type").and_then(|t| t.as_str()).unwrap_or("object");
+                                    unchanged(&sp, old, of, &st, sv)?;
                                 }
                                 self.add_field(&sp, st, &path, 0)?;
                                 self.apply_options(&sp, sv)?;
@@ -1657,15 +1664,44 @@ fn json_word(v: &J) -> String {
     v.as_str().map(String::from).unwrap_or_else(|| v.to_string())
 }
 
+/// Refuses a [dynamic] of an object that would be taken for the one of its parent.
+fn object_dynamic(name: &str, d: &J) -> EsResult<()> {
+    let word = json_word(d);
+    if matches!(word.as_str(), "true" | "false") || word.eq_ignore_ascii_case("strict") {
+        return Ok(());
+    }
+    if word.eq_ignore_ascii_case("runtime") {
+        return Err(EsError::mapper_parsing(
+            "Failed to parse mapping: [dynamic] value [runtime] is not supported by this server",
+        ));
+    }
+    let mut e = EsError::mapper_parsing(format!(
+        "Failed to parse mapping: Could not convert [{name}.dynamic] to boolean"
+    ));
+    let why = format!("Failed to parse value [{word}] as only [true] or [false] are allowed.");
+    e.extra
+        .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+    Err(e)
+}
+
 /// Declared again, a field keeps its type and its analyzer: what is indexed was made by them.
-fn unchanged(path: &str, old: &FieldDef, declared: &str, ty: &FType) -> EsResult<()> {
+fn unchanged(path: &str, old: &FieldDef, declared: &str, ty: &FType, v: &J) -> EsResult<()> {
     let was = old.type_name();
     if was != declared {
         return Err(EsError::illegal(format!(
             "mapper [{path}] cannot be changed from type [{was}] to [{declared}]"
         )));
     }
-    if let (FType::Text { analyzer: a, .. }, FType::Text { analyzer: b, .. }) = (&old.ty, ty) {
+    if let (Some(was), Some(now)) = (old.scaling, v.get("scaling_factor").and_then(|f| f.as_f64())) {
+        if was != now {
+            return Err(EsError::illegal(format!(
+                "Mapper for [{path}] conflicts with existing mapper:\n\tCannot update parameter [scaling_factor] from [{was:?}] to [{now:?}]"
+            )));
+        }
+    }
+    if let (FType::Text { analyzer: a, .. }, FType::Text { analyzer: b, .. })
+    | (FType::SearchAsYouType { analyzer: a }, FType::SearchAsYouType { analyzer: b }) = (&old.ty, ty)
+    {
         if a != b {
             let shown = |n: &str| {
                 if n == "standard" {

@@ -233,19 +233,25 @@ pub fn slowlog(
     }
     cdb_common::metrics::METRICS.slow_queries_total.inc();
     count("slow_requests_total", &[("endpoint", endpoint)], 1);
-    // (bodies that may hold credentials or are no text for a log)
-    const SECRET: [&str; 8] = [
-        "_snapshot",
-        "_security",
-        "_reindex",
-        "_kv",
-        "_queue",
-        "_mcp",
-        "_ingest",
-        "_internal",
+    // (only what a search asks for: other bodies are documents, credentials or the forms of the program around)
+    const SEARCH: [&str; 14] = [
+        "_search",
+        "_msearch",
+        "_async_search",
+        "_count",
+        "_sql",
+        "_query",
+        "_explain",
+        "_validate",
+        "_rank_eval",
+        "_field_caps",
+        "_terms_enum",
+        "_delete_by_query",
+        "_update_by_query",
+        "_knn_search",
     ];
-    let secret = endpoint == "snapshot" || path.split(['/', '?']).any(|p| SECRET.contains(&p));
-    let body = if secret { &[][..] } else { body };
+    let shown = endpoint != "app" && path.split(['/', '?']).any(|p| SEARCH.contains(&p));
+    let body = if shown { body } else { &[][..] };
     let src = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_string();
     let stages: Vec<J> = trace
         .map(|t| {
@@ -456,6 +462,21 @@ fn is_traceparent(p: &[&str]) -> bool {
     p.len() == 4 && hex(p[0], 2) && p[0] != "ff" && id(p[1], 32) && id(p[2], 16) && hex(p[3], 2)
 }
 
+/// Whether one more trace a client asks for (the sampled flag of its `traceparent`) is taken: a few hundred a second,
+/// whatever `--trace-sample` says, so that clients cannot fill the queue and the collector.
+fn asked_for() -> bool {
+    const PER_SECOND: u32 = 200;
+    // (the second, and how many it had)
+    static LAST: Mutex<(u64, u32)> = Mutex::new((0, 0));
+    let now = crate::util::now_ms() as u64 / 1000;
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if last.0 != now {
+        *last = (now, 0);
+    }
+    last.1 = last.1.saturating_add(1);
+    last.1 <= PER_SECOND
+}
+
 impl Trace {
     /// Start a request trace: continues an incoming `traceparent` (W3C) or starts a new one with the sampling probability.
     pub fn start(traceparent: Option<&str>) -> Option<Arc<Trace>> {
@@ -464,7 +485,7 @@ impl Trace {
             Some(p) if is_traceparent(&p) => (
                 p[1].to_string(),
                 Some(p[2].to_string()),
-                u8::from_str_radix(p[3], 16).is_ok_and(|f| f & 1 == 1),
+                u8::from_str_radix(p[3], 16).is_ok_and(|f| f & 1 == 1) && asked_for(),
             ),
             _ => {
                 let r = if ppm == 0 {

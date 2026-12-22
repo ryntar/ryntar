@@ -540,6 +540,11 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
     // --result-cache N: result cache (off by default so that measurements show the engine itself)
     table.set_result_cache(f.num("result-cache", 0)? as usize);
     let spec = spec_of(&table);
+    if spec.doubles == 0 {
+        return Err(Error::invalid(format!(
+            "table `{name}` has no double columns: there is nothing to measure"
+        )));
+    }
     let snap = table.snapshot();
     let rows = snap.live_rows();
     let ncols = table.schema().columns.len();

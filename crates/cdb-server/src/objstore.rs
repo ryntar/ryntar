@@ -459,6 +459,28 @@ impl ObjectStore for FsStore {
 
 // ------------------------------------------------------------------ GCS (JSON API)
 
+thread_local! {
+    static UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, whose requests are not tried again after `time`: a marker written late may replace that of another
+/// server.
+pub(crate) fn in_time<T>(time: Duration, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<std::time::Instant>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            UNTIL.with(|u| u.set(self.0));
+        }
+    }
+    let _back = Back(UNTIL.with(|u| u.replace(std::time::Instant::now().checked_add(time))));
+    f()
+}
+
+/// Whether the time of [`in_time`] is over.
+pub(crate) fn too_late() -> bool {
+    UNTIL.with(|u| u.get()).is_some_and(|u| std::time::Instant::now() >= u)
+}
+
 /// Outcome of an attempt: retry (network, 429, 5xx) or not.
 enum Fail {
     Retry(String),
@@ -712,6 +734,9 @@ impl GcsStore {
                     last = e;
                     STATS.retries.fetch_add(1, Ordering::Relaxed);
                     crate::obs::count("storage_retries_total", &[("op", what)], 1);
+                    if too_late() {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(100 << n.min(5)));
                 }
             }

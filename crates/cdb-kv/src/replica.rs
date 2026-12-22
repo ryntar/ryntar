@@ -5,7 +5,10 @@ use crate::types::Bytes;
 use crate::{Dump, Kv, Opts};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -501,6 +504,9 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
     let _ = w.set_write_timeout(Some(Duration::from_secs(1)));
     const PATIENCE: Duration = Duration::from_secs(30);
     let mut spool = None;
+    // (the replica is told the history once: when it gets another name, as after a promotion here, the replica has to
+    // come again. With the old name it would not be taken for one that has the records of this node)
+    let named = kv.repl.renamed.load(SeqCst);
     let mut off = match off.filter(|o| kv.repl.can_continue(&id, *o)) {
         Some(o) => {
             let head = format!("+CONTINUE {} {o}\r\n", kv.repl.id());
@@ -631,6 +637,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
     while ok && !gone.load(Relaxed) && !kv.stop.load(Relaxed) {
         out.clear();
         match kv.repl.read(off, &mut out, Duration::from_millis(100)) {
+            Some(_) if kv.repl.renamed.load(SeqCst) != named => ok = false,
             Some(end) => {
                 if out.is_empty() && beat.load(Relaxed) && last.elapsed() >= KEEPALIVE {
                     out.push(b'\n');

@@ -254,7 +254,7 @@ impl Claim {
         self.i.beat()?;
         self.check()?;
         let t = Instant::now();
-        self.i.st.put(&self.i.key, doc.to_string().as_bytes())?;
+        crate::objstore::in_time(FENCE, || self.i.st.put(&self.i.key, doc.to_string().as_bytes()))?;
         if t.elapsed() > FENCE {
             let mut have: HashSet<String> = self.i.st.list("blobs/")?.into_iter().collect();
             have.extend(self.i.st.list("kv/")?);
@@ -312,7 +312,7 @@ impl ClaimInner {
             return Ok(());
         }
         doc["heartbeat_ms"] = json!(util::now_ms() as u64);
-        self.st.put(&self.key, doc.to_string().as_bytes())?;
+        crate::objstore::in_time(FENCE, || self.st.put(&self.key, doc.to_string().as_bytes()))?;
         // (a write that took so long may have replaced the marker of a server that took this one for dead)
         if t.elapsed() > FENCE {
             self.lost.store(true, Ordering::SeqCst);

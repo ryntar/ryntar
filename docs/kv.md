@@ -45,10 +45,13 @@ entries then go to disk. The files are a spill, not a record: the journal and sn
 
 Snapshots of ryntar with `include_global_state` (the default) take the keys of kv as well, at the same
 moment as the shards; a restore with `include_global_state: true` replaces the keys with those of the
-snapshot.
+snapshot, also when they take more than `--kv-maxmemory` (writes are then refused or keys evicted as usual). The keys
+are kept under `kv/` in the repository with a checksum, which is checked before the present keys go.
 In a cluster the primary of every kv shard writes its keys when the files of the indices have been copied
-(each shard at one moment of its own), and the snapshot fails when a shard has no primary. A restore puts each
-key into the shard that has its slot now, however many shards there were.
+(each shard at one moment of its own). A snapshot waits up to 30 seconds for a shard without a primary and for slots
+that move, then it fails; with `partial: true` it is made without that shard and names it. Such a snapshot is restored
+with its global state only with `partial: true`. A restore puts each key into the shard that has its slot now, however
+many shards there were.
 
 ## In a cluster
 
@@ -178,6 +181,8 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 - `HSCAN` and `SSCAN` return about `COUNT` members of a large value per call, with a cursor; `ZSCAN` returns a
   whole sorted set at once, whatever `COUNT` says.
 - A subscriber that does not read loses its connection once 32 MB wait for it. Publishers never wait for subscribers.
+- A transaction runs in one piece, except around `INFO`, `CONFIG`, `SCRIPT`, `FUNCTION`, `MEMORY` and `DBSIZE`: the
+  commands before and after one of these are two pieces.
 - When the journal cannot be written (a full disk), writes are answered with `MISCONF Errors writing to the AOF file`
   until it can be written again; reads go on.
 - `EXEC` runs its commands in one piece: no other client sees a part of them.

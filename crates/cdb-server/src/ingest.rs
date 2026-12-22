@@ -1422,13 +1422,15 @@ fn registered_domain(fqdn: &str) -> Option<Vec<(&'static str, String)>> {
         ("registered_domain", root.clone()),
         ("top_level_domain", root[i..].to_string()),
     ];
-    // (the root is in lower case, the name as it was written: ASCII letters keep their places)
-    if let Some(s) = fqdn
-        .to_ascii_lowercase()
-        .rfind(&format!(".{}", root.to_ascii_lowercase()))
-        .filter(|s| *s > 0)
-    {
-        out.push(("subdomain", fqdn[..s].to_string()));
+    // (the root is in lower case, the name as it was written: the same letters at its end)
+    let letters = root.chars().count();
+    let end = fqdn
+        .char_indices()
+        .rev()
+        .nth(letters.saturating_sub(1))
+        .map_or(0, |(i, _)| i);
+    if let Some(sub) = fqdn[..end].strip_suffix('.').filter(|s| !s.is_empty()) {
+        out.push(("subdomain", sub.to_string()));
     }
     Some(out)
 }

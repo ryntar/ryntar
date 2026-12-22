@@ -39,6 +39,8 @@ struct Options {
     refresh: bool,
     /// ingest pipeline the written documents go through
     pipeline: Option<String>,
+    /// `_reindex`: a delete of a document the destination does not have is done, no conflict
+    absent_is_deleted: bool,
 }
 
 impl Options {
@@ -80,6 +82,7 @@ impl Options {
             proceed,
             refresh: matches!(req.param("refresh"), Some("" | "true")),
             pipeline: req.param("pipeline").map(String::from),
+            absent_is_deleted: false,
         })
     }
 }
@@ -187,6 +190,7 @@ fn bulk(srv: &Server, lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool>
             (_, Some("updated")) => s.updated += 1,
             (_, Some("deleted")) => s.deleted += 1,
             (_, Some("noop")) => s.noops += 1,
+            (404, Some("not_found")) if o.absent_is_deleted && it["error"].is_null() => s.deleted += 1,
             // (a destination that is not there is no conflict)
             (st @ (409 | 404), _)
                 if st == 409 || it["error"].is_null() || it["error"]["type"] == "document_missing_exception" =>
@@ -429,6 +433,7 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         r => format!("\"routing\":\"{r}\""),
     };
     let mut o = Options::parse(req, &body, source.get("size").and_then(|x| x.as_u64()))?;
+    o.absent_is_deleted = true;
     if pipeline.is_some() {
         o.pipeline = pipeline;
     }

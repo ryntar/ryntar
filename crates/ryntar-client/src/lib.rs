@@ -125,6 +125,24 @@ pub struct Client {
     context: Option<Arc<dyn Any + Send + Sync>>,
 }
 
+/// The path of a search in `index`.
+fn search_path(index: &str) -> Result<String> {
+    // (the index is one part of the path: what would end that part, or mean something in it, is escaped)
+    if index.is_empty() || matches!(index, "." | "..") {
+        return Err(Error::Usage("an index name is not empty, `.` or `..`"));
+    }
+    let mut path = String::from("/");
+    for c in index.bytes() {
+        if c.is_ascii_alphanumeric() || b"-_.~,*+:<>{}".contains(&c) {
+            path.push(c as char);
+        } else {
+            path.push_str(&format!("%{c:02X}"));
+        }
+    }
+    path.push_str("/_search");
+    Ok(path)
+}
+
 impl Client {
     /// `base_url` like `http://127.0.0.1:9200`. Connections are kept open and reused. A connection has to be made
     /// within 10 seconds and a request answered within 2 minutes; [`Client::with_http`] for other limits.
@@ -208,15 +226,7 @@ impl Client {
 
     /// Sends a body the `before` functions have already seen, and runs the `after` functions.
     async fn search_prepared(&self, index: &str, body: Vec<u8>) -> Result<Response> {
-        // (the index is a part of the path: nothing in it may end that part)
-        if index
-            .bytes()
-            .any(|c| matches!(c, b'/' | b'?' | b'#' | b'%' | b'\\') || c <= b' ' || c == 0x7f)
-            || matches!(index, "." | "..")
-        {
-            return Err(Error::Usage("an index name has no `/`, `?`, `#`, `%`, `\\` or space"));
-        }
-        let path = format!("/{index}/_search");
+        let path = search_path(index)?;
         let bytes = self
             .send(reqwest::Method::POST, &path, Some(body), "application/json")
             .await?;
@@ -692,6 +702,14 @@ mod tests {
             serde_json::json!([{"match_all": {}}])
         );
         assert_eq!(scan.body["size"], 10);
+    }
+
+    #[test]
+    fn an_index_is_one_part_of_the_path() {
+        assert_eq!(search_path("logs-*,a").unwrap(), "/logs-*,a/_search");
+        assert_eq!(search_path("<logs-{now/d}>").unwrap(), "/<logs-{now%2Fd}>/_search");
+        assert_eq!(search_path("a/_doc/1?x#%").unwrap(), "/a%2F_doc%2F1%3Fx%23%25/_search");
+        assert!(["", ".", ".."].iter().all(|i| search_path(i).is_err()));
     }
 
     #[test]

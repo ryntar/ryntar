@@ -812,7 +812,15 @@ fn wait_primary(c: &Cluster, alive: &[usize], what: &str) -> usize {
         if let Some(p) = kv_primary(c, alive) {
             return p;
         }
-        assert!(t0.elapsed() < Duration::from_secs(60), "no kv primary {what}");
+        if t0.elapsed() > Duration::from_secs(60) {
+            for n in 0..c.kv.len() {
+                let log = std::fs::read_to_string(c.dir.join(format!("n{n}.log"))).unwrap_or_default();
+                let lines: Vec<&str> = log.lines().collect();
+                eprintln!("--- n{n}\n{}", lines[lines.len().saturating_sub(40)..].join("\n"));
+                eprintln!("{:?}", redis(c.kv[n], &["SET", "probe", "1"]));
+            }
+            panic!("no kv primary {what}");
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
 }

@@ -1169,14 +1169,15 @@ fn dump_nodes(node: &crate::cluster::Node, st: &Store, uuid: &str, nodes: &[Opti
 }
 
 /// Loads the kv keys of a snapshot into the shards there are now, however many there were.
-pub(crate) fn restore_shards(node: &crate::cluster::Node, st: &Store, blobs: &[&str]) -> EsResult<()> {
+pub(crate) fn restore_shards(node: &crate::cluster::Node, st: &Store, blobs: &[(&str, Option<u32>)]) -> EsResult<()> {
     let nodes = shard_nodes(node)?;
     if nodes.is_empty() {
         return Ok(());
     }
     let mut way = OnTheWay(node, Vec::new());
     let id = crate::util::uuid();
-    for (i, b) in blobs.iter().enumerate() {
+    let crcs: Vec<Option<u32>> = blobs.iter().map(|b| b.1).collect();
+    for (i, (b, _)) in blobs.iter().enumerate() {
         let Some((len, mut f)) = st.open(b)? else {
             return Err(EsError::new(
                 500,
@@ -1189,7 +1190,7 @@ pub(crate) fn restore_shards(node: &crate::cluster::Node, st: &Store, blobs: &[&
         node.store.put_stream(&name, &mut f, len)?;
     }
     for addr in &nodes {
-        node.post_long(addr, "/_internal/kv/restore", &json!({ "names": way.1 }))?;
+        node.post_long(addr, "/_internal/kv/restore", &json!({ "names": way.1, "crc32": crcs }))?;
     }
     Ok(())
 }
@@ -1209,11 +1210,13 @@ pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> 
         let (keys, _, crc) = crate::snapshot::put_kv(&node.store, kv, name, &kv.dump())?;
         return Ok(json!({"keys": keys, "crc32": crc}));
     }
-    let names: Vec<&str> = b["names"]
+    let crc = |i: usize| b["crc32"][i].as_u64().and_then(|c| u32::try_from(c).ok());
+    let names: Vec<(&str, Option<u32>)> = b["names"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|n| n.as_str())
+        .enumerate()
+        .filter_map(|(i, n)| Some((n.as_str()?, crc(i))))
         .collect();
     crate::snaprestore::load_kv(&node.store, kv, &names)?;
     Ok(json!({"acknowledged": true}))
@@ -1279,8 +1282,7 @@ fn lease(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
                         .ok()
                         .and_then(|b| serde_json::from_str::<J>(&b).ok())
                         .is_some_and(|v| v["granted"] == json!(true)),
-                    // (a master of a version without leases, while the nodes are updated one by one)
-                    Err(ureq::Error::Status(400 | 404 | 405, _)) => true,
+                    // (also a master of a version without leases: it cannot say who the primary is)
                     Err(_) => false,
                 }
             });

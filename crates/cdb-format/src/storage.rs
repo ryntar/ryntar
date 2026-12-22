@@ -508,8 +508,9 @@ impl Storage for LocalFs {
     fn list(&self, dir: &str) -> Result<Vec<String>> {
         let base = self.full(dir)?;
         let mut out = Vec::new();
-        let mut stack = vec![base];
-        while let Some(d) = stack.pop() {
+        // (with the real directories links led to on the way there)
+        let mut stack = vec![(base, Arc::new(Vec::<PathBuf>::new()))];
+        while let Some((d, linked)) = stack.pop() {
             let rd = match std::fs::read_dir(&d) {
                 Ok(r) => r,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -523,16 +524,18 @@ impl Storage for LocalFs {
                     Ok(t) if !t.is_symlink() => (false, t.is_dir()),
                     _ => (true, p.is_dir()),
                 };
-                // (a link to a directory this one is in would never end)
-                let around = link && dir && {
+                let mut linked = linked.clone();
+                if link && dir {
                     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-                    real(&d).starts_with(real(&p))
-                };
-                if around {
-                    continue;
+                    let to = real(&p);
+                    // (a link to a directory this one is in, or was reached through, would never end)
+                    if real(&d).starts_with(&to) || linked.contains(&to) {
+                        continue;
+                    }
+                    Arc::make_mut(&mut linked).push(to);
                 }
                 if dir {
-                    stack.push(p);
+                    stack.push((p, linked));
                 } else if let Ok(rel) = p.strip_prefix(&self.root) {
                     out.push(rel.to_string_lossy().replace('\\', "/"));
                 }

@@ -949,15 +949,12 @@ impl Running {
     }
 
     fn merge(&mut self, o: Running) {
-        if o.doc_count == 0 {
-            return;
-        }
-        if self.doc_count == 0 {
-            *self = o;
-            return;
-        }
         // (a state of another node with lists that do not fit its names is left out)
-        if !o.fits() {
+        if o.doc_count == 0 || !o.fits() {
+            return;
+        }
+        if self.doc_count == 0 || !self.fits() {
+            *self = o;
             return;
         }
         if self.names != o.names {

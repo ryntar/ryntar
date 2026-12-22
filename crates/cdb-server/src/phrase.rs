@@ -25,7 +25,7 @@ struct Dict {
 impl Dict {
     /// [`Dict::read`], kept for the next request as long as the segments and their deletes are the same.
     fn load(field: &str, targets: &[Target]) -> EsResult<Option<(Arc<Dict>, Arc<Analyzer>)>> {
-        type Kept = (String, Vec<ShardRef>, Arc<Dict>, Arc<Analyzer>);
+        type Kept = (String, Vec<ShardRef>, Arc<Dict>);
         /// (a snapshot is not kept alive for it)
         type ShardRef = std::sync::Weak<crate::index::ShardSnapshot>;
         static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
@@ -40,8 +40,9 @@ impl Dict {
                     .all(|(w, t)| w.upgrade().is_some_and(|s| Arc::ptr_eq(&s, &t.snap)))
         };
         let lock = || KEPT.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(k) = lock().iter().find(|k| same(k)) {
-            return Ok(Some((k.2.clone(), k.3.clone())));
+        if let Some(d) = lock().iter().find(|k| same(k)).map(|k| k.2.clone()) {
+            // (the analyzer of now: its files or the mapping may have changed, which makes no new snapshot)
+            return Ok(Dict::analyzer(field, targets)?.map(|a| (d, a)));
         }
         let Some((d, a)) = Dict::read(field, targets)? else {
             return Ok(None);
@@ -54,9 +55,27 @@ impl Dict {
         }
         if d.terms.len() <= MOST {
             let snaps = targets.iter().map(|t| Arc::downgrade(&t.snap)).collect();
-            kept.push((field.to_string(), snaps, d.clone(), a.clone()));
+            kept.push((field.to_string(), snaps, d.clone()));
         }
         Ok(Some((d, a)))
+    }
+
+    /// The search analyzer of the field.
+    fn analyzer(field: &str, targets: &[Target]) -> EsResult<Option<Arc<Analyzer>>> {
+        for tg in targets {
+            if let Some(crate::mapping::FType::Text {
+                analyzer,
+                search_analyzer,
+            }) = tg.index.mapping().get(field).map(|f| &f.ty)
+            {
+                return tg
+                    .index
+                    .analyzers
+                    .get(search_analyzer.as_deref().unwrap_or(analyzer))
+                    .map(Some);
+            }
+        }
+        Ok(None)
     }
 
     fn read(field: &str, targets: &[Target]) -> EsResult<Option<(Dict, Arc<Analyzer>)>> {

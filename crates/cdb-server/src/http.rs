@@ -531,6 +531,33 @@ fn receive<S: Read>(
     Ok(())
 }
 
+/// Reads the rest of a chunked body and drops it, `left` bytes of the chunk it stands in first: at most as much as a
+/// body may have.
+fn skip_chunks<S: Read + Write>(r: &mut Reader<S>, mut left: usize, limits: &Limits) {
+    let (start, mut got, mut line) = (Instant::now(), 0usize, Vec::new());
+    loop {
+        // (the end of the line after the chunk goes with it)
+        left += 2;
+        while left > 0 {
+            r.get_mut().deadline = Some(body_deadline(start, got, limits));
+            match std::io::copy(&mut r.by_ref().take(left.min(BODY_PIECE) as u64), &mut std::io::sink()) {
+                Ok(n) if n > 0 => {
+                    left -= n as usize;
+                    got += n as usize;
+                }
+                _ => return,
+            }
+        }
+        if got > limits.max_body || !matches!(read_line(r, &mut line, 1024, 400), Ok(true)) {
+            return;
+        }
+        match crlf_line(&line).ok().and_then(chunk_size) {
+            Some(n) if n > 0 && n <= limits.max_body => left = n,
+            _ => return,
+        }
+    }
+}
+
 fn body_deadline(start: Instant, received: usize, limits: &Limits) -> Instant {
     start + limits.body_timeout + Duration::from_secs((received / limits.min_body_rate.max(1)) as u64)
 }
@@ -699,7 +726,16 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             if body.len().checked_add(n).is_none_or(|total| total > limits.max_body) {
                 return Err(too_large(limits));
             }
-            receive(r, &mut body, n, Some(&mut room), &mut clock, limits)?;
+            let end = body.len() + n;
+            if let Err(e) = receive(r, &mut body, n, Some(&mut room), &mut clock, limits) {
+                if let ReadErr::Busy(_) = e {
+                    // (read to its end first, as below)
+                    let got = body.len();
+                    drop(std::mem::take(&mut body));
+                    skip_chunks(r, end - got, limits);
+                }
+                return Err(e);
+            }
             let mut crlf = [0u8; 2];
             if r.read_exact(&mut crlf).is_err() {
                 return Err(io_err(r));

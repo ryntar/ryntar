@@ -487,10 +487,25 @@ pub(crate) fn split_synonyms(params: &J) -> bool {
 
 pub(crate) fn boost_of(v: &J) -> EsResult<f32> {
     let b = v.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0) as f32;
-    // (a negative one turns the bounds that skip blocks around: hits would be lost)
+    valid_boost(b, v)
+}
+
+/// [`boost_of`] for a query whose text may be long: the error names no more than the boost.
+pub(crate) fn boost_in(v: &J) -> EsResult<f32> {
+    let b = v.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0) as f32;
+    valid_boost(b, "query")
+}
+
+/// `b` when it may be the boost of `of`: a negative one turns the bounds that skip blocks around (hits would be lost),
+/// and NaN or infinity makes scores no order holds for.
+pub(crate) fn valid_boost(b: f32, of: impl std::fmt::Display) -> EsResult<f32> {
+    if b.is_nan() || b == f32::INFINITY {
+        let b = if b.is_nan() { "NaN" } else { "Infinity" };
+        return Err(EsError::illegal(format!("boost must be a positive float, got {b}")));
+    }
     if b.is_sign_negative() {
         return Err(EsError::illegal(format!(
-            "negative [boost] are not allowed in [{v}], use a value between 0 and 1 to deboost"
+            "negative [boost] are not allowed in [{of}], use a value between 0 and 1 to deboost"
         )));
     }
     Ok(b)
@@ -1454,13 +1469,23 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 .get("query")
                 .map(json_text)
                 .ok_or_else(|| EsError::parsing(format!("[{name}] requires query")))?;
-            let field_spec = |s: &str| match s.split_once('^') {
-                Some((f, b)) => (f.to_string(), b.parse().unwrap_or(1.0)),
-                None => (s.to_string(), 1.0),
+            let field_spec = |s: &str| -> EsResult<(String, f32)> {
+                Ok(match s.split_once('^') {
+                    Some((f, b)) => {
+                        let b = crate::querystring::java_float(b)
+                            .ok_or_else(|| EsError::illegal(format!("For input string: \"{b}\"")))?;
+                        (f.to_string(), valid_boost(b, s)?)
+                    }
+                    None => (s.to_string(), 1.0),
+                })
             };
             let fields = match body.get("fields") {
-                Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str()).map(field_spec).collect(),
-                Some(J::String(f)) => vec![field_spec(f)],
+                Some(J::Array(a)) => a
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .map(field_spec)
+                    .collect::<EsResult<_>>()?,
+                Some(J::String(f)) => vec![field_spec(f)?],
                 _ => vec![("*".to_string(), 1.0)],
             };
             let typ = if name == "combined_fields" {

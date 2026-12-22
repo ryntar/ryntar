@@ -210,6 +210,11 @@ fn remove_index(s: &mut CState, name: &str) {
     crate::datastream::forget(&mut s.meta, name);
 }
 
+fn meta_body<'a>(s: &'a CState, c: &J, name: &str) -> &'a J {
+    let section = c["section"].as_str().unwrap_or("");
+    s.meta.get(section).and_then(|m| m.get(name)).unwrap_or(&J::Null)
+}
+
 fn apply_cmd(s: &mut CState, c: &J) -> J {
     let op = c["op"].as_str().unwrap_or("");
     let name = c["name"].as_str().unwrap_or("").to_string();
@@ -331,8 +336,13 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
         "alias_changes" => {
             change_aliases_in(s, c);
             let gone = c["delete"].as_array().cloned().unwrap_or_default();
-            for i in gone.iter().filter_map(|i| i.as_str()) {
-                remove_index(s, i);
+            for i in &gone {
+                // (names alone from nodes of an older version; an index made with the name since stays)
+                let name = i[0].as_str().or(i.as_str()).unwrap_or("");
+                let other = |u: &str| s.indices.get(name).is_some_and(|x| x.uuid != u);
+                if !i[1].as_str().is_some_and(other) {
+                    remove_index(s, name);
+                }
             }
             s.aliases.retain(|_, m| !m.is_empty());
             J::Bool(true)
@@ -415,6 +425,14 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             s.repos.remove(&name);
             J::Bool(true)
         }
+        "unknown_indices" => {
+            let known: HashSet<&str> = s.indices.values().map(|i| i.uuid.as_str()).collect();
+            let of = c["uuids"].as_array().into_iter().flatten();
+            let unknown: Vec<&J> = of.filter(|u| u.as_str().is_some_and(|u| !known.contains(u))).collect();
+            json!({ "unknown": unknown })
+        }
+        // (`expect`: only over this body, null for none)
+        "meta_put" | "meta_delete" if c.get("expect").is_some_and(|e| *e != *meta_body(s, c, &name)) => J::Bool(false),
         "meta_put" => {
             let section = c["section"].as_str().unwrap_or("").to_string();
             s.meta.entry(section).or_default().insert(name, c["body"].clone());
@@ -1274,7 +1292,12 @@ impl Node {
                 }
                 *t = Instant::now();
                 for sh in self.local_primaries(&i.uuid) {
-                    let _ = self.publish(i, sh);
+                    // (a panic must not end the thread: nothing would become searchable any more)
+                    if let Err(e) = crate::embed::unpanicked(|| self.publish(i, sh).map(|_| ())) {
+                        if e.reason.starts_with("panic: ") {
+                            cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Error, "the refresh of a shard failed"; index = i.name.as_str(), error = e.reason.as_str());
+                        }
+                    }
                 }
             }
             // (deleted indices leave the map)
@@ -1299,7 +1322,8 @@ impl Node {
                     if self.stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    match i.merge_once(sh, &|| self.is_local_primary(&i.uuid, sh)) {
+                    let merge = || i.merge_once(sh, &|| self.is_local_primary(&i.uuid, sh));
+                    match crate::embed::unpanicked(merge) {
                         Ok(m) => merged |= m,
                         Err(e) => {
                             cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "background merge failed"; index = i.name.as_str(), error = e.reason.as_str())
@@ -1468,6 +1492,13 @@ impl Node {
         }
         if let Ok(mut m) = self.gc_at.lock() {
             m.retain(|(u, _), _| there.contains(u.as_str()));
+        }
+        if let Ok(mut m) = self.unreferenced.lock() {
+            m.retain(|(u, _), _| there.contains(u.as_str()));
+        }
+        // (one that is held is somebody's still)
+        if let Ok(mut m) = self.install_locks.lock() {
+            m.retain(|(u, _), l| there.contains(u.as_str()) || Arc::strong_count(l) > 1);
         }
         if let Ok(mut m) = self.uploaded.lock() {
             m.retain(|base, _| base.split('/').next().is_some_and(|u| there.contains(u)));
@@ -3314,7 +3345,13 @@ fn create_index_cmd(n: &Node, name: &str, b: &J, moves: Option<J>) -> EsResult<J
         analysis_version: settings.analysis_version,
         analysis_files: settings.analysis_files,
     };
-    n.propose_sync(json!({"op": "create_index", "name": name, "meta": meta, "aliases": moves}))
+    let r = n.propose_sync(json!({"op": "create_index", "name": name, "meta": meta, "aliases": moves}))?;
+    Ok(if is_own(&r, &meta.uuid) { J::Bool(true) } else { r })
+}
+
+/// Whether the index that is said to exist is the one of this very proposal, sent again after its answer was lost.
+pub(crate) fn is_own(r: &J, uuid: &str) -> bool {
+    r["error"] == "exists" && r["uuid"] == uuid
 }
 
 /// Creates an index through the cluster state and waits for its primaries (for features of the server).
@@ -3542,7 +3579,7 @@ pub(crate) fn change_aliases(
             }
         }
     }
-    let delete: Vec<&str> = gone.iter().map(|i| i.name.as_str()).collect();
+    let delete: Vec<J> = gone.iter().map(|i| json!([i.name, i.uuid])).collect();
     if set.is_empty() && remove.is_empty() && delete.is_empty() {
         return Ok(());
     }
@@ -5361,6 +5398,32 @@ mod tests {
                 &json!({"op": "set_routing", "name": name, "uuid": uuid, "shard": sh, "routing": r, "expect": old}),
             );
         }
+    }
+
+    #[test]
+    fn commands_know_the_index_and_the_document_they_mean() {
+        let mut s = state_with_shard();
+        let gone = |u: &str| json!({"op": "alias_changes", "set": [], "remove": [], "delete": [["x", u]]});
+        apply_cmd(&mut s, &gone("another"));
+        assert!(s.indices.contains_key("x"));
+        let r = apply_cmd(&mut s, &json!({"op": "unknown_indices", "uuids": ["u", "v"]}));
+        assert_eq!(r["unknown"], json!(["v"]));
+        apply_cmd(&mut s, &gone("u"));
+        assert!(!s.indices.contains_key("x"));
+        // (names alone, from nodes of the version before)
+        let mut s = state_with_shard();
+        apply_cmd(&mut s, &json!({"op": "alias_changes", "delete": ["x"]}));
+        assert!(!s.indices.contains_key("x"));
+
+        let put = |body: i32, expect: J| json!({"op": "meta_put", "section": "a", "name": "n", "body": body, "expect": expect});
+        assert_eq!(apply_cmd(&mut s, &put(1, J::Null)), true);
+        assert_eq!(apply_cmd(&mut s, &put(2, J::Null)), false);
+        assert_eq!(apply_cmd(&mut s, &put(2, json!(1))), true);
+        let del = |expect: i32| json!({"op": "meta_delete", "section": "a", "name": "n", "expect": expect});
+        assert_eq!(apply_cmd(&mut s, &del(1)), false);
+        assert_eq!(apply_cmd(&mut s, &del(2)), true);
+        assert!(is_own(&json!({"error": "exists", "uuid": "u"}), "u"));
+        assert!(!is_own(&json!({"error": "exists", "uuid": "u"}), "v"));
     }
 
     #[test]

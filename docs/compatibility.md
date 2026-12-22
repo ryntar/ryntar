@@ -172,7 +172,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `rank_feature` query), `sparse_vector` (the `sparse_vector` query with `query_vector`), `histogram`, `version`;
 * not supported — rejected at mapping time: the Cartesian `point`, `semantic_text`;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
-  `dynamic: runtime` is refused; a field keeps its type and its analyzer once it is mapped (400, as in ES);
+  `dynamic: runtime` is refused, for objects too; a field keeps its type and its analyzer once it is mapped (400, as in ES);
   `dynamic_templates` (`match`, `path_match`, `match_mapping_type`);
 * settings: `number_of_shards`, `number_of_replicas`, `refresh_interval` (including `-1` and `null`), `max_result_window`,
   `mapping.total_fields.limit`, `index.sort.*`, `analysis` (custom analyzers, tokenizers, filters);
@@ -189,6 +189,8 @@ this one can use one repository at the same time: they respect each other's lock
 of this version that have state `SUCCESS` (without data streams and global state, and as far as it can read the
 segments: checked with `keyword`, `text` and numeric fields). How it works and what it
 guarantees: `docs/adr/0043-snapshots.md`.
+The keys of the kv module are in the global state of snapshots made since 1.3.0; servers before it do not know them,
+and their `_cleanup` and deletions leave them where they are. A snapshot is not deleted while a node restores it.
 
 | request | options that work | refused or different |
 |---|---|---|
@@ -722,7 +724,9 @@ of a `bool` inside `should` or `dis_max`, are left alone when the clause as a wh
 not highlighted.
 
 `intervals` follow Lucene's interval iterators (minimal intervals, `max_gaps`, the choice of the next interval in an
-unordered or ordered group), so they find and score the same documents.
+unordered or ordered group), so they find and score the same documents. A filter is copied into every alternative of
+its rule: more than 262,144 parts (a thousand alternatives with 262 rules in the filter) are refused with 400, where
+Elasticsearch only limits the number of alternatives.
 
 ### Files with words
 

@@ -186,36 +186,29 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
             .ok_or_else(|| not_found(rid))?,
         ("PUT", [id, "_rule", rid]) => {
             let new = rule(&body()?, Some(rid))?;
-            let _one = one_change();
-            let mut rules = srv.meta(SECTION).get(*id).map(rules_of).unwrap_or_default();
-            let created = match rules.iter_mut().find(|r| r["rule_id"] == **rid) {
-                Some(old) => {
-                    *old = new;
-                    false
+            let created = change(srv, id, |set| {
+                let mut rules = set.map(rules_of).unwrap_or_default();
+                let old = rules.iter_mut().find(|r| r["rule_id"] == **rid);
+                let created = old.is_none();
+                match old {
+                    Some(old) => *old = new.clone(),
+                    None => rules.push(new.clone()),
                 }
-                None => {
-                    rules.push(new);
-                    true
-                }
-            };
-            too_many(srv, rules.len())?;
-            put(srv, id, rules)?;
+                too_many(srv, rules.len())?;
+                Ok((created, rules))
+            })?;
             json!({"result": if created { "created" } else { "updated" }})
         }
         ("DELETE", [id, "_rule", rid]) => {
-            let _one = one_change();
-            let mut rules = rules_of(&get(id)?);
-            let n = rules.len();
-            rules.retain(|r| r["rule_id"] != **rid);
-            if rules.len() == n {
-                return Err(not_found(rid));
-            }
-            // (a ruleset does not stay without rules)
-            if rules.is_empty() {
-                srv.meta_delete(SECTION, id)?;
-            } else {
-                put(srv, id, rules)?;
-            }
+            change(srv, id, |set| {
+                let mut rules = rules_of(set.ok_or_else(|| not_found(id))?);
+                let n = rules.len();
+                rules.retain(|r| r["rule_id"] != **rid);
+                if rules.len() == n {
+                    return Err(not_found(rid));
+                }
+                Ok(((), rules))
+            })?;
             json!({"acknowledged": true})
         }
         (m, _) => {
@@ -229,10 +222,22 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
     Ok(Response::json(200, crate::util_fmt::to_vec(&out)))
 }
 
-/// Held from the read of a ruleset to its write: two changes of single rules at once both stay.
-fn one_change() -> std::sync::MutexGuard<'static, ()> {
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    ONE.lock().unwrap_or_else(|p| p.into_inner())
+/// Changes the rules of a ruleset: `f` makes the new ones of it, again when another request, on any node, changed it
+/// meanwhile. A ruleset does not stay without rules.
+fn change<T>(srv: &Server, id: &str, f: impl Fn(Option<&J>) -> EsResult<(T, Vec<J>)>) -> EsResult<T> {
+    for _ in 0..50 {
+        let old = srv.meta(SECTION).get(id).cloned();
+        let (out, rules) = f(old.as_ref())?;
+        let new = (!rules.is_empty()).then(|| json!({ "rules": sorted(rules) }));
+        if srv.meta_replace(SECTION, id, old.as_ref(), new)? {
+            return Ok(out);
+        }
+    }
+    Err(EsError::new(
+        409,
+        "version_conflict_engine_exception",
+        format!("the ruleset [{id}] is being changed by other requests"),
+    ))
 }
 
 fn put(srv: &Server, id: &str, rules: Vec<J>) -> EsResult<J> {

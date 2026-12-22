@@ -324,7 +324,7 @@ fn run_action(
                 .find(|(_, ds)| crate::datastream::indices_of(ds).last() == Some(&i.name));
             let gone = match stream {
                 Some((name, ds)) if crate::datastream::indices_of(&ds).len() == 1 => {
-                    crate::datastream::delete(srv, &name).map(|_| ())
+                    crate::datastream::delete_with(srv, &name, i)
                 }
                 Some((name, _)) => {
                     let why = format!(

@@ -2415,6 +2415,8 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
                 .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
                 .unwrap_or_default();
             let std = builtin("standard").ok_or_else(|| EsError::illegal("no standard analyzer"))?;
+            // the groups of one word only: they grow with its next line
+            let mut own = std::collections::HashMap::<usize, std::collections::HashSet<Vec<String>>>::new();
             for l in lines {
                 if l.contains("=>") {
                     return Err(EsError::unsupported("explicit synonym mappings (=>)"));
@@ -2430,10 +2432,20 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
                     syn.max_len = syn.max_len.max(v.len());
                     match syn.index.get(&v).copied() {
                         // (a word of several lines stands for the words of all of them)
+                        Some(old) if own.contains_key(&old) => {
+                            if let Some(have) = own.get_mut(&old) {
+                                for w in syn.groups[g].clone() {
+                                    if have.insert(w.clone()) {
+                                        syn.groups[old].push(w);
+                                    }
+                                }
+                            }
+                        }
                         Some(old) if old != g => {
                             let mut all = syn.groups[old].clone();
                             let more = syn.groups[g].iter().filter(|w| !syn.groups[old].contains(w));
                             all.extend(more.cloned());
+                            own.insert(syn.groups.len(), all.iter().cloned().collect());
                             syn.index.insert(v, syn.groups.len());
                             syn.groups.push(all);
                         }

@@ -98,7 +98,7 @@ pub struct Opts {
 }
 
 /// A number as Java's `Float.parseFloat` reads it: Rust knows more names of infinity.
-fn java_float(s: &str) -> Option<f32> {
+pub(crate) fn java_float(s: &str) -> Option<f32> {
     let s = s.trim();
     let plain = s.trim_start_matches(['+', '-']);
     if s.len() - plain.len() > 1 {
@@ -135,7 +135,9 @@ impl Opts {
             match s.rsplit_once('^') {
                 Some((f, b)) => Ok((
                     f.to_string(),
-                    java_float(b).ok_or_else(|| EsError::parsing(format!("[{name}] bad boost in field [{s}]")))?,
+                    java_float(b)
+                        .ok_or_else(|| EsError::parsing(format!("[{name}] bad boost in field [{s}]")))
+                        .and_then(|b| crate::query::valid_boost(b, s))?,
                 )),
                 None => Ok((s.to_string(), 1.0)),
             }
@@ -208,7 +210,7 @@ impl Opts {
                 crate::datemath::DateOpts::new(None, p.get("time_zone").and_then(|x| x.as_str()))
                     .map_err(EsError::illegal)?,
             ),
-            boost: p.get("boost").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+            boost: crate::query::boost_in(p)?,
         })
     }
 }
@@ -506,6 +508,9 @@ impl Classic {
             .collect::<String>()
             .parse()
             .map_err(|_| "a number is expected after [^]".to_string())?;
+        if !b.is_finite() {
+            return Err("the number after [^] is too large".to_string());
+        }
         Ok(Node::Boost(Box::new(node), b))
     }
 
@@ -1074,9 +1079,11 @@ impl Expander<'_> {
             Node::MatchNone => Q::MatchNone,
             Node::Exists(field) => {
                 let n = self.mapping.matching(field).len();
-                if n > MAX_FIELDS {
+                // (a clause for each: only their number is limited, as in Lucene)
+                const MOST: usize = crate::query::limits::MAX_CLAUSE_COUNT;
+                if n > MOST {
                     return Err(EsError::illegal(format!(
-                        "field expansion matches too many fields, limit: {MAX_FIELDS}, got: {n}"
+                        "field expansion matches too many fields, limit: {MOST}, got: {n}"
                     )));
                 }
                 let names: Vec<String> = self.mapping.matching(field).iter().map(|f| f.path.clone()).collect();

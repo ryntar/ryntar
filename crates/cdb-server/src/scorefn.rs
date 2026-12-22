@@ -351,7 +351,10 @@ impl FunctionScore {
                 .and_then(|x| x.as_f64())
                 .map_or(f32::MAX, |x| x as f32),
             min_score: o.get("min_score").and_then(|x| x.as_f64()).map(|x| x as f32),
-            boost: o.get("boost").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+            boost: crate::query::valid_boost(
+                o.get("boost").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                "function_score",
+            )?,
         })
     }
 }

@@ -4,7 +4,10 @@
 use crate::resp;
 use crate::types::Bytes;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,6 +43,8 @@ pub struct Repl {
     pub id: Mutex<String>,
     /// The history before the last promotion, and where it ended: its replicas may continue here.
     prev: Mutex<(String, u64)>,
+    /// Goes up whenever `id` gets another value.
+    pub renamed: AtomicU64,
     st: Mutex<St>,
     more: Condvar,
     acked: Condvar,
@@ -59,6 +64,7 @@ impl Default for Repl {
         Repl {
             id: Mutex::new(new_id()),
             prev: Mutex::new((String::new(), 0)),
+            renamed: AtomicU64::new(0),
             st: Mutex::default(),
             more: Condvar::new(),
             acked: Condvar::new(),
@@ -192,7 +198,10 @@ impl Repl {
 
     /// A replica continues with the records of history `id` (its primary's, after a promotion there).
     pub fn continue_as(&self, id: &str) {
-        *lock(&self.id) = id.to_string();
+        let old = std::mem::replace(&mut *lock(&self.id), id.to_string());
+        if old != id {
+            self.renamed.fetch_add(1, SeqCst);
+        }
         self.on.store(true, Relaxed);
     }
 
@@ -203,6 +212,7 @@ impl Repl {
         st.buf.clear();
         st.start = off;
         *lock(&self.id) = id.to_string();
+        self.renamed.fetch_add(1, SeqCst);
         self.on.store(true, Relaxed);
         self.applied.store(off, Relaxed);
     }
@@ -304,6 +314,8 @@ impl Repl {
         let end = self.end();
         let old = std::mem::replace(&mut *lock(&self.id), new_id());
         *lock(&self.prev) = (old, end);
+        // (before the first write of the new history)
+        self.renamed.fetch_add(1, SeqCst);
         self.on.store(true, Relaxed);
         self.replica.store(false, Relaxed);
         *lock(&self.primary) = None;

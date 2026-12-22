@@ -992,20 +992,24 @@ impl Source {
         compile_lang(&self.text, self.expression)
     }
 
-    /// The program, compiled again only when this thread compiled another script last.
+    /// The program, compiled again only when this thread compiled several others since.
     pub fn compiled(&self) -> EsResult<std::rc::Rc<Program>> {
-        type Last = Option<(String, bool, std::rc::Rc<Program>)>;
+        const KEPT: usize = 8;
+        type Last = Vec<(String, bool, std::rc::Rc<Program>)>;
         thread_local! {
-            static LAST: std::cell::RefCell<Last> = const { std::cell::RefCell::new(None) };
+            static LAST: std::cell::RefCell<Last> = const { std::cell::RefCell::new(Vec::new()) };
         }
         LAST.with(|l| {
-            if let Some((t, e, p)) = &*l.borrow() {
-                if *t == self.text && *e == self.expression {
-                    return Ok(p.clone());
-                }
+            let found = |x: &(String, bool, _)| x.0 == self.text && x.1 == self.expression;
+            if let Some((.., p)) = l.borrow().iter().find(|x| found(x)) {
+                return Ok(p.clone());
             }
             let p = std::rc::Rc::new(self.compile()?);
-            *l.borrow_mut() = Some((self.text.clone(), self.expression, p.clone()));
+            let mut l = l.borrow_mut();
+            if l.len() == KEPT {
+                l.remove(0);
+            }
+            l.push((self.text.clone(), self.expression, p.clone()));
             Ok(p)
         })
     }

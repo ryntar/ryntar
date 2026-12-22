@@ -1162,7 +1162,8 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
     })?;
     let fetch = match obj.get("fetch_size").filter(|f| !f.is_null()) {
         None => 1000,
-        Some(f) => match f.as_i64() {
+        // (`declareInt`: a string of digits is a number too)
+        Some(f) => match f.as_i64().or_else(|| f.as_str()?.trim().parse().ok()) {
             Some(n) if n <= 0 => return Err(EsError::illegal("fetch_size must be more than 0.")),
             Some(n) if n <= i32::MAX as i64 => n as usize,
             _ => return Err(EsError::parsing("[sql/query] failed to parse field [fetch_size]").at_value("fetch_size")),

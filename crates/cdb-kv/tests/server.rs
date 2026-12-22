@@ -1346,6 +1346,34 @@ fn sorted_set_ranges_seek() {
     s.stop();
 }
 
+/// A node is followed as soon as it is chosen, maybe before it knows of the choice: its replicas get the name of the
+/// history that begins then, or none of them would be known to have its records.
+#[test]
+fn replicas_learn_the_history_that_begins_with_a_promotion() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (p, r) = (start(None), start(None));
+    p.kv.repl.demote();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
+    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    until("the replica to follow", || {
+        r.kv.repl.linked.load(Relaxed) && r.kv.repl.id() == p.kv.repl.id()
+    });
+    let old = p.kv.repl.id();
+    p.kv.promote();
+    let mut c = Cli::new(p.addr);
+    c.cmd(&["SET", "a", "1"]);
+    assert_ne!(p.kv.repl.id(), old);
+    until("the new history", || {
+        r.kv.repl.id() == p.kv.repl.id() && r.kv.repl.applied.load(Relaxed) == p.kv.repl.end()
+    });
+    assert_eq!(Cli::new(r.addr).cmd(&["GET", "a"]), b("1"));
+    stop.store(true, Relaxed);
+    t.join().unwrap();
+    r.stop();
+    p.stop();
+}
+
 /// More is written during a full sync than the backlog holds; and a replica that falls silent is dropped.
 #[test]
 fn a_full_sync_ends_however_much_is_written_meanwhile() {

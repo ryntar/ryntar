@@ -272,6 +272,8 @@ pub struct State {
     /// repositories a deletion could not collect because a snapshot was being made
     uncollected: Mutex<HashSet<String>>,
     limiters: Mutex<HashMap<String, Arc<Limiter>>>,
+    /// objects with kv keys in the store of the cluster, and when this node first saw them (`sweep_cluster`)
+    pub(crate) kv_seen: Mutex<HashMap<String, Instant>>,
     /// raised when the server stops: what is being copied is given up
     pub(crate) stop: OnceLock<Arc<AtomicBool>>,
     /// threads of [`in_background`]
@@ -2876,6 +2878,13 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
         }
         if finished.is_empty() {
             return Ok(());
+        }
+        if let Some((n, _)) = finished.iter().find(|(n, _)| being_restored(srv, &rname2, n)) {
+            return Err(concurrent(
+                &rname2,
+                n,
+                "cannot delete snapshot during a restore in progress",
+            ));
         }
         let c = repo::delete_snapshots(&st, &rname2, &finished, &identity(srv))?;
         if c.skipped {

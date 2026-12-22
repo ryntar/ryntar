@@ -194,7 +194,10 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
         "span_not" => {
             let (inc, exc) = (part("include")?, part("exclude")?);
             let field = same_field(name, [inc.0, exc.0])?;
-            let dist = body.get("dist").and_then(|x| x.as_u64()).map(|x| x as u32);
+            let dist = match body.get("dist") {
+                Some(x) if !x.is_null() => Some(num("dist", 0)?),
+                _ => None,
+            };
             Ok((
                 field,
                 SpanQ::Not {
@@ -207,10 +210,13 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
         }
         "span_first" => {
             let (field, inner) = part("match")?;
-            let end = body
-                .get("end")
-                .and_then(|x| x.as_u64())
-                .ok_or_else(|| bad("[span_first] must include [end]"))? as u32;
+            if body.get("end").is_none_or(|x| x.is_null()) {
+                return Err(bad("[span_first] must include [end]"));
+            }
+            if body["end"].as_i64().is_some_and(|e| e < 0) {
+                return Err(EsError::illegal("parameter [end] needs to be positive."));
+            }
+            let end = num("end", 0)?;
             Ok((
                 field,
                 SpanQ::First {
@@ -300,7 +306,12 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
     // max_gaps: -1 (the default) — any distance
     let gaps = match p.get("max_gaps").and_then(|x| x.as_i64()) {
         None | Some(-1) => UNBOUNDED,
-        Some(n) if n >= 0 => n as u32,
+        Some(n) if (0..=i32::MAX as i64).contains(&n) => n as u32,
+        Some(n) if n > 0 => {
+            return Err(bad(format!(
+                "[intervals] [max_gaps] is out of the range of an integer: [{n}]"
+            )));
+        }
         Some(n) => {
             return Err(EsError::illegal(format!(
                 "[max_gaps] must be -1 or a positive number, got [{n}]"

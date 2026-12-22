@@ -376,7 +376,7 @@ pub fn fill_inner_hits(srv: &Server, target: &str, out: &mut J, specs: &[InnerSp
                     req[k] = v.clone();
                 }
             }
-            let res = srv.dispatch("POST", &format!("/{index}/_search"), vec![], &req)?;
+            let res = in_time(srv.dispatch("POST", &format!("/{index}/_search"), vec![], &req)?)?;
             all.insert(s.name.clone(), json!({"hits": res["hits"].clone()}));
         }
         h["inner_hits"] = J::Object(all);

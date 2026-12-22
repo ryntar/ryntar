@@ -58,7 +58,7 @@ fn raw(server: &Server, user: Option<&str>, method: &str, path: &str, body: &str
     let mut c = std::net::TcpStream::connect(server.addr()).expect("connect");
     c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: t\r\n{auth}Connection: close\r\n{}Content-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n{}Content-Length: {}\r\n\r\n",
         if body.is_empty() {
             ""
         } else {
@@ -841,7 +841,7 @@ fn bulks_and_refreshes_side_by_side() {
     let req = move |method: &str, path: &str, body: &str, ct: &str| {
         let mut c = std::net::TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-        let head = format!("{method} {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n", body.len());
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n", body.len());
         c.write_all(head.as_bytes()).unwrap();
         c.write_all(body.as_bytes()).unwrap();
         let mut out = String::new();

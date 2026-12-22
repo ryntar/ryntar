@@ -311,7 +311,7 @@ impl Pred {
     /// Reads a leaf query (`{"term": {"f": ...}}`) on the field.
     pub fn parse(kind: &str, body: &J, field: &str) -> EsResult<(Pred, f32)> {
         let p = body.get(field).cloned().unwrap_or(J::Null);
-        let boost = |x: &J| x.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0) as f32;
+        let boost = crate::query::boost_of;
         let value = |key: &str| match &p {
             J::Object(o) => o.get(key).cloned().unwrap_or(J::Null),
             v => v.clone(),
@@ -327,20 +327,20 @@ impl Pred {
         Ok(match kind {
             "term" => {
                 check(&["value", "boost", "_name"])?;
-                (Pred::Any(vec![value("value")]), boost(&p))
+                (Pred::Any(vec![value("value")]), boost(&p)?)
             }
             "match" => {
                 check(&["query", "boost", "_name"])?;
-                (Pred::Any(vec![value("query")]), boost(&p))
+                (Pred::Any(vec![value("query")]), boost(&p)?)
             }
-            "terms" => (Pred::Any(p.as_array().cloned().unwrap_or_default()), boost(body)),
-            "exists" => (Pred::Exists, boost(body)),
+            "terms" => (Pred::Any(p.as_array().cloned().unwrap_or_default()), boost(body)?),
+            "exists" => (Pred::Exists, boost(body)?),
             "range" => {
                 check(&["gt", "gte", "lt", "lte", "boost", "_name"])?;
                 let get = |k: &str| p.get(k).filter(|v| !v.is_null()).cloned();
                 (
                     Pred::Range(Box::new([get("gt"), get("gte"), get("lt"), get("lte")])),
-                    boost(&p),
+                    boost(&p)?,
                 )
             }
             "prefix" => {
@@ -350,7 +350,7 @@ impl Pred {
                     &v.as_str().map(String::from).unwrap_or_else(|| v.to_string()),
                     false,
                 );
-                (Pred::Pattern(Box::new(m)), boost(&p))
+                (Pred::Pattern(Box::new(m)), boost(&p)?)
             }
             _ => {
                 check(&["value", "boost", "_name"])?;
@@ -359,7 +359,7 @@ impl Pred {
                     &v.as_str().map(String::from).unwrap_or_else(|| v.to_string()),
                     false,
                 );
-                (Pred::Pattern(Box::new(m)), boost(&p))
+                (Pred::Pattern(Box::new(m)), boost(&p)?)
             }
         })
     }

@@ -811,7 +811,9 @@ fn merge_nearest(ranges: &mut Vec<(usize, usize, f64, u64)>, target: usize) {
     let key = |a: f64, b: f64| match b - a {
         d if d.is_nan() || d == f64::INFINITY => u64::MAX,
         d if d > 0.0 => d.to_bits() + (1 << 63),
-        d => !(-d).to_bits() & !(1 << 63) | u64::from(d == 0.0) << 63,
+        // (-0.0 and 0.0, or centroids that round to the same number: nearer than any other two)
+        0.0 => 1 << 63,
+        d => !(-d).to_bits() & !(1 << 63),
     };
     let n = ranges.len();
     let mut next: Vec<usize> = (1..=n).collect();

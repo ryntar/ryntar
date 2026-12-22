@@ -1266,7 +1266,13 @@ fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
         return Err(EsError::illegal("[size] must be greater than 0 for [composite]"));
     }
     // (`CompositeAggregator`; a shard keeps a few times as many before it cuts them)
-    if size > limits::max_buckets().min(limits::MAX_SHARD_HISTOGRAM_BUCKETS / 4) {
+    const MOST: usize = limits::MAX_SHARD_HISTOGRAM_BUCKETS / 4;
+    if size > MOST && size <= limits::max_buckets() {
+        let mut e = limits::too_many_buckets(MOST);
+        e.reason = format!("Trying to create too many buckets. Must be less than or equal to: [{MOST}] but was [{size}]. This is the most a [composite] may have on this server, whatever [search.max_buckets] says.");
+        return Err(e);
+    }
+    if size > limits::max_buckets() {
         let mut e = limits::too_many_buckets(limits::max_buckets());
         e.reason = format!("Trying to create too many buckets. Must be less than or equal to: [{}] but was [{size}]. This limit can be set by changing the [search.max_buckets] cluster level setting.", limits::max_buckets());
         return Err(e);
@@ -2576,8 +2582,15 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         )));
                     }
                     // (every pair is a bucket until the shard is done, those without documents too)
-                    if m.len() * m.len() / 2 > limits::MAX_SHARD_HISTOGRAM_BUCKETS / 4 {
-                        return Err(limits::too_many_buckets(limits::max_buckets()));
+                    const MOST: usize = limits::MAX_SHARD_HISTOGRAM_BUCKETS / 4;
+                    if m.len() * m.len() / 2 > MOST {
+                        let mut e = limits::too_many_buckets(MOST);
+                        e.reason = format!(
+                            "Trying to create too many buckets. [{}] filters of [{name}] make [{}] pairs, and this server keeps at most [{MOST}] of them, whatever [search.max_buckets] says.",
+                            m.len(),
+                            m.len() * (m.len() - 1) / 2
+                        );
+                        return Err(e);
                     }
                     let mut singles: Vec<(String, Q)> = m
                         .iter()

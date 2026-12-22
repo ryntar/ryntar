@@ -471,3 +471,189 @@ fn stored_settings_of_older_versions_are_read_as_they_did() {
     assert_eq!((s.shards, s.replicas, s.max_result_window), (3, 1, i32::MAX as usize));
     assert!(crate::mapping::Settings::parse(&old, "u".into(), 0).is_err());
 }
+
+#[test]
+fn boosts_and_positions_out_of_range_are_refused() {
+    let s = server();
+    good(
+        &s,
+        "PUT /b/_doc/1?refresh=true",
+        json!({"t": "red green blue", "u": "red"}),
+    );
+    for q in [
+        json!({"multi_match": {"query": "red", "fields": ["t^-1", "u"]}}),
+        json!({"multi_match": {"query": "red", "fields": ["t^NaN"]}}),
+        json!({"multi_match": {"query": "red", "fields": ["t^x"]}}),
+        json!({"query_string": {"query": "red", "boost": -2}}),
+        json!({"query_string": {"query": "red", "fields": ["t^-3"]}}),
+        json!({"function_score": {"query": {"match_all": {}}, "boost": -1}}),
+        json!({"span_first": {"match": {"span_term": {"t": "red"}}, "end": -1}}),
+        json!({"span_first": {"match": {"span_term": {"t": "red"}}, "end": 5_000_000_000i64}}),
+        json!({"intervals": {"t": {"match": {"query": "red blue", "max_gaps": 5_000_000_000i64}}}}),
+    ] {
+        let (st, why) = bad(&s, "POST /b/_search", json!({"query": q}));
+        assert_eq!(st, 400, "{q}: {why}");
+    }
+    assert_eq!(
+        ids(
+            &s,
+            "b",
+            json!({"multi_match": {"query": "red", "fields": ["t^2.5", "u^1"]}})
+        ),
+        ["1"]
+    );
+    assert_eq!(
+        ids(
+            &s,
+            "b",
+            json!({"span_first": {"match": {"span_term": {"t": "green"}}, "end": 2}})
+        ),
+        ["1"]
+    );
+}
+
+#[test]
+fn a_multi_field_keeps_its_type_and_an_object_its_dynamic() {
+    let s = server();
+    good(
+        &s,
+        "PUT /m",
+        json!({"mappings": {"properties": {
+            "t": {"type": "text", "fields": {"k": {"type": "keyword"}}},
+            "f": {"type": "scaled_float", "scaling_factor": 100},
+            "s": {"type": "search_as_you_type"}}}}),
+    );
+    let put = |p: J| call(&s, "PUT /m/_mapping", json!({"properties": p}));
+    for (p, why) in [
+        (
+            json!({"t": {"type": "text", "fields": {"k": {"type": "long"}}}}),
+            "mapper [t.k] cannot be changed from type [keyword] to [long]",
+        ),
+        (
+            json!({"f": {"type": "scaled_float", "scaling_factor": 10}}),
+            "Cannot update parameter [scaling_factor] from [100.0] to [10.0]",
+        ),
+        (
+            json!({"s": {"type": "search_as_you_type", "analyzer": "whitespace"}}),
+            "Cannot update parameter [analyzer]",
+        ),
+        (
+            json!({"o": {"dynamic": "maybe"}}),
+            "Could not convert [o.dynamic] to boolean",
+        ),
+        (json!({"o": {"dynamic": "runtime"}}), "[runtime] is not supported"),
+    ] {
+        let (st, r) = put(p);
+        assert!(st == 400 && r["error"].to_string().contains(why), "{r}");
+    }
+    let same = json!({"t": {"type": "text", "fields": {"k": {"type": "keyword"}}},
+        "f": {"type": "scaled_float", "scaling_factor": 100}, "s": {"type": "search_as_you_type"},
+        "o": {"dynamic": "strict", "properties": {"a": {"type": "long"}}}});
+    let (st, r) = put(same);
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(bad(&s, "PUT /m/_doc/1", json!({"o": {"b": 1}})).0, 400);
+}
+
+#[test]
+fn percolate_reads_the_version_of_a_document() {
+    let s = server();
+    good(
+        &s,
+        "PUT /p",
+        json!({"mappings": {"properties": {"q": {"type": "percolator"}, "t": {"type": "text"}}}}),
+    );
+    good(&s, "PUT /p/_doc/q1?refresh=true", json!({"q": {"match": {"t": "red"}}}));
+    good(&s, "PUT /d/_doc/1", json!({"t": "blue"}));
+    good(&s, "PUT /d/_doc/1?refresh=true", json!({"t": "red"}));
+    let of = |v: u64| json!({"query": {"percolate": {"field": "q", "index": "d", "id": "1", "version": v}}});
+    let r = good(&s, "POST /p/_search", of(2));
+    assert_eq!(r["hits"]["hits"][0]["_id"], "q1", "{r}");
+    let (st, why) = bad(&s, "POST /p/_search", of(1));
+    assert!(
+        st == 409 && why.contains("current version [2] is different than the one provided [1]"),
+        "{st} {why}"
+    );
+}
+
+#[test]
+fn a_reindex_that_deletes_what_is_not_there_has_no_conflict() {
+    let s = server();
+    good(&s, "PUT /from/_doc/1?refresh=true", json!({"a": 1}));
+    let r = good(
+        &s,
+        "POST /_reindex",
+        json!({"source": {"index": "from"}, "dest": {"index": "to"}, "script": {"source": "ctx.op = 'delete'"}}),
+    );
+    assert_eq!((&r["deleted"], &r["version_conflicts"]), (&json!(1), &json!(0)), "{r}");
+}
+
+#[test]
+fn the_subdomain_is_found_in_letters_of_any_script() {
+    let s = server();
+    let r = good(
+        &s,
+        "POST /_ingest/pipeline/_simulate",
+        json!({"pipeline": {"processors": [{"registered_domain": {"field": "f", "target_field": "u"}}]},
+            "docs": [{"_source": {"f": "WWW.Example.CO.UK"}}, {"_source": {"f": "a.ÄÖ.com"}},
+                {"_source": {"f": "example.com"}}]}),
+    );
+    let sub = |i: usize| r["docs"][i]["doc"]["_source"]["u"]["subdomain"].clone();
+    assert_eq!((sub(0), sub(1), sub(2)), (json!("WWW"), json!("a"), J::Null), "{r}");
+}
+
+#[test]
+fn rules_changed_at_once_all_stay() {
+    let s = server();
+    let rule = |i: usize| {
+        json!({"rule_id": format!("r{i}"), "type": "pinned",
+        "criteria": [{"type": "exact", "metadata": "q", "values": ["a"]}], "actions": {"ids": ["1"]}})
+    };
+    good(&s, "PUT /_query_rules/set", json!({"rules": [rule(0)]}));
+    std::thread::scope(|t| {
+        for i in 1..9 {
+            let (s, rule) = (&s, &rule);
+            t.spawn(move || good(s, &format!("PUT /_query_rules/set/_rule/r{i}"), rule(i)));
+        }
+    });
+    let r = good(&s, "GET /_query_rules/set", J::Null);
+    assert_eq!(r["rules"].as_array().map(Vec::len), Some(9), "{r}");
+    for i in 0..9 {
+        good(&s, &format!("DELETE /_query_rules/set/_rule/r{i}"), J::Null);
+    }
+    assert_eq!(bad(&s, "GET /_query_rules/set", J::Null).0, 404);
+}
+
+#[test]
+fn filters_of_the_index_may_have_long_synonym_lists_in_analyze() {
+    let s = server();
+    let lines: Vec<String> = (0..100)
+        .map(|l| (0..100).map(|w| format!("w{l}x{w}")).collect::<Vec<_>>().join(","))
+        .collect();
+    let syn = json!({"type": "synonym", "synonyms": lines});
+    good(
+        &s,
+        "PUT /syn",
+        json!({"settings": {"analysis": {"filter": {"mine": syn.clone()}}}}),
+    );
+    let r = good(
+        &s,
+        "POST /syn/_analyze",
+        json!({"tokenizer": "standard", "filter": ["lowercase", "mine"], "text": "w1x1"}),
+    );
+    assert_eq!(r["tokens"].as_array().map(Vec::len), Some(100));
+    // (those of a request count)
+    let (st, why) = bad(
+        &s,
+        "POST /syn/_analyze",
+        json!({"tokenizer": "standard", "filter": ["lowercase", syn], "text": "w1x1"}),
+    );
+    assert!(st == 400 && why.contains("The analysis was stopped"), "{why}");
+}
+
+#[test]
+fn index_patterns_have_the_length_of_a_name() {
+    let s = server();
+    let put = |p: String| call(&s, "PUT /_index_template/t", json!({"index_patterns": [p]}));
+    assert_eq!(put("a".repeat(255)).0, 200);
+    assert_eq!(put("a".repeat(256)).0, 400);
+}

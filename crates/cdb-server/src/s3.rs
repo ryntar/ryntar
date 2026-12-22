@@ -533,6 +533,9 @@ impl S3Store {
                     last = m;
                     STATS.retries.fetch_add(1, Ordering::Relaxed);
                     crate::obs::count("storage_retries_total", &[("op", what)], 1);
+                    if crate::objstore::too_late() {
+                        break;
+                    }
                     if n < self.0.t.retries {
                         std::thread::sleep(backoff(n));
                     }

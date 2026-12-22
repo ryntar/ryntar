@@ -243,7 +243,7 @@ fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max
     json!({"ok": true, "v": v}).to_string()
 }
 
-fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String) -> String {
+fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String, max: usize) -> String {
     if let Err(e) = call.admit() {
         return fail(e);
     }
@@ -259,12 +259,18 @@ fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String) -> String {
     let Some(r) = done else {
         return fail("the kv module is off");
     };
-    let v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
+    if r.body.len() > max {
+        return fail(format!(
+            "the reply is {} bytes, more than a program can hold: ask for less",
+            r.body.len()
+        ));
+    }
+    let mut v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
     if r.status >= 400 {
         let reason = v["error"]["reason"].as_str().unwrap_or("command failed").to_string();
         return json!({"ok": false, "e": reason, "status": r.status, "body": v}).to_string();
     }
-    json!({"ok": true, "v": v["result"]}).to_string()
+    json!({"ok": true, "v": v["result"].take()}).to_string()
 }
 
 /// Runs one program: the text of its result (JSON, with the log lines when there are any), or of its error.
@@ -313,7 +319,7 @@ fn run(
         let (c, k) = (call.clone(), core.clone());
         g.set(
             "__redis",
-            Function::new(ctx.clone(), move |a: String| redis_op(&k, role, &c, a)).map_err(js)?,
+            Function::new(ctx.clone(), move |a: String| redis_op(&k, role, &c, a, max)).map_err(js)?,
         )
         .map_err(js)?;
         let c = call.clone();

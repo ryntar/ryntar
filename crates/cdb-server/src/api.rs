@@ -1186,6 +1186,31 @@ impl Server {
         Ok(())
     }
 
+    /// Puts `body` (None: removes the document) where `seen` is what there is. `false`: there is something else.
+    pub(crate) fn meta_replace(&self, section: &str, name: &str, seen: Option<&J>, body: Option<J>) -> EsResult<bool> {
+        if let Some(n) = self.node.get() {
+            let op = if body.is_some() { "meta_put" } else { "meta_delete" };
+            let mut change = json!({"op": op, "section": section, "name": name, "body": body});
+            // (every master has to compare, or their states would part)
+            if n.masters_know() {
+                change["expect"] = json!(seen);
+            }
+            let r = n.propose_sync(change)?;
+            // (or this very change was there already: its answer was lost, and it was sent again)
+            return Ok(r == true || self.meta(section).get(name) == body.as_ref());
+        }
+        let mut cat = self.cat_mut();
+        let of = cat.meta.entry(section.to_string()).or_default();
+        if of.get(name) != seen {
+            return Ok(false);
+        }
+        match body {
+            Some(b) => of.insert(name.to_string(), b),
+            None => of.remove(name),
+        };
+        Ok(true)
+    }
+
     /// A request the server makes to itself, answered with the status and the parsed body whatever the
     /// status is (see `dispatch` for the variant that turns error responses into errors).
     pub(crate) fn call(&self, method: &str, path: &str, query: Vec<(String, String)>, body: &J) -> (u16, J) {
@@ -3253,10 +3278,11 @@ impl Server {
                 String::new()
             };
             // (a changed mapping gives other answers over the same segments)
-            let mapped: String = targets
-                .iter()
-                .filter(|t| t.shard == 0 || targets.len() == 1)
-                .map(|t| format!("~{}", t.index.mapping.generation()))
+            // (the shards of an index stand together)
+            let first = |i: usize| i == 0 || !std::sync::Arc::ptr_eq(&targets[i].index, &targets[i - 1].index);
+            let mapped: String = (0..targets.len())
+                .filter(|i| first(*i))
+                .map(|i| format!("~{}", targets[i].index.mapping.generation()))
                 .collect();
             // (and other names, to a query that asks for `_index`)
             let named = if body.to_string().contains("_index") {
@@ -3720,9 +3746,22 @@ impl Server {
                 files = s.analysis_files.updated(&files);
             }
         }
+        let own_parts = own.clone();
         def["analyzer"] = json!({"_adhoc": own});
-        let registry = crate::analysis::Registry::new(&def, crate::analysis::VERSION, &files).map_err(unknown)?;
-        Ok(Some(registry.get("_adhoc").map_err(unknown)?))
+        // (a filter of the index was built for the index too: its synonyms do not count as those of a request do. The
+        // text has a limit of its own)
+        let build = || crate::analysis::Registry::new(&def, crate::analysis::VERSION, &files);
+        let named = |v: &J| v.is_string() || v.as_array().is_some_and(|a| a.iter().all(J::is_string));
+        let of_index = idx.is_some()
+            && ["tokenizer", "filter", "char_filter"]
+                .iter()
+                .all(|k| named(&own_parts[*k]));
+        let registry = if of_index {
+            crate::analysis::within(usize::MAX, build).unwrap_or_else(build)
+        } else {
+            build()
+        };
+        Ok(Some(registry.map_err(unknown)?.get("_adhoc").map_err(unknown)?))
     }
 
     fn analyze(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {

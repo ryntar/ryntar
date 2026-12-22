@@ -705,6 +705,16 @@ pub fn describe(srv: &Server, expr: Option<&str>) -> EsResult<J> {
 }
 
 /// `DELETE _data_stream/<expr>`: the streams and their backing indices.
+/// Deletes the stream `name` with its only index: this very one, not another made with its name since.
+pub(crate) fn delete_with(srv: &Server, name: &str, only: &crate::index::Index) -> EsResult<()> {
+    srv.delete_this_index(only)?;
+    let now = all(srv).get(name).cloned();
+    if now.as_ref().is_some_and(|ds| indices_of(ds).is_empty()) {
+        srv.meta_replace(SECTION, name, now.as_ref(), None)?;
+    }
+    Ok(())
+}
+
 pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
     let names: Vec<(String, J)> = all(srv)
         .into_iter()
