@@ -156,7 +156,7 @@ struct SliceRead {
 
 impl ReadAt for SliceRead {
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        if offset + len as u64 > self.len {
+        if offset.checked_add(len as u64).is_none_or(|end| end > self.len) {
             return Err(Error::corrupt("read past the end of a pack member"));
         }
         self.r.read_at(self.off + offset, len)

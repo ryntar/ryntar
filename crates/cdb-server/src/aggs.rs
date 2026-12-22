@@ -8078,7 +8078,8 @@ fn apply_pipeline(d: &AggDef, buckets: &mut Vec<Map<String, J>>) -> EsResult<()>
     {
         match &d.kind {
             Kind::BucketScript { paths, script, gap } => {
-                let prog = script.compile()?;
+                // (once per list of buckets of a parent: the last program is kept)
+                let prog = script.compiled()?;
                 // (`None`: the gap policy leaves the bucket out; a path replaces the parameter of its name)
                 let vars = |b: &Map<String, J>| {
                     let mut vars = script.params.clone();

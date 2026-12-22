@@ -233,8 +233,19 @@ pub fn slowlog(
     }
     cdb_common::metrics::METRICS.slow_queries_total.inc();
     count("slow_requests_total", &[("endpoint", endpoint)], 1);
-    // (a repository definition may hold credentials someone put there by mistake: it is refused, and not logged)
-    let body = if endpoint == "snapshot" { &[][..] } else { body };
+    // (bodies that may hold credentials or are no text for a log)
+    const SECRET: [&str; 8] = [
+        "_snapshot",
+        "_security",
+        "_reindex",
+        "_kv",
+        "_queue",
+        "_mcp",
+        "_ingest",
+        "_internal",
+    ];
+    let secret = endpoint == "snapshot" || path.split(['/', '?']).any(|p| SECRET.contains(&p));
+    let body = if secret { &[][..] } else { body };
     let src = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_string();
     let stages: Vec<J> = trace
         .map(|t| {
@@ -438,14 +449,23 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
         .ok();
 }
 
+/// Whether these are the parts of a `traceparent` (W3C Trace Context): version, ids that are not all zeros, flags.
+fn is_traceparent(p: &[&str]) -> bool {
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    let id = |s: &str, n: usize| hex(s, n) && s.bytes().any(|c| c != b'0');
+    p.len() == 4 && hex(p[0], 2) && p[0] != "ff" && id(p[1], 32) && id(p[2], 16) && hex(p[3], 2)
+}
+
 impl Trace {
     /// Start a request trace: continues an incoming `traceparent` (W3C) or starts a new one with the sampling probability.
     pub fn start(traceparent: Option<&str>) -> Option<Arc<Trace>> {
         let ppm = SAMPLE_PPM.load(Ordering::Relaxed);
         let (trace_id, parent, sampled) = match traceparent.map(|t| t.split('-').collect::<Vec<_>>()) {
-            Some(p) if p.len() == 4 && p[1].len() == 32 && p[2].len() == 16 => {
-                (p[1].to_string(), Some(p[2].to_string()), p[3].ends_with('1'))
-            }
+            Some(p) if is_traceparent(&p) => (
+                p[1].to_string(),
+                Some(p[2].to_string()),
+                u8::from_str_radix(p[3], 16).is_ok_and(|f| f & 1 == 1),
+            ),
             _ => {
                 let r = if ppm == 0 {
                     u64::MAX

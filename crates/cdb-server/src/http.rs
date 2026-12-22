@@ -467,6 +467,13 @@ fn read_line<S: Read>(r: &mut Reader<S>, out: &mut Vec<u8>, max: usize, too_long
     }
 }
 
+/// A line of the framing without its CRLF. A line that ends with a bare LF is refused: a proxy that takes it for a
+/// part of the line would see other requests than this server.
+fn crlf_line(line: &[u8]) -> Result<&[u8], ReadErr> {
+    line.strip_suffix(b"\r\n")
+        .ok_or_else(|| ReadErr::Bad(400, "a header or chunk line does not end with CRLF".into()))
+}
+
 fn trim_eol(line: &[u8]) -> &[u8] {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     line.strip_suffix(b"\r").unwrap_or(line)
@@ -562,7 +569,7 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         if header_bytes > MAX_HEADERS || headers.len() >= MAX_HEADER_COUNT {
             return Err(ReadErr::Bad(431, "request headers too large".into()));
         }
-        let h = trim_eol(&line);
+        let h = crlf_line(&line)?;
         if h.is_empty() {
             break;
         }
@@ -586,6 +593,9 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         [v] if v.eq_ignore_ascii_case("chunked") => true,
         _ => return Err(ReadErr::Bad(501, "unsupported Transfer-Encoding".into())),
     };
+    if chunked && http10 {
+        return Err(bad("Transfer-Encoding is not part of HTTP/1.0"));
+    }
     let mut content_length: Option<usize> = None;
     for v in all("content-length") {
         if v.is_empty() || !v.bytes().all(|c| c.is_ascii_digit()) {
@@ -632,7 +642,7 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             if !read_line(r, &mut line, 1024, 400)? {
                 return Err(ReadErr::Closed);
             }
-            let n = chunk_size(trim_eol(&line)).ok_or_else(|| bad("bad chunk size"))?;
+            let n = chunk_size(crlf_line(&line)?).ok_or_else(|| bad("bad chunk size"))?;
             if n == 0 {
                 // trailer fields up to the empty line; they are not used and count against the header budget
                 loop {
@@ -643,7 +653,7 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
                     if header_bytes > MAX_HEADERS {
                         return Err(ReadErr::Bad(431, "request headers too large".into()));
                     }
-                    if trim_eol(&line).is_empty() {
+                    if crlf_line(&line)?.is_empty() {
                         break;
                     }
                 }
@@ -1506,6 +1516,10 @@ mod tests {
             b"POST / HTTP/1.1\r\nno-colon\r\n\r\n",
             b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\nab\r\n0\r\n\r\n",
             b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXX0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2;x\nab\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\n",
+            b"POST / HTTP/1.1\r\nX: 1\nY: 2\r\n\r\n",
+            b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
         ] {
             assert_eq!(
                 status(&exchange(fast(), raw)),

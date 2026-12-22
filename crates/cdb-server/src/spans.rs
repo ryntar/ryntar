@@ -155,7 +155,11 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             key,
         )
     };
-    let num = |key: &str, default: u32| body.get(key).and_then(|x| x.as_u64()).map_or(default, |x| x as u32);
+    let num = |key: &str, default: u32| match body.get(key).and_then(|x| x.as_u64()) {
+        None => Ok(default),
+        Some(x) if x <= i32::MAX as u64 => Ok(x as u32),
+        Some(_) => Err(bad(format!("[{name}] failed to parse field [{key}]")).at_value(key)),
+    };
     match name {
         "span_term" => {
             let (field, v) = crate::query::single_field(name, body)?;
@@ -177,7 +181,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
                 field,
                 SpanQ::Near {
                     clauses: parts.into_iter().map(|p| p.1).collect(),
-                    slop: num("slop", 0),
+                    slop: num("slop", 0)?,
                     in_order: body.get("in_order").and_then(|x| x.as_bool()).unwrap_or(true),
                 },
             ))
@@ -196,8 +200,8 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
                 SpanQ::Not {
                     include: Box::new(inc.1),
                     exclude: Box::new(exc.1),
-                    pre: dist.unwrap_or(num("pre", 0)),
-                    post: dist.unwrap_or(num("post", 0)),
+                    pre: dist.unwrap_or(num("pre", 0)?),
+                    post: dist.unwrap_or(num("post", 0)?),
                 },
             ))
         }

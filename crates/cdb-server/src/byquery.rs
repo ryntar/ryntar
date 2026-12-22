@@ -187,7 +187,10 @@ fn bulk(srv: &Server, lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool>
             (_, Some("updated")) => s.updated += 1,
             (_, Some("deleted")) => s.deleted += 1,
             (_, Some("noop")) => s.noops += 1,
-            (409, _) | (404, _) => {
+            // (a destination that is not there is no conflict)
+            (st @ (409 | 404), _)
+                if st == 409 || it["error"].is_null() || it["error"]["type"] == "document_missing_exception" =>
+            {
                 // changed or removed since the snapshot was taken
                 s.version_conflicts += 1;
                 if !o.proceed {

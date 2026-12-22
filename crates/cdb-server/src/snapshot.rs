@@ -356,11 +356,11 @@ pub fn janitor(srv: &Server, stop: &AtomicBool) {
     if nap(Duration::from_secs(5), stop) {
         return;
     }
-    if let Err(e) = remove_own_dead(srv, stop) {
+    if let Err(e) = crate::embed::unpanicked(|| remove_own_dead(srv, stop)) {
         warn("cleaning up after the last run failed", &e);
     }
     while srv.node.get().is_some() {
-        if let Err(e) = crate::snaprestore::sweep_cluster(srv) {
+        if let Err(e) = crate::embed::unpanicked(|| crate::snaprestore::sweep_cluster(srv)) {
             warn("cleaning up broken-off restores failed", &e);
         }
         if nap(Duration::from_secs(600), stop) {

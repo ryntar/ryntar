@@ -172,6 +172,18 @@ fn join_field(srv: &Server, target: &str) -> EsResult<Option<(String, Vec<(Strin
     Ok(None)
 }
 
+/// The answer of a search inside another one: with a part of its hits the outer one would be wrong without a sign.
+pub(crate) fn in_time(res: J) -> EsResult<J> {
+    if res["timed_out"].as_bool() == Some(true) {
+        return Err(EsError::new(
+            504,
+            "timeout_exception",
+            "an inner search of the request did not end in the time a search has",
+        ));
+    }
+    Ok(res)
+}
+
 fn shard_error(reason: String) -> EsError {
     EsError::new(400, "query_shard_exception", reason)
 }
@@ -185,7 +197,7 @@ fn matches(srv: &Server, target: &str, query: J, scores: bool) -> EsResult<Vec<(
         "sort": if scores { json!(["_score"]) } else { json!(["_doc"]) },
         "track_scores": scores
     });
-    let res = srv.dispatch("POST", &format!("/{target}/_search"), vec![], &req)?;
+    let res = in_time(srv.dispatch("POST", &format!("/{target}/_search"), vec![], &req)?)?;
     let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
     if res["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_MATCHES as u64 {
         return Err(EsError::unsupported(format!(

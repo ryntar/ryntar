@@ -1074,11 +1074,11 @@ fn shingles(o: &ShingleOpts, toks: Vec<Token>) -> Vec<Token> {
 fn apply_synonyms(syn: &Synonyms, toks: Vec<Token>) -> Vec<Token> {
     let mut out = Vec::new();
     let mut i = 0;
+    let terms: Vec<String> = toks.iter().map(|t| t.term.clone()).collect();
     while i < toks.len() {
         let mut matched = None;
         for len in (1..=syn.max_len.min(toks.len() - i)).rev() {
-            let key: Vec<String> = toks[i..i + len].iter().map(|t| t.term.clone()).collect();
-            if let Some(g) = syn.index.get(&key) {
+            if let Some(g) = syn.index.get(&terms[i..i + len]) {
                 matched = Some((len, *g));
                 break;
             }
@@ -2417,11 +2417,24 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
                     .filter(|v| !v.is_empty())
                     .collect();
                 let g = syn.groups.len();
-                for v in &variants {
+                syn.groups.push(variants.clone());
+                for v in variants {
                     syn.max_len = syn.max_len.max(v.len());
-                    syn.index.insert(v.clone(), g);
+                    match syn.index.get(&v).copied() {
+                        // (a word of several lines stands for the words of all of them)
+                        Some(old) if old != g => {
+                            let mut all = syn.groups[old].clone();
+                            let more = syn.groups[g].iter().filter(|w| !syn.groups[old].contains(w));
+                            all.extend(more.cloned());
+                            syn.index.insert(v, syn.groups.len());
+                            syn.groups.push(all);
+                        }
+                        Some(_) => {}
+                        None => {
+                            syn.index.insert(v, g);
+                        }
+                    }
                 }
-                syn.groups.push(variants);
             }
             vec![Filter::Synonyms(Arc::new(syn))]
         }

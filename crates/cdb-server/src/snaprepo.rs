@@ -312,6 +312,11 @@ impl ClaimInner {
         }
         doc["heartbeat_ms"] = json!(util::now_ms() as u64);
         self.st.put(&self.key, doc.to_string().as_bytes())?;
+        // (a write that took so long may have replaced the marker of a server that took this one for dead)
+        if t.elapsed() > FENCE {
+            self.lost.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
         *self.last_ok.lock().unwrap_or_else(|p| p.into_inner()) = t;
         Ok(())
     }

@@ -826,6 +826,9 @@ impl Mapping {
                         FType::SearchAsYouType { analyzer } => analyzer.clone(),
                         _ => String::new(),
                     };
+                    if let Some(old) = self.fields.get(&path) {
+                        unchanged(&path, old, declared_type, &ty)?;
+                    }
                     self.add_field(&path, ty, &path, 0)?;
                     self.apply_options(&path, v)?;
                     if matches!(
@@ -1140,11 +1143,23 @@ impl Mapping {
 
     pub fn update(&mut self, m: &J) -> EsResult<()> {
         if let Some(d) = m.get("dynamic") {
-            self.dynamic = match d {
-                J::Bool(false) => Dynamic::False,
-                J::String(s) if s == "false" => Dynamic::False,
-                J::String(s) if s == "strict" => Dynamic::Strict,
-                _ => Dynamic::True,
+            self.dynamic = match json_word(d).as_str() {
+                "false" => Dynamic::False,
+                "true" => Dynamic::True,
+                s if s.eq_ignore_ascii_case("strict") => Dynamic::Strict,
+                s if s.eq_ignore_ascii_case("runtime") => {
+                    return Err(EsError::mapper_parsing(
+                        "Failed to parse mapping: [dynamic] value [runtime] is not supported by this server",
+                    ))
+                }
+                s => {
+                    let mut e =
+                        EsError::mapper_parsing("Failed to parse mapping: Could not convert [_doc.dynamic] to boolean");
+                    let why = format!("Failed to parse value [{s}] as only [true] or [false] are allowed.");
+                    e.extra
+                        .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+                    return Err(e);
+                }
             };
         }
         if let Some(t) = m.get("dynamic_templates").and_then(|t| t.as_array()) {
@@ -1619,6 +1634,56 @@ fn as_list(v: Option<&J>) -> Vec<String> {
     }
 }
 
+/// A plain value as text: `true` for both `true` and `"true"`.
+fn json_word(v: &J) -> String {
+    v.as_str().map(String::from).unwrap_or_else(|| v.to_string())
+}
+
+/// Declared again, a field keeps its type and its analyzer: what is indexed was made by them.
+fn unchanged(path: &str, old: &FieldDef, declared: &str, ty: &FType) -> EsResult<()> {
+    let was = old.type_name();
+    if was != declared {
+        return Err(EsError::illegal(format!(
+            "mapper [{path}] cannot be changed from type [{was}] to [{declared}]"
+        )));
+    }
+    if let (FType::Text { analyzer: a, .. }, FType::Text { analyzer: b, .. }) = (&old.ty, ty) {
+        if a != b {
+            let shown = |n: &str| {
+                if n == "standard" {
+                    "default".to_string()
+                } else {
+                    n.to_string()
+                }
+            };
+            return Err(EsError::illegal(format!(
+                "Mapper for [{path}] conflicts with existing mapper:\n\tCannot update parameter [analyzer] from [{}] to [{}]",
+                shown(a),
+                shown(b)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A number of the settings that must fit an `int`, as Elasticsearch reads it; absent or null: `None`.
+fn int_setting(flat: &BTreeMap<String, J>, key: &str) -> EsResult<Option<u32>> {
+    let Some(v) = flat.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let text = json_word(v);
+    let bad = |why: &str| {
+        Err(EsError::illegal(format!(
+            "Failed to parse value [{text}] for setting [{key}]{why}"
+        )))
+    };
+    match text.parse::<i64>() {
+        Ok(n) if n < 0 => bad(" must be >= 0"),
+        Ok(n) if n <= i32::MAX as i64 => Ok(Some(n as u32)),
+        _ => bad(""),
+    }
+}
+
 pub(crate) fn num(v: Option<&J>) -> Option<u64> {
     match v {
         Some(J::Number(n)) => n.as_u64(),
@@ -1632,7 +1697,7 @@ impl Settings {
         let mut flat = BTreeMap::new();
         flatten_settings("", v, &mut flat);
         lifecycle_check(&flat)?;
-        let shards = num(flat.get("index.number_of_shards")).unwrap_or(1) as u32;
+        let shards = int_setting(&flat, "index.number_of_shards")?.unwrap_or(1);
         if shards == 0 || shards > 1024 {
             return Err(EsError::illegal(format!(
                 "Failed to parse value [{shards}] for setting [index.number_of_shards] must be >= 1"
@@ -1647,13 +1712,13 @@ impl Settings {
             .collect();
         Ok(Settings {
             shards,
-            replicas: num(flat.get("index.number_of_replicas")).unwrap_or(1) as u32,
+            replicas: int_setting(&flat, "index.number_of_replicas")?.unwrap_or(1),
             refresh_interval: flat
                 .get("index.refresh_interval")
                 .and_then(|x| x.as_str())
                 .map(String::from),
-            max_result_window: num(flat.get("index.max_result_window")).unwrap_or(10_000) as usize,
-            total_fields_limit: num(flat.get("index.mapping.total_fields.limit")).unwrap_or(1000) as usize,
+            max_result_window: int_setting(&flat, "index.max_result_window")?.unwrap_or(10_000) as usize,
+            total_fields_limit: int_setting(&flat, "index.mapping.total_fields.limit")?.unwrap_or(1000) as usize,
             sort,
             analysis: flat.get("index.analysis").cloned().unwrap_or(J::Null),
             creation: now_ms.to_string(),
@@ -1672,6 +1737,10 @@ impl Settings {
         let mut flat = BTreeMap::new();
         flatten_settings("", v, &mut flat);
         lifecycle_check(&flat)?;
+        // (all of them before the first change)
+        let replicas = int_setting(&flat, "index.number_of_replicas")?;
+        let window = int_setting(&flat, "index.max_result_window")?;
+        let fields = int_setting(&flat, "index.mapping.total_fields.limit")?;
         for (k, x) in &flat {
             match k.as_str() {
                 "index.number_of_shards" => {
@@ -1683,9 +1752,9 @@ impl Settings {
                 "index.requests.cache.enable" => {
                     self.request_cache = !(x == &J::Bool(false) || x.as_str() == Some("false"))
                 }
-                "index.number_of_replicas" => self.replicas = num(Some(x)).unwrap_or(self.replicas as u64) as u32,
-                "index.max_result_window" => self.max_result_window = num(Some(x)).unwrap_or(10_000) as usize,
-                "index.mapping.total_fields.limit" => self.total_fields_limit = num(Some(x)).unwrap_or(1000) as usize,
+                "index.number_of_replicas" => self.replicas = replicas.unwrap_or(self.replicas),
+                "index.max_result_window" => self.max_result_window = window.unwrap_or(10_000) as usize,
+                "index.mapping.total_fields.limit" => self.total_fields_limit = fields.unwrap_or(1000) as usize,
                 _ => {}
             }
             if let J::Object(raw) = &mut self.raw {

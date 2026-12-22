@@ -4167,7 +4167,9 @@ pub fn search_with(
     let t_resp = crate::obs::clock(&trace);
     let mut hits_obj = Map::new();
     if let Some(cap) = req.track_total {
-        let (v, rel) = if total > cap { (cap, "gte") } else { (total, "eq") };
+        // (a shard that failed after others had stopped counting for its share: they passed the limit together)
+        let stopped = crate::exec::window::seen(shared_total.as_ref(), total) > cap;
+        let (v, rel) = if stopped { (cap, "gte") } else { (total, "eq") };
         hits_obj.insert("total".into(), json!({"value": v, "relation": rel}));
     }
     // with size = 0 ES does not collect top docs, and max_score = null

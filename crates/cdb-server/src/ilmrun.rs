@@ -620,7 +620,7 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             let late = checked.get(&i.name).is_none_or(|t| t.elapsed() >= poll);
             if fresh || late || due.contains(&i.name) {
                 checked.insert(i.name.clone(), Instant::now());
-                if let Err(e) = advance(&srv, &i) {
+                if let Err(e) = crate::embed::unpanicked(|| advance(&srv, &i)) {
                     cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "ILM step failed"; index = i.name.as_str(), error = e.reason.as_str());
                 }
             }

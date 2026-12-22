@@ -32,7 +32,6 @@
 //! `é`).
 
 use bytes::Bytes;
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::borrow::Cow;
@@ -209,6 +208,14 @@ impl Client {
 
     /// Sends a body the `before` functions have already seen, and runs the `after` functions.
     async fn search_prepared(&self, index: &str, body: Vec<u8>) -> Result<Response> {
+        // (the index is a part of the path: nothing in it may end that part)
+        if index
+            .bytes()
+            .any(|c| matches!(c, b'/' | b'?' | b'#' | b'%' | b'\\') || c <= b' ' || c == 0x7f)
+            || matches!(index, "." | "..")
+        {
+            return Err(Error::Usage("an index name has no `/`, `?`, `#`, `%`, `\\` or space"));
+        }
         let path = format!("/{index}/_search");
         let bytes = self
             .send(reqwest::Method::POST, &path, Some(body), "application/json")
@@ -254,19 +261,25 @@ impl Client {
     /// Reads all matches page by page with `search_after`, so memory is bounded by one page.
     ///
     /// `body` must have a `sort` whose values identify a document uniquely (end it with a unique field), or
-    /// pages may skip or repeat documents. `size` in `body` is replaced by `page_size`. The `before` functions
-    /// run once, here; the `after` functions run on every page.
+    /// pages may skip or repeat documents. `size` in `body` is replaced by `page_size`, which a `before` function may
+    /// lower. The `before` functions run once, here; the `after` functions run on every page.
     pub fn scan(&self, index: &str, mut body: serde_json::Value, page_size: usize) -> Result<Scan<'_>> {
+        const NOT_AN_OBJECT: Error = Error::Usage("scan: the request body must be an object");
+        body.as_object_mut()
+            .ok_or(NOT_AN_OBJECT)?
+            .insert("size".into(), page_size.into());
         self.run_before(index, &mut body)?;
-        let obj = body
-            .as_object_mut()
-            .ok_or(Error::Usage("scan: the request body must be an object"))?;
+        let obj = body.as_object_mut().ok_or(NOT_AN_OBJECT)?;
         if !obj.contains_key("sort") {
             return Err(Error::Usage(
                 "scan: the request body needs a [sort] with a unique last field",
             ));
         }
-        obj.insert("size".into(), page_size.into());
+        let page_size = obj
+            .get("size")
+            .and_then(|s| s.as_u64())
+            .and_then(|s| usize::try_from(s).ok())
+            .ok_or(Error::Usage("scan: a [before] function made [size] no number"))?;
         Ok(Scan {
             client: self,
             index: index.to_string(),
@@ -444,6 +457,29 @@ pub struct Metric {
     pub value: Option<f64>,
 }
 
+/// What [`Scan::next`] reads of a page.
+#[derive(Deserialize)]
+struct WirePage<'a> {
+    #[serde(default)]
+    timed_out: bool,
+    #[serde(rename = "_shards", default)]
+    shards: WireShards,
+    #[serde(borrow, default)]
+    hits: WireSorts<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct WireSorts<'a> {
+    #[serde(borrow, default)]
+    hits: Vec<WireSort<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WireSort<'a> {
+    #[serde(borrow, default)]
+    sort: Option<&'a RawValue>,
+}
+
 /// Pages of a [`Client::scan`].
 pub struct Scan<'c> {
     client: &'c Client,
@@ -462,22 +498,24 @@ impl Scan<'_> {
         let body = serde_json::to_vec(&self.body)?;
         let resp = self.client.search_prepared(&self.index, body).await?;
         let after = {
-            let page = resp.hits::<IgnoredAny>()?;
+            // (only the sort values are read: the request may leave out `_source`)
+            let page: WirePage = serde_json::from_slice(&resp.body)?;
+            let failed = page.shards.failed;
             // (documents would be left out without a word)
-            if page.timed_out || page.failed_shards > 0 {
+            if page.timed_out || failed > 0 {
                 return Err(Error::Server {
                     status: 503,
                     kind: "partial_result".into(),
                     reason: format!(
                         "scan: a page is incomplete ({} failed shards, timed out: {})",
-                        page.failed_shards, page.timed_out
+                        failed, page.timed_out
                     ),
                 });
             }
-            if page.hits.len() < self.page_size {
+            if page.hits.hits.len() < self.page_size {
                 self.done = true;
             }
-            match page.hits.last() {
+            match page.hits.hits.last() {
                 None => return Ok(None),
                 Some(last) => match last.sort {
                     Some(raw) => serde_json::from_str::<serde_json::Value>(raw.get())?,

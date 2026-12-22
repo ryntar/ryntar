@@ -1575,15 +1575,11 @@ impl Seg {
             STORE_EPOCH.fetch_add(1, Ordering::Relaxed);
             return r;
         }
+        // (with the values other fields copy into this one)
         let get = |r: u32| -> EsResult<Option<Vec<String>>> {
-            let mut values = self.text_values(&f.source_path, r)?;
-            // values other fields copy into this one
-            for source in &f.copy_from {
-                if let Some(more) = self.text_values(source, r)? {
-                    values.get_or_insert_with(Vec::new).extend(more);
-                }
-            }
-            Ok(values)
+            let src = self.source(r)?;
+            let v: J = serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+            Ok(text_values_in(self.child.as_deref(), f, &v))
         };
         let r = TextField::build_to(f, reg, self.rows, &get, &self.storage, &path);
         STORE_EPOCH.fetch_add(1, Ordering::Relaxed);
@@ -4650,7 +4646,9 @@ impl Index {
             .filter_map(|(f, desc)| mapping.get(f).map(|d| (d.col, *desc)))
             .collect();
         drop(mapping);
-        let get = |d: &PendingDoc, col: u32| d.doc.vals.iter().find(|(c, _)| *c == col).map(|(_, v)| v.clone());
+        fn get(d: &PendingDoc, col: u32) -> Option<&Val> {
+            d.doc.vals.iter().find(|(c, _)| *c == col).map(|(_, v)| v)
+        }
         order.sort_by(|&a, &b| {
             for (col, desc) in &keys {
                 let (x, y) = (get(docs[a], *col), get(docs[b], *col));
@@ -4659,7 +4657,7 @@ impl Index {
                     (None, Some(_)) => std::cmp::Ordering::Greater, // missing ones — at the end
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (Some(x), Some(y)) => {
-                        let o = match (&x, &y) {
+                        let o = match (x, y) {
                             (Val::S(a), Val::S(b)) => a.as_bytes().cmp(b.as_bytes()),
                             (Val::I(a), Val::I(b)) => a.cmp(b),
                             (Val::F(a), Val::F(b)) => a.total_cmp(b),
@@ -6019,8 +6017,9 @@ impl Catalog {
     /// Resolve a name expression (`a,b`, wildcards, aliases) into a list of indices. `allow_missing` — like ignore_unavailable.
     pub fn resolve(&self, expr: &str, allow_no_indices: bool) -> EsResult<Vec<Arc<Index>>> {
         let mut out: Vec<Arc<Index>> = Vec::new();
-        let push = |i: &Arc<Index>, out: &mut Vec<Arc<Index>>| {
-            if !out.iter().any(|x| x.name == i.name) {
+        let mut seen: std::collections::HashSet<*const Index> = Default::default();
+        let mut push = |i: &Arc<Index>, out: &mut Vec<Arc<Index>>| {
+            if seen.insert(Arc::as_ptr(i)) {
                 out.push(i.clone());
             }
         };

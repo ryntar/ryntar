@@ -919,12 +919,26 @@ impl Running {
     }
 
     /// `RunningStats.merge`: the moments of two sets of documents together (Chan, Golub and LeVeque).
+    fn fits(&self) -> bool {
+        let n = self.names.len();
+        [&self.means, &self.sums, &self.m2, &self.m3, &self.m4]
+            .iter()
+            .all(|l| l.len() == n)
+            && self.counts.len() == n
+            && self.cov.len() >= n.saturating_sub(1)
+            && self.cov.iter().take(n).enumerate().all(|(i, c)| c.len() >= n - i - 1)
+    }
+
     fn merge(&mut self, o: Running) {
         if o.doc_count == 0 {
             return;
         }
         if self.doc_count == 0 {
             *self = o;
+            return;
+        }
+        // (a state of another node with lists that do not fit its names is left out)
+        if !o.fits() {
             return;
         }
         if self.names != o.names {

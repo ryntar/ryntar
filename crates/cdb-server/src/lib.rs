@@ -74,6 +74,8 @@ mod dictseg;
 mod dmname;
 mod docapi;
 mod docpos;
+#[cfg(test)]
+mod edge_tests;
 mod embed;
 mod eql;
 mod error;

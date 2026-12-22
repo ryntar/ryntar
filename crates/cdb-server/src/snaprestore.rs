@@ -780,6 +780,13 @@ fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> Es
             ));
         }
     }
+    for (n, _) in &plan.streams {
+        if cat.indices.contains_key(n) || cat.aliases.contains_key(n) || targets.contains(n.as_str()) {
+            return err(format!(
+                "cannot restore data stream [{n}] because an index or alias with the same name exists"
+            ));
+        }
+    }
     if srv.node.get().is_none() {
         let open: u64 = cat.indices.values().map(|i| i.shard_count() as u64).sum();
         let add: u64 = plan.indices.iter().map(|p| p.meta.shards as u64).sum();

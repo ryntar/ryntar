@@ -1098,20 +1098,17 @@ pub fn stored_sources(
         return None;
     }
     let m = index.mapping();
-    if m.vectors_in_source {
-        return None;
-    }
     let fields: Vec<(u32, &str)> = m
         .fields
         .values()
+        .filter(|_| !m.vectors_in_source)
         .filter(|f| f.alias_of.is_none() && !f.path.contains('.'))
         .filter(|f| matches!(&f.ty, FType::DenseVector(spec) if spec.sim.is_some()))
         .map(|f| (f.col, f.path.as_str()))
         .collect();
-    if fields.is_empty() {
-        return None;
-    }
     let keys: Vec<&str> = fields.iter().map(|f| f.1).collect();
+    // (a text of the document that looks like a marker is written another way, with the same meaning)
+    let mark = memchr::memmem::Finder::new(SRC_MARK);
     let mut any = false;
     let out: Vec<Option<Vec<u8>>> = order
         .iter()
@@ -1124,11 +1121,25 @@ pub fn stored_sources(
                     *c == col && matches!(v, Val::Vector(x) if !matches!(&**x, VecVal::F32 { mag, .. } if *mag != 1.0))
                 })
             };
-            if !fields.iter().any(|f| has(f.0)) {
-                return None;
+            let mut plain: Option<Vec<u8>> = None;
+            let mut last = 0;
+            for at in mark.find_iter(&d.source) {
+                let s = plain.get_or_insert_with(|| Vec::with_capacity(d.source.len() + 16));
+                s.extend_from_slice(&d.source[last..at + SRC_MARK.len() - 2]);
+                s.extend_from_slice(b"\\u0076:");
+                last = at + SRC_MARK.len();
             }
-            let src = &d.source;
-            let mut found = top_members(src, &keys)?;
+            if let Some(s) = &mut plain {
+                s.extend_from_slice(&d.source[last..]);
+                any = true;
+            }
+            if !fields.iter().any(|f| has(f.0)) {
+                return plain;
+            }
+            let src = plain.as_deref().unwrap_or(&d.source);
+            let Some(mut found) = top_members(src, &keys) else {
+                return plain;
+            };
             // a key given twice keeps its value (the vector of the document is the last one written)
             found.retain(|(k, _)| has(fields[*k].0));
             let mut seen = Vec::new();
@@ -1138,7 +1149,7 @@ pub fn stored_sources(
                 dup
             }) || found.is_empty()
             {
-                return None;
+                return plain;
             }
             let mut s = Vec::with_capacity(src.len());
             let mut last = 0;

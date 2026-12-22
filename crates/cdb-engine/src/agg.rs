@@ -151,7 +151,11 @@ pub fn finalize(spec: &AggSpec, st: &AggState, int_col: bool) -> AggOut {
     match spec.func {
         AggFunc::Count => AggOut::Count(st.count),
         AggFunc::CountDistinct => AggOut::Distinct(st.hll.as_ref().map_or(0.0, |h| h.estimate())),
-        AggFunc::Sum if int_col => AggOut::Int(some.then(|| st.isum.clamp(i64::MIN as i128, i64::MAX as i128) as i64)),
+        AggFunc::Sum if int_col => match i64::try_from(st.isum) {
+            Ok(s) => AggOut::Int(some.then_some(s)),
+            // (more than a long holds)
+            Err(_) => AggOut::Float(Some(st.isum as f64)),
+        },
         AggFunc::Min if int_col => AggOut::Int(some.then_some(st.imin)),
         AggFunc::Max if int_col => AggOut::Int(some.then_some(st.imax)),
         AggFunc::Sum => AggOut::Float(some.then_some(st.sum)),
@@ -389,7 +393,11 @@ pub fn segment_agg(
                                 let valid = blk.validity();
                                 for i in 0..n {
                                     let c = if valid.as_ref().is_none_or(|v| v.get(i)) {
-                                        codes[i] as u64
+                                        let c = codes[i] as u64;
+                                        if c >= card - 1 {
+                                            return Err(Error::corrupt("a code is outside its dictionary"));
+                                        }
+                                        c
                                     } else {
                                         card - 1
                                     };

@@ -396,7 +396,9 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
         "shard_failed" => {
             let node = c["node"].as_str().unwrap_or("").to_string();
             if let (Some(im), Some(sh)) = (s.indices.get_mut(&name), c["shard"].as_u64()) {
-                if let Some(r) = im.routing.get_mut(sh as usize) {
+                // (an index of the same name made since is another one)
+                let same = c["uuid"].as_str().is_none_or(|u| u == im.uuid);
+                if let Some(r) = im.routing.get_mut(sh as usize).filter(|_| same) {
                     // a failure report from the primary copy of a stale term does not remove the copy
                     if c["term"].as_u64().is_none_or(|t| t == r.term) {
                         remove_copy(r, &node);
@@ -830,6 +832,12 @@ impl Node {
         let sm = Sm::new();
         let store = objstore::open(&conf.store_url)?;
         let raft = if conf.master {
+            if !conf.masters.iter().any(|(id, _)| *id == conf.id) {
+                return Err(EsError::illegal(format!(
+                    "this node [{}] has the role [master] and is not in the list of masters",
+                    conf.id
+                )));
+            }
             Some(Raft::new(
                 conf.id.clone(),
                 conf.masters.clone(),
@@ -1119,6 +1127,8 @@ impl Node {
 
     fn sync_loop(self: Arc<Self>) {
         let mut seen = 0u64;
+        // the error of the last try, and when that was
+        let mut failed: Option<(String, Instant)> = None;
         while !self.stop.load(Ordering::Relaxed) {
             if self.raft.is_none() {
                 // non-master: state from any master (long poll)
@@ -1137,10 +1147,21 @@ impl Node {
                 self.sm.wait(seen + 1, Duration::from_millis(500));
             }
             let s = self.sm.get();
-            if s.version != seen {
+            // (tried again: what stood in the way may go, a full disk for one)
+            let again = failed
+                .as_ref()
+                .is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(1));
+            if s.version != seen || again {
                 seen = s.version;
-                if let Err(e) = self.apply_local(&s) {
-                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "apply state failed"; error = e.reason.as_str());
+                match self.apply_local(&s) {
+                    Ok(()) => failed = None,
+                    // (the rest is applied: those who wait for this version go on)
+                    Err(e) => {
+                        if failed.as_ref().is_none_or(|(r, _)| *r != e.reason) {
+                            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "apply state failed"; error = e.reason.as_str());
+                        }
+                        failed = Some((e.reason, Instant::now()));
+                    }
                 }
                 self.applied.store(s.version, Ordering::SeqCst);
             }
@@ -1284,7 +1305,10 @@ impl Node {
 
     // ------------------------------------------------------------ applying state
 
+    /// Brings the indices and shard copies of this node to the state `s`. One index that cannot be made does not
+    /// stop the others: its error is given at the end.
     fn apply_local(self: &Arc<Self>, s: &CState) -> EsResult<()> {
+        let mut failed: Option<EsError> = None;
         {
             let mut cat = self.server.cat_mut();
             cat.indices
@@ -1298,7 +1322,13 @@ impl Node {
                                 *m = im.mapping.clone();
                             }
                         }
-                        let want = settings_for(im)?;
+                        let want = match settings_for(im) {
+                            Ok(w) => w,
+                            Err(e) => {
+                                failed.get_or_insert(e);
+                                continue;
+                            }
+                        };
                         let files_changed = i.settings.read().is_ok_and(|s| s.analysis_files != want.analysis_files);
                         if files_changed {
                             // (checked by the node that read them; the analyzers stay as they are otherwise)
@@ -1317,14 +1347,18 @@ impl Node {
                         }
                     }
                     None => {
-                        let idx = Arc::new(Index::new(
-                            name,
-                            settings_for(im)?,
-                            im.mapping.clone(),
-                            self.server.storage.clone(),
-                            self.server.cache.clone(),
-                        )?);
-                        cat.indices.insert(name.clone(), idx);
+                        let made = settings_for(im).and_then(|set| {
+                            let (storage, cache) = (self.server.storage.clone(), self.server.cache.clone());
+                            Index::new(name, set, im.mapping.clone(), storage, cache)
+                        });
+                        match made {
+                            Ok(i) => {
+                                cat.indices.insert(name.clone(), Arc::new(i));
+                            }
+                            Err(e) => {
+                                failed.get_or_insert(e);
+                            }
+                        }
                     }
                 }
             }
@@ -1405,6 +1439,17 @@ impl Node {
         }
         // clear removed copies under the shard lock (a running shard bulk finishes first; the next one sees the copy
         // gone) and before recoveries of re-assigned copies start
+        // what is kept about the shards of indices that are gone
+        let there: HashSet<&str> = s.indices.values().map(|i| i.uuid.as_str()).collect();
+        if let Ok(mut m) = self.shard_locks.lock() {
+            m.retain(|(u, _), _| there.contains(u.as_str()));
+        }
+        if let Ok(mut m) = self.gc_at.lock() {
+            m.retain(|(u, _), _| there.contains(u.as_str()));
+        }
+        if let Ok(mut m) = self.uploaded.lock() {
+            m.retain(|base, _| base.split('/').next().is_some_and(|u| there.contains(u)));
+        }
         for (uuid, shard) in to_reset {
             let lock = self.shard_lock(&uuid, shard);
             let _g = lock.lock().map_err(err500)?;
@@ -1459,7 +1504,7 @@ impl Node {
                 }
             });
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     fn index_by_uuid(&self, uuid: &str) -> EsResult<Arc<Index>> {
@@ -1666,6 +1711,9 @@ impl Node {
         index.install_shared_segments(shard, out, upto)?;
         let mut up = self.uploaded.lock().map_err(err500)?;
         if let Ok(segs) = serde_json::from_value::<Vec<SegFile>>(m["segs"].clone()) {
+            // (the copy consists of the segments of this manifest: those before it are not asked for again)
+            let of = format!("{}/{shard}/", index.uuid);
+            up.retain(|base, _| !base.starts_with(&of));
             for f in segs {
                 up.insert(f.base.clone(), f.files);
             }
@@ -1914,7 +1962,7 @@ impl Node {
                     }
                 }
                 let _ = self
-                    .propose(json!({"op": "shard_failed", "name": index.name, "shard": shard, "node": self.conf.id, "term": term}));
+                    .propose(json!({"op": "shard_failed", "name": index.name, "uuid": index.uuid, "shard": shard, "node": self.conf.id, "term": term}));
                 return Err(EsError::new(409, "shard_not_in_primary_mode_exception", format!("[{}][{shard}] local copy does not descend from the latest manifest {lname} (base {base:?}, term {term}/{lt})", index.name)));
             }
         }
@@ -1965,7 +2013,7 @@ impl Node {
                                 1,
                             );
                             let _ = self.propose(
-                                json!({"op": "shard_failed", "name": name, "shard": shard, "node": rep, "term": term}),
+                                json!({"op": "shard_failed", "name": name, "uuid": index.uuid, "shard": shard, "node": rep, "term": term}),
                             );
                         }
                     });
@@ -3929,7 +3977,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                     &[("index", &index.name), ("kind", "ops")],
                     1,
                 );
-                n.propose(json!({"op": "shard_failed", "name": index.name, "shard": sh, "node": rep, "term": r.term}))
+                n.propose(json!({"op": "shard_failed", "name": index.name, "uuid": index.uuid, "shard": sh, "node": rep, "term": r.term}))
                     .map_err(|e| {
                         EsError::new(
                             503,
@@ -4117,7 +4165,7 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
                     index,
                     id,
                     src,
-                    retry: m.get("retry_on_conflict").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    retry: util::retries(m.get("retry_on_conflict"))?,
                     cas: crate::api::Server::cas_meta(m)?,
                     routing: n.server.write_routing(
                         &idx,
@@ -4226,7 +4274,7 @@ fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
         index,
         id: id.to_string(),
         src: req.body.clone(),
-        retry: req.param("retry_on_conflict").and_then(|x| x.parse().ok()).unwrap_or(0),
+        retry: util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?,
         cas: None,
         routing: n.server.write_routing(idx, req.param("routing"))?,
     };

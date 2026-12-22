@@ -478,7 +478,9 @@ pub fn check(
     let native = || {
         let (name, secret) = basic(req)?;
         let taken = std::str::from_utf8(&name).is_ok_and(in_file);
-        (!taken).then(|| users(&name, &secret)).flatten()
+        // (a name of the file is refused in the time any other takes: a name nobody has derives a key as well)
+        let found = users(if taken { b"" } else { &name }, &secret);
+        found.filter(|_| !taken)
     };
     let Some(cred) = client_credential(req).or_else(native) else {
         let reason = if let Some(name) = basic_name(req) {

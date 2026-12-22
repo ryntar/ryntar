@@ -76,14 +76,26 @@ pub enum DecayMode {
 }
 
 impl DecayMode {
-    fn pick(self, ds: &[f64]) -> f64 {
+    /// Combines the distances `fill` puts into the list; `None` without any. The list is used again and again.
+    fn of(self, fill: impl FnOnce(&mut Vec<f64>)) -> Option<f64> {
+        thread_local! {
+            static DISTANCES: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        DISTANCES.with_borrow_mut(|ds| {
+            ds.clear();
+            fill(ds);
+            (!ds.is_empty()).then(|| self.pick(ds))
+        })
+    }
+
+    fn pick(self, v: &mut [f64]) -> f64 {
+        let ds = &*v;
         match self {
             DecayMode::Min => ds.iter().copied().fold(f64::INFINITY, f64::min),
             DecayMode::Max => ds.iter().copied().fold(f64::NEG_INFINITY, f64::max),
             DecayMode::Sum => ds.iter().sum(),
             DecayMode::Avg => ds.iter().sum::<f64>() / ds.len() as f64,
             DecayMode::Median => {
-                let mut v = ds.to_vec();
                 v.sort_by(|a, b| a.total_cmp(b));
                 let n = v.len();
                 if n == 0 {
@@ -627,13 +639,15 @@ impl Bound<'_> {
                     let more = multi.as_ref().map(|m| m.range(row)).filter(|r| !r.is_empty());
                     match (more, multi.as_deref()) {
                         (Some(r), Some(m)) => {
-                            let mut ds = vec![dist(v)];
-                            match m.vals() {
-                                crate::index::MvVals::I(x) => ds.extend(x.slice(r).map(|y| dist(y as f64))),
-                                crate::index::MvVals::F(x) => ds.extend(x.slice(r).map(dist)),
-                                crate::index::MvVals::K(_) => {}
-                            }
-                            curve.at(mode.pick(&ds))
+                            let d = mode.of(|ds| {
+                                ds.push(dist(v));
+                                match m.vals() {
+                                    crate::index::MvVals::I(x) => ds.extend(x.slice(r).map(|y| dist(y as f64))),
+                                    crate::index::MvVals::F(x) => ds.extend(x.slice(r).map(dist)),
+                                    crate::index::MvVals::K(_) => {}
+                                }
+                            });
+                            d.map_or(1.0, |d| curve.at(d))
                         }
                         _ => curve.at(dist(v)),
                     }
@@ -649,16 +663,13 @@ impl Bound<'_> {
                 ..
             } => {
                 // the distances of the document's points, combined by `multi_value_mode`
-                let mut ds = Vec::new();
-                pts.each(row, |la, lo| {
-                    let (la, lo) = crate::geo::quantize(la, lo);
-                    ds.push((crate::geo::sloppy_m(origin.0, origin.1, la, lo) - offset).max(0.0))
+                let d = mode.of(|ds| {
+                    pts.each(row, |la, lo| {
+                        let (la, lo) = crate::geo::quantize(la, lo);
+                        ds.push((crate::geo::sloppy_m(origin.0, origin.1, la, lo) - offset).max(0.0))
+                    })
                 });
-                if ds.is_empty() {
-                    1.0
-                } else {
-                    curve.at(mode.pick(&ds))
-                }
+                d.map_or(1.0, |d| curve.at(d))
             }
         })
     }
@@ -1202,7 +1213,7 @@ mod tests {
         assert!(Curve::checked(Shape::Linear, f64::NAN, 0.5).is_err());
         assert!(Curve::checked(Shape::Exp, 2.0, 0.5).is_ok());
         assert!(offset_ok(-1.0).is_err());
-        assert_eq!(DecayMode::Median.pick(&[]), f64::INFINITY);
+        assert_eq!(DecayMode::Median.pick(&mut []), f64::INFINITY);
     }
 
     #[test]

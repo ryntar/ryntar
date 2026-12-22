@@ -519,10 +519,18 @@ impl Storage for LocalFs {
                 let ent = io_ctx!(ent, "list {}", d.display())?;
                 let p = ent.path();
                 // (the entry's type comes with the directory listing; a stat per file only for a link)
-                let dir = match ent.file_type() {
-                    Ok(t) if !t.is_symlink() => t.is_dir(),
-                    _ => p.is_dir(),
+                let (link, dir) = match ent.file_type() {
+                    Ok(t) if !t.is_symlink() => (false, t.is_dir()),
+                    _ => (true, p.is_dir()),
                 };
+                // (a link to a directory this one is in would never end)
+                let around = link && dir && {
+                    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                    real(&d).starts_with(real(&p))
+                };
+                if around {
+                    continue;
+                }
                 if dir {
                     stack.push(p);
                 } else if let Ok(rel) = p.strip_prefix(&self.root) {

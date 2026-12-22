@@ -484,7 +484,7 @@ impl Raft {
         }
         let mut ms: Vec<u64> = self.peers.iter().map(|p| *i.matched.get(&p.0).unwrap_or(&0)).collect();
         ms.sort_unstable_by(|a, b| b.cmp(a));
-        let n = ms[self.quorum() - 1];
+        let Some(&n) = ms.get(self.quorum() - 1) else { return };
         // only entries of the current term are committed by counting replicas (Raft §5.4.2)
         if n > i.commit && i.term_at(n) == Some(i.p.term) {
             i.commit = n;

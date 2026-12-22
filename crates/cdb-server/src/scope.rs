@@ -140,6 +140,8 @@ pub(crate) enum Place {
     AliasActions,
     /// The creation of an index, whose body may name aliases.
     Create,
+    /// A rollover: names in these segments of the path, and aliases of the new index in the body.
+    Rollover(&'static [(usize, Names)]),
     /// Aliases are listed: the handler leaves out those the caller may not see.
     AliasList,
 }
@@ -217,8 +219,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_delete_by_query" | "_update_by_query"] | [_, "_block", _] | [_, "_ryntar", "termstats"] => FIRST,
         [_, "_doc"] | [_, "_doc" | "_create" | "_update" | "_source" | "_explain", _] => FIRST_ONE,
         [_, "_doc", _, "_update"] | [_, "_termvectors"] | [_, "_termvectors", _] => FIRST_ONE,
-        [_, "_rollover"] => FIRST_ONE,
-        [_, "_rollover", _] => Path(&[(0, One), (2, One)]),
+        [_, "_rollover"] => Rollover(&[(0, One)]),
+        [_, "_rollover", _] => Rollover(&[(0, One), (2, One)]),
         [_, "_alias"] | [_, "_alias", _] if method == "GET" => FIRST,
         [_, "_alias" | "_aliases", _] if method == "DELETE" => Path(&[(0, Any), (2, Aliases)]),
         [_, "_alias" | "_aliases", _] => Path(&[(0, Any), (2, One)]),
@@ -631,7 +633,15 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
             s.insert(at.min(s.len()), e);
             Ok(Some(rebuilt(&s)))
         }
-        Place::Path(list) => {
+        Place::Path(list) | Place::Rollover(list) => {
+            if matches!(place, Place::Rollover(_)) {
+                let body: J = serde_json::from_slice(&req.body).unwrap_or(J::Null);
+                let aliases = body.get("aliases").and_then(|a| a.as_object());
+                for n in aliases.into_iter().flat_map(|a| a.keys()) {
+                    let act = action("PUT", &["_alias"]);
+                    expand(&srv.cat(), cred, need, act, n, Names::One, false)?;
+                }
+            }
             let mut s = segments.clone();
             for &(at, names) in list {
                 if names == Names::Indices {
@@ -1205,6 +1215,20 @@ mod tests {
             r#"{"actions":{"add":{"index":"open1","alias":"openw"}}}"#,
         );
         assert_eq!(call(&s, a, "POST /_aliases", r#"{"actions":7}"#).0, 400);
+    }
+
+    #[test]
+    fn a_rollover_makes_only_aliases_the_caller_may_make() {
+        let s = seeded();
+        let a = cred(Credential::new("a", "x", Role::None).on(Role::Admin, ["open*"]));
+        for line in ["POST /opends/_rollover", "POST /opends/_rollover/opennew"] {
+            refused(&s, a, line, r#"{"aliases":{"secretalias":{}}}"#);
+        }
+        good(&s, a, "POST /opends/_rollover", "{}");
+        // an alias of others is as if it was not there
+        assert_eq!(call(&s, None, "HEAD /_alias/openalias", "").0, 200);
+        let o = cred(Credential::new("o", "x", Role::None).on(Role::Read, ["other*"]));
+        assert_ne!(call(&s, o, "HEAD /_alias/openalias", "").0, 200);
     }
 
     #[test]

@@ -478,7 +478,10 @@ impl Config {
                 .filter(|o| !o.is_empty())
                 .collect(),
             mcp: match (
-                args.iter().any(|a| a == "--mcp"),
+                // (`--mcp` alone turns it on; `--mcp false` does not)
+                args.iter()
+                    .position(|a| a == "--mcp")
+                    .is_some_and(|i| args.get(i + 1).is_none_or(|v| v.starts_with("--"))),
                 get("mcp", "RYNTAR_MCP", "false").trim(),
             ) {
                 (true, _) | (_, "true" | "1" | "on") => {

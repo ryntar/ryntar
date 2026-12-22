@@ -60,8 +60,10 @@ pub fn apply_all(filters: &[CharFilter], text: &str) -> Filtered {
 #[derive(Debug, Default)]
 pub struct Mapping {
     rules: HashMap<Vec<u16>, Vec<u16>>,
-    /// the lengths of the rules that start with a unit, the longest first
-    lengths: HashMap<u16, Vec<usize>>,
+    /// the rules as a tree: from a node (0 is the root) by a unit to the next one
+    next: HashMap<(u32, u16), u32>,
+    /// by node: whether a rule ends there
+    ends: Vec<bool>,
 }
 
 impl Mapping {
@@ -88,11 +90,18 @@ impl Mapping {
                     format!("match \"{}\" was already added", String::from_utf16_lossy(&left)),
                 ));
             }
-            let lengths = map.lengths.entry(left[0]).or_default();
-            if !lengths.contains(&left.len()) {
-                lengths.push(left.len());
-                lengths.sort_unstable_by(|a, b| b.cmp(a));
+            if map.ends.is_empty() {
+                map.ends.push(false);
             }
+            let mut at = 0;
+            for u in &left {
+                let new = map.ends.len() as u32;
+                at = *map.next.entry((at, *u)).or_insert(new);
+                if at == new {
+                    map.ends.push(false);
+                }
+            }
+            map.ends[at as usize] = true;
             map.rules.insert(left, right);
         }
         Ok(map)
@@ -110,12 +119,18 @@ impl Mapping {
         let mut shift = 0i64;
         let mut i = 0;
         while i < units.len() {
-            let found = self.lengths.get(&units[i]).and_then(|lengths| {
-                lengths
-                    .iter()
-                    .filter(|n| i + **n <= units.len())
-                    .find_map(|n| self.rules.get(&units[i..i + n]).map(|r| (*n, r)))
-            });
+            // the longest rule from here
+            let (mut at, mut longest) = (0, 0);
+            for (k, u) in units[i..].iter().enumerate() {
+                let Some(n) = self.next.get(&(at, *u)) else { break };
+                at = *n;
+                if self.ends[at as usize] {
+                    longest = k + 1;
+                }
+            }
+            let found = (longest > 0)
+                .then(|| self.rules.get(&units[i..i + longest]).map(|r| (longest, r)))
+                .flatten();
             let Some((n, replacement)) = found else {
                 out.push(units[i]);
                 i += 1;

@@ -98,6 +98,14 @@ fn rule(v: &J, id: Option<&str>) -> EsResult<J> {
         }
         _ => {}
     }
+    for d in actions.get("docs").and_then(|d| d.as_array()).into_iter().flatten() {
+        if d.get("_id").is_none_or(|i| !i.is_string()) {
+            return Err(EsError::illegal("Required [_id]"));
+        }
+        if d.get("_index").is_some_and(|i| !i.is_string() && !i.is_null()) {
+            return Err(EsError::illegal("[_index] must be a string"));
+        }
+    }
     let mut out = json!({"rule_id": id, "type": kind, "criteria": criteria, "actions": actions});
     if let Some(p) = o.get("priority").filter(|p| !p.is_null()) {
         let p = p
@@ -178,6 +186,7 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
             .ok_or_else(|| not_found(rid))?,
         ("PUT", [id, "_rule", rid]) => {
             let new = rule(&body()?, Some(rid))?;
+            let _one = one_change();
             let mut rules = srv.meta(SECTION).get(*id).map(rules_of).unwrap_or_default();
             let created = match rules.iter_mut().find(|r| r["rule_id"] == **rid) {
                 Some(old) => {
@@ -194,6 +203,7 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
             json!({"result": if created { "created" } else { "updated" }})
         }
         ("DELETE", [id, "_rule", rid]) => {
+            let _one = one_change();
             let mut rules = rules_of(&get(id)?);
             let n = rules.len();
             rules.retain(|r| r["rule_id"] != **rid);
@@ -217,6 +227,12 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
         }
     };
     Ok(Response::json(200, crate::util_fmt::to_vec(&out)))
+}
+
+/// Held from the read of a ruleset to its write: two changes of single rules at once both stay.
+fn one_change() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn put(srv: &Server, id: &str, rules: Vec<J>) -> EsResult<J> {

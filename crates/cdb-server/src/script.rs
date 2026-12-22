@@ -992,6 +992,24 @@ impl Source {
         compile_lang(&self.text, self.expression)
     }
 
+    /// The program, compiled again only when this thread compiled another script last.
+    pub fn compiled(&self) -> EsResult<std::rc::Rc<Program>> {
+        type Last = Option<(String, bool, std::rc::Rc<Program>)>;
+        thread_local! {
+            static LAST: std::cell::RefCell<Last> = const { std::cell::RefCell::new(None) };
+        }
+        LAST.with(|l| {
+            if let Some((t, e, p)) = &*l.borrow() {
+                if *t == self.text && *e == self.expression {
+                    return Ok(p.clone());
+                }
+            }
+            let p = std::rc::Rc::new(self.compile()?);
+            *l.borrow_mut() = Some((self.text.clone(), self.expression, p.clone()));
+            Ok(p)
+        })
+    }
+
     /// The runtime error `e` of the last of `runs` (the variables of each run, in order) as Elasticsearch
     /// prints it: with the script, the place in it, and the Java exception behind it. A failure this does not
     /// trace has an empty `script_stack`, no place and our reason.

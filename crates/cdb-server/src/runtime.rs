@@ -233,6 +233,13 @@ impl RuntimeField {
     fn compare(&self, a: &J, b: &J) -> Option<Ordering> {
         // a long compares with the bound as written: `lt 1.5` keeps 1 and `term 1.5` matches nothing
         if self.typ == "long" {
+            // (whole numbers as they are: a float has 53 bits)
+            let whole = b
+                .as_i64()
+                .or_else(|| b.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+            if let (Some(x), Some(y)) = (a.as_i64(), whole) {
+                return Some(x.cmp(&y));
+            }
             let bound = b
                 .as_f64()
                 .or_else(|| b.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;

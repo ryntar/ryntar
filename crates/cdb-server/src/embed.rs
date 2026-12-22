@@ -397,6 +397,18 @@ fn init_auth(cfg: &mut Config) -> Result<(), Error> {
     Ok(())
 }
 
+/// Runs a step of a background thread: a panic in it is an error of this step, not the end of the thread.
+pub(crate) fn unpanicked<T>(f: impl FnOnce() -> crate::error::EsResult<T>) -> crate::error::EsResult<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let why = p
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| p.downcast_ref::<&str>().copied())
+            .unwrap_or("no message");
+        Err(crate::error::EsError::new(500, "exception", format!("panic: {why}")))
+    })
+}
+
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, Error> {
     std::thread::Builder::new()
         .name(name.into())
@@ -782,7 +794,7 @@ impl Server {
                     let t = last.entry(i.name.clone()).or_insert_with(Instant::now);
                     if t.elapsed() >= iv {
                         *t = Instant::now();
-                        if let Err(e) = i.refresh_scheduled() {
+                        if let Err(e) = unpanicked(|| i.refresh_scheduled()) {
                             cdb_common::log!(Module::Ingest, Level::Warn, "background refresh failed"; index = i.name.as_str(), error = e.reason.as_str());
                         }
                     }
@@ -819,7 +831,7 @@ impl Server {
                         if !exists() {
                             continue;
                         }
-                        match i.merge_background(*shard, &exists, alone) {
+                        match unpanicked(|| i.merge_background(*shard, &exists, alone)) {
                             Ok(m) => {
                                 merged.fetch_or(m, Ordering::Relaxed);
                             }

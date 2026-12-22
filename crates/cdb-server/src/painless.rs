@@ -1583,6 +1583,11 @@ impl Run {
                         V::Int(i) if *i as usize == len => len,
                         other => as_index(other, len)?,
                     };
+                    if l.borrow().len() >= MAX_COLLECTION_LEN {
+                        return Err(err(format!(
+                            "list is larger than the limit of [{MAX_COLLECTION_LEN}] elements"
+                        )));
+                    }
                     l.borrow_mut().insert(i, a[1].clone());
                     V::Null
                 }

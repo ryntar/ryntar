@@ -1276,7 +1276,11 @@ impl Server {
     }
 
     fn head_alias(&self, name: &str) -> EsResult<Response> {
-        let exists = self.cat().aliases.keys().any(|a| util::wildcard(name, a));
+        let cat = self.cat();
+        let exists = cat
+            .aliases
+            .keys()
+            .any(|a| util::wildcard(name, a) && crate::scope::visible(&cat, a));
         Ok(Response::json(if exists { 200 } else { 404 }, b"{}".to_vec()))
     }
 
@@ -2477,7 +2481,7 @@ impl Server {
                 "delete" => None,
                 other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", ops.len() + 1))),
             };
-            let retry = m.get("retry_on_conflict").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let retry = util::retries(m.get("retry_on_conflict"))?;
             if let Some(p) = m.get("pipeline").and_then(|x| x.as_str()) {
                 op_pipelines.push((ops.len(), p.to_string()));
             }
@@ -2870,7 +2874,7 @@ impl Server {
     fn update_one(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
         let index = self.write_target(idx)?;
         let body = body_json(req)?;
-        let retry = req.param("retry_on_conflict").and_then(|x| x.parse().ok()).unwrap_or(0);
+        let retry = util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?;
         let routing = self.write_routing(idx, req.param("routing"))?;
         let o = self.do_update(&index, id, routing.as_deref(), &body, retry)?;
         self.after_write(req, std::slice::from_ref(&index))?;

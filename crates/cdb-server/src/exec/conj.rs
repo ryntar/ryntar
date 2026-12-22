@@ -238,6 +238,20 @@ impl BoolClause {
             }
             return Ok(out);
         }
+        // (many clauses of which many must match: rows are counted, instead of a step per clause and level)
+        if self.msm > 8 {
+            let mut n = vec![0u16; self.rows as usize];
+            for c in &self.opt {
+                for r in &c.bitmap(base)? {
+                    if let Some(n) = n.get_mut(r as usize) {
+                        *n = n.saturating_add(1);
+                    }
+                }
+            }
+            let of = |(r, n): (usize, &u16)| (*n as usize >= self.msm).then_some(r as u32);
+            return RoaringBitmap::from_sorted_iter(n.iter().enumerate().filter_map(of))
+                .map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()));
+        }
         // level k: rows matched by at least k + 1 of the clauses so far
         let mut lv: Vec<RoaringBitmap> = vec![RoaringBitmap::new(); self.msm];
         for c in &self.opt {

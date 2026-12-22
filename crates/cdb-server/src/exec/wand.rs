@@ -812,7 +812,7 @@ impl DocScorer for Empty {
 
 /// The rows of a bitmap with one score.
 struct ConstScorer {
-    rows: Arc<RoaringBitmap>,
+    len: u64,
     /// the iterator, positioned after `doc`
     it: roaring::bitmap::IntoIter,
     doc: u32,
@@ -821,10 +821,10 @@ struct ConstScorer {
 
 impl ConstScorer {
     fn new(rows: RoaringBitmap, score: f32) -> ConstScorer {
-        let rows = Arc::new(rows);
-        let mut it = (*rows).clone().into_iter();
+        let len = rows.len();
+        let mut it = rows.into_iter();
         let doc = it.next().unwrap_or(NO_MORE);
-        ConstScorer { rows, it, doc, score }
+        ConstScorer { len, it, doc, score }
     }
 }
 
@@ -852,7 +852,7 @@ impl DocScorer for ConstScorer {
         self.score
     }
     fn cost(&self) -> u64 {
-        self.rows.len()
+        self.len
     }
     fn status(&self) -> EsResult<()> {
         Ok(())

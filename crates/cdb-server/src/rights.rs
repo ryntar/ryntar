@@ -242,6 +242,12 @@ fn granted(role: &J) -> (Role, Vec<(Role, Vec<String>)>) {
             Some((r, strings(&g["names"]).map(String::from).collect()))
         })
         .collect();
+    // (everything on everything, as the role `superuser`)
+    let cluster_all = cluster_kind().bits(&role["cluster"]) & cluster_kind().bit("all") != 0;
+    let on: Vec<(Role, Vec<String>)> = on;
+    if cluster_all && on.iter().any(|(r, n)| *r == Role::Admin && n.iter().any(|n| n == "*")) {
+        return (Role::Admin, on);
+    }
     (if monitor { Role::Monitor } else { Role::None }, on)
 }
 
@@ -649,6 +655,15 @@ mod tests {
         let role = |k: &str| json!({"indices": [{"names": ["a*"], "privileges": ["read"]}], "metadata": {k: true}});
         assert_eq!(role_of(&role("_reserved")).unwrap_err().status, 400);
         assert!(role_of(&role("reserved")).is_ok());
+    }
+
+    #[test]
+    fn all_of_everything_is_an_administrator() {
+        let g = |names: &str| {
+            let role = json!({"cluster": ["all"], "indices": [{"names": [names], "privileges": ["all"]}]});
+            granted(&role_of(&role).unwrap()).0
+        };
+        assert_eq!((g("*"), g("a*")), (Role::Admin, Role::Monitor));
     }
 
     #[test]
