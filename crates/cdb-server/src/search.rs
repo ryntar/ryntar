@@ -5252,7 +5252,7 @@ fn highlight_field(
     }
     // overlapping matches merge into one (weight matches)
     matches.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    let mut merged: Vec<(usize, usize, String)> = Vec::new();
+    let mut merged: Vec<crate::marks::Mark> = Vec::new();
     for m in matches {
         match merged.last_mut() {
             Some(l) if m.0 < l.1 => l.1 = l.1.max(m.1),
@@ -5460,7 +5460,7 @@ impl Bounded<'_> {
 /// best `n` by score, then by order in the text. Returns (start, end, matches) in bytes.
 fn unified_passages(
     content: &str,
-    matches: &[(usize, usize, String)],
+    matches: &[crate::marks::Mark],
     max_len: usize,
     n: usize,
 ) -> Vec<(usize, usize, Vec<(usize, usize)>)> {
@@ -5529,7 +5529,7 @@ fn unified_passages(
             cur = Some((ps, last_end, Vec::new()));
         }
         if let Some(c) = cur.as_mut() {
-            c.2.push((start, end, term.as_str()));
+            c.2.push((start, end, term));
         }
     }
     finish!();

@@ -44,25 +44,33 @@ enum Source {
 }
 
 impl Source {
-    /// The same text for equal sources, and for no others.
-    fn key(&self) -> String {
+    /// The same digest for equal sources, and for no others. (Of one size: the text of rules in rules multiplies.)
+    fn key(&self) -> [u8; 32] {
+        use sha2::Digest;
         use Source::*;
-        let list = |name: &str, l: &[Source]| format!("{name}{:?}", l.iter().map(Source::key).collect::<Vec<_>>());
+        let of = |name: String, keys: &[[u8; 32]]| -> [u8; 32] {
+            let mut h = sha2::Sha256::new();
+            h.update((name.len() as u64).to_le_bytes());
+            h.update(name);
+            keys.iter().for_each(|k| h.update(k));
+            h.finalize().into()
+        };
+        let list = |name: &str, l: &[Source]| of(name.into(), &l.iter().map(Source::key).collect::<Vec<_>>());
         match self {
             Or(l) => {
-                let mut keys: Vec<String> = l.iter().map(Source::key).collect();
+                let mut keys: Vec<[u8; 32]> = l.iter().map(Source::key).collect();
                 keys.sort_unstable();
-                format!("|{keys:?}")
+                of("or".into(), &keys)
             }
-            Block(l) => list("b", l),
-            Ordered(l) => list("o", l),
-            Unordered(l) => list("u", l),
-            Repeated(s, n) => format!("r{n}({})", s.key()),
-            MaxGaps(s, n) => format!("g{n}({})", s.key()),
-            Extended(s, a, b) => format!("e{a},{b}({})", s.key()),
-            Beside(s, before) => format!("n{before}({})", s.key()),
-            Related { a, b, rel, negate } => format!("{rel:?}{negate}({})({})", a.key(), b.key()),
-            Nothing | Term(_) | Multi(_) => format!("{self:?}"),
+            Block(l) => list("block", l),
+            Ordered(l) => list("ordered", l),
+            Unordered(l) => list("unordered", l),
+            Repeated(s, n) => of(format!("repeated {n}"), &[s.key()]),
+            MaxGaps(s, n) => of(format!("gaps {n}"), &[s.key()]),
+            Extended(s, a, b) => of(format!("extended {a},{b}"), &[s.key()]),
+            Beside(s, before) => of(format!("beside {before}"), &[s.key()]),
+            Related { a, b, rel, negate } => of(format!("{rel:?} {negate}"), &[a.key(), b.key()]),
+            Nothing | Term(_) | Multi(_) => of(format!("= {self:?}"), &[]),
         }
     }
 }
@@ -210,7 +218,7 @@ fn ordered(parts: Vec<Source>) -> Source {
 fn unordered(parts: Vec<Source>) -> Source {
     let mut counts: Vec<(Source, usize)> = Vec::new();
     let mut words: HashMap<String, usize> = HashMap::new();
-    let mut others: HashMap<String, usize> = HashMap::new();
+    let mut others: HashMap<[u8; 32], usize> = HashMap::new();
     for p in parts {
         let at = match &p {
             Source::Term(t) => match words.get(t) {
@@ -927,6 +935,29 @@ mod tests {
         let mut made = 0;
         let n = (0..100).take_while(|_| count_parts(&big, &mut made).is_ok()).count();
         assert_eq!(n, 7);
+    }
+
+    #[test]
+    fn keys_tell_sources_apart_as_equality_does() {
+        let t = |w: &str| Source::Term(w.into());
+        let all = [
+            t("a"),
+            t("b"),
+            Source::Or(vec![t("a"), t("b")]),
+            Source::Or(vec![t("b"), t("a")]),
+            Source::Ordered(vec![t("a"), t("b")]),
+            Source::Ordered(vec![t("b"), t("a")]),
+            Source::Unordered(vec![t("a"), t("b")]),
+            Source::Block(vec![t("a"), t("b")]),
+            Source::Ordered(vec![Source::Or(vec![t("a"), t("b")]), t("c")]),
+            Source::Ordered(vec![Source::Or(vec![t("b"), t("a")]), t("c")]),
+            Source::Nothing,
+        ];
+        for x in &all {
+            for y in &all {
+                assert_eq!(x.key() == y.key(), x == y, "{x:?} {y:?}");
+            }
+        }
     }
 
     #[test]

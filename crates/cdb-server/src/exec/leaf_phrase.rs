@@ -13,8 +13,10 @@ use crate::text::Bm25;
 use crate::textfmt::{PostingsCursor, NO_MORE};
 
 pub(crate) struct PhraseScorer<'a> {
-    /// one cursor per phrase position, in phrase order
+    /// one cursor per word of the phrase, in phrase order
     cs: Vec<PostingsCursor<'a>>,
+    /// for each phrase position its word in `cs`: a phrase may be one word many times
+    word: Vec<usize>,
     /// cursor indexes by document frequency, rarest first
     order: Vec<usize>,
     offs: &'a [u32],
@@ -31,7 +33,17 @@ pub(crate) struct PhraseScorer<'a> {
 impl<'a> PhraseScorer<'a> {
     /// `terms[i]` at offset `offs[i]` of the phrase (every term is in the segment).
     pub(crate) fn new(terms: &'a [TermDocs], offs: &'a [u32], slop: u32, sim: &'a Bm25) -> EsResult<PhraseScorer<'a>> {
-        let cs: Vec<PostingsCursor<'a>> = terms.iter().map(|t| t.cursor()).collect::<EsResult<_>>()?;
+        let mut cs: Vec<PostingsCursor<'a>> = Vec::new();
+        let mut known: std::collections::HashMap<u32, usize> = Default::default();
+        let mut word = Vec::with_capacity(terms.len());
+        for t in terms {
+            let next = cs.len();
+            let at = *known.entry(t.ti.ord).or_insert(next);
+            if at == next {
+                cs.push(t.cursor()?);
+            }
+            word.push(at);
+        }
         let mut order: Vec<usize> = (0..cs.len()).collect();
         order.sort_by_key(|&i| (cs[i].df(), i));
         let repeats = if slop > 0 {
@@ -43,6 +55,7 @@ impl<'a> PhraseScorer<'a> {
         let mut s = PhraseScorer {
             pos: vec![Vec::new(); cs.len()],
             cs,
+            word,
             order,
             offs,
             slop,
@@ -84,15 +97,15 @@ impl<'a> PhraseScorer<'a> {
                     return NO_MORE;
                 }
             }
-            let fr = if self.pos.len() <= 8 {
+            let fr = if self.word.len() <= 8 {
                 // (no allocation per candidate for the usual short phrase)
                 let mut refs: [&[u32]; 8] = [&[]; 8];
-                for (r, p) in refs.iter_mut().zip(&self.pos) {
-                    *r = p.as_slice();
+                for (r, w) in refs.iter_mut().zip(&self.word) {
+                    *r = self.pos[*w].as_slice();
                 }
-                crate::query::phrase_freq(&refs[..self.pos.len()], self.offs, self.slop, &self.repeats)
+                crate::query::phrase_freq(&refs[..self.word.len()], self.offs, self.slop, &self.repeats)
             } else {
-                let refs: Vec<&[u32]> = self.pos.iter().map(|p| p.as_slice()).collect();
+                let refs: Vec<&[u32]> = self.word.iter().map(|w| self.pos[*w].as_slice()).collect();
                 crate::query::phrase_freq(&refs, self.offs, self.slop, &self.repeats)
             };
             if fr > 0.0 {

@@ -5536,18 +5536,94 @@ impl Combiner {
 }
 
 /// Phrase frequency: exact (slop = 0) — number of occurrences; with slop — sum of 1/(1+distance) (SloppyPhraseMatcher).
-pub(crate) fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32, repeats: &Repeats) -> f32 {
-    if slop == 0 {
-        let mut n = 0;
-        'p: for &p0 in pos[0] {
-            let start = p0 as i64 - offs[0] as i64;
+/// More pairs of a place of the first word and a word of the phrase than this: the places go as bits.
+const MANY_PAIRS: usize = if cfg!(test) { 64 } else { 1 << 16 };
+
+/// The positions of the first word where the whole phrase is, ascending.
+pub(crate) fn phrase_starts(pos: &[&[u32]], offs: &[u32], mut f: impl FnMut(u32)) {
+    let (first, off) = (pos[0], offs[0] as i64);
+    let span = match (first.first(), first.last()) {
+        (Some(a), Some(b)) => (b - a) as usize + 1,
+        _ => return,
+    };
+    if first.len().saturating_mul(pos.len()) <= MANY_PAIRS || span / 64 >= first.len() {
+        'p: for &p0 in first {
+            let start = p0 as i64 - off;
             for k in 1..pos.len() {
                 if pos[k].binary_search(&((start + offs[k] as i64) as u32)).is_err() {
                     continue 'p;
                 }
             }
-            n += 1;
+            f(p0);
         }
+        return;
+    }
+    // bit `i` stands for a phrase that starts at `base + i`
+    let base = first[0] as i64;
+    let mut on = vec![0u64; span.div_ceil(64)];
+    first.iter().for_each(|p| {
+        let i = (*p as i64 - base) as usize;
+        on[i / 64] |= 1 << (i % 64);
+    });
+    // (the bits of the list looked at last: one word may be the whole phrase)
+    let mut last: Option<(*const u32, usize, Vec<u64>, i64)> = None;
+    for (n, (l, o)) in pos.iter().zip(offs).enumerate().skip(1) {
+        if n.is_multiple_of(1024) {
+            crate::util::in_time();
+        }
+        if l.is_empty() {
+            return;
+        }
+        let of = match last.take() {
+            Some(x) if x.0 == l.as_ptr() && x.1 == l.len() => x,
+            _ => {
+                let from = l[0] as i64;
+                let mut bits = vec![0u64; ((l[l.len() - 1] - l[0]) as usize + 1).div_ceil(64)];
+                l.iter().for_each(|p| {
+                    let i = (*p as i64 - from) as usize;
+                    bits[i / 64] |= 1 << (i % 64);
+                });
+                (l.as_ptr(), l.len(), bits, from)
+            }
+        };
+        // the word belongs to the start `i` when it is at `i + shift` of its bits
+        let shift = base - off + *o as i64 - of.3;
+        let bits = &of.2;
+        let word = |w: i64| {
+            if w < 0 {
+                0
+            } else {
+                bits.get(w as usize).copied().unwrap_or(0)
+            }
+        };
+        let (whole, part) = (shift.div_euclid(64), shift.rem_euclid(64) as u32);
+        let mut any = 0;
+        for (i, x) in on.iter_mut().enumerate() {
+            let w = i as i64 + whole;
+            let there = match part {
+                0 => word(w),
+                _ => word(w) >> part | word(w + 1) << (64 - part),
+            };
+            *x &= there;
+            any |= *x;
+        }
+        if any == 0 {
+            return;
+        }
+        last = Some(of);
+    }
+    for (i, mut x) in on.into_iter().enumerate() {
+        while x != 0 {
+            f((base + (i * 64) as i64 + x.trailing_zeros() as i64) as u32);
+            x &= x - 1;
+        }
+    }
+}
+
+pub(crate) fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32, repeats: &Repeats) -> f32 {
+    if slop == 0 {
+        let mut n = 0;
+        phrase_starts(pos, offs, |_| n += 1);
         return n as f32;
     }
     // Lucene SloppyPhraseMatcher (`Sloppy`; here without repeated terms and what they need):
@@ -6838,4 +6914,46 @@ pub(crate) fn blend_dfs(dfs: &[u64], stats: &[(u64, u64)]) -> Vec<u64> {
         prev = dfs[i];
     }
     out
+}
+
+#[cfg(test)]
+mod phrase_starts_tests {
+    use super::phrase_starts;
+
+    #[test]
+    fn bits_give_what_the_lists_give() {
+        let mut s = 11u64;
+        let mut next = |n: u64| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) % n
+        };
+        let (mut found, mut none) = (0, 0);
+        for round in 0..400 {
+            let words = 1 + next(12) as usize;
+            let density = 2 + next(8);
+            let from = next(200) as u32;
+            let distinct: Vec<Vec<u32>> = (0..1 + next(3))
+                .map(|_| (from..from + 700).filter(|_| next(10) < density).collect())
+                .collect();
+            let pos: Vec<&[u32]> = (0..words)
+                .map(|_| &distinct[next(distinct.len() as u64) as usize][..])
+                .collect();
+            let mut offs = vec![next(3) as u32];
+            for _ in 1..words {
+                let o = offs[offs.len() - 1] + next(if round % 5 == 0 { 90 } else { 3 }) as u32;
+                offs.push(o);
+            }
+            let mut got = Vec::new();
+            phrase_starts(&pos, &offs, |p| got.push(p));
+            let there = |p: u32| (pos.iter().zip(&offs)).all(|(l, o)| l.contains(&(p + o - offs[0])));
+            let want: Vec<u32> = pos[0].iter().copied().filter(|p| there(*p)).collect();
+            assert_eq!(got, want, "{round}");
+            if want.is_empty() {
+                none += 1;
+            } else {
+                found += 1;
+            }
+        }
+        assert!(found > 50 && none > 5, "{found} {none}");
+    }
 }

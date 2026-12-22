@@ -477,13 +477,13 @@ fn small_requests_do_not_grow_without_end() {
     assert_eq!(call("POST", "/m/_search", &q.to_string()).0, 200);
 
     // a phrase of more words than the text has, and one that is in it at every place
-    for n in [200_000, 1_000] {
+    for n in [200_000, 2_500, 1_000] {
         let q = json!({"query": {"bool": {"must": {"match_all": {}}, "should": {"match_phrase": {"t": "a ".repeat(n)}}}},
             "highlight": {"fields": {"t": {"number_of_fragments": 0}}}});
         let (status, r) = call("POST", "/m/_search", &q.to_string());
         assert_eq!(status, 200, "{}", &r.to_string()[..300]);
         let marked = r.to_string().contains("<em>");
-        assert_eq!(marked, n == 1_000);
+        assert_eq!(marked, n < 3_000);
     }
     let q =
         json!({"suggest": {"text": "a ".repeat(200_000), "s": {"phrase": {"field": "t", "token_limit": 1_000_000}}}});
