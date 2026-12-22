@@ -642,3 +642,104 @@ fn a_graph_without_a_way_matches_nothing() {
         assert_eq!(r["hits"]["total"]["value"], 0, "{r}");
     }
 }
+
+#[test]
+fn top_hits_of_many_rows_are_the_best_ones() {
+    let s = S::new();
+    let n = 700;
+    let b: String = (0..n)
+        .map(|i| {
+            format!(
+                "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{},\"g\":{}}}\n",
+                (i * 37) % 101,
+                i % 2
+            )
+        })
+        .collect();
+    let (st, r) = s.call("POST", "/th/_bulk?refresh=true", &b);
+    assert!(st == 200 && r["errors"] == json!(false), "{r}");
+    let r = s.ok(
+        "POST",
+        "/th/_search",
+        json!({"size": 0, "aggs": {"g": {"terms": {"field": "g"}, "aggs": {"t": {"top_hits": {
+            "size": 5, "from": 1, "sort": [{"n": {"order": "desc", "missing": "_last"}}], "version": true,
+            "script_fields": {"twice": {"script": "doc['n'].value * 2"}}
+        }}}}}}),
+    );
+    for b in r["aggregations"]["g"]["buckets"].as_array().unwrap() {
+        let g = b["key"].as_i64().unwrap();
+        // (rows of the same value in the order they were indexed)
+        let mut want: Vec<(i64, i64)> = (0..n).filter(|i| i % 2 == g).map(|i| ((i * 37) % 101, i)).collect();
+        want.sort_by_key(|(v, i)| (-v, *i));
+        let hits = b["t"]["hits"]["hits"].as_array().unwrap();
+        let got: Vec<(i64, i64)> = hits
+            .iter()
+            .map(|h| {
+                (
+                    h["sort"][0].as_i64().unwrap(),
+                    h["_id"].as_str().unwrap().parse().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(got, want[1..6], "{b}");
+        assert_eq!(hits[0]["fields"]["twice"][0], json!(got[0].0 * 2));
+        assert_eq!(b["t"]["hits"]["total"]["value"], 350);
+    }
+}
+
+#[test]
+fn a_scripted_metric_sees_every_row_once_and_in_order() {
+    let s = S::new();
+    let b: String = (0..3000)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    s.call("POST", "/sm/_bulk?refresh=true", &b);
+    let q = |map: &str| {
+        json!({"size": 0, "aggs": {"m": {"scripted_metric": {
+            "init_script": "state.l = []", "map_script": map, "params": {"f": 2},
+            "combine_script": "def s = 0; for (x in state.l) { s += x } return [s, state.l.size()]",
+            "reduce_script": "return states"}}}})
+    };
+    let t = std::time::Instant::now();
+    let r = s.ok("POST", "/sm/_search", q("state.l.add(doc['n'].value * params.f)"));
+    assert_eq!(r["aggregations"]["m"]["value"], json!([[2999 * 3000, 3000]]), "{r}");
+    assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+    // an error, on the first row or a late one
+    for map in ["state.l.nothing()", "if (doc['n'].value == 2999) { state.l.nothing() }"] {
+        let (st, r) = s.call("POST", "/sm/_search", &q(map).to_string());
+        assert!(st == 400 && r.to_string().contains("script_exception"), "{st} {r}");
+    }
+}
+
+#[test]
+fn many_terms_on_a_double_field() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/df",
+        json!({"mappings": {"properties": {"d": {"type": "double"}}}}),
+    );
+    let b: String = (0..400)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"d\":[{},{}]}}\n", i as f64 / 4.0, -(i as f64)))
+        .collect();
+    s.call("POST", "/df/_bulk?refresh=true", &b);
+    s.ok("PUT", "/df/_doc/z?refresh=true", json!({"d": -0.0}));
+    let terms: Vec<f64> = (0..50).map(|i| i as f64).collect();
+    let r = s.ok("POST", "/df/_count", json!({"query": {"terms": {"d": terms}}}));
+    assert_eq!(r["count"], 51, "{r}");
+}
+
+#[test]
+fn a_sampler_takes_an_int() {
+    let s = S::new();
+    s.ok("PUT", "/sa/_doc/1?refresh=true", json!({"t": "x"}));
+    let q = |n: u64| {
+        json!({"size": 0, "aggs": {"s": {"sampler": {"shard_size": n}, "aggs": {"c": {"terms": {"field": "t.keyword"}}}}}}).to_string()
+    };
+    assert_eq!(s.call("POST", "/sa/_search", &q(1 << 62)).0, 400);
+    s.ok(
+        "POST",
+        "/sa/_search",
+        serde_json::from_str(&q(i32::MAX as u64)).unwrap(),
+    );
+}

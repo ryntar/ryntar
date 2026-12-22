@@ -32,6 +32,7 @@ const PROTOCOL: &str = "2025-06-18";
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LOG_LINES: usize = 100;
 const MAX_RESULT: usize = 4 << 20;
+const MAX_BATCH: usize = 100;
 /// The bytes of all log lines together; what is past them is cut.
 const MAX_LOG: usize = 64 << 10;
 /// Calls of `run` at once: each may hold its interpreter's memory limit.
@@ -69,8 +70,18 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
     };
     let role = caller.map_or(Role::Admin, |c| c.role);
     let db = Database::new(core.clone(), caller, role);
-    let one = |m: &J| message(core, cfg, &db, role, m);
+    // (the messages of a batch share the limits of one call)
+    let limits = Arc::new(Limits {
+        deadline: Instant::now() + cfg.timeout,
+        ops: AtomicUsize::new(0),
+        max_ops: cfg.max_ops,
+    });
+    let one = |m: &J| message(core, cfg, &db, role, &limits, m);
     match msg {
+        J::Array(batch) if batch.len() > MAX_BATCH => out(
+            400,
+            &rpc_error(&J::Null, -32600, format!("more than {MAX_BATCH} messages in a batch")),
+        ),
         J::Array(batch) => {
             let answers: Vec<J> = batch.iter().filter_map(one).collect();
             if answers.is_empty() {
@@ -87,7 +98,7 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
 }
 
 /// The answer to one message; None for a notification or a response.
-fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, m: &J) -> Option<J> {
+fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits: &Arc<Limits>, m: &J) -> Option<J> {
     let id = m.get("id")?.clone();
     let Some(method) = m["method"].as_str() else {
         // (a response of the client: nothing to answer)
@@ -110,7 +121,7 @@ fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, m: &J) 
         "tools/call" => match p["name"].as_str() {
             Some("run") => {
                 let code = p["arguments"]["code"].as_str().unwrap_or("");
-                let (ok, text) = match run(core, cfg, db, role, code) {
+                let (ok, text) = match run(core, cfg, db, role, limits, code) {
                     Ok(r) => (true, r),
                     Err(e) => (false, e),
                 };
@@ -174,21 +185,26 @@ const PRELUDE: &str = r#"
 })(globalThis);
 "#;
 
-struct Call {
+struct Limits {
     deadline: Instant,
     ops: AtomicUsize,
     max_ops: usize,
+}
+
+struct Call {
+    limits: Arc<Limits>,
     log: Mutex<Vec<String>>,
 }
 
 impl Call {
     /// Counts an operation: Err when over a limit.
     fn admit(&self) -> Result<(), String> {
-        if Instant::now() >= self.deadline {
+        let l = &self.limits;
+        if Instant::now() >= l.deadline {
             return Err("the call ran out of time".into());
         }
-        if self.ops.fetch_add(1, Ordering::Relaxed) >= self.max_ops {
-            return Err(format!("the call may make at most {} operations", self.max_ops));
+        if l.ops.fetch_add(1, Ordering::Relaxed) >= l.max_ops {
+            return Err(format!("the call may make at most {} operations", l.max_ops));
         }
         Ok(())
     }
@@ -205,7 +221,7 @@ fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max
     if !path.starts_with('/') {
         return fail("the path must start with /");
     }
-    let r = db.request(method, path, body.into_bytes());
+    let r = crate::search::until(call.limits.deadline, || db.request(method, path, body.into_bytes()));
     let status = r.status();
     // (the program could not hold it, and here it would be three copies)
     if r.body().len() > max {
@@ -238,7 +254,9 @@ fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String) -> String {
         headers: Vec::new(),
         body: args.into_bytes(),
     };
-    let Some(r) = crate::kvglue::http(core, &req, role) else {
+    // (a script or a WAIT ends with the call)
+    let done = cdb_kv::until(call.limits.deadline, || crate::kvglue::http(core, &req, role));
+    let Some(r) = done else {
         return fail("the kv module is off");
     };
     let v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
@@ -250,7 +268,14 @@ fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String) -> String {
 }
 
 /// Runs one program: the text of its result (JSON, with the log lines when there are any), or of its error.
-fn run(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, code: &str) -> Result<String, String> {
+fn run(
+    core: &Arc<Core>,
+    cfg: &McpConfig,
+    db: &Database,
+    role: Role,
+    limits: &Arc<Limits>,
+    code: &str,
+) -> Result<String, String> {
     struct Slot;
     impl Drop for Slot {
         fn drop(&mut self) {
@@ -264,15 +289,13 @@ fn run(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, code: &str)
     let _slot = Slot;
     use rquickjs::{Context, Function, Runtime};
     let call = Arc::new(Call {
-        deadline: Instant::now() + cfg.timeout,
-        ops: AtomicUsize::new(0),
-        max_ops: cfg.max_ops,
+        limits: limits.clone(),
         log: Mutex::new(Vec::new()),
     });
     let rt = Runtime::new().map_err(|e| format!("interpreter: {e}"))?;
     rt.set_memory_limit(cfg.memory);
     rt.set_max_stack_size(512 << 10);
-    let deadline = call.deadline;
+    let deadline = limits.deadline;
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
     let ctx = Context::full(&rt).map_err(|e| format!("interpreter: {e}"))?;
     let result = ctx.with(|ctx| -> Result<String, String> {

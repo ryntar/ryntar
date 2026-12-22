@@ -651,6 +651,16 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
         }
         Node::Blended { f, sims, exp } => {
             let tf = ctx.seg_text_field(st, f)?;
+            let file = st.seg.reader.file_id();
+            let n: usize = exp
+                .entries
+                .get(&file)
+                .into_iter()
+                .flatten()
+                .map(|(_, ti)| ti.df as usize)
+                .sum();
+            // (a row and a score, twice)
+            ctx.mem.reserve(n.saturating_mul(16), "<blended_terms>")?;
             let (docs, scores) = blend(&tf, sims, exp, st)?;
             Bound::Sparse { docs, scores }
         }

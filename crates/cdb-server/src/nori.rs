@@ -62,6 +62,10 @@ const NNG: u8 = 18;
 #[derive(PartialEq, Eq, Debug)]
 pub struct UserDict {
     entries: Vec<(Vec<u16>, Vec<usize>)>,
+    /// surface → its entry
+    places: std::collections::HashMap<Vec<u16>, usize>,
+    /// first unit → the lengths of the surfaces that start with it, the longest first
+    starts: std::collections::HashMap<u16, Vec<usize>>,
 }
 
 impl UserDict {
@@ -90,20 +94,33 @@ impl UserDict {
                     "Illegal user dictionary entry {line} - the segmentation is bigger than the surface form ({word})"
                 ));
             }
-            entries.push((word.encode_utf16().collect(), lens));
+            entries.push((word.encode_utf16().collect::<Vec<u16>>(), lens));
         }
-        Ok(UserDict { entries })
+        let mut places = std::collections::HashMap::new();
+        let mut starts: std::collections::HashMap<u16, Vec<usize>> = Default::default();
+        for (i, (s, _)) in entries.iter().enumerate() {
+            if let Some(first) = s.first() {
+                places.entry(s.clone()).or_insert(i);
+                starts.entry(*first).or_default().push(s.len());
+            }
+        }
+        for l in starts.values_mut() {
+            l.sort_unstable_by(|a, b| b.cmp(a));
+            l.dedup();
+        }
+        Ok(UserDict {
+            entries,
+            places,
+            starts,
+        })
     }
 
     /// The longest entry that starts at `pos`.
     fn longest(&self, text: &[u16], pos: usize) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        for (i, (s, _)) in self.entries.iter().enumerate() {
-            if text[pos..].starts_with(s) && best.is_none_or(|b| self.entries[b].0.len() < s.len()) {
-                best = Some(i);
-            }
-        }
-        best
+        let lens = self.starts.get(text.get(pos)?)?;
+        lens.iter()
+            .filter_map(|n| text.get(pos..pos + n))
+            .find_map(|w| self.places.get(w).copied())
     }
 }
 

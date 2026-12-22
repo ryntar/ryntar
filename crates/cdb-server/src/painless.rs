@@ -158,6 +158,7 @@ impl V {
     }
 
     fn json_in(&self, path: &mut Vec<*const ()>, budget: &mut usize) -> EsResult<J> {
+        work(1);
         let mut spend = |n: usize| -> EsResult<()> {
             *budget = budget
                 .checked_sub(n)
@@ -234,7 +235,10 @@ impl V {
 
     fn text(&self) -> String {
         match self {
-            V::Str(s) => s.to_string(),
+            V::Str(s) => {
+                work(s.len() / PIECE);
+                s.to_string()
+            }
             V::Null => "null".into(),
             V::Num(x) if x.fract() == 0.0 && x.is_finite() => format!("{x:.1}"),
             other => other.to_json().to_string(),
@@ -1014,6 +1018,10 @@ fn equal_in(a: &V, b: &V, depth: usize, budget: &mut usize) -> bool {
         return false;
     }
     *budget -= 1;
+    work(match (a, b) {
+        (V::Str(x), V::Str(y)) if x.len() == y.len() => 1 + x.len() / PIECE,
+        _ => 1,
+    });
     match (a, b) {
         (V::Null, V::Null) => true,
         (V::Bool(x), V::Bool(y)) => x == y,
@@ -1097,10 +1105,48 @@ fn arithmetic(op: &str, a: &V, b: &V) -> EsResult<V> {
     }
 }
 
+/// Elements compared or copied and pieces of [`PIECE`] bytes that count as one step.
+const WORK_PER_STEP: u64 = 64;
+const PIECE: usize = 16;
+
+thread_local! {
+    /// Work of the script under way that its steps do not show.
+    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn work(n: usize) {
+    WORK.with(|w| w.set(w.get().saturating_add(n as u64)));
+}
+
+/// [`work`], or an error once a script may do no more.
+fn work_checked(n: usize) -> EsResult<()> {
+    work(n);
+    if WORK.with(|w| w.get()) / WORK_PER_STEP > MAX_STEPS {
+        return Err(err(
+            "The maximum number of statements that can be executed in a loop has been reached.",
+        ));
+    }
+    Ok(())
+}
+
+/// The first of `items` that equals `x`.
+fn place<'v>(items: impl Iterator<Item = &'v V>, x: &V) -> EsResult<Option<usize>> {
+    for (i, y) in items.enumerate() {
+        if equal(y, x) {
+            return Ok(Some(i));
+        }
+        if i % 1024 == 1023 || matches!(y, V::List(_) | V::Map(_) | V::Str(_)) {
+            work_checked(0)?;
+        }
+    }
+    Ok(None)
+}
+
 impl Run {
     fn tick(&mut self) -> EsResult<()> {
         self.steps += 1;
-        if self.steps > MAX_STEPS {
+        // (one step can go over a large list or string: that counts too)
+        if self.steps + WORK.with(|w| w.get()) / WORK_PER_STEP > MAX_STEPS {
             return Err(err(
                 "The maximum number of statements that can be executed in a loop has been reached.",
             ));
@@ -1502,6 +1548,28 @@ impl Run {
             }
         }
         let a: Vec<V> = args.iter().map(|x| self.eval(x)).collect::<EsResult<_>>()?;
+        // (most methods go over the whole of what they are called on, or copy it)
+        let light = matches!(
+            name,
+            "add" | "get" | "set" | "put" | "getOrDefault" | "containsKey" | "isEmpty" | "getValue" | "equals"
+        );
+        let size = |v: &V| match v {
+            V::List(l) => l.borrow().len(),
+            V::Map(m) => m.borrow().len(),
+            V::Str(s) => s.len() / PIECE,
+            _ => 0,
+        };
+        match target {
+            V::List(_) | V::Map(_) if light || matches!(name, "size" | "length") => {}
+            V::List(l) if name == "sort" => {
+                let n = l.borrow().len();
+                let bytes: usize = l.borrow().iter().map(size).sum();
+                work_checked((n + bytes).saturating_mul(n.max(2).ilog2() as usize))?;
+            }
+            // (counted as they compare)
+            V::List(_) if matches!(name, "contains" | "indexOf") => {}
+            _ => work_checked(size(target) + a.iter().map(size).sum::<usize>())?,
+        }
         let arg = |i: usize| -> EsResult<&V> {
             a.get(i)
                 .ok_or_else(|| err(format!("method [{name}] needs {} argument(s)", i + 1)))
@@ -1547,7 +1615,7 @@ impl Run {
                         l.borrow_mut().remove(i)
                     }
                     other => {
-                        let pos = l.borrow().iter().position(|x| equal(x, other));
+                        let pos = place(l.borrow().iter(), other)?;
                         match pos {
                             Some(i) => {
                                 l.borrow_mut().remove(i);
@@ -1559,11 +1627,11 @@ impl Run {
                 },
                 "contains" => {
                     let x0 = arg(0)?;
-                    V::Bool(l.borrow().iter().any(|x| equal(x, x0)))
+                    V::Bool(place(l.borrow().iter(), x0)?.is_some())
                 }
                 "indexOf" => {
                     let x0 = arg(0)?;
-                    V::Int(l.borrow().iter().position(|x| equal(x, x0)).map_or(-1, |i| i as i64))
+                    V::Int(place(l.borrow().iter(), x0)?.map_or(-1, |i| i as i64))
                 }
                 "size" | "length" => V::Int(l.borrow().len() as i64),
                 "isEmpty" => V::Bool(l.borrow().is_empty()),
@@ -1628,7 +1696,7 @@ impl Run {
                 "containsKey" => V::Bool(m.borrow().contains_key(arg(0)?.text().as_str())),
                 "containsValue" => {
                     let x0 = arg(0)?;
-                    V::Bool(m.borrow().values().any(|x| equal(x, x0)))
+                    V::Bool(place(m.borrow().values(), x0)?.is_some())
                 }
                 "keySet" => V::list(m.borrow().keys().map(V::str).collect()),
                 "values" => V::list(m.borrow().values().cloned().collect()),
@@ -1845,6 +1913,7 @@ impl Program {
     /// Runs the script with the given variables (`ctx`, `params`, ...) and returns what it returned. The
     /// variables are shared with the caller: changes the script makes to `ctx` are seen in the map passed in.
     pub fn run(&self, vars: Vec<(&str, V)>) -> EsResult<V> {
+        WORK.with(|w| w.set(0));
         let mut run = Run {
             scopes: vec![vars.into_iter().map(|(k, v)| (k.to_string(), v)).collect()],
             steps: 0,
@@ -2102,4 +2171,23 @@ mod tests {
         assert!(runtime("while (true) { }").contains("maximum number of statements"));
         assert!(runtime("'a'.frobnicate()").contains("not defined"));
     }
+}
+
+#[test]
+fn work_inside_one_step_counts() {
+    let run = |src: &str| compile(src).and_then(|p| p.run(vec![]));
+    let t = std::time::Instant::now();
+    for src in [
+        "def l = [1]; for (int i = 0; i < 18; i++) { l.addAll(l) } for (int i = 0; i < 900000; i++) { l.contains(-1) } return 1",
+        "def l = [1]; for (int i = 0; i < 18; i++) { l.addAll(l) } def k = [l, l, l, l, l, l, l, l]; def m = []; m.addAll(l); for (int i = 0; i < 900000; i++) { k.contains(m) } return 1",
+        "def l = [1]; for (int i = 0; i < 18; i++) { l.addAll(l) } for (int i = 0; i < 900000; i++) { l.sort() } return 1",
+        "def s = 'x'; for (int i = 0; i < 20; i++) { s += s } for (int i = 0; i < 900000; i++) { s.indexOf('y') } return 1",
+    ] {
+        let e = run(src).expect_err(src);
+        assert!(e.reason.contains("maximum number of statements"), "{}", e.reason);
+    }
+    assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+    // (what a script does in earnest)
+    let ok = "def l = []; for (int i = 0; i < 2000; i++) { if (!l.contains(i)) { l.add(i) } } return l.size()";
+    assert_eq!(run(ok).expect("in the limits").to_json(), serde_json::json!(2000));
 }

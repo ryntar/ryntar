@@ -868,6 +868,7 @@ impl SearchReq {
             }
             (None, None) => crate::query::limits::default_search_timeout().map(|d| Instant::now() + d),
         };
+        let deadline = [deadline, UNTIL.with(|u| u.get())].into_iter().flatten().min();
         let track_total = match o.get("track_total_hits") {
             Some(J::Bool(true)) => Some(u64::MAX),
             Some(J::Bool(false)) => None,
@@ -6348,4 +6349,20 @@ mod fetch_bench {
         drop(s);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+}
+
+thread_local! {
+    static UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`: the searches it makes on this thread stop at `end` (as with a `timeout`).
+pub(crate) fn until<T>(end: Instant, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Instant>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            UNTIL.with(|u| u.set(self.0));
+        }
+    }
+    let _back = Back(UNTIL.with(|u| u.replace(Some(end))));
+    f()
 }

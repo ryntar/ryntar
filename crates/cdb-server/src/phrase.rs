@@ -23,7 +23,43 @@ struct Dict {
 }
 
 impl Dict {
-    fn load(field: &str, targets: &[Target]) -> EsResult<Option<(Dict, Arc<Analyzer>)>> {
+    /// [`Dict::read`], kept for the next request as long as the segments and their deletes are the same.
+    fn load(field: &str, targets: &[Target]) -> EsResult<Option<(Arc<Dict>, Arc<Analyzer>)>> {
+        type Kept = (String, Vec<ShardRef>, Arc<Dict>, Arc<Analyzer>);
+        /// (a snapshot is not kept alive for it)
+        type ShardRef = std::sync::Weak<crate::index::ShardSnapshot>;
+        static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
+        /// Terms of all dictionaries kept.
+        const MOST: usize = 1 << 20;
+        let same = |k: &Kept| {
+            k.0 == field
+                && k.1.len() == targets.len()
+                && k.1
+                    .iter()
+                    .zip(targets)
+                    .all(|(w, t)| w.upgrade().is_some_and(|s| Arc::ptr_eq(&s, &t.snap)))
+        };
+        let lock = || KEPT.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(k) = lock().iter().find(|k| same(k)) {
+            return Ok(Some((k.2.clone(), k.3.clone())));
+        }
+        let Some((d, a)) = Dict::read(field, targets)? else {
+            return Ok(None);
+        };
+        let d = Arc::new(d);
+        let mut kept = lock();
+        kept.retain(|k| k.1.iter().all(|w| w.strong_count() > 0) && !same(k));
+        while !kept.is_empty() && kept.iter().map(|k| k.2.terms.len()).sum::<usize>() + d.terms.len() > MOST {
+            kept.remove(0);
+        }
+        if d.terms.len() <= MOST {
+            let snaps = targets.iter().map(|t| Arc::downgrade(&t.snap)).collect();
+            kept.push((field.to_string(), snaps, d.clone(), a.clone()));
+        }
+        Ok(Some((d, a)))
+    }
+
+    fn read(field: &str, targets: &[Target]) -> EsResult<Option<(Dict, Arc<Analyzer>)>> {
         let mut terms: HashMap<String, (u64, u64)> = HashMap::new();
         let (mut sum_ttf, mut max_doc) = (0u64, 0u64);
         let mut analyzer = None;
@@ -48,6 +84,15 @@ impl Dict {
                 let tf = st.seg.text_field(f, &tg.index.analyzers)?;
                 let dict = tf.terms()?;
                 for (i, term) in dict.iter().enumerate() {
+                    if st.deletes.is_none() {
+                        // (the dictionary has the numbers)
+                        let ti = tf.entry(i as u32)?;
+                        let e = terms.entry(term.to_string()).or_default();
+                        e.0 += u64::from(ti.df);
+                        e.1 += ti.ttf;
+                        sum_ttf += ti.ttf;
+                        continue;
+                    }
                     let p = tf.try_posting(i)?;
                     let (mut df, mut ttf) = (0u64, 0u64);
                     for (d, fr) in p.docs.iter().zip(&p.freqs) {
@@ -191,11 +236,20 @@ fn similar(g: &Generator, dict: &Dict, word: &str) -> Vec<(String, f64)> {
         g.min_df * dict.max_doc as f64
     };
     let mut out: Vec<(f32, u64, String)> = Vec::new();
+    // (the prefix as bytes: most terms are passed over without being taken apart)
+    let head: String = w[..g.prefix_len.min(w.len())].iter().collect();
+    let mut c: Vec<char> = Vec::new();
     for (cand, (df, _)) in &dict.terms {
-        if cand == word || (*df as f64) < min_df || (g.mode == "popular" && *df <= own) {
+        if !cand.starts_with(&head)
+            || cand.len() > (w.len() + g.max_edits) * 4
+            || cand == word
+            || (*df as f64) < min_df
+            || (g.mode == "popular" && *df <= own)
+        {
             continue;
         }
-        let c: Vec<char> = cand.chars().collect();
+        c.clear();
+        c.extend(cand.chars());
         if c.len().abs_diff(w.len()) > g.max_edits
             || c.len() < g.prefix_len
             || c[..g.prefix_len.min(c.len())] != w[..g.prefix_len.min(w.len())]
@@ -427,7 +481,7 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
         gens.push(generator(json!({"field": field}).as_object().unwrap_or(&Map::new()))?);
     }
     // (the dictionary of the suggest field is loaded once; a generator over another field loads its own once)
-    let mut other: HashMap<&str, Dict> = HashMap::new();
+    let mut other: HashMap<&str, Arc<Dict>> = HashMap::new();
     for g in &gens {
         if g.field != field && !other.contains_key(g.field.as_str()) {
             match Dict::load(&g.field, targets)? {
@@ -438,7 +492,7 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
     }
     let dicts: Vec<&Dict> = gens
         .iter()
-        .map(|g| other.get(g.field.as_str()).unwrap_or(&dict))
+        .map(|g| &**other.get(g.field.as_str()).unwrap_or(&dict))
         .collect();
     let utf16_len = text.encode_utf16().count();
     let entry = |options: Vec<J>| json!({"text": text, "offset": 0, "length": utf16_len, "options": options});

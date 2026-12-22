@@ -116,6 +116,9 @@ pub struct Config {
     pub kv: Option<KvConfig>,
     /// The MCP endpoint `/_mcp` (scripts in a sandbox, `mcp.rs`). Default: off.
     pub mcp: Option<McpConfig>,
+    /// Origins (`https://app.example`) whose pages may call `/_mcp`, `/_kv` and `/_queue` from a browser
+    /// (`--allowed-origins`). Default: only pages of the server itself.
+    pub allowed_origins: Vec<String>,
 }
 
 /// The MCP endpoint: limits of one script call.
@@ -220,6 +223,7 @@ impl Default for Config {
             cluster: None,
             kv: None,
             mcp: None,
+            allowed_origins: Vec::new(),
         }
     }
 }
@@ -468,6 +472,11 @@ impl Config {
             service_name: get("service-name", "RYNTAR_SERVICE_NAME", &d.service_name),
             drain_timeout: Duration::from_secs(num("drain-timeout-s", "RYNTAR_DRAIN_TIMEOUT_S", 120) as u64),
             cluster,
+            allowed_origins: get("allowed-origins", "RYNTAR_ALLOWED_ORIGINS", "")
+                .split(',')
+                .map(|o| o.trim().trim_end_matches('/').to_string())
+                .filter(|o| !o.is_empty())
+                .collect(),
             mcp: match (
                 args.iter().any(|a| a == "--mcp"),
                 get("mcp", "RYNTAR_MCP", "false").trim(),

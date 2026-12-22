@@ -2993,7 +2993,7 @@ impl<'a> Exec<'a> {
             return;
         }
         self.pushed += 1;
-        if self.pushed % 1024 == 0 {
+        if self.pushed.is_multiple_of(1024) {
             if let Err(e) = crate::memgov::check_search("esql") {
                 (self.done, self.refused) = (true, Some(e));
                 return;
@@ -3507,7 +3507,7 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
         for m in warnings.0.iter().take(20) {
             resp.headers.push((
                 "Warning".into(),
-                format!("299 Elasticsearch-9.5.7 \"{}\"", m.replace('"', "\\\"")),
+                format!("299 Elasticsearch-9.5.7 \"{}\"", warning_text(m)),
             ));
         }
     }
@@ -3606,4 +3606,27 @@ mod tests {
             e.reason
         );
     }
+}
+
+/// The text of a `Warning` header as Elasticsearch writes it (`HeaderWarning`): quotes and backslashes escaped, what a
+/// header cannot hold percent-encoded.
+fn warning_text(m: &str) -> String {
+    let mut out = String::with_capacity(m.len());
+    for c in m.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '\t' | ' '..='$' | '&'..='~' | '\u{80}'..='\u{ff}' => out.push(c),
+            c => {
+                for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn warnings_stay_in_their_header() {
+    assert_eq!(warning_text("a \"b\" \\ 5%\r\nX: 1"), "a \\\"b\\\" \\\\ 5%25%0D%0AX: 1");
 }

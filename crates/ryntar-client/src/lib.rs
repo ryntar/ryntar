@@ -127,9 +127,18 @@ pub struct Client {
 }
 
 impl Client {
-    /// `base_url` like `http://127.0.0.1:9200`. Connections are kept open and reused.
+    /// `base_url` like `http://127.0.0.1:9200`. Connections are kept open and reused. A connection has to be made
+    /// within 10 seconds and a request answered within 2 minutes; [`Client::with_http`] for other limits.
     pub fn new(base_url: &str) -> Result<Client> {
-        let http = reqwest::Client::builder().build()?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(120))
+            .build()?;
+        Client::with_http(base_url, http)
+    }
+
+    /// [`Client::new`] with an HTTP client of your own (time limits, proxies, certificates).
+    pub fn with_http(base_url: &str, http: reqwest::Client) -> Result<Client> {
         Ok(Client {
             http,
             base: base_url.trim_end_matches('/').into(),

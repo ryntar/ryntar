@@ -2682,7 +2682,7 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             Err(e) => Reply::err(e),
         },
         // (over HTTP nobody can go away: a minute at most)
-        "wait" => wait(kv, a, Some(Duration::from_secs(60)), &|| false),
+        "wait" => wait(kv, a, Some(Duration::from_secs(60)), &crate::time_is_up),
         "waitaof" => Reply::Array(vec![Reply::Int(kv.aof.is_some() as i64), Reply::Int(0)]),
         "slowlog" => {
             let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();

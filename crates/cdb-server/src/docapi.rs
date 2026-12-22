@@ -968,9 +968,7 @@ pub(crate) fn text_stats<'a>(
             doc_count += tf.doc_count;
             sum_ttf += tf.sum_ttf;
             if field_stats {
-                for i in 0..tf.term_count() {
-                    sum_df += tf.try_posting(i)?.docs.len() as u64;
-                }
+                sum_df += tf.sum_df()?;
             }
             if term_stats {
                 for t in terms {

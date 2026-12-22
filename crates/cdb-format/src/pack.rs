@@ -15,6 +15,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 const MAGIC: &[u8; 8] = b"RPCK0001";
+/// Before the CRC-32 of the directory, after its last entry.
+const CRC_MARK: &[u8] = b"CRC1";
 const ALIGN: u64 = 4096;
 pub const EXT: &str = "pack";
 
@@ -48,6 +50,10 @@ fn parse_dir(path: &str, b: &[u8]) -> Result<Dir> {
         Ok(a)
     };
     let count = u32::from_le_bytes(take(4)?.try_into().unwrap_or_default()) as usize;
+    // (an entry takes 18 bytes at least)
+    if count > (b.len() - 16 - at) / 18 {
+        return Err(corrupt(path, "number of members"));
+    }
     let mut dir = Dir::with_capacity(count);
     for _ in 0..count {
         let n = u16::from_le_bytes(take(2)?.try_into().unwrap_or_default()) as usize;
@@ -60,6 +66,13 @@ fn parse_dir(path: &str, b: &[u8]) -> Result<Dir> {
             return Err(corrupt(path, "member out of the file"));
         }
         dir.insert(name, (off, len));
+    }
+    // (packs of versions before 1.3 end here, and those versions do not look at what follows)
+    if let Some(crc) = d.strip_prefix(CRC_MARK) {
+        let whole = &b[at..b.len() - 16 - d.len()];
+        if crc != crc32fast::hash(whole).to_le_bytes() {
+            return Err(corrupt(path, "directory checksum"));
+        }
     }
     Ok(dir)
 }
@@ -105,6 +118,9 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
         dir.extend_from_slice(&len.to_le_bytes());
         at += len;
     }
+    let crc = crc32fast::hash(&dir);
+    dir.extend_from_slice(CRC_MARK);
+    dir.extend_from_slice(&crc.to_le_bytes());
     w.write_all(&dir)?;
     w.write_all(&at.to_le_bytes())?;
     w.write_all(MAGIC)?;
@@ -342,5 +358,41 @@ mod tests {
         let st = PackFs::new(MemStorage::default());
         st.put("d/seg-2.pack", b"not a pack at all").unwrap();
         assert!(st.map("d/seg-2.vx1").is_err());
+    }
+}
+
+#[cfg(test)]
+mod dir_tests {
+    use super::*;
+
+    fn pack(crc: bool) -> Vec<u8> {
+        let mut b = vec![7u8; 10];
+        let mut dir = 1u32.to_le_bytes().to_vec();
+        dir.extend_from_slice(&3u16.to_le_bytes());
+        dir.extend_from_slice(b"seg");
+        dir.extend_from_slice(&2u64.to_le_bytes());
+        dir.extend_from_slice(&5u64.to_le_bytes());
+        let sum = crc32fast::hash(&dir).to_le_bytes();
+        b.extend_from_slice(&dir);
+        if crc {
+            b.extend_from_slice(CRC_MARK);
+            b.extend_from_slice(&sum);
+        }
+        b.extend_from_slice(&10u64.to_le_bytes());
+        b.extend_from_slice(MAGIC);
+        b
+    }
+
+    #[test]
+    fn a_damaged_directory_is_refused() {
+        for crc in [false, true] {
+            assert_eq!(parse_dir("p", &pack(crc)).unwrap()["seg"], (2, 5));
+        }
+        let mut b = pack(true);
+        b[10 + 4 + 2 + 3] = 1; // the offset, still inside the file
+        assert!(parse_dir("p", &b).is_err());
+        let mut b = pack(false);
+        b[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_dir("p", &b).is_err());
     }
 }

@@ -1538,3 +1538,30 @@ fn cron(kv: Arc<Kv>) {
         }
     }
 }
+
+thread_local! {
+    static UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`: the scripts and `WAIT`s it calls on this thread end at `end`. (A script is stopped where it is: what it
+/// has written stays, as after an error in it.)
+pub fn until<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<std::time::Instant>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            UNTIL.with(|u| u.set(self.0));
+        }
+    }
+    let _back = Back(UNTIL.with(|u| u.replace(Some(end))));
+    f()
+}
+
+/// The end [`until`] set for this thread.
+pub(crate) fn call_end() -> Option<std::time::Instant> {
+    UNTIL.with(|u| u.get())
+}
+
+/// Whether the time [`until`] gave is over.
+pub(crate) fn time_is_up() -> bool {
+    call_end().is_some_and(|t| std::time::Instant::now() >= t)
+}

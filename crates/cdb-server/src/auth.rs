@@ -242,6 +242,11 @@ pub(crate) fn cluster_secret() -> Option<String> {
     get().cluster_secret.clone()
 }
 
+pub(crate) fn is_cluster_secret(got: &str) -> bool {
+    let want = &get().cluster_secret;
+    want.as_ref().is_some_and(|w| ct_eq(w.as_bytes(), got.as_bytes()))
+}
+
 /// Adds the cluster secret to an outgoing node-to-node request.
 pub fn sign(r: ureq::Request) -> ureq::Request {
     match &get().cluster_secret {
@@ -464,10 +469,7 @@ pub fn check(
     let path = req.path.trim_start_matches('/');
     let first = path.split('/').next().unwrap_or("");
     if first == "_internal" {
-        let ok = match (&get().cluster_secret, req.header(CLUSTER_HEADER)) {
-            (Some(want), Some(got)) => ct_eq(want.as_bytes(), got.as_bytes()),
-            _ => false,
-        };
+        let ok = req.header(CLUSTER_HEADER).is_some_and(is_cluster_secret);
         return if ok { Ok(None) } else { Err(transport_denied()) };
     }
     if !clients_enabled() {

@@ -869,6 +869,10 @@ fn install_hook(lua: &Lua, n: u32) -> mlua::Result<()> {
         {
             return Err(lerr("FUNCTION LOAD timeout"));
         }
+        if crate::time_is_up() {
+            let _ = install_hook(lua, 1);
+            return Err(lerr("ERR the script ran out of the time of its call"));
+        }
         let p = CUR.with(|c| c.get());
         if !p.is_null() {
             // SAFETY: CUR points at the Run of the script this thread runs; only an atomic of the Kv is read
@@ -2100,7 +2104,7 @@ impl Engine {
             self.run.call::<(bool, Value)>(f.clone())
         };
         drop(_clear);
-        if run.borrow().kv.script_kill.load(Ordering::Relaxed) {
+        if run.borrow().kv.script_kill.load(Ordering::Relaxed) || crate::time_is_up() {
             let _ = install_hook(lua, 10_000);
         }
         let v3 = run.borrow().resp3;

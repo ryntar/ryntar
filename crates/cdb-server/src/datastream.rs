@@ -378,6 +378,45 @@ pub fn write_of(srv: &Server, alias: &str) -> EsResult<(String, bool)> {
     }
 }
 
+/// Creates the index an alias rolls over to and gives it the alias, both or neither: an index left without the alias
+/// would be in the way of every later rollover, which wants the same name.
+pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool, body: &J) -> EsResult<()> {
+    let i = match srv.node.get() {
+        Some(n) => {
+            let moves = {
+                let cat = srv.cat();
+                let was = cat
+                    .aliases
+                    .get(alias)
+                    .and_then(|m| m.get(old))
+                    .cloned()
+                    .unwrap_or_default();
+                let is_write = |w: Option<bool>| crate::index::AliasMeta {
+                    is_write: w,
+                    ..was.clone()
+                };
+                let mut set = vec![json!([alias, new, is_write(explicit_write.then_some(true))])];
+                let mut remove = Vec::new();
+                match explicit_write {
+                    true => set.push(json!([alias, old, is_write(Some(false))])),
+                    false => remove.push(json!([alias, old])),
+                }
+                json!({"set": set, "remove": remove})
+            };
+            let i = crate::cluster::create_index_with(n, new, body, Some(moves))?;
+            if srv.cat().aliases.get(alias).is_some_and(|m| m.contains_key(new)) {
+                return Ok(());
+            }
+            // (the masters are of a version that does not know of the alias in the creation, or this node is behind)
+            i
+        }
+        None => srv.create_index_shared(new, body)?,
+    };
+    move_alias(srv, alias, old, new, explicit_write).inspect_err(|_| {
+        let _ = srv.delete_this_index(&i);
+    })
+}
+
 /// Moves an alias from the old write index to the new one, in the catalog of this node.
 pub fn move_alias(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool) -> EsResult<()> {
     srv.change_aliases(|cat| {
@@ -508,8 +547,7 @@ pub fn rollover_alias(
                 create.insert(k.into(), v.clone());
             }
         }
-        srv.create_index_shared(&new, &J::Object(create))?;
-        move_alias(srv, alias, &old, &new, explicit_write)?;
+        create_rolled(srv, alias, &old, &new, explicit_write, &J::Object(create))?;
     }
     Ok(json!({
         "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,

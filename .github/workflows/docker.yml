@@ -31,7 +31,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # nothing is published that does not pass the tests
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        env:
+          CARGO_BUILD_JOBS: 1
+      - run: cargo test --locked --workspace
+        env:
+          CARGO_BUILD_JOBS: 1
+
   image:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read

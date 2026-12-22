@@ -265,6 +265,12 @@ impl Gate {
     pub fn busy(&self) -> usize {
         self.busy.load(Ordering::SeqCst)
     }
+    /// Whether a request has to wait its turn. Probes do not (a busy server is not a dead one), nor do the requests of
+    /// other nodes: a client request there holds a place while it waits for this one, and two nodes full of client
+    /// requests would wait for each other. The places of the clients bound them.
+    fn counts(path: &str) -> bool {
+        !(path.starts_with("/_internal/") || path.starts_with("/_health/"))
+    }
     fn enter(&self) -> Admit {
         let Ok(mut s) = self.state.lock() else {
             return Admit::Rejected;
@@ -662,7 +668,12 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             // the body would have to be read to the end to keep the connection; it is closed instead
             return Err(too_large(limits));
         }
-        match crate::memgov::admit_body(n) {
+        // (a write of another node was admitted there: refused here, the primary would give the replica up)
+        let node = target.starts_with("/_internal/")
+            && all(crate::auth::CLUSTER_HEADER)
+                .next()
+                .is_some_and(crate::auth::is_cluster_secret);
+        match if node { Ok(None) } else { crate::memgov::admit_body(n) } {
             Ok(x) => {
                 room.bytes = n;
                 room.held = x;
@@ -1037,6 +1048,8 @@ fn write_framed(
         head.push_str("content-encoding: gzip\r\n");
     }
     for (k, v) in &resp.headers {
+        // (a value may quote what a user wrote: it must not end the header)
+        let v = v.replace(|c: char| c.is_ascii_control() && c != '\t', " ");
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     if !keep_alive {
@@ -1174,7 +1187,13 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
             .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
         // (the content type of a JSON answer; read before the handler, which takes the request)
         let compat = json_type(&req);
-        let resp = match gate.enter() {
+        let counted = Gate::counts(&req.path);
+        let admit = match counted {
+            true => gate.enter(),
+            false if gate.is_closed() => Admit::Closed,
+            false => Admit::Ok,
+        };
+        let resp = match admit {
             Admit::Rejected => {
                 let reason = format!(
                     "rejected execution of request: {} requests in flight and {} queued (limits: max_inflight={}, max_queue={})",
@@ -1193,7 +1212,9 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
                 let h = handler.clone();
                 let resp =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req))).unwrap_or_else(|_| panicked());
-                gate.leave();
+                if counted {
+                    gate.leave();
+                }
                 resp
             }
         };
@@ -1293,6 +1314,12 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probes_and_nodes_do_not_wait_for_clients() {
+        assert!(Gate::counts("/idx/_search") && Gate::counts("/_internals"));
+        assert!(!Gate::counts("/_health/live") && !Gate::counts("/_internal/raft/vote"));
+    }
 
     /// Starts one connection handler on a loopback socket and returns the client end.
     fn connect(limits: Limits) -> TcpStream {

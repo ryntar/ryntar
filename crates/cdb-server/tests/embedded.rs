@@ -949,6 +949,27 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
     let (err, text) = mcp_run(&server, root, "for (;;) {}");
     assert!(err && text.contains("out of time"), "{text}");
     assert!(t.elapsed() < Duration::from_secs(5));
+    // an operation ends with the call too
+    for code in [
+        "redis('EVAL', 'while true do end', '0')",
+        "redis('EVAL', 'while true do pcall(function() while true do end end) end', '0')",
+        "return redis('WAIT', '9', '0')",
+    ] {
+        let t = Instant::now();
+        mcp_run(&server, root, code);
+        assert!(t.elapsed() < Duration::from_secs(5), "{code}: {:?}", t.elapsed());
+    }
+    assert!(!mcp_run(&server, root, "return redis('EVAL', 'return 1', '0')").0);
+    // the messages of a batch share the limits
+    let one = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run", "arguments": {"code": "for (;;) {}"}}});
+    let t = Instant::now();
+    let (s, v) = call(&server, root, "POST", "/_mcp", &json!(vec![&one; 20]).to_string());
+    assert_eq!((s, v.as_array().map(Vec::len)), (200, Some(20)), "{v}");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert_eq!(
+        call(&server, root, "POST", "/_mcp", &json!(vec![&one; 101]).to_string()).0,
+        400
+    );
     let (err, text) = mcp_run(
         &server,
         root,

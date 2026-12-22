@@ -272,6 +272,7 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
                             }
                         }
                         s.indices.insert(name, m);
+                        change_aliases_in(s, &c["aliases"]);
                         J::Bool(true)
                     }
                     Err(e) => json!({"error": e.to_string()}),
@@ -328,24 +329,9 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             _ => json!({"error": "no index"}),
         },
         "alias_changes" => {
-            let list = |k: &str| c[k].as_array().cloned().unwrap_or_default();
-            for x in list("remove") {
-                if let (Some(a), Some(i)) = (x[0].as_str(), x[1].as_str()) {
-                    if let Some(m) = s.aliases.get_mut(a) {
-                        m.remove(i);
-                    }
-                }
-            }
-            for x in list("set") {
-                if let (Some(a), Some(i), Ok(m)) = (x[0].as_str(), x[1].as_str(), serde_json::from_value(x[2].clone()))
-                {
-                    // (the index may have been deleted meanwhile)
-                    if s.indices.contains_key(i) {
-                        s.aliases.entry(a.to_string()).or_default().insert(i.to_string(), m);
-                    }
-                }
-            }
-            for i in list("delete").iter().filter_map(|i| i.as_str()) {
+            change_aliases_in(s, c);
+            let gone = c["delete"].as_array().cloned().unwrap_or_default();
+            for i in gone.iter().filter_map(|i| i.as_str()) {
                 remove_index(s, i);
             }
             s.aliases.retain(|_, m| !m.is_empty());
@@ -1361,6 +1347,7 @@ impl Node {
         }
         let mut start_recovery = Vec::new();
         let mut to_reset: Vec<(String, u32)> = Vec::new();
+        let mut reports = Vec::new();
         {
             let mut copies = self.copies.lock().map_err(err500)?;
             // removed copies, and copies assigned again under a new allocation id (the old local data is stale)
@@ -1389,7 +1376,7 @@ impl Node {
                             .and_then(|im| im.routing.get(k.1 as usize))
                             .is_some_and(|r| r.is_started(&me));
                         if c.started && !started_in_state {
-                            let _ = self.propose(
+                            reports.push(
                                 json!({"op": "shard_started", "name": name, "uuid": k.0, "shard": k.1, "node": me, "alloc": aid}),
                             );
                         }
@@ -1411,6 +1398,10 @@ impl Node {
                     }
                 }
             }
+        }
+        // (not under the lock of the copies, which every write needs: the leader may be slow to answer, or missing)
+        for r in reports {
+            let _ = self.propose(r);
         }
         // clear removed copies under the shard lock (a running shard bulk finishes first; the next one sees the copy
         // gone) and before recoveries of re-assigned copies start
@@ -3200,7 +3191,7 @@ fn created(name: &str, r: &J) -> EsResult<bool> {
     }
 }
 
-fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
+fn create_index_cmd(n: &Node, name: &str, b: &J, moves: Option<J>) -> EsResult<J> {
     // index templates contribute settings, mappings and aliases; the request goes on top
     let b = &n.sm.get().templates.apply(name, b);
     // validation and parsing as on a single node
@@ -3232,13 +3223,18 @@ fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
         analysis_version: settings.analysis_version,
         analysis_files: settings.analysis_files,
     };
-    n.propose_sync(json!({"op": "create_index", "name": name, "meta": meta}))
+    n.propose_sync(json!({"op": "create_index", "name": name, "meta": meta, "aliases": moves}))
 }
 
 /// Creates an index through the cluster state and waits for its primaries (for features of the server).
 pub(crate) fn create_index_for(n: &Node, name: &str, body: &J) -> EsResult<Arc<Index>> {
+    create_index_with(n, name, body, None)
+}
+
+/// [`create_index_for`]; `moves`: changes of aliases made together with it (`set` and `remove` as in `alias_changes`).
+pub(crate) fn create_index_with(n: &Node, name: &str, body: &J, moves: Option<J>) -> EsResult<Arc<Index>> {
     crate::api::valid_index_name(name)?;
-    let r = create_index_cmd(n, name, body)?;
+    let r = create_index_cmd(n, name, body, moves)?;
     if !created(name, &r)? {
         return Err(EsError::exists(name, r["uuid"].as_str().unwrap_or("")));
     }
@@ -3267,7 +3263,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
             format!("Invalid index name [{name}], already exists as alias"),
         ));
     }
-    let r = create_index_cmd(n, name, &b)?;
+    let r = create_index_cmd(n, name, &b, None)?;
     if !created(name, &r)? {
         return Err(EsError::exists(name, r["uuid"].as_str().unwrap_or("")));
     }
@@ -3614,7 +3610,7 @@ fn write_index_unchecked(n: &Node, name: &str, create: bool, source: Option<&[u8
     // auto-creation, as with action.auto_create_index
     crate::api::valid_index_name(name)?;
     // losing the race to a concurrent creation of the same index is fine; hitting the shard limit is an error
-    created(name, &create_index_cmd(n, name, &J::Null)?)?;
+    created(name, &create_index_cmd(n, name, &J::Null, None)?)?;
     wait_primaries(n, name, Duration::from_secs(30));
     n.server
         .cat()
@@ -4692,14 +4688,7 @@ fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResu
                 create.insert(k.into(), v.clone());
             }
         }
-        let create = J::Object(create);
-        crate::api::valid_index_name(&new)?;
-        let r = create_index_cmd(n, &new, &create)?;
-        if !created(&new, &r)? {
-            return Err(EsError::exists(&new, r["uuid"].as_str().unwrap_or("")));
-        }
-        wait_primaries(n, &new, Duration::from_secs(30));
-        crate::datastream::move_alias(&n.server, target, &old, &new, explicit_write)?;
+        crate::datastream::create_rolled(&n.server, target, &old, &new, explicit_write, &J::Object(create))?;
     }
     ok(json!({
         "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,
@@ -5178,6 +5167,26 @@ fn clear_scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Resp
         code,
         serde_json::to_vec(&json!({"succeeded": true, "num_freed": freed})).unwrap_or_default(),
     ))
+}
+
+/// Changes the aliases of the state: `remove` holds `[alias, index]`, `set` `[alias, index, definition]`.
+fn change_aliases_in(s: &mut CState, c: &J) {
+    let list = |k: &str| c[k].as_array().cloned().unwrap_or_default();
+    for x in list("remove") {
+        if let (Some(a), Some(i)) = (x[0].as_str(), x[1].as_str()) {
+            if let Some(m) = s.aliases.get_mut(a) {
+                m.remove(i);
+            }
+        }
+    }
+    for x in list("set") {
+        if let (Some(a), Some(i), Ok(m)) = (x[0].as_str(), x[1].as_str(), serde_json::from_value(x[2].clone())) {
+            // (the index may have been deleted meanwhile)
+            if s.indices.contains_key(i) {
+                s.aliases.entry(a.to_string()).or_default().insert(i.to_string(), m);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -41,6 +41,37 @@ pub(crate) struct Core {
     closed: AtomicBool,
     /// the MCP endpoint `/_mcp` (`mcp.rs`); None: off
     pub(crate) mcp: Option<crate::settings::McpConfig>,
+    /// see [`Config::allowed_origins`]
+    origins: Vec<String>,
+}
+
+/// Whether the page of a browser may send this request. A page of any site can send a POST to a server in the reach
+/// of its reader (without being able to read the answer), and with the name of its own site pointed at the server's
+/// address it is even taken for a page of the server. The Elasticsearch API is safe by its content type; `/_mcp`, `/_kv`
+/// and `/_queue` take any body.
+fn origin_allowed(req: &http::Request, allowed: &[String], users: bool) -> bool {
+    let Some(origin) = req.header("origin") else {
+        // (not a browser, or no POST of another site)
+        return true;
+    };
+    if allowed.iter().any(|a| a.eq_ignore_ascii_case(origin)) {
+        return true;
+    }
+    let (Some((_, site)), Some(host)) = (origin.split_once("://"), req.header("host")) else {
+        return false;
+    };
+    let port = |h: &str| {
+        h.rsplit_once(':')
+            .is_some_and(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let name = match host.rsplit_once(':') {
+        Some((n, _)) if port(host) => n,
+        _ => host,
+    };
+    let own =
+        name.eq_ignore_ascii_case("localhost") || name.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok();
+    // (with users a page of another site has no password to send)
+    site.eq_ignore_ascii_case(host) && (own || users)
 }
 
 impl Core {
@@ -102,6 +133,21 @@ impl Core {
         if matches!(own, Found::Nothing) && !crate::kvglue::is_kv_path(&req.path) && !mcp {
             if let Some(refused) = http::media_error(req) {
                 return refused;
+            }
+        }
+        let raw = mcp || matches!(own, Found::Nothing) && crate::kvglue::is_kv_path(&req.path);
+        if raw && !origin_allowed(req, &self.origins, auth::clients_enabled()) {
+            let why = "pages of this origin may not call the server (--allowed-origins)";
+            return http::Response::json(403, http::error_body(403, "security_exception", why));
+        }
+        if mcp && req.method == "POST" {
+            let json = req.header("content-type").is_some_and(|t| {
+                let t = t.split(';').next().unwrap_or_default().trim();
+                t.eq_ignore_ascii_case("application/json")
+            });
+            if !json {
+                let why = "the messages of [/_mcp] are of the content type [application/json]";
+                return http::Response::json(415, http::error_body(415, "media_type_header_exception", why));
             }
         }
         let need = match &own {
@@ -473,6 +519,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         calls: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
         mcp: cfg.mcp.clone(),
+        origins: cfg.allowed_origins.clone(),
     });
     let mut server = Server {
         core,
@@ -954,5 +1001,35 @@ mod node_lock_tests {
             .expect("the second lock after the first was released");
         t.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn pages_of_other_sites_are_refused() {
+        let req = |host: &str, origin: Option<&str>| http::Request {
+            method: "POST".into(),
+            path: "/_mcp".into(),
+            query: vec![],
+            headers: [("Host", Some(host)), ("Origin", origin)]
+                .into_iter()
+                .filter_map(|(k, v)| Some((k.to_string(), v?.to_string())))
+                .collect(),
+            body: vec![],
+        };
+        let ok = |host, origin, users| origin_allowed(&req(host, origin), &["https://app.example".into()], users);
+        assert!(ok("localhost:9200", None, false));
+        assert!(ok("localhost:9200", Some("http://localhost:9200"), false));
+        assert!(ok("127.0.0.1:9200", Some("http://127.0.0.1:9200"), false));
+        assert!(ok("[::1]:9200", Some("http://[::1]:9200"), false));
+        assert!(ok("localhost:9200", Some("https://app.example"), false));
+        assert!(!ok("localhost:9200", Some("https://evil.example"), true));
+        assert!(!ok("localhost:9200", Some("null"), true));
+        // (a name of another site that points here)
+        assert!(!ok("evil.example:9200", Some("http://evil.example:9200"), false));
+        assert!(ok("db.example:9200", Some("http://db.example:9200"), true));
     }
 }

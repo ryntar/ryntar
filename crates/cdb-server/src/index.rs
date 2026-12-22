@@ -1887,7 +1887,48 @@ impl Shard {
     }
 }
 
+/// How long the version of a deleted document is remembered: `index.gc_deletes` of Elasticsearch.
+const GC_DELETES: std::time::Duration = std::time::Duration::from_secs(60);
+/// Deleted documents remembered at most, once published.
+const MAX_TOMBS: usize = 500_000;
+
 impl ShardWrite {
+    /// Remembers a deleted document.
+    fn bury(&mut self, id: &str, version: u64, seq_no: u64) {
+        self.ids.insert(
+            id.into(),
+            IdEntry {
+                version,
+                seq_no,
+                loc: None,
+            },
+        );
+        self.tombs.push_back((std::time::Instant::now(), seq_no, id.into()));
+    }
+
+    /// Forgets the documents deleted a while ago, once their deletes are published: a map that only grows would hold
+    /// every `_id` ever deleted.
+    fn forget_tombs(&mut self) {
+        if !self.pending_deletes.is_empty() {
+            // (a row whose delete waits would be the document again)
+            return;
+        }
+        while let Some((at, seq, _)) = self.tombs.front() {
+            if *seq > self.published_seq || (at.elapsed() < GC_DELETES && self.tombs.len() <= MAX_TOMBS) {
+                break;
+            }
+            if let Some((_, seq, id)) = self.tombs.pop_front() {
+                if matches!(self.ids.get(&id), Some(IdEntry { loc: None, seq_no, .. }) if *seq_no == seq) {
+                    self.ids.remove(&id);
+                }
+            }
+        }
+        if self.tombs.is_empty() && self.tombs.capacity() > 1024 {
+            self.tombs.shrink_to_fit();
+            self.ids.shrink_to_fit();
+        }
+    }
+
     fn sync_pending(&mut self) {
         if self.pending_bytes >= self.accounted {
             PENDING_TOTAL.fetch_add(self.pending_bytes - self.accounted, Ordering::Relaxed);
@@ -1931,6 +1972,8 @@ pub struct ShardWrite {
     /// vanish from search between the two refreshes otherwise).
     replaced_by: HashMap<(u64, u32), u64>,
     ids: HashMap<Box<str>, IdEntry>,
+    /// the deleted documents in `ids`: when, and the seq_no of the delete
+    tombs: std::collections::VecDeque<(std::time::Instant, u64, Box<str>)>,
     next_seq: u64,
     dirty: bool,
     /// `Loc::Pending(n)` numbers the buffered documents of the shard: `pending[i]` is `base + i`, and the
@@ -2479,6 +2522,7 @@ impl Index {
                 id,
                 write: Mutex::new(ShardWrite {
                     published_seq: 0,
+                    tombs: Default::default(),
                     pending: Vec::new(),
                     pending_bytes: 0,
                     accounted: 0,
@@ -3995,14 +4039,7 @@ impl Index {
                 if let Loc::Seg(s, r) = loc {
                     w.pending_deletes.push((s, r));
                 }
-                w.ids.insert(
-                    id.into(),
-                    IdEntry {
-                        version: version + 1,
-                        seq_no,
-                        loc: None,
-                    },
-                );
+                w.bury(id, version + 1, seq_no);
                 w.dirty = true;
                 Ok(OpOutcome {
                     result: OpResult::Deleted,
@@ -4313,7 +4350,10 @@ impl Index {
             Ok(None)
         } else {
             let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
-            self.build_segment(shard.id, seg_id, live.iter().map(|i| &pending[*i]).collect())
+            // (a panic must not leave the batch among those being written: every refresh would wait for it)
+            let build = || self.build_segment(shard.id, seg_id, live.iter().map(|i| &pending[*i]).collect());
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
+                .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the build of a segment panicked")))
                 .map(|(seg, order)| Some((seg_id, seg, order)))
         };
         let mut w = shard
@@ -4416,6 +4456,7 @@ impl Index {
         for _ in 0..3 {
             let mut w = lock()?;
             if !w.dirty {
+                w.forget_tombs();
                 return Ok(());
             }
             if w.base >= u32::MAX / 2 {
@@ -4586,6 +4627,7 @@ impl Index {
         }
         w.pending_deletes = kept;
         w.flushed.clear();
+        w.forget_tombs();
         w.dirty = !(w.inflight.is_empty() && w.pending.is_empty() && w.pending_deletes.is_empty());
         let snap = Arc::new(ShardSnapshot::new(segs, version + 1));
         *shard
@@ -6605,6 +6647,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn deleted_documents_are_forgotten_once_published() {
+        let old = std::time::Instant::now() - GC_DELETES - std::time::Duration::from_secs(1);
+        let (i, dir) = plain_index("tombs");
+        put_k(&i, "a", "a1");
+        put_k(&i, "b", "b1");
+        i.refresh().expect("refresh");
+        i.delete_doc_cas("a", None, None).expect("delete");
+        let count = || {
+            i.shards[0]
+                .write
+                .lock()
+                .map(|w| (w.ids.len(), w.tombs.len()))
+                .expect("lock")
+        };
+        if let Ok(mut w) = i.shards[0].write.lock() {
+            w.tombs.iter_mut().for_each(|t| t.0 = old);
+            // (not published yet: without it the document would be found in its segment again)
+            w.forget_tombs();
+        }
+        assert_eq!(count(), (1, 1));
+        i.refresh().expect("refresh");
+        assert_eq!(count(), (0, 0));
+        assert!(i.shards[0]
+            .lookup(&i.shards[0].write.lock().expect("lock"), "a")
+            .is_none());
+        // a recent one stays, with its version
+        i.delete_doc_cas("b", None, None).expect("delete");
+        i.refresh().expect("refresh");
+        assert_eq!(count(), (1, 1));
+        drop(i);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A publication while a batch is still being written out keeps back the delete of a row whose new version
     /// is in that batch: the document is found in its old version meanwhile, not missing and not twice.
     #[test]
@@ -7028,6 +7104,7 @@ impl Index {
         w.pending_deletes.clear();
         w.replaced_by.clear();
         w.ids = HashMap::new();
+        w.tombs.clear();
         w.next_seq = 0;
         w.published_seq = 0;
         w.dirty = false;
@@ -7241,14 +7318,7 @@ impl Index {
                 {
                     w.pending_deletes.push((s, r));
                 }
-                w.ids.insert(
-                    id.clone().into_boxed_str(),
-                    IdEntry {
-                        version: *version,
-                        seq_no: *seq_no,
-                        loc: None,
-                    },
-                );
+                w.bury(id, *version, *seq_no);
                 w.next_seq = w.next_seq.max(seq_no + 1);
                 w.dirty = true;
             }

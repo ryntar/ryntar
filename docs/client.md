@@ -210,7 +210,8 @@ helm install ryntar deploy/helm/ryntar -n ryntar-demo --create-namespace \
   --set image.repository=ryntar/ryntar --set image.tag=1.1.0 \
   --set master.replicas=1 --set data.replicas=2 --set data.roles=data \
   --set data.podAntiAffinity=preferred --set coordinator.replicas=1 \
-  --set service.type=NodePort --set networkPolicy.enabled=false --set slowlogMs=0
+  --set service.type=NodePort --set networkPolicy.enabled=false --set slowlogMs=0 \
+  --set gcsEmulator.enabled=true --set auth.disabled=true
 ```
 
 The client API is then at `http://localhost:30920`. `kubectl -n ryntar-demo logs -f deploy/ryntar-coordinator`

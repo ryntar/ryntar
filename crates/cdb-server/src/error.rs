@@ -487,25 +487,47 @@ pub fn position(body: &[u8], key: &str, spot: Spot) -> Option<(usize, usize)> {
 fn beside(body: &[u8], path: &str, last: &str) -> Option<usize> {
     let blanks = |i: usize| i + body[i..].iter().take_while(|b| b.is_ascii_whitespace()).count();
     let (outer, first) = path.split_once('\0').unwrap_or((path, ""));
+    // the value of `last` when that key stands at `at`
+    let here = |at: usize| {
+        let quoted = body.get(at) == Some(&b'"');
+        // (the text of one key: the search does not go on behind it)
+        let end = quoted.then(|| {
+            let mut i = at + 1;
+            while i < body.len() && body[i] != b'"' {
+                i += 1 + usize::from(body[i] == b'\\');
+            }
+            let i = blanks((i + 1).min(body.len()));
+            blanks((i + 1).min(body.len()))
+        })?;
+        // (one byte of the value: `key_at` wants the colon only)
+        let (found, value) = key_at(&body[..end], at, last)?;
+        (found == at).then_some(value)
+    };
     let mut from = 0;
+    // the last `first` that was looked at
+    let mut seen = 0;
     loop {
         from = key_at(body, from, outer)?.1;
         if first.is_empty() {
-            match key_at(body, from, last) {
-                Some((at, value)) if body[from] == b'{' && at == blanks(from + 1) => return Some(value),
+            match here(blanks(from + 1)) {
+                Some(value) if body[from] == b'{' => return Some(value),
                 _ => continue,
             }
         }
-        let Some((_, start)) = key_at(body, from, first) else {
+        if from < seen {
+            // (the next one is that one again)
             continue;
-        };
+        }
+        // (none from here on: none for a later `outer` either)
+        let (at, start) = key_at(body, from, first)?;
+        seen = at + 1;
         let mut values = serde_json::Deserializer::from_slice(&body[start..]).into_iter::<serde::de::IgnoredAny>();
         values.next()?.ok()?;
-        let after = start + values.byte_offset();
-        let next = blanks(after);
-        match key_at(body, after, last) {
-            Some((at, value)) if body[next] == b',' && at == blanks(next + 1) => return Some(value),
-            _ => {}
+        let next = blanks(start + values.byte_offset());
+        if body.get(next) == Some(&b',') {
+            if let Some(value) = here(blanks(next + 1)) {
+                return Some(value);
+            }
         }
     }
 }
@@ -607,4 +629,22 @@ mod tests {
         assert_eq!(j["error"]["line"], 1);
         assert_eq!(j["error"]["caused_by"]["reason"], "[1:1] unknown field [x]");
     }
+}
+
+#[test]
+fn the_place_beside_a_key_is_found_in_one_pass() {
+    let at = |b: &str, k: &str| position(b.as_bytes(), k, Spot::Beside);
+    let b = r#"{"q":{"terms":{"a":[1]},"terms":{"zz":[1], "yy":7}}}"#;
+    assert_eq!(at(b, "terms\0zz\0yy"), Some((1, 1 + b.find('7').expect("7"))));
+    let b = r#"{"terms" : { "yy" : 7}}"#;
+    assert_eq!(at(b, "terms\0yy"), Some((1, 1 + b.find('7').expect("7"))));
+    assert_eq!(at(b, "terms\0zz\0yy"), None);
+    let many = format!(
+        "[{}{}]",
+        r#"{"terms":{"a":[1]}},"#.repeat(200_000),
+        r#"{"terms":{"zz":[1],"yy":7}}"#
+    );
+    let t = std::time::Instant::now();
+    assert!(at(&many, "terms\0zz\0yy").is_some());
+    assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
 }

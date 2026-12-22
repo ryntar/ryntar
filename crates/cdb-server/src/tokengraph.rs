@@ -809,6 +809,19 @@ fn offset_after(src: &str, start: usize, units: usize) -> usize {
     src.len().max(start)
 }
 
+/// [`offset_after`] for every number of units up to `most`.
+fn offsets_after(src: &str, start: usize, most: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(most + 1);
+    for (i, c) in src.get(start..).unwrap_or("").char_indices() {
+        if out.len() > most {
+            return out;
+        }
+        out.extend(std::iter::repeat_n(start + i, c.len_utf16()));
+    }
+    out.resize(out.len().max(most + 1), src.len().max(start));
+    out
+}
+
 /// Whether a token covers as many characters of the text as its term has, so that offsets inside the term are
 /// offsets in the text.
 fn covers(t: &Token, src: &str) -> bool {
@@ -943,13 +956,18 @@ pub fn word_delimiter_graph(o: &WordDelimiter, toks: Vec<Token>, src: &str) -> V
         let sorted = usize::from(o.preserve_original);
         parts[sorted..].sort_by(|a, b| a.from.cmp(&b.from).then(b.to.cmp(&a.to)));
         let mut at = 0usize;
+        let offs = match own_offsets {
+            true => offsets_after(src, t.start as usize, it.text.len()),
+            false => Vec::new(),
+        };
+        // (a part is not made from a copy of the whole word: a word may have a part for every other letter)
+        let mut bare = t;
+        bare.term = String::new();
+        let t = bare;
         for p in parts {
             let mut n = t.clone();
             let (start, end) = if own_offsets {
-                (
-                    offset_after(src, t.start as usize, p.from),
-                    offset_after(src, t.start as usize, p.to),
-                )
+                (offs[p.from], offs[p.to])
             } else {
                 (t.start as usize, t.end as usize)
             };
@@ -994,6 +1012,10 @@ pub fn word_delimiter(o: &WordDelimiter, toks: Vec<Token>, src: &str) -> Vec<Tok
             continue;
         }
         let covered = covers(&t, src);
+        let offs = match covered {
+            true => offsets_after(src, t.start as usize, it.text.len()),
+            false => Vec::new(),
+        };
         let (mut given, mut follows) = (false, !o.preserve_original);
         if o.preserve_original {
             out.push(t.clone(), std::mem::take(&mut held));
@@ -1018,8 +1040,8 @@ pub fn word_delimiter(o: &WordDelimiter, toks: Vec<Token>, src: &str) -> Vec<Tok
             let mut n = Token::word(String::from_utf16_lossy(units), 0, t.start as usize, t.end as usize);
             n.kind = t.kind;
             if covered {
-                n.start = offset_after(src, t.start as usize, from) as u32;
-                n.end = offset_after(src, t.start as usize, to) as u32;
+                n.start = offs[from] as u32;
+                n.end = offs[to] as u32;
             }
             n
         };
@@ -1155,9 +1177,30 @@ pub fn decompound(o: &Decompounder, toks: Vec<Token>) -> Vec<Token> {
             out.push(t);
             continue;
         }
-        let mut rest: Vec<Token> = parts.into_iter().map(|w| Token { term: w, ..t.clone() }).collect();
+        let bare = Token {
+            term: String::new(),
+            attr: t.attr.clone(),
+            ..t
+        };
+        let mut rest: Vec<Token> = parts
+            .into_iter()
+            .map(|w| Token {
+                term: w,
+                ..bare.clone()
+            })
+            .collect();
         out.push(t);
         out.append(&mut rest);
     }
     out
+}
+
+#[test]
+fn offsets_of_all_units_are_those_of_each() {
+    for src in ["ab-cd é𝄞x", "", "𝄞"] {
+        let l = offsets_after(src, 0, 12);
+        for (u, at) in l.iter().enumerate().take(13) {
+            assert_eq!(*at, offset_after(src, 0, u), "{src} {u}");
+        }
+    }
 }

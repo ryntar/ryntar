@@ -3413,6 +3413,8 @@ struct Prep<'a> {
     /// the sort keys of a `top_hits` collected by [`collect_top`], and the position of the segment's first
     /// row in the shard
     top: Option<Box<(crate::search::SegKeys, i64)>>,
+    /// the columns its `script_fields` read, once one is computed
+    binds: Vec<crate::hitfields::SegBinding>,
     /// the columns of a range field. Such a field always has `multi` set — an empty structure when no row
     /// of the segment has several ranges — so its rows leave the single-value path with the one check
     /// that path already makes.
@@ -3443,6 +3445,7 @@ impl Prep<'_> {
             special: Special::No,
             mcomp: Vec::new(),
             top: None,
+            binds: Vec::new(),
             range: None,
             x: None,
             subs: Vec::new(),
@@ -4032,6 +4035,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         comp,
         mcomp,
         top,
+        binds: Vec::new(),
         special,
         skip: is_pipeline(&d.kind) || matches!(d.kind, Kind::Missing { never: true, .. }),
         range,
@@ -4061,6 +4065,7 @@ fn hist_prep<'a>(hidden: FieldDef, st: &SegState) -> EsResult<Prep<'a>> {
         comp: Vec::new(),
         mcomp: Vec::new(),
         top: None,
+        binds: Vec::new(),
         special: Special::HistField,
         skip: false,
         range: None,
@@ -4101,6 +4106,7 @@ fn prep_nested<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Pr
         comp: Vec::new(),
         mcomp: Vec::new(),
         top: None,
+        binds: Vec::new(),
         special: Special::No,
         skip: false,
         range: None,
@@ -4840,6 +4846,19 @@ fn collect_top(
         Some(top) => top.0.of(row, score, top.1 + row as i64)?,
         None => Vec::new(),
     };
+    let cap = *from + *size;
+    let probe: TopRow = (keys, J::Null, score, String::new(), String::new(), J::Null);
+    // (once the list was cut its first rows are in order: a row that does not come before the last of them is in no
+    // answer, and nothing of it is read)
+    if cap > 0
+        && *seen as usize > cap * 4 + 64
+        && list.len() >= cap
+        && top_cmp(sort, &probe, &list[cap - 1]).is_ge()
+        && list[..cap].is_sorted_by(|a, b| top_cmp(sort, a, b).is_le())
+    {
+        return Ok(());
+    }
+    let keys = probe.0;
     let raw = st.seg.source(row)?;
     let nested_level = st.seg.child.is_some();
     let (id, nested, src) = if nested_level {
@@ -4884,8 +4903,13 @@ fn collect_top(
                 out.read_ignored(ctx.mapping, &doc, names, &m.fields);
             }
         }
-        for (name, sc) in &m.script_fields {
-            let bind = crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?;
+        if p.binds.len() < m.script_fields.len() {
+            for (_, sc) in &m.script_fields {
+                p.binds
+                    .push(crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?);
+            }
+        }
+        for ((name, sc), bind) in m.script_fields.iter().zip(&p.binds) {
             let v = sc.prog.eval(&sc.params, &bind.row(row, score))?;
             out.direct(name, J::Array(vec![sc.field_value(&v, ctx.mapping)]));
         }

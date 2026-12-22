@@ -462,13 +462,13 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
             }
         }
         SpanQ::Multi { matcher } => {
-            terms.extend(of_index(matcher)?);
             let mut lists = Vec::new();
             let dict = tf.terms()?;
             for i in dict.matching(matcher) {
                 crate::query::limits::check_clauses(lists.len() + 1)?;
                 lists.push(tf.try_posting(i as usize)?);
             }
+            terms.extend(of_index(matcher)?);
             if lists.is_empty() {
                 Node::Empty
             } else {
@@ -804,13 +804,16 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
     }
     let mut terms = Vec::new();
     let of_index = |m: &TermMatcher| -> EsResult<Vec<String>> {
-        let mut out = Vec::new();
+        let mut out = std::collections::BTreeSet::new();
         for st in ctx.snap.segs.iter().filter(|_| need) {
             let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
             let dict = tf.terms()?;
-            out.extend(dict.matching(m).into_iter().map(|i| dict.get(i as usize).to_string()));
+            for i in dict.matching(m) {
+                out.insert(dict.get(i as usize).to_string());
+                crate::query::limits::check_clauses(out.len())?;
+            }
         }
-        Ok(out)
+        Ok(out.into_iter().collect())
     };
     let node = bind(&q.query, &tf, &of_index, &mut terms)?;
     let mut candidates = node.candidates();
