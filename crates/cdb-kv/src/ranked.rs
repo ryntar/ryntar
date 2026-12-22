@@ -152,6 +152,19 @@ impl Ranked {
         (self.chunks.len(), 0)
     }
 
+    /// For many members by their ranks: the sums of the chunks are made once.
+    pub fn places(&self) -> Places<'_> {
+        let mut sum = 0;
+        let ends = self.lens.iter().map(|n| {
+            sum += *n as usize;
+            sum
+        });
+        Places {
+            ends: ends.collect(),
+            of: self,
+        }
+    }
+
     pub fn at(&self, r: usize) -> Option<&Item> {
         let (c, i) = self.place(r);
         self.chunks.get(c)?.get(i)
@@ -173,6 +186,21 @@ impl Ranked {
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Item> {
         self.chunks.iter().flatten()
+    }
+}
+
+/// The members of a [`Ranked`] by rank ([`Ranked::places`]).
+pub struct Places<'a> {
+    /// The rank after the last member of each chunk.
+    ends: Vec<usize>,
+    of: &'a Ranked,
+}
+
+impl<'a> Places<'a> {
+    pub fn at(&self, r: usize) -> Option<&'a Item> {
+        let c = self.ends.partition_point(|e| *e <= r);
+        let before = if c == 0 { 0 } else { self.ends[c - 1] };
+        self.of.chunks.get(c)?.get(r - before)
     }
 }
 

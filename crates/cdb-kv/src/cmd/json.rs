@@ -303,10 +303,18 @@ pub fn mset(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         todo.push((t[0].clone(), p, v));
     }
-    for (k, p, v) in todo {
-        if let Err(e) = set_at(c, &k, &p, v, false, false) {
-            return e;
+    for (i, (k, p, v)) in todo.into_iter().enumerate() {
+        let r = set_at(c, &k, &p, v, false, false);
+        let e = match r {
+            Err(e) => e,
+            Ok(_) if json::too_many() => json::too_many_error(),
+            Ok(_) => continue,
+        };
+        // (those before it are in: the journal and the replicas get them too)
+        if i > 0 {
+            c.journal(a[..1 + 3 * i].to_vec());
         }
+        return e;
     }
     Reply::Ok
 }

@@ -385,7 +385,15 @@ pub fn zrandmember(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let len = z.len();
-    let pick = |i: usize| z.by_score.at(i).map(|(s, m)| (m.clone(), s.0));
+    let many = n.is_some_and(|n| n.unsigned_abs() > 16);
+    let places = many.then(|| z.by_score.places());
+    let pick = |i: usize| {
+        let x = match &places {
+            Some(p) => p.at(i),
+            None => z.by_score.at(i),
+        };
+        x.map(|(s, m)| (m.clone(), s.0))
+    };
     match n {
         None => Reply::opt(pick(crate::rand_below(len)).map(|x| x.0)),
         Some(n) if n >= 0 => {

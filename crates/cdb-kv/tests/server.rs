@@ -1491,3 +1491,276 @@ fn small_differences_from_redis() {
     assert_eq!(c.cmd(&["SET", "k", "n", "XX", "GET"]), b("0123456789"));
     s.stop();
 }
+
+#[test]
+fn results_are_stored_in_the_database_of_the_client() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SELECT", "1"]);
+    c.cmd(&["RPUSH", "l", "2", "1"]);
+    c.cmd(&["GEOADD", "g", "13.361389", "38.115556", "Palermo"]);
+    let sort = ["SORT", "l", "STORE", "d"];
+    let geo = ["GEORADIUS", "g", "15", "37", "200", "km", "STORE", "e"];
+    let lua = |a: &[&str]| {
+        format!(
+            "return redis.call({})",
+            a.iter().map(|x| format!("'{x}'")).collect::<Vec<_>>().join(",")
+        )
+    };
+    for how in ["direct", "multi", "script"] {
+        for a in [&sort[..], &geo[..]] {
+            match how {
+                "multi" => {
+                    c.cmd(&["MULTI"]);
+                    c.cmd(a);
+                    c.cmd(&["EXEC"]);
+                }
+                "script" => {
+                    c.cmd(&["EVAL", &lua(a), "0"]);
+                }
+                _ => {
+                    c.cmd(a);
+                }
+            }
+        }
+        assert_eq!(c.cmd(&["LRANGE", "d", "0", "-1"]), arr(&["1", "2"]), "{how}");
+        assert_eq!(c.cmd(&["ZCARD", "e"]), V::I(1), "{how}");
+        assert_eq!(c.cmd(&["DEL", "d", "e"]), V::I(2), "{how}");
+        assert_eq!(c.cmd(&["DBSIZE"]), V::I(2), "{how}");
+    }
+    s.stop();
+}
+
+#[test]
+fn a_reader_publishes_nothing_from_a_script() {
+    let s = Server::start(Config {
+        addr: "127.0.0.1:0".into(),
+        auth: Some(Arc::new(|_: &str, p: &str| (p == "secret").then_some(false))),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["AUTH", "reader", "secret"]);
+    let r = c.cmd(&["EVAL", "return redis.call('PUBLISH', 'c', 'm')", "0"]);
+    assert!(matches!(&r, V::E(e) if e.contains("NOPERM")), "{r:?}");
+    s.stop();
+}
+
+/// What a command did before it failed is what the journal has.
+#[test]
+fn a_json_mset_that_fails_midway_is_journaled_as_far_as_it_went() {
+    let d = tmpdir("jmset");
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    // (each value is shallow enough, one inside the other is not)
+    let deep = format!("{}1{}", "[".repeat(100), "]".repeat(100));
+    c.cmd(&["JSON.SET", "a", "$", r#"{"x":1}"#]);
+    let at = format!("$.x{}", "[0]".repeat(90));
+    let r = c.cmd(&["JSON.MSET", "a", "$.x", &deep, "a", &at, &deep, "a", "$.y", "2"]);
+    assert!(matches!(r, V::E(_)), "{r:?}");
+    let now = c.cmd(&["JSON.GET", "a"]);
+    assert_ne!(now, b(r#"{"x":1}"#));
+    s.stop();
+    let s = start(Some(d.clone()));
+    assert_eq!(Cli::new(s.addr).cmd(&["JSON.GET", "a"]), now);
+    s.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_write_larger_than_the_backlog_reaches_the_replica_without_a_new_copy() {
+    let (p, r) = (start(None), start(None));
+    let mut c = Cli::new(p.addr);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
+    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    until("the replica to follow", || p.kv.repl.ready() == 1);
+    // (a key only the replica has goes with a new copy)
+    c.cmd(&["SET", "a", "1"]);
+    assert_eq!(c.cmd(&["WAIT", "1", "5000"]), V::I(1));
+    let from = p.kv.repl.end();
+    let big = "v".repeat(80 << 20);
+    c.cmd(&["SET", "big", &big]);
+    c.cmd(&["SET", "last", "1"]);
+    assert!(
+        p.kv.repl.can_continue(&p.kv.repl.id(), from)
+            || r.kv.repl.applied.load(std::sync::atomic::Ordering::Relaxed) > from
+    );
+    until("the replica to have all", || {
+        r.kv.repl.applied.load(std::sync::atomic::Ordering::Relaxed) == p.kv.repl.end()
+    });
+    assert_eq!(Cli::new(r.addr).cmd(&["STRLEN", "big"]), V::I(80 << 20));
+    // (taken by the replica: the next write leaves only the backlog)
+    c.cmd(&["SET", "after", "1"]);
+    assert_eq!(c.cmd(&["WAIT", "1", "5000"]), V::I(1));
+    c.cmd(&["SET", "after", "2"]);
+    assert!(!p.kv.repl.can_continue(&p.kv.repl.id(), from));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    t.join().unwrap();
+    r.stop();
+    p.stop();
+}
+
+/// Two shards, `bar` (slot 5061) on the first; its slots go to the second.
+#[test]
+fn a_move_of_slots_is_ended_by_its_own_leader_only() {
+    use cdb_kv::cluster::{Node, Shard, View};
+    let (sa, sb) = (start(None), start(None));
+    let node = |id: &str, s: &Server| Node {
+        id: id.into(),
+        host: "127.0.0.1".into(),
+        port: s.addr.port(),
+        offset: 0,
+    };
+    // (`cut`: where the slots of the first shard end; `a_up`: the first node is alive)
+    let view = |me: &str, cut: u16, a_up: bool| View {
+        shards: vec![
+            Shard {
+                slots: vec![(0, cut - 1)],
+                primary: a_up.then(|| node("a", &sa)),
+                replicas: vec![],
+            },
+            Shard {
+                slots: vec![(cut, 16383)],
+                primary: Some(node("b", &sb)),
+                replicas: vec![],
+            },
+        ],
+        me: me.into(),
+        epoch: 1,
+        extra: vec![],
+    };
+    sa.kv.set_cluster(Some(view("a", 8192, true)));
+    sb.kv.set_cluster(Some(view("b", 8192, true)));
+    let mut c = Cli::new(sa.addr);
+    let to = sb.addr.to_string();
+    c.cmd(&["SET", "bar", "1"]);
+    assert_eq!(c.cmd(&["RYNTAR.MIGRATE", &to, "5000", "8191", "t1"]), V::I(1));
+    let moving = |r: V| matches!(r, V::E(e) if e.starts_with("TRYAGAIN"));
+    assert!(moving(c.cmd(&["SET", "bar", "2"])));
+    assert!(moving(c.cmd(&[
+        "EVAL",
+        "return redis.call('SET', KEYS[1], '2')",
+        "1",
+        "bar"
+    ])));
+    // another move of the same slots waits for the end of this one, and a call of another leader does not end it
+    assert!(matches!(c.cmd(&["RYNTAR.MIGRATE", &to, "4000", "5100", "t2"]), V::E(_)));
+    c.cmd(&["RYNTAR.UNBLOCK", "5000", "8191", "t2"]);
+    assert!(moving(c.cmd(&["SET", "bar", "2"])));
+    // a node the cluster took for dead keeps its keys
+    sa.kv.set_cluster(Some(view("a", 8192, false)));
+    assert!(matches!(c.cmd(&["RYNTAR.CLEARSLOTS", "5000", "8191"]), V::E(_)));
+    sa.kv.settle_moves();
+    sa.kv.set_cluster(Some(view("a", 8192, true)));
+    assert_eq!(c.cmd(&["GET", "bar"]), b("1"));
+    c.cmd(&["RYNTAR.UNBLOCK", "5000", "8191", "t1"]);
+    assert_eq!(c.cmd(&["SET", "bar", "3"]), V::S("OK".into()));
+    // the whole way: copied, given away, dropped
+    assert_eq!(c.cmd(&["RYNTAR.MIGRATE", &to, "5000", "8191", "t3"]), V::I(1));
+    sa.kv.set_cluster(Some(view("a", 5000, true)));
+    sb.kv.set_cluster(Some(view("b", 5000, true)));
+    assert!(matches!(c.cmd(&["RYNTAR.DROPSLOTS", "5000", "8191", "t1"]), V::E(_)));
+    assert_eq!(c.cmd(&["RYNTAR.DROPSLOTS", "5000", "8191", "t3"]), V::I(1));
+    assert_eq!(Cli::new(sb.addr).cmd(&["GET", "bar"]), b("3"));
+    // the HTTP side: a script goes to the shard of its keys, its text to every shard
+    let v = |a: &[&str]| a.iter().map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>();
+    let get = "return redis.call('GET', KEYS[1])";
+    let r = sa.kv.call_routed(v(&["EVAL", get, "1", "bar"]));
+    assert!(matches!(&r, cdb_kv::resp::Reply::Bulk(x) if x == b"3"), "{r:?}");
+    let cdb_kv::resp::Reply::Bulk(sha) = sa.kv.call_routed(v(&["SCRIPT", "LOAD", "return 7"])) else {
+        panic!("no digest")
+    };
+    let sha = String::from_utf8(sha).unwrap();
+    assert_eq!(Cli::new(sb.addr).cmd(&["EVALSHA", &sha, "0"]), V::I(7));
+    assert!(
+        matches!(sa.kv.call_here(v(&["XADD", "bar", "*", "a", "1"])), cdb_kv::resp::Reply::Err(e) if e.starts_with("MOVED"))
+    );
+    sa.stop();
+    sb.stop();
+}
+
+#[test]
+fn search_parameters_and_the_memory_of_what_is_built() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&[
+        "FT.CREATE",
+        "ix",
+        "PREFIX",
+        "1",
+        "d:",
+        "SCHEMA",
+        "t",
+        "TEXT",
+        "n",
+        "NUMERIC",
+    ]);
+    for i in 0..200 {
+        c.cmd(&["HSET", &format!("d:{i}"), "t", "hello world", "n", &i.to_string()]);
+    }
+    let before = s.kv.used_memory();
+    let q = [
+        "FT.SEARCH",
+        "ix",
+        "@n:[$a $ab]",
+        "NOCONTENT",
+        "PARAMS",
+        "4",
+        "a",
+        "10",
+        "ab",
+        "12",
+        "DIALECT",
+        "2",
+    ];
+    let V::A(r) = c.cmd(&q) else { panic!("no reply") };
+    assert_eq!(r[0], V::I(3));
+    assert!(s.kv.used_memory() > before + 200 * 300);
+    let long = "x".repeat(200);
+    assert!(matches!(
+        c.cmd(&["FT.SEARCH", "ix", "$a", "PARAMS", "2", &long, "1", "DIALECT", "2"]),
+        V::E(_)
+    ));
+    // evicted keys leave what was built too, so that it does not cost all the others
+    c.cmd(&["CONFIG", "SET", "maxmemory-policy", "allkeys-lru"]);
+    let half = s.kv.used_memory() / 2;
+    c.cmd(&["CONFIG", "SET", "maxmemory", &half.to_string()]);
+    c.cmd(&["SET", "x", "1"]);
+    assert!(s.kv.used_memory() <= half + 1000);
+    let V::I(left) = c.cmd(&["DBSIZE"]) else {
+        panic!("no reply")
+    };
+    assert!((60..140).contains(&left), "{left}");
+    s.stop();
+}
+
+#[test]
+fn many_random_members_of_a_sorted_set() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for i in 0..30 {
+        let kv: Vec<String> = (0..1000)
+            .flat_map(|k| [(i * 1000 + k).to_string(), format!("m{}", i * 1000 + k)])
+            .collect();
+        let mut a = vec!["ZADD", "z"];
+        a.extend(kv.iter().map(String::as_str));
+        c.cmd(&a);
+    }
+    let V::A(r) = c.cmd(&["ZRANDMEMBER", "z", "-50000", "WITHSCORES"]) else {
+        panic!("no reply")
+    };
+    assert_eq!(r.len(), 100_000);
+    for p in r.chunks(2) {
+        let (V::B(m), V::B(s)) = (&p[0], &p[1]) else {
+            panic!("{p:?}")
+        };
+        assert_eq!(&m[1..], &s[..]);
+    }
+    let V::A(all) = c.cmd(&["ZRANDMEMBER", "z", "40000"]) else {
+        panic!("no reply")
+    };
+    let all: std::collections::HashSet<String> = all.iter().map(|x| format!("{x:?}")).collect();
+    assert_eq!(all.len(), 30_000);
+    s.stop();
+}

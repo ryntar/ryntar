@@ -1980,7 +1980,7 @@ fn block_timeout(name: &str, a: &[Bytes]) -> Option<u64> {
 
 /// Whether `name` is a command handled outside the command table (queued in `MULTI` as it is).
 /// The places of the keys a script names (`EVAL script numkeys key ...`); None: not such a command.
-fn script_keys(name: &str, argv: &[Bytes]) -> Option<Vec<usize>> {
+pub(crate) fn script_keys(name: &str, argv: &[Bytes]) -> Option<Vec<usize>> {
     if !matches!(
         name,
         "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro"
@@ -2116,7 +2116,7 @@ fn info(kv: &Kv, want: &[String]) -> String {
     let replicas = kv.repl.replicas();
     let primary = kv.repl.primary.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let up = kv.start.elapsed().as_secs();
-    let used = kv.db.used.load(Ordering::Relaxed);
+    let used = kv.used_memory();
     let st = &kv.stats;
     let ld = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
     let clients = kv.clients.lock().map(|c| c.len()).unwrap_or(0);
@@ -2738,11 +2738,7 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                 _ => Reply::err(format!("ERR unknown subcommand '{sub}'. Try MEMORY HELP.")),
             }
         }
-        // (the HTTP API and stream sinks: scripts run as for a client)
-        "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" if !_client => {
-            let r = kv.script(a, &Opts::default());
-            kv.durable(r.seq, r.reply)
-        }
+        // (the HTTP API; its scripts: `Kv::call`)
         "script" if !_client => kv.script_cmd(a),
         "function" if !_client => {
             let (r, seq) = kv.function_cmd(a);
@@ -2766,7 +2762,7 @@ fn is_script(name: &str) -> bool {
     )
 }
 
-fn is_script_cmd(a: &[Bytes]) -> bool {
+pub(crate) fn is_script_cmd(a: &[Bytes]) -> bool {
     is_script(&String::from_utf8_lossy(&a[0]).to_ascii_lowercase())
 }
 

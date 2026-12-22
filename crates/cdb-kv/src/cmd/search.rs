@@ -81,6 +81,8 @@ struct Cache {
     dirty: HashSet<Bytes>,
     /// Keys with an expiry, by when: they leave at their time without a write.
     volatile: BTreeSet<(i64, Bytes)>,
+    /// About how many bytes all this takes.
+    mem: usize,
 }
 
 struct Cached {
@@ -88,6 +90,23 @@ struct Cached {
     exp: i64,
     /// None: the key does not make a document (a field is not a number, say).
     doc: Option<Arc<Doc>>,
+}
+
+/// About how many bytes a key takes in a [`Cache`]: its document, and its places in the lists of terms and values.
+fn entry_mem(key: &[u8], d: Option<&Doc>) -> usize {
+    let mut n = 200 + 2 * key.len();
+    if let Some(d) = d {
+        n += 300 + d.terms.keys().map(|t| t.len() + 100).sum::<usize>();
+        n += d.tags.iter().flatten().map(|t| t.len() + 60).sum::<usize>();
+        n += d.nums.iter().map(|v| 24 + 40 * v.len()).sum::<usize>();
+        n += d
+            .text
+            .iter()
+            .map(|t| 24 + t.as_ref().map_or(0, String::len))
+            .sum::<usize>();
+        n += d.content.iter().map(|(k, v)| 48 + k.len() + v.len()).sum::<usize>();
+    }
+    n
 }
 
 impl Cache {
@@ -103,6 +122,7 @@ impl Cache {
             if o.exp != 0 {
                 self.volatile.remove(&(o.exp, key.to_vec()));
             }
+            self.mem -= entry_mem(key, o.doc.as_deref());
             if let Some(d) = o.doc {
                 self.sub(ix, &d);
                 self.by_id.remove(&d.id);
@@ -117,6 +137,7 @@ impl Cache {
         if e.exp != 0 {
             self.volatile.insert((e.exp, key.to_vec()));
         }
+        self.mem += entry_mem(key, doc.as_deref());
         self.keys.insert(
             key.to_vec(),
             Cached {
@@ -212,6 +233,21 @@ impl Ft {
             .retain(|_, c| c.dirty.len() < 100_000 || c.dirty.len() < c.keys.len());
     }
 
+    /// What is built takes this many bytes.
+    fn mem(&self) -> usize {
+        self.cache.values().map(|c| c.mem).sum()
+    }
+
+    /// A key was evicted: what was built for it goes at once, else memory would stay over its limit.
+    pub fn gone(&mut self, kv: &crate::Kv, key: &[u8]) {
+        for (name, c) in self.cache.iter_mut() {
+            if let Some(ix) = self.idx.get(name) {
+                c.set(ix, key, None, true, || 0);
+            }
+        }
+        kv.ft_mem.store(self.mem(), std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Forgets what was built for an index (made, changed or dropped).
     pub fn forget(&mut self, name: &str) {
         self.cache.remove(name);
@@ -226,6 +262,7 @@ pub(crate) fn tidy(kv: &crate::Kv) {
         if ft.idx.is_empty() {
             ft.ids = HashMap::new();
         }
+        kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
         if ft.ids.len() <= ft.tidy_at.max(1000) {
             return;
         }
@@ -714,7 +751,9 @@ fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>
             cache
         }
     };
-    f(&cache.by_id, &cache.st)
+    let r = f(&cache.by_id, &cache.st);
+    kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+    r
 }
 
 /// The documents of the index now, in the order of their ids.
@@ -1924,17 +1963,37 @@ fn resolve(n: &Node, st: &Stats) -> Node {
 /// short command grow without end.
 fn substitute(q: &str, params: &[(String, String)]) -> Result<String, Reply> {
     const MAX: usize = 16 << 20;
-    let mut ps: Vec<&(String, String)> = params.iter().collect();
-    ps.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+    const NAME: usize = 128;
+    let mut by: HashMap<&str, &str> = HashMap::with_capacity(params.len());
+    for (k, v) in params {
+        if k.len() > NAME {
+            return Err(Reply::err("The name of a parameter is too long"));
+        }
+        by.entry(k).or_insert(v);
+    }
+    // (the longest name counts: `$ab` is not `$a` and a `b`)
+    let mut lens: Vec<usize> = by.keys().map(|k| k.len()).collect();
+    lens.sort_unstable_by(|a, b| b.cmp(a));
+    lens.dedup();
     let mut out = String::with_capacity(q.len());
     let mut rest = q;
     while let Some(at) = rest.find('$') {
         out.push_str(&rest[..at]);
         rest = &rest[at + 1..];
-        match ps.iter().find(|(k, _)| rest.starts_with(k.as_str())) {
-            Some((k, v)) => {
+        let until = rest
+            .as_bytes()
+            .iter()
+            .take(NAME)
+            .position(|c| *c == b'$')
+            .unwrap_or(NAME);
+        let found = lens
+            .iter()
+            .filter(|n| **n <= until)
+            .find_map(|&n| Some((n, *by.get(rest.get(..n)?)?)));
+        match found {
+            Some((n, v)) => {
                 out.push_str(v);
-                rest = &rest[k.len()..];
+                rest = &rest[n..];
             }
             None => out.push('$'),
         }

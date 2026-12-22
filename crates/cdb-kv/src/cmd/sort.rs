@@ -163,9 +163,8 @@ fn run(c: &mut Ctx, a: &[Bytes], read_only: bool) -> Reply {
         }
         out
     };
-    // (the destination is a name of the client's database)
-    let store = store.map(|d| crate::dbs::key(c.db, d));
-    match store.as_ref() {
+    // (the destination is a key of the command: `dbs::map` gave it its stored name already)
+    match store {
         None => Reply::Array(out.into_iter().map(Reply::opt).collect()),
         Some(dst) => {
             let n = out.len();

@@ -768,8 +768,37 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
         call(&server, Some("writer"), "PUT", "/_kv/_index/x", r#"{"prefix":"x:"}"#).0,
         403
     );
+    // a name no index can have is refused when it is declared, and one bad hash keeps no other from the index
+    let (st, r) = call(
+        &server,
+        Some("root"),
+        "PUT",
+        "/_kv/_index/Bad*Name",
+        r#"{"prefix":"bad:"}"#,
+    );
+    assert_eq!(
+        (st, &r["error"]["type"]),
+        (400, &json!("invalid_index_name_exception")),
+        "{r}"
+    );
+    // (what a crash leaves: a document whose hash was deleted, and no mark that all was indexed)
+    call(
+        &server,
+        Some("root"),
+        "PUT",
+        "/users/_doc/user:9?refresh=true",
+        r#"{"name":"Gone"}"#,
+    );
+    call(
+        &server,
+        Some("root"),
+        "PUT",
+        "/users/_doc/other?refresh=true",
+        r#"{"name":"Own"}"#,
+    );
     drop(c);
     server.shutdown().unwrap();
+    std::fs::remove_file(dir.0.join("kv").join("indexed")).unwrap();
     // the data and the declarations outlive a restart
     let mut cfg = Config {
         credentials: vec![credential("root", Role::Admin)],
@@ -788,6 +817,19 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
     assert_eq!(ix, json!([{"name": "users", "prefix": "user:"}]));
     let (_, sinks) = call(&server, Some("root"), "GET", "/_kv/_sink", "");
     assert_eq!(sinks[0]["name"], json!("ev"));
+    // (the document without its hash goes, one that is no hash of the prefix stays)
+    let t0 = Instant::now();
+    while call(&server, Some("root"), "GET", "/users/_doc/user:9", "").0 != 404 {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the document is still there");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for id in ["user:1", "user:2", "other"] {
+        assert_eq!(
+            call(&server, Some("root"), "GET", &format!("/users/_doc/{id}"), "").0,
+            200,
+            "{id}"
+        );
+    }
     drop(c);
     server.shutdown().unwrap();
 }

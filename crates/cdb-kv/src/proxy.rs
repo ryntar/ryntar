@@ -129,21 +129,36 @@ impl Up {
     }
 }
 
-/// A peer that vanished without a word is noticed by the system.
+/// A peer that vanished without a word is noticed by the system, within half a minute: when it answers no probe, and
+/// (on Linux) when it takes nothing of what was sent.
 fn keep_alive(s: &TcpStream) {
     use std::os::fd::AsRawFd;
-    let on: libc::c_int = 1;
-    // SAFETY: an open descriptor, and a pointer to an int with its size.
-    unsafe {
-        libc::setsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_KEEPALIVE,
-            (&raw const on).cast(),
-            std::mem::size_of_val(&on) as libc::socklen_t,
-        );
+    let set = |level: libc::c_int, name: libc::c_int, v: libc::c_int| {
+        // SAFETY: an open descriptor, and a pointer to an int with its size.
+        unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                level,
+                name,
+                (&raw const v).cast(),
+                std::mem::size_of_val(&v) as libc::socklen_t,
+            );
+        }
+    };
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    #[cfg(target_os = "linux")]
+    {
+        set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 10);
+        set(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 20_000);
     }
+    #[cfg(target_os = "macos")]
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, 10);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
 }
+
+/// How long a node may be missing from the cluster before what waits for its replies gives up.
+const AWAY: Duration = Duration::from_secs(5);
 
 /// The connections of one client to the primaries.
 #[derive(Default)]
@@ -197,7 +212,7 @@ impl Upstreams {
 
     /// Sends `cmds` to `addr` and returns their replies, as they came.
     pub fn call(&mut self, kv: &crate::Kv, addr: &str, v3: bool, cmds: &[Vec<Bytes>]) -> io::Result<Vec<Vec<u8>>> {
-        self.call_for(kv, addr, v3, cmds, &|| false)
+        self.call_for(kv, addr, v3, cmds, &crate::time_is_up)
     }
 
     /// [`Upstreams::call`] for a client: when it is `gone`, the connection is closed, so that a command that waits
@@ -210,6 +225,20 @@ impl Upstreams {
         cmds: &[Vec<Bytes>],
         gone: &dyn Fn() -> bool,
     ) -> io::Result<Vec<Vec<u8>>> {
+        // (the cluster took the node for dead: its replies do not come)
+        let since = std::cell::Cell::new(None::<std::time::Instant>);
+        let away = || {
+            let known = kv.cluster().is_none_or(|v| {
+                let of_shards = v.shards.iter().flat_map(|s| s.nodes()).map(|(n, _)| n);
+                of_shards.chain(&v.extra).any(|n| n.addr() == addr)
+            });
+            match since.get() {
+                _ if known => since.set(None),
+                None => since.set(Some(std::time::Instant::now())),
+                Some(t) => return t.elapsed() > AWAY,
+            }
+            false
+        };
         let r = (|| {
             let up = self.conn(kv, addr, v3)?;
             let mut b = Vec::new();
@@ -218,7 +247,7 @@ impl Upstreams {
             }
             up.s.write_all(&b)?;
             up.read_values(cmds.len(), &|| {
-                gone() || kv.stop.load(std::sync::atomic::Ordering::Relaxed)
+                gone() || kv.stop.load(std::sync::atomic::Ordering::Relaxed) || away()
             })
         })();
         if r.is_err() {

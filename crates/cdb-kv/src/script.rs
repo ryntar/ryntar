@@ -83,6 +83,9 @@ struct Run<'a, 'k> {
     o: &'a Opts,
     flags: u32,
     resp3: bool,
+    /// The shards and the slots that move as they were when the script had its locks: what may be written does not
+    /// change in the middle of it (a move that begins meanwhile waits for the locks).
+    slots: Option<(std::sync::Arc<crate::cluster::View>, Vec<crate::migrate::Move>)>,
 }
 
 pub(crate) fn sha1_hex(data: &[u8]) -> String {
@@ -1510,6 +1513,7 @@ impl Kv {
     /// Runs a script under the locks of `held` (a transaction), or takes every lock; its reply, and the locks with
     /// what is to be journaled. Without `held` there are none when it did not run.
     pub(crate) fn script_in<'k>(&'k self, held: Option<Ctx<'k>>, argv: &[Bytes], o: &Opts) -> (Reply, Option<Ctx<'k>>) {
+        let alone = held.is_none();
         let mut held = held;
         macro_rules! out {
             ($r:expr) => {
@@ -1626,12 +1630,18 @@ impl Kv {
             unreachable!("the locks were taken above")
         };
         c.db = o.db;
+        // (a transaction was checked when it took the locks)
+        if alone && flags & NO_WRITES == 0 && self.slots_moved(o) {
+            return (crate::moved_since(), Some(c));
+        }
+        let slots = self.cluster().map(|v| (v, self.moves()));
         let run = RefCell::new(Run {
             c,
             kv: self,
             o,
             flags,
             resp3: false,
+            slots,
         });
         self.script_kill.store(false, Ordering::Relaxed);
         self.script_wrote.store(false, Ordering::Relaxed);
@@ -2202,6 +2212,9 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
             "publish" if argv.len() == 3 && r.flags & NO_WRITES != 0 => {
                 Reply::err("ERR Write commands are not allowed from read-only scripts.")
             }
+            "publish" if argv.len() == 3 && r.o.read_only => {
+                Reply::err("NOPERM User has no permissions to run the 'publish' command")
+            }
             "publish" if argv.len() == 3 => Reply::Int(r.kv.publish(&argv[1], &argv[2])),
             "ping" if argv.len() <= 2 => match argv.get(1) {
                 Some(m) => Reply::Bulk(m.clone()),
@@ -2259,7 +2272,7 @@ fn check(r: &Run, spec: &Spec, argv: &[Bytes]) -> Option<Reply> {
     if !arity_ok(spec, argv.len()) {
         return Some(Reply::err("ERR Wrong number of args calling Redis command from script"));
     }
-    if let Some(v) = r.kv.cluster() {
+    if let Some((v, moving)) = &r.slots {
         for i in spec.keys(argv) {
             let slot = crate::cluster::slot(&argv[i]);
             if !matches!(v.route(&[slot], spec.write(), true), crate::cluster::Route::Here) {
@@ -2267,7 +2280,7 @@ fn check(r: &Run, spec: &Spec, argv: &[Bytes]) -> Option<Reply> {
                     "ERR Script attempted to access a non local key in a cluster node",
                 ));
             }
-            if spec.write() && r.kv.slot_moving(slot) {
+            if spec.write() && moving.iter().any(|m| m.has(slot)) {
                 return Some(Reply::err("TRYAGAIN the slot is moving to another shard, try again"));
             }
         }

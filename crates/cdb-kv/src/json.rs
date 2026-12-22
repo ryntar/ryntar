@@ -663,6 +663,10 @@ pub fn too_many() -> bool {
     TOO_MANY.replace(false)
 }
 
+pub fn too_many_error() -> crate::resp::Reply {
+    crate::resp::Reply::err("ERR the path selects too many values")
+}
+
 /// The work goes on: false once there was too much of it.
 fn work(n: usize) -> bool {
     let l = LEFT.get().saturating_sub(n);

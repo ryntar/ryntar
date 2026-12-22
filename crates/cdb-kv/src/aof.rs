@@ -66,6 +66,8 @@ struct Written {
     torn: bool,
     /// Something was written that is not synced yet.
     unsynced: bool,
+    /// The last journal whose sync failed.
+    sync_failed_in: u64,
 }
 
 pub struct Aof {
@@ -84,6 +86,9 @@ pub struct Aof {
     pub snapshot_size: AtomicU64,
     pub last_save: AtomicU64,
     pub failed: AtomicBool,
+    /// A sync failed: what was written before it may be gone whatever a later sync says. No write is acknowledged
+    /// until a snapshot has every key ([`Aof::whole_again`]).
+    lost: AtomicBool,
 }
 
 fn journal_path(dir: &Path, gen: u64) -> PathBuf {
@@ -267,6 +272,7 @@ impl Aof {
                 len: size,
                 torn: false,
                 unsynced: false,
+                sync_failed_in: 0,
             }),
             synced: Mutex::new(0),
             done: Condvar::new(),
@@ -274,6 +280,7 @@ impl Aof {
             snapshot_size: AtomicU64::new(snapshot_size),
             last_save: AtomicU64::new(now_secs()),
             failed: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
         });
         let replay = Replay {
             aof: aof.clone(),
@@ -384,10 +391,10 @@ impl Aof {
     /// for the next try.
     pub fn flush(&self, sync: bool) -> io::Result<()> {
         let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
-        let (buf, seq, mut file) = {
+        let (buf, seq, gen, mut file) = {
             let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
             let f = st.file.try_clone()?;
-            (std::mem::take(&mut st.buf), st.seq, f)
+            (std::mem::take(&mut st.buf), st.seq, st.gen, f)
         };
         if let Err(e) = Aof::put(&mut file, &mut w, &buf) {
             let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
@@ -396,8 +403,15 @@ impl Aof {
             return Err(e);
         }
         if sync && w.unsynced {
-            file.sync_data()?;
+            if let Err(e) = file.sync_data() {
+                w.sync_failed_in = gen;
+                self.lost.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
             w.unsynced = false;
+        }
+        if self.lost() {
+            return Ok(());
         }
         self.failed.store(false, Ordering::Relaxed);
         let mut s = self.synced.lock().unwrap_or_else(|p| p.into_inner());
@@ -406,6 +420,23 @@ impl Aof {
         }
         self.done.notify_all();
         Ok(())
+    }
+
+    /// Whether a sync failed since the last snapshot.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// The snapshot that journal `gen` goes on from is on disk: nothing of what a failed sync lost is needed any more.
+    pub fn whole_again(&self, gen: u64) {
+        let w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        // (`unsynced` of the file of `gen` stays: its next sync says how it is)
+        if !self.lost() || self.st.lock().unwrap_or_else(|p| p.into_inner()).gen != gen {
+            return;
+        }
+        if w.sync_failed_in < gen {
+            self.lost.store(false, Ordering::Relaxed);
+        }
     }
 
     /// Starts a new journal file: what follows goes there. Called while every shard is locked; the old file is only
@@ -615,11 +646,16 @@ impl Rotated<'_> {
     /// the old file lost of its end cannot be written again.
     pub fn settle(mut self) -> io::Result<u64> {
         if let Err(e) = self.old.sync_data().and_then(|()| sync_dir(&self.aof.dir)) {
+            self.w.sync_failed_in = self.gen - 1;
+            self.aof.lost.store(true, Ordering::Relaxed);
             self.aof.failed.store(true, Ordering::Relaxed);
             self.aof.done.notify_all();
             return Err(e);
         }
         self.w.unsynced = false;
+        if self.aof.lost() {
+            return Ok(self.gen);
+        }
         let mut s = self.aof.synced.lock().unwrap_or_else(|p| p.into_inner());
         if self.seq > *s {
             *s = self.seq;
@@ -695,6 +731,29 @@ mod tests {
         a.flush(true).unwrap();
         assert!(a.wait(seq) && a.refusal().is_none());
         assert_eq!(all(&d), ["SET a 1", "SET b 1", "SET c 1"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A later sync that succeeds says nothing of what an earlier one lost.
+    #[test]
+    fn after_a_failed_sync_nothing_is_acknowledged_until_a_snapshot() {
+        let d = temp("sync");
+        let (a, _) = Aof::open(&d, Fsync::Always).unwrap();
+        a.append(&[rec("SET a 1")]);
+        a.flush(true).unwrap();
+        // (as `flush` and `Rotated::settle` leave it)
+        a.lost.store(true, Ordering::Relaxed);
+        a.failed.store(true, Ordering::Relaxed);
+        a.wlock.lock().unwrap().sync_failed_in = 1;
+        let seq = a.append(&[rec("SET b 1")]);
+        a.flush(true).unwrap();
+        assert!(!a.wait(seq) && a.refusal().is_some());
+        let gen = a.rotate().unwrap().settle().unwrap();
+        assert!(!a.wait(seq) && a.refusal().is_some());
+        a.write_snapshot(gen, Vec::new(), Vec::new()).unwrap();
+        a.whole_again(gen);
+        a.flush(true).unwrap();
+        assert!(a.wait(seq) && a.refusal().is_none());
         let _ = fs::remove_dir_all(&d);
     }
 

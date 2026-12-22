@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 /// Bytes of records the primary keeps for replicas that fall behind or reconnect.
 pub const BACKLOG: usize = 64 << 20;
 
+/// How long a write that is larger than the backlog waits there for the replicas.
+const LARGE_WAIT: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct St {
     /// The offset of the first byte of `buf`.
@@ -20,6 +23,9 @@ struct St {
     replicas: BTreeMap<u64, (String, u64)>,
     /// Those of them that take their keys still: they acknowledge nothing yet.
     loading: std::collections::BTreeSet<u64>,
+    /// A write larger than a part of the backlog that replicas have not taken yet: where it begins and ends, and
+    /// since when it waits. Without it a replica would start over, for ever if such writes go on.
+    large: Option<(u64, u64, Instant)>,
 }
 
 impl St {
@@ -125,11 +131,23 @@ impl Repl {
             resp::encode_cmd(&mut b, r);
         }
         let mut st = lock(&self.st);
+        let (from, n) = (st.end(), b.len());
         st.buf.extend(b);
+        if n > BACKLOG / 4 && st.large.is_none() && !st.replicas.is_empty() {
+            st.large = Some((from, st.end(), Instant::now()));
+        }
         // (what a write of this thread waits for on replicas: its own records, not those of later writers)
         let end = st.end();
         FED.with(|f| f.set(f.get().max(end)));
-        let over = st.buf.len().saturating_sub(BACKLOG);
+        let mut over = st.buf.len().saturating_sub(BACKLOG);
+        if let Some((from, to, at)) = st.large {
+            let waits = st.replicas.values().any(|r| r.1 < to);
+            if waits && at.elapsed() < LARGE_WAIT && st.buf.len() < 4 * BACKLOG + 2 * n.max((to - from) as usize) {
+                over = over.min(from.saturating_sub(st.start) as usize);
+            } else {
+                st.large = None;
+            }
+        }
         if over > 0 {
             st.buf.drain(..over);
             st.start += over as u64;

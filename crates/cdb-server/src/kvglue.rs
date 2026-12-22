@@ -192,34 +192,45 @@ impl cdb_kv::Hooks for Indexer {
     }
 }
 
-fn bulk(core: &Core, body: Vec<u8>) -> Result<J, String> {
+/// The status and the body of a request to this server.
+fn ask(core: &Core, method: &str, path: &str, query: &[(&str, &str)], body: Vec<u8>) -> (u16, J) {
+    let kind = if path == "/_bulk" {
+        "application/x-ndjson"
+    } else {
+        "application/json"
+    };
     let req = Request {
-        method: "POST".into(),
-        path: "/_bulk".into(),
-        query: vec![],
-        headers: vec![("content-type".into(), "application/x-ndjson".into())],
+        method: method.into(),
+        path: path.into(),
+        query: query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        headers: vec![("content-type".into(), kind.into())],
         body,
     };
     let r = core.execute(&req);
-    let v: J = serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
-    if r.status >= 300 {
-        return Err(v.to_string());
+    match serde_json::from_slice(&r.body) {
+        Ok(v) => (r.status, v),
+        Err(e) => (r.status.max(500), json!(e.to_string())),
     }
-    Ok(v)
+}
+
+/// The answer, or the status and the text of the error.
+fn bulk(core: &Core, body: Vec<u8>) -> Result<J, (u16, String)> {
+    match ask(core, "POST", "/_bulk", &[], body) {
+        (0..=299, v) => Ok(v),
+        (st, v) => Err((st, v.to_string())),
+    }
 }
 
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-/// The bulk lines of hash changes: each is indexed with the version of the key, so an older change that arrives
-/// late cannot overwrite a newer one.
+/// The bulk lines of hash changes: each key as it is now, whatever the change was.
 fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> Vec<u8> {
     let mut out = Vec::new();
     for c in changes {
         let now = kv.hash_doc(&c.key);
-        let ver = now.as_ref().map_or(c.ver, |x| x.1);
-        let meta = json!({"_index": c.index, "_id": text(&c.key), "version": ver, "version_type": "external"});
+        let meta = json!({"_index": c.index, "_id": text(&c.key)});
         let action = if now.is_some() { "index" } else { "delete" };
         out.extend(serde_json::to_vec(&json!({ action: meta })).unwrap_or_default());
         out.push(b'\n');
@@ -232,28 +243,117 @@ fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> Vec<u8> {
     out
 }
 
+/// Held from reading hashes until they are indexed: `_bulk` knows no order of its own, and one that read a hash
+/// earlier must not write it later.
+static INDEXING: Mutex<()> = Mutex::new(());
+
 /// Indexes hash changes: those to try again (the index is busy or away), and the errors of those it will never take.
 fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<HashChange>, Vec<String>) {
-    let r = match bulk(core, hash_lines(kv, &changes)) {
-        Ok(r) => r,
-        Err(e) => {
-            cdb_common::log!(Module::Ingest, Level::Warn, "kv: indexing hashes failed, it is tried again"; error = e.as_str());
-            return (changes, Vec::new());
-        }
-    };
+    let _one = INDEXING.lock().unwrap_or_else(|p| p.into_inner());
     let (mut again, mut refused) = (Vec::new(), Vec::new());
-    if r["errors"].as_bool() == Some(true) {
-        for (c, item) in changes.into_iter().zip(r["items"].as_array().into_iter().flatten()) {
+    // (a node that is no primary any more leaves its changes to the one that is; an index may be gone meanwhile)
+    if kv.repl.replica.load(Ordering::Relaxed) {
+        return (again, refused);
+    }
+    let declared: std::collections::HashSet<String> = kv.indices().into_iter().map(|(n, _)| n).collect();
+    let changes: Vec<HashChange> = changes.into_iter().filter(|c| declared.contains(&c.index)).collect();
+    let mut parts = vec![changes];
+    while let Some(mut part) = parts.pop() {
+        if part.is_empty() {
+            continue;
+        }
+        let r = match bulk(core, hash_lines(kv, &part)) {
+            Ok(r) => r,
+            // (one bad action, or too many bytes, and the whole request is refused: the others go without it)
+            Err((400..=428 | 430..=499, e)) => {
+                if part.len() > 1 {
+                    let rest = part.split_off(part.len() / 2);
+                    parts.push(rest);
+                    parts.push(part);
+                } else {
+                    refused.push(format!("{}/{}: {e}", part[0].index, text(&part[0].key)));
+                }
+                continue;
+            }
+            Err((_, e)) => {
+                cdb_common::log!(Module::Ingest, Level::Warn, "kv: indexing hashes failed, it is tried again"; error = e.as_str());
+                again.append(&mut part);
+                continue;
+            }
+        };
+        if r["errors"].as_bool() != Some(true) {
+            continue;
+        }
+        for (c, item) in part.into_iter().zip(r["items"].as_array().into_iter().flatten()) {
             let item = item.as_object().and_then(|o| o.values().next()).unwrap_or(&J::Null);
             match item["status"].as_u64().unwrap_or(500) {
-                // (404: nothing to delete. 409: a newer change is in already, that is the point of the versions)
-                0..=299 | 404 | 409 if item["error"].is_null() || item["status"] == 409 => {}
+                // (404: nothing to delete)
+                0..=299 | 404 if item["error"].is_null() => {}
                 429 | 500.. => again.push(c),
                 _ => refused.push(format!("{}/{}: {}", c.index, text(&c.key), item["error"])),
             }
         }
     }
     (again, refused)
+}
+
+/// Documents of the declared indices whose hashes are gone: deletes that a crash, or the loss of the primary, kept
+/// from the index. Given to `each` in parts; false: an index could not be read whole.
+fn stale_docs(core: &Core, kv: &cdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut dyn FnMut(Vec<HashChange>)) -> bool {
+    let mut whole = true;
+    for (index, prefix) in kv.indices() {
+        let first = json!({"size": 1000, "_source": false, "sort": ["_doc"]});
+        let (mut st, mut v) = ask(
+            core,
+            "POST",
+            &format!("/{index}/_search"),
+            &[("scroll", "5m")],
+            serde_json::to_vec(&first).unwrap_or_default(),
+        );
+        loop {
+            if st >= 300 {
+                // (no such index: nothing was indexed yet)
+                whole &= st == 404;
+                break;
+            }
+            let hits = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
+            if hits.is_empty() || over() {
+                break;
+            }
+            let gone = hits.iter().filter_map(|h| h["_id"].as_str()).filter(|id| {
+                let k = id.as_bytes();
+                // (a key that is not UTF-8 has another text as its id: it is not known here)
+                k.starts_with(&prefix)
+                    && !id.contains(char::REPLACEMENT_CHARACTER)
+                    && kv.holds(k)
+                    && kv.hash_doc(k).is_none()
+            });
+            let gone: Vec<HashChange> = gone
+                .map(|id| HashChange {
+                    index: index.clone(),
+                    key: id.as_bytes().to_vec(),
+                    ver: 0,
+                    gone: true,
+                })
+                .collect();
+            if !gone.is_empty() {
+                each(gone);
+            }
+            let next = json!({"scroll": "5m", "scroll_id": v["_scroll_id"]});
+            (st, v) = ask(
+                core,
+                "POST",
+                "/_search/scroll",
+                &[],
+                serde_json::to_vec(&next).unwrap_or_default(),
+            );
+        }
+        if let Some(id) = v["_scroll_id"].as_str() {
+            let b = serde_json::to_vec(&json!({ "scroll_id": id })).unwrap_or_default();
+            ask(core, "DELETE", "/_search/scroll", &[], b);
+        }
+    }
+    whole
 }
 
 /// The mark of a data directory whose hashes were all indexed when it was closed.
@@ -266,6 +366,12 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
     let clean = mark.as_ref().is_none_or(|m| std::fs::remove_file(m).is_ok());
     if !clean && !kv.repl.replica.load(Ordering::Relaxed) {
         p.add(kv.hashes_since(0), true);
+    }
+    // (when to look for documents without a hash; after a change of the primary once more a little later: what the
+    // former one had sent may still arrive)
+    let mut look: Vec<std::time::Instant> = Vec::new();
+    if !clean {
+        look.push(std::time::Instant::now());
     }
     let mut replica = kv.repl.replica.load(Ordering::Relaxed);
     let mut until: Option<std::time::Instant> = None;
@@ -283,11 +389,23 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
         if was && !replica {
             let since = (crate::util::now_ms() as u64).saturating_sub(600_000) * 1000;
             p.add(kv.hashes_since(since), true);
+            let now = std::time::Instant::now();
+            look = vec![now, now + Duration::from_secs(30)];
+        }
+        if !replica && look.first().is_some_and(|t| *t <= std::time::Instant::now()) {
+            let Some(core) = core.upgrade() else { return };
+            look.remove(0);
+            let over = || stop.load(Ordering::Relaxed) || kv.repl.replica.load(Ordering::Relaxed);
+            let since = (crate::util::now_ms() as u64).saturating_sub(600_000) * 1000;
+            p.add(kv.hashes_since(since), true);
+            if !stale_docs(&core, &kv, &over, &mut |gone| p.add(gone, true)) && !over() {
+                look.push(std::time::Instant::now() + Duration::from_secs(10));
+            }
         }
         let batch = p.take(1000);
         if batch.is_empty() {
             if stop.load(Ordering::Relaxed) {
-                if let Some(m) = mark.filter(|_| !replica) {
+                if let Some(m) = mark.filter(|_| !replica && look.is_empty()) {
                     let _ = std::fs::write(m, b"");
                 }
                 return;
@@ -357,7 +475,7 @@ fn entry_doc(fields: &[Reply]) -> J {
 fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Result<usize, String> {
     let g = sink_group(s);
     let id = if pending { "0" } else { ">" };
-    let r = kv.call(vec![
+    let r = kv.call_here(vec![
         b("XREADGROUP"),
         b("GROUP"),
         b(&g),
@@ -377,7 +495,7 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
             _ => vec![],
         },
         Reply::Err(e) if e.starts_with("NOGROUP") => {
-            kv.call(vec![
+            let r = kv.call_here(vec![
                 b("XGROUP"),
                 b("CREATE"),
                 b(&s.stream),
@@ -385,7 +503,10 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
                 b("0"),
                 b("MKSTREAM"),
             ]);
-            return Ok(0);
+            return match r {
+                Reply::Err(e) if !e.starts_with("BUSYGROUP") => Err(e),
+                _ => Ok(0),
+            };
         }
         Reply::Err(e) => return Err(e),
         _ => vec![],
@@ -415,7 +536,7 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
         }
     }
     if !body.is_empty() {
-        let r = bulk(core, body)?;
+        let r = bulk(core, body).map_err(|(_, e)| e)?;
         if r["errors"].as_bool() == Some(true) {
             let mut later = None;
             for ((id, fields), item) in sent.iter().zip(r["items"].as_array().into_iter().flatten()) {
@@ -447,7 +568,7 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
                             Reply::Bulk(v) => Some(v.clone()),
                             _ => None,
                         }));
-                        if let Reply::Err(e) = kv.call(add) {
+                        if let Reply::Err(e) = kv.call_here(add) {
                             return Err(e);
                         }
                     }
@@ -457,7 +578,7 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
                 if !ids.is_empty() {
                     let mut ack = vec![b("XACK"), b(&s.stream), b(&g)];
                     ack.append(&mut ids);
-                    kv.call(ack);
+                    kv.call_here(ack);
                 }
                 return Err(format!("bulk had errors: {}", e.chars().take(300).collect::<String>()));
             }
@@ -465,8 +586,10 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
     }
     let mut ack = vec![b("XACK"), b(&s.stream), b(&g)];
     ack.extend(ids.iter().cloned());
-    kv.call(ack);
-    Ok(ids.len())
+    match kv.call_here(ack) {
+        Reply::Err(e) => Err(e),
+        _ => Ok(ids.len()),
+    }
 }
 
 fn sinks_of(kv: &cdb_kv::Kv) -> Vec<Sink> {
@@ -593,20 +716,22 @@ fn records_of(addr: &str, auth: Option<&(String, String)>) -> Option<Records> {
     None
 }
 
-/// Whether a live node of the shard other than `me` has the records of `history`.
-fn others_have(
+/// The largest offset in `history` of the live nodes of the shard other than `me`; None: none of them has it.
+fn others_off(
     s: &crate::cluster::CState,
     shard: Option<usize>,
     me: &str,
     history: &str,
     auth: Option<&(String, String)>,
-) -> bool {
+) -> Option<u64> {
     let (count, members) = layout(s);
     s.nodes
         .iter()
         .filter(|(name, n)| *name != me && n.alive && !n.kv.is_empty())
         .filter(|(name, _)| count == 1 || members.get(*name).copied() == shard)
-        .any(|(_, n)| records_of(&n.kv, auth).is_some_and(|r| r.id == history))
+        .filter_map(|(_, n)| records_of(&n.kv, auth).filter(|r| r.id == history))
+        .map(|r| r.off)
+        .max()
 }
 
 /// Shards of kv in the cluster state (`kv` → `shards`): their number, and the shard of each node that holds
@@ -809,12 +934,14 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
     let (f, t) = (from.to_string(), to.to_string());
     // (a node that is gone without a word does not hold the resharding for the whole time)
     let there = |addr: &str| node.sm.get().nodes.values().any(|n| n.alive && n.kv == addr);
+    // (a call of this move that arrives late does nothing to a later one)
+    let token = crate::util::uuid();
     let call = |addr: &str, argv: &[&str]| kv_call(addr, auth, argv, Duration::from_secs(600), &|| there(addr));
-    match call(&src, &["RYNTAR.MIGRATE", &dst, &f, &t]) {
+    match call(&src, &["RYNTAR.MIGRATE", &dst, &f, &t, &token]) {
         Some(r) if r.starts_with(':') => {}
         r => {
             cdb_common::log!(Module::Core, Level::Warn, "kv slots not copied"; from = from as u64, to = to as u64, reply = r.unwrap_or_default().as_str());
-            let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t]);
+            let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t, &token]);
             return false;
         }
     }
@@ -830,7 +957,7 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
         });
         let leads = node.raft.as_ref().is_some_and(|r| r.is_leader());
         if !leads || !same || !sides || shard >= target_of(&s, now) {
-            let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t]);
+            let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t, &token]);
             return false;
         }
         for x in from..=to {
@@ -848,7 +975,7 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
         }
     }
     // (the old shard deletes the keys once its view has the new owner: see `cdb_kv::migrate::drop_slots`)
-    let r = call(&src, &["RYNTAR.DROPSLOTS", &f, &t]);
+    let r = call(&src, &["RYNTAR.DROPSLOTS", &f, &t, &token]);
     cdb_common::log!(Module::Core, Level::Info, "kv slots moved"; from = from as u64, to = to as u64, shard = shard as u64, deleted = r.unwrap_or_default().as_str());
     true
 }
@@ -938,10 +1065,31 @@ impl Drop for OnTheWay<'_> {
 
 /// The keys of every kv shard as blobs of a repository: what the snapshot keeps of them.
 pub(crate) fn dump_shards(node: &crate::cluster::Node, st: &Store, uuid: &str) -> EsResult<J> {
-    let nodes = shard_nodes(node)?;
-    if nodes.is_empty() {
-        return Ok(J::Null);
+    // (shards are read one after another: keys that moved between them meanwhile would be missing, or there twice)
+    let layout_now = || {
+        let s = node.sm.get();
+        let (count, _) = layout(&s);
+        shard_nodes(node).map(|n| (count, slot_table(&s, count), n))
+    };
+    for _ in 0..5 {
+        let before = layout_now()?;
+        if before.2.is_empty() {
+            return Ok(J::Null);
+        }
+        let r = dump_nodes(node, st, uuid, &before.2);
+        if layout_now().is_ok_and(|now| now == before) {
+            return r;
+        }
+        std::thread::sleep(Duration::from_secs(2));
     }
+    Err(EsError::new(
+        503,
+        "snapshot_exception",
+        "the slots of the kv shards are moving: take the snapshot once they are at rest",
+    ))
+}
+
+fn dump_nodes(node: &crate::cluster::Node, st: &Store, uuid: &str, nodes: &[String]) -> EsResult<J> {
     let mut way = OnTheWay(node, Vec::new());
     let (mut shards, mut keys, mut size) = (Vec::new(), 0, 0);
     for (i, addr) in nodes.iter().enumerate() {
@@ -1226,12 +1374,20 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     known.insert(shard, std::time::Instant::now());
                     let p = primary.as_deref().unwrap_or("");
                     let now = s.nodes.get(p).and_then(|n| records_of(&n.kv, auth.as_ref()));
+                    // (one that restarted without the end of its journal waits until it is chosen again, or another
+                    // node that has more of the same records)
+                    if let Some(r) = now
+                        .as_ref()
+                        .filter(|r| r.replica && !history.is_empty() && r.id == history)
+                    {
+                        lost = others_off(&s, Some(shard), p, &history, auth.as_ref()).is_some_and(|o| o > r.off);
+                    }
                     if let Some(r) = now.filter(|r| r.id != history && !r.id.is_empty() && !r.replica) {
                         // (a primary without a journal that restarted has none of the records: a replica that has
                         // them takes its place)
                         lost = !history.is_empty()
                             && r.before.as_ref().is_some_and(|b| *b != history)
-                            && others_have(&s, Some(shard), p, &history, auth.as_ref());
+                            && others_off(&s, Some(shard), p, &history, auth.as_ref()).is_some();
                         if !lost {
                             let _ = node.server.meta_put("kv", &key, json!({"node": p, "history": r.id}));
                         }
@@ -1414,6 +1570,7 @@ fn cluster(
     let mut warned = false;
     // (the shard of this node: one that moves to another shard starts it empty)
     let mut my_shard: Option<usize> = None;
+    let mut behind: Option<std::time::Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(300));
         let Some(c) = core.upgrade() else { break };
@@ -1484,12 +1641,22 @@ fn cluster(
                         .unwrap_or("");
                     // (it restarted without a journal and has nothing: a replica that has the records is chosen
                     // instead, and would lose them if it followed this one)
-                    if !history.is_empty()
-                        && kv.repl.id() != history
-                        && others_have(&s, shard, &me, history, auth.as_ref())
-                    {
-                        continue;
+                    // (or without the last part of it: the same, but only for a while. A leader of an older version
+                    // does not choose again)
+                    let since = *behind.get_or_insert_with(std::time::Instant::now);
+                    if !history.is_empty() {
+                        let others = others_off(&s, shard, &me, history, auth.as_ref());
+                        let same = kv.repl.id() == history;
+                        let wait = match others {
+                            Some(o) if same => o > kv.repl.end() && since.elapsed() < Duration::from_secs(30),
+                            Some(_) => true,
+                            None => false,
+                        };
+                        if wait {
+                            continue;
+                        }
                     }
+                    behind = None;
                     end(&mut follow);
                     kv.promote();
                     cdb_common::log!(Module::Core, Level::Info, "kv primary on this node"; offset = kv.repl.end());
@@ -1682,6 +1849,17 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
         ));
     }
     let parts: Vec<&str> = seg.iter().map(|s| s.as_str()).collect();
+    // (what a replica declared would reach no other node)
+    if matches!(parts.as_slice(), ["_kv", "_index" | "_sink", _])
+        && matches!(m, "PUT" | "DELETE")
+        && kv.repl.replica.load(Ordering::Relaxed)
+    {
+        return Some(err(
+            503,
+            "kv_exception",
+            "this node is a replica of its kv shard: send this to the primary (GET /_kv/_shards)",
+        ));
+    }
     Some(match (m, parts.as_slice()) {
         ("POST", ["_kv", "_command"]) => {
             let Ok(J::Array(a)) = serde_json::from_slice::<J>(&req.body) else {
@@ -1725,6 +1903,12 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     "[prefix] is required: the key prefix of the hashes of the index",
                 ));
             };
+            if let Err(e) = crate::api::valid_index_name(name) {
+                return Some(Response::json(
+                    e.status,
+                    crate::http::error_body(e.status, &e.typ, &e.reason),
+                ));
+            }
             let now = kv.declare_index(name, prefix.as_bytes());
             let mut n = now.len();
             let mut errors = Vec::new();
@@ -1789,7 +1973,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                 stream: stream.into(),
                 index: index.into(),
             };
-            kv.call(vec![
+            let made = kv.call_here(vec![
                 b("XGROUP"),
                 b("CREATE"),
                 b(&s.stream),
@@ -1797,6 +1981,11 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                 b("0"),
                 b("MKSTREAM"),
             ]);
+            if let Reply::Err(e) = made {
+                if !e.starts_with("BUSYGROUP") {
+                    return Some(err(400, "kv_exception", e));
+                }
+            }
             kv.set_meta(
                 &format!("sink:{name}"),
                 &json!({"stream": stream, "index": index}).to_string(),
