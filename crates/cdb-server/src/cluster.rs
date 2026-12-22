@@ -3116,11 +3116,13 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("PUT", [idx, "_block", block]) => set_block(n, idx, block, true),
         ("DELETE", [idx, "_block", block]) => set_block(n, idx, block, false),
         ("PUT", [idx]) if !idx.starts_with('_') => create_index(n, idx, req),
-        ("DELETE", [idx]) if !idx.starts_with('_') => match crate::datastream::deletable(&n.server, idx) {
-            Ok(Some(list)) => delete_index(n, &list),
-            Ok(None) => ok(json!({"acknowledged": true})),
-            Err(e) => Err(e),
-        },
+        ("DELETE", [idx]) if !idx.starts_with('_') || idx.split(',').any(|i| i == "_all") => {
+            match crate::datastream::deletable(&n.server, idx) {
+                Ok(Some(list)) => delete_index(n, &list),
+                Ok(None) => ok(json!({"acknowledged": true})),
+                Err(e) => Err(e),
+            }
+        }
         ("PUT" | "POST", [idx, "_mapping"]) => put_mapping(n, idx, req),
         ("PUT", [idx, "_settings"]) => put_settings(n, idx, req),
         ("POST" | "GET", [idx, "_reload_search_analyzers"]) => reload_analyzers(n, idx),
@@ -3322,7 +3324,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
 pub(crate) fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
     util::check_destructive(expr)?;
     let list = n.server.cat().resolve(expr, true)?;
-    if list.is_empty() && !expr.contains('*') {
+    if list.is_empty() && !util::names_many(expr) {
         return Err(EsError::index_not_found(expr));
     }
     for i in &list {
@@ -5220,6 +5222,13 @@ fn clear_scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Resp
 /// Changes the aliases of the state: `remove` holds `[alias, index]`, `set` `[alias, index, definition]`.
 fn change_aliases_in(s: &mut CState, c: &J) {
     let list = |k: &str| c[k].as_array().cloned().unwrap_or_default();
+    for x in list("rolled") {
+        if let (Some(i), Some(target), Some(at)) = (x[0].as_str(), x[1].as_str(), x[2].as_u64()) {
+            if s.indices.contains_key(i) {
+                crate::datastream::record_rollover(&mut s.meta, i, target, at);
+            }
+        }
+    }
     for x in list("remove") {
         if let (Some(a), Some(i)) = (x[0].as_str(), x[1].as_str()) {
             if let Some(m) = s.aliases.get_mut(a) {

@@ -887,6 +887,30 @@ fn shards_move_clients_and_a_proxy_routes_them() {
         V::E(_)
     ));
     assert_eq!(cp.cmd(&["GET", "foo"]), b("s"));
+    // a user who may only read gets no further with a script inside a transaction
+    let r = Server::start(Config {
+        addr: "127.0.0.1:0".into(),
+        auth: Some(Arc::new(|_: &str, p: &str| (p == "secret").then_some(false))),
+        ..Default::default()
+    })
+    .unwrap();
+    r.kv.proxy.store(true, std::sync::atomic::Ordering::Relaxed);
+    r.kv.set_cluster(Some(view("r")));
+    let mut cr = Cli::new(r.addr);
+    cr.cmd(&["AUTH", "reader", "secret"]);
+    let write = "return redis.call('SET', KEYS[1], 'reader')";
+    let read = "return redis.call('GET', KEYS[1])";
+    for (script, want) in [(write, None), (read, Some(b("s")))] {
+        cr.cmd(&["MULTI"]);
+        assert_eq!(cr.cmd(&["EVAL", script, "1", "foo"]), V::S("QUEUED".into()));
+        match (cr.cmd(&["EXEC"]), want) {
+            (V::A(l), Some(w)) => assert_eq!(l, vec![w]),
+            (V::A(l), None) => assert!(matches!(l[..], [V::E(_)]), "{l:?}"),
+            (o, _) => panic!("{o:?}"),
+        }
+    }
+    r.stop();
+    assert_eq!(cp.cmd(&["GET", "foo"]), b("s"));
     // a client that goes while it waits takes nothing with it
     let mut gone = Cli::new(p.addr);
     gone.send(&["BLPOP", "q2", "0"]);

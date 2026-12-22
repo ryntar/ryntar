@@ -598,8 +598,25 @@ impl Session {
                     // (no keys: it runs here)
                     return false;
                 };
+                let mut queued = self.multi.take().unwrap_or_default();
+                // (the shard knows the proxy, not the user: see proxied_script)
+                if self.read_only {
+                    if let Some(no) = queued.iter().find_map(|c| self.refused(c)) {
+                        self.multi_slot = None;
+                        self.watch.clear();
+                        self.ups.unwatch(&self.kv);
+                        self.reply(out, &no);
+                        return true;
+                    }
+                    for c in &mut queued {
+                        let name = String::from_utf8_lossy(&c[0]).to_ascii_lowercase();
+                        if script_keys(&name, c).is_some() && !name.ends_with("_ro") {
+                            c[0].extend_from_slice(b"_ro");
+                        }
+                    }
+                }
                 let mut cmds = vec![vec![b"MULTI".to_vec()]];
-                cmds.extend(self.multi.take().unwrap_or_default());
+                cmds.extend(queued);
                 cmds.push(vec![b"EXEC".to_vec()]);
                 self.multi_slot = None;
                 self.watch.clear();

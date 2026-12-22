@@ -262,10 +262,10 @@ fn of_text(an: &Analyzer, text: &str, slop: u32, in_order: bool) -> EsResult<Sou
     combine(parts, slop, in_order)
 }
 
-/// The source of a parsed rule.
-fn of_rule(q: &SpanQ, ctx: &ShardCtx<'_>, f: &crate::mapping::FieldDef) -> EsResult<Source> {
-    let all = |v: &[SpanQ]| -> EsResult<Vec<Source>> { v.iter().map(|c| of_rule(c, ctx, f)).collect() };
-    Ok(match q {
+/// The source of a parsed rule. `made`: the parts of the sources of all rules so far.
+fn of_rule(q: &SpanQ, ctx: &ShardCtx<'_>, f: &crate::mapping::FieldDef, made: &mut usize) -> EsResult<Source> {
+    let mut all = |v: &[SpanQ]| -> EsResult<Vec<Source>> { v.iter().map(|c| of_rule(c, ctx, f, made)).collect() };
+    let source = match q {
         SpanQ::Multi { matcher } => Source::Multi(matcher.clone()),
         SpanQ::Text {
             text,
@@ -282,9 +282,27 @@ fn of_rule(q: &SpanQ, ctx: &ShardCtx<'_>, f: &crate::mapping::FieldDef) -> EsRes
             in_order,
         } => combine(all(clauses)?, *slop, *in_order)?,
         SpanQ::Or(clauses) => or(all(clauses)?),
-        SpanQ::Filter { a, b, rel, negate } => relate(of_rule(a, ctx, f)?, of_rule(b, ctx, f)?, *rel, *negate)?,
+        SpanQ::Filter { a, b, rel, negate } => {
+            let a = of_rule(a, ctx, f, made)?;
+            relate(a, of_rule(b, ctx, f, made)?, *rel, *negate)?
+        }
         _ => return Err(EsError::illegal("not a rule of an [intervals] query")),
-    })
+    };
+    count_parts(&source, made)?;
+    Ok(source)
+}
+
+/// Rules side by side each hold what they made: together they get twice what one may have.
+fn count_parts(s: &Source, made: &mut usize) -> EsResult<()> {
+    let parts = s.parts();
+    *made += parts;
+    if *made > 2 * MAX_PARTS {
+        return Err(EsError::illegal("Too many disjunctions to expand"));
+    }
+    if parts > MAX_PARTS / 64 {
+        crate::memgov::check_search("intervals")?;
+    }
+    Ok(())
 }
 
 /// The parts of the sources of one rule: alternatives copy what they are related to, so rules in rules multiply.
@@ -328,7 +346,9 @@ impl Source {
     fn parts(&self) -> usize {
         let all = |v: &[Source]| v.iter().map(Source::parts).sum::<usize>();
         1 + match self {
-            Source::Nothing | Source::Term(_) | Source::Multi(_) => 0,
+            // (a long word is as much as many short ones)
+            Source::Term(t) => t.len() / 64,
+            Source::Nothing | Source::Multi(_) => 0,
             Source::Or(v) | Source::Block(v) | Source::Ordered(v) | Source::Unordered(v) => all(v),
             Source::Repeated(s, _) | Source::MaxGaps(s, _) | Source::Extended(s, ..) | Source::Beside(s, _) => {
                 s.parts()
@@ -812,7 +832,7 @@ pub fn eval(
     deletes: Option<&RoaringBitmap>,
     mut found: impl FnMut(u32, f32),
 ) -> EsResult<()> {
-    let source = of_rule(q, ctx, f)?;
+    let source = of_rule(q, ctx, f, &mut 0)?;
     let node = source.bind(tf)?;
     let least = source.min_extent();
     let mut candidates = node.candidates();
@@ -837,6 +857,14 @@ pub fn eval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_side_by_side_share_one_limit() {
+        let big = Source::Ordered(vec![Source::Term("w".into()); MAX_PARTS / 4]);
+        let mut made = 0;
+        let n = (0..100).take_while(|_| count_parts(&big, &mut made).is_ok()).count();
+        assert_eq!(n, 7);
+    }
 
     #[test]
     fn rules_in_rules_do_not_multiply_without_end() {

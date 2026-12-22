@@ -521,11 +521,11 @@ fn fmt_num(x: f64) -> String {
 /// The values of a field in a document: (text values, numbers or None when one is not a number).
 fn field_values(ix: &Index, f: &Field, v: &Value) -> Vec<String> {
     match v {
-        Value::Hash(h) if !ix.json => {
-            h.m.get(f.path.as_bytes())
-                .map(|x| vec![String::from_utf8_lossy(x).to_string()])
-                .unwrap_or_default()
-        }
+        Value::Hash(h) if !ix.json => h
+            .map()
+            .get(f.path.as_bytes())
+            .map(|x| vec![String::from_utf8_lossy(x).to_string()])
+            .unwrap_or_default(),
         Value::Json(root) if ix.json => {
             let Ok(p) = Path::parse(f.path.as_bytes()) else {
                 return Vec::new();
@@ -567,10 +567,11 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
     };
     match v {
         Value::Hash(h) if !ix.json => {
-            d.content = h.m.iter().map(|(k, x)| (k.clone(), x.clone())).collect();
-            if let Some(s) =
-                h.m.get(ix.score_field.as_bytes())
-                    .and_then(|x| crate::num::parse_f64(x))
+            d.content = h.map().iter().map(|(k, x)| (k.clone(), x.clone())).collect();
+            if let Some(s) = h
+                .map()
+                .get(ix.score_field.as_bytes())
+                .and_then(|x| crate::num::parse_f64(x))
             {
                 d.score = s;
             }

@@ -25,14 +25,14 @@ impl Members {
     fn len(&self) -> usize {
         match &*self.0 {
             Value::ZSet(z) => z.len(),
-            Value::Set(s) => s.m.len(),
+            Value::Set(s) => s.all().len(),
             _ => 0,
         }
     }
     fn iter(&self) -> Box<dyn Iterator<Item = (&Bytes, f64)> + '_> {
         match &*self.0 {
             Value::ZSet(z) => Box::new(z.iter()),
-            Value::Set(s) => Box::new(s.m.iter().map(|m| (m, 1.0))),
+            Value::Set(s) => Box::new(s.all().iter().map(|m| (m, 1.0))),
             _ => Box::new(std::iter::empty()),
         }
     }
@@ -462,7 +462,7 @@ fn lpop_first(
         let k2 = n.min(l.len());
         let mut out = Vec::with_capacity(k2);
         for _ in 0..k2 {
-            if let Some(v) = if left { l.pop_front() } else { l.pop_back() } {
+            if let Some(v) = l.pop(left) {
                 out.push(v);
             }
         }

@@ -309,8 +309,8 @@ pub enum Kind {
         keyed: bool,
         /// `keyed: false`: named buckets as a list, each with its `key`
         listed: bool,
-        /// `adjacency_matrix` with this separator: the filters by name and every pair of them (`a&b`),
-        /// rendered as a list of the non-empty buckets by key
+        /// `adjacency_matrix` with this separator: the filters by name and then every pair of them (`a&b`, without
+        /// a query of its own: see [`named_docs`]), rendered as a list of the non-empty buckets by key
         adjacency: Option<String>,
     },
     /// `months` > 0 — calendar interval in months (month, quarter, year), otherwise a fixed `interval`
@@ -2588,17 +2588,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     let mut named = singles.clone();
                     for i in 0..singles.len() {
                         for j in i + 1..singles.len() {
-                            named.push((
-                                format!("{}{sep}{}", singles[i].0, singles[j].0),
-                                Q::Bool {
-                                    must: vec![],
-                                    filter: vec![singles[i].1.clone(), singles[j].1.clone()],
-                                    should: vec![],
-                                    must_not: vec![],
-                                    msm: None,
-                                    boost: 1.0,
-                                },
-                            ));
+                            named.push((format!("{}{sep}{}", singles[i].0, singles[j].0), Q::MatchNone));
                         }
                     }
                     Kind::Filters {
@@ -3715,6 +3705,36 @@ fn gather_zero(defs: &[AggDef], preps: &[Prep], path: &str, out: &mut HashMap<St
     }
 }
 
+/// The documents of the buckets of [`Kind::Filters`]. The pairs of an adjacency matrix are what two of its filters have
+/// in common: a query for each pair would copy every filter as often as there are filters.
+fn named_docs(
+    ctx: &ShardCtx<'_>,
+    st: &crate::index::SegState,
+    named: &[(String, Q)],
+    pairs: bool,
+) -> EsResult<Vec<RoaringBitmap>> {
+    // (n filters and their pairs: n + n(n - 1) / 2)
+    let n = if pairs {
+        (0..).find(|n| n * (n + 1) / 2 >= named.len()).unwrap_or(0)
+    } else {
+        named.len()
+    };
+    let mut docs: Vec<RoaringBitmap> = named[..n]
+        .iter()
+        .map(|(_, q)| crate::exec::filter_docs(ctx, q, st))
+        .collect::<EsResult<_>>()?;
+    if pairs {
+        docs.reserve_exact(named.len() - n);
+        for i in 0..n {
+            crate::memgov::check_search("adjacency_matrix")?;
+            for j in i + 1..n {
+                docs.push(&docs[i] & &docs[j]);
+            }
+        }
+    }
+    Ok(docs)
+}
+
 fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>> {
     if let Kind::Nested { .. } | Kind::ReverseNested { .. } = &d.kind {
         return prep_nested(d, ctx, st);
@@ -3838,10 +3858,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 None => Ok(RoaringBitmap::new()),
             })
             .collect::<EsResult<_>>()?,
-        Kind::Filters { named, .. } => named
-            .iter()
-            .map(|(_, q)| crate::exec::filter_docs(ctx, q, st))
-            .collect::<EsResult<_>>()?,
+        Kind::Filters { named, adjacency, .. } => named_docs(ctx, st, named, adjacency.is_some())?,
         Kind::TopHits { sort, .. } => {
             for s in sort {
                 if let crate::search::SortField::Field(name) = &s.field {

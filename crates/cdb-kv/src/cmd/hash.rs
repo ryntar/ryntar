@@ -36,7 +36,7 @@ pub fn hmset(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn hsetnx(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if let Ok(Some(h)) = c.hash_of(&a[1]) {
-        if h.m.contains_key(&a[2]) {
+        if h.map().contains_key(&a[2]) {
             return Reply::Int(0);
         }
     }
@@ -53,7 +53,7 @@ pub fn hsetnx(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn hget(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
-        Ok(h) => Reply::opt(h.and_then(|h| h.m.get(&a[2]).cloned())),
+        Ok(h) => Reply::opt(h.and_then(|h| h.map().get(&a[2]).cloned())),
         Err(e) => e,
     }
 }
@@ -63,7 +63,7 @@ pub fn hmget(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(h) => Reply::Array(
             a[2..]
                 .iter()
-                .map(|f| Reply::opt(h.and_then(|h| h.m.get(f).cloned())))
+                .map(|f| Reply::opt(h.and_then(|h| h.map().get(f).cloned())))
                 .collect(),
         ),
         Err(e) => e,
@@ -74,7 +74,8 @@ pub fn hgetall(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
         Ok(h) => Reply::Map(
             h.map(|h| {
-                h.m.iter()
+                h.map()
+                    .iter()
                     .map(|(k, v)| (Reply::bulk(k.clone()), Reply::bulk(v.clone())))
                     .collect()
             })
@@ -100,7 +101,7 @@ pub fn hdel(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn hexists(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
-        Ok(h) => Reply::Int(h.map(|h| h.m.contains_key(&a[2])).unwrap_or(false) as i64),
+        Ok(h) => Reply::Int(h.map(|h| h.map().contains_key(&a[2])).unwrap_or(false) as i64),
         Err(e) => e,
     }
 }
@@ -111,7 +112,7 @@ pub fn hincrby(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let cur = match c.hash_of(&a[1]) {
-        Ok(h) => match h.and_then(|h| h.m.get(&a[2])) {
+        Ok(h) => match h.and_then(|h| h.map().get(&a[2])) {
             Some(v) => match parse_i64(v) {
                 Some(n) => n,
                 None => return Reply::err("ERR hash value is not an integer"),
@@ -137,7 +138,7 @@ pub fn hincrbyfloat(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let cur = match c.hash_of(&a[1]) {
-        Ok(h) => match h.and_then(|h| h.m.get(&a[2])) {
+        Ok(h) => match h.and_then(|h| h.map().get(&a[2])) {
             Some(v) => match parse_f64(v) {
                 Some(n) => n,
                 None => return Reply::err("ERR hash value is not a float"),
@@ -161,28 +162,34 @@ pub fn hincrbyfloat(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn hlen(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
-        Ok(h) => Reply::Int(h.map(|h| h.m.len()).unwrap_or(0) as i64),
+        Ok(h) => Reply::Int(h.map(|h| h.map().len()).unwrap_or(0) as i64),
         Err(e) => e,
     }
 }
 
 pub fn hkeys(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
-        Ok(h) => Reply::bulks(h.map(|h| h.m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default()),
+        Ok(h) => Reply::bulks(
+            h.map(|h| h.map().keys().cloned().collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
         Err(e) => e,
     }
 }
 
 pub fn hvals(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
-        Ok(h) => Reply::bulks(h.map(|h| h.m.values().cloned().collect::<Vec<_>>()).unwrap_or_default()),
+        Ok(h) => Reply::bulks(
+            h.map(|h| h.map().values().cloned().collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
         Err(e) => e,
     }
 }
 
 pub fn hstrlen(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
-        Ok(h) => Reply::Int(h.and_then(|h| h.m.get(&a[2])).map(|v| v.len()).unwrap_or(0) as i64),
+        Ok(h) => Reply::Int(h.and_then(|h| h.map().get(&a[2])).map(|v| v.len()).unwrap_or(0) as i64),
         Err(e) => e,
     }
 }
@@ -200,10 +207,10 @@ pub fn hscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
         Ok(h) => {
             let mut out = Vec::new();
-            let (part, next) = h.map_or((0..0, 0), |h| super::scan_part(at, h.m.len(), o.count, h.packed));
+            let (part, next) = h.map_or((0..0, 0), |h| super::scan_part(at, h.map().len(), o.count, h.packed));
             for (k, v) in h
                 .into_iter()
-                .flat_map(|h| part.clone().filter_map(|i| h.m.get_index(i)))
+                .flat_map(|h| part.clone().filter_map(|i| h.map().get_index(i)))
             {
                 if o.pattern.as_ref().map(|p| glob::matches(p, k)).unwrap_or(true) {
                     out.push(Reply::bulk(k.clone()));
@@ -248,8 +255,8 @@ pub fn hrandfield(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         Err(e) => return e,
     };
-    let n = h.m.len();
-    let pick = |i: usize| h.m.get_index(i).map(|(k, v)| (k.clone(), v.clone()));
+    let n = h.map().len();
+    let pick = |i: usize| h.map().get_index(i).map(|(k, v)| (k.clone(), v.clone()));
     let Some(count) = count else {
         return Reply::opt(pick(crate::rand_below(n)).map(|(k, _)| k));
     };
@@ -261,7 +268,7 @@ pub fn hrandfield(c: &mut Ctx, a: &[Bytes]) -> Reply {
     } else {
         let one = || {
             let i = crate::rand_below(n);
-            let (k, v) = h.m.get_index(i)?;
+            let (k, v) = h.map().get_index(i)?;
             Some((i, k.len() + if withvalues { v.len() + 32 } else { 0 }))
         };
         match super::picks(count.unsigned_abs(), one) {

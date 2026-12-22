@@ -217,6 +217,7 @@ impl V {
     }
 
     fn str(s: impl AsRef<str>) -> V {
+        made(s.as_ref().len());
         V::Str(Rc::from(s.as_ref()))
     }
 
@@ -1114,6 +1115,50 @@ thread_local! {
     static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Bytes of large strings and lists one run may make (it may keep them all).
+const MAX_MADE: usize = 128 << 20;
+/// What is smaller than this is held down by the steps it takes.
+const LARGE: usize = 64 << 10;
+/// The memory of the process is looked at each time a run made this much.
+const LOOK: usize = 16 << 20;
+
+thread_local! {
+    /// Bytes the script under way made: of large values, and of all since the memory was looked at last.
+    static MADE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn made(bytes: usize) {
+    MADE.with(|m| {
+        let (large, all) = m.get();
+        let large = if bytes >= LARGE {
+            large.saturating_add(bytes)
+        } else {
+            large
+        };
+        m.set((large, all.saturating_add(bytes)));
+    });
+}
+
+/// An error once the script made too much, or the process is short of memory.
+fn check_made() -> EsResult<()> {
+    let (large, all) = MADE.with(|m| m.get());
+    if large > MAX_MADE {
+        return Err(err(format!("the script makes more than [{MAX_MADE}] bytes of values")));
+    }
+    if all > LOOK {
+        MADE.with(|m| m.set((large, 0)));
+        crate::memgov::check_search("script")?;
+    }
+    Ok(())
+}
+
+/// The elements of a list that is copied.
+fn copied(n: usize) -> EsResult<()> {
+    work_checked(n)?;
+    made(n * std::mem::size_of::<V>());
+    check_made()
+}
+
 fn work(n: usize) {
     WORK.with(|w| w.set(w.get().saturating_add(n as u64)));
 }
@@ -1150,6 +1195,9 @@ impl Run {
             return Err(err(
                 "The maximum number of statements that can be executed in a loop has been reached.",
             ));
+        }
+        if MADE.with(|m| m.get().1) > LOOK || MADE.with(|m| m.get().0) > MAX_MADE {
+            check_made()?;
         }
         Ok(())
     }
@@ -1256,8 +1304,14 @@ impl Run {
             Stmt::ForIn(name, items, body) => {
                 // a snapshot: the collection may change inside the loop
                 let items: Vec<V> = match self.eval(items)? {
-                    V::List(l) => l.borrow().clone(),
-                    V::Map(m) => m.borrow().keys().map(V::str).collect(),
+                    V::List(l) => {
+                        work_checked(l.borrow().len())?;
+                        l.borrow().clone()
+                    }
+                    V::Map(m) => {
+                        work_checked(m.borrow().len())?;
+                        m.borrow().keys().map(V::str).collect()
+                    }
                     V::Null => return Err(err("cannot iterate over null")),
                     other => return Err(err(format!("cannot iterate over [{}]", other.type_name()))),
                 };
@@ -1360,6 +1414,7 @@ impl Run {
                         l[as_index(&key, l.len())?].clone()
                     }
                     V::Str(s) => {
+                        work_checked(s.len() / PIECE)?;
                         let chars: Vec<char> = s.chars().collect();
                         V::str(chars[as_index(&key, chars.len())?].to_string())
                     }
@@ -1400,14 +1455,20 @@ impl Run {
                 }
                 "ArrayList" | "LinkedList" => match args.first() {
                     Some(a) => match self.eval(a)? {
-                        V::List(l) => V::list(l.borrow().clone()),
+                        V::List(l) => {
+                            copied(l.borrow().len())?;
+                            V::list(l.borrow().clone())
+                        }
                         _ => V::list(vec![]),
                     },
                     None => V::list(vec![]),
                 },
                 "HashMap" | "LinkedHashMap" | "TreeMap" => match args.first() {
                     Some(a) => match self.eval(a)? {
-                        V::Map(m) => V::Map(Rc::new(RefCell::new(m.borrow().clone()))),
+                        V::Map(m) => {
+                            copied(m.borrow().len() * 4)?;
+                            V::Map(Rc::new(RefCell::new(m.borrow().clone())))
+                        }
                         _ => V::Map(Default::default()),
                     },
                     None => V::Map(Default::default()),
@@ -1517,6 +1578,7 @@ impl Run {
         // methods that take a function are evaluated here; the rest take plain values
         if let (V::List(l), "removeIf" | "forEach" | "anyMatch" | "allMatch") = (target, name) {
             let f = args.first().ok_or_else(|| err(format!("[{name}] takes a function")))?;
+            work_checked(l.borrow().len())?;
             let items: Vec<V> = l.borrow().clone();
             match name {
                 "removeIf" => {
@@ -1588,6 +1650,7 @@ impl Run {
                             "list is larger than the limit of [{MAX_COLLECTION_LEN}] elements"
                         )));
                     }
+                    work_checked((len - i) / PIECE)?;
                     l.borrow_mut().insert(i, a[1].clone());
                     V::Null
                 }
@@ -1602,6 +1665,7 @@ impl Run {
                 }
                 "addAll" => match arg(0)? {
                     V::List(other) => {
+                        copied(other.borrow().len())?;
                         let items = other.borrow().clone();
                         if l.borrow().len() + items.len() > MAX_COLLECTION_LEN {
                             return Err(err(format!(
@@ -1691,6 +1755,7 @@ impl Run {
                     .unwrap_or(V::Null),
                 "putAll" => match arg(0)? {
                     V::Map(other) => {
+                        copied(other.borrow().len() * 4)?;
                         let entries = other.borrow().clone();
                         m.borrow_mut().extend(entries);
                         V::Null
@@ -1919,6 +1984,13 @@ impl Program {
     /// variables are shared with the caller: changes the script makes to `ctx` are seen in the map passed in.
     pub fn run(&self, vars: Vec<(&str, V)>) -> EsResult<V> {
         WORK.with(|w| w.set(0));
+        MADE.with(|m| m.set((0, 0)));
+        // (a script may put something else in the variable: what the caller holds is looked at all the same)
+        let given: Vec<V> = vars
+            .iter()
+            .filter(|(_, v)| matches!(v, V::List(_) | V::Map(_)))
+            .map(|(_, v)| v.clone())
+            .collect();
         let mut run = Run {
             scopes: vec![vars.into_iter().map(|(k, v)| (k.to_string(), v)).collect()],
             steps: 0,
@@ -1941,8 +2013,16 @@ impl Program {
             }
         }
         // what the caller reads back must be serializable: no self-references, bounded depth and size
+        for v in &given {
+            v.checked_json()?;
+        }
         for v in run.scopes[0].values().chain(std::iter::once(&last)) {
-            if matches!(v, V::List(_) | V::Map(_)) {
+            let same = |g: &V| match (g, v) {
+                (V::List(a), V::List(b)) => Rc::ptr_eq(a, b),
+                (V::Map(a), V::Map(b)) => Rc::ptr_eq(a, b),
+                _ => false,
+            };
+            if matches!(v, V::List(_) | V::Map(_)) && !given.iter().any(same) {
                 v.checked_json()?;
             }
         }
@@ -2187,11 +2267,21 @@ fn work_inside_one_step_counts() {
         "def l = [1]; for (int i = 0; i < 18; i++) { l.addAll(l) } def k = [l, l, l, l, l, l, l, l]; def m = []; m.addAll(l); for (int i = 0; i < 900000; i++) { k.contains(m) } return 1",
         "def l = [1]; for (int i = 0; i < 18; i++) { l.addAll(l) } for (int i = 0; i < 900000; i++) { l.sort() } return 1",
         "def s = 'x'; for (int i = 0; i < 20; i++) { s += s } for (int i = 0; i < 900000; i++) { s.indexOf('y') } return 1",
+        "def l = [1]; for (int i = 0; i < 12; i++) { l.addAll(l) } for (int i = 0; i < 900000; i++) { for (x in l) { break } } return 1",
+        "def l = [1]; for (int i = 0; i < 18; i++) { l.addAll(l) } for (int i = 0; i < 900000; i++) { l.anyMatch(x -> true) } return 1",
     ] {
         let e = run(src).expect_err(src);
         assert!(e.reason.contains("maximum number of statements"), "{}", e.reason);
     }
     assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+    let e = run("def l = [1]; for (int i = 0; i < 18; i++) { l.addAll(l) } for (int i = 0; i < 900000; i++) { def k = new ArrayList(l) } return 1");
+    assert!(e.unwrap_err().reason.contains("bytes of values"));
+    // (what the caller holds counts, whatever the variable is by then)
+    let p =
+        compile("String s = 'xxxxxxxxxxxxxxxx'; for (int i = 0; i < 19; i++) { s = s + s } l.add(s); l = 0").unwrap();
+    let l = V::list(vec![]);
+    let n = (0..100).take_while(|_| p.run(vec![("l", l.clone())]).is_ok()).count();
+    assert!((5..20).contains(&n), "{n}");
     // (what a script does in earnest)
     let ok = "def l = []; for (int i = 0; i < 2000; i++) { if (!l.contains(i)) { l.add(i) } } return l.size()";
     assert_eq!(run(ok).expect("in the limits").to_json(), serde_json::json!(2000));

@@ -50,6 +50,13 @@ pub(crate) fn charge(bytes: usize) {
     })
 }
 
+/// [`charge`] for a list of tokens a filter made or is about to copy.
+fn charge_all(toks: &[Token]) {
+    if LEFT.with(|l| l.get()) != usize::MAX {
+        charge(toks.iter().map(|t| std::mem::size_of::<Token>() + t.term.len()).sum());
+    }
+}
+
 /// Runs an analysis that may make `bytes` of text and tokens; `None`: it was about to make more. Filters of a
 /// request multiply: twelve small ones make 10^12 characters of one.
 pub(crate) fn within<T>(bytes: usize, f: impl FnOnce() -> T) -> Option<T> {
@@ -928,6 +935,7 @@ impl Filter {
                 .into_iter()
                 .map(|mut t| {
                     if let Some(stem) = stems.get(&t.term).filter(|_| !t.keyword) {
+                        charge(stem.len());
                         t.term.clone_from(stem);
                         t.keyword = true;
                     }
@@ -1141,7 +1149,7 @@ impl Analyzer {
     }
     fn filtered(&self, mut toks: Vec<Token>, text: &str) -> Vec<Token> {
         for f in &self.filters {
-            charge(toks.len() * std::mem::size_of::<Token>());
+            charge_all(&toks);
             toks = f.apply(toks, text);
         }
         toks

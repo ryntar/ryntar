@@ -91,8 +91,13 @@ fn run_map(def: &ScriptDef, state: &mut J, waiting: &mut Vec<MapRow>) -> EsResul
         return Ok(());
     }
     let (prog, params) = script_of(&def.map, &def.params)?;
+    // (every bucket has a state of its own, and each run looks at the size of the one it changed)
+    crate::memgov::check_search("scripted_metric")?;
     let sv = V::from_json(state);
-    for (vals, score) in waiting.drain(..) {
+    for (n, (vals, score)) in waiting.drain(..).enumerate() {
+        if n % 16 == 15 {
+            crate::memgov::check_search("scripted_metric")?;
+        }
         let mut doc = indexmap::IndexMap::new();
         for (i, vals) in vals {
             let vals = vals.into_iter().map(|c| match c {

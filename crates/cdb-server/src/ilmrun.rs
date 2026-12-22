@@ -359,18 +359,29 @@ fn rollover(srv: &Server, i: &Arc<Index>, p: &J, st: &mut Map<String, J>) -> EsR
         .into_iter()
         .find(|(_, ds)| crate::datastream::indices_of(ds).contains(&i.name));
     let (go, _) = crate::datastream::conditions_met(srv, Some(i), &conditions)?;
-    if let Some((name, ds)) = stream {
-        if flag(i, "index.lifecycle.indexing_complete") {
-            return Ok(Outcome::Done);
-        }
-        if crate::datastream::indices_of(&ds).last() != Some(&i.name) {
+    // (`UpdateRolloverLifecycleDateStep`: the age counts from the rollover, whoever asked for it; from now when the
+    // index was marked as complete by hand, or was rolled over by a version that kept no date)
+    let complete = flag(i, "index.lifecycle.indexing_complete");
+    let mut finish = |target: &str| -> EsResult<Outcome> {
+        let at = match complete {
+            true => None,
+            false => crate::datastream::rolled_over_at(srv, &i.name, target),
+        };
+        if !complete {
             update(srv, i, json!({"index.lifecycle.indexing_complete": true}))?;
-            return Ok(Outcome::Done);
+        }
+        st.insert("lifecycle_date".into(), json!(at.unwrap_or_else(now)));
+        Ok(Outcome::Done)
+    };
+    if let Some((name, ds)) = stream {
+        if complete || crate::datastream::indices_of(&ds).last() != Some(&i.name) {
+            return finish(&name);
         }
         if !go {
             return Ok(Outcome::Wait("check-rollover-ready", None));
         }
         crate::datastream::rollover(srv, &name, false, &[])?;
+        finish(&name)
     } else {
         let alias = setting_str(i, "index.lifecycle.rollover_alias")
             .filter(|a| !a.is_empty())
@@ -381,8 +392,8 @@ fn rollover(srv: &Server, i: &Arc<Index>, p: &J, st: &mut Map<String, J>) -> EsR
                 ))
             })?;
         // (the alias is checked before indexing_complete, as Elasticsearch does)
-        if flag(i, "index.lifecycle.indexing_complete") {
-            return Ok(Outcome::Done);
+        if complete || crate::datastream::rolled_over_at(srv, &i.name, &alias).is_some() {
+            return finish(&alias);
         }
         let member = srv.cat().aliases.get(&alias).and_then(|m| m.get(&i.name).cloned());
         let Some(member) = member else {
@@ -401,10 +412,8 @@ fn rollover(srv: &Server, i: &Arc<Index>, p: &J, st: &mut Map<String, J>) -> EsR
             return Ok(Outcome::Wait("check-rollover-ready", None));
         }
         crate::datastream::rollover_alias(srv, &alias, None, &J::Null, false, &[])?;
+        finish(&alias)
     }
-    update(srv, i, json!({"index.lifecycle.indexing_complete": true}))?;
-    st.insert("lifecycle_date".into(), json!(now()));
-    Ok(Outcome::Done)
 }
 
 /// The state document of an index, fresh when there is none or it belongs to an older index of the name or
@@ -464,7 +473,7 @@ fn set_step(st: &mut Map<String, J>, action: Option<&str>, step: &str) {
 }
 
 /// Moves one index as far as it can go now.
-fn advance(srv: &Server, i: &Arc<Index>) -> EsResult<()> {
+pub(crate) fn advance(srv: &Server, i: &Arc<Index>) -> EsResult<()> {
     let Some(policy) = setting_str(i, "index.lifecycle.name") else {
         return Ok(());
     };

@@ -61,9 +61,20 @@ const MANY: usize = 32;
 #[derive(Debug, Default)]
 pub struct SynonymMap {
     entries: HashMap<String, SynonymEntry>,
-    /// the beginnings of the sequences (and the sequences themselves), words separated by NUL
-    starts: HashSet<String>,
+    /// hashes of the beginnings of the sequences and of the sequences themselves (n words have n beginnings: kept as
+    /// text they would take n * n; two with one hash cost a look into `entries`)
+    starts: HashSet<u64>,
 }
+
+/// A hash that goes on from the one of the words before.
+fn go_on(before: u64, word: &str) -> u64 {
+    let h = word
+        .bytes()
+        .fold(before, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    // (the end of the word)
+    (h ^ 0xff).wrapping_mul(0x100_0000_01b3)
+}
+const START: u64 = 0xcbf2_9ce4_8422_2325;
 
 impl SynonymMap {
     pub fn is_empty(&self) -> bool {
@@ -72,15 +83,12 @@ impl SynonymMap {
 
     /// `SynonymMap.Builder.add`.
     pub fn add(&mut self, input: &[String], output: &[String], keep: bool) {
-        let mut key = String::new();
-        for (i, w) in input.iter().enumerate() {
-            if i > 0 {
-                key.push('\0');
-            }
-            key.push_str(w);
-            if !self.starts.contains(&key) {
-                self.starts.insert(key.clone());
-            }
+        let key = input.join("\0");
+        crate::analysis::charge(48 + key.len() + 16 * input.len());
+        let mut hash = START;
+        for w in input {
+            hash = go_on(hash, w);
+            self.starts.insert(hash);
         }
         let e = self.entries.entry(key).or_default();
         e.keep |= keep;
@@ -101,17 +109,19 @@ impl SynonymMap {
 
     /// The longest sequence that starts at token `i`: its length in tokens and its synonyms.
     fn longest(&self, toks: &[Token], i: usize) -> Option<(usize, &SynonymEntry)> {
-        if !self.starts.contains(&toks[i].term) {
+        if !self.starts.contains(&go_on(START, &toks[i].term)) {
             return None;
         }
         let mut best = None;
         let mut key = String::new();
+        let mut hash = START;
         for (n, t) in toks[i..].iter().enumerate() {
             if n > 0 {
                 key.push('\0');
             }
             key.push_str(&t.term);
-            if !self.starts.contains(&key) {
+            hash = go_on(hash, &t.term);
+            if !self.starts.contains(&hash) {
                 break;
             }
             if let Some(e) = self.entries.get(&key) {
@@ -150,6 +160,7 @@ pub fn synonyms_flat(map: &SynonymMap, toks: Vec<Token>) -> Vec<Token> {
                         if pending.len() <= i + k {
                             pending.resize(i + k + 1, Vec::new());
                         }
+                        crate::analysis::charge(40 + w.len());
                         let one = k == 0 && words.len() == 1;
                         pending[i + k].push((
                             w.clone(),
@@ -1182,6 +1193,7 @@ pub fn decompound(o: &Decompounder, toks: Vec<Token>) -> Vec<Token> {
             attr: t.attr.clone(),
             ..t
         };
+        crate::analysis::charge(parts.iter().map(|w| std::mem::size_of::<Token>() + w.len()).sum());
         let mut rest: Vec<Token> = parts
             .into_iter()
             .map(|w| Token {

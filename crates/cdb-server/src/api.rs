@@ -1666,7 +1666,7 @@ impl Server {
         let mut cat = self.cat_mut();
         let mut list = cat.resolve(expr, true)?;
         list.retain(|i| uuid.is_none_or(|u| i.uuid == u));
-        if list.is_empty() && !expr.contains('*') {
+        if list.is_empty() && !util::names_many(expr) {
             return Err(EsError::index_not_found(expr));
         }
         for i in &list {
@@ -5068,6 +5068,103 @@ mod server_tests {
         assert_eq!(list(&s), l[1..]);
         assert_eq!(call(&s, "DELETE", "/_data_stream/logs-a", "").0, 200);
         assert!(s.cat().indices.keys().all(|n| !n.contains("logs-a")));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filters_that_copy_long_terms_are_stopped() {
+        let (s, dir) = server();
+        let analyze = |filter: J, text: String| {
+            let b = json!({"tokenizer": "whitespace", "filter": filter, "text": text});
+            let t = std::time::Instant::now();
+            let (st, r) = call(&s, "POST", "/_analyze", &b.to_string());
+            assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
+            (st, r["error"]["reason"].as_str().unwrap_or("").to_string())
+        };
+        let stopped = |f: J, text: String| {
+            let (st, why) = analyze(f, text);
+            assert!(st == 400 && why.contains("The analysis was stopped"), "{st} {why}");
+        };
+        let long = "b".repeat(1 << 20);
+        let rule = json!([{"type": "stemmer_override", "rules": [format!("a => {long}")]}]);
+        stopped(rule, "a ".repeat(10_000));
+        let word = "w".repeat(10_000);
+        let parts = json!({"type": "dictionary_decompounder", "word_list": [word], "max_subword_size": 10_000,
+                           "min_subword_size": 10_000, "min_word_size": 1});
+        stopped(json!(vec![parts; 20]), word);
+        let many = json!([{"type": "synonym", "synonyms": [format!("a => {}", "x ".repeat(300_000))]}]);
+        stopped(many, "a ".repeat(1_260));
+        // (a long phrase is no reason to stop: its beginnings take little)
+        let phrase = json!([{"type": "synonym", "synonyms": [format!("{} => b", "a ".repeat(50_000))]}]);
+        let (st, why) = analyze(phrase, "a a a".into());
+        assert_eq!(st, 200, "{why}");
+        // (syllables with two spellings each, over and over)
+        let kana = json!([{"type": "kuromoji_completion"}]);
+        let b = json!({"tokenizer": "keyword", "filter": kana, "text": "シ".repeat(20_000)});
+        let t = std::time::Instant::now();
+        assert!(call(&s, "POST", "/_analyze", &b.to_string()).0 < 500);
+        assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_map_script_cannot_hide_the_state_it_grows() {
+        let (s, dir) = server();
+        assert_eq!(call(&s, "POST", "/w/_bulk?refresh=true", &bulk_body("w", 300)).0, 200);
+        let grow =
+            "String x = 'xxxxxxxxxxxxxxxx'; for (int i = 0; i < 17; i++) { x = x + x } state.l.add(x); state = 0";
+        let search = |map: &str| {
+            let b = json!({"size": 0, "aggs": {"m": {"scripted_metric": {
+                "init_script": "state.l = []", "map_script": map,
+                "combine_script": "return state.l.size()", "reduce_script": "def n = 0; for (x in states) { n += x } return n"}}}});
+            call(&s, "POST", "/w/_search", &b.to_string())
+        };
+        let (st, r) = search(grow);
+        assert!(st == 400 || !r["_shards"]["failures"].is_null(), "{st} {r}");
+        assert!(r.to_string().contains("larger than the limit"), "{r}");
+        let (st, r) = search("state.l.add(1)");
+        assert_eq!((st, &r["aggregations"]["m"]["value"]), (200, &json!(300)), "{r}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_age_of_an_index_counts_from_a_rollover_by_hand() {
+        let (s, dir) = server();
+        crate::ilmrun::RUNNER.store(true, std::sync::atomic::Ordering::Relaxed);
+        let p = r#"{"policy":{"phases":{"hot":{"actions":{"rollover":{"max_age":"90d"}}},"delete":{"min_age":"30d","actions":{"delete":{}}}}}}"#;
+        assert_eq!(call(&s, "PUT", "/_ilm/policy/p", p).0, 200);
+        let t =
+            r#"{"index_patterns":["logs-a*"],"data_stream":{},"template":{"settings":{"index.lifecycle.name":"p"}}}"#;
+        assert_eq!(call(&s, "PUT", "/_index_template/t", t).0, 200);
+        let doc = r#"{"@timestamp":"2026-01-01"}"#;
+        let (st, r) = call(&s, "POST", "/logs-a/_doc?op_type=create", doc);
+        assert_eq!(st, 201, "{r}");
+        let a = r#"{"settings":{"index.lifecycle.name":"p","index.lifecycle.rollover_alias":"al"},"aliases":{"al":{"is_write_index":true}}}"#;
+        assert_eq!(call(&s, "PUT", "/al-000001", a).0, 200);
+        let old: Vec<_> = s.cat().indices.values().cloned().collect();
+        assert_eq!(old.len(), 2);
+        for i in &old {
+            // (made 60 days ago)
+            let sixty = crate::util::now_ms() as u64 - 60 * 86_400_000;
+            i.settings.write().unwrap().creation = sixty.to_string();
+            crate::ilmrun::advance(&s, i).unwrap();
+        }
+        for target in ["logs-a", "al"] {
+            assert_eq!(call(&s, "POST", &format!("/{target}/_rollover"), "").0, 200);
+        }
+        for i in &old {
+            for _ in 0..5 {
+                crate::ilmrun::advance(&s, i).unwrap();
+            }
+            let st = crate::ilmrun::load(&s, i, "p");
+            let date = st["lifecycle_date"].as_u64().unwrap();
+            assert!(crate::util::now_ms() as u64 - date < 60_000, "{}: {st:?}", i.name);
+            assert!(s.cat().indices.contains_key(&i.name), "{}", i.name);
+        }
+        drop(old);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

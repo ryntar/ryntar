@@ -31,7 +31,7 @@ fn lookup(c: &mut Ctx, pat: &[u8], elem: &[u8]) -> Option<Bytes> {
     let key = crate::dbs::key(c.db, &key);
     match (c.get(&key), field) {
         (Some(Value::Str(s)), None) => Some(s.clone()),
-        (Some(Value::Hash(h)), Some(f)) => h.m.get(f).cloned(),
+        (Some(Value::Hash(h)), Some(f)) => h.map().get(f).cloned(),
         _ => None,
     }
 }

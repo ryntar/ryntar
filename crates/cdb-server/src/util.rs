@@ -249,6 +249,11 @@ pub fn destructive_requires_name() -> bool {
     *V
 }
 
+/// Whether `expr` may stand for any number of indices, none too.
+pub fn names_many(expr: &str) -> bool {
+    expr.split(',').any(|p| p == "_all" || p.contains('*'))
+}
+
 /// Refuses a destructive index expression that does not name its targets explicitly.
 pub fn check_destructive(expr: &str) -> crate::error::EsResult<()> {
     let wild = expr

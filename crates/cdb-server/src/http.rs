@@ -497,6 +497,40 @@ fn read_body<S: Read>(r: &mut Reader<S>, body: &mut Vec<u8>, n: usize) -> Result
     }
 }
 
+/// The bytes of a body that are read before its deadline is looked at again.
+const BODY_PIECE: usize = 64 << 10;
+
+/// The time a body has: from its first byte, and how long it waited for memory (which is not the client's).
+struct Clock {
+    start: Instant,
+    waited: Duration,
+}
+
+/// Reads the next `n` bytes of a body. What is announced counts for nothing: the room and the time a body has grow with
+/// the bytes that came. `room`: none for a body that needs none.
+fn receive<S: Read>(
+    r: &mut Reader<S>,
+    body: &mut Vec<u8>,
+    n: usize,
+    mut room: Option<&mut Room>,
+    clock: &mut Clock,
+    limits: &Limits,
+) -> Result<(), ReadErr> {
+    let end = body.len() + n;
+    while body.len() < end {
+        let piece = (end - body.len()).min(BODY_PIECE);
+        if let Some(room) = room.as_deref_mut() {
+            let t = Instant::now();
+            let r = room.grow(body.len() + piece, limits.max_body);
+            clock.waited += t.elapsed();
+            r?;
+        }
+        r.get_mut().deadline = Some(body_deadline(clock.start + clock.waited, body.len(), limits));
+        read_body(r, body, piece)?;
+    }
+    Ok(())
+}
+
 fn body_deadline(start: Instant, received: usize, limits: &Limits) -> Instant {
     start + limits.body_timeout + Duration::from_secs((received / limits.min_body_rate.max(1)) as u64)
 }
@@ -633,12 +667,15 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         _ => {}
     }
 
-    let body_start = Instant::now();
+    let mut clock = Clock {
+        start: Instant::now(),
+        waited: Duration::ZERO,
+    };
     let mut body = Vec::new();
     let mut room = Room::default();
     if chunked {
         loop {
-            r.get_mut().deadline = Some(body_deadline(body_start, body.len(), limits));
+            r.get_mut().deadline = Some(body_deadline(clock.start + clock.waited, body.len(), limits));
             if !read_line(r, &mut line, 1024, 400)? {
                 return Err(ReadErr::Closed);
             }
@@ -662,9 +699,7 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             if body.len().checked_add(n).is_none_or(|total| total > limits.max_body) {
                 return Err(too_large(limits));
             }
-            room.grow(body.len() + n, limits.max_body)?;
-            r.get_mut().deadline = Some(body_deadline(body_start, body.len() + n, limits));
-            read_body(r, &mut body, n)?;
+            receive(r, &mut body, n, Some(&mut room), &mut clock, limits)?;
             let mut crlf = [0u8; 2];
             if r.read_exact(&mut crlf).is_err() {
                 return Err(io_err(r));
@@ -683,21 +718,24 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             && all(crate::auth::CLUSTER_HEADER)
                 .next()
                 .is_some_and(crate::auth::is_cluster_secret);
-        match if node { Ok(None) } else { crate::memgov::admit_body(n) } {
-            Ok(x) => {
-                room.bytes = n;
-                room.held = x;
-            }
-            Err(e) => {
+        let held = if node { None } else { Some(&mut room) };
+        if let Err(e) = receive(r, &mut body, n, held, &mut clock, limits) {
+            if let ReadErr::Busy(_) = e {
                 // the body is read to its end first: a client that is still sending would not see the answer
-                r.get_mut().deadline = Some(body_deadline(Instant::now(), n, limits));
-                let _ = std::io::copy(&mut r.by_ref().take(n as u64), &mut std::io::sink());
-                return Err(ReadErr::Busy(Box::new(e)));
+                let left = (n - body.len()) as u64;
+                drop(std::mem::take(&mut body));
+                let (start, mut got) = (Instant::now(), 0);
+                while got < left {
+                    r.get_mut().deadline = Some(body_deadline(start, got as usize, limits));
+                    let piece = (left - got).min(BODY_PIECE as u64);
+                    match std::io::copy(&mut r.by_ref().take(piece), &mut std::io::sink()) {
+                        Ok(n) if n > 0 => got += n,
+                        _ => break,
+                    }
+                }
             }
+            return Err(e);
         }
-        // (from here on: the wait for memory is not the client's)
-        r.get_mut().deadline = Some(body_deadline(Instant::now(), n, limits));
-        read_body(r, &mut body, n)?;
     }
     let gzip = all("content-encoding").any(|v| v.eq_ignore_ascii_case("gzip"));
     if gzip && !body.is_empty() {
@@ -1568,6 +1606,16 @@ mod tests {
             status(&exchange(fast(), b"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc")),
             "408"
         );
+        // (the time a body gets does not follow from the size it announces)
+        let t = Instant::now();
+        let big = b"POST / HTTP/1.1\r\nContent-Length: 1000000\r\n\r\nabc";
+        let slow = Limits {
+            max_body: 2_000_000,
+            min_body_rate: 16 << 10,
+            ..fast()
+        };
+        assert_eq!(status(&exchange(slow, big)), "408");
+        assert!(t.elapsed() < Duration::from_secs(5));
         // a trickle keeps resetting the socket timeout but not the absolute deadline
         let mut c = connect(fast());
         c.write_all(b"GET / HTTP/1.1\r\n").unwrap();

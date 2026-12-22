@@ -502,7 +502,7 @@ pub fn records_of(e: &Entry) -> Vec<Vec<Bytes>> {
             }
         }
         Value::Hash(h) => {
-            let v: Vec<(&Bytes, &Bytes)> = h.m.iter().collect();
+            let v: Vec<(&Bytes, &Bytes)> = h.map().iter().collect();
             for c in v.chunks(CHUNK) {
                 let mut r = vec![b"HSET".to_vec(), k.clone()];
                 for (f, x) in c {

@@ -349,7 +349,10 @@ fn keystrokes(reading: &str) -> Vec<String> {
             .find_map(|n| map.get(&reading[bounds[i]..bounds[i + n]]).map(|l| (n, l)));
         let Some((n, latin)) = found else { break };
         // (once the list is full only the first spelling of a syllable counts)
-        full |= out.len() >= MAX_SPELLINGS;
+        full |= out.len() >= MAX_SPELLINGS
+            || out
+                .first()
+                .is_some_and(|w| w.len() * out.len() * latin.len() > MAX_SPELLED);
         if out.is_empty() {
             out = latin.iter().map(|l| l.to_string()).collect();
         } else if full || latin.len() == 1 {

@@ -67,7 +67,7 @@ pub fn smismember(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn scard(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.set_of(&a[1]) {
-        Ok(s) => Reply::Int(s.map(|s| s.m.len()).unwrap_or(0) as i64),
+        Ok(s) => Reply::Int(s.map(|s| s.all().len()).unwrap_or(0) as i64),
         Err(e) => e,
     }
 }
@@ -86,11 +86,11 @@ pub fn spop(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(None) => return if n.is_some() { Reply::Set(vec![]) } else { Reply::Nil },
         Err(e) => return e,
     };
-    let want = n.unwrap_or(1).min(s.m.len());
+    let want = n.unwrap_or(1).min(s.all().len());
     let mut out = Vec::with_capacity(want);
     for _ in 0..want {
-        let i = crate::rand_below(s.m.len());
-        if let Some(m) = s.m.get_index(i).cloned() {
+        let i = crate::rand_below(s.all().len());
+        if let Some(m) = s.all().get_index(i).cloned() {
             s.remove(&m);
             out.push(m);
         }
@@ -128,23 +128,24 @@ pub fn srandmember(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(None) => return if n.is_some() { Reply::Array(vec![]) } else { Reply::Nil },
         Err(e) => return e,
     };
-    let len = s.m.len();
+    let len = s.all().len();
     match n {
-        None => Reply::opt(s.m.get_index(crate::rand_below(len)).cloned()),
+        None => Reply::opt(s.all().get_index(crate::rand_below(len)).cloned()),
         Some(n) if n >= 0 => {
             let mut idx: Vec<usize> = (0..len).collect();
             crate::shuffle(&mut idx);
             idx.truncate(n as usize);
             Reply::Array(
                 idx.into_iter()
-                    .filter_map(|i| s.m.get_index(i).cloned())
+                    .filter_map(|i| s.all().get_index(i).cloned())
                     .map(Reply::Bulk)
                     .collect(),
             )
         }
         Some(n) => {
             let one = || {
-                s.m.get_index(crate::rand_below(len))
+                s.all()
+                    .get_index(crate::rand_below(len))
                     .map(|m| (Reply::Bulk(m.clone()), m.len()))
             };
             super::picks(n.unsigned_abs(), one).map_or_else(|e| e, Reply::Array)
@@ -184,13 +185,13 @@ fn inter(c: &mut Ctx, keys: &[Bytes], limit: usize) -> Result<Set, Reply> {
     let Some(mut v) = sets(c, keys)?.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(Set::new());
     };
-    v.sort_by_key(|s| s.m.len());
+    v.sort_by_key(|s| s.all().len());
     let mut out = Set::new();
     if let Some((first, rest)) = v.split_first() {
         for m in first.members() {
             if rest.iter().all(|s| s.contains(&m)) {
                 out.insert(m);
-                if out.m.len() == limit {
+                if out.all().len() == limit {
                     break;
                 }
             }
@@ -244,7 +245,7 @@ pub fn sdiff(c: &mut Ctx, a: &[Bytes]) -> Reply {
 fn store(c: &mut Ctx, dst: &Bytes, r: Result<Set, Reply>, event: &'static str) -> Reply {
     match r {
         Ok(s) => {
-            let n = s.m.len();
+            let n = s.all().len();
             if n == 0 {
                 if c.del(dst) {
                     c.notify(note::GENERIC, "del", dst);
@@ -295,7 +296,7 @@ pub fn sintercard(c: &mut Ctx, a: &[Bytes]) -> Reply {
         };
     }
     match inter(c, &a[2..2 + n], limit) {
-        Ok(s) => Reply::Int(s.m.len() as i64),
+        Ok(s) => Reply::Int(s.all().len() as i64),
         Err(e) => e,
     }
 }
@@ -343,8 +344,8 @@ pub fn sscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
             let (all, next) = match s {
                 Some(s) if s.ints || s.packed => (s.members(), 0),
                 Some(s) => {
-                    let (part, next) = super::scan_part(at, s.m.len(), o.count, false);
-                    (part.filter_map(|i| s.m.get_index(i).cloned()).collect(), next)
+                    let (part, next) = super::scan_part(at, s.all().len(), o.count, false);
+                    (part.filter_map(|i| s.all().get_index(i).cloned()).collect(), next)
                 }
                 None => (Vec::new(), 0),
             };

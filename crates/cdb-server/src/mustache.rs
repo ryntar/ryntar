@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value as J};
 const MAX_DEPTH: usize = 64;
 /// the longest text a template may give
 const MAX_OUTPUT: usize = 16 << 20;
-/// The parts of a template that are run, those of a section once for each item.
+/// The parts of a template that are run, those of a section once for each item, and the items they print.
 const MAX_STEPS: usize = 5_000_000;
 
 #[derive(Debug)]
@@ -143,6 +143,46 @@ fn variable(v: &J) -> String {
     }
 }
 
+/// How many values print with `v`, and pieces of its text.
+fn weight(v: &J) -> usize {
+    match v {
+        J::Array(a) => 1 + a.iter().map(weight).sum::<usize>(),
+        J::Object(o) => 1 + o.iter().map(|(k, v)| 1 + k.len() / 64 + weight(v)).sum::<usize>(),
+        J::String(s) => 1 + s.len() / 64,
+        _ => 1,
+    }
+}
+
+/// The least bytes `v` prints.
+fn least(v: &J) -> usize {
+    match v {
+        J::Array(a) => 2 + a.iter().map(least).sum::<usize>(),
+        J::Object(o) => 2 + o.iter().map(|(k, v)| k.len() + least(v)).sum::<usize>(),
+        J::String(s) => s.len(),
+        _ => 0,
+    }
+}
+
+/// Counts what printing `v` takes, before it is done: `room` is what the text may still grow by.
+fn spend(v: &J, steps: &mut usize, room: usize) -> EsResult<()> {
+    *steps += weight(v);
+    if *steps > MAX_STEPS {
+        return Err(too_often());
+    }
+    if least(v) > room {
+        return Err(too_long());
+    }
+    Ok(())
+}
+
+fn too_often() -> EsError {
+    EsError::illegal("the sections of a template repeat too often")
+}
+
+fn too_long() -> EsError {
+    EsError::illegal("the text of a template is too long")
+}
+
 /// Text in a URL, as `java.net.URLEncoder` writes it.
 fn url_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -174,11 +214,11 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, steps: &mut usize
     // (lists in lists over the same list multiply, and may print nothing)
     *steps += 1 + parts.len();
     if *steps > MAX_STEPS {
-        return Err(EsError::illegal("the sections of a template repeat too often"));
+        return Err(too_often());
     }
     for p in parts {
         if out.len() > MAX_OUTPUT {
-            return Err(EsError::illegal("the text of a template is too long"));
+            return Err(too_long());
         }
         match p {
             Part::Text(t) => out.push_str(t),
@@ -189,6 +229,7 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, steps: &mut usize
                     .and_then(|v| v.as_array())
                     .map(|a| J::from(a.len()));
                 if let Some(v) = size.as_ref().or_else(|| lookup(scopes, name)) {
+                    spend(v, steps, MAX_OUTPUT)?;
                     let text = variable(v);
                     if *escape {
                         json_escape(out, &text);
@@ -246,7 +287,14 @@ fn call(
     if function == "url" {
         let mut text = String::new();
         run(body, scopes, &mut text, steps)?;
+        // (one inside another triples the text each time; the last value of the inner one is not looked at yet)
+        if text.len() > MAX_OUTPUT {
+            return Err(too_long());
+        }
         out.push_str(&url_encode(&text));
+        if out.len() > MAX_OUTPUT {
+            return Err(too_long());
+        }
         return Ok(());
     }
     let name = match body {
@@ -258,6 +306,9 @@ fn call(
         }
     };
     let v = lookup(scopes, name);
+    if let Some(v) = v {
+        spend(v, steps, MAX_OUTPUT)?;
+    }
     if function == "toJson" {
         if let Some(v) = v {
             // (a string is put in as it is, without quotes or escapes)
@@ -389,6 +440,15 @@ mod tests {
         let p = json!({"a": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]});
         let t = |n: usize| format!("{}x{}", "{{#a}}".repeat(n), "{{/a}}".repeat(n));
         assert_eq!(render(&t(4), &p).unwrap().len(), 10_000);
+        let two = json!({"a": vec![1; 20_000], "b": vec![""; 20_000]});
+        assert!(render("{{#a}}{{#join delimiter=''}}b{{/join}}{{/a}}", &two).is_err());
+        let urls = format!(
+            "{}{}{}",
+            "{{#url}}".repeat(60),
+            "{{{s}}}".repeat(16),
+            "{{/url}}".repeat(60)
+        );
+        assert!(render(&urls, &json!({"s": "!".repeat(1_000_000)})).is_err());
         let quiet = t(20).replace('x', "{{missing}}");
         assert!(render(&quiet, &p).is_err());
     }

@@ -97,6 +97,7 @@ impl Cluster {
             .arg(dir)
             .args(["--memory-limit", "200MB"])
             .env("RYNTAR_CLUSTER_SECRET", "a secret of this test only")
+            .env("RYNTAR_DESTRUCTIVE_REQUIRES_NAME", "false")
             .stdout(log.try_clone().expect("log"))
             .stderr(Stdio::from(log))
             .spawn()
@@ -643,6 +644,28 @@ fn a_lifecycle_policy_rolls_over_in_a_cluster() {
             "{s}"
         );
     }
+}
+
+/// `DELETE /_all` takes the indices from the cluster, not from the node that was asked.
+#[test]
+fn deleting_all_indices_deletes_them_on_every_node() {
+    let c = Cluster::start("delall");
+    for i in ["d1", "d2"] {
+        c.call(0, "PUT", &format!("/{i}"), r#"{"settings":{"number_of_replicas":0}}"#);
+    }
+    c.call(1, "DELETE", "/_all", "");
+    std::thread::sleep(Duration::from_secs(1));
+    for n in 0..3 {
+        for i in ["d1", "d2"] {
+            assert_eq!(
+                c.try_call(n, "GET", &format!("/{i}"), "").expect("an answer").0,
+                404,
+                "{i} on {n}"
+            );
+        }
+    }
+    // (none is left: nothing to do, as with a wildcard)
+    c.call(2, "DELETE", "/_all", "");
 }
 
 /// Parents and children found through each other, with their inner hits, asked of every node.

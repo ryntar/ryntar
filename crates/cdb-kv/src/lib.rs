@@ -672,7 +672,7 @@ impl Kv {
         let sh = self.db.shard(Db::shard_of(h));
         let e = sh.get(h, key)?;
         match &*e.val {
-            types::Value::Hash(x) => Some((x.m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(), e.ver)),
+            types::Value::Hash(x) => Some((x.map().iter().map(|(k, v)| (k.clone(), v.clone())).collect(), e.ver)),
             _ => None,
         }
     }
