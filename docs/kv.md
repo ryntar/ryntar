@@ -234,7 +234,7 @@ others, kv and Redis one after the other, twice (2026-12-19):
 kv runs a thread per connection. Under a CPU quota (`--cpus 2` on a machine with more) it keeps the
 connection threads on as many CPUs as the quota allows, the least busy ones (`KV_NO_CPU_FIT` turns this
 off): 593 thousand/s and p99.9 0.37 ms against 426 thousand/s for Redis (2026-12-20; before, 229 thousand/s
-with 50 ms stalls). Memory is higher than Redis's for streams (347–399 MB against 229 MB for 2 million
-entries of 100 bytes). With `--kv-appendfsync always` one node does 43–48 thousand `SET`/s (Redis 52–57);
+with 50 ms stalls). Memory is higher than Redis's for streams (310–330 MB against 237 MB for 2 million
+entries of 100 bytes, 2026-12-22; before, 480–640 MB: a write during a snapshot copied the whole stream). With `--kv-appendfsync always` one node does 43–48 thousand `SET`/s (Redis 52–57);
 in a cluster of three, where a write waits for a replica's disk too, 7–21 thousand/s with p50 2–4 ms on the
 Mac's disk (2026-12-20). The numbers vary between runs; compare only runs made side by side.
