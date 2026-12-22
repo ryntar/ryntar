@@ -114,10 +114,10 @@ const BATCH: usize = 256;
 
 fn election_timeout() -> Duration {
     // 1.0–2.0 s: with headroom for scheduler delays in containers
-    let r = (crate::util::now_ms() as u64)
-        .wrapping_mul(6364136223846793005)
-        .rotate_left(17)
-        % 1000;
+    // (random for each process: taken from the clock, nodes that start together would stand for election together, time
+    // after time, and none would get a majority)
+    use std::hash::{BuildHasher, Hasher};
+    let r = std::collections::hash_map::RandomState::new().build_hasher().finish() % 1000;
     Duration::from_millis(1000 + r)
 }
 
@@ -842,6 +842,13 @@ mod tests {
             .iter()
             .map(|e| (e.term, e.cmd["v"].as_u64().unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn election_timeouts_do_not_follow_the_clock() {
+        let all: HashSet<Duration> = (0..200).map(|_| election_timeout()).collect();
+        assert!(all.len() > 100, "{}", all.len());
+        assert!(all.iter().all(|t| (1000..2000).contains(&t.as_millis())));
     }
 
     #[test]
