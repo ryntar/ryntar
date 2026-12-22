@@ -18,7 +18,7 @@ Ryntar is an open-source search and analytics server. It speaks the Elasticsearc
 clients and queries and change only the address.
 
 - **Fast.** 4.7× lower median latency than Elasticsearch 9.5.7 over 144 operations.
-- **Small.** 6 MB of memory when idle, runs from 256 MB. One binary, no JVM, a 31 MB Docker image.
+- **Small.** 6 MB of memory when idle, runs from 256 MB. One binary, no JVM, a 36 MB Docker image.
 - **Capable.** Full text, aggregations, geo, vectors, ES|QL, snapshots, clusters with replicas.
 - **More than search.** Optional [Redis protocol](https://ryntar.com/docs/redis/) and
   [MCP for AI agents](https://ryntar.com/docs/mcp/) in the same process.
@@ -81,7 +81,9 @@ is nested queries: 20.5 ms against 18.7 ms.
 | **Operate** | [Configuration](https://ryntar.com/docs/configuration/) · [Memory](https://ryntar.com/docs/memory/) · [Monitoring](https://ryntar.com/docs/monitoring/) · [Snapshots](https://ryntar.com/docs/snapshots/) · [Upgrades](https://ryntar.com/docs/upgrades/) |
 | **Develop** | [Build and crates](docs/development.md) · [Embed in a Rust program](https://ryntar.com/docs/embedding/) · [Design decisions](docs/adr/) |
 
-Found a problem or a difference from Elasticsearch? [Open an issue](https://github.com/ryntar/ryntar/issues).
+Questions and ideas: [Discussions](https://github.com/ryntar/ryntar/discussions). A problem or a difference from
+Elasticsearch: [open an issue](https://github.com/ryntar/ryntar/issues). A security problem:
+[report it privately](https://github.com/ryntar/ryntar/security/advisories/new).
 
 ## License
 
