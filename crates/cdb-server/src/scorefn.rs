@@ -77,6 +77,8 @@ pub enum DecayMode {
 
 impl DecayMode {
     /// Combines the distances `fill` puts into the list; `None` without any. The list is used again and again.
+    // (not a part of the loop over the rows, which other functions share)
+    #[inline(never)]
     fn of(self, fill: impl FnOnce(&mut Vec<f64>)) -> Option<f64> {
         thread_local! {
             static DISTANCES: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
