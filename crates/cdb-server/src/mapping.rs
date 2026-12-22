@@ -761,6 +761,17 @@ impl Mapping {
                     "Invalid [path] value [{target}] for field alias [{name}]: an alias cannot refer to another alias."
                 )));
             }
+            if let Some(f) = self.fields.get(&path).filter(|f| f.alias_of.is_none()) {
+                return Err(EsError::illegal(format!(
+                    "mapper [{path}] cannot be changed from type [{}] to [alias]",
+                    f.type_name()
+                )));
+            }
+            if self.objects.contains(&path) || self.nested.contains_key(&path) {
+                return Err(EsError::illegal(format!(
+                    "can't merge a non object mapping [{path}] with an object mapping"
+                )));
+            }
             def.path = path.clone();
             def.alias_of = Some(target);
             def.copy_to.clear();

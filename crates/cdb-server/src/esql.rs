@@ -3427,7 +3427,7 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
             let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
             let search = json!({"query": query, "_source": names});
             let mut err = None;
-            crate::byquery::scan(srv, index, search, PAGE, |hits| {
+            crate::byquery::scan(srv, index, &[], search, PAGE, |hits| {
                 for h in hits {
                     let src = match &h["_source"] {
                         J::String(s) if s.starts_with(crate::util::raw_mark()) => {

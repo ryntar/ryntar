@@ -125,11 +125,42 @@ fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
     Ok(Response::json(status, crate::util_fmt::to_vec(&body)))
 }
 
+/// Parameters of `_delete_by_query` and `_update_by_query` the search of their documents takes.
+const WHICH: &[&str] = &[
+    "routing",
+    "preference",
+    "terminate_after",
+    "ignore_unavailable",
+    "allow_no_indices",
+    "expand_wildcards",
+];
+
+fn which(req: &Request) -> Vec<(String, String)> {
+    let named = |k: &str| WHICH.contains(&k);
+    req.query.iter().filter(|(k, _)| named(k)).cloned().collect()
+}
+
+/// A page of a search that not every shard answered: the documents of the others would be left out without a word.
+fn check_whole(page: &J) -> EsResult<()> {
+    let failed = page["_shards"]["failed"].as_u64().unwrap_or(0);
+    if failed == 0 && page["timed_out"] != true {
+        return Ok(());
+    }
+    let first = &page["_shards"]["failures"][0]["reason"]["reason"];
+    let why = first.as_str().unwrap_or("the search timed out");
+    Err(EsError::new(
+        503,
+        "search_phase_execution_exception",
+        format!("the documents of [{failed}] shards could not be read: {why}"),
+    ))
+}
+
 /// Scrolls over the documents matching `search` in `index` and hands every page of hits to `batch`, which
 /// returns `false` to stop early. The scroll context is released on every exit path.
 pub(crate) fn scan(
     srv: &Server,
     index: &str,
+    which: &[(String, String)],
     mut search: J,
     size: usize,
     mut batch: impl FnMut(&[J]) -> EsResult<bool>,
@@ -140,13 +171,20 @@ pub(crate) fn scan(
     search["track_total_hits"] = json!(true);
     let first = srv.dispatch(
         "POST",
-        &format!("/{index}/_search"),
-        vec![("scroll".into(), SCROLL_KEEP_ALIVE.into())],
+        &format!("/{}/_search", crate::util::url_encode(index)),
+        [
+            ("scroll".to_string(), SCROLL_KEEP_ALIVE.to_string()),
+            ("allow_partial_search_results".to_string(), "false".to_string()),
+        ]
+        .into_iter()
+        .chain(which.iter().cloned())
+        .collect(),
         &search,
     )?;
     let mut scroll_id = first["_scroll_id"].as_str().map(String::from);
     let mut page = first;
     let result = (|| loop {
+        check_whole(&page)?;
         let hits = page["hits"]["hits"].as_array().cloned().unwrap_or_default();
         if hits.is_empty() || !batch(&hits)? || hits.len() < size {
             return Ok(());
@@ -277,7 +315,10 @@ fn script_of(srv: &Server, body: &J) -> EsResult<Option<J>> {
 
 fn refresh(srv: &Server, index: &str, o: &Options) {
     if o.refresh {
-        let _ = srv.dispatch("POST", &format!("/{index}/_refresh"), vec![], &J::Null);
+        // (the search has judged the names: one it left out must not keep the others from being refreshed)
+        let lenient = vec![("ignore_unavailable".to_string(), "true".to_string())];
+        let path = format!("/{}/_refresh", crate::util::url_encode(index));
+        let _ = srv.dispatch("POST", &path, lenient, &J::Null);
     }
 }
 
@@ -296,17 +337,24 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
     let o = Options::parse(req, &body, None)?;
     let mut s = Stats::default();
     let mut seen = 0u64;
-    scan(srv, index, json!({"query": query, "_source": false}), o.batch, |hits| {
-        let n = take(hits, &o, seen);
-        seen += n as u64;
-        s.total += n as u64;
-        let mut lines = String::with_capacity(n * 96);
-        for h in &hits[..n] {
-            lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
-        }
-        let go_on = n == 0 || bulk_of(srv, &hits[..n], &lines, &mut s, &o)?;
-        Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
-    })?;
+    scan(
+        srv,
+        index,
+        &which(req),
+        json!({"query": query, "_source": false}),
+        o.batch,
+        |hits| {
+            let n = take(hits, &o, seen);
+            seen += n as u64;
+            s.total += n as u64;
+            let mut lines = String::with_capacity(n * 96);
+            for h in &hits[..n] {
+                lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
+            }
+            let go_on = n == 0 || bulk_of(srv, &hits[..n], &lines, &mut s, &o)?;
+            Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
+        },
+    )?;
     refresh(srv, index, &o);
     response(t0, s, "delete")
 }
@@ -322,7 +370,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
     let mut s = Stats::default();
     let mut seen = 0u64;
     // without a script every document is indexed again as it is: it picks up mapping changes
-    scan(srv, index, json!({ "query": query }), o.batch, |hits| {
+    scan(srv, index, &which(req), json!({ "query": query }), o.batch, |hits| {
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;
@@ -444,7 +492,7 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     let to_json = json!(to);
     let mut s = Stats::default();
     let mut seen = 0u64;
-    scan(srv, &from, search, o.batch, |hits| {
+    scan(srv, &from, &[], search, o.batch, |hits| {
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;

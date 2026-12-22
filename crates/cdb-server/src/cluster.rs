@@ -2955,11 +2955,10 @@ impl Node {
         let allow_none = req.param("allow_no_indices") != Some("false");
         let named = crate::scope::narrow(&self.server, "POST", "_search", Some(expr))?;
         let expr = named.as_deref().unwrap_or(expr);
-        let list = match self.server.cat().resolve(expr, allow_none) {
-            Ok(l) => l,
-            Err(_) if req.param("ignore_unavailable") == Some("true") => vec![],
-            Err(e) => return Err(e),
-        };
+        let ignore = req.param("ignore_unavailable") == Some("true");
+        let there = ignore.then(|| self.server.cat().present(expr));
+        let expr = there.as_deref().unwrap_or(expr);
+        let list = self.server.cat().resolve(expr, allow_none)?;
         // (a wildcard that matches nothing resolves to nothing; here the client does not allow that)
         if list.is_empty() && !allow_none && req.param("ignore_unavailable") != Some("true") {
             return Err(EsError::index_not_found(expr));
@@ -3231,6 +3230,10 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             get_doc(n, idx, id, req.param("routing"), req.param("_source") == Some("false"))
         }
         ("POST" | "GET", ["_refresh"]) => refresh(n, "_all"),
+        ("POST" | "GET", [idx, "_refresh"]) if req.flag("ignore_unavailable") => {
+            let there = n.server.cat().present(idx);
+            refresh(n, &there)
+        }
         ("POST" | "GET", [idx, "_refresh"]) => refresh(n, idx),
         ("POST", ["_forcemerge"]) => forcemerge(n, "_all", req),
         ("POST", [idx, "_forcemerge"]) => forcemerge(n, idx, req),
@@ -3428,7 +3431,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
 
 pub(crate) fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
     util::check_destructive(expr)?;
-    let list = n.server.cat().resolve(expr, true)?;
+    let list = n.server.cat().resolve_own(expr, true)?;
     if list.is_empty() && !util::names_many(expr) {
         return Err(EsError::index_not_found(expr));
     }
@@ -4252,6 +4255,14 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
                     pos += 1;
                     continue;
                 }
+            }
+        }
+        if let Some(i) = id.as_deref().filter(|_| crate::scope::is_limited()) {
+            let given = m.get("routing").and_then(|r| r.as_str()).or(req.param("routing"));
+            if let Err(e) = crate::scope::check_doc(&n.server, &idx, i, given) {
+                errs.push((pos, action.clone(), crate::api::Server::item_err(&idx, i, &e)));
+                pos += 1;
+                continue;
             }
         }
         // (a data stream judges each document: its action and `@timestamp`)

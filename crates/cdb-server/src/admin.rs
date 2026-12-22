@@ -1229,7 +1229,9 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
         }
         ["count"] | ["count", _] => {
             // (a count as any other: through the filters of aliases, and from every node)
-            let path = parts.get(1).map_or("/_count".to_string(), |i| format!("/{i}/_count"));
+            let path = parts.get(1).map_or("/_count".to_string(), |i| {
+                format!("/{}/_count", crate::util::url_encode(i))
+            });
             let n = srv.dispatch("GET", &path, vec![], &J::Null)?["count"].clone();
             table(
                 req,

@@ -6167,6 +6167,68 @@ impl Catalog {
         Ok(out)
     }
 
+    /// `expr` without the names of indices that are not there (`ignore_unavailable=true`): the others stay.
+    pub fn present(&self, expr: &str) -> String {
+        let streams = self.meta.get("data_streams");
+        let there = |p: &str| {
+            p.starts_with('-')
+                || p.contains(['*', '?'])
+                || p == "_all"
+                || self.indices.contains_key(p)
+                || self.aliases.contains_key(p)
+                || streams.is_some_and(|d| d.contains_key(p))
+        };
+        let parts = expr.split(',').map(str::trim).filter(|p| !p.is_empty());
+        let kept: Vec<&str> = parts.filter(|p| there(p)).collect();
+        if kept.iter().all(|p| p.starts_with('-')) && !expr.is_empty() {
+            return "*,-*".into();
+        }
+        kept.join(",")
+    }
+
+    /// The indices `expr` names itself, for requests that remove them: an alias is refused by its name (as
+    /// Elasticsearch does) and a wildcard matches names of indices only. The name of a data stream stands for its
+    /// backing indices.
+    pub fn resolve_own(&self, expr: &str, allow_no_indices: bool) -> EsResult<Vec<Arc<Index>>> {
+        let mut names: Vec<&str> = Vec::new();
+        let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
+        let parts: Vec<&str> = expr.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+        let streams = self.meta.get("data_streams");
+        for part in &parts {
+            if part.starts_with('-') || part.contains(['*', '?']) || self.indices.contains_key(*part) {
+                continue;
+            }
+            if self.aliases.contains_key(*part) && !streams.is_some_and(|d| d.contains_key(*part)) {
+                return Err(EsError::illegal(format!(
+                    "The provided expression [{part}] matches an alias, specify the corresponding concrete indices instead."
+                )));
+            }
+        }
+        let list = self.resolve(expr, allow_no_indices)?;
+        let wild: Vec<&str> = parts
+            .iter()
+            .copied()
+            .filter(|p| !p.starts_with('-') && p.contains(['*', '?']))
+            .collect();
+        names.extend(parts.iter().filter(|p| !p.contains(['*', '?'])));
+        let stream_of = |i: &str| -> Vec<&String> {
+            let has = |ds: &J| ds["indices"].as_array().is_some_and(|l| l.iter().any(|x| x == i));
+            streams
+                .into_iter()
+                .flatten()
+                .filter(|(_, ds)| has(ds))
+                .map(|(n, _)| n)
+                .collect()
+        };
+        Ok(list
+            .into_iter()
+            .filter(|i| {
+                let of = |n: &str| names.contains(&n) || wild.iter().any(|w| util::wildcard(w, n));
+                of(&i.name) || stream_of(&i.name).into_iter().any(|n| of(n))
+            })
+            .collect())
+    }
+
     /// Index for writing by name or alias.
     pub fn write_index(&self, name: &str) -> EsResult<Option<Arc<Index>>> {
         if let Some(i) = self.indices.get(name) {

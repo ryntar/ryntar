@@ -32,6 +32,9 @@ pub enum V {
     Null,
     Bool(bool),
     Int(i64),
+    /// a whole number above the largest `long`, as it stands in a document (a `BigInteger` in Elasticsearch):
+    /// it is kept exact, and arithmetic takes it as a double
+    Big(u64),
     Num(f64),
     Str(Rc<str>),
     List(Rc<RefCell<Vec<V>>>),
@@ -138,7 +141,10 @@ impl V {
             J::Bool(b) => V::Bool(*b),
             J::Number(n) => match n.as_i64() {
                 Some(i) => V::Int(i),
-                None => V::Num(n.as_f64().unwrap_or(f64::NAN)),
+                None => match n.as_u64() {
+                    Some(u) => V::Big(u),
+                    None => V::Num(n.as_f64().unwrap_or(f64::NAN)),
+                },
             },
             J::String(s) => V::Str(Rc::from(s.as_str())),
             J::Array(a) => V::List(Rc::new(RefCell::new(a.iter().map(V::from_json).collect()))),
@@ -194,7 +200,7 @@ impl V {
             Ok(())
         };
         match self {
-            V::Null | V::Bool(_) | V::Int(_) | V::Num(_) => {
+            V::Null | V::Bool(_) | V::Int(_) | V::Big(_) | V::Num(_) => {
                 work(1);
                 Ok(())
             }
@@ -234,6 +240,7 @@ impl V {
             V::Null | V::Rng(_) => J::Null,
             V::Bool(b) => J::Bool(*b),
             V::Int(i) => J::from(*i),
+            V::Big(u) => J::from(*u),
             V::Num(x) => serde_json::Number::from_f64(*x).map(J::Number).unwrap_or(J::Null),
             V::Str(s) => J::String(s.to_string()),
             V::List(l) => J::Array(l.borrow().iter().map(V::json).collect()),
@@ -255,6 +262,7 @@ impl V {
             V::Null => "null",
             V::Bool(_) => "boolean",
             V::Int(_) => "long",
+            V::Big(_) => "java.math.BigInteger",
             V::Num(_) => "double",
             V::Str(_) => "String",
             V::List(_) => "List",
@@ -1070,6 +1078,7 @@ fn truthy(v: &V) -> EsResult<bool> {
 fn as_f64(v: &V) -> Option<f64> {
     match v {
         V::Int(i) => Some(*i as f64),
+        V::Big(u) => Some(*u as f64),
         V::Num(x) => Some(*x),
         _ => None,
     }
@@ -1107,6 +1116,9 @@ fn equal_in(a: &V, b: &V, depth: usize, budget: &mut usize) -> bool {
     match (a, b) {
         (V::Null, V::Null) => true,
         (V::Bool(x), V::Bool(y)) => x == y,
+        (V::Int(x), V::Int(y)) => x == y,
+        (V::Big(x), V::Big(y)) => x == y,
+        (V::Int(_), V::Big(_)) | (V::Big(_), V::Int(_)) => false,
         (V::Str(x), V::Str(y)) => x == y,
         (V::List(x), V::List(y)) if Rc::ptr_eq(x, y) => true,
         (V::Map(x), V::Map(y)) if Rc::ptr_eq(x, y) => true,
@@ -1143,6 +1155,10 @@ fn compare(a: &V, b: &V) -> EsResult<std::cmp::Ordering> {
             work_checked(x.len().min(y.len()) / PIECE)?;
             Ok(x.cmp(y))
         }
+        (V::Int(x), V::Int(y)) => Ok(x.cmp(y)),
+        (V::Big(x), V::Big(y)) => Ok(x.cmp(y)),
+        (V::Int(_), V::Big(_)) => Ok(std::cmp::Ordering::Less),
+        (V::Big(_), V::Int(_)) => Ok(std::cmp::Ordering::Greater),
         _ => match (as_f64(a), as_f64(b)) {
             (Some(x), Some(y)) => Ok(x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)),
             _ => Err(err(format!(
@@ -1583,7 +1599,8 @@ impl Run {
             }
             Expr::Lambda(..) => return Err(err("a function cannot be used as a value here")),
             Expr::Neg(x) => match self.eval(x)? {
-                V::Int(i) => V::Int(-i),
+                V::Int(i) => V::Int(i.wrapping_neg()),
+                V::Big(u) => V::Num(-(u as f64)),
                 V::Num(f) => V::Num(-f),
                 other => return Err(err(format!("cannot negate [{}]", other.type_name()))),
             },
@@ -1640,6 +1657,9 @@ impl Run {
                 match (ty.as_str(), &v) {
                     ("int" | "long" | "short" | "byte" | "Integer" | "Long", V::Num(f)) => V::Int(f.trunc() as i64),
                     ("double" | "float" | "Double", V::Int(i)) => V::Num(*i as f64),
+                    ("double" | "float" | "Double", V::Big(u)) => V::Num(*u as f64),
+                    // (the low 64 bits, as `BigInteger.longValue`)
+                    ("int" | "long" | "short" | "byte" | "Integer" | "Long", V::Big(u)) => V::Int(*u as i64),
                     ("String", other) if !matches!(other, V::Str(_) | V::Null) => V::str(other.text()?),
                     _ => v,
                 }
@@ -1654,7 +1674,8 @@ impl Run {
                         | ("Map" | "HashMap", V::Map(_))
                         | ("Integer" | "Long", V::Int(_))
                         | ("Double" | "Float", V::Num(_))
-                        | ("Number", V::Int(_) | V::Num(_))
+                        | ("BigInteger", V::Big(_))
+                        | ("Number", V::Int(_) | V::Big(_) | V::Num(_))
                 ))
             }
         })
@@ -1985,10 +2006,11 @@ impl Run {
                     _ => return Err(unknown()),
                 }
             }
-            V::Int(_) | V::Num(_) | V::Bool(_) => match name {
+            V::Int(_) | V::Big(_) | V::Num(_) | V::Bool(_) => match name {
                 "toString" => V::str(target.text()?),
                 "intValue" | "longValue" => match target {
                     V::Num(f) => V::Int(f.trunc() as i64),
+                    V::Big(u) => V::Int(*u as i64),
                     other => other.clone(),
                 },
                 "doubleValue" | "floatValue" => V::Num(as_f64(target).unwrap_or(f64::NAN)),

@@ -598,7 +598,7 @@ pub(crate) fn names_to_delete(srv: &Server, expr: &str) -> EsResult<Option<Strin
     if !cat.meta.get(SECTION).is_some_and(|m| !m.is_empty()) {
         return Ok(Some(expr.to_string()));
     }
-    let mut list = cat.resolve(expr, true)?;
+    let mut list = cat.resolve_own(expr, true)?;
     let named: Vec<&str> = expr.split(',').map(str::trim).collect();
     let wild = |i: &Index| {
         let ds = cat.meta[SECTION]

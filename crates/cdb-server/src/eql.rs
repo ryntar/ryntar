@@ -335,7 +335,12 @@ fn post_filter(srv: &Server, target: &str, cond: &Cond, events: Vec<J>) -> EsRes
             "query": {"bool": {"filter": [{"ids": {"values": ids}}, q]}},
             "track_total_hits": false
         });
-        let res = srv.dispatch("POST", &format!("/{target}/_search"), vec![], &req)?;
+        let res = srv.dispatch(
+            "POST",
+            &format!("/{}/_search", crate::util::url_encode(target)),
+            vec![],
+            &req,
+        )?;
         sets.push(
             res["hits"]["hits"]
                 .as_array()
@@ -765,7 +770,12 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         "sort": sort,
         "track_total_hits": if exact { J::Bool(false) } else { json!(MAX_STAGE_EVENTS + 1) }
     });
-    let res = srv.dispatch("POST", &format!("/{target}/_search"), vec![], &req)?;
+    let res = srv.dispatch(
+        "POST",
+        &format!("/{}/_search", crate::util::url_encode(target)),
+        vec![],
+        &req,
+    )?;
     if !exact && res["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_STAGE_EVENTS as u64 {
         return Err(EsError::unsupported(format!(
             "EQL functions over more than {MAX_STAGE_EVENTS} candidate events"
@@ -990,7 +1000,12 @@ fn sequence(
             "sort": ["_doc"],
             "track_total_hits": MAX_STAGE_EVENTS + 1
         });
-        let res = srv.dispatch("POST", &format!("/{target}/_search"), vec![], &req)?;
+        let res = srv.dispatch(
+            "POST",
+            &format!("/{}/_search", crate::util::url_encode(target)),
+            vec![],
+            &req,
+        )?;
         let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
         if res["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_STAGE_EVENTS as u64 {
             return Err(EsError::unsupported(format!(

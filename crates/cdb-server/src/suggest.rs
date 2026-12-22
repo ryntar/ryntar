@@ -135,7 +135,7 @@ fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) 
     let prefix = analyze(text);
     let found = srv.dispatch(
         "POST",
-        &format!("/{index}/_search"),
+        &format!("/{}/_search", crate::util::url_encode(index)),
         vec![],
         &json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": 10001}),
     )?;
@@ -150,7 +150,7 @@ fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) 
         None => None,
         Some(f) => Some(srv.dispatch(
             "POST",
-            &format!("/{index}/_search"),
+            &format!("/{}/_search", crate::util::url_encode(index)),
             vec![],
             &json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": false, "_source": f}),
         )?),

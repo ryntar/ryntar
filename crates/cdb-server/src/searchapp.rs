@@ -131,7 +131,7 @@ fn search(srv: &Server, req: &Request, app: &J) -> EsResult<Response> {
         .collect();
     let mut r = req.clone();
     r.method = "POST".into();
-    r.path = format!("/{}/_search", names.join(","));
+    r.path = format!("/{}/_search", crate::util::url_encode(&names.join(",")));
     r.body = body.to_string().into_bytes();
     // (a request of its own: the caller's rights on the indices are checked there)
     srv.route(&r)

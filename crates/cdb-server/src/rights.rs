@@ -409,6 +409,9 @@ fn of_caller(srv: &Server) -> Vec<J> {
     vec![json!({"cluster": cluster, "indices": indices})]
 }
 
+/// The most pairs of a name and a privilege one `_has_privileges` answers.
+const MAX_ASKED: usize = 100_000;
+
 fn has_privileges(srv: &Server, body: &J) -> EsResult<J> {
     let (ck, ik) = (cluster_kind(), index_kind());
     let roles = of_caller(srv);
@@ -424,6 +427,20 @@ fn has_privileges(srv: &Server, body: &J) -> EsResult<J> {
     let count = |k: &str| asked(k).as_array().map_or(0, |a| a.len());
     if count("cluster") + count("index") + count("application") == 0 {
         return Err(validation("must specify at least one privilege"));
+    }
+    // (names times privileges: a small body can ask for an answer of any size, and everybody may ask)
+    let len = |v: &J| v.as_array().map_or(1, Vec::len);
+    let pairs = |k: &str, of: &str| -> usize {
+        let groups = asked(k).as_array().into_iter().flatten();
+        groups
+            .map(|g| len(&g[of]).saturating_mul(len(&g["privileges"])))
+            .fold(0, usize::saturating_add)
+    };
+    let n = pairs("index", "names").saturating_add(pairs("application", "resources"));
+    if n > MAX_ASKED {
+        return Err(EsError::illegal(format!(
+            "too many privileges to check: [{n}], the limit is [{MAX_ASKED}]"
+        )));
     }
     let mut every = true;
     let mut out_cluster = Map::new();

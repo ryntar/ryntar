@@ -139,6 +139,8 @@ mod query;
 mod querystring;
 mod raft;
 mod ranges;
+#[cfg(test)]
+mod regress;
 mod retrievers;
 mod rewrite;
 mod rights;

@@ -178,7 +178,11 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
     })?;
     let (status, doc) = srv.call(
         "GET",
-        &format!("/{index}/_doc/{}", crate::util::url_encode(id)),
+        &format!(
+            "/{}/_doc/{}",
+            crate::util::url_encode(index),
+            crate::util::url_encode(id)
+        ),
         vec![],
         &J::Null,
     );
@@ -195,7 +199,12 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
     let search = json!({
         "query": query, "post_filter": {"ids": {"values": [id]}}, "size": 1, "explain": true, "_source": false
     });
-    let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &search);
+    let (status, r) = srv.call(
+        "POST",
+        &format!("/{}/_search", crate::util::url_encode(index)),
+        vec![],
+        &search,
+    );
     if status >= 400 {
         return Err(error_of(status, &r));
     }
@@ -282,7 +291,7 @@ pub fn validate(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Re
     };
     // values are checked against the mappings by running the query for no hits
     let path = match index {
-        Some(i) => format!("/{i}/_search"),
+        Some(i) => format!("/{}/_search", crate::util::url_encode(i)),
         None => "/_search".to_string(),
     };
     let (status, r) = srv.call(
@@ -404,7 +413,12 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                 search["query"] = json!({"bool": {"filter": [filter, {"term": {"_index": i.name}}]}});
                 target = named.to_string();
             }
-            let (status, r) = srv.call("POST", &format!("/{target}/_search"), vec![], &search);
+            let (status, r) = srv.call(
+                "POST",
+                &format!("/{}/_search", crate::util::url_encode(&target)),
+                vec![],
+                &search,
+            );
             if status >= 400 {
                 return Err(error_of(status, &r));
             }
@@ -647,7 +661,12 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
             "size": 0, "track_total_hits": false, "query": query,
             "aggs": {"t": {"terms": {"field": field, "include": pattern, "size": asked, "order": {"_key": "asc"}}}}
         });
-        let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &search);
+        let (status, r) = srv.call(
+            "POST",
+            &format!("/{}/_search", crate::util::url_encode(index)),
+            vec![],
+            &search,
+        );
         if status >= 400 {
             return Err(error_of(status, &r));
         }
@@ -825,7 +844,11 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
         (Some(id), None) => {
             let (status, d) = srv.call(
                 "GET",
-                &format!("/{index}/_doc/{}", crate::util::url_encode(id)),
+                &format!(
+                    "/{}/_doc/{}",
+                    crate::util::url_encode(index),
+                    crate::util::url_encode(id)
+                ),
                 vec![],
                 &J::Null,
             );

@@ -1370,7 +1370,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         }
         let size = sel.limit.unwrap_or(fetch + 1).min(fetch + 1);
         let req = json!({"size": size, "query": query, "sort": sort, "track_total_hits": false});
-        let res = srv.dispatch("POST", &format!("/{}/_search", sel.from), vec![], &req)?;
+        let res = srv.dispatch(
+            "POST",
+            &format!("/{}/_search", crate::util::url_encode(&sel.from)),
+            vec![],
+            &req,
+        )?;
         let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
         if hits.len() > fetch && sel.limit.is_none_or(|l| l > fetch) {
             return Err(EsError::unsupported("SQL results larger than [fetch_size] (cursors)"));
@@ -1458,7 +1463,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
     let mut buckets: Vec<J> = Vec::new();
     if groups.is_empty() {
         let req = json!({"size": 0, "query": query, "track_total_hits": true, "aggs": aggs});
-        let res = srv.dispatch("POST", &format!("/{}/_search", sel.from), vec![], &req)?;
+        let res = srv.dispatch(
+            "POST",
+            &format!("/{}/_search", crate::util::url_encode(&sel.from)),
+            vec![],
+            &req,
+        )?;
         let mut b = res["aggregations"].clone();
         if !b.is_object() {
             b = json!({});
@@ -1478,7 +1488,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                 comp["after"] = a.clone();
             }
             let req = json!({"size": 0, "query": query, "aggs": {"g": {"composite": comp, "aggs": aggs}}});
-            let res = srv.dispatch("POST", &format!("/{}/_search", sel.from), vec![], &req)?;
+            let res = srv.dispatch(
+                "POST",
+                &format!("/{}/_search", crate::util::url_encode(&sel.from)),
+                vec![],
+                &req,
+            )?;
             let page = res["aggregations"]["g"]["buckets"]
                 .as_array()
                 .cloned()

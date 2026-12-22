@@ -329,7 +329,7 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         // every stored query
         let stored = crate::join::in_time(srv.dispatch(
             "POST",
-            &format!("/{target}/_search"),
+            &format!("/{}/_search", crate::util::url_encode(target)),
             vec![],
             &json!({"size": MAX_QUERIES, "track_total_hits": MAX_QUERIES + 1, "query": {"exists": {"field": field}}, "sort": ["_doc"]}),
         )?)?;

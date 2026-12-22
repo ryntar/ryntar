@@ -318,7 +318,7 @@ fn stale_docs(core: &Core, kv: &cdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
         let (mut st, mut v) = ask(
             core,
             "POST",
-            &format!("/{index}/_search"),
+            &format!("/{}/_search", crate::util::url_encode(&index)),
             &[("scroll", "5m")],
             serde_json::to_vec(&first).unwrap_or_default(),
         );

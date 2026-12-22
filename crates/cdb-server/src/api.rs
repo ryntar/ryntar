@@ -747,6 +747,10 @@ impl Server {
             ("POST" | "PUT", ["_bulk"]) => self.bulk(req, None),
             ("POST" | "PUT", [idx, "_bulk"]) => self.bulk(req, Some(idx)),
             ("POST" | "GET", ["_refresh"]) => self.refresh(None),
+            ("POST" | "GET", [idx, "_refresh"]) if req.flag("ignore_unavailable") => {
+                let there = self.cat().present(idx);
+                self.refresh(Some(&there.as_str()))
+            }
             ("POST" | "GET", [idx, "_refresh"]) => self.refresh(Some(idx)),
             ("POST", ["_forcemerge"]) => self.forcemerge(None, req),
             ("POST", [idx, "_forcemerge"]) => self.forcemerge(Some(idx), req),
@@ -1358,7 +1362,7 @@ impl Server {
                     _ => vec![],
                 };
                 for e in names {
-                    going.extend(cat.resolve(e, false)?.iter().map(|i| i.name.clone()));
+                    going.extend(cat.resolve_own(e, false)?.iter().map(|i| i.name.clone()));
                 }
             }
         }
@@ -1383,7 +1387,11 @@ impl Server {
             let idx_exprs = list("index", "indices");
             let mut targets = Vec::new();
             for e in &idx_exprs {
-                for i in cat.resolve(e, false)? {
+                let list = match kind.as_str() {
+                    "remove_index" => cat.resolve_own(e, false)?,
+                    _ => cat.resolve(e, false)?,
+                };
+                for i in list {
                     targets.push(i.name.clone());
                 }
             }
@@ -1720,7 +1728,7 @@ impl Server {
     fn delete_if(&self, expr: &str, uuid: Option<&str>) -> EsResult<Response> {
         util::check_destructive(expr)?;
         let mut cat = self.cat_mut();
-        let mut list = cat.resolve(expr, true)?;
+        let mut list = cat.resolve_own(expr, true)?;
         list.retain(|i| uuid.is_none_or(|u| i.uuid == u));
         if list.is_empty() && !util::names_many(expr) {
             return Err(EsError::index_not_found(expr));
@@ -2584,6 +2592,17 @@ impl Server {
             }
             ingest_took = Some(ingest_t0.elapsed().as_millis() as u64);
         }
+        if crate::scope::is_limited() {
+            ingest_errors.resize_with(ops.len(), || None);
+            for (i, (_, idx, id, ..)) in ops.iter().enumerate() {
+                let new = replaced.get(i).and_then(|r| r.as_ref());
+                let (idx, id) = new.map_or((idx, id), |(idx, id, _)| (idx, id));
+                if let (None, Some(id)) = (&ingest_errors[i], id) {
+                    let r = crate::scope::check_doc(self, idx, id, routings[i].as_deref());
+                    ingest_errors[i] = r.err();
+                }
+            }
+        }
         let ops: Vec<Op> = ops
             .into_iter()
             .enumerate()
@@ -3044,14 +3063,9 @@ impl Server {
         let ignore = req.param("ignore_unavailable") == Some("true");
         let named = crate::scope::narrow(self, "POST", "_search", Some(expr))?;
         let expr = named.as_deref().unwrap_or(expr);
-        let list = match self.cat().resolve(expr, allow_none) {
-            Ok(l) => l,
-            Err(e) if ignore => {
-                let _ = e;
-                vec![]
-            }
-            Err(e) => return Err(e),
-        };
+        let there = ignore.then(|| self.cat().present(expr));
+        let expr = there.as_deref().unwrap_or(expr);
+        let list = self.cat().resolve(expr, allow_none)?;
         // (a wildcard that matches nothing resolves to nothing; here the client does not allow that)
         if list.is_empty() && !allow_none && req.param("ignore_unavailable") != Some("true") {
             return Err(EsError::index_not_found(expr));

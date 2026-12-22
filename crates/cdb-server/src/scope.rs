@@ -190,7 +190,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         // (the search of an application is a request of its own, on the indices the application names)
         ["_application", "search_application", _, "_search"] => Handler,
         ["_application", ..] | ["_query_rules", ..] => cluster,
-        ["_security", "_authenticate"] | ["_security", "user", "_has_privileges"] => Open,
+        ["_security", "_authenticate"] if matches!(method, "GET" | "HEAD") => Open,
+        ["_security", "user", "_has_privileges"] if matches!(method, "GET" | "POST") => Open,
         ["_security", ..] => Cluster(Role::Admin),
         ["_render", "template"] | ["_render", "template", _] => cluster,
         ["_search", "template"] => Insert(0, Any),
@@ -543,6 +544,58 @@ pub(crate) fn check_write(srv: &Server, name: &str) -> EsResult<()> {
     }
 }
 
+/// Refuses a caller who reaches the document `id` only through an alias whose filter hides it. The index behind the
+/// alias is not theirs, so the filter holds for reads and writes by id as well as for searches. (Elasticsearch
+/// ignores the filter here; it has document level security instead.) A document that does not exist is no secret.
+pub(crate) fn check_doc(srv: &Server, name: &str, id: &str, routing: Option<&str>) -> EsResult<()> {
+    let Some(cred) = limited() else { return Ok(()) };
+    let behind: Vec<String> = {
+        let cat = srv.cat();
+        if !cat.aliases.contains_key(name) {
+            return Ok(());
+        }
+        let hides = |i: &str| !permitted(&cat, cred, Role::Read, i);
+        let filtered = cat.alias_filters(name).into_iter().filter(|(_, f)| f.is_some());
+        filtered.map(|(i, _)| i).filter(|i| hides(i)).collect()
+    };
+    if behind.is_empty() {
+        return Ok(());
+    }
+    let routing = srv
+        .write_routing(name, routing)
+        .unwrap_or_else(|_| routing.map(String::from));
+    for index in behind {
+        let own = util::url_encode(&index);
+        let seen = || {
+            let mut query = vec![("_source".to_string(), "false".to_string())];
+            query.extend(routing.iter().map(|r| ("routing".to_string(), r.clone())));
+            let path = format!("/{own}/_doc/{}", util::url_encode(id));
+            let (status, doc) = with_names([index.clone()], || srv.call("GET", &path, query, &J::Null));
+            if status == 404 {
+                return Some(true);
+            }
+            let find = serde_json::json!({
+                "size": 1, "_source": false, "seq_no_primary_term": true,
+                "query": {"bool": {"filter": [{"ids": {"values": [id]}}, {"term": {"_index": index}}]}},
+            });
+            let (_, found) = srv.call("POST", &format!("/{}/_search", util::url_encode(name)), vec![], &find);
+            let hit = &found["hits"]["hits"][0]["_seq_no"];
+            // (the search may still see an older version of the document)
+            (hit.is_u64() && *hit == doc["_seq_no"]).then_some(true)
+        };
+        let shown = seen().is_some() || {
+            with_names([index.clone()], || {
+                srv.call("POST", &format!("/{own}/_refresh"), vec![], &J::Null)
+            });
+            seen().is_some()
+        };
+        if !shown {
+            return Err(denied(cred, action("GET", &["_doc"]), &[name]));
+        }
+    }
+    Ok(())
+}
+
 /// Whether the caller may know of the index, alias or data stream `name`.
 pub(crate) fn visible(cat: &Catalog, name: &str) -> bool {
     limited().is_none_or(|c| permitted(cat, c, Role::Read, name))
@@ -657,6 +710,9 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
             }
             if state {
                 return Err(denied(cred, STATE, &[]));
+            }
+            if let [name, "_doc" | "_source" | "_create" | "_update" | "_termvectors", id, ..] = parts.as_slice() {
+                check_doc(srv, name, id, req.param("routing"))?;
             }
             if let (Place::Path([(i, _), (a, Names::Aliases)]), true) = (place, act.0 == "indices:admin/aliases") {
                 // a wildcard among aliases means those of the indices
@@ -950,6 +1006,10 @@ mod tests {
             ("GET /open1,secret/_doc/1", ""),
             ("GET /open*,secret/_source/1", ""),
             ("GET /secret/_source/1", ""),
+            ("GET /openalias/_doc/1", ""),
+            ("GET /openalias/_source/1", ""),
+            ("GET /openalias/_termvectors/1?fields=t", ""),
+            ("POST /openalias/_mget", r#"{"ids":["1"]}"#),
             ("GET /secret/_explain/1", r#"{"query":{"match_all":{}}}"#),
             ("GET /open1,secret/_termvectors/1?fields=t", ""),
             ("POST /secret/_terms_enum", r#"{"field":"k","string":"T"}"#),
@@ -1036,6 +1096,30 @@ mod tests {
             (&g["docs"][0]["found"], &g["docs"][1]["error"]["type"]),
             (&json!(true), &json!("security_exception"))
         );
+        // through an alias with a filter: the documents it shows, by id too
+        good(&s, r, "GET /openalias/_doc/2", "");
+        refused(&s, r, "GET /openalias/_doc/1", "");
+        assert_eq!(text(&s, r, "GET /openalias/_doc/none", "").0, 404);
+        let w = cred(Credential::new("w", "x", Role::None).on(Role::Write, ["open*"]));
+        refused(&s, w, "PUT /openalias/_doc/1", r#"{"k":"x"}"#);
+        refused(&s, w, "DELETE /openalias/_doc/1", "");
+        refused(&s, w, "POST /openalias/_update/1", r#"{"doc":{"k":"shared"}}"#);
+        let b = good(
+            &s,
+            w,
+            "POST /openalias/_bulk",
+            "{\"delete\":{\"_id\":\"1\"}}\n{\"index\":{\"_id\":\"3\"}}\n{\"k\":\"shared\"}\n{\"update\":{\"_id\":\"2\"}}\n{\"doc\":{\"n\":4}}\n",
+        );
+        let st: Vec<J> = b["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i.as_object().unwrap().values().next().unwrap()["status"].clone())
+            .collect();
+        assert_eq!(st, [403, 201, 200], "{b}");
+        // (a document written a moment ago is judged as it is now)
+        good(&s, w, "PUT /openalias/_doc/3", r#"{"k":"other"}"#);
+        refused(&s, w, "GET /openalias/_doc/3", "");
         good(&s, r, "POST /_query", r#"{"query":"FROM open1 | LIMIT 10"}"#);
         assert_eq!(
             good(&s, r, "GET /_data_stream", "")["data_streams"]

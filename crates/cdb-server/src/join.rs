@@ -197,7 +197,12 @@ fn matches(srv: &Server, target: &str, query: J, scores: bool) -> EsResult<Vec<(
         "sort": if scores { json!(["_score"]) } else { json!(["_doc"]) },
         "track_scores": scores
     });
-    let res = in_time(srv.dispatch("POST", &format!("/{target}/_search"), vec![], &req)?)?;
+    let res = in_time(srv.dispatch(
+        "POST",
+        &format!("/{}/_search", crate::util::url_encode(target)),
+        vec![],
+        &req,
+    )?)?;
     let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
     if res["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_MATCHES as u64 {
         return Err(EsError::unsupported(format!(
@@ -349,7 +354,11 @@ pub fn fill_inner_hits(srv: &Server, target: &str, out: &mut J, specs: &[InnerSp
                             .unwrap_or_default();
                         srv.dispatch(
                             "GET",
-                            &format!("/{index}/_doc/{}", crate::util::url_encode(&id)),
+                            &format!(
+                                "/{}/_doc/{}",
+                                crate::util::url_encode(&index),
+                                crate::util::url_encode(&id)
+                            ),
                             routing,
                             &J::Null,
                         )
@@ -376,7 +385,12 @@ pub fn fill_inner_hits(srv: &Server, target: &str, out: &mut J, specs: &[InnerSp
                     req[k] = v.clone();
                 }
             }
-            let res = in_time(srv.dispatch("POST", &format!("/{index}/_search"), vec![], &req)?)?;
+            let res = in_time(srv.dispatch(
+                "POST",
+                &format!("/{}/_search", crate::util::url_encode(&index)),
+                vec![],
+                &req,
+            )?)?;
             all.insert(s.name.clone(), json!({"hits": res["hits"].clone()}));
         }
         h["inner_hits"] = J::Object(all);
