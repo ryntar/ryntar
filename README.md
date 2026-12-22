@@ -7,7 +7,7 @@ by changing only the address.
 ## Quick start
 
 ```bash
-docker run -p 9200:9200 -v ryntar-data:/data ryntar/ryntar:1.2.0
+docker run -p 9200:9200 -v ryntar-data:/data ryntar/ryntar:1.3.0
 curl -s localhost:9200/
 ```
 
