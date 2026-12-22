@@ -8,6 +8,8 @@ use serde_json::{json, Map, Value as J};
 const MAX_DEPTH: usize = 64;
 /// the longest text a template may give
 const MAX_OUTPUT: usize = 16 << 20;
+/// The parts of a template that are run, those of a section once for each item, and the items they print.
+const MAX_STEPS: usize = 5_000_000;
 
 #[derive(Debug)]
 enum Part<'t> {
@@ -141,6 +143,46 @@ fn variable(v: &J) -> String {
     }
 }
 
+/// How many values print with `v`, and pieces of its text.
+fn weight(v: &J) -> usize {
+    match v {
+        J::Array(a) => 1 + a.iter().map(weight).sum::<usize>(),
+        J::Object(o) => 1 + o.iter().map(|(k, v)| 1 + k.len() / 64 + weight(v)).sum::<usize>(),
+        J::String(s) => 1 + s.len() / 64,
+        _ => 1,
+    }
+}
+
+/// The least bytes `v` prints.
+fn least(v: &J) -> usize {
+    match v {
+        J::Array(a) => 2 + a.iter().map(least).sum::<usize>(),
+        J::Object(o) => 2 + o.iter().map(|(k, v)| k.len() + least(v)).sum::<usize>(),
+        J::String(s) => s.len(),
+        _ => 0,
+    }
+}
+
+/// Counts what printing `v` takes, before it is done: `room` is what the text may still grow by.
+fn spend(v: &J, steps: &mut usize, room: usize) -> EsResult<()> {
+    *steps += weight(v);
+    if *steps > MAX_STEPS {
+        return Err(too_often());
+    }
+    if least(v) > room {
+        return Err(too_long());
+    }
+    Ok(())
+}
+
+fn too_often() -> EsError {
+    EsError::illegal("the sections of a template repeat too often")
+}
+
+fn too_long() -> EsError {
+    EsError::illegal("the text of a template is too long")
+}
+
 /// Text in a URL, as `java.net.URLEncoder` writes it.
 fn url_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -168,10 +210,15 @@ fn truthy(v: Option<&J>) -> bool {
     }
 }
 
-fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String) -> EsResult<()> {
+fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, steps: &mut usize) -> EsResult<()> {
+    // (lists in lists over the same list multiply, and may print nothing)
+    *steps += 1 + parts.len();
+    if *steps > MAX_STEPS {
+        return Err(too_often());
+    }
     for p in parts {
         if out.len() > MAX_OUTPUT {
-            return Err(EsError::illegal("the text of a template is too long"));
+            return Err(too_long());
         }
         match p {
             Part::Text(t) => out.push_str(t),
@@ -182,6 +229,7 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String) -> EsResult<()> {
                     .and_then(|v| v.as_array())
                     .map(|a| J::from(a.len()));
                 if let Some(v) = size.as_ref().or_else(|| lookup(scopes, name)) {
+                    spend(v, steps, MAX_OUTPUT)?;
                     let text = variable(v);
                     if *escape {
                         json_escape(out, &text);
@@ -194,13 +242,13 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String) -> EsResult<()> {
                 let mut words = name.splitn(2, char::is_whitespace);
                 let function = words.next().unwrap_or("");
                 if !*inverted && matches!(function, "toJson" | "join" | "url") {
-                    call(function, words.next().unwrap_or("").trim(), body, scopes, out)?;
+                    call(function, words.next().unwrap_or("").trim(), body, scopes, out, steps)?;
                     continue;
                 }
                 let v = lookup(scopes, name);
                 if *inverted {
                     if !truthy(v) {
-                        run(body, scopes, out)?;
+                        run(body, scopes, out, steps)?;
                     }
                     continue;
                 }
@@ -208,14 +256,14 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String) -> EsResult<()> {
                     Some(J::Array(a)) => {
                         for x in a {
                             scopes.push(x);
-                            let r = run(body, scopes, out);
+                            let r = run(body, scopes, out, steps);
                             scopes.pop();
                             r?;
                         }
                     }
                     v if truthy(v) => {
                         scopes.push(v.unwrap_or(&J::Null));
-                        let r = run(body, scopes, out);
+                        let r = run(body, scopes, out, steps);
                         scopes.pop();
                         r?;
                     }
@@ -228,11 +276,25 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String) -> EsResult<()> {
 }
 
 /// `{{#toJson}}name{{/toJson}}`, `{{#join}}name{{/join}}` (with `delimiter='..'`), `{{#url}}..{{/url}}`.
-fn call(function: &str, options: &str, body: &[Part], scopes: &mut Vec<&J>, out: &mut String) -> EsResult<()> {
+fn call(
+    function: &str,
+    options: &str,
+    body: &[Part],
+    scopes: &mut Vec<&J>,
+    out: &mut String,
+    steps: &mut usize,
+) -> EsResult<()> {
     if function == "url" {
         let mut text = String::new();
-        run(body, scopes, &mut text)?;
+        run(body, scopes, &mut text, steps)?;
+        // (one inside another triples the text each time; the last value of the inner one is not looked at yet)
+        if text.len() > MAX_OUTPUT {
+            return Err(too_long());
+        }
         out.push_str(&url_encode(&text));
+        if out.len() > MAX_OUTPUT {
+            return Err(too_long());
+        }
         return Ok(());
     }
     let name = match body {
@@ -244,6 +306,9 @@ fn call(function: &str, options: &str, body: &[Part], scopes: &mut Vec<&J>, out:
         }
     };
     let v = lookup(scopes, name);
+    if let Some(v) = v {
+        spend(v, steps, MAX_OUTPUT)?;
+    }
     if function == "toJson" {
         if let Some(v) = v {
             // (a string is put in as it is, without quotes or escapes)
@@ -280,7 +345,7 @@ pub fn check(template: &str) -> EsResult<()> {
 pub fn render(template: &str, params: &J) -> EsResult<String> {
     let (parts, _) = parse(template, None, 0)?;
     let mut out = String::with_capacity(template.len());
-    run(&parts, &mut vec![params], &mut out)?;
+    run(&parts, &mut vec![params], &mut out, &mut 0)?;
     Ok(out)
 }
 
@@ -355,15 +420,38 @@ pub fn render_api(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<J> 
 pub fn search_request(srv: &Server, req: &Request) -> EsResult<Request> {
     let mut r = req.clone();
     r.body = body_of(srv, &body_json(req)?, None)?.to_string().into_bytes();
-    if let Some(p) = r.path.strip_suffix('/').unwrap_or(&r.path).strip_suffix("/template") {
-        r.path = p.to_string();
+    // (from the segments, as the router reads them: a path that kept its `template` would be rendered again, without end)
+    let mut segments = req.segments();
+    if segments.pop().as_deref() != Some("template") {
+        return Err(EsError::illegal("not a search template request"));
     }
+    r.path = segments
+        .iter()
+        .fold(String::new(), |p, s| p + "/" + &crate::util::url_encode(s));
     Ok(r)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sections_over_one_list_do_not_run_for_ever() {
+        let p = json!({"a": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]});
+        let t = |n: usize| format!("{}x{}", "{{#a}}".repeat(n), "{{/a}}".repeat(n));
+        assert_eq!(render(&t(4), &p).unwrap().len(), 10_000);
+        let two = json!({"a": vec![1; 20_000], "b": vec![""; 20_000]});
+        assert!(render("{{#a}}{{#join delimiter=''}}b{{/join}}{{/a}}", &two).is_err());
+        let urls = format!(
+            "{}{}{}",
+            "{{#url}}".repeat(60),
+            "{{{s}}}".repeat(16),
+            "{{/url}}".repeat(60)
+        );
+        assert!(render(&urls, &json!({"s": "!".repeat(1_000_000)})).is_err());
+        let quiet = t(20).replace('x', "{{missing}}");
+        assert!(render(&quiet, &p).is_err());
+    }
 
     #[test]
     fn templates_are_rendered() {

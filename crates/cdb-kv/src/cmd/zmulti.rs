@@ -10,12 +10,38 @@ use std::collections::HashMap;
 type Popped<T> = Option<(Bytes, Vec<T>)>;
 
 /// Members and scores of a sorted set or a set (score 1) under `key`.
-fn members(c: &mut Ctx, key: &[u8]) -> Result<Option<Vec<(Bytes, f64)>>, Reply> {
-    match c.get(key) {
+fn members(c: &mut Ctx, key: &[u8]) -> Result<Option<Members>, Reply> {
+    match c.shared(key) {
         None => Ok(None),
-        Some(Value::ZSet(z)) => Ok(Some(z.iter().map(|(m, s)| (m.clone(), s)).collect())),
-        Some(Value::Set(s)) => Ok(Some(s.m.iter().map(|m| (m.clone(), 1.0)).collect())),
+        Some(x) if matches!(&*x, Value::ZSet(_) | Value::Set(_)) => Ok(Some(Members(x))),
         Some(_) => Err(wrongtype()),
+    }
+}
+
+/// A sorted set or a set as it is in the store (not a copy).
+struct Members(std::sync::Arc<Value>);
+
+impl Members {
+    fn len(&self) -> usize {
+        match &*self.0 {
+            Value::ZSet(z) => z.len(),
+            Value::Set(s) => s.all().len(),
+            _ => 0,
+        }
+    }
+    fn iter(&self) -> Box<dyn Iterator<Item = (&Bytes, f64)> + '_> {
+        match &*self.0 {
+            Value::ZSet(z) => Box::new(z.iter()),
+            Value::Set(s) => Box::new(s.all().iter().map(|m| (m, 1.0))),
+            _ => Box::new(std::iter::empty()),
+        }
+    }
+    fn score(&self, m: &[u8]) -> Option<f64> {
+        match &*self.0 {
+            Value::ZSet(z) => z.score(m),
+            Value::Set(s) => s.contains(m).then_some(1.0),
+            _ => None,
+        }
     }
 }
 
@@ -120,7 +146,8 @@ fn parse(a: &[Bytes], at: usize, op: Op, store: bool, name: &str) -> Result<Pars
     Ok(p)
 }
 
-fn compute(c: &mut Ctx, p: &Parsed, op: Op) -> Result<Vec<(Bytes, f64)>, Reply> {
+/// `limit`: an intersection stops at that many members (0: none).
+fn compute(c: &mut Ctx, p: &Parsed, op: Op, limit: usize) -> Result<Vec<(Bytes, f64)>, Reply> {
     let mut inputs = Vec::with_capacity(p.keys.len());
     for k in &p.keys {
         inputs.push(members(c, k)?);
@@ -129,47 +156,42 @@ fn compute(c: &mut Ctx, p: &Parsed, op: Op) -> Result<Vec<(Bytes, f64)>, Reply> 
     match op {
         Op::Union => {
             for (j, set) in inputs.iter().enumerate() {
-                for (m, s) in set.iter().flatten() {
-                    let v = weighted(*s, p.weights[j]);
+                for (m, s) in set.iter().flat_map(Members::iter) {
+                    let v = weighted(s, p.weights[j]);
                     out.entry(m.clone()).and_modify(|x| *x = agg(p.agg, *x, v)).or_insert(v);
                 }
             }
         }
         Op::Inter => {
-            if inputs.iter().any(|s| s.is_none()) {
+            let Some(all) = inputs.iter().map(Option::as_ref).collect::<Option<Vec<_>>>() else {
                 return Ok(vec![]);
-            }
-            let maps: Vec<HashMap<&Bytes, f64>> = inputs
-                .iter()
-                .map(|s| s.iter().flatten().map(|(m, s)| (m, *s)).collect())
-                .collect();
-            // (smallest input first, as Redis does; the result does not depend on it)
-            for (m, s) in inputs[0].iter().flatten() {
-                let mut v = weighted(*s, p.weights[0]);
-                let mut all = true;
-                for (j, mp) in maps.iter().enumerate().skip(1) {
-                    match mp.get(m) {
-                        Some(x) => v = agg(p.agg, v, weighted(*x, p.weights[j])),
-                        None => {
-                            all = false;
-                            break;
-                        }
-                    }
+            };
+            // (the smallest input is walked; the scores are put together in the order of the keys)
+            let Some(small) = all.iter().min_by_key(|s| s.len()) else {
+                return Ok(vec![]);
+            };
+            for (m, _) in small.iter() {
+                let mut v = None;
+                for (s, w) in all.iter().zip(&p.weights) {
+                    let Some(x) = s.score(m).map(|x| weighted(x, *w)) else {
+                        v = None;
+                        break;
+                    };
+                    v = Some(v.map_or(x, |v| agg(p.agg, v, x)));
                 }
-                if all {
+                if let Some(v) = v {
                     out.insert(m.clone(), v);
+                }
+                if limit > 0 && out.len() == limit {
+                    break;
                 }
             }
         }
         Op::Diff => {
             let Some(first) = &inputs[0] else { return Ok(vec![]) };
-            let rest: Vec<HashMap<&Bytes, f64>> = inputs[1..]
-                .iter()
-                .map(|s| s.iter().flatten().map(|(m, s)| (m, *s)).collect())
-                .collect();
-            for (m, s) in first {
-                if !rest.iter().any(|r| r.contains_key(m)) {
-                    out.insert(m.clone(), *s);
+            for (m, s) in first.iter() {
+                if !inputs[1..].iter().flatten().any(|r| r.score(m).is_some()) {
+                    out.insert(m.clone(), s);
                 }
             }
         }
@@ -228,7 +250,7 @@ fn read_op(c: &mut Ctx, a: &[Bytes], op: Op, name: &str) -> Reply {
         Err(e) => return e,
     };
     let v3 = c.v3;
-    match compute(c, &p, op) {
+    match compute(c, &p, op, 0) {
         Ok(v) => pairs(v, p.withscores, v3),
         Err(e) => e,
     }
@@ -239,7 +261,7 @@ fn store_op(c: &mut Ctx, a: &[Bytes], op: Op, name: &str, event: &'static str) -
         Ok(p) => p,
         Err(e) => return e,
     };
-    match compute(c, &p, op) {
+    match compute(c, &p, op, 0) {
         Ok(v) => store(c, &a[1], v, event),
         Err(e) => e,
     }
@@ -292,8 +314,8 @@ pub fn zintercard(c: &mut Ctx, a: &[Bytes]) -> Reply {
         agg: Agg::Sum,
         withscores: false,
     };
-    match compute(c, &p, Op::Inter) {
-        Ok(v) => Reply::Int(if limit > 0 { v.len().min(limit) } else { v.len() } as i64),
+    match compute(c, &p, Op::Inter, limit) {
+        Ok(v) => Reply::Int(v.len() as i64),
         Err(e) => e,
     }
 }
@@ -362,23 +384,34 @@ pub fn zrandmember(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(None) => return if n.is_some() { Reply::Array(vec![]) } else { Reply::Nil },
         Err(e) => return e,
     };
-    let all: Vec<(Bytes, f64)> = z.iter().map(|(m, s)| (m.clone(), s)).collect();
-    let len = all.len();
+    let len = z.len();
+    let many = n.is_some_and(|n| n.unsigned_abs() > 16);
+    let places = many.then(|| z.by_score.places());
+    let pick = |i: usize| {
+        let x = match &places {
+            Some(p) => p.at(i),
+            None => z.by_score.at(i),
+        };
+        x.map(|(s, m)| (m.clone(), s.0))
+    };
     match n {
-        None => Reply::Bulk(all[crate::rand_below(len)].0.clone()),
+        None => Reply::opt(pick(crate::rand_below(len)).map(|x| x.0)),
         Some(n) if n >= 0 => {
             let mut idx: Vec<usize> = (0..len).collect();
             crate::shuffle(&mut idx);
             idx.truncate(n as usize);
-            pairs(idx.into_iter().map(|i| all[i].clone()).collect(), withscores, v3)
+            pairs(idx.into_iter().filter_map(pick).collect(), withscores, v3)
         }
         Some(n) => {
-            let k = n.unsigned_abs().min(1 << 24) as usize;
-            pairs(
-                (0..k).map(|_| all[crate::rand_below(len)].clone()).collect(),
-                withscores,
-                v3,
-            )
+            let one = || {
+                pick(crate::rand_below(len))
+                    .map(|x| (x.0.len() + 32, x))
+                    .map(|(l, x)| (x, l))
+            };
+            match super::picks(n.unsigned_abs(), one) {
+                Ok(v) => pairs(v, withscores, v3),
+                Err(e) => e,
+            }
         }
     }
 }
@@ -437,7 +470,7 @@ fn lpop_first(
         let k2 = n.min(l.len());
         let mut out = Vec::with_capacity(k2);
         for _ in 0..k2 {
-            if let Some(v) = if left { l.pop_front() } else { l.pop_back() } {
+            if let Some(v) = l.pop(left) {
                 out.push(v);
             }
         }
@@ -640,7 +673,8 @@ pub fn lcs(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(s) => s.cloned().unwrap_or_default(),
         Err(_) => return Reply::err("ERR The specified keys must contain string values"),
     };
-    if (x.len() as u64 + 1) * (y.len() as u64 + 1) > (1u64 << 32) {
+    // (bytes, as Redis counts them)
+    if (x.len() as u64 + 1) * (y.len() as u64 + 1) * 4 > crate::resp::MAX_BULK as u64 {
         return Reply::err("ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len");
     }
     let (n, m) = (x.len(), y.len());

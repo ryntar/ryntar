@@ -16,13 +16,16 @@ spec:
   template:
     metadata: {labels: {app: ryntar-gcs}}
     spec:
+      # (the user stays that of the image, root: the files of volumes made before belong to it)
+      securityContext: {seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: gcs
           image: {{ .Values.gcsEmulator.image }}
           args: ["-scheme", "http", "-port", "4443", "-backend", "filesystem", "-filesystem-root", "/storage", "-external-url", "http://{{ .Release.Name }}-gcs:4443"]
           ports: [{name: http, containerPort: 4443}]
           volumeMounts: [{name: storage, mountPath: /storage}]
-          resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 1Gi}}
+          resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {cpu: "1", memory: 1Gi}}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
   volumeClaimTemplates:
     - metadata: {name: storage}
       spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.gcsEmulator.persistence.size }}}}}

@@ -411,7 +411,8 @@ fn scan_with(text: &str, max_len: usize, quick: bool, mut emit: impl FnMut(usize
     while let Some((class, next)) = scanner.at(i) {
         if quick && bytes[i].is_ascii_alphanumeric() {
             let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+            // (no further than a token goes: the rest is looked at again)
+            while j < bytes.len() && j - i <= max_len && bytes[j].is_ascii_alphanumeric() {
                 j += 1;
             }
             if j - i <= max_len && (j == bytes.len() || ends_ascii_word(bytes[j - 1], bytes[j])) {
@@ -574,4 +575,14 @@ mod tests {
         assert_eq!(out.iter().map(|t| t.term.len()).collect::<Vec<_>>(), [255, 255, 90]);
         assert_eq!(out.iter().map(|t| t.pos).collect::<Vec<_>>(), [0, 1, 2]);
     }
+}
+
+#[test]
+fn a_long_run_of_letters_is_read_once() {
+    let text = "a".repeat(4 << 20);
+    let t = std::time::Instant::now();
+    let mut n = 0;
+    scan_with(&text, 255, true, |_, _, _| n += 1);
+    assert_eq!(n, (4usize << 20).div_ceil(255));
+    assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
 }

@@ -98,6 +98,14 @@ fn rule(v: &J, id: Option<&str>) -> EsResult<J> {
         }
         _ => {}
     }
+    for d in actions.get("docs").and_then(|d| d.as_array()).into_iter().flatten() {
+        if d.get("_id").is_none_or(|i| !i.is_string()) {
+            return Err(EsError::illegal("Required [_id]"));
+        }
+        if d.get("_index").is_some_and(|i| !i.is_string() && !i.is_null()) {
+            return Err(EsError::illegal("[_index] must be a string"));
+        }
+    }
     let mut out = json!({"rule_id": id, "type": kind, "criteria": criteria, "actions": actions});
     if let Some(p) = o.get("priority").filter(|p| !p.is_null()) {
         let p = p
@@ -178,34 +186,29 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
             .ok_or_else(|| not_found(rid))?,
         ("PUT", [id, "_rule", rid]) => {
             let new = rule(&body()?, Some(rid))?;
-            let mut rules = srv.meta(SECTION).get(*id).map(rules_of).unwrap_or_default();
-            let created = match rules.iter_mut().find(|r| r["rule_id"] == **rid) {
-                Some(old) => {
-                    *old = new;
-                    false
+            let created = change(srv, id, |set| {
+                let mut rules = set.map(rules_of).unwrap_or_default();
+                let old = rules.iter_mut().find(|r| r["rule_id"] == **rid);
+                let created = old.is_none();
+                match old {
+                    Some(old) => *old = new.clone(),
+                    None => rules.push(new.clone()),
                 }
-                None => {
-                    rules.push(new);
-                    true
-                }
-            };
-            too_many(srv, rules.len())?;
-            put(srv, id, rules)?;
+                too_many(srv, rules.len())?;
+                Ok((created, rules))
+            })?;
             json!({"result": if created { "created" } else { "updated" }})
         }
         ("DELETE", [id, "_rule", rid]) => {
-            let mut rules = rules_of(&get(id)?);
-            let n = rules.len();
-            rules.retain(|r| r["rule_id"] != **rid);
-            if rules.len() == n {
-                return Err(not_found(rid));
-            }
-            // (a ruleset does not stay without rules)
-            if rules.is_empty() {
-                srv.meta_delete(SECTION, id)?;
-            } else {
-                put(srv, id, rules)?;
-            }
+            change(srv, id, |set| {
+                let mut rules = rules_of(set.ok_or_else(|| not_found(id))?);
+                let n = rules.len();
+                rules.retain(|r| r["rule_id"] != **rid);
+                if rules.len() == n {
+                    return Err(not_found(rid));
+                }
+                Ok(((), rules))
+            })?;
             json!({"acknowledged": true})
         }
         (m, _) => {
@@ -217,6 +220,24 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
         }
     };
     Ok(Response::json(200, crate::util_fmt::to_vec(&out)))
+}
+
+/// Changes the rules of a ruleset: `f` makes the new ones of it, again when another request, on any node, changed it
+/// meanwhile. A ruleset does not stay without rules.
+fn change<T>(srv: &Server, id: &str, f: impl Fn(Option<&J>) -> EsResult<(T, Vec<J>)>) -> EsResult<T> {
+    for _ in 0..50 {
+        let old = srv.meta(SECTION).get(id).cloned();
+        let (out, rules) = f(old.as_ref())?;
+        let new = (!rules.is_empty()).then(|| json!({ "rules": sorted(rules) }));
+        if srv.meta_replace(SECTION, id, old.as_ref(), new)? {
+            return Ok(out);
+        }
+    }
+    Err(EsError::new(
+        409,
+        "version_conflict_engine_exception",
+        format!("the ruleset [{id}] is being changed by other requests"),
+    ))
 }
 
 fn put(srv: &Server, id: &str, rules: Vec<J>) -> EsResult<J> {
@@ -387,8 +408,7 @@ pub fn rewrite(srv: &Server, body: &J) -> EsResult<J> {
     pinned.truncate(MAX_PINNED);
     let mut out = organic;
     if !pinned.is_empty() {
-        let ids: Vec<&J> = pinned.iter().map(|d| &d["_id"]).collect();
-        out = json!({"pinned": {"ids": ids, "organic": out}});
+        out = json!({"pinned": {"docs": pinned, "organic": out}});
     }
     if !excluded.is_empty() {
         let not: Vec<J> = excluded

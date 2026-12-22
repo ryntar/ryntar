@@ -78,6 +78,14 @@ impl Engine {
     }
 }
 
+/// `--doubles`: a table without any has nothing to aggregate.
+fn doubles_of(f: &Flags) -> Result<u32> {
+    match f.num("doubles", 30)? {
+        n @ 1..=10_000 => Ok(n as u32),
+        n => Err(Error::invalid(format!("--doubles: expected 1 to 10000, got {n}"))),
+    }
+}
+
 fn spec_of(table: &Table) -> GenSpec {
     let doubles = table
         .schema()
@@ -102,7 +110,7 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
     let eng = Engine::new(cfg)?;
     let name = f.get("table").unwrap_or("bench");
     let rows = f.num("rows", 1_000_000)?;
-    let doubles = f.num("doubles", 30)? as u32;
+    let doubles = doubles_of(f)?;
     let batch_rows = f
         .num("batch-rows", if doubles > 500 { 20_000 } else { 500_000 })?
         .max(1);
@@ -532,6 +540,11 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
     // --result-cache N: result cache (off by default so that measurements show the engine itself)
     table.set_result_cache(f.num("result-cache", 0)? as usize);
     let spec = spec_of(&table);
+    if spec.doubles == 0 {
+        return Err(Error::invalid(format!(
+            "table `{name}` has no double columns: there is nothing to measure"
+        )));
+    }
     let snap = table.snapshot();
     let rows = snap.live_rows();
     let ncols = table.schema().columns.len();
@@ -647,7 +660,7 @@ pub fn e2e(cfg: &Config, f: &Flags) -> Result<()> {
     let eng = Engine::new(cfg)?;
     let name = f.get("table").unwrap_or("e2e");
     let rows = f.num("rows", 2_000_000)?;
-    let doubles = f.num("doubles", 30)? as u32;
+    let doubles = doubles_of(f)?;
     let batch_rows = f
         .num("batch-rows", if doubles > 500 { 20_000 } else { 500_000 })?
         .max(1);
@@ -754,7 +767,7 @@ pub fn e2e(cfg: &Config, f: &Flags) -> Result<()> {
 pub fn export(_cfg: &Config, f: &Flags) -> Result<()> {
     use std::io::Write;
     let rows = f.num("rows", 1_000_000)?;
-    let doubles = f.num("doubles", 30)? as u32;
+    let doubles = doubles_of(f)?;
     let spec = GenSpec {
         seed: 20_251_201,
         doubles,

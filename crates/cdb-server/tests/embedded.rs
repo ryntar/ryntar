@@ -58,7 +58,7 @@ fn raw(server: &Server, user: Option<&str>, method: &str, path: &str, body: &str
     let mut c = std::net::TcpStream::connect(server.addr()).expect("connect");
     c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: t\r\n{auth}Connection: close\r\n{}Content-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n{}Content-Length: {}\r\n\r\n",
         if body.is_empty() {
             ""
         } else {
@@ -243,6 +243,45 @@ fn permissions_of_routes_and_of_requests_inside() {
     assert_eq!(call(&server, None, "GET", "/", "").0, 200);
     assert_eq!(server.database(Role::Read).request("PUT", "/x", "").status(), 403);
     server.shutdown().unwrap();
+}
+
+#[test]
+fn only_the_probes_are_open_without_credentials() {
+    let _one = alone();
+    let dir = Dir::new("health");
+    let server = Server::builder(Config {
+        credentials: vec![credential("ops", Role::Admin), credential("reader", Role::Read)],
+        ..config(&dir.0)
+    })
+    .start()
+    .expect("start");
+    let doc = "{\"index\":{\"_index\":\"secret\",\"_id\":\"1\"}}\n{\"a\":1}\n";
+    assert_eq!(call(&server, Some("ops"), "POST", "/_bulk?refresh=true", doc).0, 200);
+    for p in ["/_health/live", "/_health/ready"] {
+        assert_eq!(call(&server, None, "GET", p, "").0, 200, "{p}");
+    }
+    let del = "{\"delete\":{\"_index\":\"secret\",\"_id\":\"1\"}}\n";
+    for (m, p, body) in [
+        ("POST", "/_health/_bulk", del),
+        ("POST", "//_health/_bulk", del),
+        ("POST", "/_health/_msearch", "{\"index\":\"secret\"}\n{}\n"),
+        ("POST", "/_health/_mget", r#"{"docs":[{"_index":"secret","_id":"1"}]}"#),
+        ("GET", "/_health/live/_search", ""),
+    ] {
+        assert_eq!(call(&server, None, m, p, body).0, 401, "{m} {p}");
+    }
+    assert_eq!(call(&server, Some("reader"), "POST", "/_health/_bulk", del).0, 403);
+    // a reader does not reach the users through a date math name
+    let user = r#"{"password":"abcdef","roles":["superuser"]}"#;
+    assert_eq!(
+        call(&server, Some("reader"), "PUT", "/%3C_security%3E/user/_search", user).0,
+        400
+    );
+    assert_eq!(call(&server, Some("ops"), "GET", "/secret/_doc/1", "").0, 200);
+    // deeply nested private keys of the JSON library do not end the process
+    let deep = "{\"$serde_json::private::RawValue\":".repeat(5000) + "1" + &"}".repeat(5000);
+    assert!(call(&server, Some("reader"), "POST", "/_search", &deep).0 >= 400);
+    assert_eq!(call(&server, None, "GET", "/_health/live", "").0, 200);
 }
 
 #[test]
@@ -626,11 +665,8 @@ fn snapshots_with_the_global_state_keep_the_kv_keys() {
     assert_eq!(resp(&mut c, &["XLEN", "s"]), ":1\r\n");
     // the blob is kept while the snapshot is, and goes with it
     let blobs = || {
-        std::fs::read_dir(repo.0.join("r").join("blobs"))
-            .map(|d| {
-                d.filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("kv~"))
-                    .count()
-            })
+        std::fs::read_dir(repo.0.join("r").join("kv"))
+            .map(|d| d.count())
             .unwrap_or(0)
     };
     assert_eq!(blobs(), 1);
@@ -729,8 +765,37 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
         call(&server, Some("writer"), "PUT", "/_kv/_index/x", r#"{"prefix":"x:"}"#).0,
         403
     );
+    // a name no index can have is refused when it is declared, and one bad hash keeps no other from the index
+    let (st, r) = call(
+        &server,
+        Some("root"),
+        "PUT",
+        "/_kv/_index/Bad*Name",
+        r#"{"prefix":"bad:"}"#,
+    );
+    assert_eq!(
+        (st, &r["error"]["type"]),
+        (400, &json!("invalid_index_name_exception")),
+        "{r}"
+    );
+    // (what a crash leaves: a document whose hash was deleted, and no mark that all was indexed)
+    call(
+        &server,
+        Some("root"),
+        "PUT",
+        "/users/_doc/user:9?refresh=true",
+        r#"{"name":"Gone"}"#,
+    );
+    call(
+        &server,
+        Some("root"),
+        "PUT",
+        "/users/_doc/other?refresh=true",
+        r#"{"name":"Own"}"#,
+    );
     drop(c);
     server.shutdown().unwrap();
+    std::fs::remove_file(dir.0.join("kv").join("indexed")).unwrap();
     // the data and the declarations outlive a restart
     let mut cfg = Config {
         credentials: vec![credential("root", Role::Admin)],
@@ -749,6 +814,19 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
     assert_eq!(ix, json!([{"name": "users", "prefix": "user:"}]));
     let (_, sinks) = call(&server, Some("root"), "GET", "/_kv/_sink", "");
     assert_eq!(sinks[0]["name"], json!("ev"));
+    // (the document without its hash goes, one that is no hash of the prefix stays)
+    let t0 = Instant::now();
+    while call(&server, Some("root"), "GET", "/users/_doc/user:9", "").0 != 404 {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the document is still there");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for id in ["user:1", "user:2", "other"] {
+        assert_eq!(
+            call(&server, Some("root"), "GET", &format!("/users/_doc/{id}"), "").0,
+            200,
+            "{id}"
+        );
+    }
     drop(c);
     server.shutdown().unwrap();
 }
@@ -763,7 +841,7 @@ fn bulks_and_refreshes_side_by_side() {
     let req = move |method: &str, path: &str, body: &str, ct: &str| {
         let mut c = std::net::TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-        let head = format!("{method} {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n", body.len());
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n", body.len());
         c.write_all(head.as_bytes()).unwrap();
         c.write_all(body.as_bytes()).unwrap();
         let mut out = String::new();
@@ -910,6 +988,27 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
     let (err, text) = mcp_run(&server, root, "for (;;) {}");
     assert!(err && text.contains("out of time"), "{text}");
     assert!(t.elapsed() < Duration::from_secs(5));
+    // an operation ends with the call too
+    for code in [
+        "redis('EVAL', 'while true do end', '0')",
+        "redis('EVAL', 'while true do pcall(function() while true do end end) end', '0')",
+        "return redis('WAIT', '9', '0')",
+    ] {
+        let t = Instant::now();
+        mcp_run(&server, root, code);
+        assert!(t.elapsed() < Duration::from_secs(5), "{code}: {:?}", t.elapsed());
+    }
+    assert!(!mcp_run(&server, root, "return redis('EVAL', 'return 1', '0')").0);
+    // the messages of a batch share the limits
+    let one = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run", "arguments": {"code": "for (;;) {}"}}});
+    let t = Instant::now();
+    let (s, v) = call(&server, root, "POST", "/_mcp", &json!(vec![&one; 20]).to_string());
+    assert_eq!((s, v.as_array().map(Vec::len)), (200, Some(20)), "{v}");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert_eq!(
+        call(&server, root, "POST", "/_mcp", &json!(vec![&one; 101]).to_string()).0,
+        400
+    );
     let (err, text) = mcp_run(
         &server,
         root,

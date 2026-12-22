@@ -64,6 +64,8 @@ pub struct Ft {
     pub idx: indexmap::IndexMap<String, Index>,
     ids: HashMap<Bytes, u64>,
     next: u64,
+    /// How many ids make [`tidy`] look for those of keys that are gone.
+    tidy_at: usize,
     /// The documents of each index as last built, brought up to date by each query.
     cache: HashMap<String, Cache>,
 }
@@ -79,6 +81,8 @@ struct Cache {
     dirty: HashSet<Bytes>,
     /// Keys with an expiry, by when: they leave at their time without a write.
     volatile: BTreeSet<(i64, Bytes)>,
+    /// About how many bytes all this takes.
+    mem: usize,
 }
 
 struct Cached {
@@ -86,6 +90,23 @@ struct Cached {
     exp: i64,
     /// None: the key does not make a document (a field is not a number, say).
     doc: Option<Arc<Doc>>,
+}
+
+/// About how many bytes a key takes in a [`Cache`]: its document, and its places in the lists of terms and values.
+fn entry_mem(key: &[u8], d: Option<&Doc>) -> usize {
+    let mut n = 200 + 2 * key.len();
+    if let Some(d) = d {
+        n += 300 + d.terms.keys().map(|t| t.len() + 100).sum::<usize>();
+        n += d.tags.iter().flatten().map(|t| t.len() + 60).sum::<usize>();
+        n += d.nums.iter().map(|v| 24 + 40 * v.len()).sum::<usize>();
+        n += d
+            .text
+            .iter()
+            .map(|t| 24 + t.as_ref().map_or(0, String::len))
+            .sum::<usize>();
+        n += d.content.iter().map(|(k, v)| 48 + k.len() + v.len()).sum::<usize>();
+    }
+    n
 }
 
 impl Cache {
@@ -101,6 +122,7 @@ impl Cache {
             if o.exp != 0 {
                 self.volatile.remove(&(o.exp, key.to_vec()));
             }
+            self.mem -= entry_mem(key, o.doc.as_deref());
             if let Some(d) = o.doc {
                 self.sub(ix, &d);
                 self.by_id.remove(&d.id);
@@ -115,6 +137,7 @@ impl Cache {
         if e.exp != 0 {
             self.volatile.insert((e.exp, key.to_vec()));
         }
+        self.mem += entry_mem(key, doc.as_deref());
         self.keys.insert(
             key.to_vec(),
             Cached {
@@ -210,10 +233,56 @@ impl Ft {
             .retain(|_, c| c.dirty.len() < 100_000 || c.dirty.len() < c.keys.len());
     }
 
+    /// What is built takes this many bytes.
+    fn mem(&self) -> usize {
+        self.cache.values().map(|c| c.mem).sum()
+    }
+
+    /// A key was evicted: what was built for it goes at once, else memory would stay over its limit.
+    pub fn gone(&mut self, kv: &crate::Kv, key: &[u8]) {
+        for (name, c) in self.cache.iter_mut() {
+            if let Some(ix) = self.idx.get(name) {
+                c.set(ix, key, None, true, || 0);
+            }
+        }
+        kv.ft_mem.store(self.mem(), std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Forgets what was built for an index (made, changed or dropped).
     pub fn forget(&mut self, name: &str) {
         self.cache.remove(name);
     }
+}
+
+/// Forgets the ids of keys that are gone: every write gives its key one, the last one too.
+pub(crate) fn tidy(kv: &crate::Kv) {
+    let lock = || kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+    let ids: Vec<(Bytes, u64)> = {
+        let mut ft = lock();
+        if ft.idx.is_empty() {
+            ft.ids = HashMap::new();
+        }
+        kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+        if ft.ids.len() <= ft.tidy_at.max(1000) {
+            return;
+        }
+        ft.ids.iter().map(|(k, i)| (k.clone(), *i)).collect()
+    };
+    // (the locks of the keys come before that of the indexes everywhere)
+    let gone: Vec<(Bytes, u64)> = ids
+        .into_iter()
+        .filter(|(k, _)| {
+            let h = kv.db.hash(k);
+            kv.db.shard(crate::db::Db::shard_of(h)).get(h, k).is_none()
+        })
+        .collect();
+    let mut ft = lock();
+    for (k, i) in gone {
+        if ft.ids.get(&k) == Some(&i) {
+            ft.ids.remove(&k);
+        }
+    }
+    ft.tidy_at = 2 * ft.ids.len();
 }
 
 fn doc_id(ids: &mut HashMap<Bytes, u64>, next: &mut u64, k: &[u8]) -> u64 {
@@ -489,11 +558,11 @@ fn fmt_num(x: f64) -> String {
 /// The values of a field in a document: (text values, numbers or None when one is not a number).
 fn field_values(ix: &Index, f: &Field, v: &Value) -> Vec<String> {
     match v {
-        Value::Hash(h) if !ix.json => {
-            h.m.get(f.path.as_bytes())
-                .map(|x| vec![String::from_utf8_lossy(x).to_string()])
-                .unwrap_or_default()
-        }
+        Value::Hash(h) if !ix.json => h
+            .map()
+            .get(f.path.as_bytes())
+            .map(|x| vec![String::from_utf8_lossy(x).to_string()])
+            .unwrap_or_default(),
         Value::Json(root) if ix.json => {
             let Ok(p) = Path::parse(f.path.as_bytes()) else {
                 return Vec::new();
@@ -535,10 +604,11 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
     };
     match v {
         Value::Hash(h) if !ix.json => {
-            d.content = h.m.iter().map(|(k, x)| (k.clone(), x.clone())).collect();
-            if let Some(s) =
-                h.m.get(ix.score_field.as_bytes())
-                    .and_then(|x| crate::num::parse_f64(x))
+            d.content = h.map().iter().map(|(k, x)| (k.clone(), x.clone())).collect();
+            if let Some(s) = h
+                .map()
+                .get(ix.score_field.as_bytes())
+                .and_then(|x| crate::num::parse_f64(x))
             {
                 d.score = s;
             }
@@ -681,7 +751,9 @@ fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>
             cache
         }
     };
-    f(&cache.by_id, &cache.st)
+    let r = f(&cache.by_id, &cache.st);
+    kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+    r
 }
 
 /// The documents of the index now, in the order of their ids.
@@ -693,6 +765,11 @@ fn docs(c: &mut Ctx, ix: &Index) -> Vec<Arc<Doc>> {
 
 #[derive(Clone, Debug)]
 enum Node {
+    /// Any of these terms of the index ([`resolve`]).
+    Terms {
+        list: Vec<String>,
+        mask: u64,
+    },
     Token {
         t: String,
         mask: u64,
@@ -739,7 +816,10 @@ enum Node {
 impl Node {
     fn set_mask(&mut self, m: u64) {
         match self {
-            Node::Token { mask, .. } | Node::Affix { mask, .. } | Node::Fuzzy { mask, .. } => *mask &= m,
+            Node::Token { mask, .. }
+            | Node::Affix { mask, .. }
+            | Node::Fuzzy { mask, .. }
+            | Node::Terms { mask, .. } => *mask &= m,
             Node::Phrase { kids, .. } | Node::Union(kids) => kids.iter_mut().for_each(|k| k.set_mask(m)),
             Node::Not(k) | Node::Opt(k) => k.set_mask(m),
             _ => {}
@@ -934,7 +1014,11 @@ struct Parser<'a> {
     t: Vec<Tok>,
     i: usize,
     ix: &'a Index,
+    /// how deep the nodes are nested here: reading, evaluating and dropping them recurse
+    depth: usize,
 }
+
+const MAX_QUERY_DEPTH: usize = 128;
 
 const ALL_FIELDS: u64 = u64::MAX;
 
@@ -956,15 +1040,7 @@ impl Parser<'_> {
     }
 
     fn mask_of(&self, names: &[String]) -> u64 {
-        let mut m = 0u64;
-        for n in names {
-            if let Some(i) = self.field(n) {
-                if matches!(self.ix.fields[i].kind, Kind::Text { .. }) {
-                    m |= 1u64 << i.min(63);
-                }
-            }
-        }
-        m
+        fields_mask(self.ix, names)
     }
 
     fn starts_expr(&self) -> bool {
@@ -1013,6 +1089,17 @@ impl Parser<'_> {
     }
 
     fn union(&mut self) -> Result<Option<Node>, Reply> {
+        // (every nested node is read through here)
+        self.depth += 1;
+        if self.depth > MAX_QUERY_DEPTH {
+            return Err(self.err());
+        }
+        let r = self.union_of();
+        self.depth -= 1;
+        r
+    }
+
+    fn union_of(&mut self) -> Result<Option<Node>, Reply> {
         let mut kids = Vec::new();
         if let Some(n) = self.unary()? {
             kids.push(n);
@@ -1576,12 +1663,15 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats) -> Option<R<'a>> {
                     .map(|r| {
                         let mut v = Vec::new();
                         r.offsets(&mut v);
+                        v.sort_unstable();
                         v
                     })
                     .collect();
-                let ok = pos[0]
-                    .iter()
-                    .any(|&p| pos.iter().enumerate().all(|(i, v)| v.contains(&(p + i as u32))));
+                let ok = pos[0].iter().any(|&p| {
+                    pos.iter()
+                        .enumerate()
+                        .all(|(i, v)| v.binary_search(&(p + i as u32)).is_ok())
+                });
                 if !ok {
                     return None;
                 }
@@ -1594,39 +1684,12 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats) -> Option<R<'a>> {
         },
         Node::Opt(k) => Some(eval(k, d, st).unwrap_or(R::Virt { freq: 1.0, w: 0.0 })),
         Node::All => Some(R::Virt { freq: 1.0, w: 1.0 }),
-        Node::Affix {
-            s,
-            prefix,
-            suffix,
-            mask,
-        } => {
-            if s.chars().count() < MIN_PREFIX {
-                return None;
-            }
-            let m: Vec<R> = st
-                .df
-                .keys()
-                .filter(|t| !t.starts_with('+'))
-                .filter(|t| match (prefix, suffix) {
-                    (true, false) => t.starts_with(s.as_str()),
-                    (false, true) => t.ends_with(s.as_str()),
-                    _ => t.contains(s.as_str()),
-                })
-                .take(MAX_EXPANSIONS)
-                .filter_map(|t| term(d, st, t, *mask))
-                .collect();
+        // (as `resolve` leaves them)
+        Node::Terms { list, mask } => {
+            let m: Vec<R> = list.iter().filter_map(|t| term(d, st, t, *mask)).collect();
             (!m.is_empty()).then_some(R::Agg { kids: m })
         }
-        Node::Fuzzy { t, d: dist, mask } => {
-            let m: Vec<R> = st
-                .df
-                .keys()
-                .filter(|x| lev(x, t) <= *dist)
-                .take(MAX_EXPANSIONS)
-                .filter_map(|x| term(d, st, x, *mask))
-                .collect();
-            (!m.is_empty()).then_some(R::Agg { kids: m })
-        }
+        Node::Affix { .. } | Node::Fuzzy { .. } => None,
         Node::Tag { field, vals } => {
             let have = &d.tags[*field];
             let mut m = Vec::new();
@@ -1682,7 +1745,12 @@ fn parse_query(q: &str, ix: &Index, verbatim: bool, stop: bool) -> Result<Option
     if toks == [Tok::Star] {
         return Ok(Some(Node::All));
     }
-    let mut p = Parser { t: toks, i: 0, ix };
+    let mut p = Parser {
+        t: toks,
+        i: 0,
+        ix,
+        depth: 0,
+    };
     let n = p.expr()?;
     if p.i < p.t.len() {
         return Err(p.err());
@@ -1690,14 +1758,34 @@ fn parse_query(q: &str, ix: &Index, verbatim: bool, stop: bool) -> Result<Option
     Ok(n.map(|n| expand(n, ix, verbatim)))
 }
 
+/// The text fields among `names`, as the mask of terms has them.
+fn fields_mask(ix: &Index, names: &[String]) -> u64 {
+    let text = |n: &String| {
+        ix.fields
+            .iter()
+            .position(|f| f.name == *n && matches!(f.kind, Kind::Text { .. }))
+    };
+    names.iter().filter_map(text).fold(0, |m, i| m | 1u64 << i.min(63))
+}
+
 /// The documents a query matches, with their scores, in the order of their ids.
-fn run_query(c: &mut Ctx, ix: &Index, q: &str, verbatim: bool, stop: bool) -> Result<Vec<(Arc<Doc>, f64)>, Reply> {
+fn run_query(
+    c: &mut Ctx,
+    ix: &Index,
+    q: &str,
+    verbatim: bool,
+    stop: bool,
+    mask: Option<u64>,
+) -> Result<Vec<(Arc<Doc>, f64)>, Reply> {
     let node = parse_query(q, ix, verbatim, stop)?;
-    let Some(node) = node else {
+    let Some(mut node) = node else {
         // (the documents are still brought up to date: ids follow writes)
         with_docs(c, ix, |_, _| ());
         return Ok(Vec::new());
     };
+    if let Some(m) = mask {
+        node.set_mask(m);
+    }
     Ok(with_docs(c, ix, |ds, st| scored(&node, ds, st)))
 }
 
@@ -1734,6 +1822,12 @@ fn merge(a: &[u64], b: &[u64]) -> Vec<u64> {
 fn candidates(n: &Node, st: &Stats) -> Option<Vec<u64>> {
     match n {
         Node::Token { t, .. } => Some(st.post.get(t).cloned().unwrap_or_default()),
+        Node::Terms { list, .. } => {
+            let mut all: Vec<u64> = list.iter().filter_map(|t| st.post.get(t)).flatten().copied().collect();
+            all.sort_unstable();
+            all.dedup();
+            Some(all)
+        }
         Node::Union(kids) => {
             let mut all: Vec<u64> = Vec::new();
             for k in kids {
@@ -1784,6 +1878,7 @@ type Hit = (Arc<Doc>, f64);
 fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats) -> Vec<(Arc<Doc>, f64)> {
     let mut out = Vec::new();
     let some: Vec<&Arc<Doc>>;
+    let node = &resolve(node, st);
     let docs: Box<dyn Iterator<Item = &Arc<Doc>>> = match candidates(node, st) {
         // (most of the documents: going through all of them is cheaper than looking each up)
         Some(ids) if ids.len() < ds.len() / 4 => {
@@ -1795,7 +1890,7 @@ fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats) -> Vec<(Arc<Doc
     for d in docs {
         if let Some(r) = eval(node, d, st) {
             let raw = r.tfidf();
-            let score = if d.score == 0.0 {
+            let score = if d.score == 0.0 || d.max_freq == 0 {
                 0.0
             } else {
                 d.score * raw / d.max_freq as f64 / r.slop()
@@ -1812,14 +1907,107 @@ fn index_of(c: &Ctx, a: &[Bytes]) -> Result<Index, Reply> {
     ft.idx.get(&name).cloned().ok_or_else(unknown_index)
 }
 
-fn substitute(q: &str, params: &[(String, String)]) -> String {
-    let mut out = q.to_string();
-    let mut ps: Vec<&(String, String)> = params.iter().collect();
-    ps.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
-    for (k, v) in ps {
-        out = out.replace(&format!("${k}"), v);
+/// The query with the terms of the index in the place of prefixes, suffixes and words with typos: they are looked for
+/// once, not once a document.
+fn resolve(n: &Node, st: &Stats) -> Node {
+    let all = |v: &[Node]| v.iter().map(|k| resolve(k, st)).collect();
+    match n {
+        Node::Affix {
+            s,
+            prefix,
+            suffix,
+            mask,
+        } => {
+            let mut list = Vec::new();
+            if s.chars().count() >= MIN_PREFIX {
+                let from = if *prefix && !*suffix { s.as_str() } else { "" };
+                list = st
+                    .df
+                    .range::<str, _>((std::ops::Bound::Included(from), std::ops::Bound::Unbounded))
+                    .map(|(t, _)| t)
+                    .take_while(|t| t.starts_with(from))
+                    .filter(|t| !t.starts_with('+'))
+                    .filter(|t| match (prefix, suffix) {
+                        (true, false) => true,
+                        (false, true) => t.ends_with(s.as_str()),
+                        _ => t.contains(s.as_str()),
+                    })
+                    .take(MAX_EXPANSIONS)
+                    .cloned()
+                    .collect();
+            }
+            Node::Terms { list, mask: *mask }
+        }
+        Node::Fuzzy { t, d, mask } => Node::Terms {
+            list: st
+                .df
+                .keys()
+                .filter(|x| lev(x, t) <= *d)
+                .take(MAX_EXPANSIONS)
+                .cloned()
+                .collect(),
+            mask: *mask,
+        },
+        Node::Union(kids) => Node::Union(all(kids)),
+        Node::Phrase { kids, exact } => Node::Phrase {
+            kids: all(kids),
+            exact: *exact,
+        },
+        Node::Not(k) => Node::Not(Box::new(resolve(k, st))),
+        Node::Opt(k) => Node::Opt(Box::new(resolve(k, st))),
+        n => n.clone(),
     }
-    out
+}
+
+/// The query with its `$name` parameters in place. Values are not looked through again: names in them would make a
+/// short command grow without end.
+fn substitute(q: &str, params: &[(String, String)]) -> Result<String, Reply> {
+    const MAX: usize = 16 << 20;
+    const NAME: usize = 128;
+    let mut by: HashMap<&str, &str> = HashMap::with_capacity(params.len());
+    for (k, v) in params {
+        if k.len() > NAME {
+            return Err(Reply::err("The name of a parameter is too long"));
+        }
+        by.entry(k).or_insert(v);
+    }
+    // (the longest name counts: `$ab` is not `$a` and a `b`)
+    let mut lens: Vec<usize> = by.keys().map(|k| k.len()).collect();
+    lens.sort_unstable_by(|a, b| b.cmp(a));
+    lens.dedup();
+    let mut out = String::with_capacity(q.len());
+    let mut rest = q;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let until = rest
+            .as_bytes()
+            .iter()
+            .take(NAME)
+            .position(|c| *c == b'$')
+            .unwrap_or(NAME);
+        let found = lens
+            .iter()
+            .filter(|n| **n <= until)
+            .find_map(|&n| Some((n, *by.get(rest.get(..n)?)?)));
+        match found {
+            Some((n, v)) => {
+                out.push_str(v);
+                rest = &rest[n..];
+            }
+            None => out.push('$'),
+        }
+        if out.len() > MAX {
+            return Err(Reply::err("The query with its parameters is too long"));
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// An order of numbers that holds for all of them: NaN is the greatest.
+fn cmp_num(a: f64, b: f64) -> std::cmp::Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }
 
 fn sort_value(d: &Doc, ix: &Index, fi: usize) -> Option<SortV> {
@@ -1844,6 +2032,7 @@ fn cmp_opt(a: &Option<SortV>, b: &Option<SortV>) -> std::cmp::Ordering {
         (None, None) => Equal,
         (None, _) => Greater,
         (_, None) => Less,
+        (Some(SortV::N(x)), Some(SortV::N(y))) => cmp_num(*x, *y),
         (Some(x), Some(y)) => x.partial_cmp(y).unwrap_or(Equal),
     }
 }
@@ -1995,22 +2184,19 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
         i += 1;
     }
     if !params.is_empty() {
-        q = substitute(&q, &params);
+        q = match substitute(&q, &params) {
+            Ok(q) => q,
+            Err(e) => return e,
+        };
     }
-    let mut ix2 = ix.clone();
-    if let Some(fs) = &infields {
-        // (INFIELDS: text terms only match in these fields)
-        for f in ix2.fields.iter_mut() {
-            if !fs.contains(&f.name) && matches!(f.kind, Kind::Text { .. }) {
-                f.noindex = true;
-            }
-        }
-    }
-    let mut hits = match run_query(c, &ix2, &q, verbatim, stop) {
+    // (INFIELDS: text terms only match in these fields; the documents are kept for all queries of the index)
+    let mask = infields.as_ref().map(|fs| fields_mask(&ix, fs));
+    let mut hits = match run_query(c, &ix, &q, verbatim, stop, mask) {
         Ok(h) => h,
         Err(e) => return e,
     };
     if let Some(ks) = &inkeys {
+        let ks: HashSet<&Bytes> = ks.iter().collect();
         hits.retain(|(d, _)| ks.contains(&d.key));
     }
     for (fi, lo, le, hi, he) in &filters {
@@ -2036,11 +2222,7 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
             let o = if asc { o } else { o.reverse() };
             o.then(x.id.cmp(&y.id))
         }),
-        None => top(&mut hits, &|(x, sx), (y, sy)| {
-            sy.partial_cmp(sx)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(x.id.cmp(&y.id))
-        }),
+        None => top(&mut hits, &|(x, sx), (y, sy)| cmp_num(*sy, *sx).then(x.id.cmp(&y.id))),
     }
     let mut out = vec![Reply::Int(total as i64)];
     for (d, score) in hits.into_iter().skip(off).take(num) {
@@ -2633,7 +2815,14 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
             return Reply::err(format!("Unknown argument `{}`", s(w)));
         }
     }
-    let q = if params.is_empty() { q } else { substitute(&q, &params) };
+    let q = if params.is_empty() {
+        q
+    } else {
+        match substitute(&q, &params) {
+            Ok(q) => q,
+            Err(e) => return e,
+        }
+    };
     // (fields the steps name are read from the documents; sort keys are shown with the loaded fields)
     let mut refs: Vec<String> = Vec::new();
     let mut shown_extra: Vec<String> = Vec::new();
@@ -2660,7 +2849,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
             Step::Limit(..) => {}
         }
     }
-    let hits = match run_query(c, &ix, &q, verbatim, true) {
+    let hits = match run_query(c, &ix, &q, verbatim, true, None) {
         Ok(h) => h,
         Err(e) => return e,
     };
@@ -2735,11 +2924,20 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 }
             }
             Step::Sort { by, max } => {
+                // (a column is one of numbers or one of texts: pairs compared either way would have no order)
+                let numbers: Vec<bool> = by
+                    .iter()
+                    .map(|(f, _)| {
+                        let there = |r: &&Row| r.get(f).is_some_and(|v| *v != AV::Nil);
+                        rows.iter().filter(there).all(|r| r.get(f).and_then(AV::num).is_some())
+                    })
+                    .collect();
                 rows.sort_by(|x, y| {
-                    for (f, asc) in by {
+                    for ((f, asc), numbers) in by.iter().zip(&numbers) {
                         let (p, q) = (x.get(f), y.get(f));
-                        let o = match (p.and_then(AV::num), q.and_then(AV::num)) {
-                            (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+                        let num = |v: Option<&AV>| v.filter(|_| *numbers).and_then(AV::num);
+                        let o = match (num(p), num(q)) {
+                            (Some(a), Some(b)) => cmp_num(a, b),
                             _ => match (p.filter(|v| **v != AV::Nil), q.filter(|v| **v != AV::Nil)) {
                                 (None, None) => std::cmp::Ordering::Equal,
                                 (None, _) => std::cmp::Ordering::Less,

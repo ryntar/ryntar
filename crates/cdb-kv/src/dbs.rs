@@ -70,18 +70,6 @@ pub fn map(db: u32, spec: &Spec, mut argv: Vec<Bytes>) -> Vec<Bytes> {
     for i in spec.keys(&argv) {
         argv[i] = key(db, &argv[i]);
     }
-    // (the STORE key of GEORADIUS is not among the keys of its spec)
-    if spec.name.starts_with("georadius") && !spec.name.ends_with("_ro") {
-        let mut i = if spec.name == "georadius" { 6 } else { 5 };
-        while i + 1 < argv.len() {
-            let o = argv[i].to_ascii_lowercase();
-            if o == b"store" || o == b"storedist" {
-                argv[i + 1] = key(db, &argv[i + 1]);
-                i += 1;
-            }
-            i += 1;
-        }
-    }
     argv
 }
 

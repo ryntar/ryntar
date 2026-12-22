@@ -30,14 +30,28 @@ struct TempIndex<'a> {
 impl Drop for TempIndex<'_> {
     fn drop(&mut self) {
         let _ = self.srv.delete_index(&self.name);
+        live().remove(&self.name);
     }
+}
+
+/// The temporary indices of the queries that run now.
+fn live() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static LIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    LIVE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Whether `name` is the temporary index of a query that runs on this node: the cluster state does not have it.
+pub fn is_live(name: &str) -> bool {
+    name.starts_with(TEMP_PREFIX) && live().contains(name)
 }
 
 /// The name prefix of the temporary indices documents are percolated in.
 pub const TEMP_PREFIX: &str = ".percolate-";
 
 /// The slots each matching stored query matched: (index, id) → slots.
-pub type Slots = HashMap<(String, String), Vec<usize>>;
+/// By the index and id of a stored query: the name of its `percolate` query and the slots.
+pub type Slots = HashMap<(String, String), Vec<(Option<String>, Vec<usize>)>>;
 
 /// A stored query's error as a document parsing error at `pos` (a place mark, see `error::DOC_POS`).
 fn wrap_doc_error(e: EsError, pos: &str, path: &str, v: &J) -> EsError {
@@ -201,6 +215,7 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         .and_then(|f| f.as_str())
         .ok_or_else(|| EsError::illegal("[field] is a required argument"))?;
     let boost = o.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0);
+    let name = o.get("name").and_then(|n| n.as_str()).map(String::from);
     let docs: Vec<J> = match (o.get("document"), o.get("documents"), o.get("id")) {
         (Some(d), None, None) => vec![d.clone()],
         (None, Some(J::Array(a)), None) => {
@@ -215,6 +230,11 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         (None, None, Some(id)) => {
             let index = o.get("index").and_then(|i| i.as_str()).unwrap_or(target);
             let id = id.as_str().map(String::from).unwrap_or_else(|| id.to_string());
+            let params = ["routing", "preference"]
+                .into_iter()
+                .filter_map(|k| o.get(k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v)))
+                .map(|(k, v)| (k, v.as_str().map(String::from).unwrap_or_else(|| v.to_string())))
+                .collect();
             let (status, v) = srv.call(
                 "GET",
                 &format!(
@@ -222,11 +242,21 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
                     crate::util::url_encode(index),
                     crate::util::url_encode(&id)
                 ),
-                vec![],
+                params,
                 &J::Null,
             );
             if status != 200 {
                 return Err(crate::docapi::error_of(status, &v));
+            }
+            if let Some(want) = o.get("version").and_then(|v| crate::mapping::num(Some(v))) {
+                let now = v["_version"].as_u64().unwrap_or(0);
+                if now != want {
+                    return Err(EsError::new(
+                        409,
+                        "version_conflict_engine_exception",
+                        format!("[{id}]: version conflict, current version [{now}] is different than the one provided [{want}]"),
+                    ));
+                }
             }
             vec![v["_source"].clone()]
         }
@@ -268,8 +298,9 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
     let analysis = settings[&first.name]["settings"]["index"]["analysis"].clone();
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let temp = format!(
-        "{TEMP_PREFIX}{}-{}",
+        "{TEMP_PREFIX}{}-{}-{}",
         std::process::id(),
+        crate::util::now_ms(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
     let mut create = json!({"mappings": props, "settings": {"index": {"number_of_shards": 1, "number_of_replicas": 0, "hidden": true}}});
@@ -281,11 +312,12 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         .read()
         .map(|s| (s.analysis_version, s.analysis_files.clone()))
         .ok();
-    srv.create_index_like(&temp, &create, analysis_of)?;
+    live().insert(temp.clone());
     let guard = TempIndex {
         srv,
         name: temp.clone(),
     };
+    srv.create_index_like(&temp, &create, analysis_of)?;
     let result = crate::scope::with_names([temp.clone()], || -> EsResult<J> {
         for (slot, d) in docs.iter().enumerate() {
             let (status, v) = srv.call("PUT", &format!("/{temp}/_doc/{slot}"), vec![], d);
@@ -295,12 +327,12 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         }
         srv.call("POST", &format!("/{temp}/_refresh"), vec![], &J::Null);
         // every stored query
-        let stored = srv.dispatch(
+        let stored = crate::join::in_time(srv.dispatch(
             "POST",
             &format!("/{target}/_search"),
             vec![],
             &json!({"size": MAX_QUERIES, "track_total_hits": MAX_QUERIES + 1, "query": {"exists": {"field": field}}, "sort": ["_doc"]}),
-        )?;
+        )?)?;
         if stored["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_QUERIES as u64 {
             return Err(EsError::unsupported(format!(
                 "percolating over more than {MAX_QUERIES} stored queries"
@@ -310,12 +342,12 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         for h in stored["hits"]["hits"].as_array().into_iter().flatten() {
             let src = source_of(h);
             let Some(q) = value_at(&src, field) else { continue };
-            let res = srv.dispatch(
+            let res = crate::join::in_time(srv.dispatch(
                 "POST",
                 &format!("/{temp}/_search"),
                 vec![],
                 &json!({"size": docs.len(), "query": q, "_source": false, "track_total_hits": false}),
-            )?;
+            )?)?;
             let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
             if hits.is_empty() {
                 continue;
@@ -325,7 +357,9 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
             let best = hits.iter().filter_map(|x| x["_score"].as_f64()).fold(0.0, f64::max);
             let index = h["_index"].as_str().unwrap_or_default().to_string();
             let id = h["_id"].as_str().unwrap_or_default().to_string();
-            slots.insert((index.clone(), id.clone()), s);
+            let of = slots.entry((index.clone(), id.clone())).or_default();
+            of.retain(|(n, _)| *n != name);
+            of.push((name.clone(), s));
             found.push((index, id, best));
         }
         if found.is_empty() {
@@ -357,12 +391,17 @@ pub fn fill_hits(out: &mut J, slots: &Slots) {
             h["_index"].as_str().unwrap_or_default().to_string(),
             h["_id"].as_str().unwrap_or_default().to_string(),
         );
-        if let Some(s) = slots.get(&key) {
+        for (name, s) in slots.get(&key).into_iter().flatten() {
             let fields = h
                 .as_object_mut()
                 .map(|o| o.entry("fields").or_insert_with(|| J::Object(Map::new())));
             if let Some(J::Object(f)) = fields {
-                f.insert("_percolator_document_slot".into(), json!(s));
+                // (`name` tells several `percolate` queries of one request apart)
+                let mut field = "_percolator_document_slot".to_string();
+                if let Some(n) = name {
+                    field = format!("{field}_{n}");
+                }
+                f.insert(field, json!(s));
             }
         }
     }

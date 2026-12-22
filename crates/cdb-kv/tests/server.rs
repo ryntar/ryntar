@@ -52,6 +52,9 @@ impl Cli {
         }
         self.w.write_all(&o).unwrap();
     }
+    fn raw(&mut self, b: &[u8]) {
+        self.w.write_all(b).unwrap();
+    }
     fn read(&mut self) -> V {
         let mut l = String::new();
         self.r.read_line(&mut l).unwrap();
@@ -871,8 +874,100 @@ fn shards_move_clients_and_a_proxy_routes_them() {
     std::thread::sleep(Duration::from_millis(100));
     Cli::new(sa.addr).cmd(&["PUBLISH", "news", "hi"]);
     assert_eq!(sub.read(), arr(&["message", "news", "hi"]));
+    // a script runs on the shard of its keys, and only there
+    let set = "return redis.call('SET', KEYS[1], ARGV[1])";
+    for k in ["foo", "bar"] {
+        assert_eq!(cp.cmd(&["EVAL", set, "1", k, "s"]), V::S("OK".into()));
+        assert_eq!(cp.cmd(&["GET", k]), b("s"));
+    }
+    assert!(matches!(ca.cmd(&["EVAL", set, "1", "foo", "s"]), V::E(e) if e.starts_with("MOVED 12182")));
+    assert!(matches!(ca.cmd(&["EVAL", set, "2", "foo", "bar"]), V::E(e) if e.starts_with("CROSSSLOT")));
+    assert!(matches!(
+        ca.cmd(&["EVAL", "return redis.call('SET', 'foo', 'x')", "0"]),
+        V::E(_)
+    ));
+    assert_eq!(cp.cmd(&["GET", "foo"]), b("s"));
+    // a user who may only read gets no further with a script inside a transaction
+    let r = Server::start(Config {
+        addr: "127.0.0.1:0".into(),
+        auth: Some(Arc::new(|_: &str, p: &str| (p == "secret").then_some(false))),
+        ..Default::default()
+    })
+    .unwrap();
+    r.kv.proxy.store(true, std::sync::atomic::Ordering::Relaxed);
+    r.kv.set_cluster(Some(view("r")));
+    let mut cr = Cli::new(r.addr);
+    cr.cmd(&["AUTH", "reader", "secret"]);
+    let write = "return redis.call('SET', KEYS[1], 'reader')";
+    let read = "return redis.call('GET', KEYS[1])";
+    for (script, want) in [(write, None), (read, Some(b("s")))] {
+        cr.cmd(&["MULTI"]);
+        assert_eq!(cr.cmd(&["EVAL", script, "1", "foo"]), V::S("QUEUED".into()));
+        match (cr.cmd(&["EXEC"]), want) {
+            (V::A(l), Some(w)) => assert_eq!(l, vec![w]),
+            (V::A(l), None) => assert!(matches!(l[..], [V::E(_)]), "{l:?}"),
+            (o, _) => panic!("{o:?}"),
+        }
+    }
+    r.stop();
+    assert_eq!(cp.cmd(&["GET", "foo"]), b("s"));
+    // a client that goes while it waits takes nothing with it
+    let mut gone = Cli::new(p.addr);
+    gone.send(&["BLPOP", "q2", "0"]);
+    std::thread::sleep(Duration::from_millis(200));
+    drop(gone);
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(cp.cmd(&["RPUSH", "q2", "job"]), V::I(1));
+    assert_eq!(cp.cmd(&["LPOP", "q2"]), b("job"));
+    // slots of this node are not cleared for a copy, those of another shard are
+    assert!(matches!(ca.cmd(&["RYNTAR.CLEARSLOTS", "0", "100"]), V::E(_)));
+    assert!(matches!(ca.cmd(&["RYNTAR.CLEARSLOTS", "9000", "9100"]), V::I(0)));
     assert_eq!(cp.cmd(&["FLUSHALL"]), V::S("OK".into()));
     assert_eq!(cp.cmd(&["DBSIZE"]), V::I(0));
+}
+
+#[test]
+fn a_primary_without_a_lease_takes_no_writes() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let ms = || std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let t = Duration::from_millis(400);
+    s.kv.grant(Instant::now(), ms(), t);
+    assert_eq!(c.cmd(&["SET", "a", "1"]), V::S("OK".into()));
+    std::thread::sleep(t);
+    assert!(matches!(c.cmd(&["SET", "a", "2"]), V::E(e) if e.starts_with("CLUSTERDOWN")));
+    assert!(matches!(
+        c.cmd(&["EVAL", "return redis.call('SET', 'a', '3')", "0"]),
+        V::E(_)
+    ));
+    assert_eq!(c.cmd(&["GET", "a"]), b("1"));
+    // (an answer that comes long after the question gives nothing)
+    s.kv.grant(Instant::now() - t, ms() - 400, t);
+    assert!(matches!(c.cmd(&["SET", "a", "2"]), V::E(_)));
+    s.kv.grant(Instant::now(), ms(), t);
+    assert_eq!(c.cmd(&["SET", "a", "2"]), V::S("OK".into()));
+}
+
+#[test]
+fn json_documents_stay_as_shallow_as_they_can_be_read_again() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    assert_eq!(
+        c.cmd(&["JSON.SET", "j", "$", &format!("{{\"a\":{}}}", deep(100))]),
+        V::S("OK".into())
+    );
+    let inner = format!("$.a{}", "[0]".repeat(99));
+    assert!(matches!(c.cmd(&["JSON.SET", "j", &inner, &deep(60)]), V::E(_)));
+    assert!(matches!(c.cmd(&["JSON.ARRAPPEND", "j", &inner, &deep(60)]), V::E(_)));
+    assert!(matches!(
+        c.cmd(&["JSON.ARRINSERT", "j", &inner, "0", &deep(60)]),
+        V::E(_)
+    ));
+    assert!(matches!(c.cmd(&["JSON.MERGE", "j", &inner, &deep(60)]), V::E(_)));
+    assert_eq!(c.cmd(&["JSON.ARRAPPEND", "j", &inner, &deep(20)]), V::A(vec![V::I(1)]));
+    let V::B(d) = c.cmd(&["DUMP", "j"]) else { panic!() };
+    assert!(!d.is_empty());
 }
 
 #[test]
@@ -914,4 +1009,1019 @@ fn every_node_answers_as_a_sentinel() {
         sub.read(),
         arr(&["message", "+switch-master", "ryntar 127.0.0.1 7001 127.0.0.1 7002"])
     );
+}
+
+#[test]
+fn hostile_commands_get_errors_and_the_server_goes_on() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let err = |v: V, what: &str| assert!(matches!(v, V::E(_)), "{what}: {v:?}");
+    let ok = |v: V, what: &str| assert!(!matches!(v, V::E(_)), "{what}: {v:?}");
+    // JSONPath filters
+    let nested = |n: usize| format!("$[?{}1==1{}]", "(".repeat(n), ")".repeat(n));
+    err(c.cmd(&["JSON.GET", "x", &nested(100_000)]), "nested filter");
+    err(
+        c.cmd(&["JSON.GET", "x", &format!("$[?(1==1{})]", "&&1==1".repeat(100_000))]),
+        "long filter",
+    );
+    ok(c.cmd(&["JSON.SET", "j", "$", "[1,2]"]), "JSON.SET");
+    ok(c.cmd(&["JSON.GET", "j", &nested(20)]), "a filter of a usual depth");
+    // queries
+    ok(
+        c.cmd(&[
+            "FT.CREATE",
+            "i",
+            "ON",
+            "HASH",
+            "SCHEMA",
+            "t",
+            "TEXT",
+            "n",
+            "NUMERIC",
+            "SORTABLE",
+        ]),
+        "FT.CREATE",
+    );
+    for i in 0..60 {
+        let k = format!("d{i}");
+        if i % 2 == 0 {
+            c.cmd(&["HSET", &k, "t", "foo bar"]);
+        } else {
+            c.cmd(&["HSET", &k, "n", if i % 3 == 0 { "9" } else { "5x" }]);
+        }
+    }
+    for q in [
+        "(".repeat(200_000),
+        format!("{}foo", "-".repeat(200_000)),
+        format!("{}foo", "@t:".repeat(200_000)),
+    ] {
+        err(c.cmd(&["FT.SEARCH", "i", &q]), "nested query");
+    }
+    ok(c.cmd(&["FT.SEARCH", "i", "((((foo))))"]), "nested query");
+    ok(c.cmd(&["FT.SEARCH", "i", "~foo"]), "documents without text");
+    ok(
+        c.cmd(&["FT.AGGREGATE", "i", "*", "LOAD", "1", "@n", "SORTBY", "2", "@n", "ASC"]),
+        "mixed column",
+    );
+    let names: Vec<String> = (0..27)
+        .map(|i| ((b'a' + i as u8 % 26) as char).to_string().repeat(1 + i / 26))
+        .collect();
+    let mut a = vec![
+        "FT.SEARCH".to_string(),
+        "i".into(),
+        "$a".into(),
+        "PARAMS".into(),
+        "52".into(),
+    ];
+    for w in names.windows(2) {
+        a.push(w[0].clone());
+        a.push(format!("${0}${0}${0}${0}", w[1]));
+    }
+    let a: Vec<&str> = a.iter().map(|x| x.as_str()).collect();
+    c.cmd(&a);
+    // LCS of 16 GB
+    let long = "x".repeat(65_535);
+    c.cmd(&["MSET", "a", &long, "b", &long]);
+    err(c.cmd(&["LCS", "a", "b", "LEN"]), "LCS");
+    // Lua
+    let deep = "cjson.encode_max_depth(1000000) local t={} for i=1,5000 do t={t} end return cjson.encode(t)";
+    err(c.cmd(&["EVAL", deep, "0"]), "cjson.encode");
+    let fine = "local t={} for i=1,900 do t={t} end return #cjson.encode(t)";
+    assert_eq!(c.cmd(&["EVAL", fine, "0"]), V::I(2 * 900 + 2));
+    err(
+        c.cmd(&[
+            "EVAL",
+            "getmetatable('').__index.format = function() return 'mine' end return 1",
+            "0",
+        ]),
+        "string methods",
+    );
+    assert_eq!(c.cmd(&["EVAL", "return ('%d'):format(7)", "0"]), b("7"));
+    assert_eq!(c.cmd(&["PING"]), V::S("PONG".into()));
+    s.stop();
+}
+
+/// A payload of `DUMP` with a right checksum.
+fn payload(recs: &[(usize, Vec<&[u8]>)]) -> Vec<u8> {
+    let mut o = b"RYKV".to_vec();
+    o.extend_from_slice(&(recs.len() as u32).to_le_bytes());
+    for (key, r) in recs {
+        o.extend_from_slice(&(r.len() as u32).to_le_bytes());
+        o.extend_from_slice(&(*key as u32).to_le_bytes());
+        for (i, x) in r.iter().enumerate() {
+            if i != *key {
+                o.extend_from_slice(&(x.len() as u32).to_le_bytes());
+                o.extend_from_slice(x);
+            }
+        }
+    }
+    o.extend_from_slice(&12u16.to_le_bytes());
+    let crc = cdb_kv::cmd::dump::crc64(0, &o);
+    o.extend_from_slice(&crc.to_le_bytes());
+    o
+}
+
+#[test]
+fn restore_takes_only_what_dump_writes_and_keeps_the_old_value_otherwise() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SET", "k", "old"]);
+    let mut nested = payload(&[(1, vec![b"SET", b"", b"v"])]);
+    for _ in 0..3000 {
+        nested = payload(&[(1, vec![b"RESTORE", b"", b"0", &nested])]);
+    }
+    let mut huge = b"RYKV\x01\0\0\0\xff\xff\xff\xff\x01\0\0\0".to_vec();
+    huge.extend_from_slice(&12u16.to_le_bytes());
+    let crc = cdb_kv::cmd::dump::crc64(0, &huge);
+    huge.extend_from_slice(&crc.to_le_bytes());
+    for (what, p) in [
+        ("nested", nested),
+        ("short", payload(&[(1, vec![b"SET", b""])])),
+        ("another key", payload(&[(2, vec![b"SET", b"other", b""])])),
+        ("another command", payload(&[(1, vec![b"FLUSHALL", b""])])),
+        (
+            "half good",
+            payload(&[(1, vec![b"SET", b"", b"new"]), (1, vec![b"SADD", b"", b"m"])]),
+        ),
+        ("a length of 4 GB", huge),
+    ] {
+        let mut m = b"*5\r\n$7\r\nRESTORE\r\n$1\r\nk\r\n$1\r\n0\r\n".to_vec();
+        m.extend_from_slice(format!("${}\r\n", p.len()).as_bytes());
+        m.extend_from_slice(&p);
+        m.extend_from_slice(b"\r\n$7\r\nREPLACE\r\n");
+        c.raw(&m);
+        assert!(matches!(c.read(), V::E(_)), "{what}");
+        assert_eq!(c.cmd(&["GET", "k"]), b("old"), "{what}");
+    }
+    s.stop();
+}
+
+#[test]
+fn users_who_may_only_read_and_clients_not_signed_in() {
+    let s = Server::start(Config {
+        addr: "127.0.0.1:0".into(),
+        auth: Some(Arc::new(|u: &str, p: &str| (p == "secret").then_some(u == "writer"))),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["AUTH", "reader", "secret"]);
+    for a in [
+        &["SET", "a", "1"][..],
+        &["CONFIG", "SET", "maxmemory", "1"],
+        &["CONFIG", "RESETSTAT"],
+        &["CLIENT", "PAUSE", "100000"],
+        &["CLIENT", "KILL", "ID", "1"],
+        &["SAVE"],
+        &["PUBLISH", "c", "m"],
+        &["SCRIPT", "FLUSH"],
+    ] {
+        assert!(matches!(c.cmd(a), V::E(e) if e.starts_with("NOPERM")), "{a:?}");
+    }
+    for a in [
+        &["CONFIG", "GET", "maxmemory"][..],
+        &["CLIENT", "ID"],
+        &["GET", "a"],
+        &["INFO"],
+    ] {
+        assert!(!matches!(c.cmd(a), V::E(_)), "{a:?}");
+    }
+    c.cmd(&["MULTI"]);
+    assert!(matches!(c.cmd(&["SET", "a", "1"]), V::E(e) if e.starts_with("NOPERM")));
+    assert!(matches!(c.cmd(&["EXEC"]), V::E(e) if e.starts_with("EXECABORT")));
+    // before AUTH: ten arguments of 16 KB, as Redis allows
+    let mut c = Cli::new(s.addr);
+    c.raw(b"*11\r\n");
+    assert!(matches!(c.read(), V::E(e) if e.contains("unauthenticated multibulk length")));
+    let mut c = Cli::new(s.addr);
+    c.raw(b"*2\r\n$3\r\nGET\r\n$16385\r\n");
+    assert!(matches!(c.read(), V::E(e) if e.contains("unauthenticated bulk length")));
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["AUTH", "writer", "secret"]);
+    let big = "v".repeat(3 << 20);
+    assert_eq!(
+        c.cmd(&["MSET", "a", &big, "b", "2", "c", "3", "d", "4", "e", "5", "f", "6"]),
+        V::S("OK".into())
+    );
+    assert_eq!(c.cmd(&["GET", "f"]), b("6"));
+    s.stop();
+}
+
+/// Everything of a transaction happens at once, scripts and messages too.
+#[test]
+fn nothing_comes_between_the_commands_of_a_transaction() {
+    let s = start(None);
+    let (addr, stop) = (s.addr, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let mut c = Cli::new(addr);
+    let st = stop.clone();
+    let other = std::thread::spawn(move || {
+        let mut c = Cli::new(addr);
+        while !st.load(std::sync::atomic::Ordering::Relaxed) {
+            c.cmd(&["INCR", "n"]);
+        }
+    });
+    for _ in 0..300 {
+        c.cmd(&["MULTI"]);
+        c.cmd(&["GET", "n"]);
+        c.cmd(&[
+            "EVAL",
+            "redis.call('SET','e',KEYS[1]) return redis.call('GET',KEYS[1])",
+            "1",
+            "n",
+        ]);
+        c.cmd(&["PUBLISH", "ch", "m"]);
+        c.cmd(&["PING"]);
+        c.cmd(&["WAIT", "3", "0"]);
+        c.cmd(&["GET", "n"]);
+        let V::A(v) = c.cmd(&["EXEC"]) else { panic!() };
+        assert_eq!((v.len(), &v[0], &v[0]), (6, &v[1], &v[5]));
+        assert_eq!((&v[2], &v[3], &v[4]), (&V::I(0), &V::S("PONG".into()), &V::I(0)));
+    }
+    // (a watched key is checked also when a script comes first)
+    c.cmd(&["WATCH", "n"]);
+    c.cmd(&["MULTI"]);
+    c.cmd(&["EVAL", "return redis.call('SET','never','1')", "1", "never"]);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(c.cmd(&["EXEC"]), V::Nil);
+    assert_eq!(c.cmd(&["EXISTS", "never"]), V::I(0));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    other.join().unwrap();
+    s.stop();
+}
+
+/// Blocked clients of one key do not hold the writers of others, and each gets what it waits for.
+#[test]
+fn blocked_clients_wake_for_their_own_keys() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let mut waiting: Vec<Cli> = (0..50).map(|_| Cli::new(s.addr)).collect();
+    for (i, w) in waiting.iter_mut().enumerate() {
+        w.send(&["BLPOP", &format!("q{i}"), "0"]);
+    }
+    until(
+        "the clients to block",
+        || matches!(c.cmd(&["INFO", "clients"]), V::B(v) if String::from_utf8_lossy(&v).contains("blocked_clients:50")),
+    );
+    let t0 = Instant::now();
+    for i in 0..2000 {
+        c.cmd(&["SET", "other", &i.to_string()]);
+    }
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    for (i, w) in waiting.iter_mut().enumerate() {
+        let k = format!("q{i}");
+        assert_eq!(c.cmd(&["RPUSH", &k, "x"]), V::I(1));
+        // (it was served before the writer had its answer)
+        assert_eq!(c.cmd(&["LLEN", &k]), V::I(0));
+        assert_eq!(w.read(), arr(&[&k, "x"]));
+    }
+    s.stop();
+}
+
+#[test]
+fn replies_have_a_limit_and_deletes_find_their_elements() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let big = "x".repeat(1 << 20);
+    c.cmd(&["HSET", "h", "f", &big]);
+    c.cmd(&["SADD", "s", &big]);
+    c.cmd(&["ZADD", "z", "1", &big]);
+    for cmd in [
+        ["HRANDFIELD", "h", "-1000000", "WITHVALUES"].as_slice(),
+        &["SRANDMEMBER", "s", "-1000000"],
+        &["ZRANDMEMBER", "z", "-1000000"],
+    ] {
+        assert!(matches!(c.cmd(cmd), V::E(e) if e.contains("512MB")), "{}", cmd[0]);
+    }
+    assert!(matches!(c.cmd(&["HRANDFIELD", "h", "-3"]), V::A(v) if v.len() == 3));
+    let long = "local s=string.rep('x',1048576) local t={} for i=1,600 do t[i]=s end return t";
+    assert!(matches!(c.cmd(&["EVAL", long, "0"]), V::E(e) if e.contains("512MB")));
+    c.cmd(&["JSON.SET", "j", "$", "[0,1,2,3,4,[5,6]]"]);
+    assert_eq!(c.cmd(&["JSON.DEL", "j", "$[3,0,0,5]"]), V::I(3));
+    assert_eq!(c.cmd(&["JSON.GET", "j", "$"]), b("[[1,2,4]]"));
+    // (a path with more ways through the document than there is memory for)
+    let deep = format!("{}1{}", "[".repeat(100), "]".repeat(100));
+    c.cmd(&["JSON.SET", "deep", "$", &deep]);
+    let path = "$..*..*..*..*..*..*";
+    assert!(matches!(c.cmd(&["JSON.GET", "deep", path]), V::E(e) if e.contains("too many")));
+    assert!(matches!(c.cmd(&["JSON.GET", "deep", "$..*"]), V::B(_)));
+    // (every element once more for each level around it, and the spaces before it)
+    let wide = format!("{}{}{}", "[".repeat(100), vec!["1"; 20000].join(","), "]".repeat(100));
+    c.cmd(&["JSON.SET", "wide", "$", &wide]);
+    let indent = "x".repeat(1000);
+    assert!(matches!(c.cmd(&["JSON.GET", "wide", "INDENT", &indent]), V::E(e) if e.contains("512MB")));
+    assert!(matches!(c.cmd(&["JSON.GET", "wide", "INDENT", " "]), V::B(_)));
+    c.cmd(&["SET", "a", "abc"]);
+    c.cmd(&["SET", "b", "z"]);
+    assert_eq!(c.cmd(&["BITOP", "AND", "d", "a", "b"]), V::I(3));
+    assert_eq!(c.cmd(&["GET", "d"]), b("`\0\0"));
+    assert_eq!(c.cmd(&["BITOP", "OR", "a", "b", "a"]), V::I(3));
+    assert_eq!(c.cmd(&["GET", "a"]), b("{bc"));
+    s.stop();
+}
+
+#[test]
+fn sorted_set_ranges_seek() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for i in 0..1000 {
+        c.cmd(&["ZADD", "z", &(i / 2).to_string(), &format!("m{i:04}")]);
+        c.cmd(&["ZADD", "l", "0", &format!("m{i:04}")]);
+    }
+    let q = ["ZRANGE", "z", "(100", "200", "BYSCORE", "LIMIT", "3", "2"];
+    assert_eq!(c.cmd(&q), arr(&["m0205", "m0206"]));
+    let q = ["ZREVRANGEBYSCORE", "z", "+inf", "-inf", "LIMIT", "1", "2"];
+    assert_eq!(c.cmd(&q), arr(&["m0998", "m0997"]));
+    let q = ["ZREVRANGEBYSCORE", "z", "10", "(8", "LIMIT", "2", "-1"];
+    assert_eq!(c.cmd(&q), arr(&["m0019", "m0018"]));
+    assert_eq!(c.cmd(&["ZCOUNT", "z", "(10", "(12"]), V::I(2));
+    assert_eq!(c.cmd(&["ZCOUNT", "z", "12", "10"]), V::I(0));
+    assert_eq!(c.cmd(&["ZRANK", "z", "m0777"]), V::I(777));
+    assert_eq!(c.cmd(&["ZREVRANK", "z", "m0777"]), V::I(222));
+    assert_eq!(c.cmd(&["ZREVRANGE", "z", "1", "2"]), arr(&["m0998", "m0997"]));
+    assert_eq!(c.cmd(&["ZLEXCOUNT", "l", "[m0100", "(m0200"]), V::I(100));
+    let q = ["ZREVRANGEBYLEX", "l", "(m0010", "-", "LIMIT", "1", "2"];
+    assert_eq!(c.cmd(&q), arr(&["m0008", "m0007"]));
+    assert_eq!(c.cmd(&["ZREMRANGEBYLEX", "l", "[m0000", "(m0990"]), V::I(990));
+    assert_eq!(c.cmd(&["ZRANGE", "l", "0", "1"]), arr(&["m0990", "m0991"]));
+    s.stop();
+}
+
+/// A node is followed as soon as it is chosen, maybe before it knows of the choice: its replicas get the name of the
+/// history that begins then, or none of them would be known to have its records.
+#[test]
+fn replicas_learn_the_history_that_begins_with_a_promotion() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (p, r) = (start(None), start(None));
+    p.kv.repl.demote();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
+    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    until("the replica to follow", || {
+        r.kv.repl.linked.load(Relaxed) && r.kv.repl.id() == p.kv.repl.id()
+    });
+    let old = p.kv.repl.id();
+    p.kv.promote();
+    let mut c = Cli::new(p.addr);
+    c.cmd(&["SET", "a", "1"]);
+    assert_ne!(p.kv.repl.id(), old);
+    until("the new history", || {
+        r.kv.repl.id() == p.kv.repl.id() && r.kv.repl.applied.load(Relaxed) == p.kv.repl.end()
+    });
+    assert_eq!(Cli::new(r.addr).cmd(&["GET", "a"]), b("1"));
+    stop.store(true, Relaxed);
+    t.join().unwrap();
+    r.stop();
+    p.stop();
+}
+
+/// More is written during a full sync than the backlog holds; and a replica that falls silent is dropped.
+#[test]
+fn a_full_sync_ends_however_much_is_written_meanwhile() {
+    let (p, r) = (start(None), start(None));
+    let mut c = Cli::new(p.addr);
+    let big = "v".repeat(1 << 20);
+    for i in 0..60 {
+        c.cmd(&["SET", &format!("k{i}"), &big]);
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
+    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    until("the sync to begin", || {
+        p.kv.repl.on.load(std::sync::atomic::Ordering::Relaxed)
+    });
+    for i in 0..150 {
+        c.cmd(&["SET", &format!("w{}", i % 10), &big]);
+    }
+    c.cmd(&["SET", "last", "1"]);
+    until("the replica to have all", || {
+        r.kv.repl.applied.load(std::sync::atomic::Ordering::Relaxed) == p.kv.repl.end()
+    });
+    let mut cr = Cli::new(r.addr);
+    assert_eq!(cr.cmd(&["GET", "last"]), b("1"));
+    assert_eq!(cr.cmd(&["DBSIZE"]), V::I(71));
+    assert_eq!(p.kv.repl.replicas().len(), 1);
+    // (signs of life are no records)
+    std::thread::sleep(Duration::from_millis(3500));
+    c.cmd(&["SET", "after", "2"]);
+    assert_eq!(c.cmd(&["WAIT", "1", "3000"]), V::I(1));
+    assert_eq!(cr.cmd(&["GET", "after"]), b("2"));
+    assert_eq!(r.kv.repl.end(), p.kv.repl.end());
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let t0 = Instant::now();
+    t.join().unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    r.stop();
+    p.stop();
+}
+
+/// Snapshots of a replica while records come: a restart finds each of them once.
+#[test]
+fn a_snapshot_of_a_replica_has_a_record_or_its_journal_does() {
+    let (dp, dr) = (tmpdir("snap-primary"), tmpdir("snap-replica"));
+    let (p, r) = (start(Some(dp.clone())), start(Some(dr.clone())));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
+    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    until("the link", || {
+        r.kv.repl.linked.load(std::sync::atomic::Ordering::Relaxed)
+    });
+    let writers: Vec<_> = (0..3)
+        .map(|w| {
+            let addr = p.addr;
+            std::thread::spawn(move || {
+                let mut c = Cli::new(addr);
+                for _ in 0..600 {
+                    c.cmd(&["INCR", &format!("n{w}")]);
+                    c.cmd(&["MULTI"]);
+                    c.cmd(&["INCR", "a"]);
+                    c.cmd(&["INCR", "b"]);
+                    c.cmd(&["EXEC"]);
+                }
+            })
+        })
+        .collect();
+    while writers.iter().any(|w| !w.is_finished()) {
+        r.kv.rewrite(true).unwrap();
+    }
+    writers.into_iter().for_each(|w| w.join().unwrap());
+    until("the replica to have all", || {
+        r.kv.repl.applied.load(std::sync::atomic::Ordering::Relaxed) == p.kv.repl.end()
+    });
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    t.join().unwrap();
+    r.stop();
+    let r = start(Some(dr.clone()));
+    assert_eq!(r.kv.repl.end(), p.kv.repl.end());
+    let mut c = Cli::new(r.addr);
+    for (k, n) in [
+        ("n0", "600"),
+        ("n1", "600"),
+        ("n2", "600"),
+        ("a", "1800"),
+        ("b", "1800"),
+    ] {
+        assert_eq!(c.cmd(&["GET", k]), b(n), "{k}");
+    }
+    r.stop();
+    p.stop();
+    let _ = std::fs::remove_dir_all(dp);
+    let _ = std::fs::remove_dir_all(dr);
+}
+
+#[test]
+fn a_watched_key_that_comes_and_goes_stops_the_transaction() {
+    let s = start(None);
+    let (mut a, mut o) = (Cli::new(s.addr), Cli::new(s.addr));
+    let mut exec = |before: &[&[&str]], between: &[&[&str]]| {
+        o.cmd(&["FLUSHALL"]);
+        before.iter().for_each(|c| drop(o.cmd(c)));
+        a.cmd(&["WATCH", "k", "other"]);
+        std::thread::sleep(Duration::from_millis(15));
+        between.iter().for_each(|c| drop(o.cmd(c)));
+        a.cmd(&["MULTI"]);
+        a.cmd(&["PING"]);
+        a.cmd(&["EXEC"]) != V::Nil
+    };
+    assert!(exec(&[], &[]));
+    assert!(!exec(&[], &[&["SET", "k", "1"], &["DEL", "k"]]));
+    assert!(!exec(&[], &[&["SET", "k", "1"], &["FLUSHALL"]]));
+    assert!(!exec(&[&["SET", "k", "1"]], &[&["DEL", "k"]]));
+    assert!(!exec(&[&["SET", "k", "1"]], &[&["DEL", "k"], &["SET", "k", "1"]]));
+    assert!(exec(&[&["SET", "k", "1"]], &[&["DEL", "z"], &["FLUSHDB", "x"]]));
+    // (a key that ends by itself after the WATCH was there)
+    assert!(!exec(&[&["SET", "k", "1", "PX", "10"]], &[]));
+    s.stop();
+}
+
+#[test]
+fn large_hashes_and_sets_are_scanned_in_parts() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let mut args = vec!["HSET".to_string(), "h".into()];
+    (0..1000).for_each(|i| args.extend([format!("f{i}"), "v".into()]));
+    c.cmd(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut args = vec!["SADD".to_string(), "s".into()];
+    (0..1000).for_each(|i| args.push(format!("f{i}")));
+    c.cmd(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    for (scan, key, del, step) in [("HSCAN", "h", "HDEL", 2), ("SSCAN", "s", "SREM", 1)] {
+        let (mut seen, mut at, mut calls) = (std::collections::HashSet::new(), "0".to_string(), 0);
+        loop {
+            let V::A(r) = c.cmd(&[scan, key, &at, "COUNT", "70"]) else {
+                panic!("{scan}")
+            };
+            let (V::B(next), V::A(items)) = (&r[0], &r[1]) else {
+                panic!("{r:?}")
+            };
+            assert!(items.len() <= 70 * step);
+            seen.extend(items.iter().step_by(step).map(|x| format!("{x:?}")));
+            // (what is removed under a scan does not hide the rest)
+            c.cmd(&[del, key, &format!("f{}", calls * 3 + 1)]);
+            calls += 1;
+            at = String::from_utf8(next.clone()).unwrap();
+            if at == "0" {
+                break;
+            }
+        }
+        assert!(calls >= 14, "{calls}");
+        for i in (0..1000).filter(|i| i % 3 != 1 || *i > 60) {
+            assert!(seen.contains(&format!("{:?}", b(&format!("f{i}")))), "{scan} f{i}");
+        }
+    }
+    s.stop();
+}
+
+#[test]
+fn small_differences_from_redis() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    // a group, a consumer and a stream named like the keyword
+    c.cmd(&["XGROUP", "CREATE", "STREAMS", "streams", "$", "MKSTREAM"]);
+    c.cmd(&["XADD", "STREAMS", "1-1", "a", "b"]);
+    let r = c.cmd(&["XREADGROUP", "GROUP", "streams", "streams", "STREAMS", "STREAMS", ">"]);
+    assert!(format!("{r:?}").len() > 20 && matches!(r, V::A(_)), "{r:?}");
+    // an entry that FORCE makes pending has no idle time
+    c.cmd(&["XADD", "x", "1-1", "a", "b"]);
+    c.cmd(&["XGROUP", "CREATE", "x", "g", "0"]);
+    assert_eq!(
+        c.cmd(&["XCLAIM", "x", "g", "me", "60000", "1-1", "FORCE", "JUSTID"]),
+        arr(&["1-1"])
+    );
+    assert_eq!(
+        c.cmd(&["XCLAIM", "x", "g", "you", "60000", "1-1", "JUSTID"]),
+        V::A(vec![])
+    );
+    let V::A(r) = c.cmd(&["XAUTOCLAIM", "x", "g", "you", "0", "0", "COUNT", "1", "JUSTID"]) else {
+        panic!()
+    };
+    assert_eq!((&r[0], &r[1]), (&b("0-0"), &arr(&["1-1"])));
+    // a bad id makes no stream
+    assert!(matches!(
+        c.cmd(&["XGROUP", "CREATE", "none", "g", "bad", "MKSTREAM"]),
+        V::E(_)
+    ));
+    assert_eq!(c.cmd(&["EXISTS", "none"]), V::I(0));
+    c.cmd(&["JSON.SET", "j", "$", r#"{"a":18446744073709551615}"#]);
+    assert_eq!(c.cmd(&["JSON.CLEAR", "j", "$.a"]), V::I(1));
+    assert_eq!(c.cmd(&["JSON.GET", "j", "$.a"]), b("[0]"));
+    assert!(matches!(c.cmd(&["HELLO", "2", "SETNAME", "a b"]), V::E(_)));
+    c.cmd(&["HELLO", "3", "SETNAME", "me"]);
+    c.cmd(&["CLIENT", "TRACKING", "ON"]);
+    assert_eq!(c.cmd(&["RESET"]), V::S("RESET".into()));
+    assert_eq!(c.cmd(&["CLIENT", "GETNAME"]), V::Nil);
+    c.cmd(&["SET", "k", "0123456789"]);
+    assert_eq!(c.cmd(&["GETRANGE", "k", "-3", "-1"]), b("789"));
+    assert_eq!(c.cmd(&["SET", "k", "n", "XX", "GET"]), b("0123456789"));
+    s.stop();
+}
+
+#[test]
+fn results_are_stored_in_the_database_of_the_client() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SELECT", "1"]);
+    c.cmd(&["RPUSH", "l", "2", "1"]);
+    c.cmd(&["GEOADD", "g", "13.361389", "38.115556", "Palermo"]);
+    let sort = ["SORT", "l", "STORE", "d"];
+    let geo = ["GEORADIUS", "g", "15", "37", "200", "km", "STORE", "e"];
+    let lua = |a: &[&str]| {
+        format!(
+            "return redis.call({})",
+            a.iter().map(|x| format!("'{x}'")).collect::<Vec<_>>().join(",")
+        )
+    };
+    for how in ["direct", "multi", "script"] {
+        for a in [&sort[..], &geo[..]] {
+            match how {
+                "multi" => {
+                    c.cmd(&["MULTI"]);
+                    c.cmd(a);
+                    c.cmd(&["EXEC"]);
+                }
+                "script" => {
+                    c.cmd(&["EVAL", &lua(a), "0"]);
+                }
+                _ => {
+                    c.cmd(a);
+                }
+            }
+        }
+        assert_eq!(c.cmd(&["LRANGE", "d", "0", "-1"]), arr(&["1", "2"]), "{how}");
+        assert_eq!(c.cmd(&["ZCARD", "e"]), V::I(1), "{how}");
+        assert_eq!(c.cmd(&["DEL", "d", "e"]), V::I(2), "{how}");
+        assert_eq!(c.cmd(&["DBSIZE"]), V::I(2), "{how}");
+    }
+    s.stop();
+}
+
+#[test]
+fn a_reader_publishes_nothing_from_a_script() {
+    let s = Server::start(Config {
+        addr: "127.0.0.1:0".into(),
+        auth: Some(Arc::new(|_: &str, p: &str| (p == "secret").then_some(false))),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["AUTH", "reader", "secret"]);
+    let r = c.cmd(&["EVAL", "return redis.call('PUBLISH', 'c', 'm')", "0"]);
+    assert!(matches!(&r, V::E(e) if e.contains("NOPERM")), "{r:?}");
+    s.stop();
+}
+
+/// What a command did before it failed is what the journal has.
+#[test]
+fn a_json_mset_that_fails_midway_is_journaled_as_far_as_it_went() {
+    let d = tmpdir("jmset");
+    let s = start(Some(d.clone()));
+    let mut c = Cli::new(s.addr);
+    // (each value is shallow enough, one inside the other is not)
+    let deep = format!("{}1{}", "[".repeat(100), "]".repeat(100));
+    c.cmd(&["JSON.SET", "a", "$", r#"{"x":1}"#]);
+    let at = format!("$.x{}", "[0]".repeat(90));
+    let r = c.cmd(&["JSON.MSET", "a", "$.x", &deep, "a", &at, &deep, "a", "$.y", "2"]);
+    assert!(matches!(r, V::E(_)), "{r:?}");
+    let now = c.cmd(&["JSON.GET", "a"]);
+    assert_ne!(now, b(r#"{"x":1}"#));
+    s.stop();
+    let s = start(Some(d.clone()));
+    assert_eq!(Cli::new(s.addr).cmd(&["JSON.GET", "a"]), now);
+    s.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_write_larger_than_the_backlog_reaches_the_replica_without_a_new_copy() {
+    let (p, r) = (start(None), start(None));
+    let mut c = Cli::new(p.addr);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
+    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    until("the replica to follow", || p.kv.repl.ready() == 1);
+    // (a key only the replica has goes with a new copy)
+    c.cmd(&["SET", "a", "1"]);
+    assert_eq!(c.cmd(&["WAIT", "1", "5000"]), V::I(1));
+    let from = p.kv.repl.end();
+    let big = "v".repeat(80 << 20);
+    c.cmd(&["SET", "big", &big]);
+    c.cmd(&["SET", "last", "1"]);
+    assert!(
+        p.kv.repl.can_continue(&p.kv.repl.id(), from)
+            || r.kv.repl.applied.load(std::sync::atomic::Ordering::Relaxed) > from
+    );
+    until("the replica to have all", || {
+        r.kv.repl.applied.load(std::sync::atomic::Ordering::Relaxed) == p.kv.repl.end()
+    });
+    assert_eq!(Cli::new(r.addr).cmd(&["STRLEN", "big"]), V::I(80 << 20));
+    // (taken by the replica: the next write leaves only the backlog)
+    c.cmd(&["SET", "after", "1"]);
+    assert_eq!(c.cmd(&["WAIT", "1", "5000"]), V::I(1));
+    c.cmd(&["SET", "after", "2"]);
+    assert!(!p.kv.repl.can_continue(&p.kv.repl.id(), from));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    t.join().unwrap();
+    r.stop();
+    p.stop();
+}
+
+/// Two shards, `bar` (slot 5061) on the first; its slots go to the second.
+#[test]
+fn a_move_of_slots_is_ended_by_its_own_leader_only() {
+    use cdb_kv::cluster::{Node, Shard, View};
+    let (sa, sb) = (start(None), start(None));
+    let node = |id: &str, s: &Server| Node {
+        id: id.into(),
+        host: "127.0.0.1".into(),
+        port: s.addr.port(),
+        offset: 0,
+    };
+    // (`cut`: where the slots of the first shard end; `a_up`: the first node is alive)
+    let view = |me: &str, cut: u16, a_up: bool| View {
+        shards: vec![
+            Shard {
+                slots: vec![(0, cut - 1)],
+                primary: a_up.then(|| node("a", &sa)),
+                replicas: vec![],
+            },
+            Shard {
+                slots: vec![(cut, 16383)],
+                primary: Some(node("b", &sb)),
+                replicas: vec![],
+            },
+        ],
+        me: me.into(),
+        epoch: 1,
+        extra: vec![],
+    };
+    sa.kv.set_cluster(Some(view("a", 8192, true)));
+    sb.kv.set_cluster(Some(view("b", 8192, true)));
+    let mut c = Cli::new(sa.addr);
+    let to = sb.addr.to_string();
+    c.cmd(&["SET", "bar", "1"]);
+    assert_eq!(c.cmd(&["RYNTAR.MIGRATE", &to, "5000", "8191", "t1"]), V::I(1));
+    let moving = |r: V| matches!(r, V::E(e) if e.starts_with("TRYAGAIN"));
+    assert!(moving(c.cmd(&["SET", "bar", "2"])));
+    assert!(moving(c.cmd(&[
+        "EVAL",
+        "return redis.call('SET', KEYS[1], '2')",
+        "1",
+        "bar"
+    ])));
+    // another move of the same slots waits for the end of this one, and a call of another leader does not end it
+    assert!(matches!(c.cmd(&["RYNTAR.MIGRATE", &to, "4000", "5100", "t2"]), V::E(_)));
+    c.cmd(&["RYNTAR.UNBLOCK", "5000", "8191", "t2"]);
+    assert!(moving(c.cmd(&["SET", "bar", "2"])));
+    // a node the cluster took for dead keeps its keys
+    sa.kv.set_cluster(Some(view("a", 8192, false)));
+    assert!(matches!(c.cmd(&["RYNTAR.CLEARSLOTS", "5000", "8191"]), V::E(_)));
+    sa.kv.settle_moves();
+    sa.kv.set_cluster(Some(view("a", 8192, true)));
+    assert_eq!(c.cmd(&["GET", "bar"]), b("1"));
+    c.cmd(&["RYNTAR.UNBLOCK", "5000", "8191", "t1"]);
+    assert_eq!(c.cmd(&["SET", "bar", "3"]), V::S("OK".into()));
+    // the whole way: copied, given away, dropped
+    assert_eq!(c.cmd(&["RYNTAR.MIGRATE", &to, "5000", "8191", "t3"]), V::I(1));
+    sa.kv.set_cluster(Some(view("a", 5000, true)));
+    sb.kv.set_cluster(Some(view("b", 5000, true)));
+    assert!(matches!(c.cmd(&["RYNTAR.DROPSLOTS", "5000", "8191", "t1"]), V::E(_)));
+    assert_eq!(c.cmd(&["RYNTAR.DROPSLOTS", "5000", "8191", "t3"]), V::I(1));
+    assert_eq!(Cli::new(sb.addr).cmd(&["GET", "bar"]), b("3"));
+    // the HTTP side: a script goes to the shard of its keys, its text to every shard
+    let v = |a: &[&str]| a.iter().map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>();
+    let get = "return redis.call('GET', KEYS[1])";
+    let r = sa.kv.call_routed(v(&["EVAL", get, "1", "bar"]));
+    assert!(matches!(&r, cdb_kv::resp::Reply::Bulk(x) if x == b"3"), "{r:?}");
+    let cdb_kv::resp::Reply::Bulk(sha) = sa.kv.call_routed(v(&["SCRIPT", "LOAD", "return 7"])) else {
+        panic!("no digest")
+    };
+    let sha = String::from_utf8(sha).unwrap();
+    assert_eq!(Cli::new(sb.addr).cmd(&["EVALSHA", &sha, "0"]), V::I(7));
+    assert!(
+        matches!(sa.kv.call_here(v(&["XADD", "bar", "*", "a", "1"])), cdb_kv::resp::Reply::Err(e) if e.starts_with("MOVED"))
+    );
+    sa.stop();
+    sb.stop();
+}
+
+#[test]
+fn search_parameters_and_the_memory_of_what_is_built() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&[
+        "FT.CREATE",
+        "ix",
+        "PREFIX",
+        "1",
+        "d:",
+        "SCHEMA",
+        "t",
+        "TEXT",
+        "n",
+        "NUMERIC",
+    ]);
+    for i in 0..200 {
+        c.cmd(&["HSET", &format!("d:{i}"), "t", "hello world", "n", &i.to_string()]);
+    }
+    let before = s.kv.used_memory();
+    let q = [
+        "FT.SEARCH",
+        "ix",
+        "@n:[$a $ab]",
+        "NOCONTENT",
+        "PARAMS",
+        "4",
+        "a",
+        "10",
+        "ab",
+        "12",
+        "DIALECT",
+        "2",
+    ];
+    let V::A(r) = c.cmd(&q) else { panic!("no reply") };
+    assert_eq!(r[0], V::I(3));
+    assert!(s.kv.used_memory() > before + 200 * 300);
+    let long = "x".repeat(200);
+    assert!(matches!(
+        c.cmd(&["FT.SEARCH", "ix", "$a", "PARAMS", "2", &long, "1", "DIALECT", "2"]),
+        V::E(_)
+    ));
+    // evicted keys leave what was built too, so that it does not cost all the others
+    c.cmd(&["CONFIG", "SET", "maxmemory-policy", "allkeys-lru"]);
+    let half = s.kv.used_memory() / 2;
+    c.cmd(&["CONFIG", "SET", "maxmemory", &half.to_string()]);
+    c.cmd(&["SET", "x", "1"]);
+    assert!(s.kv.used_memory() <= half + 1000);
+    let V::I(left) = c.cmd(&["DBSIZE"]) else {
+        panic!("no reply")
+    };
+    assert!((60..140).contains(&left), "{left}");
+    s.stop();
+}
+
+#[test]
+fn many_random_members_of_a_sorted_set() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for i in 0..30 {
+        let kv: Vec<String> = (0..1000)
+            .flat_map(|k| [(i * 1000 + k).to_string(), format!("m{}", i * 1000 + k)])
+            .collect();
+        let mut a = vec!["ZADD", "z"];
+        a.extend(kv.iter().map(String::as_str));
+        c.cmd(&a);
+    }
+    let V::A(r) = c.cmd(&["ZRANDMEMBER", "z", "-50000", "WITHSCORES"]) else {
+        panic!("no reply")
+    };
+    assert_eq!(r.len(), 100_000);
+    for p in r.chunks(2) {
+        let (V::B(m), V::B(s)) = (&p[0], &p[1]) else {
+            panic!("{p:?}")
+        };
+        assert_eq!(&m[1..], &s[..]);
+    }
+    let V::A(all) = c.cmd(&["ZRANDMEMBER", "z", "40000"]) else {
+        panic!("no reply")
+    };
+    let all: std::collections::HashSet<String> = all.iter().map(|x| format!("{x:?}")).collect();
+    assert_eq!(all.len(), 30_000);
+    s.stop();
+}
+
+#[test]
+fn a_group_may_have_the_name_of_an_option_and_a_quiet_wait_changes_nothing() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["XGROUP", "CREATE", "s", "streams", "$", "MKSTREAM"]);
+    let addr = s.addr;
+    let t = std::thread::spawn(move || {
+        let mut c = Cli::new(addr);
+        c.cmd(&[
+            "XREADGROUP",
+            "GROUP",
+            "streams",
+            "block",
+            "BLOCK",
+            "5000",
+            "STREAMS",
+            "s",
+            ">",
+        ])
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    // (the consumer waits and tries again now and then: that is no change of the stream)
+    c.cmd(&["WATCH", "s"]);
+    std::thread::sleep(Duration::from_millis(400));
+    c.cmd(&["MULTI"]);
+    c.cmd(&["XADD", "s", "7-1", "f", "v"]);
+    assert_eq!(c.cmd(&["EXEC"]), V::A(vec![b("7-1")]));
+    assert!(matches!(t.join().unwrap(), V::A(l) if l.len() == 1));
+    // (a new consumer is a change, even when there is nothing for it)
+    let x = c.cmd(&["XREADGROUP", "GROUP", "streams", "c2", "STREAMS", "s", ">"]);
+    assert_eq!(x, V::Nil);
+    assert!(matches!(c.cmd(&["XINFO", "CONSUMERS", "s", "streams"]), V::A(l) if l.len() == 2));
+    s.stop();
+}
+
+#[test]
+fn a_watched_key_is_checked_where_the_first_command_runs() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    // (many keys at once, each of them twice)
+    let many: Vec<String> = (0..50_000).map(|i| format!("w{}", i % 25_000)).collect();
+    let mut all = vec!["WATCH"];
+    all.extend(many.iter().map(|k| k.as_str()));
+    let t = Instant::now();
+    assert_eq!(c.cmd(&all), V::S("OK".into()));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    c.cmd(&["MULTI"]);
+    c.cmd(&["INFO", "server"]);
+    c.cmd(&["CLIENT", "ID"]);
+    c.cmd(&["SET", "w1", "mine"]);
+    assert!(matches!(c.cmd(&["EXEC"]), V::A(l) if l.len() == 3));
+    c.cmd(&["WATCH", "w1"]);
+    Cli::new(s.addr).cmd(&["SET", "w1", "theirs"]);
+    c.cmd(&["MULTI"]);
+    c.cmd(&["INFO", "server"]);
+    c.cmd(&["SET", "w1", "mine"]);
+    assert_eq!(c.cmd(&["EXEC"]), V::Nil);
+    assert_eq!(c.cmd(&["GET", "w1"]), b("theirs"));
+    s.stop();
+}
+
+#[test]
+fn a_bitfield_far_into_a_string_writes_its_own_bytes_only() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SET", "b", &"a".repeat(64)]);
+    // (a write across two bytes, one past the end, a read far behind it)
+    let r = c.cmd(&[
+        "BITFIELD",
+        "b",
+        "SET",
+        "u8",
+        "84",
+        "255",
+        "GET",
+        "u8",
+        "80",
+        "INCRBY",
+        "u8",
+        "800",
+        "7",
+        "GET",
+        "u8",
+        "4000000000",
+    ]);
+    assert_eq!(r, V::A(vec![V::I(22), V::I(111), V::I(7), V::I(0)]));
+    let V::B(v) = c.cmd(&["GET", "b"]) else { panic!() };
+    let mut want = "a".repeat(64).into_bytes();
+    want.resize(101, 0);
+    (want[10], want[11], want[100]) = (0x6f, 0xf1, 7);
+    assert_eq!(v, want);
+    // (an operation that fails on a missing key still makes it, as in Redis)
+    assert_eq!(
+        c.cmd(&["BITFIELD", "n", "OVERFLOW", "FAIL", "INCRBY", "u2", "16", "9"]),
+        V::A(vec![V::Nil])
+    );
+    assert_eq!(c.cmd(&["STRLEN", "n"]), V::I(3));
+    s.stop();
+}
+
+#[test]
+fn a_proxy_follows_the_shard_and_finds_the_script_to_kill() {
+    use cdb_kv::cluster::{Node, Shard, View};
+    let (sa, sb, p) = (start(None), start(None), start(None));
+    let node = |id: &str, s: &Server| Node {
+        id: id.into(),
+        host: "127.0.0.1".into(),
+        port: s.addr.port(),
+        offset: 0,
+    };
+    // (`at`: where the slots of the first shard end)
+    let view = |me: &str, at: u16, epoch: u64| View {
+        shards: vec![
+            Shard {
+                slots: vec![(0, at)],
+                primary: Some(node("a", &sa)),
+                replicas: vec![],
+            },
+            Shard {
+                slots: vec![(at + 1, 16383)],
+                primary: Some(node("b", &sb)),
+                replicas: vec![],
+            },
+        ],
+        me: me.into(),
+        epoch,
+        extra: vec![node("p", &p)],
+    };
+    // ("foo" is in slot 12182: the shards know that it moved to a, the proxy does not)
+    sa.kv.set_cluster(Some(view("a", 13000, 2)));
+    sb.kv.set_cluster(Some(view("b", 13000, 2)));
+    p.kv.proxy.store(true, std::sync::atomic::Ordering::Relaxed);
+    p.kv.set_cluster(Some(view("p", 8191, 1)));
+    let mut c = Cli::new(p.addr);
+    assert_eq!(c.cmd(&["SET", "foo", "1"]), V::S("OK".into()));
+    let get = "return redis.call('GET', KEYS[1])";
+    assert_eq!(c.cmd(&["EVAL", get, "1", "foo"]), b("1"));
+    assert_eq!(Cli::new(sa.addr).cmd(&["GET", "foo"]), b("1"));
+    // (a script that does not end runs on b, the second shard)
+    let key = (0..)
+        .map(|i| format!("z{i}"))
+        .find(|k| cdb_kv::cluster::slot(k.as_bytes()) > 13000)
+        .unwrap();
+    let addr = p.addr;
+    let t = std::thread::spawn(move || Cli::new(addr).cmd(&["EVAL", "while true do end", "1", &key]));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(c.cmd(&["SCRIPT", "KILL"]), V::S("OK".into()));
+    assert!(matches!(t.join().unwrap(), V::E(_)));
+    assert!(matches!(c.cmd(&["SCRIPT", "KILL"]), V::E(e) if e.starts_with("NOTBUSY")));
+    for s in [sa, sb, p] {
+        s.stop();
+    }
+}
+
+#[test]
+fn a_restore_goes_on_past_the_memory_limit() {
+    let (from, to) = (start(None), start(None));
+    let mut c = Cli::new(from.addr);
+    let big = "x".repeat(10_000);
+    for i in 0..200 {
+        c.cmd(&["SET", &format!("k{i}"), &big]);
+    }
+    let d = tmpdir("restore-limit");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("dump");
+    let mut w = std::fs::File::create(&f).unwrap();
+    from.kv.dump().write_to(&mut w).unwrap();
+    drop(w);
+    let mut c = Cli::new(to.addr);
+    c.cmd(&["SET", "old", "1"]);
+    c.cmd(&["CONFIG", "SET", "maxmemory", "1000000"]);
+    assert_eq!(to.kv.restore(&[f]).unwrap(), 200);
+    assert_eq!(c.cmd(&["DBSIZE"]), V::I(200));
+    assert!(matches!(c.cmd(&["SET", "one", "more"]), V::E(e) if e.starts_with("OOM")));
+    let _ = std::fs::remove_dir_all(&d);
+    from.stop();
+    to.stop();
 }

@@ -31,7 +31,7 @@ fn lookup(c: &mut Ctx, pat: &[u8], elem: &[u8]) -> Option<Bytes> {
     let key = crate::dbs::key(c.db, &key);
     match (c.get(&key), field) {
         (Some(Value::Str(s)), None) => Some(s.clone()),
-        (Some(Value::Hash(h)), Some(f)) => h.m.get(f).cloned(),
+        (Some(Value::Hash(h)), Some(f)) => h.map().get(f).cloned(),
         _ => None,
     }
 }
@@ -163,9 +163,8 @@ fn run(c: &mut Ctx, a: &[Bytes], read_only: bool) -> Reply {
         }
         out
     };
-    // (the destination is a name of the client's database)
-    let store = store.map(|d| crate::dbs::key(c.db, d));
-    match store.as_ref() {
+    // (the destination is a key of the command: `dbs::map` gave it its stored name already)
+    match store {
         None => Reply::Array(out.into_iter().map(Reply::opt).collect()),
         Some(dst) => {
             let n = out.len();

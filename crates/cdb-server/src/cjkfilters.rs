@@ -342,13 +342,25 @@ fn keystrokes(reading: &str) -> Vec<String> {
     let count = bounds.len() - 1;
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
+    let mut full = false;
     while i < count {
         let found = (1..=(*longest).min(count - i))
             .rev()
             .find_map(|n| map.get(&reading[bounds[i]..bounds[i + n]]).map(|l| (n, l)));
         let Some((n, latin)) = found else { break };
+        // (once the list is full only the first spelling of a syllable counts)
+        full |= out.len() >= MAX_SPELLINGS
+            || out
+                .first()
+                .is_some_and(|w| w.len() * out.len() * latin.len() > MAX_SPELLED);
         if out.is_empty() {
             out = latin.iter().map(|l| l.to_string()).collect();
+        } else if full || latin.len() == 1 {
+            out.iter_mut().for_each(|w| w.push_str(latin[0]));
+            // (a long word: fewer spellings of it)
+            let most = (MAX_SPELLED / out[0].len().max(1)).max(1);
+            full |= out.len() > most;
+            out.truncate(most);
         } else {
             out = latin
                 .iter()
@@ -369,6 +381,8 @@ fn keystrokes(reading: &str) -> Vec<String> {
 
 /// More spellings of one word than this are not given.
 const MAX_SPELLINGS: usize = 4096;
+/// The bytes of all spellings of a word.
+const MAX_SPELLED: usize = 1 << 20;
 
 /// `kuromoji_completion`: words with the ways to type them; `query` joins the letters typed last to the word.
 pub fn completion(query: bool, toks: Vec<Token>) -> Vec<Token> {
@@ -472,4 +486,22 @@ mod tests {
         let typed = keystrokes("シンブン");
         assert!(typed.iter().any(|t| t == "shinbun"), "{typed:?}");
     }
+}
+
+#[test]
+fn spellings_of_a_long_word_are_bounded() {
+    let short = keystrokes("シシ");
+    assert!(
+        short.contains(&"shishi".to_string()) && short.contains(&"sisi".to_string()),
+        "{short:?}"
+    );
+    let t = std::time::Instant::now();
+    let l = keystrokes(&"シ".repeat(10_000));
+    let bytes = l.iter().map(String::len).sum::<usize>();
+    assert!(
+        !l.is_empty() && bytes <= 2 << 20,
+        "{} spellings, {bytes} bytes",
+        l.len()
+    );
+    assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
 }

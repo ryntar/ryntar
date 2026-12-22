@@ -1,0 +1,6 @@
+#!/bin/sh
+# Checks before a push, as the workflows do not run on every push (.github/workflows/ci.yml). To turn it on in a clone:
+#   git config core.hooksPath .githooks
+set -e
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings

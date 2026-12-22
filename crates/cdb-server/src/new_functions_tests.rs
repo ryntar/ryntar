@@ -510,3 +510,236 @@ fn centroids_of_selections() {
     assert_eq!(s.call("POST", "/c/_bulk?refresh=true", &body).0, 200);
     regions(&|d| !gone(d) && !few(d));
 }
+
+#[test]
+fn pinned_documents_are_those_of_their_index() {
+    let s = S::new();
+    for i in ["pa", "pb"] {
+        s.ok("PUT", &format!("/{i}/_doc/1?refresh=true"), json!({"t": "x"}));
+    }
+    let docs = json!([{"_index": "pb", "_id": "1"}]);
+    let q = json!({"query": {"pinned": {"docs": docs, "organic": {"match_none": {}}}}});
+    let r = s.ok("POST", "/pa,pb/_search", q);
+    let l = r["hits"]["hits"].as_array().unwrap();
+    assert_eq!((l.len(), &l[0]["_index"]), (1, &json!("pb")), "{r}");
+    let q = json!({"query": {"pinned": {"ids": ["1"], "organic": {"match_none": {}}}}});
+    let r = s.ok("POST", "/pa,pb/_search", q);
+    assert_eq!(r["hits"]["total"]["value"], 2, "{r}");
+}
+
+#[test]
+fn a_rescorer_drops_what_scores_too_little() {
+    let s = S::new();
+    for i in 1..=4 {
+        s.ok("PUT", &format!("/rs/_doc/{i}?refresh=true"), json!({"n": i, "t": "x"}));
+    }
+    let r = s.ok(
+        "POST",
+        "/rs/_search",
+        json!({"retriever": {"rescorer": {
+            "min_score": 3,
+            "retriever": {"standard": {"query": {"match": {"t": "x"}}}},
+            "rescore": {"window_size": 10, "query": {"query_weight": 0, "rescore_query": {
+                "function_score": {"field_value_factor": {"field": "n"}, "boost_mode": "replace"}}}}
+        }}}),
+    );
+    let ids: Vec<&str> = r["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["_id"].as_str())
+        .collect();
+    assert_eq!((ids, &r["hits"]["total"]["value"]), (vec!["4", "3"], &json!(2)), "{r}");
+}
+
+#[test]
+fn a_field_over_the_limit_does_not_stay_in_the_mapping() {
+    let s = S::new();
+    s.ok("PUT", "/lim", json!({"settings": {"index.mapping.total_fields.limit": 3}, "mappings": {"properties": {"a": {"type": "long"}}}}));
+    // (a text and its keyword)
+    s.ok("PUT", "/lim/_doc/1", json!({"b": "x"}));
+    for _ in 0..2 {
+        let (st, r) = s.call("PUT", "/lim/_doc/2", r#"{"c":1}"#);
+        assert_eq!(st, 400, "{r}");
+        assert!(
+            r.to_string().contains("Limit of total fields [3] has been exceeded"),
+            "{r}"
+        );
+    }
+    let m = s.ok("GET", "/lim/_mapping", J::Null);
+    let f = m["lim"]["mappings"]["properties"].as_object().unwrap();
+    assert_eq!(f.keys().collect::<Vec<_>>(), ["a", "b"], "{m}");
+    s.ok("PUT", "/lim/_doc/3", json!({"a": 5, "b": "y"}));
+}
+
+#[test]
+fn a_new_mapping_is_not_answered_from_the_cache() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/cm",
+        json!({"mappings": {"dynamic": false, "properties": {"a": {"type": "keyword"}}}}),
+    );
+    s.ok("PUT", "/cm/_doc/1?refresh=true", json!({"a": "x"}));
+    let q = json!({"size": 0, "query": {"match_all": {}}, "aggs": {"m": {"missing": {"field": "a.sub"}}, "v": {"terms": {"field": "a.sub"}}}});
+    let before = s.ok("POST", "/cm/_search?request_cache=true", q.clone());
+    assert_eq!(before, {
+        let mut r = s.ok("POST", "/cm/_search?request_cache=true", q.clone());
+        r["took"] = before["took"].clone();
+        r
+    });
+    let g = |s: &S| s.0.cat().indices["cm"].mapping.generation();
+    let old = g(&s);
+    s.ok(
+        "PUT",
+        "/cm/_mapping",
+        json!({"properties": {"a": {"type": "keyword", "fields": {"sub": {"type": "keyword"}}}}}),
+    );
+    assert!(g(&s) > old);
+}
+
+#[test]
+fn vectors_that_are_no_numbers_are_refused_in_base64_too() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/nan",
+        json!({"mappings": {"properties": {"v": {"type": "dense_vector", "dims": 2, "similarity": "l2_norm"}}}}),
+    );
+    let enc = |v: [f32; 2]| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(v.iter().flat_map(|f| f.to_be_bytes()).collect::<Vec<u8>>())
+    };
+    s.ok("PUT", "/nan/_doc/1", json!({"v": enc([1.0, 2.0])}));
+    for v in [[f32::NAN, 1.0], [1.0, f32::INFINITY]] {
+        let (st, r) = s.call("PUT", "/nan/_doc/2", &json!({"v": enc(v)}).to_string());
+        assert_eq!(st, 400, "{r}");
+        assert!(r.to_string().contains("do not support"), "{r}");
+    }
+}
+
+/// Stop words can take a part of every way through a graph of synonyms: nothing is searched then.
+#[test]
+fn a_graph_without_a_way_matches_nothing() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/gr",
+        json!({
+        "settings": {"analysis": {
+            "filter": {"syn": {"type": "synonym_graph", "synonyms": ["ab => the of, of the"]}, "st": {"type": "stop"}},
+            "analyzer": {"q": {"tokenizer": "standard", "filter": ["syn", "st"]}}}},
+        "mappings": {"properties": {"t": {"type": "text", "search_analyzer": "q"}}}}),
+    );
+    s.ok("PUT", "/gr/_doc/1?refresh=true", json!({"t": "ab the of"}));
+    for q in [
+        json!({"match": {"t": "ab"}}),
+        json!({"match_phrase": {"t": "ab"}}),
+        json!({"match_phrase": {"t": {"query": "ab", "slop": 2}}}),
+        json!({"intervals": {"t": {"match": {"query": "ab"}}}}),
+    ] {
+        let r = s.ok("POST", "/gr/_search", json!({"query": q}));
+        assert_eq!(r["hits"]["total"]["value"], 0, "{r}");
+    }
+}
+
+#[test]
+fn top_hits_of_many_rows_are_the_best_ones() {
+    let s = S::new();
+    let n = 700;
+    let b: String = (0..n)
+        .map(|i| {
+            format!(
+                "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{},\"g\":{}}}\n",
+                (i * 37) % 101,
+                i % 2
+            )
+        })
+        .collect();
+    let (st, r) = s.call("POST", "/th/_bulk?refresh=true", &b);
+    assert!(st == 200 && r["errors"] == json!(false), "{r}");
+    let r = s.ok(
+        "POST",
+        "/th/_search",
+        json!({"size": 0, "aggs": {"g": {"terms": {"field": "g"}, "aggs": {"t": {"top_hits": {
+            "size": 5, "from": 1, "sort": [{"n": {"order": "desc", "missing": "_last"}}], "version": true,
+            "script_fields": {"twice": {"script": "doc['n'].value * 2"}}
+        }}}}}}),
+    );
+    for b in r["aggregations"]["g"]["buckets"].as_array().unwrap() {
+        let g = b["key"].as_i64().unwrap();
+        // (rows of the same value in the order they were indexed)
+        let mut want: Vec<(i64, i64)> = (0..n).filter(|i| i % 2 == g).map(|i| ((i * 37) % 101, i)).collect();
+        want.sort_by_key(|(v, i)| (-v, *i));
+        let hits = b["t"]["hits"]["hits"].as_array().unwrap();
+        let got: Vec<(i64, i64)> = hits
+            .iter()
+            .map(|h| {
+                (
+                    h["sort"][0].as_i64().unwrap(),
+                    h["_id"].as_str().unwrap().parse().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(got, want[1..6], "{b}");
+        assert_eq!(hits[0]["fields"]["twice"][0], json!(got[0].0 * 2));
+        assert_eq!(b["t"]["hits"]["total"]["value"], 350);
+    }
+}
+
+#[test]
+fn a_scripted_metric_sees_every_row_once_and_in_order() {
+    let s = S::new();
+    let b: String = (0..3000)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    s.call("POST", "/sm/_bulk?refresh=true", &b);
+    let q = |map: &str| {
+        json!({"size": 0, "aggs": {"m": {"scripted_metric": {
+            "init_script": "state.l = []", "map_script": map, "params": {"f": 2},
+            "combine_script": "def s = 0; for (x in state.l) { s += x } return [s, state.l.size()]",
+            "reduce_script": "return states"}}}})
+    };
+    let t = std::time::Instant::now();
+    let r = s.ok("POST", "/sm/_search", q("state.l.add(doc['n'].value * params.f)"));
+    assert_eq!(r["aggregations"]["m"]["value"], json!([[2999 * 3000, 3000]]), "{r}");
+    assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+    // an error, on the first row or a late one
+    for map in ["state.l.nothing()", "if (doc['n'].value == 2999) { state.l.nothing() }"] {
+        let (st, r) = s.call("POST", "/sm/_search", &q(map).to_string());
+        assert!(st == 400 && r.to_string().contains("script_exception"), "{st} {r}");
+    }
+}
+
+#[test]
+fn many_terms_on_a_double_field() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/df",
+        json!({"mappings": {"properties": {"d": {"type": "double"}}}}),
+    );
+    let b: String = (0..400)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"d\":[{},{}]}}\n", i as f64 / 4.0, -(i as f64)))
+        .collect();
+    s.call("POST", "/df/_bulk?refresh=true", &b);
+    s.ok("PUT", "/df/_doc/z?refresh=true", json!({"d": -0.0}));
+    let terms: Vec<f64> = (0..50).map(|i| i as f64).collect();
+    let r = s.ok("POST", "/df/_count", json!({"query": {"terms": {"d": terms}}}));
+    assert_eq!(r["count"], 51, "{r}");
+}
+
+#[test]
+fn a_sampler_takes_an_int() {
+    let s = S::new();
+    s.ok("PUT", "/sa/_doc/1?refresh=true", json!({"t": "x"}));
+    let q = |n: u64| {
+        json!({"size": 0, "aggs": {"s": {"sampler": {"shard_size": n}, "aggs": {"c": {"terms": {"field": "t.keyword"}}}}}}).to_string()
+    };
+    assert_eq!(s.call("POST", "/sa/_search", &q(1 << 62)).0, 400);
+    s.ok(
+        "POST",
+        "/sa/_search",
+        serde_json::from_str(&q(i32::MAX as u64)).unwrap(),
+    );
+}

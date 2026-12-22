@@ -217,9 +217,6 @@ impl SRange {
             s <= self.max
         }
     }
-    fn has(&self, s: f64) -> bool {
-        self.ge_min(s) && self.le_max(s)
-    }
 }
 
 #[derive(Clone)]
@@ -252,60 +249,85 @@ impl LRange {
             _ => Err(Reply::err("ERR min or max not valid string range item")),
         }
     }
-    fn has(&self, m: &[u8]) -> bool {
-        let lo = match &self.min {
+    fn ge_min(&self, m: &[u8]) -> bool {
+        match &self.min {
             Lex::Neg => true,
             Lex::Pos => false,
             Lex::In(x) => m >= x.as_slice(),
             Lex::Ex(x) => m > x.as_slice(),
-        };
-        let hi = match &self.max {
+        }
+    }
+    fn le_max(&self, m: &[u8]) -> bool {
+        match &self.max {
             Lex::Neg => false,
             Lex::Pos => true,
             Lex::In(x) => m <= x.as_slice(),
             Lex::Ex(x) => m < x.as_slice(),
-        };
-        lo && hi
+        }
+    }
+    fn has(&self, m: &[u8]) -> bool {
+        self.ge_min(m) && self.le_max(m)
     }
 }
 
-fn by_score(z: &ZSet, r: SRange, rev: bool) -> Vec<(Bytes, f64)> {
-    if rev {
-        z.iter()
-            .rev()
-            .skip_while(|(_, s)| !r.le_max(*s))
-            .take_while(|(_, s)| r.ge_min(*s))
-            .map(|(m, s)| (m.clone(), s))
-            .collect()
+/// The ranks of the scores in `r`: from, and the one after the last.
+fn score_ranks(z: &ZSet, r: &SRange) -> (usize, usize) {
+    let from = z.by_score.count_while(|s, _| !r.ge_min(s.0));
+    (from, z.by_score.count_while(|s, _| r.le_max(s.0)).max(from))
+}
+
+/// The members of the ranks `from..to`, from the last with `rev`, those that `lim` (offset, count) leaves.
+fn ranks(z: &ZSet, from: usize, to: usize, rev: bool, lim: Option<(i64, i64)>) -> Vec<(Bytes, f64)> {
+    let (off, n) = lim.unwrap_or((0, -1));
+    let Ok(off) = usize::try_from(off) else { return vec![] };
+    let len = (to - from).saturating_sub(off);
+    let len = usize::try_from(n).map_or(len, |n| n.min(len));
+    let item = |(s, m): &(crate::types::Score, Bytes)| (m.clone(), s.0);
+    if len == 0 {
+        vec![]
+    } else if rev {
+        z.by_score.slice(to - off - len, to - off).rev().map(item).collect()
     } else {
-        z.iter()
-            .skip_while(|(_, s)| !r.ge_min(*s))
-            .take_while(|(_, s)| r.le_max(*s))
-            .map(|(m, s)| (m.clone(), s))
-            .collect()
+        z.by_score.slice(from + off, from + off + len).map(item).collect()
     }
 }
 
-fn by_lex(z: &ZSet, r: &LRange, rev: bool) -> Vec<(Bytes, f64)> {
-    // (lexicographic ranges assume equal scores, as in Redis: members are filtered in score order)
+fn by_score(z: &ZSet, r: SRange, rev: bool, lim: Option<(i64, i64)>) -> Vec<(Bytes, f64)> {
+    let (from, to) = score_ranks(z, &r);
+    ranks(z, from, to, rev, lim)
+}
+
+/// The ranks of the members in `r` when every score is the same (the case these ranges are for): the members are in
+/// their own order then.
+fn lex_ranks(z: &ZSet, r: &LRange) -> Option<(usize, usize)> {
+    let last = z.by_score.at(z.len().checked_sub(1)?)?;
+    if z.by_score.at(0)?.0 != last.0 {
+        return None;
+    }
+    let from = z.by_score.count_while(|_, m| !r.ge_min(m));
+    Some((from, z.by_score.count_while(|_, m| r.le_max(m)).max(from)))
+}
+
+fn by_lex(z: &ZSet, r: &LRange, rev: bool, lim: Option<(i64, i64)>) -> Vec<(Bytes, f64)> {
+    if let Some((from, to)) = lex_ranks(z, r) {
+        return ranks(z, from, to, rev, lim);
+    }
+    // (with different scores the members are filtered in the order of the scores)
     let it: Box<dyn Iterator<Item = (&Bytes, f64)>> = if rev {
         Box::new(z.iter().rev())
     } else {
         Box::new(z.iter())
     };
-    it.filter(|(m, _)| r.has(m)).map(|(m, s)| (m.clone(), s)).collect()
+    limit(it.filter(|(m, _)| r.has(m)).map(|(m, s)| (m.clone(), s)).collect(), lim)
 }
 
 fn by_rank(z: &ZSet, start: i64, stop: i64, rev: bool) -> Vec<(Bytes, f64)> {
-    let Some((s, e)) = super::range(start, stop, z.len()) else {
-        return vec![];
-    };
-    let it: Box<dyn Iterator<Item = (&Bytes, f64)>> = if rev {
-        Box::new(z.iter().rev())
-    } else {
-        Box::new(z.iter())
-    };
-    it.skip(s).take(e - s + 1).map(|(m, s)| (m.clone(), s)).collect()
+    let n = z.len();
+    match super::range(start, stop, n) {
+        None => vec![],
+        Some((s, e)) if rev => ranks(z, n - 1 - e, n - s, true, None),
+        Some((s, e)) => ranks(z, s, e + 1, false, None),
+    }
 }
 
 fn limit(v: Vec<(Bytes, f64)>, lim: Option<(i64, i64)>) -> Vec<(Bytes, f64)> {
@@ -394,14 +416,14 @@ fn range_generic(
                 Ok(r) => r,
                 Err(e) => return e,
             };
-            limit(z.map(|z| by_score(z, r, rev)).unwrap_or_default(), lim)
+            z.map(|z| by_score(z, r, rev, lim)).unwrap_or_default()
         }
         By::Lex => {
             let r = match LRange::parse(min, max) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
-            limit(z.map(|z| by_lex(z, &r, rev)).unwrap_or_default(), lim)
+            z.map(|z| by_lex(z, &r, rev, lim)).unwrap_or_default()
         }
     };
     pairs(items, withscores, v3)
@@ -437,7 +459,7 @@ pub fn zcount(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     match c.zset_of(&a[1]) {
-        Ok(z) => Reply::Int(z.map(|z| z.iter().filter(|(_, s)| r.has(*s)).count()).unwrap_or(0) as i64),
+        Ok(z) => Reply::Int(z.map(|z| score_ranks(z, &r)).map_or(0, |(from, to)| to - from) as i64),
         Err(e) => e,
     }
 }
@@ -448,7 +470,13 @@ pub fn zlexcount(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     match c.zset_of(&a[1]) {
-        Ok(z) => Reply::Int(z.map(|z| z.iter().filter(|(m, _)| r.has(m)).count()).unwrap_or(0) as i64),
+        Ok(z) => {
+            let n = z.map_or(0, |z| match lex_ranks(z, &r) {
+                Some((from, to)) => to - from,
+                None => z.iter().filter(|(m, _)| r.has(m)).count(),
+            });
+            Reply::Int(n as i64)
+        }
         Err(e) => e,
     }
 }
@@ -502,7 +530,7 @@ pub fn zremrangebyscore(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let items = match c.zset_of(&a[1]) {
-        Ok(z) => z.map(|z| by_score(z, r, false)).unwrap_or_default(),
+        Ok(z) => z.map(|z| by_score(z, r, false, None)).unwrap_or_default(),
         Err(e) => return e,
     };
     remove_items(c, &a[1], items, "zremrangebyscore")
@@ -525,7 +553,7 @@ pub fn zremrangebylex(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let items = match c.zset_of(&a[1]) {
-        Ok(z) => z.map(|z| by_lex(z, &r, false)).unwrap_or_default(),
+        Ok(z) => z.map(|z| by_lex(z, &r, false, None)).unwrap_or_default(),
         Err(e) => return e,
     };
     remove_items(c, &a[1], items, "zremrangebylex")
@@ -574,6 +602,8 @@ pub fn zpopmax(c: &mut Ctx, a: &[Bytes]) -> Reply {
     pop(c, a, true)
 }
 
+/// `ZSCAN`: all of the set in one reply (a cursor of 0), whatever `COUNT` asks for: its order is that of the scores,
+/// which change under a scan.
 pub fn zscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if let Err(e) = cursor(&a[2]) {
         return e;

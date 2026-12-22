@@ -176,8 +176,103 @@ fn num(b: &[u8]) -> Option<i64> {
     std::str::from_utf8(b).ok()?.parse().ok()
 }
 
-/// Reads one command from the start of `b`.
+/// The most bytes of one command (the query buffer limit of Redis).
+pub const MAX_COMMAND: usize = 1 << 30;
+
+/// Reads the commands of a connection. The arguments of a command that has not come whole are kept here, so the
+/// bytes they came in can go and nothing is read twice.
+#[derive(Default)]
+pub struct Reader {
+    args: Vec<Vec<u8>>,
+    /// arguments still to come (0: between commands)
+    left: usize,
+    bytes: usize,
+}
+
+impl Reader {
+    /// The next command of `b`, and how many bytes of `b` were used (also when more are needed). A client that has
+    /// not signed in may send 10 arguments of 16 KB, as with Redis.
+    pub fn next(&mut self, b: &[u8], authed: bool) -> (Parsed, usize) {
+        let mut at = 0;
+        let error = |e: &str| (Parsed::Error(format!("ERR Protocol error: {e}")), 0);
+        if self.left == 0 {
+            if b.first() != Some(&b'*') {
+                let r = parse(b);
+                let n = match &r {
+                    Parsed::Cmd(_, n) | Parsed::Skip(n) => *n,
+                    _ => 0,
+                };
+                return (r, n);
+            }
+            let Some(e) = find_crlf(b, 0) else {
+                return if b.len() > MAX_INLINE {
+                    error("too big mbulk count string")
+                } else {
+                    (Parsed::Incomplete, 0)
+                };
+            };
+            let Some(n) = num(&b[1..e]).filter(|&n| n <= MAX_ARGS as i64) else {
+                return error("invalid multibulk length");
+            };
+            if n > 10 && !authed {
+                return error("unauthenticated multibulk length");
+            }
+            at = e + 2;
+            if n <= 0 {
+                return (Parsed::Skip(at), at);
+            }
+            self.left = n as usize;
+            self.bytes = 0;
+            self.args = Vec::with_capacity(self.left.min(1024));
+        }
+        while self.left > 0 {
+            if at >= b.len() {
+                return (Parsed::Incomplete, at);
+            }
+            if b[at] != b'$' {
+                return error(&format!("expected '$', got '{}'", b[at] as char));
+            }
+            let Some(e) = find_crlf(&b[..b.len().min(at + MAX_INLINE + 2)], at) else {
+                return if b.len() - at > MAX_INLINE {
+                    error("too big bulk count string")
+                } else {
+                    (Parsed::Incomplete, at)
+                };
+            };
+            let Some(len) = num(&b[at + 1..e]).filter(|&l| (0..=MAX_BULK as i64).contains(&l)) else {
+                return error("invalid bulk length");
+            };
+            let len = len as usize;
+            if len > 16 << 10 && !authed {
+                return error("unauthenticated bulk length");
+            }
+            if self.bytes + len > MAX_COMMAND {
+                return error("the command is too big");
+            }
+            let (start, end) = (e + 2, e + 2 + len);
+            if end + 2 > b.len() {
+                return (Parsed::Incomplete, at);
+            }
+            self.args.push(b[start..end].to_vec());
+            self.bytes += len + std::mem::size_of::<Vec<u8>>();
+            self.left -= 1;
+            at = end + 2;
+        }
+        (Parsed::Cmd(std::mem::take(&mut self.args), at), at)
+    }
+}
+
+/// Reads one command from the start of `b`, which holds it whole.
 pub fn parse(b: &[u8]) -> Parsed {
+    parse_up_to(b, MAX_ARGS as i64)
+}
+
+/// [`parse`] for what this server wrote itself (journals, replication): `SPOP` of many members is one record.
+pub fn parse_record(b: &[u8]) -> Parsed {
+    parse_up_to(b, i32::MAX as i64)
+}
+
+fn parse_up_to(b: &[u8], max: i64) -> Parsed {
     if b.is_empty() {
         return Parsed::Incomplete;
     }
@@ -191,7 +286,7 @@ pub fn parse(b: &[u8]) -> Parsed {
             Parsed::Incomplete
         };
     };
-    let Some(n) = num(&b[1..e]).filter(|&n| n <= MAX_ARGS as i64) else {
+    let Some(n) = num(&b[1..e]).filter(|&n| n <= max) else {
         return Parsed::Error("ERR Protocol error: invalid multibulk length".into());
     };
     let mut at = e + 2;

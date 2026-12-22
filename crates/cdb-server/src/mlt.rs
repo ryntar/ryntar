@@ -138,7 +138,7 @@ impl Mlt {
             minimum_should_match: o.get("minimum_should_match").cloned().unwrap_or(json!("30%")),
             boost_terms: o.get("boost_terms").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
             include: o.get("include").and_then(|x| x.as_bool()).unwrap_or(false),
-            boost: o.get("boost").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+            boost: crate::query::boost_of(body)?,
         })
     }
 

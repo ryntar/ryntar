@@ -155,7 +155,11 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             key,
         )
     };
-    let num = |key: &str, default: u32| body.get(key).and_then(|x| x.as_u64()).map_or(default, |x| x as u32);
+    let num = |key: &str, default: u32| match body.get(key).and_then(|x| x.as_u64()) {
+        None => Ok(default),
+        Some(x) if x <= i32::MAX as u64 => Ok(x as u32),
+        Some(_) => Err(bad(format!("[{name}] failed to parse field [{key}]")).at_value(key)),
+    };
     match name {
         "span_term" => {
             let (field, v) = crate::query::single_field(name, body)?;
@@ -177,7 +181,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
                 field,
                 SpanQ::Near {
                     clauses: parts.into_iter().map(|p| p.1).collect(),
-                    slop: num("slop", 0),
+                    slop: num("slop", 0)?,
                     in_order: body.get("in_order").and_then(|x| x.as_bool()).unwrap_or(true),
                 },
             ))
@@ -190,23 +194,29 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
         "span_not" => {
             let (inc, exc) = (part("include")?, part("exclude")?);
             let field = same_field(name, [inc.0, exc.0])?;
-            let dist = body.get("dist").and_then(|x| x.as_u64()).map(|x| x as u32);
+            let dist = match body.get("dist") {
+                Some(x) if !x.is_null() => Some(num("dist", 0)?),
+                _ => None,
+            };
             Ok((
                 field,
                 SpanQ::Not {
                     include: Box::new(inc.1),
                     exclude: Box::new(exc.1),
-                    pre: dist.unwrap_or(num("pre", 0)),
-                    post: dist.unwrap_or(num("post", 0)),
+                    pre: dist.unwrap_or(num("pre", 0)?),
+                    post: dist.unwrap_or(num("post", 0)?),
                 },
             ))
         }
         "span_first" => {
             let (field, inner) = part("match")?;
-            let end = body
-                .get("end")
-                .and_then(|x| x.as_u64())
-                .ok_or_else(|| bad("[span_first] must include [end]"))? as u32;
+            if body.get("end").is_none_or(|x| x.is_null()) {
+                return Err(bad("[span_first] must include [end]"));
+            }
+            if body["end"].as_i64().is_some_and(|e| e < 0) {
+                return Err(EsError::illegal("parameter [end] needs to be positive."));
+            }
+            let end = num("end", 0)?;
             Ok((
                 field,
                 SpanQ::First {
@@ -296,7 +306,12 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
     // max_gaps: -1 (the default) — any distance
     let gaps = match p.get("max_gaps").and_then(|x| x.as_i64()) {
         None | Some(-1) => UNBOUNDED,
-        Some(n) if n >= 0 => n as u32,
+        Some(n) if (0..=i32::MAX as i64).contains(&n) => n as u32,
+        Some(n) if n > 0 => {
+            return Err(bad(format!(
+                "[intervals] [max_gaps] is out of the range of an integer: [{n}]"
+            )));
+        }
         Some(n) => {
             return Err(EsError::illegal(format!(
                 "[max_gaps] must be -1 or a positive number, got [{n}]"
@@ -462,13 +477,13 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
             }
         }
         SpanQ::Multi { matcher } => {
-            terms.extend(of_index(matcher)?);
             let mut lists = Vec::new();
             let dict = tf.terms()?;
             for i in dict.matching(matcher) {
                 crate::query::limits::check_clauses(lists.len() + 1)?;
                 lists.push(tf.try_posting(i as usize)?);
             }
+            terms.extend(of_index(matcher)?);
             if lists.is_empty() {
                 Node::Empty
             } else {
@@ -804,13 +819,16 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
     }
     let mut terms = Vec::new();
     let of_index = |m: &TermMatcher| -> EsResult<Vec<String>> {
-        let mut out = Vec::new();
+        let mut out = std::collections::BTreeSet::new();
         for st in ctx.snap.segs.iter().filter(|_| need) {
             let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
             let dict = tf.terms()?;
-            out.extend(dict.matching(m).into_iter().map(|i| dict.get(i as usize).to_string()));
+            for i in dict.matching(m) {
+                out.insert(dict.get(i as usize).to_string());
+                crate::query::limits::check_clauses(out.len())?;
+            }
         }
-        Ok(out)
+        Ok(out.into_iter().collect())
     };
     let node = bind(&q.query, &tf, &of_index, &mut terms)?;
     let mut candidates = node.candidates();

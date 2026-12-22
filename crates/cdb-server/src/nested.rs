@@ -469,7 +469,7 @@ pub fn parse_query(body: &J) -> EsResult<Q> {
         query,
         mode,
         ignore_unmapped: flag("ignore_unmapped"),
-        boost: o.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0) as f32,
+        boost: crate::query::boost_of(body)?,
         inner_hits,
     })))
 }

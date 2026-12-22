@@ -64,7 +64,9 @@ impl Pruning {
 }
 
 fn number(v: &J) -> Option<f64> {
-    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|x| (*x as f32).is_finite())
 }
 
 fn boolean(v: &J) -> Option<bool> {
@@ -98,8 +100,13 @@ fn token_list(v: &J) -> Option<Vec<(String, f32)>> {
         .collect()
 }
 
-fn boost_of(o: &Map<String, J>) -> f32 {
-    o.get("boost").and_then(number).unwrap_or(1.0) as f32
+fn boost_of(o: &Map<String, J>) -> EsResult<f32> {
+    match o.get("boost") {
+        None => Ok(1.0),
+        Some(b) => number(b)
+            .map(|b| b as f32)
+            .ok_or_else(|| EsError::parsing(format!("[{TYPE}] failed to parse field [boost]")).at_value("boost")),
+    }
 }
 
 fn field_error(query: &str, key: &str) -> EsError {
@@ -155,7 +162,7 @@ pub fn parse(body: &J) -> EsResult<Q> {
         field: field.to_string(),
         tokens: token_list(vector).ok_or_else(|| field_error(TYPE, "query_vector"))?,
         prune,
-        boost: boost_of(o),
+        boost: boost_of(o)?,
     })))
 }
 
@@ -187,7 +194,7 @@ pub fn parse_weighted(body: &J) -> EsResult<Q> {
         field: field.clone(),
         tokens: tokens.ok_or_else(|| field_error(NAME, "tokens"))?,
         prune,
-        boost: boost_of(o),
+        boost: boost_of(o)?,
     })))
 }
 
@@ -666,14 +673,14 @@ pub fn eval(ctx: &ShardCtx<'_>, st: &SegState, q: &SparseQ, need: bool) -> EsRes
     let col = st.seg.sparse_col(f)?;
     let mut sums = vec![0f64; if need { rows } else { 0 }];
     let mut hit = vec![0u64; rows.div_ceil(64)];
-    for (token, w) in kept(ctx, f, q)? {
-        let weight = w * q.boost;
+    for (token, w) in ctx.sparse_kept(q, || kept(ctx, f, q))?.iter() {
+        let weight = *w * q.boost;
         // (Lucene refuses a weight that is not positive only when it is one of a scored clause; no document
         // of a query of Elasticsearch has one)
         if weight <= 0.0 {
             continue;
         }
-        let (list, bits) = col.postings(&token);
+        let (list, bits) = col.postings(token);
         for (&r, &b) in list.iter().zip(bits) {
             hit[r as usize / 64] |= 1 << (r % 64);
             if need {

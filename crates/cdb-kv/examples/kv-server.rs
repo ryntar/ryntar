@@ -6,25 +6,30 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+fn wrong(what: &str, value: &str) -> ! {
+    eprintln!("kv-server: {what} cannot be `{value}`");
+    std::process::exit(2)
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let addr = args.next().unwrap_or_else(|| "127.0.0.1:6379".into());
     let dir = args.next().map(std::path::PathBuf::from);
-    let fsync = args
-        .next()
-        .and_then(|f| cdb_kv::aof::Fsync::parse(&f))
-        .unwrap_or(cdb_kv::aof::Fsync::EverySec);
+    let fsync = match args.next() {
+        Some(f) => cdb_kv::aof::Fsync::parse(&f).unwrap_or_else(|| wrong("the fsync mode", &f)),
+        None => cdb_kv::aof::Fsync::EverySec,
+    };
     let mut cfg = cdb_kv::Config {
         addr,
         dir,
         fsync,
         ..Default::default()
     };
-    if let Some(n) = std::env::var("KV_MAXCLIENTS").ok().and_then(|v| v.parse().ok()) {
-        cfg.maxclients = n;
+    if let Ok(v) = std::env::var("KV_MAXCLIENTS") {
+        cfg.maxclients = v.parse().unwrap_or_else(|_| wrong("KV_MAXCLIENTS", &v));
     }
-    if let Some(n) = std::env::var("KV_STREAM_MEMORY").ok().and_then(|v| v.parse().ok()) {
-        cfg.stream_memory = n;
+    if let Ok(v) = std::env::var("KV_STREAM_MEMORY") {
+        cfg.stream_memory = v.parse().unwrap_or_else(|_| wrong("KV_STREAM_MEMORY", &v));
     }
     let s = cdb_kv::Server::start(cfg).expect("start");
     eprintln!("kv listening on {}", s.addr);
@@ -34,7 +39,7 @@ fn main() {
             .and_then(|v| cdb_kv::sentinel::View::from_json(&v))
         {
             Some(v) => s.kv.set_sentinel(Some(v)),
-            None => eprintln!("kv: KV_SENTINEL is not a Sentinel view"),
+            None => wrong("KV_SENTINEL", &j),
         }
     }
     if let Ok(j) = std::env::var("KV_CLUSTER") {
@@ -49,7 +54,7 @@ fn main() {
                 }
                 s.kv.set_cluster(Some(v))
             }
-            None => eprintln!("kv: KV_CLUSTER is not a cluster view"),
+            None => wrong("KV_CLUSTER", &j),
         }
     }
     loop {

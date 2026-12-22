@@ -25,6 +25,8 @@ pub struct RuntimeField {
     pub typ: String,
     /// the script definition (compiled where it runs: a compiled script stays on its thread)
     script: Option<J>,
+    /// see [`reads`]
+    reads: (Option<Vec<String>>, bool),
 }
 
 /// A compiled runtime field script and its `params`.
@@ -62,6 +64,7 @@ impl RuntimeField {
         Ok(RuntimeField {
             name: name.to_string(),
             typ: typ.to_string(),
+            reads: script.as_ref().map(reads).unwrap_or((None, true)),
             script,
         })
     }
@@ -80,13 +83,13 @@ impl RuntimeField {
             }
             Some((prog, params)) => {
                 let emitted = V::list(vec![]);
-                let mut params = params.clone();
-                if let Some(p) = params.as_object_mut() {
-                    p.insert("_source".into(), source.clone());
+                let params = V::from_json(params);
+                if let (V::Map(p), true) = (&params, self.reads.1) {
+                    p.borrow_mut().insert("_source".into(), V::from_json(source));
                 }
                 prog.run(vec![
-                    ("doc", doc_values(source, mapping)),
-                    ("params", V::from_json(&params)),
+                    ("doc", doc_values(source, mapping, self.reads.0.as_deref())),
+                    ("params", params),
                     (crate::painless::EMITTED, emitted.clone()),
                 ])?;
                 match emitted.to_json() {
@@ -230,6 +233,13 @@ impl RuntimeField {
     fn compare(&self, a: &J, b: &J) -> Option<Ordering> {
         // a long compares with the bound as written: `lt 1.5` keeps 1 and `term 1.5` matches nothing
         if self.typ == "long" {
+            // (whole numbers as they are: a float has 53 bits)
+            let whole = b
+                .as_i64()
+                .or_else(|| b.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+            if let (Some(x), Some(y)) = (a.as_i64(), whole) {
+                return Some(x.cmp(&y));
+            }
             let bound = b
                 .as_f64()
                 .or_else(|| b.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
@@ -267,9 +277,14 @@ fn collect(v: &J, path: &str, out: &mut Vec<J>) {
 }
 
 /// `doc`: every mapped field (multi-fields too) with its sorted values from the source.
-fn doc_values(source: &J, mapping: &Mapping) -> V {
+/// `only`: the fields the script reads, when they are known.
+fn doc_values(source: &J, mapping: &Mapping, only: Option<&[String]>) -> V {
     let mut doc = Map::new();
-    for f in mapping.fields.values() {
+    let fields: Vec<_> = match only {
+        Some(l) => l.iter().filter_map(|f| mapping.get(f)).collect(),
+        None => mapping.fields.values().collect(),
+    };
+    for f in fields {
         let mut vals = Vec::new();
         collect(source, &f.source_path, &mut vals);
         vals.retain(|v| !v.is_null());
@@ -296,7 +311,7 @@ impl Pred {
     /// Reads a leaf query (`{"term": {"f": ...}}`) on the field.
     pub fn parse(kind: &str, body: &J, field: &str) -> EsResult<(Pred, f32)> {
         let p = body.get(field).cloned().unwrap_or(J::Null);
-        let boost = |x: &J| x.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0) as f32;
+        let boost = crate::query::boost_of;
         let value = |key: &str| match &p {
             J::Object(o) => o.get(key).cloned().unwrap_or(J::Null),
             v => v.clone(),
@@ -312,20 +327,20 @@ impl Pred {
         Ok(match kind {
             "term" => {
                 check(&["value", "boost", "_name"])?;
-                (Pred::Any(vec![value("value")]), boost(&p))
+                (Pred::Any(vec![value("value")]), boost(&p)?)
             }
             "match" => {
                 check(&["query", "boost", "_name"])?;
-                (Pred::Any(vec![value("query")]), boost(&p))
+                (Pred::Any(vec![value("query")]), boost(&p)?)
             }
-            "terms" => (Pred::Any(p.as_array().cloned().unwrap_or_default()), boost(body)),
-            "exists" => (Pred::Exists, boost(body)),
+            "terms" => (Pred::Any(p.as_array().cloned().unwrap_or_default()), boost(body)?),
+            "exists" => (Pred::Exists, boost(body)?),
             "range" => {
                 check(&["gt", "gte", "lt", "lte", "boost", "_name"])?;
                 let get = |k: &str| p.get(k).filter(|v| !v.is_null()).cloned();
                 (
                     Pred::Range(Box::new([get("gt"), get("gte"), get("lt"), get("lte")])),
-                    boost(&p),
+                    boost(&p)?,
                 )
             }
             "prefix" => {
@@ -335,7 +350,7 @@ impl Pred {
                     &v.as_str().map(String::from).unwrap_or_else(|| v.to_string()),
                     false,
                 );
-                (Pred::Pattern(Box::new(m)), boost(&p))
+                (Pred::Pattern(Box::new(m)), boost(&p)?)
             }
             _ => {
                 check(&["value", "boost", "_name"])?;
@@ -344,7 +359,7 @@ impl Pred {
                     &v.as_str().map(String::from).unwrap_or_else(|| v.to_string()),
                     false,
                 );
-                (Pred::Pattern(Box::new(m)), boost(&p))
+                (Pred::Pattern(Box::new(m)), boost(&p)?)
             }
         })
     }
@@ -554,4 +569,49 @@ pub fn fill_hits(
         }
     }
     Ok(())
+}
+
+/// What a script takes of a document: the fields it reads as `doc['f']` (`None`: it may read any), and whether it can
+/// see `_source`.
+fn reads(script: &J) -> (Option<Vec<String>>, bool) {
+    let src = script.as_str().or_else(|| script["source"].as_str());
+    let Some(src) = src else { return (None, true) };
+    let mut out = Vec::new();
+    let mut rest = src;
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut all = false;
+    while let Some(at) = rest.find("doc") {
+        let before = rest[..at].chars().next_back();
+        rest = &rest[at + 3..];
+        if before.is_some_and(word) || rest.chars().next().is_some_and(word) {
+            continue;
+        }
+        let name = rest.trim_start().strip_prefix('[').and_then(|r| {
+            let r = r.trim_start();
+            let q = r.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+            let (name, after) = r[1..].split_once(q)?;
+            (!name.contains('\\') && after.trim_start().starts_with(']')).then(|| name.to_string())
+        });
+        match name {
+            Some(n) => out.push(n),
+            None => all = true,
+        }
+    }
+    (
+        (!all).then_some(out),
+        src.contains("source") || src.replace("params.", "").replace("params[", "").contains("params"),
+    )
+}
+
+#[test]
+fn a_script_gets_what_it_reads() {
+    let r = |s: &str| reads(&J::String(s.into()));
+    assert_eq!(
+        r("emit(doc['a.b'].value + doc[\"c\"].value)"),
+        (Some(vec!["a.b".into(), "c".into()]), false)
+    );
+    assert_eq!(r("emit(doc[params.f].value)"), (None, false));
+    assert_eq!(r("def d = doc; emit(d['a'].value)").0, None);
+    assert_eq!(r("emit(params._source.a)"), (Some(vec![]), true));
+    assert!(r("def p = params; emit(p.x)").1);
 }

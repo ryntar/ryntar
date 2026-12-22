@@ -4,11 +4,11 @@
 # so a multi-arch build costs about the same as a native one.
 ARG ALPINE_VERSION=3.24
 
-FROM --platform=$BUILDPLATFORM rust:1-alpine${ALPINE_VERSION} AS build
+FROM --platform=$BUILDPLATFORM rust:1.100-alpine${ALPINE_VERSION} AS build
 RUN apk add --no-cache musl-dev zig && \
     rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    cargo install cargo-zigbuild --locked
+    cargo install cargo-zigbuild --version 0.25.1 --locked
 ENV CARGO_PROFILE_RELEASE_DEBUG=false \
     CARGO_PROFILE_RELEASE_STRIP=symbols \
     CARGO_BUILD_JOBS=4
@@ -29,5 +29,9 @@ COPY --from=build /ryntar-server /usr/local/bin/ryntar-server
 USER 65532:65532
 VOLUME /data
 EXPOSE 9200
+# (a server with TLS answers on https only. With another port or with client certificates give `docker run` its own
+# --health-cmd, or --no-healthcheck)
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s \
+    CMD wget -q -O /dev/null http://127.0.0.1:9200/_health/live || wget -q -O /dev/null --no-check-certificate https://127.0.0.1:9200/_health/live
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/ryntar-server"]
 CMD ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data"]

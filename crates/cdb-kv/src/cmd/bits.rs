@@ -230,36 +230,40 @@ pub fn bitop(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if op == "not" && a.len() != 4 {
         return Reply::err("ERR BITOP NOT must be called with a single source key.");
     }
-    let mut srcs: Vec<Option<Bytes>> = Vec::with_capacity(a.len() - 3);
-    for k in &a[3..] {
-        match read(c, k) {
-            Ok(v) => srcs.push(v.cloned()),
+    // (one source at a time, none is copied; a shorter one goes on with zero bytes)
+    let mut out: Bytes = Vec::new();
+    for (i, k) in a[3..].iter().enumerate() {
+        let src: &[u8] = match read(c, k) {
+            Ok(v) => v.map_or(&[], |v| v.as_slice()),
             Err(e) => return e,
+        };
+        if i == 0 {
+            out = src.to_vec();
+            if op == "not" {
+                out.iter_mut().for_each(|x| *x = !*x);
+            }
+            continue;
+        }
+        if out.len() < src.len() {
+            out.resize(src.len(), 0);
+        }
+        let (head, tail) = out.split_at_mut(src.len());
+        match op.as_str() {
+            "and" => {
+                head.iter_mut().zip(src).for_each(|(x, y)| *x &= y);
+                tail.fill(0);
+            }
+            "or" => head.iter_mut().zip(src).for_each(|(x, y)| *x |= y),
+            _ => head.iter_mut().zip(src).for_each(|(x, y)| *x ^= y),
         }
     }
-    let max = srcs
-        .iter()
-        .map(|s| s.as_ref().map_or(0, |s| s.len()))
-        .max()
-        .unwrap_or(0);
+    let max = out.len();
     let dst = &a[2];
     if max == 0 {
         if c.del(dst) {
             c.notify(note::GENERIC, "del", dst);
         }
         return Reply::Int(0);
-    }
-    let byte = |s: &Option<Bytes>, i: usize| s.as_ref().and_then(|s| s.get(i)).copied().unwrap_or(0);
-    let mut out = vec![0u8; max];
-    for (i, o) in out.iter_mut().enumerate() {
-        let mut v = byte(&srcs[0], i);
-        match op.as_str() {
-            "not" => v = !v,
-            "and" => srcs[1..].iter().for_each(|s| v &= byte(s, i)),
-            "or" => srcs[1..].iter().for_each(|s| v |= byte(s, i)),
-            _ => srcs[1..].iter().for_each(|s| v ^= byte(s, i)),
-        }
-        *o = v;
     }
     c.del(dst);
     c.put(dst, Value::Str(out), 0);
@@ -434,16 +438,16 @@ fn run_bitfield(c: &mut Ctx, a: &[Bytes], ro: bool) -> Reply {
     let writes = ops.iter().any(|o| !o.get);
     if !writes {
         let s = match read(c, &a[1]) {
-            Ok(s) => s.cloned().unwrap_or_default(),
+            Ok(s) => s.map(|s| &s[..]).unwrap_or_default(),
             Err(e) => return e,
         };
         return Reply::Array(
             ops.iter()
                 .map(|o| {
                     Reply::Int(if o.signed {
-                        get_i(&s, o.off, o.bits)
+                        get_i(s, o.off, o.bits)
                     } else {
-                        get_u(&s, o.off, o.bits) as i64
+                        get_u(s, o.off, o.bits) as i64
                     })
                 })
                 .collect(),
@@ -453,13 +457,21 @@ fn run_bitfield(c: &mut Ctx, a: &[Bytes], ro: bool) -> Reply {
         return Reply::err("ERR BITFIELD_RO only supports the GET subcommand");
     }
     let need = (maxbit >> 3) as usize + 1;
+    // (only the bytes the operations are about are copied, and put back: a bitmap may be large)
+    let from = (ops.iter().map(|o| o.off).min().unwrap_or(0) >> 3) as usize;
+    let to = ops.iter().map(|o| (o.off + o.bits as u64 - 1) >> 3).max().unwrap_or(0) as usize + 1;
     let (mut buf, grew, missing) = match read(c, &a[1]) {
-        Ok(Some(s)) => (s.clone(), s.len() < need, false),
-        Ok(None) => (Vec::new(), true, true),
+        Ok(s) => {
+            let len = s.map_or(0, |s| s.len());
+            let to = to.min(len.max(need));
+            let mut b = s.map(|s| s[from.min(len)..to.min(len)].to_vec()).unwrap_or_default();
+            b.resize(to - from, 0);
+            (b, len < need, s.is_none())
+        }
         Err(e) => return e,
     };
-    if buf.len() < need {
-        buf.resize(need, 0);
+    for o in &mut ops {
+        o.off -= (from as u64) << 3;
     }
     let s = &mut buf;
     let mut changes = 0;
@@ -515,7 +527,10 @@ fn run_bitfield(c: &mut Ctx, a: &[Bytes], ro: bool) -> Reply {
     if changes > 0 || grew || missing {
         match c.str_mut(&a[1], true) {
             Ok(Some(d)) => {
-                *d = buf;
+                if d.len() < need {
+                    d.resize(need, 0);
+                }
+                d[from..from + buf.len()].copy_from_slice(&buf);
                 d.reserve(1);
             }
             Ok(None) => return syntax(),

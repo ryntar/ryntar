@@ -1233,11 +1233,6 @@ impl TextField {
         })
     }
 
-    /// The number of terms.
-    pub fn term_count(&self) -> usize {
-        self.file.n_terms as usize
-    }
-
     /// The dictionary entry of a term.
     pub fn term_info(&self, t: &str) -> EsResult<Option<TermInfo>> {
         self.file.find(t.as_bytes())
@@ -1251,6 +1246,16 @@ impl TextField {
     /// A cursor over the postings of a term.
     pub fn postings(&self, ti: &TermInfo) -> EsResult<PostingsCursor<'_>> {
         self.file.postings(ti)
+    }
+
+    /// The sum of the document frequencies of all terms, from the dictionary (no postings are read).
+    pub fn sum_df(&self) -> EsResult<u64> {
+        let mut sum = 0;
+        let mut it = self.file.all_terms();
+        while it.next()? {
+            sum += u64::from(it.info().df);
+        }
+        Ok(sum)
     }
 
     /// The number of a term, if the dictionary has it.
@@ -1771,7 +1776,7 @@ mod tests {
             TextField::build_to_with(&f, &reg, n, &get, &st, name, run, window).unwrap();
             files.push(st.read_all(name).unwrap());
             let disk = TextField::open(st.clone(), name).unwrap();
-            assert_eq!(disk.term_count(), want.len());
+            assert_eq!(disk.terms().expect("terms").iter().count(), want.len());
             assert_eq!(&*disk.norms, &norms[..]);
             assert_eq!((disk.doc_count, disk.sum_ttf), (dc, ttf));
             assert_eq!(disk.present, present);

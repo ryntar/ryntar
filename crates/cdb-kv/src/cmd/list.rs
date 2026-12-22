@@ -4,7 +4,6 @@ use crate::ctx::{note, wrongtype, Ctx};
 use crate::num::parse_f64;
 use crate::resp::Reply;
 use crate::types::{Bytes, Value};
-use std::collections::VecDeque;
 
 fn push(c: &mut Ctx, a: &[Bytes], left: bool, only_existing: bool) -> Reply {
     if only_existing {
@@ -17,11 +16,7 @@ fn push(c: &mut Ctx, a: &[Bytes], left: bool, only_existing: bool) -> Reply {
     match c.list_mut(&a[1], true) {
         Ok(Some(l)) => {
             for v in &a[2..] {
-                if left {
-                    l.push_front(v.clone());
-                } else {
-                    l.push_back(v.clone());
-                }
+                l.push(v.clone(), left);
             }
             let n = l.len();
             c.notify(note::LIST, if left { "lpush" } else { "rpush" }, &a[1]);
@@ -65,7 +60,7 @@ fn pop(c: &mut Ctx, a: &[Bytes], left: bool) -> Reply {
     let k = n.unwrap_or(1).min(l.len());
     let mut out = Vec::with_capacity(k);
     for _ in 0..k {
-        if let Some(v) = if left { l.pop_front() } else { l.pop_back() } {
+        if let Some(v) = l.pop(left) {
             out.push(v);
         }
     }
@@ -146,7 +141,7 @@ pub fn lset(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 None => bytes > 8192 || l.len() + 1 > count,
             };
         }
-        l[i] = a[3].clone();
+        l.set(i, a[3].clone());
     }
     c.notify(note::LIST, "lset", &a[1]);
     Reply::Ok
@@ -166,36 +161,7 @@ pub fn lrem(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::Int(0);
     };
     let limit = if n == 0 { usize::MAX } else { n.unsigned_abs() as usize };
-    let mut removed = 0;
-    let v: Vec<Bytes> = l.drain(..).collect();
-    let keep: VecDeque<Bytes> = if n >= 0 {
-        v.into_iter()
-            .filter(|x| {
-                if removed < limit && x == &a[3] {
-                    removed += 1;
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect()
-    } else {
-        let mut k: Vec<Bytes> = v
-            .into_iter()
-            .rev()
-            .filter(|x| {
-                if removed < limit && x == &a[3] {
-                    removed += 1;
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect();
-        k.reverse();
-        k.into()
-    };
-    l.v = keep;
+    let removed = l.remove(&a[3], limit, n < 0);
     if removed > 0 {
         c.notify(note::LIST, "lrem", &a[1]);
     }
@@ -216,10 +182,9 @@ pub fn ltrim(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     match super::range(s, e, l.len()) {
         Some((s, e)) => {
-            l.truncate(e + 1);
-            l.drain(..s);
+            l.trim(s, e + 1);
         }
-        None => l.clear(),
+        None => l.trim(0, 0),
     }
     c.notify(note::LIST, "ltrim", &a[1]);
     Reply::Ok
@@ -347,23 +312,13 @@ fn move_one(c: &mut Ctx, src: &Bytes, dst: &Bytes, from_left: bool, to_left: boo
         return Err(wrongtype());
     }
     let v = match c.list_mut(src, false)? {
-        Some(l) => {
-            if from_left {
-                l.pop_front()
-            } else {
-                l.pop_back()
-            }
-        }
+        Some(l) => l.pop(from_left),
         None => None,
     };
     let Some(v) = v else { return Ok(None) };
     c.notify(note::LIST, if from_left { "lpop" } else { "rpop" }, src);
     if let Some(l) = c.list_mut(dst, true)? {
-        if to_left {
-            l.push_front(v.clone());
-        } else {
-            l.push_back(v.clone());
-        }
+        l.push(v.clone(), to_left);
     }
     c.notify(note::LIST, if to_left { "lpush" } else { "rpush" }, dst);
     let w = |l: bool| if l { b"LEFT".to_vec() } else { b"RIGHT".to_vec() };
@@ -441,13 +396,7 @@ fn bpop(c: &mut Ctx, a: &[Bytes], left: bool) -> Reply {
             Err(e) => return e,
         }
         let v = match c.list_mut(k, false) {
-            Ok(Some(l)) => {
-                if left {
-                    l.pop_front()
-                } else {
-                    l.pop_back()
-                }
-            }
+            Ok(Some(l)) => l.pop(left),
             _ => None,
         };
         if let Some(v) = v {

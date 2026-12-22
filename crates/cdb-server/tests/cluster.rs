@@ -93,8 +93,11 @@ impl Cluster {
             .arg("--data-dir")
             .arg(dir.join(format!("n{i}")))
             .args(["--store", &format!("file://{}", dir.join("store").display())])
+            .arg("--path-repo")
+            .arg(dir)
             .args(["--memory-limit", "200MB"])
             .env("RYNTAR_CLUSTER_SECRET", "a secret of this test only")
+            .env("RYNTAR_DESTRUCTIVE_REQUIRES_NAME", "false")
             .stdout(log.try_clone().expect("log"))
             .stderr(Stdio::from(log))
             .spawn()
@@ -391,6 +394,38 @@ fn an_index_block_holds_on_every_node() {
     }
 }
 
+/// The blocks of the metadata hold in a cluster, whatever node is asked.
+#[test]
+fn metadata_blocks_hold_in_a_cluster() {
+    let c = Cluster::start("metablock");
+    c.filtered("m");
+    c.call(0, "PUT", "/m/_settings", r#"{"index.blocks.metadata":true}"#);
+    for (method, path, body) in [
+        ("PUT", "/m/_mapping", r#"{"properties":{"z":{"type":"long"}}}"#),
+        ("PUT", "/m/_settings", r#"{"index.number_of_replicas":1}"#),
+        ("DELETE", "/m", ""),
+    ] {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (status, r) = c.try_call(0, method, path, body).expect("an answer");
+            if status == 403 {
+                assert_eq!(r["error"]["type"], json!("cluster_block_exception"), "{r}");
+                break;
+            }
+            assert!(status < 300 && method != "DELETE", "{method} {path}: {status} {r}");
+            assert!(Instant::now() < end, "{method} {path} is not refused: {r}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // the block itself can be taken away
+    c.call(0, "PUT", "/m/_settings", r#"{"index.blocks.metadata":false}"#);
+    let end = Instant::now() + Duration::from_secs(20);
+    while c.try_call(1, "DELETE", "/m", "").map(|r| r.0) != Some(200) {
+        assert!(Instant::now() < end, "the block stayed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Rollover of an alias: the conditions see the documents of every node, the new index takes the alias.
 #[test]
 fn an_alias_rolls_over_on_the_numbers_of_all_nodes() {
@@ -428,6 +463,82 @@ fn an_alias_rolls_over_on_the_numbers_of_all_nodes() {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// Aliases changed on every node at once all stay, and an index removed with them is gone everywhere.
+#[test]
+fn alias_changes_of_several_nodes_do_not_undo_each_other() {
+    let c = Cluster::start("aliases");
+    for i in ["old", "new"] {
+        c.call(0, "PUT", &format!("/{i}"), r#"{"settings":{"number_of_replicas":0}}"#);
+    }
+    c.call(0, "PUT", "/old/_doc/1?refresh=true", r#"{"n":1}"#);
+    std::thread::scope(|s| {
+        for n in 0..3 {
+            let c = &c;
+            s.spawn(move || {
+                for k in 0..10 {
+                    c.call(n, "PUT", &format!("/new/_alias/a{n}-{k}"), "");
+                }
+            });
+        }
+    });
+    for n in 0..3 {
+        let r = c.call(n, "GET", "/new/_alias", "");
+        assert_eq!(r["new"]["aliases"].as_object().map(|a| a.len()), Some(30), "{r}");
+    }
+    let swap = r#"{"actions":[{"remove_index":{"index":"old"}},{"add":{"index":"new","alias":"x"}}]}"#;
+    c.call(1, "POST", "/_aliases", swap);
+    for n in 0..3 {
+        assert_eq!(c.try_call(n, "GET", "/old/_doc/1", "").map(|r| r.0), Some(404));
+        assert_eq!(c.call(n, "POST", "/x/_count", "")["count"], json!(0));
+    }
+}
+
+/// A snapshot holds the kv keys of every shard, and a restore puts each where its slot is.
+#[test]
+fn a_snapshot_has_the_keys_of_every_kv_shard() {
+    let c = Cluster::start_kv("kvsnap", true, &["--kv-shards", "2"]);
+    let t0 = Instant::now();
+    while !(0..3).all(|i| redis(c.kv[i], &["CLUSTER", "INFO"]).is_ok_and(|r| r == "cluster_state:ok")) {
+        assert!(t0.elapsed() < Duration::from_secs(60), "the kv shards did not start");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    wait_writable(&c);
+    for i in 0..100 {
+        let r = redis_routed(c.kv[0], &["SET", &format!("key{i}"), &i.to_string()]);
+        assert_eq!(r.unwrap(), "+OK");
+    }
+    let def = json!({"type": "fs", "settings": {"location": c.dir.join("repo")}});
+    c.call(0, "PUT", "/_snapshot/r", &def.to_string());
+    let r = c.call(
+        2,
+        "PUT",
+        "/_snapshot/r/s?wait_for_completion=true",
+        r#"{"include_global_state":true}"#,
+    );
+    assert_eq!(r["snapshot"]["state"], json!("SUCCESS"), "{r}");
+    for i in 0..100 {
+        redis_routed(c.kv[1], &["SET", &format!("key{i}"), "changed"]).unwrap();
+    }
+    redis_routed(c.kv[1], &["SET", "later", "1"]).unwrap();
+    c.call(
+        1,
+        "POST",
+        "/_snapshot/r/s/_restore?wait_for_completion=true",
+        r#"{"include_global_state":true}"#,
+    );
+    for i in 0..100 {
+        let r = redis_routed(c.kv[2], &["GET", &format!("key{i}")]).unwrap();
+        assert_eq!(r, i.to_string(), "key{i}");
+    }
+    assert_eq!(redis_routed(c.kv[0], &["GET", "later"]).unwrap(), "(nil)");
+    let left = std::fs::read_dir(c.dir.join("store/kv-snapshots")).map_or(0, |d| {
+        d.flatten()
+            .map(|d| std::fs::read_dir(d.path()).map_or(1, |f| f.count()))
+            .sum()
+    });
+    assert_eq!(left, 0, "objects left in the store of the cluster");
 }
 
 /// A data stream made by the first write, written and read through every node, rolled over and deleted.
@@ -495,7 +606,7 @@ fn a_lifecycle_policy_rolls_over_in_a_cluster() {
         1,
         "PUT",
         "/_ilm/policy/p",
-        r#"{"policy":{"phases":{"hot":{"actions":{"rollover":{"max_docs":6}}}}}}"#,
+        r#"{"policy":{"phases":{"hot":{"actions":{"rollover":{"max_docs":6},"forcemerge":{"max_num_segments":1}}}}}}"#,
     );
     c.call(
         2,
@@ -533,6 +644,28 @@ fn a_lifecycle_policy_rolls_over_in_a_cluster() {
             "{s}"
         );
     }
+}
+
+/// `DELETE /_all` takes the indices from the cluster, not from the node that was asked.
+#[test]
+fn deleting_all_indices_deletes_them_on_every_node() {
+    let c = Cluster::start("delall");
+    for i in ["d1", "d2"] {
+        c.call(0, "PUT", &format!("/{i}"), r#"{"settings":{"number_of_replicas":0}}"#);
+    }
+    c.call(1, "DELETE", "/_all", "");
+    std::thread::sleep(Duration::from_secs(1));
+    for n in 0..3 {
+        for i in ["d1", "d2"] {
+            assert_eq!(
+                c.try_call(n, "GET", &format!("/{i}"), "").expect("an answer").0,
+                404,
+                "{i} on {n}"
+            );
+        }
+    }
+    // (none is left: nothing to do, as with a wildcard)
+    c.call(2, "DELETE", "/_all", "");
 }
 
 /// Parents and children found through each other, with their inner hits, asked of every node.
@@ -679,7 +812,15 @@ fn wait_primary(c: &Cluster, alive: &[usize], what: &str) -> usize {
         if let Some(p) = kv_primary(c, alive) {
             return p;
         }
-        assert!(t0.elapsed() < Duration::from_secs(60), "no kv primary {what}");
+        if t0.elapsed() > Duration::from_secs(60) {
+            for n in 0..c.kv.len() {
+                let log = std::fs::read_to_string(c.dir.join(format!("n{n}.log"))).unwrap_or_default();
+                let lines: Vec<&str> = log.lines().collect();
+                eprintln!("--- n{n}\n{}", lines[lines.len().saturating_sub(40)..].join("\n"));
+                eprintln!("{:?}", redis(c.kv[n], &["SET", "probe", "1"]));
+            }
+            panic!("no kv primary {what}");
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -799,6 +940,59 @@ fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
     assert_eq!(redis(c.kv[r], &["GET", "after"]).unwrap(), "y");
 }
 
+/// A primary that freezes and wakes up after another node took its place acknowledges no write.
+#[cfg(unix)]
+#[test]
+fn a_kv_primary_that_was_frozen_acknowledges_no_lost_writes() {
+    let c = Cluster::start_with("kvfrozen", true);
+    let p = wait_primary(&c, &[0, 1, 2], "at the start");
+    let signal = |s: &str| {
+        // (the one of the shell: slim images have no program of this name)
+        let ok = Command::new("sh")
+            .args(["-c", &format!("kill {s} {}", c.nodes[p].id())])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "kill {s}");
+    };
+    signal("-STOP");
+    // (writes that wait in its queue all this time)
+    let port = c.kv[p];
+    let queued: Vec<_> = (0..4)
+        .map(|i| std::thread::spawn(move || (i, redis(port, &["SET", &format!("old{i}"), "1"]))))
+        .collect();
+    let rest: Vec<usize> = (0..3).filter(|&i| i != p).collect();
+    // (the clients of `redis` wait 10 s: the frozen node wakes up while the first ones may still be there)
+    let q = wait_primary(&c, &rest, "after the freeze");
+    let late: Vec<_> = (4..8)
+        .map(|i| std::thread::spawn(move || (i, redis(port, &["SET", &format!("old{i}"), "1"]))))
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    signal("-CONT");
+    for (i, r) in queued.into_iter().chain(late).map(|h| h.join().unwrap()) {
+        if r.as_deref() == Ok("+OK") {
+            assert_eq!(
+                redis(c.kv[q], &["GET", &format!("old{i}")]).unwrap(),
+                "1",
+                "write {i} is lost"
+            );
+        }
+    }
+    let t0 = Instant::now();
+    while !redis(port, &["SET", "x", "1"]).is_ok_and(|r| r.starts_with("-READONLY")) {
+        assert!(t0.elapsed() < Duration::from_secs(20), "it does not become a replica");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A primary takes writes once the masters gave it a lease, a moment after it has its slots.
+fn wait_writable(c: &Cluster) {
+    let t0 = Instant::now();
+    while !(0..20).all(|i| redis_routed(c.kv[0], &["SET", &format!("key{i}"), "0"]).is_ok_and(|r| r == "+OK")) {
+        assert!(t0.elapsed() < Duration::from_secs(60), "the primaries take no writes");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 /// The reply of `port` to `args`, following `MOVED` once.
 fn redis_routed(port: u16, args: &[&str]) -> Result<String, String> {
     let r = redis(port, args)?;
@@ -812,6 +1006,52 @@ fn redis_routed(port: u16, args: &[&str]) -> Result<String, String> {
             redis(p, args)
         }
         None => Ok(r),
+    }
+}
+
+/// Three nodes and two shards: one of the shards has a single node. A clean stop of it, as in an upgrade one node at a
+/// time, must not give its shard to a node without the records.
+#[test]
+fn a_kv_shard_waits_for_its_only_node() {
+    let mut c = Cluster::start_kv("kvonly", true, &["--kv-shards", "2"]);
+    wait_writable(&c);
+    let shard_of_one = |c: &Cluster, ask: usize| -> Option<usize> {
+        let (_, s) = c.try_call(ask, "GET", "/_kv/_shards", "")?;
+        let shards = s["shards"].as_array()?;
+        let one = shards
+            .iter()
+            .find(|x| x["nodes"].as_array().is_some_and(|n| n.len() == 1))?;
+        (shards
+            .iter()
+            .map(|x| x["nodes"].as_array().map_or(0, Vec::len))
+            .sum::<usize>()
+            == 3)
+            .then_some(())?;
+        one["primary"].as_str()?[1..].parse().ok()
+    };
+    for round in 0..2 {
+        for i in 0..100 {
+            let r = redis_routed(c.kv[0], &["SET", &format!("r{round}k{i}"), &i.to_string()]);
+            assert_eq!(r.unwrap(), "+OK");
+        }
+        // (the history of the primaries gets into the state)
+        std::thread::sleep(Duration::from_secs(4));
+        let n = shard_of_one(&c, 0).expect("a shard of one node");
+        let ok = Command::new("sh")
+            .args(["-c", &format!("kill -TERM {}", c.nodes[n].id())])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "kill -TERM");
+        c.nodes[n].wait().expect("the node ends");
+        std::thread::sleep(Duration::from_secs(6));
+        c.nodes[n] = c.spawn(n);
+        wait_writable(&c);
+        for r in 0..=round {
+            for i in 0..100 {
+                let got = redis_routed(c.kv[(n + 1) % 3], &["GET", &format!("r{r}k{i}")]);
+                assert_eq!(got.unwrap(), i.to_string(), "r{r}k{i} after the stop of n{n}");
+            }
+        }
     }
 }
 
@@ -913,6 +1153,7 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
         assert!(t0.elapsed() < Duration::from_secs(60), "the kv shards did not start");
         std::thread::sleep(Duration::from_millis(300));
     }
+    wait_writable(&c);
     for i in 0..300 {
         let k = format!("key{i}");
         assert_eq!(redis_routed(c.kv[0], &["SET", &k, &i.to_string()]).unwrap(), "+OK");
@@ -1076,4 +1317,57 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
         .collect();
     assert_eq!(slots, vec![8192, 8192], "{s}");
     assert_eq!(c.try_call(0, "PUT", "/_kv/_shards", r#"{"count":1}"#).unwrap().0, 400);
+}
+
+/// The state of a `scripted_metric` goes from node to node, also from shards with few rows.
+#[test]
+fn a_scripted_metric_adds_up_the_shards_of_all_nodes() {
+    let c = Cluster::start("scripted");
+    c.call(
+        0,
+        "PUT",
+        "/sm",
+        r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+    );
+    let docs: String = (1..=200)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    c.call(1, "POST", "/sm/_bulk?refresh=true", &docs);
+    let q = r#"{"size":0,"aggs":{"s":{"scripted_metric":{"init_script":"state.t = []",
+        "map_script":"state.t.add(doc['n'].value)",
+        "combine_script":"long s = 0; for (t in state.t) { s += t } return s",
+        "reduce_script":"long s = 0; for (a in states) { s += a } return s"}}}}"#;
+    for n in 0..3 {
+        let r = c.call(n, "POST", "/sm/_search", &q.replace('\n', " "));
+        assert_eq!(r["aggregations"]["s"]["value"], json!(20100), "{r}");
+        assert_eq!(r["_shards"]["failed"], json!(0), "{r}");
+    }
+}
+
+/// The first writes to a stream, from every node at once, all go to it.
+#[test]
+fn first_writes_to_a_stream_at_once_all_arrive() {
+    let c = Cluster::start("streams-at-once");
+    c.call(
+        0,
+        "PUT",
+        "/_index_template/t",
+        r#"{"index_patterns":["once-*"],"data_stream":{},"template":{"settings":{"number_of_replicas":0}}}"#,
+    );
+    std::thread::scope(|s| {
+        for i in 0..9 {
+            let c = &c;
+            s.spawn(move || {
+                let r = c.call(
+                    i % 3,
+                    "POST",
+                    "/once-a/_bulk",
+                    "{\"create\":{}}\n{\"@timestamp\":\"2026-01-01\"}\n",
+                );
+                assert_eq!(r["errors"], json!(false), "{r}");
+            });
+        }
+    });
+    c.call(0, "POST", "/once-a/_refresh", "");
+    assert_eq!(c.call(1, "POST", "/once-a/_count", "")["count"], json!(9));
 }

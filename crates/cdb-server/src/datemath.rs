@@ -88,12 +88,23 @@ fn days_in_month(y: i64, m: i64) -> i64 {
 }
 
 /// Adds calendar months to a local timestamp, clamping the day to the length of the target month.
-fn add_months(local: i64, n: i64) -> i64 {
+fn add_months(local: i64, n: i64) -> Option<i64> {
     let (days, in_day) = (local.div_euclid(DAY), local.rem_euclid(DAY));
     let (y, m, d) = civil_from_days(days);
-    let total = y * 12 + (m - 1) + n;
+    let total = (y * 12 + (m - 1)).checked_add(n)?;
     let (ny, nm) = (total.div_euclid(12), total.rem_euclid(12) + 1);
-    days_from_civil(ny, nm, d.min(days_in_month(ny, nm))) * DAY + in_day
+    // (years whose days do not fit are far out of the range)
+    if ny.unsigned_abs() > 300_000_000 {
+        return None;
+    }
+    in_range(days_from_civil(ny, nm, d.min(days_in_month(ny, nm))).checked_mul(DAY)? + in_day)
+}
+
+/// The times that can be computed with: about 290,000,000 years around 1970, with room to add a zone or a month.
+const MAX_TIME: i64 = i64::MAX - 400 * DAY;
+
+fn in_range(t: i64) -> Option<i64> {
+    (t.unsigned_abs() <= MAX_TIME as u64).then_some(t)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -139,24 +150,27 @@ impl Unit {
         }
     }
 
-    fn add(self, local: i64, n: i64) -> i64 {
-        match self {
-            Unit::Year => add_months(local, 12 * n),
-            Unit::Month => add_months(local, n),
-            Unit::Week => local + 7 * DAY * n,
-            Unit::Day => local + DAY * n,
-            Unit::Hour => local + HOUR * n,
-            Unit::Minute => local + MINUTE * n,
-            Unit::Second => local + SECOND * n,
-            Unit::Milli => local + n,
-        }
+    fn add(self, local: i64, n: i64) -> Option<i64> {
+        let ms = match self {
+            Unit::Year => return add_months(local, n.checked_mul(12)?),
+            Unit::Month => return add_months(local, n),
+            Unit::Week => 7 * DAY,
+            Unit::Day => DAY,
+            Unit::Hour => HOUR,
+            Unit::Minute => MINUTE,
+            Unit::Second => SECOND,
+            Unit::Milli => 1,
+        };
+        ms.checked_mul(n)?
+            .checked_add(local)
+            .filter(|t| t.unsigned_abs() <= MAX_TIME as u64)
     }
 
     /// Rounds a local timestamp to the unit: down, or up to the unit's last millisecond.
     fn round(self, local: i64, up: bool) -> i64 {
         let start = self.floor(local);
         if up {
-            self.add(start, 1) - 1
+            self.add(start, 1).unwrap_or(start) - 1
         } else {
             start
         }
@@ -331,8 +345,9 @@ fn parse_pattern(pattern: &str, s: &str) -> Option<Parsed> {
 /// One format name or pattern against a text. `Ok(None)` — the text is not in this format.
 fn parse_with(format: &str, s: &str) -> Result<Option<Parsed>, String> {
     let epoch = |scale: i64| {
-        s.parse::<i64>().ok().map(|v| Parsed {
-            local: v * scale,
+        let v = s.parse::<i64>().ok()?;
+        Some(Parsed {
+            local: v.checked_mul(scale)?,
             offset: Some(0),
             unit: Unit::Milli,
         })
@@ -405,7 +420,10 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
                 .format
                 .as_deref()
                 .is_some_and(|f| f.split("||").all(|p| p.trim() == "epoch_second"));
-            return Ok(if seconds { x * 1000 } else { x });
+            // (nothing is computed with it: `Long.MAX_VALUE` is an end that never comes)
+            return x
+                .checked_mul(if seconds { 1000 } else { 1 })
+                .ok_or_else(|| format!("failed to parse date field [{n}]"));
         }
         J::String(s) => s.trim(),
         other => return Err(format!("failed to parse date field [{other}]")),
@@ -415,6 +433,7 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
         (o.now, rest, None)
     } else if let Some((date, math)) = s.split_once("||") {
         let p = parse_absolute(date, o)?;
+        in_range(p.local).ok_or_else(|| format!("failed to parse date field [{date}]"))?;
         (to_utc(&p, o), math, None)
     } else {
         let p = parse_absolute(s, o)?;
@@ -452,9 +471,8 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
                 };
                 let u = m.get(i).copied().and_then(Unit::of).ok_or_else(bad)?;
                 i += 1;
-                utc = o
-                    .zone
-                    .to_utc(u.add(o.zone.to_local(utc), if op == '-' { -n } else { n }));
+                let there = u.add(o.zone.to_local(utc), if op == '-' { -n } else { n });
+                utc = o.zone.to_utc(there.ok_or_else(bad)?);
             }
             _ => return Err(bad()),
         }

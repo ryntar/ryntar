@@ -60,7 +60,12 @@ pub struct Shard {
     pub mem: usize,
     /// Where the expiry sweep goes on.
     pub sweep: u64,
+    /// The versions of the keys removed last, by their hash; from the first `WATCH` of a key of this shard on.
+    gone: Option<Box<[u64; GONE]>>,
 }
+
+/// (two keys that share a place only make a transaction run again)
+const GONE: usize = 64;
 
 impl Shard {
     pub fn get(&self, h: u64, key: &[u8]) -> Option<&Entry> {
@@ -77,6 +82,10 @@ impl Shard {
     }
     /// Puts `e` in place of the entry of its key; returns the old one.
     pub fn insert(&mut self, h: u64, e: Entry) -> Option<Entry> {
+        // (every key comes in here, those of the journal, a snapshot or a primary too)
+        if crate::dbs::of(&e.key) != 0 {
+            crate::dbs::mark_used();
+        }
         self.count += 1;
         self.mem += e.mem;
         if e.exp != 0 {
@@ -112,6 +121,18 @@ impl Shard {
         }
         old
     }
+    /// Remembers removed keys from now on.
+    pub fn watch(&mut self) {
+        self.gone.get_or_insert_with(|| Box::new([0; GONE]));
+    }
+    /// What changes whenever `key` does, a missing key that was made and removed again included. The end of an expired
+    /// one does not count: it was missing before.
+    pub fn watched(&self, h: u64, key: &[u8], now: i64) -> u64 {
+        match self.get(h, key) {
+            Some(e) => e.ver << 1 | u64::from(!e.expired(now)),
+            None => self.gone.as_ref().map_or(0, |g| g[h as usize % GONE] << 1),
+        }
+    }
     fn forget(&mut self, o: &Entry) {
         self.count -= 1;
         self.mem = self.mem.saturating_sub(o.mem);
@@ -144,6 +165,9 @@ impl Shard {
         };
         if let Some(o) = &out {
             self.forget(o);
+            if let Some(g) = &mut self.gone {
+                g[h as usize % GONE] = o.ver;
+            }
         }
         out
     }
@@ -175,6 +199,14 @@ impl Shard {
         self.volatile = 0;
         // (a large keyspace is freed on another thread, as FLUSHALL ASYNC does)
         let old = std::mem::take(&mut self.map);
+        if let Some(g) = &mut self.gone {
+            for (h, b) in &old {
+                g[*h as usize % GONE] = match b {
+                    Bucket::One(e) => e.ver,
+                    Bucket::Many(v) => v.iter().map(|e| e.ver).max().unwrap_or(0),
+                };
+            }
+        }
         if old.len() > 10_000 {
             let _ = std::thread::Builder::new()
                 .name("kv-free".into())
@@ -201,6 +233,12 @@ pub struct Db {
     pub used: AtomicUsize,
 }
 
+fn now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_micros() as u64)
+}
+
 impl Default for Db {
     fn default() -> Self {
         Db::new()
@@ -212,7 +250,7 @@ impl Db {
         Db {
             shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
             hasher: RandomState::new(),
-            ver: AtomicU64::new(1),
+            ver: AtomicU64::new(now_us()),
             epoch: AtomicU64::new(0),
             used: AtomicUsize::new(0),
         }
@@ -223,6 +261,14 @@ impl Db {
     }
     pub fn shard_of(h: u64) -> usize {
         (h >> (64 - SHARD_BITS)) as usize
+    }
+    /// Versions go on from the clock: above all that were given before a restart, or by another primary.
+    pub fn renew_versions(&self) {
+        self.ver.fetch_max(now_us(), Ordering::Relaxed);
+    }
+    /// Versions follow the clock: those of a new primary are above those the former one gave.
+    pub fn follow_clock(&self) {
+        self.ver.fetch_max(now_us(), Ordering::Relaxed);
     }
     pub fn next_ver(&self) -> u64 {
         self.ver.fetch_add(1, Ordering::Relaxed)

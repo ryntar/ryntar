@@ -445,30 +445,30 @@ impl SegmentView {
                 self.scan_codes(&meta, &want, restrict)
             }
             ColType::F64 => {
-                let want: Vec<f64> = values.iter().filter_map(|v| v.as_f64()).collect();
-                if want.is_empty() {
+                let want = FloatSet::new(values.iter().filter_map(|v| v.as_f64()));
+                if want.0.is_empty() {
                     return Ok(RoaringBitmap::new());
                 }
-                let keys: Vec<u64> = want.iter().map(|v| f64_key(*v)).collect();
-                let (kmin, kmax) = (
-                    keys.iter().copied().min().unwrap_or(0),
-                    keys.iter().copied().max().unwrap_or(0),
-                );
+                let mut keys: Vec<u64> = want.0.iter().map(|v| f64_key(*v)).collect();
+                keys.sort_unstable();
                 // −0.0 and +0.0 are equal by value but differ by key — widen the bounds to cover them
-                let zero = want.contains(&0.0);
+                let zero = want.contains(0.0);
                 self.scan_blocks(
                     &meta,
                     restrict,
                     |mn, mx| {
                         let (bmin, bmax) = (f64_key(f64::from_bits(mn)), f64_key(f64::from_bits(mx)));
-                        (bmin <= kmax && bmax >= kmin) || (zero && bmin <= f64_key(0.0) && bmax >= f64_key(-0.0))
+                        (keys
+                            .get(keys.partition_point(|k| *k < bmin))
+                            .is_some_and(|k| *k <= bmax))
+                            || (zero && bmin <= f64_key(0.0) && bmax >= f64_key(-0.0))
                     },
-                    |mn, mx| mn == mx && want.len() == 1 && f64::from_bits(mn) == want[0],
+                    |mn, mx| mn == mx && want.contains(f64::from_bits(mn)),
                     |blk, sc| {
                         blk.decode_f64(&mut sc.f)?;
-                        Ok(Bitmap::from_fn(sc.f.len(), |i| want.iter().any(|w| sc.f[i] == *w)))
+                        Ok(Bitmap::from_fn(sc.f.len(), |i| want.contains(sc.f[i])))
                     },
-                    |blk, i| Ok(blk.get_f64(i)?.is_some_and(|v| want.contains(&v))),
+                    |blk, i| Ok(blk.get_f64(i)?.is_some_and(|v| want.contains(v))),
                 )
             }
         }
@@ -774,5 +774,34 @@ mod row_set_tests {
         let got: Vec<u32> = set.finish().iter().collect();
         assert_eq!(got, expect.into_iter().collect::<Vec<_>>());
         assert!(RowSet::new(10).finish().is_empty());
+    }
+}
+
+/// Numbers looked for by value: −0.0 is 0.0, and nothing equals NaN.
+pub struct FloatSet(Vec<f64>);
+
+impl FloatSet {
+    pub fn new(values: impl Iterator<Item = f64>) -> FloatSet {
+        // (−0.0 + 0.0 = 0.0)
+        let mut v: Vec<f64> = values.filter(|v| !v.is_nan()).map(|v| v + 0.0).collect();
+        v.sort_unstable_by(f64::total_cmp);
+        v.dedup();
+        FloatSet(v)
+    }
+
+    pub fn contains(&self, x: f64) -> bool {
+        if self.0.len() <= 8 {
+            return self.0.contains(&x);
+        }
+        self.0.binary_search_by(|v| v.total_cmp(&(x + 0.0))).is_ok()
+    }
+}
+
+#[test]
+fn a_float_set_compares_by_value() {
+    for n in [3, 100] {
+        let s = FloatSet::new((0..n).map(|i| i as f64 * 0.5).chain([f64::NAN, -0.0]));
+        assert!(s.contains(0.0) && s.contains(-0.0) && s.contains(1.0));
+        assert!(!s.contains(0.25) && !s.contains(f64::NAN) && !s.contains(-1.0));
     }
 }

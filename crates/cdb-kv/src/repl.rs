@@ -4,12 +4,18 @@
 use crate::resp;
 use crate::types::Bytes;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Bytes of records the primary keeps for replicas that fall behind or reconnect.
 pub const BACKLOG: usize = 64 << 20;
+
+/// How long a write that is larger than the backlog waits there for the replicas.
+const LARGE_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct St {
@@ -18,6 +24,12 @@ struct St {
     buf: VecDeque<u8>,
     /// Replicas by connection: their address and the offset they acknowledged.
     replicas: BTreeMap<u64, (String, u64)>,
+    /// Those of them that take their keys still, or the records that came meanwhile: with the offset they have to
+    /// reach, once they acknowledged anything. Writes do not wait for them.
+    loading: BTreeMap<u64, Option<u64>>,
+    /// A write larger than a part of the backlog that replicas have not taken yet: where it begins and ends, and
+    /// since when it waits. Without it a replica would start over, for ever if such writes go on.
+    large: Option<(u64, u64, Instant)>,
 }
 
 impl St {
@@ -31,6 +43,8 @@ pub struct Repl {
     pub id: Mutex<String>,
     /// The history before the last promotion, and where it ended: its replicas may continue here.
     prev: Mutex<(String, u64)>,
+    /// Goes up whenever `id` gets another value.
+    pub renamed: AtomicU64,
     st: Mutex<St>,
     more: Condvar,
     acked: Condvar,
@@ -50,6 +64,7 @@ impl Default for Repl {
         Repl {
             id: Mutex::new(new_id()),
             prev: Mutex::new((String::new(), 0)),
+            renamed: AtomicU64::new(0),
             st: Mutex::default(),
             more: Condvar::new(),
             acked: Condvar::new(),
@@ -91,6 +106,11 @@ impl Repl {
         lock(&self.id).clone()
     }
 
+    /// The history before the last promotion.
+    pub fn id2(&self) -> String {
+        lock(&self.prev).0.clone()
+    }
+
     /// The offset after the last record.
     pub fn end(&self) -> u64 {
         lock(&self.st).end()
@@ -118,11 +138,23 @@ impl Repl {
             resp::encode_cmd(&mut b, r);
         }
         let mut st = lock(&self.st);
+        let (from, n) = (st.end(), b.len());
         st.buf.extend(b);
+        if n > BACKLOG / 4 && st.large.is_none() && !st.replicas.is_empty() {
+            st.large = Some((from, st.end(), Instant::now()));
+        }
         // (what a write of this thread waits for on replicas: its own records, not those of later writers)
         let end = st.end();
         FED.with(|f| f.set(f.get().max(end)));
-        let over = st.buf.len().saturating_sub(BACKLOG);
+        let mut over = st.buf.len().saturating_sub(BACKLOG);
+        if let Some((from, to, at)) = st.large {
+            let waits = st.replicas.values().any(|r| r.1 < to);
+            if waits && at.elapsed() < LARGE_WAIT && st.buf.len() < 4 * BACKLOG + 2 * n.max((to - from) as usize) {
+                over = over.min(from.saturating_sub(st.start) as usize);
+            } else {
+                st.large = None;
+            }
+        }
         if over > 0 {
             st.buf.drain(..over);
             st.start += over as u64;
@@ -150,6 +182,13 @@ impl Repl {
         *lock(&self.id) == id || (!prev.0.is_empty() && prev.0 == id && off <= prev.1)
     }
 
+    /// A store that took writes becomes a replica: it has applied what it wrote.
+    pub fn demote(&self) {
+        if !self.replica.swap(true, Relaxed) {
+            self.applied.store(self.end(), Relaxed);
+        }
+    }
+
     /// The history and offset the journal ends at, after a restart.
     pub fn load(&self, id: &str, off: u64) {
         *lock(&self.id) = id.to_string();
@@ -159,7 +198,10 @@ impl Repl {
 
     /// A replica continues with the records of history `id` (its primary's, after a promotion there).
     pub fn continue_as(&self, id: &str) {
-        *lock(&self.id) = id.to_string();
+        let old = std::mem::replace(&mut *lock(&self.id), id.to_string());
+        if old != id {
+            self.renamed.fetch_add(1, SeqCst);
+        }
         self.on.store(true, Relaxed);
     }
 
@@ -170,6 +212,7 @@ impl Repl {
         st.buf.clear();
         st.start = off;
         *lock(&self.id) = id.to_string();
+        self.renamed.fetch_add(1, SeqCst);
         self.on.store(true, Relaxed);
         self.applied.store(off, Relaxed);
     }
@@ -196,19 +239,43 @@ impl Repl {
         Some(st.end())
     }
 
-    pub fn attach(&self, conn: u64, addr: String, off: u64) {
-        lock(&self.st).replicas.insert(conn, (addr, off));
+    /// `loading`: until it has the records there are at its first acknowledgement.
+    pub fn attach(&self, conn: u64, addr: String, off: u64, loading: bool) {
+        let mut st = lock(&self.st);
+        st.replicas.insert(conn, (addr, off));
+        if loading {
+            st.loading.insert(conn, None);
+        }
+    }
+
+    /// How many replicas acknowledge records now.
+    pub fn ready(&self) -> usize {
+        let st = lock(&self.st);
+        st.replicas.len() - st.loading.len()
     }
 
     pub fn detach(&self, conn: u64) {
-        lock(&self.st).replicas.remove(&conn);
+        let mut st = lock(&self.st);
+        st.replicas.remove(&conn);
+        st.loading.remove(&conn);
+        drop(st);
         self.acked.notify_all();
     }
 
     pub fn ack(&self, conn: u64, off: u64) {
-        if let Some(r) = lock(&self.st).replicas.get_mut(&conn) {
+        let mut st = lock(&self.st);
+        // (nobody has more than there is)
+        let off = off.min(st.end());
+        if let Some(r) = st.replicas.get_mut(&conn) {
             r.1 = r.1.max(off);
         }
+        let end = st.end();
+        if let Some(to) = st.loading.get_mut(&conn) {
+            if off >= *to.get_or_insert(end) {
+                st.loading.remove(&conn);
+            }
+        }
+        drop(st);
         self.acked.notify_all();
     }
 
@@ -247,6 +314,8 @@ impl Repl {
         let end = self.end();
         let old = std::mem::replace(&mut *lock(&self.id), new_id());
         *lock(&self.prev) = (old, end);
+        // (before the first write of the new history)
+        self.renamed.fetch_add(1, SeqCst);
         self.on.store(true, Relaxed);
         self.replica.store(false, Relaxed);
         *lock(&self.primary) = None;
@@ -257,4 +326,25 @@ impl Repl {
 thread_local! {
     /// The end of the backlog after the last records this thread fed (`Repl::take_fed`).
     static FED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A replica counts once it has the records that came while it took its keys.
+    #[test]
+    fn a_replica_that_catches_up_does_not_count_yet() {
+        let r = Repl::default();
+        let from = r.begin();
+        r.attach(1, "a".into(), from, true);
+        let rec = vec![vec![b"SET".to_vec(), b"k".to_vec(), b"v".to_vec()]];
+        r.feed(&rec);
+        let end = r.end();
+        r.ack(1, from);
+        assert_eq!(r.ready(), 0);
+        r.feed(&rec);
+        r.ack(1, end);
+        assert_eq!(r.ready(), 1);
+    }
 }

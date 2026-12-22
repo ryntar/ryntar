@@ -38,6 +38,23 @@ fn key_pos(rec: &[Bytes]) -> usize {
     }
 }
 
+/// Whether a record is one `records_of` writes, with its key where it belongs: a payload comes from a client, and
+/// what it holds is run as commands.
+fn makes_value(rec: &[Bytes], key: usize) -> bool {
+    let known = match rec[0].as_slice() {
+        b"SET" => rec.len() == 3,
+        b"JSON.SET" => rec.len() == 4,
+        // (with its whole id: one made here would be another one on each replica)
+        b"XADD" => rec
+            .get(2)
+            .is_some_and(|id| id.contains(&b'-') && id.iter().all(|c| c.is_ascii_digit() || *c == b'-')),
+        b"RPUSH" | b"HSET" | b"SADD" | b"ZADD" | b"RYNTAR.XNEW" | b"XSETID" | b"RYNTAR.XPEL" => true,
+        b"XGROUP" => matches!(rec[1].as_slice(), b"CREATE" | b"CREATECONSUMER"),
+        _ => false,
+    };
+    known && key == key_pos(rec) && super::lookup(&rec[0]).is_some_and(|s| crate::arity_ok(s, rec.len()))
+}
+
 pub fn dump(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Some(e) = c.peek(&a[1]) else {
         return Reply::Nil;
@@ -90,7 +107,8 @@ fn parse(p: &[u8], key: &[u8]) -> Result<Vec<Vec<Bytes>>, Reply> {
     for _ in 0..n {
         let len = u32_at(&mut at)?;
         let kp = u32_at(&mut at)?;
-        if len < 2 || kp >= len {
+        // (each takes four bytes at least)
+        if len < 2 || kp >= len || len > body.len() / 4 {
             return Err(fmt());
         }
         let mut r = Vec::with_capacity(len);
@@ -100,9 +118,12 @@ fn parse(p: &[u8], key: &[u8]) -> Result<Vec<Vec<Bytes>>, Reply> {
                 continue;
             }
             let l = u32_at(&mut at)?;
-            let x = body.get(at..at + l).ok_or_else(fmt)?;
+            let x = body.get(at..).and_then(|b| b.get(..l)).ok_or_else(fmt)?;
             at += l;
             r.push(x.to_vec());
+        }
+        if !makes_value(&r, kp) {
+            return Err(fmt());
         }
         out.push(r);
     }
@@ -160,6 +181,8 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
         (t, false) => c.now.saturating_add(t),
     };
     c.custom_journal = true;
+    // (put back when the payload turns out to be bad)
+    let old = c.peek(key).cloned();
     let existed = c.del(key);
     if exp != 0 && exp <= c.now && !c.loading {
         // (already expired: not stored; an existing key that REPLACE named goes)
@@ -184,6 +207,9 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
     c.fx.journal.truncate(base);
     if !ok || !c.exists(key) {
         c.del(key);
+        if let Some(e) = old {
+            c.put_entry(key, e);
+        }
         return Reply::err("ERR Bad data format");
     }
     if exp != 0 {

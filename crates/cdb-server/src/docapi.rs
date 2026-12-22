@@ -127,7 +127,11 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
                 "Validation Failed: 1: index is missing;",
             ));
         };
-        let path = format!("/{}/_doc/{}", index, crate::util::url_encode(&id));
+        let path = format!(
+            "/{}/_doc/{}",
+            crate::util::url_encode(&index),
+            crate::util::url_encode(&id)
+        );
         let params = source_params(source.as_ref(), req)?;
         let whole = !params.iter().any(|(k, _)| k.starts_with("_source"));
         let (status, body, v) = srv.call_text("GET", &path, params, &J::Null);
@@ -593,7 +597,13 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
         )
     })?;
     let prefix = body.get("string").and_then(|x| x.as_str()).unwrap_or("");
-    let size = body.get("size").and_then(|x| x.as_u64()).unwrap_or(10);
+    let size = match body.get("size").filter(|x| !x.is_null()) {
+        None => 10,
+        Some(x) => x
+            .as_u64()
+            .filter(|n| *n <= i32::MAX as u64)
+            .ok_or_else(|| EsError::parsing("[terms_enum] failed to parse field [size]").at_value("size"))?,
+    };
     let case_insensitive = body.get("case_insensitive").and_then(|x| x.as_bool()).unwrap_or(false);
     let after = body.get("search_after").and_then(|x| x.as_str());
     // the prefix as a regular expression over whole terms
@@ -629,30 +639,38 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
         query = json!({"bool": {"filter": [query, f]}});
     }
     // one more than asked tells whether the list is complete; with search_after the range admits documents
-    // that also hold earlier terms, so those are skipped here
-    let search = json!({
-        "size": 0, "track_total_hits": false, "query": query,
-        "aggs": {"t": {"terms": {"field": field, "include": pattern, "size": size + 1 + after.map_or(0, |_| 1000), "order": {"_key": "asc"}}}}
-    });
-    let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &search);
-    if status >= 400 {
-        return Err(error_of(status, &r));
-    }
-    let mut terms: Vec<String> = r["aggregations"]["t"]["buckets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|b| match &b["key"] {
-            J::String(s) => Some(s.clone()),
-            J::Null => None,
-            other => Some(
-                b["key_as_string"]
-                    .as_str()
-                    .map_or_else(|| other.to_string(), String::from),
-            ),
-        })
-        .filter(|t| after.is_none_or(|a| t.as_str() > a))
-        .collect();
+    // that also hold earlier terms: more are asked for until enough later ones are among them
+    let mut earlier = if after.is_some() { 1000 } else { 0 };
+    let (r, mut terms) = loop {
+        let asked = (size + 1 + earlier).min(i32::MAX as u64);
+        let search = json!({
+            "size": 0, "track_total_hits": false, "query": query,
+            "aggs": {"t": {"terms": {"field": field, "include": pattern, "size": asked, "order": {"_key": "asc"}}}}
+        });
+        let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &search);
+        if status >= 400 {
+            return Err(error_of(status, &r));
+        }
+        let buckets = r["aggregations"]["t"]["buckets"].as_array().map_or(&[][..], |b| b);
+        let terms: Vec<String> = buckets
+            .iter()
+            .filter_map(|b| match &b["key"] {
+                J::String(s) => Some(s.clone()),
+                J::Null => None,
+                other => Some(
+                    b["key_as_string"]
+                        .as_str()
+                        .map_or_else(|| other.to_string(), String::from),
+                ),
+            })
+            .filter(|t| after.is_none_or(|a| t.as_str() > a))
+            .collect();
+        let all = (buckets.len() as u64) < asked || asked == i32::MAX as u64;
+        if all || terms.len() as u64 > size {
+            break (r, terms);
+        }
+        earlier = (earlier * 16).min(i32::MAX as u64);
+    };
     let complete = terms.len() as u64 <= size;
     terms.truncate(size as usize);
     ok(json!({"_shards": r["_shards"], "terms": terms, "complete": complete}))
@@ -968,9 +986,7 @@ pub(crate) fn text_stats<'a>(
             doc_count += tf.doc_count;
             sum_ttf += tf.sum_ttf;
             if field_stats {
-                for i in 0..tf.term_count() {
-                    sum_df += tf.try_posting(i)?.docs.len() as u64;
-                }
+                sum_df += tf.sum_df()?;
             }
             if term_stats {
                 for t in terms {

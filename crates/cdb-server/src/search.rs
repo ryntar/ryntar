@@ -868,6 +868,7 @@ impl SearchReq {
             }
             (None, None) => crate::query::limits::default_search_timeout().map(|d| Instant::now() + d),
         };
+        let deadline = [deadline, UNTIL.with(|u| u.get())].into_iter().flatten().min();
         let track_total = match o.get("track_total_hits") {
             Some(J::Bool(true)) => Some(u64::MAX),
             Some(J::Bool(false)) => None,
@@ -3796,7 +3797,7 @@ impl ShardExec for Local<'_> {
         // (a result too large for the cache is not serialized to its end)
         let largest = REQ_CACHE.lock().map_or(0, |c| c.cap / 8);
         let mut b = AtMost(Vec::new(), largest);
-        if bincode::serialize_into(&mut b, &r).is_ok() {
+        if !r.timed_out && bincode::serialize_into(&mut b, &r).is_ok() {
             if let Ok(mut c) = REQ_CACHE.lock() {
                 c.put(key, b.0);
             }
@@ -4166,7 +4167,9 @@ pub fn search_with(
     let t_resp = crate::obs::clock(&trace);
     let mut hits_obj = Map::new();
     if let Some(cap) = req.track_total {
-        let (v, rel) = if total > cap { (cap, "gte") } else { (total, "eq") };
+        // (a shard that failed after others had stopped counting for its share: they passed the limit together)
+        let stopped = crate::exec::window::seen(shared_total.as_ref(), total) > cap;
+        let (v, rel) = if stopped { (cap, "gte") } else { (total, "eq") };
         hits_obj.insert("total".into(), json!({"value": v, "relation": rel}));
     }
     // with size = 0 ES does not collect top docs, and max_score = null
@@ -6348,4 +6351,20 @@ mod fetch_bench {
         drop(s);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+}
+
+thread_local! {
+    static UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`: the searches it makes on this thread stop at `end` (as with a `timeout`).
+pub(crate) fn until<T>(end: Instant, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Instant>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            UNTIL.with(|u| u.set(self.0));
+        }
+    }
+    let _back = Back(UNTIL.with(|u| u.replace(Some(end))));
+    f()
 }

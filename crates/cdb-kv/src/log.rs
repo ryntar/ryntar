@@ -54,6 +54,16 @@ impl Drop for SegFile {
     }
 }
 
+thread_local! {
+    static FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether an entry could not be read on this thread since the last call: a snapshot without it must not take the
+/// place of one that has it.
+pub fn read_failed() -> bool {
+    FAILED.replace(false)
+}
+
 impl SegFile {
     fn read(&self, at: u64, len: u32) -> Fields {
         let mut b = vec![0u8; len as usize];
@@ -82,6 +92,7 @@ impl SegFile {
             // (the file is ours and was written whole; a read error leaves the entry without fields)
             eprintln!("kv: reading a stream segment {} failed: {e}", self.path.display());
             b.clear();
+            FAILED.set(true);
         }
         Fields::from_raw(b.into_boxed_slice())
     }
@@ -91,9 +102,43 @@ impl SegFile {
 #[derive(Clone, Debug)]
 struct Seg {
     file: Arc<SegFile>,
-    ids: Vec<Sid>,
-    at: Vec<u64>,
-    len: Vec<u32>,
+    ids: Trimmed<Sid>,
+    at: Trimmed<u64>,
+    len: Trimmed<u32>,
+}
+
+/// A vector whose first values go one by one without moving the others (streams are trimmed at their start).
+#[derive(Clone, Debug)]
+struct Trimmed<T> {
+    v: Vec<T>,
+    from: usize,
+}
+
+impl<T> From<Vec<T>> for Trimmed<T> {
+    fn from(v: Vec<T>) -> Self {
+        Trimmed { v, from: 0 }
+    }
+}
+
+impl<T> std::ops::Deref for Trimmed<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.v[self.from..]
+    }
+}
+
+impl<T> Trimmed<T> {
+    fn remove(&mut self, k: usize) {
+        if k > 0 {
+            self.v.remove(self.from + k);
+            return;
+        }
+        self.from += 1;
+        if self.from > self.v.len() / 2 {
+            self.v.drain(..self.from);
+            self.from = 0;
+        }
+    }
 }
 
 impl Seg {
@@ -480,6 +525,10 @@ impl Log {
                     self.hot_mem -= b.mem();
                 }
                 self.hot.remove(bi);
+                // (the block before is the last again, which `mem` counts by itself)
+                if let (true, Some(l)) = (last, self.hot.last()) {
+                    self.hot_mem -= l.mem();
+                }
             }
             return true;
         }
@@ -648,9 +697,9 @@ impl Log {
         self.cold_len += ids.len();
         self.cold.push(Seg {
             file: Arc::new(file),
-            ids,
-            at,
-            len,
+            ids: ids.into(),
+            at: at.into(),
+            len: len.into(),
         });
     }
 }
@@ -664,6 +713,26 @@ mod tests {
             b"f".to_vec(),
             format!("value-{i}").repeat((i % 7) as usize + 1).into_bytes(),
         ])
+    }
+
+    #[test]
+    fn memory_is_right_after_adding_and_removing_at_the_end() {
+        let mut l = Log::default();
+        for i in 0..5000u64 {
+            l.insert(Sid { ms: 1, seq: i }, f(i));
+        }
+        for i in 5000..5400u64 {
+            l.insert(Sid { ms: 1, seq: i }, f(i));
+            let back = 1 + i % 300;
+            for k in 0..back {
+                l.remove(&Sid { ms: 1, seq: i - k });
+            }
+            for k in (0..back).rev() {
+                l.insert(Sid { ms: 1, seq: i - k }, f(i - k));
+            }
+            let want: usize = l.hot.iter().rev().skip(1).map(|b| b.mem()).sum();
+            assert_eq!(l.hot_mem, want, "{i}");
+        }
     }
 
     #[test]

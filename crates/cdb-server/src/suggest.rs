@@ -216,6 +216,43 @@ fn return_entries(out: &mut Map<String, J>, name: &str, entries: Vec<J>) {
     out.insert(name.to_string(), J::Array(entries));
 }
 
+/// Whether [`edits`] of two different words is at most `max`; `rows` is room for the last three rows of its table.
+fn within(a: &[char], b: &[char], max: usize, rows: &mut [Vec<usize>; 3]) -> bool {
+    if a == b || a.len().abs_diff(b.len()) > max {
+        return false;
+    }
+    let far = max + 1;
+    for r in rows.iter_mut() {
+        r.clear();
+        r.resize(b.len() + 1, far);
+    }
+    for (j, x) in rows[0].iter_mut().enumerate() {
+        *x = j.min(far);
+    }
+    for i in 1..=a.len() {
+        // (cells further than `max` from the diagonal cannot be within it)
+        let (lo, hi) = (i.saturating_sub(max).max(1), (i + max).min(b.len()));
+        let (cur, one, two) = (i % 3, (i + 2) % 3, (i + 1) % 3);
+        rows[cur][lo - 1] = if lo == 1 { i.min(far) } else { far };
+        let mut least = rows[cur][lo - 1];
+        for j in lo..=hi {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let above = if j < i + max { rows[one][j] } else { far };
+            let mut d = (above + 1).min(rows[cur][j - 1] + 1).min(rows[one][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d = d.min(rows[two][j - 2] + 1);
+            }
+            rows[cur][j] = d.min(far);
+            least = least.min(d);
+        }
+        // (a transposition reaches over one row)
+        if least > max && rows[one].iter().all(|d| *d > max) {
+            return false;
+        }
+    }
+    rows[a.len() % 3][b.len()] <= max
+}
+
 /// Edit distance with transpositions (optimal string alignment), as Lucene's fuzzy automata count it.
 pub fn edits(a: &[char], b: &[char]) -> usize {
     let (n, m) = (a.len(), b.len());
@@ -349,6 +386,7 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
             // candidates within `max_edits` sharing the first `prefix_length` characters: term → live documents
             let prefix: String = word[..prefix_len].iter().collect();
             let mut cands: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+            let mut rows = Default::default();
             for (st, tf) in &segs {
                 for (i, cand) in tf.prefix(&prefix) {
                     if cand == tok.term {
@@ -358,11 +396,8 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
                     if c.len().abs_diff(word.len()) > max_edits || c.len() < prefix_len {
                         continue;
                     }
-                    if !cands.contains_key(&cand) {
-                        let ed = edits(&word, &c);
-                        if ed == 0 || ed > max_edits {
-                            continue;
-                        }
+                    if !cands.contains_key(&cand) && !within(&word, &c, max_edits, &mut rows) {
+                        continue;
                     }
                     let n = live_freq(i, st, tf)?;
                     if n > 0 {
@@ -476,4 +511,26 @@ pub fn reduce(defs: &J, parts: Vec<J>) -> J {
         out.insert(name.clone(), J::Array(entries));
     }
     J::Object(out)
+}
+
+#[test]
+fn within_agrees_with_the_whole_table() {
+    let mut words = vec![Vec::new()];
+    for n in 0..5 {
+        let more: Vec<Vec<char>> = words
+            .iter()
+            .filter(|w| w.len() == n)
+            .flat_map(|w| ['a', 'b', 'c'].map(|c| w.iter().copied().chain([c]).collect()))
+            .collect();
+        words.extend(more);
+    }
+    let mut rows = Default::default();
+    for a in &words {
+        for b in &words {
+            for max in 1..=2 {
+                let ed = edits(a, b);
+                assert_eq!(within(a, b, max, &mut rows), ed > 0 && ed <= max, "{a:?} {b:?} {max}");
+            }
+        }
+    }
 }

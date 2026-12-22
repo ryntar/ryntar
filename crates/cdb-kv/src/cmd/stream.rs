@@ -299,7 +299,7 @@ pub fn xtrim(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 /// The streams part of XREAD and XREADGROUP: keys and ids after `STREAMS`.
 fn streams_args<'b>(a: &'b [Bytes], cmd: &str) -> Result<(&'b [Bytes], &'b [Bytes]), Reply> {
-    let Some(p) = a.iter().position(|x| eq(x, "streams")) else {
+    let Some(p) = super::streams_at(a) else {
         return Err(syntax());
     };
     let rest = &a[p + 1..];
@@ -482,9 +482,29 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut out = Vec::new();
     let mut recs: Vec<Vec<Bytes>> = Vec::new();
     let mut new_consumers: Vec<Bytes> = Vec::new();
+    let woken = c.fx.woken.len();
     for (k, want) in keys.iter().zip(&wants) {
         if want.is_none() && !(c.no_block || c.kv.blk.first(k, c.client)) {
             continue;
+        }
+        // (nothing new and a consumer it knows: the key does not change, so that WATCH and the caches of clients do
+        // not see a change at every try of one that waits)
+        if want.is_none() {
+            let idle = match c.quiet_mut(k) {
+                Some(crate::types::Value::Stream(st)) => {
+                    let end = st.entries.last_id();
+                    match st.groups.get_mut(&g) {
+                        Some(grp) if end.is_none_or(|e| e <= grp.last) => {
+                            grp.consumers.get_mut(&cons).map(|cc| cc.seen = now).is_some()
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if idle {
+                continue;
+            }
         }
         let Ok(Some(st)) = c.stream_mut(k, false) else { continue };
         let st: &mut Stream = st;
@@ -576,6 +596,10 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
     for k in &new_consumers {
         c.notify(note::STREAM, "xgroup-createconsumer", k);
     }
+    // (nothing changed: the clients that wait, this one too, need not look again)
+    if recs.is_empty() && out.is_empty() {
+        c.fx.woken.truncate(woken);
+    }
     c.custom_journal = true;
     c.fx.journal.extend(recs);
     let history = wants.iter().any(|w| w.is_some());
@@ -661,17 +685,18 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 Err(e) => return e,
                 _ => {}
             }
+            // (before the key is made)
+            let at = match &a[4][..] {
+                b"$" => None,
+                id => match Sid::parse_loose(id, 0) {
+                    Some(s) => Some(s),
+                    None => return bad_id(),
+                },
+            };
             let Ok(Some(st)) = c.stream_mut(key, true) else {
                 return syntax();
             };
-            let id = if a[4] == b"$" {
-                st.last
-            } else {
-                match Sid::parse_loose(&a[4], 0) {
-                    Some(s) => s,
-                    None => return bad_id(),
-                }
-            };
+            let id = at.unwrap_or(st.last);
             if st.groups.contains_key(g) {
                 return Reply::err("BUSYGROUP Consumer Group name already exists");
             }
@@ -1009,6 +1034,8 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
     for id in ids {
         let exists = st.entries.contains_key(&id);
         let pend = g.pel.get(&id).cloned();
+        // (an entry that was not pending has no idle time to wait for)
+        let new = pend.is_none();
         let pend = match pend {
             Some(p) => p,
             None if force && exists => crate::stream::Pend {
@@ -1024,7 +1051,7 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
             recs.push(vec![b"XACK".to_vec(), key.clone(), gname.clone(), id.fmt()]);
             continue;
         }
-        if min_idle > 0 && now - pend.time < min_idle {
+        if !new && min_idle > 0 && now - pend.time < min_idle {
             continue;
         }
         let count = retry.unwrap_or(if justid { pend.count } else { pend.count + 1 });
@@ -1093,7 +1120,7 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return nogroup(key, gname, "");
     };
     let st: &mut Stream = st;
-    let Some(mut g) = st.groups.get(gname).cloned() else {
+    let Some(mut g) = st.groups.get_mut(gname).map(std::mem::take) else {
         return nogroup(key, gname, "");
     };
     let mut recs = Vec::new();
@@ -1108,10 +1135,15 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         ]);
     }
     // as Redis: `n` bounds the reply, deleted entries included; at most 10 PEL entries are looked at per one
-    let mut attempts = n * 10;
+    let mut attempts = n.saturating_mul(10);
     let mut budget = n;
     let (mut out, mut deleted) = (Vec::new(), Vec::new());
-    let cand: Vec<(Sid, crate::stream::Pend)> = g.pel.range(start..).map(|(i, p)| (*i, p.clone())).collect();
+    let cand: Vec<(Sid, crate::stream::Pend)> = g
+        .pel
+        .range(start..)
+        .take(attempts.saturating_add(1))
+        .map(|(i, p)| (*i, p.clone()))
+        .collect();
     let mut it = cand.into_iter().peekable();
     while attempts > 0 && budget > 0 {
         let Some((id, p)) = it.next() else { break };

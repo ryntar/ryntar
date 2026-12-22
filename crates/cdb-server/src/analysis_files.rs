@@ -96,12 +96,21 @@ impl Serialize for Files {
         }
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         let text = serde_json::to_vec(&self.0.texts).map_err(S::Error::custom)?;
+        if text.len() > MAX_STORED {
+            return Err(S::Error::custom(
+                "the analysis files are too large to be stored with the index",
+            ));
+        }
         z.write_all(&text).map_err(S::Error::custom)?;
         let packed = z.finish().map_err(S::Error::custom)?;
         let packed = base64::engine::general_purpose::STANDARD.encode(packed);
         s.serialize_str(self.0.packed.get_or_init(|| packed))
     }
 }
+
+/// The files as JSON: twice [`MAX_TOTAL`] (those read again beside those kept), a character of which takes at most six
+/// bytes (`\u0001`), and their names.
+const MAX_STORED: usize = 13 * MAX_TOTAL;
 
 impl<'de> Deserialize<'de> for Files {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Files, D::Error> {
@@ -116,9 +125,14 @@ impl<'de> Deserialize<'de> for Files {
         let mut text = Vec::new();
         // (a snapshot of another cluster is not trusted to be of the right size)
         flate2::read::ZlibDecoder::new(&packed[..])
-            .take(4 * MAX_TOTAL as u64)
+            .take(MAX_STORED as u64 + 1)
             .read_to_end(&mut text)
             .map_err(D::Error::custom)?;
+        if text.len() > MAX_STORED {
+            return Err(D::Error::custom(
+                "the analysis files are larger than any this server stores",
+            ));
+        }
         Ok(Files::new(serde_json::from_slice(&text).map_err(D::Error::custom)?))
     }
 }

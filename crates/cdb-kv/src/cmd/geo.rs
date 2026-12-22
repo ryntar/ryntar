@@ -1,10 +1,11 @@
 //! Geo commands on sorted sets, as in Redis (geo.c, geohash.c, geohash_helper.c): a point is a member whose
 //! score is its 52-bit geohash; searches look at the 9 cells around the centre.
 use super::{float, syntax};
+use crate::ctx::wrongtype;
 use crate::ctx::{note, Ctx};
 use crate::num::parse_f64;
 use crate::resp::Reply;
-use crate::types::{Bytes, Score, ZSet};
+use crate::types::{Bytes, Value, ZSet};
 
 const STEP_MAX: u32 = 26;
 const LAT_MIN: f64 = -85.051_128_78;
@@ -329,10 +330,8 @@ fn find(z: &ZSet, s: &Search, limit: usize) -> Vec<Found> {
             bits: h.bits + 1,
             step: h.step,
         }) as f64;
-        for (sc, m) in z.by_score.range((Score(min), Vec::new())..) {
-            if sc.0 >= max {
-                break;
-            }
+        let r = &z.by_score;
+        for (sc, m) in r.slice(r.count_while(|s, _| s.0 < min), r.count_while(|s, _| s.0 < max)) {
             if let Some((lon, lat)) = point(sc.0) {
                 if let Some(d) = s.within(lon, lat) {
                     out.push(Found {
@@ -529,9 +528,11 @@ pub fn geosearchstore(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 fn generic(c: &mut Ctx, a: &[Bytes], kind: Kind, nostore: bool) -> Reply {
     let src = if kind == Kind::SearchStore { &a[2] } else { &a[1] };
-    let z = match c.zset_of(src) {
-        Ok(z) => z.cloned(),
-        Err(e) => return e,
+    let held = c.shared(src);
+    let z = match held.as_deref() {
+        None => None,
+        Some(Value::ZSet(z)) => Some(z),
+        Some(_) => return wrongtype(),
     };
     let member_point = |m: &[u8]| z.as_ref().and_then(|z| z.score(m)).and_then(point);
     let mut center: Option<(f64, f64)> = None;
@@ -684,7 +685,7 @@ fn generic(c: &mut Ctx, a: &[Bytes], kind: Kind, nostore: bool) -> Reply {
         return syntax();
     };
     let s = Search { lon, lat, shape, conv };
-    let mut found = find(&z, &s, if any { count as usize } else { 0 });
+    let mut found = find(z, &s, if any { count as usize } else { 0 });
     if found.is_empty() && store.is_none() {
         return Reply::Array(vec![]);
     }

@@ -7,7 +7,7 @@
 //! `always` (one `fsync` serves every command waiting, the group commit), with an `fsync` each second for
 //! `everysec`, and leaving it to the system for `no`.
 use crate::db::Entry;
-use crate::resp::{self, Parsed};
+use crate::resp::{self, Parsed, Reply};
 use crate::types::{Bytes, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -58,6 +58,18 @@ struct State {
     size: u64,
 }
 
+/// What of the current file is good.
+struct Written {
+    /// Its length up to the last whole write.
+    len: u64,
+    /// A write failed in the middle: what is past `len` has to go first.
+    torn: bool,
+    /// Something was written that is not synced yet.
+    unsynced: bool,
+    /// The last journal whose sync failed.
+    sync_failed_in: u64,
+}
+
 pub struct Aof {
     dir: PathBuf,
     fsync: AtomicU8,
@@ -65,7 +77,7 @@ pub struct Aof {
     /// Signals the writer that something was appended.
     more: Condvar,
     /// Held while the writer writes a buffer, and by a rotation.
-    wlock: Mutex<()>,
+    wlock: Mutex<Written>,
     /// The last sequence number on disk (fsynced for `always`).
     synced: Mutex<u64>,
     done: Condvar,
@@ -74,6 +86,9 @@ pub struct Aof {
     pub snapshot_size: AtomicU64,
     pub last_save: AtomicU64,
     pub failed: AtomicBool,
+    /// A sync failed: what was written before it may be gone whatever a later sync says. No write is acknowledged
+    /// until a snapshot has every key ([`Aof::whole_again`]).
+    lost: AtomicBool,
 }
 
 fn journal_path(dir: &Path, gen: u64) -> PathBuf {
@@ -97,88 +112,149 @@ fn journals(dir: &Path) -> io::Result<Vec<u64>> {
     Ok(v)
 }
 
-/// Reads the commands of a file. A cut-off last record (a crash in the middle of a write) is dropped and the file
-/// is cut back to the last whole record; damage elsewhere is an error.
-fn read_records(path: &Path, truncate_tail: bool) -> io::Result<Vec<Vec<Bytes>>> {
-    let mut b = Vec::new();
-    File::open(path)?.read_to_end(&mut b)?;
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at < b.len() {
-        match resp::parse(&b[at..]) {
-            Parsed::Cmd(a, n) => {
-                out.push(a);
-                at += n;
-            }
-            Parsed::Skip(n) => at += n,
-            Parsed::Incomplete => {
-                if truncate_tail {
-                    OpenOptions::new().write(true).open(path)?.set_len(at as u64)?;
-                    break;
+/// Gives the commands of a file to `f` one by one, with the place each starts at; returns where the last whole
+/// one ends. A cut-off last record (a crash in the middle of a write) is left out when `cut` allows it; damage
+/// elsewhere is an error, and so is an error of `f`.
+fn each_record(path: &Path, cut: bool, f: &mut dyn FnMut(Vec<Bytes>, u64) -> io::Result<()>) -> io::Result<u64> {
+    let mut file = File::open(path)?;
+    let bad = |what: &str, at: u64| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {what} at byte {at}", path.display()),
+        )
+    };
+    let mut b: Vec<u8> = Vec::new();
+    // (where `b` starts in the file)
+    let mut base = 0u64;
+    let mut want = 1u64 << 20;
+    loop {
+        let n = (&mut file).take(want).read_to_end(&mut b)?;
+        let mut at = 0;
+        while at < b.len() {
+            match resp::parse_record(&b[at..]) {
+                Parsed::Cmd(a, n) => {
+                    f(a, base + at as u64)?;
+                    at += n;
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: cut off at byte {at}", path.display()),
-                ));
+                Parsed::Skip(n) => at += n,
+                Parsed::Incomplete => break,
+                Parsed::Error(e) => return Err(bad(&e, base + at as u64)),
             }
-            Parsed::Error(e) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: {e} at byte {at}", path.display()),
-                ))
+        }
+        // (a record larger than what was read: twice as much, so that it is not looked at too often)
+        want = if at == 0 {
+            (b.len() as u64).max(1 << 20)
+        } else {
+            1 << 20
+        };
+        b.drain(..at);
+        base += at as u64;
+        if n == 0 {
+            if !b.is_empty() && !cut {
+                return Err(bad("cut off", base));
             }
+            return Ok(base);
         }
     }
-    Ok(out)
 }
 
-/// The records of a file written by [`Dump::write_to`](crate::Dump::write_to) or of a journal.
-pub fn records(path: &Path) -> io::Result<Vec<Vec<Bytes>>> {
-    read_records(path, false)
+/// Gives the records of a file written by [`Dump::write_to`](crate::Dump::write_to) or of a journal to `f`.
+pub fn records(path: &Path, f: &mut dyn FnMut(Vec<Bytes>) -> io::Result<()>) -> io::Result<()> {
+    each_record(path, false, &mut |r, _| f(r)).map(|_| ())
 }
 
-/// Drops a `MULTI` without its `EXEC` at the end (a transaction cut by a crash is not applied in part).
-fn drop_open_multi(v: &mut Vec<Vec<Bytes>>) {
-    if let Some(p) = v.iter().rposition(|r| r[0].eq_ignore_ascii_case(b"multi")) {
-        if !v[p..].iter().any(|r| r[0].eq_ignore_ascii_case(b"exec")) {
-            v.truncate(p);
+/// The files to read at a start, see [`Replay::each`].
+pub struct Replay {
+    aof: Arc<Aof>,
+    snapshot: Option<PathBuf>,
+    journals: Vec<PathBuf>,
+}
+
+impl Replay {
+    /// Gives the commands to replay to `f`, in order, as they are read; `RYNTAR.JOURNAL` stands between those of
+    /// the snapshot and those after it. A transaction without its `EXEC` at the end of a journal (cut by a crash)
+    /// is left out, and at the end of the last journal it is cut off, as is half a record: what is appended next
+    /// must not become a part of it.
+    pub fn each(self, f: &mut dyn FnMut(Vec<Bytes>)) -> io::Result<()> {
+        if let Some(p) = &self.snapshot {
+            records(p, &mut |r| {
+                if r[0] != b"RYNTAR.SNAPSHOT" {
+                    f(r);
+                }
+                Ok(())
+            })?;
         }
+        f(vec![b"RYNTAR.JOURNAL".to_vec()]);
+        // (a journal is synced after the next one was made: a power loss between the two leaves the older one cut and the
+        // newer one empty)
+        let empty = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.len() == 0);
+        let tail = self.journals.iter().rposition(|p| !empty(p)).unwrap_or(0);
+        for (i, p) in self.journals.iter().enumerate() {
+            let last = i >= tail;
+            let mut open: Option<(u64, Vec<Vec<Bytes>>)> = None;
+            let end = each_record(p, last, &mut |r, at| {
+                if r[0].eq_ignore_ascii_case(b"multi") {
+                    for r in open.take().map(|o| o.1).unwrap_or_default() {
+                        f(r);
+                    }
+                    open = Some((at, vec![r]));
+                    return Ok(());
+                }
+                match &mut open {
+                    Some((_, v)) => {
+                        let done = r[0].eq_ignore_ascii_case(b"exec");
+                        v.push(r);
+                        if done {
+                            for r in open.take().map(|o| o.1).unwrap_or_default() {
+                                f(r);
+                            }
+                        }
+                    }
+                    None => f(r),
+                }
+                Ok(())
+            })?;
+            if last {
+                let end = open.map_or(end, |(at, _)| at);
+                if fs::metadata(p)?.len() > end {
+                    let f = OpenOptions::new().write(true).open(p)?;
+                    f.set_len(end)?;
+                    // (before anything goes into a later one)
+                    f.sync_all()?;
+                }
+                self.aof.st.lock().unwrap_or_else(|p| p.into_inner()).size = end;
+                self.aof.wlock.lock().unwrap_or_else(|p| p.into_inner()).len = end;
+            }
+        }
+        Ok(())
     }
 }
 
 impl Aof {
-    /// Opens the directory: returns the journal and the commands to replay, in order.
-    pub fn open(dir: &Path, fsync: Fsync) -> io::Result<(Arc<Aof>, Vec<Vec<Bytes>>)> {
+    /// Opens the directory: returns the journal and what is to be replayed before anything is appended.
+    pub fn open(dir: &Path, fsync: Fsync) -> io::Result<(Arc<Aof>, Replay)> {
         fs::create_dir_all(dir)?;
-        let mut replay = Vec::new();
         let mut first_gen = 1;
         let snap = dir.join("snapshot.resp");
         let mut snapshot_size = 0;
-        if snap.exists() {
+        let has_snapshot = snap.exists();
+        if has_snapshot {
             snapshot_size = fs::metadata(&snap)?.len();
-            let recs = read_records(&snap, false)?;
-            for r in recs {
+            // (its first record names the journal that follows)
+            let mut head = Vec::new();
+            File::open(&snap)?.take(256).read_to_end(&mut head)?;
+            if let Parsed::Cmd(r, _) = resp::parse(&head) {
                 if r[0] == b"RYNTAR.SNAPSHOT" && r.len() == 2 {
                     first_gen = std::str::from_utf8(&r[1])
                         .ok()
                         .and_then(|g| g.parse().ok())
                         .unwrap_or(1);
-                } else {
-                    replay.push(r);
                 }
             }
         }
-        // (what follows came after the snapshot: the offsets of replication count it)
-        replay.push(vec![b"RYNTAR.JOURNAL".to_vec()]);
         let gens = journals(dir)?;
-        let mut last = first_gen;
         let live: Vec<u64> = gens.iter().copied().filter(|&g| g >= first_gen).collect();
-        for (i, g) in live.iter().enumerate() {
-            let mut recs = read_records(&journal_path(dir, *g), i + 1 == live.len())?;
-            drop_open_multi(&mut recs);
-            replay.extend(recs);
-            last = *g;
-        }
+        let last = live.last().copied().unwrap_or(first_gen);
         // journals a snapshot already holds
         for g in gens.iter().filter(|&&g| g < first_gen) {
             let _ = fs::remove_file(journal_path(dir, *g));
@@ -186,6 +262,7 @@ impl Aof {
         let _ = fs::remove_file(dir.join("snapshot.tmp"));
         let path = journal_path(dir, last);
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        sync_dir(dir)?;
         let size = file.metadata()?.len();
         let aof = Arc::new(Aof {
             dir: dir.to_path_buf(),
@@ -198,14 +275,25 @@ impl Aof {
                 size,
             }),
             more: Condvar::new(),
-            wlock: Mutex::new(()),
+            wlock: Mutex::new(Written {
+                len: size,
+                torn: false,
+                unsynced: false,
+                sync_failed_in: 0,
+            }),
             synced: Mutex::new(0),
             done: Condvar::new(),
             rewriting: AtomicBool::new(false),
             snapshot_size: AtomicU64::new(snapshot_size),
             last_save: AtomicU64::new(now_secs()),
             failed: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
         });
+        let replay = Replay {
+            aof: aof.clone(),
+            snapshot: has_snapshot.then_some(snap),
+            journals: live.iter().map(|g| journal_path(dir, *g)).collect(),
+        };
         Ok((aof, replay))
     }
 
@@ -234,15 +322,24 @@ impl Aof {
         s
     }
 
-    /// Waits until record `seq` is on disk (only `always` waits).
-    pub fn wait(&self, seq: u64) {
+    /// Waits until record `seq` is on disk (only `always` waits); `false`: it could not be written.
+    pub fn wait(&self, seq: u64) -> bool {
         if seq == 0 || self.fsync() != Fsync::Always {
-            return;
+            return true;
         }
         let g = self.synced.lock().unwrap_or_else(|p| p.into_inner());
-        let _g = self
+        let g = self
             .done
-            .wait_while(g, |s| *s < seq && !self.failed.load(Ordering::Relaxed));
+            .wait_while(g, |s| *s < seq && !self.failed.load(Ordering::Relaxed))
+            .unwrap_or_else(|p| p.into_inner());
+        *g >= seq
+    }
+
+    /// Why no more is written: the last write of the journal failed (`MISCONF`, as Redis answers).
+    pub fn refusal(&self) -> Option<Reply> {
+        self.failed.load(Ordering::Relaxed).then(|| {
+            Reply::err("MISCONF Errors writing to the AOF file: the journal of this server cannot be written now")
+        })
     }
 
     /// The writer thread: runs until `stop`, then writes what is left.
@@ -280,19 +377,48 @@ impl Aof {
         }
     }
 
-    /// Writes the buffer to the file, with `fsync` when `sync`.
+    /// Appends `buf` to the file: whole, or not at all (what a failed write left is cut off).
+    fn put(file: &mut File, w: &mut Written, buf: &[u8]) -> io::Result<()> {
+        if w.torn {
+            file.set_len(w.len)?;
+            w.torn = false;
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        w.torn = true;
+        file.write_all(buf)?;
+        w.torn = false;
+        w.len += buf.len() as u64;
+        w.unsynced = true;
+        Ok(())
+    }
+
+    /// Writes the buffer to the file, with `fsync` when `sync`. After an error nothing is lost: the buffer waits
+    /// for the next try.
     pub fn flush(&self, sync: bool) -> io::Result<()> {
-        let _w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
-        let (buf, seq, mut file) = {
+        let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        let (buf, seq, gen, mut file) = {
             let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
             let f = st.file.try_clone()?;
-            (std::mem::take(&mut st.buf), st.seq, f)
+            (std::mem::take(&mut st.buf), st.seq, st.gen, f)
         };
-        if !buf.is_empty() {
-            file.write_all(&buf)?;
+        if let Err(e) = Aof::put(&mut file, &mut w, &buf) {
+            let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+            let later = std::mem::replace(&mut st.buf, buf);
+            st.buf.extend(later);
+            return Err(e);
         }
-        if sync && !buf.is_empty() {
-            file.sync_data()?;
+        if sync && w.unsynced {
+            if let Err(e) = file.sync_data() {
+                w.sync_failed_in = gen;
+                self.lost.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
+            w.unsynced = false;
+        }
+        if self.lost() {
+            return Ok(());
         }
         self.failed.store(false, Ordering::Relaxed);
         let mut s = self.synced.lock().unwrap_or_else(|p| p.into_inner());
@@ -303,28 +429,47 @@ impl Aof {
         Ok(())
     }
 
-    /// Starts a new journal file: what follows goes there. Called while every shard is locked; returns its number.
-    pub fn rotate(&self) -> io::Result<u64> {
-        let _w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+    /// Whether a sync failed since the last snapshot.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
+    /// The snapshot that journal `gen` goes on from is on disk: nothing of what a failed sync lost is needed any more.
+    pub fn whole_again(&self, gen: u64) {
+        let w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        // (`unsynced` of the file of `gen` stays: its next sync says how it is)
+        if !self.lost() || self.st.lock().unwrap_or_else(|p| p.into_inner()).gen != gen {
+            return;
+        }
+        if w.sync_failed_in < gen {
+            self.lost.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Starts a new journal file: what follows goes there. Called while every shard is locked; the old file is only
+    /// on disk after [`Rotated::settle`], and nothing is written to the new one until then.
+    pub fn rotate(&self) -> io::Result<Rotated<'_>> {
+        let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
-        let buf = std::mem::take(&mut st.buf);
-        st.file.write_all(&buf)?;
-        st.file.sync_data()?;
+        let st = &mut *st;
+        Aof::put(&mut st.file, &mut w, &st.buf)?;
+        st.buf.clear();
         let gen = st.gen + 1;
-        st.file = OpenOptions::new()
+        let new = OpenOptions::new()
             .create(true)
             .append(true)
             .open(journal_path(&self.dir, gen))?;
+        let old = std::mem::replace(&mut st.file, new);
+        w.len = 0;
         st.gen = gen;
         st.size = 0;
-        let seq = st.seq;
-        drop(st);
-        let mut s = self.synced.lock().unwrap_or_else(|p| p.into_inner());
-        if seq > *s {
-            *s = seq;
-        }
-        self.done.notify_all();
-        Ok(gen)
+        Ok(Rotated {
+            aof: self,
+            w,
+            old,
+            seq: st.seq,
+            gen,
+        })
     }
 
     pub fn journal_size(&self) -> u64 {
@@ -343,8 +488,12 @@ impl Aof {
         f.write_all(&buf)?;
         for e in entries {
             buf.clear();
+            crate::log::read_failed();
             for r in records_of(&e) {
                 resp::encode_cmd(&mut buf, &r);
+            }
+            if crate::log::read_failed() {
+                return Err(io::Error::other("an entry of a stream cannot be read"));
             }
             f.write_all(&buf)?;
         }
@@ -391,7 +540,7 @@ pub fn records_of(e: &Entry) -> Vec<Vec<Bytes>> {
             }
         }
         Value::Hash(h) => {
-            let v: Vec<(&Bytes, &Bytes)> = h.m.iter().collect();
+            let v: Vec<(&Bytes, &Bytes)> = h.map().iter().collect();
             for c in v.chunks(CHUNK) {
                 let mut r = vec![b"HSET".to_vec(), k.clone()];
                 for (f, x) in c {
@@ -487,5 +636,178 @@ fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
     match File::open(dir).and_then(|d| d.sync_all()) {
         Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) => Ok(()),
         r => r,
+    }
+}
+
+/// A journal file that was just replaced by the next one.
+pub struct Rotated<'a> {
+    aof: &'a Aof,
+    w: std::sync::MutexGuard<'a, Written>,
+    old: File,
+    seq: u64,
+    pub gen: u64,
+}
+
+impl Rotated<'_> {
+    /// Puts the old file on disk (the keys need not be locked for this). An error leaves the journal refused: what
+    /// the old file lost of its end cannot be written again.
+    pub fn settle(mut self) -> io::Result<u64> {
+        if let Err(e) = self.old.sync_data().and_then(|()| sync_dir(&self.aof.dir)) {
+            self.w.sync_failed_in = self.gen - 1;
+            self.aof.lost.store(true, Ordering::Relaxed);
+            self.aof.failed.store(true, Ordering::Relaxed);
+            self.aof.done.notify_all();
+            return Err(e);
+        }
+        self.w.unsynced = false;
+        if self.aof.lost() {
+            return Ok(self.gen);
+        }
+        let mut s = self.aof.synced.lock().unwrap_or_else(|p| p.into_inner());
+        if self.seq > *s {
+            *s = self.seq;
+        }
+        self.aof.done.notify_all();
+        Ok(self.gen)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ryntar-aof-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    fn all(dir: &Path) -> Vec<String> {
+        let (_, r) = Aof::open(dir, Fsync::No).unwrap();
+        let mut out = Vec::new();
+        r.each(&mut |r| out.push(String::from_utf8_lossy(&r.join(&b' ')).into_owned()))
+            .unwrap();
+        out.retain(|x| x != "RYNTAR.JOURNAL");
+        out
+    }
+
+    fn rec(s: &str) -> Vec<Bytes> {
+        s.split(' ').map(|w| w.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn a_journal_cut_before_an_empty_one_is_read_as_the_last_one() {
+        let dir = temp("cut-rotation");
+        fs::create_dir_all(&dir).unwrap();
+        let set = |k: &str| {
+            let mut b = Vec::new();
+            resp::encode_cmd(&mut b, &[b"SET".to_vec(), k.as_bytes().to_vec(), b"v".to_vec()]);
+            b
+        };
+        let whole = set("a");
+        let mut cut = whole.clone();
+        cut.extend_from_slice(&set("b")[..9]);
+        fs::write(journal_path(&dir, 1), &cut).unwrap();
+        fs::write(journal_path(&dir, 2), b"").unwrap();
+        let read = || {
+            let (_, r) = Aof::open(&dir, Fsync::Always).unwrap();
+            let mut n = 0;
+            r.each(&mut |r| n += (r[0] == b"SET") as usize).map(|()| n)
+        };
+        assert_eq!(read().unwrap(), 1);
+        assert_eq!(fs::read(journal_path(&dir, 1)).unwrap(), whole);
+        // (with records after it the cut is damage)
+        fs::write(journal_path(&dir, 1), &cut).unwrap();
+        fs::write(journal_path(&dir, 2), set("c")).unwrap();
+        assert!(read().is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_transaction_cut_by_a_crash_goes_and_what_follows_stays() {
+        let d = temp("multi");
+        let (a, _) = Aof::open(&d, Fsync::No).unwrap();
+        a.append(&[rec("SET a 1"), rec("MULTI"), rec("SET a 2"), rec("SET b 2")]);
+        a.flush(true).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(journal_path(&d, 1))
+            .unwrap()
+            .write_all(b"*3\r\n$3\r\nSET\r\n$1")
+            .unwrap();
+        assert_eq!(all(&d), ["SET a 1"]);
+        for i in 0..3 {
+            let (a, r) = Aof::open(&d, Fsync::No).unwrap();
+            r.each(&mut |_| {}).unwrap();
+            a.append(&[rec("MULTI"), rec(&format!("SET c {i}")), rec("EXEC"), rec("SET d 1")]);
+            a.flush(true).unwrap();
+        }
+        assert_eq!(all(&d).len(), 1 + 3 * 4);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_its_records_and_leaves_no_half_of_them() {
+        let d = temp("fail");
+        let (a, _) = Aof::open(&d, Fsync::Always).unwrap();
+        a.append(&[rec("SET a 1")]);
+        a.flush(true).unwrap();
+        // (a file that cannot be written, with the start of a record in the journal as a full disk leaves it)
+        let good = a.st.lock().unwrap().file.try_clone().unwrap();
+        a.st.lock().unwrap().file = File::open(journal_path(&d, 1)).unwrap();
+        let seq = a.append(&[rec("SET b 1")]);
+        assert!(a.flush(true).is_err());
+        a.failed.store(true, Ordering::Relaxed);
+        assert!(!a.wait(seq));
+        assert!(a.refusal().is_some());
+        (&good).write_all(b"*3\r\n$3\r\nSE").unwrap();
+        a.st.lock().unwrap().file = good;
+        a.append(&[rec("SET c 1")]);
+        a.flush(true).unwrap();
+        assert!(a.wait(seq) && a.refusal().is_none());
+        assert_eq!(all(&d), ["SET a 1", "SET b 1", "SET c 1"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A later sync that succeeds says nothing of what an earlier one lost.
+    #[test]
+    fn after_a_failed_sync_nothing_is_acknowledged_until_a_snapshot() {
+        let d = temp("sync");
+        let (a, _) = Aof::open(&d, Fsync::Always).unwrap();
+        a.append(&[rec("SET a 1")]);
+        a.flush(true).unwrap();
+        // (as `flush` and `Rotated::settle` leave it)
+        a.lost.store(true, Ordering::Relaxed);
+        a.failed.store(true, Ordering::Relaxed);
+        a.wlock.lock().unwrap().sync_failed_in = 1;
+        let seq = a.append(&[rec("SET b 1")]);
+        a.flush(true).unwrap();
+        assert!(!a.wait(seq) && a.refusal().is_some());
+        let gen = a.rotate().unwrap().settle().unwrap();
+        assert!(!a.wait(seq) && a.refusal().is_some());
+        a.write_snapshot(gen, Vec::new(), Vec::new()).unwrap();
+        a.whole_again(gen);
+        a.flush(true).unwrap();
+        assert!(a.wait(seq) && a.refusal().is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn long_records_are_read_in_parts() {
+        let d = temp("long");
+        let (a, _) = Aof::open(&d, Fsync::No).unwrap();
+        let mut srem = rec("SREM s");
+        srem.extend((0..(1 << 20) + 5).map(|_| b"m".to_vec()));
+        a.append(&[
+            rec("SET a 1"),
+            srem,
+            vec![b"SET".to_vec(), b"b".to_vec(), vec![b'x'; 5 << 20]],
+            rec("SET c 1"),
+        ]);
+        a.flush(true).unwrap();
+        let l: Vec<usize> = all(&d).iter().map(|x| x.len()).collect();
+        assert_eq!(l.len(), 4);
+        assert_eq!(l[2], 6 + (5 << 20));
+        let _ = fs::remove_dir_all(&d);
     }
 }

@@ -40,7 +40,32 @@ fn patterns(body: &J) -> Vec<String> {
 }
 
 fn priority(body: &J) -> u64 {
-    body.get("priority").and_then(|x| x.as_u64()).unwrap_or(0)
+    body.get("priority").and_then(whole).map_or(0, |p| p.max(0) as u64)
+}
+
+/// A whole number, also given as text; a fraction is cut off, as Elasticsearch does it.
+fn whole(v: &J) -> Option<i64> {
+    match v {
+        J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        J::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Refuses a `priority` that is none.
+fn check_priority(body: &J) -> EsResult<()> {
+    let Some(p) = body.get("priority").filter(|p| !p.is_null()) else {
+        return Ok(());
+    };
+    match whole(p) {
+        Some(p) if p >= 0 => Ok(()),
+        Some(_) => Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: index template priority must be >= 0;",
+        )),
+        None => Err(EsError::parsing("[index_template] failed to parse field [priority]").at_value("priority")),
+    }
 }
 
 /// Whether some string matches both wildcard patterns (only `*` is special in index patterns).
@@ -48,21 +73,22 @@ fn priority(body: &J) -> u64 {
 fn globs_intersect(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let (n, m) = (a.len(), b.len());
-    // ok[i][j]: the suffixes a[i..] and b[j..] share a match
-    let w = m + 1;
-    let mut ok = vec![false; (n + 1) * w];
+    // ok[j]: the suffixes a[i..] and b[j..] share a match; `after`: the same for a[i + 1..]
+    let mut after = vec![false; m + 1];
+    let mut ok = vec![false; m + 1];
     for i in (0..=n).rev() {
         for j in (0..=m).rev() {
-            ok[i * w + j] = match (a.get(i), b.get(j)) {
+            ok[j] = match (a.get(i), b.get(j)) {
                 (None, None) => true,
-                (Some(b'*'), _) => ok[(i + 1) * w + j] || (j < m && ok[i * w + j + 1]),
-                (_, Some(b'*')) => ok[i * w + j + 1] || (i < n && ok[(i + 1) * w + j]),
-                (Some(x), Some(y)) if x == y => ok[(i + 1) * w + j + 1],
+                (Some(b'*'), _) => after[j] || (j < m && ok[j + 1]),
+                (_, Some(b'*')) => ok[j + 1] || (i < n && after[j]),
+                (Some(x), Some(y)) if x == y => after[j + 1],
                 _ => false,
             };
         }
+        std::mem::swap(&mut ok, &mut after);
     }
-    ok[0]
+    after[0]
 }
 
 #[cfg(test)]
@@ -199,6 +225,13 @@ impl Templates {
         if !body.is_object() {
             return Err(EsError::parsing("template body must be an object"));
         }
+        // (two of these are compared step by step while the catalog is locked; no index has a longer name)
+        if let Some(p) = patterns(&body).iter().find(|p| p.len() > 255) {
+            let start: String = p.chars().take(40).collect();
+            return Err(invalid(format!(
+                "index_template [{name}] invalid, cause [index pattern [{start}...] is longer than 255 bytes]"
+            )));
+        }
         if create && self.map(kind).contains_key(name) {
             return Err(EsError::illegal(format!(
                 "{} [{name}] already exists",
@@ -233,6 +266,7 @@ impl Templates {
             }
         }
         if kind == Kind::Index {
+            check_priority(&body)?;
             if let Some(ds) = body.get("data_stream") {
                 // the options that change how a stream works are not implemented
                 for (k, v) in ds.as_object().into_iter().flatten() {

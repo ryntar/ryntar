@@ -48,7 +48,9 @@ return r.aggregations.s.buckets;
 ## Protocol
 
 `initialize` (versions 2025-06-18, 2025-03-26, 2024-11-05), `ping`, `tools/list`, `tools/call`; notifications
-are answered with 202. A batch (JSON array) is answered with an array. Errors of a program come back as a tool
+are answered with 202. A batch (JSON array, at most 100 messages) is answered with an array; its programs share the
+limits of one call. A request needs `content-type: application/json` (415 otherwise), and one from a web page of another
+origin needs `--allowed-origins` ([security.md](security.md#calls-from-web-pages)). Errors of a program come back as a tool
 result with `isError: true` and the message (and the stack) as text.
 
 A client configuration, for example:

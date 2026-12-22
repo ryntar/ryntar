@@ -951,7 +951,11 @@ pub fn describe(q: &Q) -> String {
         Q::ScriptScore { query, .. } => format!("ScriptScoreQuery ({})", describe(query)),
         Q::Script { .. } => "ScriptQuery".into(),
         Q::DistanceFeature { field, .. } => format!("DistanceFeatureQuery(field={field})"),
-        Q::Pinned { ids, organic } => format!("pinned(ids=[{}], organic={})", ids.join(", "), describe(organic)),
+        Q::Pinned { ids, organic } => format!(
+            "pinned(ids=[{}], organic={})",
+            ids.iter().map(|i| i.0.as_str()).collect::<Vec<_>>().join(", "),
+            describe(organic)
+        ),
         Q::MoreLikeThis(_) => "more_like_this".into(),
         Q::Positional(p, _) => format!("{}:positional", p.field),
         Q::Knn(knn) => format!("KnnVectorQuery:{}", knn.field),

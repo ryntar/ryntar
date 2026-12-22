@@ -86,12 +86,15 @@ pub fn wrongtype() -> Reply {
     Reply::err(WRONGTYPE)
 }
 
-/// A hash under the prefix of a declared index changed: the document to index (None: delete it).
+/// A hash under the prefix of a declared index changed: its document is made when it is indexed
+/// ([`crate::Kv::hash_doc`]), so that a queue of changes holds keys only.
+#[derive(Clone, Debug)]
 pub struct HashChange {
     pub index: String,
     pub key: Bytes,
     pub ver: u64,
-    pub fields: Option<Vec<(Bytes, Bytes)>>,
+    /// The key went.
+    pub gone: bool,
 }
 
 #[derive(Default)]
@@ -101,7 +104,9 @@ pub struct Effects {
     /// Keyspace notifications: class, event, key.
     pub notes: Vec<(u32, &'static str, Bytes)>,
     pub hashes: Vec<HashChange>,
-    /// Keys a blocked client may now find something in.
+    /// Keys written while clients are blocked: those that wait for them try again.
+    pub woken: Vec<Bytes>,
+    /// Every blocked client tries again.
     pub wake: bool,
     /// Keys written or gone, for clients that track them (only while some client tracks).
     pub modified: Vec<Bytes>,
@@ -136,6 +141,7 @@ pub struct Ctx<'a> {
     pub db: u32,
     pub fx: Effects,
     touched: Vec<Bytes>,
+    touched_set: rustc_hash::FxHashSet<Bytes>,
 }
 
 impl<'a> Ctx<'a> {
@@ -155,6 +161,7 @@ impl<'a> Ctx<'a> {
             db: 0,
             fx: Effects::default(),
             touched: Vec::new(),
+            touched_set: Default::default(),
         }
     }
 
@@ -169,6 +176,12 @@ impl<'a> Ctx<'a> {
         let sh = self.lk.shard(h);
         match sh.get(h, key) {
             None => false,
+            // (a replica removes nothing itself: the primary may have given the key more time)
+            Some(e)
+                if !loading && e.expired(now) && self.kv.repl.replica.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                false
+            }
             Some(e) if !loading && e.expired(now) => {
                 sh.remove(h, key);
                 self.expired(key);
@@ -203,7 +216,7 @@ impl<'a> Ctx<'a> {
                 index: ix,
                 key: key.to_vec(),
                 ver: self.kv.db.next_ver(),
-                fields: None,
+                gone: true,
             });
         }
     }
@@ -217,10 +230,25 @@ impl<'a> Ctx<'a> {
 
     /// Marks `key` modified: a new version, memory counted again, empty aggregates removed (in `finish`).
     pub fn touch(&mut self, key: &[u8]) {
-        if !self.touched.iter().any(|k| k == key) {
+        // (few keys as a rule; a set of them once there are more)
+        const FEW: usize = 16;
+        let new = if self.touched.len() < FEW {
+            !self.touched.iter().any(|k| k == key)
+        } else {
+            if self.touched_set.is_empty() {
+                self.touched_set = self.touched.iter().cloned().collect();
+            }
+            !self.touched_set.contains(key)
+        };
+        if new {
+            if self.touched.len() >= FEW {
+                self.touched_set.insert(key.to_vec());
+            }
             self.touched.push(key.to_vec());
+            if self.kv.blk.count.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                self.fx.woken.push(key.to_vec());
+            }
         }
-        self.fx.wake = true;
     }
 
     pub fn dirty(&self) -> bool {
@@ -248,6 +276,13 @@ impl<'a> Ctx<'a> {
         self.lk.shard(h).get(h, key)
     }
 
+    /// The version `WATCH` compares.
+    pub fn watched(&mut self, key: &[u8]) -> u64 {
+        let h = self.kv.db.hash(key);
+        let now = self.now;
+        self.lk.shard(h).watched(h, key, now)
+    }
+
     pub fn exists(&mut self, key: &[u8]) -> bool {
         self.peek(key).is_some()
     }
@@ -264,6 +299,12 @@ impl<'a> Ctx<'a> {
         hit
     }
 
+    /// The value itself, not a copy: a command may go on with it while it changes other keys.
+    pub fn shared(&mut self, key: &[u8]) -> Option<Arc<Value>> {
+        self.get(key)?;
+        self.peek(key).map(|e| e.val.clone())
+    }
+
     /// The entry, to be modified (marks it touched).
     pub fn entry_mut(&mut self, key: &[u8]) -> Option<&mut Entry> {
         let h = self.kv.db.hash(key);
@@ -276,6 +317,15 @@ impl<'a> Ctx<'a> {
         let e = self.lk.shard(h).get_mut(h, key)?;
         touch_access(e, clock, lfu);
         Some(e)
+    }
+
+    /// `get_mut` for what is no change of the key to anyone (when a consumer was last seen).
+    pub fn quiet_mut(&mut self, key: &[u8]) -> Option<&mut Value> {
+        let h = self.kv.db.hash(key);
+        if !self.live(h, key) {
+            return None;
+        }
+        self.lk.shard(h).get_mut(h, key).map(|e| Arc::make_mut(&mut e.val))
     }
 
     pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut Value> {
@@ -365,6 +415,7 @@ impl<'a> Ctx<'a> {
     /// Applies what the touched keys need: versions, memory, removal of empty aggregates, index updates.
     pub fn finish(&mut self) {
         let touched = std::mem::take(&mut self.touched);
+        self.touched_set.clear();
         self.fx.by = self.client;
         if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) && !touched.is_empty() {
             self.kv.ft.lock().unwrap_or_else(|p| p.into_inner()).touched(&touched);
@@ -385,11 +436,10 @@ impl<'a> Ctx<'a> {
             }
             e.ver = ver;
             if let Value::List(l) = &*e.val {
-                let mut l2 = l.clone();
-                l2.reencode(false);
-                if l2.quick != l.quick {
+                let quick = l.quick_after(false);
+                if quick != l.quick {
                     if let Value::List(l) = Arc::make_mut(&mut e.val) {
-                        l.quick = l2.quick;
+                        l.quick = quick;
                     }
                 }
             }
@@ -400,19 +450,13 @@ impl<'a> Ctx<'a> {
                 Value::Hash(_) => self.kv.index_of(&key),
                 _ => None,
             };
-            let fields = match (&ix, &*e.val) {
-                (Some(_), Value::Hash(hh)) => {
-                    Some(hh.m.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>())
-                }
-                _ => None,
-            };
             sh.account(old, new, exp, exp);
             if let Some(ix) = ix {
                 self.fx.hashes.push(HashChange {
                     index: ix,
                     key: key.clone(),
                     ver,
-                    fields,
+                    gone: false,
                 });
             }
         }

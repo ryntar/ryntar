@@ -179,13 +179,28 @@ pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
         "nanos" => return Some(std::time::Duration::from_nanos(n)),
         "micros" => return Some(std::time::Duration::from_micros(n)),
         "ms" => n,
-        "s" => n * 1000,
-        "m" => n * 60_000,
-        "h" => n * 3_600_000,
-        "d" => n * 86_400_000,
+        "s" => n.checked_mul(1000)?,
+        "m" => n.checked_mul(60_000)?,
+        "h" => n.checked_mul(3_600_000)?,
+        "d" => n.checked_mul(86_400_000)?,
         _ => return None,
     };
     Some(std::time::Duration::from_millis(ms))
+}
+
+/// `retry_on_conflict` of an update.
+pub fn retries(v: Option<&serde_json::Value>) -> crate::error::EsResult<u32> {
+    let text = match v {
+        None | Some(serde_json::Value::Null) => return Ok(0),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(x) => x.to_string(),
+    };
+    let n: i32 = text.parse().map_err(|_| {
+        crate::error::EsError::illegal(format!(
+            "Failed to parse int parameter [retry_on_conflict] with value [{text}]"
+        ))
+    })?;
+    Ok(n.max(0) as u32)
 }
 
 /// Longest life of a scroll or point-in-time context (ES `search.max_keep_alive`).
@@ -232,6 +247,11 @@ pub fn destructive_requires_name() -> bool {
     static V: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("RYNTAR_DESTRUCTIVE_REQUIRES_NAME").as_deref() != Ok("false"));
     *V
+}
+
+/// Whether `expr` may stand for any number of indices, none too.
+pub fn names_many(expr: &str) -> bool {
+    expr.split(',').any(|p| p == "_all" || p.contains('*'))
 }
 
 /// Refuses a destructive index expression that does not name its targets explicitly.

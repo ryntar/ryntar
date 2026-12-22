@@ -172,6 +172,17 @@ fn shaped(p: &Path, items: Vec<Result<Reply, String>>) -> Reply {
 }
 
 /// Sets `v` at the path; Ok(false) when nothing was set (NX/XX, or no parent).
+/// Refuses a value of `depth` levels where it would make a document deeper than one that can be read again
+/// (`more`: levels between the place and the value).
+fn fits(c: &mut Ctx, key: &[u8], p: &Path, more: usize, depth: usize) -> Result<(), Reply> {
+    let Ok(Some(root)) = doc(c, key) else { return Ok(()) };
+    let place = p.find(root).iter().map(|q| q.len() + more).max();
+    if place.unwrap_or(0) + depth > json::MAX_DEPTH {
+        return Err(Reply::err("ERR recursion limit exceeded"));
+    }
+    Ok(())
+}
+
 fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result<bool, Reply> {
     let exists = match c.peek(key) {
         None => false,
@@ -213,6 +224,14 @@ fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result
         };
         (found, parents, name)
     };
+    let deepest = found
+        .iter()
+        .map(Vec::len)
+        .chain(parents.iter().map(|q| q.len() + 1))
+        .max();
+    if deepest.unwrap_or(0) + v.depth() > json::MAX_DEPTH {
+        return Err(Reply::err("ERR recursion limit exceeded"));
+    }
     if !found.is_empty() {
         if nx {
             return Ok(false);
@@ -284,12 +303,30 @@ pub fn mset(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         todo.push((t[0].clone(), p, v));
     }
-    for (k, p, v) in todo {
-        if let Err(e) = set_at(c, &k, &p, v, false, false) {
-            return e;
+    for (i, (k, p, v)) in todo.into_iter().enumerate() {
+        let r = set_at(c, &k, &p, v, false, false);
+        let e = match r {
+            Err(e) => e,
+            Ok(_) if json::too_many() => json::too_many_error(),
+            Ok(_) => continue,
+        };
+        // (those before it are in: the journal and the replicas get them too)
+        if i > 0 {
+            c.journal(a[..1 + 3 * i].to_vec());
         }
+        return e;
     }
     Reply::Ok
+}
+
+/// The values `p` selects in `root`, as an array; None when they (one can be in another) take more than `room`.
+fn all(root: &J, p: &Path, room: &mut usize) -> Option<J> {
+    let mut out = Vec::new();
+    for v in p.find(root).iter().filter_map(|q| at(root, q)) {
+        *room = room.checked_sub(v.mem())?;
+        out.push(v.clone());
+    }
+    Some(J::Arr(out))
 }
 
 pub fn get(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -324,18 +361,24 @@ pub fn get(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let out = |v: &J| {
+        if f.adds(v, 0) > super::MAX_REPLY {
+            return super::too_large();
+        }
         let mut s = String::new();
         v.write(&mut s, &f, 0);
         Reply::Bulk(s.into_bytes())
     };
-    let all = |p: &Path| J::Arr(p.find(root).iter().filter_map(|q| at(root, q).cloned()).collect());
+    let mut room = super::MAX_REPLY;
     if paths.is_empty() {
         return out(root);
     }
     if paths.len() == 1 {
         let p = &paths[0].1;
         if !p.legacy {
-            return out(&all(p));
+            return match all(root, p, &mut room) {
+                Some(v) => out(&v),
+                None => super::too_large(),
+            };
         }
         return match p.find(root).first().and_then(|q| at(root, q)) {
             Some(v) => out(v),
@@ -351,7 +394,10 @@ pub fn get(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 None => return missing(p),
             }
         } else {
-            all(p)
+            match all(root, p, &mut room) {
+                Some(v) => v,
+                None => return super::too_large(),
+            }
         };
         m.insert(String::from_utf8_lossy(t).to_string(), v);
     }
@@ -365,16 +411,14 @@ pub fn mget(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let mut out = Vec::new();
+    let mut room = super::MAX_REPLY;
     for k in &a[1..a.len() - 1] {
         let r = match c.get(k) {
-            Some(Value::Json(root)) => {
-                let found = p.find(root);
-                if p.legacy {
-                    found.first().and_then(|q| at(root, q)).map(text).unwrap_or(Reply::Nil)
-                } else {
-                    text(&J::Arr(found.iter().filter_map(|q| at(root, q).cloned()).collect()))
-                }
-            }
+            Some(Value::Json(root)) => match all(root, &p, &mut room) {
+                Some(J::Arr(v)) if p.legacy => v.first().map(text).unwrap_or(Reply::Nil),
+                Some(v) => text(&v),
+                None => return super::too_large(),
+            },
             _ => Reply::Nil,
         };
         out.push(r);
@@ -410,8 +454,22 @@ pub fn del(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::Int(0);
     };
     let mut n = 0;
-    // (last first: removing an element does not move the ones still to remove)
-    for q in found.iter().rev() {
+    // (the last elements of an array first: removing one does not move those still to remove; and nothing under a
+    // value that goes itself, as RedisJSON does)
+    let mut found = found;
+    found.sort_by(|x, y| {
+        let steps = x.iter().zip(y).map(|s| match s {
+            (Step::Key(a), Step::Key(b)) => a.cmp(b),
+            (Step::Idx(a), Step::Idx(b)) => b.cmp(a),
+            (Step::Idx(_), Step::Key(_)) => std::cmp::Ordering::Less,
+            (Step::Key(_), Step::Idx(_)) => std::cmp::Ordering::Greater,
+        });
+        steps
+            .fold(std::cmp::Ordering::Equal, |o, s| o.then(s))
+            .then(x.len().cmp(&y.len()))
+    });
+    found.dedup_by(|x, kept| x.starts_with(kept));
+    for q in &found {
         let Some((last, parent)) = q.split_last() else { continue };
         match (at_mut(root, parent), last) {
             (Some(J::Obj(m)), Step::Key(k)) => {
@@ -615,6 +673,9 @@ pub fn arrappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(v) => v,
         Err(e) => return e,
     };
+    if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0)) {
+        return e;
+    }
     match write_each_or(c, &a[1], &p, Some((true, "an array")), |v| match v {
         J::Arr(x) => {
             x.extend(vs.iter().cloned());
@@ -640,6 +701,9 @@ pub fn arrinsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(v) => v,
         Err(e) => return e,
     };
+    if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0)) {
+        return e;
+    }
     match write_each_or(c, &a[1], &p, Some((false, "an array")), |v| match v {
         J::Arr(x) => {
             let len = x.len() as i64;
@@ -748,6 +812,7 @@ pub fn clear(c: &mut Ctx, a: &[Bytes]) -> Reply {
             J::Arr(x) if !x.is_empty() => x.clear(),
             J::Obj(m) if !m.is_empty() => m.clear(),
             J::Int(i) if *i != 0 => *i = 0,
+            J::UInt(_) => *v = J::Int(0),
             J::Float(f) if *f != 0.0 => *v = J::Int(0),
             _ => return Ok(Reply::Nil),
         }
@@ -795,6 +860,9 @@ pub fn merge(c: &mut Ctx, a: &[Bytes]) -> Reply {
             Ok(_) => Reply::Ok,
             Err(e) => e,
         };
+    }
+    if let Err(e) = fits(c, &a[1], &p, 0, patch.depth()) {
+        return e;
     }
     let Ok(Some(root)) = doc_mut(c, &a[1]) else {
         return Reply::Ok;

@@ -10,7 +10,8 @@
 //!   `Authorization: Basic base64(name:secret)` or `Authorization: ApiKey base64(name:secret)` — the two schemes
 //!   Elasticsearch clients send — and the credential's role must cover the request.
 //!
-//! `/_health/live` and `/_health/ready` are always open: they carry no data and are what orchestrator probes hit.
+//! `/_health/live` and `/_health/ready` are always open: they carry no data and are what orchestrator probes hit. They
+//! are answered before [`check`] (`embed::respond`), which knows no open path: a prefix would open `/_health/_bulk`.
 //!
 //! The secret travels in a header, exactly like Basic credentials: it authenticates peers, it does not protect
 //! the wire. Confidentiality on an untrusted network is the job of the transport below (mesh mTLS, WireGuard).
@@ -241,6 +242,11 @@ pub(crate) fn cluster_secret() -> Option<String> {
     get().cluster_secret.clone()
 }
 
+pub(crate) fn is_cluster_secret(got: &str) -> bool {
+    let want = &get().cluster_secret;
+    want.as_ref().is_some_and(|w| ct_eq(w.as_bytes(), got.as_bytes()))
+}
+
 /// Adds the cluster secret to an outgoing node-to-node request.
 pub fn sign(r: ureq::Request) -> ureq::Request {
     match &get().cluster_secret {
@@ -463,19 +469,18 @@ pub fn check(
     let path = req.path.trim_start_matches('/');
     let first = path.split('/').next().unwrap_or("");
     if first == "_internal" {
-        let ok = match (&get().cluster_secret, req.header(CLUSTER_HEADER)) {
-            (Some(want), Some(got)) => ct_eq(want.as_bytes(), got.as_bytes()),
-            _ => false,
-        };
+        let ok = req.header(CLUSTER_HEADER).is_some_and(is_cluster_secret);
         return if ok { Ok(None) } else { Err(transport_denied()) };
     }
-    if first == "_health" || !clients_enabled() {
+    if !clients_enabled() {
         return Ok(None);
     }
     let native = || {
         let (name, secret) = basic(req)?;
         let taken = std::str::from_utf8(&name).is_ok_and(in_file);
-        (!taken).then(|| users(&name, &secret)).flatten()
+        // (a name of the file is refused in the time any other takes: a name nobody has derives a key as well)
+        let found = users(if taken { b"" } else { &name }, &secret);
+        found.filter(|_| !taken)
     };
     let Some(cred) = client_credential(req).or_else(native) else {
         let reason = if let Some(name) = basic_name(req) {

@@ -32,7 +32,6 @@
 //! `é`).
 
 use bytes::Bytes;
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::borrow::Cow;
@@ -126,10 +125,37 @@ pub struct Client {
     context: Option<Arc<dyn Any + Send + Sync>>,
 }
 
+/// The path of a search in `index`.
+fn search_path(index: &str) -> Result<String> {
+    // (the index is one part of the path: what would end that part, or mean something in it, is escaped)
+    if index.is_empty() || matches!(index, "." | "..") {
+        return Err(Error::Usage("an index name is not empty, `.` or `..`"));
+    }
+    let mut path = String::from("/");
+    for c in index.bytes() {
+        if c.is_ascii_alphanumeric() || b"-_.~,*+:<>{}".contains(&c) {
+            path.push(c as char);
+        } else {
+            path.push_str(&format!("%{c:02X}"));
+        }
+    }
+    path.push_str("/_search");
+    Ok(path)
+}
+
 impl Client {
-    /// `base_url` like `http://127.0.0.1:9200`. Connections are kept open and reused.
+    /// `base_url` like `http://127.0.0.1:9200`. Connections are kept open and reused. A connection has to be made
+    /// within 10 seconds and a request answered within 2 minutes; [`Client::with_http`] for other limits.
     pub fn new(base_url: &str) -> Result<Client> {
-        let http = reqwest::Client::builder().build()?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(120))
+            .build()?;
+        Client::with_http(base_url, http)
+    }
+
+    /// [`Client::new`] with an HTTP client of your own (time limits, proxies, certificates).
+    pub fn with_http(base_url: &str, http: reqwest::Client) -> Result<Client> {
         Ok(Client {
             http,
             base: base_url.trim_end_matches('/').into(),
@@ -200,7 +226,7 @@ impl Client {
 
     /// Sends a body the `before` functions have already seen, and runs the `after` functions.
     async fn search_prepared(&self, index: &str, body: Vec<u8>) -> Result<Response> {
-        let path = format!("/{index}/_search");
+        let path = search_path(index)?;
         let bytes = self
             .send(reqwest::Method::POST, &path, Some(body), "application/json")
             .await?;
@@ -245,19 +271,25 @@ impl Client {
     /// Reads all matches page by page with `search_after`, so memory is bounded by one page.
     ///
     /// `body` must have a `sort` whose values identify a document uniquely (end it with a unique field), or
-    /// pages may skip or repeat documents. `size` in `body` is replaced by `page_size`. The `before` functions
-    /// run once, here; the `after` functions run on every page.
+    /// pages may skip or repeat documents. `size` in `body` is replaced by `page_size`, which a `before` function may
+    /// lower. The `before` functions run once, here; the `after` functions run on every page.
     pub fn scan(&self, index: &str, mut body: serde_json::Value, page_size: usize) -> Result<Scan<'_>> {
+        const NOT_AN_OBJECT: Error = Error::Usage("scan: the request body must be an object");
+        body.as_object_mut()
+            .ok_or(NOT_AN_OBJECT)?
+            .insert("size".into(), page_size.into());
         self.run_before(index, &mut body)?;
-        let obj = body
-            .as_object_mut()
-            .ok_or(Error::Usage("scan: the request body must be an object"))?;
+        let obj = body.as_object_mut().ok_or(NOT_AN_OBJECT)?;
         if !obj.contains_key("sort") {
             return Err(Error::Usage(
                 "scan: the request body needs a [sort] with a unique last field",
             ));
         }
-        obj.insert("size".into(), page_size.into());
+        let page_size = obj
+            .get("size")
+            .and_then(|s| s.as_u64())
+            .and_then(|s| usize::try_from(s).ok())
+            .ok_or(Error::Usage("scan: a [before] function made [size] no number"))?;
         Ok(Scan {
             client: self,
             index: index.to_string(),
@@ -321,6 +353,8 @@ pub struct Response {
 pub struct Page<'a, T> {
     pub took_ms: u64,
     pub timed_out: bool,
+    /// Shards that failed: the page lacks their documents.
+    pub failed_shards: u64,
     /// `hits.total.value`; `None` when the request turned total counting off.
     pub total: Option<u64>,
     pub hits: Vec<Hit<'a, T>>,
@@ -347,8 +381,16 @@ struct WireSearch<'a, T> {
     took: u64,
     #[serde(default)]
     timed_out: bool,
+    #[serde(rename = "_shards", default)]
+    shards: WireShards,
     #[serde(borrow, default = "WireHits::empty")]
     hits: WireHits<'a, T>,
+}
+
+#[derive(Deserialize, Default)]
+struct WireShards {
+    #[serde(default)]
+    failed: u64,
 }
 
 #[derive(Deserialize)]
@@ -398,6 +440,7 @@ impl Response {
         Ok(Page {
             took_ms: w.took,
             timed_out: w.timed_out,
+            failed_shards: w.shards.failed,
             total: w.hits.total.map(|t| t.value),
             hits: w.hits.hits,
         })
@@ -424,6 +467,29 @@ pub struct Metric {
     pub value: Option<f64>,
 }
 
+/// What [`Scan::next`] reads of a page.
+#[derive(Deserialize)]
+struct WirePage<'a> {
+    #[serde(default)]
+    timed_out: bool,
+    #[serde(rename = "_shards", default)]
+    shards: WireShards,
+    #[serde(borrow, default)]
+    hits: WireSorts<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct WireSorts<'a> {
+    #[serde(borrow, default)]
+    hits: Vec<WireSort<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WireSort<'a> {
+    #[serde(borrow, default)]
+    sort: Option<&'a RawValue>,
+}
+
 /// Pages of a [`Client::scan`].
 pub struct Scan<'c> {
     client: &'c Client,
@@ -442,11 +508,24 @@ impl Scan<'_> {
         let body = serde_json::to_vec(&self.body)?;
         let resp = self.client.search_prepared(&self.index, body).await?;
         let after = {
-            let page = resp.hits::<IgnoredAny>()?;
-            if page.hits.len() < self.page_size {
+            // (only the sort values are read: the request may leave out `_source`)
+            let page: WirePage = serde_json::from_slice(&resp.body)?;
+            let failed = page.shards.failed;
+            // (documents would be left out without a word)
+            if page.timed_out || failed > 0 {
+                return Err(Error::Server {
+                    status: 503,
+                    kind: "partial_result".into(),
+                    reason: format!(
+                        "scan: a page is incomplete ({} failed shards, timed out: {})",
+                        failed, page.timed_out
+                    ),
+                });
+            }
+            if page.hits.hits.len() < self.page_size {
                 self.done = true;
             }
-            match page.hits.last() {
+            match page.hits.hits.last() {
                 None => return Ok(None),
                 Some(last) => match last.sort {
                     Some(raw) => serde_json::from_str::<serde_json::Value>(raw.get())?,
@@ -623,6 +702,14 @@ mod tests {
             serde_json::json!([{"match_all": {}}])
         );
         assert_eq!(scan.body["size"], 10);
+    }
+
+    #[test]
+    fn an_index_is_one_part_of_the_path() {
+        assert_eq!(search_path("logs-*,a").unwrap(), "/logs-*,a/_search");
+        assert_eq!(search_path("<logs-{now/d}>").unwrap(), "/<logs-{now%2Fd}>/_search");
+        assert_eq!(search_path("a/_doc/1?x#%").unwrap(), "/a%2F_doc%2F1%3Fx%23%25/_search");
+        assert!(["", ".", ".."].iter().all(|i| search_path(i).is_err()));
     }
 
     #[test]

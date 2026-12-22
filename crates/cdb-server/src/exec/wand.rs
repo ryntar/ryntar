@@ -651,6 +651,16 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
         }
         Node::Blended { f, sims, exp } => {
             let tf = ctx.seg_text_field(st, f)?;
+            let file = st.seg.reader.file_id();
+            let n: usize = exp
+                .entries
+                .get(&file)
+                .into_iter()
+                .flatten()
+                .map(|(_, ti)| ti.df as usize)
+                .sum();
+            // (a row and a score, twice)
+            ctx.mem.reserve(n.saturating_mul(16), "<blended_terms>")?;
             let (docs, scores) = blend(&tf, sims, exp, st)?;
             Bound::Sparse { docs, scores }
         }
@@ -802,7 +812,7 @@ impl DocScorer for Empty {
 
 /// The rows of a bitmap with one score.
 struct ConstScorer {
-    rows: Arc<RoaringBitmap>,
+    len: u64,
     /// the iterator, positioned after `doc`
     it: roaring::bitmap::IntoIter,
     doc: u32,
@@ -811,10 +821,10 @@ struct ConstScorer {
 
 impl ConstScorer {
     fn new(rows: RoaringBitmap, score: f32) -> ConstScorer {
-        let rows = Arc::new(rows);
-        let mut it = (*rows).clone().into_iter();
+        let len = rows.len();
+        let mut it = rows.into_iter();
         let doc = it.next().unwrap_or(NO_MORE);
-        ConstScorer { rows, it, doc, score }
+        ConstScorer { len, it, doc, score }
     }
 }
 
@@ -842,7 +852,7 @@ impl DocScorer for ConstScorer {
         self.score
     }
     fn cost(&self) -> u64 {
-        self.rows.len()
+        self.len
     }
     fn status(&self) -> EsResult<()> {
         Ok(())

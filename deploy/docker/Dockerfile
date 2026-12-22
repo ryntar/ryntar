@@ -1,6 +1,6 @@
 # ryntar-server image: cross-compiled on the builder platform (no emulation), distroless runtime.
 #   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/docker/Dockerfile -t ryntar-server:dev .
-FROM --platform=$BUILDPLATFORM rust:1-slim AS build
+FROM --platform=$BUILDPLATFORM rust:1.100-slim AS build
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-amd64-cross libc6-dev-arm64-cross && rm -rf /var/lib/apt/lists/*
 RUN rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
@@ -16,10 +16,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,id=ryntar-target-${TARGETARCH} \
     T=$([ "$TARGETARCH" = "amd64" ] && echo x86_64-unknown-linux-gnu || echo aarch64-unknown-linux-gnu) && \
     cargo build --locked --release -p cdb-server --target $T && \
-    cp target/$T/release/ryntar-server /ryntar-server
+    cp target/$T/release/ryntar-server /ryntar-server && mkdir -p /data
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /ryntar-server /usr/local/bin/ryntar-server
+# (no HEALTHCHECK: the image has no program that could ask; orchestrators call /_health/live)
+COPY --from=build --chown=65532:65532 /data /data
+VOLUME /data
 USER 65532:65532
 EXPOSE 9200
 ENTRYPOINT ["/usr/local/bin/ryntar-server"]

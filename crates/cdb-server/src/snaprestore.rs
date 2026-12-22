@@ -100,7 +100,10 @@ fn java_mistake(p: &[char]) -> Option<(String, isize)> {
         Ok(i + 2)
     }
     /// From the bracket at `i` to the character after the class.
-    fn class(p: &[char], mut i: usize) -> Result<usize, (String, isize)> {
+    fn class(p: &[char], mut i: usize, depth: usize) -> Result<usize, (String, isize)> {
+        if depth > 200 {
+            return Err(("Character classes are nested too deep".into(), i as isize));
+        }
         i += 1;
         if p.get(i) == Some(&'^') {
             i += 1;
@@ -109,7 +112,7 @@ fn java_mistake(p: &[char]) -> Option<(String, isize)> {
         while let Some(&c) = p.get(i) {
             i = match c {
                 ']' if !first => return Ok(i + 1),
-                '[' => class(p, i)?,
+                '[' => class(p, i, depth + 1)?,
                 '\\' => escape(p, i)?,
                 _ => match (p.get(i + 1), p.get(i + 2)) {
                     (Some('-'), Some(&to)) if !"[]\\".contains(to) => {
@@ -149,7 +152,7 @@ fn java_mistake(p: &[char]) -> Option<(String, isize)> {
                     atom = true;
                 }
                 '[' => {
-                    i = class(p, i)?;
+                    i = class(p, i, 0)?;
                     atom = true;
                 }
                 '(' => {
@@ -586,6 +589,7 @@ struct Plan {
     /// `[default:repository:snapshot/uuid]`, for errors (`default` is the project)
     at: String,
     repo: String,
+    snap: String,
     indices: Vec<RestoreIndex>,
     /// data streams to register, with their new names
     streams: Vec<(String, J)>,
@@ -739,6 +743,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
     let plan = Plan {
         at,
         repo: rname.to_string(),
+        snap: snap.to_string(),
         indices,
         streams,
         global,
@@ -746,6 +751,10 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
     };
     check_conflicts(srv, &plan, &srv.cat())?;
     Ok(plan)
+}
+
+fn is_stream(cat: &crate::index::Catalog, name: &str) -> bool {
+    cat.meta.get("data_streams").is_some_and(|m| m.contains_key(name))
 }
 
 /// Whether an index may get this name.
@@ -756,6 +765,11 @@ fn check_target(at: &str, t: &str, cat: &crate::index::Catalog) -> EsResult<()> 
     check_name(t)?;
     if cat.aliases.contains_key(t) {
         return Err(invalid_name(t, "already exists as alias"));
+    }
+    if is_stream(cat, t) {
+        return Err(restore_err(format!(
+            "{at} cannot restore index [{t}] because a data stream with the same name exists"
+        )));
     }
     Ok(())
 }
@@ -772,6 +786,18 @@ fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> Es
         if cat.indices.contains_key(a) || targets.contains(a) {
             return err(format!(
                 "cannot restore alias [{a}] because an index with the same name exists"
+            ));
+        }
+        if is_stream(cat, a) {
+            return err(format!(
+                "cannot restore alias [{a}] because a data stream with the same name exists"
+            ));
+        }
+    }
+    for (n, _) in &plan.streams {
+        if cat.indices.contains_key(n) || cat.aliases.contains_key(n) || targets.contains(n.as_str()) {
+            return err(format!(
+                "cannot restore data stream [{n}] because an index or alias with the same name exists"
             ));
         }
     }
@@ -1094,12 +1120,30 @@ fn remove_prefix(st: &dyn ObjectStore, prefix: &str) -> EsResult<()> {
     Ok(())
 }
 
-fn run_cluster(srv: &Server, n: &Node, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> EsResult<()> {
+/// The note of a restore in a cluster: what a dead node leaves is found by it, and no node deletes the snapshot
+/// while it is there.
+fn note(srv: &Server, plan: &Plan) -> EsResult<Option<Claim>> {
+    let Some(n) = srv.node.get() else { return Ok(None) };
     let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
     let id = util::uuid();
-    let note = json!({"state": "IN_PROGRESS", "uuid": id, "indices": uuids});
-    let claim = Claim::acquire(&n.store, &format!("{NOTES}/{id}.json"), note, &identity(srv), false)?
-        .ok_or_else(|| restore_err(format!("{} cannot write into the object store", plan.at)))?;
+    let note =
+        json!({"state": "IN_PROGRESS", "uuid": id, "indices": uuids, "repository": plan.repo, "snapshot": plan.snap});
+    Claim::acquire(&n.store, &format!("{NOTES}/{id}.json"), note, &identity(srv), false)?
+        .ok_or_else(|| restore_err(format!("{} cannot write into the object store", plan.at)))
+        .map(Some)
+}
+
+/// Gives `claim` back when the indices are there.
+fn run_cluster(
+    srv: &Server,
+    n: &Node,
+    st: &Store,
+    def: &J,
+    plan: &Plan,
+    jobs: &[Job],
+    claim: Claim,
+) -> EsResult<Claim> {
+    let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
     let mut created: Vec<&RestoreIndex> = Vec::new();
     let res = (|| {
         copy_files(srv, st, def, plan, jobs, &*n.store, &|| {
@@ -1118,6 +1162,9 @@ fn run_cluster(srv: &Server, n: &Node, st: &Store, def: &J, plan: &Plan, jobs: &
             // (a proposal whose answer is lost may have been applied: the index is looked for on failure)
             created.push(p);
             let r = n.propose_sync(json!({"op": "create_index", "name": p.target, "meta": p.meta}))?;
+            if crate::cluster::is_own(&r, &p.meta.uuid) {
+                continue;
+            }
             if let Some(why) = r["error"].as_str() {
                 created.pop();
                 return Err(restore_err(format!(
@@ -1129,38 +1176,50 @@ fn run_cluster(srv: &Server, n: &Node, st: &Store, def: &J, plan: &Plan, jobs: &
             }
         }
         if plan.indices.iter().any(|p| !p.aliases.is_empty()) {
-            let mut all = n.sm.get().aliases.clone();
+            let mut all = crate::api::Aliases::new();
             for p in &plan.indices {
                 for (a, m) in &p.aliases {
                     all.entry(a.clone()).or_default().insert(p.target.clone(), m.clone());
                 }
             }
-            n.propose_sync(json!({"op": "set_aliases", "aliases": all}))?;
+            crate::cluster::change_aliases(n, &Default::default(), &all, &[])?;
         }
         Ok(())
     })();
-    if res.is_err() {
+    if let Err(e) = res {
+        // (a proposal that failed may still be applied later. The deletion of this very index comes after it: once
+        // that one is in, the files can go. Otherwise they stay, with the note, for the sweep)
+        let mut sure = true;
         for p in created {
-            if n.sm.get().indices.get(&p.target).is_some_and(|i| i.uuid == p.meta.uuid) {
-                let _ = n.propose_sync(json!({"op": "delete_index", "name": p.target}));
-            }
+            let op = json!({"op": "delete_index", "name": p.target, "uuid": p.meta.uuid});
+            sure &= n.propose_sync(op).is_ok();
         }
-        remove_unused(n, &uuids);
+        if !sure {
+            claim.abandon();
+            return Err(e);
+        }
+        remove_unused(n, &uuids)?;
+        return Err(e);
     }
-    res
+    Ok(claim)
 }
 
-/// Removes the objects of indices that are not in the cluster state, read after everything proposed so far.
-fn remove_unused(n: &Node, uuids: &[&String]) {
-    n.catch_up();
-    let s = n.sm.get();
-    for u in uuids {
-        if !s.indices.values().any(|i| i.uuid == **u) {
-            if let Err(e) = remove_prefix(&*n.store, &format!("idx/{u}/")) {
-                warn("removing the files of a failed restore", &e);
-            }
-        }
+/// Removes the objects of those of these indices that the cluster does not have. The state machine is asked: its
+/// answer comes after every change proposed before, also one whose own answer was lost, and none comes without a
+/// majority of the masters.
+fn remove_unused(n: &Node, uuids: &[&String]) -> EsResult<()> {
+    if uuids.is_empty() {
+        return Ok(());
     }
+    let r = n.propose(json!({"op": "unknown_indices", "uuids": uuids}))?;
+    // (masters of an older version do not know the question: the files stay for a later sweep)
+    let gone = r["unknown"]
+        .as_array()
+        .ok_or_else(|| restore_err(format!("the masters do not say which indices there are: {r}")))?;
+    for u in gone.iter().filter_map(|u| u.as_str()) {
+        remove_prefix(&*n.store, &format!("idx/{u}/"))?;
+    }
+    Ok(())
 }
 
 /// Removes what nodes that died in the middle of a restore left in the object store.
@@ -1185,7 +1244,7 @@ pub(crate) fn sweep_cluster(srv: &Server) -> EsResult<()> {
             .filter(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
             .collect();
         // first the files, then the note
-        remove_unused(n, &uuids.iter().collect::<Vec<_>>());
+        remove_unused(n, &uuids.iter().collect::<Vec<_>>())?;
         repo::remove_dead(&*n.store, &key, &b)?;
     }
     for t in n.store.list("takeover-")? {
@@ -1194,35 +1253,97 @@ pub(crate) fn sweep_cluster(srv: &Server) -> EsResult<()> {
             n.store.delete(&t)?;
         }
     }
+    // keys of the kv module on their way to or from a repository. They have no heartbeat: what is there for a day
+    // has nobody any more
+    let now = Instant::now();
+    let there = n.store.list("kv-snapshots/")?;
+    let mut seen = srv.snaps.kv_seen.lock().unwrap_or_else(|p| p.into_inner());
+    seen.retain(|k, _| there.contains(k));
+    for k in there {
+        if now.duration_since(*seen.entry(k.clone()).or_insert(now)) > KV_LEFT {
+            n.store.delete(&k)?;
+        }
+    }
     Ok(())
 }
 
+const KV_LEFT: Duration = Duration::from_secs(24 * 3600);
+
 // ------------------------------------------------------------------ global state
+
+/// The objects with the kv keys of a snapshot: name, size, and CRC-32 (snapshots since 1.3 have it).
+fn kv_blobs(g: &J) -> Vec<(&str, Option<u64>, Option<u32>)> {
+    let g = &g["kv"];
+    std::iter::once(g)
+        .chain(g["shards"].as_array().into_iter().flatten())
+        .filter_map(|b| {
+            let crc = b["crc32"].as_u64().and_then(|c| u32::try_from(c).ok());
+            Some((b["blob"].as_str()?, b["size_in_bytes"].as_u64(), crc))
+        })
+        .collect()
+}
+
+/// Reads the kv keys of a snapshot once: they are whole, before anything they would replace goes.
+fn check_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
+    if srv.node.get().is_none() && srv.kv.get().is_none() {
+        return Ok(());
+    }
+    for (name, size, crc) in kv_blobs(g) {
+        let Some((len, r)) = st.open(name)? else {
+            return Err(restore_err(format!("missing blob [{name}] with the kv keys")));
+        };
+        let mut r = crate::objstore::CrcReader {
+            inner: r,
+            hasher: crc32fast::Hasher::new(),
+            len: 0,
+        };
+        let io = |e: std::io::Error| restore_err(format!("the kv keys of the snapshot cannot be read: {e}"));
+        std::io::copy(&mut r, &mut std::io::sink()).map_err(io)?;
+        if size.is_some_and(|s| s != len || s != r.len) || crc.is_some_and(|c| c != r.hasher.finalize()) {
+            return Err(restore_err(format!("blob [{name}] with the kv keys is damaged")));
+        }
+    }
+    Ok(())
+}
 
 /// The keys of the kv module replace those there are, when the snapshot has them and the module is on.
 fn restore_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
-    let (Some(blob), Some(kv)) = (g["kv"]["blob"].as_str(), srv.kv.get()) else {
+    let blobs: Vec<(&str, Option<u32>)> = kv_blobs(g).into_iter().map(|b| (b.0, b.2)).collect();
+    if blobs.is_empty() {
         return Ok(());
-    };
-    let fail = |e: std::io::Error| {
-        EsError::new(
-            500,
-            "snapshot_restore_exception",
-            format!("restoring the kv keys failed: {e}"),
-        )
-    };
-    let Some((_, mut r)) = st.open(blob)? else {
-        return Err(EsError::new(
-            500,
-            "snapshot_restore_exception",
-            format!("the kv keys of the snapshot are missing: {blob}"),
-        ));
-    };
-    let tmp = crate::snapshot::TempFile::new(kv, "kv-restore");
-    let mut f = std::fs::File::create_new(&tmp.0).map_err(fail)?;
-    std::io::copy(&mut r, &mut f).map_err(fail)?;
-    drop(f);
-    kv.restore(&tmp.0).map_err(fail)?;
+    }
+    match (srv.node.get(), srv.kv.get()) {
+        (Some(n), _) => crate::kvglue::restore_shards(n, st, &blobs),
+        (None, Some(kv)) => load_kv(st, kv, &blobs),
+        (None, None) => Ok(()),
+    }
+}
+
+/// Loads the keys of these objects into a kv module, in the place of its own.
+/// The CRC-32 of each, where it is known, is that of what was read here.
+pub(crate) fn load_kv(st: &Store, kv: &std::sync::Arc<cdb_kv::Kv>, names: &[(&str, Option<u32>)]) -> EsResult<()> {
+    let bad = |why: String| EsError::new(500, "snapshot_restore_exception", why);
+    let fail = |e: std::io::Error| bad(format!("restoring the kv keys failed: {e}"));
+    let mut files = Vec::new();
+    for (name, crc) in names {
+        let Some((_, r)) = st.open(name)? else {
+            return Err(bad(format!("the kv keys of the snapshot are missing: {name}")));
+        };
+        let mut r = crate::objstore::CrcReader {
+            inner: r,
+            hasher: crc32fast::Hasher::new(),
+            len: 0,
+        };
+        let tmp = crate::snapshot::TempFile::new(kv, "kv-restore");
+        let mut f = std::fs::File::create_new(&tmp.0).map_err(fail)?;
+        std::io::copy(&mut r, &mut f).map_err(fail)?;
+        if crc.is_some_and(|c| c != r.hasher.finalize()) {
+            return Err(bad(format!("the kv keys of the snapshot are damaged: {name}")));
+        }
+        files.push(tmp);
+    }
+    let paths: Vec<std::path::PathBuf> = files.iter().map(|t| t.0.clone()).collect();
+    kv.restore(&paths).map_err(fail)?;
     Ok(())
 }
 
@@ -1272,6 +1393,37 @@ fn restore_global(srv: &Server, g: &J) -> EsResult<()> {
 
 // ------------------------------------------------------------------ the API
 
+/// A restore that runs on this node.
+pub(crate) struct Restoring {
+    id: u64,
+    pub repo: String,
+    pub snap: String,
+    /// the indices it makes
+    targets: Vec<String>,
+}
+
+#[cfg(test)]
+impl Restoring {
+    pub fn for_test(repo: &str, snap: &str) -> Restoring {
+        Restoring {
+            id: 0,
+            repo: repo.into(),
+            snap: snap.into(),
+            targets: Vec::new(),
+        }
+    }
+}
+
+/// Whether a live node of the cluster restores the snapshot: every restore has a note in the object store.
+pub(crate) fn restored_elsewhere(n: &Node, repo: &str, snap: &str) -> bool {
+    let notes = n.store.list(&format!("{NOTES}/")).unwrap_or_default();
+    notes.iter().any(|k| {
+        let note = n.store.get(k).ok().flatten();
+        let v = note.and_then(|b| serde_json::from_slice::<J>(&b).ok());
+        v.is_some_and(|v| v["repository"] == repo && v["snapshot"] == snap && !repo::is_stale(&v))
+    })
+}
+
 /// Names being restored, so that two restores do not copy into the same name, and the repository stays.
 struct Reserved<'a> {
     srv: &'a Server,
@@ -1280,18 +1432,23 @@ struct Reserved<'a> {
 }
 
 impl<'a> Reserved<'a> {
-    fn new(srv: &'a Server, rname: &str, plan: &Plan) -> EsResult<Self> {
+    fn new(srv: &'a Server, rname: &str, snap: &str, plan: &Plan) -> EsResult<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let targets: Vec<String> = plan.indices.iter().map(|p| p.target.clone()).collect();
         let mut g = srv.snaps.restores.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(t) = targets.iter().find(|t| g.iter().any(|r| r.2.contains(t))) {
+        if let Some(t) = targets.iter().find(|t| g.iter().any(|r| r.targets.contains(t))) {
             return Err(restore_err(format!(
                 "{} cannot restore index [{t}] because it is being restored already",
                 plan.at
             )));
         }
-        g.push((id, rname.to_string(), targets));
+        g.push(Restoring {
+            id,
+            repo: rname.to_string(),
+            snap: snap.to_string(),
+            targets,
+        });
         Ok(Reserved { srv, id, moved: false })
     }
 }
@@ -1300,7 +1457,7 @@ impl Drop for Reserved<'_> {
     fn drop(&mut self) {
         if !self.moved {
             let mut g = self.srv.snaps.restores.lock().unwrap_or_else(|p| p.into_inner());
-            g.retain(|r| r.0 != self.id);
+            g.retain(|r| r.id != self.id);
         }
     }
 }
@@ -1332,10 +1489,22 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
     };
     let plan = make_plan(srv, rname, snap, &info, &b)?;
     drop(info);
+    // (from here on the snapshot cannot be deleted)
+    let mut reserved = Reserved::new(srv, rname, snap, &plan)?;
+    let note = note(srv, &plan)?;
     let jobs = jobs(&*st, &plan)?;
-    let mut reserved = Reserved::new(srv, rname, &plan)?;
+    if let Some(g) = &plan.global {
+        let missing = g["kv"]["missing"].as_array().map_or(0, Vec::len);
+        if missing > 0 && !body_bool(&b, "partial", false)? && (srv.node.get().is_some() || srv.kv.get().is_some()) {
+            return Err(restore_err(format!(
+                "the snapshot does not have the keys of {missing} kv shards: restore it with [partial] to replace the \
+                 keys there are by those it has, or without [include_global_state]"
+            )));
+        }
+        check_kv(srv, &st, g)?;
+    }
     if wait {
-        run(srv, &st, &def, &plan, &jobs)?;
+        run(srv, &st, &def, &plan, &jobs, note)?;
         wait_started(srv, &plan);
         let names: Vec<&String> = plan.indices.iter().map(|p| &p.target).collect();
         let total: usize = plan.indices.iter().map(|p| p.shards.len()).sum();
@@ -1348,7 +1517,7 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
     drop(reserved);
     let job = move |srv: &Server| {
         let _reserved = Reserved { srv, id, moved: false };
-        if let Err(e) = run(srv, &st, &def, &plan, &jobs) {
+        if let Err(e) = run(srv, &st, &def, &plan, &jobs, note) {
             warn("a restore failed", &e);
         }
     };
@@ -1359,11 +1528,14 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
     ok(json!({"accepted": true}))
 }
 
-fn run(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> EsResult<()> {
-    match srv.node.get() {
-        Some(n) => run_cluster(srv, n, st, def, plan, jobs)?,
-        None => run_local(srv, st, def, plan, jobs)?,
-    }
+fn run(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job], note: Option<Claim>) -> EsResult<()> {
+    let _note = match (srv.node.get(), note) {
+        (Some(n), Some(note)) => Some(run_cluster(srv, n, st, def, plan, jobs, note)?),
+        _ => {
+            run_local(srv, st, def, plan, jobs)?;
+            None
+        }
+    };
     if let Some(g) = &plan.global {
         restore_global(srv, g)?;
         restore_kv(srv, st, g)?;
@@ -1395,6 +1567,13 @@ fn wait_started(srv: &Server, plan: &Plan) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rename_pattern_of_brackets_is_an_error() {
+        let p: Vec<char> = "[".repeat(1_000_000).chars().collect();
+        assert!(java_mistake(&p).is_some());
+        assert!(java_mistake(&"[a[b[c]]]+".chars().collect::<Vec<_>>()).is_none());
+    }
 
     fn index_payload(shards: u64, shard_entries: usize, base: &str, ext: &str) -> J {
         let meta = IndexMeta {

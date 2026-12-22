@@ -15,6 +15,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 const MAGIC: &[u8; 8] = b"RPCK0001";
+/// Before the CRC-32 of the directory, after its last entry.
+const CRC_MARK: &[u8] = b"CRC1";
 const ALIGN: u64 = 4096;
 pub const EXT: &str = "pack";
 
@@ -48,6 +50,10 @@ fn parse_dir(path: &str, b: &[u8]) -> Result<Dir> {
         Ok(a)
     };
     let count = u32::from_le_bytes(take(4)?.try_into().unwrap_or_default()) as usize;
+    // (an entry takes 18 bytes at least)
+    if count > (b.len() - 16 - at) / 18 {
+        return Err(corrupt(path, "number of members"));
+    }
     let mut dir = Dir::with_capacity(count);
     for _ in 0..count {
         let n = u16::from_le_bytes(take(2)?.try_into().unwrap_or_default()) as usize;
@@ -61,17 +67,30 @@ fn parse_dir(path: &str, b: &[u8]) -> Result<Dir> {
         }
         dir.insert(name, (off, len));
     }
+    // (packs of versions before 1.3 end here, and those versions do not look at what follows)
+    if let Some(crc) = d.strip_prefix(CRC_MARK) {
+        let whole = &b[at..b.len() - 16 - d.len()];
+        if crc != crc32fast::hash(whole).to_le_bytes() {
+            return Err(corrupt(path, "directory checksum"));
+        }
+    } else if !d.is_empty() {
+        // (a number of members that is too small)
+        return Err(corrupt(path, "something after the last member"));
+    }
     Ok(dir)
 }
+
+/// The most bytes of a member read at once.
+const PIECE: u64 = 4 << 20;
 
 /// Writes `{base}.pack` from the files `{base}.{suffix}` of `suffixes` that exist, then deletes them; the
 /// number of files packed. Through a temporary file and a rename: a pack is whole or absent.
 pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<usize> {
-    let mut members: Vec<(&String, Vec<u8>)> = Vec::new();
+    let mut members: Vec<(&String, u64)> = Vec::new();
     for s in suffixes {
         let p = format!("{base}.{s}");
         if st.exists(&p)? {
-            members.push((s, st.read_all(&p)?));
+            members.push((s, st.size(&p)?));
         }
     }
     if members.len() < 2 {
@@ -84,17 +103,27 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
     let mut dir = Vec::new();
     dir.extend_from_slice(&(members.len() as u32).to_le_bytes());
     let zeros = vec![0u8; ALIGN as usize];
-    for (s, data) in &members {
+    for (s, len) in &members {
         let pad = (ALIGN - at % ALIGN) % ALIGN;
         w.write_all(&zeros[..pad as usize])?;
         at += pad;
-        w.write_all(data)?;
+        // (piece by piece: a member may be larger than the memory there is)
+        let p = format!("{base}.{s}");
+        let mut off = 0;
+        while off < *len {
+            let n = (len - off).min(PIECE);
+            w.write_all(&st.read_at(&p, off, n as usize)?)?;
+            off += n;
+        }
         dir.extend_from_slice(&(s.len() as u16).to_le_bytes());
         dir.extend_from_slice(s.as_bytes());
         dir.extend_from_slice(&at.to_le_bytes());
-        dir.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        at += data.len() as u64;
+        dir.extend_from_slice(&len.to_le_bytes());
+        at += len;
     }
+    let crc = crc32fast::hash(&dir);
+    dir.extend_from_slice(CRC_MARK);
+    dir.extend_from_slice(&crc.to_le_bytes());
     w.write_all(&dir)?;
     w.write_all(&at.to_le_bytes())?;
     w.write_all(MAGIC)?;
@@ -130,7 +159,7 @@ struct SliceRead {
 
 impl ReadAt for SliceRead {
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        if offset + len as u64 > self.len {
+        if offset.checked_add(len as u64).is_none_or(|end| end > self.len) {
             return Err(Error::corrupt("read past the end of a pack member"));
         }
         self.r.read_at(self.off + offset, len)
@@ -221,7 +250,7 @@ impl<S: Storage> Storage for PackFs<S> {
     fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         if !self.own(path)? {
             if let Some((m, off, l)) = self.member(path)? {
-                if offset + len as u64 > l {
+                if offset.checked_add(len as u64).is_none_or(|e| e > l) {
                     return Err(corrupt(path, "read past the end"));
                 }
                 let a = (off + offset) as usize;
@@ -332,5 +361,41 @@ mod tests {
         let st = PackFs::new(MemStorage::default());
         st.put("d/seg-2.pack", b"not a pack at all").unwrap();
         assert!(st.map("d/seg-2.vx1").is_err());
+    }
+}
+
+#[cfg(test)]
+mod dir_tests {
+    use super::*;
+
+    fn pack(crc: bool) -> Vec<u8> {
+        let mut b = vec![7u8; 10];
+        let mut dir = 1u32.to_le_bytes().to_vec();
+        dir.extend_from_slice(&3u16.to_le_bytes());
+        dir.extend_from_slice(b"seg");
+        dir.extend_from_slice(&2u64.to_le_bytes());
+        dir.extend_from_slice(&5u64.to_le_bytes());
+        let sum = crc32fast::hash(&dir).to_le_bytes();
+        b.extend_from_slice(&dir);
+        if crc {
+            b.extend_from_slice(CRC_MARK);
+            b.extend_from_slice(&sum);
+        }
+        b.extend_from_slice(&10u64.to_le_bytes());
+        b.extend_from_slice(MAGIC);
+        b
+    }
+
+    #[test]
+    fn a_damaged_directory_is_refused() {
+        for crc in [false, true] {
+            assert_eq!(parse_dir("p", &pack(crc)).unwrap()["seg"], (2, 5));
+        }
+        let mut b = pack(true);
+        b[10 + 4 + 2 + 3] = 1; // the offset, still inside the file
+        assert!(parse_dir("p", &b).is_err());
+        let mut b = pack(false);
+        b[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_dir("p", &b).is_err());
     }
 }

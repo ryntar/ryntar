@@ -7,7 +7,7 @@ by changing only the address.
 ## Quick start
 
 ```bash
-docker run -p 9200:9200 -v ryntar-data:/data ryntar/ryntar:1.3.0
+docker run -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.3.0
 curl -s localhost:9200/
 ```
 
@@ -28,9 +28,12 @@ more than 20 times faster. Slower than Elasticsearch: nested queries, p50 20.5 a
 
 ```bash
 cargo build --release -p cdb-server
-target/release/ryntar-server --http-addr 0.0.0.0:9200 --data-dir ./data --memory-limit 4GB
+target/release/ryntar-server --http-addr 127.0.0.1:9200 --data-dir ./data --memory-limit 4GB
 curl -s localhost:9200/            # {"version":{"number":"9.5.7",...},"tagline":"You Know, for Search"}
 ```
+
+Without credentials the API is open to everyone who reaches the port: set some before the server listens on another
+address than this one ([docs/security.md](docs/security.md)).
 
 Switching a Go application only requires changing the address:
 
