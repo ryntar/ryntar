@@ -799,6 +799,10 @@ impl Session {
                 return Flow::Go;
             }
             // (a message published on another node of the cluster)
+            "ryntar.publish" | "ryntar.sync" if argv.len() == 3 && !self.cluster_peer && self.kv.cfg.auth.is_some() => {
+                self.reply(out, &Reply::err("NOPERM this command is for the nodes of the cluster"));
+                return Flow::Go;
+            }
             "ryntar.publish" if argv.len() == 3 => {
                 let n = self.kv.ps.publish(&argv[1], &argv[2]);
                 self.reply(out, &Reply::Int(n));
@@ -806,10 +810,6 @@ impl Session {
             }
             // a replica takes this connection over
             "ryntar.sync" if argv.len() == 3 => {
-                if self.read_only {
-                    self.reply(out, &Reply::err("NOPERM this user cannot replicate"));
-                    return Flow::Go;
-                }
                 if !self.flush(out) {
                     return Flow::Close;
                 }
@@ -1366,6 +1366,12 @@ impl Session {
                 self.v3 = false;
                 self.conn.v3.store(false, Ordering::Relaxed);
                 self.authed = self.kv.cfg.auth.is_none();
+                self.read_only = false;
+                self.cluster_peer = false;
+                self.cluster_ro = false;
+                self.reply_off.set(false);
+                self.reply_skip.set(0);
+                self.kv.ctl.untrack(self.id);
                 self.db = 0;
                 if let Some(c) = self
                     .kv
@@ -1375,6 +1381,10 @@ impl Session {
                     .get_mut(&self.id)
                 {
                     c.db = 0;
+                    c.name.clear();
+                    c.proto = 2;
+                    c.user = "default".into();
+                    c.pubsub = false;
                 }
                 Reply::Simple("RESET".into())
             }
@@ -1453,7 +1463,11 @@ impl Session {
                 }
                 i += 3;
             } else if eq(&a[i], "setname") && i + 1 < a.len() {
-                setname = Some(String::from_utf8_lossy(&a[i + 1]).to_string());
+                let n = String::from_utf8_lossy(&a[i + 1]).to_string();
+                if n.bytes().any(|c| c <= b' ' || c > b'~') {
+                    return Reply::err("ERR Client names cannot contain spaces, newlines or special characters.");
+                }
+                setname = Some(n);
                 i += 2;
             } else {
                 return Reply::err(format!(

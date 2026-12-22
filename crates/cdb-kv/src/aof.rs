@@ -250,6 +250,7 @@ impl Aof {
         let _ = fs::remove_file(dir.join("snapshot.tmp"));
         let path = journal_path(dir, last);
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        sync_dir(dir)?;
         let size = file.metadata()?.len();
         let aof = Arc::new(Aof {
             dir: dir.to_path_buf(),
@@ -407,31 +408,30 @@ impl Aof {
         Ok(())
     }
 
-    /// Starts a new journal file: what follows goes there. Called while every shard is locked; returns its number.
-    pub fn rotate(&self) -> io::Result<u64> {
+    /// Starts a new journal file: what follows goes there. Called while every shard is locked; the old file is only
+    /// on disk after [`Rotated::settle`], and nothing is written to the new one until then.
+    pub fn rotate(&self) -> io::Result<Rotated<'_>> {
         let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
         Aof::put(&mut st.file, &mut w, &st.buf)?;
         st.buf.clear();
-        st.file.sync_data()?;
-        w.unsynced = false;
         let gen = st.gen + 1;
-        st.file = OpenOptions::new()
+        let new = OpenOptions::new()
             .create(true)
             .append(true)
             .open(journal_path(&self.dir, gen))?;
-        sync_dir(&self.dir)?;
+        let old = std::mem::replace(&mut st.file, new);
         w.len = 0;
         st.gen = gen;
         st.size = 0;
-        let seq = st.seq;
-        let mut s = self.synced.lock().unwrap_or_else(|p| p.into_inner());
-        if seq > *s {
-            *s = seq;
-        }
-        self.done.notify_all();
-        Ok(gen)
+        Ok(Rotated {
+            aof: self,
+            w,
+            old,
+            seq: st.seq,
+            gen,
+        })
     }
 
     pub fn journal_size(&self) -> u64 {
@@ -598,6 +598,34 @@ fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
     match File::open(dir).and_then(|d| d.sync_all()) {
         Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) => Ok(()),
         r => r,
+    }
+}
+
+/// A journal file that was just replaced by the next one.
+pub struct Rotated<'a> {
+    aof: &'a Aof,
+    w: std::sync::MutexGuard<'a, Written>,
+    old: File,
+    seq: u64,
+    pub gen: u64,
+}
+
+impl Rotated<'_> {
+    /// Puts the old file on disk (the keys need not be locked for this). An error leaves the journal refused: what
+    /// the old file lost of its end cannot be written again.
+    pub fn settle(mut self) -> io::Result<u64> {
+        if let Err(e) = self.old.sync_data().and_then(|()| sync_dir(&self.aof.dir)) {
+            self.aof.failed.store(true, Ordering::Relaxed);
+            self.aof.done.notify_all();
+            return Err(e);
+        }
+        self.w.unsynced = false;
+        let mut s = self.aof.synced.lock().unwrap_or_else(|p| p.into_inner());
+        if self.seq > *s {
+            *s = self.seq;
+        }
+        self.aof.done.notify_all();
+        Ok(self.gen)
     }
 }
 

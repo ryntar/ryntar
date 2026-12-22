@@ -438,16 +438,16 @@ fn run_bitfield(c: &mut Ctx, a: &[Bytes], ro: bool) -> Reply {
     let writes = ops.iter().any(|o| !o.get);
     if !writes {
         let s = match read(c, &a[1]) {
-            Ok(s) => s.cloned().unwrap_or_default(),
+            Ok(s) => s.map(|s| &s[..]).unwrap_or_default(),
             Err(e) => return e,
         };
         return Reply::Array(
             ops.iter()
                 .map(|o| {
                     Reply::Int(if o.signed {
-                        get_i(&s, o.off, o.bits)
+                        get_i(s, o.off, o.bits)
                     } else {
-                        get_u(&s, o.off, o.bits) as i64
+                        get_u(s, o.off, o.bits) as i64
                     })
                 })
                 .collect(),

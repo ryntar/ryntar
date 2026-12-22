@@ -70,7 +70,7 @@ pub fn set(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     let old = match c.peek(key).map(|e| e.val.clone()) {
         Some(v) => match &*v {
-            Value::Str(s) => Some(s.clone()),
+            Value::Str(s) if get => Some(s.clone()),
             _ if get => return crate::ctx::wrongtype(),
             _ => Some(Vec::new()),
         },
@@ -354,7 +354,7 @@ pub fn getrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let (Ok(s), Ok(e)) = (int(&a[2]), int(&a[3])) else {
         return not_int();
     };
-    let v = match get_str(c, &a[1]) {
+    let v = match c.str_of(&a[1]) {
         Ok(Some(v)) => v,
         Ok(None) => return Reply::bulk(Vec::new()),
         Err(e) => return e,

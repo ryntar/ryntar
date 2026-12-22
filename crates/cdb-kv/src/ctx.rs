@@ -276,6 +276,13 @@ impl<'a> Ctx<'a> {
         self.lk.shard(h).get(h, key)
     }
 
+    /// The version `WATCH` compares.
+    pub fn watched(&mut self, key: &[u8]) -> u64 {
+        let h = self.kv.db.hash(key);
+        let now = self.now;
+        self.lk.shard(h).watched(h, key, now)
+    }
+
     pub fn exists(&mut self, key: &[u8]) -> bool {
         self.peek(key).is_some()
     }

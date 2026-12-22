@@ -804,6 +804,7 @@ pub fn clear(c: &mut Ctx, a: &[Bytes]) -> Reply {
             J::Arr(x) if !x.is_empty() => x.clear(),
             J::Obj(m) if !m.is_empty() => m.clear(),
             J::Int(i) if *i != 0 => *i = 0,
+            J::UInt(_) => *v = J::Int(0),
             J::Float(f) if *f != 0.0 => *v = J::Int(0),
             _ => return Ok(Reply::Nil),
         }

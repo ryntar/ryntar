@@ -78,7 +78,7 @@ impl Spec {
             return v;
         }
         if self.flags & STREAMS_KEYS != 0 {
-            let Some(p) = argv.iter().position(|a| eq(a, "streams")) else {
+            let Some(p) = streams_at(argv) else {
                 return vec![];
             };
             let n = (argv.len() - p - 1) / 2;
@@ -479,6 +479,25 @@ pub fn range(start: i64, end: i64, len: usize) -> Option<(usize, usize)> {
     Some((s as usize, e as usize))
 }
 
+/// Where `STREAMS` is in an `XREAD` or `XREADGROUP`: a group or a consumer may have that name too.
+pub fn streams_at(argv: &[Bytes]) -> Option<usize> {
+    let mut i = 1;
+    while i < argv.len() {
+        let a = &argv[i];
+        if eq(a, "streams") {
+            return Some(i);
+        }
+        i += if eq(a, "group") {
+            3
+        } else if eq(a, "count") || eq(a, "block") || eq(a, "claim") {
+            2
+        } else {
+            1
+        };
+    }
+    None
+}
+
 /// Options of the `SCAN` family: MATCH, COUNT and (for SCAN) TYPE.
 pub struct ScanOpts {
     pub pattern: Option<Bytes>,
@@ -518,6 +537,21 @@ pub fn scan_opts(args: &[Bytes], allow_type: bool) -> Result<ScanOpts, Reply> {
         }
     }
     Ok(o)
+}
+
+/// The members a step of `HSCAN` or `SSCAN` looks at in a list of `len`, and the cursor after it. It goes from the end
+/// to the start: a member removed meanwhile gives its place to the last one, which has been seen by then. A `small`
+/// collection comes at once, as in Redis.
+pub fn scan_part(cursor: u64, len: usize, count: usize, small: bool) -> (std::ops::Range<usize>, u64) {
+    if small {
+        return (0..len, 0);
+    }
+    let end = match cursor {
+        0 => len,
+        n => len.min(usize::try_from(n).unwrap_or(usize::MAX)),
+    };
+    let start = end.saturating_sub(count);
+    (start..end, start as u64)
 }
 
 pub fn cursor(b: &[u8]) -> Result<u64, Reply> {

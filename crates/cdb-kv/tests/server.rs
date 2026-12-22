@@ -1361,3 +1361,109 @@ fn a_full_sync_ends_however_much_is_written_meanwhile() {
     r.stop();
     p.stop();
 }
+
+#[test]
+fn a_watched_key_that_comes_and_goes_stops_the_transaction() {
+    let s = start(None);
+    let (mut a, mut o) = (Cli::new(s.addr), Cli::new(s.addr));
+    let mut exec = |before: &[&[&str]], between: &[&[&str]]| {
+        o.cmd(&["FLUSHALL"]);
+        before.iter().for_each(|c| drop(o.cmd(c)));
+        a.cmd(&["WATCH", "k", "other"]);
+        std::thread::sleep(Duration::from_millis(15));
+        between.iter().for_each(|c| drop(o.cmd(c)));
+        a.cmd(&["MULTI"]);
+        a.cmd(&["PING"]);
+        a.cmd(&["EXEC"]) != V::Nil
+    };
+    assert!(exec(&[], &[]));
+    assert!(!exec(&[], &[&["SET", "k", "1"], &["DEL", "k"]]));
+    assert!(!exec(&[], &[&["SET", "k", "1"], &["FLUSHALL"]]));
+    assert!(!exec(&[&["SET", "k", "1"]], &[&["DEL", "k"]]));
+    assert!(!exec(&[&["SET", "k", "1"]], &[&["DEL", "k"], &["SET", "k", "1"]]));
+    assert!(exec(&[&["SET", "k", "1"]], &[&["DEL", "z"], &["FLUSHDB", "x"]]));
+    // (a key that ends by itself after the WATCH was there)
+    assert!(!exec(&[&["SET", "k", "1", "PX", "10"]], &[]));
+    s.stop();
+}
+
+#[test]
+fn large_hashes_and_sets_are_scanned_in_parts() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let mut args = vec!["HSET".to_string(), "h".into()];
+    (0..1000).for_each(|i| args.extend([format!("f{i}"), "v".into()]));
+    c.cmd(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut args = vec!["SADD".to_string(), "s".into()];
+    (0..1000).for_each(|i| args.push(format!("f{i}")));
+    c.cmd(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    for (scan, key, del, step) in [("HSCAN", "h", "HDEL", 2), ("SSCAN", "s", "SREM", 1)] {
+        let (mut seen, mut at, mut calls) = (std::collections::HashSet::new(), "0".to_string(), 0);
+        loop {
+            let V::A(r) = c.cmd(&[scan, key, &at, "COUNT", "70"]) else {
+                panic!("{scan}")
+            };
+            let (V::B(next), V::A(items)) = (&r[0], &r[1]) else {
+                panic!("{r:?}")
+            };
+            assert!(items.len() <= 70 * step);
+            seen.extend(items.iter().step_by(step).map(|x| format!("{x:?}")));
+            // (what is removed under a scan does not hide the rest)
+            c.cmd(&[del, key, &format!("f{}", calls * 3 + 1)]);
+            calls += 1;
+            at = String::from_utf8(next.clone()).unwrap();
+            if at == "0" {
+                break;
+            }
+        }
+        assert!(calls >= 14, "{calls}");
+        for i in (0..1000).filter(|i| i % 3 != 1 || *i > 60) {
+            assert!(seen.contains(&format!("{:?}", b(&format!("f{i}")))), "{scan} f{i}");
+        }
+    }
+    s.stop();
+}
+
+#[test]
+fn small_differences_from_redis() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    // a group, a consumer and a stream named like the keyword
+    c.cmd(&["XGROUP", "CREATE", "STREAMS", "streams", "$", "MKSTREAM"]);
+    c.cmd(&["XADD", "STREAMS", "1-1", "a", "b"]);
+    let r = c.cmd(&["XREADGROUP", "GROUP", "streams", "streams", "STREAMS", "STREAMS", ">"]);
+    assert!(format!("{r:?}").len() > 20 && matches!(r, V::A(_)), "{r:?}");
+    // an entry that FORCE makes pending has no idle time
+    c.cmd(&["XADD", "x", "1-1", "a", "b"]);
+    c.cmd(&["XGROUP", "CREATE", "x", "g", "0"]);
+    assert_eq!(
+        c.cmd(&["XCLAIM", "x", "g", "me", "60000", "1-1", "FORCE", "JUSTID"]),
+        arr(&["1-1"])
+    );
+    assert_eq!(
+        c.cmd(&["XCLAIM", "x", "g", "you", "60000", "1-1", "JUSTID"]),
+        V::A(vec![])
+    );
+    let V::A(r) = c.cmd(&["XAUTOCLAIM", "x", "g", "you", "0", "0", "COUNT", "1", "JUSTID"]) else {
+        panic!()
+    };
+    assert_eq!((&r[0], &r[1]), (&b("0-0"), &arr(&["1-1"])));
+    // a bad id makes no stream
+    assert!(matches!(
+        c.cmd(&["XGROUP", "CREATE", "none", "g", "bad", "MKSTREAM"]),
+        V::E(_)
+    ));
+    assert_eq!(c.cmd(&["EXISTS", "none"]), V::I(0));
+    c.cmd(&["JSON.SET", "j", "$", r#"{"a":18446744073709551615}"#]);
+    assert_eq!(c.cmd(&["JSON.CLEAR", "j", "$.a"]), V::I(1));
+    assert_eq!(c.cmd(&["JSON.GET", "j", "$.a"]), b("[0]"));
+    assert!(matches!(c.cmd(&["HELLO", "2", "SETNAME", "a b"]), V::E(_)));
+    c.cmd(&["HELLO", "3", "SETNAME", "me"]);
+    c.cmd(&["CLIENT", "TRACKING", "ON"]);
+    assert_eq!(c.cmd(&["RESET"]), V::S("RESET".into()));
+    assert_eq!(c.cmd(&["CLIENT", "GETNAME"]), V::Nil);
+    c.cmd(&["SET", "k", "0123456789"]);
+    assert_eq!(c.cmd(&["GETRANGE", "k", "-3", "-1"]), b("789"));
+    assert_eq!(c.cmd(&["SET", "k", "n", "XX", "GET"]), b("0123456789"));
+    s.stop();
+}

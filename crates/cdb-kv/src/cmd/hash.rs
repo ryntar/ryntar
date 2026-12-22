@@ -187,11 +187,12 @@ pub fn hstrlen(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
 }
 
-/// `HSCAN`: all of the hash in one reply (a cursor of 0), as Redis does it for compact hashes.
+/// `HSCAN`: a compact hash in one reply (a cursor of 0), as Redis does it, else some `COUNT` fields.
 pub fn hscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    if let Err(e) = cursor(&a[2]) {
-        return e;
-    }
+    let at = match cursor(&a[2]) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
     let o = match scan_opts(&a[3..], false) {
         Ok(o) => o,
         Err(e) => return e,
@@ -199,7 +200,11 @@ pub fn hscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
         Ok(h) => {
             let mut out = Vec::new();
-            for (k, v) in h.map(|h| h.m.iter().collect::<Vec<_>>()).unwrap_or_default() {
+            let (part, next) = h.map_or((0..0, 0), |h| super::scan_part(at, h.m.len(), o.count, h.packed));
+            for (k, v) in h
+                .into_iter()
+                .flat_map(|h| part.clone().filter_map(|i| h.m.get_index(i)))
+            {
                 if o.pattern.as_ref().map(|p| glob::matches(p, k)).unwrap_or(true) {
                     out.push(Reply::bulk(k.clone()));
                     if !o.novalues {
@@ -207,7 +212,7 @@ pub fn hscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     }
                 }
             }
-            Reply::Array(vec![Reply::str("0"), Reply::Array(out)])
+            Reply::Array(vec![Reply::str(&next.to_string()), Reply::Array(out)])
         }
         Err(e) => e,
     }

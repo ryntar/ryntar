@@ -330,23 +330,30 @@ pub fn smove(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn sscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    if let Err(e) = cursor(&a[2]) {
-        return e;
-    }
+    let at = match cursor(&a[2]) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
     let o = match scan_opts(&a[3..], false) {
         Ok(o) => o,
         Err(e) => return e,
     };
     match c.set_of(&a[1]) {
         Ok(s) => {
-            let v: Vec<Reply> = s
-                .map(|s| s.members())
-                .unwrap_or_default()
+            let (all, next) = match s {
+                Some(s) if s.ints || s.packed => (s.members(), 0),
+                Some(s) => {
+                    let (part, next) = super::scan_part(at, s.m.len(), o.count, false);
+                    (part.filter_map(|i| s.m.get_index(i).cloned()).collect(), next)
+                }
+                None => (Vec::new(), 0),
+            };
+            let v: Vec<Reply> = all
                 .into_iter()
                 .filter(|m| o.pattern.as_ref().map(|p| glob::matches(p, m)).unwrap_or(true))
                 .map(Reply::Bulk)
                 .collect();
-            Reply::Array(vec![Reply::str("0"), Reply::Array(v)])
+            Reply::Array(vec![Reply::str(&next.to_string()), Reply::Array(v)])
         }
         Err(e) => e,
     }

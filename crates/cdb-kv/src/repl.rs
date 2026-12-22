@@ -235,6 +235,8 @@ impl Repl {
 
     pub fn ack(&self, conn: u64, off: u64) {
         let mut st = lock(&self.st);
+        // (nobody has more than there is)
+        let off = off.min(st.end());
         if let Some(r) = st.replicas.get_mut(&conn) {
             r.1 = r.1.max(off);
         }

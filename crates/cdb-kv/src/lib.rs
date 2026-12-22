@@ -187,6 +187,15 @@ pub struct ClientInfo {
     pub replica: bool,
 }
 
+/// A rewrite of the journal that goes on.
+struct Rewriting(Arc<aof::Aof>);
+
+impl Drop for Rewriting {
+    fn drop(&mut self) {
+        self.0.rewriting.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The right of a primary to take writes, given by the masters for some time.
 #[derive(Clone, Copy)]
 struct Lease {
@@ -792,8 +801,7 @@ impl Kv {
             return (Some(vec![moved_since(); n]), 0);
         }
         for (k, ver) in watch {
-            let now = c.peek(k).map(|e| e.ver).unwrap_or(0);
-            if now != *ver {
+            if c.watched(k) != *ver {
                 let fx = std::mem::take(&mut c.fx);
                 let seq = self.journal(&fx.journal);
                 drop(c);
@@ -869,12 +877,12 @@ impl Kv {
         (Some(replies), seq)
     }
 
-    /// The current version of `key` (`WATCH`): 0 when it is not there.
+    /// The current version of `key` (`WATCH`), see [`db::Shard::watched`].
     pub fn version(&self, key: &[u8]) -> u64 {
         let h = self.db.hash(key);
-        let now = now_ms();
-        let sh = self.db.shard(Db::shard_of(h));
-        sh.get(h, key).filter(|e| !e.expired(now)).map(|e| e.ver).unwrap_or(0)
+        let mut sh = self.db.shard(Db::shard_of(h));
+        sh.watch();
+        sh.watched(h, key, now_ms())
     }
 
     pub(crate) fn journal(&self, recs: &[Vec<Bytes>]) -> u64 {
@@ -1229,15 +1237,12 @@ impl Kv {
         if aof.rewriting.swap(true, Ordering::SeqCst) {
             return Err("ERR Background append only file rewriting already in progress".into());
         }
-        let (gen, entries, repl_rec) = {
+        // (however this ends, a panic or a thread that cannot start included)
+        let busy = Rewriting(aof.clone());
+        let failed = |e: std::io::Error| format!("ERR journal rotation failed: {e}");
+        let (old, entries, repl_rec) = {
             let mut lk = self.db.lock_all();
-            let gen = match aof.rotate() {
-                Ok(g) => g,
-                Err(e) => {
-                    aof.rewriting.store(false, Ordering::SeqCst);
-                    return Err(format!("ERR journal rotation failed: {e}"));
-                }
-            };
+            let old = aof.rotate().map_err(failed)?;
             let mut v = Vec::new();
             for g in lk.shards() {
                 v.extend(g.snapshot());
@@ -1247,14 +1252,15 @@ impl Kv {
                 self.repl.id().into_bytes(),
                 self.repl.end().to_string().into_bytes(),
             ];
-            (gen, v, r)
+            (old, v, r)
         };
+        let gen = old.settle().map_err(failed)?;
         let mut meta = vec![repl_rec];
         meta.extend(self.meta_records());
         let me = self.clone();
         let job = move || {
-            let r = aof.write_snapshot(gen, entries, meta);
-            aof.rewriting.store(false, Ordering::SeqCst);
+            let r = busy.0.write_snapshot(gen, entries, meta);
+            drop(busy);
             match r {
                 Ok(()) => {
                     me.stats.dirty.store(0, Ordering::Relaxed);
@@ -1269,10 +1275,13 @@ impl Kv {
         if wait {
             job()
         } else {
-            let _ = std::thread::Builder::new().name("kv-snapshot".into()).spawn(move || {
-                let _ = job();
-            });
-            Ok(())
+            std::thread::Builder::new()
+                .name("kv-snapshot".into())
+                .spawn(move || {
+                    let _ = job();
+                })
+                .map(|_| ())
+                .map_err(|e| format!("ERR the snapshot thread cannot start: {e}"))
         }
     }
 

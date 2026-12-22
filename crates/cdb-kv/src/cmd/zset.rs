@@ -602,6 +602,8 @@ pub fn zpopmax(c: &mut Ctx, a: &[Bytes]) -> Reply {
     pop(c, a, true)
 }
 
+/// `ZSCAN`: all of the set in one reply (a cursor of 0), whatever `COUNT` asks for: its order is that of the scores,
+/// which change under a scan.
 pub fn zscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if let Err(e) = cursor(&a[2]) {
         return e;
