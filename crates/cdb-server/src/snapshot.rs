@@ -2047,15 +2047,32 @@ struct Taken {
 
 /// The copy and the write that makes the snapshot. On an error the marker is removed.
 fn finish(srv: &Server, st: &Store, def: &J, run: &Running, claim: Claim, taken: Taken, doc: J) -> EsResult<J> {
+    if let Some(n) = srv.node.get().filter(|_| doc["global"].is_object() && !run.partial) {
+        // (before the copy: without the keys there will be no snapshot)
+        crate::kvglue::wait_shards(n)?;
+    }
     let mut info = upload(srv, st, def, run, &claim, taken.copies, doc)?;
     if info["global"].is_object() {
         if let (Some(d), Some(kv)) = (&taken.kv, srv.kv.get()) {
-            let blob = blob_name(&format!("kv~{}", run.uuid), "resp");
+            let blob = repo::kv_name(&run.uuid, 0);
             let (keys, len, crc) = put_kv(st, kv, &blob, d)?;
             info["global"]["kv"] = json!({"blob": blob, "keys": keys, "size_in_bytes": len, "crc32": crc});
         }
         if let Some(n) = srv.node.get() {
-            info["global"]["kv"] = crate::kvglue::dump_shards(n, st, &run.uuid)?;
+            let kv = crate::kvglue::dump_shards(n, st, &run.uuid, run.partial)?;
+            let missing = kv["missing"].as_array().cloned().unwrap_or_default();
+            if !missing.is_empty() {
+                if info["state"] == "SUCCESS" {
+                    info["state"] = json!("PARTIAL");
+                }
+                if let Some(f) = info["failures"].as_array_mut() {
+                    f.extend(missing.iter().map(|m| {
+                        json!({"index": "kv", "index_uuid": "kv", "shard_id": m["shard"], "reason": m["reason"],
+                               "node_id": crate::obs::node_id(), "status": "SERVICE_UNAVAILABLE"})
+                    }));
+                }
+            }
+            info["global"]["kv"] = kv;
         }
     }
     let mut blobs = HashSet::new();

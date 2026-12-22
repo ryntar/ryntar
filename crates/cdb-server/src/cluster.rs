@@ -726,6 +726,8 @@ pub struct Node {
     pub store: Arc<dyn ObjectStore>,
     agent: ureq::Agent,
     copies: Mutex<HashMap<(String, u32), Copy>>,
+    /// See [`Node::masters_know`]: once they all do, they are not asked again.
+    all_know: AtomicBool,
     /// segments known to be in the object store: base → (ext, size, crc32) of its files (no re-reading to publish)
     uploaded: Mutex<HashMap<String, Vec<(String, u64, u32)>>>,
     shard_locks: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
@@ -861,6 +863,7 @@ impl Node {
             store,
             agent,
             copies: Mutex::new(HashMap::new()),
+            all_know: AtomicBool::new(false),
             uploaded: Mutex::new(HashMap::new()),
             shard_locks: Mutex::new(HashMap::new()),
             install_locks: Mutex::default(),
@@ -1072,6 +1075,25 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// Whether every master runs a version that knows the changes of aliases and streams made together with an index
+    /// (1.3): a master that does not would leave them out, and its state would differ from that of the others.
+    pub(crate) fn masters_know(&self) -> bool {
+        if self.all_know.load(Ordering::Relaxed) {
+            return true;
+        }
+        let all = self.conf.masters.iter().all(|(_, addr)| {
+            self.internal_get(&crate::tls::peer_url(addr, "/_internal/state/form"))
+                .timeout(Duration::from_secs(2))
+                .call()
+                .ok()
+                .and_then(|r| r.into_string().ok())
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .is_some_and(|f| f >= STATE_FORM)
+        });
+        self.all_know.store(all, Ordering::Relaxed);
+        all
     }
 
     /// Highest state version among masters (the leader knows the last committed one).
@@ -1636,13 +1658,21 @@ impl Node {
         if base.as_deref().zip(name).is_some_and(|(b, n)| b >= n) {
             return Ok(());
         }
-        self.install_manifest(index, shard, m)?;
+        // (the state of the cluster waits for this lock when the copy goes: the download must not go on then)
+        let of = |c: &HashMap<(String, u32), Copy>| c.get(&(index.uuid.clone(), shard)).map(|c| c.alloc);
+        let alloc = alloc.or_else(|| self.copies.lock().ok().and_then(|c| of(&c)));
+        let there = || match alloc {
+            Some(a) if !self.allocated(&index.uuid, shard, a) => Err(moved_away(&index.name, shard)),
+            _ => Ok(()),
+        };
+        self.install_manifest(index, shard, m, &there)?;
         self.set_base(&index.uuid, shard, name.map(String::from));
         Ok(())
     }
 
-    /// Download missing files (with a crc32 check), open segments and swap in the shard snapshot.
-    fn install_manifest(&self, index: &Index, shard: u32, m: &J) -> EsResult<()> {
+    /// Download missing files (with a crc32 check), open segments and swap in the shard snapshot; `there`: an error
+    /// once the copy is not this node's any more.
+    fn install_manifest(&self, index: &Index, shard: u32, m: &J, there: &dyn Fn() -> EsResult<()>) -> EsResult<()> {
         let segs: Vec<SegFile> = serde_json::from_value(m["segs"].clone()).map_err(err500)?;
         // segment names become object-store and local file paths: a manifest (from a peer or read back from
         // the store) is validated before the first byte is fetched
@@ -1679,6 +1709,11 @@ impl Node {
                 let mut w = st.create(&tmp).map_err(EsError::from)?;
                 let mut buf = vec![0u8; 1 << 20];
                 loop {
+                    if let Err(e) = there() {
+                        drop(w);
+                        let _ = st.delete(&tmp);
+                        return Err(e);
+                    }
                     let k = std::io::Read::read(&mut cr, &mut buf)
                         .map_err(|e| EsError::new(503, "storage_exception", format!("download idx/{path}: {e}")))?;
                     if k == 0 {
@@ -1708,6 +1743,7 @@ impl Node {
             };
             out.push((seg, del));
         }
+        there()?;
         index.install_shared_segments(shard, out, upto)?;
         let mut up = self.uploaded.lock().map_err(err500)?;
         if let Ok(segs) = serde_json::from_value::<Vec<SegFile>>(m["segs"].clone()) {
@@ -2084,13 +2120,14 @@ impl Node {
 }
 
 pub(crate) fn settings_for(im: &IndexMeta) -> EsResult<Settings> {
-    let mut s = Settings::parse(
-        im.body.get("settings").unwrap_or(&J::Null),
-        im.uuid.clone(),
-        im.created as u128,
-    )?;
+    // (stored by an older version, perhaps, which refused less)
+    let old = crate::mapping::as_read_before;
+    let body = im.body.get("settings").unwrap_or(&J::Null);
+    let parse = |v: &J| Settings::parse(v, im.uuid.clone(), im.created as u128);
+    let mut s = parse(body).or_else(|_| parse(&old(body)))?;
     for u in &im.settings_updates {
-        s.update(u.get("settings").unwrap_or(u))?;
+        let u = u.get("settings").unwrap_or(u);
+        s.update(u).or_else(|_| s.update(&old(u)))?;
     }
     s.replicas = im.replicas;
     s.routed = im.routed;
@@ -2112,6 +2149,9 @@ fn moved_away(name: &str, shard: u32) -> EsError {
 /// The form of the shard results on the wire, which has no names of its own (bincode): nodes of versions that differ
 /// in it do not take each other's results for something else. Goes up with every change of `ShardResult` or what is in it.
 const WIRE: u64 = 2;
+
+/// Which commands of the cluster state this version knows; see [`Node::masters_know`].
+const STATE_FORM: u64 = 1;
 
 fn other_wire(node: &str) -> EsError {
     EsError::new(
@@ -2950,6 +2990,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         }
         ("GET", ["_internal", "raft", "status"]) => ok(n.raft.as_ref().map(|r| r.status()).unwrap_or(J::Null)),
         ("GET", ["_internal", "state", "version"]) => Ok(Response::text(200, n.sm.version().to_string())),
+        ("GET", ["_internal", "state", "form"]) => Ok(Response::text(200, STATE_FORM.to_string())),
         ("GET", ["_internal", "state", "applied"]) => {
             Ok(Response::text(200, n.applied.load(Ordering::SeqCst).to_string()))
         }
@@ -3466,6 +3507,18 @@ fn reload_analyzers(n: &Node, expr: &str) -> EsResult<Response> {
     ok(crate::api::reload_response(details))
 }
 
+/// A change of the state that the leader did not make is an error.
+fn applied(r: &J) -> EsResult<()> {
+    match r["error"].as_str() {
+        Some(e) => Err(EsError::new(
+            503,
+            "process_cluster_event_exception",
+            format!("the cluster state was not changed: {e}"),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Puts the differences of the aliases, and the removal of the indices `gone`, into the cluster state in one step.
 pub(crate) fn change_aliases(
     n: &Node,
@@ -3493,7 +3546,15 @@ pub(crate) fn change_aliases(
     if set.is_empty() && remove.is_empty() && delete.is_empty() {
         return Ok(());
     }
-    n.propose_sync(json!({"op": "alias_changes", "set": set, "remove": remove, "delete": delete}))?;
+    if !n.masters_know() {
+        // (as the version before did it: in steps)
+        applied(&n.propose_sync(json!({"op": "set_aliases", "aliases": after}))?)?;
+        for i in gone {
+            delete_one(n, i)?;
+        }
+        return Ok(());
+    }
+    applied(&n.propose_sync(json!({"op": "alias_changes", "set": set, "remove": remove, "delete": delete}))?)?;
     for i in gone {
         drop_objects(n, &i.uuid);
     }
@@ -5222,6 +5283,13 @@ fn clear_scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Resp
 /// Changes the aliases of the state: `remove` holds `[alias, index]`, `set` `[alias, index, definition]`.
 fn change_aliases_in(s: &mut CState, c: &J) {
     let list = |k: &str| c[k].as_array().cloned().unwrap_or_default();
+    // (the document of the data stream that the index belongs to)
+    for x in list("meta") {
+        if let (Some(section), Some(name)) = (x[0].as_str(), x[1].as_str()) {
+            let of = s.meta.entry(section.to_string()).or_default();
+            of.insert(name.to_string(), x[2].clone());
+        }
+    }
     for x in list("rolled") {
         if let (Some(i), Some(target), Some(at)) = (x[0].as_str(), x[1].as_str(), x[2].as_u64()) {
             if s.indices.contains_key(i) {

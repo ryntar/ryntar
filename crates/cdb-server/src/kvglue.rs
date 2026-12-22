@@ -14,7 +14,7 @@ use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Gives the kv module its memory. With `maxmemory` set, it comes off the server's limit and, in proportion, off
 /// the parts of it that were set. Without, the module and the search share the limit: see [`balance`].
@@ -1024,12 +1024,13 @@ fn kv_call(
     Some(line()?.trim_end().to_string())
 }
 
-/// The nodes that have the kv shards now, in the order of the shards; none when no node runs the module.
-fn shard_nodes(node: &crate::cluster::Node) -> EsResult<Vec<String>> {
+/// The nodes that have the kv shards now, in the order of the shards (`None`: the shard has no primary); none when no
+/// node runs the module.
+fn shard_nodes_now(node: &crate::cluster::Node) -> Vec<Option<String>> {
     let s = node.sm.get();
     let (count, _) = layout(&s);
     if !s.nodes.values().any(|n| n.data && !n.kv.is_empty()) {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     (0..count)
         .map(|i| {
@@ -1038,17 +1039,37 @@ fn shard_nodes(node: &crate::cluster::Node) -> EsResult<Vec<String>> {
             } else {
                 primary_key(count, i)
             };
-            primary_of(&s, &key)
-                .and_then(|p| s.nodes.get(&p).filter(|n| n.alive).map(|n| n.addr.clone()))
-                .ok_or_else(|| {
-                    EsError::new(
-                        503,
-                        "no_shard_available_action_exception",
-                        format!("kv shard [{i}] has no primary now"),
-                    )
-                })
+            primary_of(&s, &key).and_then(|p| s.nodes.get(&p).filter(|n| n.alive).map(|n| n.addr.clone()))
         })
         .collect()
+}
+
+fn no_primary(shard: usize) -> EsError {
+    EsError::new(
+        503,
+        "no_shard_available_action_exception",
+        format!("kv shard [{shard}] has no primary now"),
+    )
+}
+
+/// [`shard_nodes_now`], every one of them.
+fn shard_nodes(node: &crate::cluster::Node) -> EsResult<Vec<String>> {
+    let nodes = shard_nodes_now(node).into_iter().enumerate();
+    nodes.map(|(i, n)| n.ok_or_else(|| no_primary(i))).collect()
+}
+
+/// How long a snapshot waits for the kv shards: a failover takes less.
+const SHARDS_WAIT: Duration = Duration::from_secs(30);
+
+/// Waits until every kv shard has a primary.
+pub(crate) fn wait_shards(node: &crate::cluster::Node) -> EsResult<()> {
+    let end = Instant::now() + SHARDS_WAIT;
+    loop {
+        match shard_nodes(node) {
+            Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(500)),
+            r => return r.map(|_| ()),
+        }
+    }
 }
 
 /// Objects in the store of the cluster on their way between a node and a repository, which only the node that makes
@@ -1063,61 +1084,88 @@ impl Drop for OnTheWay<'_> {
     }
 }
 
-/// The keys of every kv shard as blobs of a repository: what the snapshot keeps of them.
-pub(crate) fn dump_shards(node: &crate::cluster::Node, st: &Store, uuid: &str) -> EsResult<J> {
+/// The keys of every kv shard as objects of a repository: what the snapshot keeps of them. `partial`: a shard that
+/// cannot be read is named in `missing` instead of failing the snapshot.
+pub(crate) fn dump_shards(node: &crate::cluster::Node, st: &Store, uuid: &str, partial: bool) -> EsResult<J> {
     // (shards are read one after another: keys that moved between them meanwhile would be missing, or there twice)
     let layout_now = || {
         let s = node.sm.get();
         let (count, _) = layout(&s);
-        shard_nodes(node).map(|n| (count, slot_table(&s, count), n))
+        (count, slot_table(&s, count), shard_nodes_now(node))
     };
-    for _ in 0..5 {
-        let before = layout_now()?;
+    let end = Instant::now() + SHARDS_WAIT;
+    loop {
+        let before = layout_now();
         if before.2.is_empty() {
             return Ok(J::Null);
         }
-        let r = dump_nodes(node, st, uuid, &before.2);
-        if layout_now().is_ok_and(|now| now == before) {
-            return r;
+        let last = Instant::now() >= end;
+        let gone = before.2.iter().position(Option::is_none);
+        let r = match gone {
+            Some(i) if !(partial && last) => Err(no_primary(i)),
+            _ => dump_nodes(node, st, uuid, &before.2, partial && last),
+        };
+        let rest = layout_now() == before;
+        match r {
+            Ok(v) if rest => return Ok(v),
+            Err(e) if last && rest => return Err(e),
+            _ if last => break,
+            _ => {}
         }
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(1));
     }
-    Err(EsError::new(
-        503,
-        "snapshot_exception",
-        "the slots of the kv shards are moving: take the snapshot once they are at rest",
-    ))
+    let why = "the slots of the kv shards are moving: take the snapshot once they are at rest";
+    if partial {
+        let all: Vec<J> = (0..shard_nodes_now(node).len())
+            .map(|i| json!({"shard": i, "reason": why}))
+            .collect();
+        return Ok(json!({"shards": [], "missing": all, "keys": 0, "size_in_bytes": 0}));
+    }
+    Err(EsError::new(503, "snapshot_exception", why))
 }
 
-fn dump_nodes(node: &crate::cluster::Node, st: &Store, uuid: &str, nodes: &[String]) -> EsResult<J> {
+/// `lax`: a shard that cannot be read is left out, and named in `missing`.
+fn dump_nodes(node: &crate::cluster::Node, st: &Store, uuid: &str, nodes: &[Option<String>], lax: bool) -> EsResult<J> {
     let mut way = OnTheWay(node, Vec::new());
-    let (mut shards, mut keys, mut size) = (Vec::new(), 0, 0);
+    let (mut shards, mut missing, mut keys, mut size) = (Vec::new(), Vec::new(), 0, 0);
+    let bad = |i: usize, why: &str| {
+        let why = format!("the keys of kv shard [{i}] {why}");
+        EsError::new(500, "snapshot_exception", why)
+    };
     for (i, addr) in nodes.iter().enumerate() {
         let name = format!("kv-snapshots/{uuid}/{i}");
         way.1.push(name.clone());
-        let r = node.post_long(addr, "/_internal/kv/dump", &json!({ "name": name }))?;
-        let Some((len, mut f)) = node.store.open(&name)? else {
-            return Err(EsError::new(
-                500,
-                "snapshot_exception",
-                format!("the keys of kv shard [{i}] are missing"),
-            ));
+        let one = || -> EsResult<(u64, u64, J)> {
+            let addr = addr.as_ref().ok_or_else(|| no_primary(i))?;
+            let r = node.post_long(addr, "/_internal/kv/dump", &json!({ "name": name }))?;
+            let (len, mut f) = node.store.open(&name)?.ok_or_else(|| bad(i, "are missing"))?;
+            let blob = crate::snaprepo::kv_name(uuid, i);
+            let crc = crate::snapshot::put_with_crc(st, &blob, &mut f, len)?;
+            if r["crc32"].as_u64().is_some_and(|c| c != u64::from(crc)) {
+                return Err(bad(i, "were damaged on the way"));
+            }
+            let n = r["keys"].as_u64().unwrap_or(0);
+            Ok((
+                n,
+                len,
+                json!({"blob": blob, "keys": n, "size_in_bytes": len, "crc32": crc}),
+            ))
         };
-        let blob = crate::snaprepo::blob_name(&format!("kv~{uuid}~{i}"), "resp");
-        let crc = crate::snapshot::put_with_crc(st, &blob, &mut f, len)?;
-        if r["crc32"].as_u64().is_some_and(|c| c != u64::from(crc)) {
-            return Err(EsError::new(
-                500,
-                "snapshot_exception",
-                format!("the keys of kv shard [{i}] were damaged on the way"),
-            ));
+        match one() {
+            Ok((n, len, shard)) => {
+                keys += n;
+                size += len;
+                shards.push(shard);
+            }
+            Err(e) if lax => missing.push(json!({"shard": i, "reason": e.reason})),
+            Err(e) => return Err(e),
         }
-        let n = r["keys"].as_u64().unwrap_or(0);
-        keys += n;
-        size += len;
-        shards.push(json!({"blob": blob, "keys": n, "size_in_bytes": len, "crc32": crc}));
     }
-    Ok(json!({"shards": shards, "keys": keys, "size_in_bytes": size}))
+    let mut out = json!({"shards": shards, "keys": keys, "size_in_bytes": size});
+    if !missing.is_empty() {
+        out["missing"] = J::Array(missing);
+    }
+    Ok(out)
 }
 
 /// Loads the kv keys of a snapshot into the shards there are now, however many there were.

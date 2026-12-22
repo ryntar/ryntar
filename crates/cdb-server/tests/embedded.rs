@@ -665,11 +665,8 @@ fn snapshots_with_the_global_state_keep_the_kv_keys() {
     assert_eq!(resp(&mut c, &["XLEN", "s"]), ":1\r\n");
     // the blob is kept while the snapshot is, and goes with it
     let blobs = || {
-        std::fs::read_dir(repo.0.join("r").join("blobs"))
-            .map(|d| {
-                d.filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("kv~"))
-                    .count()
-            })
+        std::fs::read_dir(repo.0.join("r").join("kv"))
+            .map(|d| d.count())
             .unwrap_or(0)
     };
     assert_eq!(blobs(), 1);

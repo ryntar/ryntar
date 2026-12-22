@@ -2962,6 +2962,9 @@ struct Exec<'a> {
     refused: Option<EsError>,
 }
 
+/// The rows of a query, the warnings, and how many rows its steps gave.
+type Finished = (Vec<Vec<V>>, Warnings, u64);
+
 impl<'a> Exec<'a> {
     fn new(steps: &'a [Step]) -> Self {
         Exec {
@@ -3070,10 +3073,14 @@ impl<'a> Exec<'a> {
     }
 
     /// Ends the input: runs the blocking step and everything after it on the collected rows.
-    fn finish(mut self) -> (Vec<Vec<V>>, Warnings, u64) {
+    fn finish(mut self) -> EsResult<Finished> {
+        // (rows were left out: what there is would pass for the whole answer)
+        if let Some(e) = self.refused {
+            return Err(e);
+        }
         let stop = self.blocking();
         if stop == self.steps.len() {
-            return (self.out, self.w, self.emitted);
+            return Ok((self.out, self.w, self.emitted));
         }
         let rows = match &self.steps[stop] {
             Step::Stats(aggs, groups) => {
@@ -3105,18 +3112,21 @@ impl<'a> Exec<'a> {
 
     /// Ends the input with the rows the first blocking step gives, computed elsewhere (the native executor's
     /// `STATS`): runs everything after that step on them.
-    fn finish_with(mut self, rows: Vec<Vec<V>>) -> (Vec<Vec<V>>, Warnings, u64) {
+    fn finish_with(mut self, rows: Vec<Vec<V>>) -> EsResult<Finished> {
         let stop = self.blocking();
         self.emitted += rows.len() as u64;
         self.rest(stop, rows)
     }
 
     /// The steps after the blocking step `stop`, on the whole set of its rows.
-    fn rest(mut self, stop: usize, mut rows: Vec<Vec<V>>) -> (Vec<Vec<V>>, Warnings, u64) {
+    fn rest(mut self, stop: usize, mut rows: Vec<Vec<V>>) -> EsResult<Finished> {
         for step in &self.steps[stop + 1..] {
             match step {
                 Step::Eval(es) => {
-                    for r in rows.iter_mut() {
+                    for (n, r) in rows.iter_mut().enumerate() {
+                        if n % 1024 == 1023 {
+                            crate::memgov::check_search("esql")?;
+                        }
                         for e in es {
                             let v = eval(e, r, &mut self.w);
                             r.push(v);
@@ -3141,7 +3151,7 @@ impl<'a> Exec<'a> {
                     for r in rows {
                         ex.push(r);
                     }
-                    let (r, w, _) = ex.finish();
+                    let (r, w, _) = ex.finish()?;
                     self.w.0.extend(w.0);
                     let _ = (aggs, groups);
                     rows = r;
@@ -3149,7 +3159,7 @@ impl<'a> Exec<'a> {
             }
             self.emitted += rows.len() as u64;
         }
-        (rows, self.w, self.emitted)
+        Ok((rows, self.w, self.emitted))
     }
 }
 
@@ -3461,8 +3471,8 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
         return Err(e);
     }
     let (rows, warnings, emitted) = match blocked {
-        Some(rows) => ex.finish_with(rows),
-        None => ex.finish(),
+        Some(rows) => ex.finish_with(rows)?,
+        None => ex.finish()?,
     };
     let took = t0.elapsed();
     let columns: Vec<J> = p

@@ -5872,8 +5872,10 @@ mod server_tests {
         let (s, dir) = server();
         call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rc", 30));
         let q = r#"{"size":0,"aggs":{"g":{"terms":{"field":"k.keyword"}},"s":{"sum":{"field":"v"}}}}"#;
-        let a = call(&s, "POST", "/rc/_search", q).1;
-        assert_eq!(a, call(&s, "POST", "/rc/_search", q).1, "repeat from cache matches");
+        let mut a = call(&s, "POST", "/rc/_search", q).1;
+        let mut again = call(&s, "POST", "/rc/_search", q).1;
+        (a["took"], again["took"]) = (J::Null, J::Null);
+        assert_eq!(a, again, "repeat from cache matches");
         // new data → publication → new result
         call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rc", 60));
         let b = call(&s, "POST", "/rc/_search", q).1;

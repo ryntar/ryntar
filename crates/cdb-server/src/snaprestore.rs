@@ -1431,6 +1431,13 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
     let mut reserved = Reserved::new(srv, rname, snap, &plan)?;
     let jobs = jobs(&*st, &plan)?;
     if let Some(g) = &plan.global {
+        let missing = g["kv"]["missing"].as_array().map_or(0, Vec::len);
+        if missing > 0 && !body_bool(&b, "partial", false)? && (srv.node.get().is_some() || srv.kv.get().is_some()) {
+            return Err(restore_err(format!(
+                "the snapshot does not have the keys of {missing} kv shards: restore it with [partial] to replace the \
+                 keys there are by those it has, or without [include_global_state]"
+            )));
+        }
         check_kv(srv, &st, g)?;
     }
     if wait {

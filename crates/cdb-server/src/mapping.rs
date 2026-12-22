@@ -1686,6 +1686,11 @@ fn unchanged(path: &str, old: &FieldDef, declared: &str, ty: &FType) -> EsResult
 
 /// A number of the settings that must fit an `int`, as Elasticsearch reads it; absent or null: `None`.
 fn int_setting(flat: &BTreeMap<String, J>, key: &str) -> EsResult<Option<u32>> {
+    Ok(whole_setting(flat, key, i32::MAX as i64)?.map(|n| n as u32))
+}
+
+/// A whole number from 0 to `max`.
+fn whole_setting(flat: &BTreeMap<String, J>, key: &str, max: i64) -> EsResult<Option<u64>> {
     let Some(v) = flat.get(key).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -1697,7 +1702,7 @@ fn int_setting(flat: &BTreeMap<String, J>, key: &str) -> EsResult<Option<u32>> {
     };
     match text.parse::<i64>() {
         Ok(n) if n < 0 => bad(" must be >= 0"),
-        Ok(n) if n <= i32::MAX as i64 => Ok(Some(n as u32)),
+        Ok(n) if n <= max => Ok(Some(n as u64)),
         _ => bad(""),
     }
 }
@@ -1708,6 +1713,27 @@ pub(crate) fn num(v: Option<&J>) -> Option<u64> {
         Some(J::String(s)) => s.parse().ok(),
         _ => None,
     }
+}
+
+/// Settings that a version before 1.3 took and this one refuses, as that version read them: a number that is none is
+/// left out (the default), one that is too large is the largest. For what is stored: an index must open.
+pub(crate) fn as_read_before(v: &J) -> J {
+    let mut flat = BTreeMap::new();
+    flatten_settings("", v, &mut flat);
+    for key in [
+        "index.number_of_shards",
+        "index.number_of_replicas",
+        "index.max_result_window",
+        "index.mapping.total_fields.limit",
+    ] {
+        if int_setting(&flat, key).is_err() {
+            match num(flat.get(key)) {
+                Some(n) => flat.insert(key.into(), J::from(n.min(i32::MAX as u64))),
+                None => flat.remove(key),
+            };
+        }
+    }
+    J::Object(flat.into_iter().collect())
 }
 
 impl Settings {
@@ -1736,7 +1762,8 @@ impl Settings {
                 .and_then(|x| x.as_str())
                 .map(String::from),
             max_result_window: int_setting(&flat, "index.max_result_window")?.unwrap_or(10_000) as usize,
-            total_fields_limit: int_setting(&flat, "index.mapping.total_fields.limit")?.unwrap_or(1000) as usize,
+            total_fields_limit: whole_setting(&flat, "index.mapping.total_fields.limit", i64::MAX)?.unwrap_or(1000)
+                as usize,
             sort,
             analysis: flat.get("index.analysis").cloned().unwrap_or(J::Null),
             creation: now_ms.to_string(),
@@ -1758,7 +1785,7 @@ impl Settings {
         // (all of them before the first change)
         let replicas = int_setting(&flat, "index.number_of_replicas")?;
         let window = int_setting(&flat, "index.max_result_window")?;
-        let fields = int_setting(&flat, "index.mapping.total_fields.limit")?;
+        let fields = whole_setting(&flat, "index.mapping.total_fields.limit", i64::MAX)?;
         for (k, x) in &flat {
             match k.as_str() {
                 "index.number_of_shards" => {

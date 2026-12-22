@@ -236,15 +236,14 @@ fn no_garbage(st: &dyn ObjectStore) {
         let v: J = serde_json::from_slice(&st.get(&n).unwrap().unwrap()).unwrap();
         snaprepo::referenced(&v, &mut used).expect("a finished snapshot");
     }
-    let have: HashSet<String> = st.list("blobs/").unwrap().into_iter().collect();
+    let mut have: HashSet<String> = st.list("blobs/").unwrap().into_iter().collect();
+    have.extend(st.list("kv/").unwrap());
     assert_eq!(have, used);
     let rest: Vec<String> = st
         .list("")
         .unwrap()
         .into_iter()
-        .filter(|n| {
-            !n.starts_with("snap-") && !n.starts_with("blobs/") && n != "repository.json" && !n.starts_with("takeover-")
-        })
+        .filter(|n| !["snap-", "blobs/", "kv/", "takeover-"].iter().any(|p| n.starts_with(p)) && n != "repository.json")
         .collect();
     assert!(rest.is_empty(), "{rest:?}");
 }

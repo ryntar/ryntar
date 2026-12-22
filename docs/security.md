@@ -154,6 +154,19 @@ the requests of Elasticsearch: `_security/role/{name}` and `_security/user/{name
 
 `GET /_health/live` and `GET /_health/ready` are always open — they carry no data and are what the Kubernetes
 probes use. `/_prometheus/metrics` requires the `monitor` role when credentials are configured (it names all indices).
+A Prometheus that finds the pods by their annotations sends no credentials: give it a scrape job of its own,
+
+```yaml
+- job_name: ryntar
+  metrics_path: /_prometheus/metrics
+  basic_auth: {username: prometheus, password_file: /etc/prometheus/ryntar-password}  # prometheus:monitor:<secret>
+  kubernetes_sd_configs: [{role: pod}]
+  relabel_configs:
+    - {source_labels: [__meta_kubernetes_pod_label_app], regex: ryntar, action: keep}
+    - {source_labels: [__meta_kubernetes_pod_container_port_name], regex: http, action: keep}
+```
+
+or, with the Prometheus Operator, `metrics.serviceMonitor=true` and `metrics.existingSecret` of the Helm chart.
 
 ### Calls from web pages
 

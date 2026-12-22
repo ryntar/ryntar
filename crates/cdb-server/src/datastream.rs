@@ -60,7 +60,7 @@ pub(crate) fn indices_of(ds: &J) -> Vec<String> {
 }
 
 /// Creates a backing index of a stream from the stream's template, with `@timestamp` mapped as a date.
-fn create_backing(srv: &Server, name: &str, index: &str) -> EsResult<Arc<Index>> {
+fn create_backing(srv: &Server, name: &str, index: &str, with: Option<J>) -> EsResult<Arc<Index>> {
     let mut body = srv.templates().apply(name, &J::Null);
     if !body.is_object() {
         body = json!({});
@@ -73,7 +73,47 @@ fn create_backing(srv: &Server, name: &str, index: &str) -> EsResult<Arc<Index>>
     if let Some(J::Object(p)) = props {
         p.entry("@timestamp").or_insert_with(|| json!({"type": "date"}));
     }
-    srv.create_index_shared(index, &body)
+    match (srv.node.get(), with) {
+        (Some(n), Some(w)) => crate::cluster::create_index_with(n, index, &body, Some(w)),
+        _ => srv.create_index_shared(index, &body),
+    }
+}
+
+/// Creates the backing index `index` of the stream `name`, whose document is `doc` from then on; `old`: the write
+/// index until now, which rolled over. Both or neither where the masters can do that. Where the index was made and the
+/// stream was not told of it (the node stopped between the two), the empty index is taken.
+fn add_backing(srv: &Server, name: &str, index: &str, doc: J, old: Option<&str>) -> EsResult<Arc<Index>> {
+    let at = crate::util::now_ms() as u64;
+    let told = || get(srv, name).is_some_and(|d| indices_of(&d).iter().any(|i| i == index));
+    let with = srv.node.get().filter(|n| n.masters_know()).map(|_| {
+        let rolled: Vec<J> = old.iter().map(|o| json!([o, name, at])).collect();
+        json!({"meta": [[SECTION, name, doc]], "rolled": rolled})
+    });
+    let made = match create_backing(srv, name, index, with) {
+        Err(e) if e.typ == "resource_already_exists_exception" => {
+            // (another request made it and is about to tell the stream)
+            let wait = std::time::Duration::from_secs(if srv.node.get().is_some() { 30 } else { 1 });
+            let end = std::time::Instant::now() + wait;
+            while !told() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let left = srv.cat().indices.get(index).cloned();
+            match left {
+                Some(i) if !told() && srv.rollover_measure(&i)?.0 == 0 => i,
+                _ => return Err(e),
+            }
+        }
+        r => r?,
+    };
+    if told() {
+        return Ok(made);
+    }
+    // (before the stream moves on: without the date the old index would be as old as its creation)
+    if let Some(old) = old {
+        note_rollover(srv, old, name, at)?;
+    }
+    srv.meta_put(SECTION, name, doc)?;
+    Ok(made)
 }
 
 /// Creates the stream `name`; its template must exist and declare `data_stream`.
@@ -91,13 +131,8 @@ pub fn create(srv: &Server, name: &str) -> EsResult<Arc<Index>> {
         )));
     };
     let backing = backing_name(name, 1);
-    let index = create_backing(srv, name, &backing)?;
-    srv.meta_put(
-        SECTION,
-        name,
-        json!({"template": template, "generation": 1, "indices": [backing]}),
-    )?;
-    Ok(index)
+    let doc = json!({"template": template, "generation": 1, "indices": [backing]});
+    add_backing(srv, name, &backing, doc, None)
 }
 
 /// The index a write to `name` goes to when `name` is a data stream (or would become one): `None` when it is
@@ -386,6 +421,7 @@ pub fn write_of(srv: &Server, alias: &str) -> EsResult<(String, bool)> {
 pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool, body: &J) -> EsResult<()> {
     let at = crate::util::now_ms() as u64;
     let i = match srv.node.get() {
+        Some(n) if !n.masters_know() => crate::cluster::create_index_with(n, new, body, None)?,
         Some(n) => {
             let moves = {
                 let cat = srv.cat();
@@ -411,7 +447,7 @@ pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_w
             if srv.cat().aliases.get(alias).is_some_and(|m| m.contains_key(new)) {
                 return Ok(());
             }
-            // (the masters are of a version that does not know of the alias in the creation, or this node is behind)
+            // (this node is behind)
             i
         }
         None => srv.create_index_shared(new, body)?,
@@ -611,16 +647,11 @@ pub fn rollover_with(
     };
     let (go, results) = conditions_met_with(numbers, conditions);
     if !dry_run && go {
-        create_backing(srv, name, &new)?;
         indices.push(new.clone());
-        // (before the stream moves on: without the date the old index would be as old as its creation)
-        if write.is_some() {
-            note_rollover(srv, &old, name, crate::util::now_ms() as u64)?;
-        }
         let mut next = ds;
         next["generation"] = json!(generation);
         next["indices"] = json!(indices);
-        srv.meta_put(SECTION, name, next)?;
+        add_backing(srv, name, &new, next, write.is_some().then_some(old.as_str()))?;
     }
     let done = !dry_run && go;
     Ok(json!({

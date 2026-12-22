@@ -1310,3 +1310,56 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
     assert_eq!(slots, vec![8192, 8192], "{s}");
     assert_eq!(c.try_call(0, "PUT", "/_kv/_shards", r#"{"count":1}"#).unwrap().0, 400);
 }
+
+/// The state of a `scripted_metric` goes from node to node, also from shards with few rows.
+#[test]
+fn a_scripted_metric_adds_up_the_shards_of_all_nodes() {
+    let c = Cluster::start("scripted");
+    c.call(
+        0,
+        "PUT",
+        "/sm",
+        r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+    );
+    let docs: String = (1..=200)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    c.call(1, "POST", "/sm/_bulk?refresh=true", &docs);
+    let q = r#"{"size":0,"aggs":{"s":{"scripted_metric":{"init_script":"state.t = []",
+        "map_script":"state.t.add(doc['n'].value)",
+        "combine_script":"long s = 0; for (t in state.t) { s += t } return s",
+        "reduce_script":"long s = 0; for (a in states) { s += a } return s"}}}}"#;
+    for n in 0..3 {
+        let r = c.call(n, "POST", "/sm/_search", &q.replace('\n', " "));
+        assert_eq!(r["aggregations"]["s"]["value"], json!(20100), "{r}");
+        assert_eq!(r["_shards"]["failed"], json!(0), "{r}");
+    }
+}
+
+/// The first writes to a stream, from every node at once, all go to it.
+#[test]
+fn first_writes_to_a_stream_at_once_all_arrive() {
+    let c = Cluster::start("streams-at-once");
+    c.call(
+        0,
+        "PUT",
+        "/_index_template/t",
+        r#"{"index_patterns":["once-*"],"data_stream":{},"template":{"settings":{"number_of_replicas":0}}}"#,
+    );
+    std::thread::scope(|s| {
+        for i in 0..9 {
+            let c = &c;
+            s.spawn(move || {
+                let r = c.call(
+                    i % 3,
+                    "POST",
+                    "/once-a/_bulk",
+                    "{\"create\":{}}\n{\"@timestamp\":\"2026-01-01\"}\n",
+                );
+                assert_eq!(r["errors"], json!(false), "{r}");
+            });
+        }
+    });
+    c.call(0, "POST", "/once-a/_refresh", "");
+    assert_eq!(c.call(1, "POST", "/once-a/_count", "")["count"], json!(9));
+}

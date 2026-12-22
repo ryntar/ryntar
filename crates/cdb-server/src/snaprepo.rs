@@ -256,7 +256,8 @@ impl Claim {
         let t = Instant::now();
         self.i.st.put(&self.i.key, doc.to_string().as_bytes())?;
         if t.elapsed() > FENCE {
-            let have: HashSet<String> = self.i.st.list("blobs/")?.into_iter().collect();
+            let mut have: HashSet<String> = self.i.st.list("blobs/")?.into_iter().collect();
+            have.extend(self.i.st.list("kv/")?);
             if !blobs.is_subset(&have) {
                 // (dropping the claim removes the description)
                 return Err(EsError::new(
@@ -446,6 +447,12 @@ pub fn referenced(v: &J, used: &mut HashSet<String>) -> Option<()> {
     Some(())
 }
 
+/// The object with the keys of kv shard `shard` in the snapshot `uuid`. Not among `blobs/`: servers before 1.3 delete
+/// there what they do not find in the segments of a snapshot.
+pub fn kv_name(uuid: &str, shard: usize) -> String {
+    format!("kv/{uuid}-{shard}.resp")
+}
+
 /// What a collection did.
 #[derive(Debug, Default, PartialEq)]
 pub struct Collected {
@@ -460,7 +467,8 @@ pub struct Collected {
 fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
     // the blobs first, the descriptions after: a blob of this list is named by a description read below, or
     // belongs to a creator whose marker is seen below, or is garbage nobody will ever use again
-    let blobs = st.list_sized("blobs/")?;
+    let mut blobs = st.list_sized("blobs/")?;
+    blobs.extend(st.list_sized("kv/")?);
     let skipped = Collected {
         skipped: true,
         ..Default::default()

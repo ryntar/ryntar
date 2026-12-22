@@ -1992,10 +1992,15 @@ pub struct ShardWrite {
 
 impl ShardWrite {
     /// Refuses a write while the buffer is full and cannot be written out (a full disk): memory would hold ever more
-    /// of what is acknowledged. A write now and then goes through: it tries again.
+    /// of what is acknowledged. A write now and then goes through: it tries again. (What is being written out counts as
+    /// buffered: it comes back when that fails, and until then every other write would find an empty buffer.)
     fn check_writable(&self) -> EsResult<()> {
+        let full = || {
+            let taken: usize = self.inflight.iter().map(|b| b.2).sum();
+            self.pending_bytes + taken >= self.flush_bytes || over_pending_budget(self)
+        };
         match &self.failing {
-            Some((n, at, why)) if *n >= 3 && over_pending_budget(self) && at.elapsed().as_secs() < 5 => {
+            Some((n, at, why)) if *n >= 3 && full() && (at.elapsed().as_secs() < 5 || !self.inflight.is_empty()) => {
                 Err(EsError::new(
                     429,
                     "cluster_block_exception",
@@ -4233,7 +4238,10 @@ impl Index {
             None
         } else {
             let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
-            let (seg, order) = self.build_segment(shard_id, seg_id, keep.iter().map(|i| &w.pending[*i]).collect())?;
+            // (a panic would poison the lock of the shard: every request to it would fail until a restart)
+            let build = || self.build_segment(shard_id, seg_id, keep.iter().map(|i| &w.pending[*i]).collect());
+            let (seg, order) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
+                .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the build of a segment panicked")))?;
             Some((seg_id, seg, order))
         };
         let pending = std::mem::take(&mut w.pending);
@@ -7259,6 +7267,10 @@ impl Index {
         w.replaced_by.clear();
         w.ids = ids;
         w.next_seq = w.next_seq.max(upto.saturating_add(1));
+        // (a replica publishes nothing itself: the deletes that the manifest has are forgotten here)
+        w.published_seq = w.published_seq.max(upto);
+        w.tombs.retain(|(_, seq, _)| *seq > upto);
+        w.tombs.shrink_to_fit();
         for (k, e) in tomb {
             if let Some(IdEntry {
                 loc: Some(Loc::Seg(s, r)),

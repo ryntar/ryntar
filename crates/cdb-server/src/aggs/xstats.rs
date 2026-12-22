@@ -263,8 +263,7 @@ pub enum SSt {
         #[serde(with = "as_text")]
         parts: Vec<J>,
         error: Option<String>,
-        /// rows the map script has not run on yet (never sent: the shard finishes them)
-        #[serde(skip)]
+        /// rows the map script has not run on yet (the node that puts the shards together finishes them)
         waiting: Vec<MapRow>,
         /// rows collected
         #[serde(skip)]
@@ -288,7 +287,7 @@ mod as_text {
 /// The values of a row for a map script: (field, its values), and the score.
 type MapRow = (Vec<(u32, Vec<Cell>)>, f32);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Cell {
     B(bool),
     I(i64),

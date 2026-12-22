@@ -309,3 +309,165 @@ fn rules_need_ids_and_a_synonym_may_stand_in_several_lines() {
     assert_eq!(words("car"), ["auto", "car"]);
     assert_eq!(words("wagon"), ["auto", "wagon"]);
 }
+
+#[test]
+fn index_queries_know_the_names_of_an_index() {
+    let s = server();
+    good(&s, "PUT /n1", json!({"aliases": {"al": {}}}));
+    good(&s, "PUT /n2", J::Null);
+    for i in ["n1", "n2"] {
+        good(&s, &format!("PUT /{i}/_doc/{i}?refresh=true"), json!({"a": 1}));
+    }
+    let term = json!({"term": {"_index": "al"}});
+    assert_eq!(ids(&s, "n1,n2", term.clone()), ["n1"]);
+    assert_eq!(ids(&s, "n1,n2", json!({"wildcard": {"_index": "a*"}})), ["n1"]);
+    // (the answer of a moment ago is not that of the new names)
+    good(
+        &s,
+        "POST /_aliases",
+        json!({"actions": [{"remove": {"index": "n1", "alias": "al"}}, {"add": {"index": "n2", "alias": "al"}}]}),
+    );
+    assert_eq!(ids(&s, "n1,n2", term), ["n2"]);
+    let pinned = json!({"pinned": {"docs": [{"_index": "al", "_id": "n2"}], "organic": {"match_none": {}}}});
+    assert_eq!(ids(&s, "n1,n2", pinned), ["n2"]);
+}
+
+#[test]
+fn an_alias_takes_the_name_of_an_index_removed_with_it() {
+    let s = server();
+    good(&s, "PUT /old", J::Null);
+    good(&s, "PUT /new", J::Null);
+    let add = json!({"add": {"index": "new", "alias": "old"}});
+    let acts = json!({"actions": [add, {"remove_index": {"index": "old"}}]});
+    good(&s, "POST /_aliases", acts);
+    assert!(good(&s, "GET /old", J::Null)["new"].is_object());
+}
+
+#[test]
+fn a_date_may_be_the_last_there_is() {
+    let s = server();
+    good(
+        &s,
+        "PUT /d",
+        json!({"mappings": {"properties": {"t": {"type": "date"}}}}),
+    );
+    good(&s, "PUT /d/_doc/1?refresh=true", json!({"t": 0}));
+    assert_eq!(ids(&s, "d", json!({"range": {"t": {"lte": i64::MAX}}})), ["1"]);
+    assert_eq!(ids(&s, "d", json!({"range": {"t": {"gte": i64::MIN}}})), ["1"]);
+}
+
+#[test]
+fn the_search_analyzer_of_a_text_may_change() {
+    let s = server();
+    let text = |a: &str| json!({"properties": {"t": {"type": "text", "search_analyzer": a}}});
+    good(&s, "PUT /sa", json!({"mappings": text("standard")}));
+    good(&s, "PUT /sa/_doc/1?refresh=true", json!({"t": "Red"}));
+    let q = json!({"match": {"t": "Red"}});
+    assert_eq!(ids(&s, "sa", q.clone()), ["1"]);
+    good(&s, "PUT /sa/_mapping", text("keyword"));
+    assert!(ids(&s, "sa", q).is_empty());
+}
+
+#[test]
+fn fields_that_are_not_mapped_change_nothing() {
+    let s = server();
+    let map = json!({"settings": {"index.mapping.total_fields.limit": 2},
+        "mappings": {"dynamic": false, "properties": {"a": {"type": "long"}}}});
+    good(&s, "PUT /dy", map);
+    let i = s.cat().indices["dy"].clone();
+    let before = i.mapping.generation();
+    good(
+        &s,
+        "PUT /dy/_doc/1",
+        json!({"a": 1, "x": 1, "y": "z", "o": {"p": 1}, "l": [{"q": 2}]}),
+    );
+    assert_eq!(i.mapping.generation(), before);
+    // the limit holds for objects and for the targets of copy_to
+    let map = json!({"settings": {"index.mapping.total_fields.limit": 2},
+        "mappings": {"properties": {"a": {"type": "keyword", "copy_to": "b"}, "c": {"type": "long"}}}});
+    good(&s, "PUT /lim", map);
+    assert_eq!(bad(&s, "PUT /lim/_doc/1", json!({"a": "x"})).0, 400);
+    assert_eq!(bad(&s, "PUT /lim/_doc/2", json!({"o": {"p": {"q": {}}}})).0, 400);
+    // (it is a long in Elasticsearch)
+    let many = json!({"settings": {"index.mapping.total_fields.limit": 9_999_999_999u64}});
+    good(&s, "PUT /big", many);
+}
+
+#[test]
+fn many_like_clauses_are_told_apart_fast() {
+    let s = server();
+    good(&s, "PUT /tw/_doc/1?refresh=true", json!({"t": "red fox", "n": 5}));
+    let score = |should: Vec<J>| {
+        let q = json!({"query": {"bool": {"should": should}}});
+        good(&s, "POST /tw/_search", q)["hits"]["max_score"]
+            .as_f64()
+            .unwrap_or(0.0)
+    };
+    let t = std::time::Instant::now();
+    let q = |n: usize| json!({"match_phrase_prefix": {"t": {"query": "red f", "max_expansions": n}}});
+    assert!(score((1..=1000).map(q).collect()) > 0.0);
+    assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+    let one = json!({"match": {"t": "red"}});
+    let twice = score(vec![one.clone(), json!({"range": {"n": {"gte": 1}}}), one.clone()]);
+    assert!((twice - 2.0 * score(vec![one]) - 1.0).abs() < 1e-5, "{twice}");
+}
+
+#[test]
+fn many_of_many_clauses_must_match() {
+    let s = server();
+    good(
+        &s,
+        "PUT /mm",
+        json!({"mappings": {"properties": {"w": {"type": "keyword"}, "e": {"type": "boolean"}}}}),
+    );
+    let mut bulk = String::new();
+    for i in 0..400u32 {
+        let w: Vec<String> = (0..12).filter(|k| i % (k + 1) == 0).map(|k| format!("w{k}")).collect();
+        bulk += &format!(
+            "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{}\n",
+            json!({"w": w, "e": i % 2 == 0})
+        );
+    }
+    assert_eq!(http(&s, "POST", "/mm/_bulk?refresh=true", bulk.as_bytes()).0, 200);
+    let should: Vec<J> = (0..12).map(|k| json!({"term": {"w": format!("w{k}")}})).collect();
+    let count = |q: J| good(&s, "POST /mm/_count", json!({"query": q}))["count"].as_u64();
+    let want = |f: &dyn Fn(u32) -> bool| {
+        let n = (0..400u32).filter(|i| (1..=12).filter(|k| i % k == 0).count() >= 9 && f(*i));
+        Some(n.count() as u64)
+    };
+    assert_eq!(
+        count(json!({"bool": {"should": should, "minimum_should_match": 9}})),
+        want(&|_| true)
+    );
+    let one = json!({"bool": {"should": should, "minimum_should_match": 9, "filter": [{"term": {"e": true}}]}});
+    assert_eq!(count(one), want(&|i| i % 2 == 0));
+    let few = json!({"bool": {"should": should, "minimum_should_match": 9, "filter": [{"ids": {"values": ["0", "120", "7"]}}]}});
+    assert_eq!(count(few), want(&|i| [0, 120, 7].contains(&i)));
+}
+
+#[test]
+fn a_stream_takes_the_index_that_was_left_without_it() {
+    let s = server();
+    let t = json!({"index_patterns": ["st-*"], "data_stream": {}});
+    good(&s, "PUT /_index_template/st", t);
+    let doc = json!({"@timestamp": "2026-01-01"});
+    good(&s, "POST /st-a/_doc?op_type=create", doc.clone());
+    // (as a node that stopped between the two steps leaves it)
+    let ds = crate::datastream::get(&s, "st-a").unwrap();
+    let first = ds["indices"][0].as_str().unwrap().to_string();
+    let next = first.replace("-000001", "-000002");
+    s.create_index_shared(&next, &J::Null).unwrap();
+    let r = good(&s, "POST /st-a/_rollover", J::Null);
+    assert_eq!(r["new_index"], json!(next), "{r}");
+    assert_eq!(good(&s, "POST /st-a/_doc?op_type=create", doc)["_index"], json!(next));
+}
+
+#[test]
+fn stored_settings_of_older_versions_are_read_as_they_did() {
+    let old =
+        json!({"number_of_replicas": "abc", "index": {"max_result_window": 99_999_999_999u64}, "number_of_shards": 3});
+    let v = crate::mapping::as_read_before(&old);
+    let s = crate::mapping::Settings::parse(&v, "u".into(), 0).unwrap();
+    assert_eq!((s.shards, s.replicas, s.max_result_window), (3, 1, i32::MAX as usize));
+    assert!(crate::mapping::Settings::parse(&old, "u".into(), 0).is_err());
+}

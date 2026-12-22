@@ -1173,14 +1173,26 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
             let tiles = 1u32 << prec;
             (prec as u64) << 58 | (crate::geo::tile_x(qo, tiles) as u64) << 29 | rows.y(qa) as u64
         };
+        let mut short = None;
         pts.each(&sel, |r, p| {
+            if short.is_some() {
+                return;
+            }
             if !tests.is_empty() && !p.is_some_and(|(la, lo)| tests.iter().all(|t| t.test_point(la, lo))) {
                 return;
             }
             let key = p.map(|(la, lo)| key_of(la, lo));
+            let before = m.len();
             m.entry(key).or_insert((0, base + r as u64, p.unwrap_or((0.0, 0.0)))).0 += 1;
+            // (small cells: there may be one for every document)
+            if m.len() > before && m.len().is_multiple_of(CELLS) {
+                short = crate::memgov::check_search("esql").err();
+            }
         })?;
-        Ok(m)
+        match short {
+            Some(e) => Err(e),
+            None => Ok(m),
+        }
     })?;
     // cells over all shards: count, first position (doc, shard), a point
     let mut cells: HashMap<Option<u64>, (u64, (u64, usize), (f64, f64))> = HashMap::new();
@@ -1189,6 +1201,9 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
         for m in segs {
             for (k, (n, doc, pt)) in m {
                 documents += n;
+                if cells.len() % CELLS == CELLS - 1 {
+                    crate::memgov::check_search("esql")?;
+                }
                 let e = cells.entry(k).or_insert((0, (doc, si), pt));
                 e.0 += n;
                 if (doc, si) < e.1 {
@@ -1211,6 +1226,9 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
     let mut groups_out: Vec<(String, V, u64, (u64, usize))> = Vec::new();
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for (k, (n, pos, (la, lo))) in cells {
+        if groups_out.len() % CELLS == CELLS - 1 {
+            crate::memgov::check_search("esql")?;
+        }
         let v = match k {
             None => V::Null,
             Some(_) => {
@@ -1247,6 +1265,9 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
         rows: Some(rows),
     }))
 }
+
+/// The memory is looked at after so many new cells.
+const CELLS: usize = 16 << 10;
 
 // ---------------------------------------------------------------- SORT by distance
 

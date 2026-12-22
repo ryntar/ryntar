@@ -240,15 +240,40 @@ impl BoolClause {
         }
         // (many clauses of which many must match: rows are counted, instead of a step per clause and level)
         if self.msm > 8 {
-            let mut n = vec![0u16; self.rows as usize];
+            // (a counter for each row that may match: those of the window, or of the set)
+            let set: Option<Vec<u32>> = match base {
+                Some(Within::Set(s)) => Some(s.iter().take_while(|&r| r < self.rows).collect()),
+                _ => None,
+            };
+            let window = match base {
+                Some(Within::Rows(w)) => w.start.min(self.rows)..w.end.min(self.rows),
+                _ => 0..self.rows,
+            };
+            let mut n = vec![0u16; set.as_ref().map_or(window.len(), Vec::len)];
             for c in &self.opt {
-                for r in &c.bitmap(base)? {
-                    if let Some(n) = n.get_mut(r as usize) {
-                        *n = n.saturating_add(1);
+                let b = c.bitmap(base)?;
+                match &set {
+                    // (both are in order)
+                    Some(set) => {
+                        let mut at = 0;
+                        for r in &b {
+                            at += set[at..].partition_point(|&x| x < r);
+                            if set.get(at) == Some(&r) {
+                                n[at] = n[at].saturating_add(1);
+                            }
+                        }
+                    }
+                    None => {
+                        for r in &b {
+                            if let Some(n) = r.checked_sub(window.start).and_then(|i| n.get_mut(i as usize)) {
+                                *n = n.saturating_add(1);
+                            }
+                        }
                     }
                 }
             }
-            let of = |(r, n): (usize, &u16)| (*n as usize >= self.msm).then_some(r as u32);
+            let row = |i: usize| set.as_ref().map_or(window.start + i as u32, |s| s[i]);
+            let of = |(i, n): (usize, &u16)| (*n as usize >= self.msm).then(|| row(i));
             return RoaringBitmap::from_sorted_iter(n.iter().enumerate().filter_map(of))
                 .map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()));
         }
