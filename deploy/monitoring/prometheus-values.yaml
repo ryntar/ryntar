@@ -10,7 +10,7 @@ server:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {memory: 768Mi}
   global: {scrape_interval: 10s, evaluation_interval: 15s}
-  service: {type: NodePort, nodePort: 30900}
+  service: {type: ClusterIP}
 serverFiles:
   # alert rules: a copy of deploy/alerts/ryntar-rules.yaml (inserted by the install script)
   alerting_rules.yml: {}

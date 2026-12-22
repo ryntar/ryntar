@@ -1,0 +1,15 @@
+{{- if .Values.metrics.serviceMonitor }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata: {name: {{ .Release.Name }}, labels: {app: ryntar}}
+spec:
+  selector: {matchLabels: {app: ryntar}}
+  podMetricsEndpoints:
+    - port: http
+      path: /_prometheus/metrics
+      {{- if .Values.tls.existingSecret }}
+      scheme: https
+      # (pods are asked by address, which the certificate does not name)
+      tlsConfig: {insecureSkipVerify: true}
+      {{- end }}
+{{- end }}

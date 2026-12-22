@@ -16,6 +16,8 @@ for name, b in base.items():
     for m in metrics:
         if m not in b or b[m] <= 0:
             continue
+        if not n.get(m) or n[m] < 0:  # nothing measured: the scenario did not run as it should
+            print(f"| {name} | {m} | {b[m]:.3f} | missing or zero | ❌ |"); bad += 1; continue
         r = (b[m] / n[m]) if m.startswith("qps") else (n[m] / b[m])  # > 1 means worse
         flag = " ❌" if r > ratio else ""
         bad += r > ratio

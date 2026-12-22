@@ -3,6 +3,11 @@ name: ci
 # monthly Actions allowance. Restore `on: [push, pull_request]` to bring them back.
 on:
   workflow_dispatch:
+    inputs:
+      base:
+        description: "Branch, tag or commit the benchmark is compared with (empty: the comparison is left out)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -18,9 +23,10 @@ jobs:
         os: [ubuntu-latest, macos-latest] # x86-64 (AVX2 SIMD branch, cgroup, affinity) and ARM64 (Apple Silicon)
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.100.0
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -38,9 +44,10 @@ jobs:
   miri:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: nightly-2026-12-15
           components: miri, rust-src
       # all unsafe code reachable by the interpreter; miri does not run tests that call external functions (zstd, sysctl, mmap)
       # the script exits non-zero if any step fails to build or any test fails (UB included)
@@ -52,9 +59,10 @@ jobs:
       matrix:
         san: [asan, tsan]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: nightly-2026-12-15
           components: rust-src
       # AddressSanitizer (+LeakSanitizer on Linux) and ThreadSanitizer on all tests, including soak and stress
       - run: scripts/sanitizers.sh ${{ matrix.san }}
@@ -62,9 +70,11 @@ jobs:
   fuzz-smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - run: cargo install cargo-fuzz --locked
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly-2026-12-15
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
       - run: |
           cd fuzz
           for t in segment_read block_decode codec_decode expr_eval; do
@@ -74,8 +84,10 @@ jobs:
   soak:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
       # long loop of load → queries → deletes → merges: memory, files and descriptors reach a plateau
       - run: cargo test --release -p cdb-engine --test stability
         env:
@@ -85,16 +97,20 @@ jobs:
   bench-regression:
     # Comparison with the base branch on the same runner: absolute numbers on shared machines are noisy,
     # so two consecutive runs are compared and a regression of up to 1.5x is allowed.
-    if: github.event_name == 'pull_request'
+    if: inputs.base != ''
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
       - name: base
+        env:
+          BASE: ${{ inputs.base }}
         run: |
-          git checkout ${{ github.event.pull_request.base.sha }}
+          git checkout --detach "$(git rev-parse --verify --end-of-options "origin/$BASE^{commit}" 2>/dev/null || git rev-parse --verify --end-of-options "$BASE^{commit}")"
           cargo build --release -p cdb-cli
           target/release/ryntar gen --data-dir /tmp/base --table t --rows 2000000 --doubles 30 --log-level warn
           target/release/ryntar bench --data-dir /tmp/base --table t --iters 600 --cold-iters 20 --json base.json --log-level warn

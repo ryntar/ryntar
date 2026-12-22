@@ -1,6 +1,7 @@
 image:
-  repository: ryntar-server
-  tag: dev
+  repository: ryntar/ryntar
+  # empty: the version this chart was made for
+  tag: ""
   pullPolicy: IfNotPresent
 
 clusterName: ryntar
@@ -50,6 +51,8 @@ kv:
   shards: 1
 
 coordinator:
+  terminationGracePeriodSeconds: 60
+  drainTimeoutSeconds: 40
   # dedicated coordinators without data (0 means the role runs on data nodes)
   replicas: 0
   resources:
@@ -92,6 +95,10 @@ networkPolicy:
   #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
   # An empty list admits pods of the release namespace only.
   clients: []
+  # NetworkPolicy peers that scrape the metrics. The port is that of the client API: with auth.disabled they can do all
+  # that a client can.
+  metrics:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
 
 # Applied to every ryntar pod: non-root, no privilege escalation, read-only root filesystem.
 podSecurityContext:
@@ -131,6 +138,7 @@ otel:
   sampleRatio: "0.01"
 
 metrics:
+  # a PodMonitor for the Prometheus Operator (its CRDs must be installed)
   serviceMonitor: false
 
 # extra annotations for data pods (e.g. to force a rolling restart)
