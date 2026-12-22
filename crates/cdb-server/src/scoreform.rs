@@ -719,6 +719,7 @@ impl ShardCtx<'_> {
 
     /// The clauses that a filter demands, itself included, without boosts.
     fn filter_parts(&self, q: &Q, out: &mut Vec<Q>) -> EsResult<()> {
+        crate::query::limits::check_clauses(out.len())?;
         let q = unboosted(&only(q));
         match &q {
             Q::ConstantScore { filter, .. } => return self.filter_parts(filter, out),

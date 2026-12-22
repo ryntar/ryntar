@@ -406,6 +406,46 @@ pub struct Analyzer {
     pub graph: bool,
     /// The filters that may only run at search time (`updateable`): not an analyzer to index with.
     pub search_only: Vec<String>,
+    /// About how many times as much as the text it may make at worst (see [`Analyzer::check`]).
+    pub growth: usize,
+}
+
+/// A text that may grow to more than this is analyzed with a limit.
+const UNCHECKED: usize = 4 << 20;
+
+/// What the analysis of one text may make: a quarter of the memory there is, at most 1 GB.
+fn most_made() -> usize {
+    match crate::memgov::GOV.ceiling() {
+        0 => 1 << 30,
+        c => (c / 4).clamp(64 << 20, 1 << 30),
+    }
+}
+
+fn too_much() -> EsError {
+    EsError::illegal("the char filters, tokenizer and token filters of the analyzer make too much of the text")
+}
+
+/// See [`Analyzer::growth`]: filters after one another multiply.
+fn growth(a: &Analyzer) -> usize {
+    let tokenizer = match &a.tokenizer {
+        Tokenizer::EdgeNgram { min, max, .. } => max.saturating_sub(*min) + 1,
+        _ => 1,
+    };
+    let filters = a.filters.iter().map(|f| match f {
+        Filter::EdgeNgram { min, max } => max.saturating_sub(*min) + 1,
+        Filter::Shingle(o) => (o.max.saturating_sub(o.min) + 2).saturating_mul(o.max.max(1)),
+        Filter::Synonyms(s) => {
+            let words = |g: &Vec<Vec<String>>| g.iter().flatten().map(|w| 1 + w.len()).sum::<usize>();
+            1 + s.groups.iter().map(words).max().unwrap_or(0)
+        }
+        Filter::SynonymFlat(m) | Filter::SynonymGraph(m) => 1 + m.widest,
+        Filter::WordDelimiter(_) | Filter::WordDelimiterGraph(_) | Filter::JapaneseCompletion(_) => 3,
+        Filter::Decompound(_) => 10,
+        Filter::AsciiFoldingBoth => 2,
+        _ => 1,
+    });
+    let chars = a.char_filters.iter().map(|f| f.growth());
+    filters.chain(chars).fold(tokenizer, usize::saturating_mul)
 }
 
 /// Southeast Asian scripts (Line_Break = Complex_Context): written without spaces between words.
@@ -1148,8 +1188,35 @@ fn apply_synonyms(syn: &Synonyms, toks: Vec<Token>) -> Vec<Token> {
 }
 
 impl Analyzer {
+    /// The tokens of a text. Where the filters may make far more than the text of it, there is a limit: over it the
+    /// request ends with an error.
     pub fn analyze(&self, text: &str) -> Vec<Token> {
+        if !self.may_grow(text) {
+            return self.analyze_all(text);
+        }
+        match within(most_made(), || self.analyze_all(text)) {
+            Some(toks) => toks,
+            None => crate::memgov::raise(too_much()),
+        }
+    }
+
+    /// [`Analyzer::analyze`] without a limit: of a stored document, whose texts were [checked](Analyzer::check) when
+    /// it came.
+    pub fn analyze_all(&self, text: &str) -> Vec<Token> {
         self.filtered(self.tokens(text), text)
+    }
+
+    /// Whether the text may grow so much that a limit is needed ([`within`] of the caller goes first).
+    fn may_grow(&self, text: &str) -> bool {
+        self.growth > 1 && text.len().saturating_mul(self.growth) > UNCHECKED && LEFT.with(|l| l.get()) == usize::MAX
+    }
+
+    /// An error when the analysis of `text` makes too much.
+    pub fn check(&self, text: &str) -> EsResult<()> {
+        if self.may_grow(text) && within(most_made(), || self.analyze_all(text)).is_none() {
+            return Err(too_much());
+        }
+        Ok(())
     }
     /// Whether the chain may give several tokens at one position, or tokens that span positions.
     fn makes_graphs(&self) -> bool {
@@ -1308,6 +1375,7 @@ fn std_analyzer(name: &str, filters: Vec<Filter>) -> Analyzer {
         char_filters: vec![],
         graph: false,
         search_only: vec![],
+        growth: 1,
     }
 }
 
@@ -1330,6 +1398,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             char_filters: vec![],
             graph: false,
             search_only: vec![],
+            growth: 1,
         },
         // the `simple` analyzer followed by the English stop words
         "stop" => Analyzer {
@@ -1340,6 +1409,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             char_filters: vec![],
             graph: false,
             search_only: vec![],
+            growth: 1,
         },
         "whitespace" => Analyzer {
             name: name.into(),
@@ -1349,6 +1419,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             char_filters: vec![],
             graph: false,
             search_only: vec![],
+            growth: 1,
         },
         "keyword" => Analyzer {
             name: name.into(),
@@ -1358,6 +1429,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             char_filters: vec![],
             graph: false,
             search_only: vec![],
+            growth: 1,
         },
         "english" => std_analyzer(
             name,
@@ -1605,6 +1677,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             char_filters: vec![],
             graph: false,
             search_only: vec![],
+            growth: 1,
         },
         "bengali" => std_analyzer(
             name,
@@ -1664,6 +1737,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             char_filters: vec![],
             graph: false,
             search_only: vec![],
+            growth: 1,
         },
         // dictionary analyzers (Thai, Chinese, Japanese, Korean) are not reproduced: approximation
         "thai" => Analyzer {
@@ -1678,6 +1752,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             char_filters: vec![],
             graph: false,
             search_only: vec![],
+            growth: 1,
         },
         // HMMChineseTokenizer, Porter stemming of the Latin words, then the punctuation stop list
         "smartcn" => Analyzer {
@@ -1691,6 +1766,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             char_filters: vec![],
             graph: false,
             search_only: vec![],
+            growth: 1,
         },
         // JapaneseTokenizer (search mode) → base forms → part-of-speech stop tags → width → stop words →
         // katakana stemming → lowercase
@@ -1714,6 +1790,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             char_filters: vec![],
             graph: false,
             search_only: vec![],
+            growth: 1,
         },
         "nori" => Analyzer {
             name: name.into(),
@@ -1727,6 +1804,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             char_filters: vec![],
             graph: false,
             search_only: vec![],
+            growth: 1,
         },
         "cjk" => std_analyzer(
             name,
@@ -2361,6 +2439,7 @@ fn assemble(name: &str, char_filters: Vec<CharFilter>, mut tokenizer: Tokenizer,
         _ => {}
     }
     let mut a = Analyzer {
+        growth: 1,
         name: name.to_string(),
         char_filters,
         tokenizer,
@@ -3196,6 +3275,7 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
             approximate: false,
             graph: false,
             search_only: vec![],
+            growth: 1,
         });
     }
     let char_filters = listed("char_filter")
@@ -3204,6 +3284,8 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
         .collect::<EsResult<Vec<_>>>()?;
     let mut steps: Vec<Step> = Vec::new();
     for f in listed("filter") {
+        // (a name of ten bytes makes a set of some kilobytes)
+        crate::memgov::check_search("analyzer")?;
         let before = Before {
             char_filters: &char_filters,
             tokenizer: &tokenizer,
@@ -3216,6 +3298,7 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
     let filters = steps.into_iter().flat_map(|s| s.filters).collect();
     Ok(Analyzer {
         search_only,
+        growth: 1,
         ..assemble(name, char_filters, tokenizer, filters)
     })
 }
@@ -3224,6 +3307,8 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
 #[derive(Debug, Default)]
 pub struct Registry {
     custom: std::sync::RwLock<HashMap<String, Arc<Analyzer>>>,
+    /// whether one of them may make far more than the text (see [`Analyzer::check`])
+    grows: std::sync::atomic::AtomicBool,
     /// how many times the analyzers were replaced
     generation: std::sync::atomic::AtomicU64,
 }
@@ -3232,6 +3317,7 @@ impl Registry {
     /// The analyzers of an index: `version` is the [`VERSION`] it was made with, `files` what its settings name.
     pub fn new(analysis: &J, version: u32, files: &Files) -> EsResult<Registry> {
         let mut analyzers = HashMap::new();
+        let mut grows = false;
         let cx = Cx { version, files };
         let all = analysis.get("analyzer").and_then(|x| x.as_object());
         for (name, d) in all.into_iter().flatten() {
@@ -3239,19 +3325,30 @@ impl Registry {
                 "custom" => custom(name, d, analysis, cx)?,
                 t => configured(name, t, d, cx)?,
             };
+            let a = Analyzer {
+                growth: growth(&a),
+                ..a
+            };
+            grows |= a.growth > 1;
             analyzers.insert(name.clone(), Arc::new(a));
         }
         Ok(Registry {
             custom: std::sync::RwLock::new(analyzers),
+            grows: grows.into(),
             generation: Default::default(),
         })
     }
 
     /// Puts the analyzers of `new` in the place of these.
     pub fn replace(&self, new: Registry) {
+        self.grows.store(new.grows(), std::sync::atomic::Ordering::Release);
         let new = new.custom.into_inner().unwrap_or_else(|e| e.into_inner());
         *self.custom.write().unwrap_or_else(|e| e.into_inner()) = new;
         self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn grows(&self) -> bool {
+        self.grows.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Changes when the analyzers do: answers kept from before are not answers any more.

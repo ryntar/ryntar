@@ -598,6 +598,22 @@ pub(crate) fn parse_fuzz(v: Option<&J>) -> EsResult<Fuzz> {
     }
 }
 
+/// The fields of a `multi_match`: one named twice has the boost given last.
+fn each_once(fields: Vec<(String, f32)>) -> Vec<(String, f32)> {
+    let mut at: std::collections::HashMap<String, usize> = Default::default();
+    let mut out: Vec<(String, f32)> = Vec::with_capacity(fields.len());
+    for (f, b) in fields {
+        match at.get(&f) {
+            Some(&i) => out[i].1 = b,
+            None => {
+                at.insert(f.clone(), out.len());
+                out.push((f, b));
+            }
+        }
+    }
+    out
+}
+
 /// Parse a query and validate it against the request limits (clause count, nesting depth, terms count).
 pub fn parse(v: &J) -> EsResult<Q> {
     let q = parse_q(v)?;
@@ -1488,6 +1504,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 Some(J::String(f)) => vec![field_spec(f)?],
                 _ => vec![("*".to_string(), 1.0)],
             };
+            let fields = each_once(fields);
             let typ = if name == "combined_fields" {
                 "combined_fields".to_string()
             } else {
@@ -2524,6 +2541,9 @@ impl<'a> ShardCtx<'a> {
                 let mut docs = RoaringBitmap::new();
                 let compiled = field.compile()?;
                 for row in 0..st.seg.rows {
+                    if row % 64 == 0 {
+                        crate::util::in_time();
+                    }
                     if !st.live(row) {
                         continue;
                     }
@@ -2849,6 +2869,11 @@ impl<'a> ShardCtx<'a> {
                             return Ok(r);
                         }
                     }
+                    // (a clause for every word in every field)
+                    limits::check_clauses(terms.len())?;
+                    let size = std::mem::size_of::<Q>() + 64;
+                    let clauses = terms.len().saturating_mul(resolved.len());
+                    crate::memgov::take(clauses.saturating_mul(size), "multi_match");
                     let per_term: Vec<Q> = terms
                         .iter()
                         .map(|t| Q::DisMax {
@@ -3891,7 +3916,7 @@ impl<'a> ShardCtx<'a> {
     /// `words` — the terms at each position.
     /// `sum_idf` — the idf of the phrase: the sum over its terms, computed only when scores are needed.
     #[allow(clippy::too_many_arguments)]
-    fn phrase_lists<T: PartialEq>(
+    fn phrase_lists<T: Eq + std::hash::Hash>(
         &self,
         st: &SegState,
         tf: &TextField,
@@ -4166,6 +4191,7 @@ impl<'a> ShardCtx<'a> {
             let mut docs = RoaringBitmap::new();
             let mut per_field: Vec<Vec<f32>> = Vec::with_capacity(fields.len());
             for (i, (_, b)) in fields.iter().enumerate() {
+                crate::memgov::check_room(rows as usize * 12, "<scores>")?;
                 let (dc, ttf) = stats[i];
                 let exp = Expansion {
                     terms: vec![(t.clone(), 1.0)],
@@ -4194,6 +4220,15 @@ impl<'a> ShardCtx<'a> {
     /// The fields a `multi_match` searches, with their boosts: the patterns resolved in the mapping.
     fn multi_match_resolve(&self, fields: &[(String, f32)], query: &str) -> Vec<(String, f32)> {
         let mut resolved: Vec<(String, f32)> = Vec::new();
+        let mut known: std::collections::HashMap<String, usize> = Default::default();
+        // (named by several patterns: once, with the boosts multiplied)
+        let mut add = |path: &str, boost: f32| match known.get(path) {
+            Some(&i) => resolved[i].1 *= boost,
+            None => {
+                known.insert(path.to_string(), resolved.len());
+                resolved.push((path.to_string(), boost));
+            }
+        };
         for (f, b) in fields {
             for d in self.mapping.matching(f) {
                 if d.shingle == 0
@@ -4203,13 +4238,22 @@ impl<'a> ShardCtx<'a> {
                         // (a vector field that is named is searched, and refuses)
                         || (matches!(d.ty, FType::DenseVector(_)) && !f.contains('*')))
                 {
-                    resolved.push((d.path.clone(), *b));
+                    add(&d.path, *b);
                 } else if d.shingle != 0 && !f.contains('*') {
                     // an internal subfield is searched only when it is named
-                    resolved.push((d.path.clone(), *b));
+                    add(&d.path, *b);
                 }
             }
         }
+        // (every field has a clause with the text of the query)
+        if resolved.len() > limits::MAX_CLAUSE_COUNT {
+            crate::memgov::raise(EsError::illegal(format!(
+                "field expansion matches too many fields, limit: {}, got: {}",
+                limits::MAX_CLAUSE_COUNT,
+                resolved.len()
+            )));
+        }
+        crate::memgov::take(resolved.len().saturating_mul(query.len()), "multi_match");
         resolved
     }
 

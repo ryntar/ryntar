@@ -382,13 +382,28 @@ fn call(
     Ok(())
 }
 
+/// `script.max_size_in_bytes`: a tag of four bytes makes a part of fifty.
+const MAX_SOURCE: usize = 65_535;
+
+fn fits(template: &str, kind: &str) -> EsResult<()> {
+    if template.len() > MAX_SOURCE {
+        return Err(EsError::illegal(format!(
+            "exceeded max allowed {kind} script size in bytes [{MAX_SOURCE}] with size [{}] for a template",
+            template.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Whether the text is a template.
 pub fn check(template: &str) -> EsResult<()> {
+    fits(template, "stored")?;
     parse(template, None, 0).map(|_| ())
 }
 
 /// The text a template gives with these parameters.
 pub fn render(template: &str, params: &J) -> EsResult<String> {
+    fits(template, "inline")?;
     let (parts, _) = parse(template, None, 0)?;
     let mut out = String::with_capacity(template.len());
     let mut left = Budget {
@@ -407,6 +422,10 @@ pub fn render_body(source: &J, params: &J) -> EsResult<J> {
         other => other.to_string(),
     };
     let text = render(&text, params)?;
+    // (`[0],` is 4 bytes of text and 360 in memory)
+    if text.len() > 64 << 10 {
+        crate::memgov::check_room(text.len().saturating_mul(90), "<template>")?;
+    }
     serde_json::from_str(&text).map_err(|e| {
         EsError::x_content(format!(
             "[{}:{}] the rendered template is not JSON: {e}",

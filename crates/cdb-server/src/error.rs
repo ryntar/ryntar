@@ -64,6 +64,9 @@ fn numbers(extra: &mut [(String, J)]) {
     }
 }
 
+/// The marks replaced in one text of an error; its own are a handful.
+const MOST_MARKS: usize = 64;
+
 fn fill_json(v: &mut J, fill: &dyn Fn(&mut String)) {
     match v {
         J::String(s) => fill(s),
@@ -158,25 +161,42 @@ impl EsError {
         } else {
             text
         };
+        let marks: [(&str, &str); 8] = [
+            (DOC_RAW, &quoted),
+            (DOC_LINE, &end.0.to_string()),
+            (DOC_COL, &end.1.to_string()),
+            (DOC_AFTER_LINE, &after.0.to_string()),
+            (DOC_AFTER_COL, &after.1.to_string()),
+            (DOC_POS, &format!("{}:{}", end.0, end.1)),
+            (DOC_START, &format!("{}:{}", start.0, start.1)),
+            (DOC_ID, id),
+        ];
         let fill = |s: &mut String| {
-            while let Some(i) = s.find(DOC_SHIFT) {
-                let rest = &s[i + DOC_SHIFT.len()..];
-                let Some(j) = rest.find(';') else { break };
-                let n: usize = rest[..j].parse().unwrap_or(1);
-                let col = start.1 + n - 1;
-                *s = format!("{}{col}{}", &s[..i], &rest[j + 1..]);
+            if !s.contains('\u{1}') {
+                return;
             }
-            if s.contains(DOC_RAW) {
-                *s = s.replace(DOC_RAW, &quoted);
+            let mut out = String::with_capacity(s.len() + quoted.len());
+            let mut rest = s.as_str();
+            // (the text quotes the value: what looks like a mark in it is replaced as well, but not without end)
+            let mut left = MOST_MARKS;
+            while let Some(i) = rest.find('\u{1}').filter(|_| left > 0) {
+                out.push_str(&rest[..i]);
+                rest = &rest[i..];
+                left -= 1;
+                if let Some((n, after)) = rest.strip_prefix(DOC_SHIFT).and_then(|r| r.split_once(';')) {
+                    let n: usize = n.parse().unwrap_or(1);
+                    out.push_str(&start.1.saturating_add(n).saturating_sub(1).to_string());
+                    rest = after;
+                } else if let Some((m, with)) = marks.iter().find(|(m, _)| rest.starts_with(m)) {
+                    out.push_str(with);
+                    rest = &rest[m.len()..];
+                } else {
+                    out.push('\u{1}');
+                    rest = &rest[1..];
+                }
             }
-            *s = s
-                .replace(DOC_LINE, &end.0.to_string())
-                .replace(DOC_COL, &end.1.to_string())
-                .replace(DOC_AFTER_LINE, &after.0.to_string())
-                .replace(DOC_AFTER_COL, &after.1.to_string())
-                .replace(DOC_POS, &format!("{}:{}", end.0, end.1))
-                .replace(DOC_START, &format!("{}:{}", start.0, start.1))
-                .replace(DOC_ID, id);
+            out.push_str(rest);
+            *s = out;
         };
         fill(&mut self.reason);
         for (_, v) in self.extra.iter_mut() {

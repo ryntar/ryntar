@@ -128,14 +128,16 @@ impl Decimal {
         self
     }
     fn plus(mut self, mut other: Decimal) -> Decimal {
-        let scale = self.part.len().max(other.part.len());
-        self.part.resize(scale, 0);
-        other.part.resize(scale, 0);
+        // (into the longer of each: a sum of many small numbers does not walk a long one for every one of them)
+        if self.part.len() < other.part.len() {
+            std::mem::swap(&mut self.part, &mut other.part);
+        }
         if self.whole.len() < other.whole.len() {
-            std::mem::swap(&mut self, &mut other);
+            std::mem::swap(&mut self.whole, &mut other.whole);
         }
         let mut carry = 0;
-        for (a, b) in self.part.iter_mut().zip(&other.part).rev() {
+        let common = other.part.len();
+        for (a, b) in self.part[..common].iter_mut().zip(&other.part).rev() {
             let sum = *a + b + carry;
             (*a, carry) = (sum % 10, sum / 10);
         }

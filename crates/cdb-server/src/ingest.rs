@@ -157,6 +157,9 @@ fn text(v: &J) -> String {
     }
 }
 
+/// The longest text a template may make.
+const MAX_RENDERED: usize = 100 << 20;
+
 /// A template: `{{field}}` and `{{{field}}}` are replaced by the field's value.
 fn render(template: &str, doc: &J) -> String {
     if !template.contains("{{") {
@@ -173,6 +176,11 @@ fn render(template: &str, doc: &J) -> String {
                 let name = rest[start + open..start + open + end].trim();
                 if let Some(v) = get(doc, name) {
                     out.push_str(&text(v));
+                }
+                if out.len() > MAX_RENDERED {
+                    crate::memgov::raise(failed(format!(
+                        "a template makes more than the limit of [{MAX_RENDERED}] bytes"
+                    )));
                 }
                 rest = &rest[start + open + end + close.len()..];
             }
@@ -213,7 +221,12 @@ struct Cx<'a> {
     depth: usize,
     /// lists of processors inside one another now, those of called pipelines included
     nested: &'a std::cell::Cell<usize>,
+    /// processors this document (of a simulation: the request) went through
+    ran: &'a std::cell::Cell<usize>,
 }
+
+/// More processors for one document are refused: `foreach` in `foreach` multiplies the lengths of lists.
+const MAX_RUN: usize = 5_000_000;
 
 /// More lists of processors inside one another than this are refused: each takes room on the stack.
 const MAX_NESTED_LISTS: usize = 100;
@@ -340,19 +353,16 @@ fn java_replacement(java: &str) -> String {
 
 /// Compiles a processor regex once and reuses it across documents (bounded cache).
 fn cached_regex(pattern: &str) -> Result<std::sync::Arc<regex::Regex>, regex::Error> {
-    use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<regex::Regex>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<crate::util::Compiled<Arc<regex::Regex>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some(re) = cache.lock().ok().and_then(|c| c.get(pattern).cloned()) {
+    if let Some(re) = cache.lock().ok().and_then(|c| c.get(pattern)) {
         return Ok(re);
     }
-    let re = Arc::new(regex::Regex::new(pattern)?);
+    let (re, bytes) = crate::util::regex_and_size(pattern)?;
+    let re = Arc::new(re);
     if let Ok(mut c) = cache.lock() {
-        if c.len() >= 1024 {
-            c.clear();
-        }
-        c.insert(pattern.to_string(), re.clone());
+        c.insert(pattern.to_string(), re.clone(), bytes);
     }
     Ok(re)
 }
@@ -541,6 +551,14 @@ fn run_processors(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
 
 fn run_list(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     for p in list {
+        cx.ran.set(cx.ran.get() + 1);
+        if cx.ran.get() > MAX_RUN {
+            return Err(bad(format!(
+                "the document went through more than [{MAX_RUN}] processors"
+            )));
+        }
+        // (a processor may double what the one before made)
+        crate::memgov::check_search("<ingest>")?;
         let (kind, cfg) = p
             .as_object()
             .and_then(|o| o.iter().next())
@@ -550,7 +568,7 @@ fn run_list(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 continue;
             }
         }
-        match run_one(kind, cfg, doc, cx) {
+        match crate::memgov::guarded(|| run_one(kind, cfg, doc, cx)) {
             Ok(Step::Drop) => return Ok(Step::Drop),
             Ok(Step::Terminate) => return Ok(Step::Terminate),
             Ok(Step::Reroute) => return Ok(Step::Reroute),
@@ -870,6 +888,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 Some(p) => {
                     let inner = Cx {
                         nested: cx.nested,
+                        ran: cx.ran,
                         srv: cx.srv,
                         depth: cx.depth + 1,
                     };
@@ -2332,11 +2351,12 @@ pub fn apply(
         .map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
     let mut doc = new_doc(index, id, src);
     let stored = srv.meta("pipelines");
-    let nested = std::cell::Cell::new(0);
+    let (nested, ran) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
     let cx = Cx {
         srv,
         depth: 0,
         nested: &nested,
+        ran: &ran,
     };
     let mut seen = vec![index.to_string()];
     let mut queue: std::collections::VecDeque<String> = names.into();
@@ -2512,11 +2532,12 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
         .get("docs")
         .and_then(|x| x.as_array())
         .ok_or_else(|| bad("[docs] required property is missing"))?;
-    let nested = std::cell::Cell::new(0);
+    let (nested, ran) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
     let cx = Cx {
         srv,
         depth: 0,
         nested: &nested,
+        ran: &ran,
     };
     let mut out = Vec::with_capacity(docs.len());
     for d in docs {

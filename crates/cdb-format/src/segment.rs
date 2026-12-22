@@ -1349,6 +1349,14 @@ impl SegmentReader {
     }
 
     /// The whole column dictionary in code order (for merging segments).
+    /// The bytes the dictionary of a keyword column is stored in, 0 for other columns.
+    pub fn dict_bytes(&self, meta: &ColumnMeta) -> Result<usize> {
+        if meta.kw.is_none() {
+            return Ok(0);
+        }
+        Ok(self.dict_index(meta)?.chunks.iter().map(|c| c.1 as usize).sum())
+    }
+
     pub fn dict_all(&self, meta: &ColumnMeta) -> Result<StrVec> {
         let idx = self.dict_index(meta)?;
         let mut out = StrVec::with_capacity(Self::kw(meta)?.dict_count as usize, 0);

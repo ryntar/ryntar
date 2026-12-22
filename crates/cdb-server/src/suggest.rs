@@ -93,6 +93,7 @@ pub fn run(
         if name == "text" {
             continue;
         }
+        crate::memgov::check_search("suggest")?;
         let d = def
             .as_object()
             .ok_or_else(|| EsError::parsing(format!("suggestion [{name}] must be an object")))?;
@@ -367,9 +368,22 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
     };
     let threshold = |x: f64| if x < 1.0 { x * num_docs as f64 } else { x };
     let Some(analyzer) = analyzer else { return Ok(vec![]) };
-    let utf16 = |b: usize| text[..b].encode_utf16().count();
+    // (from the place asked for last: the tokens come in order)
+    let last = std::cell::Cell::new((0usize, 0usize));
+    let utf16 = |b: usize| {
+        let (at, units) = last.get();
+        let units = if b >= at {
+            units + text[at..b].encode_utf16().count()
+        } else {
+            units - text[b..at].encode_utf16().count()
+        };
+        last.set((b, units));
+        units
+    };
     let mut entries = Vec::new();
     for tok in analyzer.analyze(text) {
+        // (the text of the request may serve any number of suggestions)
+        crate::memgov::check_search("suggest")?;
         let word: Vec<char> = tok.term.chars().collect();
         let mut own = 0u64;
         for (st, tf) in &segs {

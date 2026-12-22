@@ -169,6 +169,81 @@ pub fn uuid() -> String {
     new_id().chars().take(22).collect()
 }
 
+thread_local! {
+    static BY: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+struct Expired;
+
+/// Runs `f`, whose long loops look at the clock ([`in_time`]); `None`: `end` came.
+pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<T> {
+    struct Back(Option<std::time::Instant>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            BY.with(|u| u.set(self.0));
+        }
+    }
+    let _back = Back(BY.with(|u| u.replace(Some(end))));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(p) if p.is::<Expired>() => None,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+/// Ends the work of [`finished_by`] on this thread when its time is over.
+pub fn in_time() {
+    if BY.with(|u| u.get()).is_some_and(|u| std::time::Instant::now() >= u) {
+        std::panic::resume_unwind(Box::new(Expired));
+    }
+}
+
+/// Compiled patterns by their text, up to [`Compiled::MOST`] bytes of them.
+pub struct Compiled<T> {
+    map: std::collections::HashMap<String, T>,
+    bytes: usize,
+}
+
+impl<T> Default for Compiled<T> {
+    fn default() -> Self {
+        Compiled {
+            map: Default::default(),
+            bytes: 0,
+        }
+    }
+}
+
+impl<T: Clone> Compiled<T> {
+    const MOST: usize = 32 << 20;
+
+    pub fn get(&self, key: &str) -> Option<T> {
+        self.map.get(key).cloned()
+    }
+
+    pub fn insert(&mut self, key: String, v: T, bytes: usize) {
+        let bytes = bytes + key.len();
+        if self.bytes + bytes > Self::MOST {
+            self.map.clear();
+            self.bytes = 0;
+        }
+        self.bytes += bytes;
+        self.map.insert(key, v);
+    }
+}
+
+/// A regular expression and the bytes it takes at most: the smallest limit it compiles under (10 MB, the limit of the
+/// library, at last).
+pub fn regex_and_size(pattern: &str) -> Result<(regex::Regex, usize), regex::Error> {
+    for limit in [32 << 10, 256 << 10, 2 << 20] {
+        match regex::RegexBuilder::new(pattern).size_limit(limit).build() {
+            Ok(re) => return Ok((re, limit)),
+            Err(regex::Error::CompiledTooBig(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((regex::Regex::new(pattern)?, 10 << 20))
+}
+
 /// Parse an ES duration ("1s", "500ms", "1m"); "-1" and garbage → None.
 pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
     let s = s.trim();
@@ -500,6 +575,18 @@ pub fn deeper_than(b: &[u8], most: usize) -> bool {
         i += 1;
     }
     false
+}
+
+/// About what `v` holds in memory besides itself.
+pub fn json_heap(v: &serde_json::Value) -> usize {
+    use serde_json::Value as J;
+    const ONE: usize = std::mem::size_of::<J>();
+    match v {
+        J::String(s) => s.len(),
+        J::Array(a) => a.iter().map(|x| ONE + json_heap(x)).sum(),
+        J::Object(o) => o.iter().map(|(k, x)| 2 * ONE + 32 + k.len() + json_heap(x)).sum(),
+        _ => 0,
+    }
 }
 
 #[cfg(test)]

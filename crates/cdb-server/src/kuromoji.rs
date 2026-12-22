@@ -315,6 +315,8 @@ impl UserDict {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            // (pieces, their lengths and readings)
+            crate::analysis::charge(64 * line.bytes().filter(|b| *b == b',' || b.is_ascii_whitespace()).count());
             let parts: Vec<&str> = line.split(',').map(str::trim).collect();
             if parts.len() < 4 {
                 // (what comes of reading the columns in Lucene)

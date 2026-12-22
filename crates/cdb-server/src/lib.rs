@@ -192,6 +192,7 @@ mod vixpart;
 pub use auth::{Credential, Role};
 pub use embed::{Builder, Server, StopHandle};
 pub use http::Limits as HttpLimits;
+pub use memgov::allocated;
 pub use routes::{encode_segment, Database, Request, Response};
 pub use settings::{help, init_logging, ClusterConfig, Config, Error, KvConfig, McpConfig, TlsConfig};
 

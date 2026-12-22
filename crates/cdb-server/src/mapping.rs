@@ -1401,7 +1401,15 @@ impl Mapping {
                 if let Some(m) = t.get("mapping") {
                     let mut m = m.clone();
                     if let Some(o) = m.as_object_mut() {
-                        if o.get("type").and_then(|x| x.as_str()) == Some("{dynamic_type}") {
+                        if o.get("type").is_none_or(|t| t.is_null()) {
+                            // (the type the value has: without one it would be an object)
+                            let own = match mtype {
+                                "string" => "text",
+                                "double" => "float",
+                                t => t,
+                            };
+                            o.insert("type".into(), own.into());
+                        } else if o.get("type").and_then(|x| x.as_str()) == Some("{dynamic_type}") {
                             o.insert(
                                 "type".into(),
                                 J::String(if mtype == "string" {

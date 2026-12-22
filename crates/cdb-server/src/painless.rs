@@ -342,7 +342,7 @@ impl V {
             }
         }
         let mut todo: Vec<V> = Vec::new();
-        let mut look = |v: &V, todo: &mut Vec<V>| -> EsResult<()> {
+        let look = |v: &V, todo: &mut Vec<V>| -> EsResult<()> {
             let at = match v {
                 V::List(l) => Rc::as_ptr(l) as *const (),
                 V::Map(m) => Rc::as_ptr(m) as *const (),

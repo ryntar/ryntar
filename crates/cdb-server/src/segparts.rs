@@ -165,7 +165,7 @@ pub struct BuildCx<'a> {
     pub docs: &'a [&'a PendingDoc],
     pub order: &'a [usize],
     /// per column: the first value of every row (`None`: the row has none)
-    pub cols: &'a HashMap<u32, Vec<Option<&'a Val>>>,
+    pub cols: &'a crate::index::ColRows<'a>,
     /// per column: the further values of multi-valued rows, (row, value) in row order
     pub extra: &'a HashMap<u32, Vec<(u32, &'a Val)>>,
     /// the multi-value structures computed while the columns were written (in memory, not yet in files)
@@ -591,12 +591,13 @@ impl SegPart for VectorsPart {
     }
 
     fn build(&self, cx: &BuildCx<'_>) -> EsResult<PartOut> {
-        let fields: Vec<(&FieldDef, &Vec<Option<&Val>>)> = cx
+        let built: Vec<(&FieldDef, Vec<Option<&Val>>)> = cx
             .defs
             .iter()
             .filter(|d| matches!(d.ty, FType::DenseVector(_)))
-            .filter_map(|d| cx.cols.get(&d.col).map(|v| (d, v)))
+            .filter_map(|d| cx.cols.get(d.col).map(|v| (d, v)))
             .collect();
+        let fields: Vec<(&FieldDef, &Vec<Option<&Val>>)> = built.iter().map(|(d, v)| (*d, v)).collect();
         let vectors = if fields.is_empty() {
             Vec::new()
         } else {

@@ -240,7 +240,7 @@ fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mu
         });
         return;
     }
-    for t in shingle_for(shingle, an.analyze(text)) {
+    for t in shingle_for(shingle, an.analyze_all(text)) {
         f(&t.term, t.pos);
     }
 }

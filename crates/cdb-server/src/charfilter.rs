@@ -26,6 +26,14 @@ pub struct Filtered {
 }
 
 impl CharFilter {
+    /// The most units a rule puts in the place of one.
+    pub fn growth(&self) -> usize {
+        match self {
+            CharFilter::Mapping(m) => m.rules.values().map(Vec::len).max().unwrap_or(1).max(1),
+            CharFilter::IterationMark { .. } => 1,
+        }
+    }
+
     pub fn apply(&self, text: &str) -> Filtered {
         match self {
             CharFilter::Mapping(m) => m.apply(text),

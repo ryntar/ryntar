@@ -788,6 +788,11 @@ pub struct Node {
     incarnation: String,
 }
 
+/// The error of a thread that ended without a result: its own ([`crate::memgov::raise`]) or `what`.
+fn ended(p: Box<dyn std::any::Any + Send>, what: &str) -> EsError {
+    crate::memgov::raised(p).unwrap_or_else(|_| err500(what))
+}
+
 fn err500(e: impl std::fmt::Display) -> EsError {
     EsError::new(500, "exception", e.to_string())
 }
@@ -2292,7 +2297,7 @@ impl Remote<'_> {
                 })
                 .collect();
             hs.into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err(err500("suggest panicked"))))
+                .map(|h| h.join().unwrap_or_else(|p| Err(ended(p, "suggest panicked"))))
                 .collect()
         })
     }
@@ -2334,7 +2339,7 @@ impl Remote<'_> {
                 })
                 .collect();
             hs.into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err(err500("dfs panicked"))))
+                .map(|h| h.join().unwrap_or_else(|p| Err(ended(p, "dfs panicked"))))
                 .collect()
         });
         let mut all = crate::query::DfsStats::default();
@@ -3673,7 +3678,8 @@ fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let timeout = req
         .param("timeout")
         .and_then(util::parse_duration)
-        .unwrap_or(Duration::from_secs(30));
+        .unwrap_or(Duration::from_secs(30))
+        .min(Duration::from_secs(3600));
     let rank = |s: &str| match s {
         "green" => 0,
         "yellow" => 1,
@@ -3938,7 +3944,7 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, Stri
             })
             .collect();
         hs.into_iter()
-            .map(|h| h.join().map_err(|_| err500("bulk worker panicked")))
+            .map(|h| h.join().map_err(|p| ended(p, "bulk worker panicked")))
             .collect()
     });
     let mut out = Vec::new();

@@ -533,6 +533,20 @@ fn named_pattern(name: &str) -> Option<&'static str> {
     })
 }
 
+/// The longest format, of dates and of numbers: it is printed once for every bucket or hit.
+pub const MAX_FORMAT: usize = 4096;
+
+/// The refusal of a format longer than [`MAX_FORMAT`].
+pub fn format_length(format: &str) -> Result<(), String> {
+    if format.len() > MAX_FORMAT {
+        return Err(format!(
+            "a [format] of [{}] characters is longer than the limit of [{MAX_FORMAT}]",
+            format.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Whether `format_date` can print by a format of an aggregation (every pattern of a `||` list is checked,
 /// as Elasticsearch builds them all): `Err` carries the reason of the `illegal_argument_exception`.
 pub fn check_format(format: &str) -> Result<(), String> {
@@ -563,6 +577,7 @@ pub fn check_format(format: &str) -> Result<(), String> {
         "weekyear",
         "iso8601",
     ];
+    format_length(format)?;
     for p in format.split("||").map(str::trim) {
         if ISO.contains(&p) || matches!(p, "epoch_millis" | "epoch_second") || named_pattern(p).is_some() {
             continue;
@@ -589,6 +604,9 @@ pub fn check_format(format: &str) -> Result<(), String> {
 /// Formats an instant for output (`key_as_string`, `from_as_string`): in the given zone, by a named format
 /// or a Java-style pattern (the first of a `||` list). Without a format — `strict_date_optional_time`.
 pub fn format_date(format: Option<&str>, utc: i64, zone: &crate::tz::Zone) -> String {
+    if let Err(e) = format.map_or(Ok(()), format_length) {
+        crate::memgov::raise(crate::error::EsError::illegal(e));
+    }
     let local = zone.to_local(utc);
     let (y, mo, d, in_day) = civil_of(local);
     let (h, mi, s, ms) = (

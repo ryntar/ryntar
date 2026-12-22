@@ -190,9 +190,11 @@ pub fn parse_weighted(body: &J) -> EsResult<Q> {
         None => Prune::Off,
         Some(c) => Prune::On(Pruning::parse(c, true).ok_or_else(|| field_error(NAME, "pruning_config"))?),
     };
+    let tokens = tokens.ok_or_else(|| field_error(NAME, "tokens"))?;
+    crate::query::limits::check_clauses(tokens.len())?;
     Ok(Q::Sparse(Arc::new(SparseQ {
         field: field.clone(),
-        tokens: tokens.ok_or_else(|| field_error(NAME, "tokens"))?,
+        tokens,
         prune,
         boost: boost_of(o)?,
     })))

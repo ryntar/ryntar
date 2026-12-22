@@ -51,6 +51,8 @@ fn length(n: usize) -> u16 {
 pub struct SynonymEntry {
     pub outputs: Vec<Vec<String>>,
     pub keep: bool,
+    /// what the outputs have together
+    bytes: usize,
     /// the outputs once there are [`MANY`]
     seen: HashSet<Vec<String>>,
 }
@@ -66,6 +68,8 @@ pub struct SynonymMap {
     starts: HashSet<u64>,
     /// hashes of the sequences themselves
     whole: HashSet<u64>,
+    /// bytes and words of all outputs of the sequence that has the most
+    pub widest: usize,
 }
 
 /// A hash that goes on from the one of the words before.
@@ -106,7 +110,11 @@ impl SynonymMap {
             e.seen.insert(output.to_vec())
         };
         if new {
+            // (a rule of n words makes n * n)
+            crate::memgov::tick("synonyms");
             e.outputs.push(output.to_vec());
+            e.bytes += output.iter().map(|w| 1 + w.len()).sum::<usize>();
+            self.widest = self.widest.max(e.bytes);
         }
     }
 

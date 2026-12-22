@@ -180,7 +180,7 @@ impl Route {
             db,
         };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.handler)(&req).into_http()))
-            .unwrap_or_else(|_| http::panicked())
+            .unwrap_or_else(http::panicked)
     }
 }
 

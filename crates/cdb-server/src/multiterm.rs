@@ -336,6 +336,8 @@ impl TermMatcher {
                 });
             }
         }
+        // (up to three automata of [`REGEX_SIZE_LIMIT`] each, for as many patterns as the request has)
+        crate::memgov::check_search("regexp")?;
         let mut source = String::with_capacity(pattern.len() + 16);
         source.push_str("^(?:");
         ast.emit(&mut source);

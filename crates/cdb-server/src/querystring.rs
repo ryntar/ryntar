@@ -16,6 +16,7 @@ use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef, Mapping};
 use crate::query::{Fuzz, Q};
 use serde_json::{json, Value as J};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Fields a default-field pattern may expand to (the Elasticsearch limit derives from
@@ -967,19 +968,31 @@ struct Expander<'a> {
     /// always when the fields come from a pattern — a pattern meets fields of every type. A field the query
     /// names explicitly is strict.
     skip_misfits: std::cell::Cell<bool>,
+    /// the fields of a clause that names none
+    default: std::cell::OnceCell<Vec<(&'a FieldDef, f32)>>,
+    /// queries made so far
+    made: std::cell::Cell<usize>,
 }
 
-impl Expander<'_> {
+impl<'a> Expander<'a> {
     /// The fields a clause addresses, with their boosts.
-    fn fields(&self, field: &Option<String>) -> EsResult<Vec<(&FieldDef, f32)>> {
-        let mut out: Vec<(&FieldDef, f32)> = Vec::new();
+    fn fields(&self, field: &Option<String>) -> EsResult<Vec<(&'a FieldDef, f32)>> {
+        let mut out: Vec<(&'a FieldDef, f32)> = Vec::new();
         self.skip_misfits.set(match field {
             Some(f) => self.opts.lenient || f.contains('*'),
             None => self.opts.lenient || self.opts.all_fields || self.opts.fields.iter().any(|(f, _)| f.contains('*')),
         });
+        if let Some(known) = self.default.get().filter(|_| field.is_none()) {
+            return Ok(known.clone());
+        }
+        let mapping: &'a Mapping = self.mapping;
+        let (mut there, mut asked) = (HashSet::<&'a str>::new(), HashSet::<String>::new());
         let mut add = |pattern: &str, boost: f32| {
-            for f in self.mapping.matching(pattern) {
-                if (searchable(f) || !pattern.contains('*')) && !out.iter().any(|(o, _)| o.path == f.path) {
+            if !asked.insert(pattern.to_string()) {
+                return;
+            }
+            for f in mapping.matching(pattern) {
+                if (searchable(f) || !pattern.contains('*')) && there.insert(f.path.as_str()) {
                     out.push((f, boost));
                 }
             }
@@ -1003,6 +1016,9 @@ impl Expander<'_> {
             if let Some((f, _)) = out.iter().find(|(f, _)| matches!(f.ty, FType::DenseVector(_))) {
                 return Err(crate::vectors::no_query(f, "match"));
             }
+        }
+        if field.is_none() {
+            let _ = self.default.set(out.clone());
         }
         Ok(out)
     }
@@ -1031,6 +1047,12 @@ impl Expander<'_> {
         for (f, boost) in self.fields(field)? {
             if let Some(q) = leaf(f)? {
                 queries.push(with_boost(q, boost));
+                // (counted as it grows: the limit of clauses is checked once all of them are there)
+                self.made.set(self.made.get() + 1);
+                if self.made.get() > 4 * crate::query::limits::MAX_CLAUSE_COUNT {
+                    return Err(crate::query::limits::too_many_clauses());
+                }
+                crate::memgov::check_search("query_string")?;
             }
         }
         Ok(match queries.len() {
@@ -1277,6 +1299,8 @@ pub fn expand(ast: &Node, opts: &Opts, mapping: &Mapping) -> EsResult<Q> {
         mapping,
         opts,
         skip_misfits: std::cell::Cell::new(false),
+        default: Default::default(),
+        made: Default::default(),
     }
     .expand(ast)?;
     // minimum_should_match and boost apply to the query as a whole

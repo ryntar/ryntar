@@ -74,6 +74,18 @@ pub struct NestedDoc {
     pub row: PendingDoc,
 }
 
+/// The longest path of a field, in bytes (a key as long as the longest term of Lucene, and then some).
+const MAX_PATH: usize = 64 << 10;
+
+fn path_length(n: usize) -> EsResult<()> {
+    if n > MAX_PATH {
+        return Err(EsError::document_parsing(format!(
+            "a field name of [{n}] bytes is longer than the limit of [{MAX_PATH}]"
+        )));
+    }
+    Ok(())
+}
+
 /// What parsing one document has to carry across its nested objects.
 struct NestState<'s> {
     /// nested objects created so far (`index.mapping.nested_objects.limit`)
@@ -1116,8 +1128,10 @@ impl Seg {
                     Some(k) => self.rows as usize * 4 + k.dict_count as usize * 56,
                     None => self.rows as usize * 8,
                 };
-                if bytes > 1 << 20 {
-                    crate::memgov::check_room(bytes, "<fielddata>")?;
+                // (twice as strings: as they are read, and one by one)
+                let text = self.reader.dict_bytes(&meta)?.saturating_mul(3);
+                if bytes + text > 1 << 20 {
+                    crate::memgov::check_room(bytes + text, "<fielddata>")?;
                 }
             }
             let d = self.decode_col(col)?;
@@ -2858,7 +2872,7 @@ impl Index {
         scope: Option<&str>,
         state: &mut NestState<'s>,
     ) -> EsResult<()> {
-        let mut stack: Vec<(String, &serde_json::Map<String, J>)> = vec![(prefix, obj)];
+        let mut stack: Vec<(Arc<str>, &serde_json::Map<String, J>)> = vec![(prefix.into(), obj)];
         // most mappings have none of these: the checks then cost nothing per key
         let (has_disabled, has_flattened, has_nested) = {
             let m = self.mapping_brief();
@@ -2866,6 +2880,7 @@ impl Index {
         };
         while let Some((prefix, obj)) = stack.pop() {
             for (k, v) in obj {
+                path_length(prefix.len() + 1 + k.len())?;
                 let path = if prefix.is_empty() {
                     k.clone()
                 } else {
@@ -2913,7 +2928,7 @@ impl Index {
                         } else if as_field {
                             self.index_value(&path, v, out)?;
                         } else {
-                            stack.push((path, o));
+                            stack.push((path.into(), o));
                         }
                         continue;
                     }
@@ -2944,7 +2959,7 @@ impl Index {
                     let Some(probe) = probe else { continue };
                     if let J::Object(o) = probe {
                         let J::Array(items) = v else {
-                            stack.push((path, o));
+                            stack.push((path.into(), o));
                             continue;
                         };
                         // An array of objects (type `object`, not `nested`) is flattened, as in Elasticsearch:
@@ -2970,9 +2985,11 @@ impl Index {
                                 }
                             }
                         }
+                        // (one path for all of them)
+                        let shared: Arc<str> = path.as_str().into();
                         for item in items {
                             match item {
-                                J::Object(o) => stack.push((path.clone(), o)),
+                                J::Object(o) => stack.push((shared.clone(), o)),
                                 J::Null => {}
                                 _ => {
                                     return Err(EsError::document_parsing(format!(
@@ -3032,7 +3049,7 @@ impl Index {
                             )
                         )
                     {
-                        stack.push((path, o));
+                        stack.push((path.into(), o));
                         continue;
                     }
                 }
@@ -3144,7 +3161,7 @@ impl Index {
         out: &mut ParsedDoc,
         scope: Option<&str>,
         state: &mut NestState<'s>,
-        stack: &mut Vec<(String, &'s serde_json::Map<String, J>)>,
+        stack: &mut Vec<(Arc<str>, &'s serde_json::Map<String, J>)>,
     ) -> EsResult<()> {
         let items: Vec<&'s J> = match v {
             J::Array(a) => a.iter().collect(),
@@ -3154,7 +3171,7 @@ impl Index {
             // the level above is taking the fields of this one: its objects are read as plain objects
             for item in items {
                 if let J::Object(o) = item {
-                    stack.push((path.to_string(), o));
+                    stack.push((path.to_string().into(), o));
                 }
             }
             return Ok(());
@@ -3279,29 +3296,34 @@ impl Index {
             }
             _ => {}
         }
-        fn leaves(prefix: &str, v: &J, out: &mut Vec<(String, J)>) {
+        // values per key (each key kept once), and all of them together for the field itself
+        type ByKey = std::collections::BTreeMap<String, Vec<J>>;
+        fn leaves(prefix: &str, v: &J, by_key: &mut ByKey, all: &mut Vec<J>) -> EsResult<()> {
             match v {
                 J::Object(o) => {
                     for (k, x) in o {
-                        leaves(&format!("{prefix}.{k}"), x, out);
+                        path_length(prefix.len() + 1 + k.len())?;
+                        leaves(&format!("{prefix}.{k}"), x, by_key, all)?;
                     }
                 }
-                J::Array(a) => a.iter().for_each(|x| leaves(prefix, x, out)),
+                J::Array(a) => a.iter().try_for_each(|x| leaves(prefix, x, by_key, all))?,
                 J::Null => {}
-                other => out.push((prefix.to_string(), other.clone())),
+                other => {
+                    all.push(other.clone());
+                    match by_key.get_mut(prefix) {
+                        Some(values) => values.push(other.clone()),
+                        None => {
+                            by_key.insert(prefix.to_string(), vec![other.clone()]);
+                        }
+                    }
+                }
             }
+            Ok(())
         }
-        let mut found = Vec::new();
-        leaves(root, v, &mut found);
-        if found.is_empty() {
+        let (mut by_key, mut all) = (ByKey::new(), Vec::new());
+        leaves(root, v, &mut by_key, &mut all)?;
+        if all.is_empty() {
             return Ok(());
-        }
-        // values per key, and all of them together for the field itself
-        let mut by_key: std::collections::BTreeMap<String, Vec<J>> = Default::default();
-        let mut all = Vec::with_capacity(found.len());
-        for (key, value) in found {
-            all.push(value.clone());
-            by_key.entry(key).or_default().push(value);
         }
         for (key, values) in by_key {
             if key != root {
@@ -3495,6 +3517,29 @@ impl Index {
         self.index_defs(std::iter::once(&f).chain(subs.iter()), &values, out)
     }
 
+    /// Refuses a text whose analyzer makes too much of it. Now, not when the segment is built: the document is
+    /// acknowledged by then.
+    fn check_analysis(&self, def: &FieldDef, values: &[&J]) -> EsResult<()> {
+        if !self.analyzers.grows() {
+            return Ok(());
+        }
+        let FType::Text { analyzer, .. } = &def.ty else {
+            return Ok(());
+        };
+        let Ok(an) = self.analyzers.get(analyzer) else {
+            return Ok(());
+        };
+        for text in values.iter().filter_map(|v| v.as_str()) {
+            if let Err(e) = an.check(text) {
+                return Err(EsError::document_parsing(format!(
+                    "failed to parse field [{}] of type [text]: {}",
+                    def.path, e.reason
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Converts the values of a field and of its multi-fields into column values of the document.
     fn index_defs<'d>(
         &self,
@@ -3505,6 +3550,7 @@ impl Index {
         for def in defs {
             if def.ty.is_text() {
                 // text is indexed lazily from _source (see Seg::text_field)
+                self.check_analysis(def, values)?;
                 continue;
             }
             // doc-valued types take any number of values (see `MultiCol`; the further points of a `geo_point`
@@ -3656,7 +3702,13 @@ impl Index {
                     Ok(Some(match &def.ty {
                         FType::Keyword { ignore_above } => {
                             let s = match x {
-                                J::String(s) => s.clone(),
+                                J::String(s) => {
+                                    // (every multi-field of the type has a copy)
+                                    if s.len() > 4096 {
+                                        crate::memgov::take(s.len(), "<bulk>");
+                                    }
+                                    s.clone()
+                                }
                                 J::Bool(b) => b.to_string(),
                                 J::Number(n) => n.to_string(),
                                 _ => return Err(bad("keyword")),
@@ -3664,6 +3716,9 @@ impl Index {
                             if ignore_above.is_some_and(|n| s.chars().count() > n) {
                                 ignored_above = true;
                                 return Ok(None);
+                            }
+                            if def.index && s.len() > MAX_TERM {
+                                return Err(fail(immense_term(&def.path, &s)));
                             }
                             Val::S(s)
                         }
@@ -4074,6 +4129,7 @@ impl Index {
             + doc
                 .vals
                 .iter()
+                .chain(&doc.extra)
                 .map(|(_, v)| if let Val::S(x) = v { x.len() } else { 0 })
                 .sum::<usize>();
         if !doc.nested.is_empty() {
@@ -5197,10 +5253,13 @@ impl Index {
         }
         // columns by mapping fields
         let defs = column_defs(&self.mapping());
-        let mut col_rows: HashMap<u32, Vec<Option<&Val>>> = HashMap::new();
+        let mut col_rows = ColRows {
+            rows: n,
+            vals: HashMap::new(),
+        };
         for (row, &i) in order.iter().enumerate() {
             for (c, v) in &docs[i].doc.vals {
-                col_rows.entry(*c).or_insert_with(|| vec![None; n])[row] = Some(v);
+                col_rows.vals.entry(*c).or_default().push((row as u32, v));
             }
         }
         // further values of multi-valued rows by column: (row, value), in row order
@@ -5213,7 +5272,8 @@ impl Index {
         let mut multi = MultiCols::new();
         let mut shapes = HashMap::new();
         for d in &defs {
-            let Some(vals) = col_rows.get(&d.col) else { continue };
+            let Some(vals) = col_rows.get(d.col) else { continue };
+            let vals = &vals;
             let valid = Bitmap::from_fn(n, |i| vals[i].is_some());
             let vref = (!valid.all()).then_some(&valid);
             let extra = extra_rows.get(&d.col);
@@ -6007,6 +6067,20 @@ pub struct AliasMeta {
     pub search_routing: Option<String>,
 }
 
+/// The longest term of Lucene, in bytes.
+const MAX_TERM: usize = 32_766;
+
+/// `KeywordFieldMapper.indexValue`: a value that cannot be a term.
+fn immense_term(field: &str, s: &str) -> EsError {
+    let start: Vec<String> = s.bytes().take(30).map(|b| (b as i8).to_string()).collect();
+    EsError::illegal(format!(
+        "Document contains at least one immense term in field=\"{field}\" (whose UTF8 encoding is longer than the \
+         max length {MAX_TERM}), all of which were skipped. Please correct the analyzer to not produce such terms. \
+         The prefix of the first immense term is: '[{}]...'",
+        start.join(", ")
+    ))
+}
+
 impl AliasMeta {
     /// An alias as its definition gives it (`routing` sets both routings).
     pub fn from_def(d: &J) -> AliasMeta {
@@ -6023,6 +6097,25 @@ impl AliasMeta {
             index_routing: text("index_routing").or(both.clone()),
             search_routing: text("search_routing").or(both),
         }
+    }
+}
+
+/// The first values of the rows of a new segment by column. Kept as pairs: a place for every row in every column would
+/// be gigabytes for documents of a few fields each out of a thousand.
+pub(crate) struct ColRows<'a> {
+    rows: usize,
+    vals: HashMap<u32, Vec<(u32, &'a Val)>>,
+}
+
+impl<'a> ColRows<'a> {
+    /// The value of each row, or none when no row has one.
+    pub fn get(&self, col: u32) -> Option<Vec<Option<&'a Val>>> {
+        let pairs = self.vals.get(&col)?;
+        let mut out = vec![None; self.rows];
+        for (r, v) in pairs {
+            out[*r as usize] = Some(*v);
+        }
+        Some(out)
     }
 }
 

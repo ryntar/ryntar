@@ -120,6 +120,7 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
     }
     let mut docs = Vec::with_capacity(entries.len());
     for (index, id, source) in entries {
+        crate::memgov::check_search("<mget>")?;
         let Some(index) = index else {
             return Err(EsError::new(
                 400,
@@ -353,6 +354,9 @@ fn key_position(body: &[u8], key: &str) -> (usize, usize) {
     (line, col)
 }
 
+/// The most wildcards of one `_field_caps`.
+const MAX_PATTERNS: usize = 4_096;
+
 /// `GET|POST /_field_caps`, `/{index}/_field_caps`.
 pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Response> {
     if !matches!(req.method.as_str(), "GET" | "POST") {
@@ -371,7 +375,29 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
             ))
         }
     };
-    let wanted = |name: &str| patterns.iter().any(|p| p == name || crate::util::wildcard(p, name));
+    let (wild, exact): (std::collections::HashSet<&str>, std::collections::HashSet<&str>) = patterns
+        .iter()
+        .map(String::as_str)
+        .partition(|p| p.contains(['*', '?']));
+    if wild.len() > MAX_PATTERNS {
+        return Err(EsError::illegal(format!(
+            "[fields] has [{}] patterns, the most is [{MAX_PATTERNS}]",
+            wild.len()
+        )));
+    }
+    // (every index has much the same names, and an object asks for all below it)
+    let asked: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
+    let wanted = |name: &str| {
+        if exact.contains(name) {
+            return true;
+        }
+        if let Some(w) = asked.borrow().get(name) {
+            return *w;
+        }
+        let w = wild.iter().any(|p| crate::util::wildcard(p, name));
+        asked.borrow_mut().insert(name.to_string(), w);
+        w
+    };
     // `filters`: `+metadata` keeps only metadata fields; `-metadata`, `-nested`, `-multifield`, `-parent`
     // leave out metadata fields, fields inside nested objects, multi-fields, objects
     if let Some(k) = body.as_object().and_then(|o| {
@@ -901,6 +927,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
                 _ => continue,
             };
             let mut last = 0;
+            crate::memgov::check_room(text.len().saturating_mul(40), "_termvectors")?;
             // byte offset → UTF-16 offset, built once per value (offsets are reported in UTF-16 units)
             let mut prefix = vec![0usize; text.len() + 1];
             let mut units = 0usize;
@@ -910,6 +937,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
             }
             prefix[text.len()] = units;
             for tok in analyzer.analyze(&text) {
+                crate::memgov::check_search("_termvectors")?;
                 let utf16 = |byte: usize| prefix.get(byte).copied().unwrap_or(units);
                 terms.entry(tok.term.clone()).or_default().push((
                     pos_base + tok.pos,

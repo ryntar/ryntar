@@ -86,7 +86,20 @@ const SYMS: [&str; 19] = [
     "::", "==", "!=", "<=", ">=", "|", ",", "(", ")", "=", "<", ">", "+", "-", "*", "/", "%", ".", "[",
 ];
 
+/// Characters of a query.
+const MAX_TEXT: usize = 1_000_000;
+
 fn lex(src: &str) -> EsResult<Vec<Lx>> {
+    if src.len() > MAX_TEXT {
+        let n = src.chars().count();
+        if n > MAX_TEXT {
+            return Err(EsError::new(
+                400,
+                "parsing_exception",
+                format!("line -1:-1: ESQL statement is too large [{n} characters > {MAX_TEXT}]"),
+            ));
+        }
+    }
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -1231,6 +1244,9 @@ fn function_error(src: &str, at: usize, name: &str) -> EsError {
 }
 
 fn unknown_function(name: &str) -> String {
+    if name.len() > 100 {
+        return format!("Unknown function [{name}]");
+    }
     let lower = name.to_ascii_lowercase();
     let mut scored: Vec<(f32, &str)> = include_str!("../data/esql/functions.txt")
         .lines()
@@ -3035,7 +3051,7 @@ impl<'a> Exec<'a> {
             return;
         }
         self.pushed += 1;
-        if self.pushed.is_multiple_of(1024) {
+        if self.pushed.is_multiple_of(16) {
             if let Err(e) = crate::memgov::check_search("esql") {
                 (self.done, self.refused) = (true, Some(e));
                 return;
@@ -3047,6 +3063,10 @@ impl<'a> Exec<'a> {
                 Step::Eval(es) => {
                     for e in es {
                         let v = eval(e, &row, &mut self.w);
+                        // (a wide value is copied into every column that names it)
+                        if matches!(&v, V::S(s) if s.len() > 1024) {
+                            crate::memgov::tick("esql");
+                        }
                         row.push(v);
                     }
                 }

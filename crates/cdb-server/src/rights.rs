@@ -270,8 +270,42 @@ fn random() -> String {
     crate::s3::hex(&digest(&[&a.to_le_bytes(), &b.to_le_bytes(), id.as_bytes()])[..16])
 }
 
+/// One of the derivations that run at once: half of the processors, so that wrong passwords do not take them all.
+struct Turn;
+
+static TURNS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+impl Turn {
+    fn take() -> Turn {
+        let most = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).max(1);
+        let mut n = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= most {
+            n = TURNS.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        Turn
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *TURNS.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        TURNS.1.notify_one();
+    }
+}
+
 /// PBKDF2 with HMAC-SHA256, one block.
 fn derive(password: &[u8], salt: &str) -> String {
+    // (HMAC takes the digest of a key longer than its block, here once and not on each of the passes)
+    let short;
+    let password = match password.len() > 64 {
+        true => {
+            short = digest(&[password]);
+            &short[..]
+        }
+        false => password,
+    };
+    let _turn = Turn::take();
     let mut first = salt.as_bytes().to_vec();
     first.extend(1u32.to_be_bytes());
     let mut u = crate::s3::hmac(password, &first);
@@ -314,7 +348,13 @@ fn right_password(user: &J, secret: &[u8]) -> bool {
 /// The user of the cluster with this name and password.
 pub fn sign_in(srv: &Server, name: &[u8], secret: &[u8]) -> Option<&'static Credential> {
     let name = std::str::from_utf8(name).ok()?;
-    let user = srv.with_meta(USERS, |m| m.and_then(|m| m.get(name)).cloned());
+    let (any, user) = srv.with_meta(USERS, |m| {
+        (m.is_some_and(|m| !m.is_empty()), m.and_then(|m| m.get(name)).cloned())
+    });
+    if !any {
+        // (no user was ever made: there is no name to hide)
+        return None;
+    }
     let Some(user) = user else {
         // (as long as for a user that exists)
         std::hint::black_box(derive(secret, "none"));

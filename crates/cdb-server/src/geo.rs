@@ -171,6 +171,53 @@ fn segs_intersect(p1: (f64, f64), p2: (f64, f64), q1: (f64, f64), q2: (f64, f64)
         || (d4 == 0.0 && on_seg(p1, p2, q2))
 }
 
+/// Whether `meet` holds for an edge of `a` and one of `b`; it holds only for edges that touch. Many edges go in the
+/// order of their lowest points, so that only those at one height are compared.
+fn any_pair(a: &[(f64, f64)], b: &[(f64, f64)], meet: impl Fn(&[(f64, f64)], &[(f64, f64)]) -> bool) -> bool {
+    if a.len().saturating_mul(b.len()) <= 1 << 12 {
+        return a.windows(2).any(|x| b.windows(2).any(|y| meet(x, y)));
+    }
+    let edges = |r: &[(f64, f64)]| {
+        let mut v: Vec<(f64, f64, u32)> = (r.windows(2).enumerate())
+            .map(|(i, e)| (e[0].1.min(e[1].1), e[0].1.max(e[1].1), i as u32))
+            .collect();
+        v.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+        v
+    };
+    let (ea, eb) = (edges(a), edges(b));
+    let (mut i, mut j) = (0, 0);
+    // (edges that began and may still reach the height of the next one)
+    let (mut on_a, mut on_b): (Vec<(f64, u32)>, Vec<(f64, u32)>) = Default::default();
+    let mut n = 0usize;
+    while i < ea.len() || j < eb.len() {
+        n += 1;
+        if n.is_multiple_of(1024) {
+            crate::util::in_time();
+        }
+        let from_a = j >= eb.len() || (i < ea.len() && ea[i].0 <= eb[j].0);
+        if from_a {
+            let (lo, hi, k) = ea[i];
+            i += 1;
+            on_b.retain(|(top, _)| *top >= lo);
+            let e = &a[k as usize..k as usize + 2];
+            if on_b.iter().any(|(_, m)| meet(e, &b[*m as usize..*m as usize + 2])) {
+                return true;
+            }
+            on_a.push((hi, k));
+        } else {
+            let (lo, hi, k) = eb[j];
+            j += 1;
+            on_a.retain(|(top, _)| *top >= lo);
+            let e = &b[k as usize..k as usize + 2];
+            if on_a.iter().any(|(_, m)| meet(&a[*m as usize..*m as usize + 2], e)) {
+                return true;
+            }
+            on_b.push((hi, k));
+        }
+    }
+    false
+}
+
 fn polys_intersect(a: &[Rings], b: &[Rings]) -> bool {
     for pa in a {
         for pb in b {
@@ -189,9 +236,9 @@ fn polys_intersect(a: &[Rings], b: &[Rings]) -> bool {
             }
             for ra in pa {
                 for rb in pb {
-                    for ea in ra.windows(2) {
-                        for eb in rb.windows(2) {
-                            if segs_intersect(ea[0], ea[1], eb[0], eb[1]) {
+                    {
+                        {
+                            if any_pair(ra, rb, |ea, eb| segs_intersect(ea[0], ea[1], eb[0], eb[1])) {
                                 return true;
                             }
                         }
@@ -247,20 +294,13 @@ pub fn shape_within(inner: &[Rings], outer: &[Rings]) -> bool {
                 }
             }
             // an edge that properly crosses the boundary of `outer` leaves it
-            for e in ring.windows(2) {
-                for po in outer {
-                    for ro in po {
-                        for eo in ro.windows(2) {
-                            let (d1, d2) = (orient(eo[0], eo[1], e[0]), orient(eo[0], eo[1], e[1]));
-                            let (d3, d4) = (orient(e[0], e[1], eo[0]), orient(e[0], e[1], eo[1]));
-                            if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
-                                && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
-                            {
-                                return false;
-                            }
-                        }
-                    }
-                }
+            let crosses = |e: &[(f64, f64)], eo: &[(f64, f64)]| {
+                let (d1, d2) = (orient(eo[0], eo[1], e[0]), orient(eo[0], eo[1], e[1]));
+                let (d3, d4) = (orient(e[0], e[1], eo[0]), orient(e[0], e[1], eo[1]));
+                ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+            };
+            if outer.iter().flatten().any(|ro| any_pair(ring, ro, crosses)) {
+                return false;
             }
         }
     }
@@ -1173,5 +1213,49 @@ mod grid_tests {
     fn the_size_of_a_cell_names_a_geohash_length() {
         assert_eq!(geohash_len_for(10_000.0), 5);
         assert_eq!(geohash_len_for(1.0), 11);
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    /// A ring of `n` points around (x, y), its radius uneven.
+    fn ring(n: usize, x: f64, y: f64, r: f64, seed: u64) -> Vec<(f64, f64)> {
+        let mut s = seed;
+        let mut out: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let far = r * (0.7 + 0.3 * (s >> 40) as f64 / (1u64 << 24) as f64);
+                let a = i as f64 / n as f64 * std::f64::consts::TAU;
+                (x + far * a.cos(), y + far * a.sin())
+            })
+            .collect();
+        out.push(out[0]);
+        out
+    }
+
+    #[test]
+    fn edges_in_order_give_what_all_pairs_give() {
+        let meet = |a: &[(f64, f64)], b: &[(f64, f64)]| segs_intersect(a[0], a[1], b[0], b[1]);
+        let mut seen = [0; 2];
+        for i in 0..200u64 {
+            let a = ring(90, 0.0, 0.0, 10.0, i);
+            let b = ring(
+                90,
+                (i % 20) as f64 * 1.2,
+                (i % 7) as f64,
+                0.5 + (i % 5) as f64 * 3.0,
+                i + 1000,
+            );
+            let all = a.windows(2).any(|x| b.windows(2).any(|y| meet(x, y)));
+            assert_eq!(any_pair(&a, &b, meet), all, "{i}");
+            seen[all as usize] += 1;
+        }
+        assert!(seen[0] > 20 && seen[1] > 20, "{seen:?}");
+        // (ten thousand million pairs)
+        let (a, b) = (ring(100_000, 0.0, 0.0, 10.0, 1), ring(100_000, 0.0, 0.0, 1.0, 2));
+        assert!(!any_pair(&a, &b, meet));
+        assert!(shape_within(&[vec![b]], &[vec![ring(1000, 0.0, 0.0, 10.0, 1)]]));
     }
 }

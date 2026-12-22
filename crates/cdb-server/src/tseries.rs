@@ -153,6 +153,9 @@ pub fn column(ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Arc<Dv>> {
                 Some(&c) => c,
                 None => {
                     let c = first.len() as u32;
+                    if c % 1024 == 0 {
+                        crate::memgov::check_search("<fielddata>")?;
+                    }
                     first.push(row);
                     seen.insert(combo.clone().into_boxed_slice(), c);
                     c
@@ -164,6 +167,9 @@ pub fn column(ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Arc<Dv>> {
             .iter()
             .enumerate()
             .map(|(code, &row)| {
+                if code % 1024 == 0 {
+                    crate::memgov::tick("<fielddata>");
+                }
                 let values: Vec<(&str, Vec<u8>, J)> = dims
                     .iter()
                     .zip(&cols)

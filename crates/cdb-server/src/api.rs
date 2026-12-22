@@ -374,7 +374,7 @@ impl Server {
 
     pub fn handle(&self, req: &Request) -> Response {
         let t = Instant::now();
-        let r = self.route(req);
+        let r = crate::memgov::guarded(|| self.route(req));
         let mut resp = match r {
             Ok(r) => r,
             Err(mut e) => {
@@ -1434,6 +1434,10 @@ impl Server {
             let names = list("alias", "aliases");
             match kind.as_str() {
                 "add" => {
+                    // (each index of each alias has its own copy of the filter)
+                    let filter = p.get("filter").map_or(0, |f| f.to_string().len());
+                    let pairs = names.len().saturating_mul(targets.len());
+                    crate::memgov::check_room(pairs.saturating_mul(256 + filter.saturating_mul(8)), "<aliases>")?;
                     for n in &names {
                         if !going.contains(n) {
                             check_alias_name(cat, n)?;
@@ -3742,6 +3746,8 @@ impl Server {
             .filter(|l| !l.iter().all(|b| b.is_ascii_whitespace()));
         let mut responses = Vec::new();
         while let Some(h) = lines.next() {
+            // (the answers are kept until the last one)
+            crate::memgov::check_search("<msearch>")?;
             let header: J = serde_json::from_slice(h).map_err(|e| EsError::x_content(e.to_string()))?;
             let body = lines
                 .next()
@@ -4205,42 +4211,59 @@ pub(crate) fn format_bytes(b: u64) -> String {
 /// `**` — any number of levels, `-path` — exclusion; arrays are transparent; empty objects are not emitted.
 pub fn filter_path(v: J, spec: &str) -> J {
     let (mut inc, mut exc): (Vec<Vec<String>>, Vec<Vec<String>>) = (Vec::new(), Vec::new());
+    let split = |p: &str| {
+        let mut parts: Vec<String> = p.split('.').map(String::from).collect();
+        // (`**.**` takes what `**` does)
+        parts.dedup_by(|a, b| a == "**" && b == "**");
+        parts
+    };
     for p in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         match p.strip_prefix('-') {
-            Some(x) => exc.push(x.split('.').map(String::from).collect()),
-            None => inc.push(p.split('.').map(String::from).collect()),
+            Some(x) => exc.push(split(x)),
+            None => inc.push(split(p)),
         }
     }
     let mut out = if inc.is_empty() {
         v
     } else {
-        fp_include(&v, &inc).unwrap_or_else(|| J::Object(Map::new()))
+        fp_include(&v, &inc, &fp_start(&inc)).unwrap_or_else(|| J::Object(Map::new()))
     };
     if !exc.is_empty() {
-        fp_exclude(&mut out, &exc);
+        fp_exclude(&mut out, &exc, &fp_start(&exc));
     }
     out
 }
 
-/// Step of a path by key: (full match, remaining paths).
-fn fp_step(paths: &[Vec<String>], key: &str) -> (bool, Vec<Vec<String>>) {
+/// A path and how many of its parts were taken.
+type FpAt = (usize, usize);
+
+fn fp_start(paths: &[Vec<String>]) -> Vec<FpAt> {
+    (0..paths.len()).map(|p| (p, 0)).collect()
+}
+
+/// Step of the paths by key: (full match, where they go on).
+fn fp_step(paths: &[Vec<String>], at: &[FpAt], key: &str) -> (bool, Vec<FpAt>) {
     let mut full = false;
     let mut rest = Vec::new();
-    for p in paths {
-        if p.is_empty() {
-            continue;
-        }
-        if p[0] == "**" {
-            rest.push(p.clone()); // ** keeps absorbing levels
-            let (f, r) = fp_step(&[p[1..].to_vec()], key);
-            full |= f || p.len() == 1;
-            rest.extend(r);
-        } else if util::wildcard(&p[0], key) {
-            if p.len() == 1 {
-                full = true;
-            } else {
-                rest.push(p[1..].to_vec());
+    for &(p, i) in at {
+        let path = &paths[p];
+        let mut i = i;
+        while i < path.len() {
+            let last = i + 1 == path.len();
+            if path[i] == "**" {
+                rest.push((p, i)); // ** keeps absorbing levels
+                full |= last;
+                i += 1;
+                continue;
             }
+            if util::wildcard(&path[i], key) {
+                if last {
+                    full = true;
+                } else {
+                    rest.push((p, i + 1));
+                }
+            }
+            break;
         }
     }
     // the same suffix reached through different `**` choices is one state: without this, repeated `**` grow
@@ -4250,16 +4273,16 @@ fn fp_step(paths: &[Vec<String>], key: &str) -> (bool, Vec<Vec<String>>) {
     (full, rest)
 }
 
-fn fp_include(v: &J, paths: &[Vec<String>]) -> Option<J> {
+fn fp_include(v: &J, paths: &[Vec<String>], at: &[FpAt]) -> Option<J> {
     match v {
         J::Object(o) => {
             let mut m = Map::new();
             for (k, x) in o {
-                let (full, rest) = fp_step(paths, k);
+                let (full, rest) = fp_step(paths, at, k);
                 if full {
                     m.insert(k.clone(), x.clone());
                 } else if !rest.is_empty() {
-                    if let Some(y) = fp_include(x, &rest) {
+                    if let Some(y) = fp_include(x, paths, &rest) {
                         m.insert(k.clone(), y);
                     }
                 }
@@ -4267,29 +4290,29 @@ fn fp_include(v: &J, paths: &[Vec<String>]) -> Option<J> {
             (!m.is_empty()).then_some(J::Object(m))
         }
         J::Array(a) => {
-            let items: Vec<J> = a.iter().filter_map(|x| fp_include(x, paths)).collect();
+            let items: Vec<J> = a.iter().filter_map(|x| fp_include(x, paths, at)).collect();
             (!items.is_empty()).then_some(J::Array(items))
         }
         _ => None,
     }
 }
 
-fn fp_exclude(v: &mut J, paths: &[Vec<String>]) {
+fn fp_exclude(v: &mut J, paths: &[Vec<String>], at: &[FpAt]) {
     match v {
         J::Object(o) => {
             let keys: Vec<String> = o.keys().cloned().collect();
             for k in keys {
-                let (full, rest) = fp_step(paths, &k);
+                let (full, rest) = fp_step(paths, at, &k);
                 if full {
                     o.shift_remove(&k);
                 } else if !rest.is_empty() {
                     if let Some(x) = o.get_mut(&k) {
-                        fp_exclude(x, &rest);
+                        fp_exclude(x, paths, &rest);
                     }
                 }
             }
         }
-        J::Array(a) => a.iter_mut().for_each(|x| fp_exclude(x, paths)),
+        J::Array(a) => a.iter_mut().for_each(|x| fp_exclude(x, paths, at)),
         _ => {}
     }
 }
@@ -5007,11 +5030,17 @@ mod server_tests {
     #[test]
     fn filter_path_repeated_double_star_stays_small() {
         let paths = vec![vec!["**".to_string(); 30]];
-        let mut cur = paths;
+        let mut cur = fp_start(&paths);
         for _ in 0..30 {
-            cur = fp_step(&cur, "k").1;
+            cur = fp_step(&paths, &cur, "k").1;
             assert!(cur.len() <= 31);
         }
+        // one request line of them
+        let v = json!({"a": {"b": {"c": {"x": 1, "y": 2}}}});
+        let spec = format!("{}x", "**.".repeat(5_000));
+        assert_eq!(filter_path(v.clone(), &spec), json!({"a": {"b": {"c": {"x": 1}}}}));
+        let spec = format!("{}x", "**.*.".repeat(3_000));
+        assert_eq!(filter_path(v, &spec), json!({}));
     }
 
     /// The shard keeps no record of written-out documents: versions, conflicts and realtime GETs come from the

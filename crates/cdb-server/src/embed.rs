@@ -116,8 +116,7 @@ impl Core {
                 http::error_body(503, "node_closed_exception", "the server has shut down"),
             );
         }
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.api.handle(req)))
-            .unwrap_or_else(|_| http::panicked())
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.api.handle(req))).unwrap_or_else(http::panicked)
     }
 
     /// A request that came over HTTP.
@@ -411,7 +410,7 @@ fn init_auth(cfg: &mut Config) -> Result<(), Error> {
 
 /// Runs a step of a background thread: a panic in it is an error of this step, not the end of the thread.
 pub(crate) fn unpanicked<T>(f: impl FnOnce() -> crate::error::EsResult<T>) -> crate::error::EsResult<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::memgov::guarded(f))).unwrap_or_else(|p| {
         let why = p
             .downcast_ref::<String>()
             .map(String::as_str)

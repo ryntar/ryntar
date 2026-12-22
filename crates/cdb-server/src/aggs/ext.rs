@@ -1190,6 +1190,8 @@ pub(super) fn collect(
                 };
                 sift_down(rows, 0, &better);
             } else {
+                // (every bucket keeps its own rows, of any number of metrics)
+                crate::memgov::check_search("<agg>")?;
                 rows.push(TmRow {
                     key,
                     vals: metric_values(xp, row),
@@ -1235,6 +1237,9 @@ pub(super) fn collect(
             };
             cells.sort_unstable();
             cells.dedup();
+            if cells.len() > 64 {
+                crate::memgov::check_search("<agg>")?;
+            }
             for cell in cells {
                 let b = map.entry(TKey::I(cell)).or_insert_with(|| new_bucket(d));
                 b.count += 1;
@@ -1635,6 +1640,9 @@ fn replay(d: &AggDef, docs: &[SDoc], ctx: &ShardCtx<'_>, hops: &[&AggDef], targe
                 .map(|s| super::prep(s, lctx, lst))
                 .collect::<EsResult<_>>()?;
             for (n, doc) in group.iter().enumerate() {
+                if n % 1024 == 0 {
+                    crate::memgov::check_search("<agg>")?;
+                }
                 let Some(bucket) = target.bucket(start + n) else {
                     continue;
                 };
@@ -1879,8 +1887,15 @@ fn text_terms(analyzer: &crate::analysis::Analyzer, paths: &[String], raw: &[u8]
                     values(x, rest, out);
                 }
                 // (a dotted name written as one key)
+                let longest = m.keys().map(String::len).max().unwrap_or(0);
+                let mut name = first.to_string();
                 for n in 1..parts.len() {
-                    if let Some(x) = m.get(&parts[..=n].join(".")) {
+                    name.push('.');
+                    name.push_str(parts[n]);
+                    if name.len() > longest {
+                        break;
+                    }
+                    if let Some(x) = m.get(&name) {
                         values(x, &parts[n + 1..], out);
                     }
                 }
@@ -1927,6 +1942,7 @@ fn sig_shard<'d>(d: &'d AggDef, def: &SigDef, sig: &mut SigSt, ctx: &ShardCtx<'_
         let filter = sig_filter(def, f, &d.name)?;
         for k in &bg.terms {
             if !map.contains_key(k) && filter.as_ref().is_none_or(|f| f.accepts(k)) {
+                crate::memgov::check_search("<agg>")?;
                 map.insert(k.clone(), new_bucket(d));
             }
         }

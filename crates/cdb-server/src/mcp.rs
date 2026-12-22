@@ -83,7 +83,26 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
             &rpc_error(&J::Null, -32600, format!("more than {MAX_BATCH} messages in a batch")),
         ),
         J::Array(batch) => {
-            let answers: Vec<J> = batch.iter().filter_map(one).collect();
+            // (and one result: the answers are together in memory until the last is there)
+            let mut left = MAX_RESULT;
+            let mut answers: Vec<J> = Vec::new();
+            for m in &batch {
+                let answer = match left {
+                    0 => m.get("id").map(|id| {
+                        rpc_error(
+                            id,
+                            -32000,
+                            format!("the results of the batch are more than {MAX_RESULT} bytes: return less"),
+                        )
+                    }),
+                    _ => one(m),
+                };
+                if let Some(a) = answer {
+                    let text = a["result"]["content"][0]["text"].as_str().map_or(0, str::len);
+                    left = left.saturating_sub(text);
+                    answers.push(a);
+                }
+            }
             if answers.is_empty() {
                 Response::json(202, Vec::new())
             } else {
@@ -181,6 +200,20 @@ const PRELUDE: &str = r#"
     ? g.es("POST", "/" + encodeURIComponent(index) + "/_doc", doc)
     : g.es("PUT", "/" + encodeURIComponent(index) + "/_doc/" + encodeURIComponent(id), doc);
   g.redis = (...args) => host(__redis(JSON.stringify(args.map(String))));
+  // (the interpreter does not look at the clock inside these, and an array may be long and empty)
+  for (const k of Object.getOwnPropertyNames(Array.prototype)) {
+    const f = Array.prototype[k];
+    if (typeof f !== "function" || k === "constructor") continue;
+    const apply = Reflect.apply, limit = 1e7;
+    const w = { [k](...a) {
+      if (this !== null && this !== undefined && this.length > limit) throw new RangeError("the array is too long");
+      return apply(f, this, a);
+    } }[k];
+    Object.defineProperty(w, "length", { value: f.length, configurable: true });
+    Object.defineProperty(Array.prototype, k, { value: w, writable: true, configurable: true, enumerable: false });
+  }
+  Object.defineProperty(Array.prototype, Symbol.iterator,
+    { value: Array.prototype.values, writable: true, configurable: true, enumerable: false });
   g.console = { log: (...a) => __log(a.map((x) => typeof x === "string" ? x : JSON.stringify(x)).join(" ")) };
 })(globalThis);
 "#;

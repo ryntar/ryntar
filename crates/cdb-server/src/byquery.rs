@@ -185,7 +185,11 @@ pub(crate) fn scan(
     let mut page = first;
     let result = (|| loop {
         check_whole(&page)?;
-        let hits = page["hits"]["hits"].as_array().cloned().unwrap_or_default();
+        crate::memgov::check_search("<by_query>")?;
+        let hits = match page["hits"]["hits"].take() {
+            J::Array(hits) => hits,
+            _ => Vec::new(),
+        };
         if hits.is_empty() || !batch(&hits)? || hits.len() < size {
             return Ok(());
         }

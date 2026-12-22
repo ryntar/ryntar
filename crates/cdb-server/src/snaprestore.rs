@@ -320,6 +320,13 @@ impl Rename {
             out.push_str(&name[at..m.start()]);
             out.push_str(&self.expand(&c)?);
             at = m.end();
+            // (a pattern may match before every character, and the replacement be of any length)
+            if out.len() > 1024 {
+                return Err(EsError::illegal(format!(
+                    "Invalid index name for [{name}], index name is too long, ({} > 255)",
+                    out.len()
+                )));
+            }
         }
         out.push_str(&name[at..]);
         Ok(out)

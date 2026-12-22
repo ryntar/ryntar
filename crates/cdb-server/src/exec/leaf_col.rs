@@ -484,6 +484,8 @@ impl ColLeaf {
     /// All matches, kept for later calls.
     fn cached(&self) -> EsResult<&RoaringBitmap> {
         if self.full.get().is_none() {
+            // (every clause of a query keeps its own)
+            crate::memgov::check_room(self.rows as usize / 8, "<bitmap>")?;
             let b = self.all()?;
             let _ = self.full.set(b);
         }

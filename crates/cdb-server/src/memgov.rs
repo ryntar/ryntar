@@ -14,9 +14,14 @@
 //!   [`REFUSE`] a search that needs more fails with the error of Elasticsearch's parent circuit breaker
 //!   ([`check_search`]).
 //!
+//! Between two measurements the allocator of the program counts what is taken and given back ([`allocated`]), so a
+//! request that takes a gigabyte within the 20 ms to the next look is seen as it does so. Before a search is refused
+//! by that count the process is measured anew: freed memory that is used again was counted twice. Where a function
+//! that returns no error takes the memory, [`tick`] ends the request ([`guarded`]).
+//!
 //! On systems without `/proc` nothing is measured, only the sizes apply.
 use crate::error::{EsError, EsResult};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -125,11 +130,38 @@ pub fn sizes() -> Sizes {
     *SIZES.read().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Bytes the allocator gave out less those given back, without what the threads still hold in [`DELTA`].
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+/// A thread adds its sum to [`LIVE`] once it is this far from zero.
+const DELTA_MAX: isize = 256 << 10;
+
+thread_local! {
+    static DELTA: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// For the allocator of the program: `n` bytes were taken (given back: less than zero).
+#[inline]
+pub fn allocated(n: isize) {
+    // (a thread that ends may still free memory: that is not counted)
+    let _ = DELTA.try_with(|d| {
+        let sum = d.get() + n;
+        if sum.unsigned_abs() < DELTA_MAX as usize {
+            d.set(sum);
+        } else {
+            d.set(0);
+            LIVE.fetch_add(sum, Ordering::Relaxed);
+        }
+    });
+}
+
 /// The measured memory against its ceiling, and who waits for it.
 pub struct Gov {
     /// 0: nothing is measured, nobody waits
     ceiling: AtomicUsize,
     used: AtomicUsize,
+    /// [`LIVE`] when `used` was measured
+    base: AtomicIsize,
     /// request bodies in memory
     bodies: Mutex<usize>,
     cv: Condvar,
@@ -146,6 +178,7 @@ impl Gov {
         Gov {
             ceiling: AtomicUsize::new(0),
             used: AtomicUsize::new(0),
+            base: AtomicIsize::new(0),
             bodies: Mutex::new(0),
             cv: Condvar::new(),
             refused_writes: AtomicU64::new(0),
@@ -158,9 +191,35 @@ impl Gov {
         self.ceiling.load(Ordering::Relaxed)
     }
 
-    /// Memory in use at the last measurement.
+    /// Memory in use at the last measurement and what was allocated since.
     pub fn used(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
+        let since = LIVE.load(Ordering::Relaxed) - self.base.load(Ordering::Relaxed);
+        self.used.load(Ordering::Relaxed).saturating_add(since.max(0) as usize)
+    }
+
+    /// Whether a search has to end: over [`REFUSE`], also by a measurement made now.
+    #[inline]
+    fn short(&self) -> bool {
+        self.over(REFUSE) && self.looked()
+    }
+
+    #[cold]
+    fn looked(&self) -> bool {
+        static LOOK: Mutex<Option<Option<Probe>>> = Mutex::new(None);
+        let c = self.ceiling();
+        // (over by the last measurement alone, which is some milliseconds old)
+        if self.used.load(Ordering::Relaxed) > c / 100 * REFUSE {
+            return true;
+        }
+        let mut look = LOOK.lock().unwrap_or_else(|p| p.into_inner());
+        // another thread may have measured while this one waited
+        if self.over(REFUSE) {
+            if let Some(p) = look.get_or_insert_with(Probe::new) {
+                let live = LIVE.load(Ordering::Relaxed);
+                self.measured(p.used(), live);
+            }
+        }
+        self.over(REFUSE)
     }
 
     /// Whether more than `percent` of the ceiling is in use.
@@ -170,7 +229,9 @@ impl Gov {
         c != 0 && self.used() > c / 100 * percent
     }
 
-    fn measured(&self, used: usize) {
+    /// `live`: [`LIVE`] as it was before the measurement began.
+    fn measured(&self, used: usize, live: isize) {
+        self.base.store(live, Ordering::Relaxed);
         self.used.store(used, Ordering::Relaxed);
         if !self.over(WAIT) {
             self.cv.notify_all();
@@ -286,10 +347,54 @@ pub fn settle() {
 /// Elasticsearch's parent circuit breaker once the process is close to its ceiling.
 #[inline]
 pub fn check_search(what: &str) -> EsResult<()> {
-    if GOV.over(REFUSE) {
+    if GOV.short() {
         return Err(GOV.search_error(what));
     }
     Ok(())
+}
+
+/// An error on its way up through functions that return none.
+struct Raised(EsError);
+
+/// [`check_search`] where no error can be returned: the request ends here ([`guarded`]).
+#[inline]
+pub fn tick(what: &str) {
+    if GOV.short() {
+        raise(GOV.search_error(what));
+    }
+}
+
+/// [`tick`] before `bytes` are taken at once.
+#[inline]
+pub fn take(bytes: usize, what: &str) {
+    let c = GOV.ceiling();
+    if c != 0 && GOV.used().saturating_add(bytes) > c / 100 * REFUSE {
+        if let Err(e) = check_room(bytes, what) {
+            raise(e);
+        }
+    }
+}
+
+/// Ends the request with `e` from a function that returns no error.
+#[cold]
+pub fn raise(e: EsError) -> ! {
+    std::panic::resume_unwind(Box::new(Raised(e)))
+}
+
+/// Runs a request or a part of it: what [`raise`] sent up is its error.
+pub fn guarded<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => match raised(p) {
+            Ok(e) => Err(e),
+            Err(p) => std::panic::resume_unwind(p),
+        },
+    }
+}
+
+/// The error [`raise`] sent up, or the payload of another panic.
+pub fn raised(p: Box<dyn std::any::Any + Send>) -> Result<EsError, Box<dyn std::any::Any + Send>> {
+    p.downcast::<Raised>().map(|r| r.0)
 }
 
 /// Before `bytes` are allocated at once for a search (a decoded column): an error when they do not fit under
@@ -368,14 +473,16 @@ impl Governor {
 
     /// Measures and acts until `end`; nobody waits for memory after that.
     pub fn run(&mut self, relief: &impl Relief, end: &AtomicBool) {
-        GOV.measured(self.probe.used());
+        let live = LIVE.load(Ordering::Relaxed);
+        GOV.measured(self.probe.used(), live);
         GOV.ceiling
             .store(ceiling(cdb_common::sysinfo::total_memory() as usize), Ordering::Relaxed);
         let mut purged = Instant::now();
         let mut flushed = Instant::now();
         while !end.load(Ordering::Relaxed) {
+            let live = LIVE.load(Ordering::Relaxed);
             let used = self.probe.used();
-            GOV.measured(used);
+            GOV.measured(used, live);
             let wanted = WANTED.swap(0, Ordering::Relaxed);
             let c = GOV.ceiling();
             if wanted == 0 && !GOV.over(PURGE) {
@@ -403,7 +510,7 @@ impl Governor {
             std::thread::sleep(Duration::from_millis(10));
         }
         GOV.ceiling.store(0, Ordering::Relaxed);
-        GOV.measured(0);
+        GOV.measured(0, LIVE.load(Ordering::Relaxed));
     }
 }
 
@@ -501,10 +608,10 @@ mod tests {
     fn writers_wait_for_memory_and_are_refused_after_that() {
         static G: Gov = Gov::new();
         // nothing measured: nobody waits
-        G.measured(1 << 40);
+        G.measured(1 << 40, 0);
         assert!(G.wait(Duration::ZERO));
         G.ceiling.store(100 * MB, Ordering::Relaxed);
-        G.measured(90 * MB);
+        G.measured(90 * MB, 0);
         assert!(!G.wait(Duration::from_millis(5)));
         let e = G.write_error(10);
         assert_eq!((e.status, e.typ.as_str()), (429, "es_rejected_execution_exception"));
@@ -513,7 +620,7 @@ mod tests {
             let h = s.spawn(|| G.wait(Duration::from_secs(20)));
             std::thread::sleep(Duration::from_millis(20));
             assert!(!h.is_finished());
-            G.measured(50 * MB);
+            G.measured(50 * MB, 0);
             assert!(h.join().unwrap());
         });
     }
@@ -541,9 +648,9 @@ mod tests {
     fn a_search_over_the_ceiling_fails_as_with_the_parent_breaker() {
         static G: Gov = Gov::new();
         G.ceiling.store(100 * MB, Ordering::Relaxed);
-        G.measured(91 * MB);
+        G.measured(91 * MB, 0);
         assert!(!G.over(REFUSE));
-        G.measured(93 * MB);
+        G.measured(93 * MB, 0);
         assert!(G.over(REFUSE));
         let e = G.search_error("<reduce_aggs>");
         assert_eq!((e.status, e.typ.as_str()), (429, "circuit_breaking_exception"));
@@ -553,6 +660,20 @@ mod tests {
             "{}",
             e.reason
         );
+    }
+
+    #[test]
+    fn what_ends_a_request_from_below_is_its_error() {
+        let e = guarded(|| -> EsResult<()> { raise(EsError::illegal("too much")) }).unwrap_err();
+        assert_eq!((e.status, e.reason.as_str()), (400, "too much"));
+        // through the threads of a pool too
+        let e = guarded(|| -> EsResult<()> {
+            rayon::join(|| (), || raise(EsError::illegal("there")));
+            Ok(())
+        });
+        assert_eq!(e.unwrap_err().reason, "there");
+        let p = std::panic::catch_unwind(|| guarded(|| -> EsResult<()> { std::panic::resume_unwind(Box::new(7)) }));
+        assert_eq!(p.unwrap_err().downcast_ref::<i32>(), Some(&7));
     }
 
     #[test]

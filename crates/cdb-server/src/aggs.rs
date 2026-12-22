@@ -2028,6 +2028,15 @@ fn check_order_path(subs: &[AggDef], path: &str) -> EsResult<()> {
 }
 
 /// `FiltersAggregationBuilder.parse`
+/// A list of ranges or filters, each of which is a bucket: more than a response may have are refused here, before
+/// every bucket above has a copy of them.
+fn fits_buckets(n: usize) -> EsResult<()> {
+    if n > limits::max_buckets() {
+        return Err(limits::too_many_buckets(limits::max_buckets()));
+    }
+    Ok(())
+}
+
 fn parse_filters(name: &str, v: &J) -> EsResult<Kind> {
     let (mut named, mut keyed): (Vec<(String, Q)>, bool) = (Vec::new(), false);
     let (mut other, mut other_key, mut as_keys) = (None, None, None);
@@ -2072,6 +2081,7 @@ fn parse_filters(name: &str, v: &J) -> EsResult<Kind> {
         };
         named.push((other_key.unwrap_or_else(|| "_other_".into()), rest));
     }
+    fits_buckets(named.len())?;
     Ok(Kind::Filters {
         named,
         keyed,
@@ -2186,6 +2196,15 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
         .ok_or_else(|| EsError::parsing("aggregations must be an object"))?;
     let mut out = Vec::new();
     for (name, body) in m {
+        let ranges = |v: &J| v.get("ranges").and_then(|r| r.as_array()).map_or(0, Vec::len);
+        fits_buckets(
+            body.as_object()
+                .into_iter()
+                .flatten()
+                .map(|(_, v)| ranges(v))
+                .max()
+                .unwrap_or(0),
+        )?;
         let b = body.as_object().ok_or_else(|| {
             let token = crate::vectors::token_name(body);
             EsError::parsing(format!(
@@ -2360,6 +2379,13 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         }
                         p
                     };
+                    if points.len() > limits::max_buckets() {
+                        return Err(EsError::illegal(format!(
+                            "[{name}] asks for [{}] values: the most is [{}]",
+                            points.len(),
+                            limits::max_buckets()
+                        )));
+                    }
                     Kind::Percentiles {
                         field: field_of(v, k)?,
                         points,
@@ -3292,6 +3318,8 @@ impl Card {
 }
 
 fn new_state(d: &AggDef) -> St {
+    // (buckets inside buckets multiply)
+    crate::memgov::tick("<agg>");
     match &d.kind {
         Kind::Metric { .. } => St::Met(Met::default()),
         Kind::Cardinality { .. } => St::Card(Card::default()),
@@ -5233,14 +5261,24 @@ fn collect_range(
                     let last = crate::util_fmt::month_floor(local(to) as i64, *months);
                     while key <= last {
                         keys.push(f2key(key as f64));
-                        key = crate::util_fmt::add_months(key, *months);
+                        let next = crate::util_fmt::add_months(key, *months);
+                        if next <= key {
+                            break;
+                        }
+                        key = next;
                     }
                 } else {
-                    let mut index = ((local(from) - offset) / interval).floor();
+                    // (counted, not stepped: above 2^53 adding one to the index changes nothing)
+                    let first = ((local(from) - offset) / interval).floor();
                     let last = ((local(to) - offset) / interval).floor();
-                    while index <= last {
-                        keys.push(f2key(index * interval + offset));
-                        index += 1.0;
+                    let n = (last - first).clamp(0.0, max as f64) as usize;
+                    keys.extend((0..=n).map(|i| f2key((first + i as f64) * interval + offset)));
+                }
+                if keys.len() > 2 * max {
+                    keys.sort_unstable();
+                    keys.dedup();
+                    if keys.len() > max {
+                        return Err(limits::too_many_buckets(max));
                     }
                 }
             }
@@ -6016,7 +6054,10 @@ impl ShardAggs {
                     Some(l) => l,
                     l => l.insert(global_rows(&self.defs[i], ctx, st)?),
                 };
-                for row in all.iter() {
+                for (k, row) in all.iter().enumerate() {
+                    if k % 4096 == 0 {
+                        crate::memgov::check_search("<agg>")?;
+                    }
                     collect_one(d, &mut preps[i], &mut self.states[i], row, 0.0, ctx, st)?;
                 }
                 continue;
@@ -6132,6 +6173,7 @@ impl ShardAggs {
                         if let (0, Some(terms)) = (*min_doc_count, zero.get(&here)) {
                             for k in terms {
                                 if !buckets.contains_key(k) {
+                                    crate::memgov::tick("<agg>");
                                     buckets.insert(
                                         k.clone(),
                                         Bucket {
@@ -7131,6 +7173,7 @@ fn with_meta(d: &AggDef, j: J) -> J {
     match (&d.meta, j) {
         (Some(m), J::Object(o)) => {
             let mut out = Map::new();
+            crate::memgov::take(crate::util::json_heap(m), "<agg>");
             out.insert("meta".into(), m.clone());
             out.extend(o);
             J::Object(out)
@@ -7140,6 +7183,7 @@ fn with_meta(d: &AggDef, j: J) -> J {
 }
 
 fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
+    crate::memgov::check_search("<reduce_aggs>")?;
     let types = cx.types;
     let ty = |f: &str| types.get(f).cloned();
     Ok(match (&d.kind, s) {

@@ -27,6 +27,7 @@ const DOUBLE_FRAC: usize = 340;
 
 impl DecFmt {
     pub fn parse(pattern: &str) -> Result<DecFmt, String> {
+        crate::datemath::format_length(pattern)?;
         let malformed = || format!("Malformed pattern \"{pattern}\"");
         if pattern.is_empty() {
             return Ok(DecFmt {

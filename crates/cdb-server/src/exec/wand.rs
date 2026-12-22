@@ -1470,7 +1470,10 @@ struct BoolScorer<'a> {
 fn part_scorer(p: &BPart) -> EsResult<Box<dyn DocScorer + '_>> {
     Ok(match p {
         BPart::Scored(b) => scorer(b)?,
-        BPart::Const(c, v) => Box::new(ConstScorer::new(c.bitmap(None)?, *v)),
+        BPart::Const(c, v) => {
+            crate::memgov::check_search("<bitmap>")?;
+            Box::new(ConstScorer::new(c.bitmap(None)?, *v))
+        }
     })
 }
 
@@ -1806,12 +1809,36 @@ struct ScorerVerifier<'a> {
     b: &'a Bound,
     s: Box<dyn DocScorer + 'a>,
     last: u32,
+    /// how many times a row went back
+    back: u32,
+    /// all matches, once rows went back often: a new scorer may read the lists of its words to the first match
+    all: Option<RoaringBitmap>,
 }
+
+/// New scorers a verifier makes before it reads all matches instead.
+const MAX_BACK: u32 = if cfg!(test) { 1 } else { 16 };
 
 impl Verifier for ScorerVerifier<'_> {
     fn matches(&mut self, row: u32) -> EsResult<bool> {
+        if let Some(all) = &self.all {
+            return Ok(all.contains(row));
+        }
         if row < self.last {
             self.s = scorer(self.b)?;
+            self.back += 1;
+            let single = matches!(self.b, Bound::Term { .. } | Bound::Codes { .. } | Bound::Const(..));
+            if self.back > MAX_BACK && !single {
+                let mut all = RoaringBitmap::new();
+                let mut d = self.s.advance(0);
+                while d != NO_MORE {
+                    all.push(d);
+                    d = self.s.advance(d + 1);
+                }
+                self.s.status()?;
+                let found = all.contains(row);
+                self.all = Some(all);
+                return Ok(found);
+            }
         }
         self.last = row;
         let d = self.s.advance(row);
@@ -1846,7 +1873,13 @@ impl Clause for TextClause {
 
     fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
         Some(match scorer(&self.b) {
-            Ok(s) => Box::new(ScorerVerifier { b: &self.b, s, last: 0 }),
+            Ok(s) => Box::new(ScorerVerifier {
+                b: &self.b,
+                s,
+                last: 0,
+                back: 0,
+                all: None,
+            }),
             Err(e) => Box::new(super::leaf_text::Failed(e)),
         })
     }
@@ -2106,7 +2139,11 @@ fn scored_topk_run(
     // count while the total is at most the cap (one more row tells that it is above)
     let cap = req.track_total;
     let mut total = 0u64;
-    let mut heap: std::collections::BinaryHeap<Entry> = std::collections::BinaryHeap::with_capacity(k + 1);
+    let mut heap: std::collections::BinaryHeap<Entry> = {
+        // (no more than the shard has: `k` is what the request says)
+        let rows: usize = segs.iter().map(|s| s.seg.rows as usize).sum();
+        std::collections::BinaryHeap::with_capacity(k.min(rows) + 1)
+    };
     let mut max_score = f32::NEG_INFINITY;
     let mut doc_base = 0i64;
     // the count the shards of the request share (`window::SharedTotal`): read as the segments start, added to

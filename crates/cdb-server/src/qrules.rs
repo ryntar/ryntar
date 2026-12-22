@@ -63,6 +63,14 @@ fn rule(v: &J, id: Option<&str>) -> EsResult<J> {
     if criteria.is_empty() {
         return Err(EsError::illegal("criteria cannot be empty"));
     }
+    // (every value is compared with those of every query that names the ruleset)
+    let values = |c: &&J| c.get("values").and_then(|v| v.as_array()).map_or(0, Vec::len);
+    let n = criteria.len() + criteria.iter().map(values).sum::<usize>();
+    if n > MAX_CRITERIA {
+        return Err(EsError::illegal(format!(
+            "a rule may have at most [{MAX_CRITERIA}] criteria and values, found [{n}]"
+        )));
+    }
     for c in &criteria {
         let t = c.get("type").and_then(|x| x.as_str()).unwrap_or("");
         match t {
@@ -344,6 +352,9 @@ fn matches(rule: &J, given: &Map<String, J>) -> bool {
         .is_some_and(|l| !l.is_empty() && l.iter().all(|c| criterion(c, given)))
 }
 
+/// Criteria and their values in one rule.
+const MAX_CRITERIA: usize = 10_000;
+
 /// A `rule` query as the queries it stands for: `organic` with the documents of the matching `pinned` rules on top
 /// and without those of the matching `exclude` rules.
 pub fn rewrite(srv: &Server, body: &J) -> EsResult<J> {
@@ -381,30 +392,32 @@ pub fn rewrite(srv: &Server, body: &J) -> EsResult<J> {
         )));
     }
     let (mut pinned, mut excluded): (Vec<J>, Vec<J>) = (vec![], vec![]);
-    srv.with_meta(SECTION, |sets| -> EsResult<()> {
-        for id in ids {
-            let set = sets.and_then(|s| s.get(id)).ok_or_else(|| not_found(id))?;
+    // (copies: the rules are matched without the lock of the catalog)
+    let sets: Vec<J> = srv.with_meta(SECTION, |sets| {
+        ids.iter()
+            .map(|id| sets.and_then(|s| s.get(*id)).cloned().ok_or_else(|| not_found(id)))
+            .collect::<EsResult<_>>()
+    })?;
+    let mut seen: std::collections::HashSet<(bool, String)> = Default::default();
+    {
+        for set in &sets {
             for r in set["rules"].as_array().into_iter().flatten() {
                 if !matches(r, given) {
                     continue;
                 }
-                let to = if r["type"] == "exclude" {
-                    &mut excluded
-                } else {
-                    &mut pinned
-                };
+                let exclude = r["type"] == "exclude";
+                let to = if exclude { &mut excluded } else { &mut pinned };
                 let actions = &r["actions"];
                 let ids = actions["ids"].as_array().into_iter().flatten().cloned();
                 let docs = actions["docs"].as_array().into_iter().flatten();
                 for d in ids.map(|i| json!({"_id": text(&i)})).chain(docs.cloned()) {
-                    if !to.contains(&d) {
+                    if seen.insert((exclude, d.to_string())) {
                         to.push(d);
                     }
                 }
             }
         }
-        Ok(())
-    })?;
+    }
     pinned.truncate(MAX_PINNED);
     let mut out = organic;
     if !pinned.is_empty() {

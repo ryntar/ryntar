@@ -236,6 +236,9 @@ pub(crate) struct SegRank<'a> {
     bound: Option<u64>,
 }
 
+/// Rows whose further sort keys are held at once ([`Walk`] ties and those of a selection).
+const TIED_AT_ONCE: usize = if cfg!(test) { 32 } else { 1 << 16 };
+
 impl<'a> SegRank<'a> {
     /// `None`: a start whose first key the ranks cannot express (the caller ranks the legacy way).
     #[allow(clippy::too_many_arguments)]
@@ -336,21 +339,33 @@ impl<'a> SegRank<'a> {
     }
 
     /// `rows` (ranked `rank` by the first key, all equal there) ordered by the further keys, then row.
-    fn order_ties(&mut self, rows: &mut [(u64, u32)]) -> EsResult<()> {
+    /// Only the first `keep` of them are wanted: the order of the others is left open.
+    fn order_ties(&mut self, rows: &mut [(u64, u32)], keep: usize) -> EsResult<()> {
         if self.specs.len() == 1 || rows.len() < 2 {
             return Ok(());
         }
-        let mut keyed: Vec<((u64, u32), Vec<SK>)> = Vec::with_capacity(rows.len());
-        for &x in rows.iter() {
-            keyed.push((x, self.keys.keys_from(1, x.1)?));
-        }
+        // (the rows of one first key may be the whole segment: the keys of a part of them are held at a time)
+        let most = keep.saturating_mul(2).max(TIED_AT_ONCE);
+        let mut keyed: Vec<((u64, u32), Vec<SK>)> = Vec::with_capacity(rows.len().min(most));
+        let mut out: Vec<(u64, u32)> = Vec::new();
         let rest = &self.specs[1..];
-        keyed.sort_by(|a, b| {
+        type Keyed = ((u64, u32), Vec<SK>);
+        let order = |a: &Keyed, b: &Keyed| {
             a.0 .0
                 .cmp(&b.0 .0)
                 .then_with(|| cmp_keys(rest, &a.1, &b.1))
                 .then(a.0 .1.cmp(&b.0 .1))
-        });
+        };
+        for &x in rows.iter() {
+            if keyed.len() >= most {
+                keyed.sort_by(order);
+                out.extend(keyed.drain(keep..).map(|k| k.0));
+                crate::memgov::check_search("<sort>")?;
+            }
+            keyed.push((x, self.keys.keys_from(1, x.1)?));
+        }
+        keyed.sort_by(order);
+        keyed.extend(out.into_iter().map(|x| (x, Vec::new())));
         for (slot, (x, _)) in rows.iter_mut().zip(keyed) {
             *slot = x;
         }
@@ -490,7 +505,7 @@ impl<'a> SegRank<'a> {
                 j += 1;
             }
             if j - i > 1 {
-                self.order_ties(&mut sel[i..j])?;
+                self.order_ties(&mut sel[i..j], need.saturating_sub(i))?;
             }
             i = j;
         }
@@ -547,7 +562,7 @@ impl<'a> SegRank<'a> {
             w.out.append(&mut tied);
         } else {
             let mut t: Vec<(u64, u32)> = tied.into_iter().map(|row| (r, row)).collect();
-            self.order_ties(&mut t)?;
+            self.order_ties(&mut t, w.need - w.out.len())?;
             let left = w.need - w.out.len();
             w.out.extend(t.into_iter().take(left).map(|x| x.1));
         }

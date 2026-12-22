@@ -177,7 +177,9 @@ fn expand(
             return Err(format!("circular reference in pattern [{name}][{}]", stack.join("=>")));
         }
         if stack.len() >= MAX_DEPTH {
-            return Err(format!("grok patterns are nested deeper than the limit of [{MAX_DEPTH}]"));
+            return Err(format!(
+                "grok patterns are nested deeper than the limit of [{MAX_DEPTH}]"
+            ));
         }
         stack.push(name.to_string());
         let inner = expand(body, custom, captures, stack)?;
@@ -207,14 +209,21 @@ fn expand(
 
 impl Grok {
     pub fn compile(pattern: &str, custom: &HashMap<String, String>) -> Result<Arc<Grok>, String> {
-        static CACHE: OnceLock<Mutex<HashMap<String, Arc<Grok>>>> = OnceLock::new();
-        let key = format!("{pattern}\u{0}{:?}", {
+        static CACHE: OnceLock<Mutex<crate::util::Compiled<Arc<Grok>>>> = OnceLock::new();
+        // (a digest: the definitions may be megabytes, and every pattern of a pipeline has them)
+        let key = {
+            use sha2::Digest;
             let mut c: Vec<_> = custom.iter().collect();
             c.sort();
-            c
-        });
+            let mut h = sha2::Sha256::new();
+            for s in std::iter::once(pattern).chain(c.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()])) {
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s);
+            }
+            crate::s3::hex(&h.finalize())
+        };
         let cache = CACHE.get_or_init(Default::default);
-        if let Some(g) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        if let Some(g) = cache.lock().ok().and_then(|c| c.get(&key)) {
             return Ok(g);
         }
         let mut captures = Vec::new();
@@ -234,13 +243,10 @@ impl Grok {
             })
             .into_owned();
         captures.extend(extra);
-        let re = Regex::new(&text).map_err(|e| e.to_string())?;
+        let (re, bytes) = crate::util::regex_and_size(&text).map_err(|e| e.to_string())?;
         let g = Arc::new(Grok { re, captures });
         if let Ok(mut c) = cache.lock() {
-            if c.len() > 1000 {
-                c.clear();
-            }
-            c.insert(key, g.clone());
+            c.insert(key, g.clone(), bytes);
         }
         Ok(g)
     }

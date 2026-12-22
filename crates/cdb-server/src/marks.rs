@@ -18,7 +18,7 @@ pub(crate) type Value = (usize, Vec<Token>);
 pub(crate) type Mark = (usize, usize, String);
 
 /// A word of a phrase: a term, or the start of one.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Word {
     Is(String),
     Starts(String),
@@ -329,42 +329,67 @@ impl Marker<'_, '_> {
             None => String::new(),
         };
         let name = words.iter().map(|w| name(w)).collect::<Vec<_>>().join(PHRASE_SEP);
+        // the first slot of every word there is, and for each slot which of these it repeats: the places of a word are
+        // collected once
+        let (mut distinct, mut list_of): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::with_capacity(words.len()));
+        let mut known: std::collections::HashMap<&[Word], usize> = Default::default();
+        for (k, w) in words.iter().enumerate() {
+            let l = *known.entry(w).or_insert_with(|| {
+                distinct.push(k);
+                distinct.len() - 1
+            });
+            list_of.push(l);
+        }
         let from = self.marks.len();
         for (base, toks) in self.values {
-            let fits = |k: usize, t: &Token| words[k].iter().any(|w| w.fits(&t.term));
-            let mut pos: Vec<Vec<u32>> = (0..words.len())
-                .map(|k| toks.iter().filter(|t| fits(k, t)).map(|t| t.pos).collect())
-                .collect();
-            if pos.iter().any(|p| p.is_empty()) {
+            // (each word has a place of its own)
+            if words.len() > toks.len() {
                 continue;
             }
-            pos.iter_mut().for_each(|p| p.dedup());
-            let pos: Vec<&[u32]> = pos.iter().map(|p| &p[..]).collect();
-            let mut found: Vec<Vec<u32>> = Vec::new();
-            if slop > 0 && words.len() > 1 {
-                let mut m = Sloppy::new(&pos, &offs, slop, &repeats);
-                while m.next().is_some() {
-                    found.push(m.tokens().collect());
+            let fits = |k: usize, t: &Token| words[k].iter().any(|w| w.fits(&t.term));
+            let mut lists: Vec<Vec<u32>> = Vec::with_capacity(distinct.len());
+            for &k in &distinct {
+                let mut p: Vec<u32> = toks.iter().filter(|t| fits(k, t)).map(|t| t.pos).collect();
+                p.dedup();
+                if p.is_empty() {
+                    break;
                 }
-            } else {
-                for &p in pos[0] {
-                    let at: Vec<u32> = offs.iter().map(|o| p + o - offs[0]).collect();
-                    if at.iter().zip(&pos).all(|(p, l)| l.binary_search(p).is_ok()) {
-                        found.push(at);
-                    }
-                }
+                crate::memgov::tick("highlight");
+                lists.push(p);
             }
-            for at in found {
+            if lists.len() < distinct.len() {
+                continue;
+            }
+            let pos: Vec<&[u32]> = list_of.iter().map(|&l| &lists[l][..]).collect();
+            let marks = &mut self.marks;
+            let mut mark = |at: &[u32]| {
                 let tokens = at.iter().enumerate().filter_map(|(k, p)| {
                     let from = toks.partition_point(|t| t.pos < *p);
                     let mut here = toks[from..].iter().take_while(|t| t.pos == *p);
                     here.find(|t| fits(k, t))
                 });
                 let spans = tokens.map(|t| (base + t.start as usize, base + t.end as usize));
+                let named = || {
+                    crate::memgov::take(name.len(), "highlight");
+                    name.clone()
+                };
                 if apart {
-                    self.marks.extend(spans.map(|(a, b)| (a, b, name.clone())));
+                    marks.extend(spans.map(|(a, b)| (a, b, named())));
                 } else if let Some((a, b)) = spans.reduce(|x, y| (x.0.min(y.0), x.1.max(y.1))) {
-                    self.marks.push((a, b, name.clone()));
+                    marks.push((a, b, named()));
+                }
+            };
+            if slop > 0 && words.len() > 1 {
+                let mut m = Sloppy::new(&pos, &offs, slop, &repeats);
+                while m.next().is_some() {
+                    mark(&m.tokens().collect::<Vec<u32>>());
+                }
+            } else {
+                for &p in pos[0] {
+                    let at: Vec<u32> = offs.iter().map(|o| p + o - offs[0]).collect();
+                    if at.iter().zip(&pos).all(|(p, l)| l.binary_search(p).is_ok()) {
+                        mark(&at);
+                    }
                 }
             }
         }

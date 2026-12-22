@@ -1329,6 +1329,8 @@ impl Keyer {
                 let clean = m.null_count == 0 && !m.has_nan && m.has_minmax;
                 let mut loaded = false;
                 for (j, (from, to)) in ranges.iter().enumerate() {
+                    // (the rows of the block once for every bucket)
+                    crate::memgov::tick("<agg>");
                     let inside = |v: f64| from.is_none_or(|f| v >= f) && to.is_none_or(|t| v < t);
                     let start = sc.grows.len();
                     if clean && inside(a) && inside(z) {
@@ -1360,6 +1362,8 @@ impl Keyer {
                 sc.groups.clear();
                 sc.grows.clear();
                 for (j, f) in docs.iter().enumerate() {
+                    // (the rows of the block once for every bucket)
+                    crate::memgov::tick("<agg>");
                     let start = sc.grows.len();
                     let have = f.range_cardinality(lo..hi);
                     if have == 0 {
@@ -2059,6 +2063,8 @@ pub(super) struct Table {
 
 impl Table {
     fn new(keyer: Option<Keyer>, mut accs: Vec<Acc>, n: usize) -> Table {
+        // (every accumulator has a place for every key from the start)
+        crate::memgov::take(n.saturating_mul(8 + 48 * accs.len()), "<agg>");
         for a in accs.iter_mut() {
             a.size(n);
         }

@@ -36,6 +36,7 @@ fn words(text: &str, cut: Cut) -> Result<Vec<String>, String> {
 
 /// `SolrSynonymParser.split`: the pieces between separators, backslash escapes left in, empty pieces dropped.
 fn split(s: &str, separator: &str) -> Vec<String> {
+    crate::analysis::charge(48 * s.matches(separator).count());
     let mut out = Vec::new();
     let mut piece = String::new();
     let mut rest = s;
@@ -108,6 +109,7 @@ impl Parser<'_> {
 
     /// Words that mean the same: each stands for all, or all for the first.
     fn equal(&mut self, all: &[Vec<String>]) {
+        crate::analysis::work(all.len() * if self.expand { all.len() } else { 1 });
         for (i, a) in all.iter().enumerate() {
             if !self.expand {
                 self.add(a, &all[0], false);
@@ -130,7 +132,10 @@ impl Parser<'_> {
             return Err("more than one explicit mapping specified on the same line".into());
         }
         if let [from, to] = sides.as_slice() {
-            let (from, to) = (side(from)?, side(to)?);
+            let (mut from, mut to) = (side(from)?, side(to)?);
+            from.retain(|w| !w.is_empty());
+            to.retain(|w| !w.is_empty());
+            crate::analysis::work(from.len().saturating_mul(to.len()));
             for a in &from {
                 for b in &to {
                     self.add(a, b, false);

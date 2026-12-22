@@ -309,6 +309,7 @@ pub fn compound(request: &Map<String, J>, params: &[(String, String)]) -> EsResu
     }
     let mut inner = Vec::with_capacity(retrievers.len());
     for mut r in retrievers {
+        crate::memgov::take(filters.iter().map(crate::util::json_heap).sum(), "retriever");
         narrow(&mut r, &filters);
         let mut b = json!({"size": window, "_source": false, "track_total_hits": false, "retriever": r});
         if let Some(rescore) = &rescore {

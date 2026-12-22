@@ -411,7 +411,12 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                         if ds.is_empty() {
                             return;
                         }
+                        let far = ds.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                         for (i, (_, from, to)) in def.ranges.iter().enumerate() {
+                            // (in the order of `from`)
+                            if *from > far {
+                                break;
+                            }
                             if ds.iter().any(|d| *d >= *from && to.is_none_or(|to| *d < to)) {
                                 counts[i] += 1;
                             }
@@ -457,6 +462,9 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                 if cells.len() > 1 {
                     cells.sort_unstable();
                     cells.dedup();
+                }
+                if map.len() % 1024 == 0 {
+                    crate::memgov::tick("<agg>");
                 }
                 for &c in &cells {
                     map.entry(super::TKey::I(c))

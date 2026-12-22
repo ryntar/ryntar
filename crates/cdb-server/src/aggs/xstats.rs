@@ -42,15 +42,15 @@ thread_local! {
 /// Runs the script `def` with the variables `vars` (its own `params` over the aggregation's).
 fn run_script(def: &J, agg_params: &J, vars: Vec<(&str, crate::painless::V)>) -> EsResult<crate::painless::V> {
     let (prog, params) = script_of(def, agg_params)?;
-    run_with(&prog.0, &params, vars)
+    run_with(&prog.0, crate::painless::V::from_json(&params), vars)
 }
 
 fn run_with(
     prog: &crate::painless::Program,
-    params: &J,
+    params: crate::painless::V,
     mut vars: Vec<(&str, crate::painless::V)>,
 ) -> EsResult<crate::painless::V> {
-    vars.push(("params", crate::painless::V::from_json(params)));
+    vars.push(("params", params));
     prog.run(vars)
 }
 
@@ -64,13 +64,16 @@ fn script_of(def: &J, agg_params: &J) -> EsResult<(Script, J)> {
         Some(p) => p,
         None => {
             let p = std::rc::Rc::new(crate::painless::parse(def)?);
-            SCRIPTS.with(|c| {
-                let mut c = c.borrow_mut();
-                if c.len() > 256 {
-                    c.clear();
-                }
-                c.insert(key, p.clone());
-            });
+            // (the parameters are a part of both: those of every request would stay on every thread)
+            if key.len() <= 64 << 10 {
+                SCRIPTS.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.len() > 256 {
+                        c.clear();
+                    }
+                    c.insert(key, p.clone());
+                });
+            }
             p
         }
     };
@@ -94,9 +97,12 @@ fn run_map(def: &ScriptDef, state: &mut J, waiting: &mut Vec<MapRow>) -> EsResul
     // (every bucket has a state of its own, and each run looks at the size of the one it changed)
     crate::memgov::check_search("scripted_metric")?;
     let sv = V::from_json(state);
+    // (the documents of a segment share the parameters, as in Elasticsearch)
+    let params = V::from_json(&params);
     for (n, (vals, score)) in waiting.drain(..).enumerate() {
         if n % 16 == 15 {
             crate::memgov::check_search("scripted_metric")?;
+            crate::util::in_time();
         }
         let mut doc = indexmap::IndexMap::new();
         for (i, vals) in vals {
@@ -110,7 +116,7 @@ fn run_map(def: &ScriptDef, state: &mut J, waiting: &mut Vec<MapRow>) -> EsResul
         }
         run_with(
             &prog.0,
-            &params,
+            params.clone(),
             vec![
                 ("state", sv.clone()),
                 ("doc", V::map(doc)),
@@ -147,7 +153,8 @@ fn doc_fields(src: &str) -> Vec<String> {
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
                 .collect();
             let mut acc = String::new();
-            for part in name.split('.').filter(|p| !p.is_empty()) {
+            // (no field lies deeper)
+            for part in name.split('.').filter(|p| !p.is_empty()).take(50) {
                 if !acc.is_empty() {
                     acc.push('.');
                 }

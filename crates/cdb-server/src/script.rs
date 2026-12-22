@@ -11,6 +11,9 @@ use crate::query::limits;
 use serde_json::{json, Value as J};
 use std::collections::HashMap;
 
+/// The longest string a script makes, as in `painless.rs`.
+const MAX_STRING_LEN: usize = 10 << 20;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
     Num(f64),
@@ -1242,7 +1245,16 @@ fn mixed_op(op: Op, x: Val, y: Val) -> EsResult<Val> {
                 Val::Str(s) => s.clone(),
                 other => other.to_json().to_string(),
             };
-            Val::Str(text(&x) + &text(&y))
+            let (x, y) = (text(&x), text(&y));
+            if x.len() + y.len() > MAX_STRING_LEN {
+                return Err(EsError::new(
+                    400,
+                    "script_exception",
+                    format!("runtime error: string is larger than the limit of [{MAX_STRING_LEN}] bytes"),
+                ));
+            }
+            crate::memgov::check_search("script")?;
+            Val::Str(x + &y)
         }
         (Op::Lt, Val::Str(a), Val::Str(b)) => Val::Bool(a < b),
         (Op::Le, Val::Str(a), Val::Str(b)) => Val::Bool(a <= b),

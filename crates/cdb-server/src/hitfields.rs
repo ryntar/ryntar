@@ -679,6 +679,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
         if let Some(r) = self.cache.get(&key) {
             return Ok(r.clone());
         }
+        crate::memgov::check_room(st.seg.rows as usize * 5, "<explain>")?;
         let r = Arc::new(self.ctx.eval(q, st, true)?);
         self.cache.insert(key, r.clone());
         Ok(r)
@@ -916,14 +917,22 @@ pub fn describe(q: &Q) -> String {
         Q::MatchPhrasePrefix { field, query, .. } => format!("{field}:\"{query}*\""),
         Q::MultiTerm { field, name, .. } => format!("{field}:{name}"),
         Q::Fuzzy { field, value, .. } => format!("{field}:{value}~"),
-        Q::MultiMatch { fields, query, .. } => format!(
-            "({})",
-            fields
-                .iter()
-                .map(|(f, _)| format!("{f}:{query}"))
-                .collect::<Vec<_>>()
-                .join(" | ")
-        ),
+        Q::MultiMatch { fields, query, .. } => {
+            // (the text of the query once for every field)
+            const MOST: usize = 64 << 10;
+            let mut out = String::from("(");
+            for (i, (f, _)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" | ");
+                }
+                if i > 0 && out.len() + f.len() + query.len() > MOST {
+                    out.push_str("...");
+                    break;
+                }
+                out.push_str(&format!("{f}:{query}"));
+            }
+            out + ")"
+        }
         Q::QueryString { .. } => "query_string".into(),
         Q::GeoBox { field, .. } => format!("{field}:geo_bounding_box"),
         Q::GeoShape { field, .. } | Q::GeoCircle { field, .. } => format!("{field}:geo_shape"),

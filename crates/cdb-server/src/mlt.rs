@@ -189,10 +189,11 @@ impl Mlt {
                 .filter(|f| f.shingle == 0 && (f.ty.is_text() || matches!(f.ty, FType::Keyword { .. })))
                 .collect()
         } else {
-            let mut out = Vec::new();
+            let mut out: Vec<&FieldDef> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for name in &self.fields {
                 for f in ctx.mapping.matching(name) {
-                    if f.ty.is_text() || matches!(f.ty, FType::Keyword { .. }) {
+                    if (f.ty.is_text() || matches!(f.ty, FType::Keyword { .. })) && seen.insert(f.path.as_str()) {
                         out.push(f);
                     }
                 }
@@ -202,6 +203,7 @@ impl Mlt {
         // (weight, field, term)
         let mut scored: Vec<(f32, &FieldDef, String)> = Vec::new();
         for f in fields {
+            crate::memgov::check_search("more_like_this")?;
             let unlike = self.field_terms(ctx, f, &self.unlike)?;
             let docs = if f.ty.is_text() {
                 ctx.field_stats(f)?.0

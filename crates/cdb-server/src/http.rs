@@ -268,8 +268,11 @@ impl Gate {
     /// Whether a request has to wait its turn. Probes do not (a busy server is not a dead one), nor do the requests of
     /// other nodes: a client request there holds a place while it waits for this one, and two nodes full of client
     /// requests would wait for each other. The places of the clients bound them.
-    fn counts(path: &str) -> bool {
-        !(path.starts_with("/_internal/") || matches!(path, "/_health/live" | "/_health/ready"))
+    /// A request that waits for the health of the cluster does nothing meanwhile: 64 of them would shut out all others.
+    fn counts(req: &Request) -> bool {
+        let path = req.path.as_str();
+        let waits = path.starts_with("/_cluster/health") && req.query.iter().any(|(k, _)| k == "wait_for_status");
+        !(waits || path.starts_with("/_internal/") || matches!(path, "/_health/live" | "/_health/ready"))
     }
     fn enter(&self) -> Admit {
         let Ok(mut s) = self.state.lock() else {
@@ -504,6 +507,30 @@ const BODY_PIECE: usize = 64 << 10;
 struct Clock {
     start: Instant,
     waited: Duration,
+    /// where the piece under way began, and when it must be there: pieces are of [`BODY_PIECE`] bytes, however small
+    /// the chunks they come in are
+    piece: Option<(usize, Instant)>,
+}
+
+impl Clock {
+    fn deadline(&mut self, received: usize, limits: &Limits) -> Instant {
+        let by = match self.piece {
+            Some((from, by)) if received < from + BODY_PIECE => by,
+            _ => {
+                let by = Instant::now() + limits.body_timeout;
+                self.piece = Some((received, by));
+                by
+            }
+        };
+        body_deadline(self.start + self.waited, received, limits).min(by)
+    }
+    /// The body waited for memory.
+    fn wait(&mut self, t: Duration) {
+        self.waited += t;
+        if let Some((_, by)) = &mut self.piece {
+            *by += t;
+        }
+    }
 }
 
 /// Reads the next `n` bytes of a body. What is announced counts for nothing: the room and the time a body has grow with
@@ -522,10 +549,10 @@ fn receive<S: Read>(
         if let Some(room) = room.as_deref_mut() {
             let t = Instant::now();
             let r = room.grow(body.len() + piece, limits.max_body);
-            clock.waited += t.elapsed();
+            clock.wait(t.elapsed());
             r?;
         }
-        r.get_mut().deadline = Some(piece_deadline(clock.start + clock.waited, body.len(), limits));
+        r.get_mut().deadline = Some(clock.deadline(body.len(), limits));
         read_body(r, body, piece)?;
     }
     Ok(())
@@ -703,12 +730,13 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
     let mut clock = Clock {
         start: Instant::now(),
         waited: Duration::ZERO,
+        piece: None,
     };
     let mut body = Vec::new();
     let mut room = Room::default();
     if chunked {
         loop {
-            r.get_mut().deadline = Some(piece_deadline(clock.start + clock.waited, body.len(), limits));
+            r.get_mut().deadline = Some(clock.deadline(body.len(), limits));
             if !read_line(r, &mut line, 1024, 400)? {
                 return Err(ReadErr::Closed);
             }
@@ -1088,6 +1116,29 @@ fn write_response(
     r
 }
 
+/// Answers up to this size go out in one write with their head.
+const WRITE_WHOLE: usize = 64 << 10;
+/// What a client has to read of a large answer in a second, after the first minute: the answer is in memory until then.
+const MIN_READ_RATE: usize = 16 << 10;
+
+/// Writes the body of a large answer to a client that keeps reading.
+fn write_paced(w: &mut impl Write, body: &[u8]) -> std::io::Result<()> {
+    let start = Instant::now();
+    let mut at = 0;
+    while at < body.len() {
+        match w.write(&body[at..body.len().min(at + (1 << 20))]) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => at += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+        if start.elapsed() > Duration::from_secs(60 + (at / MIN_READ_RATE) as u64) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+    }
+    Ok(())
+}
+
 /// [`write_response`] up to the last byte written.
 fn write_framed(
     w: &mut impl Write,
@@ -1147,15 +1198,20 @@ fn write_framed(
     }
     head.push_str("\r\n");
     let mut out = head.into_bytes();
-    if req_method != "HEAD" {
-        out.extend_from_slice(&body);
+    if req_method == "HEAD" {
+        body = Vec::new();
+    }
+    // (one write for a small answer; a large one is not copied)
+    if body.len() <= WRITE_WHOLE {
+        out.extend_from_slice(&std::mem::take(&mut body));
     }
     if let Some(g) = &mut sent {
         g.encoded = Some(Instant::now());
         g.gzip = gz;
-        g.bytes = out.len();
+        g.bytes = out.len() + body.len();
     }
     w.write_all(&out)?;
+    write_paced(w, &body)?;
     w.flush()?;
     if let Some(g) = &mut sent {
         g.ok = true;
@@ -1171,8 +1227,11 @@ pub fn error_body(status: u16, typ: &str, reason: &str) -> Vec<u8> {
     )
 }
 
-/// The answer to a request whose handler panicked.
-pub fn panicked() -> Response {
+/// The answer to a request whose handler panicked, or was ended by [`crate::memgov::raise`].
+pub fn panicked(p: Box<dyn std::any::Any + Send>) -> Response {
+    if let Ok(e) = crate::memgov::raised(p) {
+        return Response::json(e.status, crate::util_fmt::to_vec(&e.to_json()));
+    }
     Response::json(
         500,
         error_body(500, "exception", "internal error while handling the request"),
@@ -1277,7 +1336,7 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
             .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
         // (the content type of a JSON answer; read before the handler, which takes the request)
         let compat = json_type(&req);
-        let counted = Gate::counts(&req.path);
+        let counted = Gate::counts(&req);
         let admit = match counted {
             true => gate.enter(),
             false if gate.is_closed() => Admit::Closed,
@@ -1300,8 +1359,7 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
             }
             Admit::Ok => {
                 let h = handler.clone();
-                let resp =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req))).unwrap_or_else(|_| panicked());
+                let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req))).unwrap_or_else(panicked);
                 if counted {
                     gate.leave();
                 }
@@ -1407,8 +1465,18 @@ mod tests {
 
     #[test]
     fn probes_and_nodes_do_not_wait_for_clients() {
-        assert!(Gate::counts("/idx/_search") && Gate::counts("/_internals"));
-        assert!(!Gate::counts("/_health/live") && !Gate::counts("/_internal/raft/vote"));
+        let counts = |path: &str, query: &[(&str, &str)]| {
+            Gate::counts(&Request {
+                method: "GET".into(),
+                path: path.into(),
+                query: query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                headers: vec![],
+                body: vec![],
+            })
+        };
+        assert!(counts("/idx/_search", &[]) && counts("/_internals", &[]) && counts("/_cluster/health", &[]));
+        assert!(!counts("/_health/live", &[]) && !counts("/_internal/raft/vote", &[]));
+        assert!(!counts("/_cluster/health/i", &[("wait_for_status", "green")]));
     }
 
     /// Starts one connection handler on a loopback socket and returns the client end.

@@ -960,6 +960,9 @@ pub fn eval_script_filter(ctx: &ShardCtx<'_>, script: &Script, st: &SegState) ->
     let binding = SegBinding::new(&script.prog.fields(), ctx, st)?;
     let mut docs = RoaringBitmap::new();
     for row in 0..st.seg.rows {
+        if row % 64 == 0 {
+            crate::util::in_time();
+        }
         if !st.live(row) {
             continue;
         }

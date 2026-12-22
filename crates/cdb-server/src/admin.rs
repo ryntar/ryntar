@@ -87,6 +87,11 @@ fn replicas(i: &Index) -> u32 {
     i.settings.read().map(|s| s.replicas).unwrap_or(0)
 }
 
+/// The copies of a shard that are listed one by one: an index may ask for 2^31.
+fn listed_replicas(i: &Index) -> u32 {
+    replicas(i).min(1_000)
+}
+
 /// Health of an index on a single node: replicas have nowhere to go, so an index that asks for them is yellow.
 fn health_of(i: &Index) -> &'static str {
     if replicas(i) > 0 {
@@ -742,6 +747,9 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
 /// `GET /_cluster/state[/{metrics}[/{indices}]]` of a single node.
 pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: Option<&str>) -> EsResult<Response> {
     let flat = req.flag("flat_settings");
+    // (before the catalog: the templates are read under the same lock, and a writer between two readers of one thread
+    // would wait for the first and keep out the second)
+    let templates = srv.templates();
     let cat = srv.cat();
     let list = cat.resolve(expr.unwrap_or("_all"), true)?;
     let node = crate::obs::node_id();
@@ -785,7 +793,6 @@ pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: O
                 }),
             );
         }
-        let templates = srv.templates();
         out.insert(
             "metadata".into(),
             json!({
@@ -816,7 +823,7 @@ pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: O
         let unassigned: Vec<J> = list
             .iter()
             .flat_map(|i| {
-                let reps = replicas(i);
+                let reps = listed_replicas(i);
                 i.shards
                     .iter()
                     .flat_map(move |s| (0..reps).map(move |_| shard_routing(i, s.id, false, None)))
@@ -1383,7 +1390,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
                         "127.0.0.1".into(),
                         name.to_string(),
                     ]);
-                    for _ in 0..replicas(i) {
+                    for _ in 0..listed_replicas(i) {
                         rows.push(vec![
                             i.name.clone(),
                             s.id.to_string(),

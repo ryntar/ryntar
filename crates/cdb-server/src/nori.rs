@@ -78,6 +78,8 @@ impl UserDict {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            // (pieces, their lengths and readings)
+            crate::analysis::charge(64 * line.bytes().filter(|b| *b == b',' || b.is_ascii_whitespace()).count());
             let mut words = line.split_whitespace();
             let word = words.next().unwrap_or_default();
             if !seen.insert(word.to_string()) {

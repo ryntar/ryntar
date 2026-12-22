@@ -36,7 +36,16 @@ struct Token {
     col: usize,
 }
 
+/// Characters of a query, as many as an ES|QL query may have.
+const MAX_TEXT: usize = 1_000_000;
+
 fn lex(text: &str) -> EsResult<Vec<Token>> {
+    if text.len() > MAX_TEXT {
+        return Err(EsError::illegal(format!(
+            "the SQL query is too large [{} bytes > {MAX_TEXT}]",
+            text.len()
+        )));
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let (mut i, mut line, mut col0) = (0usize, 1usize, 0usize);
@@ -210,6 +219,8 @@ struct Parser<'a> {
     toks: Vec<Token>,
     pos: usize,
     text: &'a str,
+    /// see `source_text`
+    places: std::cell::OnceCell<(Vec<usize>, Vec<usize>)>,
     /// expression nesting depth, bounded like ES SQL's parser
     depth: usize,
     /// operators of chains in the expression so far
@@ -428,19 +439,22 @@ impl Parser<'_> {
 
     /// The text of the query from `start` up to the token `end` (exclusive), as written.
     fn source_text(&self, start: &Token, end: usize) -> String {
+        // (where each character and each line starts: every item of a list of any length asks)
+        let (chars, lines) = self.places.get_or_init(|| {
+            let mut lines = vec![0];
+            let chars: Vec<usize> = self.text.char_indices().map(|(i, _)| i).collect();
+            lines.extend(
+                self.text
+                    .chars()
+                    .enumerate()
+                    .filter(|(_, c)| *c == '\n')
+                    .map(|(i, _)| i + 1),
+            );
+            (chars, lines)
+        });
         let offset = |t: &Token| -> usize {
-            let mut line = 1;
-            let mut off = 0;
-            for (i, ch) in self.text.char_indices() {
-                if line == t.line {
-                    off = i;
-                    break;
-                }
-                if ch == '\n' {
-                    line += 1;
-                }
-            }
-            off + self.text[off..].char_indices().nth(t.col - 1).map_or(0, |(i, _)| i)
+            let at = lines.get(t.line - 1).map_or(chars.len(), |l| l + t.col - 1);
+            chars.get(at).copied().unwrap_or(self.text.len())
         };
         let a = offset(start);
         let b = if end < self.toks.len() && self.toks[end].tok != Tok::End {
@@ -1205,6 +1219,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         toks: lex(text)?,
         pos: 0,
         text,
+        places: Default::default(),
         depth: 0,
         chained: 0,
     };
@@ -1437,6 +1452,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                             Expr::Col(f, _) => field(f, types(x)).unwrap_or(J::Null),
                             _ => J::Null,
                         };
+                        crate::memgov::check_search("<sql>")?;
                         row.push(eval_scalar(e, &get, &types)?);
                     }
                     _ => {}
@@ -1598,6 +1614,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                             }
                         }
                     };
+                    crate::memgov::check_search("<sql>")?;
                     eval_scalar(e, &get, &types)?
                 }
                 _ => agg_value(b, c, i),
@@ -1725,6 +1742,9 @@ fn txt(columns: &[Column], rows: &[Vec<J>]) -> String {
                 .unwrap_or(15)
         })
         .collect();
+    // (every row is as wide as the longest value of each column)
+    let width = widths.iter().map(|w| w + 1).sum::<usize>();
+    crate::memgov::take(width.saturating_mul(rows.len() + 2).saturating_mul(2), "sql");
     let mut out = String::new();
     let head: Vec<String> = columns
         .iter()
@@ -2237,6 +2257,11 @@ fn repeat_count(unit: usize, k: f64) -> EsResult<usize> {
     Ok(k as usize)
 }
 
+/// Refuses to make a string of `n` bytes when it is over [`MAX_REPEAT_BYTES`].
+fn makes(n: usize) -> EsResult<()> {
+    repeat_count(1, n as f64).map(|_| ())
+}
+
 fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
     let arg = |i: usize| a.get(i).cloned().unwrap_or(J::Null);
     let n = |i: usize| a.get(i).and_then(num);
@@ -2328,7 +2353,11 @@ fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
         "CHAR_LENGTH" | "CHARACTER_LENGTH" => s(0).map_or(J::Null, |x| json!(x.chars().count())),
         "BIT_LENGTH" => s(0).map_or(J::Null, |x| json!(x.len() * 8)),
         "OCTET_LENGTH" => s(0).map_or(J::Null, |x| json!(x.len())),
-        "CONCAT" => json!(format!("{}{}", s(0).unwrap_or_default(), s(1).unwrap_or_default())),
+        "CONCAT" => {
+            let (x, y) = (s(0).unwrap_or_default(), s(1).unwrap_or_default());
+            makes(x.len() + y.len())?;
+            json!(x + &y)
+        }
         "SUBSTRING" => match (s(0), n(1), n(2)) {
             (Some(x), Some(start), Some(len)) => {
                 let from = (start as i64 - 1).max(0) as usize;
@@ -2352,7 +2381,11 @@ fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
         "LTRIM" => s(0).map_or(J::Null, |x| json!(x.trim_start())),
         "RTRIM" => s(0).map_or(J::Null, |x| json!(x.trim_end())),
         "REPLACE" => match (s(0), s(1), s(2)) {
-            (Some(x), Some(p), Some(r)) => json!(x.replace(&p, &r)),
+            (Some(x), Some(p), Some(r)) => {
+                let n = x.matches(p.as_str()).count();
+                makes((x.len() - n * p.len()).saturating_add(n.saturating_mul(r.len())))?;
+                json!(x.replace(&p, &r))
+            }
             _ => J::Null,
         },
         "LOCATE" => match (s(0), s(1)) {
@@ -2380,6 +2413,7 @@ fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
         },
         "INSERT" => match (s(0), n(1), n(2), s(3)) {
             (Some(x), Some(start), Some(len), Some(r)) => {
+                makes(x.len() + r.len())?;
                 let c: Vec<char> = x.chars().collect();
                 let from = ((start as i64 - 1).max(0) as usize).min(c.len());
                 let to = from.saturating_add(len.max(0.0) as usize).min(c.len());
@@ -2676,6 +2710,7 @@ mod tests {
             toks: lex(&q).unwrap(),
             pos: 0,
             text: &q,
+            places: Default::default(),
             depth: 0,
             chained: 0,
         };
@@ -2685,6 +2720,7 @@ mod tests {
             toks: lex(&q).unwrap(),
             pos: 0,
             text: &q,
+            places: Default::default(),
             depth: 0,
             chained: 0,
         };

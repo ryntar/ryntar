@@ -775,7 +775,7 @@ impl VixPart {
                 let fits = |v: &Val| matches!((kind, v), (VxKind::I64, Val::I(_)) | (VxKind::F64, Val::F(_)));
                 let extra = cx.extra.get(&col).map_or(&[][..], |e| e.as_slice());
                 let mut e = 0;
-                if let Some(vals) = cx.cols.get(&col) {
+                if let Some(vals) = cx.cols.get(col) {
                     for (r, v) in vals.iter().enumerate() {
                         let Some(v) = v else { continue };
                         let r = r as u32;

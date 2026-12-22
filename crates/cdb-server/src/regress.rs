@@ -336,3 +336,284 @@ fn scripts_free_what_they_nest() {
     let e = run(&format!("def l=[]; while(true){{l.add([{zeros}])}}")).unwrap_err();
     assert!(e.reason.contains("bytes of values"), "{}", e.reason);
 }
+
+/// Requests of some bytes that asked for gigabytes or never ended (fourth audit): each has a limit of its own, also
+/// where the memory of the process is not measured, as here.
+#[test]
+fn small_requests_do_not_grow_without_end() {
+    let srv = crate::oracle::server();
+    let call = |m: &str, p: &str, b: &str| call(&srv, &format!("{m} {p}"), b);
+    let refused = |m: &str, p: &str, b: &str, what: &str| {
+        let (status, r) = call(m, p, b);
+        let text = r.to_string();
+        assert!(
+            (400..500).contains(&status) && text.contains(what),
+            "{p} {}: {status} {}",
+            &b[..b.len().min(200)],
+            &text[..text.len().min(600)]
+        );
+    };
+    let synonyms: serde_json::Map<String, J> = (0..12)
+        .map(|i| {
+            (
+                format!("s{i}"),
+                json!({"type": "synonym", "synonyms": ["a => a a a a a a a a a a"]}),
+            )
+        })
+        .collect();
+    let names: Vec<&String> = synonyms.keys().collect();
+    let index = json!({
+        "settings": {"analysis": {
+            "filter": synonyms,
+            "analyzer": {
+                "bomb": {"tokenizer": "standard", "filter": names},
+                "few": {"tokenizer": "standard", "filter": ["s0"]},
+                "tr": {"tokenizer": "keyword", "filter": [{"type": "snowball", "language": "Turkish"}]}
+            }}},
+        "mappings": {"properties": {
+            "r": {"type": "long_range"}, "d": {"type": "date"}, "n": {"type": "long"}, "k": {"type": "keyword"},
+            "t": {"type": "text"}, "u": {"type": "text"},
+            "b": {"type": "text", "analyzer": "bomb"}, "f": {"type": "text", "analyzer": "few"}
+        }}
+    });
+    let mut index = index;
+    index["settings"]["analysis"]["filter"]["tr"] = json!({"type": "snowball", "language": "Turkish"});
+    index["settings"]["analysis"]["analyzer"]["tr"]["filter"] = json!(["tr"]);
+    let (status, r) = call("PUT", "/m", &index.to_string());
+    assert_eq!(status, 200, "{r}");
+    let doc = json!({"r": {"gte": 100000000000000000i64, "lte": 100000000000000000i64}, "d": "2024-01-01", "n": 1,
+        "k": "x", "t": "a ".repeat(3000), "f": "a b"});
+    assert_eq!(call("PUT", "/m/_doc/1?refresh=true", &doc.to_string()).0, 201);
+    assert_eq!(call("PUT", "/m/_doc/2?refresh=true", r#"{"n":2,"k":"x"}"#).0, 201);
+
+    // analysis: on the write path before the document is acknowledged, and of the text of a query
+    refused("PUT", "/m/_doc/3", r#"{"b":"a"}"#, "too much of the text");
+    refused(
+        "POST",
+        "/m/_search",
+        r#"{"query":{"match":{"b":"a"}}}"#,
+        "too much of the text",
+    );
+    let long = format!("ev{}", "lerdeki".repeat(300_000));
+    let (status, _) = call(
+        "POST",
+        "/m/_analyze",
+        &json!({"analyzer": "tr", "text": long}).to_string(),
+    );
+    assert!(status == 200 || status == 400);
+
+    let agg = |a: J| json!({"size": 0, "aggs": {"a": a}}).to_string();
+    // a step of one above 2^53
+    let (status, r) = call(
+        "POST",
+        "/m/_search",
+        &agg(json!({"histogram": {"field": "r", "interval": 1}})),
+    );
+    assert_eq!(status, 200, "{r}");
+    assert_eq!(r["aggregations"]["a"]["buckets"][0]["doc_count"], json!(1));
+    // the whole of a long as a span
+    let (status, _) = call(
+        "POST",
+        "/m/_search",
+        &agg(json!({"auto_date_histogram": {"field": "d", "buckets": 10, "missing": "-292275055-05-17"}})),
+    );
+    assert!(status < 500);
+    refused(
+        "POST",
+        "/m/_search",
+        &agg(json!({"percentiles": {"field": "n", "percents": vec![1.0; 70_000]}})),
+        "the most is",
+    );
+    refused(
+        "POST",
+        "/m/_search",
+        &agg(json!({"range": {"field": "n", "ranges": vec![json!({}); 70_000]}})),
+        "too many buckets",
+    );
+    for a in [
+        json!({"date_histogram": {"field": "d", "fixed_interval": "1d", "format": format!("yyyy{}", "-".repeat(10_000))}}),
+        json!({"histogram": {"field": "n", "interval": 1, "format": format!("0{}", "x".repeat(10_000))}}),
+    ] {
+        refused("POST", "/m/_search", &agg(a), "longer than the limit");
+    }
+    let q = json!({"query": {"match_all": {}}, "docvalue_fields": [{"field": "d", "format": "-".repeat(10_000)}]});
+    refused("POST", "/m/_search", &q.to_string(), "longer than the limit");
+
+    // hits of a group
+    let q = json!({"query": {"match": {"t": "a"}},
+        "collapse": {"field": "k", "inner_hits": {"name": "x", "size": 1_000_000_000_000u64}}});
+    refused("POST", "/m/_search", &q.to_string(), "window is too large");
+    let q = json!({"query": {"match_all": {}},
+        "collapse": {"field": "k", "inner_hits": {"name": "x", "size": 10_000}}});
+    let (status, r) = call("POST", "/m/_search", &q.to_string());
+    assert_eq!(status, 200, "{r}");
+    assert_eq!(
+        r["hits"]["hits"][0]["inner_hits"]["x"]["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // one field any number of times
+    let many = vec!["t"; 100_000];
+    let once = call(
+        "POST",
+        "/m/_search",
+        r#"{"query":{"multi_match":{"query":"a","type":"most_fields","fields":["t"]}}}"#,
+    )
+    .1;
+    for typ in ["most_fields", "best_fields", "combined_fields", "cross_fields"] {
+        let q = json!({"query": {"multi_match": {"query": "a a a", "type": typ, "fields": many}}});
+        let (status, r) = call("POST", "/m/_search", &q.to_string());
+        assert_eq!(status, 200, "{typ} {r}");
+        assert_eq!(r["hits"]["total"]["value"], json!(1), "{typ}");
+    }
+    let q = json!({"query": {"multi_match": {"query": "a", "type": "most_fields", "fields": many}}});
+    let r = call("POST", "/m/_search", &q.to_string()).1;
+    assert_eq!(r["hits"]["max_score"], once["hits"]["max_score"]);
+    let q =
+        json!({"query": {"more_like_this": {"like": "a a", "min_term_freq": 1, "min_doc_freq": 1, "fields": many}}});
+    assert_eq!(call("POST", "/m/_search", &q.to_string()).0, 200);
+
+    // a phrase of more words than the text has, and one that is in it at every place
+    for n in [200_000, 1_000] {
+        let q = json!({"query": {"bool": {"must": {"match_all": {}}, "should": {"match_phrase": {"t": "a ".repeat(n)}}}},
+            "highlight": {"fields": {"t": {"number_of_fragments": 0}}}});
+        let (status, r) = call("POST", "/m/_search", &q.to_string());
+        assert_eq!(status, 200, "{}", &r.to_string()[..300]);
+        let marked = r.to_string().contains("<em>");
+        assert_eq!(marked, n == 1_000);
+    }
+    let q =
+        json!({"suggest": {"text": "a ".repeat(200_000), "s": {"phrase": {"field": "t", "token_limit": 1_000_000}}}});
+    refused("POST", "/m/_search", &q.to_string(), "the most is");
+
+    // strings that multiply
+    refused(
+        "POST",
+        "/_sql",
+        r#"{"query":"SELECT COUNT(*), REPLACE(REPEAT('x',1000000),'x',REPEAT('y',1000000)) FROM m"}"#,
+        "is not supported",
+    );
+    let sum = vec!["params.s"; 100].join("+");
+    let q = json!({"query": {"script": {"script": {"source": format!("({sum}) == ''"), "params": {"s": "x".repeat(1 << 20)}}}}});
+    refused("POST", "/m/_search", &q.to_string(), "larger than the limit");
+    let set = json!({"set": {"field": "a", "value": "{{a}}{{a}}"}});
+    let sim = json!({"pipeline": {"processors": vec![set; 60]}, "docs": [{"_source": {"a": "xxxxxxxx"}}]});
+    let (_, r) = call("POST", "/_ingest/pipeline/_simulate", &sim.to_string());
+    assert!(r["docs"][0]["error"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("more than the limit"));
+    let q = json!({"runtime_mappings": {"e": {"type": "long", "script": "for (int i = 0; i < 200; i++) { emit(i) }"}},
+        "query": {"match_all": {}}, "sort": ["e"]});
+    refused(
+        "POST",
+        "/m/_search",
+        &q.to_string(),
+        "maximum number of values allowed is [100]",
+    );
+    let q = json!({"query": format!("sequence {}", "[any where true]".repeat(300)), "timestamp_field": "d"});
+    refused("POST", "/m/_eql/search", &q.to_string(), "the most is");
+
+    // long keys
+    let key = "k".repeat(100_000);
+    refused(
+        "PUT",
+        "/m/_doc/9",
+        &format!(r#"{{"{key}":[{{}},{{}}]}}"#),
+        "longer than the limit",
+    );
+    // two objects under one key, as before
+    assert_eq!(
+        call(
+            "PUT",
+            "/m/_doc/10?refresh=true",
+            r#"{"o":[{"p":{"x":1}},{"p":{"x":2}}]}"#
+        )
+        .0,
+        201
+    );
+    let r = call("POST", "/m/_search", &agg(json!({"sum": {"field": "o.p.x"}}))).1;
+    assert_eq!(r["aggregations"]["a"]["value"], json!(3.0));
+}
+
+/// The fourth audit: what one value, one mapping or one row may cost.
+#[test]
+fn values_rows_and_ties_have_limits() {
+    let srv = crate::oracle::server();
+    let call = |m: &str, p: &str, b: &str| call(&srv, &format!("{m} {p}"), b);
+    let index = json!({"mappings": {
+        "dynamic_templates": [{"all": {"match": "auto_*", "mapping": {"store": false}}}],
+        "properties": {"k": {"type": "keyword"}, "short": {"type": "keyword", "ignore_above": 10},
+            "off": {"type": "keyword", "index": false}, "n": {"type": "long"}}}});
+    assert_eq!(call("PUT", "/v", &index.to_string()).0, 200);
+
+    // a term has at most 32,766 bytes
+    let long = "x".repeat(32_767);
+    let (status, r) = call("PUT", "/v/_doc/1", &json!({"k": long}).to_string());
+    assert_eq!(status, 400, "{r}");
+    let why = r["error"]["caused_by"]["reason"].as_str().unwrap();
+    assert!(
+        why.starts_with("Document contains at least one immense term in field=\"k\""),
+        "{why}"
+    );
+    for d in [json!({"short": long}), json!({"off": long}), json!({"k": &long[1..]})] {
+        assert_eq!(
+            call("PUT", "/v/_doc/1?refresh=true", &d.to_string()).0,
+            201 - (d != json!({"short": long})) as u16
+        );
+    }
+
+    // a dynamic template that names no type: the type of the value
+    let d = json!({"auto_s": "a b", "auto_n": 5, "auto_f": 1.5, "auto_b": true});
+    assert_eq!(call("PUT", "/v/_doc/2?refresh=true", &d.to_string()).0, 201);
+    let r = call("GET", "/v/_mapping", "").1;
+    let p = &r["v"]["mappings"]["properties"];
+    let types: Vec<&J> = ["auto_s", "auto_n", "auto_f", "auto_b"]
+        .iter()
+        .map(|f| &p[*f]["type"])
+        .collect();
+    assert_eq!(json!(types), json!(["text", "long", "float", "boolean"]));
+
+    // every document has a field of its own, and ties of the first sort key are more than are held at once
+    let mut bulk = String::new();
+    for i in 0..400 {
+        bulk += &format!("{{\"index\":{{\"_id\":\"b{i}\"}}}}\n");
+        bulk += &format!("{{\"k\":\"t{}\",\"n\":{},\"f{i}\":{i}}}\n", i % 2, (i * 7919) % 400);
+    }
+    let (status, r) = call("POST", "/v/_bulk?refresh=true", &bulk);
+    assert!(status == 200 && r["errors"] == json!(false));
+    for i in [0, 199, 399] {
+        let q = json!({"query": {"term": {format!("f{i}"): i}}, "docvalue_fields": [format!("f{i}")]});
+        let r = call("POST", "/v/_search", &q.to_string()).1;
+        assert_eq!(r["hits"]["hits"][0]["_id"], json!(format!("b{i}")));
+        assert_eq!(r["hits"]["hits"][0]["fields"][format!("f{i}")], json!([i]));
+    }
+    for size in [1, 5, 50, 150] {
+        let q = json!({"size": size, "query": {"prefix": {"k": "t"}}, "sort": [{"k": "desc"}, {"n": "asc"}]});
+        let r = call("POST", "/v/_search", &q.to_string()).1;
+        let got: Vec<i64> = (r["hits"]["hits"].as_array().unwrap().iter())
+            .map(|h| h["sort"][1].as_i64().unwrap())
+            .collect();
+        let want: Vec<i64> = (0..400).filter(|n| n % 2 == 1).take(size).collect();
+        assert_eq!(got, want, "{size}");
+    }
+
+    // time ends within a segment
+    let slow = "long x = 0; for (int i = 0; i < 20000; i++) { x += i } emit(x)";
+    let q = json!({"timeout": "50ms", "runtime_mappings": {"slow": {"type": "long", "script": slow}},
+        "query": {"range": {"slow": {"gte": 0}}}});
+    let started = std::time::Instant::now();
+    let (status, r) = call("POST", "/v/_search", &q.to_string());
+    assert_eq!((status, &r["timed_out"]), (200, &json!(true)), "{r}");
+    assert!(started.elapsed().as_secs() < 30);
+
+    // exclusions one after another
+    for i in ["w1", "w2"] {
+        assert_eq!(call("PUT", &format!("/{i}/_doc/1?refresh=true"), "{}").0, 201);
+    }
+    let r = call("GET", "/w*,-w1,-w2,v/_count", "").1;
+    assert_eq!(r["count"], json!(402));
+}

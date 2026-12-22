@@ -430,19 +430,39 @@ fn expand(
     }
     let mut out: Vec<String> = Vec::new();
     let mut refused: Vec<&str> = Vec::new();
+    // (of `out`, and the parts looked at since the last that took names away)
+    let there = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
+    let mut seen: std::collections::HashSet<&str> = Default::default();
+    // (taken away since the last that added names)
+    let mut gone: std::collections::HashSet<&str> = Default::default();
     let add = |n: &str, out: &mut Vec<String>| {
-        if !out.iter().any(|o| o == n) {
+        if there.borrow_mut().insert(n.to_string()) {
             out.push(n.to_string());
         }
     };
     let expr = if expr.trim().is_empty() { "*" } else { expr };
+    // (each is matched with every name there is)
+    if expr.matches(',').count() > MAX_EXPR_PARTS {
+        return Err(EsError::illegal(format!(
+            "the index expression has more than [{MAX_EXPR_PARTS}] names"
+        )));
+    }
     for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         if let Some(not) = part.strip_prefix('-') {
             // it takes away names found so far, as in Elasticsearch: an index that is also reached through a
             // permitted alias stays. Left to the resolver it would hide that one too
+            if !gone.insert(not) {
+                continue;
+            }
             out.retain(|n| n != not && !util::wildcard(not, n));
+            *there.borrow_mut() = out.iter().cloned().collect();
+            seen.clear();
             continue;
         }
+        if !seen.insert(part) {
+            continue;
+        }
+        gone.clear();
         let part = if part == "_all" { "*" } else { part };
         if !part.contains(['*', '?']) {
             if ok(part) {
@@ -490,6 +510,9 @@ fn expand(
         out.join(",")
     })
 }
+
+/// The names and wildcards of one index expression.
+const MAX_EXPR_PARTS: usize = 10_000;
 
 /// Whether the caller may not read `name`, which is not a wildcard.
 pub(crate) fn denies(srv: &Server, name: &str) -> bool {

@@ -356,6 +356,10 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
         "_refresh",
         "_flush",
     ];
+    // (runs a pipeline the request brings along, whatever the method)
+    if endpoint == "_ingest" && parts.last() == Some(&"_simulate") {
+        return Role::Admin;
+    }
     if matches!(method, "GET" | "HEAD") {
         // refresh and flush change what searches see and what is on disk, so they are writes on every method
         return if endpoint == "_reload_search_analyzers" {

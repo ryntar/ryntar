@@ -27,7 +27,18 @@ struct Token {
     col: usize,
 }
 
+/// What `concat` makes at most, as the string functions of Elasticsearch.
+const MAX_MADE: usize = 1 << 20;
+/// Characters of a query, as many as an ES|QL query may have.
+const MAX_TEXT: usize = 1_000_000;
+
 fn lex(text: &str) -> EsResult<Vec<Token>> {
+    if text.len() > MAX_TEXT {
+        return Err(EsError::illegal(format!(
+            "the EQL query is too large [{} bytes > {MAX_TEXT}]",
+            text.len()
+        )));
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let (mut i, mut line, mut col0) = (0usize, 1usize, 0usize);
@@ -256,6 +267,23 @@ impl Ex {
                     _ => o != Less,
                 })
             }
+            Ex::Call(name, args, _) if name == "concat" => {
+                // (one argument after another: each may be a copy of a large field)
+                let mut out = String::new();
+                for a in args {
+                    match eql_text(&a.eval(src)) {
+                        Some(t) => out.push_str(&t),
+                        None => return J::Null,
+                    }
+                    if out.len() > MAX_MADE {
+                        crate::memgov::raise(EsError::illegal(format!(
+                            "Required result length [{}] exceeds implementation limit [{MAX_MADE}] bytes",
+                            out.len()
+                        )));
+                    }
+                }
+                J::String(out)
+            }
             Ex::Call(name, args, ci) => {
                 let vals: Vec<J> = args.iter().map(|a| a.eval(src)).collect();
                 let text = |i: usize| -> Option<String> {
@@ -271,16 +299,6 @@ impl Ex {
                         }),
                         _ => J::Null,
                     },
-                    "concat" => {
-                        let mut out = String::new();
-                        for v in &vals {
-                            match eql_text(v) {
-                                Some(t) => out.push_str(&t),
-                                None => return J::Null,
-                            }
-                        }
-                        J::String(out)
-                    }
                     "length" => match vals.first().and_then(eql_text) {
                         Some(t) => json!(t.chars().count()),
                         None => J::Null,
@@ -888,6 +906,9 @@ fn stage(p: &mut Parser, cat_field: &str) -> EsResult<(J, Cond)> {
 /// The most events of one stage a sequence query reads.
 const MAX_STAGE_EVENTS: usize = 10_000;
 
+/// The most events of a sequence.
+const MAX_STAGES: usize = 256;
+
 /// `sequence [by k] [with maxspan=t] [..] [by k] [..] ... [until [..]]`: per join key, the latest event of
 /// each stage waits for the next stage; a completed sequence is reported (in the order they complete),
 /// an `until` event drops the pending ones of its key, `maxspan` bounds first to last event.
@@ -956,6 +977,12 @@ fn sequence(
         }
         stages.push((q, k));
     }
+    if stages.len() > MAX_STAGES {
+        return Err(EsError::parsing(format!(
+            "a sequence of [{}] events: the most is [{MAX_STAGES}]",
+            stages.len()
+        )));
+    }
     if stages.len() < 2 {
         return Err(p.fail("mismatched input"));
     }
@@ -997,6 +1024,7 @@ fn sequence(
     let mut matches: Vec<std::collections::HashSet<(String, String)>> = Vec::new();
     let all: Vec<&Stage> = stages.iter().chain(until.iter()).collect();
     for ((q, cond), _) in &all {
+        crate::memgov::check_search("<eql>")?;
         let mut filter = vec![q.clone()];
         if let Some(f) = obj.get("filter") {
             filter.push(f.clone());
@@ -1077,6 +1105,7 @@ fn sequence(
     let mut pending: Vec<std::collections::HashMap<String, Vec<usize>>> = vec![Default::default(); n];
     let mut done: Vec<(Vec<J>, Vec<usize>)> = Vec::new();
     for (i, (id, (t, _, ev))) in order.iter().enumerate() {
+        crate::memgov::check_search("<eql>")?;
         if let Some((_, uk)) = &until {
             if matches[n].contains(id) {
                 let Some(kv) = key_of(&ev["_source"], uk) else { continue };
@@ -1127,6 +1156,7 @@ fn sequence(
     let sequences: Vec<J> = done
         .into_iter()
         .map(|(kv, seq)| {
+            crate::memgov::tick("<eql>");
             let mut o = serde_json::Map::new();
             if width > 0 {
                 o.insert("join_keys".into(), J::Array(kv));

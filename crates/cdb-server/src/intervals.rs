@@ -43,6 +43,30 @@ enum Source {
     },
 }
 
+impl Source {
+    /// The same text for equal sources, and for no others.
+    fn key(&self) -> String {
+        use Source::*;
+        let list = |name: &str, l: &[Source]| format!("{name}{:?}", l.iter().map(Source::key).collect::<Vec<_>>());
+        match self {
+            Or(l) => {
+                let mut keys: Vec<String> = l.iter().map(Source::key).collect();
+                keys.sort_unstable();
+                format!("|{keys:?}")
+            }
+            Block(l) => list("b", l),
+            Ordered(l) => list("o", l),
+            Unordered(l) => list("u", l),
+            Repeated(s, n) => format!("r{n}({})", s.key()),
+            MaxGaps(s, n) => format!("g{n}({})", s.key()),
+            Extended(s, a, b) => format!("e{a},{b}({})", s.key()),
+            Beside(s, before) => format!("n{before}({})", s.key()),
+            Related { a, b, rel, negate } => format!("{rel:?}{negate}({})({})", a.key(), b.key()),
+            Nothing | Term(_) | Multi(_) => format!("{self:?}"),
+        }
+    }
+}
+
 impl PartialEq for Source {
     fn eq(&self, other: &Source) -> bool {
         use Source::*;
@@ -75,6 +99,7 @@ fn or(parts: Vec<Source>) -> Source {
     let mut set: Vec<Source> = Vec::new();
     // (the words are looked up: there may be very many)
     let mut words = HashSet::new();
+    let mut others = HashSet::new();
     for p in parts {
         let each = match p {
             Source::Or(inner) => inner,
@@ -83,7 +108,7 @@ fn or(parts: Vec<Source>) -> Source {
         for p in each {
             let new = match &p {
                 Source::Term(t) => words.insert(t.clone()),
-                p => !set.contains(p),
+                p => others.insert(p.key()),
             };
             if new {
                 set.push(p);
@@ -185,6 +210,7 @@ fn ordered(parts: Vec<Source>) -> Source {
 fn unordered(parts: Vec<Source>) -> Source {
     let mut counts: Vec<(Source, usize)> = Vec::new();
     let mut words: HashMap<String, usize> = HashMap::new();
+    let mut others: HashMap<String, usize> = HashMap::new();
     for p in parts {
         let at = match &p {
             Source::Term(t) => match words.get(t) {
@@ -194,7 +220,13 @@ fn unordered(parts: Vec<Source>) -> Source {
                     None
                 }
             },
-            p => counts.iter().position(|(s, _)| s == p),
+            p => match others.entry(p.key()) {
+                std::collections::hash_map::Entry::Occupied(e) => Some(*e.get()),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(counts.len());
+                    None
+                }
+            },
         };
         match at {
             Some(i) => counts[i].1 += 1,
@@ -596,7 +628,14 @@ impl Node<'_> {
     }
 
     fn intervals(&self, doc: u32) -> Vec<Interval> {
-        let cursors = |v: &[Node]| -> Vec<Cursor> { v.iter().map(|n| Cursor::new(n.intervals(doc))).collect() };
+        let cursors = |v: &[Node]| -> Vec<Cursor> {
+            let one = |n: &Node| {
+                // (every word has its places of its own)
+                crate::memgov::tick("intervals");
+                Cursor::new(n.intervals(doc))
+            };
+            v.iter().map(one).collect()
+        };
         match self {
             Node::Empty => Vec::new(),
             Node::Term(p) => match p.docs.binary_search(&doc) {

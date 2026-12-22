@@ -2210,8 +2210,35 @@ pub(crate) static PAR_COUNTS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 #[cfg(test)]
 pub(crate) static WINDOW_STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Execute the query on a single shard.
+/// Execute the query on a single shard. The deadline of the request is looked at between segments, and in what takes
+/// long for each row (scripts, shapes): a shard whose time ends there has found nothing.
 pub fn run_shard(
+    t: &Target,
+    shard_idx: usize,
+    req: &SearchReq,
+    specs: &[SortSpec],
+    k: usize,
+    after: Option<&Vec<SK>>,
+) -> EsResult<ShardResult> {
+    let Some(end) = req.deadline else {
+        return search_shard(t, shard_idx, req, specs, k, after);
+    };
+    if let Some(r) = crate::util::finished_by(end, || search_shard(t, shard_idx, req, specs, k, after)) {
+        return r;
+    }
+    let mut snap = (*t.snap).clone();
+    snap.segs.clear();
+    let nothing = Target {
+        index: t.index.clone(),
+        shard: t.shard,
+        snap: Arc::new(snap),
+    };
+    let mut r = search_shard(&nothing, shard_idx, req, specs, k, after)?;
+    r.timed_out = true;
+    Ok(r)
+}
+
+fn search_shard(
     t: &Target,
     shard_idx: usize,
     req: &SearchReq,
@@ -2904,6 +2931,7 @@ pub fn run_shard(
                 match groups.entry(gk) {
                     std::collections::hash_map::Entry::Vacant(e) => {
                         e.insert(cand);
+                        crate::memgov::check_search("<collapse>")?;
                     }
                     std::collections::hash_map::Entry::Occupied(mut e) => {
                         // rows arrive in doc order: an equal candidate does not displace the earlier one
@@ -4291,6 +4319,9 @@ fn query_type(q: &Q) -> &'static str {
     }
 }
 
+/// The most hits of a group `collapse` shows: the group is a search of its own.
+const MAX_EXPANDED_WINDOW: usize = 10_000;
+
 /// `collapse.inner_hits`: the documents of one group, by a search of their own (query of the request plus the
 /// group value), with the page, sort and `_source` options of the definition.
 fn collapse_inner_hits(
@@ -4325,7 +4356,14 @@ fn collapse_inner_hits(
         }
     }
     body.entry("size").or_insert(json!(3));
+    crate::memgov::check_search("<inner_hits>")?;
     let mut inner = SearchReq::parse(&J::Object(body), &[])?;
+    let window = inner.from.saturating_add(inner.size);
+    if window > MAX_EXPANDED_WINDOW {
+        return Err(EsError::illegal(format!(
+            "Result window is too large, from + size must be less than or equal to: [{MAX_EXPANDED_WINDOW}] but was [{window}]. See the scroll api for a more efficient way to request large data sets. This limit can be set by changing the [index.max_result_window] index level setting."
+        )));
+    }
     let group = match cand.keys.last() {
         Some(SK::S(None)) | None => Q::Bool {
             must: vec![],
@@ -5226,9 +5264,10 @@ fn highlight_field(
         value_bounds
             .iter()
             .filter_map(|&(s0, e0)| {
-                let ms: Vec<(usize, usize)> = merged
+                let ms: Vec<(usize, usize)> = merged[merged.partition_point(|m| m.0 < s0)..]
                     .iter()
-                    .filter(|m| m.0 >= s0 && m.1 <= e0)
+                    .take_while(|m| m.0 <= e0)
+                    .filter(|m| m.1 <= e0)
                     .map(|m| (m.0, m.1))
                     .collect();
                 (!ms.is_empty()).then_some((s0, e0, ms))

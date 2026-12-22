@@ -707,7 +707,7 @@ fn check_inner(list: &[Arc<NestedQ>], mapping: &Mapping) -> EsResult<()> {
             )));
         }
         seen.push(name);
-        let window = ih.req.from + ih.req.size;
+        let window = ih.req.from.saturating_add(ih.req.size);
         if window > crate::query::limits::MAX_INNER_RESULT_WINDOW {
             return Err(EsError::illegal(format!(
                 "Inner result window is too large, the inner hit definition's [{}]'s from + size must be less than or equal to: [{}] but was [{window}]. This limit can be set by changing the [index.max_inner_result_window] index level setting.",
@@ -986,6 +986,8 @@ pub(crate) fn inner_hits(
         let inner = match cached {
             Some(r) => r,
             None => {
+                // (kept until the page is fetched, for every clause)
+                crate::memgov::check_room(t.st.seg.rows as usize * 5, "<inner_hits>")?;
                 // a constant-score inner query on the clause executor: only the objects of the hits are read
                 let mut r = None;
                 if t.ctx.new_exec && crate::exec::scope_const(&t.ctx, &ih.req.query) {
