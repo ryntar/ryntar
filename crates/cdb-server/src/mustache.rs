@@ -355,9 +355,14 @@ pub fn render_api(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<J> 
 pub fn search_request(srv: &Server, req: &Request) -> EsResult<Request> {
     let mut r = req.clone();
     r.body = body_of(srv, &body_json(req)?, None)?.to_string().into_bytes();
-    if let Some(p) = r.path.strip_suffix('/').unwrap_or(&r.path).strip_suffix("/template") {
-        r.path = p.to_string();
+    // (from the segments, as the router reads them: a path that kept its `template` would be rendered again, without end)
+    let mut segments = req.segments();
+    if segments.pop().as_deref() != Some("template") {
+        return Err(EsError::illegal("not a search template request"));
     }
+    r.path = segments
+        .iter()
+        .fold(String::new(), |p, s| p + "/" + &crate::util::url_encode(s));
     Ok(r)
 }
 

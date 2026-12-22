@@ -77,6 +77,10 @@ impl Shard {
     }
     /// Puts `e` in place of the entry of its key; returns the old one.
     pub fn insert(&mut self, h: u64, e: Entry) -> Option<Entry> {
+        // (every key comes in here, those of the journal, a snapshot or a primary too)
+        if crate::dbs::of(&e.key) != 0 {
+            crate::dbs::mark_used();
+        }
         self.count += 1;
         self.mem += e.mem;
         if e.exp != 0 {

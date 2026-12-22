@@ -38,6 +38,7 @@ impl CharFilter {
 pub fn apply_all(filters: &[CharFilter], text: &str) -> Filtered {
     let mut all: Option<Filtered> = None;
     for f in filters {
+        crate::analysis::charge(all.as_ref().map_or(0, |a| a.text.len() * 8));
         all = Some(match all {
             None => f.apply(text),
             Some(before) => {
@@ -121,6 +122,8 @@ impl Mapping {
                 continue;
             };
             i += n;
+            // (per unit: itself, up to three bytes of text with an offset each, a shift)
+            crate::analysis::charge(replacement.len() * 48);
             out.extend_from_slice(replacement);
             let diff = n as i64 - replacement.len() as i64;
             if diff > 0 {

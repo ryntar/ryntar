@@ -10,7 +10,8 @@
 //!   `Authorization: Basic base64(name:secret)` or `Authorization: ApiKey base64(name:secret)` — the two schemes
 //!   Elasticsearch clients send — and the credential's role must cover the request.
 //!
-//! `/_health/live` and `/_health/ready` are always open: they carry no data and are what orchestrator probes hit.
+//! `/_health/live` and `/_health/ready` are always open: they carry no data and are what orchestrator probes hit. They
+//! are answered before [`check`] (`embed::respond`), which knows no open path: a prefix would open `/_health/_bulk`.
 //!
 //! The secret travels in a header, exactly like Basic credentials: it authenticates peers, it does not protect
 //! the wire. Confidentiality on an untrusted network is the job of the transport below (mesh mTLS, WireGuard).
@@ -469,7 +470,7 @@ pub fn check(
         };
         return if ok { Ok(None) } else { Err(transport_denied()) };
     }
-    if first == "_health" || !clients_enabled() {
+    if !clients_enabled() {
         return Ok(None);
     }
     let native = || {

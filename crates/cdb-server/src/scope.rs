@@ -683,6 +683,13 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
         }
         Place::AliasActions => {
             let mut body = crate::api::body_json(req)?;
+            // (one action may stand without its array: `Server::update_aliases` takes it, so it is checked as well)
+            if let Some(a) = body.get_mut("actions").filter(|a| a.is_object()) {
+                *a = J::Array(vec![a.take()]);
+            }
+            if !cred.grants(need) {
+                return Err(denied(cred, act, &[]));
+            }
             for a in body
                 .get_mut("actions")
                 .and_then(|a| a.as_array_mut())
@@ -1174,6 +1181,110 @@ mod tests {
         good(&s, m, "GET /_tasks", "");
         refused(&s, m, "GET /_search", "");
         refused(&s, m, "GET /_cat/indices", "");
+    }
+
+    #[test]
+    fn one_alias_action_without_its_array_is_checked_too() {
+        let s = seeded();
+        let a = cred(Credential::new("a", "x", Role::None).on(Role::Admin, ["open*"]));
+        for who in [a, reader()] {
+            for act in [
+                r#"{"remove_index":{"index":"secret"}}"#,
+                r#"{"add":{"index":"secret","alias":"openz"}}"#,
+            ] {
+                refused(&s, who, "POST /_aliases", &format!(r#"{{"actions":{act}}}"#));
+                refused(&s, who, "POST /_aliases", &format!(r#"{{"actions":[{act}]}}"#));
+            }
+        }
+        refused(&s, reader(), "POST /_aliases", r#"{"actions":[]}"#);
+        assert_eq!(call(&s, None, "HEAD /secret", "").0, 200);
+        good(
+            &s,
+            a,
+            "POST /_aliases",
+            r#"{"actions":{"add":{"index":"open1","alias":"openw"}}}"#,
+        );
+        assert_eq!(call(&s, a, "POST /_aliases", r#"{"actions":7}"#).0, 400);
+    }
+
+    #[test]
+    fn a_date_math_name_stays_a_name() {
+        let s = seeded();
+        for line in [
+            "PUT /%3C_security%3E/user/_search",
+            "GET /%3C_security%3E/user",
+            "GET /%3C_internal%3E/state",
+            "GET /%3C%3E/_internal/state",
+        ] {
+            let (st, v) = call(&s, None, line, r#"{"password":"abcdef","roles":["superuser"]}"#);
+            assert_eq!(
+                (st, &v["error"]["type"]),
+                (400, &json!("invalid_index_name_exception")),
+                "{line}: {v}"
+            );
+        }
+        // an escaped slash is a part of the name, not the start of the next segment
+        assert!(call(&s, None, "PUT /%3Copen1%2F_doc%3E/_search", r#"{"k":"x"}"#).0 >= 400);
+        assert_eq!(call(&s, None, "GET /open1/_doc/_search", "").0, 404);
+        good(
+            &s,
+            None,
+            "PUT /%3Copen-%7Bnow%2Fd%7Byyyy%7D%7D%3E/_doc/1?refresh=true",
+            r#"{"k":"x"}"#,
+        );
+        assert_eq!(good(&s, None, "GET /open-2*/_count", "")["count"], 1);
+    }
+
+    #[test]
+    fn a_template_that_renders_to_itself_is_rendered_once() {
+        let s = seeded();
+        let own = json!({"source": "{{s}}", "params": {"s": "{{s}}"}});
+        let body = json!({"source": own, "params": {"s": own}}).to_string();
+        for p in [
+            "/_search/template//",
+            "/open1//_search/template///",
+            "/_search/template",
+        ] {
+            assert_eq!(call(&s, None, &format!("POST {p}"), &body).0, 400, "{p}");
+        }
+        let q = r#"{"source":{"query":{"term":{"k":"{{k}}"}}},"params":{"k":"a"}}"#;
+        assert_eq!(names(&good(&s, None, "POST /open1/_search/template//", q)), ["open1/1"]);
+    }
+
+    #[test]
+    fn analyze_is_bounded() {
+        let s = seeded();
+        let grow = json!({"type": "mapping", "mappings": ["a=>aaaaaaaaaa"]});
+        let many = json!({"type": "synonym", "synonyms": ["a => a a a a a a a a a a"]});
+        for body in [
+            json!({"tokenizer": "keyword", "text": "a", "char_filter": vec![grow; 12]}),
+            json!({"tokenizer": "whitespace", "text": "a", "filter": vec![many; 12]}),
+            json!({"tokenizer": {"type": "edge_ngram", "min_gram": 1, "max_gram": 1_000_000}, "text": "x".repeat(1 << 20)}),
+        ] {
+            let (st, v) = call(&s, None, "POST /_analyze", &body.to_string());
+            assert_eq!(
+                (st, &v["error"]["type"]),
+                (400, &json!("illegal_argument_exception")),
+                "{v}"
+            );
+        }
+        let words = |n: usize| json!({"analyzer": "whitespace", "text": "w ".repeat(n)}).to_string();
+        assert_eq!(
+            good(&s, None, "POST /_analyze", &words(10_000))["tokens"]
+                .as_array()
+                .unwrap()
+                .len(),
+            10_000
+        );
+        assert_eq!(call(&s, None, "POST /_analyze", &words(10_001)).0, 500);
+        good(
+            &s,
+            None,
+            "PUT /open1/_settings",
+            r#"{"index.analyze.max_token_count":3}"#,
+        );
+        assert_eq!(call(&s, None, "POST /open1/_analyze", &words(4)).0, 500);
+        good(&s, None, "POST /open1/_analyze", &words(3));
     }
 
     #[test]

@@ -1619,7 +1619,7 @@ fn as_list(v: Option<&J>) -> Vec<String> {
     }
 }
 
-fn num(v: Option<&J>) -> Option<u64> {
+pub(crate) fn num(v: Option<&J>) -> Option<u64> {
     match v {
         Some(J::Number(n)) => n.as_u64(),
         Some(J::String(s)) => s.parse().ok(),

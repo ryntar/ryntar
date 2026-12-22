@@ -533,9 +533,18 @@ impl Server {
         let first = req.path.trim_start_matches('/').split('/').next().unwrap_or_default();
         if first.contains('<') && !first.starts_with('_') {
             let resolved = crate::dmname::resolve_list(&first.replace("%2F", "/").replace("%25", "%"))?;
+            // (the role was checked for the path as it was sent, where this segment is a name: it must stay one and
+            // not become an endpoint, nothing, or two segments)
+            if resolved.is_empty() || resolved.starts_with('_') {
+                return Err(EsError::new(
+                    400,
+                    "invalid_index_name_exception",
+                    format!("Invalid index name [{resolved}], must not be empty or start with '_'"),
+                ));
+            }
             let mut r = req.clone();
             let rest = &req.path.trim_start_matches('/')[first.len()..];
-            r.path = format!("/{resolved}{rest}");
+            r.path = format!("/{}{rest}", util::url_encode(&resolved));
             return self.route_resolved(&r);
         }
         self.route_resolved(req)
@@ -3649,7 +3658,25 @@ impl Server {
     }
 
     fn analyze(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+        const BYTES: usize = 64 << 20;
+        crate::analysis::within(BYTES, || self.analyze_within(req, idx)).unwrap_or_else(|| {
+            Err(EsError::illegal(format!(
+                "The analysis was stopped: its char filters, tokenizer and token filters make more than [{BYTES}] bytes"
+            )))
+        })
+    }
+
+    fn analyze_within(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let body = body_json(req)?;
+        let limit = match idx {
+            None => None,
+            Some(i) => {
+                let index = self.cat().resolve(i, false)?.into_iter().next();
+                index
+                    .and_then(|i| crate::mapping::num(i.settings.read().ok()?.raw.get("index.analyze.max_token_count")))
+            }
+        }
+        .unwrap_or(10_000) as usize;
         let texts: Vec<String> = match body.get("text") {
             Some(J::String(s)) => vec![s.clone()],
             Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
@@ -3731,6 +3758,9 @@ impl Server {
             }
             units[t.len()] = n;
             let toks = crate::text::shingle_for(an.1, an.0.analyze_typed(t));
+            if tokens.len() + toks.len() > limit {
+                return Err(EsError::new(500, "illegal_state_exception", format!("The number of tokens produced by calling _analyze has exceeded the allowed maximum of [{limit}]. This limit can be set by changing the [index.analyze.max_token_count] index level setting.")));
+            }
             // the last position counts tokens a filter removed, as Lucene's final position increment does
             let mut end_pos = toks.iter().map(|t| t.pos as i64).max().unwrap_or(-1);
             // (a bigram filter ends on its last bigram, not on the last character)

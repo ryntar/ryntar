@@ -246,6 +246,45 @@ fn permissions_of_routes_and_of_requests_inside() {
 }
 
 #[test]
+fn only_the_probes_are_open_without_credentials() {
+    let _one = alone();
+    let dir = Dir::new("health");
+    let server = Server::builder(Config {
+        credentials: vec![credential("ops", Role::Admin), credential("reader", Role::Read)],
+        ..config(&dir.0)
+    })
+    .start()
+    .expect("start");
+    let doc = "{\"index\":{\"_index\":\"secret\",\"_id\":\"1\"}}\n{\"a\":1}\n";
+    assert_eq!(call(&server, Some("ops"), "POST", "/_bulk?refresh=true", doc).0, 200);
+    for p in ["/_health/live", "/_health/ready"] {
+        assert_eq!(call(&server, None, "GET", p, "").0, 200, "{p}");
+    }
+    let del = "{\"delete\":{\"_index\":\"secret\",\"_id\":\"1\"}}\n";
+    for (m, p, body) in [
+        ("POST", "/_health/_bulk", del),
+        ("POST", "//_health/_bulk", del),
+        ("POST", "/_health/_msearch", "{\"index\":\"secret\"}\n{}\n"),
+        ("POST", "/_health/_mget", r#"{"docs":[{"_index":"secret","_id":"1"}]}"#),
+        ("GET", "/_health/live/_search", ""),
+    ] {
+        assert_eq!(call(&server, None, m, p, body).0, 401, "{m} {p}");
+    }
+    assert_eq!(call(&server, Some("reader"), "POST", "/_health/_bulk", del).0, 403);
+    // a reader does not reach the users through a date math name
+    let user = r#"{"password":"abcdef","roles":["superuser"]}"#;
+    assert_eq!(
+        call(&server, Some("reader"), "PUT", "/%3C_security%3E/user/_search", user).0,
+        400
+    );
+    assert_eq!(call(&server, Some("ops"), "GET", "/secret/_doc/1", "").0, 200);
+    // deeply nested private keys of the JSON library do not end the process
+    let deep = "{\"$serde_json::private::RawValue\":".repeat(5000) + "1" + &"}".repeat(5000);
+    assert!(call(&server, Some("reader"), "POST", "/_search", &deep).0 >= 400);
+    assert_eq!(call(&server, None, "GET", "/_health/live", "").0, 200);
+}
+
+#[test]
 fn roles_on_indices_apply_to_routes_and_inside() {
     let _one = alone();
     let dir = Dir::new("scoped");

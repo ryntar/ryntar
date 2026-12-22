@@ -26,9 +26,51 @@ pub struct Token {
     pub attr: Option<Box<DictAttr>>,
 }
 
+thread_local! {
+    /// Bytes the analysis under way on this thread may still make (see [`within`]).
+    static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// What [`charge`] unwinds with.
+struct TooMuch;
+
+/// Counts `bytes` made by a tokenizer or filter; ends the analysis when [`within`] set a limit and it is reached.
+#[inline]
+pub(crate) fn charge(bytes: usize) {
+    LEFT.with(|l| {
+        let left = l.get();
+        if left == usize::MAX {
+            return;
+        }
+        if bytes > left {
+            // (unwinds without the panic hook, up to `within`)
+            std::panic::resume_unwind(Box::new(TooMuch));
+        }
+        l.set(left - bytes);
+    })
+}
+
+/// Runs an analysis that may make `bytes` of text and tokens; `None`: it was about to make more. Filters of a
+/// request multiply: twelve small ones make 10^12 characters of one.
+pub(crate) fn within<T>(bytes: usize, f: impl FnOnce() -> T) -> Option<T> {
+    struct Back(usize);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            LEFT.with(|l| l.set(self.0));
+        }
+    }
+    let _back = Back(LEFT.with(|l| l.replace(bytes)));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(e) if e.is::<TooMuch>() => None,
+        Err(e) => std::panic::resume_unwind(e),
+    }
+}
+
 impl Token {
     #[inline]
     pub fn word(term: String, pos: u32, start: usize, end: usize) -> Token {
+        charge(std::mem::size_of::<Token>() + term.len());
         Token {
             term,
             pos,
@@ -855,6 +897,7 @@ impl Filter {
                     let chars: Vec<(usize, char)> = t.term.char_indices().collect();
                     for len in (*min).max(1)..=(*max).min(chars.len()) {
                         let e = chars[len - 1].0 + chars[len - 1].1.len_utf8();
+                        charge(std::mem::size_of::<Token>() + e);
                         out.push(Token {
                             term: t.term[..e].to_string(),
                             attr: None,
@@ -1098,6 +1141,7 @@ impl Analyzer {
     }
     fn filtered(&self, mut toks: Vec<Token>, text: &str) -> Vec<Token> {
         for f in &self.filters {
+            charge(toks.len() * std::mem::size_of::<Token>());
             toks = f.apply(toks, text);
         }
         toks
