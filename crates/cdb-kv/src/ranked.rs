@@ -5,8 +5,9 @@ use std::cmp::Ordering;
 
 type Item = (Score, Bytes);
 
-/// A chunk holds at most this many members.
-const MAX: usize = 256;
+/// A chunk holds at most this many members: a write moves half of them, and reads them from memory when the set is
+/// large (256 made `ZADD` 15% slower than 64).
+const MAX: usize = 64;
 
 #[derive(Clone, Debug, Default)]
 pub struct Ranked {
@@ -14,6 +15,8 @@ pub struct Ranked {
     chunks: Vec<Vec<Item>>,
     /// The score of the last member of each chunk, side by side: a search reads these, and a chunk only for a tie.
     ends: Vec<Score>,
+    /// The length of each chunk, side by side, for ranks.
+    lens: Vec<u16>,
     len: usize,
 }
 
@@ -41,10 +44,11 @@ impl Ranked {
     }
 
     /// After a change of chunk `c`, which is not empty.
-    fn set_end(&mut self, c: usize) {
+    fn changed(&mut self, c: usize) {
         if let Some(x) = self.chunks[c].last() {
             self.ends[c] = x.0;
         }
+        self.lens[c] = self.chunks[c].len() as u16;
     }
 
     pub fn insert(&mut self, s: Score, m: Bytes) {
@@ -54,10 +58,11 @@ impl Ranked {
             if self.chunks.last().is_none_or(|x| x.len() >= MAX) {
                 self.chunks.push(Vec::new());
                 self.ends.push(s);
+                self.lens.push(0);
             }
             c = self.chunks.len() - 1;
             self.chunks[c].push((s, m));
-            self.ends[c] = s;
+            self.changed(c);
             self.len += 1;
             return;
         }
@@ -68,14 +73,16 @@ impl Ranked {
             let right = self.chunks[c].split_off(MAX / 2);
             self.chunks.insert(c + 1, right);
             self.ends.insert(c + 1, self.ends[c]);
-            self.set_end(c);
+            self.lens.insert(c + 1, 0);
+            self.changed(c);
+            self.changed(c + 1);
             if i > MAX / 2 {
                 c += 1;
                 i -= MAX / 2;
             }
         }
         self.chunks[c].insert(i, (s, m));
-        self.set_end(c);
+        self.changed(c);
         self.len += 1;
     }
 
@@ -90,9 +97,10 @@ impl Ranked {
         if n == 0 {
             self.chunks.remove(c);
             self.ends.remove(c);
+            self.lens.remove(c);
             return true;
         }
-        self.set_end(c);
+        self.changed(c);
         if n < MAX / 4 {
             // (with a neighbour that has room for it)
             let fits = |o: usize| self.chunks.get(o).is_some_and(|x| x.len() + n <= MAX / 2);
@@ -104,15 +112,16 @@ impl Ranked {
             if let Some(l) = left {
                 let mut r = self.chunks.remove(l + 1);
                 self.ends.remove(l + 1);
+                self.lens.remove(l + 1);
                 self.chunks[l].append(&mut r);
-                self.set_end(l);
+                self.changed(l);
             }
         }
         true
     }
 
     fn before(&self, c: usize) -> usize {
-        self.chunks[..c].iter().map(Vec::len).sum()
+        self.lens[..c].iter().map(|n| *n as usize).sum()
     }
 
     /// How many members come before (s, m).
@@ -134,11 +143,11 @@ impl Ranked {
 
     /// The chunk and the place in it of the member of rank `r`.
     fn place(&self, mut r: usize) -> (usize, usize) {
-        for (c, v) in self.chunks.iter().enumerate() {
-            if r < v.len() {
+        for (c, n) in self.lens.iter().enumerate() {
+            if r < *n as usize {
                 return (c, r);
             }
-            r -= v.len();
+            r -= *n as usize;
         }
         (self.chunks.len(), 0)
     }
@@ -201,6 +210,7 @@ mod tests {
                 .iter()
                 .map(|c| c.last().map(|x| x.0))
                 .eq(r.ends.iter().map(|e| Some(*e))));
+            assert!(r.chunks.iter().map(Vec::len).eq(r.lens.iter().map(|n| *n as usize)));
             if step % 997 == 0 {
                 let v: Vec<&Item> = b.iter().collect();
                 assert_eq!(r.iter().collect::<Vec<_>>(), v);
