@@ -563,6 +563,38 @@ impl Server {
     }
 
     fn route_resolved(&self, req: &Request) -> EsResult<Response> {
+        self.refuse_deep(req)?;
+        let r = self.route_permitted(req)?;
+        if !matches!(req.method.as_str(), "GET" | "HEAD") && r.status < 300 {
+            let segments = req.segments();
+            let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+            if crate::auth::required_role(&req.method, &parts) >= crate::auth::Role::Admin {
+                self.keep_catalog();
+            }
+        }
+        Ok(r)
+    }
+
+    /// Refuses a deep body of a request that changes what the catalog or the masters keep.
+    fn refuse_deep(&self, req: &Request) -> EsResult<()> {
+        if req.body.len() < 2 * util::MAX_KEPT_DEPTH || matches!(req.method.as_str(), "GET" | "HEAD") {
+            return Ok(());
+        }
+        let segments = req.segments();
+        let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+        if parts.first() != Some(&"_internal")
+            && crate::auth::required_role(&req.method, &parts) >= crate::auth::Role::Admin
+            && util::deeper_than(&req.body, util::MAX_KEPT_DEPTH)
+        {
+            return Err(EsError::x_content(format!(
+                "[1:1] the request body is nested deeper than [{}] levels",
+                util::MAX_KEPT_DEPTH
+            )));
+        }
+        Ok(())
+    }
+
+    fn route_permitted(&self, req: &Request) -> EsResult<Response> {
         let permitted = crate::scope::gate(self, req)?;
         let req = permitted.as_ref().unwrap_or(req);
         if let Some(n) = self.node.get() {
@@ -585,9 +617,10 @@ impl Server {
                 .read()
                 .map(|s| serde_json::to_value(&*s).unwrap_or(J::Null))
                 .unwrap_or(J::Null);
+            let (generation, mapping) = i.mapping.stamped();
             idx.insert(
                 n.clone(),
-                json!({"settings": st, "mapping": serde_json::to_value(&*i.mapping()).unwrap_or(J::Null)}),
+                json!({"settings": st, "mapping": serde_json::to_value(&*mapping).unwrap_or(J::Null), "generation": generation}),
             );
         }
         json!({
@@ -637,15 +670,18 @@ impl Server {
             return Ok(0);
         };
         let raw = self.storage.read_at("catalog.json", 0, size as usize)?;
-        let v: J =
-            serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
+        let v: J = util::read_deep(&raw).map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
         let mut cat = self.cat_mut();
         for (n, d) in v["indices"].as_object().into_iter().flatten() {
             let settings: Settings = serde_json::from_value(d["settings"].clone())
                 .map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
             let mapping: Mapping = serde_json::from_value(d["mapping"].clone())
                 .map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
-            let idx = Index::new(n, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
+            let known = (d["generation"].as_u64().unwrap_or(0), mapping);
+            let (generation, mapping) = Index::later_mapping(&*self.storage, &settings.uuid, known)?;
+            let idx = Index::new(n, settings, mapping, self.storage.clone(), self.cache.clone())?
+                .with_generation(generation)
+                .into_shared();
             idx.load_local()?;
             cat.indices.insert(n.clone(), idx);
         }
@@ -1536,7 +1572,20 @@ impl Server {
     }
 
     pub fn create_index_inner(&self, name: &str, body: &J) -> EsResult<Arc<Index>> {
-        self.create_index_like(name, body, None)
+        let i = self.create_index_like(name, body, None)?;
+        // (before the first segment of it: the files of an index the catalog does not know are lost)
+        self.keep_catalog();
+        Ok(i)
+    }
+
+    /// Writes the catalog now, not at the next look for changes: what is acknowledged outlives a crash. (A server
+    /// that cannot write it goes on with what it has in memory, and tries again.)
+    fn keep_catalog(&self) {
+        if self.node.get().is_none() {
+            if let Err(e) = self.save_catalog() {
+                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "catalog save failed"; error = e.reason.as_str());
+            }
+        }
     }
 
     /// Creates an index; `analysis_of`: its analysis settings are read as those of another index are (the version
@@ -1737,7 +1786,7 @@ impl Server {
             i.check_delete_block()?;
         }
         crate::snapshot::check_not_in_snapshot(self, &list)?;
-        for i in list {
+        for i in &list {
             cat.indices.remove(&i.name);
             for m in cat.aliases.values_mut() {
                 m.remove(&i.name);
@@ -1745,6 +1794,10 @@ impl Server {
             crate::datastream::forget(&mut cat.meta, &i.name);
         }
         cat.aliases.retain(|_, m| !m.is_empty());
+        drop(cat);
+        // (first the catalog, then the files, which go with the last user of `list`)
+        self.keep_catalog();
+        drop(list);
         ok(json!({"acknowledged": true}))
     }
 
@@ -2384,6 +2437,37 @@ impl Server {
                 Err(e) if e.status == 409 && attempt < retry_on_conflict => attempt += 1,
                 r => return r,
             }
+        }
+    }
+
+    /// The documents an update may index, as far as its body says: their fields can be agreed before it runs.
+    pub(crate) fn update_docs(body: &J) -> impl Iterator<Item = &J> {
+        ["doc", "upsert"]
+            .into_iter()
+            .filter_map(|k| body.get(k))
+            .filter(|d| d.is_object())
+    }
+
+    /// The document a scripted update would index now; `None`: it would index none.
+    pub(crate) fn scripted_doc(&self, index: &Index, id: &str, routing: Option<&str>, body: &J) -> EsResult<Option<J>> {
+        let Some(script) = body.get("script") else {
+            return Ok(None);
+        };
+        let (source, op, version) = match index.get_doc(id, routing, true)? {
+            Some((src, _, ver)) => {
+                let v = serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                (v, "index", ver)
+            }
+            None => (body.get("upsert").cloned().unwrap_or_else(|| json!({})), "create", 0),
+        };
+        let meta = [
+            ("_index", J::String(index.name.clone())),
+            ("_id", J::String(id.to_string())),
+            ("_version", json!(version)),
+        ];
+        match crate::painless::run_update(&self.script_def(script)?, source, &meta, op)?.0 {
+            crate::painless::Outcome::Index(doc) => Ok(Some(doc)),
+            _ => Ok(None),
         }
     }
 

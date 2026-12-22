@@ -180,7 +180,17 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 
 ### Limits and errors
 
-- A value, a reply, the result of a script and the matches of a JSON path take at most 512 MB each.
+- A value, the result of a script and the matches of a JSON path take at most 512 MB each, and so does a reply: a
+  quarter of the memory of the server when that is less. The replies of one `EXEC` share this limit. `XREAD`,
+  `XREADGROUP` and `XAUTOCLAIM` return the entries that fit, one at least, as with a smaller `COUNT`.
+- An index of `FT.CREATE` has at most 1024 fields. A query takes at most 5 seconds (`Timeout limit was reached`),
+  1024 words with `*` or `%` and 50,000 words in all.
+- In scripts `unpack` gives fewer than 8000 values, `cmsgpack.unpack` at most 4000, and a pattern (`string.find` and
+  the like) has at most 200 of `? * + - ( )`.
+- The kv port has no TLS, whatever `--tls-cert` says: clients' passwords and the data go over it in clear, also
+  between the nodes of a cluster. Keep it in a private network. With TLS on, nodes log in to each other there with a
+  password made from the cluster secret, not with the secret itself; nodes of versions before 1.3.1 do not know it, so
+  while such a cluster is updated, replication goes on once both nodes have the new version.
 - `HSCAN` and `SSCAN` return about `COUNT` members of a large value per call, with a cursor; `ZSCAN` returns a
   whole sorted set at once, whatever `COUNT` says.
 - A subscriber that does not read loses its connection once 32 MB wait for it. Publishers never wait for subscribers.

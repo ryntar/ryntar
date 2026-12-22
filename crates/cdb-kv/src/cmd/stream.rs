@@ -2,6 +2,7 @@
 use super::{count, eq, int, syntax, wrong_args};
 use crate::ctx::{note, Ctx};
 use crate::resp::Reply;
+use crate::stream::pending_record;
 use crate::stream::{Group, Sid, Stream, INVALID};
 use crate::types::Bytes;
 
@@ -230,12 +231,25 @@ fn xrange_generic(c: &mut Ctx, a: &[Bytes], rev: bool) -> Reply {
         return Reply::Array(vec![]);
     }
     let r = st.entries.range(s..=e);
-    let v: Vec<Reply> = if rev {
-        r.rev().take(n).map(|(id, f)| entry(id, Some(&f[..]))).collect()
+    let mut room = super::Room::new();
+    if rev {
+        super::array(r.rev().take(n).map(|(id, f)| room.fit(entry(id, Some(&f[..])))))
     } else {
-        r.take(n).map(|(id, f)| entry(id, Some(&f[..]))).collect()
-    };
-    Reply::Array(v)
+        super::array(r.take(n).map(|(id, f)| room.fit(entry(id, Some(&f[..])))))
+    }
+}
+
+/// The entries as a reader of a stream gets them. When they are more than a reply may be it gets those that fit, one
+/// at least, as with a smaller COUNT: it asks for the rest after the last of these.
+fn some_entries(room: &mut super::Room, any: bool, it: impl Iterator<Item = Reply>) -> Vec<Reply> {
+    let mut v = Vec::new();
+    for r in it {
+        if room.take(r.mem()).is_err() && (any || !v.is_empty()) {
+            break;
+        }
+        v.push(r);
+    }
+    v
 }
 
 pub fn xrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -406,16 +420,19 @@ pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
     }
     let mut out = Vec::new();
+    let mut room = super::Room::new();
     for (k, (from, last_only)) in keys.iter().zip(&after) {
         let Ok(Some(st)) = c.stream_of(k) else { continue };
         let Some(start) = from.next() else { continue };
         let take = if *last_only { 1 } else { o.count };
-        let v: Vec<Reply> = st
-            .entries
-            .range(start..)
-            .take(take)
-            .map(|(id, f)| entry(id, Some(&f[..])))
-            .collect();
+        let v = some_entries(
+            &mut room,
+            !out.is_empty(),
+            st.entries
+                .range(start..)
+                .take(take)
+                .map(|(id, f)| entry(id, Some(&f[..]))),
+        );
         if !v.is_empty() {
             out.push((k.clone(), v));
         }
@@ -480,6 +497,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     let now = c.now;
     let mut out = Vec::new();
+    let mut room = super::Room::new();
     let mut recs: Vec<Vec<Bytes>> = Vec::new();
     let mut new_consumers: Vec<Bytes> = Vec::new();
     let woken = c.fx.woken.len();
@@ -535,21 +553,17 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                             .collect()
                     })
                     .unwrap_or_default();
-                let v: Vec<Reply> = ids.iter().map(|id| entry(*id, st.entries.get(id).as_deref())).collect();
+                let v = some_entries(
+                    &mut room,
+                    !out.is_empty(),
+                    ids.iter().map(|id| entry(*id, st.entries.get(id).as_deref())),
+                );
                 // (a delivery again: its time and count change, as in Redis)
-                for id in &ids {
+                for id in &ids[..v.len()] {
                     if let Some(p) = grp.pel.get_mut(id) {
                         p.time = now;
                         p.count += 1;
-                        recs.push(vec![
-                            b"RYNTAR.XPEL".to_vec(),
-                            k.clone(),
-                            g.clone(),
-                            cons.clone(),
-                            id.fmt(),
-                            num(now),
-                            num(p.count),
-                        ]);
+                        pending_record(&mut recs, [k, &g, &cons], *id, now, p.count);
                     }
                 }
                 out.push((k.clone(), v));
@@ -557,23 +571,18 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             None => {
                 let start = grp.last.next().unwrap_or(Sid::MAX);
                 let ids: Vec<Sid> = st.entries.ids(start..).take(o.count).collect();
-                if !ids.is_empty() {
-                    let mut v = Vec::new();
-                    for id in &ids {
+                let v = some_entries(
+                    &mut room,
+                    !out.is_empty(),
+                    ids.iter().map(|id| entry(*id, st.entries.get(id).as_deref())),
+                );
+                if !v.is_empty() {
+                    for id in &ids[..v.len()] {
                         st.advance(&mut grp, *id);
                         if !o.noack {
                             grp.assign(*id, &cons, now, 1);
-                            recs.push(vec![
-                                b"RYNTAR.XPEL".to_vec(),
-                                k.clone(),
-                                g.clone(),
-                                cons.clone(),
-                                id.fmt(),
-                                num(now),
-                                b"1".to_vec(),
-                            ]);
+                            pending_record(&mut recs, [k, &g, &cons], *id, now, 1);
                         }
-                        v.push(entry(*id, st.entries.get(id).as_deref()));
                     }
                     if let Some(cc) = grp.consumers.get_mut(&cons) {
                         cc.active = now;
@@ -918,22 +927,23 @@ pub fn xpending(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if s > e {
         return Reply::Array(vec![]);
     }
-    let v: Vec<Reply> = g
-        .pel
-        .range(s..=e)
-        .filter(|(_, p)| who.map(|w| &p.consumer == w).unwrap_or(true))
-        .filter(|(_, p)| now - p.time >= idle)
-        .take(n)
-        .map(|(id, p)| {
-            Reply::Array(vec![
-                Reply::Bulk(id.fmt()),
-                Reply::Bulk(p.consumer.clone()),
-                Reply::Int((now - p.time).max(0)),
-                Reply::Int(p.count as i64),
-            ])
-        })
-        .collect();
-    Reply::Array(v)
+    let mut room = super::Room::new();
+    super::array(
+        g.pel
+            .range(s..=e)
+            .filter(|(_, p)| who.map(|w| *p.consumer == **w).unwrap_or(true))
+            .filter(|(_, p)| now - p.time >= idle)
+            .take(n)
+            .map(|(id, p)| {
+                room.take(p.consumer.len())?;
+                room.fit(Reply::Array(vec![
+                    Reply::Bulk(id.fmt()),
+                    Reply::Bulk(p.consumer.to_vec()),
+                    Reply::Int((now - p.time).max(0)),
+                    Reply::Int(p.count as i64),
+                ]))
+            }),
+    )
 }
 
 pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -992,8 +1002,16 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         i += 1;
     }
     let time = time.map(|t| t.min(now)).unwrap_or(now);
+    let mut room = super::Room::of_write(c);
     match c.stream_of(key) {
-        Ok(Some(st)) if st.groups.contains_key(gname) => {}
+        // (before anything changes)
+        Ok(Some(st)) if st.groups.contains_key(gname) => {
+            for id in ids.iter().filter(|_| !justid) {
+                if let Err(e) = room.take(st.entries.get(id).map_or(0, |f| entry(*id, Some(&f[..])).mem())) {
+                    return e;
+                }
+            }
+        }
         Ok(_) => return nogroup(key, gname, ""),
         Err(e) => return e,
     }
@@ -1039,7 +1057,7 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         let pend = match pend {
             Some(p) => p,
             None if force && exists => crate::stream::Pend {
-                consumer: cons.clone(),
+                consumer: cons.as_slice().into(),
                 time: now,
                 count: 0,
             },
@@ -1056,15 +1074,7 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         let count = retry.unwrap_or(if justid { pend.count } else { pend.count + 1 });
         g.assign(id, cons, time, count);
-        recs.push(vec![
-            b"RYNTAR.XPEL".to_vec(),
-            key.clone(),
-            gname.clone(),
-            cons.clone(),
-            id.fmt(),
-            num(time),
-            num(count),
-        ]);
+        pending_record(&mut recs, [key, gname, cons], id, time, count);
         if let Some(cc) = g.consumers.get_mut(cons) {
             cc.active = now;
         }
@@ -1138,6 +1148,8 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut attempts = n.saturating_mul(10);
     let mut budget = n;
     let (mut out, mut deleted) = (Vec::new(), Vec::new());
+    let mut room = super::Room::new();
+    let mut left = None;
     let cand: Vec<(Sid, crate::stream::Pend)> = g
         .pel
         .range(start..)
@@ -1148,6 +1160,12 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
     while attempts > 0 && budget > 0 {
         let Some((id, p)) = it.next() else { break };
         attempts -= 1;
+        // (as many as fit; the next call goes on from there)
+        let size = st.entries.get(&id).map_or(0, |f| entry(id, Some(&f[..])).mem());
+        if !justid && room.take(size).is_err() && !out.is_empty() {
+            left = Some(id);
+            break;
+        }
         if !st.entries.contains_key(&id) {
             g.ack(id);
             recs.push(vec![b"XACK".to_vec(), key.clone(), gname.clone(), id.fmt()]);
@@ -1160,15 +1178,7 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         let count = if justid { p.count } else { p.count + 1 };
         g.assign(id, cons, now, count);
-        recs.push(vec![
-            b"RYNTAR.XPEL".to_vec(),
-            key.clone(),
-            gname.clone(),
-            cons.clone(),
-            id.fmt(),
-            num(now),
-            num(count),
-        ]);
+        pending_record(&mut recs, [key, gname, cons], id, now, count);
         if let Some(cc) = g.consumers.get_mut(cons) {
             cc.active = now;
         }
@@ -1179,7 +1189,7 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         });
         budget -= 1;
     }
-    let next = it.peek().map(|(i, _)| *i).unwrap_or(Sid::MIN);
+    let next = left.or(it.peek().map(|(i, _)| *i)).unwrap_or(Sid::MIN);
     if let Some(slot) = st.groups.get_mut(gname) {
         *slot = g;
     }
@@ -1254,6 +1264,21 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match sub.as_str() {
         "stream" if full.is_some() => {
             let n = full.unwrap_or(10);
+            // (the names of the consumers again for each pending entry, and the entries)
+            let mut room = super::Room::new();
+            let lim0 = |len: usize| if n == 0 { len } else { n.min(len) };
+            for g in st.groups.values() {
+                for p in g.pel.values().take(lim0(g.pel.len())) {
+                    if let Err(e) = room.take(320 + p.consumer.len()) {
+                        return e;
+                    }
+                }
+            }
+            for (_, f) in st.entries.range(..).take(lim0(st.entries.len())) {
+                if let Err(e) = room.take(128 + f.len() + 48 * crate::stream::items(&f).count()) {
+                    return e;
+                }
+            }
             let lim = |len: usize| if n == 0 { len } else { n.min(len) };
             let nodes = st.nodes.len() as i64;
             let mut names: Vec<&Bytes> = st.groups.keys().collect();
@@ -1269,7 +1294,7 @@ pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
                         .map(|(id, p)| {
                             Reply::Array(vec![
                                 Reply::Bulk(id.fmt()),
-                                Reply::Bulk(p.consumer.clone()),
+                                Reply::Bulk(p.consumer.to_vec()),
                                 Reply::Int(p.time),
                                 Reply::Int(p.count as i64),
                             ])
@@ -1476,18 +1501,26 @@ pub fn xsetid(c: &mut Ctx, a: &[Bytes]) -> Reply {
     Reply::Ok
 }
 
-/// `RYNTAR.XPEL key group consumer id time count`: a pending entry, as the journal records deliveries and claims.
+/// `RYNTAR.XPEL key group consumer id time count [id time count ...]`: pending entries, as the journal records
+/// deliveries and claims.
 pub fn xpel(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    let (Some(id), Ok(time), Ok(count)) = (Sid::parse(&a[4], 0), int(&a[5]), int(&a[6])) else {
-        return syntax();
-    };
+    let mut all = Vec::new();
+    for e in a[4..].chunks(3) {
+        let [id, time, count] = e else { return syntax() };
+        let (Some(id), Ok(time), Ok(count)) = (Sid::parse(id, 0), int(time), int(count)) else {
+            return syntax();
+        };
+        all.push((id, time, count));
+    }
     let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
         return Reply::Ok;
     };
     if let Some(g) = st.groups.get_mut(&a[2]) {
-        g.assign(id, &a[3], time, count.max(0) as u64);
-        if let Some(cc) = g.consumers.get_mut(&a[3]) {
-            cc.active = cc.active.max(time);
+        for (id, time, count) in all {
+            g.assign(id, &a[3], time, count.max(0) as u64);
+            if let Some(cc) = g.consumers.get_mut(&a[3]) {
+                cc.active = cc.active.max(time);
+            }
         }
     }
     Reply::Ok

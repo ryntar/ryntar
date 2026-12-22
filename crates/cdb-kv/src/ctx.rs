@@ -142,6 +142,14 @@ pub struct Ctx<'a> {
     pub fx: Effects,
     touched: Vec<Bytes>,
     touched_set: rustc_hash::FxHashSet<Bytes>,
+    /// Bytes of [`Ctx::grow`] that are not counted as used yet.
+    growing: usize,
+}
+
+impl Drop for Ctx<'_> {
+    fn drop(&mut self) {
+        self.grown();
+    }
 }
 
 impl<'a> Ctx<'a> {
@@ -162,6 +170,38 @@ impl<'a> Ctx<'a> {
             fx: Effects::default(),
             touched: Vec::new(),
             touched_set: Default::default(),
+            growing: 0,
+        }
+    }
+
+    /// Before a short command makes a value `bytes` longer: refuses it when they do not fit under `maxmemory`, with
+    /// those of the commands that run beside it. (The memory in use is looked at before a command, and is what it
+    /// was until the command ends.)
+    pub fn grow(&mut self, bytes: usize) -> Result<(), crate::resp::Reply> {
+        use std::sync::atomic::Ordering::Relaxed;
+        const SMALL: usize = 1 << 20;
+        let max = self.kv.maxmemory();
+        if bytes < SMALL || max == 0 || self.loading || self.kv.repl.replica.load(Relaxed) {
+            return Ok(());
+        }
+        let all = self.kv.growing.fetch_add(bytes, Relaxed) + bytes;
+        self.growing += bytes;
+        // (with a policy that evicts, the next command makes room)
+        let used = match self.kv.policy() {
+            crate::Policy::NoEviction => self.kv.used_memory(),
+            _ => 0,
+        };
+        if used + all > max {
+            self.grown();
+            return Err(crate::oom());
+        }
+        Ok(())
+    }
+
+    fn grown(&mut self) {
+        let n = std::mem::take(&mut self.growing);
+        if n > 0 {
+            self.kv.growing.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -461,6 +501,7 @@ impl<'a> Ctx<'a> {
             }
         }
         self.lk.settle(&self.kv.db.used);
+        self.grown();
     }
 
     /// The journal record of this command, written in place of the command itself.

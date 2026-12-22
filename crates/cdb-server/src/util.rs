@@ -431,6 +431,77 @@ pub fn url_encode(s: &str) -> String {
     }
 }
 
+/// Levels of objects and arrays in a value (0: a plain one).
+pub fn depth(v: &serde_json::Value) -> usize {
+    use serde_json::Value as J;
+    let mut most = 0;
+    let mut todo = vec![(v, 0)];
+    while let Some((v, at)) = todo.pop() {
+        most = most.max(at);
+        match v {
+            J::Array(a) if !a.is_empty() => {
+                most = most.max(at + 1);
+                todo.extend(a.iter().filter(|x| x.is_array() || x.is_object()).map(|x| (x, at + 1)));
+            }
+            J::Object(o) => {
+                most = most.max(at + 1);
+                todo.extend(
+                    o.values()
+                        .filter(|x| x.is_array() || x.is_object())
+                        .map(|x| (x, at + 1)),
+                );
+            }
+            J::Array(_) => most = most.max(at + 1),
+            _ => {}
+        }
+    }
+    most
+}
+
+/// The most levels a body that is kept (settings, mappings, templates, pipelines) may have: it is written a few
+/// levels deeper than it came, into the catalog or the log of the masters, and has to be read from there again
+/// (`serde_json` reads 127).
+pub const MAX_KEPT_DEPTH: usize = 100;
+
+/// Reads JSON of this server itself (its files, the messages of the nodes): what clients sent, up to 127 levels, is
+/// a few levels deeper in it.
+pub fn read_deep<T: serde::de::DeserializeOwned>(b: &[u8]) -> serde_json::Result<T> {
+    const MOST: usize = 500;
+    if deeper_than(b, MOST) {
+        return Err(serde::de::Error::custom(format!("nested deeper than {MOST} levels")));
+    }
+    let mut d = serde_json::Deserializer::from_slice(b);
+    d.disable_recursion_limit();
+    let v = T::deserialize(&mut d)?;
+    d.end()?;
+    Ok(v)
+}
+
+/// Whether the JSON text `b` has more than `most` levels of objects and arrays.
+pub fn deeper_than(b: &[u8], most: usize) -> bool {
+    let (mut at, mut i) = (0usize, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'{' | b'[' => {
+                at += 1;
+                if at > most {
+                    return true;
+                }
+            }
+            b'}' | b']' => at = at.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

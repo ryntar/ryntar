@@ -13,6 +13,8 @@ use crate::search::Target;
 
 /// Most correction paths one phrase suggestion explores.
 const MAX_PATHS: usize = 1_000_000;
+/// The most words of a text that is corrected, whatever the `token_limit`: the search takes a level of the stack for each.
+const MAX_TOKENS: usize = 1_000;
 
 /// The terms of a field: (document frequency, total term frequency) per term.
 struct Dict {
@@ -518,6 +520,12 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
     let tokens = words.analyze(text);
     if tokens.is_empty() || tokens.len() > token_limit {
         return Ok(vec![entry(vec![])]);
+    }
+    if tokens.len() > MAX_TOKENS {
+        return Err(EsError::illegal(format!(
+            "[phrase] suggestion of a text of [{}] terms: the most is [{MAX_TOKENS}]",
+            tokens.len()
+        )));
     }
     // candidate sets: the input's own term and the candidates of every generator, best `shard_size` kept
     let first = dicts[0];

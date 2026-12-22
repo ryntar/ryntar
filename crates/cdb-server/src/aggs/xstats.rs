@@ -113,7 +113,7 @@ fn run_map(def: &ScriptDef, state: &mut J, waiting: &mut Vec<MapRow>) -> EsResul
             &params,
             vec![
                 ("state", sv.clone()),
-                ("doc", V::Map(std::rc::Rc::new(std::cell::RefCell::new(doc)))),
+                ("doc", V::map(doc)),
                 ("_score", V::Num(score as f64)),
             ],
         )?;

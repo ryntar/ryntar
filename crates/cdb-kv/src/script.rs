@@ -291,7 +291,7 @@ fn seq(lua: &Lua, a: Vec<Reply>, v3: bool) -> mlua::Result<Value> {
 
 /// What a script returned, as a reply.
 fn from_lua(v: &Value, v3: bool) -> Reply {
-    LEFT.set(cmd::MAX_REPLY);
+    LEFT.set(cmd::max_reply());
     let r = from_lua_at(v, v3, 0);
     if LEFT.get() == 0 {
         return cmd::too_large();
@@ -321,6 +321,12 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
     if left == 0 {
         return Reply::Nil;
     }
+    // (the strings in tables that stand for a reply)
+    let fits = |x: &mlua::String| {
+        let left = LEFT.get().saturating_sub(x.as_bytes().len());
+        LEFT.set(left);
+        left > 0
+    };
     match v {
         Value::Nil => Reply::Nil,
         Value::Boolean(false) => Reply::Nil,
@@ -330,10 +336,16 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
         Value::String(x) => Reply::Bulk(x.as_bytes().to_vec()),
         Value::Table(t) => {
             if let Ok(Value::String(e)) = t.raw_get::<Value>("err") {
+                if !fits(&e) {
+                    return Reply::Nil;
+                }
                 let m = e.to_string_lossy().trim_start_matches('-').to_string();
                 return Reply::Err(if m.is_empty() { "ERR".into() } else { m });
             }
             if let Ok(Value::String(o)) = t.raw_get::<Value>("ok") {
+                if !fits(&o) {
+                    return Reply::Nil;
+                }
                 return Reply::Simple(o.to_string_lossy());
             }
             match t.raw_get::<Value>("double") {
@@ -345,6 +357,9 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
                 let mut out = Vec::new();
                 for (k, v) in m.pairs::<Value, Value>().flatten() {
                     out.push((from_lua_at(&k, v3, depth + 1), from_lua_at(&v, v3, depth + 1)));
+                    if LEFT.get() == 0 {
+                        break;
+                    }
                 }
                 return Reply::Map(out);
             }
@@ -352,10 +367,16 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
                 let mut out = Vec::new();
                 for (k, _) in m.pairs::<Value, Value>().flatten() {
                     out.push(from_lua_at(&k, v3, depth + 1));
+                    if LEFT.get() == 0 {
+                        break;
+                    }
                 }
                 return Reply::Set(out);
             }
             if let Ok(Value::String(x)) = t.raw_get::<Value>("big_number") {
+                if !fits(&x) {
+                    return Reply::Nil;
+                }
                 return Reply::Bulk(x.as_bytes().to_vec());
             }
             let mut out = Vec::new();
@@ -427,7 +448,7 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
         }
         out.push(b'"');
     };
-    if out.len() > cmd::MAX_REPLY {
+    if out.len() > cmd::max_reply() {
         return Err(lerr("the result is larger than 512MB"));
     }
     match v {
@@ -491,14 +512,6 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
     Ok(())
 }
 
-fn json_depth(j: &serde_json::Value) -> usize {
-    match j {
-        serde_json::Value::Array(a) => 1 + a.iter().map(json_depth).max().unwrap_or(0),
-        serde_json::Value::Object(m) => 1 + m.values().map(json_depth).max().unwrap_or(0),
-        _ => 0,
-    }
-}
-
 /// The length of a table that is an array (keys 1..n and nothing else).
 fn array_len(t: &Table) -> Option<usize> {
     let mut n = 0usize;
@@ -516,28 +529,98 @@ fn array_len(t: &Table) -> Option<usize> {
     (n == max).then_some(n)
 }
 
-fn lua_of_json(lua: &Lua, j: &serde_json::Value) -> mlua::Result<Value> {
-    use serde_json::Value as J;
-    Ok(match j {
-        J::Null => Value::LightUserData(mlua::LightUserData(std::ptr::null_mut())),
-        J::Bool(b) => Value::Boolean(*b),
-        J::Number(n) => Value::Number(n.as_f64().unwrap_or(0.0)),
-        J::String(x) => Value::String(lua.create_string(x)?),
-        J::Array(a) => {
-            let t = lua.create_table_with_capacity(a.len(), 0)?;
-            for (i, x) in a.iter().enumerate() {
-                t.raw_set(i + 1, lua_of_json(lua, x)?)?;
-            }
-            Value::Table(t)
+/// Reads JSON straight into values of Lua: what they take counts against the memory of scripts as it is read.
+struct ToLua<'a> {
+    lua: &'a Lua,
+    /// levels that may still follow
+    left: usize,
+    max: usize,
+}
+
+impl ToLua<'_> {
+    fn deeper<E: serde::de::Error>(&self) -> Result<Self, E> {
+        match self.left.checked_sub(1) {
+            Some(left) => Ok(ToLua { left, ..*self }),
+            None => Err(E::custom(format!("{TOO_DEEP} ({})", self.max + 1))),
         }
-        J::Object(m) => {
-            let t = lua.create_table_with_capacity(0, m.len())?;
-            for (k, x) in m {
-                t.raw_set(k.as_str(), lua_of_json(lua, x)?)?;
-            }
-            Value::Table(t)
+    }
+}
+
+const TOO_DEEP: &str = "Found too many nested data structures";
+
+impl<'de> serde::de::DeserializeSeed<'de> for ToLua<'_> {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ToLua<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::LightUserData(mlua::LightUserData(std::ptr::null_mut())))
+    }
+    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
+        Ok(Value::Boolean(b))
+    }
+    fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
+        Ok(Value::Number(n as f64))
+    }
+    fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
+        Ok(Value::Number(n as f64))
+    }
+    fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
+        Ok(Value::Number(n))
+    }
+    fn visit_str<E: serde::de::Error>(self, x: &str) -> Result<Value, E> {
+        self.lua.create_string(x).map(Value::String).map_err(E::custom)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        use serde::de::Error;
+        self.deeper::<A::Error>()?;
+        let t = self.lua.create_table().map_err(A::Error::custom)?;
+        let mut i = 0;
+        while let Some(v) = a.next_element_seed(self.deeper()?)? {
+            i += 1;
+            t.raw_set(i, v).map_err(A::Error::custom)?;
         }
+        Ok(Value::Table(t))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        use serde::de::Error;
+        self.deeper::<A::Error>()?;
+        let t = self.lua.create_table().map_err(A::Error::custom)?;
+        while let Some(k) = a.next_key::<String>()? {
+            let v = a.next_value_seed(self.deeper()?)?;
+            t.raw_set(k, v).map_err(A::Error::custom)?;
+        }
+        Ok(Value::Table(t))
+    }
+}
+
+/// `cjson.decode`.
+fn json_dec(lua: &Lua, b: &[u8], max: usize) -> mlua::Result<Value> {
+    use serde::de::DeserializeSeed;
+    let mut d = serde_json::Deserializer::from_slice(b);
+    let r = ToLua { lua, left: max, max }.deserialize(&mut d);
+    r.and_then(|v| d.end().map(|()| v)).map_err(|e| {
+        let e = e.to_string();
+        lerr(match e.strip_prefix(TOO_DEEP) {
+            Some(_) => e.split(" at line").next().unwrap_or(&e).to_string(),
+            None => format!("Expected value but found invalid token: {e}"),
+        })
     })
+}
+
+/// The most values a function may give a script: they go on the stack of Lua.
+const MAX_RESULTS: usize = 4000;
+
+fn too_many_results() -> mlua::Error {
+    lerr("too many results to unpack")
 }
 
 fn mp_pack(out: &mut Vec<u8>, v: &Value, depth: usize) -> mlua::Result<()> {
@@ -588,7 +671,7 @@ fn mp_pack(out: &mut Vec<u8>, v: &Value, depth: usize) -> mlua::Result<()> {
         out.push(0xc0);
         return Ok(());
     }
-    if out.len() > cmd::MAX_REPLY {
+    if out.len() > cmd::max_reply() {
         return Err(lerr("the result is larger than 512MB"));
     }
     match v {
@@ -734,6 +817,9 @@ fn mp_limit(lua: &Lua, b: &[u8], limit: i64, off: i64) -> mlua::Result<MultiValu
     let mut pos = off as usize;
     let mut out = Vec::new();
     while pos < b.len() && (limit <= 0 || (out.len() as i64) < limit) {
+        if out.len() == MAX_RESULTS {
+            return Err(too_many_results());
+        }
         out.push(mp_unpack(lua, b, &mut pos, 0)?);
     }
     let next = if pos >= b.len() { -1 } else { pos as i64 };
@@ -870,6 +956,8 @@ fn install_hook(lua: &Lua, n: u32) -> mlua::Result<()> {
             .with(|d| d.get())
             .is_some_and(|t| std::time::Instant::now() > t)
         {
+            // (also within a `pcall` of the library)
+            let _ = install_hook(lua, 1);
             return Err(lerr("FUNCTION LOAD timeout"));
         }
         if crate::time_is_up() {
@@ -912,6 +1000,43 @@ local function readonly(real, index)
   ro[p] = real
   return p
 end
+-- (the length of the range in numbers of Lua: in C it overflows, and more results than its stack holds follow)
+local cunpack, ctype, cnum = unpack, type, tonumber
+realG.unpack = function(t, i, j)
+  if ctype(t) ~= "table" then return cunpack(t, i, j) end
+  local a, b = i, j
+  if a == nil then a = 1 end
+  if b == nil then b = #t end
+  a, b = cnum(a), cnum(b)
+  if not a or not b then return cunpack(t, i, j) end
+  if not (a > -2147483648 and a < 2147483647 and b > -2147483648 and b < 2147483647 and b - a < 8000) then
+    error("too many results to unpack", 2)
+  end
+  return cunpack(t, a, b)
+end
+-- (each of these in a pattern is one more call in C: thousands of them overflow its stack)
+local rgsub = string.gsub
+local function simple(p)
+  if ctype(p) == "string" and #p > 200 then
+    local _, n = rgsub(p, "[?*+%-()]", "")
+    if n > 200 then error("pattern too complex", 3) end
+  end
+end
+for _, name in ripairs({"find", "match", "gmatch", "gsub"}) do
+  local f = string[name]
+  if name == "find" then
+    string.find = function(s, p, init, plain)
+      if not plain then simple(p) end
+      return f(s, p, init, plain)
+    end
+  else
+    string[name] = function(s, p, ...)
+      simple(p)
+      return f(s, p, ...)
+    end
+  end
+end
+if string.gfind then string.gfind = string.gmatch end
 local redis = realG.redis
 redis.call = function(...)
   local ok, v, line = rcall(select('#', ...), {...})
@@ -1029,8 +1154,24 @@ impl Engine {
             "log",
             lua.create_function(|_, (level, msg): (i64, Variadic<Value>)| {
                 if level >= 3 {
-                    let m: Vec<String> = msg.iter().map(|v| format!("{v:?}")).collect();
-                    crate::cdb_log(&format!("kv script: {}", m.join(" ")));
+                    // (as long as a line of Redis's log may be)
+                    const LINE: usize = 1024;
+                    let mut line = String::new();
+                    for v in msg.iter() {
+                        if line.len() >= LINE {
+                            break;
+                        }
+                        line.push(' ');
+                        match v {
+                            Value::String(x) => {
+                                let b = x.as_bytes();
+                                line.push_str(&format!("{:?}", String::from_utf8_lossy(&b[..b.len().min(LINE)])));
+                            }
+                            v => line.push_str(&format!("{v:?}")),
+                        }
+                    }
+                    let line: String = line.chars().take(LINE).collect();
+                    crate::cdb_log(&format!("kv script:{line}"));
                 }
                 Ok(())
             })?,
@@ -1079,16 +1220,7 @@ impl Engine {
             "decode",
             lua.create_function(move |lua, x: mlua::String| {
                 let cfg = *c.lock().unwrap_or_else(|p| p.into_inner());
-                let j: serde_json::Value = serde_json::from_slice(&x.as_bytes())
-                    .map_err(|e| lerr(format!("Expected value but found invalid token: {e}")))?;
-                let d = json_depth(&j);
-                if d > cfg.dec_depth.min(MAX_JSON_DEPTH) {
-                    return Err(lerr(format!(
-                        "Found too many nested data structures ({})",
-                        cfg.dec_depth + 1
-                    )));
-                }
-                lua_of_json(lua, &j)
+                json_dec(lua, &x.as_bytes(), cfg.dec_depth.min(MAX_JSON_DEPTH))
             })?,
         )?;
         for name in ["encode_max_depth", "decode_max_depth"] {
@@ -1159,10 +1291,13 @@ impl Engine {
         mp.raw_set(
             "unpack",
             lua.create_function(|lua, x: mlua::String| {
-                let b = x.as_bytes().to_vec();
+                let b = x.as_bytes();
                 let mut pos = 0;
                 let mut out = Vec::new();
                 while pos < b.len() {
+                    if out.len() == MAX_RESULTS {
+                        return Err(too_many_results());
+                    }
                     out.push(mp_unpack(lua, &b, &mut pos, 0)?);
                 }
                 Ok(MultiValue::from_iter(out))
@@ -1233,9 +1368,22 @@ impl Engine {
                 // (the arguments come in a table: thousands of them would not fit the stack of a call)
                 // (converted one by one: thousands of strings held at once would take more references than
                 // mlua has)
-                let mut args = Some(Vec::with_capacity(n));
+                let mut args = Some(Vec::new());
+                let mut bytes = 0usize;
                 for i in 1..=n {
                     let v = t.raw_get::<Value>(i)?;
+                    // (one string may be given many times)
+                    bytes += 48;
+                    if let Value::String(x) = &v {
+                        bytes += x.as_bytes().len();
+                    }
+                    if bytes > cmd::max_reply().saturating_mul(2) {
+                        return Ok((
+                            false,
+                            Value::String(lua.create_string("ERR the arguments of the command are too large")?),
+                            None,
+                        ));
+                    }
                     match (arg_of(lua, &v), args.as_mut()) {
                         (Some(b), Some(a)) => a.push(b),
                         _ => args = None,
@@ -1346,6 +1494,7 @@ impl Engine {
         let r = self.run.call::<(bool, Value)>(chunk);
         let _ = self.set_loading.call::<()>(false);
         LOAD_UNTIL.with(|d| d.set(None));
+        let _ = install_hook(&self.lua, 10_000);
         let found = REG.with(|r| r.borrow_mut().take()).map(|x| x.1).unwrap_or_default();
         match r {
             Ok((true, _)) => {}

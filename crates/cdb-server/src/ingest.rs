@@ -61,8 +61,22 @@ fn get<'a>(doc: &'a J, path: &str) -> Option<&'a J> {
     Some(cur)
 }
 
+/// The most levels a path or a value of a document may have: what is deeper could not be read again.
+const MAX_LEVELS: usize = 100;
+
 fn set(doc: &mut J, path: &str, value: J) -> EsResult<()> {
     let (meta, parts) = locate(path);
+    let inner = if value.is_object() || value.is_array() {
+        crate::util::depth(&value)
+    } else {
+        0
+    };
+    if parts.len() + inner > MAX_LEVELS {
+        return Err(failed(format!(
+            "the field [{}...] would be nested deeper than [{MAX_LEVELS}] levels",
+            path.chars().take(100).collect::<String>()
+        )));
+    }
     let mut cur = if meta { doc } else { &mut doc["_source"] };
     for (i, p) in parts.iter().enumerate() {
         let last = i + 1 == parts.len();

@@ -17,6 +17,8 @@ use std::rc::Rc;
 /// Statements a script may execute (the loop counter of Painless, applied to the whole script).
 const MAX_STEPS: u64 = 1_000_000;
 const MAX_DEPTH: usize = 200;
+/// The most operators of chains (`a + b + c`, `a.b.c`) in one statement.
+const MAX_CHAINED: usize = 1_000;
 /// Limits on the values a script builds: nesting of lists and maps, length of a string or collection,
 /// and the size of a value as JSON (so a script cannot exhaust memory by doubling a string or list).
 const MAX_VALUE_DEPTH: usize = 1_000;
@@ -37,10 +39,77 @@ pub enum V {
     Big(u64),
     Num(f64),
     Str(Rc<str>),
-    List(Rc<RefCell<Vec<V>>>),
-    Map(Rc<RefCell<indexmap::IndexMap<String, V>>>),
+    List(Shared<Vec<V>>),
+    Map(Shared<indexmap::IndexMap<String, V>>),
     /// `java.util.Random`: only a script holds one, it has no JSON form
     Rng(Rc<JavaRandom>),
+}
+
+/// What a list or map holds.
+pub trait Holds: Default {
+    /// The lists and maps directly in it, taken out.
+    fn take_inner(&mut self) -> Vec<V>;
+}
+
+impl Holds for Vec<V> {
+    fn take_inner(&mut self) -> Vec<V> {
+        self.drain(..).filter(V::is_container).collect()
+    }
+}
+
+impl Holds for indexmap::IndexMap<String, V> {
+    fn take_inner(&mut self) -> Vec<V> {
+        self.drain(..).map(|(_, v)| v).filter(V::is_container).collect()
+    }
+}
+
+/// A list or map, which more than one variable or value may hold. Its last holder frees what is in it level by level:
+/// a script can nest hundreds of thousands of them, more than there is stack for one call in another.
+#[derive(Debug, Default)]
+pub struct Shared<T: Holds>(Rc<RefCell<T>>);
+
+impl<T: Holds> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Shared(self.0.clone())
+    }
+}
+
+impl<T: Holds> std::ops::Deref for Shared<T> {
+    type Target = Rc<RefCell<T>>;
+    fn deref(&self) -> &Rc<RefCell<T>> {
+        &self.0
+    }
+}
+
+thread_local! {
+    /// The lists and maps that wait to be freed, while some are.
+    static GRAVE: RefCell<Option<Vec<V>>> = const { RefCell::new(None) };
+}
+
+impl<T: Holds> Drop for Shared<T> {
+    fn drop(&mut self) {
+        let Some(inner) = Rc::get_mut(&mut self.0) else { return };
+        let mut inner = inner.get_mut().take_inner();
+        if inner.is_empty() {
+            return;
+        }
+        let first = GRAVE.try_with(|g| match &mut *g.borrow_mut() {
+            Some(waiting) => {
+                waiting.append(&mut inner);
+                false
+            }
+            none => {
+                *none = Some(std::mem::take(&mut inner));
+                true
+            }
+        });
+        if first == Ok(true) {
+            while let Some(v) = GRAVE.with(|g| g.borrow_mut().as_mut().and_then(Vec::pop)) {
+                drop(v);
+            }
+            GRAVE.with(|g| g.borrow_mut().take());
+        }
+    }
 }
 
 /// The generator of `java.util.Random`: the same seed gives the same numbers as in Painless.
@@ -147,10 +216,8 @@ impl V {
                 },
             },
             J::String(s) => V::Str(Rc::from(s.as_str())),
-            J::Array(a) => V::List(Rc::new(RefCell::new(a.iter().map(V::from_json).collect()))),
-            J::Object(o) => V::Map(Rc::new(RefCell::new(
-                o.iter().map(|(k, v)| (k.clone(), V::from_json(v))).collect(),
-            ))),
+            J::Array(a) => V::list(a.iter().map(V::from_json).collect()),
+            J::Object(o) => V::map(o.iter().map(|(k, v)| (k.clone(), V::from_json(v))).collect()),
         }
     }
 
@@ -249,7 +316,59 @@ impl V {
     }
 
     pub fn list(items: Vec<V>) -> V {
-        V::List(Rc::new(RefCell::new(items)))
+        V::List(Shared(Rc::new(RefCell::new(items))))
+    }
+
+    pub fn map(items: indexmap::IndexMap<String, V>) -> V {
+        V::Map(Shared(Rc::new(RefCell::new(items))))
+    }
+
+    fn is_container(&self) -> bool {
+        matches!(self, V::List(_) | V::Map(_))
+    }
+
+    /// Refuses to put `self` into the list or map at `home` when that one is in it: nothing would ever free them.
+    /// `alone`: `home` is held by one variable and by the call under way only.
+    fn not_in(&self, home: *const (), alone: bool) -> EsResult<()> {
+        if alone {
+            // (nothing holds it but a variable, so no other value has it in it)
+            let itself = match self {
+                V::List(l) => Rc::as_ptr(l) as *const () == home,
+                V::Map(m) => Rc::as_ptr(m) as *const () == home,
+                _ => false,
+            };
+            if !itself {
+                return Ok(());
+            }
+        }
+        let mut todo: Vec<V> = Vec::new();
+        let mut look = |v: &V, todo: &mut Vec<V>| -> EsResult<()> {
+            let at = match v {
+                V::List(l) => Rc::as_ptr(l) as *const (),
+                V::Map(m) => Rc::as_ptr(m) as *const (),
+                _ => return Ok(()),
+            };
+            if at == home {
+                return Err(err("Iterable object is self-referencing itself"));
+            }
+            todo.push(v.clone());
+            Ok(())
+        };
+        look(self, &mut todo)?;
+        while let Some(v) = todo.pop() {
+            match &v {
+                V::List(l) => {
+                    work_checked(1 + l.borrow().len())?;
+                    l.borrow().iter().try_for_each(|x| look(x, &mut todo))?;
+                }
+                V::Map(m) => {
+                    work_checked(1 + m.borrow().len())?;
+                    m.borrow().values().try_for_each(|x| look(x, &mut todo))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn str(s: impl AsRef<str>) -> V {
@@ -276,6 +395,8 @@ impl V {
         Ok(match self {
             V::Str(s) => {
                 work_checked(s.len() / PIECE)?;
+                made(s.len());
+                check_made()?;
                 s.to_string()
             }
             V::Null => "null".into(),
@@ -541,6 +662,8 @@ struct Parser {
     t: Vec<T>,
     i: usize,
     depth: usize,
+    /// operators of chains in the statement so far
+    chained: usize,
 }
 
 impl Parser {
@@ -586,6 +709,16 @@ impl Parser {
             return Err(compile_err("the script is nested too deeply"));
         }
         Ok(())
+    }
+
+    /// [`Parser::deeper`] for an operator that takes the expression before it as its operand. Such chains in
+    /// parentheses, one in another, make a tree of the height of all of them.
+    fn taller(&mut self) -> EsResult<()> {
+        self.chained += 1;
+        if self.chained > MAX_CHAINED {
+            return Err(compile_err("the script is nested too deeply"));
+        }
+        self.deeper()
     }
 
     /// A type name followed by a variable name starts a declaration (`int x`, `List<String> xs`, `def[] a`).
@@ -642,7 +775,9 @@ impl Parser {
 
     fn statement(&mut self) -> EsResult<Stmt> {
         self.deeper()?;
+        let before = self.chained;
         let s = self.statement_inner();
+        self.chained = before;
         self.depth -= 1;
         s
     }
@@ -805,7 +940,9 @@ impl Parser {
     fn ternary(&mut self) -> EsResult<Expr> {
         let cond = self.binary(0)?;
         if self.eat("?:") {
+            self.deeper()?;
             let other = self.ternary()?;
+            self.depth -= 1;
             return Ok(Expr::Elvis(Box::new(cond), Box::new(other)));
         }
         if self.eat("?") {
@@ -823,7 +960,7 @@ impl Parser {
         let mut chain = 0;
         loop {
             if self.is_id("instanceof") {
-                self.deeper()?;
+                self.taller()?;
                 chain += 1;
                 self.i += 1;
                 let ty = self.ident()?;
@@ -843,7 +980,7 @@ impl Parser {
             if prec <= min {
                 break;
             }
-            self.deeper()?;
+            self.taller()?;
             chain += 1;
             self.i += 1;
             let rhs = self.binary(prec)?;
@@ -897,7 +1034,7 @@ impl Parser {
         let mut chain = 0;
         loop {
             if [".", "?.", "[", "++", "--"].iter().any(|op| self.is(op)) {
-                self.deeper()?;
+                self.taller()?;
                 chain += 1;
             }
             if self.is(".") || self.is("?.") {
@@ -1045,6 +1182,7 @@ pub fn compile(src: &str) -> EsResult<Program> {
         t: lex(src)?,
         i: 0,
         depth: 0,
+        chained: 0,
     };
     let mut body = Vec::new();
     while p.peek().is_some() {
@@ -1216,27 +1354,29 @@ thread_local! {
     static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Bytes of large strings and lists one run may make (it may keep them all).
+/// Bytes of strings, lists and maps one run may make (it may keep them all).
 const MAX_MADE: usize = 128 << 20;
-/// What is smaller than this is held down by the steps it takes.
-const LARGE: usize = 4 << 10;
 /// The memory of the process is looked at each time a run made this much.
 const LOOK: usize = 16 << 20;
 
 thread_local! {
-    /// Bytes the script under way made: of large values, and of all since the memory was looked at last.
+    /// Bytes the script under way made: all of them, and those since the memory was looked at last.
     static MADE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 fn made(bytes: usize) {
     MADE.with(|m| {
         let (large, all) = m.get();
-        let large = if bytes >= LARGE {
-            large.saturating_add(bytes)
-        } else {
-            large
-        };
-        m.set((large, all.saturating_add(bytes)));
+        m.set((large.saturating_add(bytes), all.saturating_add(bytes)));
+    });
+}
+
+/// A copy the interpreter made for itself (the snapshot a loop goes over) is gone again.
+fn dropped(n: usize) {
+    let bytes = n.saturating_mul(std::mem::size_of::<V>()).saturating_add(64);
+    MADE.with(|m| {
+        let (large, all) = m.get();
+        m.set((large.saturating_sub(bytes), all));
     });
 }
 
@@ -1256,9 +1396,14 @@ fn check_made() -> EsResult<()> {
 /// `n` elements about to be copied: counted as made, however few they are.
 fn copied(n: usize) -> EsResult<()> {
     work_checked(n)?;
-    let bytes = n.saturating_mul(std::mem::size_of::<V>());
-    made(if n >= 64 { bytes.max(LARGE) } else { bytes });
+    // (and what every list has: its counters, its place)
+    made(n.saturating_mul(std::mem::size_of::<V>()).saturating_add(64));
     check_made()
+}
+
+/// [`copied`] for the entries of a map, their names included.
+fn copied_map(m: &indexmap::IndexMap<String, V>) -> EsResult<()> {
+    copied(m.keys().map(|k| 5 + k.len() / PIECE).sum())
 }
 
 fn work(n: usize) {
@@ -1405,13 +1550,15 @@ impl Run {
             }
             Stmt::ForIn(name, items, body) => {
                 // a snapshot: the collection may change inside the loop
+                let mut held = 0;
                 let items: Vec<V> = match self.eval(items)? {
                     V::List(l) => {
-                        work_checked(l.borrow().len())?;
+                        held = l.borrow().len();
+                        copied(held)?;
                         l.borrow().clone()
                     }
                     V::Map(m) => {
-                        work_checked(m.borrow().len())?;
+                        copied_map(&m.borrow())?;
                         m.borrow().keys().map(V::str).collect()
                     }
                     V::Null => return Err(err("cannot iterate over null")),
@@ -1432,6 +1579,9 @@ impl Run {
                         Flow::Next | Flow::Continue => {}
                     }
                 }
+                if held > 0 {
+                    dropped(held);
+                }
                 out
             }
             Stmt::Return(e) => Flow::Return(match e {
@@ -1448,6 +1598,8 @@ impl Run {
             Expr::Var(name) => self.set_var(name, v),
             Expr::Field(obj, name, _) => match self.eval(obj)? {
                 V::Map(m) => {
+                    let alone = matches!(**obj, Expr::Var(_)) && Rc::strong_count(&m) == 2;
+                    v.not_in(Rc::as_ptr(&m) as *const (), alone)?;
                     m.borrow_mut().insert(name.clone(), v);
                     Ok(())
                 }
@@ -1457,10 +1609,14 @@ impl Run {
                 let key = self.eval(index)?;
                 match self.eval(obj)? {
                     V::Map(m) => {
+                        let alone = matches!(**obj, Expr::Var(_)) && Rc::strong_count(&m) == 2;
+                        v.not_in(Rc::as_ptr(&m) as *const (), alone)?;
                         m.borrow_mut().insert(key.text()?, v);
                         Ok(())
                     }
                     V::List(l) => {
+                        let alone = matches!(**obj, Expr::Var(_)) && Rc::strong_count(&l) == 2;
+                        v.not_in(Rc::as_ptr(&l) as *const (), alone)?;
                         let i = as_index(&key, l.borrow().len())?;
                         l.borrow_mut()[i] = v;
                         Ok(())
@@ -1485,6 +1641,7 @@ impl Run {
     }
 
     fn eval(&mut self, e: &Expr) -> EsResult<V> {
+        work(1);
         Ok(match e {
             Expr::Lit(l) => match l {
                 Lit::Null => V::Null,
@@ -1531,7 +1688,7 @@ impl Run {
                     }
                     return Err(err(format!("cannot call method [{name}] on a null value")));
                 }
-                self.method(&target, name, args)?
+                self.method(&target, name, args, matches!(**obj, Expr::Var(_)))?
             }
             Expr::Static(class, name, args) => {
                 let vals: Vec<V> = args.iter().map(|a| self.eval(a)).collect::<EsResult<_>>()?;
@@ -1541,6 +1698,12 @@ impl Run {
                         return Err(err("[emit] is only available in runtime field scripts"));
                     };
                     match vals.as_slice() {
+                        [_] if out.borrow().len() >= MAX_EMITTED => {
+                            return Err(err(format!(
+                                "Runtime field is emitting [{}] values while the maximum number of values allowed is [{MAX_EMITTED}]",
+                                MAX_EMITTED + 1
+                            )))
+                        }
                         [v] => out.borrow_mut().push(v.clone()),
                         _ => return Err(err("[emit] takes one value")),
                     }
@@ -1568,12 +1731,12 @@ impl Run {
                 "HashMap" | "LinkedHashMap" | "TreeMap" => match args.first() {
                     Some(a) => match self.eval(a)? {
                         V::Map(m) => {
-                            copied(m.borrow().len() * 4)?;
-                            V::Map(Rc::new(RefCell::new(m.borrow().clone())))
+                            copied_map(&m.borrow())?;
+                            V::map(m.borrow().clone())
                         }
-                        _ => V::Map(Default::default()),
+                        _ => V::map(Default::default()),
                     },
-                    None => V::Map(Default::default()),
+                    None => V::map(Default::default()),
                 },
                 "StringBuilder" | "String" => match args.first() {
                     Some(a) => V::str(self.eval(a)?.text()?),
@@ -1588,14 +1751,18 @@ impl Run {
                 })),
                 other => return Err(err(format!("cannot create an object of type [{other}]"))),
             },
-            Expr::ListLit(items) => V::list(items.iter().map(|i| self.eval(i)).collect::<EsResult<_>>()?),
+            Expr::ListLit(items) => {
+                copied(items.len())?;
+                V::list(items.iter().map(|i| self.eval(i)).collect::<EsResult<_>>()?)
+            }
             Expr::MapLit(entries) => {
+                copied(entries.len() * 5)?;
                 let mut m = indexmap::IndexMap::new();
                 for (k, v) in entries {
                     let key = self.eval(k)?.text()?;
                     m.insert(key, self.eval(v)?);
                 }
-                V::Map(Rc::new(RefCell::new(m)))
+                V::map(m)
             }
             Expr::Lambda(..) => return Err(err("a function cannot be used as a value here")),
             Expr::Neg(x) => match self.eval(x)? {
@@ -1681,13 +1848,14 @@ impl Run {
         })
     }
 
-    fn method(&mut self, target: &V, name: &str, args: &[Expr]) -> EsResult<V> {
+    fn method(&mut self, target: &V, name: &str, args: &[Expr], var: bool) -> EsResult<V> {
         // methods that take a function are evaluated here; the rest take plain values
         if let (V::List(l), "removeIf" | "forEach" | "anyMatch" | "allMatch") = (target, name) {
             let f = args.first().ok_or_else(|| err(format!("[{name}] takes a function")))?;
-            work_checked(l.borrow().len())?;
+            copied(l.borrow().len())?;
             let items: Vec<V> = l.borrow().clone();
-            match name {
+            let held = items.len();
+            let out = match name {
                 "removeIf" => {
                     let mut keep = Vec::with_capacity(items.len());
                     for item in items {
@@ -1697,24 +1865,28 @@ impl Run {
                     }
                     let removed = keep.len() != l.borrow().len();
                     *l.borrow_mut() = keep;
-                    return Ok(V::Bool(removed));
+                    V::Bool(removed)
                 }
                 "forEach" => {
                     for item in items {
                         self.call_lambda(f, item)?;
                     }
-                    return Ok(V::Null);
+                    V::Null
                 }
                 _ => {
                     let any = name == "anyMatch";
+                    let mut found = false;
                     for item in items {
                         if truthy(&self.call_lambda(f, item)?)? == any {
-                            return Ok(V::Bool(any));
+                            found = true;
+                            break;
                         }
                     }
-                    return Ok(V::Bool(!any));
+                    V::Bool(found == any)
                 }
-            }
+            };
+            dropped(held);
+            return Ok(out);
         }
         let a: Vec<V> = args.iter().map(|x| self.eval(x)).collect::<EsResult<_>>()?;
         // (most methods go over the whole of what they are called on, or copy it)
@@ -1738,6 +1910,27 @@ impl Run {
             // (counted as they compare)
             V::List(_) if matches!(name, "contains" | "indexOf") => {}
             _ => work_checked(size(target) + a.iter().map(size).sum::<usize>())?,
+        }
+        // (what goes into a list or map)
+        let home = match target {
+            V::List(l) => Rc::as_ptr(l) as *const (),
+            V::Map(m) => Rc::as_ptr(m) as *const (),
+            _ => std::ptr::null(),
+        };
+        // (the variable and `target`)
+        let alone = var
+            && match target {
+                V::List(l) => Rc::strong_count(l) == 2,
+                V::Map(m) => Rc::strong_count(m) == 2,
+                _ => false,
+            };
+        if !home.is_null() && matches!(name, "add" | "addAll" | "set" | "put" | "putAll") {
+            a.iter().try_for_each(|v| match v {
+                // (not the list or map itself, but what is in it)
+                V::List(l) if name == "addAll" => l.borrow().iter().try_for_each(|x| x.not_in(home, alone)),
+                V::Map(m) if name == "putAll" => m.borrow().values().try_for_each(|x| x.not_in(home, alone)),
+                v => v.not_in(home, alone),
+            })?;
         }
         let arg = |i: usize| -> EsResult<&V> {
             a.get(i)
@@ -1825,6 +2018,7 @@ impl Run {
                     V::Null
                 }
                 "sort" => {
+                    copied(l.borrow().len())?;
                     let mut items = l.borrow().clone();
                     let mut failed = None;
                     items.sort_by(|x, y| {
@@ -1836,6 +2030,7 @@ impl Run {
                     if let Some(e) = failed {
                         return Err(e);
                     }
+                    dropped(items.len());
                     *l.borrow_mut() = items;
                     V::Null
                 }
@@ -1860,7 +2055,7 @@ impl Run {
                     .unwrap_or(V::Null),
                 "putAll" => match arg(0)? {
                     V::Map(other) => {
-                        copied(other.borrow().len() * 4)?;
+                        copied_map(&other.borrow())?;
                         let entries = other.borrow().clone();
                         m.borrow_mut().extend(entries);
                         V::Null
@@ -1887,10 +2082,10 @@ impl Run {
                     m.borrow()
                         .iter()
                         .map(|(k, v)| {
-                            V::Map(Rc::new(RefCell::new(indexmap::IndexMap::from([
+                            V::map(indexmap::IndexMap::from([
                                 ("key".to_string(), V::str(k)),
                                 ("value".to_string(), v.clone()),
-                            ]))))
+                            ]))
                         })
                         .collect()
                 }),
@@ -2087,14 +2282,19 @@ fn static_call(class: &str, name: &str, a: &[V]) -> EsResult<V> {
         ("Objects", "isNull") => V::Bool(matches!(a.first(), Some(V::Null) | None)),
         ("Objects", "nonNull") => V::Bool(!matches!(a.first(), Some(V::Null) | None)),
         ("Collections", "emptyList") => V::list(vec![]),
-        ("Collections", "emptyMap") => V::Map(Default::default()),
-        ("Arrays", "asList") => V::list(a.to_vec()),
+        ("Collections", "emptyMap") => V::map(Default::default()),
+        ("Arrays", "asList") => {
+            copied(a.len())?;
+            V::list(a.to_vec())
+        }
         _ => return Err(err(format!("[{class}.{name}] is not available"))),
     })
 }
 
 /// The variable holding the values a runtime field script emits.
 pub const EMITTED: &str = "__emitted";
+/// The most values of a runtime field in one document (`AbstractFieldScript.MAX_VALUES` of Elasticsearch).
+const MAX_EMITTED: usize = 100;
 
 impl Program {
     /// Runs the script with the given variables (`ctx`, `params`, ...) and returns what it returned. The

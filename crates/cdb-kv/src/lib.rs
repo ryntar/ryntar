@@ -257,6 +257,10 @@ pub struct Kv {
     pub proxy: AtomicBool,
     /// Until when a primary of a cluster takes writes (None: always, a node without a cluster).
     lease: Mutex<Option<Lease>>,
+    /// Bytes that values are growing by in the commands under way ([`ctx::Ctx::grow`]).
+    growing: AtomicUsize,
+    /// The node is leaving its cluster: the lease is over and none is taken any more.
+    leaving: AtomicBool,
     /// Slot ranges being copied to another shard: writes to them answer TRYAGAIN (`migrate.rs`).
     pub(crate) moving: RwLock<Vec<migrate::Move>>,
     /// When slots were last cleared to be copied here (ms since the epoch).
@@ -439,6 +443,8 @@ impl Kv {
             cluster_auth: Mutex::new(None),
             proxy: AtomicBool::new(false),
             lease: Mutex::new(None),
+            growing: AtomicUsize::new(0),
+            leaving: AtomicBool::new(false),
             moving: RwLock::new(Vec::new()),
             import_at: AtomicI64::new(0),
             slots_gen: AtomicU64::new(0),
@@ -874,6 +880,8 @@ impl Kv {
         }
         let mut replies = Vec::with_capacity(n);
         let mut recs: Vec<Vec<Bytes>> = Vec::new();
+        // (the replies are held together: past the limit of one, the commands run and their replies are errors)
+        let mut room = cmd::Room::new();
         for i in 0..n {
             let argv = match step(i) {
                 Step::Done(r) => {
@@ -886,7 +894,7 @@ impl Kv {
                     c = back.unwrap_or_else(|| unreachable!("a script gives its locks back"));
                     c.v3 = o.v3;
                     recs.append(&mut c.fx.journal);
-                    replies.push(r);
+                    replies.push(room.fit(r).unwrap_or_else(|e| e));
                     continue;
                 }
                 Step::Data(argv, db) => {
@@ -923,7 +931,7 @@ impl Kv {
                 self.ctl.read(o.client, &keys, false);
             }
             recs.append(&mut c.fx.journal);
-            replies.push(r);
+            replies.push(room.fit(r).unwrap_or_else(|e| e));
             self.stats.commands.fetch_add(1, Ordering::Relaxed);
         }
         let seq = if recs.len() > 1 {
@@ -1031,10 +1039,21 @@ impl Kv {
     /// This node may take writes as a primary for `time` from `asked` (and `asked_ms`, the wall clock then): when the
     /// masters were asked, not when their answer came, which may have waited in a queue for long.
     pub fn grant(&self, asked: std::time::Instant, asked_ms: u64, time: std::time::Duration) {
-        *self.lease.lock().unwrap_or_else(|p| p.into_inner()) = Some(Lease {
+        let mut lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
+        if self.leaving.load(Ordering::SeqCst) && !time.is_zero() {
+            return;
+        }
+        *lease = Some(Lease {
             until: asked + time,
             until_ms: asked_ms + time.as_millis() as u64,
         });
+    }
+
+    /// This node takes no writes as a primary from now on.
+    pub fn give_up_lease(&self) {
+        self.grant(std::time::Instant::now(), now_ms() as u64, std::time::Duration::ZERO);
+        self.leaving.store(true, Ordering::SeqCst);
+        self.grant(std::time::Instant::now(), now_ms() as u64, std::time::Duration::ZERO);
     }
 
     /// Why this node takes no writes now: its journal cannot be written, it lost the masters of its cluster (another
@@ -1411,12 +1430,31 @@ impl Kv {
         // (before the view: a write is refused when the slots changed since)
         let slots_now = self.slots_gen.load(Ordering::Acquire);
         let mut o = Opts::default();
-        let there = |a: &str, argv: Vec<Bytes>| match proxy::Upstreams::default().call(self, a, false, &[argv]) {
-            Ok(r) => r
+        let there = |a: &str, argv: Vec<Bytes>| {
+            // (nothing waits here for a key to be written; in a transaction no command does)
+            let waits = argv
                 .first()
-                .and_then(|r| proxy::reply(r))
-                .unwrap_or_else(|| Reply::err("ERR a bad reply of another shard")),
-            Err(e) => Reply::err(format!("CLUSTERDOWN the primary {a} cannot be reached: {e}")),
+                .and_then(|n| cmd::lookup(n))
+                .is_some_and(|s| s.flags & cmd::BLOCKING != 0);
+            let cmds = match waits {
+                true => vec![vec![b"MULTI".to_vec()], argv, vec![b"EXEC".to_vec()]],
+                false => vec![argv],
+            };
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let gone = || time_is_up() || std::time::Instant::now() > until;
+            match proxy::Upstreams::default().call_for(self, a, false, &cmds, &gone) {
+                Ok(r) => {
+                    let last = r.last().and_then(|r| proxy::reply(r));
+                    match last {
+                        Some(Reply::Array(mut v)) if waits && v.len() == 1 => v.pop(),
+                        // (it was not queued: that error says why)
+                        Some(Reply::Err(_)) if waits => r.get(1).and_then(|r| proxy::reply(r)),
+                        r => r,
+                    }
+                    .unwrap_or_else(|| Reply::err("ERR a bad reply of another shard"))
+                }
+                Err(e) => Reply::err(format!("CLUSTERDOWN the primary {a} cannot be reached: {e}")),
+            }
         };
         if let (Some(v), Some(first)) = (self.cluster(), argv.first()) {
             o.slots = Some(slots_now);

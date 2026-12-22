@@ -2098,6 +2098,17 @@ impl MappingCell {
         self.1.load(Ordering::Acquire)
     }
 
+    /// A mapping read from the disk, with the number it was written with.
+    fn restored(m: Mapping, generation: u64) -> Self {
+        MappingCell(RwLock::new(Arc::new(m)), AtomicU64::new(generation))
+    }
+
+    /// The mapping together with its number (a change moves the number under the write lock).
+    pub fn stamped(&self) -> (u64, Arc<Mapping>) {
+        let m = self.0.read().unwrap_or_else(|p| p.into_inner());
+        (self.generation(), m.clone())
+    }
+
     pub fn snapshot(&self) -> Arc<Mapping> {
         self.0.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -2149,6 +2160,8 @@ pub struct Index {
     this: std::sync::OnceLock<std::sync::Weak<Index>>,
     /// The aliases and data streams it is in (`_index` in a query matches them too), kept by [`Catalog::tell_names`].
     names: RwLock<Arc<Vec<String>>>,
+    /// the number of the mapping in `{uuid}/mapping.json` (see [`Index::keep_mapping`])
+    mapping_kept: Mutex<Option<u64>>,
 }
 
 /// What a new mapping is checked for (an index that exists is opened as it is): its analyzers exist, and no
@@ -2563,8 +2576,56 @@ impl Index {
             last_search: AtomicU64::new(crate::util::now_ms() as u64),
             has_vectors: std::sync::atomic::AtomicBool::new(has_vectors),
             names: Default::default(),
+            mapping_kept: Mutex::new(None),
             this: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Writes the mapping next to the shards when it has changed. A manifest names segments whose columns the mapping
+    /// gives a field to, and the catalog, which has the mapping too, is written later: after a crash in between the
+    /// columns would have no field, and the next new field would be given the column of another one.
+    fn keep_mapping(&self) -> EsResult<()> {
+        let mut kept = self.mapping_kept.lock().unwrap_or_else(|p| p.into_inner());
+        let (generation, mapping) = self.mapping.stamped();
+        if *kept == Some(generation) {
+            return Ok(());
+        }
+        let body = serde_json::to_vec(&serde_json::json!({"generation": generation, "mapping": &*mapping}))
+            .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        let path = format!("{}/mapping.json", self.uuid);
+        let tmp = format!("{path}.tmp");
+        let mut w = self.storage.create(&tmp)?;
+        w.write_all(&body)?;
+        w.finish()?;
+        self.storage.rename(&tmp, &path)?;
+        *kept = Some(generation);
+        Ok(())
+    }
+
+    /// The mapping of an index after a restart: that of the catalog, with its number, or the one written with the
+    /// shards when that is the later one.
+    pub fn later_mapping(storage: &dyn Storage, uuid: &str, catalog: (u64, Mapping)) -> EsResult<(u64, Mapping)> {
+        let path = format!("{uuid}/mapping.json");
+        let Ok(size) = storage.size(&path) else {
+            return Ok(catalog);
+        };
+        let corrupt = |e: serde_json::Error| EsError::new(500, "corrupt_index_exception", format!("{path}: {e}"));
+        let mut v: J = serde_json::from_slice(&storage.read_at(&path, 0, size as usize)?).map_err(corrupt)?;
+        let generation = v["generation"].as_u64().unwrap_or(0);
+        if generation <= catalog.0 {
+            return Ok(catalog);
+        }
+        Ok((
+            generation,
+            serde_json::from_value(v["mapping"].take()).map_err(corrupt)?,
+        ))
+    }
+
+    /// Goes on counting the changes of the mapping where the files on the disk ended.
+    pub fn with_generation(mut self, generation: u64) -> Index {
+        let mapping = Mapping::clone(&self.mapping.snapshot());
+        self.mapping = MappingCell::restored(mapping, generation);
+        self
     }
 
     /// The buffer size at which the shards write their buffer out (tests: small batches).
@@ -2990,6 +3051,22 @@ impl Index {
         if m.adds_nothing(path) {
             return Ok(None);
         }
+        // (an object is a level of its own)
+        let levels = self.settings.read().map_or(20, |s| crate::nested::depth_limit(&s));
+        if probe.is_object() {
+            crate::mapping::check_levels(&format!("{path}."), levels)?;
+        } else {
+            crate::mapping::check_levels(path, levels)?;
+        }
+        if crate::mapping::is_fixed() {
+            let before = (**m).clone();
+            let r = m.dynamic_field(path, probe);
+            if r.is_ok() && !m.learned_over(&before) {
+                return r;
+            }
+            **m = before;
+            return Err(r.err().unwrap_or_else(|| crate::mapping::not_agreed(path)));
+        }
         let limit = self.settings.read().map(|s| s.total_fields_limit).unwrap_or(1000);
         let most = m.fields.len().max(m.objects.len());
         let before = (most + NEAR > limit).then(|| (**m).clone());
@@ -3310,6 +3387,9 @@ impl Index {
             return Err(EsError::illegal(format!(
                 "Limit of [{MAX_FLATTENED_KEYS}] distinct keys of flattened and rank_features fields has been exceeded while adding [{key}]"
             )));
+        }
+        if crate::mapping::is_fixed() {
+            return Err(crate::mapping::not_agreed(key));
         }
         m.flattened_key(key, root)
     }
@@ -7488,6 +7568,7 @@ impl Index {
 
     /// Local shard manifest (`{uuid}/{shard}/manifest.json`): the node uses it to open segments after a restart.
     pub fn write_local_manifest(&self, shard: u32, segs: &[SegState], seq: u64) -> EsResult<()> {
+        self.keep_mapping()?;
         let mut list = Vec::new();
         for s in segs {
             let deletes = match &s.deletes {

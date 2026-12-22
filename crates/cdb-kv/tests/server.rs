@@ -1320,6 +1320,186 @@ fn replies_have_a_limit_and_deletes_find_their_elements() {
 }
 
 #[test]
+fn small_commands_cannot_make_large_replies() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let big = "x".repeat(4 << 20);
+    let large = |v: V| matches!(v, V::E(e) if e.contains("512MB"));
+    let times = |head: &[&str], word: &[&str], n: usize| -> Vec<String> {
+        let words = (0..n).flat_map(|_| word.iter());
+        head.iter().chain(words).map(|x| x.to_string()).collect()
+    };
+    let mut run = |a: &[String]| c.cmd(&a.iter().map(String::as_str).collect::<Vec<_>>());
+    run(&times(&["SET", "k", &big], &[], 0));
+    run(&times(&["HSET", "h", "f", &big], &[], 0));
+    run(&times(&["RPUSH", "l"], &["1"], 200));
+    assert!(large(run(&times(&["MGET"], &["k"], 200))));
+    assert!(large(run(&times(&["HMGET", "h"], &["f"], 200))));
+    run(&times(&["SET", "w1", &big], &[], 0));
+    assert!(large(run(&times(&["SORT", "l", "GET", "w*"], &[], 0))));
+    // (JSON)
+    run(&times(
+        &["JSON.SET", "j", "$", &format!("[{}]", vec!["0"; 200].join(","))],
+        &[],
+        0,
+    ));
+    assert!(large(run(&times(
+        &["JSON.SET", "j", "$[*]", &format!("\"{big}\"")],
+        &[],
+        0
+    ))));
+    run(&times(&["JSON.SET", "o", "$", &format!("{{\"a\":\"{big}\"}}")], &[], 0));
+    let names = format!("$[{}]", vec!["'a'"; 200].join(","));
+    for cmd in ["JSON.RESP", "JSON.GET"] {
+        assert!(large(run(&times(&[cmd, "o", &names], &[], 0))), "{cmd}");
+    }
+    // (streams: a reader gets what fits, and the group knows of that only)
+    for _ in 0..3 {
+        run(&times(&["XADD", "x", "*", "f", &big], &[], 0));
+    }
+    let many = times(&["XREAD", "STREAMS"], &["x"], 100)
+        .into_iter()
+        .chain((0..100).map(|_| "0".to_string()));
+    match run(&many.collect::<Vec<_>>()) {
+        V::A(v) => assert!(v.len() < 100, "{}", v.len()),
+        v => panic!("{v:?}"),
+    }
+    run(&times(&["XGROUP", "CREATE", "x", "g", "0"], &[], 0));
+    let who = "c".repeat(100_000);
+    for i in 0..3 {
+        run(&times(&["XADD", "y", "*", "n", &i.to_string()], &[], 0));
+    }
+    run(&times(&["XGROUP", "CREATE", "y", "g", "0"], &[], 0));
+    run(&times(&["XREADGROUP", "GROUP", "g", &who, "STREAMS", "y", ">"], &[], 0));
+    match run(&times(&["XPENDING", "y", "g"], &[], 0)) {
+        V::A(v) => assert_eq!(v[0], V::I(3)),
+        v => panic!("{v:?}"),
+    }
+    // (a transaction)
+    run(&times(&["MULTI"], &[], 0));
+    for _ in 0..200 {
+        run(&times(&["GET", "k"], &[], 0));
+    }
+    run(&times(&["SET", "after", "1"], &[], 0));
+    match run(&times(&["EXEC"], &[], 0)) {
+        V::A(v) => {
+            assert!(matches!(&v[0], V::B(_)));
+            assert!(matches!(&v[199], V::E(e) if e.contains("512MB")));
+        }
+        v => panic!("{v:?}"),
+    }
+    assert_eq!(run(&times(&["GET", "after"], &[], 0)), b("1"));
+    s.stop();
+}
+
+#[test]
+fn hostile_scripts_get_errors() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for (script, says) in [
+        ("return {unpack({1,2,3}, 0, 2147483647)}", "too many results"),
+        ("return {unpack({1,2,3}, -2147483648, 2147483646)}", "too many results"),
+        ("return {unpack({1,2,3}, 1, 1e10)}", "too many results"),
+        ("return string.find(string.rep('a', 200000), string.rep('a?', 200000))", "too complex"),
+        ("return ('x'):match(string.rep('(', 100000))", "too complex"),
+        ("local s = string.rep('x', 1048576) local t = {} for i = 1, 7000 do t[i] = s end return redis.call('MSET', unpack(t))", "too large"),
+        ("return #{cmsgpack.unpack(string.rep('\\1', 100000))}", "too many results"),
+        ("local s = string.rep('x', 1048576) local t = {} for i = 1, 600 do t[i] = {ok = s} end return t", "512MB"),
+        ("return cjson.decode(string.rep('[', 100) .. string.rep(']', 99))", "Expected value"),
+    ] {
+        match c.cmd(&["EVAL", script, "0"]) {
+            V::E(e) => assert!(e.contains(says), "{script}: {e}"),
+            v => panic!("{script}: {v:?}"),
+        }
+    }
+    for (script, want) in [
+        ("return #{unpack({1,2,3})}", 3),
+        ("return #{unpack({1,2,3}, 2)}", 2),
+        ("return #{unpack({1,2,3}, '2', '3')}", 2),
+        ("return #{unpack({}, 5, 1)}", 0),
+        ("return (string.find('a.b', '.', 1, true))", 2),
+        ("local n = 0 for w in ('a b c'):gmatch('%a') do n = n + 1 end return n", 3),
+        ("return select(2, ('aXbX'):gsub('X', 'y'))", 2),
+        ("local v = cjson.decode('{\"a\":[1,2,{\"b\":3}],\"a2\":null}') return v.a[3].b + (v.a2 == cjson.null and 1 or 0)", 4),
+        ("return cjson.decode(' 7 ')", 7),
+        ("return select('#', cmsgpack.unpack(cmsgpack.pack(1, 2, {3})))", 3),
+    ] {
+        assert_eq!(c.cmd(&["EVAL", script, "0"]), V::I(want), "{script}");
+    }
+    // (a library that catches the end of its time)
+    let t0 = Instant::now();
+    let lib = "#!lua name=l\nwhile true do pcall(function() while true do end end) end";
+    assert!(matches!(c.cmd(&["FUNCTION", "LOAD", lib]), V::E(_)));
+    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        c.cmd(&["EVAL", "local n = 0 for i = 1, 100000 do n = n + 1 end return n", "0"]),
+        V::I(100_000)
+    );
+    s.stop();
+}
+
+#[test]
+fn hostile_searches_get_errors() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&[
+        "FT.CREATE",
+        "i",
+        "PREFIX",
+        "1",
+        "d:",
+        "SCHEMA",
+        "t",
+        "TEXT",
+        "g",
+        "TAG",
+        "n",
+        "NUMERIC",
+        "SORTABLE",
+    ]);
+    c.cmd(&["HSET", "d:1", "t", "hello brave new world", "g", "a,b,a", "n", "1"]);
+    c.cmd(&["HSET", "d:2", "t", "hello old world", "g", "b,c", "n", "2"]);
+    let n = |v: V| match v {
+        V::A(v) => match v[0] {
+            V::I(n) => n,
+            _ => -1,
+        },
+        v => panic!("{v:?}"),
+    };
+    for (q, want) in [
+        ("hello", 2),
+        ("\"hello brave\"", 1),
+        ("\"new world\"", 1),
+        ("\"world new\"", 0),
+        ("hel*", 2),
+        ("%hallo%", 2),
+        ("%%wrld%%", 2),
+        ("%zzzzz%", 0),
+        ("@g:{b}", 2),
+        ("@g:{a|c}", 2),
+        ("@n:[2 3]", 1),
+        ("hello -brave", 1),
+        ("(brave | old) world", 2),
+    ] {
+        assert_eq!(n(c.cmd(&["FT.SEARCH", "i", q])), want, "{q}");
+    }
+    let many = vec!["hel*"; 3000].join(" ");
+    assert!(matches!(c.cmd(&["FT.SEARCH", "i", &many]), V::E(e) if e.contains("too complex")));
+    let big = "y".repeat(4 << 20);
+    c.cmd(&["HSET", "d:3", "t", "large", "x", &big]);
+    let mut a = vec!["FT.SEARCH", "i", "large", "RETURN", "200"];
+    a.extend(vec!["x"; 200]);
+    assert!(matches!(c.cmd(&a), V::E(e) if e.contains("512MB")));
+    let mut a: Vec<String> = ["FT.CREATE", "w", "SCHEMA"].iter().map(|x| x.to_string()).collect();
+    for i in 0..1100 {
+        a.extend([format!("f{i}"), "NUMERIC".into()]);
+    }
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    assert!(matches!(c.cmd(&a), V::E(e) if e.contains("1024")));
+    s.stop();
+}
+
+#[test]
 fn sorted_set_ranges_seek() {
     let s = start(None);
     let mut c = Cli::new(s.addr);

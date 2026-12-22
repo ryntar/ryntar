@@ -522,6 +522,8 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("search-{i}"))
+            // (as the connections have: a search is parsed on one of those and may run on one of these)
+            .stack_size(8 << 20)
             .build()
             .map_err(|e| Error::Start(format!("thread pool: {e}")))?,
     );
@@ -775,7 +777,11 @@ impl Server {
             term.wait();
             if let Some(n) = node {
                 cdb_common::log!(Module::Core, Level::Info, "SIGTERM: draining node before exit");
-                n.drain(grace);
+                n.drain(grace, || {
+                    if let Some(kv) = core.kv() {
+                        crate::kvglue::leave(&kv, &n);
+                    }
+                });
             } else {
                 // single-node mode: flush buffers into segments and save the catalog
                 if let Err(e) = core.flush() {

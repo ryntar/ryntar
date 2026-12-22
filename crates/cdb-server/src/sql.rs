@@ -212,9 +212,20 @@ struct Parser<'a> {
     text: &'a str,
     /// expression nesting depth, bounded like ES SQL's parser
     depth: usize,
+    /// operators of chains in the expression so far
+    chained: usize,
 }
 
 const MAX_EXPRESSION_DEPTH: usize = 200;
+const MAX_CHAINED: usize = 1_000;
+/// The longest statement of SQL and EQL (Elasticsearch limits those of ES|QL to a million characters).
+pub(crate) const MAX_QUERY_BYTES: usize = 1_000_000;
+
+fn too_large(limit: usize) -> EsError {
+    EsError::parsing(format!(
+        "SQL statement is too large, causing stack overflow when generating the parsing tree: [{limit}]"
+    ))
+}
 
 const RESERVED: [&str; 26] = [
     "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "LIMIT", "AND", "OR", "NOT", "IS", "NULL", "LIKE",
@@ -454,9 +465,22 @@ impl Parser<'_> {
         }
     }
 
+    /// One more operator in a chain (`a OR b OR c`): every one makes the tree a level taller.
+    fn chain(&mut self) -> EsResult<()> {
+        self.chained += 1;
+        if self.chained > MAX_CHAINED {
+            return Err(too_large(MAX_CHAINED));
+        }
+        Ok(())
+    }
+
     fn expr(&mut self) -> EsResult<Expr> {
+        if self.depth == 0 {
+            self.chained = 0;
+        }
         let mut l = self.and()?;
         while self.eat_kw("OR") {
+            self.chain()?;
             let r = self.and()?;
             l = Expr::Or(Box::new(l), Box::new(r));
         }
@@ -465,6 +489,7 @@ impl Parser<'_> {
     fn and(&mut self) -> EsResult<Expr> {
         let mut l = self.not()?;
         while self.eat_kw("AND") {
+            self.chain()?;
             let r = self.not()?;
             l = Expr::And(Box::new(l), Box::new(r));
         }
@@ -475,9 +500,7 @@ impl Parser<'_> {
         self.depth += 1;
         if self.depth > MAX_EXPRESSION_DEPTH {
             self.depth -= 1;
-            return Err(EsError::parsing(format!(
-                "SQL statement is too large, causing stack overflow when generating the parsing tree: [{MAX_EXPRESSION_DEPTH}]"
-            )));
+            return Err(too_large(MAX_EXPRESSION_DEPTH));
         }
         let r = f(self);
         self.depth -= 1;
@@ -496,6 +519,7 @@ impl Parser<'_> {
         let mut l = self.multiplicative()?;
         while let Tok::Sym(op @ ("+" | "-")) = self.peek().tok {
             self.next();
+            self.chain()?;
             let r = self.multiplicative()?;
             l = Expr::Arith(op.chars().next().unwrap_or('+'), Box::new(l), Box::new(r));
         }
@@ -505,6 +529,7 @@ impl Parser<'_> {
         let mut l = self.unary()?;
         while let Tok::Sym(op @ ("*" | "/" | "%")) = self.peek().tok {
             self.next();
+            self.chain()?;
             let r = self.unary()?;
             l = Expr::Arith(op.chars().next().unwrap_or('*'), Box::new(l), Box::new(r));
         }
@@ -528,6 +553,7 @@ impl Parser<'_> {
         let mut e = self.primary()?;
         while self.peek().tok == Tok::Sym("::") {
             self.next();
+            self.chain()?;
             let (t, _) = self.ident()?;
             e = Expr::Cast(Box::new(e), t.to_ascii_uppercase(), true);
         }
@@ -1160,6 +1186,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             "Validation Failed: 1: one of [query] or [cursor] is required;",
         )
     })?;
+    if text.len() > MAX_QUERY_BYTES {
+        return Err(EsError::parsing(format!(
+            "SQL statement is too large: [{}] bytes, the limit is [{MAX_QUERY_BYTES}]",
+            text.len()
+        )));
+    }
     let fetch = match obj.get("fetch_size").filter(|f| !f.is_null()) {
         None => 1000,
         // (`declareInt`: a string of digits is a number too)
@@ -1174,6 +1206,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         pos: 0,
         text,
         depth: 0,
+        chained: 0,
     };
     let mut sel = p.select()?;
     let named = crate::scope::narrow(srv, "POST", "_sql", Some(&sel.from)).map_err(|e| match e.status {
@@ -2644,6 +2677,7 @@ mod tests {
             pos: 0,
             text: &q,
             depth: 0,
+            chained: 0,
         };
         assert!(p.select().is_err());
         let q = format!("SELECT {}1 FROM t", "NOT ".repeat(100_000));
@@ -2652,6 +2686,7 @@ mod tests {
             pos: 0,
             text: &q,
             depth: 0,
+            chained: 0,
         };
         assert!(p.select().is_err());
         assert!(repeat_count(8, 1e11).is_err());

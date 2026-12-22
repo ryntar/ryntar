@@ -131,10 +131,58 @@ macro_rules! spec {
 }
 
 /// The largest reply of a command that repeats what it reads as often as it is asked to.
-pub(crate) const MAX_REPLY: usize = 512 << 20;
+static MAX_REPLY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(512 << 20);
+
+pub(crate) fn max_reply() -> usize {
+    MAX_REPLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// For a server with `memory` bytes in all: a quarter of them, at most 512 MB.
+pub fn limit_replies(memory: usize) {
+    MAX_REPLY.store(
+        (memory / 4).clamp(16 << 20, 512 << 20),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
 
 pub(crate) fn too_large() -> Reply {
-    Reply::err("ERR the reply would be larger than 512MB")
+    Reply::err(format!("ERR the reply would be larger than {}MB", max_reply() >> 20))
+}
+
+/// What the reply being made, or the copies a write makes of its values, may still take.
+pub(crate) struct Room(usize);
+
+impl Room {
+    pub(crate) fn new() -> Room {
+        Room(max_reply())
+    }
+
+    /// For a write: the journal is read back whatever the limit is by then.
+    pub(crate) fn of_write(c: &Ctx) -> Room {
+        Room(if c.loading { usize::MAX } else { max_reply() })
+    }
+
+    pub(crate) fn take(&mut self, bytes: usize) -> Result<(), Reply> {
+        self.0 = self.0.checked_sub(bytes).ok_or_else(too_large)?;
+        Ok(())
+    }
+
+    /// A copy of `b`, if it fits.
+    pub(crate) fn bulk(&mut self, b: Option<&Bytes>) -> Result<Reply, Reply> {
+        self.take(std::mem::size_of::<Reply>() + 16 + b.map_or(0, |b| b.len()))?;
+        Ok(b.map_or(Reply::Nil, |b| Reply::Bulk(b.clone())))
+    }
+
+    /// `r`, if it fits.
+    pub(crate) fn fit(&mut self, r: Reply) -> Result<Reply, Reply> {
+        self.take(r.mem())?;
+        Ok(r)
+    }
+}
+
+/// The items as an array, or the error of the first that did not fit.
+pub(crate) fn array(items: impl Iterator<Item = Result<Reply, Reply>>) -> Reply {
+    items.collect::<Result<Vec<_>, _>>().map_or_else(|e| e, Reply::Array)
 }
 
 /// `n` picks of `f`, each with its size.
@@ -143,7 +191,7 @@ pub(crate) fn picks<T>(n: u64, mut f: impl FnMut() -> Option<(T, usize)>) -> Res
     for _ in 0..n {
         let Some((x, len)) = f() else { break };
         size += len + 32;
-        if size > MAX_REPLY {
+        if size > max_reply() {
             return Err(too_large());
         }
         v.push(x);
@@ -387,7 +435,7 @@ fn table() -> Vec<Spec> {
         spec!("ft.alter", -5, W | ALL, 0, 0, 1, ft::alter),
         spec!("ft.tagvals", 3, R | ALL, 0, 0, 1, ft::tagvals),
         // records only the journal and snapshots write
-        spec!("ryntar.xpel", 7, W | INTERNAL, 1, 1, 1, x::xpel),
+        spec!("ryntar.xpel", -7, W | INTERNAL, 1, 1, 1, x::xpel),
         spec!("ryntar.xnew", 2, W | INTERNAL, 1, 1, 1, x::xnew),
     ]
 }

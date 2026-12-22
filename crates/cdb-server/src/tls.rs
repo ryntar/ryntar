@@ -286,6 +286,11 @@ fn peers() -> Option<Arc<Tls>> {
     PEERS.read().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+/// Whether nodes speak TLS to each other.
+pub fn on() -> bool {
+    peers().is_some()
+}
+
 /// The URL of `path` on the node `addr`.
 pub fn peer_url(addr: &str, path: &str) -> String {
     let scheme = if peers().is_some() { "https" } else { "http" };

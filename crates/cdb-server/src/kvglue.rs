@@ -108,29 +108,74 @@ impl Running {
     }
 
     pub fn stop(mut self) {
+        // (clients first: the threads that would take the writes from this node end)
+        if let Some(s) = self.server.take() {
+            s.stop();
+        }
         self.stop.store(true, Ordering::Relaxed);
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
-        if let Some(s) = self.server.take() {
-            s.stop();
-        }
     }
 }
 
-/// The user nodes of a cluster replicate with; its password is the cluster secret.
+/// Before this node leaves the cluster: it takes no more writes, and waits until a replica has the last of them. The
+/// state then says that its shard may go to another node at once. A node that just left could still take writes for
+/// the rest of its lease, while the next primary took others.
+pub(crate) fn leave(kv: &cdb_kv::Kv, node: &crate::cluster::Node) {
+    kv.give_up_lease();
+    if kv.repl.replica.load(Ordering::Relaxed) {
+        return;
+    }
+    // (writes that had passed the check)
+    std::thread::sleep(Duration::from_millis(100));
+    if kv.repl.wait(kv.repl.end(), 1, Some(Duration::from_secs(5))) == 0 && !kv.repl.replicas().is_empty() {
+        cdb_common::log!(
+            Module::Core,
+            Level::Warn,
+            "kv: this node leaves before a replica has its last records"
+        );
+    }
+    let s = node.sm.get();
+    let (count, members) = layout(&s);
+    let shard = members.get(&node.conf.id).copied().unwrap_or(0);
+    let key = primary_key(count, shard);
+    let entry = s.meta.get("kv").and_then(|m| m.get(&key)).cloned();
+    if let Some(mut e) = entry.filter(|e| e["node"] == json!(node.conf.id)) {
+        e["left"] = json!(true);
+        let _ = node.server.meta_put("kv", &key, e);
+    }
+}
+
+/// The user nodes of a cluster replicate with.
 const CLUSTER_USER: &str = "_ryntar_cluster";
+
+/// Its password: made from the cluster secret, which does not go over the kv port. That port has no TLS, and whoever
+/// saw the secret there could act as a node on the port that has it.
+fn kv_password(secret: &str) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"ryntar kv replication\0");
+    h.update(secret.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What this node logs in with at the kv ports of the others. Without TLS the secret is in clear on every port, and
+/// nodes of a version before 1.3.1 know nothing else.
+fn cluster_login(secret: String, tls: bool) -> (String, String) {
+    let pass = if tls { kv_password(&secret) } else { secret };
+    (CLUSTER_USER.to_string(), pass)
+}
 
 fn auth_fn(secret: Option<String>) -> Option<Arc<cdb_kv::AuthFn>> {
     if !auth::clients_enabled() {
         return None;
     }
+    let known: Vec<String> = secret.into_iter().flat_map(|s| [kv_password(&s), s]).collect();
     Some(Arc::new(move |user: &str, pass: &str| {
         if user == CLUSTER_USER {
-            return match &secret {
-                Some(s) if crate::auth::ct_eq(s.as_bytes(), pass.as_bytes()) => Some(true),
-                _ => None,
-            };
+            let hit = |s: &String| crate::auth::ct_eq(s.as_bytes(), pass.as_bytes());
+            return known.iter().any(hit).then_some(true);
         }
         // (a user with rights on some indices only has none on the keys, over HTTP too)
         auth::verify(user, pass)
@@ -225,10 +270,16 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-/// The bulk lines of hash changes: each key as it is now, whatever the change was.
-fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> Vec<u8> {
+/// About the bytes one `_bulk` request of this module may have.
+const BATCH: usize = 8 << 20;
+
+/// The bulk lines of the first hash changes, and how many those are: each key as it is now, whatever the change was.
+fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> (Vec<u8>, usize) {
     let mut out = Vec::new();
-    for c in changes {
+    for (i, c) in changes.iter().enumerate() {
+        if out.len() >= BATCH {
+            return (out, i);
+        }
         let now = kv.hash_doc(&c.key);
         let meta = json!({"_index": c.index, "_id": text(&c.key)});
         let action = if now.is_some() { "index" } else { "delete" };
@@ -240,7 +291,7 @@ fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> Vec<u8> {
             out.push(b'\n');
         }
     }
-    out
+    (out, changes.len())
 }
 
 /// Held from reading hashes until they are indexed: `_bulk` knows no order of its own, and one that read a hash
@@ -270,7 +321,12 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
         if part.is_empty() {
             continue;
         }
-        let r = match bulk(core, hash_lines(kv, &part)) {
+        let (lines, n) = hash_lines(kv, &part);
+        // (large hashes go in more than one request)
+        if n < part.len() {
+            parts.push(part.split_off(n));
+        }
+        let r = match bulk(core, lines) {
             Ok(r) => r,
             // (one bad action, or too many bytes, and the whole request is refused: the others go without it)
             Err((400..=428 | 430..=499, e)) => {
@@ -493,7 +549,7 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
         b(&g),
         b("sink"),
         b("COUNT"),
-        b("500"),
+        b(&SINK_COUNT.get().to_string()),
         b("STREAMS"),
         b(&s.stream),
         b(id),
@@ -526,11 +582,42 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
     if entries.is_empty() {
         return Ok(0);
     }
+    // (of large entries fewer are read at once)
+    let size: usize = entries.iter().map(Reply::mem).sum();
+    SINK_COUNT.set(match size {
+        0..=0x40_0000 => (SINK_COUNT.get() * 2).min(500),
+        s if s > 4 * BATCH => (entries.len() / (s / (4 * BATCH) + 1)).max(1),
+        _ => SINK_COUNT.get(),
+    });
+    let mut done = 0;
+    let mut part = Vec::new();
+    let mut held = 0;
+    for e in entries {
+        held += e.mem();
+        part.push(e);
+        if held >= BATCH {
+            done += sink_part(kv, core, s, &g, &std::mem::take(&mut part))?;
+            held = 0;
+        }
+    }
+    Ok(done + sink_part(kv, core, s, &g, &part)?)
+}
+
+thread_local! {
+    /// How many entries a sink reads at once.
+    static SINK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(500) };
+}
+
+/// Indexes entries of a stream and acknowledges them.
+fn sink_part(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Reply]) -> Result<usize, String> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
     let mut body = Vec::new();
     let mut ids = Vec::new();
     // (the entries of `body`, in its order)
     let mut sent = Vec::new();
-    for e in &entries {
+    for e in entries {
         let Reply::Array(p) = e else { continue };
         let (Some(Reply::Bulk(id)), Some(f)) = (p.first(), p.get(1)) else {
             continue;
@@ -548,7 +635,18 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
         }
     }
     if !body.is_empty() {
-        let r = bulk(core, body).map_err(|(_, e)| e)?;
+        let r = match bulk(core, body) {
+            Ok(r) => r,
+            // (too many bytes, or one bad line, and the whole request is refused: the others go without it)
+            Err((400..=428 | 430..=499, _)) if entries.len() > 1 => {
+                let (a, b) = entries.split_at(entries.len() / 2);
+                return Ok(sink_part(kv, core, s, g, a)? + sink_part(kv, core, s, g, b)?);
+            }
+            Err((400..=428 | 430..=499, e)) => {
+                json!({"errors": true, "items": [{"index": {"status": 400, "error": e}}]})
+            }
+            Err((_, e)) => return Err(e),
+        };
         if r["errors"].as_bool() == Some(true) {
             let mut later = None;
             for ((id, fields), item) in sent.iter().zip(r["items"].as_array().into_iter().flatten()) {
@@ -588,7 +686,7 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
             }
             if let Some(e) = later {
                 if !ids.is_empty() {
-                    let mut ack = vec![b("XACK"), b(&s.stream), b(&g)];
+                    let mut ack = vec![b("XACK"), b(&s.stream), b(g)];
                     ack.append(&mut ids);
                     kv.call_here(ack);
                 }
@@ -596,7 +694,7 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
             }
         }
     }
-    let mut ack = vec![b("XACK"), b(&s.stream), b(&g)];
+    let mut ack = vec![b("XACK"), b(&s.stream), b(g)];
     ack.extend(ids.iter().cloned());
     match kv.call_here(ack) {
         Reply::Err(e) => Err(e),
@@ -1358,7 +1456,7 @@ fn slots_of(i: usize, count: usize) -> (u16, u16) {
 /// acknowledged the most writes). Runs on every cluster node; only the leader acts.
 pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
     let auth = auth::clients_enabled()
-        .then(|| auth::cluster_secret().map(|s| (CLUSTER_USER.to_string(), s)))
+        .then(|| auth::cluster_secret().map(|s| cluster_login(s, crate::tls::on())))
         .flatten();
     // (a choice waits for every live kv node of the shard to say its offset, at most this long)
     let mut unsure_since: std::collections::HashMap<usize, std::time::Instant> = Default::default();
@@ -1491,11 +1589,11 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
             }
             // (a primary that cannot be reached takes writes until its lease is over: `TAKE_OVER`. One
             // whose port refuses connections is gone)
-            let cut_off = primary
-                .as_ref()
-                .and_then(|p| s.nodes.get(p))
-                .filter(|n| !n.alive && !n.kv.is_empty())
-                .is_some_and(|n| !refuses(&n.kv));
+            let cut_off = primary.as_ref().is_some_and(|p| match s.nodes.get(p) {
+                Some(n) => !n.alive && !n.kv.is_empty() && !refuses(&n.kv),
+                // (it went from the cluster: with a word that it takes no more writes, see `leave`, or without)
+                None => stored.is_some_and(|v| v["left"] != json!(true)),
+            });
             if cut_off && !lost {
                 let t = *gone_since.entry(shard).or_insert_with(std::time::Instant::now);
                 if t.elapsed() < TAKE_OVER {
@@ -1681,13 +1779,17 @@ fn cluster(
             .map_or(node.conf.addr.as_str(), |(h, _)| h);
         let _ = node.kv_addr.set(format!("{host}:{port}"));
         let me = node.conf.id.clone();
+        // (a node that has not heard of the cluster yet knows nothing of its shards)
+        if node.sm.version() == 0 {
+            continue;
+        }
         let s = node.sm.get();
         let (count, members) = layout(&s);
         if want_shards > 1 && s.meta.get("kv").and_then(|m| m.get("shards")).is_none() {
-            // (the first kv node with shards in its settings writes their number)
-            let _ = node
-                .server
-                .meta_put("kv", "shards", json!({"count": want_shards, "members": {}}));
+            // (the first kv node with shards in its settings writes their number; never over what is there: the
+            // state of this node may be an old one)
+            let new = json!({"count": want_shards, "members": {}});
+            let _ = node.server.meta_replace("kv", "shards", None, Some(new));
             continue;
         }
         if count != want_shards && !warned {
@@ -1798,6 +1900,11 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         min_replicas: usize::from(cfg.cluster.is_some() && fsync == cdb_kv::aof::Fsync::Always),
         ..Default::default()
     };
+    // (the memory of the process, as `carve_memory` divided it)
+    cdb_kv::cmd::limit_replies(match SHARED.load(Ordering::Relaxed) {
+        0 => Memory::of(cfg)?.limit + k.maxmemory.unwrap_or(0),
+        full => full,
+    });
     let kv = cdb_kv::Kv::open(kcfg).map_err(|e| Error::Start(format!("kv: {e}")))?;
     if cfg.cluster.is_some() {
         // (a node takes writes only once the cluster made it the primary)
@@ -1827,7 +1934,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         let (k2, w, st, port) = (kv.clone(), Arc::downgrade(core), stop.clone(), server.addr.port());
         let (shards, sname) = (k.shards, k.sentinel_name.clone());
         let auth = auth::clients_enabled()
-            .then(|| cfg.cluster_secret.clone().map(|s| (CLUSTER_USER.to_string(), s)))
+            .then(|| cfg.cluster_secret.clone().map(|s| cluster_login(s, cfg.tls.is_some())))
             .flatten();
         let (k3, w3, st3) = (kv.clone(), w.clone(), stop.clone());
         threads.push(

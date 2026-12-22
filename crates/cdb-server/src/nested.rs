@@ -45,6 +45,15 @@ pub fn objects_limit(settings: &std::sync::RwLock<Settings>) -> u64 {
 
 /// `index.mapping.nested_fields.limit`: distinct nested paths of a mapping.
 pub fn check_fields_limit(mapping: &Mapping, settings: &Settings) -> EsResult<()> {
+    let levels = depth_limit(settings);
+    for path in mapping.fields.keys() {
+        crate::mapping::check_levels(path, levels)?;
+    }
+    for path in &mapping.objects {
+        if path.bytes().filter(|&b| b == b'.').count() + 2 > levels {
+            crate::mapping::check_levels(&format!("{path}."), levels)?;
+        }
+    }
     if mapping.nested.is_empty() {
         return Ok(());
     }
@@ -55,6 +64,11 @@ pub fn check_fields_limit(mapping: &Mapping, settings: &Settings) -> EsResult<()
         )));
     }
     Ok(())
+}
+
+/// `index.mapping.depth.limit`
+pub fn depth_limit(settings: &Settings) -> usize {
+    limit_of(settings, "index.mapping.depth.limit", 20) as usize
 }
 
 /// Memory estimate of the nested objects of a buffered document.

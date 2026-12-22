@@ -224,15 +224,12 @@ pub fn getex(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn mget(c: &mut Ctx, a: &[Bytes]) -> Reply {
-    Reply::Array(
-        a[1..]
-            .iter()
-            .map(|k| match c.get(k) {
-                Some(Value::Str(s)) => Reply::Bulk(s.clone()),
-                _ => Reply::Nil,
-            })
-            .collect(),
-    )
+    // (one key may be named many times)
+    let mut room = super::Room::new();
+    super::array(a[1..].iter().map(|k| match c.get(k) {
+        Some(Value::Str(s)) => room.bulk(Some(s)),
+        _ => Ok(Reply::Nil),
+    }))
 }
 
 pub fn mset(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -265,6 +262,9 @@ pub fn append(c: &mut Ctx, a: &[Bytes]) -> Reply {
         if s.len() + a[2].len() > MAX_BULK {
             return Reply::err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
         }
+    }
+    if let Err(e) = c.grow(a[2].len()) {
+        return e;
     }
     match c.str_mut(&a[1], true) {
         Ok(Some(s)) => {
@@ -392,6 +392,10 @@ pub fn setrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     if off + a[3].len() > MAX_BULK {
         return Reply::err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
+    }
+    let more = (off + a[3].len()).saturating_sub(c.str_of(&a[1]).ok().flatten().map_or(0, |s| s.len()));
+    if let Err(e) = c.grow(more) {
+        return e;
     }
     let Ok(Some(s)) = c.str_mut(&a[1], true) else {
         return syntax();

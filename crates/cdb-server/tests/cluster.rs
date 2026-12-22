@@ -1456,3 +1456,84 @@ fn first_writes_to_a_stream_at_once_all_arrive() {
     c.call(0, "POST", "/once-a/_refresh", "");
     assert_eq!(c.call(1, "POST", "/once-a/_count", "")["count"], json!(9));
 }
+
+/// Fields that came with an update, and the dimensions of a vector field, were known to one node only: the next change
+/// of the cluster state took them away, and their columns went to other fields.
+#[test]
+fn what_updates_add_to_the_mapping_every_node_keeps() {
+    let c = Cluster::start("learned");
+    c.call(
+        0,
+        "PUT",
+        "/u",
+        r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"mappings":{"properties":{"v":{"type":"dense_vector"}}}}"#,
+    );
+    for i in 0..12 {
+        let (n, doc) = (i % 3, format!("/u/_doc/{i}"));
+        c.call(n, "PUT", &doc, &format!(r#"{{"base":{i}}}"#));
+        let up = format!("/u/_update/{i}");
+        c.call(n, "POST", &up, &format!(r#"{{"doc":{{"by_doc":"d{i}"}}}}"#));
+        let script = format!(r#"{{"script":"ctx._source.by_script = 's{i}'"}}"#);
+        c.call((n + 1) % 3, "POST", &up, &script);
+        let upsert = format!(r#"{{"doc":{{"x":1}},"upsert":{{"by_upsert":"u{i}"}}}}"#);
+        c.call(n, "POST", &format!("/u/_update/new{i}"), &upsert);
+        c.call(
+            n,
+            "PUT",
+            &doc.replace("_doc/", "_doc/v"),
+            &format!(r#"{{"v":[{i},1,2]}}"#),
+        );
+    }
+    // (any change of the state)
+    c.call(1, "PUT", "/other", "");
+    for i in 0..12 {
+        let later = format!(r#"{{"later":"l{i}","more":"m{i}"}}"#);
+        c.call(i % 3, "PUT", &format!("/u/_doc/later{i}"), &later);
+    }
+    let (status, r) = c.try_call(0, "PUT", "/u/_doc/wide", r#"{"v":[1,2,3,4]}"#).unwrap();
+    assert_eq!(status, 400, "a vector of another width was taken: {r}");
+    c.call(0, "POST", "/u/_refresh", "");
+    for n in 0..3 {
+        let m = c.call(n, "GET", "/u/_mapping", "");
+        let props = &m["u"]["mappings"]["properties"];
+        assert_eq!(props["v"]["dims"], json!(3), "node {n}: {props}");
+        for f in ["by_doc", "by_script", "by_upsert", "later", "more"] {
+            assert!(props[f].is_object(), "node {n} does not know [{f}]: {props}");
+            for i in 0..12 {
+                let v = match f {
+                    "later" => format!("l{i}"),
+                    _ => format!("{}{i}", f.trim_start_matches("by_").chars().next().unwrap()),
+                };
+                let q = format!("/u/_count?q={f}:{v}");
+                assert_eq!(c.call(n, "GET", &q, "")["count"], json!(1), "node {n}: {q}");
+            }
+        }
+        let knn = r#"{"knn":{"field":"v","query_vector":[1,1,2],"k":12,"num_candidates":100},"size":20}"#;
+        let r = c.call(n, "POST", "/u/_search", knn);
+        assert_eq!(hits(&r).count(), 12, "node {n}: {r}");
+    }
+}
+
+/// A primary that is stopped in order hands its shard over: it took writes for the rest of its lease after another
+/// node had become the primary.
+#[cfg(unix)]
+#[test]
+fn a_kv_primary_that_leaves_loses_no_writes() {
+    let mut c = Cluster::start_with("kvleave", true);
+    let p = wait_primary(&c, &[0, 1, 2], "at the start");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w = writers(c.kv.clone(), stop.clone());
+    std::thread::sleep(Duration::from_secs(1));
+    let ok = Command::new("sh")
+        .args(["-c", &format!("kill -TERM {}", c.nodes[p].id())])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "kill -TERM");
+    let _ = c.nodes[p].wait();
+    let rest: Vec<usize> = (0..3).filter(|&i| i != p).collect();
+    let q = wait_primary(&c, &rest, "after it left");
+    std::thread::sleep(Duration::from_secs(1));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let results: Vec<(u64, Vec<String>)> = w.into_iter().map(|h| h.join().unwrap()).collect();
+    check_writes("after it left", c.kv[q], &results);
+}

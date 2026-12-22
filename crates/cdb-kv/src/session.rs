@@ -104,6 +104,8 @@ struct Session {
     read_only: bool,
     multi: Option<Vec<Vec<Bytes>>>,
     multi_err: bool,
+    /// The bytes of the commands queued.
+    multi_bytes: usize,
     watch: Vec<(Bytes, u64)>,
     subs: BTreeSet<Bytes>,
     psubs: BTreeSet<Bytes>,
@@ -157,6 +159,7 @@ impl Session {
             read_only: false,
             multi: None,
             multi_err: false,
+            multi_bytes: 0,
             watch: Vec::new(),
             subs: BTreeSet::new(),
             psubs: BTreeSet::new(),
@@ -1230,19 +1233,41 @@ impl Session {
         let err = match known {
             _ if self.read_only && self.refused(&argv).is_some() => self.refused(&argv),
             Some(spec) if !arity_ok(spec, argv.len()) => Some(cmd::wrong_args(spec.name)),
-            Some(spec) if spec.write() && self.kv.repl.replica.load(Ordering::Relaxed) => {
+            // (a proxy holds no keys itself: the shard runs the transaction)
+            Some(spec)
+                if spec.write()
+                    && self.kv.repl.replica.load(Ordering::Relaxed)
+                    && !self.kv.proxy.load(Ordering::Relaxed) =>
+            {
                 Some(Reply::err("READONLY You can't write against a read only replica."))
             }
             Some(_) => None,
             None if is_other_command(&argv[0]) => None,
             None => Some(unknown_command(&argv)),
         };
+        // (as much as one client may have the server hold)
+        let size = 64 + argv.iter().map(|x| 32 + x.len()).sum::<usize>();
+        let queued = self
+            .multi
+            .as_ref()
+            .filter(|q| !q.is_empty())
+            .map_or(0, |_| self.multi_bytes)
+            + size;
+        let err = err.or_else(|| {
+            (queued > cmd::max_reply().saturating_mul(2)).then(|| {
+                if let Some(q) = self.multi.as_mut() {
+                    *q = Vec::new();
+                }
+                Reply::err("ERR the commands of the transaction take too much memory")
+            })
+        });
         match err {
             Some(e) => {
                 self.multi_err = true;
                 self.reply(out, &e);
             }
             None => {
+                self.multi_bytes = queued;
                 if let Some(q) = self.multi.as_mut() {
                     q.push(argv);
                 }

@@ -156,7 +156,7 @@ impl Raft {
         // Only "no file yet" means a fresh node. Any other read error must stop the node: starting from an
         // empty state would forget the vote and the log, which breaks Raft safety.
         let p: Persist = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| fail(e.to_string()))?,
+            Ok(b) => crate::util::read_deep(&b).map_err(|e| fail(e.to_string()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Persist::default(),
             Err(e) => return Err(fail(e.to_string())),
         };

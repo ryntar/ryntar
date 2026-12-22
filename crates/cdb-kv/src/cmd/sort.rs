@@ -97,12 +97,21 @@ fn run(c: &mut Ctx, a: &[Bytes], read_only: bool) -> Reply {
         }
         Some(_) => return wrongtype(),
     };
+    // (what BY and GET copy: one large value may stand for every element)
+    let mut room = super::Room::of_write(c);
+    let mut copied = |v: Option<Bytes>| -> Result<Option<Bytes>, Reply> {
+        room.take(48 + v.as_ref().map_or(0, |v| v.len()))?;
+        Ok(v)
+    };
     if !dont_sort {
         if alpha {
-            let mut keyed: Vec<(Option<Bytes>, Bytes)> = elems
-                .into_iter()
-                .map(|e| (by.map_or_else(|| Some(e.clone()), |p| lookup(c, p, &e)), e))
-                .collect();
+            let mut keyed: Vec<(Option<Bytes>, Bytes)> = Vec::with_capacity(elems.len());
+            for e in elems {
+                match copied(by.map_or_else(|| Some(e.clone()), |p| lookup(c, p, &e))) {
+                    Ok(v) => keyed.push((v, e)),
+                    Err(x) => return x,
+                }
+            }
             keyed.sort_by(|x, y| {
                 let o = x.0.cmp(&y.0);
                 if desc {
@@ -155,10 +164,13 @@ fn run(c: &mut Ctx, a: &[Bytes], read_only: bool) -> Reply {
     let out: Vec<Option<Bytes>> = if gets.is_empty() {
         elems.into_iter().map(Some).collect()
     } else {
-        let mut out = Vec::with_capacity(elems.len() * gets.len());
+        let mut out = Vec::new();
         for e in &elems {
             for g in &gets {
-                out.push(lookup(c, g, e));
+                match copied(lookup(c, g, e)) {
+                    Ok(v) => out.push(v),
+                    Err(x) => return x,
+                }
             }
         }
         out

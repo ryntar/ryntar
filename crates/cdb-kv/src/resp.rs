@@ -27,6 +27,18 @@ pub enum Reply {
 }
 
 impl Reply {
+    /// About the bytes it takes in memory.
+    pub fn mem(&self) -> usize {
+        std::mem::size_of::<Reply>()
+            + match self {
+                Reply::Simple(s) | Reply::Err(s) | Reply::DoubleText(s) | Reply::Verbatim(s) => 16 + s.len(),
+                Reply::Bulk(b) => 16 + b.len(),
+                Reply::Array(v) | Reply::Set(v) | Reply::Push(v) => v.iter().map(Reply::mem).sum(),
+                Reply::Map(m) => m.iter().map(|(k, v)| k.mem() + v.mem()).sum(),
+                _ => 0,
+            }
+    }
+
     pub fn is_wrongtype(&self) -> bool {
         matches!(self, Reply::Err(e) if e.starts_with("WRONGTYPE"))
     }
@@ -264,15 +276,18 @@ impl Reader {
 
 /// Reads one command from the start of `b`, which holds it whole.
 pub fn parse(b: &[u8]) -> Parsed {
-    parse_up_to(b, MAX_ARGS as i64)
+    parse_up_to(b, MAX_ARGS as i64, MAX_BULK as i64)
 }
+
+/// The largest argument of a record: many commands may have made the JSON document in it.
+const MAX_RECORD_BULK: i64 = 64 << 30;
 
 /// [`parse`] for what this server wrote itself (journals, replication): `SPOP` of many members is one record.
 pub fn parse_record(b: &[u8]) -> Parsed {
-    parse_up_to(b, i32::MAX as i64)
+    parse_up_to(b, i32::MAX as i64, MAX_RECORD_BULK)
 }
 
-fn parse_up_to(b: &[u8], max: i64) -> Parsed {
+fn parse_up_to(b: &[u8], max: i64, bulk: i64) -> Parsed {
     if b.is_empty() {
         return Parsed::Incomplete;
     }
@@ -308,7 +323,7 @@ fn parse_up_to(b: &[u8], max: i64) -> Parsed {
                 Parsed::Incomplete
             };
         };
-        let Some(len) = num(&b[at + 1..e]).filter(|&l| (0..=MAX_BULK as i64).contains(&l)) else {
+        let Some(len) = num(&b[at + 1..e]).filter(|l| (0..=bulk).contains(l)) else {
             return Parsed::Error("ERR Protocol error: invalid bulk length".into());
         };
         let start = e + 2;

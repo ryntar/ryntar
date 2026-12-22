@@ -16,6 +16,7 @@
 //! keeps only the best `n` rows. Spatial values follow ES|QL: distances are Lucene's `haversinMeters` over
 //! the coordinates as doc values hold them (quantized to 32 bits), as are centroids and grid cells.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value as J};
@@ -315,9 +316,16 @@ struct Parser<'a> {
     i: usize,
     /// expression nesting depth, bounded like ES's MAX_EXPRESSION_DEPTH
     depth: usize,
+    /// operators of chains in the expression so far
+    chained: usize,
 }
 
 const MAX_EXPRESSION_DEPTH: usize = 400;
+const MAX_CHAINED: usize = 1_000;
+/// The most columns the `EVAL` commands of a query may make: each is looked up among all others.
+const MAX_EVALS: usize = 5_000;
+/// The longest query, in characters (as in Elasticsearch).
+const MAX_QUERY_LENGTH: usize = 1_000_000;
 
 fn tok_text(src: &str, l: &Lx) -> String {
     match l.t {
@@ -628,9 +636,30 @@ impl<'a> Parser<'a> {
         Node { ast, at, end }
     }
 
+    /// One more operator in a chain (`a + b + c`): every one makes the tree a level taller, and chains in
+    /// parentheses one in another add up. Counted for the whole of an expression.
+    fn chain(&mut self) -> EsResult<()> {
+        self.chained += 1;
+        if self.chained > MAX_CHAINED {
+            return Err(self.too_deep(MAX_CHAINED));
+        }
+        Ok(())
+    }
+    fn too_deep(&self, limit: usize) -> EsError {
+        parsing(
+            self.src,
+            self.peek().at,
+            format!("ESQL statement exceeded the maximum expression depth allowed ({limit})"),
+        )
+    }
+
     fn expr(&mut self) -> EsResult<Node> {
+        if self.depth == 0 {
+            self.chained = 0;
+        }
         let mut l = self.and()?;
         while self.eat_kw("or") {
+            self.chain()?;
             let r = self.and()?;
             let at = l.at;
             l = self.node(Ast::Bin("or", Box::new(l), Box::new(r)), at);
@@ -640,6 +669,7 @@ impl<'a> Parser<'a> {
     fn and(&mut self) -> EsResult<Node> {
         let mut l = self.not()?;
         while self.eat_kw("and") {
+            self.chain()?;
             let r = self.not()?;
             let at = l.at;
             l = self.node(Ast::Bin("and", Box::new(l), Box::new(r)), at);
@@ -649,11 +679,7 @@ impl<'a> Parser<'a> {
     fn enter(&mut self) -> EsResult<()> {
         self.depth += 1;
         if self.depth > MAX_EXPRESSION_DEPTH {
-            return Err(parsing(
-                self.src,
-                self.peek().at,
-                format!("ESQL statement exceeded the maximum expression depth allowed ({MAX_EXPRESSION_DEPTH})"),
-            ));
+            return Err(self.too_deep(MAX_EXPRESSION_DEPTH));
         }
         Ok(())
     }
@@ -712,6 +738,7 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
+            self.chain()?;
             let r = self.mul()?;
             let at = l.at;
             l = self.node(Ast::Bin(op, Box::new(l), Box::new(r)), at);
@@ -730,6 +757,7 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
+            self.chain()?;
             let r = self.unary()?;
             let at = l.at;
             l = self.node(Ast::Bin(op, Box::new(l), Box::new(r)), at);
@@ -756,6 +784,7 @@ impl<'a> Parser<'a> {
     fn cast(&mut self) -> EsResult<Node> {
         let mut e = self.primary()?;
         while self.eat_sym("::") {
+            self.chain()?;
             let l = self.next();
             let Tok::Ident(t) = l.t else {
                 self.i -= 1;
@@ -2173,39 +2202,29 @@ enum Origin {
     Expr(E),
 }
 
-/// Replaces columns defined by `EVAL` with their expressions, so that a condition on them can be pushed.
-fn inline(e: &E, origins: &[Origin]) -> E {
-    match e {
-        E::Col(i) => match &origins[*i] {
-            Origin::Expr(x) => inline(x, origins),
-            Origin::Field(_) => E::Col(*i),
-        },
-        E::Fun(f, a) => E::Fun(*f, a.iter().map(|x| inline(x, origins)).collect()),
-        E::Cmp(op, a, b) => E::Cmp(op, Box::new(inline(a, origins)), Box::new(inline(b, origins))),
-        E::And(a, b) => E::And(Box::new(inline(a, origins)), Box::new(inline(b, origins))),
-        E::Or(a, b) => E::Or(Box::new(inline(a, origins)), Box::new(inline(b, origins))),
-        E::Not(a) => E::Not(Box::new(inline(a, origins))),
-        E::Neg(a) => E::Neg(Box::new(inline(a, origins))),
-        E::Arith(op, a, b, t) => E::Arith(op, Box::new(inline(a, origins)), Box::new(inline(b, origins)), *t),
-        E::IsNull(a, n) => E::IsNull(Box::new(inline(a, origins)), *n),
-        E::Lit(v) => E::Lit(v.clone()),
-    }
+/// The most nodes of an expression whose columns were replaced by what they are made of: columns that use one another
+/// (`EVAL b = a + a, c = b + b, ...`) double it each time.
+const MAX_INLINED: usize = 4_000;
+
+/// Replaces columns defined by `EVAL` with their expressions, so that a condition on them can be pushed. `None`: the
+/// result would be too large.
+fn inline(e: &E, origins: &[Origin]) -> Option<E> {
+    inline_in(e, origins, &|i| Some(E::Col(i)), &Cell::new(MAX_INLINED))
 }
 
-/// [`inline`] for the native executor: also columns that are fields become the field's position among the
-/// source's fields (`src`), so that the expression evaluates on a row as the source produces it. `None` when a
-/// column is a field the source does not read.
-fn inline_src(e: &E, origins: &[Origin], src: &[(String, Ty)]) -> Option<E> {
+/// `field`: what the column of a field becomes.
+fn inline_in(e: &E, origins: &[Origin], field: &dyn Fn(usize) -> Option<E>, left: &Cell<usize>) -> Option<E> {
+    left.set(left.get().checked_sub(1)?);
     let all = |a: &[E]| {
         a.iter()
-            .map(|x| inline_src(x, origins, src))
+            .map(|x| inline_in(x, origins, field, left))
             .collect::<Option<Vec<E>>>()
     };
-    let one = |a: &E| inline_src(a, origins, src).map(Box::new);
+    let one = |a: &E| inline_in(a, origins, field, left).map(Box::new);
     Some(match e {
         E::Col(i) => match &origins[*i] {
-            Origin::Expr(x) => inline_src(x, origins, src)?,
-            Origin::Field(f) => E::Col(src.iter().position(|(n, _)| n == f)?),
+            Origin::Expr(x) => inline_in(x, origins, field, left)?,
+            Origin::Field(_) => field(*i)?,
         },
         E::Fun(f, a) => E::Fun(*f, all(a)?),
         E::Cmp(op, a, b) => E::Cmp(op, one(a)?, one(b)?),
@@ -2217,6 +2236,17 @@ fn inline_src(e: &E, origins: &[Origin], src: &[(String, Ty)]) -> Option<E> {
         E::IsNull(a, n) => E::IsNull(one(a)?, *n),
         E::Lit(v) => E::Lit(v.clone()),
     })
+}
+
+/// [`inline`] for the native executor: also columns that are fields become the field's position among the
+/// source's fields (`src`), so that the expression evaluates on a row as the source produces it. `None` also when a
+/// column is a field the source does not read.
+fn inline_src(e: &E, origins: &[Origin], src: &[(String, Ty)]) -> Option<E> {
+    let field = |i: usize| match &origins[i] {
+        Origin::Field(f) => src.iter().position(|(n, _)| n == f).map(E::Col),
+        Origin::Expr(_) => None,
+    };
+    inline_in(e, origins, &field, &Cell::new(MAX_INLINED))
 }
 
 fn conjuncts(e: E, out: &mut Vec<E>) {
@@ -2647,6 +2677,8 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
     }
     // while the plan reads the index row for row, conditions may still go into the search
     let mut pushable = p.source.is_some();
+    // columns made by EVAL
+    let mut evals = 0;
     for cmd in it {
         match cmd {
             Cmd::Where(n) => {
@@ -2660,7 +2692,10 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                 let e = fold(e);
                 if pushable {
                     let mut cs = Vec::new();
-                    conjuncts(inline(&e, &origins), &mut cs);
+                    // (what cannot be pushed is looked at row by row)
+                    if let Some(x) = inline(&e, &origins) {
+                        conjuncts(x, &mut cs);
+                    }
                     for c in &cs {
                         if let Some(q) = push(&fold(c.clone()), &origins) {
                             p.filter.push(q);
@@ -2682,6 +2717,10 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
             Cmd::Eval(fields) => {
                 let mut exprs = Vec::new();
                 for f in fields {
+                    evals += 1;
+                    if evals > MAX_EVALS {
+                        return Err(unsupported(format!("more than [{MAX_EVALS}] fields in EVAL")));
+                    }
                     let (e, t) = cx.compile(&f.expr, &cols)?;
                     let e = fold(e);
                     let name = f.name.unwrap_or_else(|| cx.text(&f.expr).to_string());
@@ -3387,6 +3426,12 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
             "Validation Failed: 1: [query] is required;",
         )
     })?;
+    if query.len() > MAX_QUERY_LENGTH && query.chars().count() > MAX_QUERY_LENGTH {
+        return Err(EsError::parsing(format!(
+            "ESQL statement is too large [{} characters > {MAX_QUERY_LENGTH}]",
+            query.chars().count()
+        )));
+    }
     let columnar = o.get("columnar").and_then(|c| c.as_bool()).unwrap_or(false);
     let start = now_ms();
     let t0 = std::time::Instant::now();
@@ -3395,6 +3440,7 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
         toks: lex(query)?,
         i: 0,
         depth: 0,
+        chained: 0,
     }
     .query()?;
     crate::obs::stage(&trace, 0, "parse", c, || json!({"part": "esql"}));
@@ -3583,6 +3629,7 @@ mod tests {
             toks: lex(&q).unwrap(),
             i: 0,
             depth: 0,
+            chained: 0,
         }
         .query()
         .unwrap_err();
@@ -3592,7 +3639,8 @@ mod tests {
             src: &q,
             toks: lex(&q).unwrap(),
             i: 0,
-            depth: 0
+            depth: 0,
+            chained: 0,
         }
         .query()
         .is_err());
@@ -3606,6 +3654,7 @@ mod tests {
             toks: lex(q).unwrap(),
             i: 0,
             depth: 0,
+            chained: 0,
         }
         .query()
         .unwrap_err();

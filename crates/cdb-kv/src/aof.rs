@@ -611,15 +611,7 @@ pub fn records_of(e: &Entry) -> Vec<Vec<Bytes>> {
                     ]);
                 }
                 for (id, p) in &grp.pel {
-                    out.push(vec![
-                        b"RYNTAR.XPEL".to_vec(),
-                        k.clone(),
-                        g.clone(),
-                        p.consumer.clone(),
-                        id.fmt(),
-                        n(p.time),
-                        n(p.count),
-                    ]);
+                    crate::stream::pending_record(&mut out, [k, g, &p.consumer], *id, p.time, p.count);
                 }
             }
         }

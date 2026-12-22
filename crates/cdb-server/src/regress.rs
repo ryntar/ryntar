@@ -214,3 +214,125 @@ fn privileges_to_check_are_counted() {
     let r = call(&s, "POST /_security/user/_has_privileges", &body.to_string());
     assert!(r.0 >= 400, "{}", r.0);
 }
+
+/// The files of a server that was killed: what was written, without the last save of the catalog.
+fn restarted(storage: &std::sync::Arc<dyn cdb_format::storage::Storage>) -> Server {
+    let s = crate::oracle::server_on(storage.clone());
+    s.load_catalog().unwrap();
+    s
+}
+
+/// A crash between the first segment with a new field and the next save of the catalog left its column without a
+/// name, and the next new field got the column of the old one.
+#[test]
+fn a_crash_keeps_the_columns_of_new_fields() {
+    let storage: std::sync::Arc<dyn cdb_format::storage::Storage> =
+        std::sync::Arc::new(cdb_format::storage::MemStorage::default());
+    let s = crate::oracle::server_on(storage.clone());
+    good(&s, "PUT /a/_doc/1?refresh=true", r#"{"first":1}"#);
+    good(&s, "PUT /a/_doc/2?refresh=true", r#"{"second":"x","third":[1.5,2.5]}"#);
+    good(&s, "PUT /gone", "");
+    good(&s, "DELETE /gone", "");
+    good(
+        &s,
+        "PUT /made",
+        r#"{"mappings":{"properties":{"k":{"type":"keyword"}}}}"#,
+    );
+    s.close_data();
+    drop(s);
+    let s = restarted(&storage);
+    assert_eq!(call(&s, "GET /gone", "").0, 404);
+    good(&s, "GET /made", "");
+    good(&s, "PUT /a/_doc/3?refresh=true", r#"{"fourth":"y"}"#);
+    let hits = |q: &str| good(&s, &format!("GET /a/_count?q={q}"), "")["count"].clone();
+    for q in ["first:1", "second:x", "third:1.5", "fourth:y", "third:>2"] {
+        assert_eq!(hits(q), json!(1), "{q}");
+    }
+    assert_eq!(hits("fourth:x"), json!(0));
+}
+
+/// What nests deeper than the stack goes is refused where it comes in.
+#[test]
+fn deep_names_scripts_and_bodies_are_refused() {
+    let srv = crate::oracle::server();
+    let call = |m: &str, p: &str, b: &str| call(&srv, &format!("{m} {p}"), b);
+    let dots = vec!["a"; 100_000].join(".");
+    let (status, _) = call("PUT", "/d/_doc/1", &format!(r#"{{"{dots}":1}}"#));
+    assert_eq!(status, 400);
+    let (status, _) = call(
+        "PUT",
+        "/m",
+        &format!(r#"{{"mappings":{{"properties":{{"{dots}":{{"type":"long"}}}}}}}}"#),
+    );
+    assert_eq!(status, 400);
+    // (as Elasticsearch counts them: the root, 19 objects, the field)
+    let name = |n: usize| vec!["b"; n].join(".");
+    let (status, r) = call("PUT", "/d/_doc/2", &format!(r#"{{"{}":1}}"#, name(20)));
+    assert_eq!(status, 201, "{r}");
+    let (status, r) = call("PUT", "/d/_doc/3", &format!(r#"{{"c.{}":1}}"#, name(20)));
+    assert_eq!(status, 400, "{r}");
+    let (status, _) = call("GET", "/d/_mapping", "");
+    assert_eq!(status, 200);
+    let (status, _) = call(
+        "PUT",
+        "/_cluster/settings",
+        &format!(r#"{{"persistent":{{"logger.{dots}":"x"}}}}"#),
+    );
+    assert!(status == 200 || status == 400);
+    assert_eq!(call("GET", "/_cluster/settings", "").0, 200);
+    let sim = format!(
+        r#"{{"pipeline":{{"processors":[{{"set":{{"field":"{dots}","value":1}}}}]}},"docs":[{{"_source":{{}}}}]}}"#
+    );
+    let (_, r) = call("POST", "/_ingest/pipeline/_simulate", &sim);
+    assert!(r["docs"][0]["error"].is_object());
+    let meta = format!("{}1{}", r#"{"a":"#.repeat(110), "}".repeat(110));
+    let (status, _) = call(
+        "PUT",
+        "/_component_template/x",
+        &format!(r#"{{"template":{{}},"_meta":{meta}}}"#),
+    );
+    assert_eq!(status, 400);
+    for (path, q) in [
+        ("/_query", format!("ROW x = 1{}", "+1".repeat(100_000))),
+        (
+            "/_query",
+            format!("ROW x = {}1{}", "(".repeat(300), "+1+1+1+1)".repeat(300)),
+        ),
+        (
+            "/_sql",
+            format!("SELECT a FROM d WHERE a = 1{}", " OR a = 1".repeat(100_000)),
+        ),
+        ("/_query", format!("FROM d | EVAL a0 = _x{} | LIMIT 1", "")),
+    ] {
+        let (status, r) = call("POST", path, &json!({ "query": q }).to_string());
+        assert_eq!(status, 400, "{}", &r.to_string()[..r.to_string().len().min(300)]);
+    }
+    // (columns that use one another: not written out one in another)
+    let q = (1..60).fold("FROM d | EVAL x0 = 1".to_string(), |q, i| {
+        format!("{q} | EVAL x{i} = x{0} + x{0}", i - 1)
+    });
+    let (status, r) = call(
+        "POST",
+        "/_query",
+        &json!({"query": format!("{q} | WHERE x59 > 0 | KEEP x59 | LIMIT 1")}).to_string(),
+    );
+    assert_eq!(status, 200, "{r}");
+}
+
+#[test]
+fn scripts_free_what_they_nest() {
+    let run = |s: &str| crate::painless::compile(s).and_then(|p| p.run(vec![]));
+    assert!(run("def l=[]; while(true){l=[[[[l]]]]}").is_err());
+    assert!(run("def l=[]; def t=l; while(true){def n=[]; l.add(n); l=n}").is_err());
+    let e = run("def m=[:]; for(int i=0;i<100000;i++){def n=[:]; n.put('a',m); m=n} return 1").unwrap_err();
+    assert!(e.reason.contains("nested deeper"), "{}", e.reason);
+    let e = run("def l=[]; l.add([l]); return 1").unwrap_err();
+    assert!(e.reason.contains("self-referencing"), "{}", e.reason);
+    assert!(run("def l=[1]; l.addAll(l); return l.size()").is_ok());
+    let chain = format!("def n=null; return {}1", "n?:".repeat(20_000));
+    assert!(crate::painless::compile(&chain).is_err());
+    // (what a list literal takes counts)
+    let zeros = vec!["0"; 30_000].join(",");
+    let e = run(&format!("def l=[]; while(true){{l.add([{zeros}])}}")).unwrap_err();
+    assert!(e.reason.contains("bytes of values"), "{}", e.reason);
+}

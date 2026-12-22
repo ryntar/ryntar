@@ -694,6 +694,13 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     for i in &indices {
         fields.extend(i.mapping().fields.keys().cloned());
     }
+    if text.len() > crate::sql::MAX_QUERY_BYTES {
+        return Err(EsError::parsing(format!(
+            "EQL statement is too large: [{}] bytes, the limit is [{}]",
+            text.len(),
+            crate::sql::MAX_QUERY_BYTES
+        )));
+    }
     let mut p = Parser {
         toks: lex(text)?,
         pos: 0,

@@ -796,6 +796,9 @@ pub fn index_value(index: &Index, f: &FieldDef, spec: &VecSpec, v: &J, out: &mut
             .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
         if let Some(def) = m.fields.get_mut(&f.path) {
             if matches!(&def.ty, FType::DenseVector(s) if s.dims == 0) {
+                if crate::mapping::is_fixed() {
+                    return Err(crate::mapping::not_agreed(&f.path));
+                }
                 set_dims(def, (raw.len() * bits) as u32)?;
             }
             if let FType::DenseVector(s) = &def.ty {
@@ -1725,7 +1728,15 @@ pub fn write_merged(
             let Some(c) = &inputs[si as usize] else { continue };
             let Some(ord) = c.ord(r) else { continue };
             if c.width != width {
-                continue;
+                // (their `_source` has a mark in the place of the vector: to go on would lose it for good)
+                return Err(EsError::new(
+                    500,
+                    "corrupt_index_exception",
+                    format!(
+                        "segments with vectors of [{}] and [{width}] values for [{}]",
+                        c.width, def.path
+                    ),
+                ));
             }
             let at = ord * width..(ord + 1) * width;
             match &c.data {

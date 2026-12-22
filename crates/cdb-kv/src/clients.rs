@@ -3,6 +3,7 @@
 use crate::pubsub::Conn;
 use crate::resp::Reply;
 use crate::types::Bytes;
+use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,7 +28,9 @@ pub struct Track {
 struct Tables {
     clients: HashMap<u64, Track>,
     /// Key (stored name) → clients that read it.
-    keys: HashMap<Bytes, HashSet<u64>>,
+    keys: IndexMap<Bytes, HashSet<u64>, std::hash::RandomState>,
+    /// About the bytes of `keys`.
+    size: usize,
     /// Messages for a client that come after its current reply: client → messages (keys, or null: flush).
     later: HashMap<u64, Vec<Reply>>,
 }
@@ -43,6 +46,14 @@ pub struct Ctl {
     pause_all: AtomicBool,
     /// Clients waiting for the pause to end (`blocked_clients`).
     pub paused: AtomicUsize,
+}
+
+/// The most keys, and bytes of them, that are remembered for clients that track (`tracking-table-max-keys`).
+const MAX_TRACKED: usize = 1_000_000;
+const MAX_TRACKED_BYTES: usize = 128 << 20;
+
+fn tracked(k: &[u8]) -> usize {
+    160 + k.len()
 }
 
 fn key_reply(k: &[u8]) -> Reply {
@@ -123,6 +134,7 @@ impl Ctl {
                 set.remove(&id);
             }
             g.keys.retain(|_, s| !s.is_empty());
+            g.size = g.keys.keys().map(|k| tracked(k)).sum();
         }
         g.clients.insert(id, t);
         self.tracking.store(true, Ordering::Relaxed);
@@ -140,6 +152,7 @@ impl Ctl {
             set.remove(&id);
         }
         g.keys.retain(|_, s| !s.is_empty());
+        g.size = g.keys.keys().map(|k| tracked(k)).sum();
         g.later.remove(&id);
         if g.clients.is_empty() {
             self.tracking.store(false, Ordering::Relaxed);
@@ -178,7 +191,20 @@ impl Ctl {
             return;
         }
         for k in keys {
+            if !g.keys.contains_key(k) {
+                g.size += tracked(k);
+            }
             g.keys.entry(k.clone()).or_default().insert(id);
+        }
+        // (too many: some are forgotten, as if they had changed)
+        while g.keys.len() > 1 && (g.keys.len() > MAX_TRACKED || g.size > MAX_TRACKED_BYTES) {
+            let Some((k, ids)) = g.keys.swap_remove_index(0) else {
+                break;
+            };
+            g.size = g.size.saturating_sub(tracked(&k));
+            for id in ids {
+                self.deliver(&mut g, id, Reply::Array(vec![key_reply(&k)]));
+            }
         }
     }
 
@@ -202,7 +228,8 @@ impl Ctl {
         let mut send: HashMap<u64, Vec<Reply>> = HashMap::new();
         let mut g = self.t.lock().unwrap_or_else(|p| p.into_inner());
         for k in keys {
-            if let Some(ids) = g.keys.remove(k) {
+            if let Some(ids) = g.keys.swap_remove(k) {
+                g.size = g.size.saturating_sub(tracked(k));
                 for id in ids {
                     if id == by && g.clients.get(&id).is_some_and(|t| t.noloop) {
                         continue;
@@ -253,6 +280,7 @@ impl Ctl {
         }
         let mut g = self.t.lock().unwrap_or_else(|p| p.into_inner());
         g.keys.clear();
+        g.size = 0;
         let ids: Vec<u64> = g.clients.keys().copied().collect();
         for id in ids {
             if id == by {

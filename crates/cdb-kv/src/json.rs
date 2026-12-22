@@ -61,6 +61,17 @@ impl J {
         }
     }
 
+    /// The bytes a copy of the value takes (`mem` tells what RedisJSON counts for it).
+    pub fn held(&self) -> usize {
+        std::mem::size_of::<J>()
+            + match self {
+                J::Str(s) => 16 + s.len(),
+                J::Arr(a) => 16 + a.iter().map(J::held).sum::<usize>(),
+                J::Obj(o) => 16 + o.iter().map(|(k, v)| 56 + k.len() + v.held()).sum::<usize>(),
+                _ => 0,
+            }
+    }
+
     /// `mem` from a few elements of each large array and object: what a write recomputes, so a write into
     /// a large document does not walk all of it.
     pub fn mem_estimate(&self) -> usize {
@@ -680,10 +691,35 @@ fn work(n: usize) -> bool {
     l > 0
 }
 
+fn key_len(s: &Step) -> usize {
+    match s {
+        Step::Key(k) => k.len(),
+        Step::Idx(_) => 0,
+    }
+}
+
+/// `a == b`, its work counted; false once there was too much of it.
+fn same(a: &J, b: &J) -> bool {
+    let size = match (a, b) {
+        (J::Str(x), J::Str(y)) if x.len() == y.len() => x.len() / 64,
+        _ => 0,
+    };
+    if !work(1 + size) {
+        return false;
+    }
+    match (a, b) {
+        (J::Arr(x), J::Arr(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
+        (J::Obj(x), J::Obj(y)) => x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| same(p, q))),
+        _ => a == b,
+    }
+}
+
 /// Stops at `max` paths.
 fn walk(root: &J, v: &J, segs: &[Seg], cur: &mut Vec<Step>, out: &mut Vec<Vec<Step>>, max: usize) {
     let Some((seg, rest)) = segs.split_first() else {
-        if work(4 * (cur.len() + 1)) {
+        // (the names in it are copied too)
+        let names: usize = cur.iter().map(key_len).sum();
+        if work(4 * (cur.len() + 1) + names / 4) {
             out.push(cur.clone());
         }
         return;
@@ -713,8 +749,17 @@ fn children(root: &J, v: &J, sel: &Sel, rest: &[Seg], cur: &mut Vec<Step>, out: 
     if !work(1) {
         return;
     }
+    // (what a list of names or places looks up, whether it is there or not)
+    let tried = match sel {
+        Sel::Names(ns) => ns.len(),
+        Sel::Indices(is) => is.len(),
+        _ => 0,
+    };
+    if !work(tried) {
+        return;
+    }
     let sts = select(root, v, sel);
-    if !work(sts.len()) {
+    if !work(sts.len() + sts.iter().map(key_len).sum::<usize>() / 4) {
         return;
     }
     for st in sts {
@@ -778,6 +823,9 @@ fn operand<'a>(root: &'a J, cur: &'a J, o: &'a Operand) -> Option<std::borrow::C
 }
 
 fn eval(root: &J, cur: &J, e: &Expr) -> bool {
+    if !work(1) {
+        return false;
+    }
     match e {
         Expr::Or(a, b) => eval(root, cur, a) || eval(root, cur, b),
         Expr::And(a, b) => eval(root, cur, a) && eval(root, cur, b),
@@ -790,7 +838,7 @@ fn eval(root: &J, cur: &J, e: &Expr) -> bool {
                 (Some(p), Some(q)) => p.partial_cmp(&q),
                 _ => match (&*x, &*y) {
                     (J::Str(p), J::Str(q)) => Some(p.cmp(q)),
-                    (p, q) if p == q => Some(std::cmp::Ordering::Equal),
+                    (p, q) if same(p, q) => Some(std::cmp::Ordering::Equal),
                     _ => None,
                 },
             };

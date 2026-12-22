@@ -32,6 +32,7 @@ fn read<'c>(c: &'c mut Ctx, key: &[u8]) -> Result<Option<&'c Bytes>, Reply> {
 fn write<'c>(c: &'c mut Ctx, key: &[u8], maxbit: u64) -> Result<(&'c mut Bytes, bool), Reply> {
     let need = (maxbit >> 3) as usize + 1;
     let existed = c.str_of(key)?.map(|s| s.len());
+    c.grow(need.saturating_sub(existed.unwrap_or(0)))?;
     let s = match c.str_mut(key, true)? {
         Some(s) => s,
         None => return Err(syntax()),
@@ -525,6 +526,10 @@ fn run_bitfield(c: &mut Ctx, a: &[Bytes], ro: bool) -> Reply {
     }
     // (a missing key is created even when every operation failed, as in Redis; a longer one is grown)
     if changes > 0 || grew || missing {
+        let len = c.str_of(&a[1]).ok().flatten().map_or(0, |s| s.len());
+        if let Err(e) = c.grow(need.saturating_sub(len)) {
+            return e;
+        }
         match c.str_mut(&a[1], true) {
             Ok(Some(d)) => {
                 if d.len() < need {

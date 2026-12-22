@@ -125,12 +125,13 @@ fn read_any(c: &mut Ctx, a: &[Bytes], nil_if_absent: bool, bad: Bad, f: impl Fn(
             }),
         };
     }
-    Reply::Array(
+    // (one value may be selected many times)
+    let mut room = super::Room::new();
+    super::array(
         found
             .iter()
             .filter_map(|q| at(root, q))
-            .map(|v| f(v).unwrap_or(Reply::Nil))
-            .collect(),
+            .map(|v| room.fit(f(v).unwrap_or(Reply::Nil))),
     )
 }
 
@@ -181,6 +182,24 @@ fn fits(c: &mut Ctx, key: &[u8], p: &Path, more: usize, depth: usize) -> Result<
         return Err(Reply::err("ERR recursion limit exceeded"));
     }
     Ok(())
+}
+
+/// Refuses a change that puts `each` bytes into every one of `n` places when they do not fit.
+fn copies(c: &mut Ctx, n: usize, each: usize) -> Result<(), Reply> {
+    if n < 2 {
+        return Ok(());
+    }
+    super::Room::of_write(c).take(n.saturating_mul(each))?;
+    c.grow(n * each)
+}
+
+/// [`copies`] for the values the path selects.
+fn copies_at(c: &mut Ctx, key: &[u8], p: &Path, each: usize) -> Result<(), Reply> {
+    let n = match doc(c, key) {
+        Ok(Some(root)) => p.find(root).len(),
+        _ => 0,
+    };
+    copies(c, n, each)
 }
 
 fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result<bool, Reply> {
@@ -236,10 +255,11 @@ fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result
     if deepest.unwrap_or(0) + v.depth() > json::MAX_DEPTH {
         return Err(Reply::err("ERR recursion limit exceeded"));
     }
+    if nx && !found.is_empty() || found.is_empty() && (xx || parents.is_empty()) {
+        return Ok(false);
+    }
+    copies(c, found.len().max(parents.len()), v.held() + name.len())?;
     if !found.is_empty() {
-        if nx {
-            return Ok(false);
-        }
         let Some(root) = doc_mut(c, key)? else { return Ok(false) };
         for q in &found {
             if let Some(x) = at_mut(root, q) {
@@ -247,9 +267,6 @@ fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result
             }
         }
         return Ok(true);
-    }
-    if xx || parents.is_empty() {
-        return Ok(false);
     }
     let Some(root) = doc_mut(c, key)? else { return Ok(false) };
     for q in &parents {
@@ -327,7 +344,7 @@ pub fn mset(c: &mut Ctx, a: &[Bytes]) -> Reply {
 fn all(root: &J, p: &Path, room: &mut usize) -> Option<J> {
     let mut out = Vec::new();
     for v in p.find(root).iter().filter_map(|q| at(root, q)) {
-        *room = room.checked_sub(v.mem())?;
+        *room = room.checked_sub(v.held())?;
         out.push(v.clone());
     }
     Some(J::Arr(out))
@@ -365,14 +382,14 @@ pub fn get(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let out = |v: &J| {
-        if f.adds(v, 0) > super::MAX_REPLY {
+        if f.adds(v, 0) > super::max_reply() || v.held() > 2 * super::max_reply() {
             return super::too_large();
         }
         let mut s = String::new();
         v.write(&mut s, &f, 0);
         Reply::Bulk(s.into_bytes())
     };
-    let mut room = super::MAX_REPLY;
+    let mut room = super::max_reply();
     if paths.is_empty() {
         return out(root);
     }
@@ -394,7 +411,13 @@ pub fn get(c: &mut Ctx, a: &[Bytes]) -> Reply {
     for (t, p) in &paths {
         let v = if legacy {
             match p.find(root).first().and_then(|q| at(root, q)) {
-                Some(v) => v.clone(),
+                Some(v) => match room.checked_sub(v.held()) {
+                    Some(left) => {
+                        room = left;
+                        v.clone()
+                    }
+                    None => return super::too_large(),
+                },
                 None => return missing(p),
             }
         } else {
@@ -415,7 +438,7 @@ pub fn mget(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let mut out = Vec::new();
-    let mut room = super::MAX_REPLY;
+    let mut room = super::max_reply();
     for k in &a[1..a.len() - 1] {
         let r = match c.get(k) {
             Some(Value::Json(root)) => match all(root, &p, &mut room) {
@@ -652,6 +675,9 @@ pub fn strappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         Err(e) => return e,
     };
+    if let Err(e) = copies_at(c, &a[1], &p, add.len()) {
+        return e;
+    }
     match write_each_or(c, &a[1], &p, Some((false, "a string")), |v| match v {
         J::Str(s) => {
             s.push_str(&add);
@@ -677,7 +703,9 @@ pub fn arrappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(v) => v,
         Err(e) => return e,
     };
-    if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0)) {
+    if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0))
+        .and_then(|()| copies_at(c, &a[1], &p, vs.iter().map(J::held).sum()))
+    {
         return e;
     }
     match write_each_or(c, &a[1], &p, Some((true, "an array")), |v| match v {
@@ -705,7 +733,9 @@ pub fn arrinsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(v) => v,
         Err(e) => return e,
     };
-    if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0)) {
+    if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0))
+        .and_then(|()| copies_at(c, &a[1], &p, vs.iter().map(J::held).sum()))
+    {
         return e;
     }
     match write_each_or(c, &a[1], &p, Some((false, "an array")), |v| match v {
@@ -865,7 +895,7 @@ pub fn merge(c: &mut Ctx, a: &[Bytes]) -> Reply {
             Err(e) => e,
         };
     }
-    if let Err(e) = fits(c, &a[1], &p, 0, patch.depth()) {
+    if let Err(e) = fits(c, &a[1], &p, 0, patch.depth()).and_then(|()| copies(c, found.len(), patch.held())) {
         return e;
     }
     let Ok(Some(root)) = doc_mut(c, &a[1]) else {

@@ -8,7 +8,7 @@ use crate::ctx::Ctx;
 use crate::json::{self, Path, J};
 use crate::resp::Reply;
 use crate::types::{Bytes, Value};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -20,6 +20,42 @@ const STOPWORDS: [&str; 33] = [
 ];
 
 const MAX_EXPANSIONS: usize = 200;
+/// The most fields of an index, as in RediSearch.
+const MAX_FIELDS: usize = 1024;
+/// The most words with `*` or typos in a query (each is looked for in the whole dictionary), and the most words.
+const MAX_LOOKUPS: usize = 1024;
+const MAX_TOKENS: usize = 50_000;
+/// How long a query may take: no command that writes runs beside it.
+const QUERY_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn too_many_fields() -> Reply {
+    Reply::err(format!("Schema is limited to {MAX_FIELDS} fields"))
+}
+
+/// When a query has to be done, looked at every so many steps.
+struct Until {
+    at: std::time::Instant,
+    steps: std::cell::Cell<usize>,
+}
+
+impl Until {
+    fn new() -> Until {
+        Until {
+            at: std::time::Instant::now() + QUERY_TIME,
+            steps: std::cell::Cell::new(0),
+        }
+    }
+
+    /// `n` more small steps.
+    fn step(&self, n: usize) -> Result<(), Reply> {
+        let all = self.steps.get() + n;
+        self.steps.set(all % 4096);
+        if all >= 4096 && (std::time::Instant::now() > self.at || crate::time_is_up()) {
+            return Err(Reply::err("Timeout limit was reached"));
+        }
+        Ok(())
+    }
+}
 const MIN_STEM_LEN: usize = 4;
 /// `MINPREFIX`: shorter prefixes match nothing.
 const MIN_PREFIX: usize = 2;
@@ -676,6 +712,8 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
             }
             Kind::Tag { sep, case } => {
                 for s in &vals {
+                    // (a document may have a hundred thousand of them)
+                    let mut seen: FxHashSet<String> = d.tags[fi].iter().cloned().collect();
                     let parts: Vec<&str> = if ix.json {
                         vec![s.as_str()]
                     } else {
@@ -687,7 +725,7 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
                             continue;
                         }
                         let p = if *case { p.to_string() } else { p.to_lowercase() };
-                        if !d.tags[fi].contains(&p) {
+                        if seen.insert(p.clone()) {
                             d.tags[fi].push(p);
                         }
                     }
@@ -782,7 +820,8 @@ fn docs(c: &mut Ctx, ix: &Index) -> Vec<Arc<Doc>> {
 enum Node {
     /// Any of these terms of the index ([`resolve`]).
     Terms {
-        list: Vec<String>,
+        /// (one that several words of the query found is there once)
+        list: Vec<Arc<str>>,
         mask: u64,
     },
     Token {
@@ -1523,6 +1562,15 @@ impl R<'_> {
         }
     }
 
+    /// Whether one of the words is at `p`.
+    fn is_at(&self, p: u32) -> bool {
+        match self {
+            R::Term { pos, .. } => pos.binary_search(&p).is_ok(),
+            R::Agg { kids } => kids.iter().any(|k| k.is_at(p)),
+            R::Virt { .. } => false,
+        }
+    }
+
     fn has_offsets(&self) -> bool {
         match self {
             R::Term { pos, .. } => !pos.is_empty(),
@@ -1627,19 +1675,37 @@ fn idf(n: usize, df: usize) -> f64 {
     (((x.to_bits() >> 52) & 0x7ff) as i64 - 1023) as f64
 }
 
-fn lev(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for i in 1..=a.len() {
-        let mut cur = vec![i; b.len() + 1];
-        for j in 1..=b.len() {
-            let c = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + c);
-        }
-        prev = cur;
+/// Whether `a` becomes `b` with at most `d` changed, added or removed letters: only what is near the diagonal counts.
+fn near(a: &str, b: &[char], d: usize) -> bool {
+    // (a letter is at most four bytes)
+    if a.len() > (b.len() + d) * 4 || a.len() + d < b.len() {
+        return false;
     }
-    prev[b.len()]
+    let a: Vec<char> = a.chars().collect();
+    if a.len().abs_diff(b.len()) > d {
+        return false;
+    }
+    let far = d + 1;
+    let mut prev: Vec<usize> = (0..=b.len()).map(|j| j.min(far)).collect();
+    let mut cur = vec![far; b.len() + 1];
+    for i in 1..=a.len() {
+        let (lo, hi) = (i.saturating_sub(d).max(1), (i + d).min(b.len()));
+        cur[lo - 1] = if lo == 1 { i.min(far) } else { far };
+        let mut best = cur[lo - 1];
+        for j in lo..=hi {
+            let c = usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + c).min(far);
+            best = best.min(cur[j]);
+        }
+        if hi < b.len() {
+            cur[hi + 1] = far;
+        }
+        if best > d {
+            return false;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()] <= d
 }
 
 fn term<'a>(d: &'a Doc, st: &Stats, t: &str, mask: u64) -> Option<R<'a>> {
@@ -1654,11 +1720,15 @@ fn term<'a>(d: &'a Doc, st: &Stats, t: &str, mask: u64) -> Option<R<'a>> {
     })
 }
 
-fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats) -> Option<R<'a>> {
-    match n {
+fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'a>>, Reply> {
+    cost.step(1)?;
+    Ok(match n {
         Node::Token { t, mask, .. } => term(d, st, t, *mask),
         Node::Union(kids) => {
-            let mut m: Vec<R> = kids.iter().filter_map(|k| eval(k, d, st)).collect();
+            let mut m: Vec<R> = Vec::new();
+            for k in kids {
+                m.extend(eval(k, d, st, cost)?);
+            }
             // (one term alone scores as an aggregate of it does; an aggregate kid would not: the slop of
             // the union's parent would see its kids)
             match m.len() {
@@ -1670,34 +1740,34 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats) -> Option<R<'a>> {
         Node::Phrase { kids, exact } => {
             let mut m = Vec::new();
             for k in kids {
-                m.push(eval(k, d, st)?);
+                match eval(k, d, st, cost)? {
+                    Some(r) => m.push(r),
+                    None => return Ok(None),
+                }
             }
             if *exact {
-                let pos: Vec<Vec<u32>> = m
-                    .iter()
-                    .map(|r| {
-                        let mut v = Vec::new();
-                        r.offsets(&mut v);
-                        v.sort_unstable();
-                        v
-                    })
-                    .collect();
-                let ok = pos[0].iter().any(|&p| {
-                    pos.iter()
-                        .enumerate()
-                        .all(|(i, v)| v.binary_search(&(p + i as u32)).is_ok())
-                });
+                // (the places of the first word only: a word may be in the phrase, and in the text, very often)
+                let mut first = Vec::new();
+                m[0].offsets(&mut first);
+                let mut ok = false;
+                for &p in &first {
+                    cost.step(1 + m.len() / 8)?;
+                    if m.iter().enumerate().all(|(i, r)| r.is_at(p + i as u32)) {
+                        ok = true;
+                        break;
+                    }
+                }
                 if !ok {
-                    return None;
+                    return Ok(None);
                 }
             }
             Some(R::Agg { kids: m })
         }
-        Node::Not(k) => match eval(k, d, st) {
+        Node::Not(k) => match eval(k, d, st, cost)? {
             Some(_) => None,
             None => Some(R::Virt { freq: 1.0, w: 0.0 }),
         },
-        Node::Opt(k) => Some(eval(k, d, st).unwrap_or(R::Virt { freq: 1.0, w: 0.0 })),
+        Node::Opt(k) => Some(eval(k, d, st, cost)?.unwrap_or(R::Virt { freq: 1.0, w: 0.0 })),
         Node::All => Some(R::Virt { freq: 1.0, w: 1.0 }),
         // (as `resolve` leaves them)
         Node::Terms { list, mask } => {
@@ -1708,16 +1778,25 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats) -> Option<R<'a>> {
         Node::Tag { field, vals } => {
             let have = &d.tags[*field];
             let mut m = Vec::new();
-            let mut seen: Vec<&String> = Vec::new();
+            let mut seen: FxHashSet<&String> = FxHashSet::default();
+            // (many values asked for, or there: each is looked up)
+            let set: Option<FxHashSet<&String>> = (have.len() > 16 && vals.len() > 4).then(|| have.iter().collect());
             for (v, prefix) in vals {
-                for h in have {
+                let of: &[String] = match &set {
+                    Some(set) if !*prefix => match set.get(v) {
+                        Some(h) => std::slice::from_ref(*h),
+                        None => &[],
+                    },
+                    _ => have,
+                };
+                cost.step(1 + of.len())?;
+                for h in of {
                     let hit = if *prefix {
                         v.chars().count() >= MIN_PREFIX && h.starts_with(v.as_str())
                     } else {
                         h == v
                     };
-                    if hit && !seen.contains(&h) {
-                        seen.push(h);
+                    if hit && seen.insert(h) {
                         let df = st.tag_df.get(&(*field, h.clone())).copied().unwrap_or(1);
                         m.push(R::Term {
                             freq: 1,
@@ -1748,7 +1827,7 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats) -> Option<R<'a>> {
                 .any(|p| p.len() == 2 && crate::cmd::geo::distance(*lon, *lat, p[0], p[1]) <= *r);
             ok.then_some(R::Virt { freq: 1.0, w: 1.0 })
         }
-    }
+    })
 }
 
 fn parse_query(q: &str, ix: &Index, verbatim: bool, stop: bool) -> Result<Option<Node>, Reply> {
@@ -1756,6 +1835,10 @@ fn parse_query(q: &str, ix: &Index, verbatim: bool, stop: bool) -> Result<Option
     let toks = lex(q, &stopwords)?;
     if toks.is_empty() {
         return Ok(None);
+    }
+    let lookups = |t: &&Tok| matches!(t, Tok::Prefix(_) | Tok::Suffix(_) | Tok::Contains(_) | Tok::Percent);
+    if toks.len() > MAX_TOKENS || toks.iter().filter(lookups).count() > MAX_LOOKUPS {
+        return Err(Reply::err("The query is too complex"));
     }
     if toks == [Tok::Star] {
         return Ok(Some(Node::All));
@@ -1801,7 +1884,7 @@ fn run_query(
     if let Some(m) = mask {
         node.set_mask(m);
     }
-    Ok(with_docs(c, ix, |ds, st| scored(&node, ds, st)))
+    with_docs(c, ix, |ds, st| scored(&node, ds, st))
 }
 
 /// The union of two rising lists of ids.
@@ -1834,11 +1917,21 @@ fn merge(a: &[u64], b: &[u64]) -> Vec<u64> {
 }
 
 /// The ids of the documents that may match, in rising order, from the posting lists; None: any may.
-fn candidates(n: &Node, st: &Stats) -> Option<Vec<u64>> {
-    match n {
+fn candidates(n: &Node, st: &Stats, cost: &Until) -> Result<Option<Vec<u64>>, Reply> {
+    cost.step(1)?;
+    let found = match n {
         Node::Token { t, .. } => Some(st.post.get(t).cloned().unwrap_or_default()),
         Node::Terms { list, .. } => {
-            let mut all: Vec<u64> = list.iter().filter_map(|t| st.post.get(t)).flatten().copied().collect();
+            let mut all: Vec<u64> = Vec::new();
+            for p in list.iter().filter_map(|t| st.post.get(&**t)) {
+                cost.step(p.len() / 16)?;
+                all.extend_from_slice(p);
+                // (documents have many of the terms)
+                if all.len() > 2 * st.n + 4096 {
+                    all.sort_unstable();
+                    all.dedup();
+                }
+            }
             all.sort_unstable();
             all.dedup();
             Some(all)
@@ -1846,23 +1939,36 @@ fn candidates(n: &Node, st: &Stats) -> Option<Vec<u64>> {
         Node::Union(kids) => {
             let mut all: Vec<u64> = Vec::new();
             for k in kids {
-                all = merge(&all, &candidates(k, st)?);
+                let Some(more) = candidates(k, st, cost)? else {
+                    return Ok(None);
+                };
+                cost.step((all.len() + more.len()) / 16)?;
+                all = merge(&all, &more);
             }
             Some(all)
         }
         Node::Phrase { kids, .. } => {
-            let mut sets: Vec<Vec<u64>> = kids.iter().filter_map(|k| candidates(k, st)).collect();
-            sets.sort_by_key(|v| v.len());
-            let mut it = sets.into_iter();
-            let first = it.next()?;
-            Some(it.fold(first, |acc, s| {
-                acc.into_iter().filter(|x| s.binary_search(x).is_ok()).collect()
-            }))
+            // (two lists at a time: a query may have thousands of words)
+            let mut all: Option<Vec<u64>> = None;
+            for k in kids {
+                let Some(s) = candidates(k, st, cost)? else { continue };
+                cost.step(s.len() / 16)?;
+                all = Some(match all {
+                    None => s,
+                    Some(have) => {
+                        let (few, many) = if have.len() < s.len() { (have, s) } else { (s, have) };
+                        few.into_iter().filter(|x| many.binary_search(x).is_ok()).collect()
+                    }
+                });
+            }
+            all
         }
         Node::Num { field, lo, hi, .. } => {
-            let m = st.num_post.get(field)?;
+            let Some(m) = st.num_post.get(field) else {
+                return Ok(None);
+            };
             if lo.is_nan() || hi.is_nan() || lo > hi {
-                return None;
+                return Ok(None);
             }
             let mut all: Vec<u64> = m
                 .range(num_key(*lo)..=num_key(*hi))
@@ -1884,17 +1990,19 @@ fn candidates(n: &Node, st: &Stats) -> Option<Vec<u64>> {
             Some(all)
         }
         _ => None,
-    }
+    };
+    Ok(found)
 }
 
 /// A matching document and its score.
 type Hit = (Arc<Doc>, f64);
 
-fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats) -> Vec<(Arc<Doc>, f64)> {
+fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats) -> Result<Vec<Hit>, Reply> {
+    let cost = Until::new();
     let mut out = Vec::new();
     let some: Vec<&Arc<Doc>>;
-    let node = &resolve(node, st);
-    let docs: Box<dyn Iterator<Item = &Arc<Doc>>> = match candidates(node, st) {
+    let node = &resolve(node, st, &cost, &mut FxHashMap::default())?;
+    let docs: Box<dyn Iterator<Item = &Arc<Doc>>> = match candidates(node, st, &cost)? {
         // (most of the documents: going through all of them is cheaper than looking each up)
         Some(ids) if ids.len() < ds.len() / 4 => {
             some = ids.iter().filter_map(|id| ds.get(id)).collect();
@@ -1903,7 +2011,7 @@ fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats) -> Vec<(Arc<Doc
         _ => Box::new(ds.values()),
     };
     for d in docs {
-        if let Some(r) = eval(node, d, st) {
+        if let Some(r) = eval(node, d, st, &cost)? {
             let raw = r.tfidf();
             let score = if d.score == 0.0 || d.max_freq == 0 {
                 0.0
@@ -1913,7 +2021,7 @@ fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats) -> Vec<(Arc<Doc
             out.push((d.clone(), score));
         }
     }
-    out
+    Ok(out)
 }
 
 fn index_of(c: &Ctx, a: &[Bytes]) -> Result<Index, Reply> {
@@ -1924,9 +2032,9 @@ fn index_of(c: &Ctx, a: &[Bytes]) -> Result<Index, Reply> {
 
 /// The query with the terms of the index in the place of prefixes, suffixes and words with typos: they are looked for
 /// once, not once a document.
-fn resolve(n: &Node, st: &Stats) -> Node {
-    let all = |v: &[Node]| v.iter().map(|k| resolve(k, st)).collect();
-    match n {
+fn resolve<'a>(n: &Node, st: &'a Stats, cost: &Until, known: &mut FxHashMap<&'a str, Arc<str>>) -> Result<Node, Reply> {
+    let mut all = |v: &[Node]| -> Result<Vec<Node>, Reply> { v.iter().map(|k| resolve(k, st, cost, known)).collect() };
+    Ok(match n {
         Node::Affix {
             s,
             prefix,
@@ -1936,42 +2044,50 @@ fn resolve(n: &Node, st: &Stats) -> Node {
             let mut list = Vec::new();
             if s.chars().count() >= MIN_PREFIX {
                 let from = if *prefix && !*suffix { s.as_str() } else { "" };
-                list = st
+                for (t, _) in st
                     .df
                     .range::<str, _>((std::ops::Bound::Included(from), std::ops::Bound::Unbounded))
-                    .map(|(t, _)| t)
-                    .take_while(|t| t.starts_with(from))
-                    .filter(|t| !t.starts_with('+'))
-                    .filter(|t| match (prefix, suffix) {
-                        (true, false) => true,
-                        (false, true) => t.ends_with(s.as_str()),
-                        _ => t.contains(s.as_str()),
-                    })
-                    .take(MAX_EXPANSIONS)
-                    .cloned()
-                    .collect();
+                {
+                    cost.step(1 + t.len() / 64)?;
+                    if list.len() == MAX_EXPANSIONS || !t.starts_with(from) {
+                        break;
+                    }
+                    let hit = !t.starts_with('+')
+                        && match (prefix, suffix) {
+                            (true, false) => true,
+                            (false, true) => t.ends_with(s.as_str()),
+                            _ => t.contains(s.as_str()),
+                        };
+                    if hit {
+                        list.push(known.entry(t).or_insert_with(|| t.as_str().into()).clone());
+                    }
+                }
             }
             Node::Terms { list, mask: *mask }
         }
-        Node::Fuzzy { t, d, mask } => Node::Terms {
-            list: st
-                .df
-                .keys()
-                .filter(|x| lev(x, t) <= *d)
-                .take(MAX_EXPANSIONS)
-                .cloned()
-                .collect(),
-            mask: *mask,
-        },
-        Node::Union(kids) => Node::Union(all(kids)),
+        Node::Fuzzy { t, d, mask } => {
+            let word: Vec<char> = t.chars().collect();
+            let mut list = Vec::new();
+            for x in st.df.keys() {
+                cost.step(1 + x.len().min(word.len() * 4) / 4)?;
+                if list.len() == MAX_EXPANSIONS {
+                    break;
+                }
+                if near(x, &word, *d) {
+                    list.push(known.entry(x).or_insert_with(|| x.as_str().into()).clone());
+                }
+            }
+            Node::Terms { list, mask: *mask }
+        }
+        Node::Union(kids) => Node::Union(all(kids)?),
         Node::Phrase { kids, exact } => Node::Phrase {
-            kids: all(kids),
+            kids: all(kids)?,
             exact: *exact,
         },
-        Node::Not(k) => Node::Not(Box::new(resolve(k, st))),
-        Node::Opt(k) => Node::Opt(Box::new(resolve(k, st))),
+        Node::Not(k) => Node::Not(Box::new(resolve(k, st, cost, known)?)),
+        Node::Opt(k) => Node::Opt(Box::new(resolve(k, st, cost, known)?)),
         n => n.clone(),
-    }
+    })
 }
 
 /// The query with its `$name` parameters in place. Values are not looked through again: names in them would make a
@@ -2240,10 +2356,15 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
         None => top(&mut hits, &|(x, sx), (y, sy)| cmp_num(*sy, *sx).then(x.id.cmp(&y.id))),
     }
     let mut out = vec![Reply::Int(total as i64)];
+    // (a field may be asked for many times)
+    let mut room = super::Room::new();
     for (d, score) in hits.into_iter().skip(off).take(num) {
         out.push(Reply::Bulk(d.key.clone()));
         if withscores {
             out.push(Reply::Bulk(fmt_score(score).into_bytes()));
+        }
+        if let Err(e) = room.take(96 + d.key.len()) {
+            return e;
         }
         if nocontent {
             continue;
@@ -2268,6 +2389,9 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     }
                 }
                 for (k, x) in &d.content {
+                    if let Err(e) = room.take(96 + k.len() + x.len()) {
+                        return e;
+                    }
                     if skip.is_some_and(|p| p.as_bytes() == k.as_slice()) {
                         continue;
                     }
@@ -2289,6 +2413,9 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
                         None => None,
                     };
                     if let Some(val) = val {
+                        if let Err(e) = room.take(96 + val.len() + alias.len()) {
+                            return e;
+                        }
                         v.push(Reply::Bulk(alias.clone().into_bytes()));
                         v.push(Reply::Bulk(val.into_bytes()));
                     }
@@ -2320,6 +2447,7 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::err("Index already exists");
     }
     let ix = match parse_create(&name, &a[2..]) {
+        Ok(i) if i.fields.len() > MAX_FIELDS => return too_many_fields(),
         Ok(i) => i,
         Err(e) => return e,
     };
@@ -2462,6 +2590,9 @@ pub fn alter(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     if let Err(e) = add_fields(&mut ix, add) {
         return e;
+    }
+    if ix.fields.len() > MAX_FIELDS {
+        return too_many_fields();
     }
     ix.args.push(add.to_vec());
     save(c, &ix);
@@ -2611,6 +2742,15 @@ impl AV {
         }
     }
 
+    /// About the bytes a copy takes.
+    fn held(&self) -> usize {
+        match self {
+            AV::S(s) => 32 + s.len(),
+            AV::L(v) => 32 + v.iter().map(AV::held).sum::<usize>(),
+            _ => 32,
+        }
+    }
+
     fn num(&self) -> Option<f64> {
         match self {
             AV::N(x) => Some(*x),
@@ -2698,13 +2838,12 @@ fn reduce(f: &str, args: &[String], rows: &[Row]) -> Result<AV, Reply> {
             }
         }
         "tolist" => {
-            let mut seen: Vec<AV> = Vec::new();
-            for v in vals() {
-                if v != AV::Nil && !seen.contains(&v) {
-                    seen.push(v);
-                }
-            }
-            AV::L(seen)
+            let mut seen: HashSet<(Option<u64>, String)> = HashSet::new();
+            let id = |v: &AV| match v {
+                AV::N(x) => (Some((x + 0.0).to_bits()), String::new()),
+                v => (None, v.key()),
+            };
+            AV::L(vals().filter(|v| *v != AV::Nil && seen.insert(id(v))).collect())
         }
         "first_value" => vals().find(|v| *v != AV::Nil).unwrap_or(AV::Nil),
         _ => return Err(Reply::err(format!("No such reducer `{f}`"))),
@@ -2869,6 +3008,12 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let mut rows: Vec<Row> = Vec::new();
+    // (the rows are copies of the documents)
+    let mut room = super::Room::new();
+    let load: Vec<String> = {
+        let mut seen = HashSet::new();
+        load.into_iter().filter(|l| seen.insert(l.clone())).collect()
+    };
     for (d, _) in &hits {
         let mut r = Row::new();
         // (sortable fields are there without LOAD; LOAD adds the others)
@@ -2908,6 +3053,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
         }
         // (only what LOAD named, the sortables and later steps show up)
+        tryr!(room.take(r.iter().map(|(k, v)| 96 + k.len() + v.held()).sum()));
         rows.push(r);
     }
     let shown: Option<Vec<String>> = if load_all {
@@ -2923,7 +3069,13 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 let mut groups: indexmap::IndexMap<Vec<String>, (Vec<AV>, Vec<Row>)> = indexmap::IndexMap::new();
                 for r in rows.drain(..) {
                     let vals: Vec<AV> = by.iter().map(|b| r.get(b).cloned().unwrap_or(AV::Nil)).collect();
+                    // (twice: the values and the key made of them, held for each group)
+                    let size = vals.iter().map(|v| 64 + 2 * v.held()).sum::<usize>();
+                    tryr!(super::Room::new().take(size));
                     let k: Vec<String> = vals.iter().map(AV::key).collect();
+                    if !groups.contains_key(&k) {
+                        tryr!(room.take(size));
+                    }
                     groups.entry(k).or_insert_with(|| (vals, Vec::new())).1.push(r);
                 }
                 for (_, (vals, members)) in groups {
@@ -2933,6 +3085,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     }
                     for (f, args, name) in reducers {
                         let v = tryr!(reduce(f, args, &members));
+                        tryr!(room.take(96 + name.len() + v.held()));
                         r.insert(name.clone(), v);
                     }
                     rows.push(r);
@@ -2977,6 +3130,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
     }
     let total = if grouped { rows.len() } else { hits.len() };
+    let mut shown_room = super::Room::new();
     let mut out = vec![Reply::Int(total as i64)];
     for r in rows {
         let mut v = Vec::new();
@@ -2996,7 +3150,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 }
             }
         }
-        out.push(Reply::Array(v));
+        out.push(tryr!(shown_room.fit(Reply::Array(v))));
     }
     Reply::Array(out)
 }

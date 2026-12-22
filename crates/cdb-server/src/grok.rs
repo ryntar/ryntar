@@ -142,6 +142,8 @@ fn library() -> &'static HashMap<&'static str, &'static str> {
 /// Bounds on the expanded regex, so nested pattern definitions cannot grow exponentially.
 const MAX_EXPANDED_LEN: usize = 1 << 20;
 const MAX_CAPTURES: usize = 10_000;
+/// How deep patterns may stand inside one another.
+const MAX_DEPTH: usize = 100;
 
 /// Expands `%{...}` references into a regex; `stack` holds the patterns being expanded (to find cycles).
 fn expand(
@@ -173,6 +175,9 @@ fn expand(
             .ok_or_else(|| format!("Unable to find pattern [{name}] in Grok's pattern dictionary"))?;
         if stack.iter().any(|s| s == name) {
             return Err(format!("circular reference in pattern [{name}][{}]", stack.join("=>")));
+        }
+        if stack.len() >= MAX_DEPTH {
+            return Err(format!("grok patterns are nested deeper than the limit of [{MAX_DEPTH}]"));
         }
         stack.push(name.to_string());
         let inner = expand(body, custom, captures, stack)?;
@@ -274,6 +279,17 @@ mod tests {
         }
         custom.insert("P40".to_string(), "a".to_string());
         assert!(Grok::compile("%{P0}", &custom).is_err());
+    }
+
+    #[test]
+    fn a_long_chain_of_definitions_is_rejected() {
+        let mut custom = std::collections::HashMap::new();
+        for i in 0..100_000 {
+            custom.insert(format!("P{i}"), format!("%{{P{}}}", i + 1));
+        }
+        custom.insert("P100000".to_string(), "a".to_string());
+        assert!(Grok::compile("%{P0}", &custom).err().unwrap().contains("nested deeper"));
+        assert!(Grok::compile("%{P99950}", &custom).is_ok());
     }
 
     #[test]

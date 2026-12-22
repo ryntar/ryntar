@@ -391,7 +391,7 @@ fn remove_own_dead(srv: &Server, stop: &AtomicBool) -> EsResult<()> {
         keys.push(repo::GC_LOCK.into());
         for k in keys {
             if let Ok(Some(b)) = st.get(&k) {
-                let Ok(v) = serde_json::from_slice::<J>(&b) else {
+                let Ok(v) = crate::util::read_deep::<J>(&b) else {
                     continue;
                 };
                 if in_progress(&v) && v["server"] == me.server.as_str() && v["run"] != me.run.as_str() {
@@ -1056,7 +1056,7 @@ impl Pins {
             };
             let Some(b) = self.st.get(&last)? else { continue };
             let bad = |e: String| EsError::new(500, "snapshot_exception", format!("unreadable manifest {last}: {e}"));
-            let mut v: J = serde_json::from_slice(&b).map_err(|e| bad(e.to_string()))?;
+            let mut v: J = crate::util::read_deep(&b).map_err(|e| bad(e.to_string()))?;
             let segs: Vec<SegFile> = serde_json::from_value(v["segs"].clone()).map_err(|e| bad(e.to_string()))?;
             v["heartbeat_ms"] = json!(util::now_ms() as u64);
             let name = pin_name(uuid, shard, snap);

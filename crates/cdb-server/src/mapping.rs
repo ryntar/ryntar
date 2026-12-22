@@ -201,6 +201,55 @@ impl FieldDef {
     }
 }
 
+fn vector_dims(f: &FieldDef) -> Option<u32> {
+    match &f.ty {
+        FType::DenseVector(s) => Some(s.dims),
+        _ => None,
+    }
+}
+
+thread_local! {
+    static FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, documents parsed on this thread do not extend a mapping (see [`fix`]).
+pub struct Fixed(bool);
+
+impl Drop for Fixed {
+    fn drop(&mut self) {
+        FIXED.with(|f| f.set(self.0));
+    }
+}
+
+/// In a cluster the masters give new fields their columns. A write that would add one to the mapping of this node
+/// alone fails with [`not_agreed`] from here on; the caller agrees the field and tries again.
+pub fn fix() -> Fixed {
+    Fixed(FIXED.with(|f| f.replace(true)))
+}
+
+/// The opposite for a while: a copy of the mapping is to learn from documents.
+pub fn unfix() -> Fixed {
+    Fixed(FIXED.with(|f| f.replace(false)))
+}
+
+pub fn is_fixed() -> bool {
+    FIXED.with(|f| f.get())
+}
+
+const NOT_AGREED: &str = "mapping_not_agreed_exception";
+
+pub fn not_agreed(path: &str) -> EsError {
+    EsError::new(
+        503,
+        NOT_AGREED,
+        format!("the masters have not taken the mapping of [{path}] yet"),
+    )
+}
+
+pub fn is_not_agreed(e: &EsError) -> bool {
+    e.typ == NOT_AGREED
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Mapping {
     /// Flat list of fields by path.
@@ -407,6 +456,7 @@ impl Mapping {
             d.col = self.alloc(Self::cols_for(&d.ty));
             self.fields.insert(d.path.clone(), d);
         }
+        self.take_dims(other);
         for o in &other.objects {
             self.objects.insert(o.clone());
         }
@@ -490,6 +540,28 @@ impl Mapping {
             FType::GeoShape => 4,
             _ => 1,
         }
+    }
+
+    /// Takes the dimensions `other` has for vector fields that have none here: a field without `dims` gets them from
+    /// its first vector.
+    pub fn take_dims(&mut self, other: &Mapping) {
+        for (path, f) in &mut self.fields {
+            let Some(o) = other.fields.get(path) else { continue };
+            if vector_dims(f) == Some(0) && vector_dims(o).is_some_and(|d| d > 0) {
+                f.ty = o.ty.clone();
+                f.extra = o.extra.clone();
+                f.index = o.index;
+            }
+        }
+    }
+
+    /// Whether this mapping knows something from documents that `base` does not.
+    pub fn learned_over(&self, base: &Mapping) -> bool {
+        self.fields.iter().any(|(path, f)| match base.fields.get(path) {
+            None => true,
+            Some(b) => vector_dims(b) == Some(0) && vector_dims(f) != Some(0),
+        }) || self.objects.iter().any(|o| !base.objects.contains(o))
+            || self.nested.keys().any(|n| !base.nested.contains_key(n))
     }
 
     /// Add a field (or check an existing one). Redeclaring with a different type is an error, as in ES.
@@ -792,6 +864,7 @@ impl Mapping {
             } else {
                 format!("{prefix}.{name}")
             };
+            check_levels(&path, MAX_LEVELS)?;
             // (an empty list stands for an empty map, for clients that cannot write one, as in Elasticsearch)
             if v.as_array().is_some_and(|a| a.is_empty()) {
                 continue;
@@ -1557,6 +1630,23 @@ fn merge_declared(root: &mut Map<String, J>, path: &str, opts: &J) {
     }
 }
 
+/// The levels a mapping may have, whatever `index.mapping.depth.limit` says.
+pub const MAX_LEVELS: usize = 100;
+
+/// Refuses objects nested deeper than `index.mapping.depth.limit`; `path`: a field.
+pub fn check_levels(path: &str, limit: usize) -> EsResult<()> {
+    // (the object the field is in: its levels, and the root)
+    let dots = path.bytes().filter(|&b| b == b'.').count();
+    if dots + 1 > limit.min(MAX_LEVELS) {
+        let object = path.rsplit_once('.').map_or(path, |(o, _)| o);
+        let shown: String = object.chars().take(1_000).collect();
+        return Err(EsError::illegal(format!(
+            "Limit of mapping depth [{limit}] has been exceeded due to object field [{shown}]"
+        )));
+    }
+    Ok(())
+}
+
 fn insert_path(root: &mut Map<String, J>, path: &str, def: J) {
     match path.split_once('.') {
         None => {
@@ -1641,11 +1731,14 @@ pub fn flatten_settings(prefix: &str, v: &J, out: &mut BTreeMap<String, J>) {
 }
 
 /// Flat dotted settings (`{"a.b": 1}`) as the nested object Elasticsearch prints (`{"a": {"b": 1}}`).
+const MAX_SETTING_PARTS: usize = 50;
+
 pub fn nest_settings<'a>(flat: impl IntoIterator<Item = (&'a String, &'a J)>) -> J {
     let mut root = Map::new();
     for (k, v) in flat {
         let mut cur = &mut root;
-        let mut parts = k.split('.').peekable();
+        // (a name of a hundred thousand dots is no path)
+        let mut parts = k.splitn(MAX_SETTING_PARTS, '.').peekable();
         while let Some(p) = parts.next() {
             if parts.peek().is_none() {
                 cur.insert(p.to_string(), v.clone());
