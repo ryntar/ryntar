@@ -1088,7 +1088,7 @@ pub fn eval_pinned(
     }
     let mut score = f32::MAX;
     for (id, index) in ids {
-        let here = index.as_ref().is_none_or(|i| *i == ctx.index.name);
+        let here = index.as_ref().is_none_or(|i| ctx.index.goes_by(i));
         if let Some(row) = here.then(|| st.seg.idt.row_of(id.as_str())).flatten() {
             if st.live(row) {
                 res.docs.insert(row);

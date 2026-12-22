@@ -688,6 +688,12 @@ impl Kv {
 
     /// Runs one data command (one of the command table) under the locks of its keys.
     pub fn run(&self, argv: &[Bytes], o: &Opts) -> Out {
+        self.run_record(argv, o, None)
+    }
+
+    /// [`Kv::run`]; `rec`: the record of the primary this is, journaled as it came under the locks of its keys, so that
+    /// a snapshot has both the change and the offset, or neither.
+    fn run_record(&self, argv: &[Bytes], o: &Opts, rec: Option<&[Vec<Bytes>]>) -> Out {
         let Some(spec) = cmd::lookup(&argv[0]) else {
             return Out {
                 reply: unknown_command(argv),
@@ -759,7 +765,11 @@ impl Kv {
         c.v3 = o.v3;
         c.db = o.db;
         let reply = apply(&mut c, spec, argv);
-        let seq = if o.loading { 0 } else { self.journal(&c.fx.journal) };
+        let seq = match rec {
+            Some(r) => self.journal_fed(r, true),
+            None if o.loading => 0,
+            None => self.journal(&c.fx.journal),
+        };
         let fx = std::mem::take(&mut c.fx);
         let (would_block, retry_as) = (c.would_block, c.retry_as.take());
         drop(c);
@@ -771,6 +781,48 @@ impl Kv {
             retry_as,
             seq,
         }
+    }
+
+    /// Applies the records of the primary that belong together (one, or a transaction with its `MULTI` and `EXEC`) and
+    /// journals them as they came, so that offsets stay those of the primary; the journal record to wait for.
+    pub(crate) fn run_records(&self, recs: &[Vec<Bytes>]) -> u64 {
+        let o = Opts {
+            loading: true,
+            ..Default::default()
+        };
+        let known = |r: &[Bytes]| r.first().and_then(|c| cmd::lookup(c)).filter(|s| arity_ok(s, r.len()));
+        let failed = |r: &[Bytes], reply: &Reply| {
+            if let Reply::Err(e) = reply {
+                let name = String::from_utf8_lossy(&r[0]);
+                cdb_log(&format!("kv: a record of the primary failed: {name} {e}"));
+            }
+        };
+        if let [r] = recs {
+            if known(r).is_some() && !replica::is_own(r) {
+                let out = self.run_record(r, &o, Some(recs));
+                failed(r, &out.reply);
+                return out.seq;
+            }
+        }
+        let mut c = Ctx::new(self, self.db.lock_all(), now_ms());
+        c.loading = true;
+        c.no_block = true;
+        for r in recs {
+            if self.own_record(r) {
+                continue;
+            }
+            let reply = match known(r) {
+                Some(spec) => apply(&mut c, spec, r),
+                None => unknown_command(r),
+            };
+            failed(r, &reply);
+            self.stats.commands.fetch_add(1, Ordering::Relaxed);
+        }
+        let seq = self.journal_fed(recs, true);
+        let fx = std::mem::take(&mut c.fx);
+        drop(c);
+        self.post(fx);
+        seq
     }
 
     /// Why this node takes no writes now, if it takes none.

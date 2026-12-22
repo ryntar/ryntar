@@ -9,6 +9,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Whether a record is no command: see [`Kv::own_record`].
+pub(crate) fn is_own(r: &[Bytes]) -> bool {
+    let c = r.first().map(|c| c.to_ascii_lowercase()).unwrap_or_default();
+    match c.as_slice() {
+        b"" | b"multi" | b"exec" | b"ryntar.snapshot" => true,
+        b"ryntar.index" | b"ryntar.meta" => r.len() == 3,
+        b"ryntar.unindex" | b"ryntar.unmeta" => r.len() == 2,
+        _ => false,
+    }
+}
+
 impl Kv {
     /// A file for a transfer: in the data directory (the root file system of a container may be read-only),
     /// else in the temporary directory of the system.
@@ -82,44 +93,21 @@ impl Kv {
         )
     }
 
-    /// Applies a record of the primary and journals it as it came, so that offsets stay those of the primary;
-    /// the journal record to wait for.
-    pub fn apply_record(&self, r: Vec<Bytes>) -> u64 {
-        let o = Opts {
-            loading: true,
-            ..Default::default()
-        };
-        match r.first().map(|c| c.to_ascii_lowercase()) {
-            None => return 0,
-            Some(c) if c == b"multi" || c == b"exec" => {}
-            Some(c) if c == b"ryntar.index" && r.len() == 3 => {
-                self.declare_index_local(&String::from_utf8_lossy(&r[1]), &r[2]);
-            }
-            Some(c) if c == b"ryntar.unindex" && r.len() == 2 => {
-                self.drop_index_local(&String::from_utf8_lossy(&r[1]));
-            }
-            Some(c) if c == b"ryntar.meta" && r.len() == 3 => {
-                self.meta_local(
-                    &String::from_utf8_lossy(&r[1]),
-                    Some(String::from_utf8_lossy(&r[2]).into_owned()),
-                );
-            }
-            Some(c) if c == b"ryntar.unmeta" && r.len() == 2 => {
-                self.meta_local(&String::from_utf8_lossy(&r[1]), None);
-            }
-            Some(c) if c == b"ryntar.snapshot" => {}
-            Some(_) => {
-                if let Reply::Err(e) = &self.run(&r, &o).reply {
-                    crate::cdb_log(&format!(
-                        "kv: a record of the primary failed: {} {e}",
-                        String::from_utf8_lossy(&r[0])
-                    ));
-                }
-            }
+    /// Applies a record that is no command (`MULTI` and `EXEC` around a transaction, what the store knows besides the
+    /// keys); whether it was one.
+    pub(crate) fn own_record(&self, r: &[Bytes]) -> bool {
+        if !is_own(r) {
+            return false;
         }
-        let seq = self.journal_fed(&[r], true);
-        self.blk.settle();
-        seq
+        let text = |i: usize| String::from_utf8_lossy(&r[i]).into_owned();
+        match (r[0].to_ascii_lowercase().as_slice(), r.len()) {
+            (b"ryntar.index", 3) => self.declare_index_local(&text(1), &r[2]),
+            (b"ryntar.unindex", 2) => self.drop_index_local(&text(1)),
+            (b"ryntar.meta", 3) => self.meta_local(&text(1), Some(text(2))),
+            (b"ryntar.unmeta", 2) => self.meta_local(&text(1), None),
+            _ => {}
+        }
+        true
     }
 
     /// Makes this store a replica of `primary` (`host:port`), until `stop` or a promotion; `auth` is the user
@@ -273,6 +261,10 @@ impl Kv {
         let mut last_ack = Instant::now();
         let mut acked = off;
         let mut seq = 0;
+        // (the records of a transaction that is not complete, and the bytes read since the last one applied: `off` is
+        // always the end of whole transactions)
+        let mut open: Vec<Vec<Bytes>> = Vec::new();
+        let mut ahead = 0u64;
         loop {
             if stop.load(Relaxed) || !self.repl.replica.load(Relaxed) || self.stop.load(Relaxed) {
                 return Ok(());
@@ -301,13 +293,22 @@ impl Kv {
                 match resp::parse_record(&buf[at..]) {
                     Parsed::Cmd(argv, n) => {
                         at += n;
-                        off += n as u64;
-                        seq = seq.max(self.apply_record(argv));
+                        ahead += n as u64;
+                        let is = |c: &[u8]| argv.first().is_some_and(|a| a.eq_ignore_ascii_case(c));
+                        let more = is(b"MULTI") || !open.is_empty() && !is(b"EXEC");
+                        open.push(argv);
+                        if more {
+                            continue;
+                        }
+                        seq = seq.max(self.run_records(&open));
+                        self.blk.settle();
+                        open.clear();
+                        off += std::mem::take(&mut ahead);
                         self.repl.applied.store(off, Relaxed);
                     }
                     Parsed::Skip(n) => {
                         at += n;
-                        off += n as u64;
+                        ahead += n as u64;
                     }
                     Parsed::Incomplete => break,
                     Parsed::Error(x) => return Err(format!("a bad record from the primary: {x}")),
@@ -400,6 +401,19 @@ struct Spool {
     job: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Whether the disk that holds `f` has less than a tenth and less than 1 GB free.
+fn nearly_full(f: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `st` is a plain structure that the call fills; the descriptor is open while `f` is borrowed.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatvfs(f.as_raw_fd(), &mut st) } != 0 {
+        return false;
+    }
+    #[allow(clippy::unnecessary_cast)] // (the types differ between systems)
+    let (free, all, unit) = (st.f_bavail as u64, st.f_blocks as u64, st.f_frsize as u64);
+    free < all / 10 && free.saturating_mul(unit) < 1 << 30
+}
+
 impl Spool {
     fn start(kv: &Arc<Kv>, from: u64) -> std::io::Result<Spool> {
         let file = Removed(kv.temp_path("records"));
@@ -411,9 +425,18 @@ impl Spool {
             .spawn(move || {
                 let mut out = Vec::new();
                 let mut off = from;
+                let mut checked = from;
                 while !d.load(Relaxed) && !kv.stop.load(Relaxed) {
                     out.clear();
                     let end = kv.repl.read(off, &mut out, Duration::from_millis(50));
+                    // (the primary needs the disk for its own journal: a replica that takes too long starts over)
+                    if off - checked >= 16 << 20 {
+                        checked = off;
+                        if nearly_full(&f) {
+                            crate::cdb_log("kv: the disk is nearly full: the records for a new replica are not kept");
+                            return l.store(u64::MAX, Relaxed);
+                        }
+                    }
                     match end.filter(|_| f.write_all(&out).is_ok()) {
                         Some(end) => off = end,
                         None => return l.store(u64::MAX, Relaxed),

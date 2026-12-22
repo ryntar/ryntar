@@ -356,11 +356,8 @@ impl Server {
     pub fn indices(&self) -> Vec<Arc<Index>> {
         self.cat().indices.values().cloned().collect()
     }
-    pub(crate) fn cat_mut(&self) -> std::sync::RwLockWriteGuard<'_, Catalog> {
-        match self.catalog.write() {
-            Ok(c) => c,
-            Err(p) => p.into_inner(),
-        }
+    pub(crate) fn cat_mut(&self) -> crate::index::CatalogWrite<'_> {
+        crate::index::CatalogWrite(self.catalog.write().unwrap_or_else(|p| p.into_inner()))
     }
 
     pub fn handle(&self, req: &Request) -> Response {
@@ -1314,6 +1311,20 @@ impl Server {
     fn apply_actions(cat: &Catalog, actions: &[J]) -> EsResult<(Aliases, Vec<Arc<Index>>)> {
         let mut aliases = cat.aliases.clone();
         let mut removed_indices: Vec<String> = Vec::new();
+        // (the indices go first, whatever the order: an alias may take the name of one)
+        let mut going: std::collections::HashSet<String> = Default::default();
+        for p in actions.iter().filter_map(|a| a.get("remove_index")) {
+            for k in ["index", "indices"] {
+                let names = match p.get(k) {
+                    Some(J::Array(l)) => l.iter().filter_map(|x| x.as_str()).collect(),
+                    Some(J::String(s)) => vec![s.as_str()],
+                    _ => vec![],
+                };
+                for e in names {
+                    going.extend(cat.resolve(e, false)?.iter().map(|i| i.name.clone()));
+                }
+            }
+        }
         for a in actions {
             let o = a
                 .as_object()
@@ -1340,7 +1351,7 @@ impl Server {
             match kind.as_str() {
                 "add" => {
                     for n in &names {
-                        if cat.indices.contains_key(n) {
+                        if cat.indices.contains_key(n) && !going.contains(n) {
                             return Err(EsError::new(400, "invalid_alias_name_exception", format!("Invalid alias name [{n}]: an index or data stream exists with the same name as the alias")));
                         }
                         for t in &targets {
@@ -3247,7 +3258,14 @@ impl Server {
                 .filter(|t| t.shard == 0 || targets.len() == 1)
                 .map(|t| format!("~{}", t.index.mapping.generation()))
                 .collect();
-            format!("{}?{:?}{exec}{reloaded}{mapped}", body, params)
+            // (and other names, to a query that asks for `_index`)
+            let named = if body.to_string().contains("_index") {
+                let all = targets.iter().map(|t| t.index.names().join(","));
+                all.collect::<Vec<_>>().join("/")
+            } else {
+                String::new()
+            };
+            format!("{}?{:?}{exec}{reloaded}{mapped}{named}", body, params)
         });
         // a request relative to `now` gives a different answer every millisecond: its text is not a cache key
         let cache_key =

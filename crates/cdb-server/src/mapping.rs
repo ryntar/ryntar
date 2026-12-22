@@ -502,6 +502,19 @@ impl Mapping {
                     ty.name()
                 )));
             }
+            // (how a text is searched may change, unlike how it was indexed)
+            if let (
+                Some(FieldDef {
+                    ty: FType::Text { search_analyzer, .. },
+                    ..
+                }),
+                FType::Text {
+                    search_analyzer: now, ..
+                },
+            ) = (self.fields.get_mut(path), ty)
+            {
+                *search_analyzer = now;
+            }
             return Ok(());
         }
         let col = self.alloc(Self::cols_for(&ty));
@@ -1227,6 +1240,11 @@ impl Mapping {
     }
 
     /// Type for a new field from a document value (dynamic: true), taking dynamic_templates into account.
+    /// Whether new fields at `path` are left out (`dynamic: false`).
+    pub fn adds_nothing(&self, path: &str) -> bool {
+        self.dynamic_at(path).0 == Dynamic::False
+    }
+
     pub fn dynamic_field(&mut self, path: &str, v: &J) -> EsResult<Option<()>> {
         let (dynamic, within) = self.dynamic_at(path);
         match dynamic {

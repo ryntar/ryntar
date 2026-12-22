@@ -1386,6 +1386,60 @@ fn a_full_sync_ends_however_much_is_written_meanwhile() {
     p.stop();
 }
 
+/// Snapshots of a replica while records come: a restart finds each of them once.
+#[test]
+fn a_snapshot_of_a_replica_has_a_record_or_its_journal_does() {
+    let (dp, dr) = (tmpdir("snap-primary"), tmpdir("snap-replica"));
+    let (p, r) = (start(Some(dp.clone())), start(Some(dr.clone())));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
+    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    until("the link", || {
+        r.kv.repl.linked.load(std::sync::atomic::Ordering::Relaxed)
+    });
+    let writers: Vec<_> = (0..3)
+        .map(|w| {
+            let addr = p.addr;
+            std::thread::spawn(move || {
+                let mut c = Cli::new(addr);
+                for _ in 0..600 {
+                    c.cmd(&["INCR", &format!("n{w}")]);
+                    c.cmd(&["MULTI"]);
+                    c.cmd(&["INCR", "a"]);
+                    c.cmd(&["INCR", "b"]);
+                    c.cmd(&["EXEC"]);
+                }
+            })
+        })
+        .collect();
+    while writers.iter().any(|w| !w.is_finished()) {
+        r.kv.rewrite(true).unwrap();
+    }
+    writers.into_iter().for_each(|w| w.join().unwrap());
+    until("the replica to have all", || {
+        r.kv.repl.applied.load(std::sync::atomic::Ordering::Relaxed) == p.kv.repl.end()
+    });
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    t.join().unwrap();
+    r.stop();
+    let r = start(Some(dr.clone()));
+    assert_eq!(r.kv.repl.end(), p.kv.repl.end());
+    let mut c = Cli::new(r.addr);
+    for (k, n) in [
+        ("n0", "600"),
+        ("n1", "600"),
+        ("n2", "600"),
+        ("a", "1800"),
+        ("b", "1800"),
+    ] {
+        assert_eq!(c.cmd(&["GET", k]), b(n), "{k}");
+    }
+    r.stop();
+    p.stop();
+    let _ = std::fs::remove_dir_all(dp);
+    let _ = std::fs::remove_dir_all(dr);
+}
+
 #[test]
 fn a_watched_key_that_comes_and_goes_stops_the_transaction() {
     let s = start(None);

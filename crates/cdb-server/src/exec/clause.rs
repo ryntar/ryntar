@@ -235,7 +235,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
     Ok(match q {
         Q::Named { query, .. } => return compile(ctx, query, st, scored),
         Q::MatchAll(b) => Box::new(MatchAll::new(rows, score_of(need, *b))),
-        Q::IndexName { names, pattern, boost } if Q::index_name_matches(names, pattern, &ctx.index.name) => {
+        Q::IndexName { names, pattern, boost } if Q::index_name_matches(names, pattern, ctx.index) => {
             Box::new(MatchAll::new(rows, score_of(need, *boost)))
         }
         Q::IndexName { .. } | Q::MatchNone => Box::new(MatchNone::new(Some(0.0))),

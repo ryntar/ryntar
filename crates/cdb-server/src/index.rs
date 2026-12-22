@@ -2142,6 +2142,8 @@ pub struct Index {
     /// The index itself, when it is shared ([`Index::into_shared`]): batches over the buffer budget are then
     /// written out in threads of their own, and the request that filled the buffer does not wait for them.
     this: std::sync::OnceLock<std::sync::Weak<Index>>,
+    /// The aliases and data streams it is in (`_index` in a query matches them too), kept by [`Catalog::tell_names`].
+    names: RwLock<Arc<Vec<String>>>,
 }
 
 /// What a new mapping is checked for (an index that exists is opened as it is): its analyzers exist, and no
@@ -2555,6 +2557,7 @@ impl Index {
             last_refresh: Mutex::new(std::time::Instant::now()),
             last_search: AtomicU64::new(crate::util::now_ms() as u64),
             has_vectors: std::sync::atomic::AtomicBool::new(has_vectors),
+            names: Default::default(),
             this: std::sync::OnceLock::new(),
         })
     }
@@ -2833,7 +2836,7 @@ impl Index {
                                 .write()
                                 .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
                             if !m.objects.contains(&path) {
-                                m.dynamic_field(&path, v)?;
+                                self.add_dynamic(&mut m, &path, v)?;
                                 // a dynamic template may map the object as a field that is written as one
                                 as_field = m.get(&path).is_some();
                                 as_nested = m.nested.contains_key(&path);
@@ -2978,6 +2981,10 @@ impl Index {
     fn add_dynamic(&self, m: &mut MappingWrite<'_>, path: &str, probe: &J) -> EsResult<Option<()>> {
         /// More than one value adds: the field and its subfields.
         const NEAR: usize = 64;
+        // (before anything is copied or marked as changed: every document may have such fields)
+        if m.adds_nothing(path) {
+            return Ok(None);
+        }
         let limit = self.settings.read().map(|s| s.total_fields_limit).unwrap_or(1000);
         let most = m.fields.len().max(m.objects.len());
         let before = (most + NEAR > limit).then(|| (**m).clone());
@@ -3382,7 +3389,7 @@ impl Index {
                         .write()
                         .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
                     if m.get(target).is_none() {
-                        m.dynamic_field(target, values[0])?;
+                        self.add_dynamic(&mut m, target, values[0])?;
                         let source = f.source_path.clone();
                         if let Some(t) = m.fields.get_mut(target) {
                             t.copy_from.push(source);
@@ -5931,7 +5938,66 @@ impl AliasMeta {
     }
 }
 
+/// The catalog while it is changed: at the end every index learns the names it goes by.
+pub struct CatalogWrite<'a>(pub std::sync::RwLockWriteGuard<'a, Catalog>);
+
+impl std::ops::Deref for CatalogWrite<'_> {
+    type Target = Catalog;
+    fn deref(&self) -> &Catalog {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for CatalogWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Catalog {
+        &mut self.0
+    }
+}
+
+impl Drop for CatalogWrite<'_> {
+    fn drop(&mut self) {
+        self.0.tell_names();
+    }
+}
+
+impl Index {
+    /// The aliases and data streams this index is in.
+    pub fn names(&self) -> Arc<Vec<String>> {
+        self.names.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Whether `expr` (a name or a pattern) means this index: by its name, an alias or a data stream.
+    pub fn goes_by(&self, expr: &str) -> bool {
+        util::wildcard(expr, &self.name) || self.names().iter().any(|n| util::wildcard(expr, n))
+    }
+}
+
 impl Catalog {
+    fn tell_names(&self) {
+        let mut of: HashMap<&str, Vec<String>> = HashMap::new();
+        for (a, members) in &self.aliases {
+            for m in members.keys() {
+                of.entry(m).or_default().push(a.clone());
+            }
+        }
+        for (n, ds) in self.meta.get("data_streams").into_iter().flatten() {
+            for b in ds["indices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str())
+            {
+                of.entry(b).or_default().push(n.clone());
+            }
+        }
+        for (name, i) in &self.indices {
+            let now = of.remove(name.as_str()).unwrap_or_default();
+            if *i.names() != now {
+                *i.names.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(now);
+            }
+        }
+    }
+
     /// The filters of the aliases through which `expr` reaches each index, or `None` for an index reached
     /// directly or through an alias without a filter (Elasticsearch then applies no filter to it). An index
     /// reached through several filtered aliases matches any of their filters.

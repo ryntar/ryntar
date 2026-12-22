@@ -21,8 +21,9 @@ struct St {
     buf: VecDeque<u8>,
     /// Replicas by connection: their address and the offset they acknowledged.
     replicas: BTreeMap<u64, (String, u64)>,
-    /// Those of them that take their keys still: they acknowledge nothing yet.
-    loading: std::collections::BTreeSet<u64>,
+    /// Those of them that take their keys still, or the records that came meanwhile: with the offset they have to
+    /// reach, once they acknowledged anything. Writes do not wait for them.
+    loading: BTreeMap<u64, Option<u64>>,
     /// A write larger than a part of the backlog that replicas have not taken yet: where it begins and ends, and
     /// since when it waits. Without it a replica would start over, for ever if such writes go on.
     large: Option<(u64, u64, Instant)>,
@@ -228,12 +229,12 @@ impl Repl {
         Some(st.end())
     }
 
-    /// `loading`: until its first acknowledgement.
+    /// `loading`: until it has the records there are at its first acknowledgement.
     pub fn attach(&self, conn: u64, addr: String, off: u64, loading: bool) {
         let mut st = lock(&self.st);
         st.replicas.insert(conn, (addr, off));
         if loading {
-            st.loading.insert(conn);
+            st.loading.insert(conn, None);
         }
     }
 
@@ -258,7 +259,12 @@ impl Repl {
         if let Some(r) = st.replicas.get_mut(&conn) {
             r.1 = r.1.max(off);
         }
-        st.loading.remove(&conn);
+        let end = st.end();
+        if let Some(to) = st.loading.get_mut(&conn) {
+            if off >= *to.get_or_insert(end) {
+                st.loading.remove(&conn);
+            }
+        }
         drop(st);
         self.acked.notify_all();
     }
@@ -308,4 +314,25 @@ impl Repl {
 thread_local! {
     /// The end of the backlog after the last records this thread fed (`Repl::take_fed`).
     static FED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A replica counts once it has the records that came while it took its keys.
+    #[test]
+    fn a_replica_that_catches_up_does_not_count_yet() {
+        let r = Repl::default();
+        let from = r.begin();
+        r.attach(1, "a".into(), from, true);
+        let rec = vec![vec![b"SET".to_vec(), b"k".to_vec(), b"v".to_vec()]];
+        r.feed(&rec);
+        let end = r.end();
+        r.ack(1, from);
+        assert_eq!(r.ready(), 0);
+        r.feed(&rec);
+        r.ack(1, end);
+        assert_eq!(r.ready(), 1);
+    }
 }

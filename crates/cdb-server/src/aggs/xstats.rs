@@ -257,8 +257,10 @@ pub enum SSt {
     },
     /// `scripted_metric`: the shard's state while it is collected, then the shards' combined results
     Scripted {
+        #[serde(with = "as_text")]
         state: J,
         init: bool,
+        #[serde(with = "as_text")]
         parts: Vec<J>,
         error: Option<String>,
         /// rows the map script has not run on yet (never sent: the shard finishes them)
@@ -268,6 +270,19 @@ pub enum SSt {
         #[serde(skip)]
         rows: usize,
     },
+}
+
+/// JSON between nodes, as text: bincode cannot read a value whose type it is not told.
+mod as_text {
+    use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<T: Serialize, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+        serde_json::to_string(v)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(s)
+    }
+    pub fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
+        serde_json::from_str(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
 }
 
 /// The values of a row for a map script: (field, its values), and the score.

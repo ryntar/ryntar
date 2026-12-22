@@ -1,8 +1,9 @@
 //! Clients waiting in `BLPOP`, `BLMOVE`, `XREAD BLOCK` and the like: they are served in the order they came,
 //! per key, and woken by the writes to the keys they wait for.
 use crate::types::Bytes;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -14,6 +15,27 @@ struct Client {
     /// `CLIENT UNBLOCK` asked for: with an error (else as a timeout).
     unblock: Option<bool>,
     cv: Arc<Condvar>,
+    /// The writers that woke it (see `TOKEN`), and the wake-up each of them waits for.
+    by: Vec<(u64, u64)>,
+}
+
+thread_local! {
+    /// What the wake-ups by this thread since its last [`Waiters::settle`] go by; 0: there were none.
+    static TOKEN: Cell<u64> = const { Cell::new(0) };
+    /// The blocked client that tries again on this thread: whom it wakes the writers wait for that woke it.
+    static TRYING: Cell<u64> = const { Cell::new(0) };
+}
+
+static TOKENS: AtomicU64 = AtomicU64::new(1);
+
+/// The token of this thread.
+fn token() -> u64 {
+    TOKEN.with(|t| {
+        if t.get() == 0 {
+            t.set(TOKENS.fetch_add(1, Ordering::Relaxed));
+        }
+        t.get()
+    })
 }
 
 #[derive(Default)]
@@ -22,23 +44,50 @@ struct St {
     /// Clients of `XREADGROUP` per key: they wait for the key to go too (`total_blocking_keys_on_nokey`).
     nokey: HashMap<Bytes, usize>,
     clients: HashMap<u64, Client>,
-    /// Clients woken that did not try since.
-    behind: usize,
+    /// Clients woken that did not try since, by the token of the writer that waits for them.
+    behind: HashMap<u64, usize>,
 }
 
 impl St {
-    fn wake(&mut self, id: u64) {
-        if let Some(c) = self.clients.get_mut(&id) {
-            self.behind += usize::from(c.tried >= c.want);
-            c.want = c.tried.max(c.want) + 1;
-            c.cv.notify_all();
+    /// The writers for whom this thread wakes clients.
+    fn writers(&self) -> Vec<u64> {
+        match self.clients.get(&TRYING.with(Cell::get)) {
+            Some(c) => c.by.iter().map(|b| b.0).collect(),
+            None => vec![token()],
         }
     }
 
-    fn wake_keys(&mut self, keys: &[Bytes]) {
+    fn wake(&mut self, id: u64, writers: &[u64]) {
+        let Some(c) = self.clients.get_mut(&id) else { return };
+        c.want = c.tried.max(c.want) + 1;
+        for w in writers {
+            match c.by.iter_mut().find(|b| b.0 == *w) {
+                Some(b) => b.1 = c.want,
+                None => {
+                    c.by.push((*w, c.want));
+                    *self.behind.entry(*w).or_default() += 1;
+                }
+            }
+        }
+        c.cv.notify_all();
+    }
+
+    fn wake_keys(&mut self, keys: &[Bytes], writers: &[u64]) {
         for k in keys {
             for id in self.queues.get(k).cloned().unwrap_or_default() {
-                self.wake(id);
+                self.wake(id, writers);
+            }
+        }
+    }
+
+    /// The writers in `by` wait for one client less.
+    fn caught_up(&mut self, by: &[(u64, u64)]) {
+        for (w, _) in by {
+            if let Some(n) = self.behind.get_mut(w) {
+                *n -= 1;
+                if *n == 0 {
+                    self.behind.remove(w);
+                }
             }
         }
     }
@@ -101,12 +150,18 @@ impl Waiters {
                 }
             }
         }
-        if let Some(c) = st.clients.remove(&client) {
-            st.behind -= usize::from(c.tried < c.want);
-            self.count.fetch_sub(1, Ordering::Relaxed);
-        }
-        // (the next in line may take now)
-        st.wake_keys(keys);
+        let by = match st.clients.remove(&client) {
+            Some(c) => {
+                self.count.fetch_sub(1, Ordering::Relaxed);
+                c.by
+            }
+            None => Vec::new(),
+        };
+        TRYING.with(|t| t.set(0));
+        // (the next in line may take now: whoever waits for this client waits for them)
+        let writers: Vec<u64> = by.iter().map(|b| b.0).collect();
+        st.wake_keys(keys, &writers);
+        st.caught_up(&by);
         self.settled.notify_all();
     }
 
@@ -135,7 +190,12 @@ impl Waiters {
     /// Wakes the clients that wait for `keys` after a write to them.
     pub fn wake(&self, keys: &[Bytes]) {
         if !keys.is_empty() && !self.none() {
-            self.lock().wake_keys(keys);
+            let mut st = self.lock();
+            // (nobody waits for these keys: nobody to wait for after the write either)
+            if keys.iter().any(|k| st.queues.contains_key(k)) {
+                let writers = st.writers();
+                st.wake_keys(keys, &writers);
+            }
         }
     }
 
@@ -144,40 +204,49 @@ impl Waiters {
         if !self.none() {
             let mut st = self.lock();
             let all: Vec<u64> = st.clients.keys().copied().collect();
+            let writers = st.writers();
             for id in all {
-                st.wake(id);
+                st.wake(id, &writers);
             }
         }
     }
 
     /// The last wake-up of `client`: taken before it tries, and given to [`Waiters::tried`] after.
     pub fn asked(&self, client: u64) -> u64 {
-        self.lock().clients.get(&client).map_or(0, |c| c.want)
+        let st = self.lock();
+        let Some(c) = st.clients.get(&client) else { return 0 };
+        TRYING.with(|t| t.set(client));
+        c.want
     }
 
     /// A blocked client tried again after its wake-up `seen`.
     pub fn tried(&self, client: u64, seen: u64) {
         let mut st = self.lock();
         let Some(c) = st.clients.get_mut(&client) else { return };
-        let before = c.tried < c.want;
+        TRYING.with(|t| t.set(0));
         c.tried = c.tried.max(seen);
-        if before && c.tried >= c.want {
-            st.behind -= 1;
+        let tried = c.tried;
+        let (done, left) = std::mem::take(&mut c.by).into_iter().partition(|b| b.1 <= tried);
+        c.by = left;
+        let done: Vec<(u64, u64)> = done;
+        if !done.is_empty() {
+            st.caught_up(&done);
             self.settled.notify_all();
         }
     }
 
-    /// After a write: waits until every client it woke tried again (and those that the writes of these woke), so
+    /// After a write: waits until every client this thread woke tried again (and those that the writes of these woke), so
     /// the writer's next command sees what they took, as Redis serves them before it replies.
     /// At most 200 ms: a client that does not get to run does not hold the writer.
     pub fn settle(&self) {
-        if self.none() {
+        let me = TOKEN.with(|t| t.replace(0));
+        if me == 0 {
             return;
         }
         let st = self.lock();
         let _ = self
             .settled
-            .wait_timeout_while(st, Duration::from_millis(200), |st| st.behind > 0);
+            .wait_timeout_while(st, Duration::from_millis(200), |st| st.behind.contains_key(&me));
     }
 
     /// Waits until `client` is woken or unblocked, at most `d`.
@@ -191,5 +260,49 @@ impl Waiters {
                 .get(&client)
                 .is_some_and(|c| c.tried >= c.want && c.unblock.is_none())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// A writer waits for the clients it woke and those they woke, and for nobody else's.
+    #[test]
+    fn a_writer_waits_for_its_own_clients() {
+        let w = Arc::new(Waiters::default());
+        let key = |k: &str| vec![k.as_bytes().to_vec()];
+        w.register(&key("a"), 1, false);
+        w.register(&key("b"), 2, false);
+        let other = w.clone();
+        std::thread::spawn(move || other.wake(&[b"a".to_vec()])).join().unwrap();
+        let t = Instant::now();
+        w.wake(&key("nobody"));
+        w.settle();
+        assert!(t.elapsed() < Duration::from_millis(100));
+        // client 1 tries, and wakes client 2; this thread woke 1 as well
+        w.wake(&key("a"));
+        let c = w.clone();
+        let both = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let seen = c.asked(1);
+            c.wake(&[b"b".to_vec()]);
+            c.tried(1, seen);
+            std::thread::sleep(Duration::from_millis(40));
+            let seen = c.asked(2);
+            c.tried(2, seen);
+        });
+        let t = Instant::now();
+        w.settle();
+        let took = t.elapsed();
+        assert!(
+            took >= Duration::from_millis(50) && took < Duration::from_millis(190),
+            "{took:?}"
+        );
+        both.join().unwrap();
+        w.unregister(&key("a"), 1, false);
+        w.unregister(&key("b"), 2, false);
+        assert!(w.lock().behind.is_empty() && w.none());
     }
 }

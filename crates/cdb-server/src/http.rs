@@ -269,7 +269,7 @@ impl Gate {
     /// other nodes: a client request there holds a place while it waits for this one, and two nodes full of client
     /// requests would wait for each other. The places of the clients bound them.
     fn counts(path: &str) -> bool {
-        !(path.starts_with("/_internal/") || path.starts_with("/_health/"))
+        !(path.starts_with("/_internal/") || matches!(path, "/_health/live" | "/_health/ready"))
     }
     fn enter(&self) -> Admit {
         let Ok(mut s) = self.state.lock() else {

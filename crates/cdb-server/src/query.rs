@@ -972,13 +972,16 @@ fn index_name_query(q: Q) -> Q {
 }
 
 impl Q {
-    /// Whether a query on `_index` takes the documents of the index `name`.
+    /// Whether a query on `_index` takes the documents of `index`.
     pub fn index_name_matches(
         names: &[String],
         pattern: &Option<Arc<crate::multiterm::TermMatcher>>,
-        name: &str,
+        index: &crate::index::Index,
     ) -> bool {
-        names.iter().any(|n| n == name) || pattern.as_ref().is_some_and(|p| p.is_match(name))
+        names.iter().any(|n| index.goes_by(n))
+            || pattern
+                .as_ref()
+                .is_some_and(|p| p.is_match(&index.name) || index.names().iter().any(|n| p.is_match(n)))
     }
 }
 
@@ -2054,7 +2057,7 @@ pub struct ShardCtx<'a> {
     /// expanded once per request, evaluated on every segment.
     expanded: std::sync::Mutex<HashMap<usize, Arc<Q>>>,
     /// The tokens left of a pruned `sparse_vector` query, by the address of the query: statistics of all segments.
-    sparse_kept: std::sync::Mutex<HashMap<usize, SparseTokens>>,
+    sparse_kept: std::sync::Mutex<HashMap<String, SparseTokens>>,
     /// `knn` queries: the default `k` and the clauses already evaluated on this shard
     pub knn: crate::vectors::KnnCtx,
     /// The segments term statistics are taken over when not those of the shard: all shards of the index
@@ -2487,7 +2490,7 @@ impl<'a> ShardCtx<'a> {
         Ok(match q {
             Q::Nested(n) => return self.eval_nested(n, st, need),
             Q::MatchAll(b) => filt(all_rows(st), *b),
-            Q::IndexName { names, pattern, boost } if Q::index_name_matches(names, pattern, &self.index.name) => {
+            Q::IndexName { names, pattern, boost } if Q::index_name_matches(names, pattern, self.index) => {
                 filt(all_rows(st), *boost)
             }
             Q::Sparse(s) => crate::sparse::eval(self, st, s, need)?,
@@ -5180,7 +5183,12 @@ impl<'a> ShardCtx<'a> {
         q: &crate::sparse::SparseQ,
         make: impl FnOnce() -> EsResult<Vec<(String, f32)>>,
     ) -> EsResult<SparseTokens> {
-        let key = q as *const _ as usize;
+        // (as written: nothing is dropped)
+        if matches!(q.prune, crate::sparse::Prune::Off) {
+            return Ok(Arc::new(make()?));
+        }
+        // (by what it says: a query made for one clause is gone before the next, which may get its address)
+        let key = format!("{q:?}");
         let mut known = self.sparse_kept.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(k) = known.get(&key) {
             return Ok(k.clone());

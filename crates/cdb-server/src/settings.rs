@@ -281,11 +281,34 @@ fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
     std::env::var(env).unwrap_or_else(|_| default.to_string())
 }
 
+/// Refuses a variable that is there but says nothing (`RYNTAR_PASSWORD=${DB_PASSWORD}` with the other one not set): the
+/// server was meant to be closed, and must not start open.
+fn not_blank(env: &str) -> Result<(), String> {
+    match std::env::var(env) {
+        Ok(v) if v.trim().is_empty() => Err(format!("{env} is set but empty: give it a value or do not set it")),
+        _ => Ok(()),
+    }
+}
+
+/// The file with secrets that `--<name>` or `env` gives; empty: neither is there.
+fn path_flag(rest: &[String], name: &str, env: &str) -> Result<String, String> {
+    const NONE: &str = "\0";
+    let v = flag(rest, name, env, NONE);
+    if v == NONE {
+        return Ok(String::new());
+    }
+    if v.trim().is_empty() {
+        return Err(format!("--{name} / {env} is given but empty"));
+    }
+    Ok(v)
+}
+
 /// Reads a secret from `--<name>-file` / `<ENV>_FILE` (preferred: a mounted secret) or from `<ENV>`.
 /// Secrets are deliberately not accepted as plain command-line values: those are visible in the process list.
 fn secret(rest: &[String], name: &str, env: &str) -> Result<Option<String>, String> {
-    let file = flag(rest, &format!("{name}-file"), &format!("{env}_FILE"), "");
+    let file = path_flag(rest, &format!("{name}-file"), &format!("{env}_FILE"))?;
     let value = if file.is_empty() {
+        not_blank(env)?;
         std::env::var(env).unwrap_or_default()
     } else {
         let text = std::fs::read_to_string(&file).map_err(|e| format!("{name} file {file}: {e}"))?;
@@ -318,7 +341,7 @@ pub(crate) fn check_cluster_secret(secret: Option<&str>, cluster: bool) -> Resul
 /// The credentials of the auth file and the password of the built-in superuser.
 fn credentials(rest: &[String]) -> Result<Vec<Credential>, String> {
     let mut credentials = Vec::new();
-    let file = flag(rest, "auth-file", "RYNTAR_AUTH_FILE", "");
+    let file = path_flag(rest, "auth-file", "RYNTAR_AUTH_FILE")?;
     if !file.is_empty() {
         let text = std::fs::read_to_string(&file).map_err(|e| format!("auth file {file}: {e}"))?;
         credentials = auth::parse_credentials(&text).map_err(|e| format!("auth file {file}: {e}"))?;

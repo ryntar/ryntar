@@ -347,7 +347,7 @@ fn parse_with(format: &str, s: &str) -> Result<Option<Parsed>, String> {
     let epoch = |scale: i64| {
         let v = s.parse::<i64>().ok()?;
         Some(Parsed {
-            local: in_range(v.checked_mul(scale)?)?,
+            local: v.checked_mul(scale)?,
             offset: Some(0),
             unit: Unit::Milli,
         })
@@ -420,7 +420,9 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
                 .format
                 .as_deref()
                 .is_some_and(|f| f.split("||").all(|p| p.trim() == "epoch_second"));
-            return in_range(if seconds { x.saturating_mul(1000) } else { x })
+            // (nothing is computed with it: `Long.MAX_VALUE` is an end that never comes)
+            return x
+                .checked_mul(if seconds { 1000 } else { 1 })
                 .ok_or_else(|| format!("failed to parse date field [{n}]"));
         }
         J::String(s) => s.trim(),
@@ -431,6 +433,7 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
         (o.now, rest, None)
     } else if let Some((date, math)) = s.split_once("||") {
         let p = parse_absolute(date, o)?;
+        in_range(p.local).ok_or_else(|| format!("failed to parse date field [{date}]"))?;
         (to_utc(&p, o), math, None)
     } else {
         let p = parse_absolute(s, o)?;
