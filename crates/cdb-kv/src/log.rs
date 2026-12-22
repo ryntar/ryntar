@@ -345,7 +345,9 @@ pub struct Log {
     /// Older entries, in files; all of them before those in memory.
     cold: Vec<Seg>,
     cold_len: usize,
-    hot: Vec<Block>,
+    /// Shared between copies of the stream (a snapshot holds one while writes go on): a write copies only the
+    /// block it changes, not the whole stream.
+    hot: Vec<Arc<Block>>,
     hot_len: usize,
     /// Bytes of the live fields in memory.
     hot_bytes: usize,
@@ -405,13 +407,13 @@ impl Log {
         if self.last_id().is_none_or(|l| id > l) {
             if self.hot.last().is_none_or(|b| b.data.len() >= BLOCK_BYTES) {
                 if let Some(b) = self.hot.last_mut() {
-                    b.shrink();
+                    Arc::make_mut(b).shrink();
                     self.hot_mem += b.mem();
                 }
-                self.hot.push(Block::default());
+                self.hot.push(Arc::default());
             }
             if let Some(b) = self.hot.last_mut() {
-                b.push(id, f);
+                Arc::make_mut(b).push(id, f);
             }
             self.hot_len += 1;
             return;
@@ -420,7 +422,7 @@ impl Log {
         let (bi, at) = match self.hot_at(&id) {
             Some(x) => x,
             None => {
-                self.hot.push(Block::default());
+                self.hot.push(Arc::default());
                 (0, Err(0))
             }
         };
@@ -449,7 +451,7 @@ impl Log {
             b.shrink();
             self.hot_mem += b.mem();
         }
-        self.hot[bi] = b;
+        self.hot[bi] = Arc::new(b);
     }
 
     fn seg_of(&self, id: &Sid) -> Option<(usize, usize)> {
@@ -465,7 +467,7 @@ impl Log {
     pub fn remove(&mut self, id: &Sid) -> bool {
         if let Some((bi, Ok(k))) = self.hot_at(id) {
             let last = bi + 1 == self.hot.len();
-            let b = &mut self.hot[bi];
+            let b = Arc::make_mut(&mut self.hot[bi]);
             let before = b.mem();
             self.hot_bytes -= b.len[k] as usize;
             b.remove(k);
@@ -548,7 +550,7 @@ impl Log {
         };
         self.hot[from..to.max(from)]
             .iter()
-            .map(move |b| (b, b.bounds(lo.as_ref(), hi.as_ref())))
+            .map(move |b| (&**b, b.bounds(lo.as_ref(), hi.as_ref())))
             .filter(|(_, r)| !r.is_empty())
     }
 
@@ -580,7 +582,7 @@ impl Log {
 
     /// Memory of the entries in memory, and what files cost in memory.
     pub fn mem(&self) -> usize {
-        self.hot_mem + self.hot.last().map_or(0, Block::mem) + self.cold_len * 28 + self.cold.len() * 96
+        self.hot_mem + self.hot.last().map_or(0, |b| b.mem()) + self.cold_len * 28 + self.cold.len() * 96
     }
 
     /// Moves the oldest half of the entries in memory to a file when they take more than the set size.
@@ -593,10 +595,10 @@ impl Log {
         // (a growing block that holds it all is closed, so that it can go)
         if self.hot.len() < 2 {
             if let Some(b) = self.hot.last_mut() {
-                b.shrink();
+                Arc::make_mut(b).shrink();
                 self.hot_mem += b.mem();
             }
-            self.hot.push(Block::default());
+            self.hot.push(Arc::default());
         }
         let path = dir.join(format!("{:016x}.seg", sp.seq.fetch_add(1, Relaxed)));
         let file = match File::options().read(true).write(true).create_new(true).open(&path) {
@@ -662,6 +664,32 @@ mod tests {
             b"f".to_vec(),
             format!("value-{i}").repeat((i % 7) as usize + 1).into_bytes(),
         ])
+    }
+
+    #[test]
+    fn a_copy_shares_its_full_blocks_and_writes_stay_apart() {
+        let mut l = Log::default();
+        for i in 1..=10_000u64 {
+            l.insert(Sid::new(i, 0), f(i));
+        }
+        let n = l.hot.len();
+        assert!(n > 2, "one block only");
+        let before = l.clone();
+        let mut c = l.clone();
+        // (a snapshot holds `before` while writes go on: only the blocks written are copied)
+        c.insert(Sid::new(10_001, 0), f(10_001));
+        assert!(c.remove(&Sid::new(5, 0)));
+        let shared = (0..n).filter(|&k| Arc::ptr_eq(&c.hot[k], &l.hot[k])).count();
+        assert_eq!(
+            shared,
+            n - 2,
+            "the first and the last block are copied, the rest shared"
+        );
+        assert!(l == before);
+        assert_eq!(l.len(), 10_000);
+        assert_eq!(c.len(), 10_000);
+        assert!(l.contains_key(&Sid::new(5, 0)) && !c.contains_key(&Sid::new(5, 0)));
+        assert!(c.contains_key(&Sid::new(10_001, 0)) && !l.contains_key(&Sid::new(10_001, 0)));
     }
 
     #[test]
