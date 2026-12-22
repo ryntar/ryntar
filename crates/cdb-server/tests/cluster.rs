@@ -916,8 +916,9 @@ fn a_kv_primary_that_was_frozen_acknowledges_no_lost_writes() {
     let c = Cluster::start_with("kvfrozen", true);
     let p = wait_primary(&c, &[0, 1, 2], "at the start");
     let signal = |s: &str| {
-        let ok = Command::new("kill")
-            .args([s, &c.nodes[p].id().to_string()])
+        // (the one of the shell: slim images have no program of this name)
+        let ok = Command::new("sh")
+            .args(["-c", &format!("kill {s} {}", c.nodes[p].id())])
             .status()
             .is_ok_and(|s| s.success());
         assert!(ok, "kill {s}");
