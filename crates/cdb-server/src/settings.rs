@@ -284,7 +284,12 @@ fn secret(rest: &[String], name: &str, env: &str) -> Result<Option<String>, Stri
     let value = if file.is_empty() {
         std::env::var(env).unwrap_or_default()
     } else {
-        std::fs::read_to_string(&file).map_err(|e| format!("{name} file {file}: {e}"))?
+        let text = std::fs::read_to_string(&file).map_err(|e| format!("{name} file {file}: {e}"))?;
+        // (a server meant to be closed must not start open)
+        if text.trim().is_empty() {
+            return Err(format!("{name} file {file} is empty"));
+        }
+        text
     };
     let value = value.trim().to_string();
     Ok((!value.is_empty()).then_some(value))
@@ -313,6 +318,9 @@ fn credentials(rest: &[String]) -> Result<Vec<Credential>, String> {
     if !file.is_empty() {
         let text = std::fs::read_to_string(&file).map_err(|e| format!("auth file {file}: {e}"))?;
         credentials = auth::parse_credentials(&text).map_err(|e| format!("auth file {file}: {e}"))?;
+        if credentials.is_empty() {
+            return Err(format!("auth file {file} names no user"));
+        }
     }
     // the same convention as the Elasticsearch image: a password for the built-in superuser
     if let Some(password) = secret(rest, "password", "RYNTAR_PASSWORD")? {
@@ -534,6 +542,28 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn an_empty_auth_or_password_file_does_not_open_the_server() {
+        let f = std::env::temp_dir().join(format!("ryntar-empty-auth-{}", std::process::id()));
+        for (flag, text) in [
+            ("auth-file", ""),
+            ("auth-file", "# nobody\n\n"),
+            ("password-file", " \n"),
+        ] {
+            std::fs::write(&f, text).unwrap();
+            let args = [format!("--{flag}"), f.display().to_string()];
+            assert!(credentials(&args).is_err(), "{flag} {text:?}");
+        }
+        std::fs::write(&f, "a:read:x\n").unwrap();
+        assert_eq!(
+            credentials(&["--auth-file".into(), f.display().to_string()])
+                .unwrap()
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]

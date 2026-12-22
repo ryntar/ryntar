@@ -2957,6 +2957,9 @@ struct Exec<'a> {
     done: bool,
     w: Warnings,
     emitted: u64,
+    /// rows pushed, and why no more are taken (the memory of the server)
+    pushed: usize,
+    refused: Option<EsError>,
 }
 
 impl<'a> Exec<'a> {
@@ -2971,6 +2974,8 @@ impl<'a> Exec<'a> {
             done: false,
             w: Warnings::default(),
             emitted: 0,
+            pushed: 0,
+            refused: None,
         }
     }
 
@@ -2986,6 +2991,13 @@ impl<'a> Exec<'a> {
     fn push(&mut self, mut row: Vec<V>) {
         if self.done {
             return;
+        }
+        self.pushed += 1;
+        if self.pushed % 1024 == 0 {
+            if let Err(e) = crate::memgov::check_search("esql") {
+                (self.done, self.refused) = (true, Some(e));
+                return;
+            }
         }
         let stop = self.blocking();
         for i in 0..stop {
@@ -3045,7 +3057,8 @@ impl<'a> Exec<'a> {
             Step::Sort(keys) => {
                 self.sort_buf.push(row);
                 // a sort followed by a limit keeps only the best rows
-                if let Some(Step::Limit(n)) = self.steps.get(stop + 1) {
+                let next = self.steps[stop + 1..].iter().find(|s| !matches!(s, Step::Project(_)));
+                if let Some(Step::Limit(n)) = next {
                     if self.sort_buf.len() > 2 * n.max(&1) + 1024 {
                         sort_rows(&mut self.sort_buf, keys, &mut self.w);
                         self.sort_buf.truncate(*n);
@@ -3443,6 +3456,9 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
                 return Err(e);
             }
         }
+    }
+    if let Some(e) = ex.refused.take() {
+        return Err(e);
     }
     let (rows, warnings, emitted) = match blocked {
         Some(rows) => ex.finish_with(rows),

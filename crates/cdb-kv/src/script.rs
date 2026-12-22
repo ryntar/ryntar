@@ -348,6 +348,9 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
     }
 }
 
+/// The deepest `cjson` goes, whatever a script sets: each level takes some of the stack of the connection.
+const MAX_JSON_DEPTH: usize = 1000;
+
 /// The settings of `cjson`.
 #[derive(Clone, Copy)]
 struct JsonCfg {
@@ -404,7 +407,7 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
         Value::Number(f) => num(out, *f)?,
         Value::String(x) => string(out, &x.as_bytes()),
         Value::Table(t) => {
-            if depth >= cfg.enc_depth {
+            if depth >= cfg.enc_depth.min(MAX_JSON_DEPTH) {
                 return Err(lerr(format!("Cannot serialise, excessive nesting ({})", depth + 1)));
             }
             match array_len(t) {
@@ -905,6 +908,8 @@ end)
 for _, name in ripairs({"redis", "cjson", "cmsgpack", "bit", "string", "math", "table", "os", "coroutine"}) do
   if realG[name] then realG[name] = readonly(realG[name]) end
 end
+-- (strings have their methods from the real table: it must not be reached through them)
+gmt("").__metatable = false
 realG.server = realG.redis
 realG.setmetatable = function(t, m)
   if ro[t] then error("Attempt to modify a readonly table", 2) end
@@ -1039,7 +1044,7 @@ impl Engine {
                 let j: serde_json::Value = serde_json::from_slice(&x.as_bytes())
                     .map_err(|e| lerr(format!("Expected value but found invalid token: {e}")))?;
                 let d = json_depth(&j);
-                if d > cfg.dec_depth {
+                if d > cfg.dec_depth.min(MAX_JSON_DEPTH) {
                     return Err(lerr(format!(
                         "Found too many nested data structures ({})",
                         cfg.dec_depth + 1

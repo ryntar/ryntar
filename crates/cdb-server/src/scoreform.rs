@@ -8,6 +8,7 @@
 use crate::error::EsResult;
 use crate::query::{parse_msm, Fuzz, ShardCtx, Q};
 use serde_json::{json, Value as J};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The boost of `q`; `None` for a kind that keeps none of its own.
@@ -247,17 +248,56 @@ fn same(a: &Q, b: &Q) -> Option<(f32, f32)> {
                 boost: b,
             },
         ) if tie == t && same_set(queries, q) => Some((*boost, *b)),
-        // (rarely named twice, so compared the long way)
-        (Q::Range { field, boost, .. }, Q::Range { field: f, boost: c, .. })
-        | (Q::Exists { field, boost }, Q::Exists { field: f, boost: c })
-        | (Q::MatchPhrasePrefix { field, boost, .. }, Q::MatchPhrasePrefix { field: f, boost: c, .. })
-        | (Q::BoolPrefix { field, boost, .. }, Q::BoolPrefix { field: f, boost: c, .. })
-            if field == f && format!("{:?}", unboosted(a)) == format!("{:?}", unboosted(b)) =>
-        {
-            Some((*boost, *c))
-        }
+        // (the parts that differ first; what is left, rarely needed, the long way)
+        (
+            Q::Range {
+                field,
+                gt,
+                gte,
+                lt,
+                lte,
+                boost,
+                ..
+            },
+            Q::Range {
+                field: f,
+                gt: g,
+                gte: h,
+                lt: l,
+                lte: m,
+                boost: c,
+                ..
+            },
+        ) if field == f && (gt, gte, lt, lte) == (g, h, l, m) && alike(a, b) => Some((*boost, *c)),
+        (Q::Exists { field, boost }, Q::Exists { field: f, boost: c }) if field == f => Some((*boost, *c)),
+        (
+            Q::MatchPhrasePrefix {
+                field, query, boost, ..
+            },
+            Q::MatchPhrasePrefix {
+                field: f,
+                query: q,
+                boost: c,
+                ..
+            },
+        )
+        | (
+            Q::BoolPrefix {
+                field, query, boost, ..
+            },
+            Q::BoolPrefix {
+                field: f,
+                query: q,
+                boost: c,
+                ..
+            },
+        ) if field == f && query == q && alike(a, b) => Some((*boost, *c)),
         _ => None,
     }
+}
+
+fn alike(a: &Q, b: &Q) -> bool {
+    format!("{:?}", unboosted(a)) == format!("{:?}", unboosted(b))
 }
 
 /// Clauses named several times become one with the sum of the boosts; whether there were any.
@@ -290,6 +330,7 @@ fn merge(clauses: &mut Vec<Q>) -> bool {
 }
 
 /// What a clause is made of.
+#[derive(Clone)]
 enum Parts {
     /// any of these (at least one)
     Any(Vec<Q>),
@@ -308,9 +349,60 @@ pub(crate) fn least(msm: Option<&J>, n: usize, required: bool) -> EsResult<i64> 
     })
 }
 
+type KnownParts = (usize, HashMap<String, Option<Parts>>);
+
+thread_local! {
+    /// The calls of `score_form` and `parts` this thread is in, and the parts found in them.
+    static KNOWN: std::cell::RefCell<KnownParts> = std::cell::RefCell::new((0, HashMap::new()));
+}
+
+struct Known;
+
+impl Known {
+    fn enter() -> Known {
+        KNOWN.with(|k| k.borrow_mut().0 += 1);
+        Known
+    }
+}
+
+impl Drop for Known {
+    fn drop(&mut self) {
+        KNOWN.with(|k| {
+            let mut k = k.borrow_mut();
+            k.0 -= 1;
+            if k.0 == 0 {
+                k.1 = HashMap::new();
+            }
+        })
+    }
+}
+
+/// Whether a compound query has another one right in it.
+fn holds_compound(q: &Q) -> bool {
+    let compound = |q: &Q| {
+        matches!(
+            q,
+            Q::Bool { .. } | Q::DisMax { .. } | Q::Named { .. } | Q::Tolerant { .. }
+        )
+    };
+    match q {
+        Q::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            ..
+        } => [must, filter, should, must_not].into_iter().flatten().any(compound),
+        Q::DisMax { queries, .. } => queries.iter().any(compound),
+        Q::Named { query, .. } | Q::Tolerant { query, .. } => compound(query),
+        _ => false,
+    }
+}
+
 impl ShardCtx<'_> {
     /// The query that scores as Lucene would score `q`, when it is another one than `q` itself.
     pub(crate) fn score_form(&self, q: &Q) -> EsResult<Option<Q>> {
+        let _known = holds_compound(q).then(Known::enter);
         match q {
             Q::Bool {
                 must,
@@ -584,7 +676,24 @@ impl ShardCtx<'_> {
 
     /// The clauses a nested query is made of when Lucene pulls them up into the query around it: those of a `bool`
     /// without a boost that has only optional, or only required ones.
+    ///
+    /// Each level of nested queries asks for the parts of the level below several times, so those of queries
+    /// around other compound queries are kept until the outermost call is done.
     fn parts(&self, q: &Q) -> EsResult<Option<Parts>> {
+        if !holds_compound(q) {
+            return self.parts_of(q);
+        }
+        let _known = Known::enter();
+        let key = format!("{q:?}");
+        if let Some(p) = KNOWN.with(|k| k.borrow().1.get(&key).cloned()) {
+            return Ok(p);
+        }
+        let p = self.parts_of(q)?;
+        KNOWN.with(|k| k.borrow_mut().1.insert(key, p.clone()));
+        Ok(p)
+    }
+
+    fn parts_of(&self, q: &Q) -> EsResult<Option<Parts>> {
         if let Some(g) = self.graph_query(q)? {
             // (the clauses in `g` have the boost of the query; a query of several clauses with one stays together)
             let boosted = matches!(q, Q::Match { boost, .. }

@@ -32,6 +32,8 @@ const PROTOCOL: &str = "2025-06-18";
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LOG_LINES: usize = 100;
 const MAX_RESULT: usize = 4 << 20;
+/// The bytes of all log lines together; what is past them is cut.
+const MAX_LOG: usize = 64 << 10;
 /// Calls of `run` at once: each may hold its interpreter's memory limit.
 const MAX_RUNNING: usize = 4;
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -196,7 +198,7 @@ fn fail(e: impl Into<String>) -> String {
     json!({"ok": false, "e": e.into()}).to_string()
 }
 
-fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String) -> String {
+fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max: usize) -> String {
     if let Err(e) = call.admit() {
         return fail(e);
     }
@@ -205,6 +207,13 @@ fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String) -> 
     }
     let r = db.request(method, path, body.into_bytes());
     let status = r.status();
+    // (the program could not hold it, and here it would be three copies)
+    if r.body().len() > max {
+        return fail(format!(
+            "the response is {} bytes, more than a program can hold: ask for less",
+            r.body().len()
+        ));
+    }
     let v: J =
         serde_json::from_slice(r.body()).unwrap_or_else(|_| J::String(String::from_utf8_lossy(r.body()).into_owned()));
     if status >= 400 {
@@ -269,11 +278,11 @@ fn run(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, code: &str)
     let result = ctx.with(|ctx| -> Result<String, String> {
         let g = ctx.globals();
         let js = |e: rquickjs::Error| e.to_string();
-        let (c, d) = (call.clone(), db.clone());
+        let (c, d, max) = (call.clone(), db.clone(), cfg.memory);
         g.set(
             "__es",
             Function::new(ctx.clone(), move |m: String, p: String, b: String| {
-                es_op(&d, &c, &m, &p, b)
+                es_op(&d, &c, &m, &p, b, max)
             })
             .map_err(js)?,
         )
@@ -287,9 +296,14 @@ fn run(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, code: &str)
         let c = call.clone();
         g.set(
             "__log",
-            Function::new(ctx.clone(), move |line: String| {
+            Function::new(ctx.clone(), move |mut line: String| {
                 let mut l = c.log.lock().unwrap_or_else(|p| p.into_inner());
-                if l.len() < MAX_LOG_LINES {
+                let left = MAX_LOG.saturating_sub(l.iter().map(String::len).sum());
+                if l.len() < MAX_LOG_LINES && left > 0 {
+                    if line.len() > left {
+                        line.truncate(line.floor_char_boundary(left));
+                        line.shrink_to_fit();
+                    }
                     l.push(line);
                 }
             })

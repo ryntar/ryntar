@@ -527,6 +527,8 @@ impl Path {
         let mut q = Q {
             s: body.as_bytes(),
             i: 0,
+            depth: 0,
+            terms: 0,
         };
         let segs = q.segs(false)?;
         if q.i < q.s.len() {
@@ -745,7 +747,14 @@ fn eval(root: &J, cur: &J, e: &Expr) -> bool {
 struct Q<'a> {
     s: &'a [u8],
     i: usize,
+    /// parentheses and filters around this place, and the terms of all filters: reading, evaluating and dropping an
+    /// expression recurse
+    depth: usize,
+    terms: usize,
 }
+
+const MAX_FILTER_DEPTH: usize = 64;
+const MAX_FILTER_TERMS: usize = 1024;
 
 impl Q<'_> {
     fn bad(&self) -> String {
@@ -927,6 +936,10 @@ impl Q<'_> {
     }
 
     fn or(&mut self) -> Result<Expr, String> {
+        self.depth += 1;
+        if self.depth > MAX_FILTER_DEPTH {
+            return Err(self.bad());
+        }
         let mut a = self.and()?;
         loop {
             self.ws();
@@ -934,6 +947,7 @@ impl Q<'_> {
                 let b = self.and()?;
                 a = Expr::Or(Box::new(a), Box::new(b));
             } else {
+                self.depth -= 1;
                 return Ok(a);
             }
         }
@@ -953,6 +967,10 @@ impl Q<'_> {
     }
 
     fn unary(&mut self) -> Result<Expr, String> {
+        self.terms += 1;
+        if self.terms > MAX_FILTER_TERMS {
+            return Err(self.bad());
+        }
         self.ws();
         if self.eat("(") {
             let e = self.or()?;

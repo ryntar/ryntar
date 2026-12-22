@@ -30,7 +30,7 @@ struct Read1 {
     /// when its first byte arrived
     started: Instant,
     /// the room its body takes (`memgov`), until it is answered
-    _room: Option<crate::memgov::BodyRoom>,
+    _room: Room,
 }
 
 impl Request {
@@ -619,7 +619,7 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
 
     let body_start = Instant::now();
     let mut body = Vec::new();
-    let mut room = None;
+    let mut room = Room::default();
     if chunked {
         loop {
             r.get_mut().deadline = Some(body_deadline(body_start, body.len(), limits));
@@ -646,6 +646,7 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             if body.len().checked_add(n).is_none_or(|total| total > limits.max_body) {
                 return Err(too_large(limits));
             }
+            room.grow(body.len() + n, limits.max_body)?;
             r.get_mut().deadline = Some(body_deadline(body_start, body.len() + n, limits));
             read_body(r, &mut body, n)?;
             let mut crlf = [0u8; 2];
@@ -662,7 +663,10 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             return Err(too_large(limits));
         }
         match crate::memgov::admit_body(n) {
-            Ok(x) => room = x,
+            Ok(x) => {
+                room.bytes = n;
+                room.held = x;
+            }
             Err(e) => {
                 // the body is read to its end first: a client that is still sending would not see the answer
                 r.get_mut().deadline = Some(body_deadline(Instant::now(), n, limits));
@@ -676,12 +680,22 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
     }
     let gzip = all("content-encoding").any(|v| v.eq_ignore_ascii_case("gzip"));
     if gzip && !body.is_empty() {
-        let mut d = flate2::read::GzDecoder::new(&body[..]).take(limits.max_body as u64 + 1);
+        let mut d = flate2::read::GzDecoder::new(&body[..]);
         let mut out = Vec::new();
-        d.read_to_end(&mut out)
-            .map_err(|_| ReadErr::Bad(400, "invalid gzip request body".into()))?;
-        if out.len() > limits.max_body {
-            return Err(too_large(limits));
+        // (room for what it unpacks to, as it comes: some hundred times the bytes sent)
+        // (with the packed bytes: both are here until the end)
+        loop {
+            let n = (&mut d)
+                .take(128 << 10)
+                .read_to_end(&mut out)
+                .map_err(|_| ReadErr::Bad(400, "invalid gzip request body".into()))?;
+            if n == 0 {
+                break;
+            }
+            if out.len() > limits.max_body {
+                return Err(too_large(limits));
+            }
+            room.grow(body.len() + out.len(), 2 * limits.max_body)?;
         }
         body = out;
     }
@@ -698,6 +712,27 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         started,
         _room: room,
     })
+}
+
+/// The memory a body whose size is not known beforehand has room for.
+#[derive(Default)]
+struct Room {
+    held: Option<crate::memgov::BodyRoom>,
+    bytes: usize,
+}
+
+impl Room {
+    /// Room for `total` bytes; taken in doubling steps, each time anew (a body does not wait for its own room).
+    fn grow(&mut self, total: usize, max: usize) -> Result<(), ReadErr> {
+        if total < crate::memgov::BODY_COUNTED || total <= self.bytes {
+            return Ok(());
+        }
+        let want = total.max(self.bytes * 2).min(max.max(total));
+        self.held = None;
+        self.held = crate::memgov::admit_body(want).map_err(|e| ReadErr::Busy(Box::new(e)))?;
+        self.bytes = want;
+        Ok(())
+    }
 }
 
 /// The path and the query parameters of a request target, decoded as [`Request`] has them.

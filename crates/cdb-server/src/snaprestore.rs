@@ -100,7 +100,10 @@ fn java_mistake(p: &[char]) -> Option<(String, isize)> {
         Ok(i + 2)
     }
     /// From the bracket at `i` to the character after the class.
-    fn class(p: &[char], mut i: usize) -> Result<usize, (String, isize)> {
+    fn class(p: &[char], mut i: usize, depth: usize) -> Result<usize, (String, isize)> {
+        if depth > 200 {
+            return Err(("Character classes are nested too deep".into(), i as isize));
+        }
         i += 1;
         if p.get(i) == Some(&'^') {
             i += 1;
@@ -109,7 +112,7 @@ fn java_mistake(p: &[char]) -> Option<(String, isize)> {
         while let Some(&c) = p.get(i) {
             i = match c {
                 ']' if !first => return Ok(i + 1),
-                '[' => class(p, i)?,
+                '[' => class(p, i, depth + 1)?,
                 '\\' => escape(p, i)?,
                 _ => match (p.get(i + 1), p.get(i + 2)) {
                     (Some('-'), Some(&to)) if !"[]\\".contains(to) => {
@@ -149,7 +152,7 @@ fn java_mistake(p: &[char]) -> Option<(String, isize)> {
                     atom = true;
                 }
                 '[' => {
-                    i = class(p, i)?;
+                    i = class(p, i, 0)?;
                     atom = true;
                 }
                 '(' => {
@@ -1395,6 +1398,13 @@ fn wait_started(srv: &Server, plan: &Plan) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rename_pattern_of_brackets_is_an_error() {
+        let p: Vec<char> = "[".repeat(1_000_000).chars().collect();
+        assert!(java_mistake(&p).is_some());
+        assert!(java_mistake(&"[a[b[c]]]+".chars().collect::<Vec<_>>()).is_none());
+    }
 
     fn index_payload(shards: u64, shard_entries: usize, base: &str, ext: &str) -> J {
         let meta = IndexMeta {

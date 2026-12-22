@@ -2967,6 +2967,10 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
 /// The cluster state without the texts of the analysis files: those are shown nowhere.
 fn shown_state(s: &CState) -> J {
     let mut v = serde_json::to_value(s).unwrap_or(J::Null);
+    // (users with the hashes of their passwords, and roles: only `_security` shows them, to administrators)
+    if let Some(m) = v["meta"].as_object_mut() {
+        m.retain(|section, _| !section.starts_with("security_"));
+    }
     for im in v["indices"].as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
         if let Some(im) = im.as_object_mut() {
             im.remove("analysis_files");

@@ -95,10 +95,12 @@ pub fn spop(c: &mut Ctx, a: &[Bytes]) -> Reply {
             out.push(m);
         }
     }
-    let mut rec = vec![b"SREM".to_vec(), a[1].clone()];
-    rec.extend(out.iter().cloned());
     if !out.is_empty() {
-        c.journal(rec);
+        for part in out.chunks(10_000) {
+            let mut rec = vec![b"SREM".to_vec(), a[1].clone()];
+            rec.extend(part.iter().cloned());
+            c.journal(rec);
+        }
         c.notify(note::SET, "spop", &a[1]);
     } else {
         c.custom_journal = true;

@@ -143,6 +143,14 @@ impl Kv {
         w.write_all(&b).map_err(e)?;
         line.clear();
         r.read_line(&mut line).map_err(e)?;
+        // (empty lines while the primary writes its dump)
+        while line == "\n" {
+            if stop.load(Relaxed) || self.stop.load(Relaxed) {
+                return Ok(());
+            }
+            line.clear();
+            r.read_line(&mut line).map_err(e)?;
+        }
         let head_line = line.trim().to_string();
         let head: Vec<&str> = head_line.split(' ').collect();
         let mut off = match head.as_slice() {
@@ -203,7 +211,7 @@ impl Kv {
             }
             let mut at = 0;
             loop {
-                match resp::parse(&buf[at..]) {
+                match resp::parse_record(&buf[at..]) {
                     Parsed::Cmd(argv, n) => {
                         at += n;
                         off += n as u64;
@@ -236,6 +244,9 @@ impl Kv {
     }
 }
 
+/// How often the primary tells a replica that its dump is still being written.
+const KEEPALIVE: Duration = Duration::from_secs(3);
+
 /// The primary's end of `RYNTAR.SYNC`: sends the keys unless the replica can continue, then the records as
 /// they come, and reads the replica's acknowledgements. Returns when the replica goes away.
 pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8], off: &[u8]) {
@@ -255,12 +266,26 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
         None => {
             let (dump, o, id) = kv.begin_sync();
             let tmp = Removed(kv.temp_path("dump"));
-            let len = (|| -> std::io::Result<u64> {
+            let write = || -> std::io::Result<u64> {
                 let mut f = std::io::BufWriter::new(std::fs::File::create_new(&tmp.0)?);
                 let n = dump.write_to(&mut f)?;
                 f.flush()?;
                 Ok(n)
-            })();
+            };
+            // (a replica waits 10 s for a sign of life)
+            let len = std::thread::scope(|sc| {
+                let job = sc.spawn(write);
+                let mut t = Instant::now();
+                while !job.is_finished() {
+                    std::thread::sleep(Duration::from_millis(5));
+                    if t.elapsed() >= KEEPALIVE {
+                        t = Instant::now();
+                        let _ = w.write_all(b"\n");
+                    }
+                }
+                job.join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("the dump failed")))
+            });
             let len = match len {
                 Ok(n) => n,
                 Err(e) => {

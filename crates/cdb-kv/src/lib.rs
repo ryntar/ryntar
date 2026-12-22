@@ -350,9 +350,9 @@ impl Kv {
                     }
                 }
                 let (a, r) = Aof::open(d, cfg.fsync)?;
-                (Some(a), r)
+                (Some(a), Some(r))
             }
-            None => (None, Vec::new()),
+            None => (None, None),
         };
         let kv = Arc::new(Kv {
             db: Db::new(),
@@ -401,13 +401,12 @@ impl Kv {
             loading: true,
             ..Default::default()
         };
-        let mut in_multi = false;
         // the history of replication and its offset: from the snapshot, then the bytes of each record after it
         let (mut rid, mut roff, mut counting) = (kv.repl.id(), 0u64, false);
-        for r in replay {
+        let mut apply = |r: Vec<Bytes>| {
             if r[0] == b"RYNTAR.JOURNAL" {
                 counting = true;
-                continue;
+                return;
             }
             if r[0] == b"RYNTAR.REPL" && r.len() == 3 {
                 rid = String::from_utf8_lossy(&r[1]).into_owned();
@@ -415,38 +414,32 @@ impl Kv {
                     .ok()
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
-                continue;
+                return;
             }
             if counting {
                 roff += repl::encoded_len(&r);
             }
-            if r[0].eq_ignore_ascii_case(b"multi") {
-                in_multi = true;
-                continue;
+            if r[0].eq_ignore_ascii_case(b"multi") || r[0].eq_ignore_ascii_case(b"exec") {
+                return;
             }
-            if r[0].eq_ignore_ascii_case(b"exec") {
-                in_multi = false;
-                continue;
-            }
-            let _ = in_multi;
             if r[0] == b"RYNTAR.INDEX" && r.len() == 3 {
                 kv.declare_index_local(&String::from_utf8_lossy(&r[1]), &r[2]);
-                continue;
+                return;
             }
             if r[0] == b"RYNTAR.META" && r.len() == 3 {
                 kv.meta_local(
                     &String::from_utf8_lossy(&r[1]),
                     Some(String::from_utf8_lossy(&r[2]).into_owned()),
                 );
-                continue;
+                return;
             }
             if r[0] == b"RYNTAR.UNMETA" && r.len() == 2 {
                 kv.meta_local(&String::from_utf8_lossy(&r[1]), None);
-                continue;
+                return;
             }
             if r[0] == b"RYNTAR.UNINDEX" && r.len() == 2 {
                 kv.drop_index_local(&String::from_utf8_lossy(&r[1]));
-                continue;
+                return;
             }
             let out = kv.run(&r, &o);
             if let Reply::Err(e) = &out.reply {
@@ -455,6 +448,9 @@ impl Kv {
                     String::from_utf8_lossy(&r[0])
                 ));
             }
+        };
+        if let Some(r) = replay {
+            r.each(&mut apply)?;
         }
         kv.repl.load(&rid, roff);
         kv.db.recount();
@@ -700,6 +696,9 @@ impl Kv {
         epoch: Option<u64>,
         o: &Opts,
     ) -> (Option<Vec<Reply>>, u64) {
+        // (keys are evicted before the transaction: it holds every lock)
+        let grows = |a: &Vec<Bytes>| cmd::lookup(&a[0]).is_some_and(|s| s.flags & cmd::DENYOOM != 0);
+        let full = cmds.iter().any(grows) && self.make_room().is_err();
         let lk = self.db.lock_all();
         let mut c = Ctx::new(self, lk, now_ms());
         c.client = o.client;
@@ -737,7 +736,7 @@ impl Kv {
                 )));
                 continue;
             }
-            if spec.flags & cmd::DENYOOM != 0 && self.over_limit() && self.policy() == Policy::NoEviction {
+            if spec.flags & cmd::DENYOOM != 0 && (full || self.over_limit() && self.policy() == Policy::NoEviction) {
                 replies.push(oom());
                 continue;
             }
@@ -1016,7 +1015,8 @@ impl Kv {
 
     /// `restore` with the options of its commands (a replica loads its primary's keys as a journal is read).
     pub(crate) fn restore_as(self: &Arc<Self>, path: &std::path::Path, o: &Opts) -> io::Result<usize> {
-        let recs = aof::records(path)?;
+        // (whole and readable, before anything is thrown away)
+        aof::records(path, &mut |_| Ok(()))?;
         let _ = self.run(&[b"FLUSHALL".to_vec()], o);
         for (n, _) in self.indices() {
             self.drop_index(&n);
@@ -1024,7 +1024,7 @@ impl Kv {
         for (k, _) in self.meta() {
             self.del_meta(&k);
         }
-        for r in recs {
+        aof::records(path, &mut |r| {
             match r.first().map(|c| c.as_slice()) {
                 Some(b"RYNTAR.SNAPSHOT") | None => {}
                 Some(b"RYNTAR.INDEX") if r.len() == 3 => {
@@ -1042,7 +1042,8 @@ impl Kv {
                     self.wait_durable(out.seq);
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(self.db.len())
     }
 
@@ -1114,6 +1115,54 @@ impl Kv {
         let out = self.run(&argv, &Opts::default());
         self.wait_durable(out.seq);
         out.reply
+    }
+}
+
+impl Kv {
+    /// [`Kv::call`] in a cluster with shards: a command whose keys belong to another shard goes to its primary.
+    /// Writes here wait for replicas, as those of a client.
+    pub fn call_routed(self: &Arc<Self>, argv: Vec<Bytes>) -> Reply {
+        use cluster::Route;
+        if let (Some(v), Some(spec)) = (self.cluster(), argv.first().and_then(|c| cmd::lookup(c))) {
+            let slots: Vec<u16> = spec
+                .keys(&argv)
+                .into_iter()
+                .filter_map(|i| argv.get(i))
+                .map(|k| cluster::slot(k))
+                .collect();
+            if !slots.is_empty() {
+                match v.route(&slots, spec.write(), false) {
+                    Route::Here if spec.write() && slots.iter().any(|&s| self.slot_moving(s)) => {
+                        return Reply::err("TRYAGAIN the slot is moving to another shard, try again")
+                    }
+                    Route::Here => {}
+                    Route::Moved(_, a) => {
+                        return match proxy::Upstreams::default().call(self, &a, false, &[argv]) {
+                            Ok(r) => r
+                                .first()
+                                .and_then(|r| proxy::reply(r))
+                                .unwrap_or_else(|| Reply::err("ERR a bad reply of another shard")),
+                            Err(e) => Reply::err(format!("CLUSTERDOWN the primary {a} cannot be reached: {e}")),
+                        }
+                    }
+                    Route::Cross => return Reply::err("CROSSSLOT Keys in request don't hash to the same slot"),
+                    Route::Down => return Reply::err("CLUSTERDOWN Hash slot not served"),
+                }
+            }
+        }
+        let r = self.call(argv);
+        let fed = repl::Repl::take_fed();
+        let want = self.cfg.min_replicas.min(self.repl.replicas().len());
+        if want > 0 && fed > 0 {
+            self.repl.wait(fed, want, Some(self.cfg.replica_timeout));
+        }
+        r
+    }
+
+    /// Whether this node holds the slot of `key` (always, without shards).
+    pub fn holds(&self, key: &[u8]) -> bool {
+        self.cluster()
+            .is_none_or(|v| matches!(v.route(&[cluster::slot(key)], true, false), cluster::Route::Here))
     }
 }
 

@@ -2,25 +2,43 @@
 use crate::glob;
 use crate::resp::{self, Reply};
 use crate::types::Bytes;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 
-/// The writing side of a client connection: replies and pushed messages go through it, one at a time.
+/// The writing side of a client connection. Replies are written by the thread of the connection; messages of
+/// others (pub/sub, invalidations) never wait for the client: what its socket does not take at once goes to a
+/// queue that a thread of its own writes, and a client that lets [`MAX_QUEUE`] pile up is disconnected.
 pub struct Conn {
     pub id: u64,
-    w: Mutex<Option<TcpStream>>,
+    s: Option<TcpStream>,
+    /// Held while something is written, so that one message ends before the next begins.
+    w: Mutex<()>,
+    q: Mutex<Queue>,
     pub v3: AtomicBool,
     dead: AtomicBool,
 }
+
+#[derive(Default)]
+struct Queue {
+    list: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// a thread writes the queue
+    writing: bool,
+}
+
+/// Bytes that may wait for one client (`client-output-buffer-limit pubsub 32mb`).
+const MAX_QUEUE: usize = 32 << 20;
 
 impl Conn {
     pub fn new(id: u64, s: Option<TcpStream>) -> Conn {
         Conn {
             id,
-            w: Mutex::new(s),
+            s,
+            w: Mutex::new(()),
+            q: Mutex::default(),
             v3: AtomicBool::new(false),
             dead: AtomicBool::new(false),
         }
@@ -34,37 +52,140 @@ impl Conn {
         self.dead.load(Ordering::Relaxed)
     }
 
-    /// Writes `b` whole; a client that does not read is disconnected (the socket has a write timeout).
+    fn next(&self) -> Option<Vec<u8>> {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        let m = q.list.pop_front()?;
+        q.bytes -= m.len();
+        Some(m)
+    }
+
+    /// Writes `b` whole, after what waits; a client that does not read is disconnected (the socket has a write
+    /// timeout). For the thread of the connection.
     pub fn send(&self, b: &[u8]) -> bool {
         if self.is_dead() || b.is_empty() {
             return !self.is_dead();
         }
-        let mut g = self.w.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(s) = g.as_mut() else { return true };
+        let Some(mut s) = self.s.as_ref() else { return true };
+        let _w = self.w.lock().unwrap_or_else(|p| p.into_inner());
+        while let Some(m) = self.next() {
+            if s.write_all(&m).is_err() {
+                self.kill();
+                return false;
+            }
+        }
         if s.write_all(b).is_err() {
-            self.kill_locked(s);
+            self.kill();
             return false;
         }
         true
     }
 
-    fn kill_locked(&self, s: &TcpStream) {
-        self.dead.store(true, Ordering::Relaxed);
-        let _ = s.shutdown(Shutdown::Both);
-    }
-
     pub fn kill(&self) {
         self.dead.store(true, Ordering::Relaxed);
-        if let Some(s) = self.w.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if let Some(s) = &self.s {
             let _ = s.shutdown(Shutdown::Both);
+        }
+        *self.q.lock().unwrap_or_else(|p| p.into_inner()) = Queue::default();
+    }
+
+    /// Sends `m` without waiting for the client; `false`: it is gone.
+    pub fn post(self: &Arc<Self>, m: &[u8]) -> bool {
+        let Some(s) = &self.s else { return true };
+        if self.is_dead() {
+            return false;
+        }
+        let mut m = m;
+        let free = match self.w.try_lock() {
+            Ok(g) => Some(g),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        if free.is_some() && q.list.is_empty() {
+            match write_now(s, m) {
+                Ok(n) if n == m.len() => return true,
+                Ok(n) => m = &m[n..],
+                Err(_) => {
+                    drop(q);
+                    self.kill();
+                    return false;
+                }
+            }
+        }
+        // (under the lock of the queue: the rest of a message is next, whoever writes)
+        q.bytes += m.len();
+        q.list.push_back(m.to_vec());
+        if q.bytes > MAX_QUEUE {
+            drop(q);
+            self.kill();
+            return false;
+        }
+        if !q.writing {
+            q.writing = true;
+            let me = self.clone();
+            let t = std::thread::Builder::new()
+                .name("kv-push".into())
+                .stack_size(256 << 10)
+                .spawn(move || me.drain());
+            if t.is_err() {
+                drop(q);
+                self.kill();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Writes the queue until it is empty.
+    fn drain(&self) {
+        let Some(mut s) = self.s.as_ref() else { return };
+        loop {
+            let _w = self.w.lock().unwrap_or_else(|p| p.into_inner());
+            let m = {
+                let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(m) = q.list.pop_front() else {
+                    q.writing = false;
+                    return;
+                };
+                q.bytes -= m.len();
+                m
+            };
+            if s.write_all(&m).is_err() {
+                self.kill();
+                return;
+            }
         }
     }
 
-    pub fn push(&self, items: Vec<Reply>) -> bool {
+    pub fn push(self: &Arc<Self>, items: Vec<Reply>) -> bool {
         let mut out = Vec::new();
         resp::write(&mut out, &Reply::Push(items), self.v3());
-        self.send(&out)
+        self.post(&out)
     }
+}
+
+/// Writes what the socket takes at once.
+fn write_now(s: &TcpStream, m: &[u8]) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::MSG_DONTWAIT;
+    let mut at = 0;
+    while at < m.len() {
+        // SAFETY: the descriptor is open as long as `s`, and the pointer and length are those of a slice.
+        let n = unsafe { libc::send(s.as_raw_fd(), m[at..].as_ptr().cast(), m.len() - at, flags) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            match e.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => break,
+                _ => return Err(e),
+            }
+        }
+        at += n as usize;
+    }
+    Ok(at)
 }
 
 /// Subscribers one thread writes to; past this a publication is written by several threads at once (each
@@ -75,7 +196,7 @@ const PER_THREAD: usize = 512;
 fn send_all(conns: &[Arc<Conn>], m: &[Vec<u8>; 2]) {
     if conns.len() <= PER_THREAD {
         for c in conns {
-            c.send(&m[c.v3() as usize]);
+            c.post(&m[c.v3() as usize]);
         }
         return;
     }
@@ -89,7 +210,7 @@ fn send_all(conns: &[Arc<Conn>], m: &[Vec<u8>; 2]) {
         for part in conns.chunks(chunk) {
             sc.spawn(move || {
                 for c in part {
-                    c.send(&m[c.v3() as usize]);
+                    c.post(&m[c.v3() as usize]);
                 }
             });
         }
@@ -165,7 +286,7 @@ impl PubSub {
                 Reply::bulk(ch.to_vec()),
                 Reply::bulk(msg.to_vec()),
             ]);
-            c.send(&pm[c.v3() as usize]);
+            c.post(&pm[c.v3() as usize]);
         }
         n
     }

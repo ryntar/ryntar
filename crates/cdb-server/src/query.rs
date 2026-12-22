@@ -820,7 +820,29 @@ fn tolerant(q: Q, opts: &J) -> Q {
     }
 }
 
+/// Queries in queries while they are parsed (the limit of Elasticsearch, on some kinds, comes after that).
+const MAX_PARSE_DEPTH: usize = 150;
+
 fn parse_q(v: &J) -> EsResult<Q> {
+    thread_local!(static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    struct Level;
+    impl Drop for Level {
+        fn drop(&mut self) {
+            DEPTH.with(|d| d.set(d.get() - 1));
+        }
+    }
+    // (JSON in the base64 of a `wrapper` starts to count its levels anew, this does not)
+    let depth = DEPTH.with(|d| {
+        d.set(d.get() + 1);
+        d.get()
+    });
+    let _level = Level;
+    if depth > MAX_PARSE_DEPTH {
+        return Err(EsError::illegal(format!(
+            "The nested depth of the query exceeds the maximum nested depth for bool queries set in [indices.query.bool.max_nested_depth] which is [{}]",
+            limits::MAX_NESTED_DEPTH
+        )));
+    }
     let q = index_name_query(parse_plain(v)?);
     let named = v.as_object().and_then(|o| o.values().next()).and_then(query_name);
     Ok(match named {
@@ -6340,10 +6362,38 @@ mod limit_tests {
         assert_eq!(e.status, 400);
     }
 
+    fn base64(b: &[u8]) -> String {
+        const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in b.chunks(3) {
+            let n = c.iter().fold(0u32, |n, x| n << 8 | *x as u32) << (8 * (3 - c.len()));
+            for i in 0..4 {
+                out.push(if i > c.len() {
+                    '='
+                } else {
+                    ABC[(n >> (18 - 6 * i) & 63) as usize] as char
+                });
+            }
+        }
+        out
+    }
+
     #[test]
     fn clause_count_is_limited_over_the_whole_tree() {
         let terms = |n: usize| -> Vec<J> { (0..n).map(|i| json!({"term": {"k": i}})).collect() };
         assert!(parse(&json!({"bool": {"should": terms(limits::MAX_CLAUSE_COUNT)}})).is_ok());
+        // a `wrapper` in a `wrapper`: each is read as JSON of its own
+        let mut q = json!({"match_all": {}});
+        for n in 0..12 {
+            for _ in 0..40 {
+                q = json!({"constant_score": {"filter": q}});
+            }
+            q = json!({"wrapper": {"query": base64(q.to_string().as_bytes())}});
+            if n == 0 {
+                assert!(parse_q(&q).is_ok());
+            }
+        }
+        assert!(parse_q(&q).unwrap_err().reason.contains("nested depth"));
         let e = err(json!({"bool": {"should": terms(limits::MAX_CLAUSE_COUNT + 1)}}));
         assert_eq!((e.status, e.typ.as_str()), (400, "too_many_nested_clauses"));
         // spread over nested bools and dis_max: still counted together

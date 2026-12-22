@@ -480,6 +480,10 @@ impl Log {
                     self.hot_mem -= b.mem();
                 }
                 self.hot.remove(bi);
+                // (the block before is the last again, which `mem` counts by itself)
+                if let (true, Some(l)) = (last, self.hot.last()) {
+                    self.hot_mem -= l.mem();
+                }
             }
             return true;
         }
@@ -664,6 +668,26 @@ mod tests {
             b"f".to_vec(),
             format!("value-{i}").repeat((i % 7) as usize + 1).into_bytes(),
         ])
+    }
+
+    #[test]
+    fn memory_is_right_after_adding_and_removing_at_the_end() {
+        let mut l = Log::default();
+        for i in 0..5000u64 {
+            l.insert(Sid { ms: 1, seq: i }, f(i));
+        }
+        for i in 5000..5400u64 {
+            l.insert(Sid { ms: 1, seq: i }, f(i));
+            let back = 1 + i % 300;
+            for k in 0..back {
+                l.remove(&Sid { ms: 1, seq: i - k });
+            }
+            for k in (0..back).rev() {
+                l.insert(Sid { ms: 1, seq: i - k }, f(i - k));
+            }
+            let want: usize = l.hot.iter().rev().skip(1).map(|b| b.mem()).sum();
+            assert_eq!(l.hot_mem, want, "{i}");
+        }
     }
 
     #[test]

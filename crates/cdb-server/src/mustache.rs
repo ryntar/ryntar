@@ -8,6 +8,8 @@ use serde_json::{json, Map, Value as J};
 const MAX_DEPTH: usize = 64;
 /// the longest text a template may give
 const MAX_OUTPUT: usize = 16 << 20;
+/// The parts of a template that are run, those of a section once for each item.
+const MAX_STEPS: usize = 5_000_000;
 
 #[derive(Debug)]
 enum Part<'t> {
@@ -168,7 +170,12 @@ fn truthy(v: Option<&J>) -> bool {
     }
 }
 
-fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String) -> EsResult<()> {
+fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, steps: &mut usize) -> EsResult<()> {
+    // (lists in lists over the same list multiply, and may print nothing)
+    *steps += 1 + parts.len();
+    if *steps > MAX_STEPS {
+        return Err(EsError::illegal("the sections of a template repeat too often"));
+    }
     for p in parts {
         if out.len() > MAX_OUTPUT {
             return Err(EsError::illegal("the text of a template is too long"));
@@ -194,13 +201,13 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String) -> EsResult<()> {
                 let mut words = name.splitn(2, char::is_whitespace);
                 let function = words.next().unwrap_or("");
                 if !*inverted && matches!(function, "toJson" | "join" | "url") {
-                    call(function, words.next().unwrap_or("").trim(), body, scopes, out)?;
+                    call(function, words.next().unwrap_or("").trim(), body, scopes, out, steps)?;
                     continue;
                 }
                 let v = lookup(scopes, name);
                 if *inverted {
                     if !truthy(v) {
-                        run(body, scopes, out)?;
+                        run(body, scopes, out, steps)?;
                     }
                     continue;
                 }
@@ -208,14 +215,14 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String) -> EsResult<()> {
                     Some(J::Array(a)) => {
                         for x in a {
                             scopes.push(x);
-                            let r = run(body, scopes, out);
+                            let r = run(body, scopes, out, steps);
                             scopes.pop();
                             r?;
                         }
                     }
                     v if truthy(v) => {
                         scopes.push(v.unwrap_or(&J::Null));
-                        let r = run(body, scopes, out);
+                        let r = run(body, scopes, out, steps);
                         scopes.pop();
                         r?;
                     }
@@ -228,10 +235,17 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String) -> EsResult<()> {
 }
 
 /// `{{#toJson}}name{{/toJson}}`, `{{#join}}name{{/join}}` (with `delimiter='..'`), `{{#url}}..{{/url}}`.
-fn call(function: &str, options: &str, body: &[Part], scopes: &mut Vec<&J>, out: &mut String) -> EsResult<()> {
+fn call(
+    function: &str,
+    options: &str,
+    body: &[Part],
+    scopes: &mut Vec<&J>,
+    out: &mut String,
+    steps: &mut usize,
+) -> EsResult<()> {
     if function == "url" {
         let mut text = String::new();
-        run(body, scopes, &mut text)?;
+        run(body, scopes, &mut text, steps)?;
         out.push_str(&url_encode(&text));
         return Ok(());
     }
@@ -280,7 +294,7 @@ pub fn check(template: &str) -> EsResult<()> {
 pub fn render(template: &str, params: &J) -> EsResult<String> {
     let (parts, _) = parse(template, None, 0)?;
     let mut out = String::with_capacity(template.len());
-    run(&parts, &mut vec![params], &mut out)?;
+    run(&parts, &mut vec![params], &mut out, &mut 0)?;
     Ok(out)
 }
 
@@ -369,6 +383,15 @@ pub fn search_request(srv: &Server, req: &Request) -> EsResult<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sections_over_one_list_do_not_run_for_ever() {
+        let p = json!({"a": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]});
+        let t = |n: usize| format!("{}x{}", "{{#a}}".repeat(n), "{{/a}}".repeat(n));
+        assert_eq!(render(&t(4), &p).unwrap().len(), 10_000);
+        let quiet = t(20).replace('x', "{{missing}}");
+        assert!(render(&quiet, &p).is_err());
+    }
 
     #[test]
     fn templates_are_rendered() {

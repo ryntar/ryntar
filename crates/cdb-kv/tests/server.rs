@@ -52,6 +52,9 @@ impl Cli {
         }
         self.w.write_all(&o).unwrap();
     }
+    fn raw(&mut self, b: &[u8]) {
+        self.w.write_all(b).unwrap();
+    }
     fn read(&mut self) -> V {
         let mut l = String::new();
         self.r.read_line(&mut l).unwrap();
@@ -914,4 +917,200 @@ fn every_node_answers_as_a_sentinel() {
         sub.read(),
         arr(&["message", "+switch-master", "ryntar 127.0.0.1 7001 127.0.0.1 7002"])
     );
+}
+
+#[test]
+fn hostile_commands_get_errors_and_the_server_goes_on() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let err = |v: V, what: &str| assert!(matches!(v, V::E(_)), "{what}: {v:?}");
+    let ok = |v: V, what: &str| assert!(!matches!(v, V::E(_)), "{what}: {v:?}");
+    // JSONPath filters
+    let nested = |n: usize| format!("$[?{}1==1{}]", "(".repeat(n), ")".repeat(n));
+    err(c.cmd(&["JSON.GET", "x", &nested(100_000)]), "nested filter");
+    err(
+        c.cmd(&["JSON.GET", "x", &format!("$[?(1==1{})]", "&&1==1".repeat(100_000))]),
+        "long filter",
+    );
+    ok(c.cmd(&["JSON.SET", "j", "$", "[1,2]"]), "JSON.SET");
+    ok(c.cmd(&["JSON.GET", "j", &nested(20)]), "a filter of a usual depth");
+    // queries
+    ok(
+        c.cmd(&[
+            "FT.CREATE",
+            "i",
+            "ON",
+            "HASH",
+            "SCHEMA",
+            "t",
+            "TEXT",
+            "n",
+            "NUMERIC",
+            "SORTABLE",
+        ]),
+        "FT.CREATE",
+    );
+    for i in 0..60 {
+        let k = format!("d{i}");
+        if i % 2 == 0 {
+            c.cmd(&["HSET", &k, "t", "foo bar"]);
+        } else {
+            c.cmd(&["HSET", &k, "n", if i % 3 == 0 { "9" } else { "5x" }]);
+        }
+    }
+    for q in [
+        "(".repeat(200_000),
+        format!("{}foo", "-".repeat(200_000)),
+        format!("{}foo", "@t:".repeat(200_000)),
+    ] {
+        err(c.cmd(&["FT.SEARCH", "i", &q]), "nested query");
+    }
+    ok(c.cmd(&["FT.SEARCH", "i", "((((foo))))"]), "nested query");
+    ok(c.cmd(&["FT.SEARCH", "i", "~foo"]), "documents without text");
+    ok(
+        c.cmd(&["FT.AGGREGATE", "i", "*", "LOAD", "1", "@n", "SORTBY", "2", "@n", "ASC"]),
+        "mixed column",
+    );
+    let names: Vec<String> = (0..27)
+        .map(|i| ((b'a' + i as u8 % 26) as char).to_string().repeat(1 + i / 26))
+        .collect();
+    let mut a = vec![
+        "FT.SEARCH".to_string(),
+        "i".into(),
+        "$a".into(),
+        "PARAMS".into(),
+        "52".into(),
+    ];
+    for w in names.windows(2) {
+        a.push(w[0].clone());
+        a.push(format!("${0}${0}${0}${0}", w[1]));
+    }
+    let a: Vec<&str> = a.iter().map(|x| x.as_str()).collect();
+    c.cmd(&a);
+    // LCS of 16 GB
+    let long = "x".repeat(65_535);
+    c.cmd(&["MSET", "a", &long, "b", &long]);
+    err(c.cmd(&["LCS", "a", "b", "LEN"]), "LCS");
+    // Lua
+    let deep = "cjson.encode_max_depth(1000000) local t={} for i=1,5000 do t={t} end return cjson.encode(t)";
+    err(c.cmd(&["EVAL", deep, "0"]), "cjson.encode");
+    let fine = "local t={} for i=1,900 do t={t} end return #cjson.encode(t)";
+    assert_eq!(c.cmd(&["EVAL", fine, "0"]), V::I(2 * 900 + 2));
+    err(
+        c.cmd(&[
+            "EVAL",
+            "getmetatable('').__index.format = function() return 'mine' end return 1",
+            "0",
+        ]),
+        "string methods",
+    );
+    assert_eq!(c.cmd(&["EVAL", "return ('%d'):format(7)", "0"]), b("7"));
+    assert_eq!(c.cmd(&["PING"]), V::S("PONG".into()));
+    s.stop();
+}
+
+/// A payload of `DUMP` with a right checksum.
+fn payload(recs: &[(usize, Vec<&[u8]>)]) -> Vec<u8> {
+    let mut o = b"RYKV".to_vec();
+    o.extend_from_slice(&(recs.len() as u32).to_le_bytes());
+    for (key, r) in recs {
+        o.extend_from_slice(&(r.len() as u32).to_le_bytes());
+        o.extend_from_slice(&(*key as u32).to_le_bytes());
+        for (i, x) in r.iter().enumerate() {
+            if i != *key {
+                o.extend_from_slice(&(x.len() as u32).to_le_bytes());
+                o.extend_from_slice(x);
+            }
+        }
+    }
+    o.extend_from_slice(&12u16.to_le_bytes());
+    let crc = cdb_kv::cmd::dump::crc64(0, &o);
+    o.extend_from_slice(&crc.to_le_bytes());
+    o
+}
+
+#[test]
+fn restore_takes_only_what_dump_writes_and_keeps_the_old_value_otherwise() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SET", "k", "old"]);
+    let mut nested = payload(&[(1, vec![b"SET", b"", b"v"])]);
+    for _ in 0..3000 {
+        nested = payload(&[(1, vec![b"RESTORE", b"", b"0", &nested])]);
+    }
+    let mut huge = b"RYKV\x01\0\0\0\xff\xff\xff\xff\x01\0\0\0".to_vec();
+    huge.extend_from_slice(&12u16.to_le_bytes());
+    let crc = cdb_kv::cmd::dump::crc64(0, &huge);
+    huge.extend_from_slice(&crc.to_le_bytes());
+    for (what, p) in [
+        ("nested", nested),
+        ("short", payload(&[(1, vec![b"SET", b""])])),
+        ("another key", payload(&[(2, vec![b"SET", b"other", b""])])),
+        ("another command", payload(&[(1, vec![b"FLUSHALL", b""])])),
+        (
+            "half good",
+            payload(&[(1, vec![b"SET", b"", b"new"]), (1, vec![b"SADD", b"", b"m"])]),
+        ),
+        ("a length of 4 GB", huge),
+    ] {
+        let mut m = b"*5\r\n$7\r\nRESTORE\r\n$1\r\nk\r\n$1\r\n0\r\n".to_vec();
+        m.extend_from_slice(format!("${}\r\n", p.len()).as_bytes());
+        m.extend_from_slice(&p);
+        m.extend_from_slice(b"\r\n$7\r\nREPLACE\r\n");
+        c.raw(&m);
+        assert!(matches!(c.read(), V::E(_)), "{what}");
+        assert_eq!(c.cmd(&["GET", "k"]), b("old"), "{what}");
+    }
+    s.stop();
+}
+
+#[test]
+fn users_who_may_only_read_and_clients_not_signed_in() {
+    let s = Server::start(Config {
+        addr: "127.0.0.1:0".into(),
+        auth: Some(Arc::new(|u: &str, p: &str| (p == "secret").then_some(u == "writer"))),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["AUTH", "reader", "secret"]);
+    for a in [
+        &["SET", "a", "1"][..],
+        &["CONFIG", "SET", "maxmemory", "1"],
+        &["CONFIG", "RESETSTAT"],
+        &["CLIENT", "PAUSE", "100000"],
+        &["CLIENT", "KILL", "ID", "1"],
+        &["SAVE"],
+        &["PUBLISH", "c", "m"],
+        &["SCRIPT", "FLUSH"],
+    ] {
+        assert!(matches!(c.cmd(a), V::E(e) if e.starts_with("NOPERM")), "{a:?}");
+    }
+    for a in [
+        &["CONFIG", "GET", "maxmemory"][..],
+        &["CLIENT", "ID"],
+        &["GET", "a"],
+        &["INFO"],
+    ] {
+        assert!(!matches!(c.cmd(a), V::E(_)), "{a:?}");
+    }
+    c.cmd(&["MULTI"]);
+    assert!(matches!(c.cmd(&["SET", "a", "1"]), V::E(e) if e.starts_with("NOPERM")));
+    assert!(matches!(c.cmd(&["EXEC"]), V::E(e) if e.starts_with("EXECABORT")));
+    // before AUTH: ten arguments of 16 KB, as Redis allows
+    let mut c = Cli::new(s.addr);
+    c.raw(b"*11\r\n");
+    assert!(matches!(c.read(), V::E(e) if e.contains("unauthenticated multibulk length")));
+    let mut c = Cli::new(s.addr);
+    c.raw(b"*2\r\n$3\r\nGET\r\n$16385\r\n");
+    assert!(matches!(c.read(), V::E(e) if e.contains("unauthenticated bulk length")));
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["AUTH", "writer", "secret"]);
+    let big = "v".repeat(3 << 20);
+    assert_eq!(
+        c.cmd(&["MSET", "a", &big, "b", "2", "c", "3", "d", "4", "e", "5", "f", "6"]),
+        V::S("OK".into())
+    );
+    assert_eq!(c.cmd(&["GET", "f"]), b("6"));
+    s.stop();
 }

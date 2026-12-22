@@ -112,6 +112,9 @@ fn pull_up(parts: &[Source], of: impl Fn(Vec<Source>) -> Source) -> EsResult<Vec
         if rows.len() * alt.len() > limits::MAX_CLAUSE_COUNT {
             return Err(EsError::illegal("Too many disjunctions to expand"));
         }
+        for r in rows.iter().take(1) {
+            check_copies(alt.len() * rows.len(), &Source::Ordered(r.clone()))?;
+        }
         rows = alt
             .iter()
             .flat_map(|a| {
@@ -281,6 +284,17 @@ fn of_rule(q: &SpanQ, ctx: &ShardCtx<'_>, f: &crate::mapping::FieldDef) -> EsRes
     })
 }
 
+/// The parts of the sources of one rule: alternatives copy what they are related to, so rules in rules multiply.
+const MAX_PARTS: usize = 1 << 18;
+
+/// Before `n` copies of `s` are made.
+fn check_copies(n: usize, s: &Source) -> EsResult<()> {
+    if n > 1 && n.saturating_mul(s.parts()) > MAX_PARTS {
+        return Err(EsError::illegal("Too many disjunctions to expand"));
+    }
+    Ok(())
+}
+
 fn relate(a: Source, b: Source, rel: Rel, negate: bool) -> EsResult<Source> {
     let pair = |a: &Source, b: &Source, rel: Rel| Source::Related {
         a: Box::new(a.clone()),
@@ -289,13 +303,16 @@ fn relate(a: Source, b: Source, rel: Rel, negate: bool) -> EsResult<Source> {
         negate,
     };
     let bigger = |b: Source| -> EsResult<Source> {
-        Ok(or(alternatives(&b)?
-            .iter()
-            .map(|b| pair(&a, b, Rel::ContainedBy))
-            .collect()))
+        let alt = alternatives(&b)?;
+        check_copies(alt.len(), &a)?;
+        Ok(or(alt.iter().map(|b| pair(&a, b, Rel::ContainedBy)).collect()))
     };
     Ok(match rel {
-        Rel::Containing => or(alternatives(&a)?.iter().map(|a| pair(a, &b, rel)).collect()),
+        Rel::Containing => {
+            let alt = alternatives(&a)?;
+            check_copies(alt.len(), &b)?;
+            or(alt.iter().map(|a| pair(a, &b, rel)).collect())
+        }
         Rel::ContainedBy => bigger(b)?,
         Rel::Overlapping => pair(&a, &b, rel),
         Rel::Before => bigger(Source::Extended(Box::new(Source::Beside(Box::new(b), true)), END, 0))?,
@@ -304,6 +321,19 @@ fn relate(a: Source, b: Source, rel: Rel, negate: bool) -> EsResult<Source> {
 }
 
 impl Source {
+    /// The number of sources this one is made of.
+    fn parts(&self) -> usize {
+        let all = |v: &[Source]| v.iter().map(Source::parts).sum::<usize>();
+        1 + match self {
+            Source::Nothing | Source::Term(_) | Source::Multi(_) => 0,
+            Source::Or(v) | Source::Block(v) | Source::Ordered(v) | Source::Unordered(v) => all(v),
+            Source::Repeated(s, _) | Source::MaxGaps(s, _) | Source::Extended(s, ..) | Source::Beside(s, _) => {
+                s.parts()
+            }
+            Source::Related { a, b, .. } => a.parts() + b.parts(),
+        }
+    }
+
     /// Lucene's `pullUpDisjunctions`: the sources this one is the alternative of.
     fn split(&self) -> EsResult<Vec<Source>> {
         Ok(match self {
@@ -334,15 +364,25 @@ impl Source {
                     negate: false,
                 };
                 match rel {
-                    Rel::Containing => alternatives(a)?.into_iter().map(|a| pair(a, (**b).clone())).collect(),
+                    Rel::Containing => {
+                        let alt = alternatives(a)?;
+                        check_copies(alt.len(), b)?;
+                        alt.into_iter().map(|a| pair(a, (**b).clone())).collect()
+                    }
                     Rel::Overlapping => {
                         let (left, right) = (alternatives(a)?, alternatives(b)?);
+                        check_copies(right.len(), a)?;
+                        check_copies(left.len(), b)?;
                         right
                             .iter()
                             .flat_map(|b| left.iter().map(|a| pair(a.clone(), b.clone())))
                             .collect()
                     }
-                    _ => alternatives(b)?.into_iter().map(|b| pair((**a).clone(), b)).collect(),
+                    _ => {
+                        let alt = alternatives(b)?;
+                        check_copies(alt.len(), a)?;
+                        alt.into_iter().map(|b| pair((**a).clone(), b)).collect()
+                    }
                 }
             }
             _ => vec![self.clone()],
@@ -789,4 +829,33 @@ pub fn eval(
         found(doc, 1.0 - 1.0 / (1.0 + freq));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_in_rules_do_not_multiply_without_end() {
+        let words = |s: &str| {
+            let w = s.split(' ').map(|w| Source::Term(w.into())).collect();
+            Source::Unordered(w)
+        };
+        for rel in [Rel::Containing, Rel::ContainedBy, Rel::Overlapping, Rel::Before] {
+            let mut rule = Ok(words("a b"));
+            for _ in 0..35 {
+                let any = or(vec![words("a b"), words("a c")]);
+                rule = rule.and_then(|r| match rel {
+                    Rel::Containing => relate(any, r, rel, false),
+                    _ => relate(r, any, rel, false),
+                });
+                rule = rule.and_then(|r| Ok(or(r.split()?)));
+            }
+            if let Ok(r) = &rule {
+                assert!(r.parts() <= 4 * MAX_PARTS, "{rel:?}");
+            } else {
+                assert!(rule.unwrap_err().reason.contains("Too many disjunctions"));
+            }
+        }
+    }
 }

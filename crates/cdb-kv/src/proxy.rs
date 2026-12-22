@@ -4,6 +4,7 @@
 //! Commands without keys run here, but those about all keys: `FLUSHALL`, `FLUSHDB`, `FUNCTION` and `SCRIPT
 //! LOAD` go to every primary, `DBSIZE` and `KEYS` add up their answers.
 use crate::cluster::View;
+use crate::resp::Reply;
 use crate::types::Bytes;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -44,6 +45,38 @@ pub fn value_len(b: &[u8]) -> Option<usize> {
         }
         _ => None,
     }
+}
+
+/// A whole RESP2 value as a reply.
+pub fn reply(b: &[u8]) -> Option<Reply> {
+    fn value(b: &[u8], at: &mut usize) -> Option<Reply> {
+        let from = *at;
+        let e = from + b.get(from..)?.windows(2).position(|w| w == b"\r\n")?;
+        let line = std::str::from_utf8(b.get(from + 1..e)?);
+        let text = || String::from_utf8_lossy(&b[from + 1..e]).into_owned();
+        *at = e + 2;
+        let n = || line.ok()?.parse::<i64>().ok();
+        Some(match b[from] {
+            b'+' if &b[from + 1..e] == b"OK" => Reply::Ok,
+            b'+' => Reply::Simple(text()),
+            b'-' => Reply::Err(text()),
+            b':' => Reply::Int(n()?),
+            b'$' => match usize::try_from(n()?) {
+                Ok(n) => {
+                    let v = b.get(*at..*at + n)?.to_vec();
+                    *at += n + 2;
+                    Reply::Bulk(v)
+                }
+                Err(_) => Reply::Nil,
+            },
+            b'*' => match usize::try_from(n()?) {
+                Ok(n) => Reply::Array((0..n).map(|_| value(b, at)).collect::<Option<_>>()?),
+                Err(_) => Reply::NilArray,
+            },
+            _ => return None,
+        })
+    }
+    value(b, &mut 0)
 }
 
 struct Up {
@@ -155,7 +188,23 @@ pub fn err(e: impl std::fmt::Display) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::value_len;
+    use super::{reply, value_len, Reply};
+
+    #[test]
+    fn replies_are_read_back() {
+        let r = Reply::Array(vec![
+            Reply::Ok,
+            Reply::Simple("PONG".into()),
+            Reply::Int(-7),
+            Reply::Bulk(b"a\r\nb".to_vec()),
+            Reply::Nil,
+            Reply::Array(vec![Reply::Err("ERR no".into())]),
+        ]);
+        let mut b = Vec::new();
+        crate::resp::write(&mut b, &r, false);
+        assert_eq!(format!("{:?}", reply(&b)), format!("{:?}", Some(r)));
+        assert!(reply(b"$5\r\nab\r\n").is_none());
+    }
 
     #[test]
     fn values_are_found_whole() {

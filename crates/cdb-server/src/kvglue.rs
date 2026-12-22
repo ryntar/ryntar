@@ -131,7 +131,10 @@ fn auth_fn(secret: Option<String>) -> Option<Arc<cdb_kv::AuthFn>> {
                 _ => None,
             };
         }
-        auth::verify(user, pass).map(|r| r >= Role::Write)
+        // (a user with rights on some indices only has none on the keys, over HTTP too)
+        auth::verify(user, pass)
+            .filter(|r| *r > Role::None)
+            .map(|r| r >= Role::Write)
     }))
 }
 
@@ -221,6 +224,16 @@ pub struct Sink {
     pub index: String,
 }
 
+/// Where entries go that the index refuses for good (a field of the wrong type): with the name of the sink, the
+/// id and the error before their fields. In the slot of the stream.
+fn failed_stream(s: &Sink) -> String {
+    if s.stream.contains('{') {
+        format!("{}:failed:{}", s.stream, s.name)
+    } else {
+        format!("{{{}}}:failed:{}", s.stream, s.name)
+    }
+}
+
 fn sink_group(s: &Sink) -> String {
     format!("ryntar-sink-{}", s.name)
 }
@@ -289,6 +302,8 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
     }
     let mut body = Vec::new();
     let mut ids = Vec::new();
+    // (the entries of `body`, in its order)
+    let mut sent = Vec::new();
     for e in &entries {
         let Reply::Array(p) = e else { continue };
         let (Some(Reply::Bulk(id)), Some(f)) = (p.first(), p.get(1)) else {
@@ -297,6 +312,7 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
         ids.push(id.clone());
         // (an entry deleted from the stream while pending has no fields: nothing to index)
         if let Reply::Array(fields) = f {
+            sent.push((id, fields));
             body.extend(
                 serde_json::to_vec(&json!({"index": {"_index": s.index, "_id": text(id)}})).unwrap_or_default(),
             );
@@ -308,10 +324,50 @@ fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
     if !body.is_empty() {
         let r = bulk(core, body)?;
         if r["errors"].as_bool() == Some(true) {
-            return Err(format!(
-                "bulk had errors: {}",
-                r["items"].to_string().chars().take(300).collect::<String>()
-            ));
+            let mut later = None;
+            for ((id, fields), item) in sent.iter().zip(r["items"].as_array().into_iter().flatten()) {
+                let item = &item["index"];
+                match item["status"].as_u64().unwrap_or(500) {
+                    0..=299 => {}
+                    // (the index is busy or away: the entry stays pending and comes again)
+                    429 | 500.. => {
+                        later = Some(item["error"].to_string());
+                        ids.retain(|x| x != *id);
+                    }
+                    // (it will never be taken: set aside, so that those after it go on)
+                    _ => {
+                        let mut add = vec![
+                            b("XADD"),
+                            b(&failed_stream(s)),
+                            b("MAXLEN"),
+                            b("~"),
+                            b("10000"),
+                            b("*"),
+                            b("sink"),
+                            b(&s.name),
+                            b("id"),
+                            id.to_vec(),
+                            b("error"),
+                            b(&item["error"].to_string()),
+                        ];
+                        add.extend(fields.iter().filter_map(|f| match f {
+                            Reply::Bulk(v) => Some(v.clone()),
+                            _ => None,
+                        }));
+                        if let Reply::Err(e) = kv.call(add) {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            if let Some(e) = later {
+                if !ids.is_empty() {
+                    let mut ack = vec![b("XACK"), b(&s.stream), b(&g)];
+                    ack.append(&mut ids);
+                    kv.call(ack);
+                }
+                return Err(format!("bulk had errors: {}", e.chars().take(300).collect::<String>()));
+            }
         }
     }
     let mut ack = vec![b("XACK"), b(&s.stream), b(&g)];
@@ -337,6 +393,8 @@ fn sinks_of(kv: &cdb_kv::Kv) -> Vec<Sink> {
 
 fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
     let mut started: Vec<String> = Vec::new();
+    // (a sink that failed waits by itself, the others go on)
+    let mut waits: std::collections::HashMap<String, std::time::Instant> = Default::default();
     while !stop.load(Ordering::Relaxed) {
         let Some(c) = core.upgrade() else { return };
         // (sinks run on the primary: a replica follows its groups)
@@ -348,6 +406,13 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
         }
         let mut moved = 0;
         for s in sinks_of(&kv) {
+            if waits
+                .get(&s.name)
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+            {
+                continue;
+            }
+            waits.remove(&s.name);
             let first = !started.contains(&s.name);
             match sink_step(&kv, &c, &s, first) {
                 Ok(n) => {
@@ -358,7 +423,9 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
                 }
                 Err(e) => {
                     cdb_common::log!(Module::Ingest, Level::Warn, "kv: stream sink failed"; sink = s.name.as_str(), error = e.as_str());
-                    std::thread::sleep(Duration::from_millis(500));
+                    // (what is pending comes before what is new)
+                    started.retain(|n| *n != s.name);
+                    waits.insert(s.name.clone(), std::time::Instant::now());
                 }
             }
         }
@@ -1108,7 +1175,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             if role < Role::Write && cdb_kv::cmd::lookup(&argv[0]).is_none_or(|s| s.write()) {
                 return Some(err(403, "security_exception", "writing commands need the role [Write]"));
             }
-            kv_reply(kv.call(argv))
+            kv_reply(kv.call_routed(argv))
         }
         ("GET", ["_kv", "_shards"]) => shards_api(core, None),
         ("PUT", ["_kv", "_shards"]) => shards_api(core, Some(&req.body)),
@@ -1162,6 +1229,13 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     "[stream] and [index] are required",
                 ));
             };
+            if !kv.holds(stream.as_bytes()) {
+                return Some(err(
+                    400,
+                    "illegal_argument_exception",
+                    format!("the stream [{stream}] is on another kv shard: send this to a node that holds its slot (GET /_kv/_shards)"),
+                ));
+            }
             let s = Sink {
                 name: name.to_string(),
                 stream: stream.into(),
@@ -1185,7 +1259,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             kv.del_meta(&format!("sink:{name}"));
             out(200, json!({"acknowledged": true}))
         }
-        ("GET" | "HEAD", ["_kv", key]) => match kv.call(vec![b("GET"), b(key)]) {
+        ("GET" | "HEAD", ["_kv", key]) => match kv.call_routed(vec![b("GET"), b(key)]) {
             Reply::Bulk(v) => {
                 let mut r = Response::json(200, v);
                 r.content_type = "application/octet-stream";
@@ -1211,14 +1285,14 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     }
                 }
             }
-            kv_reply(kv.call(argv))
+            kv_reply(kv.call_routed(argv))
         }
-        ("DELETE", ["_kv", key]) => kv_reply(kv.call(vec![b("DEL"), b(key)])),
-        ("POST" | "PUT", ["_queue", name]) => match kv.call(vec![b("RPUSH"), b(name), req.body.clone()]) {
+        ("DELETE", ["_kv", key]) => kv_reply(kv.call_routed(vec![b("DEL"), b(key)])),
+        ("POST" | "PUT", ["_queue", name]) => match kv.call_routed(vec![b("RPUSH"), b(name), req.body.clone()]) {
             Reply::Int(n) => out(200, json!({"length": n})),
             o => kv_reply(o),
         },
-        ("POST", ["_queue", name, "_pop"]) => match kv.call(vec![b("LPOP"), b(name)]) {
+        ("POST", ["_queue", name, "_pop"]) => match kv.call_routed(vec![b("LPOP"), b(name)]) {
             Reply::Bulk(v) => {
                 let mut r = Response::json(200, v);
                 r.content_type = "application/octet-stream";
@@ -1227,7 +1301,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             Reply::Nil => Response::json(204, Vec::new()),
             o => kv_reply(o),
         },
-        ("GET", ["_queue", name]) => kv_reply(kv.call(vec![b("LLEN"), b(name)])),
+        ("GET", ["_queue", name]) => kv_reply(kv.call_routed(vec![b("LLEN"), b(name)])),
         _ => err(
             405,
             "illegal_argument_exception",

@@ -1265,6 +1265,12 @@ fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
     if size == 0 {
         return Err(EsError::illegal("[size] must be greater than 0 for [composite]"));
     }
+    // (`CompositeAggregator`; a shard keeps a few times as many before it cuts them)
+    if size > limits::max_buckets().min(limits::MAX_SHARD_HISTOGRAM_BUCKETS / 4) {
+        let mut e = limits::too_many_buckets(limits::max_buckets());
+        e.reason = format!("Trying to create too many buckets. Must be less than or equal to: [{}] but was [{size}]. This limit can be set by changing the [search.max_buckets] cluster level setting.", limits::max_buckets());
+        return Err(e);
+    }
     Ok(Kind::Composite { sources, size, after })
 }
 
@@ -2562,6 +2568,17 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         e.at_request = true;
                         return Err(e);
                     };
+                    if m.len() > limits::MAX_CLAUSE_COUNT {
+                        return Err(EsError::illegal(format!(
+                            "Number of filters is too large, must be less than or equal to: [{}] but was [{}]. This limit can be set by changing the [indices.query.bool.max_clause_count] setting.",
+                            limits::MAX_CLAUSE_COUNT,
+                            m.len()
+                        )));
+                    }
+                    // (every pair is a bucket until the shard is done, those without documents too)
+                    if m.len() * m.len() / 2 > limits::MAX_SHARD_HISTOGRAM_BUCKETS / 4 {
+                        return Err(limits::too_many_buckets(limits::max_buckets()));
+                    }
                     let mut singles: Vec<(String, Q)> = m
                         .iter()
                         .map(|(n, q)| Ok((n.clone(), query::parse(q)?)))

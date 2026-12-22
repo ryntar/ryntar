@@ -640,7 +640,8 @@ pub fn lcs(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(s) => s.cloned().unwrap_or_default(),
         Err(_) => return Reply::err("ERR The specified keys must contain string values"),
     };
-    if (x.len() as u64 + 1) * (y.len() as u64 + 1) > (1u64 << 32) {
+    // (bytes, as Redis counts them)
+    if (x.len() as u64 + 1) * (y.len() as u64 + 1) * 4 > crate::resp::MAX_BULK as u64 {
         return Reply::err("ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len");
     }
     let (n, m) = (x.len(), y.len());

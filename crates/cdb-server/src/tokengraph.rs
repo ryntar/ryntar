@@ -51,7 +51,11 @@ fn length(n: usize) -> u16 {
 pub struct SynonymEntry {
     pub outputs: Vec<Vec<String>>,
     pub keep: bool,
+    /// the outputs once there are [`MANY`]
+    seen: HashSet<Vec<String>>,
 }
+
+const MANY: usize = 32;
 
 /// Word sequences and what each is replaced by or accompanied with (Lucene's `SynonymMap`).
 #[derive(Debug, Default)]
@@ -80,7 +84,17 @@ impl SynonymMap {
         }
         let e = self.entries.entry(key).or_default();
         e.keep |= keep;
-        if !e.outputs.iter().any(|o| o == output) {
+        // (a rule of n words makes n * n of these)
+        crate::analysis::charge(32 + output.iter().map(|w| 32 + w.len()).sum::<usize>());
+        let new = if e.outputs.len() < MANY {
+            !e.outputs.iter().any(|o| o == output)
+        } else {
+            if e.seen.is_empty() {
+                e.seen = e.outputs.iter().cloned().collect();
+            }
+            e.seen.insert(output.to_vec())
+        };
+        if new {
             e.outputs.push(output.to_vec());
         }
     }

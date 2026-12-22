@@ -190,6 +190,13 @@ fn role_of(body: &J) -> EsResult<J> {
             "allow_restricted_indices": g.get("allow_restricted_indices") == Some(&J::Bool(true)),
         }));
     }
+    // (`_reserved` marks the superuser)
+    if o.get("metadata")
+        .and_then(|m| m.as_object())
+        .is_some_and(|m| m.keys().any(|k| k.starts_with('_')))
+    {
+        return Err(validation("role descriptor metadata keys may not start with [_]"));
+    }
     let mut out = json!({
         "cluster": list(o.get("cluster")), "indices": indices,
         "applications": o.get("applications").cloned().unwrap_or_else(|| json!([])),
@@ -353,7 +360,14 @@ fn descriptors(srv: &Server, user: &J) -> Vec<J> {
                 if r == SUPERUSER {
                     return Some(superuser());
                 }
-                m.and_then(|m| m.get(r)).map(|r| r["role"].clone())
+                m.and_then(|m| m.get(r)).map(|r| {
+                    let mut role = r["role"].clone();
+                    // (stored before such a name was refused)
+                    if let Some(m) = role["metadata"].as_object_mut() {
+                        m.remove("_reserved");
+                    }
+                    role
+                })
             })
             .collect()
     })
@@ -629,6 +643,13 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResult<Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_role_is_not_the_superuser() {
+        let role = |k: &str| json!({"indices": [{"names": ["a*"], "privileges": ["read"]}], "metadata": {k: true}});
+        assert_eq!(role_of(&role("_reserved")).unwrap_err().status, 400);
+        assert!(role_of(&role("reserved")).is_ok());
+    }
 
     #[test]
     fn patterns_cover_patterns() {

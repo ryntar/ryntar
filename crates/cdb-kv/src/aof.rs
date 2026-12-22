@@ -97,88 +97,141 @@ fn journals(dir: &Path) -> io::Result<Vec<u64>> {
     Ok(v)
 }
 
-/// Reads the commands of a file. A cut-off last record (a crash in the middle of a write) is dropped and the file
-/// is cut back to the last whole record; damage elsewhere is an error.
-fn read_records(path: &Path, truncate_tail: bool) -> io::Result<Vec<Vec<Bytes>>> {
-    let mut b = Vec::new();
-    File::open(path)?.read_to_end(&mut b)?;
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at < b.len() {
-        match resp::parse(&b[at..]) {
-            Parsed::Cmd(a, n) => {
-                out.push(a);
-                at += n;
-            }
-            Parsed::Skip(n) => at += n,
-            Parsed::Incomplete => {
-                if truncate_tail {
-                    OpenOptions::new().write(true).open(path)?.set_len(at as u64)?;
-                    break;
+/// Gives the commands of a file to `f` one by one, with the place each starts at; returns where the last whole
+/// one ends. A cut-off last record (a crash in the middle of a write) is left out when `cut` allows it; damage
+/// elsewhere is an error, and so is an error of `f`.
+fn each_record(path: &Path, cut: bool, f: &mut dyn FnMut(Vec<Bytes>, u64) -> io::Result<()>) -> io::Result<u64> {
+    let mut file = File::open(path)?;
+    let bad = |what: &str, at: u64| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {what} at byte {at}", path.display()),
+        )
+    };
+    let mut b: Vec<u8> = Vec::new();
+    // (where `b` starts in the file)
+    let mut base = 0u64;
+    let mut want = 1u64 << 20;
+    loop {
+        let n = (&mut file).take(want).read_to_end(&mut b)?;
+        let mut at = 0;
+        while at < b.len() {
+            match resp::parse_record(&b[at..]) {
+                Parsed::Cmd(a, n) => {
+                    f(a, base + at as u64)?;
+                    at += n;
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: cut off at byte {at}", path.display()),
-                ));
+                Parsed::Skip(n) => at += n,
+                Parsed::Incomplete => break,
+                Parsed::Error(e) => return Err(bad(&e, base + at as u64)),
             }
-            Parsed::Error(e) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: {e} at byte {at}", path.display()),
-                ))
+        }
+        // (a record larger than what was read: twice as much, so that it is not looked at too often)
+        want = if at == 0 {
+            (b.len() as u64).max(1 << 20)
+        } else {
+            1 << 20
+        };
+        b.drain(..at);
+        base += at as u64;
+        if n == 0 {
+            if !b.is_empty() && !cut {
+                return Err(bad("cut off", base));
             }
+            return Ok(base);
         }
     }
-    Ok(out)
 }
 
-/// The records of a file written by [`Dump::write_to`](crate::Dump::write_to) or of a journal.
-pub fn records(path: &Path) -> io::Result<Vec<Vec<Bytes>>> {
-    read_records(path, false)
+/// Gives the records of a file written by [`Dump::write_to`](crate::Dump::write_to) or of a journal to `f`.
+pub fn records(path: &Path, f: &mut dyn FnMut(Vec<Bytes>) -> io::Result<()>) -> io::Result<()> {
+    each_record(path, false, &mut |r, _| f(r)).map(|_| ())
 }
 
-/// Drops a `MULTI` without its `EXEC` at the end (a transaction cut by a crash is not applied in part).
-fn drop_open_multi(v: &mut Vec<Vec<Bytes>>) {
-    if let Some(p) = v.iter().rposition(|r| r[0].eq_ignore_ascii_case(b"multi")) {
-        if !v[p..].iter().any(|r| r[0].eq_ignore_ascii_case(b"exec")) {
-            v.truncate(p);
+/// The files to read at a start, see [`Replay::each`].
+pub struct Replay {
+    aof: Arc<Aof>,
+    snapshot: Option<PathBuf>,
+    journals: Vec<PathBuf>,
+}
+
+impl Replay {
+    /// Gives the commands to replay to `f`, in order, as they are read; `RYNTAR.JOURNAL` stands between those of
+    /// the snapshot and those after it. A transaction without its `EXEC` at the end of a journal (cut by a crash)
+    /// is left out, and at the end of the last journal it is cut off, as is half a record: what is appended next
+    /// must not become a part of it.
+    pub fn each(self, f: &mut dyn FnMut(Vec<Bytes>)) -> io::Result<()> {
+        if let Some(p) = &self.snapshot {
+            records(p, &mut |r| {
+                if r[0] != b"RYNTAR.SNAPSHOT" {
+                    f(r);
+                }
+                Ok(())
+            })?;
         }
+        f(vec![b"RYNTAR.JOURNAL".to_vec()]);
+        for (i, p) in self.journals.iter().enumerate() {
+            let last = i + 1 == self.journals.len();
+            let mut open: Option<(u64, Vec<Vec<Bytes>>)> = None;
+            let end = each_record(p, last, &mut |r, at| {
+                if r[0].eq_ignore_ascii_case(b"multi") {
+                    for r in open.take().map(|o| o.1).unwrap_or_default() {
+                        f(r);
+                    }
+                    open = Some((at, vec![r]));
+                    return Ok(());
+                }
+                match &mut open {
+                    Some((_, v)) => {
+                        let done = r[0].eq_ignore_ascii_case(b"exec");
+                        v.push(r);
+                        if done {
+                            for r in open.take().map(|o| o.1).unwrap_or_default() {
+                                f(r);
+                            }
+                        }
+                    }
+                    None => f(r),
+                }
+                Ok(())
+            })?;
+            if last {
+                let end = open.map_or(end, |(at, _)| at);
+                if fs::metadata(p)?.len() > end {
+                    OpenOptions::new().write(true).open(p)?.set_len(end)?;
+                }
+                self.aof.st.lock().unwrap_or_else(|p| p.into_inner()).size = end;
+            }
+        }
+        Ok(())
     }
 }
 
 impl Aof {
-    /// Opens the directory: returns the journal and the commands to replay, in order.
-    pub fn open(dir: &Path, fsync: Fsync) -> io::Result<(Arc<Aof>, Vec<Vec<Bytes>>)> {
+    /// Opens the directory: returns the journal and what is to be replayed before anything is appended.
+    pub fn open(dir: &Path, fsync: Fsync) -> io::Result<(Arc<Aof>, Replay)> {
         fs::create_dir_all(dir)?;
-        let mut replay = Vec::new();
         let mut first_gen = 1;
         let snap = dir.join("snapshot.resp");
         let mut snapshot_size = 0;
-        if snap.exists() {
+        let has_snapshot = snap.exists();
+        if has_snapshot {
             snapshot_size = fs::metadata(&snap)?.len();
-            let recs = read_records(&snap, false)?;
-            for r in recs {
+            // (its first record names the journal that follows)
+            let mut head = Vec::new();
+            File::open(&snap)?.take(256).read_to_end(&mut head)?;
+            if let Parsed::Cmd(r, _) = resp::parse(&head) {
                 if r[0] == b"RYNTAR.SNAPSHOT" && r.len() == 2 {
                     first_gen = std::str::from_utf8(&r[1])
                         .ok()
                         .and_then(|g| g.parse().ok())
                         .unwrap_or(1);
-                } else {
-                    replay.push(r);
                 }
             }
         }
-        // (what follows came after the snapshot: the offsets of replication count it)
-        replay.push(vec![b"RYNTAR.JOURNAL".to_vec()]);
         let gens = journals(dir)?;
-        let mut last = first_gen;
         let live: Vec<u64> = gens.iter().copied().filter(|&g| g >= first_gen).collect();
-        for (i, g) in live.iter().enumerate() {
-            let mut recs = read_records(&journal_path(dir, *g), i + 1 == live.len())?;
-            drop_open_multi(&mut recs);
-            replay.extend(recs);
-            last = *g;
-        }
+        let last = live.last().copied().unwrap_or(first_gen);
         // journals a snapshot already holds
         for g in gens.iter().filter(|&&g| g < first_gen) {
             let _ = fs::remove_file(journal_path(dir, *g));
@@ -206,6 +259,11 @@ impl Aof {
             last_save: AtomicU64::new(now_secs()),
             failed: AtomicBool::new(false),
         });
+        let replay = Replay {
+            aof: aof.clone(),
+            snapshot: has_snapshot.then_some(snap),
+            journals: live.iter().map(|g| journal_path(dir, *g)).collect(),
+        };
         Ok((aof, replay))
     }
 

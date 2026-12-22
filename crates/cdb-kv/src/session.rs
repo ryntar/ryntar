@@ -32,11 +32,12 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
                 let (k, o) = (kv.clone(), open.clone());
                 let spawned = std::thread::Builder::new()
                     .name("kv-conn".into())
-                    .stack_size(1 << 20)
+                    .stack_size(4 << 20)
                     .spawn(move || {
+                        // (a panic ends this connection only, and gives back its place)
                         if let Ok(mut sess) = Session::new(k, s, addr.to_string()) {
-                            sess.run();
-                            sess.close();
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sess.run()));
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sess.close()));
                         }
                         o.fetch_sub(1, Ordering::Relaxed);
                     });
@@ -183,12 +184,14 @@ impl Session {
         let mut tmp = vec![0u8; 64 << 10];
         let _ = self.sock.set_read_timeout(Some(Duration::from_millis(250)));
         let mut out = Vec::new();
+        let mut reader = resp::Reader::default();
         loop {
             let mut at = 0;
             loop {
-                match resp::parse(&buf[at..]) {
-                    Parsed::Cmd(argv, n) => {
-                        at += n;
+                let (parsed, used) = reader.next(&buf[at..], self.authed);
+                at += used;
+                match parsed {
+                    Parsed::Cmd(argv, _) => {
                         let flow = self.handle(argv, &mut out);
                         self.after_command(&mut out);
                         if matches!(flow, Flow::Close) || self.close_after {
@@ -196,7 +199,7 @@ impl Session {
                             return;
                         }
                     }
-                    Parsed::Skip(n) => at += n,
+                    Parsed::Skip(_) => {}
                     Parsed::Incomplete => break,
                     Parsed::Error(e) => {
                         resp::write(&mut out, &Reply::err(e), self.v3);
@@ -768,6 +771,10 @@ impl Session {
             }
             _ => {}
         }
+        if let Some(e) = self.refused(&argv) {
+            self.reply(out, &e);
+            return Flow::Go;
+        }
         if self.kv.proxy.load(Ordering::Relaxed) && self.proxy_session(&name, &argv, out) {
             return Flow::Go;
         }
@@ -950,9 +957,35 @@ impl Session {
         }
     }
 
+    /// Why a user who may only read cannot run a command: it writes, or changes the server or other clients.
+    fn refused(&self, argv: &[Bytes]) -> Option<Reply> {
+        if !self.read_only {
+            return None;
+        }
+        let low = |i: usize| argv.get(i).map(|x| String::from_utf8_lossy(x).to_ascii_lowercase());
+        let (name, sub) = (low(0)?, low(1).unwrap_or_default());
+        let no = match name.as_str() {
+            "config" => sub != "get" && sub != "help",
+            "save" | "bgsave" | "bgrewriteaof" | "publish" | "spublish" => true,
+            "client" => matches!(sub.as_str(), "kill" | "pause" | "unpause" | "unblock"),
+            "script" => matches!(sub.as_str(), "flush" | "kill"),
+            "function" => matches!(sub.as_str(), "load" | "delete" | "flush" | "restore" | "kill"),
+            "slowlog" | "latency" => sub == "reset",
+            _ => cmd::lookup(&argv[0]).is_some_and(|s| s.write()),
+        };
+        no.then(|| {
+            let name = match name.as_str() {
+                "config" | "client" | "script" | "function" | "slowlog" | "latency" => format!("{name}|{sub}"),
+                _ => name,
+            };
+            Reply::err(format!("NOPERM User has no permissions to run the '{name}' command"))
+        })
+    }
+
     fn queue(&mut self, argv: Vec<Bytes>, out: &mut Vec<u8>) -> Flow {
         let known = cmd::lookup(&argv[0]).filter(|s| s.flags & cmd::INTERNAL == 0);
         let err = match known {
+            _ if self.read_only && self.refused(&argv).is_some() => self.refused(&argv),
             Some(spec) if !arity_ok(spec, argv.len()) => Some(cmd::wrong_args(spec.name)),
             Some(_) => None,
             None if is_other_command(&argv[0]) => None,
