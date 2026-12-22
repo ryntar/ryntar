@@ -589,6 +589,7 @@ struct Plan {
     /// `[default:repository:snapshot/uuid]`, for errors (`default` is the project)
     at: String,
     repo: String,
+    snap: String,
     indices: Vec<RestoreIndex>,
     /// data streams to register, with their new names
     streams: Vec<(String, J)>,
@@ -742,6 +743,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
     let plan = Plan {
         at,
         repo: rname.to_string(),
+        snap: snap.to_string(),
         indices,
         streams,
         global,
@@ -1100,7 +1102,8 @@ fn remove_prefix(st: &dyn ObjectStore, prefix: &str) -> EsResult<()> {
 fn run_cluster(srv: &Server, n: &Node, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> EsResult<()> {
     let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
     let id = util::uuid();
-    let note = json!({"state": "IN_PROGRESS", "uuid": id, "indices": uuids});
+    let note =
+        json!({"state": "IN_PROGRESS", "uuid": id, "indices": uuids, "repository": plan.repo, "snapshot": plan.snap});
     let claim = Claim::acquire(&n.store, &format!("{NOTES}/{id}.json"), note, &identity(srv), false)?
         .ok_or_else(|| restore_err(format!("{} cannot write into the object store", plan.at)))?;
     let mut created: Vec<&RestoreIndex> = Vec::new();
@@ -1143,10 +1146,16 @@ fn run_cluster(srv: &Server, n: &Node, st: &Store, def: &J, plan: &Plan, jobs: &
         Ok(())
     })();
     if res.is_err() {
+        // (a proposal that failed may still be applied later. The deletion of this very index comes after it: once
+        // that one is in, the files can go. Otherwise they stay, with the note, for the sweep)
+        let mut sure = true;
         for p in created {
-            if n.sm.get().indices.get(&p.target).is_some_and(|i| i.uuid == p.meta.uuid) {
-                let _ = n.propose_sync(json!({"op": "delete_index", "name": p.target}));
-            }
+            let op = json!({"op": "delete_index", "name": p.target, "uuid": p.meta.uuid});
+            sure &= n.propose_sync(op).is_ok();
+        }
+        if !sure {
+            claim.abandon();
+            return res;
         }
         remove_unused(n, &uuids);
     }
@@ -1202,17 +1211,44 @@ pub(crate) fn sweep_cluster(srv: &Server) -> EsResult<()> {
 
 // ------------------------------------------------------------------ global state
 
+/// The objects with the kv keys of a snapshot: name, size, and CRC-32 (snapshots since 1.3 have it).
+fn kv_blobs(g: &J) -> Vec<(&str, Option<u64>, Option<u32>)> {
+    let g = &g["kv"];
+    std::iter::once(g)
+        .chain(g["shards"].as_array().into_iter().flatten())
+        .filter_map(|b| {
+            let crc = b["crc32"].as_u64().and_then(|c| u32::try_from(c).ok());
+            Some((b["blob"].as_str()?, b["size_in_bytes"].as_u64(), crc))
+        })
+        .collect()
+}
+
+/// Reads the kv keys of a snapshot once: they are whole, before anything they would replace goes.
+fn check_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
+    if srv.node.get().is_none() && srv.kv.get().is_none() {
+        return Ok(());
+    }
+    for (name, size, crc) in kv_blobs(g) {
+        let Some((len, r)) = st.open(name)? else {
+            return Err(restore_err(format!("missing blob [{name}] with the kv keys")));
+        };
+        let mut r = crate::objstore::CrcReader {
+            inner: r,
+            hasher: crc32fast::Hasher::new(),
+            len: 0,
+        };
+        let io = |e: std::io::Error| restore_err(format!("the kv keys of the snapshot cannot be read: {e}"));
+        std::io::copy(&mut r, &mut std::io::sink()).map_err(io)?;
+        if size.is_some_and(|s| s != len || s != r.len) || crc.is_some_and(|c| c != r.hasher.finalize()) {
+            return Err(restore_err(format!("blob [{name}] with the kv keys is damaged")));
+        }
+    }
+    Ok(())
+}
+
 /// The keys of the kv module replace those there are, when the snapshot has them and the module is on.
 fn restore_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
-    let g = &g["kv"];
-    let mut blobs: Vec<&str> = g["blob"].as_str().into_iter().collect();
-    blobs.extend(
-        g["shards"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| s["blob"].as_str()),
-    );
+    let blobs: Vec<&str> = kv_blobs(g).into_iter().map(|b| b.0).collect();
     if blobs.is_empty() {
         return Ok(());
     }
@@ -1288,6 +1324,37 @@ fn restore_global(srv: &Server, g: &J) -> EsResult<()> {
 
 // ------------------------------------------------------------------ the API
 
+/// A restore that runs on this node.
+pub(crate) struct Restoring {
+    id: u64,
+    pub repo: String,
+    pub snap: String,
+    /// the indices it makes
+    targets: Vec<String>,
+}
+
+#[cfg(test)]
+impl Restoring {
+    pub fn for_test(repo: &str, snap: &str) -> Restoring {
+        Restoring {
+            id: 0,
+            repo: repo.into(),
+            snap: snap.into(),
+            targets: Vec::new(),
+        }
+    }
+}
+
+/// Whether a live node of the cluster restores the snapshot: every restore has a note in the object store.
+pub(crate) fn restored_elsewhere(n: &Node, repo: &str, snap: &str) -> bool {
+    let notes = n.store.list(&format!("{NOTES}/")).unwrap_or_default();
+    notes.iter().any(|k| {
+        let note = n.store.get(k).ok().flatten();
+        let v = note.and_then(|b| serde_json::from_slice::<J>(&b).ok());
+        v.is_some_and(|v| v["repository"] == repo && v["snapshot"] == snap && !repo::is_stale(&v))
+    })
+}
+
 /// Names being restored, so that two restores do not copy into the same name, and the repository stays.
 struct Reserved<'a> {
     srv: &'a Server,
@@ -1296,18 +1363,23 @@ struct Reserved<'a> {
 }
 
 impl<'a> Reserved<'a> {
-    fn new(srv: &'a Server, rname: &str, plan: &Plan) -> EsResult<Self> {
+    fn new(srv: &'a Server, rname: &str, snap: &str, plan: &Plan) -> EsResult<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let targets: Vec<String> = plan.indices.iter().map(|p| p.target.clone()).collect();
         let mut g = srv.snaps.restores.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(t) = targets.iter().find(|t| g.iter().any(|r| r.2.contains(t))) {
+        if let Some(t) = targets.iter().find(|t| g.iter().any(|r| r.targets.contains(t))) {
             return Err(restore_err(format!(
                 "{} cannot restore index [{t}] because it is being restored already",
                 plan.at
             )));
         }
-        g.push((id, rname.to_string(), targets));
+        g.push(Restoring {
+            id,
+            repo: rname.to_string(),
+            snap: snap.to_string(),
+            targets,
+        });
         Ok(Reserved { srv, id, moved: false })
     }
 }
@@ -1316,7 +1388,7 @@ impl Drop for Reserved<'_> {
     fn drop(&mut self) {
         if !self.moved {
             let mut g = self.srv.snaps.restores.lock().unwrap_or_else(|p| p.into_inner());
-            g.retain(|r| r.0 != self.id);
+            g.retain(|r| r.id != self.id);
         }
     }
 }
@@ -1348,8 +1420,12 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
     };
     let plan = make_plan(srv, rname, snap, &info, &b)?;
     drop(info);
+    // (from here on the snapshot cannot be deleted)
+    let mut reserved = Reserved::new(srv, rname, snap, &plan)?;
     let jobs = jobs(&*st, &plan)?;
-    let mut reserved = Reserved::new(srv, rname, &plan)?;
+    if let Some(g) = &plan.global {
+        check_kv(srv, &st, g)?;
+    }
     if wait {
         run(srv, &st, &def, &plan, &jobs)?;
         wait_started(srv, &plan);

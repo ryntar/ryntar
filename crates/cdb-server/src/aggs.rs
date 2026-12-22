@@ -8311,16 +8311,17 @@ mod top_wire {
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Row>, D::Error> {
         let w: Vec<(Vec<crate::search::SK>, String, f32, String, String, String)> = Vec::deserialize(d)?;
-        Ok(w.into_iter()
+        w.into_iter()
             .map(|r| {
-                let nested = serde_json::from_str(&r.5).unwrap_or(J::Null);
-                let src = match r.1.strip_prefix('r') {
-                    Some(text) => crate::util::raw_json(text),
-                    None => serde_json::from_str(r.1.get(1..).unwrap_or_default()).unwrap_or(J::Null),
+                let nested = serde_json::from_str(&r.5).map_err(serde::de::Error::custom)?;
+                let src = match (r.1.strip_prefix('r'), r.1.strip_prefix('j')) {
+                    (Some(text), _) => crate::util::raw_json(text),
+                    (_, Some(text)) => serde_json::from_str(text).map_err(serde::de::Error::custom)?,
+                    _ => return Err(serde::de::Error::custom("a _source without its mark")),
                 };
-                (r.0, src, r.2, r.3, r.4, nested)
+                Ok((r.0, src, r.2, r.3, r.4, nested))
             })
-            .collect())
+            .collect()
     }
 }
 

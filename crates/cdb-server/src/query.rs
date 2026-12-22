@@ -340,7 +340,8 @@ pub enum Q {
     },
     /// `pinned`: the listed documents ahead of the organic results
     Pinned {
-        ids: Vec<String>,
+        /// `_id`, and the index it is in when `docs` name one
+        ids: Vec<(String, Option<String>)>,
         organic: Box<Q>,
     },
     /// `more_like_this`, expanded into term queries on the shard (see `mlt`)
@@ -1884,14 +1885,17 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 .as_object()
                 .ok_or_else(|| EsError::parsing("[pinned] query malformed"))?;
             only(name, o, &["ids", "docs", "organic", "boost", "_name"])?;
-            let ids: Vec<String> = match (o.get("ids"), o.get("docs")) {
+            let ids: Vec<(String, Option<String>)> = match (o.get("ids"), o.get("docs")) {
                 (Some(J::Array(a)), None) => a
                     .iter()
-                    .map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string()))
+                    .map(|x| (x.as_str().map(String::from).unwrap_or_else(|| x.to_string()), None))
                     .collect(),
                 (None, Some(J::Array(a))) => a
                     .iter()
-                    .filter_map(|d| d.get("_id").and_then(|x| x.as_str()).map(String::from))
+                    .filter_map(|d| {
+                        let of = |k: &str| d.get(k).and_then(|x| x.as_str()).map(String::from);
+                        Some((of("_id")?, of("_index")))
+                    })
                     .collect(),
                 (None, None) => return Err(EsError::parsing("[pinned] query requires [ids] or [docs]")),
                 _ => return Err(EsError::parsing("[pinned] query accepts only one of [ids] and [docs]")),

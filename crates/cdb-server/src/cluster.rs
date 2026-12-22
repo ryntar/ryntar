@@ -279,8 +279,14 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             }
         }
         "delete_index" => {
-            remove_index(s, &name);
-            J::Bool(true)
+            // (an index made with the name of the one that was meant stays)
+            let other = c["uuid"]
+                .as_str()
+                .is_some_and(|u| s.indices.get(&name).is_some_and(|i| i.uuid != u));
+            if !other {
+                remove_index(s, &name);
+            }
+            J::Bool(!other)
         }
         "mapping_merge" => match (
             s.indices.get_mut(&name),
@@ -735,6 +741,10 @@ pub struct Node {
     /// segments known to be in the object store: base → (ext, size, crc32) of its files (no re-reading to publish)
     uploaded: Mutex<HashMap<String, Vec<(String, u64, u32)>>>,
     shard_locks: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
+    /// one manifest at a time is installed into a copy
+    install_locks: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
+    /// objects that nothing referred to when the garbage collection last looked
+    unreferenced: Mutex<HashMap<(String, u32), HashSet<String>>>,
     /// pinned shard snapshots: PIT/scroll and the fetch phase
     ctxs: Mutex<CtxTable>,
     /// results of recent shard bulks by request id (idempotent retries)
@@ -859,6 +869,8 @@ impl Node {
             copies: Mutex::new(HashMap::new()),
             uploaded: Mutex::new(HashMap::new()),
             shard_locks: Mutex::new(HashMap::new()),
+            install_locks: Mutex::default(),
+            unreferenced: Mutex::default(),
             gc_at: Mutex::new(HashMap::new()),
             ctxs: Mutex::new(CtxTable::new()),
             bulk_dedupe: Mutex::new(BulkDedupe::default()),
@@ -1368,7 +1380,7 @@ impl Node {
                         c.term = term;
                         if !c.started && !c.recovering {
                             c.recovering = true;
-                            start_recovery.push((name.clone(), k.0.clone(), k.1, primary));
+                            start_recovery.push((name.clone(), k.0.clone(), k.1, primary, c.alloc));
                         }
                         // the copy may have been removed and assigned again: the state says it is not started
                         let started_in_state = s
@@ -1395,7 +1407,7 @@ impl Node {
                                 alloc: aid,
                             },
                         );
-                        start_recovery.push((name, k.0.clone(), k.1, primary));
+                        start_recovery.push((name, k.0.clone(), k.1, primary, aid));
                     }
                 }
             }
@@ -1405,6 +1417,9 @@ impl Node {
         for (uuid, shard) in to_reset {
             let lock = self.shard_lock(&uuid, shard);
             let _g = lock.lock().map_err(err500)?;
+            // (a recovery of the copy that went ends first)
+            let installs = self.install_lock(&uuid, shard);
+            let _i = installs.lock().unwrap_or_else(|p| p.into_inner());
             let reassigned = self
                 .copies
                 .lock()
@@ -1417,7 +1432,7 @@ impl Node {
                 let _ = i.reset_shard(shard);
             }
         }
-        for (name, uuid, shard, primary) in start_recovery {
+        for (name, uuid, shard, primary, alloc) in start_recovery {
             let n = self.clone();
             std::thread::spawn(move || {
                 let mut delay = 200;
@@ -1425,13 +1440,13 @@ impl Node {
                 cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "shard recovery started"; index = name.as_str(), shard = shard as u64, primary = primary);
                 let done = |n: &Node| {
                     if let Ok(mut c) = n.copies.lock() {
-                        if let Some(x) = c.get_mut(&(uuid.clone(), shard)) {
+                        if let Some(x) = c.get_mut(&(uuid.clone(), shard)).filter(|x| x.alloc == alloc) {
                             x.recovering = false;
                         }
                     }
                 };
                 loop {
-                    match n.recover(&name, &uuid, shard, primary) {
+                    match n.recover(&name, &uuid, shard, primary, alloc) {
                         Ok(()) => {
                             crate::obs::count("shard_recoveries_total", &[("result", "ok")], 1);
                             crate::obs::observe("shard_recovery_seconds", &[], t_rec.elapsed());
@@ -1442,13 +1457,7 @@ impl Node {
                         Err(e) => {
                             crate::obs::count("shard_recoveries_total", &[("result", "retry")], 1);
                             cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "shard recovery failed, retrying"; index = name.as_str(), shard = shard as u64, error = e.reason.as_str());
-                            if !n
-                                .copies
-                                .lock()
-                                .map(|c| c.contains_key(&(uuid.clone(), shard)))
-                                .unwrap_or(false)
-                                || n.stop.load(Ordering::Relaxed)
-                            {
+                            if !n.allocated(&uuid, shard, alloc) || n.stop.load(Ordering::Relaxed) {
                                 done(&n);
                                 break;
                             }
@@ -1477,8 +1486,12 @@ impl Node {
     }
 
     /// Copy recovery: (replica) ask the primary to publish a fresh manifest, download segments.
-    fn recover(&self, name: &str, uuid: &str, shard: u32, primary: bool) -> EsResult<()> {
+    fn recover(&self, name: &str, uuid: &str, shard: u32, primary: bool, alloc: u64) -> EsResult<()> {
         let index = self.index_by_uuid(uuid)?;
+        // (what is here may not come from the manifest it says: it is installed again, unless a newer one comes first)
+        if self.allocated(uuid, shard, alloc) {
+            self.set_base(uuid, shard, None);
+        }
         if !primary {
             let s = self.sm.get();
             if let Some(p) = s
@@ -1499,8 +1512,7 @@ impl Node {
         }
         match self.latest_manifest_named(uuid, shard)? {
             Some((mname, m)) => {
-                self.install_manifest(&index, shard, &m)?;
-                self.set_base(uuid, shard, Some(mname));
+                self.install_newer(&index, shard, Some(&mname), &m, Some(alloc))?;
                 if primary {
                     self.replay_wal(&index, shard, m["seq"].as_u64().unwrap_or(0))?;
                 }
@@ -1526,17 +1538,12 @@ impl Node {
         }
         if let Ok(mut c) = self.copies.lock() {
             match c.get_mut(&(uuid.to_string(), shard)) {
-                Some(x) => x.started = true,
-                None => return Ok(()),
+                Some(x) if x.alloc == alloc => x.started = true,
+                // (the copy went, and may have come again since: that one has a recovery of its own)
+                _ => return Ok(()),
             }
         }
-        let aid = self
-            .copies
-            .lock()
-            .ok()
-            .and_then(|c| c.get(&(uuid.to_string(), shard)).map(|c| c.alloc))
-            .unwrap_or(0);
-        self.propose(json!({"op": "shard_started", "name": name, "uuid": uuid, "shard": shard, "node": self.conf.id, "alloc": aid}))?;
+        self.propose(json!({"op": "shard_started", "name": name, "uuid": uuid, "shard": shard, "node": self.conf.id, "alloc": alloc}))?;
         Ok(())
     }
 
@@ -1560,6 +1567,42 @@ impl Node {
                 x.base = name;
             }
         }
+    }
+
+    fn install_lock(&self, uuid: &str, shard: u32) -> Arc<Mutex<()>> {
+        self.install_locks
+            .lock()
+            .map(|mut m| m.entry((uuid.to_string(), shard)).or_default().clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the copy of this node is the one of the allocation `alloc`.
+    fn allocated(&self, uuid: &str, shard: u32, alloc: u64) -> bool {
+        self.copies
+            .lock()
+            .is_ok_and(|c| c.get(&(uuid.to_string(), shard)).is_some_and(|c| c.alloc == alloc))
+    }
+
+    /// Installs the manifest `name` unless the copy has that one or a newer one. `alloc`: only into the copy of that
+    /// allocation.
+    fn install_newer(&self, index: &Index, shard: u32, name: Option<&str>, m: &J, alloc: Option<u64>) -> EsResult<()> {
+        let lock = self.install_lock(&index.uuid, shard);
+        let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if alloc.is_some_and(|a| !self.allocated(&index.uuid, shard, a)) {
+            return Err(moved_away(&index.name, shard));
+        }
+        let base = self
+            .copies
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&(index.uuid.clone(), shard)).and_then(|c| c.base.clone()));
+        // (the names sort by term and generation)
+        if base.as_deref().zip(name).is_some_and(|(b, n)| b >= n) {
+            return Ok(());
+        }
+        self.install_manifest(index, shard, m)?;
+        self.set_base(&index.uuid, shard, name.map(String::from));
+        Ok(())
     }
 
     /// Download missing files (with a crc32 check), open segments and swap in the shard snapshot.
@@ -1748,10 +1791,30 @@ impl Node {
                 }
             }
         }
-        for n in names.iter().filter(|n| n.contains("/seg-")) {
+        let unused: HashSet<String> = names
+            .iter()
+            .filter(|n| n.contains("/seg-"))
+            .filter(|n| {
+                let rel = n.strip_prefix("idx/").unwrap_or(n);
+                !keep.contains(rel.rsplit_once('.').map(|x| x.0).unwrap_or(rel))
+            })
+            .cloned()
+            .collect();
+        // (only what the last round, a minute ago or more, found unused too: a new primary uploads its segments before
+        // the manifest that names them. And nothing once this node is not the primary any more)
+        let before = self
+            .unreferenced
+            .lock()
+            .map(|mut u| u.insert((index.uuid.clone(), shard), unused.clone()))
+            .unwrap_or_default()
+            .unwrap_or_default();
+        if !self.is_local_primary(&index.uuid, shard) || !self.leads_shard(&index.name, &index.uuid, shard) {
+            return;
+        }
+        for n in unused.iter().filter(|n| before.contains(*n)) {
             let rel = n.strip_prefix("idx/").unwrap_or(n);
             let base = rel.rsplit_once('.').map(|x| x.0).unwrap_or(rel);
-            if !keep.contains(base) && self.store.delete(n).is_ok() {
+            if self.store.delete(n).is_ok() {
                 deleted += 1;
                 if let Ok(mut u) = self.uploaded.lock() {
                     u.remove(base);
@@ -1847,7 +1910,9 @@ impl Node {
             .lock()
             .ok()
             .and_then(|c| c.get(&(index.uuid.clone(), shard)).and_then(|c| c.base.clone()));
+        let mut last_gen = 0;
         if let Some((lname, last)) = self.latest_manifest_named(&index.uuid, shard)? {
+            last_gen = last["gen"].as_u64().unwrap_or(0);
             let lt = last["term"].as_u64().unwrap_or(0);
             // a manifest of an older term (a former primary managed to publish after the role handover) does not fence:
             // the new primary was a synchronous replica and contains all operations it acknowledged
@@ -1862,7 +1927,8 @@ impl Node {
                 return Err(EsError::new(409, "shard_not_in_primary_mode_exception", format!("[{}][{shard}] local copy does not descend from the latest manifest {lname} (base {base:?}, term {term}/{lt})", index.name)));
             }
         }
-        let gen = util::now_ms() as u64;
+        // (a manifest sorts after those before it whatever the clock does)
+        let gen = (util::now_ms() as u64).max(last_gen + 1);
         crate::obs::count("publishes_total", &[("index", &index.name)], 1);
         let manifest = json!({"term": term, "gen": gen, "seq": seq, "segs": files});
         let name = format!("idx/{}/{shard}/manifest-{term:010}-{gen:016}.json", index.uuid);
@@ -1926,6 +1992,17 @@ impl Node {
             .unwrap_or_default()
     }
 
+    /// Whether the cluster state names this node as the primary of the shard.
+    fn leads_shard(&self, name: &str, uuid: &str, shard: u32) -> bool {
+        self.sm.get().indices.get(name).is_some_and(|im| {
+            im.uuid == uuid
+                && im
+                    .routing
+                    .get(shard as usize)
+                    .is_some_and(|r| r.primary.as_deref() == Some(self.conf.id.as_str()))
+        })
+    }
+
     fn is_local_primary(&self, uuid: &str, shard: u32) -> bool {
         self.copies
             .lock()
@@ -1983,7 +2060,27 @@ pub(crate) fn settings_for(im: &IndexMeta) -> EsResult<Settings> {
     Ok(s)
 }
 
+fn moved_away(name: &str, shard: u32) -> EsError {
+    EsError::new(
+        503,
+        "shard_recovery_exception",
+        format!("[{name}][{shard}] the copy was moved away from this node"),
+    )
+}
+
 // ------------------------------------------------------------------ distributed search
+
+/// The form of the shard results on the wire, which has no names of its own (bincode): nodes of versions that differ
+/// in it do not take each other's results for something else. Goes up with every change of `ShardResult` or what is in it.
+const WIRE: u64 = 2;
+
+fn other_wire(node: &str) -> EsError {
+    EsError::new(
+        503,
+        "node_version_exception",
+        format!("[{node}] has another version of the search protocol: update all data nodes"),
+    )
+}
 
 struct RShard {
     index: String,
@@ -2195,7 +2292,7 @@ impl ShardExec for Remote<'_> {
                 .as_ref()
                 .and_then(|c| bincode::serialize(c).ok())
                 .map(|b| hex(&b));
-            let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": k, "ctx": rs.ctx.as_ref().map(|c| c.1.clone()), "cursor": cursor, "dfs": self.dfs});
+            let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": k, "ctx": rs.ctx.as_ref().map(|c| c.1.clone()), "cursor": cursor, "dfs": self.dfs, "wire": WIRE});
             let res = if n == self.node.conf.id {
                 self.node.shard_query(&body)
             } else {
@@ -2203,7 +2300,10 @@ impl ShardExec for Remote<'_> {
                     Some(addr) => self
                         .node
                         .post_bin(&addr, "/_internal/shard/query", &body)
-                        .and_then(|b| bincode::deserialize::<(ShardResult, String)>(&b).map_err(err500)),
+                        .and_then(|b| match b.strip_prefix(&WIRE.to_le_bytes()) {
+                            Some(b) => bincode::deserialize::<(ShardResult, String)>(b).map_err(err500),
+                            None => Err(other_wire(&n)),
+                        }),
                     None => Err(EsError::new(
                         503,
                         "node_not_connected_exception",
@@ -2838,10 +2938,10 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             ))
         }
         ("POST", ["_internal", "snapshot", "verify"]) => crate::snapshot::verify_here(&body(req)).and_then(ok),
-        ("POST", ["_internal", "shard", "query"]) => match n.shard_query(&body(req)) {
-            Ok(r) => Ok(Response {
+        ("POST", ["_internal", "shard", "query"]) => match shard_query_wire(n, &body(req)) {
+            Ok(body) => Ok(Response {
                 status: 200,
-                body: bincode::serialize(&r).unwrap_or_default(),
+                body,
                 content_type: "application/octet-stream",
                 headers: vec![],
                 on_sent: None,
@@ -2910,7 +3010,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             n.index_by_uuid(b["uuid"].as_str().unwrap_or(""))
                 .and_then(|i| {
                     let t0 = Instant::now();
-                    let r = n.install_manifest(&i, sh, &b["manifest"]);
+                    let r = n.install_newer(&i, sh, b["name"].as_str(), &b["manifest"], None);
                     crate::obs::observe("replica_apply_seconds", &[("index", &i.name)], t0.elapsed());
                     if let Some(gen) = b["manifest"]["gen"].as_u64() {
                         let lag = (util::now_ms() as u64).saturating_sub(gen);
@@ -2922,14 +3022,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                     }
                     r
                 })
-                .and_then(|_| {
-                    n.set_base(
-                        b["uuid"].as_str().unwrap_or(""),
-                        sh,
-                        b["name"].as_str().map(String::from),
-                    );
-                    ok(json!({"ok": true}))
-                })
+                .and_then(|_| ok(json!({"ok": true})))
         }
         ("POST", ["_internal", "shard", "forcemerge"]) => {
             let b = body(req);
@@ -3188,12 +3281,37 @@ pub(crate) fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
     if list.is_empty() && !expr.contains('*') {
         return Err(EsError::index_not_found(expr));
     }
+    for i in &list {
+        i.check_delete_block()?;
+    }
     crate::snapshot::check_not_in_snapshot(&n.server, &list)?;
     for i in list {
-        n.propose_sync(json!({"op": "delete_index", "name": i.name}))?;
-        drop_objects(n, &i.uuid);
+        delete_one(n, &i)?;
     }
     ok(json!({"acknowledged": true}))
+}
+
+fn delete_one(n: &Node, i: &Index) -> EsResult<()> {
+    n.propose_sync(json!({"op": "delete_index", "name": i.name, "uuid": i.uuid}))?;
+    drop_objects(n, &i.uuid);
+    Ok(())
+}
+
+/// Deletes this very index: not one that was made with its name since.
+pub(crate) fn delete_this_index(n: &Node, i: &Index) -> EsResult<()> {
+    i.check_delete_block()?;
+    let now = n
+        .server
+        .cat()
+        .indices
+        .get(&i.name)
+        .filter(|x| x.uuid == i.uuid)
+        .cloned();
+    let Some(now) = now else {
+        return Err(EsError::index_not_found(&i.name));
+    };
+    crate::snapshot::check_not_in_snapshot(&n.server, &[now])?;
+    delete_one(n, i)
 }
 
 /// Deletes the objects of a deleted index in the object store, in the background (snapshots keep their own copies).
@@ -3210,7 +3328,11 @@ fn drop_objects(n: &Node, uuid: &str) {
 
 fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let b = body(req);
-    for i in n.server.cat().resolve(expr, false)? {
+    let list = n.server.cat().resolve(expr, false)?;
+    for i in &list {
+        i.check_metadata_block()?;
+    }
+    for i in list {
         let mut copy = (*i.mapping()).clone();
         copy.update(&b)?;
         let analysis = i.settings.read().map(|s| s.analysis.clone()).unwrap_or(J::Null);
@@ -3226,8 +3348,9 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 
 fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let b = body(req);
-    crate::api::settings_to_update(&b)?;
-    for i in n.server.cat().resolve(expr, false)? {
+    let list = n.server.cat().resolve(expr, false)?;
+    crate::api::check_settings_change(&list, crate::api::settings_to_update(&b)?)?;
+    for i in list {
         // validation on the local copy
         let mut s = i.settings.read().map_err(err500)?.clone();
         s.update(b.get("settings").unwrap_or(&b))?;
@@ -3499,6 +3622,43 @@ fn write_index_unchecked(n: &Node, name: &str, create: bool, source: Option<&[u8
         .ok_or_else(|| EsError::index_not_found(name))
 }
 
+/// A shard query of another node: the result after the number of its form ([`WIRE`]).
+fn shard_query_wire(n: &Node, b: &J) -> EsResult<Vec<u8>> {
+    if b["wire"] != json!(WIRE) {
+        return Err(other_wire(&n.conf.id));
+    }
+    let mut out = WIRE.to_le_bytes().to_vec();
+    bincode::serialize_into(&mut out, &n.shard_query(b)?).map_err(err500)?;
+    Ok(out)
+}
+
+/// Publishes the primaries of an index; the shards that failed, and why.
+pub(crate) fn publish_shards(n: &Node, i: &Index) -> HashMap<u32, String> {
+    let s = n.sm.get();
+    let jobs: Vec<(u32, String)> = s
+        .indices
+        .get(&i.name)
+        .filter(|im| im.uuid == i.uuid)
+        .into_iter()
+        .flat_map(|im| im.routing.iter().enumerate())
+        .filter_map(|(sh, r)| Some((sh as u32, s.nodes.get(r.primary.as_ref()?)?.addr.clone())))
+        .collect();
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = jobs
+            .iter()
+            .map(|(sh, addr)| {
+                let b = json!({"uuid": i.uuid, "shard": sh});
+                sc.spawn(move || {
+                    n.post_timeout(addr, "/_internal/shard/publish", &b, Some(SHARD_OP_TIMEOUT))
+                        .err()
+                        .map(|e| (*sh, e.reason))
+                })
+            })
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    })
+}
+
 /// Send operations to primary copies (in parallel by shard), retrying on primary change.
 fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, String, J)>> {
     let mut groups: BTreeMap<(String, u32), Vec<WOp>> = BTreeMap::new();
@@ -3523,6 +3683,12 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, Stri
                         "unavailable_shards_exception",
                         format!("[{name}][{sh}] primary shard is not active"),
                     );
+                    // (the other shards have done their part: only the operations of this one fail)
+                    let failed = |e: &EsError| -> Vec<(usize, String, J)> {
+                        ops.iter()
+                            .map(|o| (o.pos, o.action.clone(), crate::api::Server::item_err(&name, &o.id, e)))
+                            .collect()
+                    };
                     for attempt in 0..40 {
                         let s = n.sm.get();
                         let prim = s
@@ -3541,24 +3707,24 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, Stri
                             match res {
                                 Ok(v) => {
                                     let items: Vec<J> = v["items"].as_array().cloned().unwrap_or_default();
-                                    return Ok(ops
+                                    return ops
                                         .iter()
                                         .zip(items)
                                         .map(|(o, it)| (o.pos, o.action.clone(), it))
-                                        .collect());
+                                        .collect();
                                 }
-                                Err(e) if e.status == 400 => return Err(e),
+                                Err(e) if e.status == 400 => return failed(&e),
                                 Err(e) => last = e,
                             }
                         }
                         std::thread::sleep(Duration::from_millis(250.min(50 * (attempt + 1))));
                     }
-                    Err(last)
+                    failed(&last)
                 })
             })
             .collect();
         hs.into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err(err500("bulk worker panicked"))))
+            .map(|h| h.join().map_err(|_| err500("bulk worker panicked")))
             .collect()
     });
     let mut out = Vec::new();

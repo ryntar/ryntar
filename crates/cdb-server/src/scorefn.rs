@@ -1062,7 +1062,13 @@ pub fn eval_boosting(
 const MAX_ORGANIC_SCORE: f32 = f32::from_bits((0xfe << 23) - 1);
 
 /// `pinned`: the listed documents first, in the given order, then the organic results.
-pub fn eval_pinned(ctx: &ShardCtx<'_>, ids: &[String], organic: &Q, st: &SegState, need: bool) -> EsResult<Res> {
+pub fn eval_pinned(
+    ctx: &ShardCtx<'_>,
+    ids: &[(String, Option<String>)],
+    organic: &Q,
+    st: &SegState,
+    need: bool,
+) -> EsResult<Res> {
     let mut res = ctx.eval(organic, st, need)?;
     if let Some(s) = res.scores.as_mut() {
         for row in &res.docs {
@@ -1070,8 +1076,9 @@ pub fn eval_pinned(ctx: &ShardCtx<'_>, ids: &[String], organic: &Q, st: &SegStat
         }
     }
     let mut score = f32::MAX;
-    for id in ids {
-        if let Some(row) = st.seg.idt.row_of(id.as_str()) {
+    for (id, index) in ids {
+        let here = index.as_ref().is_none_or(|i| *i == ctx.index.name);
+        if let Some(row) = here.then(|| st.seg.idt.row_of(id.as_str())).flatten() {
             if st.live(row) {
                 res.docs.insert(row);
                 if let Some(s) = res.scores.as_mut() {

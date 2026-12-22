@@ -1943,6 +1943,8 @@ pub struct ShardWrite {
     batches_taken: u64,
     /// batches that could not be written out and went back into the buffer
     build_failures: u64,
+    /// those since the last batch that was written, when the last one failed and why
+    failing: Option<(u32, std::time::Instant, String)>,
     /// the buffer size at which it is written out (48 MB, less with little memory: `memgov::Sizes::flush`; tests lower it)
     flush_bytes: usize,
     /// repository snapshots waiting for the batches in flight: no new batch is started (`capture_shard`)
@@ -1950,6 +1952,21 @@ pub struct ShardWrite {
 }
 
 impl ShardWrite {
+    /// Refuses a write while the buffer is full and cannot be written out (a full disk): memory would hold ever more
+    /// of what is acknowledged. A write now and then goes through: it tries again.
+    fn check_writable(&self) -> EsResult<()> {
+        match &self.failing {
+            Some((n, at, why)) if *n >= 3 && over_pending_budget(self) && at.elapsed().as_secs() < 5 => {
+                Err(EsError::new(
+                    429,
+                    "cluster_block_exception",
+                    format!("the buffer of the shard is full and cannot be written to the disk: {why}"),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The buffered document numbered `n` (see `base`).
     fn pending_doc(&self, n: u32) -> Option<&PendingDoc> {
         if n >= self.base {
@@ -2023,11 +2040,18 @@ impl Shard {
 /// The mapping of an index, replaced as a whole. Readers take a snapshot and hold no lock. A search used to hold the
 /// read lock while it waited for its tasks in the search pool, and a waiting pool thread takes other tasks: the parse
 /// of a bulk's document, which needs the same lock. With a writer queued between the two both waited for ever.
-pub struct MappingCell(RwLock<Arc<Mapping>>);
+///
+/// The number goes up with every change that may alter the answer of a search over the same segments: a part of the
+/// keys of cached results.
+pub struct MappingCell(RwLock<Arc<Mapping>>, AtomicU64);
 
 impl MappingCell {
     pub fn new(m: Mapping) -> Self {
-        MappingCell(RwLock::new(Arc::new(m)))
+        MappingCell(RwLock::new(Arc::new(m)), AtomicU64::new(0))
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.1.load(Ordering::Acquire)
     }
 
     pub fn snapshot(&self) -> Arc<Mapping> {
@@ -2036,14 +2060,14 @@ impl MappingCell {
 
     pub fn write(&self) -> Result<MappingWrite<'_>, std::sync::PoisonError<MappingWrite<'_>>> {
         match self.0.write() {
-            Ok(g) => Ok(MappingWrite(g)),
-            Err(p) => Err(std::sync::PoisonError::new(MappingWrite(p.into_inner()))),
+            Ok(g) => Ok(MappingWrite(g, &self.1)),
+            Err(p) => Err(std::sync::PoisonError::new(MappingWrite(p.into_inner(), &self.1))),
         }
     }
 }
 
 /// The mapping under its write lock. The first change copies the mapping if a snapshot of it is in use.
-pub struct MappingWrite<'a>(std::sync::RwLockWriteGuard<'a, Arc<Mapping>>);
+pub struct MappingWrite<'a>(std::sync::RwLockWriteGuard<'a, Arc<Mapping>>, &'a AtomicU64);
 
 impl std::ops::Deref for MappingWrite<'_> {
     type Target = Mapping;
@@ -2054,6 +2078,7 @@ impl std::ops::Deref for MappingWrite<'_> {
 
 impl std::ops::DerefMut for MappingWrite<'_> {
     fn deref_mut(&mut self) -> &mut Mapping {
+        self.1.fetch_add(1, Ordering::AcqRel);
         Arc::make_mut(&mut self.0)
     }
 }
@@ -2462,6 +2487,7 @@ impl Index {
                     replaced_by: HashMap::new(),
                     batches_taken: 0,
                     build_failures: 0,
+                    failing: None,
                     flush_bytes: crate::memgov::sizes().flush,
                     holds: 0,
                     ids: HashMap::new(),
@@ -2821,7 +2847,7 @@ impl Index {
                                 .write()
                                 .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
                             if !m.objects.contains(&path) {
-                                m.dynamic_field(&path, probe)?;
+                                self.add_dynamic(&mut m, &path, probe)?;
                                 if m.get(&path).is_some() {
                                     // mapped by a dynamic template as a field that is written as an object
                                     drop(m);
@@ -2853,14 +2879,8 @@ impl Index {
                         .mapping
                         .write()
                         .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
-                    if m.get(&path).is_none() && m.dynamic_field(&path, probe)?.is_none() {
+                    if m.get(&path).is_none() && self.add_dynamic(&mut m, &path, probe)?.is_none() {
                         continue; // dynamic: false
-                    }
-                    let limit = self.settings.read().map(|s| s.total_fields_limit).unwrap_or(1000);
-                    if m.fields.len() > limit {
-                        return Err(EsError::illegal(format!(
-                            "Limit of total fields [{limit}] has been exceeded while adding new fields [1]"
-                        )));
                     }
                 }
                 if let J::Object(o) = v {
@@ -2911,6 +2931,31 @@ impl Index {
             }
         }
         Ok(())
+    }
+
+    /// Adds the field of a new value to the mapping, unless there would be more than
+    /// `index.mapping.total_fields.limit`: then the mapping stays as it was.
+    fn add_dynamic(&self, m: &mut MappingWrite<'_>, path: &str, probe: &J) -> EsResult<Option<()>> {
+        /// More than one value adds: the field and its subfields.
+        const NEAR: usize = 64;
+        let limit = self.settings.read().map(|s| s.total_fields_limit).unwrap_or(1000);
+        let most = m.fields.len().max(m.objects.len());
+        let before = (most + NEAR > limit).then(|| (**m).clone());
+        let over = m.fields.len() > limit;
+        let r = m.dynamic_field(path, probe)?;
+        // (an index over the limit already, which was lowered, still takes documents without new fields)
+        let grew = before
+            .as_ref()
+            .is_some_and(|b| m.fields.len() > b.fields.len() || m.objects.len() > b.objects.len());
+        if grew && (over || m.fields.len() > limit || m.objects.len() > limit) {
+            if let Some(b) = before {
+                **m = b;
+            }
+            return Err(EsError::illegal(format!(
+                "Limit of total fields [{limit}] has been exceeded while adding new fields [1]"
+            )));
+        }
+        Ok(r)
     }
 
     /// Completes a parsed document or nested object (`scope`): constants, the order of multiple values.
@@ -3851,6 +3896,9 @@ impl Index {
         if_seq: Option<(u64, u64)>,
         auto_id: bool,
     ) -> (std::sync::MutexGuard<'g, ShardWrite>, EsResult<OpOutcome>) {
+        if let Err(e) = w.check_writable() {
+            return (w, Err(e));
+        }
         let prev = if auto_id {
             None
         } else {
@@ -3990,8 +4038,9 @@ impl Index {
                 if let Some(st) = w.flushed.iter().find(|x| x.seg.id == s) {
                     return st.seg.routing.get(&r).cloned();
                 }
-                drop(w);
+                // (before the lock goes: a merge may replace the segment after)
                 let snap = shard.snapshot();
+                drop(w);
                 let st = snap.segs.iter().find(|x| x.seg.id == s)?;
                 st.seg.routing.get(&r).cloned()
             }
@@ -4024,8 +4073,9 @@ impl Index {
                     if let Some(st) = w.flushed.iter().find(|x| x.seg.id == s) {
                         return Ok(Some((st.seg.source(r)?, seq_no, version)));
                     }
-                    drop(w);
+                    // (before the lock goes: a merge may replace the segment after)
                     let snap = shard.snapshot();
+                    drop(w);
                     if let Some(st) = snap.segs.iter().find(|x| x.seg.id == s) {
                         return Ok(Some((st.seg.source(r)?, seq_no, version)));
                     }
@@ -4274,6 +4324,14 @@ impl Index {
         INFLIGHT_TOTAL.fetch_sub(1, Ordering::Relaxed);
         INFLIGHT_BYTES.fetch_sub(bytes, Ordering::Relaxed);
         PENDING_TOTAL.fetch_sub(bytes, Ordering::Relaxed);
+        match &built {
+            Ok(Some(_)) => w.failing = None,
+            Ok(None) => {}
+            Err(e) => {
+                let n = w.failing.as_ref().map_or(0, |f| f.0);
+                w.failing = Some((n + 1, std::time::Instant::now(), e.reason.clone()));
+            }
+        }
         if built.is_err() {
             w.build_failures += 1;
             // the segment could not be written: the batch goes back in front of the buffer
@@ -7029,7 +7087,8 @@ impl Index {
                 let (version, seq_no) = seg.idt.ver(r as u32);
                 let source = seg.source(r as u32)?;
                 let v: J = serde_json::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
-                let doc = self.parse_doc(&v)?;
+                let mut doc = self.parse_doc(&v)?;
+                doc.routing = seg.routing.get(&(r as u32)).map(|x| x.to_string());
                 revived.push(PendingDoc {
                     id: id.to_string(),
                     source,
@@ -7088,7 +7147,7 @@ impl Index {
             );
             w.pending.push(p);
         }
-        w.dirty = !w.pending.is_empty();
+        w.dirty = !(w.pending.is_empty() && w.pending_deletes.is_empty());
         self.next_seg.fetch_max(max_id + 1, Ordering::SeqCst);
         let ver = sh.snapshot().version + 1;
         self.write_local_manifest(shard, &states, upto.min(w.next_seq.saturating_sub(1)))?;

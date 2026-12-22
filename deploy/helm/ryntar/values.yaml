@@ -5,10 +5,11 @@ image:
 
 clusterName: ryntar
 
-# Segment and snapshot storage. gcs://<bucket>/<prefix>; endpoint is an emulator (empty means real GCS)
+# Segment and snapshot storage. gcs://<bucket>/<prefix>; endpoint is an emulator (empty means real GCS, or
+# the emulator of this chart when gcsEmulator.enabled)
 storage:
   url: gcs://ryntar/cluster
-  endpoint: http://ryntar-gcs:4443
+  endpoint: ""
   # for real GCS: Workload Identity (metadata server) or a secret with a token
   tokenSecret: ""
 

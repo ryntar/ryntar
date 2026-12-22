@@ -204,6 +204,12 @@ impl Claim {
         Ok(None)
     }
 
+    /// Leaves the file as if its holder had died: the sweep finishes the work later.
+    pub fn abandon(mut self) {
+        self.halt();
+        self.done = true;
+    }
+
     /// An error when the file is not ours any more, or may not be.
     pub fn check(&self) -> EsResult<()> {
         let silent = self.i.last_ok.lock().unwrap_or_else(|p| p.into_inner()).elapsed();
@@ -495,8 +501,15 @@ fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
 
 /// Removes the descriptions of `snaps` and the files only they used. The names are removed one after another,
 /// then the blobs: a crash leaves the other snapshots whole, and at most garbage.
-pub fn delete_snapshots(st: &Store, repo: &str, snaps: &[String], me: &Identity) -> EsResult<Collected> {
-    let label = snaps.first().map_or("_cleanup", String::as_str);
+/// A snapshot is a name and the uuid that was seen under it: one made with the name since stays. No uuid: its
+/// description could not be read.
+pub fn delete_snapshots(
+    st: &Store,
+    repo: &str,
+    snaps: &[(String, Option<String>)],
+    me: &Identity,
+) -> EsResult<Collected> {
+    let label = snaps.first().map_or("_cleanup", |s| s.0.as_str());
     let doc = json!({"state": "IN_PROGRESS", "snapshot": label, "uuid": util::uuid()});
     // (two deletions follow each other, as in Elasticsearch, instead of one of them failing)
     let end = Instant::now() + GC_WAIT;
@@ -509,8 +522,16 @@ pub fn delete_snapshots(st: &Store, repo: &str, snaps: &[String], me: &Identity)
         }
         std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 200 }));
     };
-    for s in snaps {
+    for (s, uuid) in snaps {
         lock.check()?;
+        let now = match read_doc(&**st, s)? {
+            None => continue,
+            Some(Ok(v)) => v["uuid"].as_str().map(String::from),
+            Some(Err(_)) => None,
+        };
+        if now != *uuid {
+            continue;
+        }
         st.delete(&snap_key(s))?;
     }
     collect_blobs(&**st, &lock)
@@ -583,7 +604,8 @@ mod tests {
     }
 
     fn delete(st: &Store, snap: &str) -> EsResult<Collected> {
-        delete_snapshots(st, "r", &[snap.to_string()], &Identity::default())
+        let uuid = read_doc(&**st, snap)?.and_then(|d| d.ok()?["uuid"].as_str().map(String::from));
+        delete_snapshots(st, "r", &[(snap.to_string(), uuid)], &Identity::default())
     }
 
     fn snap_doc(name: &str, base: &str) -> J {

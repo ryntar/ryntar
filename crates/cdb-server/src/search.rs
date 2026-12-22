@@ -3796,7 +3796,7 @@ impl ShardExec for Local<'_> {
         // (a result too large for the cache is not serialized to its end)
         let largest = REQ_CACHE.lock().map_or(0, |c| c.cap / 8);
         let mut b = AtMost(Vec::new(), largest);
-        if bincode::serialize_into(&mut b, &r).is_ok() {
+        if !r.timed_out && bincode::serialize_into(&mut b, &r).is_ok() {
             if let Ok(mut c) = REQ_CACHE.lock() {
                 c.put(key, b.0);
             }

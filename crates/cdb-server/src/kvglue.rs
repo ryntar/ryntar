@@ -950,11 +950,18 @@ pub(crate) fn dump_shards(node: &crate::cluster::Node, st: &Store, uuid: &str) -
             ));
         };
         let blob = crate::snaprepo::blob_name(&format!("kv~{uuid}~{i}"), "resp");
-        st.put_stream(&blob, &mut f, len)?;
+        let crc = crate::snapshot::put_with_crc(st, &blob, &mut f, len)?;
+        if r["crc32"].as_u64().is_some_and(|c| c != u64::from(crc)) {
+            return Err(EsError::new(
+                500,
+                "snapshot_exception",
+                format!("the keys of kv shard [{i}] were damaged on the way"),
+            ));
+        }
         let n = r["keys"].as_u64().unwrap_or(0);
         keys += n;
         size += len;
-        shards.push(json!({"blob": blob, "keys": n, "size_in_bytes": len}));
+        shards.push(json!({"blob": blob, "keys": n, "size_in_bytes": len, "crc32": crc}));
     }
     Ok(json!({"shards": shards, "keys": keys, "size_in_bytes": size}))
 }
@@ -996,8 +1003,9 @@ pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> 
         )
     })?;
     if what == "dump" {
-        let (keys, _) = crate::snapshot::put_kv(&node.store, kv, b["name"].as_str().unwrap_or(""), &kv.dump())?;
-        return Ok(json!({ "keys": keys }));
+        let name = b["name"].as_str().unwrap_or("");
+        let (keys, _, crc) = crate::snapshot::put_kv(&node.store, kv, name, &kv.dump())?;
+        return Ok(json!({"keys": keys, "crc32": crc}));
     }
     let names: Vec<&str> = b["names"]
         .as_array()

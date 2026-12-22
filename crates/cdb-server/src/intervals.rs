@@ -230,6 +230,9 @@ fn of_text(an: &Analyzer, text: &str, slop: u32, in_order: bool) -> EsResult<Sou
     }
     if toks.iter().any(|t| t.len > 1) {
         let g = Graph::new(toks);
+        if g.is_empty() {
+            return Ok(Source::Nothing);
+        }
         let mut clauses = Vec::new();
         for (from, to) in g.parts()? {
             let strings = g.strings(from, to)?;

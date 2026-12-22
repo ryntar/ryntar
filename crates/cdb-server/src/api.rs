@@ -1645,10 +1645,23 @@ impl Server {
         }
     }
 
+    /// Deletes this very index: not one that was made with its name since.
+    pub(crate) fn delete_this_index(&self, i: &Index) -> EsResult<()> {
+        match self.node.get() {
+            Some(n) => crate::cluster::delete_this_index(n, i),
+            None => self.delete_if(&i.name, Some(&i.uuid)).map(|_| ()),
+        }
+    }
+
     pub(crate) fn delete_index(&self, expr: &str) -> EsResult<Response> {
+        self.delete_if(expr, None)
+    }
+
+    fn delete_if(&self, expr: &str, uuid: Option<&str>) -> EsResult<Response> {
         util::check_destructive(expr)?;
         let mut cat = self.cat_mut();
-        let list = cat.resolve(expr, true)?;
+        let mut list = cat.resolve(expr, true)?;
+        list.retain(|i| uuid.is_none_or(|u| i.uuid == u));
         if list.is_empty() && !expr.contains('*') {
             return Err(EsError::index_not_found(expr));
         }
@@ -1753,25 +1766,7 @@ impl Server {
         let body = body_json(req)?;
         let s = settings_to_update(&body)?;
         let list = self.cat().resolve(expr, false)?;
-        // (a change of the blocks themselves is always allowed)
-        let mut flat = std::collections::BTreeMap::new();
-        crate::mapping::flatten_settings("", s, &mut flat);
-        let blocks_only = flat
-            .keys()
-            .all(|k| k.starts_with("index.blocks.") || k.starts_with("blocks."));
-        for i in &list {
-            if blocks_only {
-                i.check_blocks(&["metadata"])?;
-            } else {
-                i.check_metadata_block()?;
-            }
-        }
-        if flat
-            .iter()
-            .any(|(k, v)| k.ends_with("blocks.read") && !v.is_null() && v != &json!(false) && v != &json!("false"))
-        {
-            return Err(EsError::unsupported("the index read block (index.blocks.read)"));
-        }
+        check_settings_change(&list, s)?;
         for i in list {
             i.settings
                 .write()
@@ -3242,13 +3237,21 @@ impl Server {
             } else {
                 String::new()
             };
-            format!("{}?{:?}{exec}{reloaded}", body, params)
+            // (a changed mapping gives other answers over the same segments)
+            let mapped: String = targets
+                .iter()
+                .filter(|t| t.shard == 0 || targets.len() == 1)
+                .map(|t| format!("~{}", t.index.mapping.generation()))
+                .collect();
+            format!("{}?{:?}{exec}{reloaded}{mapped}", body, params)
         });
         // a request relative to `now` gives a different answer every millisecond: its text is not a cache key
         let cache_key =
             cache_key.filter(|k| !crate::datemath::mentions_now(k) && runtime.fields.is_empty() && suggest.is_none());
         // cache of the finished response: key — snapshot versions of all shards of the request + the request; a hit is served without reduction
-        let resp_key = cache_key.as_ref().map(|k| {
+        // (what `inner_hits` ask and the slots of a `percolate` left the request: the shards do not need them)
+        let whole = inner.is_empty() && rewritten.slots.is_empty();
+        let resp_key = cache_key.as_ref().filter(|_| whole).map(|k| {
             let mut s = String::with_capacity(k.len() + targets.len() * 40 + 2);
             s.push_str("R/");
             for t in &targets {
@@ -3332,6 +3335,7 @@ impl Server {
                 .and_then(|s| s.get("failed"))
                 .and_then(|x| x.as_u64())
                 == Some(0)
+                && out["timed_out"] != json!(true)
             {
                 if let Ok(mut c) = search::REQ_CACHE.lock() {
                     c.put(rk, util::to_json_bytes(&out));
@@ -10281,4 +10285,28 @@ mod action_line_tests {
             assert!(simple_action_line(line.as_bytes()).is_none(), "{line}");
         }
     }
+}
+
+/// Whether the blocks of these indices allow a change of their settings `s`.
+pub(crate) fn check_settings_change(list: &[Arc<Index>], s: &J) -> EsResult<()> {
+    let mut flat = std::collections::BTreeMap::new();
+    crate::mapping::flatten_settings("", s, &mut flat);
+    let has = |b: &str| {
+        flat.keys()
+            .any(|k| k.strip_prefix("index.").unwrap_or(k) == format!("blocks.{b}"))
+    };
+    // (what Elasticsearch lets through, or an index could not be unblocked)
+    let unblocks = flat.len() == 1 && has("metadata") || has("read_only") || has("read_only_allow_delete");
+    if !unblocks {
+        for i in list {
+            i.check_metadata_block()?;
+        }
+    }
+    if flat
+        .iter()
+        .any(|(k, v)| k.ends_with("blocks.read") && !v.is_null() && v != &json!(false) && v != &json!("false"))
+    {
+        return Err(EsError::unsupported("the index read block (index.blocks.read)"));
+    }
+    Ok(())
 }

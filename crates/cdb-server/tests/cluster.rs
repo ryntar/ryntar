@@ -393,6 +393,38 @@ fn an_index_block_holds_on_every_node() {
     }
 }
 
+/// The blocks of the metadata hold in a cluster, whatever node is asked.
+#[test]
+fn metadata_blocks_hold_in_a_cluster() {
+    let c = Cluster::start("metablock");
+    c.filtered("m");
+    c.call(0, "PUT", "/m/_settings", r#"{"index.blocks.metadata":true}"#);
+    for (method, path, body) in [
+        ("PUT", "/m/_mapping", r#"{"properties":{"z":{"type":"long"}}}"#),
+        ("PUT", "/m/_settings", r#"{"index.number_of_replicas":1}"#),
+        ("DELETE", "/m", ""),
+    ] {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (status, r) = c.try_call(0, method, path, body).expect("an answer");
+            if status == 403 {
+                assert_eq!(r["error"]["type"], json!("cluster_block_exception"), "{r}");
+                break;
+            }
+            assert!(status < 300 && method != "DELETE", "{method} {path}: {status} {r}");
+            assert!(Instant::now() < end, "{method} {path} is not refused: {r}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // the block itself can be taken away
+    c.call(0, "PUT", "/m/_settings", r#"{"index.blocks.metadata":false}"#);
+    let end = Instant::now() + Duration::from_secs(20);
+    while c.try_call(1, "DELETE", "/m", "").map(|r| r.0) != Some(200) {
+        assert!(Instant::now() < end, "the block stayed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Rollover of an alias: the conditions see the documents of every node, the new index takes the alias.
 #[test]
 fn an_alias_rolls_over_on_the_numbers_of_all_nodes() {

@@ -36,7 +36,7 @@
 - name: RYNTAR_MASTERS
   value: {{ include "ryntar.masters" . | quote }}
 - name: RYNTAR_STORE
-  value: {{ printf "%s?endpoint=%s" .Values.storage.url .Values.storage.endpoint | quote }}
+  value: {{ printf "%s?endpoint=%s" .Values.storage.url (.Values.storage.endpoint | default (ternary (printf "http://%s-gcs:4443" .Release.Name) "" .Values.gcsEmulator.enabled)) | quote }}
 - name: RYNTAR_CLUSTER_NAME
   value: {{ .Values.clusterName | quote }}
 - name: RYNTAR_DESTRUCTIVE_REQUIRES_NAME

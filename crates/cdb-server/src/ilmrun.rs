@@ -333,7 +333,7 @@ fn run_action(
                     );
                     return Ok(Outcome::Wait("delete", Some(json!({ "message": why }))));
                 }
-                None => srv.delete_index_shared(&i.name),
+                None => srv.delete_this_index(i),
             };
             match gone {
                 Ok(()) => Ok(Outcome::Deleted),
@@ -606,6 +606,10 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
         let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
         let names: HashSet<String> = list.iter().map(|i| i.name.clone()).collect();
         for i in list {
+            // (the steps of those before may have taken long)
+            if srv.cat().indices.get(&i.name).is_none_or(|now| now.uuid != i.uuid) {
+                continue;
+            }
             let Some(policy) = setting_str(&i, "index.lifecycle.name") else {
                 continue;
             };

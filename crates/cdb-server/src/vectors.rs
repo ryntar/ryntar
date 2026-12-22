@@ -659,7 +659,7 @@ fn parse_raw(elem: Elem, width: Option<usize>, v: &J) -> Result<Raw, String> {
                     ))
                 }
             };
-            Ok(Raw::F(if half {
+            let out: Vec<f32> = if half {
                 // the upper half of each float (bfloat16)
                 bytes
                     .chunks_exact(2)
@@ -670,7 +670,18 @@ fn parse_raw(elem: Elem, width: Option<usize>, v: &J) -> Result<Raw, String> {
                     .chunks_exact(4)
                     .map(|b| f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
                     .collect()
-            }))
+            };
+            if let Some((i, f)) = out.iter().enumerate().find(|(_, f)| !f.is_finite()) {
+                let (what, shown) = match f {
+                    f if f.is_nan() => ("NaN", "NaN"),
+                    f if *f > 0.0 => ("infinite", "Infinity"),
+                    _ => ("infinite", "-Infinity"),
+                };
+                return Err(format!(
+                    "element_type [float] vectors do not support {what} values but found [{shown}] at dim [{i}];"
+                ));
+            }
+            Ok(Raw::F(out))
         }
         J::String(s) => {
             // base64 when it gives the expected number of bytes (any number while the dimensions are not

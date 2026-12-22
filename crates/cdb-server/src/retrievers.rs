@@ -32,6 +32,8 @@ pub struct Compound {
     /// the searches of the inner retrievers
     inner: Vec<SearchReq>,
     pub window: usize,
+    /// what a document has to score in the end
+    min_score: Option<f32>,
     name: Option<String>,
 }
 
@@ -327,6 +329,13 @@ pub fn compound(request: &Map<String, J>, params: &[(String, String)]) -> EsResu
         kind: parsed,
         inner,
         window,
+        min_score: match body.get("min_score") {
+            None => None,
+            Some(m) => Some(
+                m.as_f64()
+                    .ok_or_else(|| EsError::parsing("[min_score] must be a number"))? as f32,
+            ),
+        },
         name: body.get("_name").and_then(|n| n.as_str()).map(String::from),
     })))
 }
@@ -395,6 +404,12 @@ impl Compound {
             Kind::Rrf { constant, weights } => fuse(pages, *constant, weights),
         };
         page.truncate(self.window);
+        if let Some(m) = self.min_score {
+            page.retain(|c| c.score >= m);
+            // (what does not score enough is not counted either)
+            let all = Q::KnnDocs(Arc::new(crate::vectors::docs_of(exec, &page)?));
+            return Ok(Found { page, all });
+        }
         Ok(Found { page, all: any_of(all) })
     }
 }

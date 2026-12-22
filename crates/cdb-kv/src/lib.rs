@@ -1184,7 +1184,9 @@ impl Kv {
                 .into_iter()
                 .any(|s| !matches!(v.route(&[s], true, false), cluster::Route::Here))
         };
-        let _ = self.run(&[b"FLUSHALL".to_vec()], o);
+        if let Reply::Err(e) = self.run(&[b"FLUSHALL".to_vec()], o).reply {
+            return Err(io::Error::other(format!("kv restore: {e}")));
+        }
         for (n, _) in self.indices() {
             self.drop_index(&n);
         }

@@ -387,8 +387,7 @@ pub fn rewrite(srv: &Server, body: &J) -> EsResult<J> {
     pinned.truncate(MAX_PINNED);
     let mut out = organic;
     if !pinned.is_empty() {
-        let ids: Vec<&J> = pinned.iter().map(|d| &d["_id"]).collect();
-        out = json!({"pinned": {"ids": ids, "organic": out}});
+        out = json!({"pinned": {"docs": pinned, "organic": out}});
     }
     if !excluded.is_empty() {
         let not: Vec<J> = excluded

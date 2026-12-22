@@ -321,6 +321,8 @@ pub struct Response {
 pub struct Page<'a, T> {
     pub took_ms: u64,
     pub timed_out: bool,
+    /// Shards that failed: the page lacks their documents.
+    pub failed_shards: u64,
     /// `hits.total.value`; `None` when the request turned total counting off.
     pub total: Option<u64>,
     pub hits: Vec<Hit<'a, T>>,
@@ -347,8 +349,16 @@ struct WireSearch<'a, T> {
     took: u64,
     #[serde(default)]
     timed_out: bool,
+    #[serde(rename = "_shards", default)]
+    shards: WireShards,
     #[serde(borrow, default = "WireHits::empty")]
     hits: WireHits<'a, T>,
+}
+
+#[derive(Deserialize, Default)]
+struct WireShards {
+    #[serde(default)]
+    failed: u64,
 }
 
 #[derive(Deserialize)]
@@ -398,6 +408,7 @@ impl Response {
         Ok(Page {
             took_ms: w.took,
             timed_out: w.timed_out,
+            failed_shards: w.shards.failed,
             total: w.hits.total.map(|t| t.value),
             hits: w.hits.hits,
         })
@@ -443,6 +454,17 @@ impl Scan<'_> {
         let resp = self.client.search_prepared(&self.index, body).await?;
         let after = {
             let page = resp.hits::<IgnoredAny>()?;
+            // (documents would be left out without a word)
+            if page.timed_out || page.failed_shards > 0 {
+                return Err(Error::Server {
+                    status: 503,
+                    kind: "partial_result".into(),
+                    reason: format!(
+                        "scan: a page is incomplete ({} failed shards, timed out: {})",
+                        page.failed_shards, page.timed_out
+                    ),
+                });
+            }
             if page.hits.len() < self.page_size {
                 self.done = true;
             }

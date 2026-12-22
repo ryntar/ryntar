@@ -268,7 +268,7 @@ pub struct State {
     id: OnceLock<Identity>,
     running: Mutex<Vec<Arc<Running>>>,
     /// repository and target indices of the restores under way
-    pub(crate) restores: Mutex<Vec<(u64, String, Vec<String>)>>,
+    pub(crate) restores: Mutex<Vec<crate::snaprestore::Restoring>>,
     /// repositories a deletion could not collect because a snapshot was being made
     uncollected: Mutex<HashSet<String>>,
     limiters: Mutex<HashMap<String, Arc<Limiter>>>,
@@ -570,7 +570,7 @@ fn check_values(def: &J) -> EsResult<()> {
 /// Refuses to change a repository that a snapshot or a restore is using.
 fn check_unused(srv: &Server, name: &str) -> EsResult<()> {
     let used = locked(&srv.snaps.running).iter().any(|r| r.repo == name)
-        || locked(&srv.snaps.restores).iter().any(|r| r.1 == name)
+        || locked(&srv.snaps.restores).iter().any(|r| r.repo == name)
         || running_elsewhere(srv).iter().any(|r| r["repository"] == name);
     if used {
         return Err(EsError::new(
@@ -1200,6 +1200,12 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
         let mut shards = Vec::new();
         match (cluster, pins) {
             (Some(n), Some(pins)) => {
+                // the current state of the primaries goes to the object store first
+                let failed = if run.partial {
+                    crate::cluster::publish_shards(n, i)
+                } else {
+                    Default::default()
+                };
                 let path = format!("/{}/_refresh", i.name);
                 let fake = Request {
                     method: "POST".into(),
@@ -1208,16 +1214,24 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
                     headers: vec![],
                     body: vec![],
                 };
-                // the current state of the primaries goes to the object store first
-                let published = srv.handle_checked(&fake);
-                if let (Err(e), false) = (&published, run.partial) {
-                    return Err(snap_exc(&run.repo, &run.snap, &run.uuid, &e.reason));
+                if !run.partial {
+                    if let Err(e) = srv.handle_checked(&fake) {
+                        return Err(snap_exc(&run.repo, &run.snap, &run.uuid, &e.reason));
+                    }
                 }
                 for sh in 0..i.shard_count() {
                     if !has_primary(n, &i.name, sh) {
                         shards.push(ShardCopy {
                             seq: 0,
                             src: Source::Missing("primary shard is not allocated".into()),
+                        });
+                        continue;
+                    }
+                    if let Some(why) = failed.get(&sh) {
+                        // (what the store has of it is older than what was acknowledged)
+                        shards.push(ShardCopy {
+                            seq: 0,
+                            src: Source::Missing(why.clone()),
                         });
                         continue;
                     }
@@ -2037,8 +2051,8 @@ fn finish(srv: &Server, st: &Store, def: &J, run: &Running, claim: Claim, taken:
     if info["global"].is_object() {
         if let (Some(d), Some(kv)) = (&taken.kv, srv.kv.get()) {
             let blob = blob_name(&format!("kv~{}", run.uuid), "resp");
-            let (keys, len) = put_kv(st, kv, &blob, d)?;
-            info["global"]["kv"] = json!({"blob": blob, "keys": keys, "size_in_bytes": len});
+            let (keys, len, crc) = put_kv(st, kv, &blob, d)?;
+            info["global"]["kv"] = json!({"blob": blob, "keys": keys, "size_in_bytes": len, "crc32": crc});
         }
         if let Some(n) = srv.node.get() {
             info["global"]["kv"] = crate::kvglue::dump_shards(n, st, &run.uuid)?;
@@ -2078,8 +2092,9 @@ impl Drop for TempFile {
     }
 }
 
-/// Writes the keys of a kv module as one object: the commands that make them again; their number and its size.
-pub(crate) fn put_kv(st: &Store, kv: &cdb_kv::Kv, name: &str, d: &cdb_kv::Dump) -> EsResult<(usize, u64)> {
+/// Writes the keys of a kv module as one object: the commands that make them again; their number, its size and
+/// its CRC-32.
+pub(crate) fn put_kv(st: &Store, kv: &cdb_kv::Kv, name: &str, d: &cdb_kv::Dump) -> EsResult<(usize, u64, u32)> {
     let fail = |e: std::io::Error| EsError::new(500, "snapshot_exception", format!("writing the kv keys failed: {e}"));
     let tmp = TempFile::new(kv, "kv-snapshot");
     let mut f = std::fs::OpenOptions::new()
@@ -2095,8 +2110,19 @@ pub(crate) fn put_kv(st: &Store, kv: &cdb_kv::Kv, name: &str, d: &cdb_kv::Dump) 
         n
     };
     std::io::Seek::rewind(&mut f).map_err(fail)?;
-    st.put_stream(name, &mut f, len)?;
-    Ok((d.keys(), len))
+    let crc = put_with_crc(st, name, &mut f, len)?;
+    Ok((d.keys(), len, crc))
+}
+
+/// Writes `len` bytes of `r` as an object; their CRC-32.
+pub(crate) fn put_with_crc(st: &Store, name: &str, r: &mut dyn std::io::Read, len: u64) -> EsResult<u32> {
+    let mut r = objstore::CrcReader {
+        inner: r,
+        hasher: crc32fast::Hasher::new(),
+        len: 0,
+    };
+    st.put_stream(name, &mut r, len)?;
+    Ok(r.hasher.finalize())
 }
 
 fn collect_now(srv: &Server, rname: &str, st: &Store) {
@@ -2117,7 +2143,10 @@ fn after(srv: &Server, rname: &str, st: &Store, def: &J, created: bool) {
     if let Some(max) = max.filter(|_| created) {
         let done = repo::read_docs(&**st, |v| {
             (!in_progress(&v))
-                .then(|| Some((v["snapshot"].as_str()?.to_string(), v["state"] == "SUCCESS")))
+                .then(|| {
+                    let uuid = v["uuid"].as_str().map(String::from);
+                    Some((v["snapshot"].as_str()?.to_string(), v["state"] == "SUCCESS", uuid))
+                })
                 .flatten()
         });
         match done {
@@ -2125,7 +2154,12 @@ fn after(srv: &Server, rname: &str, st: &Store, def: &J, created: bool) {
                 // (only whole snapshots count: failed ones must not push out the good ones)
                 let good: Vec<usize> = (0..done.len()).filter(|&i| done[i].1).collect();
                 let keep = good.len().checked_sub(max.max(1)).map_or(0, |k| good[k]);
-                let old: Vec<String> = done[..keep].iter().map(|d| d.0.clone()).collect();
+                // (one that is being restored goes after the next snapshot)
+                let old: Vec<(String, Option<String>)> = done[..keep]
+                    .iter()
+                    .filter(|d| !being_restored(srv, rname, &d.0))
+                    .map(|d| (d.0.clone(), d.2.clone()))
+                    .collect();
                 let old = &old[..];
                 if !old.is_empty() {
                     collect = false;
@@ -2743,6 +2777,19 @@ fn wait_end(run: &Running, limit: Duration) -> bool {
     *g
 }
 
+/// Whether a restore reads the snapshot now, on this node or another of the cluster.
+fn being_restored(srv: &Server, rname: &str, snap: &str) -> bool {
+    if locked(&srv.snaps.restores)
+        .iter()
+        .any(|r| r.repo == rname && r.snap == snap)
+    {
+        return true;
+    }
+    srv.node
+        .get()
+        .is_some_and(|n| crate::snaprestore::restored_elsewhere(n, rname, snap))
+}
+
 fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Response> {
     let wait = param_bool(req, "wait_for_completion", true)?;
     let (st, def) = open(srv, rname)?;
@@ -2768,6 +2815,13 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
     if !names.is_empty() {
         check_writable(rname, &def)?;
     }
+    if let Some(n) = names.iter().find(|n| being_restored(srv, rname, n)) {
+        return Err(concurrent(
+            rname,
+            n,
+            "cannot delete snapshot during a restore in progress",
+        ));
+    }
     // snapshots being made are aborted first
     let mut finished = Vec::new();
     let mut busy: Vec<Arc<Running>> = Vec::new();
@@ -2782,11 +2836,15 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
             continue;
         }
         match repo::read_doc(&*st, n)? {
-            Some(Ok(v)) if in_progress(&v) && !is_stale(&v) => abort_elsewhere(&st, rname, n, &v)?,
-            Some(_) => {}
-            None => continue,
+            Some(Ok(v)) => {
+                if in_progress(&v) && !is_stale(&v) {
+                    abort_elsewhere(&st, rname, n, &v)?;
+                }
+                finished.push((n.clone(), v["uuid"].as_str().map(String::from)));
+            }
+            Some(Err(_)) => finished.push((n.clone(), None)),
+            None => {}
         }
-        finished.push(n.clone());
     }
     let rname2 = rname.to_string();
     let mut job = move |srv: &Server| -> EsResult<()> {
@@ -2796,7 +2854,7 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
             }
             // (it was finished before it saw the abort)
             if matches!(repo::read_doc(&*st, &r.snap)?, Some(Ok(v)) if v["uuid"] == r.uuid.as_str()) {
-                finished.push(r.snap.clone());
+                finished.push((r.snap.clone(), Some(r.uuid.clone())));
             }
         }
         if finished.is_empty() {
