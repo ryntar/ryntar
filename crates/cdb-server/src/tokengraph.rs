@@ -51,15 +51,30 @@ fn length(n: usize) -> u16 {
 pub struct SynonymEntry {
     pub outputs: Vec<Vec<String>>,
     pub keep: bool,
+    /// the outputs once there are [`MANY`]
+    seen: HashSet<Vec<String>>,
 }
+
+const MANY: usize = 32;
 
 /// Word sequences and what each is replaced by or accompanied with (Lucene's `SynonymMap`).
 #[derive(Debug, Default)]
 pub struct SynonymMap {
     entries: HashMap<String, SynonymEntry>,
-    /// the beginnings of the sequences (and the sequences themselves), words separated by NUL
-    starts: HashSet<String>,
+    /// hashes of the beginnings of the sequences and of the sequences themselves (n words have n beginnings: kept as
+    /// text they would take n * n; two with one hash cost a look into `entries`)
+    starts: HashSet<u64>,
 }
+
+/// A hash that goes on from the one of the words before.
+fn go_on(before: u64, word: &str) -> u64 {
+    let h = word
+        .bytes()
+        .fold(before, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    // (the end of the word)
+    (h ^ 0xff).wrapping_mul(0x100_0000_01b3)
+}
+const START: u64 = 0xcbf2_9ce4_8422_2325;
 
 impl SynonymMap {
     pub fn is_empty(&self) -> bool {
@@ -68,36 +83,45 @@ impl SynonymMap {
 
     /// `SynonymMap.Builder.add`.
     pub fn add(&mut self, input: &[String], output: &[String], keep: bool) {
-        let mut key = String::new();
-        for (i, w) in input.iter().enumerate() {
-            if i > 0 {
-                key.push('\0');
-            }
-            key.push_str(w);
-            if !self.starts.contains(&key) {
-                self.starts.insert(key.clone());
-            }
+        let key = input.join("\0");
+        crate::analysis::charge(48 + key.len() + 16 * input.len());
+        let mut hash = START;
+        for w in input {
+            hash = go_on(hash, w);
+            self.starts.insert(hash);
         }
         let e = self.entries.entry(key).or_default();
         e.keep |= keep;
-        if !e.outputs.iter().any(|o| o == output) {
+        // (a rule of n words makes n * n of these)
+        crate::analysis::charge(32 + output.iter().map(|w| 32 + w.len()).sum::<usize>());
+        let new = if e.outputs.len() < MANY {
+            !e.outputs.iter().any(|o| o == output)
+        } else {
+            if e.seen.is_empty() {
+                e.seen = e.outputs.iter().cloned().collect();
+            }
+            e.seen.insert(output.to_vec())
+        };
+        if new {
             e.outputs.push(output.to_vec());
         }
     }
 
     /// The longest sequence that starts at token `i`: its length in tokens and its synonyms.
     fn longest(&self, toks: &[Token], i: usize) -> Option<(usize, &SynonymEntry)> {
-        if !self.starts.contains(&toks[i].term) {
+        if !self.starts.contains(&go_on(START, &toks[i].term)) {
             return None;
         }
         let mut best = None;
         let mut key = String::new();
+        let mut hash = START;
         for (n, t) in toks[i..].iter().enumerate() {
             if n > 0 {
                 key.push('\0');
             }
             key.push_str(&t.term);
-            if !self.starts.contains(&key) {
+            hash = go_on(hash, &t.term);
+            if !self.starts.contains(&hash) {
                 break;
             }
             if let Some(e) = self.entries.get(&key) {
@@ -136,6 +160,7 @@ pub fn synonyms_flat(map: &SynonymMap, toks: Vec<Token>) -> Vec<Token> {
                         if pending.len() <= i + k {
                             pending.resize(i + k + 1, Vec::new());
                         }
+                        crate::analysis::charge(40 + w.len());
                         let one = k == 0 && words.len() == 1;
                         pending[i + k].push((
                             w.clone(),
@@ -795,6 +820,19 @@ fn offset_after(src: &str, start: usize, units: usize) -> usize {
     src.len().max(start)
 }
 
+/// [`offset_after`] for every number of units up to `most`.
+fn offsets_after(src: &str, start: usize, most: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(most + 1);
+    for (i, c) in src.get(start..).unwrap_or("").char_indices() {
+        if out.len() > most {
+            return out;
+        }
+        out.extend(std::iter::repeat_n(start + i, c.len_utf16()));
+    }
+    out.resize(out.len().max(most + 1), src.len().max(start));
+    out
+}
+
 /// Whether a token covers as many characters of the text as its term has, so that offsets inside the term are
 /// offsets in the text.
 fn covers(t: &Token, src: &str) -> bool {
@@ -929,13 +967,18 @@ pub fn word_delimiter_graph(o: &WordDelimiter, toks: Vec<Token>, src: &str) -> V
         let sorted = usize::from(o.preserve_original);
         parts[sorted..].sort_by(|a, b| a.from.cmp(&b.from).then(b.to.cmp(&a.to)));
         let mut at = 0usize;
+        let offs = match own_offsets {
+            true => offsets_after(src, t.start as usize, it.text.len()),
+            false => Vec::new(),
+        };
+        // (a part is not made from a copy of the whole word: a word may have a part for every other letter)
+        let mut bare = t;
+        bare.term = String::new();
+        let t = bare;
         for p in parts {
             let mut n = t.clone();
             let (start, end) = if own_offsets {
-                (
-                    offset_after(src, t.start as usize, p.from),
-                    offset_after(src, t.start as usize, p.to),
-                )
+                (offs[p.from], offs[p.to])
             } else {
                 (t.start as usize, t.end as usize)
             };
@@ -980,6 +1023,10 @@ pub fn word_delimiter(o: &WordDelimiter, toks: Vec<Token>, src: &str) -> Vec<Tok
             continue;
         }
         let covered = covers(&t, src);
+        let offs = match covered {
+            true => offsets_after(src, t.start as usize, it.text.len()),
+            false => Vec::new(),
+        };
         let (mut given, mut follows) = (false, !o.preserve_original);
         if o.preserve_original {
             out.push(t.clone(), std::mem::take(&mut held));
@@ -1004,8 +1051,8 @@ pub fn word_delimiter(o: &WordDelimiter, toks: Vec<Token>, src: &str) -> Vec<Tok
             let mut n = Token::word(String::from_utf16_lossy(units), 0, t.start as usize, t.end as usize);
             n.kind = t.kind;
             if covered {
-                n.start = offset_after(src, t.start as usize, from) as u32;
-                n.end = offset_after(src, t.start as usize, to) as u32;
+                n.start = offs[from] as u32;
+                n.end = offs[to] as u32;
             }
             n
         };
@@ -1141,9 +1188,31 @@ pub fn decompound(o: &Decompounder, toks: Vec<Token>) -> Vec<Token> {
             out.push(t);
             continue;
         }
-        let mut rest: Vec<Token> = parts.into_iter().map(|w| Token { term: w, ..t.clone() }).collect();
+        let bare = Token {
+            term: String::new(),
+            attr: t.attr.clone(),
+            ..t
+        };
+        crate::analysis::charge(parts.iter().map(|w| std::mem::size_of::<Token>() + w.len()).sum());
+        let mut rest: Vec<Token> = parts
+            .into_iter()
+            .map(|w| Token {
+                term: w,
+                ..bare.clone()
+            })
+            .collect();
         out.push(t);
         out.append(&mut rest);
     }
     out
+}
+
+#[test]
+fn offsets_of_all_units_are_those_of_each() {
+    for src in ["ab-cd é𝄞x", "", "𝄞"] {
+        let l = offsets_after(src, 0, 12);
+        for (u, at) in l.iter().enumerate().take(13) {
+            assert_eq!(*at, offset_after(src, 0, u), "{src} {u}");
+        }
+    }
 }

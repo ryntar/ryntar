@@ -4,15 +4,11 @@ apiVersion: kind.x-k8s.io/v1alpha4
 name: ryntar
 nodes:
   - role: control-plane
+    # (only on this machine: the services have no passwords)
     extraPortMappings:
       - containerPort: 30920
         hostPort: 30920
-      - containerPort: 30300
-        hostPort: 30300
-      - containerPort: 30900
-        hostPort: 30900
-      - containerPort: 30686
-        hostPort: 30686
+        listenAddress: "127.0.0.1"
   - role: worker
     labels: {topology.kubernetes.io/zone: zone-a}
   - role: worker

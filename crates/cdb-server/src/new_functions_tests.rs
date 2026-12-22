@@ -1,0 +1,745 @@
+//! Requests through the whole server for the functions the Rally tracks need: nearest nested objects, sparse
+//! vectors, compound retrievers, query rules, search applications, templates, `time_series`, `LIMIT BY`.
+//! Expected answers of the functions free in Elasticsearch are those of version 9.5.7 for the same requests.
+use crate::api::{Server, ServerConf};
+use crate::http::Request;
+use cdb_format::cache::BlockCache;
+use serde_json::{json, Value as J};
+use std::sync::Arc;
+
+struct Dir(std::path::PathBuf);
+
+struct S(Server, Arc<Dir>);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl S {
+    fn new() -> S {
+        let dir = std::env::temp_dir().join(format!("cdbs-test-{}", crate::util::new_id()));
+        S::open(Arc::new(Dir(dir)))
+    }
+
+    fn open(dir: Arc<Dir>) -> S {
+        let storage = Arc::new(cdb_format::storage::LocalFs::new(&dir.0).expect("fs"));
+        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = BlockCache::new(64 << 20, budget.clone());
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
+        let conf = ServerConf {
+            version: "9.5.7".into(),
+            cluster_name: "t".into(),
+            node_name: "n".into(),
+        };
+        S(Server::new(conf, storage, cache, pool, budget), dir)
+    }
+
+    fn call(&self, method: &str, path: &str, body: &str) -> (u16, J) {
+        let (path, q) = path.split_once('?').unwrap_or((path, ""));
+        let query = q
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let r = self.0.handle(&Request {
+            method: method.into(),
+            path: path.into(),
+            query,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        });
+        (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
+    }
+
+    fn ok(&self, method: &str, path: &str, body: J) -> J {
+        let (st, r) = self.call(method, path, &body.to_string());
+        assert!(st < 300, "{method} {path}: {st} {r}");
+        r
+    }
+
+    fn bulk(&self, index: &str, docs: impl Iterator<Item = (String, J)>) {
+        let body: String = docs
+            .map(|(id, d)| format!("{}\n{d}\n", json!({"index": {"_id": id}})))
+            .collect();
+        let (st, r) = self.call("POST", &format!("/{index}/_bulk?refresh=true"), &body);
+        assert_eq!((st, &r["errors"]), (200, &json!(false)), "{r}");
+    }
+
+    fn found(&self, index: &str, body: J) -> Vec<(String, f64)> {
+        let r = self.ok("POST", &format!("/{index}/_search"), body);
+        let hit = |h: &J| {
+            (
+                h["_id"].as_str().unwrap_or("").to_string(),
+                h["_score"].as_f64().unwrap_or(0.0),
+            )
+        };
+        r["hits"]["hits"].as_array().expect("hits").iter().map(hit).collect()
+    }
+
+    fn ids(&self, index: &str, body: J) -> Vec<String> {
+        self.found(index, body).into_iter().map(|h| h.0).collect()
+    }
+}
+
+/// Vectors by a fixed formula: `n` numbers in 0..1.
+fn vector(seed: u64, n: usize) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let next = |_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % 1000) as f32 / 1000.0 + 0.001
+    };
+    (0..n).map(next).collect()
+}
+
+#[test]
+fn nearest_nested_objects() {
+    let mut s = S::new();
+    let v = json!({"type": "dense_vector", "dims": 2, "similarity": "l2_norm"});
+    s.ok(
+        "PUT",
+        "/n",
+        json!({"mappings": {"properties": {"g": {"type": "keyword"}, "p": {"type": "nested", "properties": {
+            "x": {"type": "integer"}, "v": v, "q": {"type": "nested", "properties": {"v": v}}}}}}}),
+    );
+    // distances from [0, 0]: document 1 — 1 and 2, document 2 — 3, document 3 — 4 and 5, document 4 — none
+    let docs = [
+        json!({"g": "a", "p": [{"x": 1, "v": [0, 2]}, {"x": 2, "v": [1, 0], "q": [{"v": [9, 0]}, {"v": [8, 0]}]}]}),
+        json!({"g": "b", "p": {"x": 3, "v": [3, 0], "q": {"v": [7, 0]}}}),
+        json!({"g": "a", "p": [{"x": 4, "v": [0, 4]}, {"x": 5, "v": [5, 0]}]}),
+        json!({"g": "b", "p": [{"x": 6}]}),
+    ];
+    let numbered = docs.iter().enumerate().map(|(i, d)| ((i + 1).to_string(), d.clone()));
+    s.bulk("n", numbered.clone().take(2));
+    s.bulk("n", numbered.skip(2));
+    let score = |d: f32| (1.0 / (1.0 + d * d)) as f64;
+    let near = |a: &[(String, f64)], b: &[(&str, f64)]| {
+        assert_eq!(a.len(), b.len(), "{a:?} {b:?}");
+        for (a, b) in a.iter().zip(b) {
+            assert!(a.0 == b.0 && (a.1 - b.1).abs() < 1e-6, "{a:?} {b:?}");
+        }
+    };
+    let knn = |field: &str, k: usize, extra: J| {
+        let mut o = json!({"field": field, "query_vector": [0, 0], "k": k, "num_candidates": 10});
+        for (key, x) in extra.as_object().into_iter().flatten() {
+            o[key] = x.clone();
+        }
+        o
+    };
+    let mut first = None;
+    for stage in ["segments", "merged", "reopened"] {
+        if stage == "reopened" {
+            s.0.save_catalog().expect("catalog");
+            // (the first server stays alive: a segment that is dropped takes its files with it)
+            let again = S::open(s.1.clone());
+            first = Some(std::mem::replace(&mut s, again));
+            assert_eq!(s.0.load_catalog().expect("catalog"), 1);
+        }
+        if stage == "merged" {
+            s.ok("POST", "/n/_forcemerge?max_num_segments=1", json!({}));
+        }
+        // `k` counts documents, each found by its nearest object
+        let r = s.found("n", json!({"knn": knn("p.v", 2, json!({}))}));
+        near(&r, &[("1", score(1.0)), ("2", score(3.0))]);
+        let r = s.found("n", json!({"knn": knn("p.q.v", 5, json!({}))}));
+        near(&r, &[("2", score(7.0)), ("1", score(8.0))]);
+        // filters on the documents, on their objects, on both
+        let gte = |x: i32| json!({"range": {"p.x": {"gte": x}}});
+        let r = s.found(
+            "n",
+            json!({"knn": knn("p.v", 5, json!({"filter": {"term": {"g": "a"}}}))}),
+        );
+        near(&r, &[("1", score(1.0)), ("3", score(4.0))]);
+        let r = s.found("n", json!({"knn": knn("p.v", 5, json!({"filter": gte(5)}))}));
+        near(&r, &[("3", score(5.0))]);
+        let whole = json!([{"term": {"g": "a"}}, {"nested": {"path": "p", "query": gte(5)}}]);
+        let r = s.found("n", json!({"knn": knn("p.v", 5, json!({"filter": whole}))}));
+        near(&r, &[("3", score(4.0))]);
+        let r = s.found("n", json!({"knn": knn("p.v", 5, json!({"similarity": 3.5}))}));
+        near(&r, &[("1", score(1.0)), ("2", score(3.0))]);
+        // inside a `nested` query; outside of it an object is not a document
+        let q = json!({"nested": {"path": "p", "score_mode": "sum", "query": {"knn": knn("p.v", 5, json!({}))}}});
+        let r = s.found("n", json!({"query": q}));
+        near(&r, &[("1", score(1.0)), ("2", score(3.0)), ("3", score(4.0))]);
+        assert!(s
+            .ids("n", json!({"query": {"knn": knn("p.v", 5, json!({}))}}))
+            .is_empty());
+        // `inner_hits` are all objects of the document, scored
+        let r = s.ok(
+            "POST",
+            "/n/_search",
+            json!({"knn": knn("p.v", 1, json!({"inner_hits": {}}))}),
+        );
+        let inner = &r["hits"]["hits"][0]["inner_hits"]["p"]["hits"];
+        assert_eq!(inner["total"]["value"], json!(2), "{stage} {r}");
+        assert_eq!(inner["hits"][0]["_nested"], json!({"field": "p", "offset": 1}));
+        assert_eq!(inner["hits"][1]["_source"], json!({"x": 1}));
+        // vectors are not in `_source`, `fields` have them
+        let r = s.ok(
+            "POST",
+            "/n/_search",
+            json!({"query": {"ids": {"values": ["2"]}}, "fields": ["p.v"]}),
+        );
+        assert_eq!(
+            r["hits"]["hits"][0]["_source"],
+            json!({"g": "b", "p": {"x": 3, "q": {}}}),
+            "{r}"
+        );
+        assert_eq!(r["hits"]["hits"][0]["fields"], json!({"p": [{"v": [3.0, 0.0]}]}));
+    }
+    drop(first);
+    // the objects of a deleted document are gone
+    s.ok("DELETE", "/n/_doc/1?refresh=true", json!({}));
+    let r = s.found("n", json!({"knn": knn("p.v", 1, json!({}))}));
+    near(&r, &[("2", score(3.0))]);
+    let two = json!([
+        knn("p.v", 1, json!({"inner_hits": {}})),
+        knn("p.v", 2, json!({"inner_hits": {}}))
+    ]);
+    assert_eq!(s.call("POST", "/n/_search", &json!({"knn": two}).to_string()).0, 400);
+}
+
+#[test]
+fn nearest_nested_objects_by_graph() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/g",
+        json!({"mappings": {"properties": {"p": {"type": "nested", "properties": {
+            "v": {"type": "dense_vector", "dims": 8, "similarity": "cosine"}}}}}}),
+    );
+    // three objects a document
+    let doc = |d: u64| json!({"p": (0..3).map(|o| json!({"v": vector(d * 3 + o, 8)})).collect::<Vec<_>>()});
+    s.bulk("g", (0..3000).map(|d| (d.to_string(), doc(d))));
+    s.ok("POST", "/g/_forcemerge?max_num_segments=1", json!({}));
+    let q = vector(1_000_003, 8);
+    let cos = |v: &[f32]| {
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a * b) as f64).sum::<f64>();
+        (1.0 + dot(&q, v) / (dot(&q, &q) * dot(v, v)).sqrt()) / 2.0
+    };
+    let mut exact: Vec<(f64, String)> = (0..3000u64)
+        .map(|d| {
+            let best = (0..3).map(|o| cos(&vector(d * 3 + o, 8))).fold(0.0, f64::max);
+            (best, d.to_string())
+        })
+        .collect();
+    exact.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let knn = json!({"field": "p.v", "query_vector": q, "k": 10, "num_candidates": 100});
+    let r = s.found("g", json!({"knn": knn}));
+    assert_eq!(r.len(), 10);
+    let hit = r.iter().filter(|h| exact[..10].iter().any(|e| e.1 == h.0)).count();
+    assert!(
+        hit >= 8,
+        "{hit} of 10 nearest documents found: {r:?} {:?}",
+        &exact[..10]
+    );
+    assert!((r[0].1 - exact[0].0).abs() < 1e-5);
+}
+
+#[test]
+fn sparse_vectors() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/s",
+        json!({"mappings": {"properties": {"e": {"type": "sparse_vector", "store": true}}}}),
+    );
+    s.bulk(
+        "s",
+        [json!({"a": 1.0, "b": 2.0}), json!({"a": 3.0}), json!({"c": 1.0})]
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| (i.to_string(), json!({"e": e}))),
+    );
+    let q = json!({"sparse_vector": {"field": "e", "query_vector": {"a": 1.0, "b": 0.5}}});
+    let r = s.found("s", json!({"query": q}));
+    assert_eq!(r, [("1".to_string(), 3.0), ("0".to_string(), 2.0)]);
+    let m = s.ok("GET", "/s/_mapping", json!({}));
+    assert_eq!(m["s"]["mappings"]["properties"]["e"], json!({"type": "sparse_vector"}));
+    let aggs = json!({"aggs": {"t": {"terms": {"field": "e"}}}});
+    assert_eq!(s.call("POST", "/s/_search", &aggs.to_string()).0, 400);
+}
+
+#[test]
+fn rules_retrievers_templates_and_applications() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/d",
+        json!({"mappings": {"properties": {"t": {"type": "text"}, "n": {"type": "integer"}}}}),
+    );
+    let text = |i: usize| "cat ".repeat(1 + i) + "dog";
+    s.bulk("d", (0..6).map(|i| (i.to_string(), json!({"t": text(i), "n": i}))));
+    // reciprocal rank fusion: 1 / (60 + rank) of every list, summed
+    let by = |order: &str| json!({"standard": {"query": {"match_all": {}}, "sort": [{"n": order}]}});
+    let r = s.found(
+        "d",
+        json!({"size": 2, "retriever": {"rrf": {"retrievers": [by("asc"), by("asc")], "rank_constant": 60}}}),
+    );
+    assert_eq!((&r[0].0[..], &r[1].0[..]), ("0", "1"));
+    assert!((r[0].1 - 2.0 / 61.0).abs() < 1e-6, "{r:?}");
+    // a rule pins a document and hides another
+    let on = |v: &str| json!([{"type": "exact", "metadata": "q", "values": [v]}]);
+    s.ok(
+        "PUT",
+        "/_query_rules/rs",
+        json!({"rules": [
+            {"rule_id": "p", "type": "pinned", "criteria": on("cat"), "actions": {"ids": ["0"]}},
+            {"rule_id": "x", "type": "exclude", "criteria": on("cat"), "actions": {"ids": ["5"]}}]}),
+    );
+    let rule = |q: &str| {
+        json!({"query": {"rule": {"organic": {"match": {"t": "cat"}}, "ruleset_ids": ["rs"],
+                       "match_criteria": {"q": q}}}})
+    };
+    let plain = s.ids("d", json!({"query": {"match": {"t": "cat"}}}));
+    assert_eq!(s.ids("d", rule("other")), plain);
+    let mut pinned: Vec<String> = plain.iter().filter(|i| *i != "0" && *i != "5").cloned().collect();
+    pinned.insert(0, "0".into());
+    assert_eq!(s.ids("d", rule("cat")), pinned);
+    s.ok("DELETE", "/_query_rules/rs", json!({}));
+    assert_eq!(s.call("GET", "/_query_rules/rs", "").0, 404);
+    // templates
+    let t = json!({"source": {"size": "{{n}}", "query": {"term": {"n": "{{v}}"}}}, "params": {"n": 1, "v": 4}});
+    let r = s.ok("POST", "/d/_search/template", t);
+    assert_eq!(r["hits"]["hits"][0]["_id"], json!("4"), "{r}");
+    s.ok(
+        "PUT",
+        "/_application/search_application/app",
+        json!({"indices": ["d"], "template": {"script": {
+            "source": {"query": {"term": {"n": "{{v}}"}}}, "params": {"v": 2}}}}),
+    );
+    let run = |b: J| s.ok("POST", "/_application/search_application/app/_search", b)["hits"]["hits"][0]["_id"].clone();
+    assert_eq!(run(json!({})), json!("2"));
+    assert_eq!(run(json!({"params": {"v": 3}})), json!("3"));
+    s.ok("DELETE", "/_application/search_application/app", json!({}));
+}
+
+#[test]
+fn series_groups_and_operators() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/ts",
+        json!({"settings": {"index": {"mode": "time_series", "routing_path": ["h"],
+                   "time_series": {"start_time": "2026-01-01T00:00:00Z", "end_time": "2026-02-01T00:00:00Z"}}},
+               "mappings": {"properties": {"@timestamp": {"type": "date"},
+                   "h": {"type": "keyword", "time_series_dimension": true},
+                   "v": {"type": "double", "time_series_metric": "gauge"}}}}),
+    );
+    let body: String = (0..6)
+        .map(|i| {
+            let d = json!({"@timestamp": format!("2026-01-02T00:00:0{i}Z"), "h": format!("h{}", i % 2), "v": i});
+            format!("{}\n{d}\n", json!({"create": {}}))
+        })
+        .collect();
+    let (st, r) = s.call("POST", "/ts/_bulk?refresh=true", &body);
+    assert_eq!((st, &r["errors"]), (200, &json!(false)), "{r}");
+    let r = s.ok(
+        "POST",
+        "/ts/_search",
+        json!({"size": 0, "aggs": {"s": {"time_series": {}, "aggs": {"m": {"sum": {"field": "v"}}}}}}),
+    );
+    let series = &r["aggregations"]["s"]["buckets"];
+    let list: Vec<&J> = match series {
+        J::Array(a) => a.iter().collect(),
+        J::Object(o) => o.values().collect(),
+        _ => vec![],
+    };
+    let mut sums: Vec<(String, f64, u64)> = list
+        .iter()
+        .map(|b| {
+            (
+                b["key"]["h"].to_string(),
+                b["m"]["value"].as_f64().unwrap_or(-1.0),
+                b["doc_count"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect();
+    sums.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        sums,
+        [("\"h0\"".to_string(), 6.0, 3), ("\"h1\"".to_string(), 9.0, 3)],
+        "{r}"
+    );
+    // the first rows of every group
+    let r = s.ok(
+        "POST",
+        "/_query",
+        json!({"query": "FROM ts | SORT v DESC | LIMIT 1 BY h | KEEP h, v | SORT v"}),
+    );
+    assert_eq!(r["values"], json!([["h0", 4.0], ["h1", 5.0]]), "{r}");
+    // a space after the colon of a query string
+    let q = |q: &str| s.ids("ts", json!({"query": {"query_string": {"query": q}}})).len();
+    assert_eq!((q("h: h0"), q("h: (h0 OR h1)"), q("v: [2 TO 4]")), (3, 6, 3));
+}
+
+/// Centroids over whole segments, segments with deleted documents and parts of blocks: every answer is the sum of
+/// the points themselves, whichever of the totals of the blocks it could take.
+#[test]
+fn centroids_of_selections() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/c",
+        json!({"mappings": {"properties": {"loc": {"type": "geo_point"}, "n": {"type": "integer"}}}}),
+    );
+    // every 7th document has no point
+    let point = |d: u64| {
+        let v = vector(d, 2);
+        (d % 7 != 3).then(|| (v[0] as f64 * 170.0 - 85.0, v[1] as f64 * 350.0 - 175.0))
+    };
+    let docs = 40_000u64;
+    let all: Vec<(String, J)> = (0..docs)
+        .map(|d| match point(d) {
+            Some((lat, lon)) => (d.to_string(), json!({"n": d, "loc": {"lat": lat, "lon": lon}})),
+            None => (d.to_string(), json!({"n": d})),
+        })
+        .collect();
+    s.bulk("c", all.into_iter());
+    s.ok("POST", "/c/_forcemerge?max_num_segments=1", json!({}));
+    let check = |keep: &dyn Fn(u64) -> bool, filter: J, cond: &str| {
+        let (mut lat, mut lon, mut n) = (0i128, 0i128, 0u64);
+        for (a, o) in (0..docs).filter(|d| keep(*d)).filter_map(point) {
+            lat += crate::geo::enc_lat(a) as i128 * 45;
+            lon += crate::geo::enc_lon(o) as i128 * 90;
+            n += 1;
+        }
+        let mean = |t: i128| t as f64 / (1u64 << 30) as f64 / n as f64;
+        // (twice: the first answer may build the totals the second one takes)
+        for _ in 0..2 {
+            let r = s.ok(
+                "POST",
+                "/c/_search",
+                json!({"size": 0, "query": filter, "aggs": {"c": {"geo_centroid": {"field": "loc"}}}}),
+            );
+            let c = &r["aggregations"]["c"];
+            assert_eq!(c["count"], json!(n), "{cond}");
+            if n == 0 {
+                assert!(c.get("location").is_none(), "{cond}: {c}");
+                let r = s.ok(
+                    "POST",
+                    "/_query",
+                    json!({"query": format!("FROM c {cond} | STATS c = ST_CENTROID_AGG(loc), k = COUNT(loc)")}),
+                );
+                assert_eq!(r["values"], json!([[null, 0]]), "{cond}");
+                continue;
+            }
+            let near = |x: &J, y: f64| (x.as_f64().unwrap_or(f64::NAN) - y).abs() <= y.abs() * 4.0 * f64::EPSILON;
+            assert!(
+                near(&c["location"]["lat"], mean(lat)) && near(&c["location"]["lon"], mean(lon)),
+                "{cond}: {c} {} {}",
+                mean(lat),
+                mean(lon)
+            );
+            let r = s.ok(
+                "POST",
+                "/_query",
+                json!({"query": format!("FROM c {cond} | STATS c = ST_CENTROID_AGG(loc), k = COUNT(loc)")}),
+            );
+            assert_eq!(r["values"][0][1], json!(n), "{cond}");
+            assert_eq!(
+                r["values"][0][0],
+                json!(format!("POINT ({} {})", mean(lon), mean(lat))),
+                "{cond}"
+            );
+        }
+    };
+    let range = |a: u64, b: u64| json!({"range": {"n": {"gte": a, "lt": b}}});
+    let part = |a: u64, b: u64| format!("| WHERE n >= {a} AND n < {b}");
+    // a small selection before anything is built, then all, then parts of blocks
+    check(&|d| (100..160).contains(&d), range(100, 160), &part(100, 160));
+    check(&|_| true, json!({"match_all": {}}), "");
+    check(&|d| (100..160).contains(&d), range(100, 160), &part(100, 160));
+    check(&|d| (50..39_000).contains(&d), range(50, 39_000), &part(50, 39_000));
+    check(
+        &|d| (5000..23_456).contains(&d),
+        range(5000, 23_456),
+        &part(5000, 23_456),
+    );
+    // regions of the field itself: the geo index totals them
+    let boxes = [
+        (60.0, -120.0, -50.0, 130.0),
+        (10.0, 5.0, 8.0, 9.0),
+        (89.0, -179.0, -89.0, 179.0),
+    ];
+    let inside = |d: u64, (top, left, bottom, right): (f64, f64, f64, f64)| {
+        point(d).is_some_and(|(a, o)| a > bottom && a < top && o > left && o < right)
+    };
+    let regions = |live: &dyn Fn(u64) -> bool| {
+        for b in boxes {
+            let (t, l, d, r) = b;
+            let ring = json!([[[l, d], [r, d], [r, t], [l, t], [l, d]]]);
+            let wkt = format!("POLYGON(({l} {d}, {r} {d}, {r} {t}, {l} {t}, {l} {d}))");
+            for (relation, f, within) in [
+                ("intersects", "ST_INTERSECTS", true),
+                ("disjoint", "ST_DISJOINT", false),
+            ] {
+                check(
+                    &|x| live(x) && point(x).is_some() && inside(x, b) == within,
+                    json!({"geo_shape": {"loc": {"relation": relation, "shape": {"type": "polygon", "coordinates": ring}}}}),
+                    &format!("| WHERE {f}(loc, TO_GEOSHAPE(\"{wkt}\"))"),
+                );
+            }
+        }
+    };
+    regions(&|_| true);
+    // deleted documents are not in the totals
+    let gone = |d: u64| d.is_multiple_of(977) || (30_000..36_000).contains(&d);
+    let body: String = (0..docs)
+        .filter(|d| gone(*d))
+        .map(|d| format!("{}\n", json!({"delete": {"_id": d.to_string()}})))
+        .collect();
+    assert_eq!(s.call("POST", "/c/_bulk?refresh=true", &body).0, 200);
+    check(&|d| !gone(d), json!({"match_all": {}}), "");
+    check(
+        &|d| !gone(d) && (50..39_000).contains(&d),
+        range(50, 39_000),
+        &part(50, 39_000),
+    );
+    regions(&|d| !gone(d));
+    // a few deleted: taken off the totals of the index
+    s.ok("POST", "/c/_forcemerge?max_num_segments=1", json!({}));
+    let few = |d: u64| d.is_multiple_of(613);
+    let body: String = (0..docs)
+        .filter(|d| few(*d) && !gone(*d))
+        .map(|d| format!("{}\n", json!({"delete": {"_id": d.to_string()}})))
+        .collect();
+    assert_eq!(s.call("POST", "/c/_bulk?refresh=true", &body).0, 200);
+    regions(&|d| !gone(d) && !few(d));
+}
+
+#[test]
+fn pinned_documents_are_those_of_their_index() {
+    let s = S::new();
+    for i in ["pa", "pb"] {
+        s.ok("PUT", &format!("/{i}/_doc/1?refresh=true"), json!({"t": "x"}));
+    }
+    let docs = json!([{"_index": "pb", "_id": "1"}]);
+    let q = json!({"query": {"pinned": {"docs": docs, "organic": {"match_none": {}}}}});
+    let r = s.ok("POST", "/pa,pb/_search", q);
+    let l = r["hits"]["hits"].as_array().unwrap();
+    assert_eq!((l.len(), &l[0]["_index"]), (1, &json!("pb")), "{r}");
+    let q = json!({"query": {"pinned": {"ids": ["1"], "organic": {"match_none": {}}}}});
+    let r = s.ok("POST", "/pa,pb/_search", q);
+    assert_eq!(r["hits"]["total"]["value"], 2, "{r}");
+}
+
+#[test]
+fn a_rescorer_drops_what_scores_too_little() {
+    let s = S::new();
+    for i in 1..=4 {
+        s.ok("PUT", &format!("/rs/_doc/{i}?refresh=true"), json!({"n": i, "t": "x"}));
+    }
+    let r = s.ok(
+        "POST",
+        "/rs/_search",
+        json!({"retriever": {"rescorer": {
+            "min_score": 3,
+            "retriever": {"standard": {"query": {"match": {"t": "x"}}}},
+            "rescore": {"window_size": 10, "query": {"query_weight": 0, "rescore_query": {
+                "function_score": {"field_value_factor": {"field": "n"}, "boost_mode": "replace"}}}}
+        }}}),
+    );
+    let ids: Vec<&str> = r["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["_id"].as_str())
+        .collect();
+    assert_eq!((ids, &r["hits"]["total"]["value"]), (vec!["4", "3"], &json!(2)), "{r}");
+}
+
+#[test]
+fn a_field_over_the_limit_does_not_stay_in_the_mapping() {
+    let s = S::new();
+    s.ok("PUT", "/lim", json!({"settings": {"index.mapping.total_fields.limit": 3}, "mappings": {"properties": {"a": {"type": "long"}}}}));
+    // (a text and its keyword)
+    s.ok("PUT", "/lim/_doc/1", json!({"b": "x"}));
+    for _ in 0..2 {
+        let (st, r) = s.call("PUT", "/lim/_doc/2", r#"{"c":1}"#);
+        assert_eq!(st, 400, "{r}");
+        assert!(
+            r.to_string().contains("Limit of total fields [3] has been exceeded"),
+            "{r}"
+        );
+    }
+    let m = s.ok("GET", "/lim/_mapping", J::Null);
+    let f = m["lim"]["mappings"]["properties"].as_object().unwrap();
+    assert_eq!(f.keys().collect::<Vec<_>>(), ["a", "b"], "{m}");
+    s.ok("PUT", "/lim/_doc/3", json!({"a": 5, "b": "y"}));
+}
+
+#[test]
+fn a_new_mapping_is_not_answered_from_the_cache() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/cm",
+        json!({"mappings": {"dynamic": false, "properties": {"a": {"type": "keyword"}}}}),
+    );
+    s.ok("PUT", "/cm/_doc/1?refresh=true", json!({"a": "x"}));
+    let q = json!({"size": 0, "query": {"match_all": {}}, "aggs": {"m": {"missing": {"field": "a.sub"}}, "v": {"terms": {"field": "a.sub"}}}});
+    let before = s.ok("POST", "/cm/_search?request_cache=true", q.clone());
+    assert_eq!(before, {
+        let mut r = s.ok("POST", "/cm/_search?request_cache=true", q.clone());
+        r["took"] = before["took"].clone();
+        r
+    });
+    let g = |s: &S| s.0.cat().indices["cm"].mapping.generation();
+    let old = g(&s);
+    s.ok(
+        "PUT",
+        "/cm/_mapping",
+        json!({"properties": {"a": {"type": "keyword", "fields": {"sub": {"type": "keyword"}}}}}),
+    );
+    assert!(g(&s) > old);
+}
+
+#[test]
+fn vectors_that_are_no_numbers_are_refused_in_base64_too() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/nan",
+        json!({"mappings": {"properties": {"v": {"type": "dense_vector", "dims": 2, "similarity": "l2_norm"}}}}),
+    );
+    let enc = |v: [f32; 2]| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(v.iter().flat_map(|f| f.to_be_bytes()).collect::<Vec<u8>>())
+    };
+    s.ok("PUT", "/nan/_doc/1", json!({"v": enc([1.0, 2.0])}));
+    for v in [[f32::NAN, 1.0], [1.0, f32::INFINITY]] {
+        let (st, r) = s.call("PUT", "/nan/_doc/2", &json!({"v": enc(v)}).to_string());
+        assert_eq!(st, 400, "{r}");
+        assert!(r.to_string().contains("do not support"), "{r}");
+    }
+}
+
+/// Stop words can take a part of every way through a graph of synonyms: nothing is searched then.
+#[test]
+fn a_graph_without_a_way_matches_nothing() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/gr",
+        json!({
+        "settings": {"analysis": {
+            "filter": {"syn": {"type": "synonym_graph", "synonyms": ["ab => the of, of the"]}, "st": {"type": "stop"}},
+            "analyzer": {"q": {"tokenizer": "standard", "filter": ["syn", "st"]}}}},
+        "mappings": {"properties": {"t": {"type": "text", "search_analyzer": "q"}}}}),
+    );
+    s.ok("PUT", "/gr/_doc/1?refresh=true", json!({"t": "ab the of"}));
+    for q in [
+        json!({"match": {"t": "ab"}}),
+        json!({"match_phrase": {"t": "ab"}}),
+        json!({"match_phrase": {"t": {"query": "ab", "slop": 2}}}),
+        json!({"intervals": {"t": {"match": {"query": "ab"}}}}),
+    ] {
+        let r = s.ok("POST", "/gr/_search", json!({"query": q}));
+        assert_eq!(r["hits"]["total"]["value"], 0, "{r}");
+    }
+}
+
+#[test]
+fn top_hits_of_many_rows_are_the_best_ones() {
+    let s = S::new();
+    let n = 700;
+    let b: String = (0..n)
+        .map(|i| {
+            format!(
+                "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{},\"g\":{}}}\n",
+                (i * 37) % 101,
+                i % 2
+            )
+        })
+        .collect();
+    let (st, r) = s.call("POST", "/th/_bulk?refresh=true", &b);
+    assert!(st == 200 && r["errors"] == json!(false), "{r}");
+    let r = s.ok(
+        "POST",
+        "/th/_search",
+        json!({"size": 0, "aggs": {"g": {"terms": {"field": "g"}, "aggs": {"t": {"top_hits": {
+            "size": 5, "from": 1, "sort": [{"n": {"order": "desc", "missing": "_last"}}], "version": true,
+            "script_fields": {"twice": {"script": "doc['n'].value * 2"}}
+        }}}}}}),
+    );
+    for b in r["aggregations"]["g"]["buckets"].as_array().unwrap() {
+        let g = b["key"].as_i64().unwrap();
+        // (rows of the same value in the order they were indexed)
+        let mut want: Vec<(i64, i64)> = (0..n).filter(|i| i % 2 == g).map(|i| ((i * 37) % 101, i)).collect();
+        want.sort_by_key(|(v, i)| (-v, *i));
+        let hits = b["t"]["hits"]["hits"].as_array().unwrap();
+        let got: Vec<(i64, i64)> = hits
+            .iter()
+            .map(|h| {
+                (
+                    h["sort"][0].as_i64().unwrap(),
+                    h["_id"].as_str().unwrap().parse().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(got, want[1..6], "{b}");
+        assert_eq!(hits[0]["fields"]["twice"][0], json!(got[0].0 * 2));
+        assert_eq!(b["t"]["hits"]["total"]["value"], 350);
+    }
+}
+
+#[test]
+fn a_scripted_metric_sees_every_row_once_and_in_order() {
+    let s = S::new();
+    let b: String = (0..3000)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    s.call("POST", "/sm/_bulk?refresh=true", &b);
+    let q = |map: &str| {
+        json!({"size": 0, "aggs": {"m": {"scripted_metric": {
+            "init_script": "state.l = []", "map_script": map, "params": {"f": 2},
+            "combine_script": "def s = 0; for (x in state.l) { s += x } return [s, state.l.size()]",
+            "reduce_script": "return states"}}}})
+    };
+    let t = std::time::Instant::now();
+    let r = s.ok("POST", "/sm/_search", q("state.l.add(doc['n'].value * params.f)"));
+    assert_eq!(r["aggregations"]["m"]["value"], json!([[2999 * 3000, 3000]]), "{r}");
+    assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+    // an error, on the first row or a late one
+    for map in ["state.l.nothing()", "if (doc['n'].value == 2999) { state.l.nothing() }"] {
+        let (st, r) = s.call("POST", "/sm/_search", &q(map).to_string());
+        assert!(st == 400 && r.to_string().contains("script_exception"), "{st} {r}");
+    }
+}
+
+#[test]
+fn many_terms_on_a_double_field() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/df",
+        json!({"mappings": {"properties": {"d": {"type": "double"}}}}),
+    );
+    let b: String = (0..400)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"d\":[{},{}]}}\n", i as f64 / 4.0, -(i as f64)))
+        .collect();
+    s.call("POST", "/df/_bulk?refresh=true", &b);
+    s.ok("PUT", "/df/_doc/z?refresh=true", json!({"d": -0.0}));
+    let terms: Vec<f64> = (0..50).map(|i| i as f64).collect();
+    let r = s.ok("POST", "/df/_count", json!({"query": {"terms": {"d": terms}}}));
+    assert_eq!(r["count"], 51, "{r}");
+}
+
+#[test]
+fn a_sampler_takes_an_int() {
+    let s = S::new();
+    s.ok("PUT", "/sa/_doc/1?refresh=true", json!({"t": "x"}));
+    let q = |n: u64| {
+        json!({"size": 0, "aggs": {"s": {"sampler": {"shard_size": n}, "aggs": {"c": {"terms": {"field": "t.keyword"}}}}}}).to_string()
+    };
+    assert_eq!(s.call("POST", "/sa/_search", &q(1 << 62)).0, 400);
+    s.ok(
+        "POST",
+        "/sa/_search",
+        serde_json::from_str(&q(i32::MAX as u64)).unwrap(),
+    );
+}

@@ -164,7 +164,10 @@ Sorting by `_id` is refused by the server, as in Elasticsearch.
 
 ## Four rules that keep a page fast
 
-1. **Ask only for what the page shows**: the list of fields in `_source`, a sensible `size`.
+1. **Ask for a sensible `size`.** A list of fields in `_source` makes the response smaller, but the server then
+   has to take every document apart: on a page of 1000 documents of about 300 bytes it was slower than sending
+   them whole. Name fields when documents are large or the network is slow;
+   otherwise let the struct skip what it does not need.
 2. **Totals are computed by the server** (`aggs`), not by adding up documents in the site.
 3. **Read into structs, not into `serde_json::Value`.** Fields the struct does not name are skipped without
    being built.
@@ -188,6 +191,10 @@ and copies it only when it has (`\"`, `\n`, `é`). A plain `&'a str` fails on su
 
 Mark a field that may be absent in a document as `Option<T>` or `#[serde(default)]`.
 
+Limits of a call: 10 s to connect, 120 s for the whole request; `Client::with_http` takes a `reqwest::Client` with others.
+`scan` fails with `Server` (503, `partial_result`) when a page lacks shards or timed out, instead of leaving documents
+out; `Page::failed_shards` tells the same of a search. An index expression with `/`, `?`, `#`, `%` or a space is `Usage`.
+
 ## What the client does not do
 
 - It does not embed the database and does not read its files: every call is an HTTP request.
@@ -204,10 +211,10 @@ masters on one Kubernetes node:
 
 ```
 helm install ryntar deploy/helm/ryntar -n ryntar-demo --create-namespace \
-  --set image.repository=ryntar/ryntar --set image.tag=1.1.0 \
   --set master.replicas=1 --set data.replicas=2 --set data.roles=data \
   --set data.podAntiAffinity=preferred --set coordinator.replicas=1 \
-  --set service.type=NodePort --set networkPolicy.enabled=false --set slowlogMs=0
+  --set service.type=NodePort --set networkPolicy.enabled=false --set slowlogMs=0 \
+  --set gcsEmulator.enabled=true --set auth.disabled=true
 ```
 
 The client API is then at `http://localhost:30920`. `kubectl -n ryntar-demo logs -f deploy/ryntar-coordinator`

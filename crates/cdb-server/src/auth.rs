@@ -10,7 +10,8 @@
 //!   `Authorization: Basic base64(name:secret)` or `Authorization: ApiKey base64(name:secret)` — the two schemes
 //!   Elasticsearch clients send — and the credential's role must cover the request.
 //!
-//! `/_health/live` and `/_health/ready` are always open: they carry no data and are what orchestrator probes hit.
+//! `/_health/live` and `/_health/ready` are always open: they carry no data and are what orchestrator probes hit. They
+//! are answered before [`check`] (`embed::respond`), which knows no open path: a prefix would open `/_health/_bulk`.
 //!
 //! The secret travels in a header, exactly like Basic credentials: it authenticates peers, it does not protect
 //! the wire. Confidentiality on an untrusted network is the job of the transport below (mesh mTLS, WireGuard).
@@ -232,8 +233,18 @@ pub fn parse_credentials(text: &str) -> Result<Vec<Credential>, String> {
 }
 
 /// Comparison whose duration does not depend on where the inputs differ.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The cluster secret, when there is one.
+pub(crate) fn cluster_secret() -> Option<String> {
+    get().cluster_secret.clone()
+}
+
+pub(crate) fn is_cluster_secret(got: &str) -> bool {
+    let want = &get().cluster_secret;
+    want.as_ref().is_some_and(|w| ct_eq(w.as_bytes(), got.as_bytes()))
 }
 
 /// Adds the cluster secret to an outgoing node-to-node request.
@@ -307,6 +318,13 @@ pub fn required_role(method: &str, parts: &[&str]) -> Role {
 }
 
 fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
+    if endpoint == "_security" {
+        // who one is and what one may do is open to everyone, all else, reading included, to administrators
+        return match parts {
+            ["_security", "_authenticate"] | ["_security", "user", "_has_privileges"] => Role::None,
+            _ => Role::Admin,
+        };
+    }
     const READ_POST: &[&str] = &[
         "_search",
         "_msearch",
@@ -323,6 +341,7 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
         "_query",
         "_sql",
         "_eql",
+        "_render",
     ];
     const WRITE: &[&str] = &[
         "_bulk",
@@ -355,6 +374,9 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
         };
     }
     // POST bodies for reads
+    if endpoint == "_application" && parts.len() == 4 && matches!(parts[3], "_search" | "_render_query") {
+        return Role::Read;
+    }
     if READ_POST.contains(&endpoint) {
         return Role::Read;
     }
@@ -412,20 +434,55 @@ fn client_credential(req: &Request) -> Option<&'static Credential> {
 /// Decides whether the request may proceed: the credential it came with (`None`: client authentication is off, or
 /// a node-to-node request), or the rejection to send. `need` is the role the request needs when that is not
 /// decided by its path (a route of the embedding program).
-pub fn check(req: &Request, need: Option<Role>) -> Result<Option<&'static Credential>, Response> {
+/// The role of a user and its password, for clients of the kv module (constant-time over all users).
+pub fn verify(name: &str, secret: &str) -> Option<Role> {
+    let mut found = None;
+    for c in &get().credentials {
+        if ct_eq(c.name.as_bytes(), name.as_bytes()) & ct_eq(c.secret.as_bytes(), secret.as_bytes()) {
+            found = Some(c.role);
+        }
+    }
+    found
+}
+
+/// Whether the auth file has a user with this name.
+pub(crate) fn in_file(name: &str) -> bool {
+    get().credentials.iter().any(|c| c.name == name)
+}
+
+/// The name and the password of basic authentication.
+fn basic(req: &Request) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (scheme, value) = req.header("authorization")?.split_once(' ')?;
+    let mut name = base64_decode(value.trim()).filter(|_| scheme.eq_ignore_ascii_case("basic"))?;
+    let at = name.iter().position(|c| *c == b':')?;
+    let secret = name.split_off(at + 1);
+    name.truncate(at);
+    Some((name, secret))
+}
+
+/// `users`: finds a user that is not in the auth file by its name and password.
+pub fn check(
+    req: &Request,
+    need: Option<Role>,
+    users: impl Fn(&[u8], &[u8]) -> Option<&'static Credential>,
+) -> Result<Option<&'static Credential>, Response> {
     let path = req.path.trim_start_matches('/');
     let first = path.split('/').next().unwrap_or("");
     if first == "_internal" {
-        let ok = match (&get().cluster_secret, req.header(CLUSTER_HEADER)) {
-            (Some(want), Some(got)) => ct_eq(want.as_bytes(), got.as_bytes()),
-            _ => false,
-        };
+        let ok = req.header(CLUSTER_HEADER).is_some_and(is_cluster_secret);
         return if ok { Ok(None) } else { Err(transport_denied()) };
     }
-    if first == "_health" || !clients_enabled() {
+    if !clients_enabled() {
         return Ok(None);
     }
-    let Some(cred) = client_credential(req) else {
+    let native = || {
+        let (name, secret) = basic(req)?;
+        let taken = std::str::from_utf8(&name).is_ok_and(in_file);
+        // (a name of the file is refused in the time any other takes: a name nobody has derives a key as well)
+        let found = users(if taken { b"" } else { &name }, &secret);
+        found.filter(|_| !taken)
+    };
+    let Some(cred) = client_credential(req).or_else(native) else {
         let reason = if let Some(name) = basic_name(req) {
             format!("unable to authenticate user [{name}] for REST request [{}]", req.path)
         } else if req.header("authorization").is_some() {

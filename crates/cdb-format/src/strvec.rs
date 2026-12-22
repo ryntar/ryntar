@@ -40,6 +40,11 @@ impl StrVec {
             self.offsets.push(0);
         }
         self.bytes.extend_from_slice(s);
+        // (stopping is better than strings that are read back wrong)
+        assert!(
+            self.bytes.len() <= u32::MAX as usize,
+            "more than 4 GiB of strings in one list"
+        );
         self.offsets.push(self.bytes.len() as u32);
     }
     #[inline]

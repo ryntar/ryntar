@@ -102,10 +102,11 @@ impl RsDef {
         let mut rng = SplittableRandom::new(mix32(hash ^ self.seed) as i64);
         let mut geo = FastGeometric::new(self.p);
         // `RandomSamplingIterator.nextDoc`: the gaps add up from -1
-        let mut doc: i64 = -1;
+        let mut doc: i32 = -1;
         loop {
-            doc += geo.next(&mut || rng.next_int()) as i64;
-            if doc >= max_doc as i64 {
+            // (an `int` that wraps, as in Java: a gap past the largest one ends the walk)
+            doc = doc.wrapping_add(geo.next(&mut || rng.next_int()));
+            if doc < 0 || doc as u32 >= max_doc {
                 break;
             }
             out.insert(doc as u32);
@@ -232,7 +233,7 @@ impl FastGeometric {
             self.generate(rng());
             self.current = 0;
         }
-        self.samples[self.current] + 1
+        self.samples[self.current].wrapping_add(1)
     }
 
     fn generate(&mut self, rn: i32) {
@@ -282,6 +283,7 @@ fn sampling_type(d: &AggDef) -> (&'static str, bool) {
         | Kind::Composite { .. } => (agg_name(d), true),
         Kind::Missing { .. } => ("missing", false),
         Kind::IpPrefix { .. } => ("ip_prefix", false),
+        Kind::TimeSeries { .. } => ("time_series", false),
         Kind::Percentiles { shape, ranks, .. } => (
             match shape {
                 PctShape::Mad => "median_absolute_deviation",
@@ -461,6 +463,14 @@ pub fn scale_rendered(defs: &[AggDef], o: &mut Map<String, J>, p: f64) {
     }
 }
 
+/// The doc count of a rendered bucket and all counts below it.
+pub fn scale_bucket(defs: &[AggDef], b: &mut Map<String, J>, p: f64) {
+    if let Some(n) = b.get("doc_count").and_then(|v| v.as_i64()) {
+        b.insert("doc_count".into(), json!(scale_long(n, p)));
+    }
+    scale_rendered(defs, b, p);
+}
+
 fn scale_json(d: &AggDef, j: &mut J, p: f64) {
     let scale = |v: &mut J| {
         if let Some(n) = v.as_i64() {
@@ -561,6 +571,20 @@ mod tests {
         );
         assert_eq!(mix32(0), 0);
         assert_ne!(mix32(1), 1);
+    }
+
+    #[test]
+    fn tiny_probabilities_end_at_once() {
+        for p in [1e-8, 1e-10, 1e-17, 1e-300, f64::MIN_POSITIVE] {
+            for seed in 0..200 {
+                let def = RsDef {
+                    p,
+                    seed,
+                    shard_seed: None,
+                };
+                assert!(def.sample(1, u32::MAX >> 1).len() < 200, "{p}");
+            }
+        }
     }
 
     #[test]

@@ -39,9 +39,67 @@ pub(crate) struct Core {
     calls: AtomicUsize,
     /// such requests are refused: the server has shut down
     closed: AtomicBool,
+    /// the MCP endpoint `/_mcp` (`mcp.rs`); None: off
+    pub(crate) mcp: Option<crate::settings::McpConfig>,
+    /// see [`Config::allowed_origins`]
+    origins: Vec<String>,
+    /// only programs of this machine reach the HTTP listener
+    loopback: bool,
+}
+
+/// Whether the page of a browser may send this request. A page of any site can send a POST to a server in the reach
+/// of its reader (without being able to read the answer), and with the name of its own site pointed at the server's
+/// address it is even taken for a page of the server. The Elasticsearch API is safe by its content type; `/_mcp`, `/_kv`
+/// and `/_queue` take any body.
+fn origin_allowed(req: &http::Request, allowed: &[String], users: bool, loopback: bool) -> bool {
+    let origin = req.header("origin");
+    if origin.is_some_and(|o| allowed.iter().any(|a| a.eq_ignore_ascii_case(o))) {
+        return true;
+    }
+    let Some(host) = req.header("host") else {
+        return origin.is_none();
+    };
+    let port = |h: &str| {
+        h.rsplit_once(':')
+            .is_some_and(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let name = match host.rsplit_once(':') {
+        Some((n, _)) if port(host) => n,
+        _ => host,
+    };
+    let own =
+        name.eq_ignore_ascii_case("localhost") || name.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok();
+    let Some(origin) = origin else {
+        // (not a browser, or a GET of a page of the server: of one whose name was pointed at this machine too, which
+        // could read the answer. Who listens on this machine only is called by a name of it)
+        let named = || {
+            allowed
+                .iter()
+                .any(|a| a.split_once("://").is_some_and(|(_, s)| s.eq_ignore_ascii_case(host)))
+        };
+        return own || users || !loopback || named();
+    };
+    let Some((_, site)) = origin.split_once("://") else {
+        return false;
+    };
+    // (with users a page of another site has no password to send)
+    site.eq_ignore_ascii_case(host) && (own || users)
 }
 
 impl Core {
+    pub(crate) fn api(&self) -> &Arc<api::Server> {
+        &self.api
+    }
+
+    pub(crate) fn set_kv(&self, kv: Arc<cdb_kv::Kv>) -> Result<(), Arc<cdb_kv::Kv>> {
+        self.api.kv.set(kv)
+    }
+
+    /// The kv module, when it is on (`/_kv`, `/_queue`).
+    pub(crate) fn kv(&self) -> Option<Arc<cdb_kv::Kv>> {
+        self.api.kv.get().cloned()
+    }
+
     /// A request of the program ([`Database::request`], which has checked the role).
     pub fn execute(&self, req: &http::Request) -> http::Response {
         struct Call<'a>(&'a AtomicUsize);
@@ -82,16 +140,37 @@ impl Core {
             self.routes.find(req)
         };
         // (the headers are checked as Elasticsearch checks them for its API, not for the routes of the program)
-        if matches!(own, Found::Nothing) {
+        // (bodies of /_kv and /_queue are raw values, of any media type)
+        let mcp = matches!(own, Found::Nothing) && crate::mcp::is_mcp_path(&req.path);
+        if matches!(own, Found::Nothing) && !crate::kvglue::is_kv_path(&req.path) && !mcp {
             if let Some(refused) = http::media_error(req) {
                 return refused;
             }
         }
+        let raw = mcp || matches!(own, Found::Nothing) && crate::kvglue::is_kv_path(&req.path);
+        if raw && !origin_allowed(req, &self.origins, auth::clients_enabled(), self.loopback) {
+            let why = "pages of this origin may not call the server (--allowed-origins)";
+            return http::Response::json(403, http::error_body(403, "security_exception", why));
+        }
+        if mcp && req.method == "POST" {
+            let json = req.header("content-type").is_some_and(|t| {
+                let t = t.split(';').next().unwrap_or_default().trim();
+                t.eq_ignore_ascii_case("application/json")
+            });
+            if !json {
+                let why = "the messages of [/_mcp] are of the content type [application/json]";
+                return http::Response::json(415, http::error_body(415, "media_type_header_exception", why));
+            }
+        }
         let need = match &own {
             Found::Route(r, _) => Some(r.role),
+            // (the kv module checks the role of each operation itself)
+            Found::Nothing if crate::kvglue::is_kv_path(&req.path) => Some(Role::None),
+            // (each operation of a script is checked with the caller's permissions)
+            Found::Nothing if mcp => Some(Role::None),
             _ => None,
         };
-        let caller = match auth::check(req, need) {
+        let caller = match auth::check(req, need, |n, s| crate::rights::sign_in(&self.api, n, s)) {
             Ok(c) => c,
             Err(denied) => {
                 obs::count(
@@ -102,6 +181,14 @@ impl Core {
                 return denied;
             }
         };
+        if matches!(own, Found::Nothing) {
+            if let Some(r) = crate::kvglue::http(self, req, caller.map_or(Role::Admin, |c| c.role)) {
+                return r;
+            }
+        }
+        if mcp {
+            return crate::mcp::http(self, req, caller);
+        }
         if req.path == "/_prometheus/metrics" {
             let mut out = String::new();
             cdb_common::metrics::METRICS
@@ -322,6 +409,18 @@ fn init_auth(cfg: &mut Config) -> Result<(), Error> {
     Ok(())
 }
 
+/// Runs a step of a background thread: a panic in it is an error of this step, not the end of the thread.
+pub(crate) fn unpanicked<T>(f: impl FnOnce() -> crate::error::EsResult<T>) -> crate::error::EsResult<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let why = p
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| p.downcast_ref::<&str>().copied())
+            .unwrap_or("no message");
+        Err(crate::error::EsError::new(500, "exception", format!("panic: {why}")))
+    })
+}
+
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, Error> {
     std::thread::Builder::new()
         .name(name.into())
@@ -377,6 +476,7 @@ fn lock_data_dir(
 }
 
 fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, Error> {
+    crate::kvglue::carve_memory(&mut cfg)?;
     let memory = Memory::of(&cfg)?;
     init_auth(&mut cfg)?;
     let tls = tls::start(cfg.tls.as_ref(), cfg.cluster.is_some())?;
@@ -401,8 +501,10 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     obs::set_slowlog_ms(cfg.slowlog_ms.unwrap_or(u64::MAX));
     obs::init_tracing(cfg.otlp_endpoint.take(), cfg.trace_sample, cfg.service_name.clone());
     // data persists across restarts: catalog + shard manifests (ADR-0027)
-    let storage: Arc<dyn cdb_format::storage::Storage> =
-        Arc::new(cdb_format::storage::LocalFs::new(&data).map_err(|e| Error::Start(format!("data dir: {e}")))?);
+    // (the part files of a segment are packed in one file: `cdb_format::pack`)
+    let storage: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::pack::PackFs::new(
+        cdb_format::storage::LocalFs::new(&data).map_err(|e| Error::Start(format!("data dir: {e}")))?,
+    ));
     let node_lock = lock_data_dir(storage.as_ref(), &data)?;
     // server memory quotas (ADR-0030): the structure cache (columns, text indices) gets 45% of the limit,
     // the raw block cache at most 15% (it is needed mainly for _source and one-off decoding)
@@ -440,6 +542,12 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         routes,
         calls: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
+        mcp: cfg.mcp.clone(),
+        origins: cfg.allowed_origins.clone(),
+        loopback: cfg.http_addr.rsplit_once(':').is_some_and(|(h, _)| {
+            let ip = h.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+            h.eq_ignore_ascii_case("localhost") || ip.is_ok_and(|ip| ip.is_loopback())
+        }),
     });
     let mut server = Server {
         core,
@@ -453,9 +561,13 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         grace: cfg.drain_timeout,
         clustered: cfg.cluster.is_some(),
         open: true,
+        kv: None,
         _node_lock: node_lock,
     };
-    let started = server.run(&cfg, memory.limit, tls);
+    let started = server.run(&cfg, memory.limit, tls).and_then(|()| match &cfg.kv {
+        Some(k) => crate::kvglue::start(k, &cfg, &server.core).map(|r| server.kv = Some(r)),
+        None => Ok(()),
+    });
     if let Err(e) = started {
         // nothing was served: there is nothing to write out
         if server.close(false).is_err() || server.clustered {
@@ -483,6 +595,8 @@ pub struct Server {
     grace: Duration,
     clustered: bool,
     open: bool,
+    /// the kv module (stopped first when the server closes)
+    kv: Option<crate::kvglue::Running>,
     /// held while the server lives (dropped after `Drop::drop`, when everything is written out)
     _node_lock: Box<dyn std::any::Any + Send + Sync>,
 }
@@ -510,6 +624,11 @@ impl Server {
     /// The address listened on, with the port chosen if port 0 was asked for.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The address of the kv module (the Redis protocol), when it is on.
+    pub fn kv_addr(&self) -> Option<SocketAddr> {
+        self.kv.as_ref().map(|k| k.addr())
     }
 
     /// The database for work of the program that no client asked for (setting up indices, periodic jobs), with
@@ -544,6 +663,12 @@ impl Server {
     /// at most `drain_timeout`, all data is written out and everything is closed. Another server may be started
     /// in the process then, except after one in cluster mode.
     pub fn shutdown(mut self) -> Result<(), Error> {
+        self.end()
+    }
+
+    /// [`Server::shutdown`] once somebody else asked the server to stop ([`StopHandle::stop`]).
+    pub fn shutdown_at_stop(mut self) -> Result<(), Error> {
+        self.wait();
         self.end()
     }
 
@@ -653,7 +778,9 @@ impl Server {
                 n.drain(grace);
             } else {
                 // single-node mode: flush buffers into segments and save the catalog
-                let _ = core.flush();
+                if let Err(e) = core.flush() {
+                    cdb_common::log!(Module::Core, Level::Warn, "flush on shutdown failed"; error = e.as_str());
+                }
             }
             stop.store(true, Ordering::Relaxed);
         })?);
@@ -683,7 +810,7 @@ impl Server {
                     let t = last.entry(i.name.clone()).or_insert_with(Instant::now);
                     if t.elapsed() >= iv {
                         *t = Instant::now();
-                        if let Err(e) = i.refresh_scheduled() {
+                        if let Err(e) = unpanicked(|| i.refresh_scheduled()) {
                             cdb_common::log!(Module::Ingest, Level::Warn, "background refresh failed"; index = i.name.as_str(), error = e.reason.as_str());
                         }
                     }
@@ -720,7 +847,7 @@ impl Server {
                         if !exists() {
                             continue;
                         }
-                        match i.merge_background(*shard, &exists, alone) {
+                        match unpanicked(|| i.merge_background(*shard, &exists, alone)) {
                             Ok(m) => {
                                 merged.fetch_or(m, Ordering::Relaxed);
                             }
@@ -750,6 +877,9 @@ impl Server {
     fn close(&mut self, flush: bool) -> Result<(), Error> {
         if !std::mem::replace(&mut self.open, false) {
             return Ok(());
+        }
+        if let Some(k) = self.kv.take() {
+            k.stop();
         }
         let deadline = Instant::now() + self.grace;
         let mut left: Vec<String> = Vec::new();
@@ -899,5 +1029,40 @@ mod node_lock_tests {
             .expect("the second lock after the first was released");
         t.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn pages_of_other_sites_are_refused() {
+        let req = |host: &str, origin: Option<&str>| http::Request {
+            method: "POST".into(),
+            path: "/_mcp".into(),
+            query: vec![],
+            headers: [("Host", Some(host)), ("Origin", origin)]
+                .into_iter()
+                .filter_map(|(k, v)| Some((k.to_string(), v?.to_string())))
+                .collect(),
+            body: vec![],
+        };
+        let ok = |host, origin, users| origin_allowed(&req(host, origin), &["https://app.example".into()], users, true);
+        assert!(ok("localhost:9200", None, false));
+        // (a page of a name that was pointed at this machine; one that is allowed; a listener others reach)
+        assert!(!ok("evil.example:9200", None, false));
+        assert!(ok("evil.example:9200", None, true));
+        assert!(ok("app.example", None, false));
+        assert!(origin_allowed(&req("db.svc:9200", None), &[], false, false));
+        assert!(ok("localhost:9200", Some("http://localhost:9200"), false));
+        assert!(ok("127.0.0.1:9200", Some("http://127.0.0.1:9200"), false));
+        assert!(ok("[::1]:9200", Some("http://[::1]:9200"), false));
+        assert!(ok("localhost:9200", Some("https://app.example"), false));
+        assert!(!ok("localhost:9200", Some("https://evil.example"), true));
+        assert!(!ok("localhost:9200", Some("null"), true));
+        // (a name of another site that points here)
+        assert!(!ok("evil.example:9200", Some("http://evil.example:9200"), false));
+        assert!(ok("db.example:9200", Some("http://db.example:9200"), true));
     }
 }

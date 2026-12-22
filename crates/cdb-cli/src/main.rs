@@ -105,12 +105,12 @@ fn run() -> Result<()> {
             Ok(())
         }
         "serve" => serve(&cli, &env, cfg),
-        "gen" => tools::gen(&cfg, &tools::Flags(cli.rest.clone())),
-        "bench" => tools::bench(&cfg, &tools::Flags(cli.rest.clone())),
-        "export" => tools::export(&cfg, &tools::Flags(cli.rest.clone())),
-        "e2e" => tools::e2e(&cfg, &tools::Flags(cli.rest.clone())),
+        "gen" => tools::gen(&cfg, &tools::Flags(cli.rest)),
+        "bench" => tools::bench(&cfg, &tools::Flags(cli.rest)),
+        "export" => tools::export(&cfg, &tools::Flags(cli.rest)),
+        "e2e" => tools::e2e(&cfg, &tools::Flags(cli.rest)),
         "hwprobe" => hw::probe(&cfg.data_dir),
-        "compact" => tools::compact(&cfg, &tools::Flags(cli.rest.clone())),
+        "compact" => tools::compact(&cfg, &tools::Flags(cli.rest)),
         other => Err(Error::InvalidArgument(format!(
             "unknown command '{other}'; see ryntar help"
         ))),

@@ -323,7 +323,7 @@ pub(crate) struct ColLeaf {
     plan_a: bool,
     est: Est,
     score: Option<f32>,
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))] // (read by `Clause::name`, which tests use)
     name: &'static str,
     /// all matches, computed once when windows or candidate sets ask for them repeatedly
     full: OnceLock<RoaringBitmap>,

@@ -1,14 +1,16 @@
 image:
-  repository: ryntar-server
-  tag: dev
+  repository: ryntar/ryntar
+  # empty: the version this chart was made for
+  tag: ""
   pullPolicy: IfNotPresent
 
 clusterName: ryntar
 
-# Segment and snapshot storage. gcs://<bucket>/<prefix>; endpoint is an emulator (empty means real GCS)
+# Segment and snapshot storage: all data is here. gcs://<bucket>/<prefix>, required (with gcsEmulator.enabled:
+# gcs://ryntar/cluster). endpoint is an emulator (empty means real GCS, or the emulator of this chart).
 storage:
-  url: gcs://ryntar/cluster
-  endpoint: http://ryntar-gcs:4443
+  url: ""
+  endpoint: ""
   # for real GCS: Workload Identity (metadata server) or a secret with a token
   tokenSecret: ""
 
@@ -34,7 +36,23 @@ data:
   # mandatory spreading of copies across Kubernetes nodes
   podAntiAffinity: required
 
+# The kv module (Redis protocol, docs/kv.md) on the data nodes: with one shard one primary chosen by the
+# cluster, the others replicas (any node answers as a Sentinel); clients reach a node by <release>-data-N.<release>-data:<port> and write to the primary.
+kv:
+  enabled: false
+  port: 6379
+  # always: a write is acknowledged once it is on disk on the primary and on a replica
+  appendfsync: always
+  # memory for keys, off the server's memory limit (default: a quarter of it)
+  maxmemory: ""
+  # shards by hash slot (docs/kv.md): each data node holds the keys of one shard; Redis Cluster clients follow
+  # MOVED. Give each shard two data nodes or more. Dedicated coordinators then run kv as a proxy to the shards,
+  # reached through the service <release>-kv. Fixed at the first start.
+  shards: 1
+
 coordinator:
+  terminationGracePeriodSeconds: 60
+  drainTimeoutSeconds: 40
   # dedicated coordinators without data (0 means the role runs on data nodes)
   replicas: 0
   resources:
@@ -48,15 +66,19 @@ service:
   nodePort: 30920
 
 # Node-to-node authentication. Every node must share one secret; without `existingSecret` the chart
-# generates a random one on first install and keeps it across upgrades.
+# generates a random one on first install and keeps it across upgrades. That needs Helm itself: tools that render the
+# chart without the cluster (`helm template`, Argo CD) would get a new secret with every rendering and take the nodes
+# apart, so set `existingSecret` with them.
 clusterSecret:
   # name of an existing Secret with the key `secret` (at least 16 characters)
   existingSecret: ""
 
-# Client authentication (optional). A Secret with the key `credentials`: one `name:role:secret` per line,
-# role is read | write | admin, or roles on indices (docs/security.md). Clients then use Basic auth or `Authorization: ApiKey base64(name:secret)`.
+# Client authentication: `existingSecret`, or `disabled: true` for a database open to everyone who reaches it (see
+# networkPolicy.clients). A Secret with the key `credentials`: one `name:role:secret` per line,
+# role is monitor | read | write | admin, or roles on indices (docs/security.md). Clients then use Basic auth or `Authorization: ApiKey base64(name:secret)`.
 auth:
   existingSecret: ""
+  disabled: false
 
 # TLS for clients and between the nodes (optional). A Secret with `tls.crt`, `tls.key` and `ca.crt` (the form
 # cert-manager writes). The certificate must name `*.<release>-master.<namespace>.svc`, `*.<release>-data.<namespace>.svc`
@@ -73,6 +95,10 @@ networkPolicy:
   #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
   # An empty list admits pods of the release namespace only.
   clients: []
+  # NetworkPolicy peers that scrape the metrics. The port is that of the client API: with auth.disabled they can do all
+  # that a client can.
+  metrics:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
 
 # Applied to every ryntar pod: non-root, no privilege escalation, read-only root filesystem.
 podSecurityContext:
@@ -99,8 +125,10 @@ logLevel: info
 slowlogMs: 1000
 logFormat: json
 
+# An object store of one pod without replicas or a password, for trying the chart out: its disk is the only copy of the
+# data. (It was on by default before 1.3: an installation that uses it has to say so when it is upgraded.)
 gcsEmulator:
-  enabled: true
+  enabled: false
   image: fsouza/fake-gcs-server:1.52
   persistence: {size: 6Gi}
 
@@ -110,7 +138,12 @@ otel:
   sampleRatio: "0.01"
 
 metrics:
+  # a PodMonitor for the Prometheus Operator (its CRDs must be installed)
   serviceMonitor: false
+  # A Secret in this namespace with the keys `username` and `password` of a user with the role `monitor`; required for
+  # the PodMonitor when auth.existingSecret is set. Prometheus without the operator, which finds the pods by their
+  # annotations, needs a scrape job with `basic_auth` instead (docs/security.md).
+  existingSecret: ""
 
 # extra annotations for data pods (e.g. to force a rolling restart)
 podAnnotations: {}

@@ -1,0 +1,385 @@
+//! The MCP endpoint `/_mcp` (Model Context Protocol, streamable HTTP transport, JSON responses), in the style of
+//! "code mode": its main tool `run` takes a short JavaScript program and runs it inside the server, in a QuickJS
+//! sandbox. One call may make several operations (searches and other requests of the Elasticsearch API, Redis
+//! commands, document writes) and work on their results; only what the program returns goes back to the client.
+//!
+//! Off by default (`--mcp`). At most four programs run at once. Each call has a wall-time limit (an interrupt handler of the interpreter, and a
+//! check before each operation), a memory limit of the interpreter and a limit of operations. The program has no
+//! file, network or clock access of its own: only the functions below, and they run with the caller's
+//! permissions (`routes::Database`; Redis commands with the caller's role, as `/_kv/_command`). Requests that do
+//! not go to `/_mcp` only pay a comparison of their path.
+//!
+//! In the program:
+//! - `es(method, path, body?)`: a request of the Elasticsearch API; returns the parsed response, throws on a
+//!   status from 400 on (the error carries `status` and `body`);
+//! - `search(index, body)`: `es("POST", "/" + index + "/_search", body)`;
+//! - `redis(cmd, ...args)`: a Redis command; returns its reply as `/_kv/_command` gives it;
+//! - `index(index, doc, id?)`: writes a document, `refresh` stays the server's;
+//! - `console.log(...)`: lines returned next to the result (at most 100).
+//!   The program is the body of a function: `return` gives the result (a JSON value).
+use crate::auth::{Credential, Role};
+use crate::embed::Core;
+use crate::http::{Request, Response};
+use crate::routes::Database;
+use crate::settings::McpConfig;
+use serde_json::{json, Value as J};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// The protocol version answered when the client names none it shares with us.
+const PROTOCOL: &str = "2025-06-18";
+const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const MAX_LOG_LINES: usize = 100;
+const MAX_RESULT: usize = 4 << 20;
+const MAX_BATCH: usize = 100;
+/// The bytes of all log lines together; what is past them is cut.
+const MAX_LOG: usize = 64 << 10;
+/// Calls of `run` at once: each may hold its interpreter's memory limit.
+const MAX_RUNNING: usize = 4;
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+pub fn is_mcp_path(path: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    p == "/_mcp"
+}
+
+fn rpc_error(id: &J, code: i64, msg: impl Into<String>) -> J {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg.into()}})
+}
+
+fn out(status: u16, body: &J) -> Response {
+    Response::json(status, serde_json::to_vec(body).unwrap_or_default())
+}
+
+/// `/_mcp`: one JSON-RPC message or a batch per POST.
+pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>) -> Response {
+    let Some(cfg) = core.mcp.as_ref() else {
+        return out(
+            400,
+            &json!({"error": {"type": "illegal_argument_exception",
+                "reason": "the MCP endpoint is off: start the server with --mcp"}, "status": 400}),
+        );
+    };
+    if req.method != "POST" {
+        // (no server-sent event stream: every answer is the response to its POST)
+        return Response::json(405, b"{\"error\":\"POST JSON-RPC messages to /_mcp\"}".to_vec());
+    }
+    let Ok(msg) = serde_json::from_slice::<J>(&req.body) else {
+        return out(400, &rpc_error(&J::Null, -32700, "parse error"));
+    };
+    let role = caller.map_or(Role::Admin, |c| c.role);
+    let db = Database::new(core.clone(), caller, role);
+    // (the messages of a batch share the limits of one call)
+    let limits = Arc::new(Limits {
+        deadline: Instant::now() + cfg.timeout,
+        ops: AtomicUsize::new(0),
+        max_ops: cfg.max_ops,
+    });
+    let one = |m: &J| message(core, cfg, &db, role, &limits, m);
+    match msg {
+        J::Array(batch) if batch.len() > MAX_BATCH => out(
+            400,
+            &rpc_error(&J::Null, -32600, format!("more than {MAX_BATCH} messages in a batch")),
+        ),
+        J::Array(batch) => {
+            let answers: Vec<J> = batch.iter().filter_map(one).collect();
+            if answers.is_empty() {
+                Response::json(202, Vec::new())
+            } else {
+                out(200, &J::Array(answers))
+            }
+        }
+        m => match one(&m) {
+            Some(a) => out(200, &a),
+            None => Response::json(202, Vec::new()),
+        },
+    }
+}
+
+/// The answer to one message; None for a notification or a response.
+fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits: &Arc<Limits>, m: &J) -> Option<J> {
+    let id = m.get("id")?.clone();
+    let Some(method) = m["method"].as_str() else {
+        // (a response of the client: nothing to answer)
+        return None;
+    };
+    let p = &m["params"];
+    let result = match method {
+        "initialize" => {
+            let asked = p["protocolVersion"].as_str().unwrap_or(PROTOCOL);
+            let v = if VERSIONS.contains(&asked) { asked } else { PROTOCOL };
+            json!({
+                "protocolVersion": v,
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": "ryntar", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": INSTRUCTIONS,
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": tools(cfg)}),
+        "tools/call" => match p["name"].as_str() {
+            Some("run") => {
+                let code = p["arguments"]["code"].as_str().unwrap_or("");
+                let (ok, text) = match run(core, cfg, db, role, limits, code) {
+                    Ok(r) => (true, r),
+                    Err(e) => (false, e),
+                };
+                json!({"content": [{"type": "text", "text": text}], "isError": !ok})
+            }
+            Some(other) => return Some(rpc_error(&id, -32602, format!("unknown tool [{other}]"))),
+            None => return Some(rpc_error(&id, -32602, "[name] is required")),
+        },
+        other => return Some(rpc_error(&id, -32601, format!("method [{other}] not found"))),
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+const INSTRUCTIONS: &str = "ryntar is a database with the Elasticsearch API and the Redis protocol. Use the tool \
+`run` to execute JavaScript inside the database: combine several searches, Redis commands and writes in one \
+call and return only the result you need.";
+
+fn tools(cfg: &McpConfig) -> J {
+    json!([{
+        "name": "run",
+        "description": format!(
+    "Runs a JavaScript program (the body of a function: `return` gives the result, a JSON value) inside the \
+    database, in a sandbox with no file, network or clock access. Functions:\n\
+    - es(method, path, body?) -> parsed response of the Elasticsearch API (throws on status >= 400; the error has \
+    status and body)\n\
+    - search(index, body) -> es('POST', '/' + index + '/_search', body)\n\
+    - index(index, doc, id?) -> writes a document\n\
+    - redis(cmd, ...args) -> reply of a Redis command\n\
+    - console.log(...) -> lines returned with the result\n\
+    Limits per call: {} ms, {} MB of interpreter memory, {} operations. The caller's permissions apply to every \
+    operation. Example: const r = search('logs', {{size: 0, aggs: {{t: {{terms: {{field: 'status'}}}}}}}}); \
+    redis('SET', 'last', JSON.stringify(r.aggregations)); return r.aggregations.t.buckets;",
+            cfg.timeout.as_millis(), cfg.memory >> 20, cfg.max_ops),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"code": {"type": "string", "description": "JavaScript: the body of a function"}},
+            "required": ["code"],
+        },
+    }])
+}
+
+/// The JavaScript around the host functions (`__es`, `__redis`, `__log` take and give JSON text).
+const PRELUDE: &str = r#"
+(function (g) {
+  const host = (r) => {
+    const o = JSON.parse(r);
+    if (o.ok) return o.v;
+    const e = new Error(o.e);
+    if (o.status !== undefined) { e.status = o.status; e.body = o.body; }
+    throw e;
+  };
+  g.es = (method, path, body) =>
+    host(__es(String(method), String(path), body === undefined ? "" :
+      (typeof body === "string" ? body : JSON.stringify(body))));
+  g.search = (index, body) => g.es("POST", "/" + encodeURIComponent(index) + "/_search", body || {});
+  g.index = (index, doc, id) => id === undefined
+    ? g.es("POST", "/" + encodeURIComponent(index) + "/_doc", doc)
+    : g.es("PUT", "/" + encodeURIComponent(index) + "/_doc/" + encodeURIComponent(id), doc);
+  g.redis = (...args) => host(__redis(JSON.stringify(args.map(String))));
+  g.console = { log: (...a) => __log(a.map((x) => typeof x === "string" ? x : JSON.stringify(x)).join(" ")) };
+})(globalThis);
+"#;
+
+struct Limits {
+    deadline: Instant,
+    ops: AtomicUsize,
+    max_ops: usize,
+}
+
+struct Call {
+    limits: Arc<Limits>,
+    log: Mutex<Vec<String>>,
+}
+
+impl Call {
+    /// Counts an operation: Err when over a limit.
+    fn admit(&self) -> Result<(), String> {
+        let l = &self.limits;
+        if Instant::now() >= l.deadline {
+            return Err("the call ran out of time".into());
+        }
+        if l.ops.fetch_add(1, Ordering::Relaxed) >= l.max_ops {
+            return Err(format!("the call may make at most {} operations", l.max_ops));
+        }
+        Ok(())
+    }
+}
+
+fn fail(e: impl Into<String>) -> String {
+    json!({"ok": false, "e": e.into()}).to_string()
+}
+
+fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max: usize) -> String {
+    if let Err(e) = call.admit() {
+        return fail(e);
+    }
+    if !path.starts_with('/') {
+        return fail("the path must start with /");
+    }
+    let r = crate::search::until(call.limits.deadline, || db.request(method, path, body.into_bytes()));
+    let status = r.status();
+    // (the program could not hold it, and here it would be three copies)
+    if r.body().len() > max {
+        return fail(format!(
+            "the response is {} bytes, more than a program can hold: ask for less",
+            r.body().len()
+        ));
+    }
+    let v: J =
+        serde_json::from_slice(r.body()).unwrap_or_else(|_| J::String(String::from_utf8_lossy(r.body()).into_owned()));
+    if status >= 400 {
+        let reason = v["error"]["reason"]
+            .as_str()
+            .or(v["error"].as_str())
+            .unwrap_or("request failed")
+            .to_string();
+        return json!({"ok": false, "e": format!("{status}: {reason}"), "status": status, "body": v}).to_string();
+    }
+    json!({"ok": true, "v": v}).to_string()
+}
+
+fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String, max: usize) -> String {
+    if let Err(e) = call.admit() {
+        return fail(e);
+    }
+    let req = Request {
+        method: "POST".into(),
+        path: "/_kv/_command".into(),
+        query: Vec::new(),
+        headers: Vec::new(),
+        body: args.into_bytes(),
+    };
+    // (a script or a WAIT ends with the call)
+    let done = cdb_kv::until(call.limits.deadline, || crate::kvglue::http(core, &req, role));
+    let Some(r) = done else {
+        return fail("the kv module is off");
+    };
+    if r.body.len() > max {
+        return fail(format!(
+            "the reply is {} bytes, more than a program can hold: ask for less",
+            r.body.len()
+        ));
+    }
+    let mut v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
+    if r.status >= 400 {
+        let reason = v["error"]["reason"].as_str().unwrap_or("command failed").to_string();
+        return json!({"ok": false, "e": reason, "status": r.status, "body": v}).to_string();
+    }
+    json!({"ok": true, "v": v["result"].take()}).to_string()
+}
+
+/// Runs one program: the text of its result (JSON, with the log lines when there are any), or of its error.
+fn run(
+    core: &Arc<Core>,
+    cfg: &McpConfig,
+    db: &Database,
+    role: Role,
+    limits: &Arc<Limits>,
+    code: &str,
+) -> Result<String, String> {
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if RUNNING.fetch_add(1, Ordering::AcqRel) >= MAX_RUNNING {
+        RUNNING.fetch_sub(1, Ordering::AcqRel);
+        return Err(format!("{MAX_RUNNING} programs are running: try again later"));
+    }
+    let _slot = Slot;
+    use rquickjs::{Context, Function, Runtime};
+    let call = Arc::new(Call {
+        limits: limits.clone(),
+        log: Mutex::new(Vec::new()),
+    });
+    let rt = Runtime::new().map_err(|e| format!("interpreter: {e}"))?;
+    rt.set_memory_limit(cfg.memory);
+    rt.set_max_stack_size(512 << 10);
+    let deadline = limits.deadline;
+    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    let ctx = Context::full(&rt).map_err(|e| format!("interpreter: {e}"))?;
+    let result = ctx.with(|ctx| -> Result<String, String> {
+        let g = ctx.globals();
+        let js = |e: rquickjs::Error| e.to_string();
+        let (c, d, max) = (call.clone(), db.clone(), cfg.memory);
+        g.set(
+            "__es",
+            Function::new(ctx.clone(), move |m: String, p: String, b: String| {
+                es_op(&d, &c, &m, &p, b, max)
+            })
+            .map_err(js)?,
+        )
+        .map_err(js)?;
+        let (c, k) = (call.clone(), core.clone());
+        g.set(
+            "__redis",
+            Function::new(ctx.clone(), move |a: String| redis_op(&k, role, &c, a, max)).map_err(js)?,
+        )
+        .map_err(js)?;
+        let c = call.clone();
+        g.set(
+            "__log",
+            Function::new(ctx.clone(), move |mut line: String| {
+                let mut l = c.log.lock().unwrap_or_else(|p| p.into_inner());
+                let left = MAX_LOG.saturating_sub(l.iter().map(String::len).sum());
+                if l.len() < MAX_LOG_LINES && left > 0 {
+                    if line.len() > left {
+                        line.truncate(line.floor_char_boundary(left));
+                        line.shrink_to_fit();
+                    }
+                    l.push(line);
+                }
+            })
+            .map_err(js)?,
+        )
+        .map_err(js)?;
+        ctx.eval::<(), _>(PRELUDE).map_err(js)?;
+        let wrapped = format!("JSON.stringify((function () {{\n{code}\n}})())");
+        match ctx.eval::<rquickjs::Value, _>(wrapped) {
+            Ok(v) => Ok(v
+                .as_string()
+                .and_then(|s| s.to_string().ok())
+                .unwrap_or_else(|| "null".into())),
+            Err(rquickjs::Error::Exception) => {
+                let ex = ctx.catch();
+                let msg = ex
+                    .as_exception()
+                    .map(|e| {
+                        let m = e.message().unwrap_or_default();
+                        match e.stack() {
+                            Some(s) if !s.is_empty() => format!("{m}\n{s}"),
+                            _ => m,
+                        }
+                    })
+                    .or_else(|| ex.as_string().and_then(|s| s.to_string().ok()))
+                    .unwrap_or_else(|| "the program threw".into());
+                if Instant::now() >= deadline {
+                    Err(format!("the call ran out of time ({} ms)", cfg.timeout.as_millis()))
+                } else {
+                    Err(msg)
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    });
+    let log = std::mem::take(&mut *call.log.lock().unwrap_or_else(|p| p.into_inner()));
+    let text = match result {
+        Ok(r) if log.is_empty() => r,
+        Ok(r) => format!("{r}\n--- log\n{}", log.join("\n")),
+        Err(e) if log.is_empty() => return Err(e),
+        Err(e) => return Err(format!("{e}\n--- log\n{}", log.join("\n"))),
+    };
+    if text.len() > MAX_RESULT {
+        return Err(format!(
+            "the result is {} bytes, more than {MAX_RESULT}: return less",
+            text.len()
+        ));
+    }
+    Ok(text)
+}

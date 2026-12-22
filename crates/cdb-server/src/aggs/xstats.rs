@@ -41,7 +41,23 @@ thread_local! {
 
 /// Runs the script `def` with the variables `vars` (its own `params` over the aggregation's).
 fn run_script(def: &J, agg_params: &J, vars: Vec<(&str, crate::painless::V)>) -> EsResult<crate::painless::V> {
-    use crate::painless::V;
+    let (prog, params) = script_of(def, agg_params)?;
+    run_with(&prog.0, &params, vars)
+}
+
+fn run_with(
+    prog: &crate::painless::Program,
+    params: &J,
+    mut vars: Vec<(&str, crate::painless::V)>,
+) -> EsResult<crate::painless::V> {
+    vars.push(("params", crate::painless::V::from_json(params)));
+    prog.run(vars)
+}
+
+type Script = std::rc::Rc<(crate::painless::Program, J)>;
+
+/// The compiled script and its parameters.
+fn script_of(def: &J, agg_params: &J) -> EsResult<(Script, J)> {
     let key = def.to_string();
     let compiled = SCRIPTS.with(|c| c.borrow().get(&key).cloned());
     let compiled = match compiled {
@@ -64,9 +80,46 @@ fn run_script(def: &J, agg_params: &J, vars: Vec<(&str, crate::painless::V)>) ->
             o.insert(k.clone(), v.clone());
         }
     }
-    let mut all = vars;
-    all.push(("params", V::from_json(&params)));
-    compiled.0.run(all)
+    Ok((compiled, params))
+}
+
+/// Runs the map script on the rows that wait. The state is converted once for all of them: it grows with the rows, and
+/// converted for each one it would cost their number squared.
+fn run_map(def: &ScriptDef, state: &mut J, waiting: &mut Vec<MapRow>) -> EsResult<()> {
+    use crate::painless::V;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let (prog, params) = script_of(&def.map, &def.params)?;
+    // (every bucket has a state of its own, and each run looks at the size of the one it changed)
+    crate::memgov::check_search("scripted_metric")?;
+    let sv = V::from_json(state);
+    for (n, (vals, score)) in waiting.drain(..).enumerate() {
+        if n % 16 == 15 {
+            crate::memgov::check_search("scripted_metric")?;
+        }
+        let mut doc = indexmap::IndexMap::new();
+        for (i, vals) in vals {
+            let vals = vals.into_iter().map(|c| match c {
+                Cell::B(b) => V::Bool(b),
+                Cell::I(n) => V::Int(n),
+                Cell::F(x) => V::Num(x),
+                Cell::S(s) => V::Str(std::rc::Rc::from(s.as_str())),
+            });
+            doc.insert(def.fields[i as usize].clone(), V::list(vals.collect()));
+        }
+        run_with(
+            &prog.0,
+            &params,
+            vec![
+                ("state", sv.clone()),
+                ("doc", V::Map(std::rc::Rc::new(std::cell::RefCell::new(doc)))),
+                ("_score", V::Num(score as f64)),
+            ],
+        )?;
+    }
+    *state = sv.checked_json()?;
+    Ok(())
 }
 
 /// The fields a script reads as `doc['f']`, `doc["f"]` or `doc.f` (with every dotted prefix of `doc.a.b`).
@@ -204,11 +257,42 @@ pub enum SSt {
     },
     /// `scripted_metric`: the shard's state while it is collected, then the shards' combined results
     Scripted {
+        #[serde(with = "as_text")]
         state: J,
         init: bool,
+        #[serde(with = "as_text")]
         parts: Vec<J>,
         error: Option<String>,
+        /// rows the map script has not run on yet (the node that puts the shards together finishes them)
+        waiting: Vec<MapRow>,
+        /// rows collected
+        #[serde(skip)]
+        rows: usize,
     },
+}
+
+/// JSON between nodes, as text: bincode cannot read a value whose type it is not told.
+mod as_text {
+    use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<T: Serialize, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+        serde_json::to_string(v)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(s)
+    }
+    pub fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
+        serde_json::from_str(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// The values of a row for a map script: (field, its values), and the score.
+type MapRow = (Vec<(u32, Vec<Cell>)>, f32);
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Cell {
+    B(bool),
+    I(i64),
+    F(f64),
+    S(String),
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -485,6 +569,8 @@ pub(super) fn new_state(x: &SDef) -> SSt {
             init: false,
             parts: Vec::new(),
             error: None,
+            waiting: Vec::new(),
+            rows: 0,
         },
     }
 }
@@ -517,6 +603,8 @@ pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
             init,
             parts,
             error,
+            waiting,
+            ..
         },
     ) = (x, s)
     else {
@@ -525,13 +613,14 @@ pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
     if error.is_some() || !parts.is_empty() {
         return;
     }
-    let out = script_init(def, state, init).and_then(|_| {
+    let mapped = script_init(def, state, init).and_then(|_| run_map(def, state, waiting));
+    let out = mapped.and_then(|_| {
         let sv = crate::painless::V::from_json(state);
         run_script(&def.combine, &def.params, vec![("state", sv)])?.checked_json()
     });
     match out {
         Ok(v) => parts.push(v),
-        Err(e) => *error = Some(e.reason.clone()),
+        Err(e) => *error = Some(e.reason),
     }
     *state = J::Null;
 }
@@ -664,38 +753,40 @@ pub(super) fn collect(
     row: u32,
     score: f32,
 ) -> EsResult<()> {
-    if let (SDef::Scripted(def), SSt::Scripted { state, init, error, .. }) = (x, &mut *s) {
-        use crate::painless::V;
+    if let (
+        SDef::Scripted(def),
+        SSt::Scripted {
+            state,
+            init,
+            error,
+            waiting,
+            rows,
+            ..
+        },
+    ) = (x, &mut *s)
+    {
         if error.is_some() {
             return Ok(());
         }
         script_init(def, state, init)?;
         // the doc values of the fields the script reads (booleans as booleans, dates as epoch milliseconds)
-        let mut doc = indexmap::IndexMap::new();
-        for (i, (name, col)) in def.fields.iter().zip(cols).enumerate() {
+        let mut vals = Vec::with_capacity(cols.len());
+        for (i, col) in cols.iter().enumerate().take(def.fields.len()) {
             let Some((dv, multi)) = col else { continue };
-            let vals: Vec<V> = ext::row_terms(dv, multi.as_deref(), row)
-                .into_iter()
-                .map(|k| match k {
-                    TKey::I(n) if bools.get(i).copied().unwrap_or(false) => V::Bool(n != 0),
-                    TKey::I(n) => V::Int(n),
-                    TKey::F(b) => V::Num(f64::from_bits(b)),
-                    TKey::S(s) => V::Str(std::rc::Rc::from(&*s)),
-                })
-                .collect();
-            doc.insert(name.clone(), V::list(vals));
+            let of = ext::row_terms(dv, multi.as_deref(), row).into_iter().map(|k| match k {
+                TKey::I(n) if bools.get(i).copied().unwrap_or(false) => Cell::B(n != 0),
+                TKey::I(n) => Cell::I(n),
+                TKey::F(b) => Cell::F(f64::from_bits(b)),
+                TKey::S(s) => Cell::S(s.to_string()),
+            });
+            vals.push((i as u32, of.collect()));
         }
-        let sv = V::from_json(state);
-        run_script(
-            &def.map,
-            &def.params,
-            vec![
-                ("state", sv.clone()),
-                ("doc", V::Map(std::rc::Rc::new(std::cell::RefCell::new(doc)))),
-                ("_score", V::Num(score as f64)),
-            ],
-        )?;
-        *state = sv.checked_json()?;
+        waiting.push((vals, score));
+        *rows += 1;
+        // (the first rows at once: a mistake in the script shows on them)
+        if waiting.len() >= (*rows / 2).clamp(1, 4096) || *rows <= 32 {
+            run_map(def, state, waiting)?;
+        }
         return Ok(());
     }
     collect_plain(x, s, cols, row);
@@ -847,11 +938,22 @@ impl Running {
     }
 
     /// `RunningStats.merge`: the moments of two sets of documents together (Chan, Golub and LeVeque).
+    fn fits(&self) -> bool {
+        let n = self.names.len();
+        [&self.means, &self.sums, &self.m2, &self.m3, &self.m4]
+            .iter()
+            .all(|l| l.len() == n)
+            && self.counts.len() == n
+            && self.cov.len() >= n.saturating_sub(1)
+            && self.cov.iter().take(n).enumerate().all(|(i, c)| c.len() >= n - i - 1)
+    }
+
     fn merge(&mut self, o: Running) {
-        if o.doc_count == 0 {
+        // (a state of another node with lists that do not fit its names is left out)
+        if o.doc_count == 0 || !o.fits() {
             return;
         }
-        if self.doc_count == 0 {
+        if self.doc_count == 0 || !self.fits() {
             *self = o;
             return;
         }

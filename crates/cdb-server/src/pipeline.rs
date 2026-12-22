@@ -599,6 +599,7 @@ fn sibling_values(siblings: &Map<String, J>, path: &str, gap: Gap) -> EsResult<V
             .map(|b| {
                 let key = match (b.get("key_as_string"), b.get("key")) {
                     (Some(J::String(s)), _) | (None, Some(J::String(s))) => s.clone(),
+                    (_, Some(J::Object(k))) => crate::tseries::key_text(k),
                     (_, Some(other)) => other.to_string(),
                     _ => String::new(),
                 };

@@ -16,6 +16,12 @@
 //! table of nested objects the suffix carries the table's tag (`n0mv3`): suffixes are always relative to the
 //! base of the segment the table belongs to, which is what cluster publication and `Seg::file_suffixes` list.
 //!
+//! Packs. Before the meta file of a new segment is written, its part files (all but `.seg`, `.src`, `.meta`) are
+//! packed into one file `{base}.pack` (`index::pack_parts`, `cdb_format::pack`): the server's storage reads a
+//! member as the file it was, so parts open their files by the same names. Segments written before packs, and
+//! files a part adds later (a text index built on first use), stay files of their own; a pack goes with its
+//! segment. On geonames this is 356 files instead of 2852, for 0.06% more bytes (members are page-aligned).
+//!
 //! Registered parts (in this order):
 //! - [`IdsPart`]: the id table `{base}.ids` (`idtable.rs`); documents only, nested tables have none.
 //! - [`VectorsPart`]: the vector file `{base}.vec` (`vectors.rs`).
@@ -566,9 +572,6 @@ impl SegPart for IdsPart {
 }
 
 /// `dense_vector` values: `{base}.vec` with its directory in the meta file (`vectors.rs`).
-///
-/// The file is `{base}.vec` without the tag of a nested table (as before the registry): a table of nested
-/// objects with vectors shares the path of its document segment.
 pub struct VectorsPart;
 
 impl SegPart for VectorsPart {
@@ -579,11 +582,11 @@ impl SegPart for VectorsPart {
     fn suffixes(&self, seg: &Seg) -> Vec<String> {
         if seg.vectors.is_empty() {
             Vec::new()
-        } else if seg.storage().exists(&format!("{}.vgr", seg.base)).unwrap_or(false) {
+        } else if seg.storage().exists(&format!("{}vgr", seg.vec_base())).unwrap_or(false) {
             // the graphs (segments written before them, and segments of few vectors, have none)
-            vec!["vec".to_string(), "vgr".to_string()]
+            vec![seg.suffix("vec"), seg.suffix("vgr")]
         } else {
-            vec!["vec".to_string()]
+            vec![seg.suffix("vec")]
         }
     }
 
@@ -597,7 +600,7 @@ impl SegPart for VectorsPart {
         let vectors = if fields.is_empty() {
             Vec::new()
         } else {
-            crate::vectors::write_built(cx.storage, cx.base, cx.rows as usize, &fields)?
+            crate::vectors::write_built(cx.storage, &cx.file(""), cx.rows as usize, &fields)?
         };
         Ok(PartOut {
             vectors: Some(vectors),
@@ -614,7 +617,7 @@ impl SegPart for VectorsPart {
         let vectors = if defs.is_empty() {
             Vec::new()
         } else {
-            crate::vectors::write_merged(&**cx.storage, cx.base, cx.sources, cx.gather, &defs)?
+            crate::vectors::write_merged(&**cx.storage, &cx.file(""), cx.sources, cx.gather, &defs)?
         };
         Ok(PartOut {
             vectors: Some(vectors),

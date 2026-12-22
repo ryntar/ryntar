@@ -12,7 +12,10 @@ twice: in the `.vec` file and as JSON numbers in `_source`.
 * **int8 form** (`vectors.rs`). The graph of a float field is built and searched on an int8 form of the vectors:
   one scale per segment and field from the quantile of element magnitudes at ES's `int8_hnsw` confidence interval
   (`1 − 1/(dims + 1)`, sample of at most 20 000 vectors). Byte vectors are used as they are, bit vectors by their
-  bits. All graph index types (`hnsw`, `int8_hnsw`, `int4_hnsw`, `bbq_hnsw`) take this one path.
+  bits. Vectors of fewer than 32 elements have no int8 form (2026-12-21): their graph is built and searched on the
+  floats. The errors of rounding do not average out over so few elements: with 100 candidates, recall of the 10 nearest
+  of 9000 random vectors was 0.44 at 4 dims, 0.80 at 8, 0.99 at 16 on int8, and is 1.0 on the floats (ES: 1.0). Graphs
+  written before are read as they are and searched on the floats. All graph index types (`hnsw`, `int8_hnsw`, `int4_hnsw`, `bbq_hnsw`) take this one path.
 * **File.** Graphs are in `{base}.vgr` (magic `VGR1`: per field the scale, then entry point, levels and delta-varint
   neighbour lists). The int8 form is not stored: it is recomputed from the float vectors when the graph is first
   read, and graph, int8 form and vectors are held in the structure cache (heap), not mapped as the plan had it.

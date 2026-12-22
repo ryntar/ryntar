@@ -26,9 +26,58 @@ pub struct Token {
     pub attr: Option<Box<DictAttr>>,
 }
 
+thread_local! {
+    /// Bytes the analysis under way on this thread may still make (see [`within`]).
+    static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// What [`charge`] unwinds with.
+struct TooMuch;
+
+/// Counts `bytes` made by a tokenizer or filter; ends the analysis when [`within`] set a limit and it is reached.
+#[inline]
+pub(crate) fn charge(bytes: usize) {
+    LEFT.with(|l| {
+        let left = l.get();
+        if left == usize::MAX {
+            return;
+        }
+        if bytes > left {
+            // (unwinds without the panic hook, up to `within`)
+            std::panic::resume_unwind(Box::new(TooMuch));
+        }
+        l.set(left - bytes);
+    })
+}
+
+/// [`charge`] for a list of tokens a filter made or is about to copy.
+fn charge_all(toks: &[Token]) {
+    if LEFT.with(|l| l.get()) != usize::MAX {
+        charge(toks.iter().map(|t| std::mem::size_of::<Token>() + t.term.len()).sum());
+    }
+}
+
+/// Runs an analysis that may make `bytes` of text and tokens; `None`: it was about to make more. Filters of a
+/// request multiply: twelve small ones make 10^12 characters of one.
+pub(crate) fn within<T>(bytes: usize, f: impl FnOnce() -> T) -> Option<T> {
+    struct Back(usize);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            LEFT.with(|l| l.set(self.0));
+        }
+    }
+    let _back = Back(LEFT.with(|l| l.replace(bytes)));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(e) if e.is::<TooMuch>() => None,
+        Err(e) => std::panic::resume_unwind(e),
+    }
+}
+
 impl Token {
     #[inline]
     pub fn word(term: String, pos: u32, start: usize, end: usize) -> Token {
+        charge(std::mem::size_of::<Token>() + term.len());
         Token {
             term,
             pos,
@@ -855,6 +904,7 @@ impl Filter {
                     let chars: Vec<(usize, char)> = t.term.char_indices().collect();
                     for len in (*min).max(1)..=(*max).min(chars.len()) {
                         let e = chars[len - 1].0 + chars[len - 1].1.len_utf8();
+                        charge(std::mem::size_of::<Token>() + e);
                         out.push(Token {
                             term: t.term[..e].to_string(),
                             attr: None,
@@ -885,6 +935,7 @@ impl Filter {
                 .into_iter()
                 .map(|mut t| {
                     if let Some(stem) = stems.get(&t.term).filter(|_| !t.keyword) {
+                        charge(stem.len());
                         t.term.clone_from(stem);
                         t.keyword = true;
                     }
@@ -1031,11 +1082,11 @@ fn shingles(o: &ShingleOpts, toks: Vec<Token>) -> Vec<Token> {
 fn apply_synonyms(syn: &Synonyms, toks: Vec<Token>) -> Vec<Token> {
     let mut out = Vec::new();
     let mut i = 0;
+    let terms: Vec<String> = toks.iter().map(|t| t.term.clone()).collect();
     while i < toks.len() {
         let mut matched = None;
         for len in (1..=syn.max_len.min(toks.len() - i)).rev() {
-            let key: Vec<String> = toks[i..i + len].iter().map(|t| t.term.clone()).collect();
-            if let Some(g) = syn.index.get(&key) {
+            if let Some(g) = syn.index.get(&terms[i..i + len]) {
                 matched = Some((len, *g));
                 break;
             }
@@ -1098,6 +1149,7 @@ impl Analyzer {
     }
     fn filtered(&self, mut toks: Vec<Token>, text: &str) -> Vec<Token> {
         for f in &self.filters {
+            charge_all(&toks);
             toks = f.apply(toks, text);
         }
         toks
@@ -2363,6 +2415,8 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
                 .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
                 .unwrap_or_default();
             let std = builtin("standard").ok_or_else(|| EsError::illegal("no standard analyzer"))?;
+            // the groups of one word only: they grow with its next line
+            let mut own = std::collections::HashMap::<usize, std::collections::HashSet<Vec<String>>>::new();
             for l in lines {
                 if l.contains("=>") {
                     return Err(EsError::unsupported("explicit synonym mappings (=>)"));
@@ -2373,11 +2427,34 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
                     .filter(|v| !v.is_empty())
                     .collect();
                 let g = syn.groups.len();
-                for v in &variants {
+                syn.groups.push(variants.clone());
+                for v in variants {
                     syn.max_len = syn.max_len.max(v.len());
-                    syn.index.insert(v.clone(), g);
+                    match syn.index.get(&v).copied() {
+                        // (a word of several lines stands for the words of all of them)
+                        Some(old) if own.contains_key(&old) => {
+                            if let Some(have) = own.get_mut(&old) {
+                                for w in syn.groups[g].clone() {
+                                    if have.insert(w.clone()) {
+                                        syn.groups[old].push(w);
+                                    }
+                                }
+                            }
+                        }
+                        Some(old) if old != g => {
+                            let mut all = syn.groups[old].clone();
+                            let more = syn.groups[g].iter().filter(|w| !syn.groups[old].contains(w));
+                            all.extend(more.cloned());
+                            own.insert(syn.groups.len(), all.iter().cloned().collect());
+                            syn.index.insert(v, syn.groups.len());
+                            syn.groups.push(all);
+                        }
+                        Some(_) => {}
+                        None => {
+                            syn.index.insert(v, g);
+                        }
+                    }
                 }
-                syn.groups.push(variants);
             }
             vec![Filter::Synonyms(Arc::new(syn))]
         }
@@ -2940,7 +3017,6 @@ fn elision(articles: &str) -> Filter {
 
 /// A language whose default stop words are a list of Lucene's (`data/stopwords`).
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // (languages whose analyzers are still to come)
 enum Language {
     Russian,
     German,

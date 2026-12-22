@@ -665,7 +665,7 @@ impl MultiCol {
                     None => RoaringBitmap::new(),
                 },
                 Pred::In(_, vs) => {
-                    let ints: Vec<i64> = vs
+                    let mut ints: Vec<i64> = vs
                         .iter()
                         .filter_map(|v| match v {
                             Value::I64(x) => Some(*x),
@@ -673,7 +673,8 @@ impl MultiCol {
                             _ => None,
                         })
                         .collect();
-                    self.rows_where(|i| ints.contains(&vals.get(i)))
+                    ints.sort_unstable();
+                    self.rows_where(|i| ints.binary_search(&vals.get(i)).is_ok())
                 }
                 Pred::Range { lo, hi, .. } => {
                     // integer bounds are compared exactly; fractional ones as numbers
@@ -704,8 +705,8 @@ impl MultiCol {
                     None => RoaringBitmap::new(),
                 },
                 Pred::In(_, vs) => {
-                    let want: Vec<f64> = vs.iter().filter_map(num).collect();
-                    self.rows_where(|i| want.contains(&vals.get(i)))
+                    let want = cdb_engine::scan::FloatSet::new(vs.iter().filter_map(num));
+                    self.rows_where(|i| want.contains(vals.get(i)))
                 }
                 Pred::Range { lo, hi, .. } => {
                     let ok = |x: f64, b: &cdb_engine::scan::Bound, lower: bool| {

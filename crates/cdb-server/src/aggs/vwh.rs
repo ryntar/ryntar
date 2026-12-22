@@ -593,25 +593,7 @@ impl VwhSt {
                 .enumerate()
                 .map(|(i, b)| (i, i, b.centroid, b.bucket.count))
                 .collect();
-            while ranges.len() > def.target {
-                let mut closest = 0;
-                let mut smallest = f64::INFINITY;
-                for i in 0..ranges.len() - 1 {
-                    let distance = ranges[i + 1].2 - ranges[i].2;
-                    if distance < smallest {
-                        closest = i;
-                        smallest = distance;
-                    }
-                }
-                let other = ranges.remove(closest + 1);
-                let r = &mut ranges[closest];
-                r.0 = r.0.min(other.0);
-                r.1 = r.1.max(other.1);
-                if r.3 + other.3 > 0 {
-                    r.2 = ((r.2 * r.3 as f64) + (other.2 * other.3 as f64)) / (r.3 + other.3) as f64;
-                    r.3 += other.3;
-                }
-            }
+            merge_nearest(&mut ranges, def.target);
             with_plan(&mut list, ranges.into_iter().map(|r| (r.0, r.1)).collect());
         }
         // the final reduce: neighbours with the same minimum merge, overlapping bounds meet in the middle
@@ -818,5 +800,94 @@ mod tests {
         assert_eq!(out, vec![(1.0, 1.5, 2.0, 2), (5.0, 5.5, 6.0, 2)]);
         let out = run(&def(1, 4, 100), &[&[1.0], &[1.0, 9.0]]);
         assert_eq!(out, vec![(1.0, 11.0 / 3.0, 9.0, 3)]);
+    }
+}
+
+/// Merges the two neighbours whose centroids are nearest (the first such pair) until `target` ranges are left.
+/// A range: start, end, centroid, documents.
+fn merge_nearest(ranges: &mut Vec<(usize, usize, f64, u64)>, target: usize) {
+    use std::collections::BTreeSet;
+    // (non-negative distances order as their bits; a NaN is never the smallest)
+    let key = |a: f64, b: f64| match b - a {
+        d if d.is_nan() || d == f64::INFINITY => u64::MAX,
+        d if d > 0.0 => d.to_bits() + (1 << 63),
+        // (-0.0 and 0.0, or centroids that round to the same number: nearer than any other two)
+        0.0 => 1 << 63,
+        d => !(-d).to_bits() & !(1 << 63),
+    };
+    let n = ranges.len();
+    let mut next: Vec<usize> = (1..=n).collect();
+    let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+    let mut pairs: BTreeSet<(u64, usize)> = (1..n).map(|i| (key(ranges[i - 1].2, ranges[i].2), i - 1)).collect();
+    let mut left = n;
+    while left > target {
+        let Some((_, i)) = pairs.pop_first() else { break };
+        let j = next[i];
+        let (before, after) = (prev[i], next[j]);
+        if before < n {
+            pairs.remove(&(key(ranges[before].2, ranges[i].2), before));
+        }
+        if after < n {
+            pairs.remove(&(key(ranges[j].2, ranges[after].2), j));
+        }
+        let other = ranges[j];
+        let r = &mut ranges[i];
+        r.0 = r.0.min(other.0);
+        r.1 = r.1.max(other.1);
+        if r.3 + other.3 > 0 {
+            r.2 = ((r.2 * r.3 as f64) + (other.2 * other.3 as f64)) / (r.3 + other.3) as f64;
+            r.3 += other.3;
+        }
+        next[i] = after;
+        if after < n {
+            prev[after] = i;
+            pairs.insert((key(ranges[i].2, ranges[after].2), i));
+        }
+        if before < n {
+            pairs.insert((key(ranges[before].2, ranges[i].2), before));
+        }
+        // (a range that was merged away)
+        next[j] = usize::MAX;
+        left -= 1;
+    }
+    let mut at = 0;
+    ranges.retain(|_| {
+        at += 1;
+        next[at - 1] != usize::MAX
+    });
+}
+
+#[test]
+fn nearest_ranges_merge_as_one_by_one() {
+    let mut x = 7u64;
+    for n in [2usize, 5, 40, 200] {
+        let mut c = -3.0;
+        let mut a: Vec<(usize, usize, f64, u64)> = (0..n)
+            .map(|i| {
+                x = x
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                c += (x >> 60) as f64 / 2.0;
+                (i, i, c, 1 + (x >> 50) % 5)
+            })
+            .collect();
+        let mut b = a.clone();
+        let target = n / 3 + 1;
+        merge_nearest(&mut a, target);
+        while b.len() > target {
+            let (mut closest, mut smallest) = (0, f64::INFINITY);
+            for i in 0..b.len() - 1 {
+                if b[i + 1].2 - b[i].2 < smallest {
+                    closest = i;
+                    smallest = b[i + 1].2 - b[i].2;
+                }
+            }
+            let o = b.remove(closest + 1);
+            let r = &mut b[closest];
+            r.1 = o.1;
+            r.2 = ((r.2 * r.3 as f64) + (o.2 * o.3 as f64)) / (r.3 + o.3) as f64;
+            r.3 += o.3;
+        }
+        assert_eq!(a, b);
     }
 }

@@ -558,6 +558,7 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                     None => Ok(default),
                     Some(x) => x
                         .as_u64()
+                        .filter(|n| *n <= i32::MAX as u64)
                         .map(|n| n as usize)
                         .ok_or_else(|| EsError::x_content(format!("[{kind}] failed to parse field [{key}]"))),
                 }
@@ -2380,7 +2381,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 Some(p) => {
                     rsampler::scale_states(&d.subs, &mut bucket.subs, p);
                     let mut subs = Map::new();
-                    render_subs(d, bucket.subs, cx, &mut subs)?;
+                    sampled(Some(p), || render_subs(d, bucket.subs, cx, &mut subs))?;
                     rsampler::scale_rendered(&d.subs, &mut subs, p);
                     o.extend(subs);
                 }

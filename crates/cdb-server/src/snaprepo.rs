@@ -204,6 +204,12 @@ impl Claim {
         Ok(None)
     }
 
+    /// Leaves the file as if its holder had died: the sweep finishes the work later.
+    pub fn abandon(mut self) {
+        self.halt();
+        self.done = true;
+    }
+
     /// An error when the file is not ours any more, or may not be.
     pub fn check(&self) -> EsResult<()> {
         let silent = self.i.last_ok.lock().unwrap_or_else(|p| p.into_inner()).elapsed();
@@ -248,9 +254,10 @@ impl Claim {
         self.i.beat()?;
         self.check()?;
         let t = Instant::now();
-        self.i.st.put(&self.i.key, doc.to_string().as_bytes())?;
+        crate::objstore::in_time(FENCE, || self.i.st.put(&self.i.key, doc.to_string().as_bytes()))?;
         if t.elapsed() > FENCE {
-            let have: HashSet<String> = self.i.st.list("blobs/")?.into_iter().collect();
+            let mut have: HashSet<String> = self.i.st.list("blobs/")?.into_iter().collect();
+            have.extend(self.i.st.list("kv/")?);
             if !blobs.is_subset(&have) {
                 // (dropping the claim removes the description)
                 return Err(EsError::new(
@@ -305,7 +312,12 @@ impl ClaimInner {
             return Ok(());
         }
         doc["heartbeat_ms"] = json!(util::now_ms() as u64);
-        self.st.put(&self.key, doc.to_string().as_bytes())?;
+        crate::objstore::in_time(FENCE, || self.st.put(&self.key, doc.to_string().as_bytes()))?;
+        // (a write that took so long may have replaced the marker of a server that took this one for dead)
+        if t.elapsed() > FENCE {
+            self.lost.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
         *self.last_ok.lock().unwrap_or_else(|p| p.into_inner()) = t;
         Ok(())
     }
@@ -410,6 +422,18 @@ pub fn referenced(v: &J, used: &mut HashSet<String>) -> Option<()> {
     {
         return None;
     }
+    let kv = &v["global"]["kv"];
+    // (one blob, or one of each shard of a cluster)
+    let kv = kv["blob"].as_str().into_iter().chain(
+        kv["shards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["blob"].as_str()),
+    );
+    for b in kv {
+        used.insert(b.to_string());
+    }
     for idx in v["payload"].as_object()?.values() {
         for sh in idx["shards"].as_array()? {
             for f in sh["segs"].as_array()? {
@@ -421,6 +445,12 @@ pub fn referenced(v: &J, used: &mut HashSet<String>) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// The object with the keys of kv shard `shard` in the snapshot `uuid`. Not among `blobs/`: servers before 1.3 delete
+/// there what they do not find in the segments of a snapshot.
+pub fn kv_name(uuid: &str, shard: usize) -> String {
+    format!("kv/{uuid}-{shard}.resp")
 }
 
 /// What a collection did.
@@ -437,7 +467,8 @@ pub struct Collected {
 fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
     // the blobs first, the descriptions after: a blob of this list is named by a description read below, or
     // belongs to a creator whose marker is seen below, or is garbage nobody will ever use again
-    let blobs = st.list_sized("blobs/")?;
+    let mut blobs = st.list_sized("blobs/")?;
+    blobs.extend(st.list_sized("kv/")?);
     let skipped = Collected {
         skipped: true,
         ..Default::default()
@@ -483,8 +514,15 @@ fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
 
 /// Removes the descriptions of `snaps` and the files only they used. The names are removed one after another,
 /// then the blobs: a crash leaves the other snapshots whole, and at most garbage.
-pub fn delete_snapshots(st: &Store, repo: &str, snaps: &[String], me: &Identity) -> EsResult<Collected> {
-    let label = snaps.first().map_or("_cleanup", String::as_str);
+/// A snapshot is a name and the uuid that was seen under it: one made with the name since stays. No uuid: its
+/// description could not be read.
+pub fn delete_snapshots(
+    st: &Store,
+    repo: &str,
+    snaps: &[(String, Option<String>)],
+    me: &Identity,
+) -> EsResult<Collected> {
+    let label = snaps.first().map_or("_cleanup", |s| s.0.as_str());
     let doc = json!({"state": "IN_PROGRESS", "snapshot": label, "uuid": util::uuid()});
     // (two deletions follow each other, as in Elasticsearch, instead of one of them failing)
     let end = Instant::now() + GC_WAIT;
@@ -497,8 +535,16 @@ pub fn delete_snapshots(st: &Store, repo: &str, snaps: &[String], me: &Identity)
         }
         std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 200 }));
     };
-    for s in snaps {
+    for (s, uuid) in snaps {
         lock.check()?;
+        let now = match read_doc(&**st, s)? {
+            None => continue,
+            Some(Ok(v)) => v["uuid"].as_str().map(String::from),
+            Some(Err(_)) => None,
+        };
+        if now != *uuid {
+            continue;
+        }
         st.delete(&snap_key(s))?;
     }
     collect_blobs(&**st, &lock)
@@ -571,7 +617,8 @@ mod tests {
     }
 
     fn delete(st: &Store, snap: &str) -> EsResult<Collected> {
-        delete_snapshots(st, "r", &[snap.to_string()], &Identity::default())
+        let uuid = read_doc(&**st, snap)?.and_then(|d| d.ok()?["uuid"].as_str().map(String::from));
+        delete_snapshots(st, "r", &[(snap.to_string(), uuid)], &Identity::default())
     }
 
     fn snap_doc(name: &str, base: &str) -> J {

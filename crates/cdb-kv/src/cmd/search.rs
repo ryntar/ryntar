@@ -1,0 +1,3005 @@
+//! `FT.*`: the basic commands of the RediSearch module (2.10, query dialect 1) over hashes and JSON documents
+//! under the prefixes of an index. The documents are read when a query runs (no inverted index is kept):
+//! tokens, stems (`+stem`, as RediSearch stores them), tags and numbers come from each document, and the
+//! default scorer (TFIDF, normalized by the largest term frequency of a document and divided by the slop of
+//! the matched terms) gives the same scores as RediSearch.
+use crate::cmd::{self, eq};
+use crate::ctx::Ctx;
+use crate::json::{self, Path, J};
+use crate::resp::Reply;
+use crate::types::{Bytes, Value};
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+pub const META_PREFIX: &str = "ft.index:";
+
+const STOPWORDS: [&str; 33] = [
+    "a", "is", "the", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into", "it", "no", "not",
+    "of", "on", "or", "such", "that", "their", "then", "there", "these", "they", "this", "to", "was", "will", "with",
+];
+
+const MAX_EXPANSIONS: usize = 200;
+const MIN_STEM_LEN: usize = 4;
+/// `MINPREFIX`: shorter prefixes match nothing.
+const MIN_PREFIX: usize = 2;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Text { weight: f64, nostem: bool },
+    Tag { sep: u8, case: bool },
+    Numeric,
+    Geo,
+}
+
+#[derive(Clone, Debug)]
+pub struct Field {
+    /// The hash field, or the JSONPath of a JSON index.
+    pub path: String,
+    /// The name queries use (`AS`).
+    pub name: String,
+    pub kind: Kind,
+    pub sortable: bool,
+    pub unf: bool,
+    pub noindex: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Index {
+    pub name: String,
+    pub json: bool,
+    pub prefixes: Vec<Bytes>,
+    pub fields: Vec<Field>,
+    pub stopwords: Vec<String>,
+    pub score: f64,
+    pub score_field: String,
+    /// The arguments it was created with, then those of each `FT.ALTER` (kept in the metadata).
+    pub args: Vec<Vec<Bytes>>,
+}
+
+/// The indexes and the ids of the documents (each write gives a document a new id, as in RediSearch: ties of
+/// score are in the order of the ids).
+#[derive(Default)]
+pub struct Ft {
+    pub idx: indexmap::IndexMap<String, Index>,
+    ids: HashMap<Bytes, u64>,
+    next: u64,
+    /// How many ids make [`tidy`] look for those of keys that are gone.
+    tidy_at: usize,
+    /// The documents of each index as last built, brought up to date by each query.
+    cache: HashMap<String, Cache>,
+}
+
+/// Built documents of an index, each with the version of its key (`Entry::ver`, new with every change), so
+/// a query rebuilds only documents whose key changed since; and the counts queries score with.
+#[derive(Default)]
+struct Cache {
+    keys: FxHashMap<Bytes, Cached>,
+    by_id: BTreeMap<u64, Arc<Doc>>,
+    st: Stats,
+    /// Keys written or expired since the last query.
+    dirty: HashSet<Bytes>,
+    /// Keys with an expiry, by when: they leave at their time without a write.
+    volatile: BTreeSet<(i64, Bytes)>,
+    /// About how many bytes all this takes.
+    mem: usize,
+}
+
+struct Cached {
+    ver: u64,
+    exp: i64,
+    /// None: the key does not make a document (a field is not a number, say).
+    doc: Option<Arc<Doc>>,
+}
+
+/// About how many bytes a key takes in a [`Cache`]: its document, and its places in the lists of terms and values.
+fn entry_mem(key: &[u8], d: Option<&Doc>) -> usize {
+    let mut n = 200 + 2 * key.len();
+    if let Some(d) = d {
+        n += 300 + d.terms.keys().map(|t| t.len() + 100).sum::<usize>();
+        n += d.tags.iter().flatten().map(|t| t.len() + 60).sum::<usize>();
+        n += d.nums.iter().map(|v| 24 + 40 * v.len()).sum::<usize>();
+        n += d
+            .text
+            .iter()
+            .map(|t| 24 + t.as_ref().map_or(0, String::len))
+            .sum::<usize>();
+        n += d.content.iter().map(|(k, v)| 48 + k.len() + v.len()).sum::<usize>();
+    }
+    n
+}
+
+impl Cache {
+    /// Puts what the key holds now (None: no key) in place of what was built for it.
+    /// `force`: the key changed in this command, before its version did.
+    fn set(&mut self, ix: &Index, key: &[u8], e: Option<&crate::db::Entry>, force: bool, id: impl FnOnce() -> u64) {
+        if let (Some(e), Some(x), false) = (e, self.keys.get(key), force) {
+            if x.ver == e.ver && x.exp == e.exp {
+                return;
+            }
+        }
+        if let Some(o) = self.keys.remove(key) {
+            if o.exp != 0 {
+                self.volatile.remove(&(o.exp, key.to_vec()));
+            }
+            self.mem -= entry_mem(key, o.doc.as_deref());
+            if let Some(d) = o.doc {
+                self.sub(ix, &d);
+                self.by_id.remove(&d.id);
+            }
+        }
+        let Some(e) = e else { return };
+        let doc = build_doc(ix, key, &e.val, id()).map(Arc::new);
+        if let Some(d) = &doc {
+            self.add(ix, d);
+            self.by_id.insert(d.id, d.clone());
+        }
+        if e.exp != 0 {
+            self.volatile.insert((e.exp, key.to_vec()));
+        }
+        self.mem += entry_mem(key, doc.as_deref());
+        self.keys.insert(
+            key.to_vec(),
+            Cached {
+                ver: e.ver,
+                exp: e.exp,
+                doc,
+            },
+        );
+    }
+
+    fn add(&mut self, ix: &Index, d: &Doc) {
+        self.st.n += 1;
+        for (fi, f) in ix.fields.iter().enumerate() {
+            if matches!(f.kind, Kind::Numeric) {
+                for x in &d.nums[fi] {
+                    let m = self.st.num_post.entry(fi).or_default();
+                    post_add(m.entry(num_key(*x)).or_default(), d.id);
+                }
+            }
+        }
+        for t in d.terms.keys() {
+            *self.st.df.entry(t.clone()).or_default() += 1;
+            post_add(self.st.post.entry(t.clone()).or_default(), d.id);
+        }
+        for (fi, ts) in d.tags.iter().enumerate() {
+            for t in ts {
+                *self.st.tag_df.entry((fi, t.clone())).or_default() += 1;
+                post_add(self.st.tag_post.entry((fi, t.clone())).or_default(), d.id);
+            }
+        }
+    }
+    fn sub(&mut self, ix: &Index, d: &Doc) {
+        self.st.n -= 1;
+        for (fi, f) in ix.fields.iter().enumerate() {
+            if matches!(f.kind, Kind::Numeric) {
+                if let Some(m) = self.st.num_post.get_mut(&fi) {
+                    for x in &d.nums[fi] {
+                        let k = num_key(*x);
+                        if m.get_mut(&k).is_some_and(|v| post_sub(v, d.id)) {
+                            m.remove(&k);
+                        }
+                    }
+                }
+            }
+        }
+        for t in d.terms.keys() {
+            if let Some(n) = self.st.df.get_mut(t) {
+                *n -= 1;
+                if *n == 0 {
+                    self.st.df.remove(t);
+                }
+            }
+            if self.st.post.get_mut(t).is_some_and(|v| post_sub(v, d.id)) {
+                self.st.post.remove(t);
+            }
+        }
+        for (fi, ts) in d.tags.iter().enumerate() {
+            for t in ts {
+                let k = (fi, t.clone());
+                if let Some(n) = self.st.tag_df.get_mut(&k) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.st.tag_df.remove(&k);
+                    }
+                }
+                if self.st.tag_post.get_mut(&k).is_some_and(|v| post_sub(v, d.id)) {
+                    self.st.tag_post.remove(&k);
+                }
+            }
+        }
+    }
+}
+
+impl Ft {
+    pub fn touched(&mut self, keys: &[Bytes]) {
+        for k in keys {
+            if self.idx.values().any(|i| i.prefixes.iter().any(|p| k.starts_with(p))) {
+                self.next += 1;
+                self.ids.insert(k.clone(), self.next);
+                for (name, c) in self.cache.iter_mut() {
+                    if self
+                        .idx
+                        .get(name)
+                        .is_some_and(|i| i.prefixes.iter().any(|p| k.starts_with(p)))
+                    {
+                        c.dirty.insert(k.clone());
+                    }
+                }
+            }
+        }
+        // (an index nobody asks while its keys are written is built again when asked)
+        self.cache
+            .retain(|_, c| c.dirty.len() < 100_000 || c.dirty.len() < c.keys.len());
+    }
+
+    /// What is built takes this many bytes.
+    fn mem(&self) -> usize {
+        self.cache.values().map(|c| c.mem).sum()
+    }
+
+    /// A key was evicted: what was built for it goes at once, else memory would stay over its limit.
+    pub fn gone(&mut self, kv: &crate::Kv, key: &[u8]) {
+        for (name, c) in self.cache.iter_mut() {
+            if let Some(ix) = self.idx.get(name) {
+                c.set(ix, key, None, true, || 0);
+            }
+        }
+        kv.ft_mem.store(self.mem(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Forgets what was built for an index (made, changed or dropped).
+    pub fn forget(&mut self, name: &str) {
+        self.cache.remove(name);
+    }
+}
+
+/// Forgets the ids of keys that are gone: every write gives its key one, the last one too.
+pub(crate) fn tidy(kv: &crate::Kv) {
+    let lock = || kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+    let ids: Vec<(Bytes, u64)> = {
+        let mut ft = lock();
+        if ft.idx.is_empty() {
+            ft.ids = HashMap::new();
+        }
+        kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+        if ft.ids.len() <= ft.tidy_at.max(1000) {
+            return;
+        }
+        ft.ids.iter().map(|(k, i)| (k.clone(), *i)).collect()
+    };
+    // (the locks of the keys come before that of the indexes everywhere)
+    let gone: Vec<(Bytes, u64)> = ids
+        .into_iter()
+        .filter(|(k, _)| {
+            let h = kv.db.hash(k);
+            kv.db.shard(crate::db::Db::shard_of(h)).get(h, k).is_none()
+        })
+        .collect();
+    let mut ft = lock();
+    for (k, i) in gone {
+        if ft.ids.get(&k) == Some(&i) {
+            ft.ids.remove(&k);
+        }
+    }
+    ft.tidy_at = 2 * ft.ids.len();
+}
+
+fn doc_id(ids: &mut HashMap<Bytes, u64>, next: &mut u64, k: &[u8]) -> u64 {
+    if let Some(i) = ids.get(k) {
+        return *i;
+    }
+    *next += 1;
+    ids.insert(k.to_vec(), *next);
+    *next
+}
+
+fn unknown_index() -> Reply {
+    Reply::err("Unknown Index name")
+}
+
+fn no_such_index(name: &[u8]) -> Reply {
+    Reply::err(format!("{}: no such index", String::from_utf8_lossy(name)))
+}
+
+// ---- schema ----
+
+fn parse_create(name: &str, a: &[Bytes]) -> Result<Index, Reply> {
+    let mut ix = Index {
+        name: name.to_string(),
+        json: false,
+        prefixes: Vec::new(),
+        fields: Vec::new(),
+        stopwords: STOPWORDS.iter().map(|s| s.to_string()).collect(),
+        score: 1.0,
+        score_field: "__score".into(),
+        args: vec![a.to_vec()],
+    };
+    let mut i = 0;
+    let s = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+    let need = |i: usize, what: &str| -> Result<&Bytes, Reply> {
+        a.get(i)
+            .ok_or_else(|| Reply::err(format!("Missing argument for {what}")))
+    };
+    while i < a.len() {
+        let w = &a[i];
+        if eq(w, "schema") {
+            i += 1;
+            break;
+        } else if eq(w, "on") {
+            let t = need(i + 1, "ON")?;
+            if eq(t, "json") {
+                ix.json = true;
+            } else if !eq(t, "hash") {
+                return Err(Reply::err(format!("Invalid `ON` value '{}'", s(t))));
+            }
+            i += 2;
+        } else if eq(w, "prefix") {
+            let n = cmd::count(need(i + 1, "PREFIX")?)?;
+            if i + 2 + n > a.len() {
+                return Err(Reply::err(
+                    "Bad arguments for PREFIX: Expected an argument, but none provided",
+                ));
+            }
+            ix.prefixes.extend(a[i + 2..i + 2 + n].iter().cloned());
+            i += 2 + n;
+        } else if eq(w, "stopwords") {
+            let n = cmd::count(need(i + 1, "STOPWORDS")?)?;
+            if i + 2 + n > a.len() {
+                return Err(Reply::err(
+                    "Bad arguments for STOPWORDS: Expected an argument, but none provided",
+                ));
+            }
+            ix.stopwords = a[i + 2..i + 2 + n].iter().map(|x| s(x).to_lowercase()).collect();
+            i += 2 + n;
+        } else if eq(w, "score") {
+            ix.score = cmd::float(need(i + 1, "SCORE")?)?;
+            i += 2;
+        } else if eq(w, "score_field") {
+            ix.score_field = s(need(i + 1, "SCORE_FIELD")?);
+            i += 2;
+        } else if eq(w, "language")
+            || eq(w, "language_field")
+            || eq(w, "payload_field")
+            || eq(w, "temporary")
+            || eq(w, "filter")
+        {
+            i += 2;
+        } else if [
+            "maxtextfields",
+            "nooffsets",
+            "nohl",
+            "nofields",
+            "nofreqs",
+            "skipinitialscan",
+        ]
+        .iter()
+        .any(|x| eq(w, x))
+        {
+            i += 1;
+        } else {
+            return Err(Reply::err(format!("Unknown argument `{}`", s(w))));
+        }
+    }
+    if ix.prefixes.is_empty() {
+        ix.prefixes.push(Vec::new());
+    }
+    if i > a.len() || i == a.len() {
+        return Err(Reply::err("Fields arguments are missing"));
+    }
+    add_fields(&mut ix, &a[i..])?;
+    Ok(ix)
+}
+
+fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
+    let s = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+    let mut i = 0;
+    while i < a.len() {
+        let path = s(&a[i]);
+        i += 1;
+        let mut name = path.clone();
+        if a.get(i).is_some_and(|w| eq(w, "as")) {
+            name = a
+                .get(i + 1)
+                .map(|b| s(b))
+                .ok_or_else(|| Reply::err("Missing argument for AS"))?;
+            i += 2;
+        }
+        let Some(t) = a.get(i) else {
+            return Err(Reply::err(format!("Field `{name}` does not have a type")));
+        };
+        i += 1;
+        let mut kind = if eq(t, "text") {
+            Kind::Text {
+                weight: 1.0,
+                nostem: false,
+            }
+        } else if eq(t, "tag") {
+            Kind::Tag { sep: b',', case: false }
+        } else if eq(t, "numeric") {
+            Kind::Numeric
+        } else if eq(t, "geo") {
+            Kind::Geo
+        } else {
+            return Err(Reply::err(format!("Invalid field type for field `{name}`")));
+        };
+        let (mut sortable, mut unf, mut noindex) = (false, false, false);
+        while let Some(o) = a.get(i) {
+            match &mut kind {
+                Kind::Text { weight, nostem } if eq(o, "weight") => {
+                    *weight = a.get(i + 1).and_then(|b| crate::num::parse_f64(b)).ok_or_else(|| {
+                        Reply::err("Bad arguments for WEIGHT: Could not convert argument to expected type")
+                    })?;
+                    i += 2;
+                    let _ = nostem;
+                    continue;
+                }
+                Kind::Text { nostem, .. } if eq(o, "nostem") => *nostem = true,
+                Kind::Text { .. } if eq(o, "phonetic") => {
+                    i += 2;
+                    continue;
+                }
+                Kind::Tag { sep, .. } if eq(o, "separator") => {
+                    let v = a
+                        .get(i + 1)
+                        .ok_or_else(|| Reply::err("Missing argument for SEPARATOR"))?;
+                    if v.len() != 1 {
+                        return Err(Reply::err("Tag separator must be a single character"));
+                    }
+                    *sep = v[0];
+                    i += 2;
+                    continue;
+                }
+                Kind::Tag { case, .. } if eq(o, "casesensitive") => *case = true,
+                _ if eq(o, "sortable") => sortable = true,
+                _ if eq(o, "unf") && sortable => unf = true,
+                _ if eq(o, "noindex") => noindex = true,
+                _ if eq(o, "withsuffixtrie") || eq(o, "indexempty") || eq(o, "indexmissing") => {}
+                _ => break,
+            }
+            i += 1;
+        }
+        if matches!(kind, Kind::Numeric | Kind::Geo) && sortable {
+            unf = true;
+        }
+        if ix.fields.iter().any(|f| f.name == name) {
+            return Err(Reply::err(format!("Duplicate field in schema - {name}")));
+        }
+        ix.fields.push(Field {
+            path,
+            name,
+            kind,
+            sortable,
+            unf,
+            noindex,
+        });
+    }
+    Ok(())
+}
+
+// ---- documents ----
+
+struct TermEnt {
+    freq: u32,
+    mask: u64,
+    pos: Vec<u32>,
+}
+
+struct Doc {
+    key: Bytes,
+    id: u64,
+    score: f64,
+    max_freq: u32,
+    terms: FxHashMap<String, TermEnt>,
+    /// Per field of the schema: tag values, numbers, the value as text (for sorting, RETURN, LOAD).
+    tags: Vec<Vec<String>>,
+    nums: Vec<Vec<f64>>,
+    text: Vec<Option<String>>,
+    /// What FT.SEARCH returns by default: the hash fields, or `$` and the document.
+    content: Vec<(Bytes, Bytes)>,
+}
+
+fn is_sep(c: u8) -> bool {
+    b" \t,./(){}[]:;~!@#$%^&*-=+|'`\"<>?".contains(&c)
+}
+
+/// The tokens of a text, as RediSearch's simple tokenizer gives them: lower case, without stopwords.
+fn tokenize(s: &str, stop: &[String]) -> Vec<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut escaped = false;
+    let flush = |cur: &mut Vec<u8>, out: &mut Vec<String>| {
+        if cur.is_empty() {
+            return;
+        }
+        let t = String::from_utf8_lossy(cur).to_lowercase();
+        cur.clear();
+        if !stop.contains(&t) {
+            out.push(t);
+        }
+    };
+    for &c in b {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        if c == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if is_sep(c) {
+            flush(&mut cur, &mut out);
+            continue;
+        }
+        // (blanks and control characters are dropped from a token)
+        if c < 0x20 || c == 0x7f {
+            continue;
+        }
+        cur.push(c);
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+fn stem_of(t: &str) -> Option<String> {
+    if t.chars().count() < MIN_STEM_LEN {
+        return None;
+    }
+    let s = crate::snowball::stem(t);
+    (s != t).then_some(s)
+}
+
+fn fmt_num(x: f64) -> String {
+    crate::num::fmt_f64(x)
+}
+
+/// The values of a field in a document: (text values, numbers or None when one is not a number).
+fn field_values(ix: &Index, f: &Field, v: &Value) -> Vec<String> {
+    match v {
+        Value::Hash(h) if !ix.json => h
+            .map()
+            .get(f.path.as_bytes())
+            .map(|x| vec![String::from_utf8_lossy(x).to_string()])
+            .unwrap_or_default(),
+        Value::Json(root) if ix.json => {
+            let Ok(p) = Path::parse(f.path.as_bytes()) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for q in p.find(root) {
+                match json::at(root, &q) {
+                    Some(J::Str(s)) => out.push(s.clone()),
+                    Some(J::Arr(a)) => {
+                        for x in a {
+                            match x {
+                                J::Str(s) => out.push(s.clone()),
+                                J::Null => {}
+                                x => out.push(x.to_text()),
+                            }
+                        }
+                    }
+                    Some(J::Null) | None => {}
+                    Some(x) => out.push(x.to_text()),
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
+    let mut d = Doc {
+        key: key.to_vec(),
+        id,
+        score: ix.score,
+        max_freq: 0,
+        terms: FxHashMap::default(),
+        tags: vec![Vec::new(); ix.fields.len()],
+        nums: vec![Vec::new(); ix.fields.len()],
+        text: vec![None; ix.fields.len()],
+        content: Vec::new(),
+    };
+    match v {
+        Value::Hash(h) if !ix.json => {
+            d.content = h.map().iter().map(|(k, x)| (k.clone(), x.clone())).collect();
+            if let Some(s) = h
+                .map()
+                .get(ix.score_field.as_bytes())
+                .and_then(|x| crate::num::parse_f64(x))
+            {
+                d.score = s;
+            }
+        }
+        Value::Json(j) if ix.json => d.content = vec![(b"$".to_vec(), j.to_text().into_bytes())],
+        _ => return None,
+    }
+    let mut pos = 0u32;
+    for (fi, f) in ix.fields.iter().enumerate() {
+        let vals = field_values(ix, f, v);
+        if vals.is_empty() {
+            continue;
+        }
+        d.text[fi] = Some(match v {
+            Value::Json(root) => {
+                // (RETURN of a JSON field: a string as it is, any other value as JSON)
+                let p = Path::parse(f.path.as_bytes()).ok();
+                let found = p.as_ref().map(|p| p.find(root)).unwrap_or_default();
+                match found.first().and_then(|q| json::at(root, q)) {
+                    Some(J::Str(s)) => s.clone(),
+                    Some(x) => x.to_text(),
+                    None => String::new(),
+                }
+            }
+            _ => vals[0].clone(),
+        });
+        if f.noindex {
+            continue;
+        }
+        match &f.kind {
+            Kind::Text { weight, nostem } => {
+                let w = *weight as f32;
+                for s in &vals {
+                    for t in tokenize(s, &ix.stopwords) {
+                        pos += 1;
+                        let add = |t: &str, score: f32, d: &mut Doc| {
+                            let e = d.terms.entry(t.to_string()).or_insert(TermEnt {
+                                freq: 0,
+                                mask: 0,
+                                pos: Vec::new(),
+                            });
+                            e.mask |= 1u64 << fi.min(63);
+                            e.freq += (score as u32).max(1);
+                            e.pos.push(pos);
+                            d.max_freq = d.max_freq.max(e.freq);
+                        };
+                        add(&t, w, &mut d);
+                        if !nostem {
+                            if let Some(st) = stem_of(&t) {
+                                add(&format!("+{st}"), w * 0.2, &mut d);
+                            }
+                        }
+                    }
+                }
+            }
+            Kind::Tag { sep, case } => {
+                for s in &vals {
+                    let parts: Vec<&str> = if ix.json {
+                        vec![s.as_str()]
+                    } else {
+                        s.split(*sep as char).collect()
+                    };
+                    for p in parts {
+                        let p = p.trim();
+                        if p.is_empty() {
+                            continue;
+                        }
+                        let p = if *case { p.to_string() } else { p.to_lowercase() };
+                        if !d.tags[fi].contains(&p) {
+                            d.tags[fi].push(p);
+                        }
+                    }
+                }
+            }
+            Kind::Numeric => {
+                for s in &vals {
+                    // (a value that is not a number: the document is not indexed)
+                    d.nums[fi].push(crate::num::parse_f64(s.as_bytes())?);
+                }
+            }
+            Kind::Geo => {
+                for s in &vals {
+                    let mut it = s.split(',').map(|x| x.trim().parse::<f64>());
+                    match (it.next(), it.next()) {
+                        (Some(Ok(lon)), Some(Ok(lat))) => {
+                            d.nums[fi].push(lon);
+                            d.nums[fi].push(lat);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+    }
+    Some(d)
+}
+
+/// The documents of the index now, in the order of their ids, and the counts to score with: the cache of
+/// the index brought up to date with the keys as they are (the keys are locked by the command).
+fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>, &Stats) -> T) -> T {
+    let now = c.now;
+    let kv = c.kv;
+    let mut g = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+    let ft = &mut *g;
+    let (ids, next) = (&mut ft.ids, &mut ft.next);
+    let mine = |k: &[u8]| ix.prefixes.iter().any(|p| k.starts_with(p)) && crate::dbs::is_of(0, k);
+    let cache = match ft.cache.entry(ix.name.clone()) {
+        std::collections::hash_map::Entry::Occupied(o) => {
+            let cache = o.into_mut();
+            // (keys whose time passed, then keys written since the last query)
+            while let Some((exp, k)) = cache.volatile.first().cloned() {
+                if exp > now {
+                    break;
+                }
+                cache.set(ix, &k, None, false, || 0);
+            }
+            let pending: Vec<Bytes> = c.pending().iter().filter(|k| mine(k)).cloned().collect();
+            let dirty = std::mem::take(&mut cache.dirty);
+            for (k, force) in dirty
+                .into_iter()
+                .map(|k| (k, false))
+                .chain(pending.into_iter().map(|k| (k, true)))
+            {
+                let h = kv.db.hash(&k);
+                let sh = c.lk.shard(h);
+                let e = sh.get(h, &k).filter(|e| !e.expired(now) && mine(&e.key));
+                cache.set(ix, &k, e, force, || doc_id(ids, next, &k));
+            }
+            cache
+        }
+        std::collections::hash_map::Entry::Vacant(v) => {
+            let cache = v.insert(Cache::default());
+            for sh in c.lk.shards() {
+                for e in sh.all() {
+                    if !e.expired(now) && mine(&e.key) {
+                        cache.set(ix, &e.key, Some(e), false, || doc_id(ids, next, &e.key));
+                    }
+                }
+            }
+            cache
+        }
+    };
+    let r = f(&cache.by_id, &cache.st);
+    kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// The documents of the index now, in the order of their ids.
+fn docs(c: &mut Ctx, ix: &Index) -> Vec<Arc<Doc>> {
+    with_docs(c, ix, |ds, _| ds.values().cloned().collect())
+}
+
+// ---- queries ----
+
+#[derive(Clone, Debug)]
+enum Node {
+    /// Any of these terms of the index ([`resolve`]).
+    Terms {
+        list: Vec<String>,
+        mask: u64,
+    },
+    Token {
+        t: String,
+        mask: u64,
+        verbatim: bool,
+    },
+    Phrase {
+        kids: Vec<Node>,
+        exact: bool,
+    },
+    Union(Vec<Node>),
+    Not(Box<Node>),
+    Opt(Box<Node>),
+    Affix {
+        s: String,
+        prefix: bool,
+        suffix: bool,
+        mask: u64,
+    },
+    Fuzzy {
+        t: String,
+        d: usize,
+        mask: u64,
+    },
+    Tag {
+        field: usize,
+        vals: Vec<(String, bool)>,
+    },
+    Num {
+        field: usize,
+        lo: f64,
+        lo_ex: bool,
+        hi: f64,
+        hi_ex: bool,
+    },
+    Geo {
+        field: usize,
+        lon: f64,
+        lat: f64,
+        r: f64,
+    },
+    All,
+}
+
+impl Node {
+    fn set_mask(&mut self, m: u64) {
+        match self {
+            Node::Token { mask, .. }
+            | Node::Affix { mask, .. }
+            | Node::Fuzzy { mask, .. }
+            | Node::Terms { mask, .. } => *mask &= m,
+            Node::Phrase { kids, .. } | Node::Union(kids) => kids.iter_mut().for_each(|k| k.set_mask(m)),
+            Node::Not(k) | Node::Opt(k) => k.set_mask(m),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Term(String),
+    Num(String),
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
+    Mod(String),
+    /// A stopword (kept for tags).
+    Stop(String),
+    Quote,
+    Or,
+    Lp,
+    Rp,
+    Lb,
+    Rb,
+    Lsqb,
+    Rsqb,
+    Colon,
+    Minus,
+    Tilde,
+    Star,
+    Percent,
+}
+
+fn lex(q: &str, stop: &[String]) -> Result<Vec<Tok>, Reply> {
+    let b = q.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let is_term = |c: u8| c >= 0x80 || c == b'_' || !(c.is_ascii_punctuation() || c.is_ascii_control() || c == b' ');
+    let word = |i: &mut usize| -> String {
+        let mut w = Vec::new();
+        while *i < b.len() {
+            let c = b[*i];
+            if c == b'\\' && *i + 1 < b.len() && (b[*i + 1].is_ascii_punctuation() || b[*i + 1] == b' ') {
+                w.push(b[*i + 1]);
+                *i += 2;
+                continue;
+            }
+            if !is_term(c) {
+                break;
+            }
+            w.push(c);
+            *i += 1;
+        }
+        String::from_utf8_lossy(&w).to_lowercase()
+    };
+    while i < b.len() {
+        let c = b[i];
+        // (a number: an optional minus, digits, a fraction, an exponent)
+        let num_end = {
+            let mut j = i;
+            if j < b.len() && b[j] == b'-' {
+                j += 1;
+            }
+            let d0 = j;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > d0 {
+                if j + 1 < b.len() && b[j] == b'.' && b[j + 1].is_ascii_digit() {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                }
+                if j + 1 < b.len() && (b[j] == b'e' || b[j] == b'E') {
+                    let mut k = j + 1;
+                    if b[k] == b'-' {
+                        k += 1;
+                    }
+                    if k < b.len() && b[k].is_ascii_digit() {
+                        while k < b.len() && b[k].is_ascii_digit() {
+                            k += 1;
+                        }
+                        j = k;
+                    }
+                }
+                // (digits followed by letters are a term)
+                if j < b.len() && is_term(b[j]) && b[j] != b'.' {
+                    None
+                } else {
+                    Some(j)
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(j) = num_end {
+            let s = q[i..j].to_string();
+            i = j;
+            if i < b.len() && b[i] == b'*' {
+                i += 1;
+                out.push(Tok::Prefix(s));
+            } else {
+                out.push(Tok::Num(s));
+            }
+            continue;
+        }
+        let rest = &q[i..];
+        if (rest.starts_with("+inf") || rest.starts_with("-inf")) && !rest[4..].bytes().next().is_some_and(is_term) {
+            out.push(Tok::Num(rest[..4].to_string()));
+            i += 4;
+            continue;
+        }
+        match c {
+            b'"' => out.push(Tok::Quote),
+            b'|' => out.push(Tok::Or),
+            b'(' => out.push(Tok::Lp),
+            b')' => out.push(Tok::Rp),
+            b'{' => out.push(Tok::Lb),
+            b'}' => out.push(Tok::Rb),
+            b'[' => out.push(Tok::Lsqb),
+            b']' => out.push(Tok::Rsqb),
+            b':' => out.push(Tok::Colon),
+            b'-' => out.push(Tok::Minus),
+            b'~' => out.push(Tok::Tilde),
+            b'%' => out.push(Tok::Percent),
+            b'@' => {
+                i += 1;
+                let mut j = i;
+                let mut w = Vec::new();
+                while j < b.len() {
+                    if b[j] == b'\\' && j + 1 < b.len() {
+                        w.push(b[j + 1]);
+                        j += 2;
+                        continue;
+                    }
+                    if !is_term(b[j]) {
+                        break;
+                    }
+                    w.push(b[j]);
+                    j += 1;
+                }
+                if w.is_empty() {
+                    return Err(Reply::err(format!(
+                        "Syntax error at offset {} near {}",
+                        i - 1,
+                        &q[i - 1..]
+                    )));
+                }
+                out.push(Tok::Mod(String::from_utf8_lossy(&w).to_string()));
+                i = j;
+                continue;
+            }
+            b'*' => {
+                i += 1;
+                if i < b.len() && (is_term(b[i]) || b[i] == b'\\') {
+                    let w = word(&mut i);
+                    if i < b.len() && b[i] == b'*' {
+                        i += 1;
+                        out.push(Tok::Contains(w));
+                    } else {
+                        out.push(Tok::Suffix(w));
+                    }
+                } else {
+                    out.push(Tok::Star);
+                }
+                continue;
+            }
+            c if is_term(c) || c == b'\\' => {
+                let w = word(&mut i);
+                if w.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                if i < b.len() && b[i] == b'*' {
+                    i += 1;
+                    out.push(Tok::Prefix(w));
+                } else if stop.contains(&w) {
+                    out.push(Tok::Stop(w));
+                } else {
+                    out.push(Tok::Term(w));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+struct Parser<'a> {
+    t: Vec<Tok>,
+    i: usize,
+    ix: &'a Index,
+    /// how deep the nodes are nested here: reading, evaluating and dropping them recurse
+    depth: usize,
+}
+
+const MAX_QUERY_DEPTH: usize = 128;
+
+const ALL_FIELDS: u64 = u64::MAX;
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<&Tok> {
+        self.t.get(self.i)
+    }
+
+    fn err(&self) -> Reply {
+        Reply::err(format!(
+            "Syntax error at offset {} near {}",
+            self.i,
+            self.t.get(self.i).map(|t| format!("{t:?}")).unwrap_or_default()
+        ))
+    }
+
+    fn field(&self, name: &str) -> Option<usize> {
+        self.ix.fields.iter().position(|f| f.name == name)
+    }
+
+    fn mask_of(&self, names: &[String]) -> u64 {
+        fields_mask(self.ix, names)
+    }
+
+    fn starts_expr(&self) -> bool {
+        matches!(
+            self.peek(),
+            Some(
+                Tok::Term(_)
+                    | Tok::Num(_)
+                    | Tok::Prefix(_)
+                    | Tok::Suffix(_)
+                    | Tok::Contains(_)
+                    | Tok::Mod(_)
+                    | Tok::Stop(_)
+                    | Tok::Quote
+                    | Tok::Lp
+                    | Tok::Minus
+                    | Tok::Tilde
+                    | Tok::Percent
+                    | Tok::Star
+            )
+        )
+    }
+
+    /// An intersection of unions: OR binds tighter than juxtaposition (dialect 1).
+    fn expr(&mut self) -> Result<Option<Node>, Reply> {
+        let mut parts: Vec<Node> = Vec::new();
+        let mut any = false;
+        while self.starts_expr() {
+            any = true;
+            if let Some(n) = self.union()? {
+                // (plain terms side by side are one phrase node; an intersection takes later nodes as children)
+                parts.push(n);
+            }
+        }
+        if !any {
+            return Err(self.err());
+        }
+        Ok(match parts.len() {
+            0 => None,
+            1 => parts.pop(),
+            _ => Some(Node::Phrase {
+                kids: parts,
+                exact: false,
+            }),
+        })
+    }
+
+    fn union(&mut self) -> Result<Option<Node>, Reply> {
+        // (every nested node is read through here)
+        self.depth += 1;
+        if self.depth > MAX_QUERY_DEPTH {
+            return Err(self.err());
+        }
+        let r = self.union_of();
+        self.depth -= 1;
+        r
+    }
+
+    fn union_of(&mut self) -> Result<Option<Node>, Reply> {
+        let mut kids = Vec::new();
+        if let Some(n) = self.unary()? {
+            kids.push(n);
+        }
+        while self.peek() == Some(&Tok::Or) {
+            self.i += 1;
+            if let Some(n) = self.unary()? {
+                kids.push(n);
+            }
+        }
+        Ok(match kids.len() {
+            0 => None,
+            1 => kids.pop(),
+            _ => {
+                // (a union of unions is flattened, as RediSearch adds children to the first)
+                let mut flat = Vec::new();
+                for (i, k) in kids.into_iter().enumerate() {
+                    match k {
+                        Node::Union(v) if i == 0 => flat.extend(v),
+                        k => flat.push(k),
+                    }
+                }
+                Some(Node::Union(flat))
+            }
+        })
+    }
+
+    /// One operand: MINUS and TILDE take what follows up to the next lower-precedence operator.
+    fn unary(&mut self) -> Result<Option<Node>, Reply> {
+        match self.peek().cloned() {
+            Some(Tok::Minus) => {
+                self.i += 1;
+                Ok(self.rest_expr()?.map(|n| Node::Not(Box::new(n))))
+            }
+            Some(Tok::Tilde) => {
+                self.i += 1;
+                Ok(self.rest_expr()?.map(|n| Node::Opt(Box::new(n))))
+            }
+            Some(Tok::Mod(m)) => {
+                self.i += 1;
+                let mut names = vec![m];
+                while self.peek() == Some(&Tok::Or) {
+                    self.i += 1;
+                    match self.peek().cloned() {
+                        Some(Tok::Term(t)) | Some(Tok::Mod(t)) => {
+                            names.push(t);
+                            self.i += 1;
+                        }
+                        _ => return Err(self.err()),
+                    }
+                }
+                if self.peek() != Some(&Tok::Colon) {
+                    return Err(self.err());
+                }
+                self.i += 1;
+                if names.len() == 1 {
+                    let fi = self.field(&names[0]);
+                    match self.peek() {
+                        Some(Tok::Lb) => {
+                            let fi = fi.ok_or_else(|| Reply::err(format!("Unknown field `{}`", names[0])))?;
+                            return self.tags(fi).map(Some);
+                        }
+                        Some(Tok::Lsqb) => {
+                            let fi = fi.ok_or_else(|| Reply::err(format!("Unknown field `{}`", names[0])))?;
+                            return self.range(fi).map(Some);
+                        }
+                        _ => {}
+                    }
+                }
+                let m = self.mask_of(&names);
+                // (a field modifier takes one operand, with the unions in it)
+                let n = self.union()?;
+                Ok(n.map(|mut n| {
+                    n.set_mask(m);
+                    n
+                }))
+            }
+            _ => self.atom(),
+        }
+    }
+
+    /// The operand of MINUS or TILDE: terms side by side bind tighter than these, so `-a b` is `-(a b)`.
+    fn rest_expr(&mut self) -> Result<Option<Node>, Reply> {
+        self.union()
+    }
+
+    fn atom(&mut self) -> Result<Option<Node>, Reply> {
+        let t = self.peek().cloned().ok_or_else(|| self.err())?;
+        self.i += 1;
+        Ok(match t {
+            Tok::Term(t) | Tok::Num(t) => {
+                // (terms side by side are one operand, a termlist: `a b|c` is `(a b)|c`)
+                let mut kids = vec![Node::Token {
+                    t,
+                    mask: ALL_FIELDS,
+                    verbatim: false,
+                }];
+                while let Some(Tok::Term(_) | Tok::Num(_) | Tok::Stop(_)) = self.peek() {
+                    if let Some(Tok::Term(x) | Tok::Num(x)) = self.peek().cloned() {
+                        kids.push(Node::Token {
+                            t: x,
+                            mask: ALL_FIELDS,
+                            verbatim: false,
+                        });
+                    }
+                    self.i += 1;
+                }
+                if kids.len() == 1 {
+                    kids.pop()
+                } else {
+                    Some(Node::Phrase { kids, exact: false })
+                }
+            }
+            Tok::Stop(_) => None,
+            Tok::Star => Some(Node::All),
+            Tok::Prefix(s) => Some(Node::Affix {
+                s,
+                prefix: true,
+                suffix: false,
+                mask: ALL_FIELDS,
+            }),
+            Tok::Suffix(s) => Some(Node::Affix {
+                s,
+                prefix: false,
+                suffix: true,
+                mask: ALL_FIELDS,
+            }),
+            Tok::Contains(s) => Some(Node::Affix {
+                s,
+                prefix: true,
+                suffix: true,
+                mask: ALL_FIELDS,
+            }),
+            Tok::Percent => {
+                let mut d = 1;
+                while self.peek() == Some(&Tok::Percent) {
+                    d += 1;
+                    self.i += 1;
+                }
+                let t = match self.peek().cloned() {
+                    Some(Tok::Term(t)) | Some(Tok::Num(t)) => t,
+                    Some(Tok::Stop(_)) => String::new(),
+                    _ => return Err(self.err()),
+                };
+                self.i += 1;
+                for _ in 0..d {
+                    if self.peek() != Some(&Tok::Percent) {
+                        return Err(self.err());
+                    }
+                    self.i += 1;
+                }
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(Node::Fuzzy {
+                        t,
+                        d: d.min(3),
+                        mask: ALL_FIELDS,
+                    })
+                }
+            }
+            Tok::Quote => {
+                let mut kids = Vec::new();
+                loop {
+                    match self.peek().cloned() {
+                        Some(Tok::Quote) => {
+                            self.i += 1;
+                            break;
+                        }
+                        Some(Tok::Term(t)) | Some(Tok::Num(t)) => {
+                            kids.push(Node::Token {
+                                t,
+                                mask: ALL_FIELDS,
+                                verbatim: true,
+                            });
+                            self.i += 1;
+                        }
+                        Some(Tok::Stop(_)) => self.i += 1,
+                        // (punctuation in a phrase separates its words)
+                        Some(Tok::Minus | Tok::Colon | Tok::Tilde | Tok::Or | Tok::Percent) => self.i += 1,
+                        _ => return Err(self.err()),
+                    }
+                }
+                match kids.len() {
+                    0 => None,
+                    1 => kids.pop(),
+                    _ => Some(Node::Phrase { kids, exact: true }),
+                }
+            }
+            Tok::Lp => {
+                let n = self.expr()?;
+                if self.peek() != Some(&Tok::Rp) {
+                    return Err(self.err());
+                }
+                self.i += 1;
+                n
+            }
+            _ => {
+                return Err(Reply::err(format!(
+                    "Syntax error at offset {} near {:?}",
+                    self.i - 1,
+                    t
+                )))
+            }
+        })
+    }
+
+    fn tags(&mut self, fi: usize) -> Result<Node, Reply> {
+        self.i += 1;
+        let case = matches!(self.ix.fields[fi].kind, Kind::Tag { case: true, .. });
+        let mut vals = Vec::new();
+        let mut cur: Vec<String> = Vec::new();
+        let mut prefix = false;
+        let push = |cur: &mut Vec<String>, prefix: bool, vals: &mut Vec<(String, bool)>| {
+            if !cur.is_empty() {
+                let v = cur.join(" ");
+                vals.push((if case { v } else { v.to_lowercase() }, prefix));
+            }
+            cur.clear();
+        };
+        loop {
+            match self.peek().cloned() {
+                Some(Tok::Rb) => {
+                    self.i += 1;
+                    push(&mut cur, prefix, &mut vals);
+                    break;
+                }
+                Some(Tok::Or) => {
+                    self.i += 1;
+                    push(&mut cur, prefix, &mut vals);
+                    prefix = false;
+                }
+                Some(Tok::Term(t)) | Some(Tok::Num(t)) => {
+                    cur.push(t);
+                    self.i += 1;
+                }
+                Some(Tok::Prefix(t)) => {
+                    cur.push(t);
+                    prefix = true;
+                    self.i += 1;
+                }
+                Some(Tok::Stop(t)) => {
+                    cur.push(t);
+                    self.i += 1;
+                }
+                _ => return Err(self.err()),
+            }
+        }
+        Ok(Node::Tag { field: fi, vals })
+    }
+
+    fn range(&mut self, fi: usize) -> Result<Node, Reply> {
+        self.i += 1;
+        if matches!(self.ix.fields[fi].kind, Kind::Geo) {
+            let mut nums = Vec::new();
+            let mut unit = 1.0;
+            loop {
+                match self.peek().cloned() {
+                    Some(Tok::Rsqb) => {
+                        self.i += 1;
+                        break;
+                    }
+                    Some(Tok::Num(n)) => {
+                        nums.push(n.parse::<f64>().map_err(|_| self.err())?);
+                        self.i += 1;
+                    }
+                    Some(Tok::Term(u)) => {
+                        unit = match u.as_str() {
+                            "m" => 1.0,
+                            "km" => 1000.0,
+                            "mi" => 1609.34,
+                            "ft" => 0.3048,
+                            _ => return Err(self.err()),
+                        };
+                        self.i += 1;
+                    }
+                    Some(Tok::Minus) => self.i += 1,
+                    _ => return Err(self.err()),
+                }
+            }
+            if nums.len() != 3 {
+                return Err(self.err());
+            }
+            return Ok(Node::Geo {
+                field: fi,
+                lon: nums[0],
+                lat: nums[1],
+                r: nums[2] * unit,
+            });
+        }
+        let mut bound = || -> Result<(f64, bool), Reply> {
+            let mut ex = false;
+            if self.peek() == Some(&Tok::Lp) {
+                ex = true;
+                self.i += 1;
+            }
+            let neg = if self.peek() == Some(&Tok::Minus) {
+                self.i += 1;
+                true
+            } else {
+                false
+            };
+            let v = match self.peek().cloned() {
+                Some(Tok::Num(n)) => match n.as_str() {
+                    "+inf" | "inf" => f64::INFINITY,
+                    "-inf" => f64::NEG_INFINITY,
+                    n => n.parse::<f64>().map_err(|_| self.err())?,
+                },
+                Some(Tok::Term(t)) if t == "inf" => f64::INFINITY,
+                _ => return Err(self.err()),
+            };
+            self.i += 1;
+            Ok((if neg { -v } else { v }, ex))
+        };
+        let (lo, lo_ex) = bound()?;
+        let (hi, hi_ex) = bound()?;
+        if self.peek() != Some(&Tok::Rsqb) {
+            return Err(self.err());
+        }
+        self.i += 1;
+        Ok(Node::Num {
+            field: fi,
+            lo,
+            lo_ex,
+            hi,
+            hi_ex,
+        })
+    }
+}
+
+/// Stems added to each term of the query (not to a phrase in quotes, nor with VERBATIM).
+fn expand(n: Node, ix: &Index, verbatim: bool) -> Node {
+    match n {
+        Node::Token {
+            t,
+            mask,
+            verbatim: false,
+        } if !verbatim => {
+            let stems =
+                ix.fields.iter().enumerate().any(|(i, f)| {
+                    mask & (1u64 << i.min(63)) != 0 && matches!(f.kind, Kind::Text { nostem: false, .. })
+                });
+            if !stems {
+                return Node::Token {
+                    t,
+                    mask,
+                    verbatim: true,
+                };
+            }
+            let st = crate::snowball::stem(&t);
+            let mut kids = vec![
+                Node::Token {
+                    t: t.clone(),
+                    mask,
+                    verbatim: true,
+                },
+                Node::Token {
+                    t: format!("+{st}"),
+                    mask,
+                    verbatim: true,
+                },
+            ];
+            if st != t {
+                kids.push(Node::Token {
+                    t: st,
+                    mask,
+                    verbatim: true,
+                });
+            }
+            Node::Union(kids)
+        }
+        Node::Phrase { kids, exact } => Node::Phrase {
+            kids: kids.into_iter().map(|k| expand(k, ix, verbatim || exact)).collect(),
+            exact,
+        },
+        Node::Union(kids) => Node::Union(kids.into_iter().map(|k| expand(k, ix, verbatim)).collect()),
+        Node::Not(k) => Node::Not(Box::new(expand(*k, ix, verbatim))),
+        Node::Opt(k) => Node::Opt(Box::new(expand(*k, ix, verbatim))),
+        n => n,
+    }
+}
+
+// ---- evaluation and scores ----
+
+#[derive(Debug)]
+enum R<'a> {
+    Term { freq: u32, idf: f64, pos: &'a [u32] },
+    Agg { kids: Vec<R<'a>> },
+    Virt { freq: f64, w: f64 },
+}
+
+impl R<'_> {
+    fn tfidf(&self) -> f64 {
+        match self {
+            R::Term { freq, idf, .. } => *freq as f64 * idf,
+            R::Agg { kids } => kids.iter().map(R::tfidf).sum(),
+            R::Virt { freq, w } => freq * w,
+        }
+    }
+
+    fn offsets(&self, out: &mut Vec<u32>) {
+        match self {
+            R::Term { pos, .. } => out.extend_from_slice(pos),
+            R::Agg { kids } => kids.iter().for_each(|k| k.offsets(out)),
+            R::Virt { .. } => {}
+        }
+    }
+
+    fn has_offsets(&self) -> bool {
+        match self {
+            R::Term { pos, .. } => !pos.is_empty(),
+            R::Agg { kids } => kids.iter().any(R::has_offsets),
+            R::Virt { .. } => false,
+        }
+    }
+
+    /// RediSearch's `IndexResult_MinOffsetDelta`.
+    fn slop(&self) -> f64 {
+        let R::Agg { kids } = self else { return 1.0 };
+        if kids.len() <= 1 {
+            return 1.0;
+        }
+        // (a term's positions are in rising order already: they are taken as they are; no list is made)
+        fn offs<'b>(k: &'b R<'_>) -> std::borrow::Cow<'b, [u32]> {
+            match k {
+                R::Term { pos, .. } => std::borrow::Cow::Borrowed(*pos),
+                _ => {
+                    let mut v = Vec::new();
+                    k.offsets(&mut v);
+                    v.sort_unstable();
+                    std::borrow::Cow::Owned(v)
+                }
+            }
+        }
+        let mut dist: i64 = 0;
+        let mut prev: Option<std::borrow::Cow<'_, [u32]>> = None;
+        for k in kids.iter().filter(|k| k.has_offsets()) {
+            let cur = offs(k);
+            if let Some(a) = &prev {
+                let b = &cur;
+                let (mut i, mut j) = (0, 0);
+                let mut cd = (b[0] as i64 - a[0] as i64).abs();
+                while cd > 1 && i < a.len() && j < b.len() {
+                    cd = cd.min((b[j] as i64 - a[i] as i64).abs());
+                    if b[j] > a[i] {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                dist += cd * cd;
+            }
+            prev = Some(cur);
+        }
+        // (an int in RediSearch: the root is truncated)
+        if dist != 0 {
+            (dist as f64).sqrt().floor()
+        } else {
+            (kids.len() - 1) as f64
+        }
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    n: usize,
+    /// Documents of each term, in the order of the terms (prefix and fuzzy queries go through them).
+    df: BTreeMap<String, usize>,
+    tag_df: FxHashMap<(usize, String), usize>,
+    /// The documents of each term and tag value, ids in rising order: what a query has to look at.
+    post: FxHashMap<String, Vec<u64>>,
+    tag_post: FxHashMap<(usize, String), Vec<u64>>,
+    /// Per NUMERIC field: the documents of each value, in the order of the values.
+    num_post: HashMap<usize, BTreeMap<i64, Vec<u64>>>,
+}
+
+/// A key that orders numbers as they compare (negative ones below positive ones).
+fn num_key(x: f64) -> i64 {
+    // (-0 is 0)
+    let b = if x == 0.0 { 0 } else { x.to_bits() as i64 };
+    if b < 0 {
+        b ^ i64::MAX
+    } else {
+        b
+    }
+}
+
+fn post_add(v: &mut Vec<u64>, id: u64) {
+    match v.last() {
+        Some(&l) if l >= id => {
+            if let Err(i) = v.binary_search(&id) {
+                v.insert(i, id);
+            }
+        }
+        _ => v.push(id),
+    }
+}
+
+/// Takes `id` out; true when none are left.
+fn post_sub(v: &mut Vec<u64>, id: u64) -> bool {
+    if let Ok(i) = v.binary_search(&id) {
+        v.remove(i);
+    }
+    v.is_empty()
+}
+
+fn idf(n: usize, df: usize) -> f64 {
+    let x = 1.0 + (n + 1) as f64 / df.max(1) as f64;
+    // (C's logb: the binary exponent)
+    (((x.to_bits() >> 52) & 0x7ff) as i64 - 1023) as f64
+}
+
+fn lev(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            let c = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + c);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+fn term<'a>(d: &'a Doc, st: &Stats, t: &str, mask: u64) -> Option<R<'a>> {
+    let e = d.terms.get(t)?;
+    if e.mask & mask == 0 {
+        return None;
+    }
+    Some(R::Term {
+        freq: e.freq,
+        idf: idf(st.n, st.post.get(t).map_or(1, Vec::len)),
+        pos: &e.pos,
+    })
+}
+
+fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats) -> Option<R<'a>> {
+    match n {
+        Node::Token { t, mask, .. } => term(d, st, t, *mask),
+        Node::Union(kids) => {
+            let mut m: Vec<R> = kids.iter().filter_map(|k| eval(k, d, st)).collect();
+            // (one term alone scores as an aggregate of it does; an aggregate kid would not: the slop of
+            // the union's parent would see its kids)
+            match m.len() {
+                0 => None,
+                1 if matches!(m[0], R::Term { .. }) => m.pop(),
+                _ => Some(R::Agg { kids: m }),
+            }
+        }
+        Node::Phrase { kids, exact } => {
+            let mut m = Vec::new();
+            for k in kids {
+                m.push(eval(k, d, st)?);
+            }
+            if *exact {
+                let pos: Vec<Vec<u32>> = m
+                    .iter()
+                    .map(|r| {
+                        let mut v = Vec::new();
+                        r.offsets(&mut v);
+                        v.sort_unstable();
+                        v
+                    })
+                    .collect();
+                let ok = pos[0].iter().any(|&p| {
+                    pos.iter()
+                        .enumerate()
+                        .all(|(i, v)| v.binary_search(&(p + i as u32)).is_ok())
+                });
+                if !ok {
+                    return None;
+                }
+            }
+            Some(R::Agg { kids: m })
+        }
+        Node::Not(k) => match eval(k, d, st) {
+            Some(_) => None,
+            None => Some(R::Virt { freq: 1.0, w: 0.0 }),
+        },
+        Node::Opt(k) => Some(eval(k, d, st).unwrap_or(R::Virt { freq: 1.0, w: 0.0 })),
+        Node::All => Some(R::Virt { freq: 1.0, w: 1.0 }),
+        // (as `resolve` leaves them)
+        Node::Terms { list, mask } => {
+            let m: Vec<R> = list.iter().filter_map(|t| term(d, st, t, *mask)).collect();
+            (!m.is_empty()).then_some(R::Agg { kids: m })
+        }
+        Node::Affix { .. } | Node::Fuzzy { .. } => None,
+        Node::Tag { field, vals } => {
+            let have = &d.tags[*field];
+            let mut m = Vec::new();
+            let mut seen: Vec<&String> = Vec::new();
+            for (v, prefix) in vals {
+                for h in have {
+                    let hit = if *prefix {
+                        v.chars().count() >= MIN_PREFIX && h.starts_with(v.as_str())
+                    } else {
+                        h == v
+                    };
+                    if hit && !seen.contains(&h) {
+                        seen.push(h);
+                        let df = st.tag_df.get(&(*field, h.clone())).copied().unwrap_or(1);
+                        m.push(R::Term {
+                            freq: 1,
+                            idf: idf(st.n, df),
+                            pos: &[],
+                        });
+                    }
+                }
+            }
+            (!m.is_empty()).then_some(R::Agg { kids: m })
+        }
+        Node::Num {
+            field,
+            lo,
+            lo_ex,
+            hi,
+            hi_ex,
+        } => {
+            let ok = d.nums[*field]
+                .iter()
+                .any(|&x| (if *lo_ex { x > *lo } else { x >= *lo }) && (if *hi_ex { x < *hi } else { x <= *hi }));
+            ok.then_some(R::Virt { freq: 1.0, w: 1.0 })
+        }
+        Node::Geo { field, lon, lat, r } => {
+            let v = &d.nums[*field];
+            let ok = v
+                .chunks(2)
+                .any(|p| p.len() == 2 && crate::cmd::geo::distance(*lon, *lat, p[0], p[1]) <= *r);
+            ok.then_some(R::Virt { freq: 1.0, w: 1.0 })
+        }
+    }
+}
+
+fn parse_query(q: &str, ix: &Index, verbatim: bool, stop: bool) -> Result<Option<Node>, Reply> {
+    let stopwords: Vec<String> = if stop { ix.stopwords.clone() } else { Vec::new() };
+    let toks = lex(q, &stopwords)?;
+    if toks.is_empty() {
+        return Ok(None);
+    }
+    if toks == [Tok::Star] {
+        return Ok(Some(Node::All));
+    }
+    let mut p = Parser {
+        t: toks,
+        i: 0,
+        ix,
+        depth: 0,
+    };
+    let n = p.expr()?;
+    if p.i < p.t.len() {
+        return Err(p.err());
+    }
+    Ok(n.map(|n| expand(n, ix, verbatim)))
+}
+
+/// The text fields among `names`, as the mask of terms has them.
+fn fields_mask(ix: &Index, names: &[String]) -> u64 {
+    let text = |n: &String| {
+        ix.fields
+            .iter()
+            .position(|f| f.name == *n && matches!(f.kind, Kind::Text { .. }))
+    };
+    names.iter().filter_map(text).fold(0, |m, i| m | 1u64 << i.min(63))
+}
+
+/// The documents a query matches, with their scores, in the order of their ids.
+fn run_query(
+    c: &mut Ctx,
+    ix: &Index,
+    q: &str,
+    verbatim: bool,
+    stop: bool,
+    mask: Option<u64>,
+) -> Result<Vec<(Arc<Doc>, f64)>, Reply> {
+    let node = parse_query(q, ix, verbatim, stop)?;
+    let Some(mut node) = node else {
+        // (the documents are still brought up to date: ids follow writes)
+        with_docs(c, ix, |_, _| ());
+        return Ok(Vec::new());
+    };
+    if let Some(m) = mask {
+        node.set_mask(m);
+    }
+    Ok(with_docs(c, ix, |ds, st| scored(&node, ds, st)))
+}
+
+/// The union of two rising lists of ids.
+fn merge(a: &[u64], b: &[u64]) -> Vec<u64> {
+    if a.is_empty() {
+        return b.to_vec();
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+/// The ids of the documents that may match, in rising order, from the posting lists; None: any may.
+fn candidates(n: &Node, st: &Stats) -> Option<Vec<u64>> {
+    match n {
+        Node::Token { t, .. } => Some(st.post.get(t).cloned().unwrap_or_default()),
+        Node::Terms { list, .. } => {
+            let mut all: Vec<u64> = list.iter().filter_map(|t| st.post.get(t)).flatten().copied().collect();
+            all.sort_unstable();
+            all.dedup();
+            Some(all)
+        }
+        Node::Union(kids) => {
+            let mut all: Vec<u64> = Vec::new();
+            for k in kids {
+                all = merge(&all, &candidates(k, st)?);
+            }
+            Some(all)
+        }
+        Node::Phrase { kids, .. } => {
+            let mut sets: Vec<Vec<u64>> = kids.iter().filter_map(|k| candidates(k, st)).collect();
+            sets.sort_by_key(|v| v.len());
+            let mut it = sets.into_iter();
+            let first = it.next()?;
+            Some(it.fold(first, |acc, s| {
+                acc.into_iter().filter(|x| s.binary_search(x).is_ok()).collect()
+            }))
+        }
+        Node::Num { field, lo, hi, .. } => {
+            let m = st.num_post.get(field)?;
+            if lo.is_nan() || hi.is_nan() || lo > hi {
+                return None;
+            }
+            let mut all: Vec<u64> = m
+                .range(num_key(*lo)..=num_key(*hi))
+                .flat_map(|(_, v)| v.iter().copied())
+                .collect();
+            all.sort_unstable();
+            all.dedup();
+            Some(all)
+        }
+        Node::Tag { field, vals } if vals.iter().all(|(_, prefix)| !prefix) => {
+            let mut all = Vec::new();
+            for (v, _) in vals {
+                if let Some(p) = st.tag_post.get(&(*field, v.clone())) {
+                    all.extend_from_slice(p);
+                }
+            }
+            all.sort_unstable();
+            all.dedup();
+            Some(all)
+        }
+        _ => None,
+    }
+}
+
+/// A matching document and its score.
+type Hit = (Arc<Doc>, f64);
+
+fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats) -> Vec<(Arc<Doc>, f64)> {
+    let mut out = Vec::new();
+    let some: Vec<&Arc<Doc>>;
+    let node = &resolve(node, st);
+    let docs: Box<dyn Iterator<Item = &Arc<Doc>>> = match candidates(node, st) {
+        // (most of the documents: going through all of them is cheaper than looking each up)
+        Some(ids) if ids.len() < ds.len() / 4 => {
+            some = ids.iter().filter_map(|id| ds.get(id)).collect();
+            Box::new(some.into_iter())
+        }
+        _ => Box::new(ds.values()),
+    };
+    for d in docs {
+        if let Some(r) = eval(node, d, st) {
+            let raw = r.tfidf();
+            let score = if d.score == 0.0 || d.max_freq == 0 {
+                0.0
+            } else {
+                d.score * raw / d.max_freq as f64 / r.slop()
+            };
+            out.push((d.clone(), score));
+        }
+    }
+    out
+}
+
+fn index_of(c: &Ctx, a: &[Bytes]) -> Result<Index, Reply> {
+    let name = String::from_utf8_lossy(&a[1]).to_string();
+    let ft = c.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+    ft.idx.get(&name).cloned().ok_or_else(unknown_index)
+}
+
+/// The query with the terms of the index in the place of prefixes, suffixes and words with typos: they are looked for
+/// once, not once a document.
+fn resolve(n: &Node, st: &Stats) -> Node {
+    let all = |v: &[Node]| v.iter().map(|k| resolve(k, st)).collect();
+    match n {
+        Node::Affix {
+            s,
+            prefix,
+            suffix,
+            mask,
+        } => {
+            let mut list = Vec::new();
+            if s.chars().count() >= MIN_PREFIX {
+                let from = if *prefix && !*suffix { s.as_str() } else { "" };
+                list = st
+                    .df
+                    .range::<str, _>((std::ops::Bound::Included(from), std::ops::Bound::Unbounded))
+                    .map(|(t, _)| t)
+                    .take_while(|t| t.starts_with(from))
+                    .filter(|t| !t.starts_with('+'))
+                    .filter(|t| match (prefix, suffix) {
+                        (true, false) => true,
+                        (false, true) => t.ends_with(s.as_str()),
+                        _ => t.contains(s.as_str()),
+                    })
+                    .take(MAX_EXPANSIONS)
+                    .cloned()
+                    .collect();
+            }
+            Node::Terms { list, mask: *mask }
+        }
+        Node::Fuzzy { t, d, mask } => Node::Terms {
+            list: st
+                .df
+                .keys()
+                .filter(|x| lev(x, t) <= *d)
+                .take(MAX_EXPANSIONS)
+                .cloned()
+                .collect(),
+            mask: *mask,
+        },
+        Node::Union(kids) => Node::Union(all(kids)),
+        Node::Phrase { kids, exact } => Node::Phrase {
+            kids: all(kids),
+            exact: *exact,
+        },
+        Node::Not(k) => Node::Not(Box::new(resolve(k, st))),
+        Node::Opt(k) => Node::Opt(Box::new(resolve(k, st))),
+        n => n.clone(),
+    }
+}
+
+/// The query with its `$name` parameters in place. Values are not looked through again: names in them would make a
+/// short command grow without end.
+fn substitute(q: &str, params: &[(String, String)]) -> Result<String, Reply> {
+    const MAX: usize = 16 << 20;
+    const NAME: usize = 128;
+    let mut by: HashMap<&str, &str> = HashMap::with_capacity(params.len());
+    for (k, v) in params {
+        if k.len() > NAME {
+            return Err(Reply::err("The name of a parameter is too long"));
+        }
+        by.entry(k).or_insert(v);
+    }
+    // (the longest name counts: `$ab` is not `$a` and a `b`)
+    let mut lens: Vec<usize> = by.keys().map(|k| k.len()).collect();
+    lens.sort_unstable_by(|a, b| b.cmp(a));
+    lens.dedup();
+    let mut out = String::with_capacity(q.len());
+    let mut rest = q;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let until = rest
+            .as_bytes()
+            .iter()
+            .take(NAME)
+            .position(|c| *c == b'$')
+            .unwrap_or(NAME);
+        let found = lens
+            .iter()
+            .filter(|n| **n <= until)
+            .find_map(|&n| Some((n, *by.get(rest.get(..n)?)?)));
+        match found {
+            Some((n, v)) => {
+                out.push_str(v);
+                rest = &rest[n..];
+            }
+            None => out.push('$'),
+        }
+        if out.len() > MAX {
+            return Err(Reply::err("The query with its parameters is too long"));
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// An order of numbers that holds for all of them: NaN is the greatest.
+fn cmp_num(a: f64, b: f64) -> std::cmp::Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+}
+
+fn sort_value(d: &Doc, ix: &Index, fi: usize) -> Option<SortV> {
+    let f = &ix.fields[fi];
+    match f.kind {
+        Kind::Numeric => d.nums[fi].first().map(|x| SortV::N(*x)),
+        _ => d.text[fi]
+            .as_ref()
+            .map(|s| SortV::S(if f.unf { s.clone() } else { s.to_lowercase() })),
+    }
+}
+
+#[derive(PartialEq, PartialOrd)]
+enum SortV {
+    N(f64),
+    S(String),
+}
+
+fn cmp_opt(a: &Option<SortV>, b: &Option<SortV>) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (a, b) {
+        (None, None) => Equal,
+        (None, _) => Greater,
+        (_, None) => Less,
+        (Some(SortV::N(x)), Some(SortV::N(y))) => cmp_num(*x, *y),
+        (Some(x), Some(y)) => x.partial_cmp(y).unwrap_or(Equal),
+    }
+}
+
+pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let Ok(ix) = index_of(c, a) else {
+        return no_such_index(&a[1]);
+    };
+    let mut q = String::from_utf8_lossy(&a[2]).to_string();
+    let (mut nocontent, mut withscores, mut verbatim, mut stop) = (false, false, false, true);
+    let (mut off, mut num) = (0usize, 10usize);
+    let mut ret: Option<Vec<(String, String)>> = None;
+    let mut sortby: Option<(usize, bool)> = None;
+    let mut inkeys: Option<Vec<Bytes>> = None;
+    let mut infields: Option<Vec<String>> = None;
+    let mut filters: Vec<(usize, f64, bool, f64, bool)> = Vec::new();
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut i = 3;
+    let s = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+    let field_of = |n: &str| ix.fields.iter().position(|f| f.name == n.trim_start_matches('@'));
+    while i < a.len() {
+        let w = &a[i];
+        let arg = |k: usize| {
+            a.get(i + k)
+                .ok_or_else(|| Reply::err(format!("Missing argument for {}", s(w).to_uppercase())))
+        };
+        macro_rules! tryr {
+            ($e:expr) => {
+                match $e {
+                    Ok(x) => x,
+                    Err(e) => return e,
+                }
+            };
+        }
+        if eq(w, "nocontent") {
+            nocontent = true;
+        } else if eq(w, "withscores") {
+            withscores = true;
+        } else if eq(w, "verbatim") {
+            verbatim = true;
+        } else if eq(w, "nostopwords") {
+            stop = false;
+        } else if eq(w, "withpayloads") || eq(w, "withsortkeys") || eq(w, "explainscore") || eq(w, "inorder") {
+        } else if eq(w, "limit") {
+            let o = tryr!(cmd::count(tryr!(arg(1))));
+            let n = tryr!(cmd::count(tryr!(arg(2))));
+            off = o;
+            num = n;
+            i += 2;
+        } else if eq(w, "return") {
+            let n = tryr!(cmd::count(tryr!(arg(1))));
+            let mut v = Vec::new();
+            let mut j = i + 2;
+            let end = i + 2 + n;
+            if end > a.len() {
+                return Reply::err("Bad arguments for RETURN: Expected an argument, but none provided");
+            }
+            while j < end {
+                let f = s(&a[j]);
+                if j + 2 < end + 1 && a.get(j + 1).is_some_and(|x| eq(x, "as")) && j + 2 < end {
+                    v.push((f, s(&a[j + 2])));
+                    j += 3;
+                } else {
+                    v.push((f.clone(), f));
+                    j += 1;
+                }
+            }
+            if n == 0 {
+                nocontent = true;
+            }
+            ret = Some(v);
+            i = end - 1;
+        } else if eq(w, "sortby") {
+            let f = s(tryr!(arg(1)));
+            let Some(fi) = field_of(&f) else {
+                return Reply::err(format!(
+                    "Property `{}` not loaded nor in schema",
+                    f.trim_start_matches('@')
+                ));
+            };
+            let mut asc = true;
+            if a.get(i + 2).is_some_and(|x| eq(x, "desc")) {
+                asc = false;
+                i += 1;
+            } else if a.get(i + 2).is_some_and(|x| eq(x, "asc")) {
+                i += 1;
+            }
+            if a.get(i + 2).is_some_and(|x| eq(x, "withcount")) {
+                i += 1;
+            }
+            sortby = Some((fi, asc));
+            i += 1;
+        } else if eq(w, "inkeys") {
+            let n = tryr!(cmd::count(tryr!(arg(1))));
+            inkeys = Some(a.get(i + 2..i + 2 + n).unwrap_or(&[]).to_vec());
+            i += 1 + n;
+        } else if eq(w, "infields") {
+            let n = tryr!(cmd::count(tryr!(arg(1))));
+            infields = Some(a.get(i + 2..i + 2 + n).unwrap_or(&[]).iter().map(|x| s(x)).collect());
+            i += 1 + n;
+        } else if eq(w, "filter") {
+            let f = s(tryr!(arg(1)));
+            let Some(fi) = field_of(&f) else {
+                return Reply::err(format!("Unknown field `{f}`"));
+            };
+            let b = |x: &[u8]| -> Result<(f64, bool), Reply> {
+                let t = s(x);
+                let (ex, t) = match t.strip_prefix('(') {
+                    Some(r) => (true, r.to_string()),
+                    None => (false, t),
+                };
+                let v = match t.to_ascii_lowercase().as_str() {
+                    "inf" | "+inf" => f64::INFINITY,
+                    "-inf" => f64::NEG_INFINITY,
+                    _ => t.parse::<f64>().map_err(|_| Reply::err("Bad lower range"))?,
+                };
+                Ok((v, ex))
+            };
+            let (lo, le) = tryr!(b(tryr!(arg(2))));
+            let (hi, he) = tryr!(b(tryr!(arg(3))));
+            filters.push((fi, lo, le, hi, he));
+            i += 3;
+        } else if eq(w, "params") {
+            let n = tryr!(cmd::count(tryr!(arg(1))));
+            let kv = a.get(i + 2..i + 2 + n).unwrap_or(&[]);
+            for p in kv.chunks(2) {
+                if p.len() == 2 {
+                    params.push((s(&p[0]), s(&p[1])));
+                }
+            }
+            i += 1 + n;
+        } else if eq(w, "dialect")
+            || eq(w, "timeout")
+            || eq(w, "language")
+            || eq(w, "slop")
+            || eq(w, "scorer")
+            || eq(w, "expander")
+            || eq(w, "payload")
+        {
+            if eq(w, "scorer") && !a.get(i + 1).is_some_and(|x| eq(x, "tfidf")) {
+                return Reply::err("Scoring functions other than TFIDF are not supported by this server");
+            }
+            i += 1;
+        } else if eq(w, "highlight") || eq(w, "summarize") || eq(w, "geofilter") {
+            return Reply::err(format!("{} is not supported by this server", s(w).to_uppercase()));
+        } else {
+            return Reply::err(format!("Unknown argument `{}` at position {}", s(w), i));
+        }
+        i += 1;
+    }
+    if !params.is_empty() {
+        q = match substitute(&q, &params) {
+            Ok(q) => q,
+            Err(e) => return e,
+        };
+    }
+    // (INFIELDS: text terms only match in these fields; the documents are kept for all queries of the index)
+    let mask = infields.as_ref().map(|fs| fields_mask(&ix, fs));
+    let mut hits = match run_query(c, &ix, &q, verbatim, stop, mask) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    if let Some(ks) = &inkeys {
+        let ks: HashSet<&Bytes> = ks.iter().collect();
+        hits.retain(|(d, _)| ks.contains(&d.key));
+    }
+    for (fi, lo, le, hi, he) in &filters {
+        hits.retain(|(d, _)| {
+            d.nums[*fi]
+                .iter()
+                .any(|&x| (if *le { x > *lo } else { x >= *lo }) && (if *he { x < *hi } else { x <= *hi }))
+        });
+    }
+    let total = hits.len();
+    // (only the page is put in order: the ids make the order total)
+    let top = |hits: &mut Vec<Hit>, cmp: &dyn Fn(&Hit, &Hit) -> std::cmp::Ordering| {
+        let k = off.saturating_add(num);
+        if k < hits.len() {
+            hits.select_nth_unstable_by(k, cmp);
+            hits.truncate(k);
+        }
+        hits.sort_by(cmp);
+    };
+    match sortby {
+        Some((fi, asc)) => top(&mut hits, &|(x, _), (y, _)| {
+            let o = cmp_opt(&sort_value(x, &ix, fi), &sort_value(y, &ix, fi));
+            let o = if asc { o } else { o.reverse() };
+            o.then(x.id.cmp(&y.id))
+        }),
+        None => top(&mut hits, &|(x, sx), (y, sy)| cmp_num(*sy, *sx).then(x.id.cmp(&y.id))),
+    }
+    let mut out = vec![Reply::Int(total as i64)];
+    for (d, score) in hits.into_iter().skip(off).take(num) {
+        out.push(Reply::Bulk(d.key.clone()));
+        if withscores {
+            out.push(Reply::Bulk(fmt_score(score).into_bytes()));
+        }
+        if nocontent {
+            continue;
+        }
+        let fields: Vec<Reply> = match &ret {
+            None => {
+                // (SORTBY: the sort key comes first)
+                let mut v = Vec::new();
+                let mut skip: Option<&str> = None;
+                if let Some((fi, _)) = sortby {
+                    let f = &ix.fields[fi];
+                    if let Some(t) = &d.text[fi] {
+                        let shown = match (&f.kind, d.nums[fi].first()) {
+                            (Kind::Numeric, Some(x)) => fmt_g12(*x),
+                            _ => t.clone(),
+                        };
+                        v.push(Reply::Bulk(f.name.clone().into_bytes()));
+                        v.push(Reply::Bulk(shown.into_bytes()));
+                        if !ix.json {
+                            skip = Some(f.path.as_str());
+                        }
+                    }
+                }
+                for (k, x) in &d.content {
+                    if skip.is_some_and(|p| p.as_bytes() == k.as_slice()) {
+                        continue;
+                    }
+                    v.push(Reply::Bulk(k.clone()));
+                    v.push(Reply::Bulk(x.clone()));
+                }
+                v
+            }
+            Some(rs) => {
+                let mut v = Vec::new();
+                for (f, alias) in rs {
+                    let val = match ix.fields.iter().position(|x| &x.name == f || &x.path == f) {
+                        Some(fi) => d.text[fi].clone(),
+                        None if !ix.json => d
+                            .content
+                            .iter()
+                            .find(|(k, _)| k == f.as_bytes())
+                            .map(|(_, v)| String::from_utf8_lossy(v).to_string()),
+                        None => None,
+                    };
+                    if let Some(val) = val {
+                        v.push(Reply::Bulk(alias.clone().into_bytes()));
+                        v.push(Reply::Bulk(val.into_bytes()));
+                    }
+                }
+                v
+            }
+        };
+        out.push(Reply::Array(fields));
+    }
+    Reply::Array(out)
+}
+
+fn fmt_score(x: f64) -> String {
+    if x.is_infinite() {
+        return if x > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    format!("{x}")
+}
+
+pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let name = String::from_utf8_lossy(&a[1]).to_string();
+    if c.kv
+        .ft
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .idx
+        .contains_key(&name)
+    {
+        return Reply::err("Index already exists");
+    }
+    let ix = match parse_create(&name, &a[2..]) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    save(c, &ix);
+    // (the documents there now get their ids in the order the keys are found)
+    let now = c.now;
+    let mut keys: Vec<Bytes> = Vec::new();
+    for g in c.lk.shards() {
+        for e in g.all() {
+            if !e.expired(now) && crate::dbs::is_of(0, &e.key) && ix.prefixes.iter().any(|p| e.key.starts_with(p)) {
+                keys.push(e.key.clone());
+            }
+        }
+    }
+    let mut ft = c.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+    let ft = &mut *ft;
+    for k in keys {
+        doc_id(&mut ft.ids, &mut ft.next, &k);
+    }
+    Reply::Ok
+}
+
+/// Keeps the definition in the metadata (journal, snapshots, replicas) and in memory.
+fn save(c: &mut Ctx, ix: &Index) {
+    let v = J::Arr(
+        ix.args
+            .iter()
+            .map(|args| {
+                J::Arr(
+                    args.iter()
+                        .map(|x| J::Str(String::from_utf8_lossy(x).to_string()))
+                        .collect(),
+                )
+            })
+            .collect(),
+    )
+    .to_text();
+    let k = format!("{META_PREFIX}{}", ix.name);
+    c.kv.meta_local(&k, Some(v.clone()));
+    c.journal(vec![b"RYNTAR.META".to_vec(), k.into_bytes(), v.into_bytes()]);
+}
+
+/// An index from its metadata (`load` of the journal and snapshots).
+pub fn load(ft: &mut Ft, name: &str, v: Option<&str>) {
+    ft.forget(name);
+    let Some(v) = v else {
+        ft.idx.shift_remove(name);
+        return;
+    };
+    let Ok(J::Arr(parts)) = json::parse(v.as_bytes()) else {
+        return;
+    };
+    let mut ix: Option<Index> = None;
+    for p in parts {
+        let J::Arr(args) = p else { continue };
+        let args: Vec<Bytes> = args
+            .into_iter()
+            .map(|x| match x {
+                J::Str(s) => s.into_bytes(),
+                x => x.to_text().into_bytes(),
+            })
+            .collect();
+        match &mut ix {
+            None => ix = parse_create(name, &args).ok(),
+            Some(i) => {
+                if add_fields(i, &args).is_ok() {
+                    i.args.push(args);
+                }
+            }
+        }
+    }
+    if let Some(i) = ix {
+        ft.idx.insert(name.to_string(), i);
+    }
+}
+
+pub fn dropindex(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let ix = match index_of(c, a) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let dd = match a.get(2) {
+        None => false,
+        Some(w) if eq(w, "dd") && a.len() == 3 => true,
+        _ => return cmd::syntax(),
+    };
+    if dd {
+        let ds = docs(c, &ix);
+        for d in ds {
+            c.del(&d.key);
+            c.journal(vec![b"DEL".to_vec(), d.key.clone()]);
+        }
+    }
+    let k = format!("{META_PREFIX}{}", ix.name);
+    c.kv.meta_local(&k, None);
+    c.journal(vec![b"RYNTAR.UNMETA".to_vec(), k.into_bytes()]);
+    Reply::Ok
+}
+
+/// FLUSHALL and FLUSHDB of database 0 drop every index, as in RediSearch.
+pub fn drop_all(c: &mut Ctx) {
+    if c.db != 0 || !c.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let names: Vec<String> =
+        c.kv.ft
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .idx
+            .keys()
+            .cloned()
+            .collect();
+    for n in names {
+        let k = format!("{META_PREFIX}{n}");
+        c.kv.meta_local(&k, None);
+        c.journal(vec![b"RYNTAR.UNMETA".to_vec(), k.into_bytes()]);
+    }
+}
+
+pub fn list(c: &mut Ctx, _a: &[Bytes]) -> Reply {
+    let ft = c.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+    Reply::Array(ft.idx.keys().map(|k| Reply::Simple(k.clone())).collect())
+}
+
+pub fn alter(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let mut ix = match index_of(c, a) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let mut i = 2;
+    if a.get(i).is_some_and(|w| eq(w, "skipinitialscan")) {
+        i += 1;
+    }
+    if !(a.get(i).is_some_and(|w| eq(w, "schema")) && a.get(i + 1).is_some_and(|w| eq(w, "add"))) {
+        return Reply::err("Unknown action passed to ALTER SCHEMA");
+    }
+    let add = &a[i + 2..];
+    if add.is_empty() {
+        return Reply::err("No fields provided");
+    }
+    if let Err(e) = add_fields(&mut ix, add) {
+        return e;
+    }
+    ix.args.push(add.to_vec());
+    save(c, &ix);
+    Reply::Ok
+}
+
+pub fn tagvals(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let ix = match index_of(c, a) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let f = String::from_utf8_lossy(&a[2]).to_string();
+    let Some(fi) = ix.fields.iter().position(|x| x.name == f) else {
+        return Reply::err(format!("No such field `{f}`"));
+    };
+    if !matches!(ix.fields[fi].kind, Kind::Tag { .. }) {
+        return Reply::err(format!("Field `{f}` is not a tag field"));
+    }
+    let mut vals = BTreeSet::new();
+    for d in docs(c, &ix) {
+        vals.extend(d.tags[fi].iter().cloned());
+    }
+    Reply::Set(vals.into_iter().map(|v| Reply::Bulk(v.into_bytes())).collect())
+}
+
+pub fn info(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let Ok(ix) = index_of(c, a) else {
+        return Reply::err("Unknown index name");
+    };
+    let (ndocs, nterms, records, with_max_id) = with_docs(c, &ix, |ds, st| {
+        let records: usize = ds
+            .values()
+            .map(|d| d.terms.values().map(|t| t.pos.len()).sum::<usize>())
+            .sum();
+        (ds.len(), st.df.len(), records, ds.keys().next_back().copied())
+    });
+    let b = |s: &str| Reply::Simple(s.to_string());
+    let bv = |s: &str| Reply::Bulk(s.as_bytes().to_vec());
+    let mut attrs = Vec::new();
+    for f in &ix.fields {
+        let mut v = vec![b("identifier"), b(&f.path), b("attribute"), b(&f.name), b("type")];
+        match &f.kind {
+            Kind::Text { weight, nostem } => {
+                v.push(b("TEXT"));
+                v.push(b("WEIGHT"));
+                v.push(bv(&fmt_num(*weight)));
+                if *nostem {
+                    v.push(b("NOSTEM"));
+                }
+            }
+            Kind::Tag { sep, case } => {
+                v.push(b("TAG"));
+                v.push(b("SEPARATOR"));
+                v.push(b(&(*sep as char).to_string()));
+                if *case {
+                    v.push(b("CASESENSITIVE"));
+                }
+            }
+            Kind::Numeric => v.push(b("NUMERIC")),
+            Kind::Geo => v.push(b("GEO")),
+        }
+        if f.sortable {
+            v.push(b("SORTABLE"));
+            if f.unf {
+                v.push(b("UNF"));
+            }
+        }
+        if f.noindex {
+            v.push(b("NOINDEX"));
+        }
+        attrs.push(Reply::Array(v));
+    }
+    let max_id = {
+        let ft = c.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+        let top = with_max_id.unwrap_or(0);
+        top.max(ft.next.min(ndocs as u64))
+    };
+    Reply::Array(vec![
+        b("index_name"),
+        b(&ix.name),
+        b("index_options"),
+        Reply::Array(vec![]),
+        b("index_definition"),
+        Reply::Array(vec![
+            b("key_type"),
+            b(if ix.json { "JSON" } else { "HASH" }),
+            b("prefixes"),
+            Reply::Array(
+                ix.prefixes
+                    .iter()
+                    .map(|p| Reply::Simple(String::from_utf8_lossy(p).to_string()))
+                    .collect(),
+            ),
+            b("default_score"),
+            bv(&fmt_num(ix.score)),
+        ]),
+        b("attributes"),
+        Reply::Array(attrs),
+        b("num_docs"),
+        Reply::Int(ndocs as i64),
+        b("max_doc_id"),
+        Reply::Int(max_id as i64),
+        b("num_terms"),
+        Reply::Int(nterms as i64),
+        b("num_records"),
+        Reply::Int(records as i64),
+        b("hash_indexing_failures"),
+        Reply::Int(0),
+        b("indexing"),
+        Reply::Int(0),
+        b("percent_indexed"),
+        b("1"),
+    ])
+}
+
+// ---- FT.AGGREGATE ----
+
+enum Step {
+    Group {
+        by: Vec<String>,
+        reducers: Vec<(String, Vec<String>, String)>,
+    },
+    Sort {
+        by: Vec<(String, bool)>,
+        max: Option<usize>,
+    },
+    Limit(usize, usize),
+}
+
+type Row = indexmap::IndexMap<String, AV>;
+
+#[derive(Clone, Debug, PartialEq)]
+enum AV {
+    S(String),
+    N(f64),
+    L(Vec<AV>),
+    Nil,
+}
+
+impl AV {
+    fn reply(&self) -> Reply {
+        match self {
+            AV::S(s) => Reply::Bulk(s.clone().into_bytes()),
+            AV::N(x) => Reply::Bulk(fmt_g12(*x).into_bytes()),
+            AV::L(v) => Reply::Array(v.iter().map(AV::reply).collect()),
+            AV::Nil => Reply::Nil,
+        }
+    }
+
+    fn num(&self) -> Option<f64> {
+        match self {
+            AV::N(x) => Some(*x),
+            AV::S(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    fn key(&self) -> String {
+        match self {
+            AV::S(s) => s.clone(),
+            AV::N(x) => fmt_g12(*x),
+            AV::L(v) => v.iter().map(AV::key).collect::<Vec<_>>().join(","),
+            AV::Nil => String::new(),
+        }
+    }
+}
+
+/// `%.12g`, as RediSearch prints numbers of an aggregation.
+fn fmt_g12(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    if x == 0.0 {
+        return "0".into();
+    }
+    let e = x.abs().log10().floor() as i32;
+    if !(-5..12).contains(&e) {
+        let s = format!("{:.11e}", x);
+        let (m, ex) = s.split_once('e').unwrap_or((&s, "0"));
+        let m = m.trim_end_matches('0').trim_end_matches('.');
+        let ex: i32 = ex.parse().unwrap_or(0);
+        return format!("{m}e{}{:02}", if ex < 0 { '-' } else { '+' }, ex.abs());
+    }
+    let dec = (11 - e).max(0) as usize;
+    let s = format!("{:.*}", dec, x);
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
+}
+
+fn reducer_default_name(f: &str, args: &[String]) -> String {
+    let mut n = format!("__generated_alias{}", f.to_lowercase());
+    for a in args {
+        n.push_str(&a.trim_start_matches('@').to_lowercase());
+    }
+    n
+}
+
+fn reduce(f: &str, args: &[String], rows: &[Row]) -> Result<AV, Reply> {
+    let field = args
+        .first()
+        .map(|a| a.trim_start_matches('@').to_string())
+        .unwrap_or_default();
+    let vals = || rows.iter().map(|r| r.get(&field).cloned().unwrap_or(AV::Nil));
+    let nums = || vals().filter_map(|v| v.num()).collect::<Vec<f64>>();
+    Ok(match f.to_lowercase().as_str() {
+        "count" => AV::N(rows.len() as f64),
+        "count_distinct" | "count_distinctish" => {
+            let s: BTreeSet<String> = vals().filter(|v| *v != AV::Nil).map(|v| v.key()).collect();
+            AV::N(s.len() as f64)
+        }
+        "sum" => AV::N(nums().iter().sum()),
+        "min" => nums()
+            .into_iter()
+            .reduce(f64::min)
+            .map(AV::N)
+            .unwrap_or(AV::N(f64::INFINITY)),
+        "max" => nums()
+            .into_iter()
+            .reduce(f64::max)
+            .map(AV::N)
+            .unwrap_or(AV::N(f64::NEG_INFINITY)),
+        "avg" => {
+            let n = nums();
+            if n.is_empty() {
+                AV::N(f64::NAN)
+            } else {
+                AV::N(n.iter().sum::<f64>() / n.len() as f64)
+            }
+        }
+        "tolist" => {
+            let mut seen: Vec<AV> = Vec::new();
+            for v in vals() {
+                if v != AV::Nil && !seen.contains(&v) {
+                    seen.push(v);
+                }
+            }
+            AV::L(seen)
+        }
+        "first_value" => vals().find(|v| *v != AV::Nil).unwrap_or(AV::Nil),
+        _ => return Err(Reply::err(format!("No such reducer `{f}`"))),
+    })
+}
+
+pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let Ok(ix) = index_of(c, a) else {
+        return no_such_index(&a[1]);
+    };
+    let s = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+    let q = s(&a[2]);
+    let mut load: Vec<String> = Vec::new();
+    let mut load_all = false;
+    let mut steps: Vec<Step> = Vec::new();
+    let mut verbatim = false;
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut i = 3;
+    let count = |i: usize| -> Result<usize, Reply> {
+        a.get(i)
+            .ok_or_else(|| Reply::err("Bad arguments: Expected an argument, but none provided"))
+            .and_then(|b| cmd::count(b))
+    };
+    macro_rules! tryr {
+        ($e:expr) => {
+            match $e {
+                Ok(x) => x,
+                Err(e) => return e,
+            }
+        };
+    }
+    while i < a.len() {
+        let w = &a[i];
+        if eq(w, "verbatim") {
+            verbatim = true;
+            i += 1;
+        } else if eq(w, "load") {
+            if a.get(i + 1).is_some_and(|x| x == b"*") {
+                load_all = true;
+                i += 2;
+                continue;
+            }
+            let n = tryr!(count(i + 1));
+            load.extend(
+                a.get(i + 2..i + 2 + n)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|x| s(x).trim_start_matches('@').to_string()),
+            );
+            i += 2 + n;
+        } else if eq(w, "groupby") {
+            let n = tryr!(count(i + 1));
+            let by: Vec<String> = a.get(i + 2..i + 2 + n).unwrap_or(&[]).iter().map(|x| s(x)).collect();
+            if by.iter().any(|b| !b.starts_with('@')) {
+                return Reply::err(
+                    "Bad arguments for GROUPBY: Unknown property `".to_string()
+                        + &by[0]
+                        + "`. Did you mean `@"
+                        + &by[0]
+                        + "`?",
+                );
+            }
+            i += 2 + n;
+            let mut reducers = Vec::new();
+            while a.get(i).is_some_and(|x| eq(x, "reduce")) {
+                let f = a.get(i + 1).map(|x| s(x)).unwrap_or_default();
+                let n = tryr!(count(i + 2));
+                let args: Vec<String> = a.get(i + 3..i + 3 + n).unwrap_or(&[]).iter().map(|x| s(x)).collect();
+                i += 3 + n;
+                let mut name = reducer_default_name(&f, &args);
+                if a.get(i).is_some_and(|x| eq(x, "as")) {
+                    name = a.get(i + 1).map(|x| s(x)).unwrap_or_default();
+                    i += 2;
+                }
+                reducers.push((f, args, name));
+            }
+            steps.push(Step::Group {
+                by: by.iter().map(|b| b.trim_start_matches('@').to_string()).collect(),
+                reducers,
+            });
+        } else if eq(w, "sortby") {
+            let n = tryr!(count(i + 1));
+            let args: Vec<String> = a.get(i + 2..i + 2 + n).unwrap_or(&[]).iter().map(|x| s(x)).collect();
+            i += 2 + n;
+            let mut by = Vec::new();
+            let mut j = 0;
+            while j < args.len() {
+                let f = args[j].trim_start_matches('@').to_string();
+                let mut asc = true;
+                if args.get(j + 1).is_some_and(|x| x.eq_ignore_ascii_case("desc")) {
+                    asc = false;
+                    j += 1;
+                } else if args.get(j + 1).is_some_and(|x| x.eq_ignore_ascii_case("asc")) {
+                    j += 1;
+                }
+                by.push((f, asc));
+                j += 1;
+            }
+            let mut max = None;
+            if a.get(i).is_some_and(|x| eq(x, "max")) {
+                max = Some(tryr!(count(i + 1)));
+                i += 2;
+            }
+            steps.push(Step::Sort { by, max });
+        } else if eq(w, "limit") {
+            let o = tryr!(count(i + 1));
+            let n = tryr!(count(i + 2));
+            steps.push(Step::Limit(o, n));
+            i += 3;
+        } else if eq(w, "params") {
+            let n = tryr!(count(i + 1));
+            for p in a.get(i + 2..i + 2 + n).unwrap_or(&[]).chunks(2) {
+                if p.len() == 2 {
+                    params.push((s(&p[0]), s(&p[1])));
+                }
+            }
+            i += 2 + n;
+        } else if eq(w, "dialect") || eq(w, "timeout") {
+            i += 2;
+        } else if eq(w, "apply") || eq(w, "filter") || eq(w, "withcursor") {
+            return Reply::err(format!("{} is not supported by this server", s(w).to_uppercase()));
+        } else {
+            return Reply::err(format!("Unknown argument `{}`", s(w)));
+        }
+    }
+    let q = if params.is_empty() {
+        q
+    } else {
+        match substitute(&q, &params) {
+            Ok(q) => q,
+            Err(e) => return e,
+        }
+    };
+    // (fields the steps name are read from the documents; sort keys are shown with the loaded fields)
+    let mut refs: Vec<String> = Vec::new();
+    let mut shown_extra: Vec<String> = Vec::new();
+    for st in &steps {
+        match st {
+            Step::Group { by, reducers } => {
+                refs.extend(by.iter().cloned());
+                for (_, args, _) in reducers {
+                    refs.extend(
+                        args.iter()
+                            .filter(|x| x.starts_with('@'))
+                            .map(|x| x.trim_start_matches('@').to_string()),
+                    );
+                }
+            }
+            Step::Sort { by, .. } => {
+                for (f, _) in by {
+                    refs.push(f.clone());
+                    if !load.contains(f) && !shown_extra.contains(f) {
+                        shown_extra.push(f.clone());
+                    }
+                }
+            }
+            Step::Limit(..) => {}
+        }
+    }
+    let hits = match run_query(c, &ix, &q, verbatim, true, None) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let mut rows: Vec<Row> = Vec::new();
+    for (d, _) in &hits {
+        let mut r = Row::new();
+        // (sortable fields are there without LOAD; LOAD adds the others)
+        for (fi, f) in ix.fields.iter().enumerate() {
+            let wanted = load_all || load.contains(&f.name) || f.sortable || refs.contains(&f.name);
+            if !wanted {
+                continue;
+            }
+            if let Some(t) = &d.text[fi] {
+                let v = match (&f.kind, d.nums[fi].first()) {
+                    (Kind::Numeric, Some(x)) if !load.contains(&f.name) => AV::N(*x),
+                    _ => AV::S(t.clone()),
+                };
+                r.insert(f.name.clone(), v);
+            }
+        }
+        if !ix.json {
+            for l in &load {
+                if !r.contains_key(l) {
+                    if let Some((_, v)) = d.content.iter().find(|(k, _)| k == l.as_bytes()) {
+                        r.insert(l.clone(), AV::S(String::from_utf8_lossy(v).to_string()));
+                    }
+                }
+            }
+            if load_all {
+                for (k, v) in &d.content {
+                    r.entry(String::from_utf8_lossy(k).to_string())
+                        .or_insert(AV::S(String::from_utf8_lossy(v).to_string()));
+                }
+            }
+        } else if load_all {
+            for (k, v) in &d.content {
+                r.insert(
+                    String::from_utf8_lossy(k).to_string(),
+                    AV::S(String::from_utf8_lossy(v).to_string()),
+                );
+            }
+        }
+        // (only what LOAD named, the sortables and later steps show up)
+        rows.push(r);
+    }
+    let shown: Option<Vec<String>> = if load_all {
+        None
+    } else {
+        Some(load.iter().cloned().chain(shown_extra.iter().cloned()).collect())
+    };
+    let mut grouped = false;
+    for st in &steps {
+        match st {
+            Step::Group { by, reducers } => {
+                grouped = true;
+                let mut groups: indexmap::IndexMap<Vec<String>, (Vec<AV>, Vec<Row>)> = indexmap::IndexMap::new();
+                for r in rows.drain(..) {
+                    let vals: Vec<AV> = by.iter().map(|b| r.get(b).cloned().unwrap_or(AV::Nil)).collect();
+                    let k: Vec<String> = vals.iter().map(AV::key).collect();
+                    groups.entry(k).or_insert_with(|| (vals, Vec::new())).1.push(r);
+                }
+                for (_, (vals, members)) in groups {
+                    let mut r = Row::new();
+                    for (b, v) in by.iter().zip(vals) {
+                        r.insert(b.clone(), v);
+                    }
+                    for (f, args, name) in reducers {
+                        let v = tryr!(reduce(f, args, &members));
+                        r.insert(name.clone(), v);
+                    }
+                    rows.push(r);
+                }
+            }
+            Step::Sort { by, max } => {
+                // (a column is one of numbers or one of texts: pairs compared either way would have no order)
+                let numbers: Vec<bool> = by
+                    .iter()
+                    .map(|(f, _)| {
+                        let there = |r: &&Row| r.get(f).is_some_and(|v| *v != AV::Nil);
+                        rows.iter().filter(there).all(|r| r.get(f).and_then(AV::num).is_some())
+                    })
+                    .collect();
+                rows.sort_by(|x, y| {
+                    for ((f, asc), numbers) in by.iter().zip(&numbers) {
+                        let (p, q) = (x.get(f), y.get(f));
+                        let num = |v: Option<&AV>| v.filter(|_| *numbers).and_then(AV::num);
+                        let o = match (num(p), num(q)) {
+                            (Some(a), Some(b)) => cmp_num(a, b),
+                            _ => match (p.filter(|v| **v != AV::Nil), q.filter(|v| **v != AV::Nil)) {
+                                (None, None) => std::cmp::Ordering::Equal,
+                                (None, _) => std::cmp::Ordering::Less,
+                                (_, None) => std::cmp::Ordering::Greater,
+                                (Some(a), Some(b)) => a.key().cmp(&b.key()),
+                            },
+                        };
+                        let o = if *asc { o } else { o.reverse() };
+                        if o != std::cmp::Ordering::Equal {
+                            return o;
+                        }
+                    }
+                    std::cmp::Ordering::Equal
+                });
+                if let Some(m) = max {
+                    rows.truncate(*m);
+                }
+            }
+            Step::Limit(o, n) => {
+                rows = rows.into_iter().skip(*o).take(*n).collect();
+            }
+        }
+    }
+    let total = if grouped { rows.len() } else { hits.len() };
+    let mut out = vec![Reply::Int(total as i64)];
+    for r in rows {
+        let mut v = Vec::new();
+        match (&shown, grouped) {
+            (Some(sh), false) => {
+                for k in sh {
+                    if let Some(x) = r.get(k) {
+                        v.push(Reply::Bulk(k.clone().into_bytes()));
+                        v.push(x.reply());
+                    }
+                }
+            }
+            _ => {
+                for (k, x) in &r {
+                    v.push(Reply::Bulk(k.clone().into_bytes()));
+                    v.push(x.reply());
+                }
+            }
+        }
+        out.push(Reply::Array(v));
+    }
+    Reply::Array(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_and_numbers() {
+        let stop: Vec<String> = STOPWORDS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            tokenize("The Running-dogs, x\\-ray", &stop),
+            vec!["running", "dogs", "x-ray"]
+        );
+        assert_eq!(idf(3, 1), 2.0);
+        assert_eq!(idf(3, 2), 1.0);
+        assert_eq!(fmt_g12(7.0 / 3.0), "2.33333333333");
+        assert_eq!(fmt_g12(15.0), "15");
+    }
+}

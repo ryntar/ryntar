@@ -16,7 +16,6 @@ use std::time::Instant;
 #[derive(Clone)]
 pub struct Target {
     pub index: Arc<Index>,
-    #[allow(dead_code)]
     pub shard: u32,
     pub snap: Arc<ShardSnapshot>,
 }
@@ -212,6 +211,8 @@ pub struct SearchReq {
     pub deadline: Option<Instant>,
     /// the `knn` section: nearest-vector clauses whose documents join those of `query` (see `vectors`)
     pub knn: Option<Arc<crate::vectors::KnnSearch>>,
+    /// a `retriever` that combines others (see `retrievers`)
+    pub rank: Option<Arc<crate::retrievers::Compound>>,
     /// `_source.exclude_vectors`: whether vectors are left out of `_source` (`None` — as the index is set up)
     pub exclude_vectors: Option<bool>,
     /// Term statistics are taken over all shards of an index instead of the shard alone (never set from a
@@ -542,6 +543,9 @@ impl SearchReq {
         let o = body
             .as_object()
             .ok_or_else(|| EsError::parsing("request body must be an object"))?;
+        // (a plain retriever is another spelling of `query` or of the `knn` section)
+        let plain = crate::retrievers::expand(o)?;
+        let o = plain.as_ref().unwrap_or(o);
         for k in o.keys() {
             if !matches!(
                 k.as_str(),
@@ -621,15 +625,7 @@ impl SearchReq {
             }
         }
         let param = |n: &str| params.iter().rev().find(|(k, _)| k == n).map(|(_, v)| v.clone());
-        // (a retriever is another spelling of `query` or of the `knn` section)
-        let retriever = match o.get("retriever") {
-            Some(r) => Some(crate::vectors::parse_retriever(r, o)?),
-            None => None,
-        };
-        let (query_def, knn_def) = match &retriever {
-            Some((q, k)) => (q.as_ref(), k.as_ref()),
-            None => (o.get("query"), o.get("knn")),
-        };
+        let (query_def, knn_def) = (o.get("query"), o.get("knn"));
         let query = match query_def {
             Some(q) => query::parse(q)?,
             None => Q::MatchAll(1.0),
@@ -662,7 +658,8 @@ impl SearchReq {
             }
         };
         let from = num("from", 0)?;
-        let size = num("size", 10)?;
+        let rank = crate::retrievers::compound(o, params)?;
+        let size = num("size", rank.as_ref().map_or(10, |r| r.window))?;
         let sort: Vec<SortSpec> = match o.get("sort") {
             None => vec![],
             Some(J::Array(a)) => a.iter().map(sort_items).collect::<EsResult<Vec<_>>>()?.concat(),
@@ -869,8 +866,9 @@ impl SearchReq {
                     Some(Instant::now() + d)
                 }
             }
-            (None, None) => None,
+            (None, None) => crate::query::limits::default_search_timeout().map(|d| Instant::now() + d),
         };
+        let deadline = [deadline, UNTIL.with(|u| u.get())].into_iter().flatten().min();
         let track_total = match o.get("track_total_hits") {
             Some(J::Bool(true)) => Some(u64::MAX),
             Some(J::Bool(false)) => None,
@@ -967,6 +965,7 @@ impl SearchReq {
                 Some(k) => crate::vectors::parse_section(k, size, query_def.is_some())?,
                 None => None,
             },
+            rank,
             exclude_vectors: match o.get("_source").and_then(|s| s.get("exclude_vectors")) {
                 Some(x) => Some(x == &J::Bool(true) || x.as_str() == Some("true")),
                 None => param("_source_exclude_vectors").map(|x| x == "true"),
@@ -1715,7 +1714,9 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                     None => s.desc,
                 };
                 let mv = if largest { multi.cloned() } else { None };
-                if let Some(t @ ("rank_feature" | "rank_features" | "histogram")) = f.declared.as_deref() {
+                if let Some(t @ ("rank_feature" | "rank_features" | "histogram" | crate::sparse::TYPE)) =
+                    f.declared.as_deref()
+                {
                     return Err(rank_feature_no_values(t));
                 }
                 let plan = match (&f.ty, mv) {
@@ -2710,14 +2711,25 @@ pub fn run_shard(
             && k == 0
             && !need_scores
             && req.post_filter.is_none()
-            && a.wants_key_range()
+            && (a.wants_key_range() || a.wants_geo_total())
         {
+            let geo = a.wants_geo_total();
             for (si, st) in segs.iter().enumerate() {
                 // (clauses not compiled up front are compiled here, and kept for the loop)
                 if clauses[si].is_none() {
                     clauses[si] = compile_seg(st);
                 }
                 let Some(Ok(c)) = &clauses[si] else { continue };
+                if geo {
+                    let _t = crate::obs::timer(&trace, 2, "seg.aggs", || seg_attrs(st));
+                    let Some(n) = a.collect_geo_total(&ctx, st, &**c)? else {
+                        continue;
+                    };
+                    total += n;
+                    counted[si] = true;
+                    clauses[si] = None;
+                    continue;
+                }
                 let Some(kr) = c.as_key_range() else { continue };
                 let _t = crate::obs::timer(&trace, 2, "seg.aggs", || seg_attrs(st));
                 let Some(n) = exec::exact_live_count(&**c, st)? else {
@@ -3785,7 +3797,7 @@ impl ShardExec for Local<'_> {
         // (a result too large for the cache is not serialized to its end)
         let largest = REQ_CACHE.lock().map_or(0, |c| c.cap / 8);
         let mut b = AtMost(Vec::new(), largest);
-        if bincode::serialize_into(&mut b, &r).is_ok() {
+        if !r.timed_out && bincode::serialize_into(&mut b, &r).is_ok() {
             if let Ok(mut c) = REQ_CACHE.lock() {
                 c.put(key, b.0);
             }
@@ -3931,6 +3943,9 @@ pub fn search_with(
     let serialized = take_serialized_hits();
     if let Some(knn) = &req.knn {
         return crate::vectors::search(exec, req, knn, pool, allow_partial);
+    }
+    if let Some(rank) = &req.rank {
+        return crate::retrievers::search(exec, req, rank, pool, allow_partial);
     }
     let mut specs = req.sort.clone();
     if specs.is_empty() {
@@ -4152,7 +4167,9 @@ pub fn search_with(
     let t_resp = crate::obs::clock(&trace);
     let mut hits_obj = Map::new();
     if let Some(cap) = req.track_total {
-        let (v, rel) = if total > cap { (cap, "gte") } else { (total, "eq") };
+        // (a shard that failed after others had stopped counting for its share: they passed the limit together)
+        let stopped = crate::exec::window::seen(shared_total.as_ref(), total) > cap;
+        let (v, rel) = if stopped { (cap, "gte") } else { (total, "eq") };
         hits_obj.insert("total".into(), json!({"value": v, "relation": rel}));
     }
     // with size = 0 ES does not collect top docs, and max_score = null
@@ -4239,6 +4256,7 @@ fn query_type(q: &Q) -> &'static str {
         Q::MatchAll(_) | Q::IndexName { .. } => "MatchAllDocsQuery",
         Q::Runtime { .. } => "StringScriptFieldTermQuery",
         Q::RankFeature { .. } => "FeatureQuery",
+        Q::Sparse(_) => "BooleanQuery",
         Q::MatchNone => "MatchNoDocsQuery",
         Q::Term { .. } => "TermQuery",
         Q::Terms { .. } => "TermInSetQuery",
@@ -4631,12 +4649,18 @@ fn fetch_part(
                 parsed = Some(parse(raw)?);
             }
             // an index with vector fields returns `_source` without them, or with them read back
-            let vectors =
-                if source_wanted && nest.is_none() && t.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
-                    crate::vectors::hit_source(t.index, raw, &req.source, req.exclude_vectors)?
-                } else {
-                    None
-                };
+            let vectors = if source_wanted && t.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
+                match nest {
+                    None => crate::vectors::hit_source(t.index, raw, &req.source, req.exclude_vectors)?,
+                    Some(level) => {
+                        let whole = level.wrap(serde_json::from_slice(raw).unwrap_or(J::Null)).to_string();
+                        crate::vectors::hit_source(t.index, whole.as_bytes(), &req.source, req.exclude_vectors)?
+                            .map(|v| level.unwrap(Some(v)))
+                    }
+                }
+            } else {
+                None
+            };
             if let Some(src) = vectors {
                 h.insert("_source".into(), src);
             } else if source_wanted {
@@ -5873,7 +5897,7 @@ mod shard_claim_tests {
                 let runs: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
                 let run = |i: usize| {
                     // some shards take a while, so that helpers find work
-                    if i % 3 == 0 {
+                    if i.is_multiple_of(3) {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                     runs[i].fetch_add(1, Ordering::Relaxed);
@@ -6327,4 +6351,20 @@ mod fetch_bench {
         drop(s);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+}
+
+thread_local! {
+    static UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`: the searches it makes on this thread stop at `end` (as with a `timeout`).
+pub(crate) fn until<T>(end: Instant, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Instant>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            UNTIL.with(|u| u.set(self.0));
+        }
+    }
+    let _back = Back(UNTIL.with(|u| u.replace(Some(end))));
+    f()
 }

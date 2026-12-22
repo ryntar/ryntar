@@ -79,6 +79,10 @@ pub trait Storage: Send + Sync + 'static {
     fn delete(&self, path: &str) -> Result<()>;
     /// All files under a directory prefix (recursively), paths relative to the storage root.
     fn list(&self, dir: &str) -> Result<Vec<String>>;
+    /// Reads the members of packs as files (`pack::PackFs`): segments may be written packed.
+    fn packs(&self) -> bool {
+        false
+    }
 
     /// Exclusive lock (lock file): protects the table directory from a second writing process.
     /// The returned object holds the lock until it is dropped. The default is a no-op.
@@ -448,8 +452,10 @@ impl Storage for LocalFs {
         io_ctx!(std::fs::rename(&f, &t), "rename {} -> {}", f.display(), t.display())?;
         if self.durable {
             if let Some(p) = t.parent() {
-                if let Ok(d) = File::open(p) {
-                    let _ = d.sync_all();
+                match File::open(p).and_then(|d| d.sync_all()) {
+                    // (a filesystem that cannot sync a directory: the rename is as durable as it makes it)
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) => {}
+                    r => io_ctx!(r, "fsync dir {}", p.display())?,
                 }
             }
         }
@@ -502,8 +508,9 @@ impl Storage for LocalFs {
     fn list(&self, dir: &str) -> Result<Vec<String>> {
         let base = self.full(dir)?;
         let mut out = Vec::new();
-        let mut stack = vec![base];
-        while let Some(d) = stack.pop() {
+        // (with the real directories links led to on the way there)
+        let mut stack = vec![(base, Arc::new(Vec::<PathBuf>::new()))];
+        while let Some((d, linked)) = stack.pop() {
             let rd = match std::fs::read_dir(&d) {
                 Ok(r) => r,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -513,12 +520,22 @@ impl Storage for LocalFs {
                 let ent = io_ctx!(ent, "list {}", d.display())?;
                 let p = ent.path();
                 // (the entry's type comes with the directory listing; a stat per file only for a link)
-                let dir = match ent.file_type() {
-                    Ok(t) if !t.is_symlink() => t.is_dir(),
-                    _ => p.is_dir(),
+                let (link, dir) = match ent.file_type() {
+                    Ok(t) if !t.is_symlink() => (false, t.is_dir()),
+                    _ => (true, p.is_dir()),
                 };
+                let mut linked = linked.clone();
+                if link && dir {
+                    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                    let to = real(&p);
+                    // (a link to a directory this one is in, or was reached through, would never end)
+                    if real(&d).starts_with(&to) || linked.contains(&to) {
+                        continue;
+                    }
+                    Arc::make_mut(&mut linked).push(to);
+                }
                 if dir {
-                    stack.push(p);
+                    stack.push((p, linked));
                 } else if let Ok(rel) = p.strip_prefix(&self.root) {
                     out.push(rel.to_string_lossy().replace('\\', "/"));
                 }

@@ -97,6 +97,36 @@ pub struct Opts {
     pub boost: f32,
 }
 
+/// A number as Java's `Float.parseFloat` reads it: Rust knows more names of infinity.
+pub(crate) fn java_float(s: &str) -> Option<f32> {
+    let s = s.trim();
+    let plain = s.trim_start_matches(['+', '-']);
+    if s.len() - plain.len() > 1 {
+        return None;
+    }
+    if matches!(plain, "NaN" | "Infinity") {
+        return s.parse().ok();
+    }
+    let digits = plain.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(plain);
+    if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    format!("{}{digits}", &s[..s.len() - plain.len()]).parse().ok()
+}
+
+/// A pattern without wildcards as the text it stands for.
+fn unescaped(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    let mut it = p.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => out.push(it.next().unwrap_or('\\')),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 impl Opts {
     /// Parameters shared by both query types. `name` — for messages.
     fn parse(name: &str, p: &J) -> EsResult<Opts> {
@@ -105,8 +135,9 @@ impl Opts {
             match s.rsplit_once('^') {
                 Some((f, b)) => Ok((
                     f.to_string(),
-                    b.parse()
-                        .map_err(|_| EsError::parsing(format!("[{name}] bad boost in field [{s}]")))?,
+                    java_float(b)
+                        .ok_or_else(|| EsError::parsing(format!("[{name}] bad boost in field [{s}]")))
+                        .and_then(|b| crate::query::valid_boost(b, s))?,
                 )),
                 None => Ok((s.to_string(), 1.0)),
             }
@@ -179,7 +210,7 @@ impl Opts {
                 crate::datemath::DateOpts::new(None, p.get("time_zone").and_then(|x| x.as_str()))
                     .map_err(EsError::illegal)?,
             ),
-            boost: p.get("boost").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+            boost: crate::query::boost_in(p)?,
         })
     }
 }
@@ -477,6 +508,9 @@ impl Classic {
             .collect::<String>()
             .parse()
             .map_err(|_| "a number is expected after [^]".to_string())?;
+        if !b.is_finite() {
+            return Err("the number after [^] is too large".to_string());
+        }
         Ok(Node::Boost(Box::new(node), b))
     }
 
@@ -527,11 +561,10 @@ impl Classic {
         let save = self.at;
         if !matches!(self.peek(), Some('(' | '"' | '[' | '{' | '/')) {
             let (name, _) = self.bare();
-            if !name.is_empty()
-                && self.peek() == Some(':')
-                && self.s.get(self.at + 1).is_some_and(|c| !c.is_whitespace())
-            {
-                self.at += 1;
+            // (Lucene's token manager skips whitespace on both sides of the colon: `message: fox` is a field too)
+            self.skip_ws();
+            if !name.is_empty() && self.eat(':') {
+                self.skip_ws();
                 if name == "_exists_" {
                     let (f, _) = self.bare();
                     return Ok((self.boost(Node::Exists(f))?, false));
@@ -702,7 +735,8 @@ impl Classic {
             } else if text.ends_with('*') && !text.ends_with("\\*") && !text[..text.len() - 1].contains(['*', '?']) {
                 Node::Prefix {
                     field: f,
-                    value: text[..text.len() - 1].to_string(),
+                    // (an escaped character stands for itself: a prefix has no pattern)
+                    value: unescaped(&text[..text.len() - 1]),
                 }
             } else {
                 Node::Wildcard {
@@ -1044,6 +1078,14 @@ impl Expander<'_> {
             Node::MatchAll => Q::MatchAll(1.0),
             Node::MatchNone => Q::MatchNone,
             Node::Exists(field) => {
+                let n = self.mapping.matching(field).len();
+                // (a clause for each: only their number is limited, as in Lucene)
+                const MOST: usize = crate::query::limits::MAX_CLAUSE_COUNT;
+                if n > MOST {
+                    return Err(EsError::illegal(format!(
+                        "field expansion matches too many fields, limit: {MOST}, got: {n}"
+                    )));
+                }
                 let names: Vec<String> = self.mapping.matching(field).iter().map(|f| f.path.clone()).collect();
                 let mut should: Vec<Q> = names.into_iter().map(|field| Q::Exists { field, boost: 1.0 }).collect();
                 match should.len() {
@@ -1333,6 +1375,18 @@ mod tests {
     #[test]
     fn fields_groups_and_leaves() {
         assert_eq!(qs("title:fox", false).unwrap(), ft("title", "fox"));
+        // whitespace around the colon; the field covers the first word only
+        assert_eq!(qs("title: fox", false).unwrap(), ft("title", "fox"));
+        assert_eq!(qs("title :\tfox", false).unwrap(), ft("title", "fox"));
+        assert_eq!(
+            qs("title: quick brown fox", false).unwrap(),
+            Node::Bool(vec![(Should, ft("title", "quick")), (Should, t("brown fox"))])
+        );
+        assert_eq!(
+            qs("title: (quick OR brown)", false).unwrap(),
+            qs("title:(quick OR brown)", false).unwrap()
+        );
+        assert_eq!(qs("_exists_: title", false).unwrap(), Node::Exists("title".into()));
         assert_eq!(
             qs("title:(quick OR brown)", false).unwrap(),
             Node::Bool(vec![(Should, ft("title", "quick")), (Should, ft("title", "brown"))])
@@ -1446,7 +1500,7 @@ mod tests {
     #[test]
     fn syntax_errors() {
         for bad in [
-            "(a", "a)", r#""open"#, "n:[1 TO", "n:[1 5]", "a AND", "+", "/re", "a^x", "title:(a",
+            "(a", "a)", "a:", "a: ", ": a", r#""open"#, "n:[1 TO", "n:[1 5]", "a AND", "+", "/re", "a^x", "title:(a",
         ] {
             assert!(qs(bad, false).is_err(), "{bad}");
         }

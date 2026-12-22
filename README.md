@@ -7,7 +7,7 @@ by changing only the address.
 ## Quick start
 
 ```bash
-docker run -p 9200:9200 -v ryntar-data:/data ryntar/ryntar:1.2.0
+docker run -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.3.0
 curl -s localhost:9200/
 ```
 
@@ -17,18 +17,23 @@ Images for linux/amd64 and linux/arm64, about 31 MB to download.
 
 ![Elasticsearch vs Ryntar: median search p50 by query group, ms](docs/img/ryntar-vs-es.png)
 
-Rally, seven tracks (geonames, pmc, http_logs, nested, geopoint, dense_vector, nyc_taxis), both engines on the same
-machine on the same day with a 4 GB memory limit, Elasticsearch 9.5.7: of 157 operations 143 have p50, p90 and
-throughput not worse than Elasticsearch, 3 are worse; median search p50 1.84 ms against 5.08 ms. Details and the
-operations that do not pass: [release notes for 1.1.0](https://github.com/ryntar/ryntar/releases/tag/v1.1.0).
+Rally, seven tracks (geonames, pmc, http_logs, nested, geopoint, dense_vector, nyc_taxis), 2026-12-21: both engines
+on the same machine, one after the other, with a 4 GB memory limit, Elasticsearch 9.5.7. Of 157 operations 141 have
+p50, p90 and throughput not worse than Elasticsearch, 5 are worse, 11 cannot be compared (Elasticsearch returned errors
+or Rally recorded no latency). Median search p50: 1.68 ms against 5.47 ms, without the 15 operations where ryntar is
+more than 20 times faster. Slower than Elasticsearch: nested queries, p50 20.5 against 18.7 ms, and with `inner_hits`
+21.5 against 19.4 ms. All five: [release notes for 1.3.0](https://github.com/ryntar/ryntar/releases/tag/v1.3.0).
 
 ## ryntar-server from source
 
 ```bash
 cargo build --release -p cdb-server
-target/release/ryntar-server --http-addr 0.0.0.0:9200 --data-dir ./data --memory-limit 4GB
+target/release/ryntar-server --http-addr 127.0.0.1:9200 --data-dir ./data --memory-limit 4GB
 curl -s localhost:9200/            # {"version":{"number":"9.5.7",...},"tagline":"You Know, for Search"}
 ```
+
+Without credentials the API is open to everyone who reaches the port: set some before the server listens on another
+address than this one ([docs/security.md](docs/security.md)).
 
 Switching a Go application only requires changing the address:
 
@@ -60,6 +65,18 @@ let server = Server::builder(Config { data_dir: "./data".into(), ..Config::defau
 A complete program: [crates/cdb-server/examples/own_route.rs](crates/cdb-server/examples/own_route.rs); the rules for
 paths, authentication and shutdown are in the documentation of the crate (`cargo doc -p cdb-server --lib --open`).
 For development, `cargo build --profile fast -p cdb-server` builds without link-time optimization.
+
+## Redis protocol
+
+`--kv-addr 127.0.0.1:6379` serves keys, hashes, lists, sets, sorted sets, streams, pub/sub, Lua scripts, JSON and search
+commands over the Redis protocol, from the same process and the same memory limit; off by default. What is
+supported and the measurements against Redis: [docs/kv.md](docs/kv.md).
+
+## MCP
+
+`--mcp` serves the Model Context Protocol at `/_mcp`: a tool that runs a short JavaScript program inside the
+database (QuickJS sandbox, the caller's permissions, limits of time, memory and operations), so that an agent
+can combine searches, Redis commands and writes in one call. See [docs/mcp.md](docs/mcp.md).
 
 ## Security
 

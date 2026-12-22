@@ -96,8 +96,7 @@ pub(crate) fn scope_const(ctx: &ShardCtx, q: &Q) -> bool {
     let native = |field: &str| {
         !field.starts_with('_')
             && ctx.mapping.get(field).is_none_or(|f| {
-                f.declared.as_deref() != Some("histogram")
-                    && !(f.ty.is_text() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)))
+                !f.is_opaque() && !(f.ty.is_text() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)))
             })
     };
     match q {

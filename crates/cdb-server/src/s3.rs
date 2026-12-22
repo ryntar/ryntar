@@ -533,6 +533,9 @@ impl S3Store {
                     last = m;
                     STATS.retries.fetch_add(1, Ordering::Relaxed);
                     crate::obs::count("storage_retries_total", &[("op", what)], 1);
+                    if crate::objstore::too_late() {
+                        break;
+                    }
                     if n < self.0.t.retries {
                         std::thread::sleep(backoff(n));
                     }
@@ -936,13 +939,11 @@ impl ObjectStore for S3Store {
 
     /// Aborts the multipart uploads of this repository started before `older` ago (their server died).
     fn sweep_abandoned(&self, older: Duration) -> EsResult<u64> {
-        let full = self.full("");
+        // (a bucket may hold more than the repository: only its blobs are written in parts)
+        let full = self.full("blobs/");
         let xml = self
             .retry("multipart_list", &full, |_| {
-                let mut q = vec![("uploads", "")];
-                if !full.is_empty() {
-                    q.push(("prefix", full.as_str()));
-                }
+                let q = vec![("uploads", ""), ("prefix", full.as_str())];
                 let resp = self.send("GET", "", &q, &[], &[])?;
                 resp.into_string().map_err(|e| Fail::Retry(e.to_string()))
             })

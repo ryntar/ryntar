@@ -291,6 +291,10 @@ pub struct UserDict {
     entries: Vec<(Vec<u16>, Vec<usize>)>,
     /// per entry: the readings of its segments and its part of speech
     details: Vec<(Vec<String>, String)>,
+    /// surface → its entry
+    places: std::collections::HashMap<Vec<u16>, usize>,
+    /// first unit → the lengths of the surfaces that start with it, the longest first
+    starts: std::collections::HashMap<u16, Vec<usize>>,
 }
 
 /// The part of speech that marks a user dictionary word on the lattice (its `word` is the entry).
@@ -347,18 +351,32 @@ impl UserDict {
             entries.push((surface, lens));
             details.push((readings.iter().map(|r| r.to_string()).collect(), parts[3].to_string()));
         }
-        Ok(UserDict { entries, details })
+        let mut places = std::collections::HashMap::new();
+        let mut starts: std::collections::HashMap<u16, Vec<usize>> = Default::default();
+        for (i, (s, _)) in entries.iter().enumerate() {
+            if let Some(first) = s.first() {
+                places.entry(s.clone()).or_insert(i);
+                starts.entry(*first).or_default().push(s.len());
+            }
+        }
+        for l in starts.values_mut() {
+            l.sort_unstable_by(|a, b| b.cmp(a));
+            l.dedup();
+        }
+        Ok(UserDict {
+            entries,
+            details,
+            places,
+            starts,
+        })
     }
 
     /// The longest entry that starts at `pos`.
     fn longest(&self, text: &[u16], pos: usize) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        for (i, (s, _)) in self.entries.iter().enumerate() {
-            if text[pos..].starts_with(s) && best.is_none_or(|b| self.entries[b].0.len() < s.len()) {
-                best = Some(i);
-            }
-        }
-        best
+        let lens = self.starts.get(text.get(pos)?)?;
+        lens.iter()
+            .filter_map(|n| text.get(pos..pos + n))
+            .find_map(|w| self.places.get(w).copied())
     }
 }
 

@@ -309,8 +309,8 @@ pub enum Kind {
         keyed: bool,
         /// `keyed: false`: named buckets as a list, each with its `key`
         listed: bool,
-        /// `adjacency_matrix` with this separator: the filters by name and every pair of them (`a&b`),
-        /// rendered as a list of the non-empty buckets by key
+        /// `adjacency_matrix` with this separator: the filters by name and then every pair of them (`a&b`, without
+        /// a query of its own: see [`named_docs`]), rendered as a list of the non-empty buckets by key
         adjacency: Option<String>,
     },
     /// `months` > 0 — calendar interval in months (month, quarter, year), otherwise a fixed `interval`
@@ -420,6 +420,11 @@ pub enum Kind {
         min_doc_count: u64,
         /// as in `IpRange`
         missing: Option<J>,
+    },
+    /// `time_series`: a bucket per time series (see `tseries`)
+    TimeSeries {
+        keyed: bool,
+        size: usize,
     },
     /// the other pipeline aggregations (see `pipeline`)
     Pipe(Arc<crate::pipeline::Pipe>),
@@ -1260,6 +1265,18 @@ fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
     if size == 0 {
         return Err(EsError::illegal("[size] must be greater than 0 for [composite]"));
     }
+    // (`CompositeAggregator`; a shard keeps a few times as many before it cuts them)
+    const MOST: usize = limits::MAX_SHARD_HISTOGRAM_BUCKETS / 4;
+    if size > MOST && size <= limits::max_buckets() {
+        let mut e = limits::too_many_buckets(MOST);
+        e.reason = format!("Trying to create too many buckets. Must be less than or equal to: [{MOST}] but was [{size}]. This is the most a [composite] may have on this server, whatever [search.max_buckets] says.");
+        return Err(e);
+    }
+    if size > limits::max_buckets() {
+        let mut e = limits::too_many_buckets(limits::max_buckets());
+        e.reason = format!("Trying to create too many buckets. Must be less than or equal to: [{}] but was [{size}]. This limit can be set by changing the [search.max_buckets] cluster level setting.", limits::max_buckets());
+        return Err(e);
+    }
     Ok(Kind::Composite { sources, size, after })
 }
 
@@ -1350,6 +1367,19 @@ fn parse_ip_range(v: &J) -> EsResult<Kind> {
         keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(false),
         missing: v.get("missing").filter(|m| !m.is_null()).cloned(),
     })
+}
+
+fn parse_time_series(v: &J) -> EsResult<Kind> {
+    let (mut keyed, mut size) = (true, crate::tseries::DEFAULT_SIZE);
+    for (k, x) in v.as_object().into_iter().flatten() {
+        let bad = || EsError::x_content(format!("[time_series] failed to parse field [{k}]"));
+        match k.as_str() {
+            "keyed" => keyed = x.as_bool().ok_or_else(bad)?,
+            "size" => size = x.as_u64().ok_or_else(bad)? as usize,
+            _ => return Err(EsError::x_content(format!("[time_series] unknown field [{k}]"))),
+        }
+    }
+    Ok(Kind::TimeSeries { keyed, size })
 }
 
 fn parse_ip_prefix(v: &J) -> EsResult<Kind> {
@@ -2544,6 +2574,24 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         e.at_request = true;
                         return Err(e);
                     };
+                    if m.len() > limits::MAX_CLAUSE_COUNT {
+                        return Err(EsError::illegal(format!(
+                            "Number of filters is too large, must be less than or equal to: [{}] but was [{}]. This limit can be set by changing the [indices.query.bool.max_clause_count] setting.",
+                            limits::MAX_CLAUSE_COUNT,
+                            m.len()
+                        )));
+                    }
+                    // (every pair is a bucket until the shard is done, those without documents too)
+                    const MOST: usize = limits::MAX_SHARD_HISTOGRAM_BUCKETS / 4;
+                    if m.len() * m.len() / 2 > MOST {
+                        let mut e = limits::too_many_buckets(MOST);
+                        e.reason = format!(
+                            "Trying to create too many buckets. [{}] filters of [{name}] make [{}] pairs, and this server keeps at most [{MOST}] of them, whatever [search.max_buckets] says.",
+                            m.len(),
+                            m.len() * (m.len() - 1) / 2
+                        );
+                        return Err(e);
+                    }
                     let mut singles: Vec<(String, Q)> = m
                         .iter()
                         .map(|(n, q)| Ok((n.clone(), query::parse(q)?)))
@@ -2553,17 +2601,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     let mut named = singles.clone();
                     for i in 0..singles.len() {
                         for j in i + 1..singles.len() {
-                            named.push((
-                                format!("{}{sep}{}", singles[i].0, singles[j].0),
-                                Q::Bool {
-                                    must: vec![],
-                                    filter: vec![singles[i].1.clone(), singles[j].1.clone()],
-                                    should: vec![],
-                                    must_not: vec![],
-                                    msm: None,
-                                    boost: 1.0,
-                                },
-                            ));
+                            named.push((format!("{}{sep}{}", singles[i].0, singles[j].0), Q::MatchNone));
                         }
                     }
                     Kind::Filters {
@@ -2768,6 +2806,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 },
                 "ip_range" => parse_ip_range(v)?,
                 "ip_prefix" => parse_ip_prefix(v)?,
+                "time_series" => parse_time_series(v)?,
                 "date_range" => {
                     let format = v.get("format").and_then(|x| x.as_str());
                     let opts = crate::datemath::DateOpts::new(format, v.get("time_zone").and_then(|x| x.as_str()))
@@ -3308,7 +3347,7 @@ fn new_state(d: &AggDef) -> St {
         ),
         Kind::Histogram { .. } => St::Hist(BTreeMap::new(), Vec::new()),
         Kind::TopHits { .. } => St::Top(Vec::new(), 0),
-        Kind::Composite { .. } | Kind::IpPrefix { .. } => St::Comp(CompMap::default(), None),
+        Kind::Composite { .. } | Kind::IpPrefix { .. } | Kind::TimeSeries { .. } => St::Comp(CompMap::default(), None),
         Kind::MultiTerms { .. } => St::MTerms(CompMap::default(), 0, 0),
         Kind::Nums { op, .. } => St::Nums(op.start()),
         Kind::BucketScript { .. } | Kind::BucketSort { .. } | Kind::Pipe(_) => St::None,
@@ -3377,6 +3416,8 @@ struct Prep<'a> {
     /// the sort keys of a `top_hits` collected by [`collect_top`], and the position of the segment's first
     /// row in the shard
     top: Option<Box<(crate::search::SegKeys, i64)>>,
+    /// the columns its `script_fields` read, once one is computed
+    binds: Vec<crate::hitfields::SegBinding>,
     /// the columns of a range field. Such a field always has `multi` set — an empty structure when no row
     /// of the segment has several ranges — so its rows leave the single-value path with the one check
     /// that path already makes.
@@ -3407,6 +3448,7 @@ impl Prep<'_> {
             special: Special::No,
             mcomp: Vec::new(),
             top: None,
+            binds: Vec::new(),
             range: None,
             x: None,
             subs: Vec::new(),
@@ -3676,6 +3718,36 @@ fn gather_zero(defs: &[AggDef], preps: &[Prep], path: &str, out: &mut HashMap<St
     }
 }
 
+/// The documents of the buckets of [`Kind::Filters`]. The pairs of an adjacency matrix are what two of its filters have
+/// in common: a query for each pair would copy every filter as often as there are filters.
+fn named_docs(
+    ctx: &ShardCtx<'_>,
+    st: &crate::index::SegState,
+    named: &[(String, Q)],
+    pairs: bool,
+) -> EsResult<Vec<RoaringBitmap>> {
+    // (n filters and their pairs: n + n(n - 1) / 2)
+    let n = if pairs {
+        (0..).find(|n| n * (n + 1) / 2 >= named.len()).unwrap_or(0)
+    } else {
+        named.len()
+    };
+    let mut docs: Vec<RoaringBitmap> = named[..n]
+        .iter()
+        .map(|(_, q)| crate::exec::filter_docs(ctx, q, st))
+        .collect::<EsResult<_>>()?;
+    if pairs {
+        docs.reserve_exact(named.len() - n);
+        for i in 0..n {
+            crate::memgov::check_search("adjacency_matrix")?;
+            for j in i + 1..n {
+                docs.push(&docs[i] & &docs[j]);
+            }
+        }
+    }
+    Ok(docs)
+}
+
 fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>> {
     if let Kind::Nested { .. } | Kind::ReverseNested { .. } = &d.kind {
         return prep_nested(d, ctx, st);
@@ -3762,7 +3834,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 _ => return Err(EsError::unsupported("this aggregation over a [histogram] field")),
             }
         }
-        if let Some(t @ ("rank_feature" | "rank_features")) = f.declared.as_deref() {
+        if let Some(t @ ("rank_feature" | "rank_features" | crate::sparse::TYPE)) = f.declared.as_deref() {
             return Err(crate::search::rank_feature_no_values(t));
         }
         if matches!(f.ty, FType::Ip) {
@@ -3799,10 +3871,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 None => Ok(RoaringBitmap::new()),
             })
             .collect::<EsResult<_>>()?,
-        Kind::Filters { named, .. } => named
-            .iter()
-            .map(|(_, q)| crate::exec::filter_docs(ctx, q, st))
-            .collect::<EsResult<_>>()?,
+        Kind::Filters { named, adjacency, .. } => named_docs(ctx, st, named, adjacency.is_some())?,
         Kind::TopHits { sort, .. } => {
             for s in sort {
                 if let crate::search::SortField::Field(name) = &s.field {
@@ -3896,6 +3965,9 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 }
             },
         }
+    }
+    if let Kind::TimeSeries { .. } = &d.kind {
+        comp.push(crate::tseries::column(ctx, st)?);
     }
     if let Kind::Composite { sources, .. } | Kind::MultiTerms { sources, .. } = &d.kind {
         for s in sources {
@@ -3993,6 +4065,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         comp,
         mcomp,
         top,
+        binds: Vec::new(),
         special,
         skip: is_pipeline(&d.kind) || matches!(d.kind, Kind::Missing { never: true, .. }),
         range,
@@ -4022,6 +4095,7 @@ fn hist_prep<'a>(hidden: FieldDef, st: &SegState) -> EsResult<Prep<'a>> {
         comp: Vec::new(),
         mcomp: Vec::new(),
         top: None,
+        binds: Vec::new(),
         special: Special::HistField,
         skip: false,
         range: None,
@@ -4062,6 +4136,7 @@ fn prep_nested<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Pr
         comp: Vec::new(),
         mcomp: Vec::new(),
         top: None,
+        binds: Vec::new(),
         special: Special::No,
         skip: false,
         range: None,
@@ -4801,6 +4876,19 @@ fn collect_top(
         Some(top) => top.0.of(row, score, top.1 + row as i64)?,
         None => Vec::new(),
     };
+    let cap = *from + *size;
+    let probe: TopRow = (keys, J::Null, score, String::new(), String::new(), J::Null);
+    // (once the list was cut its first rows are in order: a row that does not come before the last of them is in no
+    // answer, and nothing of it is read)
+    if cap > 0
+        && *seen as usize > cap * 4 + 64
+        && list.len() >= cap
+        && top_cmp(sort, &probe, &list[cap - 1]).is_ge()
+        && list[..cap].is_sorted_by(|a, b| top_cmp(sort, a, b).is_le())
+    {
+        return Ok(());
+    }
+    let keys = probe.0;
     let raw = st.seg.source(row)?;
     let nested_level = st.seg.child.is_some();
     let (id, nested, src) = if nested_level {
@@ -4845,8 +4933,13 @@ fn collect_top(
                 out.read_ignored(ctx.mapping, &doc, names, &m.fields);
             }
         }
-        for (name, sc) in &m.script_fields {
-            let bind = crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?;
+        if p.binds.len() < m.script_fields.len() {
+            for (_, sc) in &m.script_fields {
+                p.binds
+                    .push(crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?);
+            }
+        }
+        for ((name, sc), bind) in m.script_fields.iter().zip(&p.binds) {
             let v = sc.prog.eval(&sc.params, &bind.row(row, score))?;
             out.direct(name, J::Array(vec![sc.field_value(&v, ctx.mapping)]));
         }
@@ -5374,6 +5467,23 @@ fn collect_primary(
                 collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
             }
         }
+        (Kind::TimeSeries { .. }, St::Comp(map, _)) => {
+            let Some(series) = p.comp.first().and_then(|dv| dv.str_arc(r)) else {
+                return Ok(());
+            };
+            let key = vec![Some(TKey::S(series))];
+            if map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
+                return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+            }
+            let b = map.entry(key).or_insert_with(|| Bucket {
+                count: 0,
+                subs: d.subs.iter().map(new_state).collect(),
+            });
+            b.count += 1;
+            for (i, sd) in d.subs.iter().enumerate() {
+                collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
+            }
+        }
         (Kind::ExtStats { missing, .. }, St::Ext(m)) => {
             let v =
                 p.dv.as_ref()
@@ -5716,6 +5826,37 @@ impl ShardAggs {
         })
     }
 
+    /// Every root aggregation is a `geo_centroid`, which some clauses answer without a row set
+    /// ([`ShardAggs::collect_geo_total`]).
+    pub fn wants_geo_total(&self) -> bool {
+        !self.defs.is_empty()
+            && self.defs.iter().all(|d| {
+                d.subs.is_empty()
+                    && matches!(
+                        d.kind,
+                        Kind::Nums {
+                            op: NumsOp::GeoCentroid,
+                            ..
+                        }
+                    )
+            })
+    }
+
+    /// Collects the live matches of `c` in a segment from the totals the clause can tell (`exec::Clause::geo_total`)
+    /// and gives their number. `None`: nothing was collected, the caller collects the rows.
+    pub fn collect_geo_total(
+        &mut self,
+        ctx: &ShardCtx<'_>,
+        st: &SegState,
+        c: &dyn crate::exec::Clause,
+    ) -> EsResult<Option<u64>> {
+        if self.wants_zero || !ctx.new_exec {
+            return Ok(None);
+        }
+        crate::memgov::check_search("<agg>")?;
+        geoblock::run_total(&self.defs, &mut self.states, ctx, st, c)
+    }
+
     /// Collects a segment whose query is exactly the rows with a key of a column in the range `kr`
     /// (`exec::Clause::as_key_range`), `n` of them live, from the value index or the column without a row
     /// set, when every root aggregation can (histograms and `auto_date_histogram` without sub-aggregations:
@@ -6049,6 +6190,22 @@ impl ShardAggs {
                             walk(&d.subs, &mut b.subs, single);
                         }
                         *map = page.into_iter().collect();
+                    }
+                    (Kind::TimeSeries { size, .. }, St::Comp(map, _)) => {
+                        // a shard sends its first series in the order of `_tsid`
+                        if map.len() > *size {
+                            let id = |k: &[Option<TKey>]| match k {
+                                [Some(TKey::S(s))] => crate::tseries::id_part(s).to_string(),
+                                _ => String::new(),
+                            };
+                            let mut list: Vec<_> = std::mem::take(map).into_iter().collect();
+                            list.sort_by_cached_key(|(k, _)| id(k));
+                            list.truncate(*size);
+                            *map = list.into_iter().collect();
+                        }
+                        for b in map.values_mut() {
+                            walk(&d.subs, &mut b.subs, single);
+                        }
                     }
                     (Kind::IpPrefix { .. }, St::Comp(map, _)) => {
                         for b in map.values_mut() {
@@ -7462,6 +7619,38 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             }
             json!({"buckets": if *keyed { J::Object(km) } else { J::Array(arr) }})
         }
+        (Kind::TimeSeries { keyed, size }, St::Comp(map, _)) => {
+            let mut list: Vec<(Arc<str>, Bucket)> = map
+                .into_iter()
+                .filter_map(|(mut k, b)| match k.pop() {
+                    Some(Some(TKey::S(s))) => Some((s, b)),
+                    _ => None,
+                })
+                .collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list.truncate(*size);
+            cx.budget.add(list.len())?;
+            let mut out = Vec::with_capacity(list.len());
+            for (series, b) in list {
+                let mut o = Map::new();
+                o.insert("key".into(), crate::tseries::key_part(&series));
+                o.insert("doc_count".into(), json!(b.count));
+                render_subs(d, b.subs, cx, &mut o)?;
+                out.push(o);
+            }
+            apply_pipelines(&d.subs, &mut out)?;
+            if !*keyed {
+                return Ok(json!({ "buckets": out }));
+            }
+            let named: Map<String, J> = out
+                .into_iter()
+                .map(|o| {
+                    let key = o.get("key").and_then(|k| k.as_object()).map(crate::tseries::key_text);
+                    (key.unwrap_or_default(), J::Object(o))
+                })
+                .collect();
+            json!({ "buckets": named })
+        }
         (
             Kind::IpPrefix {
                 prefix_length,
@@ -7794,6 +7983,19 @@ fn render_subs(d: &AggDef, mut states: Vec<St>, cx: &RenderCx<'_>, o: &mut Map<S
 
 /// Sibling pipelines of a level, computed from the aggregations rendered next to them.
 fn sibling_pipelines(defs: &[AggDef], o: &mut Map<String, J>) -> EsResult<()> {
+    let siblings = |d: &&AggDef| matches!(&d.kind, Kind::Pipe(p) if p.is_sibling());
+    if let Some(p) = SAMPLED.get().filter(|_| defs.iter().any(|d| siblings(&d))) {
+        // (they see the scaled counts; the response itself is scaled at the end, once: see `SAMPLED`)
+        let mut scaled = o.clone();
+        rsampler::scale_rendered(defs, &mut scaled, p);
+        unscaled(|| sibling_pipelines(defs, &mut scaled))?;
+        for d in defs.iter().filter(siblings) {
+            if let Some(v) = scaled.remove(&d.name) {
+                o.insert(d.name.clone(), v);
+            }
+        }
+        return Ok(());
+    }
     for d in defs {
         if let Kind::Pipe(p) = &d.kind {
             if p.is_sibling() {
@@ -7817,7 +8019,53 @@ fn pipeline_format(d: &AggDef) -> EsResult<Option<crate::decfmt::DecFmt>> {
         .transpose()
 }
 
+thread_local! {
+    /// The probability of the `random_sampler` being rendered. Its doc counts are scaled when all below it is
+    /// rendered, but the pipelines in it work on scaled ones, as in Elasticsearch, where they run after the reduce.
+    static SAMPLED: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`SAMPLED`] set.
+fn sampled<T>(p: Option<f64>, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<f64>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            SAMPLED.set(self.0);
+        }
+    }
+    let _back = Back(SAMPLED.replace(p));
+    f()
+}
+
+fn unscaled<T>(f: impl FnOnce() -> T) -> T {
+    sampled(None, f)
+}
+
 fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResult<()> {
+    if let Some(p) = SAMPLED.get().filter(|_| subs.iter().any(|d| is_pipeline(&d.kind))) {
+        const AT: &str = "\0at";
+        let mut scaled = buckets.clone();
+        for (i, b) in scaled.iter_mut().enumerate() {
+            rsampler::scale_bucket(subs, b, p);
+            b.insert(AT.into(), json!(i));
+        }
+        unscaled(|| apply_pipelines(subs, &mut scaled))?;
+        // (what the pipelines computed, and the buckets they left in their order)
+        let mut from: Vec<Option<Map<String, J>>> = std::mem::take(buckets).into_iter().map(Some).collect();
+        for mut s in scaled {
+            let at = s.get(AT).and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+            let Some(mut b) = from.get_mut(at).and_then(Option::take) else {
+                continue;
+            };
+            for d in subs.iter().filter(|d| is_pipeline(&d.kind)) {
+                if let Some(v) = s.remove(&d.name) {
+                    b.insert(d.name.clone(), v);
+                }
+            }
+            buckets.push(b);
+        }
+        return Ok(());
+    }
     for d in subs {
         apply_pipeline(d, buckets)?;
         if !matches!(d.kind, Kind::Pipe(_) | Kind::BucketScript { .. }) {
@@ -7860,7 +8108,8 @@ fn apply_pipeline(d: &AggDef, buckets: &mut Vec<Map<String, J>>) -> EsResult<()>
     {
         match &d.kind {
             Kind::BucketScript { paths, script, gap } => {
-                let prog = script.compile()?;
+                // (once per list of buckets of a parent: the last program is kept)
+                let prog = script.compiled()?;
                 // (`None`: the gap policy leaves the bucket out; a path replaces the parameter of its name)
                 let vars = |b: &Map<String, J>| {
                     let mut vars = script.params.clone();
@@ -8117,16 +8366,17 @@ mod top_wire {
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Row>, D::Error> {
         let w: Vec<(Vec<crate::search::SK>, String, f32, String, String, String)> = Vec::deserialize(d)?;
-        Ok(w.into_iter()
+        w.into_iter()
             .map(|r| {
-                let nested = serde_json::from_str(&r.5).unwrap_or(J::Null);
-                let src = match r.1.strip_prefix('r') {
-                    Some(text) => crate::util::raw_json(text),
-                    None => serde_json::from_str(r.1.get(1..).unwrap_or_default()).unwrap_or(J::Null),
+                let nested = serde_json::from_str(&r.5).map_err(serde::de::Error::custom)?;
+                let src = match (r.1.strip_prefix('r'), r.1.strip_prefix('j')) {
+                    (Some(text), _) => crate::util::raw_json(text),
+                    (_, Some(text)) => serde_json::from_str(text).map_err(serde::de::Error::custom)?,
+                    _ => return Err(serde::de::Error::custom("a _source without its mark")),
                 };
-                (r.0, src, r.2, r.3, r.4, nested)
+                Ok((r.0, src, r.2, r.3, r.4, nested))
             })
-            .collect())
+            .collect()
     }
 }
 

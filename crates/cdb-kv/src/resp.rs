@@ -1,0 +1,483 @@
+//! The Redis protocol: commands in (multibulk and inline), replies out in RESP2 or RESP3.
+use crate::num::fmt_f64;
+
+/// A reply. One value serves both protocols: a map is a flat array in RESP2, a double a bulk string.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reply {
+    Ok,
+    Simple(String),
+    /// The whole message with its code, e.g. `ERR syntax error`.
+    Err(String),
+    Int(i64),
+    Bulk(Vec<u8>),
+    /// A missing value: `$-1` in RESP2.
+    Nil,
+    /// A missing array (`BLPOP` that timed out, `EXEC` aborted by `WATCH`): `*-1` in RESP2.
+    NilArray,
+    Array(Vec<Reply>),
+    Map(Vec<(Reply, Reply)>),
+    Set(Vec<Reply>),
+    Double(f64),
+    /// A double written as given (`GEOPOS`): `,` in RESP3, a bulk string in RESP2.
+    DoubleText(String),
+    /// An out-of-band message (pub/sub): `>` in RESP3, an array in RESP2.
+    Push(Vec<Reply>),
+    /// Text of `INFO` and the like: `=` (verbatim, `txt`) in RESP3, a bulk string in RESP2.
+    Verbatim(String),
+}
+
+impl Reply {
+    pub fn is_wrongtype(&self) -> bool {
+        matches!(self, Reply::Err(e) if e.starts_with("WRONGTYPE"))
+    }
+    pub fn err(msg: impl Into<String>) -> Reply {
+        Reply::Err(msg.into())
+    }
+    pub fn bulk(b: impl Into<Vec<u8>>) -> Reply {
+        Reply::Bulk(b.into())
+    }
+    pub fn str(s: &str) -> Reply {
+        Reply::Bulk(s.as_bytes().to_vec())
+    }
+    pub fn opt(b: Option<Vec<u8>>) -> Reply {
+        b.map(Reply::Bulk).unwrap_or(Reply::Nil)
+    }
+    pub fn bulks<I: IntoIterator<Item = Vec<u8>>>(i: I) -> Reply {
+        Reply::Array(i.into_iter().map(Reply::Bulk).collect())
+    }
+    pub fn is_err(&self) -> bool {
+        matches!(self, Reply::Err(_))
+    }
+}
+
+fn line(out: &mut Vec<u8>, c: u8, s: &[u8]) {
+    out.push(c);
+    out.extend_from_slice(s);
+    out.extend_from_slice(b"\r\n");
+}
+
+fn bulk(out: &mut Vec<u8>, b: &[u8]) {
+    line(out, b'$', b.len().to_string().as_bytes());
+    out.extend_from_slice(b);
+    out.extend_from_slice(b"\r\n");
+}
+
+/// Appends `r` to `out` in RESP3 (`v3`) or RESP2.
+pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
+    match r {
+        Reply::Ok => out.extend_from_slice(b"+OK\r\n"),
+        Reply::Simple(s) => line(out, b'+', s.as_bytes()),
+        Reply::Err(s) => {
+            // (a line break would end the error early and desynchronize the client)
+            let s: String = s
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .collect();
+            line(out, b'-', s.as_bytes())
+        }
+        Reply::Int(i) => line(out, b':', i.to_string().as_bytes()),
+        Reply::Bulk(b) => bulk(out, b),
+        Reply::Nil => out.extend_from_slice(if v3 { b"_\r\n" } else { b"$-1\r\n" }),
+        Reply::NilArray => out.extend_from_slice(if v3 { b"_\r\n" } else { b"*-1\r\n" }),
+        Reply::Array(a) => {
+            line(out, b'*', a.len().to_string().as_bytes());
+            for x in a {
+                write(out, x, v3);
+            }
+        }
+        Reply::Set(a) => {
+            line(out, if v3 { b'~' } else { b'*' }, a.len().to_string().as_bytes());
+            for x in a {
+                write(out, x, v3);
+            }
+        }
+        Reply::Push(a) => {
+            line(out, if v3 { b'>' } else { b'*' }, a.len().to_string().as_bytes());
+            for x in a {
+                write(out, x, v3);
+            }
+        }
+        Reply::Map(m) => {
+            if v3 {
+                line(out, b'%', m.len().to_string().as_bytes());
+            } else {
+                line(out, b'*', (m.len() * 2).to_string().as_bytes());
+            }
+            for (k, v) in m {
+                write(out, k, v3);
+                write(out, v, v3);
+            }
+        }
+        Reply::Double(d) => {
+            let s = fmt_f64(*d);
+            if v3 {
+                line(out, b',', s.as_bytes())
+            } else {
+                bulk(out, s.as_bytes())
+            }
+        }
+        Reply::DoubleText(s) => {
+            if v3 {
+                line(out, b',', s.as_bytes())
+            } else {
+                bulk(out, s.as_bytes())
+            }
+        }
+        Reply::Verbatim(s) => {
+            if v3 {
+                line(out, b'=', (s.len() + 4).to_string().as_bytes());
+                out.extend_from_slice(b"txt:");
+                out.extend_from_slice(s.as_bytes());
+                out.extend_from_slice(b"\r\n");
+            } else {
+                bulk(out, s.as_bytes())
+            }
+        }
+    }
+}
+
+/// The largest bulk argument (`proto-max-bulk-len` of Redis).
+pub const MAX_BULK: usize = 512 << 20;
+/// The most arguments of one command.
+pub const MAX_ARGS: usize = 1 << 20;
+/// The longest inline command.
+pub const MAX_INLINE: usize = 64 << 10;
+
+/// What reading a command from the buffer gave.
+#[derive(Debug, PartialEq)]
+pub enum Parsed {
+    /// A command and the bytes it took.
+    Cmd(Vec<Vec<u8>>, usize),
+    /// An empty line (inline), to be skipped.
+    Skip(usize),
+    /// More bytes are needed.
+    Incomplete,
+    /// The client broke the protocol: the error is sent and the connection closed.
+    Error(String),
+}
+
+fn find_crlf(b: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while let Some(p) = b[i..].iter().position(|&c| c == b'\r') {
+        let at = i + p;
+        if at + 1 < b.len() {
+            if b[at + 1] == b'\n' {
+                return Some(at);
+            }
+            i = at + 1;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn num(b: &[u8]) -> Option<i64> {
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+/// The most bytes of one command (the query buffer limit of Redis).
+pub const MAX_COMMAND: usize = 1 << 30;
+
+/// Reads the commands of a connection. The arguments of a command that has not come whole are kept here, so the
+/// bytes they came in can go and nothing is read twice.
+#[derive(Default)]
+pub struct Reader {
+    args: Vec<Vec<u8>>,
+    /// arguments still to come (0: between commands)
+    left: usize,
+    bytes: usize,
+}
+
+impl Reader {
+    /// The next command of `b`, and how many bytes of `b` were used (also when more are needed). A client that has
+    /// not signed in may send 10 arguments of 16 KB, as with Redis.
+    pub fn next(&mut self, b: &[u8], authed: bool) -> (Parsed, usize) {
+        let mut at = 0;
+        let error = |e: &str| (Parsed::Error(format!("ERR Protocol error: {e}")), 0);
+        if self.left == 0 {
+            if b.first() != Some(&b'*') {
+                let r = parse(b);
+                let n = match &r {
+                    Parsed::Cmd(_, n) | Parsed::Skip(n) => *n,
+                    _ => 0,
+                };
+                return (r, n);
+            }
+            let Some(e) = find_crlf(b, 0) else {
+                return if b.len() > MAX_INLINE {
+                    error("too big mbulk count string")
+                } else {
+                    (Parsed::Incomplete, 0)
+                };
+            };
+            let Some(n) = num(&b[1..e]).filter(|&n| n <= MAX_ARGS as i64) else {
+                return error("invalid multibulk length");
+            };
+            if n > 10 && !authed {
+                return error("unauthenticated multibulk length");
+            }
+            at = e + 2;
+            if n <= 0 {
+                return (Parsed::Skip(at), at);
+            }
+            self.left = n as usize;
+            self.bytes = 0;
+            self.args = Vec::with_capacity(self.left.min(1024));
+        }
+        while self.left > 0 {
+            if at >= b.len() {
+                return (Parsed::Incomplete, at);
+            }
+            if b[at] != b'$' {
+                return error(&format!("expected '$', got '{}'", b[at] as char));
+            }
+            let Some(e) = find_crlf(&b[..b.len().min(at + MAX_INLINE + 2)], at) else {
+                return if b.len() - at > MAX_INLINE {
+                    error("too big bulk count string")
+                } else {
+                    (Parsed::Incomplete, at)
+                };
+            };
+            let Some(len) = num(&b[at + 1..e]).filter(|&l| (0..=MAX_BULK as i64).contains(&l)) else {
+                return error("invalid bulk length");
+            };
+            let len = len as usize;
+            if len > 16 << 10 && !authed {
+                return error("unauthenticated bulk length");
+            }
+            if self.bytes + len > MAX_COMMAND {
+                return error("the command is too big");
+            }
+            let (start, end) = (e + 2, e + 2 + len);
+            if end + 2 > b.len() {
+                return (Parsed::Incomplete, at);
+            }
+            self.args.push(b[start..end].to_vec());
+            self.bytes += len + std::mem::size_of::<Vec<u8>>();
+            self.left -= 1;
+            at = end + 2;
+        }
+        (Parsed::Cmd(std::mem::take(&mut self.args), at), at)
+    }
+}
+
+/// Reads one command from the start of `b`, which holds it whole.
+pub fn parse(b: &[u8]) -> Parsed {
+    parse_up_to(b, MAX_ARGS as i64)
+}
+
+/// [`parse`] for what this server wrote itself (journals, replication): `SPOP` of many members is one record.
+pub fn parse_record(b: &[u8]) -> Parsed {
+    parse_up_to(b, i32::MAX as i64)
+}
+
+fn parse_up_to(b: &[u8], max: i64) -> Parsed {
+    if b.is_empty() {
+        return Parsed::Incomplete;
+    }
+    if b[0] != b'*' {
+        return inline(b);
+    }
+    let Some(e) = find_crlf(b, 0) else {
+        return if b.len() > MAX_INLINE {
+            Parsed::Error("ERR Protocol error: too big mbulk count string".into())
+        } else {
+            Parsed::Incomplete
+        };
+    };
+    let Some(n) = num(&b[1..e]).filter(|&n| n <= max) else {
+        return Parsed::Error("ERR Protocol error: invalid multibulk length".into());
+    };
+    let mut at = e + 2;
+    if n <= 0 {
+        return Parsed::Skip(at);
+    }
+    let mut args = Vec::with_capacity(n.min(1024) as usize);
+    for _ in 0..n {
+        if at >= b.len() {
+            return Parsed::Incomplete;
+        }
+        if b[at] != b'$' {
+            return Parsed::Error(format!("ERR Protocol error: expected '$', got '{}'", b[at] as char));
+        }
+        let Some(e) = find_crlf(b, at) else {
+            return if b.len() - at > MAX_INLINE {
+                Parsed::Error("ERR Protocol error: too big bulk count string".into())
+            } else {
+                Parsed::Incomplete
+            };
+        };
+        let Some(len) = num(&b[at + 1..e]).filter(|&l| (0..=MAX_BULK as i64).contains(&l)) else {
+            return Parsed::Error("ERR Protocol error: invalid bulk length".into());
+        };
+        let start = e + 2;
+        let end = start + len as usize;
+        if end + 2 > b.len() {
+            return Parsed::Incomplete;
+        }
+        args.push(b[start..end].to_vec());
+        at = end + 2;
+    }
+    Parsed::Cmd(args, at)
+}
+
+/// An inline command: words split by spaces, with `"..."` and `'...'` quoting as `redis-cli` writes it.
+fn inline(b: &[u8]) -> Parsed {
+    let Some(nl) = b.iter().position(|&c| c == b'\n') else {
+        return if b.len() > MAX_INLINE {
+            Parsed::Error("ERR Protocol error: too big inline request".into())
+        } else {
+            Parsed::Incomplete
+        };
+    };
+    let mut l = &b[..nl];
+    if l.last() == Some(&b'\r') {
+        l = &l[..l.len() - 1];
+    }
+    match split_args(l) {
+        Some(a) if a.is_empty() => Parsed::Skip(nl + 1),
+        Some(a) => Parsed::Cmd(a, nl + 1),
+        None => Parsed::Error("ERR Protocol error: unbalanced quotes in request".into()),
+    }
+}
+
+/// Splits a line as `sdssplitargs` does.
+pub fn split_args(l: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < l.len() {
+        while i < l.len() && l[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= l.len() {
+            break;
+        }
+        let mut cur = Vec::new();
+        match l[i] {
+            b'"' => {
+                i += 1;
+                loop {
+                    if i >= l.len() {
+                        return None;
+                    }
+                    match l[i] {
+                        b'\\' if i + 3 < l.len() && l[i + 1] == b'x' => {
+                            let h = std::str::from_utf8(&l[i + 2..i + 4])
+                                .ok()
+                                .and_then(|h| u8::from_str_radix(h, 16).ok());
+                            match h {
+                                Some(v) => {
+                                    cur.push(v);
+                                    i += 4;
+                                }
+                                None => {
+                                    cur.push(b'x');
+                                    i += 2;
+                                }
+                            }
+                        }
+                        b'\\' if i + 1 < l.len() => {
+                            cur.push(match l[i + 1] {
+                                b'n' => b'\n',
+                                b'r' => b'\r',
+                                b't' => b'\t',
+                                b'b' => 8,
+                                b'a' => 7,
+                                c => c,
+                            });
+                            i += 2;
+                        }
+                        b'"' => {
+                            i += 1;
+                            if i < l.len() && !l[i].is_ascii_whitespace() {
+                                return None;
+                            }
+                            break;
+                        }
+                        c => {
+                            cur.push(c);
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            b'\'' => {
+                i += 1;
+                loop {
+                    if i >= l.len() {
+                        return None;
+                    }
+                    match l[i] {
+                        b'\\' if i + 1 < l.len() && l[i + 1] == b'\'' => {
+                            cur.push(b'\'');
+                            i += 2;
+                        }
+                        b'\'' => {
+                            i += 1;
+                            if i < l.len() && !l[i].is_ascii_whitespace() {
+                                return None;
+                            }
+                            break;
+                        }
+                        c => {
+                            cur.push(c);
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            _ => {
+                while i < l.len() && !l[i].is_ascii_whitespace() {
+                    cur.push(l[i]);
+                    i += 1;
+                }
+            }
+        }
+        out.push(cur);
+    }
+    Some(out)
+}
+
+/// A command as RESP multibulk (the journal stores commands so).
+pub fn encode_cmd(out: &mut Vec<u8>, args: &[Vec<u8>]) {
+    line(out, b'*', args.len().to_string().as_bytes());
+    for a in args {
+        bulk(out, a);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multibulk_and_inline_commands_are_read() {
+        let b = b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n";
+        assert_eq!(parse(b), Parsed::Cmd(vec![b"GET".to_vec(), b"k".to_vec()], b.len()));
+        assert_eq!(parse(&b[..10]), Parsed::Incomplete);
+        assert_eq!(parse(b"PING\r\n"), Parsed::Cmd(vec![b"PING".to_vec()], 6));
+        assert_eq!(
+            parse(b"set k \"a b\"\n"),
+            Parsed::Cmd(vec![b"set".to_vec(), b"k".to_vec(), b"a b".to_vec()], 12)
+        );
+        assert_eq!(parse(b"\r\n"), Parsed::Skip(2));
+        assert!(matches!(parse(b"*x\r\n"), Parsed::Error(_)));
+    }
+
+    #[test]
+    fn replies_differ_by_protocol() {
+        let mut o = Vec::new();
+        write(&mut o, &Reply::Map(vec![(Reply::str("a"), Reply::Int(1))]), false);
+        assert_eq!(o, b"*2\r\n$1\r\na\r\n:1\r\n");
+        o.clear();
+        write(&mut o, &Reply::Map(vec![(Reply::str("a"), Reply::Int(1))]), true);
+        assert_eq!(o, b"%1\r\n$1\r\na\r\n:1\r\n");
+        o.clear();
+        write(&mut o, &Reply::Double(1.5), false);
+        assert_eq!(o, b"$3\r\n1.5\r\n");
+        o.clear();
+        write(&mut o, &Reply::Nil, true);
+        assert_eq!(o, b"_\r\n");
+    }
+}

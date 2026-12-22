@@ -348,7 +348,7 @@ fn field<'a>(ctx: &'a ShardCtx<'_>, st: &SegState, name: &str) -> EsResult<Optio
     if f.ty.is_text()
         || matches!(
             f.declared.as_deref(),
-            Some("histogram" | "rank_feature" | "rank_features")
+            Some("histogram" | "rank_feature" | "rank_features" | crate::sparse::TYPE)
         )
         || matches!(
             f.ty,
@@ -887,13 +887,8 @@ impl Keyer {
                 docs: Arc::new(vec![crate::exec::filter_docs(ctx, q, st)?]),
                 single: true,
             })),
-            Kind::Filters { named, .. } => Ok(Some(Keyer::Filters {
-                docs: Arc::new(
-                    named
-                        .iter()
-                        .map(|(_, q)| crate::exec::filter_docs(ctx, q, st))
-                        .collect::<EsResult<_>>()?,
-                ),
+            Kind::Filters { named, adjacency, .. } => Ok(Some(Keyer::Filters {
+                docs: Arc::new(super::named_docs(ctx, st, named, adjacency.is_some())?),
                 single: false,
             })),
             Kind::Global(_) => Ok(Some(Keyer::All)),

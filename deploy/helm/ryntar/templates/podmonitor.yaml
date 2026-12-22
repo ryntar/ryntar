@@ -1,0 +1,23 @@
+{{- if .Values.metrics.serviceMonitor }}
+{{- if and .Values.auth.existingSecret (not .Values.metrics.existingSecret) }}
+{{- fail "metrics.serviceMonitor with auth.existingSecret: set metrics.existingSecret to a Secret with the username and password of a user with the role monitor, or every scrape gets 401" }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata: {name: {{ .Release.Name }}, labels: {app: ryntar}}
+spec:
+  selector: {matchLabels: {app: ryntar}}
+  podMetricsEndpoints:
+    - port: http
+      path: /_prometheus/metrics
+      {{- if .Values.metrics.existingSecret }}
+      basicAuth:
+        username: {name: {{ .Values.metrics.existingSecret }}, key: username}
+        password: {name: {{ .Values.metrics.existingSecret }}, key: password}
+      {{- end }}
+      {{- if .Values.tls.existingSecret }}
+      scheme: https
+      # (pods are asked by address, which the certificate does not name)
+      tlsConfig: {insecureSkipVerify: true}
+      {{- end }}
+{{- end }}

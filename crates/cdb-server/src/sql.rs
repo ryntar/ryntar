@@ -84,13 +84,14 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
         }
         if c == '\'' || c == '"' {
             let mut s = String::new();
+            let start = i;
             i += 1;
             loop {
                 match chars.get(i) {
                     None => {
                         return Err(EsError::parsing(format!(
                             "line {line}:{col}: token recognition error at: '{}'",
-                            chars[i - s.chars().count() - 1..].iter().collect::<String>()
+                            chars[start..].iter().collect::<String>()
                         )))
                     }
                     Some(&q) if q == c => {
@@ -1159,7 +1160,15 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             "Validation Failed: 1: one of [query] or [cursor] is required;",
         )
     })?;
-    let fetch = obj.get("fetch_size").and_then(|f| f.as_u64()).unwrap_or(1000) as usize;
+    let fetch = match obj.get("fetch_size").filter(|f| !f.is_null()) {
+        None => 1000,
+        // (`declareInt`: a string of digits is a number too)
+        Some(f) => match f.as_i64().or_else(|| f.as_str()?.trim().parse().ok()) {
+            Some(n) if n <= 0 => return Err(EsError::illegal("fetch_size must be more than 0.")),
+            Some(n) if n <= i32::MAX as i64 => n as usize,
+            _ => return Err(EsError::parsing("[sql/query] failed to parse field [fetch_size]").at_value("fetch_size")),
+        },
+    };
     let mut p = Parser {
         toks: lex(text)?,
         pos: 0,
@@ -2325,7 +2334,7 @@ fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
             (Some(x), Some(start), Some(len), Some(r)) => {
                 let c: Vec<char> = x.chars().collect();
                 let from = ((start as i64 - 1).max(0) as usize).min(c.len());
-                let to = (from + len.max(0.0) as usize).min(c.len());
+                let to = from.saturating_add(len.max(0.0) as usize).min(c.len());
                 json!(format!(
                     "{}{r}{}",
                     c[..from].iter().collect::<String>(),

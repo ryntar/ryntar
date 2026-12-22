@@ -1,0 +1,361 @@
+//! Sets.
+use super::{count, cursor, eq, int, scan_opts, syntax};
+use crate::ctx::{note, wrongtype, Ctx};
+use crate::glob;
+use crate::resp::Reply;
+use crate::types::{Bytes, Set, Value};
+
+pub fn sadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.set_mut(&a[1], true) {
+        Ok(Some(s)) => {
+            let n = a[2..].iter().filter(|m| s.insert((*m).clone())).count();
+            if n > 0 {
+                c.notify(note::SET, "sadd", &a[1]);
+            }
+            Reply::Int(n as i64)
+        }
+        Ok(None) => Reply::Int(0),
+        Err(e) => e,
+    }
+}
+
+pub fn srem(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.set_mut(&a[1], false) {
+        Ok(Some(s)) => {
+            let n = a[2..].iter().filter(|m| s.remove(m)).count();
+            if n > 0 {
+                c.notify(note::SET, "srem", &a[1]);
+            }
+            Reply::Int(n as i64)
+        }
+        Ok(None) => Reply::Int(0),
+        Err(e) => e,
+    }
+}
+
+pub fn smembers(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.set_of(&a[1]) {
+        Ok(s) => Reply::Set(
+            s.map(|s| s.members())
+                .unwrap_or_default()
+                .into_iter()
+                .map(Reply::Bulk)
+                .collect(),
+        ),
+        Err(e) => e,
+    }
+}
+
+pub fn sismember(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.set_of(&a[1]) {
+        Ok(s) => Reply::Int(s.map(|s| s.contains(&a[2])).unwrap_or(false) as i64),
+        Err(e) => e,
+    }
+}
+
+pub fn smismember(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.set_of(&a[1]) {
+        Ok(s) => Reply::Array(
+            a[2..]
+                .iter()
+                .map(|m| Reply::Int(s.map(|s| s.contains(m)).unwrap_or(false) as i64))
+                .collect(),
+        ),
+        Err(e) => e,
+    }
+}
+
+pub fn scard(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.set_of(&a[1]) {
+        Ok(s) => Reply::Int(s.map(|s| s.all().len()).unwrap_or(0) as i64),
+        Err(e) => e,
+    }
+}
+
+pub fn spop(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let n = match a.len() {
+        2 => None,
+        3 => match count(&a[2]) {
+            Ok(n) => Some(n),
+            Err(e) => return e,
+        },
+        _ => return syntax(),
+    };
+    let s = match c.set_mut(&a[1], false) {
+        Ok(Some(s)) => s,
+        Ok(None) => return if n.is_some() { Reply::Set(vec![]) } else { Reply::Nil },
+        Err(e) => return e,
+    };
+    let want = n.unwrap_or(1).min(s.all().len());
+    let mut out = Vec::with_capacity(want);
+    for _ in 0..want {
+        let i = crate::rand_below(s.all().len());
+        if let Some(m) = s.all().get_index(i).cloned() {
+            s.remove(&m);
+            out.push(m);
+        }
+    }
+    if !out.is_empty() {
+        for part in out.chunks(10_000) {
+            let mut rec = vec![b"SREM".to_vec(), a[1].clone()];
+            rec.extend(part.iter().cloned());
+            c.journal(rec);
+        }
+        c.notify(note::SET, "spop", &a[1]);
+    } else {
+        c.custom_journal = true;
+    }
+    match n {
+        None => Reply::opt(out.pop()),
+        Some(_) => Reply::Set(out.into_iter().map(Reply::Bulk).collect()),
+    }
+}
+
+pub fn srandmember(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let n = match a.len() {
+        2 => None,
+        3 => match int(&a[2]) {
+            Ok(n) => Some(n),
+            Err(e) => return e,
+        },
+        _ => return syntax(),
+    };
+    if n == Some(i64::MIN) {
+        return Reply::err("ERR value is out of range");
+    }
+    let s = match c.set_of(&a[1]) {
+        Ok(Some(s)) => s,
+        Ok(None) => return if n.is_some() { Reply::Array(vec![]) } else { Reply::Nil },
+        Err(e) => return e,
+    };
+    let len = s.all().len();
+    match n {
+        None => Reply::opt(s.all().get_index(crate::rand_below(len)).cloned()),
+        Some(n) if n >= 0 => {
+            let mut idx: Vec<usize> = (0..len).collect();
+            crate::shuffle(&mut idx);
+            idx.truncate(n as usize);
+            Reply::Array(
+                idx.into_iter()
+                    .filter_map(|i| s.all().get_index(i).cloned())
+                    .map(Reply::Bulk)
+                    .collect(),
+            )
+        }
+        Some(n) => {
+            let one = || {
+                s.all()
+                    .get_index(crate::rand_below(len))
+                    .map(|m| (Reply::Bulk(m.clone()), m.len()))
+            };
+            super::picks(n.unsigned_abs(), one).map_or_else(|e| e, Reply::Array)
+        }
+    }
+}
+
+/// A set as it is in the store (not a copy).
+struct SetRef(std::sync::Arc<Value>);
+
+impl std::ops::Deref for SetRef {
+    type Target = Set;
+    fn deref(&self) -> &Set {
+        match &*self.0 {
+            Value::Set(s) => s,
+            _ => unreachable!("only sets are put here"),
+        }
+    }
+}
+
+/// The sets under `keys`, in order; None stands for a missing key. Stops at the first key of another type.
+fn sets(c: &mut Ctx, keys: &[Bytes]) -> Result<Vec<Option<SetRef>>, Reply> {
+    let mut v = Vec::new();
+    for k in keys {
+        match c.shared(k) {
+            None => v.push(None),
+            Some(x) if matches!(&*x, Value::Set(_)) => v.push(Some(SetRef(x))),
+            Some(_) => return Err(wrongtype()),
+        }
+    }
+    Ok(v)
+}
+
+/// `limit`: enough members (0: all).
+fn inter(c: &mut Ctx, keys: &[Bytes], limit: usize) -> Result<Set, Reply> {
+    // (a missing key: the result is empty, but the types of the other keys are still checked)
+    let Some(mut v) = sets(c, keys)?.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(Set::new());
+    };
+    v.sort_by_key(|s| s.all().len());
+    let mut out = Set::new();
+    if let Some((first, rest)) = v.split_first() {
+        for m in first.members() {
+            if rest.iter().all(|s| s.contains(&m)) {
+                out.insert(m);
+                if out.all().len() == limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn union(c: &mut Ctx, keys: &[Bytes]) -> Result<Set, Reply> {
+    let mut out = Set::new();
+    for s in sets(c, keys)?.into_iter().flatten() {
+        for m in s.members() {
+            out.insert(m);
+        }
+    }
+    Ok(out)
+}
+
+fn diff(c: &mut Ctx, keys: &[Bytes]) -> Result<Set, Reply> {
+    let v = sets(c, keys)?;
+    let mut out = Set::new();
+    if let Some(Some(first)) = v.first() {
+        for m in first.members() {
+            if !v[1..].iter().flatten().any(|s| s.contains(&m)) {
+                out.insert(m);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn reply_set(r: Result<Set, Reply>) -> Reply {
+    match r {
+        Ok(s) => Reply::Set(s.members().into_iter().map(Reply::Bulk).collect()),
+        Err(e) => e,
+    }
+}
+
+pub fn sinter(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    reply_set(inter(c, &a[1..], 0))
+}
+
+pub fn sunion(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    reply_set(union(c, &a[1..]))
+}
+
+pub fn sdiff(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    reply_set(diff(c, &a[1..]))
+}
+
+fn store(c: &mut Ctx, dst: &Bytes, r: Result<Set, Reply>, event: &'static str) -> Reply {
+    match r {
+        Ok(s) => {
+            let n = s.all().len();
+            if n == 0 {
+                if c.del(dst) {
+                    c.notify(note::GENERIC, "del", dst);
+                }
+            } else {
+                c.put(dst, Value::Set(s), 0);
+                c.notify(note::SET, event, dst);
+            }
+            Reply::Int(n as i64)
+        }
+        Err(e) => e,
+    }
+}
+
+pub fn sinterstore(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let r = inter(c, &a[2..], 0);
+    store(c, &a[1], r, "sinterstore")
+}
+
+pub fn sunionstore(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let r = union(c, &a[2..]);
+    store(c, &a[1], r, "sunionstore")
+}
+
+pub fn sdiffstore(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let r = diff(c, &a[2..]);
+    store(c, &a[1], r, "sdiffstore")
+}
+
+pub fn sintercard(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let n = match int(&a[1]) {
+        Ok(n) if n <= 0 => return Reply::err("ERR numkeys should be greater than 0"),
+        Ok(n) => n as usize,
+        Err(_) => return Reply::err("ERR numkeys should be greater than 0"),
+    };
+    if n > a.len() - 2 {
+        return Reply::err("ERR Number of keys can't be greater than number of args");
+    }
+    let mut limit = 0usize;
+    let rest = &a[2 + n..];
+    if !rest.is_empty() {
+        if rest.len() != 2 || !eq(&rest[0], "limit") {
+            return syntax();
+        }
+        limit = match count(&rest[1]) {
+            Ok(l) => l,
+            Err(_) => return Reply::err("ERR LIMIT can't be negative"),
+        };
+    }
+    match inter(c, &a[2..2 + n], limit) {
+        Ok(s) => Reply::Int(s.all().len() as i64),
+        Err(e) => e,
+    }
+}
+
+pub fn smove(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let (src, dst, m) = (&a[1], &a[2], &a[3]);
+    let has = match c.set_of(src) {
+        Ok(Some(s)) => s.contains(m),
+        Ok(None) => return Reply::Int(0),
+        Err(e) => return e,
+    };
+    let in_dst = match c.set_of(dst) {
+        Ok(d) => d.is_some_and(|d| d.contains(m)),
+        Err(e) => return e,
+    };
+    if src == dst || !has {
+        return Reply::Int(has as i64);
+    }
+    if let Ok(Some(s)) = c.set_mut(src, false) {
+        s.remove(m);
+    }
+    c.notify(note::SET, "srem", src);
+    // (already in the destination: it is not touched, as in Redis; WATCH on it does not fire)
+    if in_dst {
+        return Reply::Int(1);
+    }
+    if let Ok(Some(s)) = c.set_mut(dst, true) {
+        s.insert(m.clone());
+    }
+    c.notify(note::SET, "sadd", dst);
+    Reply::Int(1)
+}
+
+pub fn sscan(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let at = match cursor(&a[2]) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let o = match scan_opts(&a[3..], false) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    match c.set_of(&a[1]) {
+        Ok(s) => {
+            let (all, next) = match s {
+                Some(s) if s.ints || s.packed => (s.members(), 0),
+                Some(s) => {
+                    let (part, next) = super::scan_part(at, s.all().len(), o.count, false);
+                    (part.filter_map(|i| s.all().get_index(i).cloned()).collect(), next)
+                }
+                None => (Vec::new(), 0),
+            };
+            let v: Vec<Reply> = all
+                .into_iter()
+                .filter(|m| o.pattern.as_ref().map(|p| glob::matches(p, m)).unwrap_or(true))
+                .map(Reply::Bulk)
+                .collect();
+            Reply::Array(vec![Reply::str(&next.to_string()), Reply::Array(v)])
+        }
+        Err(e) => e,
+    }
+}

@@ -8,6 +8,7 @@
 use crate::error::EsResult;
 use crate::query::{parse_msm, Fuzz, ShardCtx, Q};
 use serde_json::{json, Value as J};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The boost of `q`; `None` for a kind that keeps none of its own.
@@ -247,40 +248,119 @@ fn same(a: &Q, b: &Q) -> Option<(f32, f32)> {
                 boost: b,
             },
         ) if tie == t && same_set(queries, q) => Some((*boost, *b)),
-        // (rarely named twice, so compared the long way)
-        (Q::Range { field, boost, .. }, Q::Range { field: f, boost: c, .. })
-        | (Q::Exists { field, boost }, Q::Exists { field: f, boost: c })
-        | (Q::MatchPhrasePrefix { field, boost, .. }, Q::MatchPhrasePrefix { field: f, boost: c, .. })
-        | (Q::BoolPrefix { field, boost, .. }, Q::BoolPrefix { field: f, boost: c, .. })
-            if field == f && format!("{:?}", unboosted(a)) == format!("{:?}", unboosted(b)) =>
-        {
-            Some((*boost, *c))
-        }
+        // (the parts that differ first; what is left, rarely needed, the long way)
+        (
+            Q::Range {
+                field,
+                gt,
+                gte,
+                lt,
+                lte,
+                boost,
+                ..
+            },
+            Q::Range {
+                field: f,
+                gt: g,
+                gte: h,
+                lt: l,
+                lte: m,
+                boost: c,
+                ..
+            },
+        ) if field == f && (gt, gte, lt, lte) == (g, h, l, m) && alike(a, b) => Some((*boost, *c)),
+        (Q::Exists { field, boost }, Q::Exists { field: f, boost: c }) if field == f => Some((*boost, *c)),
+        (
+            Q::MatchPhrasePrefix {
+                field, query, boost, ..
+            },
+            Q::MatchPhrasePrefix {
+                field: f,
+                query: q,
+                boost: c,
+                ..
+            },
+        )
+        | (
+            Q::BoolPrefix {
+                field, query, boost, ..
+            },
+            Q::BoolPrefix {
+                field: f,
+                query: q,
+                boost: c,
+                ..
+            },
+        ) if field == f && query == q && alike(a, b) => Some((*boost, *c)),
         _ => None,
+    }
+}
+
+fn alike(a: &Q, b: &Q) -> bool {
+    format!("{:?}", unboosted(a)) == format!("{:?}", unboosted(b))
+}
+
+/// A number that is the same for clauses that are [`same`] (and seldom for others).
+fn print_of(q: &Q) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    print_into(q, &mut h);
+    return h.finish();
+
+    fn print_into(q: &Q, h: &mut rustc_hash::FxHasher) {
+        std::mem::discriminant(q).hash(h);
+        // (lists are the same in any order)
+        let set = |l: &[Q], h: &mut rustc_hash::FxHasher| {
+            l.len().hash(h);
+            l.iter().fold(0u64, |n, q| n.wrapping_add(print_of(q))).hash(h);
+        };
+        match q {
+            Q::Term { field, value, .. } => {
+                field.hash(h);
+                value.to_string().hash(h);
+            }
+            Q::Match { field, query, .. } => (field, query.to_string()).hash(h),
+            Q::Bool {
+                must,
+                filter,
+                should,
+                must_not,
+                ..
+            } => {
+                for l in [must, filter, should, must_not] {
+                    set(l, h);
+                }
+            }
+            Q::DisMax { queries, .. } => set(queries, h),
+            Q::Exists { field, .. } => field.hash(h),
+            // (what is compared as text)
+            Q::Range { .. } | Q::MatchPhrasePrefix { .. } | Q::BoolPrefix { .. } => {
+                format!("{:?}", unboosted(q)).hash(h);
+            }
+            _ => {}
+        }
     }
 }
 
 /// Clauses named several times become one with the sum of the boosts; whether there were any.
 fn merge(clauses: &mut Vec<Q>) -> bool {
-    let mut sums: Vec<(usize, f64)> = Vec::new();
-    let mut merged = false;
-    let mut i = 0;
-    while i < clauses.len() {
-        let twin = (0..i).find_map(|k| same(&clauses[k], &clauses[i]).map(|(_, b)| (k, b)));
-        let Some((k, b)) = twin else {
-            i += 1;
-            continue;
-        };
-        clauses.remove(i);
-        merged = true;
-        match sums.iter_mut().find(|(at, _)| *at == k) {
-            Some((_, sum)) => *sum += b as f64,
+    let mut sums: std::collections::BTreeMap<usize, f64> = Default::default();
+    let all = std::mem::take(clauses);
+    let n = all.len();
+    // (the places in `clauses` of those that may be the same: thousands of clauses are not compared in pairs)
+    let mut seen: std::collections::HashMap<u64, Vec<usize>> = Default::default();
+    for q in all {
+        let at = seen.entry(print_of(&q)).or_default();
+        let twin = at.iter().find_map(|&k| same(&clauses[k], &q).map(|(a, b)| (k, a, b)));
+        match twin {
+            Some((k, first, b)) => *sums.entry(k).or_insert(first as f64) += b as f64,
             None => {
-                let first = same(&clauses[k], &clauses[k]).map_or(1.0, |(b, _)| b);
-                sums.push((k, first as f64 + b as f64));
+                at.push(clauses.len());
+                clauses.push(q);
             }
         }
     }
+    let merged = clauses.len() < n;
     for (k, sum) in sums {
         if let Some(boost) = boost_mut(&mut clauses[k]) {
             *boost = sum as f32;
@@ -289,7 +369,14 @@ fn merge(clauses: &mut Vec<Q>) -> bool {
     merged
 }
 
+/// The words of a `match`, unless there are more than a query may have clauses.
+fn checked(words: (Vec<Q>, i64)) -> EsResult<(Vec<Q>, i64)> {
+    crate::query::limits::check_clauses(words.0.len())?;
+    Ok(words)
+}
+
 /// What a clause is made of.
+#[derive(Clone)]
 enum Parts {
     /// any of these (at least one)
     Any(Vec<Q>),
@@ -308,9 +395,60 @@ pub(crate) fn least(msm: Option<&J>, n: usize, required: bool) -> EsResult<i64> 
     })
 }
 
+type KnownParts = (usize, HashMap<String, Option<Parts>>);
+
+thread_local! {
+    /// The calls of `score_form` and `parts` this thread is in, and the parts found in them.
+    static KNOWN: std::cell::RefCell<KnownParts> = std::cell::RefCell::new((0, HashMap::new()));
+}
+
+struct Known;
+
+impl Known {
+    fn enter() -> Known {
+        KNOWN.with(|k| k.borrow_mut().0 += 1);
+        Known
+    }
+}
+
+impl Drop for Known {
+    fn drop(&mut self) {
+        KNOWN.with(|k| {
+            let mut k = k.borrow_mut();
+            k.0 -= 1;
+            if k.0 == 0 {
+                k.1 = HashMap::new();
+            }
+        })
+    }
+}
+
+/// Whether a compound query has another one right in it.
+fn holds_compound(q: &Q) -> bool {
+    let compound = |q: &Q| {
+        matches!(
+            q,
+            Q::Bool { .. } | Q::DisMax { .. } | Q::Named { .. } | Q::Tolerant { .. }
+        )
+    };
+    match q {
+        Q::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            ..
+        } => [must, filter, should, must_not].into_iter().flatten().any(compound),
+        Q::DisMax { queries, .. } => queries.iter().any(compound),
+        Q::Named { query, .. } | Q::Tolerant { query, .. } => compound(query),
+        _ => false,
+    }
+}
+
 impl ShardCtx<'_> {
     /// The query that scores as Lucene would score `q`, when it is another one than `q` itself.
     pub(crate) fn score_form(&self, q: &Q) -> EsResult<Option<Q>> {
+        let _known = holds_compound(q).then(Known::enter);
         match q {
             Q::Bool {
                 must,
@@ -584,7 +722,24 @@ impl ShardCtx<'_> {
 
     /// The clauses a nested query is made of when Lucene pulls them up into the query around it: those of a `bool`
     /// without a boost that has only optional, or only required ones.
+    ///
+    /// Each level of nested queries asks for the parts of the level below several times, so those of queries
+    /// around other compound queries are kept until the outermost call is done.
     fn parts(&self, q: &Q) -> EsResult<Option<Parts>> {
+        if !holds_compound(q) {
+            return self.parts_of(q);
+        }
+        let _known = Known::enter();
+        let key = format!("{q:?}");
+        if let Some(p) = KNOWN.with(|k| k.borrow().1.get(&key).cloned()) {
+            return Ok(p);
+        }
+        let p = self.parts_of(q)?;
+        KNOWN.with(|k| k.borrow_mut().1.insert(key, p.clone()));
+        Ok(p)
+    }
+
+    fn parts_of(&self, q: &Q) -> EsResult<Option<Parts>> {
         if let Some(g) = self.graph_query(q)? {
             // (the clauses in `g` have the boost of the query; a query of several clauses with one stays together)
             let boosted = matches!(q, Q::Match { boost, .. }
@@ -665,7 +820,7 @@ impl ShardCtx<'_> {
                     one => Some(self.parts(one)?.unwrap_or_else(|| Parts::Any(vec![one.clone()]))),
                 }
             }
-            Q::Match { boost, .. } => match self.match_clauses(q)? {
+            Q::Match { boost, .. } => match self.match_clauses(q)?.map(checked).transpose()? {
                 Some((terms, _)) if terms.len() > 1 && *boost != 1.0 => None,
                 Some((terms, min)) if min <= 1 || terms.len() == 1 => Some(Parts::Any(terms)),
                 Some((terms, min)) if min >= terms.len() as i64 => Some(Parts::All(terms, vec![], vec![])),
@@ -684,6 +839,7 @@ impl ShardCtx<'_> {
                 let mut terms =
                     crate::text::shingle_for(if f.shingle == 255 { 0 } else { f.shingle }, an.analyze(query));
                 let n = terms.len();
+                crate::query::limits::check_clauses(n)?;
                 let Some(last) = terms.pop() else { return Ok(None) };
                 if n > 1 && *boost != 1.0 {
                     return Ok(None);

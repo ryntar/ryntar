@@ -58,7 +58,7 @@ fn raw(server: &Server, user: Option<&str>, method: &str, path: &str, body: &str
     let mut c = std::net::TcpStream::connect(server.addr()).expect("connect");
     c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: t\r\n{auth}Connection: close\r\n{}Content-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n{}Content-Length: {}\r\n\r\n",
         if body.is_empty() {
             ""
         } else {
@@ -243,6 +243,45 @@ fn permissions_of_routes_and_of_requests_inside() {
     assert_eq!(call(&server, None, "GET", "/", "").0, 200);
     assert_eq!(server.database(Role::Read).request("PUT", "/x", "").status(), 403);
     server.shutdown().unwrap();
+}
+
+#[test]
+fn only_the_probes_are_open_without_credentials() {
+    let _one = alone();
+    let dir = Dir::new("health");
+    let server = Server::builder(Config {
+        credentials: vec![credential("ops", Role::Admin), credential("reader", Role::Read)],
+        ..config(&dir.0)
+    })
+    .start()
+    .expect("start");
+    let doc = "{\"index\":{\"_index\":\"secret\",\"_id\":\"1\"}}\n{\"a\":1}\n";
+    assert_eq!(call(&server, Some("ops"), "POST", "/_bulk?refresh=true", doc).0, 200);
+    for p in ["/_health/live", "/_health/ready"] {
+        assert_eq!(call(&server, None, "GET", p, "").0, 200, "{p}");
+    }
+    let del = "{\"delete\":{\"_index\":\"secret\",\"_id\":\"1\"}}\n";
+    for (m, p, body) in [
+        ("POST", "/_health/_bulk", del),
+        ("POST", "//_health/_bulk", del),
+        ("POST", "/_health/_msearch", "{\"index\":\"secret\"}\n{}\n"),
+        ("POST", "/_health/_mget", r#"{"docs":[{"_index":"secret","_id":"1"}]}"#),
+        ("GET", "/_health/live/_search", ""),
+    ] {
+        assert_eq!(call(&server, None, m, p, body).0, 401, "{m} {p}");
+    }
+    assert_eq!(call(&server, Some("reader"), "POST", "/_health/_bulk", del).0, 403);
+    // a reader does not reach the users through a date math name
+    let user = r#"{"password":"abcdef","roles":["superuser"]}"#;
+    assert_eq!(
+        call(&server, Some("reader"), "PUT", "/%3C_security%3E/user/_search", user).0,
+        400
+    );
+    assert_eq!(call(&server, Some("ops"), "GET", "/secret/_doc/1", "").0, 200);
+    // deeply nested private keys of the JSON library do not end the process
+    let deep = "{\"$serde_json::private::RawValue\":".repeat(5000) + "1" + &"}".repeat(5000);
+    assert!(call(&server, Some("reader"), "POST", "/_search", &deep).0 >= 400);
+    assert_eq!(call(&server, None, "GET", "/_health/live", "").0, 200);
 }
 
 #[test]
@@ -534,6 +573,495 @@ fn memory_is_governed_while_a_server_runs() {
             };
             assert!(gauge("ryntar_memory_process_bytes") > 0.0);
             assert!(gauge("ryntar_memory_ceiling_bytes") > gauge("ryntar_memory_process_bytes"));
+        }
+        server.shutdown().unwrap();
+    }
+}
+
+/// A RESP command on a connection; the raw reply (one line, or a bulk string with its line).
+fn resp(c: &mut std::net::TcpStream, args: &[&str]) -> String {
+    let mut o = format!("*{}\r\n", args.len());
+    for a in args {
+        o += &format!("${}\r\n{a}\r\n", a.len());
+    }
+    c.write_all(o.as_bytes()).unwrap();
+    let mut buf = [0u8; 4096];
+    let mut out = Vec::new();
+    loop {
+        let n = c.read(&mut buf).unwrap();
+        out.extend_from_slice(&buf[..n]);
+        let s = String::from_utf8_lossy(&out);
+        let done = match s.as_bytes().first() {
+            Some(b'$') if !s.starts_with("$-1") => {
+                let len: usize = s[1..s.find("\r\n").unwrap_or(1)].parse().unwrap_or(0);
+                s.len() >= s.find("\r\n").unwrap_or(0) + 2 + len + 2
+            }
+            Some(b'*') => s.ends_with("\r\n") && s.matches("\r\n").count() > 1 || s == "*0\r\n" || s == "*-1\r\n",
+            _ => s.ends_with("\r\n"),
+        };
+        if n == 0 || done {
+            return s.into_owned();
+        }
+    }
+}
+
+#[test]
+fn snapshots_with_the_global_state_keep_the_kv_keys() {
+    let _one = alone();
+    let (dir, repo) = (Dir::new("kv-snap"), Dir::new("kv-snap-repo"));
+    std::fs::create_dir_all(&repo.0).unwrap();
+    let mut cfg = Config {
+        path_repo: vec![repo.0.to_str().unwrap().into()],
+        ..config(&dir.0)
+    };
+    cfg.kv = Some(cdb_server::KvConfig {
+        addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    });
+    let server = Server::builder(cfg).start().unwrap();
+    let mut c = std::net::TcpStream::connect(server.kv_addr().unwrap()).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    resp(&mut c, &["SET", "a", "1"]);
+    resp(&mut c, &["HSET", "h", "f", "v"]);
+    resp(&mut c, &["RPUSH", "q", "x", "y"]);
+    resp(&mut c, &["XADD", "s", "1-1", "k", "v"]);
+    let def = json!({"type": "fs", "settings": {"location": repo.0.join("r")}}).to_string();
+    assert_eq!(call(&server, None, "PUT", "/_snapshot/r", &def).0, 200);
+    let (st, r) = call(&server, None, "PUT", "/_snapshot/r/with?wait_for_completion=true", "");
+    assert_eq!(st, 200, "{r}");
+    let (st, r) = call(
+        &server,
+        None,
+        "PUT",
+        "/_snapshot/r/without?wait_for_completion=true",
+        r#"{"include_global_state":false}"#,
+    );
+    assert_eq!(st, 200, "{r}");
+    resp(&mut c, &["SET", "a", "2"]);
+    resp(&mut c, &["SET", "later", "z"]);
+    resp(&mut c, &["DEL", "h"]);
+    // without the global state the keys stay as they are
+    let (st, r) = call(
+        &server,
+        None,
+        "POST",
+        "/_snapshot/r/without/_restore?wait_for_completion=true",
+        "{}",
+    );
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(resp(&mut c, &["GET", "a"]), "$1\r\n2\r\n");
+    let (st, r) = call(
+        &server,
+        None,
+        "POST",
+        "/_snapshot/r/with/_restore?wait_for_completion=true",
+        r#"{"indices":"-*","include_global_state":true}"#,
+    );
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(resp(&mut c, &["GET", "a"]), "$1\r\n1\r\n");
+    assert_eq!(resp(&mut c, &["EXISTS", "later"]), ":0\r\n");
+    assert_eq!(resp(&mut c, &["HGET", "h", "f"]), "$1\r\nv\r\n");
+    assert_eq!(resp(&mut c, &["LLEN", "q"]), ":2\r\n");
+    assert_eq!(resp(&mut c, &["XLEN", "s"]), ":1\r\n");
+    // the blob is kept while the snapshot is, and goes with it
+    let blobs = || {
+        std::fs::read_dir(repo.0.join("r").join("kv"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    assert_eq!(blobs(), 1);
+    assert_eq!(call(&server, None, "DELETE", "/_snapshot/r/with", "").0, 200);
+    assert_eq!(blobs(), 0);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn the_kv_module_speaks_redis_and_feeds_the_search() {
+    let _one = alone();
+    let dir = Dir::new("kv");
+    let mut cfg = Config {
+        credentials: vec![
+            credential("reader", Role::Read),
+            credential("writer", Role::Write),
+            credential("root", Role::Admin),
+        ],
+        ..config(&dir.0)
+    };
+    cfg.kv = Some(cdb_server::KvConfig {
+        addr: "127.0.0.1:0".into(),
+        appendfsync: "always".into(),
+        ..Default::default()
+    });
+    let server = Server::builder(cfg).start().unwrap();
+    let addr = server.kv_addr().expect("kv is on");
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    // the users of the server, with their roles
+    assert!(resp(&mut c, &["GET", "a"]).starts_with("-NOAUTH"));
+    assert!(resp(&mut c, &["AUTH", "reader", "wrong"]).starts_with("-WRONGPASS"));
+    assert_eq!(resp(&mut c, &["AUTH", "reader", "secret"]), "+OK\r\n");
+    assert!(resp(&mut c, &["SET", "a", "1"]).starts_with("-NOPERM"));
+    assert_eq!(resp(&mut c, &["AUTH", "writer", "secret"]), "+OK\r\n");
+    assert_eq!(resp(&mut c, &["SET", "a", "1"]), "+OK\r\n");
+    // hashes under a declared prefix are documents
+    assert_eq!(
+        resp(&mut c, &["HSET", "user:1", "name", "Ann", "city", "Paris"]),
+        ":2\r\n"
+    );
+    let (st, r) = call(
+        &server,
+        Some("root"),
+        "PUT",
+        "/_kv/_index/users",
+        r#"{"prefix":"user:"}"#,
+    );
+    assert_eq!((st, &r["indexed"]), (200, &json!(1)), "{r}");
+    resp(&mut c, &["HSET", "user:2", "name", "Bob", "city", "Oslo"]);
+    resp(&mut c, &["HSET", "user:1", "city", "Oslo"]);
+    resp(&mut c, &["HSET", "user:3", "name", "Cid"]);
+    resp(&mut c, &["DEL", "user:3"]);
+    // a stream feeds an index
+    let (st, _) = call(
+        &server,
+        Some("root"),
+        "PUT",
+        "/_kv/_sink/ev",
+        r#"{"stream":"events","index":"events"}"#,
+    );
+    assert_eq!(st, 200);
+    assert!(resp(&mut c, &["XADD", "events", "*", "type", "click"]).starts_with('$'));
+    let t0 = Instant::now();
+    loop {
+        call(&server, Some("root"), "POST", "/users,events/_refresh", "");
+        let (_, u) = call(&server, Some("root"), "GET", "/users/_search?q=city:Oslo", "");
+        let (_, e) = call(&server, Some("root"), "GET", "/events/_count", "");
+        let (_, all) = call(&server, Some("root"), "GET", "/users/_count", "");
+        if u["hits"]["total"]["value"] == json!(2) && e["count"] == json!(1) && all["count"] == json!(2) {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20), "{u} {e} {all}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // HTTP: raw values, queues, commands, roles
+    let (st, head, _) = raw(&server, Some("writer"), "PUT", "/_kv/greet?ttl=1m", "hello");
+    assert_eq!(st, 200, "{head}");
+    assert_eq!(raw(&server, Some("reader"), "GET", "/_kv/greet", "").2, "hello");
+    assert_eq!(call(&server, Some("reader"), "PUT", "/_kv/x", "v").0, 403);
+    assert_eq!(
+        call(&server, Some("writer"), "POST", "/_queue/jobs", "j1").1["length"],
+        json!(1)
+    );
+    assert_eq!(raw(&server, Some("writer"), "POST", "/_queue/jobs/_pop", "").2, "j1");
+    assert_eq!(raw(&server, Some("writer"), "POST", "/_queue/jobs/_pop", "").0, 204);
+    assert_eq!(
+        call(&server, Some("reader"), "POST", "/_kv/_command", r#"["GET","a"]"#).1["result"],
+        json!("1")
+    );
+    assert_eq!(
+        call(&server, Some("reader"), "POST", "/_kv/_command", r#"["DEL","a"]"#).0,
+        403
+    );
+    assert_eq!(
+        call(&server, Some("writer"), "PUT", "/_kv/_index/x", r#"{"prefix":"x:"}"#).0,
+        403
+    );
+    // a name no index can have is refused when it is declared, and one bad hash keeps no other from the index
+    let (st, r) = call(
+        &server,
+        Some("root"),
+        "PUT",
+        "/_kv/_index/Bad*Name",
+        r#"{"prefix":"bad:"}"#,
+    );
+    assert_eq!(
+        (st, &r["error"]["type"]),
+        (400, &json!("invalid_index_name_exception")),
+        "{r}"
+    );
+    // (what a crash leaves: a document whose hash was deleted, and no mark that all was indexed)
+    call(
+        &server,
+        Some("root"),
+        "PUT",
+        "/users/_doc/user:9?refresh=true",
+        r#"{"name":"Gone"}"#,
+    );
+    call(
+        &server,
+        Some("root"),
+        "PUT",
+        "/users/_doc/other?refresh=true",
+        r#"{"name":"Own"}"#,
+    );
+    drop(c);
+    server.shutdown().unwrap();
+    std::fs::remove_file(dir.0.join("kv").join("indexed")).unwrap();
+    // the data and the declarations outlive a restart
+    let mut cfg = Config {
+        credentials: vec![credential("root", Role::Admin)],
+        ..config(&dir.0)
+    };
+    cfg.kv = Some(cdb_server::KvConfig {
+        addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    });
+    let server = Server::builder(cfg).start().unwrap();
+    let mut c = std::net::TcpStream::connect(server.kv_addr().unwrap()).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    assert_eq!(resp(&mut c, &["AUTH", "root", "secret"]), "+OK\r\n");
+    assert_eq!(resp(&mut c, &["HGET", "user:1", "city"]), "$4\r\nOslo\r\n");
+    let (_, ix) = call(&server, Some("root"), "GET", "/_kv/_index", "");
+    assert_eq!(ix, json!([{"name": "users", "prefix": "user:"}]));
+    let (_, sinks) = call(&server, Some("root"), "GET", "/_kv/_sink", "");
+    assert_eq!(sinks[0]["name"], json!("ev"));
+    // (the document without its hash goes, one that is no hash of the prefix stays)
+    let t0 = Instant::now();
+    while call(&server, Some("root"), "GET", "/users/_doc/user:9", "").0 != 404 {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the document is still there");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for id in ["user:1", "user:2", "other"] {
+        assert_eq!(
+            call(&server, Some("root"), "GET", &format!("/users/_doc/{id}"), "").0,
+            200,
+            "{id}"
+        );
+    }
+    drop(c);
+    server.shutdown().unwrap();
+}
+
+/// Bulks that create indices, beside refreshes of several indices: nothing may wait for ever.
+#[test]
+fn bulks_and_refreshes_side_by_side() {
+    let _one = alone();
+    let dir = Dir::new("bulk-refresh");
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    let addr = server.addr();
+    let req = move |method: &str, path: &str, body: &str, ct: &str| {
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\r\n", body.len());
+        c.write_all(head.as_bytes()).unwrap();
+        c.write_all(body.as_bytes()).unwrap();
+        let mut out = String::new();
+        if let Err(e) = c.read_to_string(&mut out) {
+            eprintln!("STUCK {method} {path} {}: {e}", body.lines().next().unwrap_or(""));
+            panic!("stuck");
+        }
+    };
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        for w in 0..2 {
+            s.spawn(move || {
+                for n in 0..300 {
+                    let body = format!(
+                        "{{\"index\":{{\"_index\":\"i{w}-{}\",\"_id\":\"{n}\"}}}}\n{{\"f\":\"x{n}\"}}\n",
+                        n / 30
+                    );
+                    req("POST", "/_bulk", &body, "application/x-ndjson");
+                }
+            });
+        }
+        s.spawn(move || {
+            for _ in 0..300 {
+                req("POST", "/i0-*,i1-*/_refresh", "", "application/json");
+                req("POST", "/i0-0,i1-0/_refresh", "", "application/json");
+            }
+        });
+    });
+    assert!(t0.elapsed() < Duration::from_secs(60));
+    server.shutdown().unwrap();
+}
+
+/// One `tools/call` of the MCP tool `run`: (isError, text).
+fn mcp_run(server: &Server, user: Option<&str>, code: &str) -> (bool, String) {
+    let msg = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "run", "arguments": {"code": code}}});
+    let (s, v) = call(server, user, "POST", "/_mcp", &msg.to_string());
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["id"], 7);
+    let r = &v["result"];
+    (
+        r["isError"].as_bool().unwrap(),
+        r["content"][0]["text"].as_str().unwrap().to_string(),
+    )
+}
+
+#[test]
+fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
+    let _one = alone();
+    let dir = Dir::new("mcp");
+    // off by default
+    {
+        let server = Server::builder(config(&dir.0)).start().unwrap();
+        assert_eq!(call(&server, None, "POST", "/_mcp", "{}").0, 400);
+        server.shutdown().unwrap();
+    }
+    let mut cfg = Config {
+        credentials: vec![
+            credential("reader", Role::Read),
+            credential("shop", Role::None).on(Role::Write, ["orders-*"]),
+            credential("root", Role::Admin),
+        ],
+        mcp: Some(cdb_server::McpConfig {
+            timeout: Duration::from_millis(1500),
+            memory: 32 << 20,
+            max_ops: 20,
+        }),
+        ..config(&dir.0)
+    };
+    cfg.kv = Some(cdb_server::KvConfig {
+        addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    });
+    let server = Server::builder(cfg).start().unwrap();
+    let root = Some("root");
+    // the protocol
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}});
+    let (s, v) = call(&server, root, "POST", "/_mcp", &init.to_string());
+    assert_eq!((s, &v["result"]["protocolVersion"]), (200, &json!("2025-03-26")), "{v}");
+    assert_eq!(v["result"]["serverInfo"]["name"], "ryntar");
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    assert_eq!(call(&server, root, "POST", "/_mcp", &note.to_string()).0, 202);
+    let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    let (_, v) = call(&server, root, "POST", "/_mcp", &list.to_string());
+    assert_eq!(v["result"]["tools"][0]["name"], "run");
+    let bad = json!({"jsonrpc": "2.0", "id": 3, "method": "nope"});
+    assert_eq!(
+        call(&server, root, "POST", "/_mcp", &bad.to_string()).1["error"]["code"],
+        -32601
+    );
+    assert_eq!(call(&server, None, "POST", "/_mcp", &list.to_string()).0, 401);
+    // several operations in one call, only the result comes back
+    let (err, text) = mcp_run(
+        &server,
+        root,
+        r#"
+        for (let i = 0; i < 5; i++) index("orders-1", {n: i, kind: i % 2 ? "odd" : "even"}, "d" + i);
+        es("POST", "/orders-1/_refresh");
+        const r = search("orders-1", {size: 0, aggs: {k: {terms: {field: "kind.keyword"}}}});
+        redis("SET", "last", r.hits.total.value);
+        console.log("buckets", r.aggregations.k.buckets.length);
+        return {total: Number(redis("GET", "last")), kinds: r.aggregations.k.buckets.map(b => b.key)};
+        "#,
+    );
+    assert!(!err, "{text}");
+    let (res, log) = text.split_once("\n--- log\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(res).unwrap(),
+        json!({"total": 5, "kinds": ["even", "odd"]})
+    );
+    assert_eq!(log, "buckets 2");
+    // errors of the API reach the program, which may catch them
+    let (err, text) = mcp_run(
+        &server,
+        root,
+        r#"try { es("GET", "/missing/_doc/1"); } catch (e) { return e.status; }"#,
+    );
+    assert_eq!((err, text.as_str()), (false, "404"));
+    let (err, text) = mcp_run(&server, root, "throw new Error('mine')");
+    assert!(err && text.starts_with("mine"), "{text}");
+    // the caller's permissions apply to every operation
+    let (err, text) = mcp_run(
+        &server,
+        Some("reader"),
+        r#"return search("orders-1", {size: 0}).hits.total.value"#,
+    );
+    assert_eq!((err, text.as_str()), (false, "5"));
+    let (err, text) = mcp_run(&server, Some("reader"), r#"index("orders-1", {n: 9})"#);
+    assert!(err && text.contains("403"), "{text}");
+    let (err, text) = mcp_run(&server, Some("reader"), r#"redis("SET", "x", "1")"#);
+    assert!(err && text.contains("Write"), "{text}");
+    assert!(!mcp_run(&server, root, r#"index("secret", {n: 1}, "s")"#).0);
+    let (err, text) = mcp_run(
+        &server,
+        Some("shop"),
+        r#"index("orders-2", {n: 1}); return search("secret", {})"#,
+    );
+    assert!(err && text.contains("403"), "{text}");
+    // limits: operations, time, memory; the sandbox has no host access
+    let (err, text) = mcp_run(&server, root, r#"for (;;) redis("PING")"#);
+    assert!(err && text.contains("at most 20 operations"), "{text}");
+    let t = Instant::now();
+    let (err, text) = mcp_run(&server, root, "for (;;) {}");
+    assert!(err && text.contains("out of time"), "{text}");
+    assert!(t.elapsed() < Duration::from_secs(5));
+    // an operation ends with the call too
+    for code in [
+        "redis('EVAL', 'while true do end', '0')",
+        "redis('EVAL', 'while true do pcall(function() while true do end end) end', '0')",
+        "return redis('WAIT', '9', '0')",
+    ] {
+        let t = Instant::now();
+        mcp_run(&server, root, code);
+        assert!(t.elapsed() < Duration::from_secs(5), "{code}: {:?}", t.elapsed());
+    }
+    assert!(!mcp_run(&server, root, "return redis('EVAL', 'return 1', '0')").0);
+    // the messages of a batch share the limits
+    let one = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "run", "arguments": {"code": "for (;;) {}"}}});
+    let t = Instant::now();
+    let (s, v) = call(&server, root, "POST", "/_mcp", &json!(vec![&one; 20]).to_string());
+    assert_eq!((s, v.as_array().map(Vec::len)), (200, Some(20)), "{v}");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert_eq!(
+        call(&server, root, "POST", "/_mcp", &json!(vec![&one; 101]).to_string()).0,
+        400
+    );
+    let (err, text) = mcp_run(
+        &server,
+        root,
+        "return [typeof require, typeof std, typeof os, typeof fetch]",
+    );
+    assert_eq!(
+        (err, text.as_str()),
+        (false, r#"["undefined","undefined","undefined","undefined"]"#)
+    );
+    let (err, _) = mcp_run(&server, root, "const a = []; for (;;) a.push('x'.repeat(1000))");
+    assert!(err);
+    let (err, text) = mcp_run(&server, root, "return 1 + 1");
+    assert_eq!((err, text.as_str()), (false, "2"));
+    // the server still answers
+    assert_eq!(count(&server, "orders-1"), 5);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn kv_and_search_share_memory_unless_kv_maxmemory_is_set() {
+    let _one = alone();
+    let info_max = |server: &Server| {
+        let mut c = std::net::TcpStream::connect(server.kv_addr().unwrap()).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let info = resp(&mut c, &["INFO", "memory"]);
+        let line = info.lines().find(|l| l.starts_with("maxmemory:")).unwrap().to_string();
+        line["maxmemory:".len()..].trim().parse::<usize>().unwrap()
+    };
+    let dir = Dir::new("kvshare");
+    let full = 512usize << 20;
+    for (max, want) in [(None, full - full / 100 * 18), (Some(100usize << 20), 100 << 20)] {
+        let mut cfg = Config {
+            memory_limit: Some(full),
+            ..config(&dir.0)
+        };
+        cfg.kv = Some(cdb_server::KvConfig {
+            addr: "127.0.0.1:0".into(),
+            maxmemory: max,
+            ..Default::default()
+        });
+        let server = Server::builder(cfg).start().unwrap();
+        assert_eq!(info_max(&server), want);
+        // keys well past the old quarter of the limit fit in the shared memory, and the search still answers
+        if max.is_none() {
+            let mut c = std::net::TcpStream::connect(server.kv_addr().unwrap()).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let v = "x".repeat(1 << 20);
+            for i in 0..200 {
+                assert_eq!(resp(&mut c, &["SET", &format!("k{i}"), &v]), "+OK\r\n");
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(call(&server, None, "PUT", "/i/_doc/1?refresh=true", "{}").0, 201);
+            assert_eq!(count(&server, "i"), 1);
         }
         server.shutdown().unwrap();
     }

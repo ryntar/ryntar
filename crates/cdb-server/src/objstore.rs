@@ -19,7 +19,6 @@ pub trait ObjectStore: Send + Sync {
         self.list(prefix)
     }
     fn delete(&self, name: &str) -> EsResult<()>;
-    #[allow(dead_code)]
     fn describe(&self) -> String;
     /// Atomically creates the object only if it does not exist yet; `false` — it already exists (nothing is written).
     /// This is the primitive behind repository-level locks and exclusive snapshot names.
@@ -460,15 +459,42 @@ impl ObjectStore for FsStore {
 
 // ------------------------------------------------------------------ GCS (JSON API)
 
+thread_local! {
+    static UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, whose requests are not tried again after `time`: a marker written late may replace that of another
+/// server.
+pub(crate) fn in_time<T>(time: Duration, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<std::time::Instant>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            UNTIL.with(|u| u.set(self.0));
+        }
+    }
+    let _back = Back(UNTIL.with(|u| u.replace(std::time::Instant::now().checked_add(time))));
+    f()
+}
+
+/// Whether the time of [`in_time`] is over.
+pub(crate) fn too_late() -> bool {
+    UNTIL.with(|u| u.get()).is_some_and(|u| std::time::Instant::now() >= u)
+}
+
 /// Outcome of an attempt: retry (network, 429, 5xx) or not.
 enum Fail {
     Retry(String),
     Fatal(String),
+    /// 401: the token is not valid (any more)
+    Token(String),
 }
 
 impl From<ureq::Error> for Fail {
     fn from(e: ureq::Error) -> Self {
         match e {
+            ureq::Error::Status(401, resp) => {
+                Fail::Token(format!("HTTP 401: {}", resp.into_string().unwrap_or_default()))
+            }
             ureq::Error::Status(code, resp) if code != 429 && code < 500 => {
                 Fail::Fatal(format!("HTTP {code}: {}", resp.into_string().unwrap_or_default()))
             }
@@ -658,7 +684,8 @@ impl GcsStore {
         }
         let mut t = self.token.lock().unwrap_or_else(|p| p.into_inner());
         if t.as_ref().is_none_or(|(_, exp)| Instant::now() > *exp) {
-            let tok = std::env::var("GCS_TOKEN").ok().or_else(|| {
+            const KEEP: u64 = 1800;
+            let tok = std::env::var("GCS_TOKEN").ok().map(|k| (k, KEEP)).or_else(|| {
                 let v: serde_json::Value = self
                     .agent
                     .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
@@ -666,9 +693,11 @@ impl GcsStore {
                     .call()
                     .ok()
                     .and_then(|r| json_body(r).ok())?;
-                v["access_token"].as_str().map(String::from)
+                // (the server gives out a token of its own cache, which may end soon)
+                let left = v["expires_in"].as_u64().map_or(KEEP, |s| s.saturating_sub(60));
+                Some((v["access_token"].as_str()?.to_string(), left.min(KEEP)))
             });
-            *t = tok.map(|k| (k, Instant::now() + Duration::from_secs(1800)));
+            *t = tok.map(|(k, s)| (k, Instant::now() + Duration::from_secs(s)));
         }
         match t.as_ref() {
             Some((k, _)) => r.set("Authorization", &format!("Bearer {k}")),
@@ -679,6 +708,7 @@ impl GcsStore {
     /// Retries: network errors, 429 and 5xx; backoff 100 ms × 2^n (up to 3.2 s).
     fn retry<T>(&self, what: &'static str, mut f: impl FnMut() -> Result<T, Fail>) -> EsResult<T> {
         let mut last = String::new();
+        let mut renewed = false;
         let t0 = std::time::Instant::now();
         for n in 0..self.attempts {
             self.ensure_bucket();
@@ -689,7 +719,13 @@ impl GcsStore {
                     crate::obs::observe("storage_op_seconds", &[("op", what)], t0.elapsed());
                     return Ok(v);
                 }
-                Err(Fail::Fatal(m)) => {
+                // (once, with a new token)
+                Err(Fail::Token(m)) if !renewed => {
+                    renewed = true;
+                    *self.token.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    last = m;
+                }
+                Err(Fail::Fatal(m) | Fail::Token(m)) => {
                     STATS.errors.fetch_add(1, Ordering::Relaxed);
                     crate::obs::count("storage_ops_total", &[("op", what), ("result", "error")], 1);
                     return Err(unavailable(format!("{what}: {m}")));
@@ -698,6 +734,9 @@ impl GcsStore {
                     last = e;
                     STATS.retries.fetch_add(1, Ordering::Relaxed);
                     crate::obs::count("storage_retries_total", &[("op", what)], 1);
+                    if too_late() {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(100 << n.min(5)));
                 }
             }
@@ -1411,11 +1450,6 @@ pub fn open_repo(kind: &str, settings: &serde_json::Value) -> EsResult<Arc<dyn O
         #[cfg(test)]
         RepoTarget::Test(st) => st,
     })
-}
-
-#[allow(dead_code)]
-pub fn crc(data: &[u8]) -> u32 {
-    crc32fast::hash(data)
 }
 
 #[cfg(test)]

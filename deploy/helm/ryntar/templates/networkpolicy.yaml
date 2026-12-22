@@ -15,7 +15,17 @@ spec:
         {{- else }}
         - podSelector: {}
         {{- end }}
-      ports: [{port: 9200, protocol: TCP}]
+      ports:
+        - {port: 9200, protocol: TCP}
+        {{- if .Values.kv.enabled }}
+        - {port: {{ .Values.kv.port }}, protocol: TCP}
+        {{- end }}
+    {{- with .Values.networkPolicy.metrics }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - {port: 9200, protocol: TCP}
+    {{- end }}
 {{- if .Values.gcsEmulator.enabled }}
 ---
 # the storage emulator holds all segments and snapshots: only database pods talk to it

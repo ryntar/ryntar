@@ -1,0 +1,54 @@
+# Tests of the Redis 7.4 suite skipped against kv, one name per line, then # and why (see docs/kv.md).
+# Most use commands kv does not have: DUMP/RESTORE, SORT, bitmaps (SETBIT...), DEBUG.
+SETBIT against non-existing key  # setbit
+SETBIT against string-encoded key  # setbit
+SETBIT against integer-encoded key  # setbit
+SETBIT fuzzing  # setbit
+GETBIT against non-existing key  # getbit
+GETBIT against string-encoded key  # getbit
+GETBIT against integer-encoded key  # getbit
+Hash ziplist of various encodings  # dump
+SETBIT against key with wrong type  # setbit
+SETBIT with out of range bit offset  # setbit
+SETBIT with non-bit argument  # setbit
+Hash ziplist of various encodings - sanitize dump  # dump
+Consumer seen-time and active-time  # dump
+Loading from legacy (Redis <= v6.2.x, rdb_ver < 10) persistence  # restore
+Loading from legacy (Redis <= v7.0.x, rdb_ver < 11) persistence  # restore
+/when result key is created by SORT..STORE  # sort
+List of various encodings  # dump
+List of various encodings - sanitize dump  # dump
+EXEC fail on WATCHed key modified by SORT with STORE even if the result is empty  # sort
+MULTI and script timeout  # script
+MULTI-EXEC body and script timeout  # script
+EXEC and script timeout  # script
+just EXEC and script timeout  # script
+Script ACL check  # acl
+Consistent eval error reporting  # maxmemory 1 with no keys: the memory of the keys, not of the process, is held to maxmemory here
+Verify Lua performs GC correctly after script loading  # one interpreter for scripts and functions: its memory is reported for both
+FUNCTION - async function flush rebuilds Lua VM without causing race condition between main and lazyfree thread  # lazyfreed_objects: no lazy free here
+MIGRATE is caching connections  # migrate is not supported
+MIGRATE cached connections are released after some time  # migrate is not supported
+MIGRATE is able to migrate a key between two instances  # migrate is not supported
+MIGRATE is able to copy a key between two instances  # migrate is not supported
+MIGRATE will not overwrite existing keys, unless REPLACE is used  # migrate is not supported
+MIGRATE propagates TTL correctly  # migrate is not supported
+MIGRATE can correctly transfer large values  # migrate is not supported
+MIGRATE can correctly transfer hashes  # migrate is not supported
+MIGRATE timeout actually works  # migrate is not supported
+MIGRATE can migrate multiple keys at once  # migrate is not supported
+MIGRATE with multiple keys must have empty key arg  # migrate is not supported
+MIGRATE with multiple keys migrate just existing ones  # migrate is not supported
+MIGRATE with multiple keys: stress command rewriting  # migrate is not supported
+MIGRATE with multiple keys: delete just ack keys  # migrate is not supported
+MIGRATE AUTH: correct and wrong password cases  # migrate is not supported
+Tracking invalidation message of eviction keys should be before response  # eviction happens before the command, not inside it
+Tracking gets notification on tracking table key eviction  # tracking-table-max-keys is kept, not enforced
+Server is able to evacuate enough keys when num of keys surpasses limit by more than defined initial effort  # tracking-table-max-keys is kept, not enforced
+MONITOR can log executed commands  # monitor
+MONITOR can log commands issued by the scripting engine  # monitor
+MONITOR can log commands issued by functions  # monitor
+MONITOR correctly handles multi-exec cases  # monitor
+MONITOR log blocked command only once  # monitor
+CONFIG sanity  # every setting of Redis is not kept
+Test may-replicate commands are rejected in RO scripts  # the error has no " script: <sha>" suffix

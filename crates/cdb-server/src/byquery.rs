@@ -39,6 +39,8 @@ struct Options {
     refresh: bool,
     /// ingest pipeline the written documents go through
     pipeline: Option<String>,
+    /// `_reindex`: a delete of a document the destination does not have is done, no conflict
+    absent_is_deleted: bool,
 }
 
 impl Options {
@@ -80,6 +82,7 @@ impl Options {
             proceed,
             refresh: matches!(req.param("refresh"), Some("" | "true")),
             pipeline: req.param("pipeline").map(String::from),
+            absent_is_deleted: false,
         })
     }
 }
@@ -187,7 +190,11 @@ fn bulk(srv: &Server, lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool>
             (_, Some("updated")) => s.updated += 1,
             (_, Some("deleted")) => s.deleted += 1,
             (_, Some("noop")) => s.noops += 1,
-            (409, _) | (404, _) => {
+            (404, Some("not_found")) if o.absent_is_deleted && it["error"].is_null() => s.deleted += 1,
+            // (a destination that is not there is no conflict)
+            (st @ (409 | 404), _)
+                if st == 409 || it["error"].is_null() || it["error"]["type"] == "document_missing_exception" =>
+            {
                 // changed or removed since the snapshot was taken
                 s.version_conflicts += 1;
                 if !o.proceed {
@@ -406,7 +413,27 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     ) {
         return Err(EsError::unsupported("reindex with an external version_type"));
     }
+    // the routing of a document in the destination: its own, none, or one for all
+    let to_routing = |h: &J| match dest.get("routing").and_then(|r| r.as_str()) {
+        None | Some("keep") => h.get("_routing").cloned().unwrap_or(J::Null),
+        Some("discard") => J::Null,
+        Some(r) => json!(r.strip_prefix('=').unwrap_or(r)),
+    };
+    if let Some(r) = dest.get("routing").filter(|r| !r.is_null()) {
+        if !r
+            .as_str()
+            .is_some_and(|r| matches!(r, "keep" | "discard") || r.starts_with('='))
+        {
+            return Err(EsError::illegal("Unsupported routing command"));
+        }
+    }
+    let extra = |r: &J| match r {
+        J::Null => String::new(),
+        J::String(_) => format!("\"routing\":{r}"),
+        r => format!("\"routing\":\"{r}\""),
+    };
     let mut o = Options::parse(req, &body, source.get("size").and_then(|x| x.as_u64()))?;
+    o.absent_is_deleted = true;
     if pipeline.is_some() {
         o.pipeline = pipeline;
     }
@@ -424,7 +451,7 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         let mut lines = String::new();
         for h in &hits[..n] {
             let Some(def) = &script else {
-                lines.push_str(&meta_line(action, &to_json, &h["_id"], ""));
+                lines.push_str(&meta_line(action, &to_json, &h["_id"], &extra(&to_routing(h))));
                 lines.push_str(&h["_source"].to_string());
                 lines.push('\n');
                 continue;
@@ -433,10 +460,11 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
             let meta = [
                 ("_index", to_json.clone()),
                 ("_id", h["_id"].clone()),
+                ("_routing", to_routing(h)),
                 ("_version", h["_version"].clone()),
             ];
             let (outcome, ctx) = crate::painless::run_update(def, h["_source"].clone(), &meta, action)?;
-            let (dest, id) = (&ctx["_index"], &ctx["_id"]);
+            let (dest, id, routing) = (&ctx["_index"], &ctx["_id"], extra(&ctx["_routing"]));
             if !dest.is_string() || !(id.is_string() || id.is_null()) {
                 return Err(EsError::illegal(
                     "ctx._index must be a string and ctx._id a string or null",
@@ -446,14 +474,15 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
                 crate::painless::Outcome::Index(src) => {
                     if id.is_null() {
                         // no id: the destination assigns one
-                        lines.push_str(&format!("{{\"{action}\":{{\"_index\":{dest}}}}}\n"));
+                        let sep = if routing.is_empty() { "" } else { "," };
+                        lines.push_str(&format!("{{\"{action}\":{{\"_index\":{dest}{sep}{routing}}}}}\n"));
                     } else {
-                        lines.push_str(&meta_line(action, dest, id, ""));
+                        lines.push_str(&meta_line(action, dest, id, &routing));
                     }
                     lines.push_str(&src.to_string());
                     lines.push('\n');
                 }
-                crate::painless::Outcome::Delete => lines.push_str(&meta_line("delete", dest, id, "")),
+                crate::painless::Outcome::Delete => lines.push_str(&meta_line("delete", dest, id, &routing)),
                 crate::painless::Outcome::Noop => s.noops += 1,
             }
         }

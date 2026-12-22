@@ -1242,6 +1242,58 @@ impl ValueIndex {
         }
     }
 
+    /// Blocks of the index (leaves and runs).
+    pub fn blocks(&self) -> usize {
+        self.l.nb
+    }
+
+    /// Calls `f(key, entries)` for the keys of block `b` in order (a key may come several times).
+    pub fn block_keys(&self, b: usize, mut f: impl FnMut(i64, u64)) {
+        let ix = self.ix();
+        if ix.is_run(b) {
+            return f(ix.kmin(b), ix.n(b) as u64);
+        }
+        let lf = ix.leaf(b);
+        (0..lf.n).for_each(|j| f(lf.key(j), 1));
+    }
+
+    /// The entries with lo <= key <= hi: the blocks that are whole in the range (`whole`), and the keys of the
+    /// others (`part(key, entries)`). For totals over a range that are known by block.
+    pub fn split_range(
+        &self,
+        lo: i64,
+        hi: i64,
+        mut whole: impl FnMut(std::ops::Range<usize>),
+        mut part: impl FnMut(i64, u64),
+    ) {
+        let ix = self.ix();
+        if lo > hi || self.l.nb == 0 {
+            return;
+        }
+        let (s, e) = (ix.pos_lt(lo), ix.pos_le(hi));
+        if ix.global(s) >= ix.global(e) {
+            return;
+        }
+        let mut keys = |b: usize, j0: usize, j1: usize| {
+            let lf = ix.leaf(b);
+            (j0..j1).for_each(|j| part(lf.key(j), 1));
+        };
+        if s.b == e.b {
+            return keys(s.b, s.j, e.j);
+        }
+        let mut first = s.b;
+        if s.j > 0 {
+            keys(s.b, s.j, ix.n(s.b));
+            first += 1;
+        }
+        if first < e.b {
+            whole(first..e.b);
+        }
+        if e.j > 0 {
+            keys(e.b, 0, e.j);
+        }
+    }
+
     /// The run of `key`, when the key is heavy (has at least `HEAVY` entries).
     pub fn run(&self, key: i64) -> Option<RunView<'_>> {
         let ix = self.ix();
@@ -2545,8 +2597,9 @@ mod tests {
     }
 
     fn test_dir() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/vix-tests")
+        // (the temporary directory: the source tree may be read-only)
+        std::env::temp_dir()
+            .join("ryntar-vix-tests")
             .join(crate::util::new_id())
     }
 

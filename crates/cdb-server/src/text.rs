@@ -65,9 +65,6 @@ pub struct TextField {
     pub norms: Norms,
     pub doc_count: u64,
     pub sum_ttf: u64,
-    /// the analyzer is approximate (dictionary-based scripts), see compatibility.md
-    #[allow(dead_code)]
-    pub approximate: bool,
     /// rows where the field has a value (for exists)
     pub present: roaring::RoaringBitmap,
 }
@@ -1229,17 +1226,11 @@ impl TextField {
             norms: Norms { map, off, len },
             doc_count: file.doc_count,
             sum_ttf: file.sum_ttf,
-            approximate: file.approximate,
             present: file.present()?,
             file,
             postings: std::sync::Mutex::new(HashMap::new()),
             cache_key: std::sync::OnceLock::new(),
         })
-    }
-
-    /// The number of terms.
-    pub fn term_count(&self) -> usize {
-        self.file.n_terms as usize
     }
 
     /// The dictionary entry of a term.
@@ -1255,6 +1246,16 @@ impl TextField {
     /// A cursor over the postings of a term.
     pub fn postings(&self, ti: &TermInfo) -> EsResult<PostingsCursor<'_>> {
         self.file.postings(ti)
+    }
+
+    /// The sum of the document frequencies of all terms, from the dictionary (no postings are read).
+    pub fn sum_df(&self) -> EsResult<u64> {
+        let mut sum = 0;
+        let mut it = self.file.all_terms();
+        while it.next()? {
+            sum += u64::from(it.info().df);
+        }
+        Ok(sum)
     }
 
     /// The number of a term, if the dictionary has it.
@@ -1775,7 +1776,7 @@ mod tests {
             TextField::build_to_with(&f, &reg, n, &get, &st, name, run, window).unwrap();
             files.push(st.read_all(name).unwrap());
             let disk = TextField::open(st.clone(), name).unwrap();
-            assert_eq!(disk.term_count(), want.len());
+            assert_eq!(disk.terms().expect("terms").iter().count(), want.len());
             assert_eq!(&*disk.norms, &norms[..]);
             assert_eq!((disk.doc_count, disk.sum_ttf), (dc, ttf));
             assert_eq!(disk.present, present);

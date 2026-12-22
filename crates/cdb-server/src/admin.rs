@@ -96,7 +96,7 @@ fn health_of(i: &Index) -> &'static str {
     }
 }
 
-fn shards_header(list: &[Arc<Index>]) -> J {
+pub(crate) fn shards_header(list: &[Arc<Index>]) -> J {
     let primaries: u64 = list.iter().map(|i| i.shard_count() as u64).sum();
     let total: u64 = list
         .iter()
@@ -358,6 +358,39 @@ pub(crate) fn stats_with(
     ok(out)
 }
 
+/// The segments of a shard: `{"n", "docs", "deleted", "bytes"}` each.
+pub(crate) fn segment_rows(s: &crate::index::Shard) -> Vec<J> {
+    s.snapshot()
+        .segs
+        .iter()
+        .enumerate()
+        .map(|(n, st)| {
+            json!({"n": n, "docs": st.live_count(), "deleted": st.deletes.as_ref().map_or(0, |d| d.len()),
+                   "bytes": st.seg.store_bytes(None)})
+        })
+        .collect()
+}
+
+/// One shard of `_segments`, from its `segment_rows`.
+pub(crate) fn segments_shard_json(node: &str, rows: &[J]) -> J {
+    let mut segs = Map::new();
+    for g in rows {
+        let n = g["n"].as_u64().unwrap_or(0);
+        segs.insert(
+            format!("_{n}"),
+            json!({
+                "generation": n, "num_docs": g["docs"], "deleted_docs": g["deleted"], "size_in_bytes": g["bytes"],
+                "committed": true, "search": true, "version": "10.5.2", "compound": false, "attributes": {}
+            }),
+        );
+    }
+    json!({
+        "routing": {"state": "STARTED", "primary": true, "node": node},
+        "num_committed_segments": rows.len(), "num_search_segments": rows.len(),
+        "segments": segs
+    })
+}
+
 /// `GET /_segments`, `/{index}/_segments`.
 pub fn segments(srv: &Server, expr: Option<&str>) -> EsResult<Response> {
     let list = srv.cat().resolve(expr.unwrap_or("_all"), true)?;
@@ -365,27 +398,9 @@ pub fn segments(srv: &Server, expr: Option<&str>) -> EsResult<Response> {
     for i in &list {
         let mut shards = Map::new();
         for s in &i.shards {
-            let snap = s.snapshot();
-            let mut segs = Map::new();
-            for (n, st) in snap.segs.iter().enumerate() {
-                segs.insert(
-                    format!("_{n}"),
-                    json!({
-                        "generation": n, "num_docs": st.live_count(),
-                        "deleted_docs": st.deletes.as_ref().map_or(0, |d| d.len()),
-                        "size_in_bytes": st.seg.store_bytes(None),
-                        "committed": true, "search": true, "version": "10.5.2", "compound": false,
-                        "attributes": {}
-                    }),
-                );
-            }
             shards.insert(
                 s.id.to_string(),
-                json!([{
-                    "routing": {"state": "STARTED", "primary": true, "node": crate::obs::node_id()},
-                    "num_committed_segments": snap.segs.len(), "num_search_segments": snap.segs.len(),
-                    "segments": segs
-                }]),
+                json!([segments_shard_json(crate::obs::node_id(), &segment_rows(s))]),
             );
         }
         indices.insert(i.name.clone(), json!({ "shards": shards }));
@@ -521,6 +536,7 @@ pub fn cluster_settings_get(srv: &Server, req: &Request) -> EsResult<Response> {
     if req.flag("include_defaults") {
         let defaults = json!({
             "search.max_buckets": crate::query::limits::MAX_BUCKETS.to_string(),
+            "search.default_search_timeout": "-1",
             "indices.query.bool.max_clause_count": crate::query::limits::MAX_CLAUSE_COUNT.to_string(),
             "action.auto_create_index": "true",
             "action.destructive_requires_name": crate::util::destructive_requires_name().to_string(),
@@ -584,6 +600,26 @@ fn check_cluster_setting(section: &str, key: &str, value: &str) -> EsResult<()> 
     if NOOP_SETTING_PREFIXES.iter().any(|p| key.starts_with(p)) {
         return Ok(());
     }
+    if key == "search.default_search_timeout" {
+        if value != "-1" && crate::util::parse_duration(value).is_none() {
+            return Err(EsError::illegal(format!(
+                "failed to parse setting [{key}] with value [{value}] as a time value: unit is missing or unrecognized"
+            )));
+        }
+        return Ok(());
+    }
+    if key == "xpack.applications.rules.max_rules_per_ruleset" {
+        return match value.parse::<i64>() {
+            Ok(n) if (1..=1000).contains(&n) => Ok(()),
+            Ok(n) => Err(EsError::illegal(format!(
+                "Failed to parse value [{n}] for setting [{key}] must be {}",
+                if n < 1 { ">= 1" } else { "<= 1000" }
+            ))),
+            Err(_) => Err(EsError::illegal(format!(
+                "Failed to parse value [{value}] for setting [{key}]"
+            ))),
+        };
+    }
     if key == "search.max_buckets" {
         return match value.parse::<i64>() {
             Ok(n) if n >= 0 => Ok(()),
@@ -609,7 +645,8 @@ fn check_cluster_setting(section: &str, key: &str, value: &str) -> EsResult<()> 
     }
 }
 
-/// Applies the dynamic cluster settings this server implements (`search.max_buckets`), transient over
+/// Applies the dynamic cluster settings this server implements (`search.max_buckets`,
+/// `search.default_search_timeout`), transient over
 /// persistent over the default, from the cluster settings in force.
 pub fn sync_cluster_settings(srv: &Server) {
     let cs = srv.meta("cluster_settings");
@@ -618,6 +655,16 @@ pub fn sync_cluster_settings(srv: &Server) {
         .find_map(|s| cs.get(*s)?.get("search.max_buckets")?.as_str()?.parse::<usize>().ok())
         .unwrap_or(crate::query::limits::MAX_BUCKETS);
     crate::query::limits::set_max_buckets(n);
+    let t = ["transient", "persistent"]
+        .iter()
+        .find_map(|s| {
+            cs.get(*s)?
+                .get("search.default_search_timeout")?
+                .as_str()
+                .map(String::from)
+        })
+        .and_then(|v| crate::util::parse_duration(&v));
+    crate::query::limits::set_default_search_timeout(t);
 }
 
 /// `PUT /_cluster/settings`: settings are stored (and returned) as given; `null` removes one.
@@ -799,6 +846,21 @@ fn shard_routing(i: &Index, shard: u32, primary: bool, node: Option<&str>) -> J 
 
 /// `GET /_cluster/stats`.
 pub fn cluster_stats(srv: &Server) -> EsResult<Response> {
+    cluster_stats_with(srv, None)
+}
+
+/// What `_cluster/stats` says of a cluster of several nodes, instead of this node alone.
+pub(crate) struct ClusterNumbers<'a> {
+    /// The numbers of the shards of an index, each from the node of its primary.
+    pub numbers: &'a dyn Fn(&Index) -> EsResult<Vec<IndexNumbers>>,
+    pub status: &'static str,
+    /// (all copies started, primaries started)
+    pub shards: (u64, u64),
+    /// (nodes, data, master-eligible, coordinating only)
+    pub nodes: (u64, u64, u64, u64),
+}
+
+pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsResult<Response> {
     let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
     let mut total = IndexNumbers {
         docs: 0,
@@ -810,7 +872,14 @@ pub fn cluster_stats(srv: &Server) -> EsResult<Response> {
     let mut shards = 0u64;
     let mut yellow = false;
     for i in &list {
-        let n = numbers(srv, i);
+        let n = match &c {
+            Some(c) => {
+                let mut t = IndexNumbers::ZERO;
+                (c.numbers)(i)?.iter().for_each(|s| t.add(s));
+                t
+            }
+            None => numbers(srv, i),
+        };
         total.docs += n.docs;
         total.deleted += n.deleted;
         total.bytes += n.bytes;
@@ -819,15 +888,23 @@ pub fn cluster_stats(srv: &Server) -> EsResult<Response> {
         yellow |= replicas(i) > 0;
     }
     let mem = crate::obs::process_rss().unwrap_or(0);
+    let status = c.as_ref().map_or(if yellow { "yellow" } else { "green" }, |c| c.status);
+    let (all_shards, primaries) = c.as_ref().map_or((shards, shards), |c| c.shards);
+    let (nodes, data, master, coord) = c.as_ref().map_or((1, 1, 1, 0), |c| c.nodes);
+    let replication = if primaries == 0 {
+        0.0
+    } else {
+        (all_shards - primaries) as f64 / primaries as f64
+    };
     ok(json!({
-        "_nodes": {"total": 1, "successful": 1, "failed": 0},
+        "_nodes": {"total": nodes, "successful": nodes, "failed": 0},
         "cluster_name": srv.conf.cluster_name, "cluster_uuid": srv.cluster_uuid,
         "timestamp": crate::util::now_ms() as u64,
-        "status": if yellow { "yellow" } else { "green" },
+        "status": status,
         "indices": {
             "count": list.len(),
             "shards": {
-                "total": shards, "primaries": shards, "replication": 0.0,
+                "total": all_shards, "primaries": primaries, "replication": replication,
                 "index": {
                     "shards": {"min": if list.is_empty() { 0 } else { list.iter().map(|i| i.shard_count()).min().unwrap_or(0) },
                                "max": list.iter().map(|i| i.shard_count()).max().unwrap_or(0),
@@ -846,14 +923,15 @@ pub fn cluster_stats(srv: &Server) -> EsResult<Response> {
             "versions": [{"version": srv.conf.version, "index_count": list.len(), "primary_shard_count": shards, "total_primary_bytes": total.bytes}]
         },
         "nodes": {
-            "count": {"total": 1, "coordinating_only": 0, "data": 1, "ingest": 1, "master": 1},
+            "count": {"total": nodes, "coordinating_only": coord, "data": data, "ingest": nodes - coord, "master": master},
             "versions": [srv.conf.version],
             "os": {"available_processors": std::thread::available_parallelism().map_or(1, |n| n.get()), "allocated_processors": std::thread::available_parallelism().map_or(1, |n| n.get()), "names": [{"name": std::env::consts::OS, "count": 1}], "mem": {"total_in_bytes": 0, "free_in_bytes": 0, "used_in_bytes": mem}},
             "process": {"cpu": {"percent": 0}, "open_file_descriptors": {"min": crate::obs::open_fds().unwrap_or(0), "max": crate::obs::open_fds().unwrap_or(0), "avg": crate::obs::open_fds().unwrap_or(0)}},
             "jvm": {"max_uptime_in_millis": STARTED.0.elapsed().as_millis() as u64, "versions": [], "mem": {"heap_used_in_bytes": mem, "heap_max_in_bytes": srv.budget.limit()}, "threads": srv.pool.current_num_threads()},
             "fs": {"total_in_bytes": 0, "free_in_bytes": 0, "available_in_bytes": 0},
             "plugins": [], "network_types": {"transport_types": {}, "http_types": {"ryntar": 1}},
-            "discovery_types": {"single-node": 1}, "packaging_types": [{"flavor": "default", "type": "ryntar", "count": 1}],
+            "discovery_types": if c.is_some() { json!({"multi-node": nodes}) } else { json!({"single-node": 1}) },
+            "packaging_types": [{"flavor": "default", "type": "ryntar", "count": nodes}],
             "ingest": {"number_of_pipelines": 0, "processor_stats": {}}
         }
     }))
@@ -1048,7 +1126,7 @@ fn sort_rows(req: &Request, cols: &[&str], rows: &mut [Vec<String>]) {
     });
 }
 
-fn table(req: &Request, cols: &[&str], rows: Vec<Vec<String>>) -> EsResult<Response> {
+pub(crate) fn table(req: &Request, cols: &[&str], rows: Vec<Vec<String>>) -> EsResult<Response> {
     aligned(req, cols, cols.len(), rows)
 }
 
@@ -1331,46 +1409,12 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             let mut rows = Vec::new();
             for i in &list {
                 for s in &i.shards {
-                    for (n, st) in s.snapshot().segs.iter().enumerate() {
-                        rows.push(vec![
-                            i.name.clone(),
-                            s.id.to_string(),
-                            "p".into(),
-                            "127.0.0.1".into(),
-                            format!("_{n}"),
-                            n.to_string(),
-                            st.live_count().to_string(),
-                            st.deletes.as_ref().map_or(0, |d| d.len()).to_string(),
-                            format_bytes(st.seg.store_bytes(None)),
-                            "0".into(),
-                            "true".into(),
-                            "true".into(),
-                            "10.5.2".into(),
-                            "false".into(),
-                        ]);
+                    for g in segment_rows(s) {
+                        rows.push(segment_cat_row(&i.name, s.id as usize, "127.0.0.1", &g));
                     }
                 }
             }
-            table(
-                req,
-                &[
-                    "index",
-                    "shard",
-                    "prirep",
-                    "ip",
-                    "segment",
-                    "generation",
-                    "docs.count",
-                    "docs.deleted",
-                    "size",
-                    "size.memory",
-                    "committed",
-                    "searchable",
-                    "version",
-                    "compound",
-                ],
-                rows,
-            )
+            segments_table(req, rows)
         }
         ["recovery"] | ["recovery", _] => {
             let list = srv.cat().resolve(parts.get(1).copied().unwrap_or("_all"), true)?;
@@ -1515,6 +1559,50 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             ),
         )),
     }
+}
+
+/// A row of `_cat/segments` from one of `segment_rows`.
+pub(crate) fn segment_cat_row(index: &str, shard: usize, ip: &str, g: &J) -> Vec<String> {
+    let n = g["n"].as_u64().unwrap_or(0);
+    vec![
+        index.to_string(),
+        shard.to_string(),
+        "p".into(),
+        ip.to_string(),
+        format!("_{n}"),
+        n.to_string(),
+        g["docs"].as_u64().unwrap_or(0).to_string(),
+        g["deleted"].as_u64().unwrap_or(0).to_string(),
+        format_bytes(g["bytes"].as_u64().unwrap_or(0)),
+        "0".into(),
+        "true".into(),
+        "true".into(),
+        "10.5.2".into(),
+        "false".into(),
+    ]
+}
+
+pub(crate) fn segments_table(req: &Request, rows: Vec<Vec<String>>) -> EsResult<Response> {
+    table(
+        req,
+        &[
+            "index",
+            "shard",
+            "prirep",
+            "ip",
+            "segment",
+            "generation",
+            "docs.count",
+            "docs.deleted",
+            "size",
+            "size.memory",
+            "committed",
+            "searchable",
+            "version",
+            "compound",
+        ],
+        rows,
+    )
 }
 
 #[cfg(test)]

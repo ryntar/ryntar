@@ -151,7 +151,7 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
     }
     let mut shards = Vec::new();
     for i in &indices {
-        let m = i.mapping().clone();
+        let m = i.mapping();
         if m.declared
             .get("_source")
             .is_some_and(|s| s != &json!({"enabled": true}))
@@ -178,7 +178,7 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
             cols.push(Some(f.col));
         }
         let cols = Arc::new(cols);
-        let mapping = Arc::new(m);
+        let mapping = m;
         for s in &i.shards {
             let snap = s.snapshot();
             let mut bases = Vec::with_capacity(snap.segs.len());
@@ -608,12 +608,22 @@ impl Pts {
     }
 
     /// `f(row, point)` for every row of `docs` in row order (`None`: no point).
-    fn each(&self, docs: &RoaringBitmap, mut f: impl FnMut(u32, Option<(f64, f64)>)) -> EsResult<()> {
+    fn each(&self, docs: &RoaringBitmap, f: impl FnMut(u32, Option<(f64, f64)>)) -> EsResult<()> {
+        self.each_in(docs, 0..u32::MAX, f)
+    }
+
+    /// [`Pts::each`] for the rows of `docs` in `rows`.
+    fn each_in(
+        &self,
+        docs: &RoaringBitmap,
+        rows: std::ops::Range<u32>,
+        mut f: impl FnMut(u32, Option<(f64, f64)>),
+    ) -> EsResult<()> {
         if let Some((a, b)) = &self.dense {
             let (Dv::F { vals: la, valid: va }, Dv::F { vals: lo, valid: vo }) = (&**a, &**b) else {
                 unreachable!("dense columns are of doubles");
             };
-            for r in docs.iter() {
+            for r in docs.range(rows) {
                 let i = r as usize;
                 let ok = i < la.len()
                     && i < lo.len()
@@ -624,19 +634,19 @@ impl Pts {
             return Ok(());
         }
         let (Some(la), Some(lo)) = (&self.lat, &self.lon) else {
-            docs.iter().for_each(|r| f(r, None));
+            docs.range(rows).for_each(|r| f(r, None));
             return Ok(());
         };
         let br = la.block_rows() as u32;
         let (mut lav, mut lov, mut va, mut vo) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut ca, mut co) = (la.cursor(), lo.cursor());
-        let (Some(first), Some(last)) = (docs.min(), docs.max()) else {
+        let (Some(first), Some(last)) = (docs.range(rows.clone()).next(), docs.range(rows.clone()).next_back()) else {
             return Ok(());
         };
         for b in first / br..=(last / br).min(la.blocks().saturating_sub(1) as u32) {
             let start = b * br;
             let n = la.rows_in_block(b as usize) as u32;
-            let range = start..start + n;
+            let range = start.max(rows.start)..(start + n).min(rows.end);
             let k = docs.range_cardinality(range.clone());
             if k == 0 {
                 continue;
@@ -887,12 +897,56 @@ struct Sums {
     n: u64,
 }
 
+impl From<crate::geototals::Total> for Sums {
+    fn from(t: crate::geototals::Total) -> Sums {
+        Sums {
+            lat: t.lat as i128 * 45,
+            lon: t.lon as i128 * 90,
+            n: t.n,
+        }
+    }
+}
+
+/// Rows from which a segment's sums are split over several threads, and rows of one part (a whole number of
+/// blocks): a large segment would otherwise keep one thread busy while the others wait.
+const PAR_ROWS: u64 = 1 << 14;
+const PART_ROWS: u32 = 1 << 16;
+
+/// The sums of the points of `docs`. They are exact integers, so the parts can be added in any order.
 fn sums(st: &SegState, col: u32, docs: &RoaringBitmap) -> EsResult<Sums> {
+    use rayon::prelude::*;
+    if let Some(t) = crate::geototals::total(&st.seg, col, docs)? {
+        return Ok(t.into());
+    }
     let pts = Pts::open_once(st, col)?;
+    let (Some(first), Some(last)) = (docs.min(), docs.max()) else {
+        return Ok(Sums::default());
+    };
+    if docs.len() < PAR_ROWS {
+        return sums_in(&pts, docs, first..last + 1);
+    }
+    let br = pts.lat.as_ref().map_or(1, |c| c.block_rows() as u32).max(1);
+    let per = (PART_ROWS / br).max(1) * br;
+    let parts: Vec<std::ops::Range<u32>> = (first - first % per..=last)
+        .step_by(per as usize)
+        .map(|a| a.max(first)..a.saturating_add(per).min(last + 1))
+        .collect();
+    let done: Vec<EsResult<Sums>> = parts.par_iter().map(|r| sums_in(&pts, docs, r.clone())).collect();
+    let mut t = Sums::default();
+    for s in done {
+        let s = s?;
+        t.lat += s.lat;
+        t.lon += s.lon;
+        t.n += s.n;
+    }
+    Ok(t)
+}
+
+fn sums_in(pts: &Pts, docs: &RoaringBitmap, rows: std::ops::Range<u32>) -> EsResult<Sums> {
     let (mut a, mut b, mut n) = (0i128, 0i128, 0u64);
     let (mut pa, mut pb) = (0i64, 0i64);
     let mut k = 0u32;
-    pts.each(docs, |_, p| {
+    pts.each_in(docs, rows, |_, p| {
         if let Some((la, lo)) = p {
             let (ea, eo) = crate::geo::encode(la, lo);
             pa += ea as i64;
@@ -957,6 +1011,14 @@ fn stats(src: &Src, p: &Plan, an: &Analysis) -> EsResult<Option<Out>> {
     let parts = per_segment(src, |sh, _, st| -> EsResult<(u64, Vec<Sums>)> {
         if fields.is_empty() {
             return Ok((count(sh, st, exacts)?, Vec::new()));
+        }
+        // the points of one region of the only field read: totalled by the geo index
+        if let ([Exact::Geo { field, shape, mode }], [f]) = (exacts.as_slice(), fields.as_slice()) {
+            if let (true, Some(col)) = (field == f, sh.cols[*f]) {
+                if let Some(t) = geo_leaf(st, col, shape, *mode)?.geo_total(st, col)? {
+                    return Ok((t.n, vec![t.into()]));
+                }
+            }
         }
         let sel = select(sh, st, exacts)?;
         let mut out = Vec::with_capacity(fields.len());
@@ -1111,14 +1173,26 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
             let tiles = 1u32 << prec;
             (prec as u64) << 58 | (crate::geo::tile_x(qo, tiles) as u64) << 29 | rows.y(qa) as u64
         };
+        let mut short = None;
         pts.each(&sel, |r, p| {
+            if short.is_some() {
+                return;
+            }
             if !tests.is_empty() && !p.is_some_and(|(la, lo)| tests.iter().all(|t| t.test_point(la, lo))) {
                 return;
             }
             let key = p.map(|(la, lo)| key_of(la, lo));
+            let before = m.len();
             m.entry(key).or_insert((0, base + r as u64, p.unwrap_or((0.0, 0.0)))).0 += 1;
+            // (small cells: there may be one for every document)
+            if m.len() > before && m.len().is_multiple_of(CELLS) {
+                short = crate::memgov::check_search("esql").err();
+            }
         })?;
-        Ok(m)
+        match short {
+            Some(e) => Err(e),
+            None => Ok(m),
+        }
     })?;
     // cells over all shards: count, first position (doc, shard), a point
     let mut cells: HashMap<Option<u64>, (u64, (u64, usize), (f64, f64))> = HashMap::new();
@@ -1127,6 +1201,9 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
         for m in segs {
             for (k, (n, doc, pt)) in m {
                 documents += n;
+                if cells.len() % CELLS == CELLS - 1 {
+                    crate::memgov::check_search("esql")?;
+                }
                 let e = cells.entry(k).or_insert((0, (doc, si), pt));
                 e.0 += n;
                 if (doc, si) < e.1 {
@@ -1149,6 +1226,9 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
     let mut groups_out: Vec<(String, V, u64, (u64, usize))> = Vec::new();
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for (k, (n, pos, (la, lo))) in cells {
+        if groups_out.len() % CELLS == CELLS - 1 {
+            crate::memgov::check_search("esql")?;
+        }
         let v = match k {
             None => V::Null,
             Some(_) => {
@@ -1185,6 +1265,9 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
         rows: Some(rows),
     }))
 }
+
+/// The memory is looked at after so many new cells.
+const CELLS: usize = 16 << 10;
 
 // ---------------------------------------------------------------- SORT by distance
 

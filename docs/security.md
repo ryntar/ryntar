@@ -7,8 +7,10 @@ container images and the Helm chart pass `0.0.0.0:9200` explicitly). Opening the
 address without credentials logs a warning at startup.
 
 The Helm chart ships a `NetworkPolicy` (on by default): the database port accepts traffic from other ryntar
-pods and from the peers listed in `networkPolicy.clients` (pods of the release namespace when the list is
-empty). The client `Service` is `ClusterIP` by default.
+pods, from the peers listed in `networkPolicy.clients` (pods of the release namespace when the list is
+empty) and from those of `networkPolicy.metrics` (the namespace `monitoring`; the metrics are on the same port, so with
+`auth.disabled` these pods can do everything). The chart does not install without `auth.existingSecret` or
+`auth.disabled=true`. The client `Service` is `ClusterIP` by default.
 
 ## Node-to-node traffic
 
@@ -130,10 +132,49 @@ statistics of an index, which are `view_index_metadata` and `monitor` there); `_
 Elasticsearch answers with an empty list or 404; there is no security by field or document
 (use an alias with a filter) and no API to manage users.
 
+### Roles and users of the API
+
+With client authentication on, an administrator of the credentials file can keep roles and users in the database, with
+the requests of Elasticsearch: `_security/role/{name}` and `_security/user/{name}` (`PUT`, `POST`, `GET`, `DELETE`),
+`_security/user/{name}/_password`, `_enable`, `_disable`, `_security/_authenticate` and
+`_security/user/_has_privileges`. Without client authentication these paths do not exist.
+
+* Passwords are kept as PBKDF2-HMAC-SHA256 with 10,000 iterations and a salt of their own, are never returned or
+  logged, and have at least 6 characters. Names of the credentials file cannot be taken.
+* The privileges of a role are turned into the rights of this server (see above), never into more than Elasticsearch
+  would allow: cluster `monitor` and up — monitoring, index `read` — reading, `write` together with `read` — reading and
+  writing, `all` on indices — their administration, cluster `all` with index `all` on `*` (or the role `superuser`) —
+  administration. A privilege with no right of its own here gives nothing: `write` without `read` is an example.
+  `_has_privileges` answers by the privileges as they are written in the roles, with Elasticsearch's table of which
+  privilege includes which.
+* Refused: field and document level security, index names given as regular expressions, API keys, tokens,
+  realms other than these users. `run_as` is kept with a role and has no effect.
+
 ### Open endpoints
 
 `GET /_health/live` and `GET /_health/ready` are always open — they carry no data and are what the Kubernetes
 probes use. `/_prometheus/metrics` requires the `monitor` role when credentials are configured (it names all indices).
+A Prometheus that finds the pods by their annotations sends no credentials: give it a scrape job of its own,
+
+```yaml
+- job_name: ryntar
+  metrics_path: /_prometheus/metrics
+  basic_auth: {username: prometheus, password_file: /etc/prometheus/ryntar-password}  # prometheus:monitor:<secret>
+  kubernetes_sd_configs: [{role: pod}]
+  relabel_configs:
+    - {source_labels: [__meta_kubernetes_pod_label_app], regex: ryntar, action: keep}
+    - {source_labels: [__meta_kubernetes_pod_container_port_name], regex: http, action: keep}
+```
+
+or, with the Prometheus Operator, `metrics.serviceMonitor=true` and `metrics.existingSecret` of the Helm chart.
+
+### Calls from web pages
+
+A browser sends requests to `localhost` for any page that asks it to. `/_mcp`, `/_kv` and `/_queue` therefore refuse
+requests with an `Origin` that is not the server's own (403). `--allowed-origins` / `RYNTAR_ALLOWED_ORIGINS` names
+others, comma-separated: `https://app.example`. A server that listens on `127.0.0.1` without
+users also refuses them under a name that is not one of this machine (a page can point its own name there and read the
+answer): behind a proxy that passes its public name on, name that site here. `/_mcp` takes `POST` with `content-type: application/json` only (415).
 
 ## Files named in analysis settings
 
@@ -174,7 +215,8 @@ repository, `default` if there is none). Every node of a cluster needs them.
 `<NAME>` is the client name in upper case with `-` as `_`. Credentials in repository settings (`access_key`,
 `secret_key` and the like) are refused, because settings are returned to every client and stored in the cluster
 state. Credentials are not logged and not part of any answer; requests are signed (Signature Version 4), the secret
-itself is never sent. Bodies of `_snapshot` requests do not go into the slow log.
+itself is never sent. Bodies of `_snapshot`, `_security`, `_reindex`, `_ingest`, `_kv`, `_queue` and `_mcp` requests do
+not go into the slow log.
 
 What a repository contains is treated as untrusted on restore: names, counts and sizes are checked before anything
 is written, and every file against the CRC-32 recorded when it was copied. That finds damage, not forgery: whoever
@@ -199,5 +241,5 @@ A client that sends `Expect: 100-continue` (libcurl does for bodies over 1 MiB) 
 before it has sent a body that is too large.
 
 The HTTP parser is strict where leniency enables request smuggling behind a proxy: a header name followed by
-whitespace, folded header lines, `Transfer-Encoding` other than `chunked`, `Transfer-Encoding` together with
-`Content-Length`, and conflicting `Content-Length` values are rejected with 400 / 501.
+whitespace, folded header lines, header and chunk lines that end with a bare LF, `Transfer-Encoding` other than
+`chunked`, in HTTP/1.0 or together with `Content-Length`, and conflicting `Content-Length` values are rejected with 400 / 501.

@@ -370,7 +370,7 @@ mod tests {
             "mappings": {"properties": {"k": {"type": "keyword"}, "n": {"type": "long"}, "d": {"type": "double"}}}});
         let (st, r) = http(&s, "PUT", "/we", body.to_string().as_bytes());
         assert_eq!(st, 200, "{r}");
-        let mut x = 0x5DEE_CE66_Du64;
+        let mut x = 0x0005_DEEC_E66D_u64;
         let mut rnd = move |n: u64| {
             x ^= x << 13;
             x ^= x >> 7;

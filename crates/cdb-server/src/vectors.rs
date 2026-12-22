@@ -1,5 +1,7 @@
 //! The `dense_vector` field type and k-nearest-neighbour search.
 //!
+//! (`base` in this file is the prefix of the file names of a segment: `SEG.`, of a table of nested objects `SEG.TAG`.)
+//!
 //! Vectors of a segment live in its `.vec` file: per field one contiguous array of the vectors the segment
 //! has, in row order (`f32` little-endian, or bytes), preceded by the rows that have a vector when not every
 //! row does. The directory of the file is part of the segment meta. A field also has an ordinary column that
@@ -33,6 +35,10 @@ const UNIT_EPS: f32 = 1e-3;
 const MAX_CANDIDATES: usize = 10_000;
 /// Fields with fewer vectors in a segment get no graph: an exact scan of them costs no more than a search of one.
 const GRAPH_MIN: usize = 4096;
+/// Float vectors of fewer elements have no int8 form, their graph is built and searched on the floats: the errors
+/// of rounding average out over many elements only (of the 10 nearest of 9000 random vectors, 100 candidates on
+/// int8 hold 4 at 4 elements, 8 at 8, all at 32).
+const QUANT_WIDTH: usize = 32;
 /// Segments of at most this many times the candidates of a search are scanned on their int8 vectors.
 const QUANT_SCAN: usize = 20;
 /// Insertion threads of a graph built at merge, and at flush (a refresh waits for the graph of its batch;
@@ -255,9 +261,9 @@ fn rescore_option(v: &J) -> EsResult<J> {
             "Failed to parse mapping: Invalid rescore_vector value. Missing required field oversample",
         )
     })?;
-    if over != 0.0 && !(1.0..=10.0).contains(&over) {
+    if over != 0.0 && (over.is_nan() || over < 1.0) {
         return Err(EsError::mapper_parsing(
-            "Failed to parse mapping: Invalid oversample value. Must be either 0 or between 1 and 10",
+            "Failed to parse mapping: Invalid oversample value. Must be either 0 or at least 1",
         ));
     }
     Ok(json!({"oversample": over}))
@@ -653,7 +659,7 @@ fn parse_raw(elem: Elem, width: Option<usize>, v: &J) -> Result<Raw, String> {
                     ))
                 }
             };
-            Ok(Raw::F(if half {
+            let out: Vec<f32> = if half {
                 // the upper half of each float (bfloat16)
                 bytes
                     .chunks_exact(2)
@@ -664,7 +670,18 @@ fn parse_raw(elem: Elem, width: Option<usize>, v: &J) -> Result<Raw, String> {
                     .chunks_exact(4)
                     .map(|b| f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
                     .collect()
-            }))
+            };
+            if let Some((i, f)) = out.iter().enumerate().find(|(_, f)| !f.is_finite()) {
+                let (what, shown) = match f {
+                    f if f.is_nan() => ("NaN", "NaN"),
+                    f if *f > 0.0 => ("infinite", "Infinity"),
+                    _ => ("infinite", "-Infinity"),
+                };
+                return Err(format!(
+                    "element_type [float] vectors do not support {what} values but found [{shown}] at dim [{i}];"
+                ));
+            }
+            Ok(Raw::F(out))
         }
         J::String(s) => {
             // base64 when it gives the expected number of bytes (any number while the dimensions are not
@@ -827,6 +844,16 @@ fn rehydrate(spec: &VecSpec, v: &J) -> Option<J> {
     }))
 }
 
+/// `fields` of a vector at `path` of a nested object (see [`fetch`]).
+pub fn object_value(spec: &VecSpec, object: &J, path: &str, in_source: bool) -> Option<J> {
+    let value = source_value(object, path).filter(|v| !v.is_null())?;
+    match in_source || spec.sim.is_none() {
+        true if value.is_array() => Some(value.clone()),
+        true => Some(json!([value])),
+        false => rehydrate(spec, value),
+    }
+}
+
 /// The value at a field path of `_source`, whichever way the path is spelled (nested objects, dotted keys,
 /// single objects wrapped in arrays). The value itself is not descended into.
 fn source_value<'a>(v: &'a J, path: &str) -> Option<&'a J> {
@@ -922,11 +949,14 @@ pub fn hit_source(index: &Index, raw: &[u8], filter: &SourceFilter, exclude: Opt
     if kept_in_source && exclude != Some(true) {
         return Ok(None);
     }
-    let fields: Vec<(&FieldDef, &VecSpec)> = mapping
+    // (without a `VecSpec`: a sparse vector)
+    let fields: Vec<(&FieldDef, Option<&VecSpec>)> = mapping
         .fields
         .values()
+        .filter(|f| f.alias_of.is_none())
         .filter_map(|f| match &f.ty {
-            FType::DenseVector(spec) if f.alias_of.is_none() => Some((f, spec)),
+            FType::DenseVector(spec) => Some((f, Some(spec))),
+            _ if crate::sparse::is_sparse(f) => Some((f, None)),
             _ => None,
         })
         .collect();
@@ -944,12 +974,15 @@ pub fn hit_source(index: &Index, raw: &[u8], filter: &SourceFilter, exclude: Opt
             .any(|p| crate::util::wildcard(p, &f.path) || f.path.starts_with(&format!("{p}.")));
         let strip = exclude.unwrap_or(true) && !named;
         // a vector that is not indexed, or of an index that keeps vectors, is in `_source` as written
-        let as_written = kept_in_source || spec.sim.is_none();
+        let as_written = kept_in_source || spec.is_some_and(|s| s.sim.is_none());
         edit_source(&mut src, &f.path, &mut |o, key| {
             let value = if strip || as_written {
                 None
             } else {
-                o.get(key).and_then(|v| rehydrate(spec, v))
+                o.get(key).and_then(|v| match spec {
+                    Some(spec) => rehydrate(spec, v),
+                    None => crate::sparse::read_back(v),
+                })
             };
             match value {
                 Some(v) => o[key] = v,
@@ -1065,20 +1098,17 @@ pub fn stored_sources(
         return None;
     }
     let m = index.mapping();
-    if m.vectors_in_source {
-        return None;
-    }
     let fields: Vec<(u32, &str)> = m
         .fields
         .values()
+        .filter(|_| !m.vectors_in_source)
         .filter(|f| f.alias_of.is_none() && !f.path.contains('.'))
         .filter(|f| matches!(&f.ty, FType::DenseVector(spec) if spec.sim.is_some()))
         .map(|f| (f.col, f.path.as_str()))
         .collect();
-    if fields.is_empty() {
-        return None;
-    }
     let keys: Vec<&str> = fields.iter().map(|f| f.1).collect();
+    // (a text of the document that looks like a marker is written another way, with the same meaning)
+    let mark = memchr::memmem::Finder::new(SRC_MARK);
     let mut any = false;
     let out: Vec<Option<Vec<u8>>> = order
         .iter()
@@ -1091,11 +1121,25 @@ pub fn stored_sources(
                     *c == col && matches!(v, Val::Vector(x) if !matches!(&**x, VecVal::F32 { mag, .. } if *mag != 1.0))
                 })
             };
-            if !fields.iter().any(|f| has(f.0)) {
-                return None;
+            let mut plain: Option<Vec<u8>> = None;
+            let mut last = 0;
+            for at in mark.find_iter(&d.source) {
+                let s = plain.get_or_insert_with(|| Vec::with_capacity(d.source.len() + 16));
+                s.extend_from_slice(&d.source[last..at + SRC_MARK.len() - 2]);
+                s.extend_from_slice(b"\\u0076:");
+                last = at + SRC_MARK.len();
             }
-            let src = &d.source;
-            let mut found = top_members(src, &keys)?;
+            if let Some(s) = &mut plain {
+                s.extend_from_slice(&d.source[last..]);
+                any = true;
+            }
+            if !fields.iter().any(|f| has(f.0)) {
+                return plain;
+            }
+            let src = plain.as_deref().unwrap_or(&d.source);
+            let Some(mut found) = top_members(src, &keys) else {
+                return plain;
+            };
             // a key given twice keeps its value (the vector of the document is the last one written)
             found.retain(|(k, _)| has(fields[*k].0));
             let mut seen = Vec::new();
@@ -1105,7 +1149,7 @@ pub fn stored_sources(
                 dup
             }) || found.is_empty()
             {
-                return None;
+                return plain;
             }
             let mut s = Vec::with_capacity(src.len());
             let mut last = 0;
@@ -1198,7 +1242,7 @@ pub fn source_wants_vectors(index: &Index, filter: &SourceFilter, exclude: Optio
     }
     let mapping = index.mapping();
     mapping.fields.values().any(|f| {
-        matches!(f.ty, FType::DenseVector(_))
+        (matches!(f.ty, FType::DenseVector(_)) || crate::sparse::is_sparse(f))
             && includes
                 .iter()
                 .any(|p| crate::util::wildcard(p, &f.path) || f.path.starts_with(&format!("{p}.")))
@@ -1318,6 +1362,7 @@ impl FieldBuf {
 struct VecWriter<'a> {
     storage: &'a dyn Storage,
     path: String,
+    graphs_path: String,
     w: Option<Box<dyn cdb_format::storage::StorageWrite>>,
     pos: u64,
     dirs: Vec<VecDir>,
@@ -1329,7 +1374,8 @@ impl<'a> VecWriter<'a> {
     fn new(storage: &'a dyn Storage, base: &str) -> VecWriter<'a> {
         VecWriter {
             storage,
-            path: format!("{base}.vec"),
+            path: format!("{base}vec"),
+            graphs_path: format!("{base}vgr"),
             w: None,
             pos: 0,
             dirs: Vec::new(),
@@ -1399,7 +1445,7 @@ impl<'a> VecWriter<'a> {
         }
         if !self.graphs.is_empty() {
             let graphs: Vec<(u32, &[u8])> = self.graphs.iter().map(|(c, g)| (*c, &g[..])).collect();
-            write_graphs(self.storage, &self.path.replace(".vec", ".vgr"), &graphs)?;
+            write_graphs(self.storage, &self.graphs_path, &graphs)?;
         }
         Ok(self.dirs)
     }
@@ -1426,6 +1472,8 @@ fn graph_built(
         return None;
     }
     let (i8s, scale, sim) = match buf.elem {
+        // (a graph of the floats themselves has the scale 0)
+        Elem::Float if buf.width < QUANT_WIDTH => (Vec::new(), 0.0, quantized_sim(sim)),
         // float vectors: the graph is built and searched on their int8 form
         Elem::Float => {
             let (scale, q) = quantize(&buf.floats, buf.width);
@@ -1436,13 +1484,14 @@ fn graph_built(
     };
     let data = match buf.elem {
         Elem::Bit => SpaceData::Bits(&buf.bytes),
+        Elem::Float if buf.width < QUANT_WIDTH => SpaceData::F32(&buf.floats),
         _ => SpaceData::I8(&i8s),
     };
     let space = FieldSpace::new(data, buf.width, buf.rows.len(), sim);
     let graph = hnsw::build(&space, params, threads);
     let mut bytes = scale.to_le_bytes().to_vec();
     graph.encode(&mut bytes);
-    let quant = (buf.elem == Elem::Float).then_some((scale, i8s));
+    let quant = (buf.elem == Elem::Float && buf.width >= QUANT_WIDTH).then_some((scale, i8s));
     Some((bytes, quant))
 }
 
@@ -1481,7 +1530,7 @@ pub fn graphs_pending() -> usize {
 
 /// One job of [`GRAPH_JOBS`].
 fn build_later(storage: &dyn Storage, base: &str, fields: &[(FieldBuf, Option<hnsw::Params>, Option<Sim>)]) {
-    let vec = format!("{base}.vec");
+    let vec = format!("{base}vec");
     if !storage.exists(&vec).unwrap_or(false) {
         return;
     }
@@ -1493,7 +1542,7 @@ fn build_later(storage: &dyn Storage, base: &str, fields: &[(FieldBuf, Option<hn
         return;
     }
     let graphs: Vec<(u32, &[u8])> = built.iter().map(|(col, g, _)| (*col, &g[..])).collect();
-    let (tmp, path) = (format!("{base}.vgr.tmp"), format!("{base}.vgr"));
+    let (tmp, path) = (format!("{base}vgr.tmp"), format!("{base}vgr"));
     if write_graphs(storage, &tmp, &graphs).is_err() || storage.rename(&tmp, &path).is_err() {
         let _ = storage.delete(&tmp);
         return;
@@ -1701,10 +1750,10 @@ pub fn write_merged(
 
 /// Reads the vectors of one field of a segment.
 pub fn read_col(storage: &dyn Storage, base: &str, d: &VecDir) -> EsResult<VecCol> {
-    let corrupt = || EsError::new(500, "corrupt_index_exception", format!("vector file [{base}.vec]"));
+    let corrupt = || EsError::new(500, "corrupt_index_exception", format!("vector file [{base}vec]"));
     // (read through a mapping of the file: the vectors are decoded straight from it, without a second copy of
     // their bytes on the heap next to the decoded ones)
-    let file = storage.map(&format!("{base}.vec"))?;
+    let file = storage.map(&format!("{base}vec"))?;
     let raw = usize::try_from(d.off)
         .ok()
         .zip(usize::try_from(d.len).ok())
@@ -1760,8 +1809,9 @@ fn graph_params(def: &FieldDef) -> Option<hnsw::Params> {
     })
 }
 
-/// The stored vectors of a field as a graph sees them (float vectors in their int8 form).
+/// The stored vectors of a field as a graph sees them (float vectors in their int8 form, see [`QUANT_WIDTH`]).
 enum SpaceData<'a> {
+    F32(&'a [f32]),
     I8(&'a [i8]),
     Bits(&'a [u8]),
 }
@@ -1804,6 +1854,7 @@ impl hnsw::Space for FieldSpace<'_> {
         match &self.data {
             SpaceData::I8(d) => fetch_lines(d[at..].as_ptr() as *const u8, self.width),
             SpaceData::Bits(d) => fetch_lines(d[at..].as_ptr(), self.width),
+            SpaceData::F32(d) => fetch_lines(d[at..].as_ptr() as *const u8, self.width * 4),
         }
     }
 
@@ -1821,6 +1872,13 @@ impl hnsw::Space for FieldSpace<'_> {
                 }
             }
             SpaceData::Bits(d) => -(hamming(&d[a * w..(a + 1) * w], &d[b * w..(b + 1) * w]) as f32),
+            SpaceData::F32(d) => {
+                let (x, y) = (&d[a * w..(a + 1) * w], &d[b * w..(b + 1) * w]);
+                match self.sim {
+                    Sim::L2Norm => -square_distance(x, y),
+                    _ => dot(x, y),
+                }
+            }
         }
     }
 }
@@ -1927,7 +1985,7 @@ pub fn scan_form(vecs: Option<&VecCol>) -> VecGraph {
             data: VecData::F32(f),
             width,
             ..
-        }) => Some(quantize(f, *width)),
+        }) if *width >= QUANT_WIDTH => Some(quantize(f, *width)),
         _ => None,
     };
     VecGraph { graph: None, quant }
@@ -1936,7 +1994,7 @@ pub fn scan_form(vecs: Option<&VecCol>) -> VecGraph {
 /// Reads the graph of a column (segments written before graphs, and fields of few vectors, have none); `col`
 /// — the field's vectors (the int8 form of float vectors is derived from them).
 pub fn read_graph(storage: &dyn Storage, base: &str, col: u32, vecs: Option<&VecCol>) -> EsResult<VecGraph> {
-    let path = format!("{base}.vgr");
+    let path = format!("{base}vgr");
     let none = VecGraph {
         graph: None,
         quant: None,
@@ -1966,7 +2024,7 @@ pub fn read_graph(storage: &dyn Storage, base: &str, col: u32, vecs: Option<&Vec
             }
             let scale = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             let graph = hnsw::Graph::decode(&bytes[4..]).ok_or_else(corrupt)?;
-            let quant = match vecs.map(|v| &v.data) {
+            let quant = match vecs.filter(|v| v.width >= QUANT_WIDTH).map(|v| &v.data) {
                 Some(VecData::F32(f)) if scale > 0.0 => Some((scale, quantize_with(f, scale))),
                 _ => None,
             };
@@ -2661,7 +2719,7 @@ struct Part {
 }
 
 /// A `knn` clause: of the query DSL, or of the top-level `knn` section of a search.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct KnnQ {
     pub field: String,
     /// `query_vector` as given: read against the field of each index
@@ -2674,6 +2732,13 @@ pub struct KnnQ {
     pub boost: f32,
     /// set when the search is profiled: the number of vectors scored, by segment (see `KnnDocs`)
     pub scored: Option<Arc<Mutex<HashMap<usize, u64>>>>,
+    /// a clause of the `knn` section: on a field of nested objects it finds the documents of the nearest objects
+    /// (a `knn` query does that only inside a `nested` query)
+    pub section: bool,
+    /// every object with a vector is scored (the `inner_hits` of a search for the nearest objects)
+    pub exact: bool,
+    /// `inner_hits` of a clause of the `knn` section, as those of a `nested` query (whose path is the field's)
+    pub inner: Option<Arc<crate::nested::NestedQ>>,
 }
 
 /// The nearest documents of a shard to a `knn` clause, per segment: rows ascending, and their scores.
@@ -2706,6 +2771,9 @@ fn query_error(reason: impl std::fmt::Display) -> EsError {
     )
 }
 
+/// Marks a `knn` query as a clause of the `knn` section (between nodes only).
+pub const SECTION: &str = "__section";
+
 /// Parses a `knn` clause. `top` — the section of a search (its errors are those of a request, not of a
 /// query); returns the `_name` of the clause as well.
 pub fn parse_knn(body: &J, top: bool) -> EsResult<(KnnQ, Option<String>)> {
@@ -2721,7 +2789,11 @@ pub fn parse_knn(body: &J, top: bool) -> EsResult<(KnnQ, Option<String>)> {
         similarity: None,
         boost: 1.0,
         scored: None,
+        section: top,
+        exact: false,
+        inner: None,
     };
+    let mut inner = None;
     let mut name = None;
     let count = |k: &str, x: &J| -> EsResult<usize> {
         match x.as_i64() {
@@ -2776,10 +2848,11 @@ pub fn parse_knn(body: &J, top: bool) -> EsResult<(KnnQ, Option<String>)> {
             "_name" => name = x.as_str().map(String::from),
             // every vector is scored exactly: there is nothing to score again
             "rescore_vector" => {
-                rescore_option(x).map_err(|e| EsError::illegal(e.reason))?;
+                rescore_option(x).map_err(|_| EsError::x_content("[knn] failed to parse field [rescore_vector]"))?;
             }
-            // (without nested fields a nearest document has no inner hits)
-            "inner_hits" if top => {}
+            "inner_hits" if top => inner = Some(x),
+            // (the section of a search in cluster mode is sent to the shards as a query)
+            SECTION => q.section = true,
             "query_vector_builder" => return Err(EsError::unsupported("[query_vector_builder] of a knn search")),
             other => return Err(EsError::x_content(format!("[1:1] [knn] unknown field [{other}]"))),
         }
@@ -2793,6 +2866,9 @@ pub fn parse_knn(body: &J, top: bool) -> EsResult<(KnnQ, Option<String>)> {
         } else {
             EsError::x_content("Failed to build [knn] after last required field arrived")
         });
+    }
+    if let Some(def) = inner {
+        q.inner = Some(crate::nested::knn_inner(def, &q)?);
     }
     if !top {
         check_candidates(q.k, q.num_candidates)
@@ -2850,6 +2926,14 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     if spec.dims == 0 {
         // no document has given the field its dimensions yet
         return Ok(out);
+    }
+    if let Some(path) = &f.nested {
+        match ctx.scope_path() {
+            Some(p) if p == path => return nearest_objects(ctx, q, f, spec, sim, path),
+            None if q.section => return holders(ctx, q, path),
+            // (objects of another level than the query's match nothing)
+            _ => return Ok(out),
+        }
     }
     // (stage timers read the clock only when the request is traced; the segments' jobs run on pool threads)
     let trace = crate::obs::current();
@@ -3149,6 +3233,246 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     Ok(out)
 }
 
+/// Whether a filter of a search for nearest objects is about the objects of `path` (or those inside them) and
+/// not about their documents, as `NestedHelper` of Elasticsearch tells them apart.
+fn about_objects(q: &Q, path: &str, mapping: &crate::mapping::Mapping) -> bool {
+    let of = |field: &str| mapping.nested_chain(field).contains(&path);
+    match q {
+        Q::Bool {
+            must, filter, should, ..
+        } => {
+            let about = |q: &Q| about_objects(q, path, mapping);
+            match must.is_empty() && filter.is_empty() {
+                true => !should.is_empty() && should.iter().all(about),
+                false => must.iter().chain(filter).any(about),
+            }
+        }
+        Q::Nested(n) => crate::nested::inside(&n.path, Some(path)),
+        Q::Exists { field, .. } => of(field),
+        Q::Named { query, .. } | Q::ScriptScore { query, .. } => about_objects(query, path, mapping),
+        Q::ConstantScore { filter, .. } => about_objects(filter, path, mapping),
+        Q::DisMax { queries, .. } => !queries.is_empty() && queries.iter().all(|q| about_objects(q, path, mapping)),
+        other => other.searched_field().is_some_and(of),
+    }
+}
+
+/// The nearest nested objects of the shard: of every enclosing object (or document) its nearest one, the best
+/// `k` of these. With `exact` — every object that has a vector.
+#[cold]
+#[inline(never)]
+fn nearest_objects(
+    ctx: &ShardCtx<'_>,
+    q: &KnnQ,
+    f: &FieldDef,
+    spec: &VecSpec,
+    sim: Sim,
+    path: &str,
+) -> EsResult<ShardHits> {
+    let segs = &ctx.snap.segs;
+    let mut out = ShardHits {
+        segs: vec![Default::default(); segs.len()],
+    };
+    let qv = QueryVec::new(spec, &q.vector).map_err(query_error)?;
+    let k = match (q.k, q.num_candidates) {
+        _ if spec.flat || q.exact => usize::MAX,
+        (Some(k), _) => k,
+        (None, Some(c)) => c.min(ctx.knn.k),
+        (None, None) => ctx.knn.k,
+    };
+    if k == 0 {
+        return Ok(out);
+    }
+    let ef = q
+        .num_candidates
+        .unwrap_or_else(|| k.saturating_add(k / 2))
+        .max(k)
+        .min(MAX_CANDIDATES);
+    let threshold = q.similarity.map(|s| score_threshold(spec, sim, s));
+    // the level the objects are gathered to, and where filters on what encloses them are evaluated
+    let up = ctx.scope.as_ref().and_then(|s| s.up.as_deref());
+    let documents = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, false);
+    let own: Vec<bool> = q.filter.iter().map(|q| about_objects(q, path, ctx.mapping)).collect();
+    let mut base = 0i64;
+    let jobs: Vec<(usize, i64)> = segs
+        .iter()
+        .enumerate()
+        .map(|(si, st)| {
+            let at = base;
+            base += st.seg.rows as i64;
+            (si, at)
+        })
+        .collect();
+    let one = |&(si, base): &(usize, i64)| -> EsResult<Vec<Worst>> {
+        let st = &segs[si];
+        let Some(col) = st.seg.vector_col(f.col)? else {
+            return Ok(Vec::new());
+        };
+        let Some(root) = ctx.root_seg(st) else {
+            return Ok(Vec::new());
+        };
+        let Some(ti) = root.seg.nested.iter().position(|t| Arc::ptr_eq(&t.seg, &st.seg)) else {
+            return Ok(Vec::new());
+        };
+        let parents = crate::nested::join_rows(&root.seg, ti, up)?;
+        let mut allowed: Option<RoaringBitmap> = None;
+        let mut keep = |rows: RoaringBitmap| {
+            allowed = Some(match allowed.take() {
+                Some(a) => a & rows,
+                None => rows,
+            })
+        };
+        if let Some(deleted) = &root.deletes {
+            let of = &root.seg.nested[ti].dir.root;
+            keep(
+                (0..st.seg.rows)
+                    .filter(|r| !deleted.contains(of[*r as usize]))
+                    .collect(),
+            );
+        }
+        for (fq, own) in q.filter.iter().zip(&own) {
+            if *own {
+                keep(crate::exec::filter_docs(ctx, fq, st)?);
+                continue;
+            }
+            let holders = match up {
+                None => crate::exec::filter_docs(&documents, fq, root)?,
+                Some(p) => match documents.table(p, root)? {
+                    Some(t) => crate::exec::filter_docs(&t.ctx, fq, &t.st)?,
+                    None => RoaringBitmap::new(),
+                },
+            };
+            keep(
+                (0..st.seg.rows)
+                    .filter(|r| holders.contains(parents[*r as usize]))
+                    .collect(),
+            );
+        }
+        let passes = |score: f32| threshold.is_none_or(|t| score >= t);
+        let mut top = TopK {
+            k,
+            heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
+            worst: f32::NEG_INFINITY,
+        };
+        if q.exact {
+            scan_scores(&col, spec, sim, &qv, allowed.as_ref(), |row, score| {
+                if passes(score) {
+                    top.offer(score, base + row as i64, si, row);
+                }
+            });
+            return Ok(top.heap.into_vec());
+        }
+        // the candidates of the graph: enough when they are of `k` parents, else every object is scored
+        let mut found: Vec<(u32, f32)> = Vec::new();
+        let graph = match spec.flat {
+            true => None,
+            false => st.seg.vector_graph(f.col)?,
+        };
+        let walked = graph.is_some_and(|g| {
+            let mut cands = Vec::new();
+            let done = graph_scores(
+                &col,
+                &g,
+                spec,
+                sim,
+                &qv,
+                ef,
+                allowed.as_ref(),
+                None,
+                0,
+                &mut cands,
+                |row, score| found.push((row, score)),
+            );
+            let Some((_, quantized)) = done else { return false };
+            if quantized {
+                let exact = exact_scores(&col, spec, sim, &qv, &cands);
+                found = cands
+                    .iter()
+                    .zip(exact)
+                    .map(|(c, x)| (col.row(c.1 as usize), x))
+                    .collect();
+            }
+            found.sort_unstable_by_key(|c| c.0);
+            let mut distinct: Vec<u32> = found.iter().map(|c| parents[c.0 as usize]).collect();
+            distinct.dedup();
+            distinct.len() >= k
+        });
+        // rows come in order, the objects of one parent together
+        let mut best: Option<(u32, u32, f32)> = None;
+        let mut take = |row: u32, score: f32| {
+            let parent = parents[row as usize];
+            match &mut best {
+                Some((p, r, s)) if *p == parent => {
+                    if score > *s {
+                        (*r, *s) = (row, score);
+                    }
+                }
+                other => {
+                    if let Some((_, r, s)) = other.replace((parent, row, score)) {
+                        if passes(s) {
+                            top.offer(s, base + r as i64, si, r);
+                        }
+                    }
+                }
+            }
+        };
+        match walked {
+            true => found.iter().for_each(|(row, score)| take(*row, *score)),
+            false => scan_scores(&col, spec, sim, &qv, allowed.as_ref(), take),
+        }
+        if let Some((_, r, s)) = best.filter(|b| passes(b.2)) {
+            top.offer(s, base + r as i64, si, r);
+        }
+        Ok(top.heap.into_vec())
+    };
+    let parts: Vec<Vec<Worst>> = {
+        use rayon::prelude::*;
+        jobs.par_iter().map(one).collect::<EsResult<_>>()?
+    };
+    let mut top = TopK {
+        k,
+        heap: std::collections::BinaryHeap::new(),
+        worst: f32::NEG_INFINITY,
+    };
+    for w in parts.into_iter().flatten() {
+        top.offer(w.score, w.doc, w.seg, w.row);
+    }
+    let mut found = top.heap.into_vec();
+    found.sort_unstable_by_key(|w| (w.seg, w.row));
+    for w in found {
+        out.segs[w.seg].0.push(w.row);
+        out.segs[w.seg].1.push(w.score);
+    }
+    Ok(out)
+}
+
+/// The documents of the nearest nested objects of `path` (a clause of the `knn` section on a nested field).
+#[cold]
+#[inline(never)]
+fn holders(ctx: &ShardCtx<'_>, q: &KnnQ, path: &str) -> EsResult<ShardHits> {
+    let mut out = ShardHits {
+        segs: vec![Default::default(); ctx.snap.segs.len()],
+    };
+    let Some(objects) = ctx.child_ctx(path) else {
+        return Ok(out);
+    };
+    let hits = shard_hits(&objects, q)?;
+    for (st, to) in ctx.snap.segs.iter().zip(&mut out.segs) {
+        let Some(ti) = st.seg.nested.iter().position(|t| t.dir.path == path) else {
+            continue;
+        };
+        let table = &st.seg.nested[ti];
+        let si = objects.snap.segs.iter().position(|s| Arc::ptr_eq(&s.seg, &table.seg));
+        let Some((rows, scores)) = si.and_then(|i| hits.segs.get(i)) else {
+            continue;
+        };
+        *to = (
+            rows.iter().map(|r| table.dir.root[*r as usize]).collect(),
+            scores.clone(),
+        );
+    }
+    Ok(out)
+}
+
 /// The rows of a segment among nearest documents, as the result of a query on the segment.
 fn seg_res(hits: Option<&(Vec<u32>, Vec<f32>)>, rows: u32, boost: f32, need: bool) -> Res {
     let Some((found, scores)) = hits else {
@@ -3219,7 +3543,7 @@ pub(crate) fn knn_topk(
     shard_idx: usize,
     req: &SearchReq,
 ) -> EsResult<Option<crate::exec::wand::TopScored>> {
-    if req.knn.is_some() || req.dfs_collect.is_some() {
+    if req.knn.is_some() || req.rank.is_some() || req.dfs_collect.is_some() {
         return Ok(None);
     }
     let per_seg: Vec<Option<(&[u32], &[f32])>>;
@@ -3311,51 +3635,26 @@ pub fn parse_section(v: &J, size: usize, with_query: bool) -> EsResult<Option<Ar
     Ok((!clauses.is_empty()).then(|| Arc::new(KnnSearch { clauses, with_query })))
 }
 
-/// A `retriever` as the `query` and the `knn` section it stands for. Only the two plain retrievers exist
-/// here; the ones that combine result lists are refused.
-pub fn parse_retriever(r: &J, request: &Map<String, J>) -> EsResult<(Option<J>, Option<J>)> {
-    for other in [
-        "query",
-        "knn",
-        "search_after",
-        "terminate_after",
-        "sort",
-        "rescore",
-        "min_score",
-    ] {
-        if request.contains_key(other) {
-            return Err(EsError::new(
-                400,
-                "action_request_validation_exception",
-                format!("Validation Failed: 1: cannot specify [retriever] and [{other}];"),
-            ));
-        }
+/// Ranked documents of a first pass over the shards, with their scores, for the search proper to match.
+pub(crate) fn docs_of(exec: &dyn ShardExec, page: &[crate::search::Cand]) -> EsResult<KnnDocs> {
+    let mut docs = KnnDocs::default();
+    for c in page {
+        let seg = exec.seg_key(c.shard_idx, c.seg).ok_or_else(|| {
+            EsError::unsupported(
+                "the [knn] section of a search in cluster mode (the [knn] query of the query DSL is supported)",
+            )
+        })?;
+        let e = docs.segs.entry(seg).or_default();
+        e.0.push(c.row);
+        e.1.push(c.score);
     }
-    let o = r
-        .as_object()
-        .filter(|o| o.len() == 1)
-        .ok_or_else(|| EsError::x_content("[retriever] must be an object with one retriever"))?;
-    let (kind, body) = o.iter().next().map(|(k, v)| (k.as_str(), v)).unwrap_or(("", &J::Null));
-    match kind {
-        "standard" => {
-            let body = body
-                .as_object()
-                .ok_or_else(|| EsError::x_content("[standard] retriever must be an object"))?;
-            if let Some(k) = body.keys().find(|k| !matches!(k.as_str(), "query" | "filter")) {
-                return Err(EsError::unsupported(format!("[{k}] of a [standard] retriever")));
-            }
-            let query = body.get("query").cloned().unwrap_or(json!({"match_all": {}}));
-            Ok((
-                Some(match body.get("filter") {
-                    Some(f) => json!({"bool": {"must": [query], "filter": f}}),
-                    None => query,
-                }),
-                None,
-            ))
-        }
-        "knn" => Ok((None, Some(body.clone()))),
-        other => Err(EsError::unsupported(format!("retriever [{other}]"))),
+    for (rows, scores) in docs.segs.values_mut() {
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_unstable_by_key(|i| rows[*i]);
+        *rows = order.iter().map(|i| rows[*i]).collect();
+        *scores = order.iter().map(|i| scores[*i]).collect();
     }
+    Ok(docs)
 }
 
 /// A search with a `knn` section. Each clause first finds its `k` nearest documents over all shards (every
@@ -3391,14 +3690,8 @@ pub fn search(
         first.query = Q::Knn(match &scored {
             None => clause.clone(),
             Some(_) => Arc::new(KnnQ {
-                field: clause.field.clone(),
-                vector: clause.vector.clone(),
-                k: clause.k,
-                num_candidates: clause.num_candidates,
-                filter: clause.filter.clone(),
-                similarity: clause.similarity,
-                boost: clause.boost,
                 scored: scored.clone(),
+                ..(**clause).clone()
             }),
         });
         first.profile = req.profile;
@@ -3413,19 +3706,7 @@ pub fn search(
         if let Some(scored) = scored {
             profiles.push((clause.clone(), first_out, scored));
         }
-        let mut docs = KnnDocs::default();
-        for c in &nearest {
-            let seg = exec.seg_key(c.shard_idx, c.seg).ok_or_else(unsupported)?;
-            let e = docs.segs.entry(seg).or_default();
-            e.0.push(c.row);
-            e.1.push(c.score);
-        }
-        for (rows, scores) in docs.segs.values_mut() {
-            let mut order: Vec<usize> = (0..rows.len()).collect();
-            order.sort_unstable_by_key(|i| rows[*i]);
-            *rows = order.iter().map(|i| rows[*i]).collect();
-            *scores = order.iter().map(|i| scores[*i]).collect();
-        }
+        let docs = docs_of(exec, &nearest)?;
         let q = Q::KnnDocs(Arc::new(docs));
         should.push(match name {
             Some(name) => Q::Named {
@@ -3440,6 +3721,10 @@ pub fn search(
     }
     let mut second = req.clone();
     second.knn = None;
+    for inner in knn.clauses.iter().filter_map(|(c, _)| c.inner.as_ref()) {
+        second.inner.push(inner.clone());
+        second.has_nested = true;
+    }
     // a search with a `knn` section scores its text queries with the statistics of all shards
     second.dfs = exec.all_segments().map(Arc::new);
     second.query = if should.len() == 1 {
@@ -4083,7 +4368,7 @@ mod tests {
     /// exact scan finds, scored exactly; vectors of another element type are left to the exact scan.
     #[test]
     fn a_segment_without_its_graph_yet_is_scanned_on_its_int8_form() {
-        let (n, w) = (5000usize, 16usize);
+        let (n, w) = (5000usize, 32usize);
         let mut x = 11u64;
         let mut r = || {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -4100,7 +4385,7 @@ mod tests {
         let form = scan_form(Some(&col));
         assert!(form.graph.is_none());
         assert_eq!(
-            form.quant.as_ref().map(|q| q.clone()),
+            form.quant.clone(),
             Some(quantize(&floats, w)),
             "the form the graph will have"
         );

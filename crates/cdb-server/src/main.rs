@@ -112,6 +112,14 @@ fn main() {
     tune_huge_pages();
     tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{}", cdb_server::help());
+        return;
+    }
+    if args.iter().any(|a| a == "--version") {
+        println!("ryntar-server {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     cdb_server::init_logging(&args).unwrap_or_else(|e| fail(e));
     let open_files = raise_open_files_limit();
     if open_files != 0 && open_files < 32_768 {
@@ -137,7 +145,10 @@ fn main() {
         }
         stop.stop();
     });
-    server.wait();
-    // (the buffers are written out; requests still running end with the process)
+    // (running requests end, and what they wrote after the first flush is written out too)
+    if let Err(e) = server.shutdown_at_stop() {
+        cdb_common::log!(Module::Core, Level::Error, "shutdown is not clean"; error = e.to_string().as_str());
+        std::process::exit(1);
+    }
     std::process::exit(0);
 }

@@ -6,9 +6,19 @@
 {{- define "ryntar.clusterSecretName" -}}
 {{- default (printf "%s-cluster" .Release.Name) .Values.clusterSecret.existingSecret -}}
 {{- end -}}
+{{- define "ryntar.storageUrl" -}}
+{{- if .Values.gcsEmulator.enabled -}}
+{{- default "gcs://ryntar/cluster" .Values.storage.url -}}
+{{- else -}}
+{{- required "set storage.url to gcs://<bucket>/<prefix>, or gcsEmulator.enabled=true to try the chart out (an installation made before 1.3 with the default values keeps its data in the emulator: set it to true)" .Values.storage.url -}}
+{{- end -}}
+{{- end -}}
 {{- define "ryntar.env" -}}
 - name: RYNTAR_CLUSTER_SECRET
   valueFrom: {secretKeyRef: {name: {{ include "ryntar.clusterSecretName" . }}, key: secret}}
+{{- if not (or .Values.auth.existingSecret .Values.auth.disabled) }}
+{{- fail "set auth.existingSecret to a Secret with the credentials of the clients, or auth.disabled=true to let everyone in" }}
+{{- end }}
 {{- if .Values.auth.existingSecret }}
 - name: RYNTAR_AUTH_FILE
   value: /etc/ryntar/auth/credentials
@@ -36,7 +46,7 @@
 - name: RYNTAR_MASTERS
   value: {{ include "ryntar.masters" . | quote }}
 - name: RYNTAR_STORE
-  value: {{ printf "%s?endpoint=%s" .Values.storage.url .Values.storage.endpoint | quote }}
+  value: {{ printf "%s?endpoint=%s" (include "ryntar.storageUrl" .) (.Values.storage.endpoint | default (ternary (printf "http://%s-gcs:4443" .Release.Name) "" .Values.gcsEmulator.enabled)) | quote }}
 - name: RYNTAR_CLUSTER_NAME
   value: {{ .Values.clusterName | quote }}
 - name: RYNTAR_DESTRUCTIVE_REQUIRES_NAME

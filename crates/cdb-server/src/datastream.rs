@@ -6,6 +6,7 @@
 //! The streams are kept as cluster-wide documents of the section `data_streams`:
 //! `{"template", "generation", "indices": [...]}`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{json, Value as J};
@@ -15,6 +16,9 @@ use crate::error::{EsError, EsResult};
 use crate::index::Index;
 
 const SECTION: &str = "data_streams";
+/// By index: when it was rolled over, by the stream or alias it was the write index of. The age of an index in its
+/// lifecycle counts from there.
+const ROLLOVERS: &str = "rollovers";
 
 /// `yyyy.MM.dd` of the current day (UTC).
 fn today() -> String {
@@ -56,7 +60,7 @@ pub(crate) fn indices_of(ds: &J) -> Vec<String> {
 }
 
 /// Creates a backing index of a stream from the stream's template, with `@timestamp` mapped as a date.
-fn create_backing(srv: &Server, name: &str, index: &str) -> EsResult<Arc<Index>> {
+fn create_backing(srv: &Server, name: &str, index: &str, with: Option<J>) -> EsResult<Arc<Index>> {
     let mut body = srv.templates().apply(name, &J::Null);
     if !body.is_object() {
         body = json!({});
@@ -69,7 +73,47 @@ fn create_backing(srv: &Server, name: &str, index: &str) -> EsResult<Arc<Index>>
     if let Some(J::Object(p)) = props {
         p.entry("@timestamp").or_insert_with(|| json!({"type": "date"}));
     }
-    srv.create_index_shared(index, &body)
+    match (srv.node.get(), with) {
+        (Some(n), Some(w)) => crate::cluster::create_index_with(n, index, &body, Some(w)),
+        _ => srv.create_index_shared(index, &body),
+    }
+}
+
+/// Creates the backing index `index` of the stream `name`, whose document is `doc` from then on; `old`: the write
+/// index until now, which rolled over. Both or neither where the masters can do that. Where the index was made and the
+/// stream was not told of it (the node stopped between the two), the empty index is taken.
+fn add_backing(srv: &Server, name: &str, index: &str, doc: J, old: Option<&str>) -> EsResult<Arc<Index>> {
+    let at = crate::util::now_ms() as u64;
+    let told = || get(srv, name).is_some_and(|d| indices_of(&d).iter().any(|i| i == index));
+    let with = srv.node.get().filter(|n| n.masters_know()).map(|_| {
+        let rolled: Vec<J> = old.iter().map(|o| json!([o, name, at])).collect();
+        json!({"meta": [[SECTION, name, doc]], "rolled": rolled})
+    });
+    let made = match create_backing(srv, name, index, with) {
+        Err(e) if e.typ == "resource_already_exists_exception" => {
+            // (another request made it and is about to tell the stream)
+            let wait = std::time::Duration::from_secs(if srv.node.get().is_some() { 30 } else { 1 });
+            let end = std::time::Instant::now() + wait;
+            while !told() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let left = srv.cat().indices.get(index).cloned();
+            match left {
+                Some(i) if !told() && srv.rollover_measure(&i)?.0 == 0 => i,
+                _ => return Err(e),
+            }
+        }
+        r => r?,
+    };
+    if told() {
+        return Ok(made);
+    }
+    // (before the stream moves on: without the date the old index would be as old as its creation)
+    if let Some(old) = old {
+        note_rollover(srv, old, name, at)?;
+    }
+    srv.meta_put(SECTION, name, doc)?;
+    Ok(made)
 }
 
 /// Creates the stream `name`; its template must exist and declare `data_stream`.
@@ -87,13 +131,8 @@ pub fn create(srv: &Server, name: &str) -> EsResult<Arc<Index>> {
         )));
     };
     let backing = backing_name(name, 1);
-    let index = create_backing(srv, name, &backing)?;
-    srv.meta_put(
-        SECTION,
-        name,
-        json!({"template": template, "generation": 1, "indices": [backing]}),
-    )?;
-    Ok(index)
+    let doc = json!({"template": template, "generation": 1, "indices": [backing]});
+    add_backing(srv, name, &backing, doc, None)
 }
 
 /// The index a write to `name` goes to when `name` is a data stream (or would become one): `None` when it is
@@ -377,21 +416,154 @@ pub fn write_of(srv: &Server, alias: &str) -> EsResult<(String, bool)> {
     }
 }
 
-/// Moves an alias from the old write index to the new one, in the catalog of this node.
-pub fn move_alias(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool) {
-    let mut cat = srv.cat_mut();
-    if let Some(members) = cat.aliases.get_mut(alias) {
-        let mut meta = members.get(old).cloned().unwrap_or_default();
-        if explicit_write {
-            if let Some(m) = members.get_mut(old) {
-                m.is_write = Some(false);
+/// Creates the index an alias rolls over to and gives it the alias, both or neither: an index left without the alias
+/// would be in the way of every later rollover, which wants the same name.
+pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool, body: &J) -> EsResult<()> {
+    let at = crate::util::now_ms() as u64;
+    let i = match srv.node.get() {
+        Some(n) if !n.masters_know() => crate::cluster::create_index_with(n, new, body, None)?,
+        Some(n) => {
+            let moves = {
+                let cat = srv.cat();
+                let was = cat
+                    .aliases
+                    .get(alias)
+                    .and_then(|m| m.get(old))
+                    .cloned()
+                    .unwrap_or_default();
+                let is_write = |w: Option<bool>| crate::index::AliasMeta {
+                    is_write: w,
+                    ..was.clone()
+                };
+                let mut set = vec![json!([alias, new, is_write(explicit_write.then_some(true))])];
+                let mut remove = Vec::new();
+                match explicit_write {
+                    true => set.push(json!([alias, old, is_write(Some(false))])),
+                    false => remove.push(json!([alias, old])),
+                }
+                json!({"set": set, "remove": remove, "rolled": [[old, alias, at]]})
+            };
+            let i = crate::cluster::create_index_with(n, new, body, Some(moves))?;
+            if srv.cat().aliases.get(alias).is_some_and(|m| m.contains_key(new)) {
+                return Ok(());
             }
-        } else {
-            members.remove(old);
+            // (this node is behind)
+            i
         }
-        meta.is_write = if explicit_write { Some(true) } else { None };
-        members.insert(new.to_string(), meta);
+        None => srv.create_index_shared(new, body)?,
+    };
+    move_alias(srv, alias, old, new, explicit_write).inspect_err(|_| {
+        let _ = srv.delete_this_index(&i);
+    })?;
+    note_rollover(srv, old, alias, at)
+}
+
+/// [`record_rollover`] by itself, where it did not come with the rollover.
+fn note_rollover(srv: &Server, index: &str, target: &str, at: u64) -> EsResult<()> {
+    let mut of = srv.meta(ROLLOVERS).get(index).cloned().unwrap_or_else(|| json!({}));
+    of[target] = json!(at);
+    srv.meta_put(ROLLOVERS, index, of)
+}
+
+/// Moves an alias from the old write index to the new one, in the catalog of this node.
+pub fn move_alias(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool) -> EsResult<()> {
+    srv.change_aliases(|cat| {
+        let mut aliases = cat.aliases.clone();
+        if let Some(members) = aliases.get_mut(alias) {
+            let mut meta = members.get(old).cloned().unwrap_or_default();
+            if explicit_write {
+                if let Some(m) = members.get_mut(old) {
+                    m.is_write = Some(false);
+                }
+            } else {
+                members.remove(old);
+            }
+            meta.is_write = if explicit_write { Some(true) } else { None };
+            members.insert(new.to_string(), meta);
+        }
+        Ok((aliases, Vec::new()))
+    })
+}
+
+/// Takes a deleted index out of the list of its data stream.
+pub(crate) fn forget(meta: &mut BTreeMap<String, BTreeMap<String, J>>, index: &str) {
+    for ds in meta.get_mut(SECTION).into_iter().flat_map(|m| m.values_mut()) {
+        if let Some(l) = ds["indices"].as_array_mut() {
+            l.retain(|i| i != index);
+        }
     }
+    if let Some(m) = meta.get_mut(ROLLOVERS) {
+        m.remove(index);
+    }
+}
+
+/// Notes that `index` was rolled over as the write index of `target` (a stream or an alias) at `at`.
+pub(crate) fn record_rollover(meta: &mut BTreeMap<String, BTreeMap<String, J>>, index: &str, target: &str, at: u64) {
+    let of = meta.entry(ROLLOVERS.to_string()).or_default();
+    of.entry(index.to_string()).or_insert_with(|| json!({}))[target] = json!(at);
+}
+
+/// When `index` was rolled over as the write index of `target`.
+pub(crate) fn rolled_over_at(srv: &Server, index: &str, target: &str) -> Option<u64> {
+    srv.meta(ROLLOVERS).get(index)?.get(target)?.as_u64()
+}
+
+/// The data stream whose write index is `index`.
+fn stream_writing_to(meta: &BTreeMap<String, BTreeMap<String, J>>, index: &str) -> Option<String> {
+    let streams = meta.get(SECTION)?;
+    let found = streams.iter().find(|(_, ds)| {
+        ds["indices"]
+            .as_array()
+            .and_then(|l| l.last())
+            .is_some_and(|i| i == index)
+    });
+    found.map(|(n, _)| n.clone())
+}
+
+/// Refuses to delete the index a data stream writes to: every write to the stream would fail after it.
+pub(crate) fn check_no_write_index(cat: &crate::index::Catalog, gone: &[Arc<Index>]) -> EsResult<()> {
+    for i in gone {
+        if let Some(ds) = stream_writing_to(&cat.meta, &i.name) {
+            return Err(EsError::illegal(format!(
+                "index [{}] is the write index for data stream [{ds}] and cannot be deleted",
+                i.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What `DELETE /<expr>` deletes, as names of indices: a wildcard leaves data streams alone, and a write index is
+/// refused. None: nothing matches the wildcard.
+pub(crate) fn deletable(srv: &Server, expr: &str) -> EsResult<Option<String>> {
+    crate::util::check_destructive(expr)?;
+    names_to_delete(srv, expr)
+}
+
+/// [`deletable`] without the check that wildcards are allowed.
+pub(crate) fn names_to_delete(srv: &Server, expr: &str) -> EsResult<Option<String>> {
+    let cat = srv.cat();
+    if !cat.meta.get(SECTION).is_some_and(|m| !m.is_empty()) {
+        return Ok(Some(expr.to_string()));
+    }
+    let mut list = cat.resolve(expr, true)?;
+    let named: Vec<&str> = expr.split(',').map(str::trim).collect();
+    let wild = |i: &Index| {
+        let ds = cat.meta[SECTION]
+            .iter()
+            .find(|(_, ds)| ds["indices"].as_array().is_some_and(|l| l.iter().any(|x| *x == i.name)));
+        ds.is_some_and(|(n, _)| !named.contains(&i.name.as_str()) && !named.contains(&n.as_str()))
+    };
+    list.retain(|i| !wild(i));
+    check_no_write_index(&cat, &list)?;
+    let names: Vec<&str> = list.iter().map(|i| i.name.as_str()).collect();
+    if names.is_empty() {
+        if !crate::util::names_many(expr) {
+            return Err(EsError::index_not_found(expr));
+        }
+        return Ok(None);
+    }
+    Ok(Some(names.join(",")))
 }
 
 /// The index an alias rolls over to: the number at the end of the name, plus one, in six digits.
@@ -437,9 +609,7 @@ pub fn rollover_alias(
                 create.insert(k.into(), v.clone());
             }
         }
-        srv.create_index_shared(&new, &J::Object(create))?;
-        move_alias(srv, alias, &old, &new, explicit_write);
-        srv.aliases_changed()?;
+        create_rolled(srv, alias, &old, &new, explicit_write, &J::Object(create))?;
     }
     Ok(json!({
         "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,
@@ -477,12 +647,11 @@ pub fn rollover_with(
     };
     let (go, results) = conditions_met_with(numbers, conditions);
     if !dry_run && go {
-        create_backing(srv, name, &new)?;
         indices.push(new.clone());
-        let mut next = ds.clone();
+        let mut next = ds;
         next["generation"] = json!(generation);
         next["indices"] = json!(indices);
-        srv.meta_put(SECTION, name, next)?;
+        add_backing(srv, name, &new, next, write.is_some().then_some(old.as_str()))?;
     }
     let done = !dry_run && go;
     Ok(json!({
@@ -536,6 +705,16 @@ pub fn describe(srv: &Server, expr: Option<&str>) -> EsResult<J> {
 }
 
 /// `DELETE _data_stream/<expr>`: the streams and their backing indices.
+/// Deletes the stream `name` with its only index: this very one, not another made with its name since.
+pub(crate) fn delete_with(srv: &Server, name: &str, only: &crate::index::Index) -> EsResult<()> {
+    srv.delete_this_index(only)?;
+    let now = all(srv).get(name).cloned();
+    if now.as_ref().is_some_and(|ds| indices_of(ds).is_empty()) {
+        srv.meta_replace(SECTION, name, now.as_ref(), None)?;
+    }
+    Ok(())
+}
+
 pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
     let names: Vec<(String, J)> = all(srv)
         .into_iter()
@@ -545,7 +724,10 @@ pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
         return Err(EsError::index_not_found(expr));
     }
     for (name, ds) in names {
-        let list = indices_of(&ds).join(",");
+        // (those that are still there)
+        let mut list = indices_of(&ds);
+        list.retain(|i| srv.cat().indices.contains_key(i));
+        let list = list.join(",");
         if !list.is_empty() {
             srv.delete_index_shared(&list)?;
         }

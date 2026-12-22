@@ -127,8 +127,13 @@ impl Graph {
 
     /// Whether tokens of different lengths start at the state.
     pub fn has_side_path(&self, state: usize) -> bool {
-        let t = &self.next[state];
+        let t = self.next.get(state).map_or(&[][..], |t| t);
         t.iter().any(|(_, to)| *to != t[0].1)
+    }
+
+    /// No way leads through it (stop words took a part of every one): it matches nothing, as in Lucene.
+    pub fn is_empty(&self) -> bool {
+        self.next.is_empty()
     }
 
     fn terms(&self, state: usize) -> Vec<String> {
@@ -203,6 +208,9 @@ impl Graph {
     pub fn parts(&self) -> EsResult<Vec<(usize, usize)>> {
         let mut from = 0;
         let mut out = Vec::new();
+        if self.is_empty() {
+            return Ok(out);
+        }
         for p in self.articulation_points()?.into_iter().chain([self.end]) {
             out.push((from, p));
             from = p;
@@ -393,6 +401,9 @@ impl Builder<'_, '_> {
     }
 
     fn graph_boolean(&self, g: &Graph, prefix: bool, and: bool, msm: Option<J>) -> EsResult<Q> {
+        if g.is_empty() {
+            return Ok(Q::MatchNone);
+        }
         let mut clauses = Vec::new();
         for (from, to) in g.parts()? {
             let prefix = prefix && to == g.end;
@@ -420,6 +431,9 @@ impl Builder<'_, '_> {
 
     /// The phrase as spans next to each other; with a slop, a phrase for every string of the graph.
     fn graph_phrase(&self, g: &Graph, slop: u32, prefix: bool) -> EsResult<Option<Q>> {
+        if g.is_empty() {
+            return Ok(Some(Q::MatchNone));
+        }
         if slop > 0 {
             let kind = if prefix {
                 Kind::PhrasePrefix(slop)
@@ -493,9 +507,12 @@ fn or(mut ways: Vec<SpanQ>) -> SpanQ {
 }
 
 impl ShardCtx<'_> {
-    /// What a full-text query stands for when its text gives a token graph; `None` when it does not, and the
+    /// What a query on a `sparse_vector` field stands for, and a full-text query when its text gives a token graph; `None` when it does not, and the
     /// query is one of a plain row of words.
     pub(crate) fn graph_query(&self, q: &Q) -> EsResult<Option<Q>> {
+        if let Some(s) = crate::sparse::form(self, q) {
+            return Ok(Some(s));
+        }
         let (field, text, analyzer, boost) = match q {
             Q::Match {
                 field,
@@ -624,6 +641,17 @@ mod tests {
                 w.join(" ")
             })
             .collect()
+    }
+
+    #[test]
+    fn an_empty_graph_has_no_parts() {
+        // (the way of the second token ends nowhere)
+        for g in [Graph::new(Vec::new()), Graph::new(toks("a:1:3"))] {
+            let _ = g.has_side_path(0);
+            if g.is_empty() {
+                assert!(g.parts().unwrap().is_empty());
+            }
+        }
     }
 
     #[test]

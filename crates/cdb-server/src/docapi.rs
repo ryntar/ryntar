@@ -127,7 +127,11 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
                 "Validation Failed: 1: index is missing;",
             ));
         };
-        let path = format!("/{}/_doc/{}", index, crate::util::url_encode(&id));
+        let path = format!(
+            "/{}/_doc/{}",
+            crate::util::url_encode(&index),
+            crate::util::url_encode(&id)
+        );
         let params = source_params(source.as_ref(), req)?;
         let whole = !params.iter().any(|(k, _)| k.starts_with("_source"));
         let (status, body, v) = srv.call_text("GET", &path, params, &J::Null);
@@ -593,7 +597,13 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
         )
     })?;
     let prefix = body.get("string").and_then(|x| x.as_str()).unwrap_or("");
-    let size = body.get("size").and_then(|x| x.as_u64()).unwrap_or(10);
+    let size = match body.get("size").filter(|x| !x.is_null()) {
+        None => 10,
+        Some(x) => x
+            .as_u64()
+            .filter(|n| *n <= i32::MAX as u64)
+            .ok_or_else(|| EsError::parsing("[terms_enum] failed to parse field [size]").at_value("size"))?,
+    };
     let case_insensitive = body.get("case_insensitive").and_then(|x| x.as_bool()).unwrap_or(false);
     let after = body.get("search_after").and_then(|x| x.as_str());
     // the prefix as a regular expression over whole terms
@@ -629,30 +639,38 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
         query = json!({"bool": {"filter": [query, f]}});
     }
     // one more than asked tells whether the list is complete; with search_after the range admits documents
-    // that also hold earlier terms, so those are skipped here
-    let search = json!({
-        "size": 0, "track_total_hits": false, "query": query,
-        "aggs": {"t": {"terms": {"field": field, "include": pattern, "size": size + 1 + after.map_or(0, |_| 1000), "order": {"_key": "asc"}}}}
-    });
-    let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &search);
-    if status >= 400 {
-        return Err(error_of(status, &r));
-    }
-    let mut terms: Vec<String> = r["aggregations"]["t"]["buckets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|b| match &b["key"] {
-            J::String(s) => Some(s.clone()),
-            J::Null => None,
-            other => Some(
-                b["key_as_string"]
-                    .as_str()
-                    .map_or_else(|| other.to_string(), String::from),
-            ),
-        })
-        .filter(|t| after.is_none_or(|a| t.as_str() > a))
-        .collect();
+    // that also hold earlier terms: more are asked for until enough later ones are among them
+    let mut earlier = if after.is_some() { 1000 } else { 0 };
+    let (r, mut terms) = loop {
+        let asked = (size + 1 + earlier).min(i32::MAX as u64);
+        let search = json!({
+            "size": 0, "track_total_hits": false, "query": query,
+            "aggs": {"t": {"terms": {"field": field, "include": pattern, "size": asked, "order": {"_key": "asc"}}}}
+        });
+        let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &search);
+        if status >= 400 {
+            return Err(error_of(status, &r));
+        }
+        let buckets = r["aggregations"]["t"]["buckets"].as_array().map_or(&[][..], |b| b);
+        let terms: Vec<String> = buckets
+            .iter()
+            .filter_map(|b| match &b["key"] {
+                J::String(s) => Some(s.clone()),
+                J::Null => None,
+                other => Some(
+                    b["key_as_string"]
+                        .as_str()
+                        .map_or_else(|| other.to_string(), String::from),
+                ),
+            })
+            .filter(|t| after.is_none_or(|a| t.as_str() > a))
+            .collect();
+        let all = (buckets.len() as u64) < asked || asked == i32::MAX as u64;
+        if all || terms.len() as u64 > size {
+            break (r, terms);
+        }
+        earlier = (earlier * 16).min(i32::MAX as u64);
+    };
     let complete = terms.len() as u64 <= size;
     terms.truncate(size as usize);
     ok(json!({"_shards": r["_shards"], "terms": terms, "complete": complete}))
@@ -885,30 +903,12 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
         }
         let mut field_out = Map::new();
         let stats = if field_stats || term_stats {
-            let snaps: Vec<_> = idx.shards.iter().map(|s| s.snapshot()).collect();
-            let (mut doc_count, mut sum_ttf, mut sum_df) = (0u64, 0u64, 0u64);
-            let mut per_term: std::collections::HashMap<&str, (u64, u64)> = Default::default();
-            for snap in &snaps {
-                for st in &snap.segs {
-                    let tf = st.seg.text_field(f, &idx.analyzers)?;
-                    doc_count += tf.doc_count;
-                    sum_ttf += tf.sum_ttf;
-                    if field_stats {
-                        for i in 0..tf.term_count() {
-                            sum_df += tf.try_posting(i)?.docs.len() as u64;
-                        }
-                    }
-                    if term_stats {
-                        for t in terms.keys() {
-                            if let Some(p) = tf.term(t) {
-                                let e = per_term.entry(t.as_str()).or_default();
-                                e.0 += p.docs.len() as u64;
-                                e.1 += p.freqs.iter().map(|x| *x as u64).sum::<u64>();
-                            }
-                        }
-                    }
-                }
-            }
+            let names: Vec<String> = terms.keys().cloned().collect();
+            let ((doc_count, sum_ttf, sum_df), per_term) = match srv.node.get() {
+                // (in a cluster the shards are on the nodes of their primaries)
+                Some(n) => n.text_stats(&idx, &f.path, &names, field_stats, term_stats)?,
+                None => text_stats(&idx, idx.shards.iter(), f, &names, field_stats, term_stats)?,
+            };
             if field_stats {
                 field_out.insert(
                     "field_statistics".into(),
@@ -916,9 +916,6 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
                 );
             }
             per_term
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v))
-                .collect::<std::collections::HashMap<_, _>>()
         } else {
             Default::default()
         };
@@ -966,4 +963,41 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
     out.insert("took".into(), json!(t0.elapsed().as_millis() as u64));
     out.insert("term_vectors".into(), J::Object(vectors));
     ok(J::Object(out))
+}
+
+/// Field and term statistics of a text field over `shards`: ((documents with the field, sum of term
+/// frequencies, sum of document frequencies), term → (document frequency, total term frequency)).
+pub(crate) type TextStats = ((u64, u64, u64), std::collections::HashMap<String, (u64, u64)>);
+
+pub(crate) fn text_stats<'a>(
+    idx: &crate::index::Index,
+    shards: impl Iterator<Item = &'a crate::index::Shard>,
+    f: &crate::mapping::FieldDef,
+    terms: &[String],
+    field_stats: bool,
+    term_stats: bool,
+) -> EsResult<TextStats> {
+    let (mut doc_count, mut sum_ttf, mut sum_df) = (0u64, 0u64, 0u64);
+    let mut per_term: std::collections::HashMap<String, (u64, u64)> = Default::default();
+    for sh in shards {
+        let snap = sh.snapshot();
+        for st in &snap.segs {
+            let tf = st.seg.text_field(f, &idx.analyzers)?;
+            doc_count += tf.doc_count;
+            sum_ttf += tf.sum_ttf;
+            if field_stats {
+                sum_df += tf.sum_df()?;
+            }
+            if term_stats {
+                for t in terms {
+                    if let Some(p) = tf.term(t) {
+                        let e = per_term.entry(t.clone()).or_default();
+                        e.0 += p.docs.len() as u64;
+                        e.1 += p.freqs.iter().map(|x| *x as u64).sum::<u64>();
+                    }
+                }
+            }
+        }
+    }
+    Ok(((doc_count, sum_ttf, sum_df), per_term))
 }

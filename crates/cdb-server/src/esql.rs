@@ -301,6 +301,8 @@ enum Cmd {
     Stats(Vec<Field>, Vec<Field>),
     Sort(Vec<Order>),
     Limit(usize),
+    /// `LIMIT n BY key, ...`: the first `n` rows of every group
+    LimitBy(usize, Vec<Node>),
     Keep(Vec<(String, usize)>),
     Drop(Vec<(String, usize)>),
 }
@@ -356,6 +358,30 @@ impl<'a> Parser<'a> {
         } else {
             false
         }
+    }
+    /// `LIMIT -1 BY ...` and `LIMIT 1.5 BY ...`: refused with a message of their own. `n`: what follows `LIMIT`,
+    /// already taken.
+    fn bad_group_limit(&self, n: &Lx) -> Option<EsError> {
+        let (value, by) = match (&n.t, &self.toks.get(self.i)?.t) {
+            (Tok::Sym("-"), Tok::Int(v)) => (format!("-{v}"), self.i + 1),
+            (Tok::Dec(v), _) => (v.clone(), self.i),
+            _ => return None,
+        };
+        if !matches!(&self.toks.get(by)?.t, Tok::Ident(w) if w.eq_ignore_ascii_case("by")) {
+            return None;
+        }
+        let start = self.toks.get(self.i.checked_sub(2)?)?.at;
+        let last = self.toks[by..]
+            .iter()
+            .take_while(|l| !matches!(l.t, Tok::Sym("|") | Tok::End));
+        let end = last.last()?.end;
+        let kind = if value.starts_with('-') { "integer" } else { "double" };
+        let whole = self.src.get(start..end)?;
+        Some(parsing(
+            self.src,
+            start,
+            format!("value of [{whole}] must be a non negative integer, found value [{value}] type [{kind}]"),
+        ))
     }
     fn unexpected(&self, expecting: &str) -> EsError {
         let l = self.peek();
@@ -491,6 +517,9 @@ impl<'a> Parser<'a> {
             "limit" => {
                 self.next();
                 let n = self.next();
+                if let Some(e) = self.bad_group_limit(&n) {
+                    return Err(e);
+                }
                 match &n.t {
                     Tok::Int(s) => {
                         let v: usize = s.parse().map_err(|_| {
@@ -500,7 +529,14 @@ impl<'a> Parser<'a> {
                                 format!("Invalid value for LIMIT [{s}], expecting a non negative integer"),
                             )
                         })?;
-                        Ok(Cmd::Limit(v))
+                        if !self.eat_kw("by") {
+                            return Ok(Cmd::Limit(v));
+                        }
+                        let mut keys = vec![self.expr()?];
+                        while self.eat_sym(",") {
+                            keys.push(self.expr()?);
+                        }
+                        Ok(Cmd::LimitBy(v, keys))
                     }
                     _ => {
                         self.i -= 1;
@@ -2502,6 +2538,7 @@ enum Step {
     Stats(Vec<Agg>, Vec<E>),
     Sort(Vec<(E, bool, bool)>),
     Limit(usize),
+    LimitBy(usize, Vec<E>),
 }
 
 struct Plan {
@@ -2823,6 +2860,17 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                 }
                 p.steps.push(Step::Limit(n.min(MAX_LIMIT)));
             }
+            Cmd::LimitBy(n, exprs) => {
+                // (rows are counted per group in their order: nothing after it can be pushed below it)
+                if std::mem::replace(&mut pushable, false) {
+                    p.native.opaque = true;
+                }
+                let keys = exprs
+                    .iter()
+                    .map(|e| cx.compile(e, &cols).map(|(e, _)| fold(e)))
+                    .collect::<EsResult<_>>()?;
+                p.steps.push(Step::LimitBy(n, keys));
+            }
             Cmd::Keep(names) => {
                 let mut keep = Vec::new();
                 for (n, at) in names {
@@ -2900,6 +2948,8 @@ struct Exec<'a> {
     steps: &'a [Step],
     /// rows passed by each `LIMIT` step so far
     taken: Vec<usize>,
+    /// rows passed by each `LIMIT .. BY` step, per group
+    grouped: HashMap<usize, HashMap<String, usize>>,
     stats: Option<(HashMap<String, (Vec<V>, Vec<AggState>)>, Vec<String>)>,
     /// rows collected by the first blocking step; `None` while streaming
     sort_buf: Vec<Vec<V>>,
@@ -2907,19 +2957,28 @@ struct Exec<'a> {
     done: bool,
     w: Warnings,
     emitted: u64,
+    /// rows pushed, and why no more are taken (the memory of the server)
+    pushed: usize,
+    refused: Option<EsError>,
 }
+
+/// The rows of a query, the warnings, and how many rows its steps gave.
+type Finished = (Vec<Vec<V>>, Warnings, u64);
 
 impl<'a> Exec<'a> {
     fn new(steps: &'a [Step]) -> Self {
         Exec {
             steps,
             taken: vec![0; steps.len()],
+            grouped: HashMap::new(),
             stats: None,
             sort_buf: vec![],
             out: vec![],
             done: false,
             w: Warnings::default(),
             emitted: 0,
+            pushed: 0,
+            refused: None,
         }
     }
 
@@ -2935,6 +2994,13 @@ impl<'a> Exec<'a> {
     fn push(&mut self, mut row: Vec<V>) {
         if self.done {
             return;
+        }
+        self.pushed += 1;
+        if self.pushed.is_multiple_of(1024) {
+            if let Err(e) = crate::memgov::check_search("esql") {
+                (self.done, self.refused) = (true, Some(e));
+                return;
+            }
         }
         let stop = self.blocking();
         for i in 0..stop {
@@ -2965,6 +3031,11 @@ impl<'a> Exec<'a> {
                         return;
                     }
                 }
+                Step::LimitBy(n, keys) => {
+                    if !within_group(self.grouped.entry(i).or_default(), *n, keys, &row, &mut self.w) {
+                        return;
+                    }
+                }
                 Step::Stats(..) | Step::Sort(..) => unreachable!(),
             }
         }
@@ -2989,7 +3060,8 @@ impl<'a> Exec<'a> {
             Step::Sort(keys) => {
                 self.sort_buf.push(row);
                 // a sort followed by a limit keeps only the best rows
-                if let Some(Step::Limit(n)) = self.steps.get(stop + 1) {
+                let next = self.steps[stop + 1..].iter().find(|s| !matches!(s, Step::Project(_)));
+                if let Some(Step::Limit(n)) = next {
                     if self.sort_buf.len() > 2 * n.max(&1) + 1024 {
                         sort_rows(&mut self.sort_buf, keys, &mut self.w);
                         self.sort_buf.truncate(*n);
@@ -3001,10 +3073,14 @@ impl<'a> Exec<'a> {
     }
 
     /// Ends the input: runs the blocking step and everything after it on the collected rows.
-    fn finish(mut self) -> (Vec<Vec<V>>, Warnings, u64) {
+    fn finish(mut self) -> EsResult<Finished> {
+        // (rows were left out: what there is would pass for the whole answer)
+        if let Some(e) = self.refused {
+            return Err(e);
+        }
         let stop = self.blocking();
         if stop == self.steps.len() {
-            return (self.out, self.w, self.emitted);
+            return Ok((self.out, self.w, self.emitted));
         }
         let rows = match &self.steps[stop] {
             Step::Stats(aggs, groups) => {
@@ -3036,18 +3112,21 @@ impl<'a> Exec<'a> {
 
     /// Ends the input with the rows the first blocking step gives, computed elsewhere (the native executor's
     /// `STATS`): runs everything after that step on them.
-    fn finish_with(mut self, rows: Vec<Vec<V>>) -> (Vec<Vec<V>>, Warnings, u64) {
+    fn finish_with(mut self, rows: Vec<Vec<V>>) -> EsResult<Finished> {
         let stop = self.blocking();
         self.emitted += rows.len() as u64;
         self.rest(stop, rows)
     }
 
     /// The steps after the blocking step `stop`, on the whole set of its rows.
-    fn rest(mut self, stop: usize, mut rows: Vec<Vec<V>>) -> (Vec<Vec<V>>, Warnings, u64) {
+    fn rest(mut self, stop: usize, mut rows: Vec<Vec<V>>) -> EsResult<Finished> {
         for step in &self.steps[stop + 1..] {
             match step {
                 Step::Eval(es) => {
-                    for r in rows.iter_mut() {
+                    for (n, r) in rows.iter_mut().enumerate() {
+                        if n % 1024 == 1023 {
+                            crate::memgov::check_search("esql")?;
+                        }
                         for e in es {
                             let v = eval(e, r, &mut self.w);
                             r.push(v);
@@ -3062,13 +3141,17 @@ impl<'a> Exec<'a> {
                         .collect()
                 }
                 Step::Limit(n) => rows.truncate(*n),
+                Step::LimitBy(n, keys) => {
+                    let mut groups = HashMap::new();
+                    rows.retain(|r| within_group(&mut groups, *n, keys, r, &mut self.w));
+                }
                 Step::Sort(keys) => sort_rows(&mut rows, keys, &mut self.w),
                 Step::Stats(aggs, groups) => {
                     let mut ex = Exec::new(std::slice::from_ref(step));
                     for r in rows {
                         ex.push(r);
                     }
-                    let (r, w, _) = ex.finish();
+                    let (r, w, _) = ex.finish()?;
                     self.w.0.extend(w.0);
                     let _ = (aggs, groups);
                     rows = r;
@@ -3076,8 +3159,20 @@ impl<'a> Exec<'a> {
             }
             self.emitted += rows.len() as u64;
         }
-        (rows, self.w, self.emitted)
+        Ok((rows, self.w, self.emitted))
     }
+}
+
+/// Counts the row in its group; `false`: the group already has its `n` rows.
+fn within_group(groups: &mut HashMap<String, usize>, n: usize, keys: &[E], row: &[V], w: &mut Warnings) -> bool {
+    let key = keys
+        .iter()
+        .map(|k| group_key(&eval(k, row, w)))
+        .collect::<Vec<_>>()
+        .join("\u{1}");
+    let seen = groups.entry(key).or_default();
+    *seen += 1;
+    *seen <= n
 }
 
 fn sort_rows(rows: &mut [Vec<V>], keys: &[(E, bool, bool)], w: &mut Warnings) {
@@ -3372,9 +3467,12 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
             }
         }
     }
+    if let Some(e) = ex.refused.take() {
+        return Err(e);
+    }
     let (rows, warnings, emitted) = match blocked {
-        Some(rows) => ex.finish_with(rows),
-        None => ex.finish(),
+        Some(rows) => ex.finish_with(rows)?,
+        None => ex.finish()?,
     };
     let took = t0.elapsed();
     let columns: Vec<J> = p
@@ -3419,7 +3517,7 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
         for m in warnings.0.iter().take(20) {
             resp.headers.push((
                 "Warning".into(),
-                format!("299 Elasticsearch-9.5.7 \"{}\"", m.replace('"', "\\\"")),
+                format!("299 Elasticsearch-9.5.7 \"{}\"", warning_text(m)),
             ));
         }
     }
@@ -3518,4 +3616,27 @@ mod tests {
             e.reason
         );
     }
+}
+
+/// The text of a `Warning` header as Elasticsearch writes it (`HeaderWarning`): quotes and backslashes escaped, what a
+/// header cannot hold percent-encoded.
+fn warning_text(m: &str) -> String {
+    let mut out = String::with_capacity(m.len());
+    for c in m.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '\t' | ' '..='$' | '&'..='~' | '\u{80}'..='\u{ff}' => out.push(c),
+            c => {
+                for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn warnings_stay_in_their_header() {
+    assert_eq!(warning_text("a \"b\" \\ 5%\r\nX: 1"), "a \\\"b\\\" \\\\ 5%25%0D%0AX: 1");
 }

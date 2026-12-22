@@ -236,15 +236,14 @@ fn no_garbage(st: &dyn ObjectStore) {
         let v: J = serde_json::from_slice(&st.get(&n).unwrap().unwrap()).unwrap();
         snaprepo::referenced(&v, &mut used).expect("a finished snapshot");
     }
-    let have: HashSet<String> = st.list("blobs/").unwrap().into_iter().collect();
+    let mut have: HashSet<String> = st.list("blobs/").unwrap().into_iter().collect();
+    have.extend(st.list("kv/").unwrap());
     assert_eq!(have, used);
     let rest: Vec<String> = st
         .list("")
         .unwrap()
         .into_iter()
-        .filter(|n| {
-            !n.starts_with("snap-") && !n.starts_with("blobs/") && n != "repository.json" && !n.starts_with("takeover-")
-        })
+        .filter(|n| !["snap-", "blobs/", "kv/", "takeover-"].iter().any(|p| n.starts_with(p)) && n != "repository.json")
         .collect();
     assert!(rest.is_empty(), "{rest:?}");
 }
@@ -622,6 +621,43 @@ fn retention_drops_the_oldest_not_the_first_by_name() {
     assert_eq!(states(&s, "r").into_keys().collect::<Vec<_>>(), ["a", "b"]);
     no_garbage(&*st);
     assert_eq!(restored(&s, "r", "a", "i").len(), 30);
+}
+
+#[test]
+fn failed_snapshots_do_not_push_out_the_good_ones() {
+    let (d, rd) = (Dir::new("keepgood"), Dir::new("repo"));
+    let s = server(&d.0);
+    let st = fs(&rd.0);
+    let reg = Reg::new(st.clone());
+    let mut def = reg.def();
+    def["settings"]["max_snapshots"] = json!(2);
+    good(&s, "PUT", "/_snapshot/r", def);
+    let take = |name: &str| {
+        good(
+            &s,
+            "PUT",
+            &format!("/_snapshot/r/{name}?wait_for_completion=true"),
+            J::Null,
+        );
+        std::thread::sleep(Duration::from_millis(3));
+    };
+    bulk(&s, "i", 0..10, "x");
+    take("g1");
+    take("g2");
+    for f in ["f1", "f2", "f3"] {
+        let doc = json!({"snapshot": f, "uuid": f, "state": "FAILED", "payload": {},
+            "start_time_in_millis": crate::util::now_ms()});
+        st.put(&crate::snaprepo::snap_key(f), doc.to_string().as_bytes())
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    take("g3");
+    assert_eq!(
+        states(&s, "r").into_keys().collect::<Vec<_>>(),
+        ["f1", "f2", "f3", "g2", "g3"]
+    );
+    take("g4");
+    assert_eq!(states(&s, "r").into_keys().collect::<Vec<_>>(), ["g3", "g4"]);
 }
 
 // ------------------------------------------------------------------ a point in time
@@ -2033,4 +2069,41 @@ fn a_stopping_server_gives_up_its_snapshot() {
     }
     let st = FsStore::new(&repo.0).unwrap();
     assert!(st.list("snap-").unwrap().is_empty() && st.list("blobs/").unwrap().is_empty());
+}
+
+#[test]
+fn a_snapshot_made_again_under_a_name_is_not_deleted_for_the_old_one() {
+    let (d, repo) = (Dir::new("uuid"), Dir::new("uuid-repo"));
+    let s = server(&d.0);
+    bulk(&s, "a", 0..5, "x");
+    let st = fs(&repo.0);
+    let reg = Reg::new(st.clone());
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
+    let old = [("s".to_string(), Some("another".to_string()))];
+    snaprepo::delete_snapshots(&st, "r", &old, &Default::default()).unwrap();
+    assert_eq!(restored(&s, "r", "s", "a").len(), 5);
+    good(&s, "DELETE", "/_snapshot/r/s", J::Null);
+    assert_eq!(bad(&s, "GET", "/_snapshot/r/s", J::Null).0, 404);
+}
+
+#[test]
+fn a_snapshot_being_restored_stays() {
+    let (d, repo) = (Dir::new("busy"), Dir::new("busy-repo"));
+    let s = server(&d.0);
+    bulk(&s, "a", 0..5, "x");
+    let reg = Reg::new(fs(&repo.0));
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
+    let r = crate::snaprestore::Restoring::for_test("r", "s");
+    s.snaps.restores.lock().unwrap().push(r);
+    let (st, typ, why) = bad(&s, "DELETE", "/_snapshot/r/s", J::Null);
+    assert_eq!(
+        (st, typ.as_str()),
+        (503, "concurrent_snapshot_execution_exception"),
+        "{why}"
+    );
+    assert!(why.contains("during a restore in progress"), "{why}");
+    s.snaps.restores.lock().unwrap().clear();
+    good(&s, "DELETE", "/_snapshot/r/s", J::Null);
 }

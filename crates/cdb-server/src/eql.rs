@@ -299,7 +299,7 @@ impl Ex {
                         let rest = &src_t[start..];
                         let end = if greedy { rest.rfind(&r) } else { rest.find(&r) };
                         match end {
-                            Some(e) => J::String(orig.get(start..start + e).unwrap_or_default().to_string()),
+                            Some(e) => J::String(lowered_part(&orig, &src_t, start, start + e)),
                             None => J::String(String::new()),
                         }
                     }
@@ -1138,4 +1138,29 @@ fn value_at(src: &J, path: &str) -> J {
         }
     }
     cur.clone()
+}
+
+/// The part of `orig` that `low[from..to]` was made of; `low`: `orig`, or its lower case, whose letters may take
+/// more or fewer bytes.
+fn lowered_part(orig: &str, low: &str, from: usize, to: usize) -> String {
+    if low == orig {
+        return orig.get(from..to).unwrap_or_default().to_string();
+    }
+    let (mut at, mut out) = (0, String::new());
+    for c in orig.chars() {
+        if at >= from && at < to {
+            out.push(c);
+        }
+        at += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+    }
+    out
+}
+
+#[test]
+fn parts_of_a_text_whose_lower_case_is_longer() {
+    let o = "İİ[Ab]ß";
+    let l = o.to_lowercase();
+    let i = l.find('[').map_or(0, |i| i + 1);
+    assert_eq!(lowered_part(o, &l, i, i + 2), "Ab");
+    assert_eq!(lowered_part("aBc", "aBc", 1, 2), "B");
 }

@@ -65,6 +65,9 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | aggregation on a text field, script errors | 400 `search_phase_execution_exception` with the cause in `root_cause` |
 | query memory budget exceeded | 429 `circuit_breaking_exception` |
 | queue overflow | 429 `es_rejected_execution_exception` |
+| writes while a full buffer cannot be written to disk | 429 `es_rejected_execution_exception` |
+| a shard query between data nodes of different versions | 503 `node_version_exception`: update the data nodes together |
+| a negative `boost`; numbers outside their type in settings, `retry_on_conflict`, `fetch_size`, date math | 400, as in ES |
 | unsupported (see below) | 400 `illegal_argument_exception`, `reason` starts with `not supported by this server` |
 
 ## API
@@ -88,14 +91,14 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_search` GET/POST, `_count`, `_msearch` | yes |
 | PIT: `POST /{index}/_pit?keep_alive`, search with `pit`, `DELETE /_pit` | yes |
 | scroll: `?scroll=`, `POST /_search/scroll`, `DELETE /_search/scroll` (including `_all`) | yes; pages are continued by cursor, so a deep scroll costs the same per page as a shallow one |
-| `_analyze` (analyzer, field, tokenizer + filter) | yes |
+| `_analyze` (analyzer, field, tokenizer + filter) | yes, up to `index.analyze.max_token_count` tokens (10,000) |
 | `preference=_shards:N` | yes |
 | `?q=` with `df`, `default_operator`, `analyzer`, `lenient` on `_search` and `_count` (replaces the query of the body) | yes |
 | `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); `wait_for_completion=false` and remote sources — no |
-| index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes; data streams — no |
+| index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes, including data streams (a template with `data_stream`, then `PUT _data_stream/{name}` or a first write) |
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
-| tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` | yes, for the one operation that can run in the background: `_forcemerge?wait_for_completion=false`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_tasks/_cancel`, `_cat/tasks`, `wait_for_completion=false` of `_reindex` / `_update_by_query` / `_delete_by_query` — no |
+| tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` | yes, for the one operation that can run in the background: `_forcemerge?wait_for_completion=false`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_cat/tasks` answers an empty table; `_tasks/_cancel` and `wait_for_completion=false` of `_reindex` / `_update_by_query` / `_delete_by_query` — no |
 | ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`POST /_query`) | a subset, see "ES\|QL" |
@@ -164,9 +167,12 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   nothing where ES fails the request; a year or year-month date of a bound that rounds up (`lte: 2020`)
   rounds to the end of the year or month, as for `date` fields here, where ES rounds to the end of the
   first day;
-* not supported — rejected at mapping time: `version`, `completion`,
-  `join`, `rank_feature(s)`, `percolator`, `histogram`, the Cartesian `point`;
+* also accepted: `percolator` (and the `percolate` query), `join` (and `has_child` / `has_parent` /
+  `parent_id`), `completion` (the `completion` suggester), `rank_feature` / `rank_features` (the
+  `rank_feature` query), `sparse_vector` (the `sparse_vector` query with `query_vector`), `histogram`, `version`;
+* not supported — rejected at mapping time: the Cartesian `point`, `semantic_text`;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
+  `dynamic: runtime` is refused, for objects too; a field keeps its type and its analyzer once it is mapped (400, as in ES);
   `dynamic_templates` (`match`, `path_match`, `match_mapping_type`);
 * settings: `number_of_shards`, `number_of_replicas`, `refresh_interval` (including `-1` and `null`), `max_result_window`,
   `mapping.total_fields.limit`, `index.sort.*`, `analysis` (custom analyzers, tokenizers, filters);
@@ -183,6 +189,8 @@ this one can use one repository at the same time: they respect each other's lock
 of this version that have state `SUCCESS` (without data streams and global state, and as far as it can read the
 segments: checked with `keyword`, `text` and numeric fields). How it works and what it
 guarantees: `docs/adr/0043-snapshots.md`.
+The keys of the kv module are in the global state of snapshots made since 1.3.0; servers before it do not know them,
+and their `_cleanup` and deletions leave them where they are. A snapshot is not deleted while a node restores it.
 
 | request | options that work | refused or different |
 |---|---|---|
@@ -207,6 +215,7 @@ guarantees: `docs/adr/0043-snapshots.md`.
   process to the next.
 * `include_global_state` covers the persistent cluster settings, index and component templates, legacy templates,
   ingest pipelines, ILM policies and stored scripts.
+* A snapshot that is being restored cannot be deleted (503); retention leaves it for the next run.
 * An index that is being copied cannot be deleted (`snapshot_in_progress_exception`) unless the snapshot has
   `partial: true`, as in Elasticsearch.
 * A shard whose files cannot be read makes the snapshot `PARTIAL` and is listed under `failures`.
@@ -292,7 +301,7 @@ to 1000 characters (`index.max_regex_length`).
 
 `query_string`: boolean operators (`AND OR NOT && || !`, `+ -`) combined by Lucene's clause rule, `field:value`,
 `field:(group)`, field patterns, phrases with `~slop`, wildcards, `/regex/`, `term~N`, ranges (`[a TO b]`,
-`{a TO b}`, `field:>=10`), `^boost`, `_exists_:field`, escaping; parameters `default_field`, `fields` (with boosts),
+`{a TO b}`, `field:>=10`; spaces may follow the colon), `^boost`, `_exists_:field`, escaping; parameters `default_field`, `fields` (with boosts),
 `default_operator`, `analyzer`, `lenient`, `minimum_should_match`, `tie_breaker`, `type` (`best_fields`,
 `most_fields`, `phrase`), `phrase_slop`, `fuzziness`, `fuzzy_prefix_length`, `fuzzy_max_expansions`,
 `fuzzy_transpositions`, `allow_leading_wildcard`, `time_zone`, `boost`. Without a default field a word is searched
@@ -301,10 +310,20 @@ in every field it can be a value of. A syntax error is 400 `query_shard_exceptio
 `simple_query_string`: `+ | -`, `"phrase"`, `prefix*`, `( )`, `term~N`, `"phrase"~N`; `fields`,
 `default_operator`, `analyzer`, `lenient`, `minimum_should_match`; never a syntax error.
 
-Not supported — a "not supported" error: `has_child` / `has_parent` / `parent_id`,
-`percolate`, `rank_feature`, `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
-and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `simple_query_string`
-`flags` and `quote_field_suffix`.
+`has_child`, `has_parent`, `parent_id` (over a `join` field), `percolate` (over a `percolator` field) and
+`rank_feature` are served. `simple_query_string` accepts `flags` and `quote_field_suffix`; whether they change the
+result as in Elasticsearch has not been compared.
+
+Not supported — a "not supported" error: `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
+and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `semantic`,
+`text_expansion`, `shape`; `inference_id` of a `sparse_vector` query (this server runs no models).
+
+`sparse_vector` over a `sparse_vector` field: the sum of the products of the weights, as ES scores it; `prune` and
+`pruning_config` (also by the defaults of `index_options`). The field has no doc values: sorts and aggregations on it
+are refused as in ES.
+
+`rule` (query rules): the `organic` query with the documents of the matching rules pinned on top or excluded, see
+"Query rules, search applications, templates".
 
 Where scores differ from Elasticsearch by construction: `combined_fields` finds the same documents but does not
 blend term statistics across fields (BM25F), nor does `cross_fields` over fields of different analyzers or types
@@ -360,7 +379,8 @@ Differences and what is refused:
 * `_explanation` of a nested query has the Lucene wording, but the object numbers and ranges in it are rows of
   this server's tables, not Lucene document numbers (also inside `explain` of documents of an index with nested
   fields: Elasticsearch counts the nested objects in its document numbers).
-* Refused with a clear error: `dense_vector` inside a nested object (and so kNN over nested vectors), `dynamic:
+* `dense_vector` inside a nested object: see "Vectors and kNN search".
+* Refused with a clear error: `dynamic:
   runtime` on a nested object, `collapse` inside `inner_hits`, `max_children` of a nested sort that has
   further levels, `nested` in `_geo_distance` and `_script` sorts, a nested sort on `ip`, `geo_point` or
   `geo_shape` fields, and `fields` of range and geo fields inside nested objects.
@@ -397,12 +417,18 @@ do not change the search.
   decoded vector as one value. The stored `_source` itself is kept whole (updates, `ctx._source` see it).
 * The `knn` section of `_search` (an object or an array): `field`, `query_vector` (numbers, or hex for
   bytes and bits), `k` (default `size`), `num_candidates`, `filter`, `similarity`, `boost`, `_name`,
-  `rescore_vector` (accepted: every score is exact already), `inner_hits` (accepted and without effect, as
-  in ES without nested fields). The nearest `k` of all shards join the documents of `query`, scores added;
+  `rescore_vector` (accepted: every score is exact already), `inner_hits` (of a vector in
+  nested objects). The nearest `k` of all shards join the documents of `query`, scores added;
   paging, sorting, `post_filter`, `min_score`, aggregations, `collapse`, `rescore`, highlighting, `explain`
   and scroll work on the combined result. Such a search scores text queries with the statistics of all
   shards of the index, as ES does (it runs them as `dfs_query_then_fetch`). Retrievers `knn` and `standard`
-  (`query`, `filter`) are read as the request they stand for.
+  (`query`, `filter`) are read as the request they stand for; `rrf`, `rescorer` and
+  `random_reranker` rank the lists of the retrievers inside them.
+* Vectors in `nested` objects: every object has its own. `k` counts the enclosing documents, each found and scored by
+  its nearest object, in the `knn` section and in a `knn` query inside a `nested` query; a `knn` query outside of it
+  matches nothing, as in ES. A `filter` applies to the objects when it is about their fields, otherwise to the
+  documents. `inner_hits` lists all objects of a hit, scored. When the filter itself is a `nested` query, ES gives
+  misplaced objects in these `inner_hits`; here they are the objects of the hit.
 * The `knn` query (anywhere in the query DSL): the nearest `k` of each shard (default: `size`, at most
   `num_candidates`), `filter`, `similarity`, `boost`, `_name`. For the `flat` index types it matches every
   vector that passes the filter and the similarity, as in ES.
@@ -421,17 +447,18 @@ do not change the search.
 
 Differences from Elasticsearch:
 
+* a graph of float vectors is built and searched on their int8 form, from 32 dimensions on; below, on the floats;
 * scores agree to about 1e-7 relative, not always to the last bit (the order of float additions differs);
   documents with equal scores come in this server's document order;
 * a field with a quantised index type (the default `int8_hnsw` / `bbq_hnsw`, `int4_*`, `bbq_*`) is scored
   from the full vectors here; ES scores from the quantised ones unless it rescores, so its scores for such a
   field differ in the third or fourth digit;
-* **cluster mode**: the `knn` section of a search is refused (the `knn` query works: it is evaluated per
-  shard); the dimensions a first document gives a field without `dims` are recorded per node and not
+* **cluster mode**: the `knn` section of a search works (each clause finds its `k` nearest documents over all
+  shards first); only `profile` with it is refused; the dimensions a first document gives a field without `dims` are recorded per node and not
   published in the cluster mapping;
 * not supported (refused): `element_type: bfloat16`, `fields` and `copy_to` on a vector field,
-  `query_vector_builder`, retrievers other than `knn` and `standard` (`rrf`, `linear`, rescorers; `rrf` needs
-  a paid licence in ES), `inner_hits` of a `knn` query, loops over `vectorValue` and the other methods of
+  `query_vector_builder`, the retrievers `linear`, `pinned`, `rule`,
+  `diversify` and `text_similarity_reranker` (the last needs a model), `inner_hits` of a `knn` section in cluster mode, loops over `vectorValue` and the other methods of
   `doc['f']` in scripts, a change of `index_options` by a mapping update (ES allows some), `profile` has no
   `dfs` section;
 * a search over several indices with a `knn` section takes term statistics per index, ES over all of them;
@@ -508,7 +535,7 @@ of an emoji) is printed as U+FFFD, and two such halves share that one key.
 frequencies are the document frequencies of the field's index. Its `filter_duplicate_text: true` and
 `background_filter` are refused.
 
-Refused with a clear error (400 `not supported by this server`): scripts in `string_stats` / `rate`, `time_series`, scripts in place of a field, the `hdr` percentile
+Refused with a clear error (400 `not supported by this server`): scripts in `string_stats` / `rate`, scripts in place of a field, the `hdr` percentile
 method, custom `moving_fn` scripts, the `geotile_grid` composite source, and in a `top_hits`: `highlight`,
 `explain`, `track_scores`, and `fields` / `docvalue_fields` for hits that are nested objects. The aggregations
 Elasticsearch gives only under a paid licence (`geo_line`, `categorize_text`,
@@ -577,7 +604,30 @@ through indexing with every way of naming a pipeline. The newer processors have 
 resolve in request paths, bulk actions and the `_index` a pipeline sets.
 
 Not implemented (a pipeline that uses one is refused): `geoip`, `user_agent`, `redact`, `enrich`,
-`inference`, `attachment`, `circle`, `geo_grid`, `cef`, `set_security_user`.
+`inference`, `attachment`, `circle`, `geo_grid`, `cef`, `set_security_user`. Processors may be nested 100 deep, called
+pipelines included.
+
+## Not served
+
+Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
+Basic licence, have no endpoint here. `_async_search`; `_transform`; `_security/api_key` and the other parts
+of `_security` not named in `security.md`; `_ml/*` and `_inference/*` (this server runs no models); `_synonyms`; cross-cluster search (`cluster:index` names are read as
+ordinary index names, `_remote/info` is refused); `_tasks/_cancel`. Also not served: the `plain` and `fvh`
+highlighters, the Cartesian `point` type. Kibana was not tried: `GET /` answers as
+Elasticsearch 9.5.7, but it relies on several of the APIs above.
+
+## Query rules, search applications, templates
+
+`rrf`, query rules and search applications need a paid licence in Elasticsearch: their answers follow its
+documentation and code and **were not compared** with a running one. Search templates were.
+
+* `_query_rules/{set}` (`PUT`, `GET`, `DELETE`, list), `_query_rules/{set}/_rule/{id}`, `_query_rules/{set}/_test`:
+  rules `pinned` and `exclude` with `ids` or `docs`, criteria of every type, `priority`; at most
+  `xpack.applications.rules.max_rules_per_ruleset` rules in a set (100).
+* `_application/search_application/{name}` (`PUT`, `GET`, `DELETE`, list), `_search`, `_render_query`. The template is
+  a mustache script; `dictionary` is refused. Behavioural analytics is not served.
+* `_search/template`, `_render/template`, stored scripts with `lang: mustache`: variables, sections, inverted
+  sections, `toJson`, `join`, `url`, default values. `_msearch/template` is not served.
 
 ## Text analysis
 
@@ -674,7 +724,9 @@ of a `bool` inside `should` or `dis_max`, are left alone when the clause as a wh
 not highlighted.
 
 `intervals` follow Lucene's interval iterators (minimal intervals, `max_gaps`, the choice of the next interval in an
-unordered or ordered group), so they find and score the same documents.
+unordered or ordered group), so they find and score the same documents. A filter is copied into every alternative of
+its rule: more than 262,144 parts (a thousand alternatives with 262 rules in the filter) are refused with 400, where
+Elasticsearch only limits the number of alternatives.
 
 ### Files with words
 
@@ -831,8 +883,8 @@ time, error rate, store size and segment count are real.
    features are absent in both modes. In a cluster `_stats` takes the numbers of every shard from the node of its
    primary; `percolate` queries, `suggest` (term and phrase suggestions of every shard reduced as Elasticsearch
    reduces them), data streams, rollover, the `_block` API and index lifecycle policies (run by the leader) work as
-   on a single node. `_cluster/stats`, `_cat/shards/{index}`, `_cat/segments` and the statistics of `_termvectors`
-   cover the node that is asked.
+   on a single node. `_cluster/stats`, `_segments`, `_cat/segments`, `_cat/shards[/{index}]` and the statistics of
+   `_termvectors` take every shard from the node of its primary.
 6. **Results with several segments in a shard**: the metric summation order is the same as ES's for one segment;
    after `_forcemerge?max_num_segments=1` (as in the bench) the match is exact when the merged segment keeps
    the documents in the order they were indexed. Floating-point sums of sub-aggregations reduced over several
@@ -840,7 +892,10 @@ time, error rate, store size and segment count are real.
 7. **Stricter than Elasticsearch by design**: HTTP framing (see the HTTP table), deadlines for slow clients, the
    limit on open points in time, and the role required for an unclassified write endpoint (`admin`).
    A document id may contain a slash when it is sent encoded (`%2F`), as in Elasticsearch.
-8. **Durability**: data persists across restarts (catalog and shard manifests, ADR-0027); in cluster mode every
+8. **Unknown query parameters** are ignored; Elasticsearch refuses them with 400.
+9. **`version` fields**: pre-release versions in which one identifier continues another with a hyphen
+   (`1.0.0-a.b` and `1.0.0-a-b`) sort the other way round.
+10. **Durability**: data persists across restarts (catalog and shard manifests, ADR-0027); in cluster mode every
    acknowledged bulk is journaled in the object store before the response (ADR-0032).
 
 ### Mapping and `geo_shape` notes (2026-12-05)

@@ -603,7 +603,6 @@ pub struct TextFile {
     map: Arc<dyn Mapped>,
     path: String,
     pub rows: u32,
-    pub approximate: bool,
     pub n_terms: u64,
     pub doc_count: u64,
     pub sum_ttf: u64,
@@ -631,7 +630,7 @@ impl TextFile {
         }
         let t = b.len() - TRAILER;
         let rows = rd_u32(b, t);
-        let flags = rd_u32(b, t + 4);
+        // (t + 4: the flags, bit 0 the analyzer was approximate; written for tools, reading needs none)
         let v = |i: usize| rd_u64(b, t + 8 + i * 8);
         let (n_terms, doc_count, sum_ttf) = (v(0), v(1), v(2));
         let (norms_off, present_off, present_len, post_off, pos_off, dict_off, index_off, n_blocks) =
@@ -652,7 +651,6 @@ impl TextFile {
         let f = TextFile {
             path: path.to_string(),
             rows,
-            approximate: flags & 1 != 0,
             n_terms,
             doc_count,
             sum_ttf,

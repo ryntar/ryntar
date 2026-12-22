@@ -59,6 +59,46 @@ pub fn murmur3_x86_32(data: &[u8], seed: u32) -> i32 {
     h as i32
 }
 
+/// MurmurHash3 x64 128-bit: both halves.
+pub fn murmur3_x64_128(data: &[u8], seed: u64) -> (u64, u64) {
+    const C1: u64 = 0x87c3_7b91_1142_53d5;
+    const C2: u64 = 0x4cf5_ad43_2745_937f;
+    let mix1 = |k: u64| k.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+    let mix2 = |k: u64| k.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+    let word = |b: &[u8]| b.iter().rev().fold(0u64, |w, &x| w << 8 | x as u64);
+    let (mut h1, mut h2) = (seed, seed);
+    let mut blocks = data.chunks_exact(16);
+    for b in &mut blocks {
+        h1 ^= mix1(word(&b[..8]));
+        h1 = h1
+            .rotate_left(27)
+            .wrapping_add(h2)
+            .wrapping_mul(5)
+            .wrapping_add(0x52dc_e729);
+        h2 ^= mix2(word(&b[8..]));
+        h2 = h2
+            .rotate_left(31)
+            .wrapping_add(h1)
+            .wrapping_mul(5)
+            .wrapping_add(0x3849_5ab5);
+    }
+    let tail = blocks.remainder();
+    h2 ^= mix2(word(tail.get(8..).unwrap_or(&[])));
+    h1 ^= mix1(word(&tail[..tail.len().min(8)]));
+    h1 ^= data.len() as u64;
+    h2 ^= data.len() as u64;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    let fin = |mut k: u64| {
+        k = (k ^ k >> 33).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        k = (k ^ k >> 33).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        k ^ k >> 33
+    };
+    (h1, h2) = (fin(h1), fin(h2));
+    h1 = h1.wrapping_add(h2);
+    (h1, h2.wrapping_add(h1))
+}
+
 /// Default number of "routing shards" (like `MetadataCreateIndexService.calculateNumRoutingShards`).
 pub fn routing_num_shards(shards: u32) -> u32 {
     // ES 9.5.7 (the test bench reference): index.number_of_routing_shards defaults to number_of_shards
@@ -139,13 +179,28 @@ pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
         "nanos" => return Some(std::time::Duration::from_nanos(n)),
         "micros" => return Some(std::time::Duration::from_micros(n)),
         "ms" => n,
-        "s" => n * 1000,
-        "m" => n * 60_000,
-        "h" => n * 3_600_000,
-        "d" => n * 86_400_000,
+        "s" => n.checked_mul(1000)?,
+        "m" => n.checked_mul(60_000)?,
+        "h" => n.checked_mul(3_600_000)?,
+        "d" => n.checked_mul(86_400_000)?,
         _ => return None,
     };
     Some(std::time::Duration::from_millis(ms))
+}
+
+/// `retry_on_conflict` of an update.
+pub fn retries(v: Option<&serde_json::Value>) -> crate::error::EsResult<u32> {
+    let text = match v {
+        None | Some(serde_json::Value::Null) => return Ok(0),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(x) => x.to_string(),
+    };
+    let n: i32 = text.parse().map_err(|_| {
+        crate::error::EsError::illegal(format!(
+            "Failed to parse int parameter [retry_on_conflict] with value [{text}]"
+        ))
+    })?;
+    Ok(n.max(0) as u32)
 }
 
 /// Longest life of a scroll or point-in-time context (ES `search.max_keep_alive`).
@@ -192,6 +247,11 @@ pub fn destructive_requires_name() -> bool {
     static V: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("RYNTAR_DESTRUCTIVE_REQUIRES_NAME").as_deref() != Ok("false"));
     *V
+}
+
+/// Whether `expr` may stand for any number of indices, none too.
+pub fn names_many(expr: &str) -> bool {
+    expr.split(',').any(|p| p == "_all" || p.contains('*'))
 }
 
 /// Refuses a destructive index expression that does not name its targets explicitly.

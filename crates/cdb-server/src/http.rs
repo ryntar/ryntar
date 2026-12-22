@@ -30,7 +30,7 @@ struct Read1 {
     /// when its first byte arrived
     started: Instant,
     /// the room its body takes (`memgov`), until it is answered
-    _room: Option<crate::memgov::BodyRoom>,
+    _room: Room,
 }
 
 impl Request {
@@ -265,6 +265,12 @@ impl Gate {
     pub fn busy(&self) -> usize {
         self.busy.load(Ordering::SeqCst)
     }
+    /// Whether a request has to wait its turn. Probes do not (a busy server is not a dead one), nor do the requests of
+    /// other nodes: a client request there holds a place while it waits for this one, and two nodes full of client
+    /// requests would wait for each other. The places of the clients bound them.
+    fn counts(path: &str) -> bool {
+        !(path.starts_with("/_internal/") || matches!(path, "/_health/live" | "/_health/ready"))
+    }
     fn enter(&self) -> Admit {
         let Ok(mut s) = self.state.lock() else {
             return Admit::Rejected;
@@ -461,6 +467,13 @@ fn read_line<S: Read>(r: &mut Reader<S>, out: &mut Vec<u8>, max: usize, too_long
     }
 }
 
+/// A line of the framing without its CRLF. A line that ends with a bare LF is refused: a proxy that takes it for a
+/// part of the line would see other requests than this server.
+fn crlf_line(line: &[u8]) -> Result<&[u8], ReadErr> {
+    line.strip_suffix(b"\r\n")
+        .ok_or_else(|| ReadErr::Bad(400, "a header or chunk line does not end with CRLF".into()))
+}
+
 fn trim_eol(line: &[u8]) -> &[u8] {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     line.strip_suffix(b"\r").unwrap_or(line)
@@ -481,6 +494,67 @@ fn read_body<S: Read>(r: &mut Reader<S>, body: &mut Vec<u8>, n: usize) -> Result
         Ok(_) if body.len() == want => Ok(()),
         Ok(_) => Err(ReadErr::Closed),
         Err(_) => Err(io_err(r)),
+    }
+}
+
+/// The bytes of a body that are read before its deadline is looked at again.
+const BODY_PIECE: usize = 64 << 10;
+
+/// The time a body has: from its first byte, and how long it waited for memory (which is not the client's).
+struct Clock {
+    start: Instant,
+    waited: Duration,
+}
+
+/// Reads the next `n` bytes of a body. What is announced counts for nothing: the room and the time a body has grow with
+/// the bytes that came. `room`: none for a body that needs none.
+fn receive<S: Read>(
+    r: &mut Reader<S>,
+    body: &mut Vec<u8>,
+    n: usize,
+    mut room: Option<&mut Room>,
+    clock: &mut Clock,
+    limits: &Limits,
+) -> Result<(), ReadErr> {
+    let end = body.len() + n;
+    while body.len() < end {
+        let piece = (end - body.len()).min(BODY_PIECE);
+        if let Some(room) = room.as_deref_mut() {
+            let t = Instant::now();
+            let r = room.grow(body.len() + piece, limits.max_body);
+            clock.waited += t.elapsed();
+            r?;
+        }
+        r.get_mut().deadline = Some(body_deadline(clock.start + clock.waited, body.len(), limits));
+        read_body(r, body, piece)?;
+    }
+    Ok(())
+}
+
+/// Reads the rest of a chunked body and drops it, `left` bytes of the chunk it stands in first: at most as much as a
+/// body may have.
+fn skip_chunks<S: Read + Write>(r: &mut Reader<S>, mut left: usize, limits: &Limits) {
+    let (start, mut got, mut line) = (Instant::now(), 0usize, Vec::new());
+    loop {
+        // (the end of the line after the chunk goes with it)
+        left += 2;
+        while left > 0 {
+            r.get_mut().deadline = Some(body_deadline(start, got, limits));
+            match std::io::copy(&mut r.by_ref().take(left.min(BODY_PIECE) as u64), &mut std::io::sink()) {
+                Ok(n) if n > 0 => {
+                    left -= n as usize;
+                    got += n as usize;
+                }
+                _ => return,
+            }
+        }
+        if got > limits.max_body || !matches!(read_line(r, &mut line, 1024, 400), Ok(true)) {
+            return;
+        }
+        match crlf_line(&line).ok().and_then(chunk_size) {
+            Some(n) if n > 0 && n <= limits.max_body => left = n,
+            _ => return,
+        }
     }
 }
 
@@ -556,7 +630,7 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         if header_bytes > MAX_HEADERS || headers.len() >= MAX_HEADER_COUNT {
             return Err(ReadErr::Bad(431, "request headers too large".into()));
         }
-        let h = trim_eol(&line);
+        let h = crlf_line(&line)?;
         if h.is_empty() {
             break;
         }
@@ -580,6 +654,9 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         [v] if v.eq_ignore_ascii_case("chunked") => true,
         _ => return Err(ReadErr::Bad(501, "unsupported Transfer-Encoding".into())),
     };
+    if chunked && http10 {
+        return Err(bad("Transfer-Encoding is not part of HTTP/1.0"));
+    }
     let mut content_length: Option<usize> = None;
     for v in all("content-length") {
         if v.is_empty() || !v.bytes().all(|c| c.is_ascii_digit()) {
@@ -617,16 +694,19 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         _ => {}
     }
 
-    let body_start = Instant::now();
+    let mut clock = Clock {
+        start: Instant::now(),
+        waited: Duration::ZERO,
+    };
     let mut body = Vec::new();
-    let mut room = None;
+    let mut room = Room::default();
     if chunked {
         loop {
-            r.get_mut().deadline = Some(body_deadline(body_start, body.len(), limits));
+            r.get_mut().deadline = Some(body_deadline(clock.start + clock.waited, body.len(), limits));
             if !read_line(r, &mut line, 1024, 400)? {
                 return Err(ReadErr::Closed);
             }
-            let n = chunk_size(trim_eol(&line)).ok_or_else(|| bad("bad chunk size"))?;
+            let n = chunk_size(crlf_line(&line)?).ok_or_else(|| bad("bad chunk size"))?;
             if n == 0 {
                 // trailer fields up to the empty line; they are not used and count against the header budget
                 loop {
@@ -637,7 +717,7 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
                     if header_bytes > MAX_HEADERS {
                         return Err(ReadErr::Bad(431, "request headers too large".into()));
                     }
-                    if trim_eol(&line).is_empty() {
+                    if crlf_line(&line)?.is_empty() {
                         break;
                     }
                 }
@@ -646,8 +726,16 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             if body.len().checked_add(n).is_none_or(|total| total > limits.max_body) {
                 return Err(too_large(limits));
             }
-            r.get_mut().deadline = Some(body_deadline(body_start, body.len() + n, limits));
-            read_body(r, &mut body, n)?;
+            let end = body.len() + n;
+            if let Err(e) = receive(r, &mut body, n, Some(&mut room), &mut clock, limits) {
+                if let ReadErr::Busy(_) = e {
+                    // (read to its end first, as below)
+                    let got = body.len();
+                    drop(std::mem::take(&mut body));
+                    skip_chunks(r, end - got, limits);
+                }
+                return Err(e);
+            }
             let mut crlf = [0u8; 2];
             if r.read_exact(&mut crlf).is_err() {
                 return Err(io_err(r));
@@ -661,27 +749,48 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             // the body would have to be read to the end to keep the connection; it is closed instead
             return Err(too_large(limits));
         }
-        match crate::memgov::admit_body(n) {
-            Ok(x) => room = x,
-            Err(e) => {
+        // (a write of another node was admitted there: refused here, the primary would give the replica up)
+        let node = target.starts_with("/_internal/")
+            && all(crate::auth::CLUSTER_HEADER)
+                .next()
+                .is_some_and(crate::auth::is_cluster_secret);
+        let held = if node { None } else { Some(&mut room) };
+        if let Err(e) = receive(r, &mut body, n, held, &mut clock, limits) {
+            if let ReadErr::Busy(_) = e {
                 // the body is read to its end first: a client that is still sending would not see the answer
-                r.get_mut().deadline = Some(body_deadline(Instant::now(), n, limits));
-                let _ = std::io::copy(&mut r.by_ref().take(n as u64), &mut std::io::sink());
-                return Err(ReadErr::Busy(Box::new(e)));
+                let left = (n - body.len()) as u64;
+                drop(std::mem::take(&mut body));
+                let (start, mut got) = (Instant::now(), 0);
+                while got < left {
+                    r.get_mut().deadline = Some(body_deadline(start, got as usize, limits));
+                    let piece = (left - got).min(BODY_PIECE as u64);
+                    match std::io::copy(&mut r.by_ref().take(piece), &mut std::io::sink()) {
+                        Ok(n) if n > 0 => got += n,
+                        _ => break,
+                    }
+                }
             }
+            return Err(e);
         }
-        // (from here on: the wait for memory is not the client's)
-        r.get_mut().deadline = Some(body_deadline(Instant::now(), n, limits));
-        read_body(r, &mut body, n)?;
     }
     let gzip = all("content-encoding").any(|v| v.eq_ignore_ascii_case("gzip"));
     if gzip && !body.is_empty() {
-        let mut d = flate2::read::GzDecoder::new(&body[..]).take(limits.max_body as u64 + 1);
+        let mut d = flate2::read::GzDecoder::new(&body[..]);
         let mut out = Vec::new();
-        d.read_to_end(&mut out)
-            .map_err(|_| ReadErr::Bad(400, "invalid gzip request body".into()))?;
-        if out.len() > limits.max_body {
-            return Err(too_large(limits));
+        // (room for what it unpacks to, as it comes: some hundred times the bytes sent)
+        // (with the packed bytes: both are here until the end)
+        loop {
+            let n = (&mut d)
+                .take(128 << 10)
+                .read_to_end(&mut out)
+                .map_err(|_| ReadErr::Bad(400, "invalid gzip request body".into()))?;
+            if n == 0 {
+                break;
+            }
+            if out.len() > limits.max_body {
+                return Err(too_large(limits));
+            }
+            room.grow(body.len() + out.len(), 2 * limits.max_body)?;
         }
         body = out;
     }
@@ -698,6 +807,27 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         started,
         _room: room,
     })
+}
+
+/// The memory a body whose size is not known beforehand has room for.
+#[derive(Default)]
+struct Room {
+    held: Option<crate::memgov::BodyRoom>,
+    bytes: usize,
+}
+
+impl Room {
+    /// Room for `total` bytes; taken in doubling steps, each time anew (a body does not wait for its own room).
+    fn grow(&mut self, total: usize, max: usize) -> Result<(), ReadErr> {
+        if total < crate::memgov::BODY_COUNTED || total <= self.bytes {
+            return Ok(());
+        }
+        let want = total.max(self.bytes * 2).min(max.max(total));
+        self.held = None;
+        self.held = crate::memgov::admit_body(want).map_err(|e| ReadErr::Busy(Box::new(e)))?;
+        self.bytes = want;
+        Ok(())
+    }
 }
 
 /// The path and the query parameters of a request target, decoded as [`Request`] has them.
@@ -1002,6 +1132,8 @@ fn write_framed(
         head.push_str("content-encoding: gzip\r\n");
     }
     for (k, v) in &resp.headers {
+        // (a value may quote what a user wrote: it must not end the header)
+        let v = v.replace(|c: char| c.is_ascii_control() && c != '\t', " ");
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     if !keep_alive {
@@ -1029,7 +1161,7 @@ fn write_framed(
 pub fn error_body(status: u16, typ: &str, reason: &str) -> Vec<u8> {
     let e = serde_json::json!({"type": typ, "reason": reason});
     crate::util_fmt::to_vec(
-        &serde_json::json!({"error": {"root_cause": [e.clone()], "type": typ, "reason": reason}, "status": status}),
+        &serde_json::json!({"error": {"root_cause": [e], "type": typ, "reason": reason}, "status": status}),
     )
 }
 
@@ -1139,7 +1271,13 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
             .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
         // (the content type of a JSON answer; read before the handler, which takes the request)
         let compat = json_type(&req);
-        let resp = match gate.enter() {
+        let counted = Gate::counts(&req.path);
+        let admit = match counted {
+            true => gate.enter(),
+            false if gate.is_closed() => Admit::Closed,
+            false => Admit::Ok,
+        };
+        let resp = match admit {
             Admit::Rejected => {
                 let reason = format!(
                     "rejected execution of request: {} requests in flight and {} queued (limits: max_inflight={}, max_queue={})",
@@ -1158,7 +1296,9 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
                 let h = handler.clone();
                 let resp =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req))).unwrap_or_else(|_| panicked());
-                gate.leave();
+                if counted {
+                    gate.leave();
+                }
                 resp
             }
         };
@@ -1258,6 +1398,12 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probes_and_nodes_do_not_wait_for_clients() {
+        assert!(Gate::counts("/idx/_search") && Gate::counts("/_internals"));
+        assert!(!Gate::counts("/_health/live") && !Gate::counts("/_internal/raft/vote"));
+    }
 
     /// Starts one connection handler on a loopback socket and returns the client end.
     fn connect(limits: Limits) -> TcpStream {
@@ -1444,6 +1590,10 @@ mod tests {
             b"POST / HTTP/1.1\r\nno-colon\r\n\r\n",
             b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\nab\r\n0\r\n\r\n",
             b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXX0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2;x\nab\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\n",
+            b"POST / HTTP/1.1\r\nX: 1\nY: 2\r\n\r\n",
+            b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
         ] {
             assert_eq!(
                 status(&exchange(fast(), raw)),
@@ -1492,6 +1642,16 @@ mod tests {
             status(&exchange(fast(), b"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc")),
             "408"
         );
+        // (the time a body gets does not follow from the size it announces)
+        let t = Instant::now();
+        let big = b"POST / HTTP/1.1\r\nContent-Length: 1000000\r\n\r\nabc";
+        let slow = Limits {
+            max_body: 2_000_000,
+            min_body_rate: 16 << 10,
+            ..fast()
+        };
+        assert_eq!(status(&exchange(slow, big)), "408");
+        assert!(t.elapsed() < Duration::from_secs(5));
         // a trickle keeps resetting the socket timeout but not the absolute deadline
         let mut c = connect(fast());
         c.write_all(b"GET / HTTP/1.1\r\n").unwrap();

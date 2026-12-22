@@ -197,7 +197,12 @@ enum Step {
 struct Cx<'a> {
     srv: &'a Server,
     depth: usize,
+    /// lists of processors inside one another now, those of called pipelines included
+    nested: &'a std::cell::Cell<usize>,
 }
+
+/// More lists of processors inside one another than this are refused: each takes room on the stack.
+const MAX_NESTED_LISTS: usize = 100;
 
 fn opt_str<'a>(cfg: &'a J, key: &str) -> Option<&'a str> {
     cfg.get(key).and_then(|x| x.as_str())
@@ -342,18 +347,22 @@ fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
     let fail = || failed(format!("unable to convert [{}] to {to}", text(v)));
     let s = text(v);
     Ok(match to {
-        "integer" | "long" => match v {
-            J::Number(n) if n.is_i64() || n.is_u64() => v.clone(),
-            J::Number(n) => J::from(n.as_f64().unwrap_or(0.0) as i64),
-            _ => {
-                let t = s.trim();
-                let parsed = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                    Some(hex) => i64::from_str_radix(hex, 16).ok(),
-                    None => t.parse::<i64>().ok(),
-                };
-                J::from(parsed.ok_or_else(fail)?)
+        // (Java's `parseInt` and `parseLong` of the text, and `decode` of hexadecimal)
+        "integer" | "long" => {
+            let (minus, hex) = match s.strip_prefix('-') {
+                Some(r) => ("-", r.strip_prefix("0x")),
+                None => ("", s.strip_prefix("0x")),
+            };
+            let n = match hex {
+                Some(h) if !h.starts_with(['+', '-']) => i64::from_str_radix(&format!("{minus}{h}"), 16),
+                _ => s.parse::<i64>(),
+            };
+            let n = n.map_err(|_| fail())?;
+            if to == "integer" && i32::try_from(n).is_err() {
+                return Err(fail());
             }
-        },
+            J::from(n)
+        }
         "float" | "double" => match v {
             J::Number(n) => serde_json::Number::from_f64(n.as_f64().unwrap_or(0.0))
                 .map(J::Number)
@@ -504,6 +513,19 @@ fn condition(src: &str, doc: &J) -> EsResult<bool> {
 }
 
 fn run_processors(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
+    let n = cx.nested.get();
+    if n >= MAX_NESTED_LISTS {
+        return Err(bad(format!(
+            "processors are nested deeper than the limit of [{MAX_NESTED_LISTS}]"
+        )));
+    }
+    cx.nested.set(n + 1);
+    let r = run_list(list, doc, cx);
+    cx.nested.set(n);
+    r
+}
+
+fn run_list(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     for p in list {
         let (kind, cfg) = p
             .as_object()
@@ -525,7 +547,7 @@ fn run_processors(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 }
                 match cfg.get("on_failure").and_then(|x| x.as_array()) {
                     Some(handlers) => {
-                        let _ = set(doc, "_ingest.on_failure_message", J::String(e.reason.clone()));
+                        let _ = set(doc, "_ingest.on_failure_message", J::String(e.reason));
                         let _ = set(doc, "_ingest.on_failure_processor_type", J::String(kind.clone()));
                         if let Some(tag) = opt_str(cfg, "tag") {
                             let _ = set(doc, "_ingest.on_failure_processor_tag", J::String(tag.into()));
@@ -833,6 +855,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             match cx.srv.meta("pipelines").get(&name) {
                 Some(p) => {
                     let inner = Cx {
+                        nested: cx.nested,
                         srv: cx.srv,
                         depth: cx.depth + 1,
                     };
@@ -1070,7 +1093,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let original = text(v);
             let mut parts = uri_parts(&original).ok_or_else(|| failed(format!("unable to parse URI [{original}]")))?;
             if flag(cfg, "keep_original", true) {
-                parts.insert("original".into(), J::String(original.clone()));
+                parts.insert("original".into(), J::String(original));
             }
             set(doc, opt_str(cfg, "target_field").unwrap_or("url"), J::Object(parts))?;
             if flag(cfg, "remove_if_successful", false) {
@@ -1399,8 +1422,15 @@ fn registered_domain(fqdn: &str) -> Option<Vec<(&'static str, String)>> {
         ("registered_domain", root.clone()),
         ("top_level_domain", root[i..].to_string()),
     ];
-    if let Some(s) = fqdn.rfind(&format!(".{root}")).filter(|s| *s > 0) {
-        out.push(("subdomain", fqdn[..s].to_string()));
+    // (the root is in lower case, the name as it was written: the same letters at its end)
+    let letters = root.chars().count();
+    let end = fqdn
+        .char_indices()
+        .rev()
+        .nth(letters.saturating_sub(1))
+        .map_or(0, |(i, _)| i);
+    if let Some(sub) = fqdn[..end].strip_suffix('.').filter(|s| !s.is_empty()) {
+        out.push(("subdomain", sub.to_string()));
     }
     Some(out)
 }
@@ -2288,7 +2318,12 @@ pub fn apply(
         .map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
     let mut doc = new_doc(index, id, src);
     let stored = srv.meta("pipelines");
-    let cx = Cx { srv, depth: 0 };
+    let nested = std::cell::Cell::new(0);
+    let cx = Cx {
+        srv,
+        depth: 0,
+        nested: &nested,
+    };
     let mut seen = vec![index.to_string()];
     let mut queue: std::collections::VecDeque<String> = names.into();
     while let Some(name) = queue.pop_front() {
@@ -2463,7 +2498,12 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
         .get("docs")
         .and_then(|x| x.as_array())
         .ok_or_else(|| bad("[docs] required property is missing"))?;
-    let cx = Cx { srv, depth: 0 };
+    let nested = std::cell::Cell::new(0);
+    let cx = Cx {
+        srv,
+        depth: 0,
+        nested: &nested,
+    };
     let mut out = Vec::with_capacity(docs.len());
     for d in docs {
         let source = d

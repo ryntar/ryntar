@@ -1,0 +1,482 @@
+//! Mustache templates of searches, as Elasticsearch runs them: `{{name}}` (escaped for a JSON string), `{{{name}}}` and
+//! `{{&name}}` (as it is), sections, inverted sections, comments, and the functions `toJson`, `join` and `url`.
+use crate::api::{body_json, Server};
+use crate::error::{EsError, EsResult};
+use crate::http::Request;
+use serde_json::{json, Map, Value as J};
+
+const MAX_DEPTH: usize = 64;
+/// the longest text a template may give
+const MAX_OUTPUT: usize = 16 << 20;
+/// The parts of a template that are run, those of a section once for each item, and the items they print.
+const MAX_STEPS: usize = 5_000_000;
+
+#[derive(Debug)]
+enum Part<'t> {
+    Text(&'t str),
+    Value {
+        name: &'t str,
+        escape: bool,
+    },
+    Section {
+        name: &'t str,
+        inverted: bool,
+        body: Vec<Part<'t>>,
+    },
+}
+
+fn invalid(why: String) -> EsError {
+    let why = format!("{why} @[query-template:1]");
+    let mut e = EsError::new(400, "script_exception", why.clone());
+    e.extra
+        .push(("caused_by".into(), json!({"type": "mustache_exception", "reason": why})));
+    e
+}
+
+/// Parses up to the end of the section `open` (or of the text) and returns the rest.
+fn parse<'t>(mut text: &'t str, open: Option<&str>, depth: usize) -> EsResult<(Vec<Part<'t>>, &'t str)> {
+    if depth > MAX_DEPTH {
+        return Err(invalid("sections are nested too deeply".into()));
+    }
+    let mut parts = Vec::new();
+    loop {
+        let Some(at) = text.find("{{") else {
+            if let Some(name) = open {
+                return Err(invalid(format!("Failed to close '{name}' tag")));
+            }
+            if !text.is_empty() {
+                parts.push(Part::Text(text));
+            }
+            return Ok((parts, ""));
+        };
+        // (`{"a":{{{b}}}}`: the braces before a tag are text, the tag has at most three)
+        if at > 0 {
+            parts.push(Part::Text(&text[..at]));
+        }
+        let raw = text[at..].starts_with("{{{");
+        let (skip, end) = if raw { (3, "}}}") } else { (2, "}}") };
+        let inner = &text[at + skip..];
+        let close = inner
+            .find(end)
+            .ok_or_else(|| invalid("Improperly closed variable".into()))?;
+        let tag = inner[..close].trim();
+        text = &inner[close + end.len()..];
+        if raw {
+            parts.push(Part::Value {
+                name: tag,
+                escape: false,
+            });
+            continue;
+        }
+        let name = tag.get(1..).unwrap_or("").trim();
+        match tag.as_bytes().first() {
+            Some(b'!') => {}
+            Some(b'&') => parts.push(Part::Value { name, escape: false }),
+            Some(b'#' | b'^') => {
+                let (body, rest) = parse(text, Some(name), depth + 1)?;
+                parts.push(Part::Section {
+                    name,
+                    inverted: tag.starts_with('^'),
+                    body,
+                });
+                text = rest;
+            }
+            Some(b'/') => {
+                // (`{{/join}}` closes `{{#join delimiter='-'}}` too)
+                let first = |s: &str| s.split_whitespace().next().unwrap_or("").to_string();
+                return match open {
+                    Some(o) if first(o) == first(name) => Ok((parts, text)),
+                    _ => Err(invalid(format!("Unexpected close of '{name}'"))),
+                };
+            }
+            Some(b'>' | b'=') => return Err(EsError::unsupported("partials and other delimiters in templates")),
+            _ => parts.push(Part::Value {
+                name: tag,
+                escape: true,
+            }),
+        }
+    }
+}
+
+/// The value a name stands for: the innermost scope that has its first part.
+fn lookup<'v>(scopes: &[&'v J], name: &str) -> Option<&'v J> {
+    if name == "." {
+        return scopes.last().copied();
+    }
+    let step = |v: &'v J, part: &str| match v {
+        J::Object(o) => o.get(part),
+        J::Array(a) => part.parse::<usize>().ok().and_then(|i| a.get(i)),
+        _ => None,
+    };
+    let mut parts = name.split('.');
+    let first = parts.next()?;
+    let start = scopes.iter().rev().find_map(|s| step(s, first))?;
+    parts.try_fold(start, step)
+}
+
+/// A value as text, as Java prints it.
+fn text_of(v: &J) -> String {
+    match v {
+        J::Null => String::new(),
+        J::String(s) => s.clone(),
+        J::Array(a) => format!("[{}]", a.iter().map(text_of).collect::<Vec<_>>().join(", ")),
+        J::Object(o) => {
+            let l: Vec<String> = o.iter().map(|(k, v)| format!("{k}={}", text_of(v))).collect();
+            format!("{{{}}}", l.join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// A variable as text: a list is there as the map of its positions, as in Elasticsearch.
+fn variable(v: &J) -> String {
+    match v {
+        J::Array(a) => {
+            let l: Vec<String> = a
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!("{i}={}", text_of(v)))
+                .collect();
+            format!("{{{}}}", l.join(", "))
+        }
+        other => text_of(other),
+    }
+}
+
+/// How many values print with `v`, and pieces of its text.
+fn weight(v: &J) -> usize {
+    match v {
+        J::Array(a) => 1 + a.iter().map(weight).sum::<usize>(),
+        J::Object(o) => 1 + o.iter().map(|(k, v)| 1 + k.len() / 64 + weight(v)).sum::<usize>(),
+        J::String(s) => 1 + s.len() / 64,
+        _ => 1,
+    }
+}
+
+/// The least bytes `v` prints.
+fn least(v: &J) -> usize {
+    match v {
+        J::Array(a) => 2 + a.iter().map(least).sum::<usize>(),
+        J::Object(o) => 2 + o.iter().map(|(k, v)| k.len() + least(v)).sum::<usize>(),
+        J::String(s) => s.len(),
+        _ => 0,
+    }
+}
+
+/// Counts what printing `v` takes, before it is done: `room` is what the text may still grow by.
+fn spend(v: &J, steps: &mut usize, room: usize) -> EsResult<()> {
+    *steps += weight(v);
+    if *steps > MAX_STEPS {
+        return Err(too_often());
+    }
+    if least(v) > room {
+        return Err(too_long());
+    }
+    Ok(())
+}
+
+fn too_often() -> EsError {
+    EsError::illegal("the sections of a template repeat too often")
+}
+
+fn too_long() -> EsError {
+    EsError::illegal("the text of a template is too long")
+}
+
+/// Text in a URL, as `java.net.URLEncoder` writes it.
+fn url_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'*' | b'_' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn json_escape(out: &mut String, s: &str) {
+    let quoted = J::from(s).to_string();
+    out.push_str(&quoted[1..quoted.len() - 1]);
+}
+
+fn truthy(v: Option<&J>) -> bool {
+    match v {
+        None | Some(J::Null) | Some(J::Bool(false)) => false,
+        Some(J::Array(a)) => !a.is_empty(),
+        Some(J::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, steps: &mut usize) -> EsResult<()> {
+    // (lists in lists over the same list multiply, and may print nothing)
+    *steps += 1 + parts.len();
+    if *steps > MAX_STEPS {
+        return Err(too_often());
+    }
+    for p in parts {
+        if out.len() > MAX_OUTPUT {
+            return Err(too_long());
+        }
+        match p {
+            Part::Text(t) => out.push_str(t),
+            Part::Value { name, escape } => {
+                let size = name
+                    .strip_suffix(".size")
+                    .and_then(|n| lookup(scopes, n))
+                    .and_then(|v| v.as_array())
+                    .map(|a| J::from(a.len()));
+                if let Some(v) = size.as_ref().or_else(|| lookup(scopes, name)) {
+                    spend(v, steps, MAX_OUTPUT)?;
+                    let text = variable(v);
+                    if *escape {
+                        json_escape(out, &text);
+                    } else {
+                        out.push_str(&text);
+                    }
+                }
+            }
+            Part::Section { name, inverted, body } => {
+                let mut words = name.splitn(2, char::is_whitespace);
+                let function = words.next().unwrap_or("");
+                if !*inverted && matches!(function, "toJson" | "join" | "url") {
+                    call(function, words.next().unwrap_or("").trim(), body, scopes, out, steps)?;
+                    continue;
+                }
+                let v = lookup(scopes, name);
+                if *inverted {
+                    if !truthy(v) {
+                        run(body, scopes, out, steps)?;
+                    }
+                    continue;
+                }
+                match v {
+                    Some(J::Array(a)) => {
+                        for x in a {
+                            scopes.push(x);
+                            let r = run(body, scopes, out, steps);
+                            scopes.pop();
+                            r?;
+                        }
+                    }
+                    v if truthy(v) => {
+                        scopes.push(v.unwrap_or(&J::Null));
+                        let r = run(body, scopes, out, steps);
+                        scopes.pop();
+                        r?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `{{#toJson}}name{{/toJson}}`, `{{#join}}name{{/join}}` (with `delimiter='..'`), `{{#url}}..{{/url}}`.
+fn call(
+    function: &str,
+    options: &str,
+    body: &[Part],
+    scopes: &mut Vec<&J>,
+    out: &mut String,
+    steps: &mut usize,
+) -> EsResult<()> {
+    if function == "url" {
+        let mut text = String::new();
+        run(body, scopes, &mut text, steps)?;
+        // (one inside another triples the text each time; the last value of the inner one is not looked at yet)
+        if text.len() > MAX_OUTPUT {
+            return Err(too_long());
+        }
+        out.push_str(&url_encode(&text));
+        if out.len() > MAX_OUTPUT {
+            return Err(too_long());
+        }
+        return Ok(());
+    }
+    let name = match body {
+        [Part::Text(t)] => t.trim(),
+        _ => {
+            return Err(invalid(format!(
+                "Mustache function [{function}] must contain one and only one identifier"
+            )))
+        }
+    };
+    let v = lookup(scopes, name);
+    if let Some(v) = v {
+        spend(v, steps, MAX_OUTPUT)?;
+    }
+    if function == "toJson" {
+        if let Some(v) = v {
+            // (a string is put in as it is, without quotes or escapes)
+            match v {
+                J::String(s) => out.push_str(s),
+                other => out.push_str(&other.to_string()),
+            }
+        }
+        return Ok(());
+    }
+    let delimiter = match options {
+        "" => ",",
+        o => o
+            .strip_prefix("delimiter='")
+            .and_then(|d| d.strip_suffix('\''))
+            .ok_or_else(|| invalid(format!("Mustache function [join] has unknown options [{o}]")))?,
+    };
+    if let Some(v) = v {
+        let text = match v {
+            J::Array(a) => a.iter().map(text_of).collect::<Vec<_>>().join(delimiter),
+            other => text_of(other),
+        };
+        json_escape(out, &text);
+    }
+    Ok(())
+}
+
+/// Whether the text is a template.
+pub fn check(template: &str) -> EsResult<()> {
+    parse(template, None, 0).map(|_| ())
+}
+
+/// The text a template gives with these parameters.
+pub fn render(template: &str, params: &J) -> EsResult<String> {
+    let (parts, _) = parse(template, None, 0)?;
+    let mut out = String::with_capacity(template.len());
+    run(&parts, &mut vec![params], &mut out, &mut 0)?;
+    Ok(out)
+}
+
+/// The search body a template (a string, or the body itself with tags in its strings) gives.
+pub fn render_body(source: &J, params: &J) -> EsResult<J> {
+    let text = match source {
+        J::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let text = render(&text, params)?;
+    serde_json::from_str(&text).map_err(|e| {
+        EsError::x_content(format!(
+            "[{}:{}] the rendered template is not JSON: {e}",
+            e.line(),
+            e.column()
+        ))
+    })
+}
+
+/// The body of a request with `source` or `id` (of a stored script) and `params`.
+fn body_of(srv: &Server, body: &J, id: Option<&str>) -> EsResult<J> {
+    let o = body
+        .as_object()
+        .ok_or_else(|| EsError::parsing("a request body is required"))?;
+    if let Some(k) = o
+        .keys()
+        .find(|k| !matches!(k.as_str(), "source" | "id" | "params" | "explain" | "profile"))
+    {
+        return Err(EsError::x_content(format!("[{{pos}}] [search_template] unknown field [{k}]")).at_value(k));
+    }
+    let none = J::Object(Map::new());
+    let params = o.get("params").unwrap_or(&none);
+    let mut out = match (id.or_else(|| o.get("id").and_then(|i| i.as_str())), o.get("source")) {
+        (Some(id), _) => {
+            let scripts = srv.meta("scripts");
+            let source = scripts
+                .get(id)
+                .filter(|s| s["lang"] == "mustache")
+                .and_then(|s| s.get("source"))
+                .ok_or_else(|| {
+                    EsError::new(
+                        404,
+                        "resource_not_found_exception",
+                        format!("unable to find script [{id}] in cluster state"),
+                    )
+                })?;
+            render_body(source, params)?
+        }
+        (None, Some(source)) => render_body(source, params)?,
+        (None, None) => {
+            return Err(EsError::new(
+                400,
+                "action_request_validation_exception",
+                "Validation Failed: 1: template is missing;2: template's script type is missing;",
+            ))
+        }
+    };
+    for k in ["explain", "profile"] {
+        if let (Some(v), Some(b)) = (o.get(k), out.as_object_mut()) {
+            b.insert(k.into(), v.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// `POST /_render/template[/{id}]`.
+pub fn render_api(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<J> {
+    Ok(json!({"template_output": body_of(srv, &body_json(req)?, id)?}))
+}
+
+/// The search a `_search/template` request stands for.
+pub fn search_request(srv: &Server, req: &Request) -> EsResult<Request> {
+    let mut r = req.clone();
+    r.body = body_of(srv, &body_json(req)?, None)?.to_string().into_bytes();
+    // (from the segments, as the router reads them: a path that kept its `template` would be rendered again, without end)
+    let mut segments = req.segments();
+    if segments.pop().as_deref() != Some("template") {
+        return Err(EsError::illegal("not a search template request"));
+    }
+    r.path = segments
+        .iter()
+        .fold(String::new(), |p, s| p + "/" + &crate::util::url_encode(s));
+    Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sections_over_one_list_do_not_run_for_ever() {
+        let p = json!({"a": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]});
+        let t = |n: usize| format!("{}x{}", "{{#a}}".repeat(n), "{{/a}}".repeat(n));
+        assert_eq!(render(&t(4), &p).unwrap().len(), 10_000);
+        let two = json!({"a": vec![1; 20_000], "b": vec![""; 20_000]});
+        assert!(render("{{#a}}{{#join delimiter=''}}b{{/join}}{{/a}}", &two).is_err());
+        let urls = format!(
+            "{}{}{}",
+            "{{#url}}".repeat(60),
+            "{{{s}}}".repeat(16),
+            "{{/url}}".repeat(60)
+        );
+        assert!(render(&urls, &json!({"s": "!".repeat(1_000_000)})).is_err());
+        let quiet = t(20).replace('x', "{{missing}}");
+        assert!(render(&quiet, &p).is_err());
+    }
+
+    #[test]
+    fn templates_are_rendered() {
+        let p = json!({"q": "a \"b\"", "n": 3, "l": ["x", "y"], "o": {"k": [1, 2]}, "off": false, "e": [],
+                       "rows": [{"v": 1}, {"v": 2, "last": true}]});
+        let r = |t: &str| render(t, &p).unwrap();
+        assert_eq!(r(r#"{"a":"{{q}}","n":{{n}}}"#), r#"{"a":"a \"b\"","n":3}"#);
+        assert_eq!(r("{{{q}}}|{{&q}}|{{missing}}|{{! note }}"), "a \"b\"|a \"b\"||");
+        assert_eq!(
+            r("{{#toJson}}l{{/toJson}} {{#toJson}}o{{/toJson}}"),
+            r#"["x","y"] {"k":[1,2]}"#
+        );
+        assert_eq!(
+            r("{{#join}}l{{/join}} {{#join delimiter='-'}}l{{/join delimiter='-'}}"),
+            "x,y x-y"
+        );
+        assert_eq!(r("{{#url}}a b/{{n}}{{/url}}"), "a+b%2F3");
+        assert_eq!(r("{{#rows}}{{v}}{{^last}},{{/last}}{{/rows}}"), "1,2");
+        assert_eq!(
+            r("{{#off}}x{{/off}}{{^off}}y{{/off}}{{^e}}z{{/e}}{{#l}}{{.}}{{/l}}"),
+            "yzxy"
+        );
+        assert_eq!(r("{{o.k.1}} {{l.size}} {{l}} {{o}}"), "2 2 {0=x, 1=y} {k=[1, 2]}");
+        for bad in ["{{#a}}x", "{{/a}}", "{{#a}}{{/b}}", "{{x"] {
+            assert!(render(bad, &p).is_err(), "{bad}");
+        }
+    }
+}

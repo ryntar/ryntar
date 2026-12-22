@@ -97,7 +97,6 @@ pub struct FieldDef {
     /// For search_as_you_type subfields: shingle size (2, 3) or 0; 255 — the prefix field.
     pub shingle: u8,
     /// `index: false` from the mapping (kept for output; search over such fields is not restricted)
-    #[allow(dead_code)]
     pub index: bool,
     /// The type as declared when it is stored as another one (`scaled_float` as a double, `wildcard` as a
     /// keyword, ...): `_mapping` prints the declared name.
@@ -178,6 +177,11 @@ impl FieldDef {
             };
         }
         std::borrow::Cow::Owned(out)
+    }
+
+    /// A field whose column only marks the documents with a value: its queries read something else.
+    pub fn is_opaque(&self) -> bool {
+        matches!(self.declared.as_deref(), Some("histogram" | crate::sparse::TYPE))
     }
 
     /// Type name as `_mapping` prints it.
@@ -465,7 +469,7 @@ impl Mapping {
             "geo_shape" | "shape" => FType::GeoShape,
             "ip" => FType::Ip,
             "version" => FType::Version,
-            "flattened" => FType::Keyword { ignore_above: None },
+            "flattened" | crate::sparse::TYPE => FType::Keyword { ignore_above: None },
             "token_count" => FType::Integer,
             "dense_vector" => FType::DenseVector(crate::vectors::parse_spec(path, v)?),
             "object" | "nested" | "binary" | "alias" => return Ok(None),
@@ -498,6 +502,19 @@ impl Mapping {
                     ty.name()
                 )));
             }
+            // (how a text is searched may change, unlike how it was indexed)
+            if let (
+                Some(FieldDef {
+                    ty: FType::Text { search_analyzer, .. },
+                    ..
+                }),
+                FType::Text {
+                    search_analyzer: now, ..
+                },
+            ) = (self.fields.get_mut(path), ty)
+            {
+                *search_analyzer = now;
+            }
             return Ok(());
         }
         let col = self.alloc(Self::cols_for(&ty));
@@ -506,11 +523,6 @@ impl Mapping {
         } else {
             self.nested_scope(path)
         };
-        if nested.is_some() && matches!(ty, FType::DenseVector(_)) {
-            return Err(EsError::mapper_parsing(format!(
-                "not supported by this server: field [{path}] of type [dense_vector] inside a [nested] object"
-            )));
-        }
         self.fields.insert(
             path.to_string(),
             FieldDef {
@@ -607,7 +619,7 @@ impl Mapping {
                     Some(J::Bool(false)) => Some(Dynamic::False),
                     Some(J::String(s)) if s == "true" => Some(Dynamic::True),
                     Some(J::String(s)) if s == "false" => Some(Dynamic::False),
-                    Some(J::String(s)) if s == "strict" => Some(Dynamic::Strict),
+                    Some(J::String(s)) if s.eq_ignore_ascii_case("strict") => Some(Dynamic::Strict),
                     _ => None,
                 };
                 if let Some(d) = d {
@@ -801,6 +813,9 @@ impl Mapping {
                     // an object; its options (or the whole definition of a binary field) are kept for output
                     let mut opts = v.as_object().cloned().unwrap_or_default();
                     opts.remove("properties");
+                    if let Some(d) = opts.get("dynamic").filter(|_| declared_type == "object") {
+                        object_dynamic(name, d)?;
+                    }
                     if declared_type == "binary" || opts.get("enabled") == Some(&J::Bool(false)) {
                         self.disabled.insert(path.clone());
                     }
@@ -827,11 +842,14 @@ impl Mapping {
                         FType::SearchAsYouType { analyzer } => analyzer.clone(),
                         _ => String::new(),
                     };
+                    if let Some(old) = self.fields.get(&path) {
+                        unchanged(&path, old, declared_type, &ty, v)?;
+                    }
                     self.add_field(&path, ty, &path, 0)?;
                     self.apply_options(&path, v)?;
                     if matches!(
                         declared_type,
-                        "flattened" | "rank_features" | "histogram" | "join" | "percolator"
+                        "flattened" | "rank_features" | "histogram" | "join" | "percolator" | crate::sparse::TYPE
                     ) {
                         self.flattened.insert(path.clone());
                     }
@@ -875,6 +893,10 @@ impl Mapping {
                             if let Some(st) = Self::parse_type(&sp, sv)? {
                                 if matches!(st, FType::DenseVector(_)) {
                                     return Err(crate::vectors::no_multifield(sub));
+                                }
+                                if let Some(old) = self.fields.get(&sp) {
+                                    let of = sv.get("type").and_then(|t| t.as_str()).unwrap_or("object");
+                                    unchanged(&sp, old, of, &st, sv)?;
                                 }
                                 self.add_field(&sp, st, &path, 0)?;
                                 self.apply_options(&sp, sv)?;
@@ -970,6 +992,9 @@ impl Mapping {
             }
             if declared == "ip" {
                 ip_options(path, o, &mut def.extra)?;
+            }
+            if declared == crate::sparse::TYPE {
+                crate::sparse::mapping_options(path, o, &mut def.extra)?;
             }
             if declared == "completion" {
                 // printed with their defaults; other analysis than the default is not implemented
@@ -1138,11 +1163,23 @@ impl Mapping {
 
     pub fn update(&mut self, m: &J) -> EsResult<()> {
         if let Some(d) = m.get("dynamic") {
-            self.dynamic = match d {
-                J::Bool(false) => Dynamic::False,
-                J::String(s) if s == "false" => Dynamic::False,
-                J::String(s) if s == "strict" => Dynamic::Strict,
-                _ => Dynamic::True,
+            self.dynamic = match json_word(d).as_str() {
+                "false" => Dynamic::False,
+                "true" => Dynamic::True,
+                s if s.eq_ignore_ascii_case("strict") => Dynamic::Strict,
+                s if s.eq_ignore_ascii_case("runtime") => {
+                    return Err(EsError::mapper_parsing(
+                        "Failed to parse mapping: [dynamic] value [runtime] is not supported by this server",
+                    ))
+                }
+                s => {
+                    let mut e =
+                        EsError::mapper_parsing("Failed to parse mapping: Could not convert [_doc.dynamic] to boolean");
+                    let why = format!("Failed to parse value [{s}] as only [true] or [false] are allowed.");
+                    e.extra
+                        .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+                    return Err(e);
+                }
             };
         }
         if let Some(t) = m.get("dynamic_templates").and_then(|t| t.as_array()) {
@@ -1210,6 +1247,11 @@ impl Mapping {
     }
 
     /// Type for a new field from a document value (dynamic: true), taking dynamic_templates into account.
+    /// Whether new fields at `path` are left out (`dynamic: false`).
+    pub fn adds_nothing(&self, path: &str) -> bool {
+        self.dynamic_at(path).0 == Dynamic::False
+    }
+
     pub fn dynamic_field(&mut self, path: &str, v: &J) -> EsResult<Option<()>> {
         let (dynamic, within) = self.dynamic_at(path);
         match dynamic {
@@ -1617,7 +1659,91 @@ fn as_list(v: Option<&J>) -> Vec<String> {
     }
 }
 
-fn num(v: Option<&J>) -> Option<u64> {
+/// A plain value as text: `true` for both `true` and `"true"`.
+fn json_word(v: &J) -> String {
+    v.as_str().map(String::from).unwrap_or_else(|| v.to_string())
+}
+
+/// Refuses a [dynamic] of an object that would be taken for the one of its parent.
+fn object_dynamic(name: &str, d: &J) -> EsResult<()> {
+    let word = json_word(d);
+    if matches!(word.as_str(), "true" | "false") || word.eq_ignore_ascii_case("strict") {
+        return Ok(());
+    }
+    if word.eq_ignore_ascii_case("runtime") {
+        return Err(EsError::mapper_parsing(
+            "Failed to parse mapping: [dynamic] value [runtime] is not supported by this server",
+        ));
+    }
+    let mut e = EsError::mapper_parsing(format!(
+        "Failed to parse mapping: Could not convert [{name}.dynamic] to boolean"
+    ));
+    let why = format!("Failed to parse value [{word}] as only [true] or [false] are allowed.");
+    e.extra
+        .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+    Err(e)
+}
+
+/// Declared again, a field keeps its type and its analyzer: what is indexed was made by them.
+fn unchanged(path: &str, old: &FieldDef, declared: &str, ty: &FType, v: &J) -> EsResult<()> {
+    let was = old.type_name();
+    if was != declared {
+        return Err(EsError::illegal(format!(
+            "mapper [{path}] cannot be changed from type [{was}] to [{declared}]"
+        )));
+    }
+    if let (Some(was), Some(now)) = (old.scaling, v.get("scaling_factor").and_then(|f| f.as_f64())) {
+        if was != now {
+            return Err(EsError::illegal(format!(
+                "Mapper for [{path}] conflicts with existing mapper:\n\tCannot update parameter [scaling_factor] from [{was:?}] to [{now:?}]"
+            )));
+        }
+    }
+    if let (FType::Text { analyzer: a, .. }, FType::Text { analyzer: b, .. })
+    | (FType::SearchAsYouType { analyzer: a }, FType::SearchAsYouType { analyzer: b }) = (&old.ty, ty)
+    {
+        if a != b {
+            let shown = |n: &str| {
+                if n == "standard" {
+                    "default".to_string()
+                } else {
+                    n.to_string()
+                }
+            };
+            return Err(EsError::illegal(format!(
+                "Mapper for [{path}] conflicts with existing mapper:\n\tCannot update parameter [analyzer] from [{}] to [{}]",
+                shown(a),
+                shown(b)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A number of the settings that must fit an `int`, as Elasticsearch reads it; absent or null: `None`.
+fn int_setting(flat: &BTreeMap<String, J>, key: &str) -> EsResult<Option<u32>> {
+    Ok(whole_setting(flat, key, i32::MAX as i64)?.map(|n| n as u32))
+}
+
+/// A whole number from 0 to `max`.
+fn whole_setting(flat: &BTreeMap<String, J>, key: &str, max: i64) -> EsResult<Option<u64>> {
+    let Some(v) = flat.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let text = json_word(v);
+    let bad = |why: &str| {
+        Err(EsError::illegal(format!(
+            "Failed to parse value [{text}] for setting [{key}]{why}"
+        )))
+    };
+    match text.parse::<i64>() {
+        Ok(n) if n < 0 => bad(" must be >= 0"),
+        Ok(n) if n <= max => Ok(Some(n as u64)),
+        _ => bad(""),
+    }
+}
+
+pub(crate) fn num(v: Option<&J>) -> Option<u64> {
     match v {
         Some(J::Number(n)) => n.as_u64(),
         Some(J::String(s)) => s.parse().ok(),
@@ -1625,12 +1751,33 @@ fn num(v: Option<&J>) -> Option<u64> {
     }
 }
 
+/// Settings that a version before 1.3 took and this one refuses, as that version read them: a number that is none is
+/// left out (the default), one that is too large is the largest. For what is stored: an index must open.
+pub(crate) fn as_read_before(v: &J) -> J {
+    let mut flat = BTreeMap::new();
+    flatten_settings("", v, &mut flat);
+    for key in [
+        "index.number_of_shards",
+        "index.number_of_replicas",
+        "index.max_result_window",
+        "index.mapping.total_fields.limit",
+    ] {
+        if int_setting(&flat, key).is_err() {
+            match num(flat.get(key)) {
+                Some(n) => flat.insert(key.into(), J::from(n.min(i32::MAX as u64))),
+                None => flat.remove(key),
+            };
+        }
+    }
+    J::Object(flat.into_iter().collect())
+}
+
 impl Settings {
     pub fn parse(v: &J, uuid: String, now_ms: u128) -> EsResult<Settings> {
         let mut flat = BTreeMap::new();
         flatten_settings("", v, &mut flat);
         lifecycle_check(&flat)?;
-        let shards = num(flat.get("index.number_of_shards")).unwrap_or(1) as u32;
+        let shards = int_setting(&flat, "index.number_of_shards")?.unwrap_or(1);
         if shards == 0 || shards > 1024 {
             return Err(EsError::illegal(format!(
                 "Failed to parse value [{shards}] for setting [index.number_of_shards] must be >= 1"
@@ -1645,13 +1792,14 @@ impl Settings {
             .collect();
         Ok(Settings {
             shards,
-            replicas: num(flat.get("index.number_of_replicas")).unwrap_or(1) as u32,
+            replicas: int_setting(&flat, "index.number_of_replicas")?.unwrap_or(1),
             refresh_interval: flat
                 .get("index.refresh_interval")
                 .and_then(|x| x.as_str())
                 .map(String::from),
-            max_result_window: num(flat.get("index.max_result_window")).unwrap_or(10_000) as usize,
-            total_fields_limit: num(flat.get("index.mapping.total_fields.limit")).unwrap_or(1000) as usize,
+            max_result_window: int_setting(&flat, "index.max_result_window")?.unwrap_or(10_000) as usize,
+            total_fields_limit: whole_setting(&flat, "index.mapping.total_fields.limit", i64::MAX)?.unwrap_or(1000)
+                as usize,
             sort,
             analysis: flat.get("index.analysis").cloned().unwrap_or(J::Null),
             creation: now_ms.to_string(),
@@ -1670,6 +1818,10 @@ impl Settings {
         let mut flat = BTreeMap::new();
         flatten_settings("", v, &mut flat);
         lifecycle_check(&flat)?;
+        // (all of them before the first change)
+        let replicas = int_setting(&flat, "index.number_of_replicas")?;
+        let window = int_setting(&flat, "index.max_result_window")?;
+        let fields = whole_setting(&flat, "index.mapping.total_fields.limit", i64::MAX)?;
         for (k, x) in &flat {
             match k.as_str() {
                 "index.number_of_shards" => {
@@ -1681,9 +1833,9 @@ impl Settings {
                 "index.requests.cache.enable" => {
                     self.request_cache = !(x == &J::Bool(false) || x.as_str() == Some("false"))
                 }
-                "index.number_of_replicas" => self.replicas = num(Some(x)).unwrap_or(self.replicas as u64) as u32,
-                "index.max_result_window" => self.max_result_window = num(Some(x)).unwrap_or(10_000) as usize,
-                "index.mapping.total_fields.limit" => self.total_fields_limit = num(Some(x)).unwrap_or(1000) as usize,
+                "index.number_of_replicas" => self.replicas = replicas.unwrap_or(self.replicas),
+                "index.max_result_window" => self.max_result_window = window.unwrap_or(10_000) as usize,
+                "index.mapping.total_fields.limit" => self.total_fields_limit = fields.unwrap_or(1000) as usize,
                 _ => {}
             }
             if let J::Object(raw) = &mut self.raw {

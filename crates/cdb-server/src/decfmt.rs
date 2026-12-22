@@ -377,12 +377,21 @@ impl DecFmt {
     }
 }
 
+/// What the digits of a number are to its value.
+#[derive(Clone, Copy, Debug)]
+enum Exact {
+    /// all of it
+    Digits,
+    /// the shortest ones of this value, with the place of their point
+    Of(f64, i64),
+}
+
 /// `java.text.DigitList`: significant digits without leading or trailing zeros, the point after `decimal_at`
 struct Digits {
     digits: Vec<u8>,
     decimal_at: i64,
     /// the value against the digits: Less when the digits were rounded up, Equal when exact
-    exact: Ordering,
+    exact: Exact,
 }
 
 impl Digits {
@@ -393,7 +402,7 @@ impl Digits {
         Digits {
             digits: t.as_bytes().to_vec(),
             decimal_at,
-            exact: Ordering::Equal,
+            exact: Exact::Digits,
         }
     }
 
@@ -406,11 +415,10 @@ impl Digits {
             return Digits {
                 digits: vec![],
                 decimal_at: 0,
-                exact: Ordering::Equal,
+                exact: Exact::Digits,
             };
         }
         let (mut digits, mut decimal_at) = sci(&format!("{x:e}"));
-        let (exact, exact_at) = sci(&format!("{x:.800e}"));
         // of two shortest candidates at an exact tie, Java's FloatingDecimal takes the even one
         if digits.len() == 1 {
             // Java writes at least two digits: the two-digit decimal nearest the value (4.9E-324, not 5E-324)
@@ -422,14 +430,10 @@ impl Digits {
                 (digits, decimal_at) = sci(&alt);
             }
         }
-        let ord = match exact_at.cmp(&decimal_at) {
-            Ordering::Equal => cmp_digits(&exact, &digits),
-            o => o,
-        };
         let mut d = Digits {
             digits,
             decimal_at,
-            exact: ord,
+            exact: Exact::Of(x, decimal_at),
         };
         if fixed {
             let max = maximum as i64;
@@ -497,7 +501,15 @@ impl Digits {
         if at + 1 < self.digits.len() {
             return true;
         }
-        match self.exact {
+        // (all digits of the value: only for the rare tie, they take a hundred times longer to print)
+        let ord = match self.exact {
+            Exact::Digits => Ordering::Equal,
+            Exact::Of(x, decimal_at) => {
+                let (exact, exact_at) = sci(&format!("{x:.800e}"));
+                exact_at.cmp(&decimal_at).then_with(|| cmp_digits(&exact, &self.digits))
+            }
+        };
+        match ord {
             Ordering::Less => false,
             Ordering::Greater => true,
             Ordering::Equal => at > 0 && (self.digits[at - 1] - b'0') % 2 == 1,

@@ -349,14 +349,15 @@ impl Marker<'_, '_> {
             } else {
                 for &p in pos[0] {
                     let at: Vec<u32> = offs.iter().map(|o| p + o - offs[0]).collect();
-                    if at.iter().zip(&pos).all(|(p, l)| l.contains(p)) {
+                    if at.iter().zip(&pos).all(|(p, l)| l.binary_search(p).is_ok()) {
                         found.push(at);
                     }
                 }
             }
             for at in found {
                 let tokens = at.iter().enumerate().filter_map(|(k, p)| {
-                    let mut here = toks.iter().filter(|t| t.pos == *p);
+                    let from = toks.partition_point(|t| t.pos < *p);
+                    let mut here = toks[from..].iter().take_while(|t| t.pos == *p);
                     here.find(|t| fits(k, t))
                 });
                 let spans = tokens.map(|t| (base + t.start as usize, base + t.end as usize));

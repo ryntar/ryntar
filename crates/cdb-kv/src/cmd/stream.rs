@@ -1,0 +1,1509 @@
+//! Streams and consumer groups.
+use super::{count, eq, int, syntax, wrong_args};
+use crate::ctx::{note, Ctx};
+use crate::resp::Reply;
+use crate::stream::{Group, Sid, Stream, INVALID};
+use crate::types::Bytes;
+
+fn bad_id() -> Reply {
+    Reply::err("ERR Invalid stream ID specified as stream command argument")
+}
+
+fn entry(id: Sid, f: Option<&[u8]>) -> Reply {
+    match f {
+        Some(f) => {
+            let v: Vec<Reply> = crate::stream::items(f).map(|x| Reply::Bulk(x.to_vec())).collect();
+            Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Array(v)])
+        }
+        None => Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Nil]),
+    }
+}
+
+fn num(n: impl ToString) -> Bytes {
+    n.to_string().into_bytes()
+}
+
+/// Trim options: MAXLEN|MINID [=|~] threshold [LIMIT n], from `a[i]`; returns them and the next position.
+struct Trim {
+    maxlen: Option<usize>,
+    minid: Option<Sid>,
+    approx: bool,
+    limit: usize,
+}
+
+fn parse_trim(a: &[Bytes], mut i: usize) -> Result<(Trim, usize), Reply> {
+    let by_len = eq(&a[i], "maxlen");
+    i += 1;
+    let mut approx = false;
+    if i < a.len() && (a[i] == b"~" || a[i] == b"=") {
+        approx = a[i] == b"~";
+        i += 1;
+    }
+    if i >= a.len() {
+        return Err(syntax());
+    }
+    let mut t = Trim {
+        maxlen: None,
+        minid: None,
+        approx,
+        // (not given: the default of Redis, see Stream::trim)
+        limit: usize::MAX,
+    };
+    if by_len {
+        let n = int(&a[i])?;
+        if n < 0 {
+            return Err(Reply::err("ERR The MAXLEN argument must be >= 0."));
+        }
+        t.maxlen = Some(n as usize);
+    } else {
+        t.minid = Some(Sid::parse_loose(&a[i], 0).ok_or_else(bad_id)?);
+    }
+    i += 1;
+    if i + 1 < a.len() && eq(&a[i], "limit") {
+        let l = int(&a[i + 1])?;
+        if l < 0 {
+            return Err(Reply::err("ERR The LIMIT argument must be >= 0."));
+        }
+        if !approx {
+            return Err(Reply::err(
+                "ERR syntax error, LIMIT cannot be used without the special ~ option",
+            ));
+        }
+        t.limit = l as usize;
+        i += 2;
+    }
+    Ok((t, i))
+}
+
+pub fn xadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let mut i = 2;
+    let mut nomk = false;
+    let mut trim = None;
+    while i < a.len() {
+        if eq(&a[i], "nomkstream") {
+            nomk = true;
+            i += 1;
+        } else if eq(&a[i], "maxlen") || eq(&a[i], "minid") {
+            match parse_trim(a, i) {
+                Ok((t, j)) => {
+                    trim = Some(t);
+                    i = j;
+                }
+                Err(e) => return e,
+            }
+        } else {
+            break;
+        }
+    }
+    if i >= a.len() || !(a.len() - i - 1).is_multiple_of(2) || a.len() - i - 1 == 0 {
+        return wrong_args("xadd");
+    }
+    let idarg = &a[i];
+    let fields = crate::stream::Fields::of(&a[i + 1..]);
+    // the id: `*`, `ms-*` or `ms-seq`
+    enum Want {
+        Auto,
+        AutoSeq(u64),
+        Exact(Sid),
+    }
+    let want = if idarg == b"*" {
+        Want::Auto
+    } else if let Some(ms) = idarg.strip_suffix(b"-*") {
+        match Sid::parse(ms, 0) {
+            Some(s) if ms.iter().all(|c| c.is_ascii_digit()) => Want::AutoSeq(s.ms),
+            _ => return bad_id(),
+        }
+    } else {
+        match Sid::parse(idarg, 0) {
+            Some(s) => Want::Exact(s),
+            None => return bad_id(),
+        }
+    };
+    if let Want::Exact(s) = want {
+        if s.is_zero() {
+            return Reply::err("ERR The ID specified in XADD must be greater than 0-0");
+        }
+    }
+    match c.stream_of(&a[1]) {
+        Ok(None) if nomk => return Reply::Nil,
+        Err(e) => return e,
+        _ => {}
+    }
+    let now = c.now as u64;
+    let kv = c.kv;
+    let Ok(Some(st)) = c.stream_mut(&a[1], true) else {
+        return syntax();
+    };
+    let id = match want {
+        Want::Auto => st.next_id(now, None),
+        Want::AutoSeq(ms) => {
+            if ms == 0 && st.last.is_zero() {
+                Some(Sid::new(0, 1))
+            } else {
+                st.next_id(now, Some(ms))
+            }
+        }
+        Want::Exact(s) => (s > st.last).then_some(s),
+    };
+    let Some(id) = id else {
+        return Reply::err("ERR The ID specified in XADD is equal or smaller than the target stream top item");
+    };
+    // the journal gets the id that was made, and a trim by the result
+    let mut rec = vec![b"XADD".to_vec(), a[1].clone(), id.fmt()];
+    rec.extend(a[i + 1..].iter().cloned());
+    st.add(id, fields);
+    st.entries.spill(&kv.spill);
+    if let Some(t) = &trim {
+        st.trim(t.maxlen, t.minid, t.approx, t.limit);
+    }
+    let cut = trim_record(&a[1], st);
+    c.journal(rec);
+    if trim.is_some() {
+        c.fx.journal.push(cut);
+    }
+    c.notify(note::STREAM, "xadd", &a[1]);
+    if trim.is_some() {
+        c.notify(note::STREAM, "xtrim", &a[1]);
+    }
+    Reply::Bulk(id.fmt())
+}
+
+/// The journal record of a trim: what is left, from its first entry (or nothing).
+fn trim_record(key: &Bytes, st: &Stream) -> Vec<Bytes> {
+    if st.is_empty() {
+        vec![b"XTRIM".to_vec(), key.clone(), b"MAXLEN".to_vec(), b"0".to_vec()]
+    } else {
+        vec![b"XTRIM".to_vec(), key.clone(), b"MINID".to_vec(), st.first().fmt()]
+    }
+}
+
+pub fn xlen(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.stream_of(&a[1]) {
+        Ok(s) => Reply::Int(s.map(|s| s.len()).unwrap_or(0) as i64),
+        Err(e) => e,
+    }
+}
+
+fn range_bound(b: &[u8], start: bool) -> Result<Sid, Reply> {
+    if b == b"-" {
+        return Ok(Sid::MIN);
+    }
+    if b == b"+" {
+        return Ok(Sid::MAX);
+    }
+    if let Some(r) = b.strip_prefix(b"(") {
+        let s = Sid::parse(r, if start { 0 } else { u64::MAX }).ok_or_else(bad_id)?;
+        let v = if start { s.next() } else { s.prev() };
+        return v.ok_or_else(|| {
+            Reply::err(format!(
+                "ERR invalid {} ID for the interval",
+                if start { "start" } else { "end" }
+            ))
+        });
+    }
+    Sid::parse(b, if start { 0 } else { u64::MAX }).ok_or_else(bad_id)
+}
+
+fn xrange_generic(c: &mut Ctx, a: &[Bytes], rev: bool) -> Reply {
+    let (lo, hi) = if rev { (&a[3], &a[2]) } else { (&a[2], &a[3]) };
+    let (s, e) = match (range_bound(lo, true), range_bound(hi, false)) {
+        (Ok(s), Ok(e)) => (s, e),
+        (Err(x), _) | (_, Err(x)) => return x,
+    };
+    let mut n = usize::MAX;
+    if a.len() > 4 {
+        if a.len() != 6 || !eq(&a[4], "count") {
+            return syntax();
+        }
+        n = match int(&a[5]) {
+            Ok(v) if v < 0 => 0,
+            Ok(v) => v as usize,
+            Err(e) => return e,
+        };
+    }
+    let st = match c.stream_of(&a[1]) {
+        Ok(Some(st)) => st,
+        Ok(None) => return Reply::Array(vec![]),
+        Err(e) => return e,
+    };
+    if s > e || n == 0 {
+        return Reply::Array(vec![]);
+    }
+    let r = st.entries.range(s..=e);
+    let v: Vec<Reply> = if rev {
+        r.rev().take(n).map(|(id, f)| entry(id, Some(&f[..]))).collect()
+    } else {
+        r.take(n).map(|(id, f)| entry(id, Some(&f[..]))).collect()
+    };
+    Reply::Array(v)
+}
+
+pub fn xrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    xrange_generic(c, a, false)
+}
+
+pub fn xrevrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    xrange_generic(c, a, true)
+}
+
+pub fn xdel(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let mut ids = Vec::new();
+    for b in &a[2..] {
+        match Sid::parse(b, 0) {
+            Some(s) => ids.push(s),
+            None => return bad_id(),
+        }
+    }
+    match c.stream_of(&a[1]) {
+        Ok(Some(s)) if ids.iter().any(|i| s.entries.contains_key(i)) => {}
+        Ok(_) => return Reply::Int(0),
+        Err(e) => return e,
+    }
+    let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
+        return Reply::Int(0);
+    };
+    let n = ids.iter().filter(|i| st.delete(**i)).count();
+    c.notify(note::STREAM, "xdel", &a[1]);
+    Reply::Int(n as i64)
+}
+
+pub fn xtrim(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if !(eq(&a[2], "maxlen") || eq(&a[2], "minid")) {
+        return syntax();
+    }
+    let (t, j) = match parse_trim(a, 2) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    if j != a.len() {
+        return syntax();
+    }
+    match c.stream_of(&a[1]) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Reply::Int(0),
+        Err(e) => return e,
+    }
+    let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
+        return Reply::Int(0);
+    };
+    let n = st.trim(t.maxlen, t.minid, t.approx, t.limit);
+    let cut = trim_record(&a[1], st);
+    if n > 0 {
+        c.journal(cut);
+        c.notify(note::STREAM, "xtrim", &a[1]);
+    } else {
+        c.custom_journal = true;
+    }
+    Reply::Int(n as i64)
+}
+
+/// The streams part of XREAD and XREADGROUP: keys and ids after `STREAMS`.
+fn streams_args<'b>(a: &'b [Bytes], cmd: &str) -> Result<(&'b [Bytes], &'b [Bytes]), Reply> {
+    let Some(p) = super::streams_at(a) else {
+        return Err(syntax());
+    };
+    let rest = &a[p + 1..];
+    if rest.is_empty() || !rest.len().is_multiple_of(2) {
+        return Err(Reply::err(format!(
+            "ERR Unbalanced '{cmd}' list of streams: for each stream key an ID or '{}' must be specified.",
+            if cmd == "xread" { "$" } else { ">" }
+        )));
+    }
+    let n = rest.len() / 2;
+    Ok((&rest[..n], &rest[n..]))
+}
+
+fn read_reply(c: &Ctx, out: Vec<(Bytes, Vec<Reply>)>) -> Reply {
+    if c.v3 {
+        Reply::Map(
+            out.into_iter()
+                .map(|(k, v)| (Reply::Bulk(k), Reply::Array(v)))
+                .collect(),
+        )
+    } else {
+        Reply::Array(
+            out.into_iter()
+                .map(|(k, v)| Reply::Array(vec![Reply::Bulk(k), Reply::Array(v)]))
+                .collect(),
+        )
+    }
+}
+
+/// COUNT and BLOCK before STREAMS (and GROUP, NOACK for XREADGROUP).
+struct ReadOpts {
+    count: usize,
+    block: Option<i64>,
+    group: Option<(Bytes, Bytes)>,
+    noack: bool,
+}
+
+fn read_opts(a: &[Bytes], group: bool) -> Result<ReadOpts, Reply> {
+    let mut o = ReadOpts {
+        count: usize::MAX,
+        block: None,
+        group: None,
+        noack: false,
+    };
+    let mut i = 1;
+    while i < a.len() && !eq(&a[i], "streams") {
+        if eq(&a[i], "count") && i + 1 < a.len() {
+            let n = int(&a[i + 1])?;
+            o.count = if n <= 0 { usize::MAX } else { n as usize };
+            i += 2;
+        } else if eq(&a[i], "block") && i + 1 < a.len() {
+            let n = int(&a[i + 1])?;
+            if n < 0 {
+                return Err(Reply::err("ERR timeout is negative"));
+            }
+            o.block = Some(n);
+            i += 2;
+        } else if group && eq(&a[i], "group") && i + 2 < a.len() {
+            o.group = Some((a[i + 1].clone(), a[i + 2].clone()));
+            i += 3;
+        } else if group && eq(&a[i], "noack") {
+            o.noack = true;
+            i += 1;
+        } else {
+            return Err(syntax());
+        }
+    }
+    if group && o.group.is_none() {
+        return Err(Reply::err("ERR Missing GROUP option for XREADGROUP"));
+    }
+    Ok(o)
+}
+
+pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let o = match read_opts(a, false) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    let (keys, ids) = match streams_args(a, "xread") {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    // `$` is the last id now; `+` the last entry
+    let mut after = Vec::new();
+    let mut resolved = false;
+    for (k, id) in keys.iter().zip(ids) {
+        let st = match c.stream_of(k) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        if id == b"$" {
+            after.push((st.map(|s| s.last).unwrap_or_default(), false));
+            resolved = true;
+        } else if id == b"+" {
+            match st.and_then(|s| s.entries.last_id()) {
+                Some(last) => after.push((last.prev().unwrap_or(Sid::MIN), true)),
+                None => after.push((Sid::MIN, false)),
+            }
+        } else {
+            match Sid::parse(id, 0) {
+                Some(s) => after.push((s, false)),
+                None => return bad_id(),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (k, (from, last_only)) in keys.iter().zip(&after) {
+        let Ok(Some(st)) = c.stream_of(k) else { continue };
+        let Some(start) = from.next() else { continue };
+        let take = if *last_only { 1 } else { o.count };
+        let v: Vec<Reply> = st
+            .entries
+            .range(start..)
+            .take(take)
+            .map(|(id, f)| entry(id, Some(&f[..])))
+            .collect();
+        if !v.is_empty() {
+            out.push((k.clone(), v));
+        }
+    }
+    if !out.is_empty() {
+        return read_reply(c, out);
+    }
+    if o.block.is_some() && !c.no_block {
+        c.would_block = true;
+        if resolved {
+            let mut r = a.to_vec();
+            let p = a.len() - ids.len();
+            for (j, (s, _)) in after.iter().enumerate() {
+                r[p + j] = s.fmt();
+            }
+            c.retry_as = Some(r);
+        }
+    }
+    Reply::NilArray
+}
+
+fn nogroup(key: &[u8], g: &[u8], cmd: &str) -> Reply {
+    Reply::err(format!(
+        "NOGROUP No such key '{}' or consumer group '{}'{}",
+        String::from_utf8_lossy(key),
+        String::from_utf8_lossy(g),
+        if cmd.is_empty() {
+            String::new()
+        } else {
+            format!(" in {cmd} with GROUP option")
+        }
+    ))
+}
+
+pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let o = match read_opts(a, true) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    let (keys, ids) = match streams_args(a, "xreadgroup") {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let Some((g, cons)) = o.group.clone() else {
+        return syntax();
+    };
+    let mut wants = Vec::new();
+    for (k, id) in keys.iter().zip(ids) {
+        match c.stream_of(k) {
+            Ok(Some(st)) if st.groups.contains_key(&g) => {}
+            Ok(_) => return nogroup(k, &g, "XREADGROUP"),
+            Err(e) => return e,
+        }
+        if id == b">" {
+            wants.push(None);
+        } else {
+            match Sid::parse(id, 0) {
+                Some(s) => wants.push(Some(s)),
+                None => return bad_id(),
+            }
+        }
+    }
+    let now = c.now;
+    let mut out = Vec::new();
+    let mut recs: Vec<Vec<Bytes>> = Vec::new();
+    let mut new_consumers: Vec<Bytes> = Vec::new();
+    let woken = c.fx.woken.len();
+    for (k, want) in keys.iter().zip(&wants) {
+        if want.is_none() && !(c.no_block || c.kv.blk.first(k, c.client)) {
+            continue;
+        }
+        // (nothing new and a consumer it knows: the key does not change, so that WATCH and the caches of clients do
+        // not see a change at every try of one that waits)
+        if want.is_none() {
+            let idle = match c.quiet_mut(k) {
+                Some(crate::types::Value::Stream(st)) => {
+                    let end = st.entries.last_id();
+                    match st.groups.get_mut(&g) {
+                        Some(grp) if end.is_none_or(|e| e <= grp.last) => {
+                            grp.consumers.get_mut(&cons).map(|cc| cc.seen = now).is_some()
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if idle {
+                continue;
+            }
+        }
+        let Ok(Some(st)) = c.stream_mut(k, false) else { continue };
+        let st: &mut Stream = st;
+        let Some(gi) = st.groups.get_index_of(&g) else { continue };
+        let mut grp = std::mem::take(&mut st.groups[gi]);
+        let created = grp.consumer(&cons, now).1;
+        if created {
+            recs.push(vec![
+                b"XGROUP".to_vec(),
+                b"CREATECONSUMER".to_vec(),
+                k.clone(),
+                g.clone(),
+                cons.clone(),
+            ]);
+            new_consumers.push(k.clone());
+        }
+        match want {
+            Some(after) => {
+                // the consumer's own pending entries after `after`
+                let ids: Vec<Sid> = grp
+                    .consumers
+                    .get(&cons)
+                    .map(|cc| {
+                        cc.pel
+                            .range(after.next().unwrap_or(Sid::MAX)..)
+                            .take(o.count)
+                            .copied()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let v: Vec<Reply> = ids.iter().map(|id| entry(*id, st.entries.get(id).as_deref())).collect();
+                // (a delivery again: its time and count change, as in Redis)
+                for id in &ids {
+                    if let Some(p) = grp.pel.get_mut(id) {
+                        p.time = now;
+                        p.count += 1;
+                        recs.push(vec![
+                            b"RYNTAR.XPEL".to_vec(),
+                            k.clone(),
+                            g.clone(),
+                            cons.clone(),
+                            id.fmt(),
+                            num(now),
+                            num(p.count),
+                        ]);
+                    }
+                }
+                out.push((k.clone(), v));
+            }
+            None => {
+                let start = grp.last.next().unwrap_or(Sid::MAX);
+                let ids: Vec<Sid> = st.entries.ids(start..).take(o.count).collect();
+                if !ids.is_empty() {
+                    let mut v = Vec::new();
+                    for id in &ids {
+                        st.advance(&mut grp, *id);
+                        if !o.noack {
+                            grp.assign(*id, &cons, now, 1);
+                            recs.push(vec![
+                                b"RYNTAR.XPEL".to_vec(),
+                                k.clone(),
+                                g.clone(),
+                                cons.clone(),
+                                id.fmt(),
+                                num(now),
+                                b"1".to_vec(),
+                            ]);
+                        }
+                        v.push(entry(*id, st.entries.get(id).as_deref()));
+                    }
+                    if let Some(cc) = grp.consumers.get_mut(&cons) {
+                        cc.active = now;
+                    }
+                    recs.push(vec![
+                        b"XGROUP".to_vec(),
+                        b"SETID".to_vec(),
+                        k.clone(),
+                        g.clone(),
+                        grp.last.fmt(),
+                        b"ENTRIESREAD".to_vec(),
+                        num(grp.read),
+                    ]);
+                    out.push((k.clone(), v));
+                }
+            }
+        }
+        st.groups[gi] = grp;
+    }
+    for k in &new_consumers {
+        c.notify(note::STREAM, "xgroup-createconsumer", k);
+    }
+    // (nothing changed: the clients that wait, this one too, need not look again)
+    if recs.is_empty() && out.is_empty() {
+        c.fx.woken.truncate(woken);
+    }
+    c.custom_journal = true;
+    c.fx.journal.extend(recs);
+    let history = wants.iter().any(|w| w.is_some());
+    if !out.is_empty() || history {
+        return read_reply(c, out);
+    }
+    if o.block.is_some() && !c.no_block {
+        c.would_block = true;
+    }
+    Reply::NilArray
+}
+
+fn group_mut<'c>(st: &'c mut Stream, g: &[u8]) -> Option<&'c mut Group> {
+    st.groups.get_mut(g)
+}
+
+fn needs_key() -> Reply {
+    Reply::err("ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically.")
+}
+
+pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let sub = String::from_utf8_lossy(&a[1]).to_ascii_lowercase();
+    if sub == "help" && a.len() != 2 {
+        return Reply::err("ERR wrong number of arguments for 'xgroup|help' command");
+    }
+    if sub == "help" {
+        return Reply::Array(
+            [
+                "XGROUP <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                "CREATE <key> <groupname> <id|$> [option]",
+                "CREATECONSUMER <key> <groupname> <consumer>",
+                "DELCONSUMER <key> <groupname> <consumer>",
+                "DESTROY <key> <groupname>",
+                "SETID <key> <groupname> <id|$> [ENTRIESREAD entries_read]",
+                "HELP",
+            ]
+            .iter()
+            .map(|s| Reply::Simple(s.to_string()))
+            .collect(),
+        );
+    }
+    let arity_ok = match sub.as_str() {
+        "create" => a.len() >= 5,
+        "setid" => a.len() >= 5,
+        "destroy" => a.len() == 4,
+        "createconsumer" | "delconsumer" => a.len() == 5,
+        _ => {
+            return Reply::err(format!(
+                "ERR unknown subcommand '{}'. Try XGROUP HELP.",
+                String::from_utf8_lossy(&a[1])
+            ))
+        }
+    };
+    if !arity_ok {
+        return Reply::err(format!(
+            "ERR unknown subcommand or wrong number of arguments for '{}'. Try XGROUP HELP.",
+            String::from_utf8_lossy(&a[1])
+        ));
+    }
+    let (key, g) = (&a[2], &a[3]);
+    let now = c.now;
+    match sub.as_str() {
+        "create" => {
+            let (mut mk, mut read) = (false, INVALID);
+            let mut i = 5;
+            while i < a.len() {
+                if eq(&a[i], "mkstream") {
+                    mk = true;
+                    i += 1;
+                } else if eq(&a[i], "entriesread") && i + 1 < a.len() {
+                    match int(&a[i + 1]) {
+                        Ok(n) if n >= -1 => read = n,
+                        Ok(_) => return Reply::err("ERR value for ENTRIESREAD must be positive or -1"),
+                        Err(e) => return e,
+                    }
+                    i += 2;
+                } else {
+                    return syntax();
+                }
+            }
+            match c.stream_of(key) {
+                Ok(None) if !mk => return needs_key(),
+                Err(e) => return e,
+                _ => {}
+            }
+            // (before the key is made)
+            let at = match &a[4][..] {
+                b"$" => None,
+                id => match Sid::parse_loose(id, 0) {
+                    Some(s) => Some(s),
+                    None => return bad_id(),
+                },
+            };
+            let Ok(Some(st)) = c.stream_mut(key, true) else {
+                return syntax();
+            };
+            let id = at.unwrap_or(st.last);
+            if st.groups.contains_key(g) {
+                return Reply::err("BUSYGROUP Consumer Group name already exists");
+            }
+            st.groups.insert(
+                g.clone(),
+                Group {
+                    last: id,
+                    read,
+                    ..Default::default()
+                },
+            );
+            c.journal(vec![
+                b"XGROUP".to_vec(),
+                b"CREATE".to_vec(),
+                key.clone(),
+                g.clone(),
+                id.fmt(),
+                b"MKSTREAM".to_vec(),
+                b"ENTRIESREAD".to_vec(),
+                num(read),
+            ]);
+            c.notify(note::STREAM, "xgroup-create", key);
+            Reply::Ok
+        }
+        "setid" => {
+            let mut read = INVALID;
+            if a.len() > 5 {
+                if a.len() != 7 || !eq(&a[5], "entriesread") {
+                    return syntax();
+                }
+                read = match int(&a[6]) {
+                    Ok(n) if n >= -1 => n,
+                    Ok(_) => return Reply::err("ERR value for ENTRIESREAD must be positive or -1"),
+                    Err(e) => return e,
+                };
+            }
+            match c.stream_of(key) {
+                Ok(None) => return needs_key(),
+                Err(e) => return e,
+                _ => {}
+            }
+            let Ok(Some(st)) = c.stream_mut(key, false) else {
+                return needs_key();
+            };
+            let id = if a[4] == b"$" {
+                st.last
+            } else {
+                match Sid::parse_loose(&a[4], 0) {
+                    Some(s) => s,
+                    None => return bad_id(),
+                }
+            };
+            let Some(grp) = group_mut(st, g) else {
+                return Reply::err(format!(
+                    "NOGROUP No such consumer group '{}' for key name '{}'",
+                    String::from_utf8_lossy(g),
+                    String::from_utf8_lossy(key)
+                ));
+            };
+            grp.last = id;
+            grp.read = read;
+            c.journal(vec![
+                b"XGROUP".to_vec(),
+                b"SETID".to_vec(),
+                key.clone(),
+                g.clone(),
+                id.fmt(),
+                b"ENTRIESREAD".to_vec(),
+                num(read),
+            ]);
+            c.notify(note::STREAM, "xgroup-setid", key);
+            Reply::Ok
+        }
+        "destroy" => {
+            match c.stream_of(key) {
+                Ok(None) => return needs_key(),
+                Err(e) => return e,
+                Ok(Some(st)) if !st.groups.contains_key(g) => return Reply::Int(0),
+                _ => {}
+            }
+            if let Ok(Some(st)) = c.stream_mut(key, false) {
+                st.groups.shift_remove(g);
+            }
+            c.notify(note::STREAM, "xgroup-destroy", key);
+            Reply::Int(1)
+        }
+        "createconsumer" | "delconsumer" => {
+            match c.stream_of(key) {
+                Ok(None) => return needs_key(),
+                Err(e) => return e,
+                Ok(Some(st)) if !st.groups.contains_key(g) => {
+                    return Reply::err(format!(
+                        "NOGROUP No such consumer group '{}' for key name '{}'",
+                        String::from_utf8_lossy(g),
+                        String::from_utf8_lossy(key)
+                    ));
+                }
+                _ => {}
+            }
+            let cons = &a[4];
+            let Ok(Some(st)) = c.stream_mut(key, false) else {
+                return needs_key();
+            };
+            let Some(grp) = group_mut(st, g) else {
+                return Reply::Int(0);
+            };
+            if sub == "createconsumer" {
+                if grp.consumers.contains_key(cons) {
+                    c.custom_journal = true;
+                    return Reply::Int(0);
+                }
+                grp.consumer(cons, now);
+                c.notify(note::STREAM, "xgroup-createconsumer", key);
+                Reply::Int(1)
+            } else {
+                let pending: Vec<Sid> = grp
+                    .consumers
+                    .get(cons)
+                    .map(|cc| cc.pel.iter().copied().collect())
+                    .unwrap_or_default();
+                if !grp.consumers.contains_key(cons) {
+                    c.custom_journal = true;
+                    return Reply::Int(0);
+                }
+                for id in &pending {
+                    grp.pel.remove(id);
+                }
+                grp.consumers.shift_remove(cons);
+                c.notify(note::STREAM, "xgroup-delconsumer", key);
+                Reply::Int(pending.len() as i64)
+            }
+        }
+        _ => syntax(),
+    }
+}
+
+pub fn xack(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let mut ids = Vec::new();
+    for b in &a[3..] {
+        match Sid::parse(b, 0) {
+            Some(s) => ids.push(s),
+            None => return bad_id(),
+        }
+    }
+    match c.stream_of(&a[1]) {
+        Ok(Some(st))
+            if st
+                .groups
+                .get(&a[2])
+                .map(|g| ids.iter().any(|i| g.pel.contains_key(i)))
+                .unwrap_or(false) => {}
+        Ok(_) => return Reply::Int(0),
+        Err(e) => return e,
+    }
+    let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
+        return Reply::Int(0);
+    };
+    let Some(g) = group_mut(st, &a[2]) else {
+        return Reply::Int(0);
+    };
+    Reply::Int(ids.iter().filter(|i| g.ack(**i)).count() as i64)
+}
+
+pub fn xpending(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let now = c.now;
+    let (key, gname) = (&a[1], &a[2]);
+    let st = match c.stream_of(key) {
+        Ok(Some(st)) => st,
+        Ok(None) => return nogroup(key, gname, ""),
+        Err(e) => return e,
+    };
+    let Some(g) = st.groups.get(gname) else {
+        return nogroup(key, gname, "");
+    };
+    if a.len() == 3 {
+        if g.pel.is_empty() {
+            return Reply::Array(vec![Reply::Int(0), Reply::Nil, Reply::Nil, Reply::NilArray]);
+        }
+        let min = g.pel.keys().next().copied().unwrap_or_default();
+        let max = g.pel.keys().next_back().copied().unwrap_or_default();
+        let per: Vec<Reply> = g
+            .consumers
+            .iter()
+            .filter(|(_, cc)| !cc.pel.is_empty())
+            .map(|(n, cc)| Reply::Array(vec![Reply::Bulk(n.clone()), Reply::Bulk(num(cc.pel.len()))]))
+            .collect();
+        return Reply::Array(vec![
+            Reply::Int(g.pel.len() as i64),
+            Reply::Bulk(min.fmt()),
+            Reply::Bulk(max.fmt()),
+            Reply::Array(per),
+        ]);
+    }
+    let mut i = 3;
+    let mut idle = 0i64;
+    if eq(&a[i], "idle") {
+        if a.len() < 8 {
+            return syntax();
+        }
+        idle = match int(&a[i + 1]) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        i += 2;
+    }
+    if a.len() < i + 3 || a.len() > i + 4 {
+        return syntax();
+    }
+    let (s, e) = match (range_bound(&a[i], true), range_bound(&a[i + 1], false)) {
+        (Ok(s), Ok(e)) => (s, e),
+        (Err(x), _) | (_, Err(x)) => return x,
+    };
+    let n = match int(&a[i + 2]) {
+        Ok(n) if n < 0 => 0,
+        Ok(n) => n as usize,
+        Err(e) => return e,
+    };
+    let who = a.get(i + 3);
+    if s > e {
+        return Reply::Array(vec![]);
+    }
+    let v: Vec<Reply> = g
+        .pel
+        .range(s..=e)
+        .filter(|(_, p)| who.map(|w| &p.consumer == w).unwrap_or(true))
+        .filter(|(_, p)| now - p.time >= idle)
+        .take(n)
+        .map(|(id, p)| {
+            Reply::Array(vec![
+                Reply::Bulk(id.fmt()),
+                Reply::Bulk(p.consumer.clone()),
+                Reply::Int((now - p.time).max(0)),
+                Reply::Int(p.count as i64),
+            ])
+        })
+        .collect();
+    Reply::Array(v)
+}
+
+pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let (key, gname, cons) = (&a[1], &a[2], &a[3]);
+    let min_idle = match int(&a[4]) {
+        Ok(n) => n.max(0),
+        Err(_) => return Reply::err("ERR Invalid min-idle-time argument for XCLAIM"),
+    };
+    let now = c.now;
+    let mut ids = Vec::new();
+    let mut i = 5;
+    while i < a.len() {
+        match Sid::parse(&a[i], 0) {
+            Some(s) => ids.push(s),
+            None => break,
+        }
+        i += 1;
+    }
+    let (mut time, mut retry, mut force, mut justid, mut lastid) = (None, None, false, false, None);
+    while i < a.len() {
+        let o = &a[i];
+        if eq(o, "force") {
+            force = true;
+        } else if eq(o, "justid") {
+            justid = true;
+        } else if (eq(o, "idle") || eq(o, "time") || eq(o, "retrycount")) && i + 1 < a.len() {
+            let v = match int(&a[i + 1]) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Reply::err(format!(
+                        "ERR Invalid {} option argument for XCLAIM",
+                        String::from_utf8_lossy(o).to_ascii_uppercase()
+                    ))
+                }
+            };
+            if eq(o, "idle") {
+                time = Some(now - v);
+            } else if eq(o, "time") {
+                time = Some(v);
+            } else {
+                retry = Some(v.max(0) as u64);
+            }
+            i += 1;
+        } else if eq(o, "lastid") && i + 1 < a.len() {
+            match Sid::parse(&a[i + 1], 0) {
+                Some(s) => lastid = Some(s),
+                None => return bad_id(),
+            }
+            i += 1;
+        } else {
+            return Reply::err(format!(
+                "ERR Unrecognized XCLAIM option '{}'",
+                String::from_utf8_lossy(o)
+            ));
+        }
+        i += 1;
+    }
+    let time = time.map(|t| t.min(now)).unwrap_or(now);
+    match c.stream_of(key) {
+        Ok(Some(st)) if st.groups.contains_key(gname) => {}
+        Ok(_) => return nogroup(key, gname, ""),
+        Err(e) => return e,
+    }
+    let Ok(Some(st)) = c.stream_mut(key, false) else {
+        return nogroup(key, gname, "");
+    };
+    let st: &mut Stream = st;
+    let Some(gi) = st.groups.get_index_of(gname) else {
+        return nogroup(key, gname, "");
+    };
+    let mut g = std::mem::take(&mut st.groups[gi]);
+    let mut recs = Vec::new();
+    let created = g.consumer(cons, now).1;
+    if created {
+        recs.push(vec![
+            b"XGROUP".to_vec(),
+            b"CREATECONSUMER".to_vec(),
+            key.clone(),
+            gname.clone(),
+            cons.clone(),
+        ]);
+    }
+    if let Some(l) = lastid {
+        if l > g.last {
+            g.last = l;
+            recs.push(vec![
+                b"XGROUP".to_vec(),
+                b"SETID".to_vec(),
+                key.clone(),
+                gname.clone(),
+                l.fmt(),
+                b"ENTRIESREAD".to_vec(),
+                num(g.read),
+            ]);
+        }
+    }
+    let mut out = Vec::new();
+    for id in ids {
+        let exists = st.entries.contains_key(&id);
+        let pend = g.pel.get(&id).cloned();
+        // (an entry that was not pending has no idle time to wait for)
+        let new = pend.is_none();
+        let pend = match pend {
+            Some(p) => p,
+            None if force && exists => crate::stream::Pend {
+                consumer: cons.clone(),
+                time: now,
+                count: 0,
+            },
+            None => continue,
+        };
+        if !exists {
+            // a deleted entry leaves the pending list
+            g.ack(id);
+            recs.push(vec![b"XACK".to_vec(), key.clone(), gname.clone(), id.fmt()]);
+            continue;
+        }
+        if !new && min_idle > 0 && now - pend.time < min_idle {
+            continue;
+        }
+        let count = retry.unwrap_or(if justid { pend.count } else { pend.count + 1 });
+        g.assign(id, cons, time, count);
+        recs.push(vec![
+            b"RYNTAR.XPEL".to_vec(),
+            key.clone(),
+            gname.clone(),
+            cons.clone(),
+            id.fmt(),
+            num(time),
+            num(count),
+        ]);
+        if let Some(cc) = g.consumers.get_mut(cons) {
+            cc.active = now;
+        }
+        out.push(if justid {
+            Reply::Bulk(id.fmt())
+        } else {
+            entry(id, st.entries.get(&id).as_deref())
+        });
+    }
+    st.groups[gi] = g;
+    if created {
+        c.notify(note::STREAM, "xgroup-createconsumer", key);
+    }
+    c.custom_journal = true;
+    c.fx.journal.extend(recs);
+    Reply::Array(out)
+}
+
+pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let (key, gname, cons) = (&a[1], &a[2], &a[3]);
+    let min_idle = match int(&a[4]) {
+        Ok(n) => n.max(0),
+        Err(_) => return Reply::err("ERR Invalid min-idle-time argument for XAUTOCLAIM"),
+    };
+    let start = match range_bound(&a[5], true) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let (mut n, mut justid) = (100usize, false);
+    let mut i = 6;
+    while i < a.len() {
+        if eq(&a[i], "count") && i + 1 < a.len() {
+            n = match int(&a[i + 1]) {
+                Ok(v) if (1..=i64::MAX / 10).contains(&v) => v as usize,
+                Ok(_) => return Reply::err("ERR COUNT must be > 0"),
+                Err(e) => return e,
+            };
+            i += 2;
+        } else if eq(&a[i], "justid") {
+            justid = true;
+            i += 1;
+        } else {
+            return syntax();
+        }
+    }
+    let now = c.now;
+    match c.stream_of(key) {
+        Ok(Some(st)) if st.groups.contains_key(gname) => {}
+        Ok(_) => return nogroup(key, gname, ""),
+        Err(e) => return e,
+    }
+    let Ok(Some(st)) = c.stream_mut(key, false) else {
+        return nogroup(key, gname, "");
+    };
+    let st: &mut Stream = st;
+    let Some(mut g) = st.groups.get_mut(gname).map(std::mem::take) else {
+        return nogroup(key, gname, "");
+    };
+    let mut recs = Vec::new();
+    let created = g.consumer(cons, now).1;
+    if created {
+        recs.push(vec![
+            b"XGROUP".to_vec(),
+            b"CREATECONSUMER".to_vec(),
+            key.clone(),
+            gname.clone(),
+            cons.clone(),
+        ]);
+    }
+    // as Redis: `n` bounds the reply, deleted entries included; at most 10 PEL entries are looked at per one
+    let mut attempts = n.saturating_mul(10);
+    let mut budget = n;
+    let (mut out, mut deleted) = (Vec::new(), Vec::new());
+    let cand: Vec<(Sid, crate::stream::Pend)> = g
+        .pel
+        .range(start..)
+        .take(attempts.saturating_add(1))
+        .map(|(i, p)| (*i, p.clone()))
+        .collect();
+    let mut it = cand.into_iter().peekable();
+    while attempts > 0 && budget > 0 {
+        let Some((id, p)) = it.next() else { break };
+        attempts -= 1;
+        if !st.entries.contains_key(&id) {
+            g.ack(id);
+            recs.push(vec![b"XACK".to_vec(), key.clone(), gname.clone(), id.fmt()]);
+            deleted.push(Reply::Bulk(id.fmt()));
+            budget -= 1;
+            continue;
+        }
+        if min_idle > 0 && now - p.time < min_idle {
+            continue;
+        }
+        let count = if justid { p.count } else { p.count + 1 };
+        g.assign(id, cons, now, count);
+        recs.push(vec![
+            b"RYNTAR.XPEL".to_vec(),
+            key.clone(),
+            gname.clone(),
+            cons.clone(),
+            id.fmt(),
+            num(now),
+            num(count),
+        ]);
+        if let Some(cc) = g.consumers.get_mut(cons) {
+            cc.active = now;
+        }
+        out.push(if justid {
+            Reply::Bulk(id.fmt())
+        } else {
+            entry(id, st.entries.get(&id).as_deref())
+        });
+        budget -= 1;
+    }
+    let next = it.peek().map(|(i, _)| *i).unwrap_or(Sid::MIN);
+    if let Some(slot) = st.groups.get_mut(gname) {
+        *slot = g;
+    }
+    if created {
+        c.notify(note::STREAM, "xgroup-createconsumer", key);
+    }
+    c.custom_journal = true;
+    c.fx.journal.extend(recs);
+    Reply::Array(vec![Reply::Bulk(next.fmt()), Reply::Array(out), Reply::Array(deleted)])
+}
+
+pub fn xinfo(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let sub = String::from_utf8_lossy(&a[1]).to_ascii_lowercase();
+    if sub == "help" && a.len() != 2 {
+        return Reply::err("ERR wrong number of arguments for 'xinfo|help' command");
+    }
+    if sub == "help" {
+        return Reply::Array(
+            [
+                "XINFO <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                "CONSUMERS <key> <groupname>",
+                "GROUPS <key>",
+                "STREAM <key> [FULL [COUNT <count>]",
+                "HELP",
+            ]
+            .iter()
+            .map(|s| Reply::Simple(s.to_string()))
+            .collect(),
+        );
+    }
+    if !matches!(sub.as_str(), "stream" | "groups" | "consumers") {
+        return Reply::err(format!(
+            "ERR unknown subcommand '{}'. Try XINFO HELP.",
+            String::from_utf8_lossy(&a[1])
+        ));
+    }
+    if a.len() < 3 || (sub == "consumers" && a.len() != 4) {
+        return Reply::err(format!(
+            "ERR unknown subcommand or wrong number of arguments for '{}'. Try XINFO HELP.",
+            String::from_utf8_lossy(&a[1])
+        ));
+    }
+    let now = c.now;
+    let st = match c.stream_of(&a[2]) {
+        Ok(Some(st)) => st,
+        Ok(None) => return Reply::err("ERR no such key"),
+        Err(e) => return e,
+    };
+    let s = |x: &str| Reply::str(x);
+    // XINFO STREAM key FULL [COUNT n]
+    let mut full = None;
+    if sub == "stream" && a.len() > 3 {
+        let syntax_err = || {
+            Reply::err(format!(
+                "ERR unknown subcommand or wrong number of arguments for '{}'. Try XINFO HELP.",
+                String::from_utf8_lossy(&a[1])
+            ))
+        };
+        if (a.len() != 4 && a.len() != 6) || !eq(&a[3], "full") || (a.len() == 6 && !eq(&a[4], "count")) {
+            return syntax_err();
+        }
+        let mut n = 10i64;
+        if a.len() == 6 {
+            n = match int(&a[5]) {
+                Ok(v) if v < 0 => 10,
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+        }
+        full = Some(n as usize);
+    }
+    match sub.as_str() {
+        "stream" if full.is_some() => {
+            let n = full.unwrap_or(10);
+            let lim = |len: usize| if n == 0 { len } else { n.min(len) };
+            let nodes = st.nodes.len() as i64;
+            let mut names: Vec<&Bytes> = st.groups.keys().collect();
+            names.sort();
+            let groups = names
+                .into_iter()
+                .map(|gn| {
+                    let g = &st.groups[gn];
+                    let pend = g
+                        .pel
+                        .iter()
+                        .take(lim(g.pel.len()))
+                        .map(|(id, p)| {
+                            Reply::Array(vec![
+                                Reply::Bulk(id.fmt()),
+                                Reply::Bulk(p.consumer.clone()),
+                                Reply::Int(p.time),
+                                Reply::Int(p.count as i64),
+                            ])
+                        })
+                        .collect();
+                    let mut cn: Vec<&Bytes> = g.consumers.keys().collect();
+                    cn.sort();
+                    let consumers = cn
+                        .into_iter()
+                        .map(|name| {
+                            let cc = &g.consumers[name];
+                            let cp = cc
+                                .pel
+                                .iter()
+                                .take(lim(cc.pel.len()))
+                                .map(|id| {
+                                    let p = g.pel.get(id);
+                                    Reply::Array(vec![
+                                        Reply::Bulk(id.fmt()),
+                                        Reply::Int(p.map_or(0, |p| p.time)),
+                                        Reply::Int(p.map_or(0, |p| p.count as i64)),
+                                    ])
+                                })
+                                .collect();
+                            Reply::Map(vec![
+                                (s("name"), Reply::Bulk(name.clone())),
+                                (s("seen-time"), Reply::Int(cc.seen)),
+                                (s("active-time"), Reply::Int(cc.active)),
+                                (s("pel-count"), Reply::Int(cc.pel.len() as i64)),
+                                (s("pending"), Reply::Array(cp)),
+                            ])
+                        })
+                        .collect();
+                    Reply::Map(vec![
+                        (s("name"), Reply::Bulk(gn.clone())),
+                        (s("last-delivered-id"), Reply::Bulk(g.last.fmt())),
+                        (
+                            s("entries-read"),
+                            if g.read == INVALID {
+                                Reply::Nil
+                            } else {
+                                Reply::Int(g.read)
+                            },
+                        ),
+                        (s("lag"), st.lag(g).map(Reply::Int).unwrap_or(Reply::Nil)),
+                        (s("pel-count"), Reply::Int(g.pel.len() as i64)),
+                        (s("pending"), Reply::Array(pend)),
+                        (s("consumers"), Reply::Array(consumers)),
+                    ])
+                })
+                .collect();
+            let entries = st
+                .entries
+                .range(..)
+                .take(lim(st.entries.len()))
+                .map(|(i, f)| entry(i, Some(&f)))
+                .collect();
+            Reply::Map(vec![
+                (s("length"), Reply::Int(st.len() as i64)),
+                (s("radix-tree-keys"), Reply::Int(nodes)),
+                (s("radix-tree-nodes"), Reply::Int(nodes + 1)),
+                (s("last-generated-id"), Reply::Bulk(st.last.fmt())),
+                (s("max-deleted-entry-id"), Reply::Bulk(st.max_deleted.fmt())),
+                (s("entries-added"), Reply::Int(st.added as i64)),
+                (s("recorded-first-entry-id"), Reply::Bulk(st.first().fmt())),
+                (s("entries"), Reply::Array(entries)),
+                (s("groups"), Reply::Array(groups)),
+            ])
+        }
+        "stream" => {
+            let first = st
+                .entries
+                .range(..)
+                .next()
+                .map(|(i, f)| entry(i, Some(&f)))
+                .unwrap_or(Reply::Nil);
+            let last = st
+                .entries
+                .range(..)
+                .next_back()
+                .map(|(i, f)| entry(i, Some(&f)))
+                .unwrap_or(Reply::Nil);
+            let nodes = st.nodes.len() as i64;
+            Reply::Map(vec![
+                (s("length"), Reply::Int(st.len() as i64)),
+                (s("radix-tree-keys"), Reply::Int(nodes)),
+                (s("radix-tree-nodes"), Reply::Int(nodes + 1)),
+                (s("last-generated-id"), Reply::Bulk(st.last.fmt())),
+                (s("max-deleted-entry-id"), Reply::Bulk(st.max_deleted.fmt())),
+                (s("entries-added"), Reply::Int(st.added as i64)),
+                (s("recorded-first-entry-id"), Reply::Bulk(st.first().fmt())),
+                (s("groups"), Reply::Int(st.groups.len() as i64)),
+                (s("first-entry"), first),
+                (s("last-entry"), last),
+            ])
+        }
+        // (by name: Redis keeps groups and consumers in a radix tree)
+        "groups" => Reply::Array(
+            sorted(st.groups.iter())
+                .into_iter()
+                .map(|(n, g)| {
+                    Reply::Map(vec![
+                        (s("name"), Reply::Bulk(n.clone())),
+                        (s("consumers"), Reply::Int(g.consumers.len() as i64)),
+                        (s("pending"), Reply::Int(g.pel.len() as i64)),
+                        (s("last-delivered-id"), Reply::Bulk(g.last.fmt())),
+                        (
+                            s("entries-read"),
+                            if g.read == INVALID {
+                                Reply::Nil
+                            } else {
+                                Reply::Int(g.read)
+                            },
+                        ),
+                        (s("lag"), st.lag(g).map(Reply::Int).unwrap_or(Reply::Nil)),
+                    ])
+                })
+                .collect(),
+        ),
+        _ => {
+            let Some(g) = st.groups.get(&a[3]) else {
+                return Reply::err(format!(
+                    "NOGROUP No such consumer group '{}' for key name '{}'",
+                    String::from_utf8_lossy(&a[3]),
+                    String::from_utf8_lossy(&a[2])
+                ));
+            };
+            Reply::Array(
+                sorted(g.consumers.iter())
+                    .into_iter()
+                    .map(|(n, cc)| {
+                        Reply::Map(vec![
+                            (s("name"), Reply::Bulk(n.clone())),
+                            (s("pending"), Reply::Int(cc.pel.len() as i64)),
+                            (s("idle"), Reply::Int((now - cc.seen).max(0))),
+                            (
+                                s("inactive"),
+                                Reply::Int(if cc.active < 0 { -1 } else { (now - cc.active).max(0) }),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
+pub fn xsetid(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let Some(id) = Sid::parse(&a[2], 0) else {
+        return bad_id();
+    };
+    let (mut added, mut maxdel) = (None, None);
+    let mut i = 3;
+    while i < a.len() {
+        if eq(&a[i], "entriesadded") && i + 1 < a.len() {
+            match count(&a[i + 1]) {
+                Ok(n) => added = Some(n as u64),
+                Err(_) => return Reply::err("ERR entries_added must be positive"),
+            }
+            i += 2;
+        } else if eq(&a[i], "maxdeletedid") && i + 1 < a.len() {
+            match Sid::parse(&a[i + 1], 0) {
+                Some(s) => maxdel = Some(s),
+                None => return bad_id(),
+            }
+            i += 2;
+        } else {
+            return syntax();
+        }
+    }
+    match c.stream_of(&a[1]) {
+        Ok(None) => return Reply::err("ERR no such key"),
+        Err(e) => return e,
+        _ => {}
+    }
+    let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
+        return Reply::err("ERR no such key");
+    };
+    if let Some(m) = maxdel {
+        if id < m {
+            return Reply::err("ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id");
+        }
+    } else if id < st.max_deleted {
+        return Reply::err("ERR The ID specified in XSETID is smaller than current max_deleted_entry_id");
+    }
+    if let Some(n) = added {
+        if (st.len() as u64) > n {
+            return Reply::err("ERR The entries_added specified in XSETID is smaller than the target stream length");
+        }
+    }
+    if let Some(top) = st.entries.last_id() {
+        if id < top {
+            return Reply::err("ERR The ID specified in XSETID is smaller than the target stream top item");
+        }
+    }
+    st.last = id;
+    if let Some(n) = added {
+        st.added = n;
+    }
+    if let Some(m) = maxdel {
+        st.max_deleted = m;
+    }
+    c.notify(note::STREAM, "xsetid", &a[1]);
+    Reply::Ok
+}
+
+/// `RYNTAR.XPEL key group consumer id time count`: a pending entry, as the journal records deliveries and claims.
+pub fn xpel(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    let (Some(id), Ok(time), Ok(count)) = (Sid::parse(&a[4], 0), int(&a[5]), int(&a[6])) else {
+        return syntax();
+    };
+    let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
+        return Reply::Ok;
+    };
+    if let Some(g) = st.groups.get_mut(&a[2]) {
+        g.assign(id, &a[3], time, count.max(0) as u64);
+        if let Some(cc) = g.consumers.get_mut(&a[3]) {
+            cc.active = cc.active.max(time);
+        }
+    }
+    Reply::Ok
+}
+
+/// `RYNTAR.XNEW key`: an empty stream (a snapshot of one that has no entries).
+pub fn xnew(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    match c.stream_mut(&a[1], true) {
+        Ok(_) => Reply::Ok,
+        Err(e) => e,
+    }
+}
+
+/// The entries of a map of groups or consumers by name, as Redis's radix tree lists them.
+fn sorted<'a, V>(it: impl Iterator<Item = (&'a Bytes, &'a V)>) -> Vec<(&'a Bytes, &'a V)> {
+    let mut v: Vec<_> = it.collect();
+    v.sort_by(|a, b| a.0.cmp(b.0));
+    v
+}

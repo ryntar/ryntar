@@ -94,6 +94,11 @@ pub trait Clause: Send + Sync {
     fn as_key_range(&self) -> Option<KeyRange> {
         None
     }
+    /// The live matches in `st` and the total of their points in the `geo_point` field whose latitude column is
+    /// `col`, when the clause can tell them without its rows (a region of that field, by the geo index).
+    fn geo_total(&self, _st: &SegState, _col: u32) -> EsResult<Option<crate::geototals::Total>> {
+        Ok(None)
+    }
     /// The per-row scores a legacy evaluation computed for this clause, when it has no constant score (the
     /// caller that still needs dense scores takes them instead of evaluating the query a second time).
     fn take_scores(self: Box<Self>) -> Option<Vec<f32>> {
@@ -105,7 +110,7 @@ pub trait Clause: Send + Sync {
         0
     }
     /// Short name of the physical clause (profiles, tests).
-    #[allow(dead_code)] // (tests name the clause they report)
+    #[cfg_attr(not(test), allow(dead_code))] // (used by tests: they name the clause they report)
     fn name(&self) -> &'static str;
 }
 
@@ -169,7 +174,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
         return super::leaf_nested::compile_nested(ctx, q, n, st, need);
     }
     if let Some(f) = q.searched_field().and_then(|f| ctx.mapping.get(f)) {
-        if f.declared.as_deref() == Some("histogram") {
+        if f.is_opaque() {
             return legacy();
         }
     }
@@ -230,7 +235,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
     Ok(match q {
         Q::Named { query, .. } => return compile(ctx, query, st, scored),
         Q::MatchAll(b) => Box::new(MatchAll::new(rows, score_of(need, *b))),
-        Q::IndexName { names, pattern, boost } if Q::index_name_matches(names, pattern, &ctx.index.name) => {
+        Q::IndexName { names, pattern, boost } if Q::index_name_matches(names, pattern, ctx.index) => {
             Box::new(MatchAll::new(rows, score_of(need, *boost)))
         }
         Q::IndexName { .. } | Q::MatchNone => Box::new(MatchNone::new(Some(0.0))),
@@ -427,7 +432,7 @@ fn keyword_plain(ctx: &ShardCtx, field: &str) -> bool {
         && ctx
             .mapping
             .get(field)
-            .is_some_and(|f| matches!(f.ty, FType::Keyword { .. }))
+            .is_some_and(|f| matches!(f.ty, FType::Keyword { .. }) && !f.is_opaque())
 }
 
 /// A field mapped as `text` whose multi-term queries (`prefix`, `wildcard`, `regexp`) the legacy evaluation
@@ -435,10 +440,7 @@ fn keyword_plain(ctx: &ShardCtx, field: &str) -> bool {
 pub(crate) fn text_plain(ctx: &ShardCtx, field: &str) -> bool {
     !field.starts_with('_')
         && ctx.runtime_field(field).is_none()
-        && ctx
-            .mapping
-            .get(field)
-            .is_some_and(|f| f.ty.is_text() && f.declared.as_deref() != Some("histogram"))
+        && ctx.mapping.get(field).is_some_and(|f| f.ty.is_text() && !f.is_opaque())
 }
 
 /// Segments whose pattern had more runs than intervals are made for (tests: that the path runs).
@@ -631,7 +633,7 @@ pub fn compile_pure(ctx: &ShardCtx, q: &Q) -> bool {
     let native = |field: &str| {
         !field.starts_with('_')
             && ctx.mapping.get(field).is_none_or(|f| {
-                f.declared.as_deref() != Some("histogram")
+                !f.is_opaque()
                     && (f.ty.is_keyword_column()
                         || f.ty.is_numeric()
                         || matches!(f.ty, FType::Date { .. } | FType::Boolean))
@@ -704,8 +706,7 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
     let native = |field: &str| {
         field != "_ignored"
             && ctx.mapping.get(field).is_none_or(|f| {
-                f.declared.as_deref() != Some("histogram")
-                    && !(f.ty.is_text() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)))
+                !f.is_opaque() && !(f.ty.is_text() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)))
             })
     };
     match q {
@@ -721,7 +722,7 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
                         .matching(field)
                         .into_iter()
                         .chain(ctx.mapping.matching(&format!("{field}.*")))
-                        .any(|f| f.ty.is_text() || f.declared.as_deref() == Some("histogram")))
+                        .any(|f| f.ty.is_text() || f.is_opaque()))
         }
         Q::Match { field, fuzz, .. } => {
             field == "_id"
