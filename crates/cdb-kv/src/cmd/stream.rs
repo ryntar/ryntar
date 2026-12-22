@@ -487,6 +487,25 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
         if want.is_none() && !(c.no_block || c.kv.blk.first(k, c.client)) {
             continue;
         }
+        // (nothing new and a consumer it knows: the key does not change, so that WATCH and the caches of clients do
+        // not see a change at every try of one that waits)
+        if want.is_none() {
+            let idle = match c.quiet_mut(k) {
+                Some(crate::types::Value::Stream(st)) => {
+                    let end = st.entries.last_id();
+                    match st.groups.get_mut(&g) {
+                        Some(grp) if end.is_none_or(|e| e <= grp.last) => {
+                            grp.consumers.get_mut(&cons).map(|cc| cc.seen = now).is_some()
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if idle {
+                continue;
+            }
+        }
         let Ok(Some(st)) = c.stream_mut(k, false) else { continue };
         let st: &mut Stream = st;
         let Some(gi) = st.groups.get_index_of(&g) else { continue };

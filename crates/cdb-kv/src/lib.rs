@@ -333,6 +333,8 @@ pub struct Opts {
     /// May wait (a blocking command outside `MULTI`).
     pub may_block: bool,
     pub loading: bool,
+    /// Runs whatever `maxmemory` says.
+    pub over_limit: bool,
     pub read_only: bool,
     /// The database (`SELECT`) of the client.
     pub db: u32,
@@ -727,7 +729,7 @@ impl Kv {
             retry_as: None,
             seq: 0,
         };
-        if spec.flags & cmd::DENYOOM != 0 && !o.loading && self.over_limit() {
+        if spec.flags & cmd::DENYOOM != 0 && !o.loading && !o.over_limit && self.over_limit() {
             // (what takes no writes evicts nothing either)
             if let Some(e) = self.no_role() {
                 return refused(e);
@@ -1254,6 +1256,9 @@ impl Kv {
             aof::records(path, &mut |_| Ok(()))?;
         }
         let view = self.cluster().filter(|_| !o.loading);
+        // (the old keys are gone: half of the new ones, because they do not fit, would be the worst of all. As in Redis
+        // the limit holds for what comes after)
+        let o = &Opts { over_limit: true, ..*o };
         let foreign = |r: &[Bytes]| {
             let (Some(v), Some(spec)) = (&view, cmd::lookup(&r[0])) else {
                 return false;
@@ -1416,6 +1421,25 @@ impl Kv {
                 "function" => matches!(sub.as_slice(), b"load" | b"delete" | b"flush" | b"restore"),
                 _ => false,
             };
+            if forward && matches!(name.as_str(), "script" | "function") && sub == b"kill" {
+                // (any shard may be the one that runs the script)
+                let me = v.mine().and_then(|s| s.primary.as_ref()).filter(|p| p.id == v.me);
+                let me = me.map(|p| p.addr());
+                let mut last: Option<Reply> = None;
+                for a in proxy::primaries(&v) {
+                    let r = if me.as_ref() == Some(&a) {
+                        self.call_as(argv.clone(), &o)
+                    } else {
+                        there(&a, argv.clone())
+                    };
+                    match &r {
+                        Reply::Err(e) if e.starts_with("NOTBUSY") && last.is_some() => {}
+                        Reply::Err(_) => last = Some(r),
+                        _ => return r,
+                    }
+                }
+                return last.unwrap_or_else(|| Reply::err("CLUSTERDOWN no shard has a primary"));
+            }
             if everywhere && forward {
                 let me = v.mine().and_then(|s| s.primary.as_ref()).filter(|p| p.id == v.me);
                 let me = me.map(|p| p.addr());

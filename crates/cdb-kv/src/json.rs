@@ -64,16 +64,23 @@ impl J {
     /// `mem` from a few elements of each large array and object: what a write recomputes, so a write into
     /// a large document does not walk all of it.
     pub fn mem_estimate(&self) -> usize {
-        self.est(0)
+        self.est(&std::cell::Cell::new(4096))
     }
 
-    fn est(&self, depth: usize) -> usize {
+    /// `left`: how many more values are looked into.
+    fn est(&self, left: &std::cell::Cell<usize>) -> usize {
         const FEW: usize = 8;
-        if depth > 16 {
-            return 64;
-        }
         // (every value takes its place in the array or the object, whatever it is)
         const PLACE: usize = std::mem::size_of::<J>();
+        if left.get() == 0 {
+            return match self {
+                J::Arr(a) => 24 + a.len() * PLACE,
+                J::Obj(o) => 48 + o.len() * (PLACE + 48),
+                J::Str(s) => s.len(),
+                _ => 0,
+            };
+        }
+        left.set(left.get() - 1);
         // (FEW of n, evenly spread, scaled to n)
         let spread = |n: usize, at: &dyn Fn(usize) -> usize| -> usize {
             if n <= 2 * FEW {
@@ -84,11 +91,10 @@ impl J {
             s * n / FEW
         };
         match self {
-            J::Arr(a) => 24 + spread(a.len(), &|i| PLACE + a[i].est(depth + 1)),
+            J::Arr(a) => 24 + spread(a.len(), &|i| PLACE + a[i].est(left)),
             J::Obj(o) => {
                 48 + spread(o.len(), &|i| {
-                    o.get_index(i)
-                        .map_or(0, |(k, v)| PLACE + 40 + k.len() + v.est(depth + 1))
+                    o.get_index(i).map_or(0, |(k, v)| PLACE + 40 + k.len() + v.est(left))
                 })
             }
             J::Str(s) => s.len(),

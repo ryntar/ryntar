@@ -185,8 +185,12 @@ impl Replay {
             })?;
         }
         f(vec![b"RYNTAR.JOURNAL".to_vec()]);
+        // (a journal is synced after the next one was made: a power loss between the two leaves the older one cut and the
+        // newer one empty)
+        let empty = |p: &PathBuf| fs::metadata(p).is_ok_and(|m| m.len() == 0);
+        let tail = self.journals.iter().rposition(|p| !empty(p)).unwrap_or(0);
         for (i, p) in self.journals.iter().enumerate() {
-            let last = i + 1 == self.journals.len();
+            let last = i >= tail;
             let mut open: Option<(u64, Vec<Vec<Bytes>>)> = None;
             let end = each_record(p, last, &mut |r, at| {
                 if r[0].eq_ignore_ascii_case(b"multi") {
@@ -213,7 +217,10 @@ impl Replay {
             if last {
                 let end = open.map_or(end, |(at, _)| at);
                 if fs::metadata(p)?.len() > end {
-                    OpenOptions::new().write(true).open(p)?.set_len(end)?;
+                    let f = OpenOptions::new().write(true).open(p)?;
+                    f.set_len(end)?;
+                    // (before anything goes into a later one)
+                    f.sync_all()?;
                 }
                 self.aof.st.lock().unwrap_or_else(|p| p.into_inner()).size = end;
                 self.aof.wlock.lock().unwrap_or_else(|p| p.into_inner()).len = end;
@@ -686,6 +693,34 @@ mod tests {
 
     fn rec(s: &str) -> Vec<Bytes> {
         s.split(' ').map(|w| w.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn a_journal_cut_before_an_empty_one_is_read_as_the_last_one() {
+        let dir = temp("cut-rotation");
+        fs::create_dir_all(&dir).unwrap();
+        let set = |k: &str| {
+            let mut b = Vec::new();
+            resp::encode_cmd(&mut b, &[b"SET".to_vec(), k.as_bytes().to_vec(), b"v".to_vec()]);
+            b
+        };
+        let whole = set("a");
+        let mut cut = whole.clone();
+        cut.extend_from_slice(&set("b")[..9]);
+        fs::write(journal_path(&dir, 1), &cut).unwrap();
+        fs::write(journal_path(&dir, 2), b"").unwrap();
+        let read = || {
+            let (_, r) = Aof::open(&dir, Fsync::Always).unwrap();
+            let mut n = 0;
+            r.each(&mut |r| n += (r[0] == b"SET") as usize).map(|()| n)
+        };
+        assert_eq!(read().unwrap(), 1);
+        assert_eq!(fs::read(journal_path(&dir, 1)).unwrap(), whole);
+        // (with records after it the cut is damage)
+        fs::write(journal_path(&dir, 1), &cut).unwrap();
+        fs::write(journal_path(&dir, 2), set("c")).unwrap();
+        assert!(read().is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

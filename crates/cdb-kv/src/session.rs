@@ -167,11 +167,12 @@ impl Session {
     }
 
     fn flush(&mut self, out: &mut Vec<u8>) -> bool {
-        if self.seq > 0 {
-            let safe = self.kv.wait_durable(self.seq);
+        // (without a journal there is nothing to wait for on disk, but the replicas have to take the writes all the same)
+        let fed = crate::repl::Repl::take_fed();
+        if self.seq > 0 || fed > 0 {
+            let safe = self.seq == 0 || self.kv.wait_durable(self.seq);
             self.seq = 0;
             // (writes wait for replicas too, as many as asked of those there are)
-            let fed = crate::repl::Repl::take_fed();
             let want = self.kv.cfg.min_replicas.min(self.kv.repl.ready());
             let taken =
                 want == 0 || fed == 0 || self.kv.repl.wait(fed, want, Some(self.kv.cfg.replica_timeout)) >= want;
@@ -270,6 +271,7 @@ impl Session {
 
     fn opts(&self, may_block: bool) -> Opts {
         Opts {
+            over_limit: false,
             client: self.id,
             v3: self.v3,
             may_block,
@@ -491,25 +493,39 @@ impl Session {
 
     /// The reply of `addr` to `argv`, as it came; an error reply when it cannot be reached.
     fn forward(&mut self, addr: &str, argv: &[Bytes]) -> Vec<u8> {
-        // (a slot that moves to another shard answers TRYAGAIN for a moment: clients of a proxy do not know it)
+        // (a slot that moves to another shard answers TRYAGAIN for a moment, and MOVED after it: clients of a proxy know
+        // neither)
+        let (mut addr, mut hops) = (addr.to_string(), 0);
         for _ in 0..100 {
-            let r = match self.upstream(addr, &[argv.to_vec()]) {
+            let r = match self.upstream(&addr, &[argv.to_vec()]) {
                 Ok(mut r) => r.pop().unwrap_or_default(),
                 Err(e) => return crate::proxy::err(format!("CLUSTERDOWN the primary {addr} cannot be reached: {e}")),
             };
-            if !r.starts_with(b"-TRYAGAIN") {
+            // (the shard knows of a move before this node does)
+            if let Some(a) = r.strip_prefix(b"-MOVED ").and_then(moved_to) {
+                if hops < 5 {
+                    hops += 1;
+                    addr = a;
+                    continue;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            } else if r.starts_with(b"-TRYAGAIN") {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            } else {
                 return r;
             }
-            std::thread::sleep(std::time::Duration::from_millis(30));
             // (the slot may belong to another shard by now)
             if let Some(v) = self.kv.cluster() {
-                let keys = cmd::lookup(&argv[0]).map(|sp| sp.keys(argv)).unwrap_or_default();
-                if let Some(&k) = keys.first() {
-                    if let Some(p) = v.owner(crate::cluster::slot(&argv[k])).and_then(|o| o.primary.clone()) {
-                        if p.addr() != addr {
-                            return self.forward(&p.addr(), argv);
-                        }
-                    }
+                let name = String::from_utf8_lossy(&argv[0]).to_ascii_lowercase();
+                let keys = script_keys(&name, argv)
+                    .or_else(|| cmd::lookup(&argv[0]).map(|sp| sp.keys(argv)))
+                    .unwrap_or_default();
+                if let Some(p) = keys
+                    .first()
+                    .and_then(|&k| v.owner(crate::cluster::slot(&argv[k])))
+                    .and_then(|o| o.primary.clone())
+                {
+                    addr = p.addr();
                 }
             }
         }
@@ -523,6 +539,17 @@ impl Session {
         }
         let rs: Vec<Vec<u8>> = all.iter().map(|a| self.forward(a, argv)).collect();
         rs.iter().find(|r| r.first() == Some(&b'-')).unwrap_or(&rs[0]).clone()
+    }
+
+    /// `SCRIPT KILL` and `FUNCTION KILL`: any shard may be the one that runs the script.
+    fn kill_everywhere(&mut self, all: &[String], argv: &[Bytes]) -> Vec<u8> {
+        let rs: Vec<Vec<u8>> = all.iter().map(|a| self.forward(a, argv)).collect();
+        rs.iter()
+            .find(|r| r.first() != Some(&b'-'))
+            .or_else(|| rs.iter().find(|r| !r.starts_with(b"-NOTBUSY")))
+            .or(rs.first())
+            .cloned()
+            .unwrap_or_else(|| crate::proxy::err("CLUSTERDOWN no shard has a primary"))
     }
 
     /// Scripts and functions through a proxy: a script goes to the shard of its keys, what loads or deletes them to
@@ -564,6 +591,7 @@ impl Session {
             ("function", "load" | "delete" | "flush" | "restore") | ("script", "load" | "flush") => {
                 Some(self.broadcast(&all, argv))
             }
+            ("function" | "script", "kill") => Some(self.kill_everywhere(&all, argv)),
             ("function" | "script", _) => Some(any(self)),
             _ => None,
         }
@@ -965,10 +993,11 @@ impl Session {
         let mut waiting: Option<Waiting> = None;
         loop {
             let seen = kv.blk.asked(self.id);
-            // (the slot may have gone to another shard meanwhile)
+            // (the slot may have gone to another shard, or begun to, meanwhile: also while the replies before this
+            // command waited for the disk or a replica)
             self.slots = kv.slots_gen.load(Ordering::Acquire);
-            let elsewhere = match (&waiting, kv.cluster()) {
-                (Some(_), Some(v)) if !kv.proxy.load(Ordering::Relaxed) => self.cluster_route(&v, name, &argv),
+            let elsewhere = match kv.cluster() {
+                Some(v) if !kv.proxy.load(Ordering::Relaxed) => self.cluster_route(&v, name, &argv),
                 _ => None,
             };
             let mut moving = false;
@@ -1143,7 +1172,10 @@ impl Session {
         }
         // (these run with the data commands around them, under one lock of all keys; the few that need locks of their
         // own, as DBSIZE or FUNCTION, run between two such parts)
-        const TOGETHER: &[&str] = &["publish", "spublish", "ping", "echo", "time", "select", "wait"];
+        const TOGETHER: &[&str] = &[
+            "publish", "spublish", "ping", "echo", "time", "select", "wait", "client", "command", "pubsub", "slowlog",
+            "latency",
+        ];
         let names: Vec<String> = q
             .iter()
             .map(|c| String::from_utf8_lossy(&c[0]).to_ascii_lowercase())
@@ -1188,7 +1220,8 @@ impl Session {
                 self.seq = self.seq.max(seq);
                 let Some(r) = r else { return Reply::NilArray };
                 replies.extend(r.into_iter().zip(&names[i..j]).map(|(r, n)| crate::dbs::unmap(n, r)));
-                first = false;
+                // (with no command under these locks the watched keys are looked at again before the first that is)
+                first = j == i && j < q.len();
             }
             if j < q.len() {
                 replies.push(match self.session_cmd(&names[j], &q[j], out) {
@@ -1434,11 +1467,12 @@ impl Session {
                 } else if a.len() < 2 {
                     cmd::wrong_args("watch")
                 } else {
+                    let mut seen: std::collections::HashSet<Bytes> = self.watch.iter().map(|w| w.0.clone()).collect();
                     for k in &a[1..] {
-                        let k = &crate::dbs::key(self.db, k);
-                        if !self.watch.iter().any(|(w, _)| w == k) {
-                            let v = self.kv.version(k);
-                            self.watch.push((k.clone(), v));
+                        let k = crate::dbs::key(self.db, k);
+                        if seen.insert(k.clone()) {
+                            let v = self.kv.version(&k);
+                            self.watch.push((k, v));
                         }
                     }
                     // (a FLUSHALL touches only the watched keys it removes, as in Redis 7: the versions show it)
@@ -1969,13 +2003,27 @@ fn block_timeout(name: &str, a: &[Bytes]) -> Option<u64> {
         "bzpopmin" | "bzpopmax" => secs(&a[a.len() - 1]),
         "bzmpop" | "blmpop" => secs(&a[1]),
         "xread" | "xreadgroup" => {
-            let p = a.iter().position(|x| eq(x, "streams")).unwrap_or(a.len());
-            let b = a[..p].iter().position(|x| eq(x, "block"))?;
+            let p = cmd::streams_at(a).unwrap_or(a.len());
+            // (a group or a consumer may be named `block`)
+            let from = match a.iter().position(|x| eq(x, "group")) {
+                Some(g) if name == "xreadgroup" && g < p => g + 3,
+                _ => 1,
+            };
+            let b = from + a.get(from..p)?.iter().position(|x| eq(x, "block"))?;
             let ms = crate::num::parse_i64(a.get(b + 1)?)?;
             (ms >= 0).then_some(ms as u64)
         }
         _ => None,
     }
+}
+
+/// The address in the rest of a `-MOVED slot host:port` line.
+fn moved_to(r: &[u8]) -> Option<String> {
+    let mut w = std::str::from_utf8(r).ok()?.split_ascii_whitespace();
+    w.next()?.parse::<u16>().ok()?;
+    let a = w.next()?;
+    a.rsplit_once(':')?.1.parse::<u16>().ok()?;
+    Some(a.to_string())
 }
 
 /// Whether `name` is a command handled outside the command table (queued in `MULTI` as it is).

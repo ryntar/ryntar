@@ -1818,3 +1818,182 @@ fn many_random_members_of_a_sorted_set() {
     assert_eq!(all.len(), 30_000);
     s.stop();
 }
+
+#[test]
+fn a_group_may_have_the_name_of_an_option_and_a_quiet_wait_changes_nothing() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["XGROUP", "CREATE", "s", "streams", "$", "MKSTREAM"]);
+    let addr = s.addr;
+    let t = std::thread::spawn(move || {
+        let mut c = Cli::new(addr);
+        c.cmd(&[
+            "XREADGROUP",
+            "GROUP",
+            "streams",
+            "block",
+            "BLOCK",
+            "5000",
+            "STREAMS",
+            "s",
+            ">",
+        ])
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    // (the consumer waits and tries again now and then: that is no change of the stream)
+    c.cmd(&["WATCH", "s"]);
+    std::thread::sleep(Duration::from_millis(400));
+    c.cmd(&["MULTI"]);
+    c.cmd(&["XADD", "s", "7-1", "f", "v"]);
+    assert_eq!(c.cmd(&["EXEC"]), V::A(vec![b("7-1")]));
+    assert!(matches!(t.join().unwrap(), V::A(l) if l.len() == 1));
+    // (a new consumer is a change, even when there is nothing for it)
+    let x = c.cmd(&["XREADGROUP", "GROUP", "streams", "c2", "STREAMS", "s", ">"]);
+    assert_eq!(x, V::Nil);
+    assert!(matches!(c.cmd(&["XINFO", "CONSUMERS", "s", "streams"]), V::A(l) if l.len() == 2));
+    s.stop();
+}
+
+#[test]
+fn a_watched_key_is_checked_where_the_first_command_runs() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    // (many keys at once, each of them twice)
+    let many: Vec<String> = (0..50_000).map(|i| format!("w{}", i % 25_000)).collect();
+    let mut all = vec!["WATCH"];
+    all.extend(many.iter().map(|k| k.as_str()));
+    let t = Instant::now();
+    assert_eq!(c.cmd(&all), V::S("OK".into()));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    c.cmd(&["MULTI"]);
+    c.cmd(&["INFO", "server"]);
+    c.cmd(&["CLIENT", "ID"]);
+    c.cmd(&["SET", "w1", "mine"]);
+    assert!(matches!(c.cmd(&["EXEC"]), V::A(l) if l.len() == 3));
+    c.cmd(&["WATCH", "w1"]);
+    Cli::new(s.addr).cmd(&["SET", "w1", "theirs"]);
+    c.cmd(&["MULTI"]);
+    c.cmd(&["INFO", "server"]);
+    c.cmd(&["SET", "w1", "mine"]);
+    assert_eq!(c.cmd(&["EXEC"]), V::Nil);
+    assert_eq!(c.cmd(&["GET", "w1"]), b("theirs"));
+    s.stop();
+}
+
+#[test]
+fn a_bitfield_far_into_a_string_writes_its_own_bytes_only() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SET", "b", &"a".repeat(64)]);
+    // (a write across two bytes, one past the end, a read far behind it)
+    let r = c.cmd(&[
+        "BITFIELD",
+        "b",
+        "SET",
+        "u8",
+        "84",
+        "255",
+        "GET",
+        "u8",
+        "80",
+        "INCRBY",
+        "u8",
+        "800",
+        "7",
+        "GET",
+        "u8",
+        "4000000000",
+    ]);
+    assert_eq!(r, V::A(vec![V::I(22), V::I(111), V::I(7), V::I(0)]));
+    let V::B(v) = c.cmd(&["GET", "b"]) else { panic!() };
+    let mut want = "a".repeat(64).into_bytes();
+    want.resize(101, 0);
+    (want[10], want[11], want[100]) = (0x6f, 0xf1, 7);
+    assert_eq!(v, want);
+    // (an operation that fails on a missing key still makes it, as in Redis)
+    assert_eq!(
+        c.cmd(&["BITFIELD", "n", "OVERFLOW", "FAIL", "INCRBY", "u2", "16", "9"]),
+        V::A(vec![V::Nil])
+    );
+    assert_eq!(c.cmd(&["STRLEN", "n"]), V::I(3));
+    s.stop();
+}
+
+#[test]
+fn a_proxy_follows_the_shard_and_finds_the_script_to_kill() {
+    use cdb_kv::cluster::{Node, Shard, View};
+    let (sa, sb, p) = (start(None), start(None), start(None));
+    let node = |id: &str, s: &Server| Node {
+        id: id.into(),
+        host: "127.0.0.1".into(),
+        port: s.addr.port(),
+        offset: 0,
+    };
+    // (`at`: where the slots of the first shard end)
+    let view = |me: &str, at: u16, epoch: u64| View {
+        shards: vec![
+            Shard {
+                slots: vec![(0, at)],
+                primary: Some(node("a", &sa)),
+                replicas: vec![],
+            },
+            Shard {
+                slots: vec![(at + 1, 16383)],
+                primary: Some(node("b", &sb)),
+                replicas: vec![],
+            },
+        ],
+        me: me.into(),
+        epoch,
+        extra: vec![node("p", &p)],
+    };
+    // ("foo" is in slot 12182: the shards know that it moved to a, the proxy does not)
+    sa.kv.set_cluster(Some(view("a", 13000, 2)));
+    sb.kv.set_cluster(Some(view("b", 13000, 2)));
+    p.kv.proxy.store(true, std::sync::atomic::Ordering::Relaxed);
+    p.kv.set_cluster(Some(view("p", 8191, 1)));
+    let mut c = Cli::new(p.addr);
+    assert_eq!(c.cmd(&["SET", "foo", "1"]), V::S("OK".into()));
+    let get = "return redis.call('GET', KEYS[1])";
+    assert_eq!(c.cmd(&["EVAL", get, "1", "foo"]), b("1"));
+    assert_eq!(Cli::new(sa.addr).cmd(&["GET", "foo"]), b("1"));
+    // (a script that does not end runs on b, the second shard)
+    let key = (0..)
+        .map(|i| format!("z{i}"))
+        .find(|k| cdb_kv::cluster::slot(k.as_bytes()) > 13000)
+        .unwrap();
+    let addr = p.addr;
+    let t = std::thread::spawn(move || Cli::new(addr).cmd(&["EVAL", "while true do end", "1", &key]));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(c.cmd(&["SCRIPT", "KILL"]), V::S("OK".into()));
+    assert!(matches!(t.join().unwrap(), V::E(_)));
+    assert!(matches!(c.cmd(&["SCRIPT", "KILL"]), V::E(e) if e.starts_with("NOTBUSY")));
+    for s in [sa, sb, p] {
+        s.stop();
+    }
+}
+
+#[test]
+fn a_restore_goes_on_past_the_memory_limit() {
+    let (from, to) = (start(None), start(None));
+    let mut c = Cli::new(from.addr);
+    let big = "x".repeat(10_000);
+    for i in 0..200 {
+        c.cmd(&["SET", &format!("k{i}"), &big]);
+    }
+    let d = tmpdir("restore-limit");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("dump");
+    let mut w = std::fs::File::create(&f).unwrap();
+    from.kv.dump().write_to(&mut w).unwrap();
+    drop(w);
+    let mut c = Cli::new(to.addr);
+    c.cmd(&["SET", "old", "1"]);
+    c.cmd(&["CONFIG", "SET", "maxmemory", "1000000"]);
+    assert_eq!(to.kv.restore(&[f]).unwrap(), 200);
+    assert_eq!(c.cmd(&["DBSIZE"]), V::I(200));
+    assert!(matches!(c.cmd(&["SET", "one", "more"]), V::E(e) if e.starts_with("OOM")));
+    let _ = std::fs::remove_dir_all(&d);
+    from.stop();
+    to.stop();
+}

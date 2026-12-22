@@ -44,7 +44,11 @@ fn makes_value(rec: &[Bytes], key: usize) -> bool {
     let known = match rec[0].as_slice() {
         b"SET" => rec.len() == 3,
         b"JSON.SET" => rec.len() == 4,
-        b"RPUSH" | b"HSET" | b"SADD" | b"ZADD" | b"RYNTAR.XNEW" | b"XADD" | b"XSETID" | b"RYNTAR.XPEL" => true,
+        // (with its whole id: one made here would be another one on each replica)
+        b"XADD" => rec
+            .get(2)
+            .is_some_and(|id| id.contains(&b'-') && id.iter().all(|c| c.is_ascii_digit() || *c == b'-')),
+        b"RPUSH" | b"HSET" | b"SADD" | b"ZADD" | b"RYNTAR.XNEW" | b"XSETID" | b"RYNTAR.XPEL" => true,
         b"XGROUP" => matches!(rec[1].as_slice(), b"CREATE" | b"CREATECONSUMER"),
         _ => false,
     };

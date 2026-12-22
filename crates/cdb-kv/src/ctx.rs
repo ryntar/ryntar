@@ -319,6 +319,15 @@ impl<'a> Ctx<'a> {
         Some(e)
     }
 
+    /// `get_mut` for what is no change of the key to anyone (when a consumer was last seen).
+    pub fn quiet_mut(&mut self, key: &[u8]) -> Option<&mut Value> {
+        let h = self.kv.db.hash(key);
+        if !self.live(h, key) {
+            return None;
+        }
+        self.lk.shard(h).get_mut(h, key).map(|e| Arc::make_mut(&mut e.val))
+    }
+
     pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut Value> {
         self.entry_mut(key).map(|e| Arc::make_mut(&mut e.val))
     }

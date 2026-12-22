@@ -457,13 +457,21 @@ fn run_bitfield(c: &mut Ctx, a: &[Bytes], ro: bool) -> Reply {
         return Reply::err("ERR BITFIELD_RO only supports the GET subcommand");
     }
     let need = (maxbit >> 3) as usize + 1;
+    // (only the bytes the operations are about are copied, and put back: a bitmap may be large)
+    let from = (ops.iter().map(|o| o.off).min().unwrap_or(0) >> 3) as usize;
+    let to = ops.iter().map(|o| (o.off + o.bits as u64 - 1) >> 3).max().unwrap_or(0) as usize + 1;
     let (mut buf, grew, missing) = match read(c, &a[1]) {
-        Ok(Some(s)) => (s.clone(), s.len() < need, false),
-        Ok(None) => (Vec::new(), true, true),
+        Ok(s) => {
+            let len = s.map_or(0, |s| s.len());
+            let to = to.min(len.max(need));
+            let mut b = s.map(|s| s[from.min(len)..to.min(len)].to_vec()).unwrap_or_default();
+            b.resize(to - from, 0);
+            (b, len < need, s.is_none())
+        }
         Err(e) => return e,
     };
-    if buf.len() < need {
-        buf.resize(need, 0);
+    for o in &mut ops {
+        o.off -= (from as u64) << 3;
     }
     let s = &mut buf;
     let mut changes = 0;
@@ -519,7 +527,10 @@ fn run_bitfield(c: &mut Ctx, a: &[Bytes], ro: bool) -> Reply {
     if changes > 0 || grew || missing {
         match c.str_mut(&a[1], true) {
             Ok(Some(d)) => {
-                *d = buf;
+                if d.len() < need {
+                    d.resize(need, 0);
+                }
+                d[from..from + buf.len()].copy_from_slice(&buf);
                 d.reserve(1);
             }
             Ok(None) => return syntax(),
