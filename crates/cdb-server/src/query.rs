@@ -2079,6 +2079,8 @@ pub(crate) type RangePreds = Vec<(u32, [Option<J>; 4], crate::datemath::DateOpts
 /// Tokens with their weights.
 type SparseTokens = Arc<Vec<(String, f32)>>;
 
+pub(crate) type AggFilters = HashMap<(usize, u64), Arc<RoaringBitmap>>;
+
 pub struct ShardCtx<'a> {
     pub index: &'a Index,
     pub snap: &'a ShardSnapshot,
@@ -2124,6 +2126,9 @@ pub struct ShardCtx<'a> {
     /// core predicates of `range` queries (bounds and date options as the key), converted once per request
     /// instead of once per segment (see `exec::clause::range_pred_cached`)
     pub(crate) range_preds: std::sync::Mutex<RangePreds>,
+    /// the documents of the filters of aggregations, by the address of the query and the segment: kept while
+    /// aggregations are collected for one bucket after another (`aggs::ext::replay`), `None` otherwise
+    pub(crate) agg_filters: std::sync::Mutex<Option<AggFilters>>,
     /// what this shard's part of the request holds in the query memory pool (`qmem`): given back when the
     /// context is dropped
     pub(crate) mem: crate::qmem::QueryMem,
@@ -2447,6 +2452,7 @@ impl<'a> ShardCtx<'a> {
             new_exec: !crate::exec::legacy_enabled(),
             term_lists: Arc::default(),
             range_preds: std::sync::Mutex::new(Vec::new()),
+            agg_filters: std::sync::Mutex::new(None),
             mem: crate::qmem::QueryMem::new(index.query_budget()),
         }
     }

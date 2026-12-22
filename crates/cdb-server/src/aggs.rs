@@ -3777,6 +3777,23 @@ fn named_docs(
     Ok(docs)
 }
 
+/// The documents of the filter of an aggregation, which may be asked for again for the next bucket.
+fn filter_once(ctx: &ShardCtx<'_>, q: &Q, st: &SegState) -> EsResult<RoaringBitmap> {
+    let key = (std::ptr::from_ref(q) as usize, st.seg.id);
+    let kept = match ctx.agg_filters.lock().as_deref() {
+        Ok(Some(m)) => m.get(&key).cloned(),
+        _ => None,
+    };
+    if let Some(b) = kept {
+        return Ok((*b).clone());
+    }
+    let docs = crate::exec::filter_docs(ctx, q, st)?;
+    if let Ok(Some(m)) = ctx.agg_filters.lock().as_deref_mut() {
+        m.insert(key, Arc::new(docs.clone()));
+    }
+    Ok(docs)
+}
+
 fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>> {
     if let Kind::Nested { .. } | Kind::ReverseNested { .. } = &d.kind {
         return prep_nested(d, ctx, st);
@@ -3892,11 +3909,11 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         None => None,
     };
     let docs = match &d.kind {
-        Kind::Filter(q) => vec![crate::exec::filter_docs(ctx, q, st)?],
+        Kind::Filter(q) => vec![filter_once(ctx, q, st)?],
         Kind::Nums { filters, .. } if !filters.is_empty() => filters
             .iter()
             .map(|q| match q {
-                Some(q) => crate::exec::filter_docs(ctx, q, st),
+                Some(q) => filter_once(ctx, q, st),
                 None => Ok(RoaringBitmap::new()),
             })
             .collect::<EsResult<_>>()?,

@@ -153,7 +153,7 @@ pub fn column(ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Arc<Dv>> {
                 Some(&c) => c,
                 None => {
                     let c = first.len() as u32;
-                    if c % 1024 == 0 {
+                    if c.is_multiple_of(1024) {
                         crate::memgov::check_search("<fielddata>")?;
                     }
                     first.push(row);

@@ -1622,8 +1622,12 @@ fn replay(d: &AggDef, docs: &[SDoc], ctx: &ShardCtx<'_>, hops: &[&AggDef], targe
     if d.subs.is_empty() {
         return Ok(());
     }
+    if let Ok(mut f) = ctx.agg_filters.lock() {
+        f.get_or_insert_default();
+    }
     let mut at = 0;
     while at < docs.len() {
+        crate::util::in_time();
         let seg = docs[at].0;
         let end = at + docs[at..].iter().take_while(|x| x.0 == seg).count();
         let (start, group) = (at, &docs[at..end]);
