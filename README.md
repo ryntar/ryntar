@@ -17,10 +17,12 @@ Images for linux/amd64 and linux/arm64, about 31 MB to download.
 
 ![Elasticsearch vs Ryntar: median search p50 by query group, ms](docs/img/ryntar-vs-es.png)
 
-Rally, seven tracks (geonames, pmc, http_logs, nested, geopoint, dense_vector, nyc_taxis), both engines on the same
-machine on the same day with a 4 GB memory limit, Elasticsearch 9.5.7: of 157 operations 143 have p50, p90 and
-throughput not worse than Elasticsearch, 3 are worse; median search p50 1.84 ms against 5.08 ms. Details and the
-operations that do not pass: [release notes for 1.1.0](https://github.com/ryntar/ryntar/releases/tag/v1.1.0).
+Rally, seven tracks (geonames, pmc, http_logs, nested, geopoint, dense_vector, nyc_taxis), 2026-12-21: both engines
+on the same machine, one after the other, with a 4 GB memory limit, Elasticsearch 9.5.7. Of 157 operations 141 have
+p50, p90 and throughput not worse than Elasticsearch, 5 are worse, 11 cannot be compared (Elasticsearch returned errors
+or Rally recorded no latency). Median search p50: 1.68 ms against 5.47 ms, without the 15 operations where ryntar is
+more than 20 times faster. Slower than Elasticsearch: nested queries, p50 20.5 against 18.7 ms, and with `inner_hits`
+21.5 against 19.4 ms. All five: [release notes for 1.3.0](https://github.com/ryntar/ryntar/releases/tag/v1.3.0).
 
 ## ryntar-server from source
 
