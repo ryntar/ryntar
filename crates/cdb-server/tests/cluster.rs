@@ -799,6 +799,49 @@ fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
     assert_eq!(redis(c.kv[r], &["GET", "after"]).unwrap(), "y");
 }
 
+/// A primary that freezes and wakes up after another node took its place acknowledges no write.
+#[cfg(unix)]
+#[test]
+fn a_kv_primary_that_was_frozen_acknowledges_no_lost_writes() {
+    let c = Cluster::start_with("kvfrozen", true);
+    let p = wait_primary(&c, &[0, 1, 2], "at the start");
+    let signal = |s: &str| {
+        let ok = Command::new("kill")
+            .args([s, &c.nodes[p].id().to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "kill {s}");
+    };
+    signal("-STOP");
+    // (writes that wait in its queue all this time)
+    let port = c.kv[p];
+    let queued: Vec<_> = (0..4)
+        .map(|i| std::thread::spawn(move || (i, redis(port, &["SET", &format!("old{i}"), "1"]))))
+        .collect();
+    let rest: Vec<usize> = (0..3).filter(|&i| i != p).collect();
+    // (the clients of `redis` wait 10 s: the frozen node wakes up while the first ones may still be there)
+    let q = wait_primary(&c, &rest, "after the freeze");
+    let late: Vec<_> = (4..8)
+        .map(|i| std::thread::spawn(move || (i, redis(port, &["SET", &format!("old{i}"), "1"]))))
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    signal("-CONT");
+    for (i, r) in queued.into_iter().chain(late).map(|h| h.join().unwrap()) {
+        if r.as_deref() == Ok("+OK") {
+            assert_eq!(
+                redis(c.kv[q], &["GET", &format!("old{i}")]).unwrap(),
+                "1",
+                "write {i} is lost"
+            );
+        }
+    }
+    let t0 = Instant::now();
+    while !redis(port, &["SET", "x", "1"]).is_ok_and(|r| r.starts_with("-READONLY")) {
+        assert!(t0.elapsed() < Duration::from_secs(20), "it does not become a replica");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The reply of `port` to `args`, following `MOVED` once.
 fn redis_routed(port: u16, args: &[&str]) -> Result<String, String> {
     let r = redis(port, args)?;

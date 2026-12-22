@@ -1502,7 +1502,7 @@ impl Kv {
             if replica {
                 return out(Reply::err("READONLY You can't write against a read only replica."));
             }
-            if let Some(e) = self.no_replicas() {
+            if let Some(e) = self.no_writes() {
                 return out(e);
             }
             if flags & ALLOW_OOM == 0 {
@@ -2189,8 +2189,21 @@ fn check(r: &Run, spec: &Spec, argv: &[Bytes]) -> Option<Reply> {
     if !arity_ok(spec, argv.len()) {
         return Some(Reply::err("ERR Wrong number of args calling Redis command from script"));
     }
+    if let Some(v) = r.kv.cluster() {
+        for i in spec.keys(argv) {
+            let slot = crate::cluster::slot(&argv[i]);
+            if !matches!(v.route(&[slot], spec.write(), true), crate::cluster::Route::Here) {
+                return Some(Reply::err(
+                    "ERR Script attempted to access a non local key in a cluster node",
+                ));
+            }
+            if spec.write() && r.kv.slot_moving(slot) {
+                return Some(Reply::err("TRYAGAIN the slot is moving to another shard, try again"));
+            }
+        }
+    }
     if spec.write() {
-        if let Some(e) = r.kv.no_replicas() {
+        if let Some(e) = r.kv.no_writes() {
             return Some(e);
         }
         if r.flags & NO_WRITES != 0 {

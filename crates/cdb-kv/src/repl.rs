@@ -150,6 +150,13 @@ impl Repl {
         *lock(&self.id) == id || (!prev.0.is_empty() && prev.0 == id && off <= prev.1)
     }
 
+    /// A store that took writes becomes a replica: it has applied what it wrote.
+    pub fn demote(&self) {
+        if !self.replica.swap(true, Relaxed) {
+            self.applied.store(self.end(), Relaxed);
+        }
+    }
+
     /// The history and offset the journal ends at, after a restart.
     pub fn load(&self, id: &str, off: u64) {
         *lock(&self.id) = id.to_string();

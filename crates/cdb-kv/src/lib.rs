@@ -186,6 +186,20 @@ pub struct ClientInfo {
     pub replica: bool,
 }
 
+/// The right of a primary to take writes, given by the masters for some time.
+#[derive(Clone, Copy)]
+struct Lease {
+    /// By both clocks: the wall clock can be set back, the other one stands still while a machine sleeps.
+    until: std::time::Instant,
+    until_ms: u64,
+}
+
+impl Lease {
+    fn over(&self) -> bool {
+        std::time::Instant::now() >= self.until || now_ms() as u64 >= self.until_ms
+    }
+}
+
 pub struct Kv {
     pub db: Db,
     pub ps: PubSub,
@@ -226,10 +240,13 @@ pub struct Kv {
     cluster_on: AtomicBool,
     /// Messages published here, for the primaries of the other shards.
     pub pub_out: Mutex<std::collections::VecDeque<(Bytes, Bytes)>>,
+    pub(crate) pub_more: std::sync::Condvar,
     /// The user and password this node uses on the others (the cluster's).
     pub cluster_auth: Mutex<Option<(String, String)>>,
     /// This node holds no keys: commands with keys go to the primaries of their shards (`proxy.rs`).
     pub proxy: AtomicBool,
+    /// Until when a primary of a cluster takes writes (None: always, a node without a cluster).
+    lease: Mutex<Option<Lease>>,
     /// Slot ranges being copied to another shard: writes to them answer TRYAGAIN (`migrate.rs`).
     pub(crate) moving: RwLock<Vec<(u16, u16)>>,
     /// What this node answers as a Sentinel.
@@ -383,8 +400,10 @@ impl Kv {
             cluster_view: RwLock::new(None),
             cluster_on: AtomicBool::new(false),
             pub_out: Mutex::new(std::collections::VecDeque::new()),
+            pub_more: std::sync::Condvar::new(),
             cluster_auth: Mutex::new(None),
             proxy: AtomicBool::new(false),
+            lease: Mutex::new(None),
             moving: RwLock::new(Vec::new()),
             sentinel_view: RwLock::new(None),
             sentinel_on: AtomicBool::new(false),
@@ -528,21 +547,17 @@ impl Kv {
     pub fn set_meta(&self, k: &str, v: &str) {
         let _lk = self.db.lock_all();
         self.meta_local(k, Some(v.to_string()));
-        if let Some(a) = &self.aof {
-            a.append(&[vec![
-                b"RYNTAR.META".to_vec(),
-                k.as_bytes().to_vec(),
-                v.as_bytes().to_vec(),
-            ]]);
-        }
+        self.journal(&[vec![
+            b"RYNTAR.META".to_vec(),
+            k.as_bytes().to_vec(),
+            v.as_bytes().to_vec(),
+        ]]);
     }
 
     pub fn del_meta(&self, k: &str) {
         let _lk = self.db.lock_all();
         self.meta_local(k, None);
-        if let Some(a) = &self.aof {
-            a.append(&[vec![b"RYNTAR.UNMETA".to_vec(), k.as_bytes().to_vec()]]);
-        }
+        self.journal(&[vec![b"RYNTAR.UNMETA".to_vec(), k.as_bytes().to_vec()]]);
     }
 
     pub fn indices(&self) -> Vec<(String, Bytes)> {
@@ -568,13 +583,11 @@ impl Kv {
             // (under every lock: no write to a hash falls between the declaration and the copy)
             let mut lk = self.db.lock_all();
             self.declare_index_local(name, prefix);
-            if let Some(a) = &self.aof {
-                a.append(&[vec![
-                    b"RYNTAR.INDEX".to_vec(),
-                    name.as_bytes().to_vec(),
-                    prefix.to_vec(),
-                ]]);
-            }
+            self.journal(&[vec![
+                b"RYNTAR.INDEX".to_vec(),
+                name.as_bytes().to_vec(),
+                prefix.to_vec(),
+            ]]);
             let now = now_ms();
             let mut out = Vec::new();
             for g in lk.shards() {
@@ -598,9 +611,7 @@ impl Kv {
     pub fn drop_index(&self, name: &str) {
         let _lk = self.db.lock_all();
         self.drop_index_local(name);
-        if let Some(a) = &self.aof {
-            a.append(&[vec![b"RYNTAR.UNINDEX".to_vec(), name.as_bytes().to_vec()]]);
-        }
+        self.journal(&[vec![b"RYNTAR.UNINDEX".to_vec(), name.as_bytes().to_vec()]]);
     }
 
     /// Runs one data command (one of the command table) under the locks of its keys.
@@ -633,7 +644,7 @@ impl Kv {
             };
         }
         if spec.write() && !o.loading {
-            if let Some(e) = self.no_replicas() {
+            if let Some(e) = self.no_writes() {
                 return Out {
                     reply: e,
                     would_block: false,
@@ -725,7 +736,11 @@ impl Kv {
                 replies.push(unknown_command(argv));
                 continue;
             };
-            if let Some(e) = spec.write().then(|| self.no_replicas()).flatten() {
+            if spec.write() && self.repl.replica.load(Ordering::Relaxed) {
+                replies.push(Reply::err("READONLY You can't write against a read only replica."));
+                continue;
+            }
+            if let Some(e) = spec.write().then(|| self.no_writes()).flatten() {
                 replies.push(e);
                 continue;
             }
@@ -804,11 +819,17 @@ impl Kv {
         }
     }
 
-    /// Waits for the journal (`appendfsync always`).
-    pub fn wait_durable(&self, seq: u64) {
-        if let Some(a) = &self.aof {
-            a.wait(seq);
+    /// `reply` once its records are as safe as asked, or the error when they cannot be written.
+    pub(crate) fn durable(&self, seq: u64, reply: Reply) -> Reply {
+        if self.wait_durable(seq) {
+            return reply;
         }
+        Reply::err("MISCONF Errors writing to the AOF file: the write is not on disk")
+    }
+
+    /// Waits until the records up to `seq` are as safe as asked; `false`: the journal cannot be written.
+    pub fn wait_durable(&self, seq: u64) -> bool {
+        self.aof.as_ref().is_none_or(|a| a.wait(seq))
     }
 
     /// Effects of a command after its locks: notifications, index updates, blocked clients.
@@ -844,8 +865,31 @@ impl Kv {
         }
     }
 
-    /// NOREPLICAS when `min-replicas-to-write` asks for more replicas than are attached.
-    pub(crate) fn no_replicas(&self) -> Option<Reply> {
+    /// This node may take writes as a primary for `time` from `asked` (and `asked_ms`, the wall clock then): when the
+    /// masters were asked, not when their answer came, which may have waited in a queue for long.
+    pub fn grant(&self, asked: std::time::Instant, asked_ms: u64, time: std::time::Duration) {
+        *self.lease.lock().unwrap_or_else(|p| p.into_inner()) = Some(Lease {
+            until: asked + time,
+            until_ms: asked_ms + time.as_millis() as u64,
+        });
+    }
+
+    /// Why this node takes no writes now: its journal cannot be written, it lost the masters of its cluster (another
+    /// node may be the primary by now), or `min-replicas-to-write` asks for more replicas than are attached.
+    pub(crate) fn no_writes(&self) -> Option<Reply> {
+        if let Some(e) = self.aof.as_ref().and_then(|a| a.refusal()) {
+            return Some(e);
+        }
+        let replica = self.repl.replica.load(Ordering::Relaxed);
+        if !replica
+            && self
+                .lease
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|l| l.over())
+        {
+            return Some(Reply::err("CLUSTERDOWN this node has lost the masters of the cluster"));
+        }
         let n = MIN_TO_WRITE.load(Ordering::Relaxed);
         (n > 0 && !self.repl.replica.load(Ordering::Relaxed) && self.repl.replicas().len() < n)
             .then(|| Reply::err("NOREPLICAS Not enough good replicas to write."))
@@ -1039,7 +1083,9 @@ impl Kv {
                     if let Reply::Err(e) = &out.reply {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("kv restore: {e}")));
                     }
-                    self.wait_durable(out.seq);
+                    if !self.wait_durable(out.seq) {
+                        return Err(io::Error::other("kv restore: the journal cannot be written"));
+                    }
                 }
             }
             Ok(())
@@ -1113,8 +1159,7 @@ impl Kv {
             return unknown_command(&argv);
         }
         let out = self.run(&argv, &Opts::default());
-        self.wait_durable(out.seq);
-        out.reply
+        self.durable(out.seq, out.reply)
     }
 }
 
@@ -1153,8 +1198,8 @@ impl Kv {
         let r = self.call(argv);
         let fed = repl::Repl::take_fed();
         let want = self.cfg.min_replicas.min(self.repl.replicas().len());
-        if want > 0 && fed > 0 {
-            self.repl.wait(fed, want, Some(self.cfg.replica_timeout));
+        if want > 0 && fed > 0 && self.repl.wait(fed, want, Some(self.cfg.replica_timeout)) < want {
+            return Reply::err("NOREPLICAS the write reached no replica in time: it may be lost");
         }
         r
     }
@@ -1180,6 +1225,21 @@ impl Kv {
             cluster::fanout::push(self, ch, msg);
         }
         n
+    }
+
+    /// The keys of database 0 in the hash slots `from..=to`.
+    pub fn keys_in_slots(&self, from: u16, to: u16) -> Vec<Bytes> {
+        let now = now_ms();
+        let mut out = Vec::new();
+        for i in 0..db::SHARDS {
+            let sh = self.db.shard(i);
+            let here = sh
+                .all()
+                .filter(|e| !e.expired(now) && (from..=to).contains(&cluster::slot(&e.key)))
+                .map(|e| e.key.clone());
+            out.extend(here);
+        }
+        out
     }
 
     /// Up to `max` keys of database 0 in hash slot `s`.

@@ -91,9 +91,43 @@ impl SegFile {
 #[derive(Clone, Debug)]
 struct Seg {
     file: Arc<SegFile>,
-    ids: Vec<Sid>,
-    at: Vec<u64>,
-    len: Vec<u32>,
+    ids: Trimmed<Sid>,
+    at: Trimmed<u64>,
+    len: Trimmed<u32>,
+}
+
+/// A vector whose first values go one by one without moving the others (streams are trimmed at their start).
+#[derive(Clone, Debug)]
+struct Trimmed<T> {
+    v: Vec<T>,
+    from: usize,
+}
+
+impl<T> From<Vec<T>> for Trimmed<T> {
+    fn from(v: Vec<T>) -> Self {
+        Trimmed { v, from: 0 }
+    }
+}
+
+impl<T> std::ops::Deref for Trimmed<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.v[self.from..]
+    }
+}
+
+impl<T> Trimmed<T> {
+    fn remove(&mut self, k: usize) {
+        if k > 0 {
+            self.v.remove(self.from + k);
+            return;
+        }
+        self.from += 1;
+        if self.from > self.v.len() / 2 {
+            self.v.drain(..self.from);
+            self.from = 0;
+        }
+    }
 }
 
 impl Seg {
@@ -652,9 +686,9 @@ impl Log {
         self.cold_len += ids.len();
         self.cold.push(Seg {
             file: Arc::new(file),
-            ids,
-            at,
-            len,
+            ids: ids.into(),
+            at: at.into(),
+            len: len.into(),
         });
     }
 }

@@ -136,6 +136,7 @@ pub struct Ctx<'a> {
     pub db: u32,
     pub fx: Effects,
     touched: Vec<Bytes>,
+    touched_set: rustc_hash::FxHashSet<Bytes>,
 }
 
 impl<'a> Ctx<'a> {
@@ -155,6 +156,7 @@ impl<'a> Ctx<'a> {
             db: 0,
             fx: Effects::default(),
             touched: Vec::new(),
+            touched_set: Default::default(),
         }
     }
 
@@ -217,7 +219,20 @@ impl<'a> Ctx<'a> {
 
     /// Marks `key` modified: a new version, memory counted again, empty aggregates removed (in `finish`).
     pub fn touch(&mut self, key: &[u8]) {
-        if !self.touched.iter().any(|k| k == key) {
+        // (few keys as a rule; a set of them once there are more)
+        const FEW: usize = 16;
+        let new = if self.touched.len() < FEW {
+            !self.touched.iter().any(|k| k == key)
+        } else {
+            if self.touched_set.is_empty() {
+                self.touched_set = self.touched.iter().cloned().collect();
+            }
+            !self.touched_set.contains(key)
+        };
+        if new {
+            if self.touched.len() >= FEW {
+                self.touched_set.insert(key.to_vec());
+            }
             self.touched.push(key.to_vec());
         }
         self.fx.wake = true;
@@ -365,6 +380,7 @@ impl<'a> Ctx<'a> {
     /// Applies what the touched keys need: versions, memory, removal of empty aggregates, index updates.
     pub fn finish(&mut self) {
         let touched = std::mem::take(&mut self.touched);
+        self.touched_set.clear();
         self.fx.by = self.client;
         if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) && !touched.is_empty() {
             self.kv.ft.lock().unwrap_or_else(|p| p.into_inner()).touched(&touched);
@@ -385,11 +401,10 @@ impl<'a> Ctx<'a> {
             }
             e.ver = ver;
             if let Value::List(l) = &*e.val {
-                let mut l2 = l.clone();
-                l2.reencode(false);
-                if l2.quick != l.quick {
+                let quick = l.quick_after(false);
+                if quick != l.quick {
                     if let Value::List(l) = Arc::make_mut(&mut e.val) {
-                        l.quick = l2.quick;
+                        l.quick = quick;
                     }
                 }
             }

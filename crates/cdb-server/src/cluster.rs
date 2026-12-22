@@ -856,7 +856,7 @@ impl Node {
     }
 
     /// Internal GET to another node, authenticated with the cluster secret.
-    fn internal_get(&self, url: &str) -> ureq::Request {
+    pub(crate) fn internal_get(&self, url: &str) -> ureq::Request {
         crate::auth::sign(self.agent.get(url))
     }
 
@@ -1127,13 +1127,27 @@ impl Node {
             }
             let s = self.sm.get();
             // liveness: 3 consecutive misses (~3 s) — the node is unavailable
-            for (id, n) in &s.nodes {
-                let ok = id == &self.conf.id
-                    || self
-                        .internal_get(&crate::tls::peer_url(&n.addr, "/_internal/ping"))
-                        .timeout(Duration::from_millis(800))
-                        .call()
-                        .is_ok();
+            // (all at once: nodes that are gone must not delay the word to the others)
+            let me = &*self;
+            let oks: Vec<bool> = std::thread::scope(|sc| {
+                let hs: Vec<_> = s
+                    .nodes
+                    .iter()
+                    .map(|(id, n)| {
+                        sc.spawn(move || {
+                            if id == &me.conf.id {
+                                return true;
+                            }
+                            me.internal_get(&crate::tls::peer_url(&n.addr, "/_internal/ping"))
+                                .timeout(Duration::from_millis(800))
+                                .call()
+                                .is_ok()
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap_or(false)).collect()
+            });
+            for ((id, n), ok) in s.nodes.iter().zip(oks) {
                 let m = misses.entry(id.clone()).or_default();
                 if ok {
                     *m = 0;
@@ -2770,6 +2784,9 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             ok(serde_json::to_value(&*n.sm.get()).unwrap_or(J::Null))
         }
         ("GET", ["_internal", "ping"]) => ok(json!({"id": n.conf.id, "ready": n.ready()})),
+        ("GET", ["_internal", "kv", "lease"]) => {
+            ok(json!({"granted": crate::kvglue::may_lead(n, req.param("node").unwrap_or(""))}))
+        }
         ("GET", ["_internal", "copies"]) => {
             let c = n.copies.lock().map(|c| c.iter().map(|((u, s), x)| json!({"uuid": u, "shard": s, "primary": x.primary, "started": x.started, "term": x.term, "base": x.base, "recovering": x.recovering})).collect::<Vec<_>>()).unwrap_or_default();
             ok(J::Array(c))

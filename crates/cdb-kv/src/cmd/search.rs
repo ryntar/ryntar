@@ -693,6 +693,11 @@ fn docs(c: &mut Ctx, ix: &Index) -> Vec<Arc<Doc>> {
 
 #[derive(Clone, Debug)]
 enum Node {
+    /// Any of these terms of the index ([`resolve`]).
+    Terms {
+        list: Vec<String>,
+        mask: u64,
+    },
     Token {
         t: String,
         mask: u64,
@@ -739,7 +744,10 @@ enum Node {
 impl Node {
     fn set_mask(&mut self, m: u64) {
         match self {
-            Node::Token { mask, .. } | Node::Affix { mask, .. } | Node::Fuzzy { mask, .. } => *mask &= m,
+            Node::Token { mask, .. }
+            | Node::Affix { mask, .. }
+            | Node::Fuzzy { mask, .. }
+            | Node::Terms { mask, .. } => *mask &= m,
             Node::Phrase { kids, .. } | Node::Union(kids) => kids.iter_mut().for_each(|k| k.set_mask(m)),
             Node::Not(k) | Node::Opt(k) => k.set_mask(m),
             _ => {}
@@ -1601,39 +1609,12 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats) -> Option<R<'a>> {
         },
         Node::Opt(k) => Some(eval(k, d, st).unwrap_or(R::Virt { freq: 1.0, w: 0.0 })),
         Node::All => Some(R::Virt { freq: 1.0, w: 1.0 }),
-        Node::Affix {
-            s,
-            prefix,
-            suffix,
-            mask,
-        } => {
-            if s.chars().count() < MIN_PREFIX {
-                return None;
-            }
-            let m: Vec<R> = st
-                .df
-                .keys()
-                .filter(|t| !t.starts_with('+'))
-                .filter(|t| match (prefix, suffix) {
-                    (true, false) => t.starts_with(s.as_str()),
-                    (false, true) => t.ends_with(s.as_str()),
-                    _ => t.contains(s.as_str()),
-                })
-                .take(MAX_EXPANSIONS)
-                .filter_map(|t| term(d, st, t, *mask))
-                .collect();
+        // (as `resolve` leaves them)
+        Node::Terms { list, mask } => {
+            let m: Vec<R> = list.iter().filter_map(|t| term(d, st, t, *mask)).collect();
             (!m.is_empty()).then_some(R::Agg { kids: m })
         }
-        Node::Fuzzy { t, d: dist, mask } => {
-            let m: Vec<R> = st
-                .df
-                .keys()
-                .filter(|x| lev(x, t) <= *dist)
-                .take(MAX_EXPANSIONS)
-                .filter_map(|x| term(d, st, x, *mask))
-                .collect();
-            (!m.is_empty()).then_some(R::Agg { kids: m })
-        }
+        Node::Affix { .. } | Node::Fuzzy { .. } => None,
         Node::Tag { field, vals } => {
             let have = &d.tags[*field];
             let mut m = Vec::new();
@@ -1702,7 +1683,6 @@ fn parse_query(q: &str, ix: &Index, verbatim: bool, stop: bool) -> Result<Option
     Ok(n.map(|n| expand(n, ix, verbatim)))
 }
 
-/// The documents a query matches, with their scores, in the order of their ids.
 /// The text fields among `names`, as the mask of terms has them.
 fn fields_mask(ix: &Index, names: &[String]) -> u64 {
     let text = |n: &String| {
@@ -1713,6 +1693,7 @@ fn fields_mask(ix: &Index, names: &[String]) -> u64 {
     names.iter().filter_map(text).fold(0, |m, i| m | 1u64 << i.min(63))
 }
 
+/// The documents a query matches, with their scores, in the order of their ids.
 fn run_query(
     c: &mut Ctx,
     ix: &Index,
@@ -1766,6 +1747,12 @@ fn merge(a: &[u64], b: &[u64]) -> Vec<u64> {
 fn candidates(n: &Node, st: &Stats) -> Option<Vec<u64>> {
     match n {
         Node::Token { t, .. } => Some(st.post.get(t).cloned().unwrap_or_default()),
+        Node::Terms { list, .. } => {
+            let mut all: Vec<u64> = list.iter().filter_map(|t| st.post.get(t)).flatten().copied().collect();
+            all.sort_unstable();
+            all.dedup();
+            Some(all)
+        }
         Node::Union(kids) => {
             let mut all: Vec<u64> = Vec::new();
             for k in kids {
@@ -1816,6 +1803,7 @@ type Hit = (Arc<Doc>, f64);
 fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats) -> Vec<(Arc<Doc>, f64)> {
     let mut out = Vec::new();
     let some: Vec<&Arc<Doc>>;
+    let node = &resolve(node, st);
     let docs: Box<dyn Iterator<Item = &Arc<Doc>>> = match candidates(node, st) {
         // (most of the documents: going through all of them is cheaper than looking each up)
         Some(ids) if ids.len() < ds.len() / 4 => {
@@ -1842,6 +1830,58 @@ fn index_of(c: &Ctx, a: &[Bytes]) -> Result<Index, Reply> {
     let name = String::from_utf8_lossy(&a[1]).to_string();
     let ft = c.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
     ft.idx.get(&name).cloned().ok_or_else(unknown_index)
+}
+
+/// The query with the terms of the index in the place of prefixes, suffixes and words with typos: they are looked for
+/// once, not once a document.
+fn resolve(n: &Node, st: &Stats) -> Node {
+    let all = |v: &[Node]| v.iter().map(|k| resolve(k, st)).collect();
+    match n {
+        Node::Affix {
+            s,
+            prefix,
+            suffix,
+            mask,
+        } => {
+            let mut list = Vec::new();
+            if s.chars().count() >= MIN_PREFIX {
+                let from = if *prefix && !*suffix { s.as_str() } else { "" };
+                list = st
+                    .df
+                    .range::<str, _>((std::ops::Bound::Included(from), std::ops::Bound::Unbounded))
+                    .map(|(t, _)| t)
+                    .take_while(|t| t.starts_with(from))
+                    .filter(|t| !t.starts_with('+'))
+                    .filter(|t| match (prefix, suffix) {
+                        (true, false) => true,
+                        (false, true) => t.ends_with(s.as_str()),
+                        _ => t.contains(s.as_str()),
+                    })
+                    .take(MAX_EXPANSIONS)
+                    .cloned()
+                    .collect();
+            }
+            Node::Terms { list, mask: *mask }
+        }
+        Node::Fuzzy { t, d, mask } => Node::Terms {
+            list: st
+                .df
+                .keys()
+                .filter(|x| lev(x, t) <= *d)
+                .take(MAX_EXPANSIONS)
+                .cloned()
+                .collect(),
+            mask: *mask,
+        },
+        Node::Union(kids) => Node::Union(all(kids)),
+        Node::Phrase { kids, exact } => Node::Phrase {
+            kids: all(kids),
+            exact: *exact,
+        },
+        Node::Not(k) => Node::Not(Box::new(resolve(k, st))),
+        Node::Opt(k) => Node::Opt(Box::new(resolve(k, st))),
+        n => n.clone(),
+    }
 }
 
 /// The query with its `$name` parameters in place. Values are not looked through again: names in them would make a

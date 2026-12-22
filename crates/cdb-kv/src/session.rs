@@ -165,13 +165,26 @@ impl Session {
 
     fn flush(&mut self, out: &mut Vec<u8>) -> bool {
         if self.seq > 0 {
-            self.kv.wait_durable(self.seq);
+            let safe = self.kv.wait_durable(self.seq);
             self.seq = 0;
             // (writes wait for replicas too, as many as asked of those there are)
             let fed = crate::repl::Repl::take_fed();
             let want = self.kv.cfg.min_replicas.min(self.kv.repl.replicas().len());
-            if want > 0 && fed > 0 {
-                self.kv.repl.wait(fed, want, Some(self.kv.cfg.replica_timeout));
+            let taken =
+                want == 0 || fed == 0 || self.kv.repl.wait(fed, want, Some(self.kv.cfg.replica_timeout)) >= want;
+            if !safe || !taken {
+                // (what the replies say did not happen: the client gets an error and has to look again)
+                let e = if safe {
+                    Reply::err("NOREPLICAS the write reached no replica in time: it may be lost")
+                } else {
+                    Reply::err("MISCONF Errors writing to the AOF file: the write is not on disk")
+                };
+                out.clear();
+                resp::write(out, &e, self.v3);
+                self.conn.send(out);
+                self.conn.kill();
+                out.clear();
+                return false;
             }
         }
         let ok = self.conn.send(out);
@@ -342,23 +355,9 @@ impl Session {
                 Route::Down => crate::proxy::err("CLUSTERDOWN Hash slot not served"),
             }
         } else {
-            let sub = argv
-                .get(1)
-                .map(|x| String::from_utf8_lossy(x).to_ascii_lowercase())
-                .unwrap_or_default();
             let all = crate::proxy::primaries(&v);
             match name {
                 "flushall" | "flushdb" => self.broadcast(&all, argv),
-                "function" if matches!(sub.as_str(), "load" | "delete" | "flush" | "restore") => {
-                    self.broadcast(&all, argv)
-                }
-                "script" if matches!(sub.as_str(), "load" | "flush") => self.broadcast(&all, argv),
-                "function" | "script" | "fcall" | "fcall_ro" | "eval" | "evalsha" | "eval_ro" | "evalsha_ro" => {
-                    match all.first() {
-                        Some(a) => self.forward(&a.clone(), argv),
-                        None => crate::proxy::err("CLUSTERDOWN no shard has a primary"),
-                    }
-                }
                 "dbsize" => {
                     let mut n = 0i64;
                     let mut bad = None;
@@ -474,11 +473,19 @@ impl Session {
         }
     }
 
+    /// The replies of `addr` to `cmds`, as long as the client is there.
+    fn upstream(&mut self, addr: &str, cmds: &[Vec<Bytes>]) -> std::io::Result<Vec<Vec<u8>>> {
+        let mut ups = std::mem::take(&mut self.ups);
+        let r = ups.call_for(&self.kv, addr, self.v3, cmds, &|| self.gone());
+        self.ups = ups;
+        r
+    }
+
     /// The reply of `addr` to `argv`, as it came; an error reply when it cannot be reached.
     fn forward(&mut self, addr: &str, argv: &[Bytes]) -> Vec<u8> {
         // (a slot that moves to another shard answers TRYAGAIN for a moment: clients of a proxy do not know it)
         for _ in 0..100 {
-            let r = match self.ups.call(&self.kv, addr, self.v3, &[argv.to_vec()]) {
+            let r = match self.upstream(addr, &[argv.to_vec()]) {
                 Ok(mut r) => r.pop().unwrap_or_default(),
                 Err(e) => return crate::proxy::err(format!("CLUSTERDOWN the primary {addr} cannot be reached: {e}")),
             };
@@ -510,9 +517,57 @@ impl Session {
         rs.iter().find(|r| r.first() == Some(&b'-')).unwrap_or(&rs[0]).clone()
     }
 
+    /// Scripts and functions through a proxy: a script goes to the shard of its keys, what loads or deletes them to
+    /// every shard. A user who may only read runs them read-only there (the shards know the proxy, not the user).
+    fn proxied_script(&mut self, v: &crate::cluster::View, name: &str, argv: &[Bytes]) -> Option<Vec<u8>> {
+        use crate::cluster::Route;
+        let all = crate::proxy::primaries(v);
+        let any = |s: &mut Session| match all.first() {
+            Some(a) => s.forward(a, argv),
+            None => crate::proxy::err("CLUSTERDOWN no shard has a primary"),
+        };
+        if let Some(keys) = script_keys(name, argv) {
+            let mut argv = argv.to_vec();
+            if self.read_only && !name.ends_with("_ro") {
+                argv[0].extend_from_slice(b"_ro");
+            }
+            let slots: Vec<u16> = keys.iter().map(|&i| crate::cluster::slot(&argv[i])).collect();
+            let to = match v.route(&slots, true, false) {
+                Route::Moved(_, a) => a,
+                Route::Cross => {
+                    return Some(crate::proxy::err(
+                        "CROSSSLOT Keys in request don't hash to the same slot",
+                    ))
+                }
+                Route::Down => return Some(crate::proxy::err("CLUSTERDOWN Hash slot not served")),
+                // (no keys: any shard)
+                Route::Here => match all.first() {
+                    Some(a) => a.clone(),
+                    None => return Some(crate::proxy::err("CLUSTERDOWN no shard has a primary")),
+                },
+            };
+            return Some(self.forward(&to, &argv));
+        }
+        let sub = argv
+            .get(1)
+            .map(|x| String::from_utf8_lossy(x).to_ascii_lowercase())
+            .unwrap_or_default();
+        match (name, sub.as_str()) {
+            ("function", "load" | "delete" | "flush" | "restore") | ("script", "load" | "flush") => {
+                Some(self.broadcast(&all, argv))
+            }
+            ("function" | "script", _) => Some(any(self)),
+            _ => None,
+        }
+    }
+
     /// `WATCH`, `UNWATCH` and `EXEC` on a proxy; false: as anywhere.
     fn proxy_session(&mut self, name: &str, argv: &[Bytes], out: &mut Vec<u8>) -> bool {
         let Some(v) = self.kv.cluster() else { return false };
+        if let Some(raw) = self.proxied_script(&v, name, argv) {
+            out.extend_from_slice(&raw);
+            return true;
+        }
         match name {
             "watch" if argv.len() >= 2 && self.multi.is_none() => {
                 let slots: Vec<u16> = argv[1..].iter().map(|k| crate::cluster::slot(k)).collect();
@@ -540,7 +595,7 @@ impl Session {
                 cmds.push(vec![b"EXEC".to_vec()]);
                 self.multi_slot = None;
                 self.watch.clear();
-                let raw = match self.ups.call(&self.kv, &owner.addr(), self.v3, &cmds) {
+                let raw = match self.upstream(&owner.addr(), &cmds) {
                     Ok(mut r) => r.pop().unwrap_or_default(),
                     Err(e) => crate::proxy::err(format!(
                         "CLUSTERDOWN the primary {} cannot be reached: {e}",
@@ -557,8 +612,13 @@ impl Session {
     /// The answer of a cluster node to a command whose keys are not its own (MOVED, CROSSSLOT); None: here.
     fn cluster_route(&mut self, v: &crate::cluster::View, name: &str, argv: &[Bytes]) -> Option<Reply> {
         use crate::cluster::Route;
-        let spec = cmd::lookup(&argv[0])?;
-        let keys = spec.keys(argv);
+        let (keys, write) = match script_keys(name, argv) {
+            Some(k) => (k, !name.ends_with("_ro")),
+            None => {
+                let spec = cmd::lookup(&argv[0])?;
+                (spec.keys(argv), spec.write())
+            }
+        };
         if self.importing || keys.is_empty() || matches!(name, "exec" | "discard" | "multi") {
             return None;
         }
@@ -570,10 +630,11 @@ impl Session {
         if self.multi.is_some() {
             slots.extend(self.multi_slot);
         }
-        if spec.write() && slots.iter().any(|&s| self.kv.slot_moving(s)) {
-            return Some(Reply::err("TRYAGAIN the slot is moving to another shard, try again"));
-        }
-        match v.route(&slots, spec.write(), self.cluster_ro) {
+        match v.route(&slots, write, self.cluster_ro) {
+            // (once the slot has its new owner, the answer is MOVED)
+            Route::Here if write && slots.iter().any(|&s| self.kv.slot_moving(s)) => {
+                Some(Reply::err("TRYAGAIN the slot is moving to another shard, try again"))
+            }
             Route::Here => {
                 if self.multi.is_some() {
                     self.multi_slot = slots.first().copied();
@@ -707,7 +768,7 @@ impl Session {
                 return Flow::Close;
             }
             // (resharding: from the cluster's own user only)
-            "ryntar.migrate" | "ryntar.dropslots" | "ryntar.unblock" | "ryntar.importing"
+            "ryntar.migrate" | "ryntar.dropslots" | "ryntar.clearslots" | "ryntar.unblock" | "ryntar.importing"
                 if self.cluster_peer || self.kv.cfg.auth.is_none() =>
             {
                 let r = match name.as_str() {
@@ -717,6 +778,7 @@ impl Session {
                     }
                     "ryntar.migrate" => crate::migrate::migrate(&self.kv, &argv),
                     "ryntar.dropslots" => crate::migrate::drop_slots(&self.kv, &argv),
+                    "ryntar.clearslots" => crate::migrate::clear_slots(&self.kv, &argv),
                     _ => crate::migrate::unblock(&self.kv, &argv),
                 };
                 self.reply(out, &r);
@@ -987,6 +1049,9 @@ impl Session {
         let err = match known {
             _ if self.read_only && self.refused(&argv).is_some() => self.refused(&argv),
             Some(spec) if !arity_ok(spec, argv.len()) => Some(cmd::wrong_args(spec.name)),
+            Some(spec) if spec.write() && self.kv.repl.replica.load(Ordering::Relaxed) => {
+                Some(Reply::err("READONLY You can't write against a read only replica."))
+            }
             Some(_) => None,
             None if is_other_command(&argv[0]) => None,
             None => Some(unknown_command(&argv)),
@@ -1826,6 +1891,26 @@ fn block_timeout(name: &str, a: &[Bytes]) -> Option<u64> {
 }
 
 /// Whether `name` is a command handled outside the command table (queued in `MULTI` as it is).
+/// The places of the keys a script names (`EVAL script numkeys key ...`); None: not such a command.
+fn script_keys(name: &str, argv: &[Bytes]) -> Option<Vec<usize>> {
+    if !matches!(
+        name,
+        "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro"
+    ) {
+        return None;
+    }
+    let n = argv
+        .get(2)
+        .and_then(|n| std::str::from_utf8(n).ok()?.parse::<usize>().ok())
+        .unwrap_or(0);
+    // (a wrong number is an error where it runs)
+    Some(if n > argv.len().saturating_sub(3) {
+        Vec::new()
+    } else {
+        (3..3 + n).collect()
+    })
+}
+
 fn is_other_command(name: &[u8]) -> bool {
     let n = String::from_utf8_lossy(name).to_ascii_lowercase();
     matches!(
@@ -2576,14 +2661,12 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
         // (the HTTP API and stream sinks: scripts run as for a client)
         "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" if !_client => {
             let r = kv.script(a, &Opts::default());
-            kv.wait_durable(r.seq);
-            r.reply
+            kv.durable(r.seq, r.reply)
         }
         "script" if !_client => kv.script_cmd(a),
         "function" if !_client => {
             let (r, seq) = kv.function_cmd(a);
-            kv.wait_durable(seq);
-            r
+            kv.durable(seq, r)
         }
         "shutdown" | "debug" | "module" | "acl" | "cluster" | "readonly" | "readwrite" | "failover" | "migrate" => {
             Reply::err(format!("ERR '{name}' is not supported by this server"))

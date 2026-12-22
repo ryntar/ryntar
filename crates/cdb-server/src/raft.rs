@@ -53,6 +53,8 @@ struct Inner {
     deadline: Instant,
     next: HashMap<String, u64>,
     matched: HashMap<String, u64>,
+    /// a leader: when each peer answered last
+    heard: HashMap<String, Instant>,
     /// log indexes whose apply result a local `propose` call is waiting for
     waiting: HashSet<u64>,
     results: HashMap<u64, J>,
@@ -96,10 +98,15 @@ pub struct Raft {
     path: PathBuf,
     agent: ureq::Agent,
     stop: Arc<AtomicBool>,
+    /// peers with an append on its way: the next goes when it is answered or given up
+    sending: Mutex<HashSet<String>>,
     #[cfg(test)]
     fail_persist: AtomicBool,
 }
 
+/// A leader that a majority has not answered for this long steps down: it may be cut off, with another leader
+/// elsewhere.
+const LEADERLESS: Duration = Duration::from_secs(3);
 const HEARTBEAT: Duration = Duration::from_millis(150);
 const COMPACT_EVERY: usize = 64;
 /// Entries per AppendEntries RPC.
@@ -174,6 +181,7 @@ impl Raft {
                 deadline: Instant::now() + election_timeout(),
                 next: HashMap::new(),
                 matched: HashMap::new(),
+                heard: HashMap::new(),
                 waiting: HashSet::new(),
                 results: HashMap::new(),
             }),
@@ -182,6 +190,7 @@ impl Raft {
             path,
             agent,
             stop,
+            sending: Mutex::default(),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
         })
@@ -293,29 +302,40 @@ impl Raft {
             (i.p.term, li, i.term_at(li).unwrap_or(0))
         };
         let req = json!({"term": term, "candidate": self.id, "last_index": li, "last_term": lt});
-        let votes = Arc::new(Mutex::new(1usize));
-        let mut hs = Vec::new();
+        let (tx, votes) = std::sync::mpsc::channel();
         for (_, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
             let addr = addr.clone();
             let me = self.clone();
             let req = req.clone();
-            let votes = votes.clone();
-            hs.push(std::thread::spawn(move || {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut granted = false;
                 if let Some(r) = me.rpc(&addr, "vote", &req) {
                     let rt = r["term"].as_u64().unwrap_or(0);
                     let mut i = me.lock();
                     if rt > i.p.term {
                         me.step_down(&mut i, rt);
-                    } else if r["granted"].as_bool() == Some(true) && i.role == Role::Candidate && i.p.term == term {
-                        *votes.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+                    } else {
+                        granted = r["granted"].as_bool() == Some(true) && i.role == Role::Candidate && i.p.term == term;
                     }
                 }
-            }));
+                let _ = tx.send(granted);
+            });
         }
-        for h in hs {
-            let _ = h.join();
+        drop(tx);
+        // (a majority decides: a voter that hangs is not waited for)
+        let end = self.lock().deadline;
+        let mut n = 1;
+        while n < self.quorum() && Instant::now() < end {
+            match votes.recv_timeout(Duration::from_millis(50)) {
+                Ok(granted) => n += usize::from(granted),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                // (another node won meanwhile: there is nothing to wait for)
+                Err(_) if self.lock().role != Role::Candidate => break,
+                Err(_) => {}
+            }
         }
-        let won = *votes.lock().unwrap_or_else(|p| p.into_inner()) >= self.quorum();
+        let won = n >= self.quorum();
         let mut i = self.lock();
         if won && i.role == Role::Candidate && i.p.term == term {
             // an empty entry of the current term: commits entries of previous terms (Raft §5.4.2)
@@ -335,6 +355,12 @@ impl Raft {
             let li = i.last_index();
             i.next.clear();
             i.matched.clear();
+            i.heard = self
+                .peers
+                .iter()
+                .filter(|p| p.0 != self.id)
+                .map(|p| (p.0.clone(), Instant::now()))
+                .collect();
             for (pid, _) in &self.peers {
                 i.next.insert(pid.clone(), li);
                 i.matched.insert(pid.clone(), 0);
@@ -345,17 +371,55 @@ impl Raft {
     }
 
     fn broadcast(self: &Arc<Self>) {
-        let mut hs = Vec::new();
+        let start = Instant::now();
+        let (tx, answers) = std::sync::mpsc::channel();
         for (pid, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
+            // (one that hangs is not sent more, and the others get their heartbeats without waiting for it)
+            if !self.sending().insert(pid.clone()) {
+                continue;
+            }
             let (pid, addr) = (pid.clone(), addr.clone());
             let me = self.clone();
-            hs.push(std::thread::spawn(move || me.replicate(&pid, &addr)));
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                struct Done(Arc<Raft>, String);
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        self.0.sending().remove(&self.1);
+                    }
+                }
+                let done = Done(me.clone(), pid.clone());
+                me.replicate(&pid, &addr);
+                drop(done);
+                let _ = tx.send(());
+            });
         }
-        for h in hs {
-            let _ = h.join();
+        drop(tx);
+        while answers.recv_timeout(HEARTBEAT.saturating_sub(start.elapsed())).is_ok() {
+            self.advance_commit();
         }
         self.advance_commit();
+        self.check_majority();
         std::thread::sleep(HEARTBEAT.saturating_sub(Duration::from_millis(50)));
+    }
+
+    fn sending(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.sending.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Steps down when a majority has not answered for [`LEADERLESS`] (this node counts as one).
+    fn check_majority(&self) {
+        let mut i = self.lock();
+        if i.role != Role::Leader {
+            return;
+        }
+        let n = 1 + i.heard.values().filter(|t| t.elapsed() < LEADERLESS).count();
+        if n < self.quorum() {
+            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "raft: the majority does not answer, no longer the leader"; term = i.p.term);
+            i.role = Role::Follower;
+            i.leader = None;
+            i.deadline = Instant::now() + election_timeout();
+        }
     }
 
     fn replicate(&self, pid: &str, addr: &str) {
@@ -387,6 +451,7 @@ impl Raft {
         if i.role != Role::Leader || i.p.term != term {
             return;
         }
+        i.heard.insert(pid.to_string(), Instant::now());
         let m = r["match"].as_u64().unwrap_or(0).min(i.last_index());
         if r["ok"].as_bool() == Some(true) {
             // replies may arrive out of order: the match index only grows
@@ -986,5 +1051,70 @@ mod tests {
         };
         assert_eq!((log_vals(&r), applied, commit), (vec![], 9, 9));
         assert_eq!(sm.snapshot(), json!([{"v": 90}]));
+    }
+
+    /// A peer whose connections are taken and never answered, as those of a frozen process.
+    fn frozen() -> (std::net::TcpListener, String) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap().to_string();
+        (l, a)
+    }
+
+    /// A peer that grants every vote.
+    fn voter() -> String {
+        use std::io::{Read, Write};
+        let (l, a) = frozen();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                // (the whole request: what is left unread at the close resets the connection)
+                let (mut got, mut b) = (Vec::new(), [0; 4096]);
+                while !got.ends_with(b"}") {
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
+                        _ => break,
+                    }
+                }
+                let b = r#"{"term": 1, "granted": true, "ok": true, "match": 1}"#;
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{b}",
+                    b.len()
+                );
+            }
+        });
+        a
+    }
+
+    #[test]
+    fn a_frozen_voter_holds_up_neither_an_election_nor_heartbeats() {
+        let (mut r, _, dir) = node("frozen");
+        let (_l, addr) = frozen();
+        r.peers[1].1 = addr;
+        r.peers[2].1 = voter();
+        let r = Arc::new(r);
+        let t = Instant::now();
+        r.campaign();
+        assert!(r.is_leader());
+        r.broadcast();
+        r.broadcast();
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(r.is_leader());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_leader_without_a_majority_steps_down() {
+        let (mut r, _, dir) = node("alone");
+        r.peers[2].1 = voter();
+        let r = Arc::new(r);
+        r.campaign();
+        assert!(r.is_leader());
+        for t in r.lock().heard.values_mut() {
+            *t = Instant::now().checked_sub(LEADERLESS).unwrap();
+        }
+        r.check_majority();
+        assert!(!r.is_leader() && r.leader().is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

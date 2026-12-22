@@ -874,8 +874,76 @@ fn shards_move_clients_and_a_proxy_routes_them() {
     std::thread::sleep(Duration::from_millis(100));
     Cli::new(sa.addr).cmd(&["PUBLISH", "news", "hi"]);
     assert_eq!(sub.read(), arr(&["message", "news", "hi"]));
+    // a script runs on the shard of its keys, and only there
+    let set = "return redis.call('SET', KEYS[1], ARGV[1])";
+    for k in ["foo", "bar"] {
+        assert_eq!(cp.cmd(&["EVAL", set, "1", k, "s"]), V::S("OK".into()));
+        assert_eq!(cp.cmd(&["GET", k]), b("s"));
+    }
+    assert!(matches!(ca.cmd(&["EVAL", set, "1", "foo", "s"]), V::E(e) if e.starts_with("MOVED 12182")));
+    assert!(matches!(ca.cmd(&["EVAL", set, "2", "foo", "bar"]), V::E(e) if e.starts_with("CROSSSLOT")));
+    assert!(matches!(
+        ca.cmd(&["EVAL", "return redis.call('SET', 'foo', 'x')", "0"]),
+        V::E(_)
+    ));
+    assert_eq!(cp.cmd(&["GET", "foo"]), b("s"));
+    // a client that goes while it waits takes nothing with it
+    let mut gone = Cli::new(p.addr);
+    gone.send(&["BLPOP", "q2", "0"]);
+    std::thread::sleep(Duration::from_millis(200));
+    drop(gone);
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(cp.cmd(&["RPUSH", "q2", "job"]), V::I(1));
+    assert_eq!(cp.cmd(&["LPOP", "q2"]), b("job"));
+    // slots of this node are not cleared for a copy, those of another shard are
+    assert!(matches!(ca.cmd(&["RYNTAR.CLEARSLOTS", "0", "100"]), V::E(_)));
+    assert!(matches!(ca.cmd(&["RYNTAR.CLEARSLOTS", "9000", "9100"]), V::I(0)));
     assert_eq!(cp.cmd(&["FLUSHALL"]), V::S("OK".into()));
     assert_eq!(cp.cmd(&["DBSIZE"]), V::I(0));
+}
+
+#[test]
+fn a_primary_without_a_lease_takes_no_writes() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let ms = || std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let t = Duration::from_millis(400);
+    s.kv.grant(Instant::now(), ms(), t);
+    assert_eq!(c.cmd(&["SET", "a", "1"]), V::S("OK".into()));
+    std::thread::sleep(t);
+    assert!(matches!(c.cmd(&["SET", "a", "2"]), V::E(e) if e.starts_with("CLUSTERDOWN")));
+    assert!(matches!(
+        c.cmd(&["EVAL", "return redis.call('SET', 'a', '3')", "0"]),
+        V::E(_)
+    ));
+    assert_eq!(c.cmd(&["GET", "a"]), b("1"));
+    // (an answer that comes long after the question gives nothing)
+    s.kv.grant(Instant::now() - t, ms() - 400, t);
+    assert!(matches!(c.cmd(&["SET", "a", "2"]), V::E(_)));
+    s.kv.grant(Instant::now(), ms(), t);
+    assert_eq!(c.cmd(&["SET", "a", "2"]), V::S("OK".into()));
+}
+
+#[test]
+fn json_documents_stay_as_shallow_as_they_can_be_read_again() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    assert_eq!(
+        c.cmd(&["JSON.SET", "j", "$", &format!("{{\"a\":{}}}", deep(100))]),
+        V::S("OK".into())
+    );
+    let inner = format!("$.a{}", "[0]".repeat(99));
+    assert!(matches!(c.cmd(&["JSON.SET", "j", &inner, &deep(60)]), V::E(_)));
+    assert!(matches!(c.cmd(&["JSON.ARRAPPEND", "j", &inner, &deep(60)]), V::E(_)));
+    assert!(matches!(
+        c.cmd(&["JSON.ARRINSERT", "j", &inner, "0", &deep(60)]),
+        V::E(_)
+    ));
+    assert!(matches!(c.cmd(&["JSON.MERGE", "j", &inner, &deep(60)]), V::E(_)));
+    assert_eq!(c.cmd(&["JSON.ARRAPPEND", "j", &inner, &deep(20)]), V::A(vec![V::I(1)]));
+    let V::B(d) = c.cmd(&["DUMP", "j"]) else { panic!() };
+    assert!(!d.is_empty());
 }
 
 #[test]

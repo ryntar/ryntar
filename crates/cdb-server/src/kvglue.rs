@@ -438,8 +438,9 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
 
 // --- cluster ---
 
-/// The offset of the records a kv module at `addr` has (`INFO replication`), None when it does not answer.
-fn offset_of(addr: &str, auth: Option<&(String, String)>) -> Option<u64> {
+/// The history of the records a kv module at `addr` has and their offset in it (`INFO replication`), None when it
+/// does not answer.
+fn offset_of(addr: &str, auth: Option<&(String, String)>) -> Option<(String, u64)> {
     use std::io::{BufRead, BufReader, Write};
     let sa = std::net::ToSocketAddrs::to_socket_addrs(addr).ok()?.next()?;
     let s = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(1)).ok()?;
@@ -462,13 +463,17 @@ fn offset_of(addr: &str, auth: Option<&(String, String)>) -> Option<u64> {
             return None;
         }
     }
+    let mut id = String::new();
     for _ in 0..64 {
         line.clear();
         if r.read_line(&mut line).ok()? == 0 {
             return None;
         }
+        if let Some(v) = line.trim().strip_prefix("master_replid:") {
+            id = v.to_string();
+        }
         if let Some(v) = line.trim().strip_prefix("master_repl_offset:") {
-            return v.parse().ok();
+            return Some((id, v.parse().ok()?));
         }
     }
     None
@@ -693,6 +698,85 @@ fn kv_call(addr: &str, auth: Option<&(String, String)>, argv: &[&str], timeout: 
     Some(line.trim_end().to_string())
 }
 
+/// How long a kv primary takes writes after it asked the leader of the masters for that right. Above the time an
+/// election of the masters takes, so that one does not stop writes.
+const LEASE: Duration = Duration::from_secs(5);
+/// How long the leader waits before it gives the shard of an unreachable primary to another node: the lease, and the
+/// time a leader that was cut off with that primary may go on renewing it (it steps down after 3 s).
+const TAKE_OVER: Duration = Duration::from_secs(9);
+
+/// Whether kv node `id` may take writes: asked of the leader, which has to see the node alive and the primary of a
+/// shard.
+pub(crate) fn may_lead(node: &crate::cluster::Node, id: &str) -> bool {
+    if !node.raft.as_ref().is_some_and(|r| r.is_leader()) {
+        return false;
+    }
+    let s = node.sm.get();
+    let (count, _) = layout(&s);
+    let leads = |key: &str| primary_of(&s, key).as_deref() == Some(id);
+    s.nodes.get(id).is_some_and(|n| n.alive)
+        && if count == 1 {
+            leads("primary")
+        } else {
+            (0..count).any(|i| leads(&primary_key(count, i)))
+        }
+}
+
+/// Renews the lease of this node while the masters give it. In a thread of its own: the work of [`cluster`] can take
+/// longer than the lease.
+fn lease(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
+    let now = || (std::time::Instant::now(), crate::util::now_ms() as u64);
+    let (t, ms) = now();
+    // (none before the masters were asked)
+    kv.grant(t, ms, Duration::ZERO);
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(300));
+        let Some(c) = core.upgrade() else { break };
+        let Some(node) = c.api().node.get().cloned() else {
+            continue;
+        };
+        drop(c);
+        if kv.repl.replica.load(Ordering::Relaxed) {
+            continue;
+        }
+        let me = &node.conf.id;
+        let (t, ms) = now();
+        let granted = may_lead(&node, me)
+            || node.conf.masters.iter().filter(|(id, _)| id != me).any(|(_, addr)| {
+                let url = crate::tls::peer_url(addr, "/_internal/kv/lease");
+                match node
+                    .internal_get(&url)
+                    .query("node", me)
+                    .timeout(Duration::from_millis(800))
+                    .call()
+                {
+                    Ok(r) => r
+                        .into_string()
+                        .ok()
+                        .and_then(|b| serde_json::from_str::<J>(&b).ok())
+                        .is_some_and(|v| v["granted"] == json!(true)),
+                    // (a master of a version without leases, while the nodes are updated one by one)
+                    Err(ureq::Error::Status(400 | 404 | 405, _)) => true,
+                    Err(_) => false,
+                }
+            });
+        if granted {
+            kv.grant(t, ms, LEASE);
+        }
+    }
+}
+
+/// Whether nothing listens at `addr` on a host that answers.
+fn refuses(addr: &str) -> bool {
+    let sa = std::net::ToSocketAddrs::to_socket_addrs(addr)
+        .ok()
+        .and_then(|mut a| a.next());
+    sa.is_some_and(|sa| {
+        std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(1))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+    })
+}
+
 /// The slots of shard `i` of `count`, evenly.
 fn slots_of(i: usize, count: usize) -> (u16, u16) {
     let n = cdb_kv::cluster::SLOTS as usize;
@@ -709,10 +793,14 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
         .flatten();
     // (a choice waits for every live kv node of the shard to say its offset, at most this long)
     let mut unsure_since: std::collections::HashMap<usize, std::time::Instant> = Default::default();
+    // (when the primary of a shard was first found gone, and when its history was last looked up)
+    let mut gone_since: std::collections::HashMap<usize, std::time::Instant> = Default::default();
+    let mut known: std::collections::HashMap<usize, std::time::Instant> = Default::default();
     while !node.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(500));
         if !node.raft.as_ref().is_some_and(|r| r.is_leader()) {
             unsure_since.clear();
+            gone_since.clear();
             continue;
         }
         let s = node.sm.get();
@@ -774,11 +862,38 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 .as_ref()
                 .and_then(|p| s.nodes.get(p).map(|n| (p, n)))
                 .is_some_and(|(p, n)| n.alive && !n.kv.is_empty() && in_shard(p));
+            let stored = s.meta.get("kv").and_then(|m| m.get(&key));
+            let history = stored.and_then(|v| v["history"].as_str()).unwrap_or("").to_string();
             if ok {
                 unsure_since.remove(&shard);
+                gone_since.remove(&shard);
+                // (the history of its records is kept: only nodes that have it can follow the primary)
+                if known.get(&shard).is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                    known.insert(shard, std::time::Instant::now());
+                    let p = primary.as_deref().unwrap_or("");
+                    let now = s.nodes.get(p).and_then(|n| offset_of(&n.kv, auth.as_ref()));
+                    if let Some((id, _)) = now.filter(|(id, _)| *id != history && !id.is_empty()) {
+                        let _ = node.server.meta_put("kv", &key, json!({"node": p, "history": id}));
+                    }
+                }
                 continue;
             }
-            let live: Vec<(String, Option<u64>)> = s
+            // (a primary that cannot be reached takes writes until its lease is over: `TAKE_OVER`. One
+            // whose port refuses connections is gone)
+            let cut_off = primary
+                .as_ref()
+                .and_then(|p| s.nodes.get(p))
+                .filter(|n| !n.alive && !n.kv.is_empty())
+                .is_some_and(|n| !refuses(&n.kv));
+            if cut_off {
+                let t = *gone_since.entry(shard).or_insert_with(std::time::Instant::now);
+                if t.elapsed() < TAKE_OVER {
+                    continue;
+                }
+            }
+            gone_since.remove(&shard);
+            known.remove(&shard);
+            let live: Vec<(String, Option<(String, u64)>)> = s
                 .nodes
                 .iter()
                 .filter(|(name, n)| n.alive && !n.kv.is_empty() && in_shard(name))
@@ -791,11 +906,15 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 }
             }
             unsure_since.remove(&shard);
+            // (offsets compare within one history; a node with another one comes only when there is no other)
             let best = live
                 .into_iter()
-                .filter_map(|(name, o)| Some((o?, name)))
-                .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-            if let Some((off, name)) = best {
+                .filter_map(|(name, o)| o.map(|(id, off)| (!history.is_empty() && id == history, off, name)))
+                .max_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(b.2.cmp(&a.2)));
+            if let Some((same, off, name)) = best {
+                if !same && !history.is_empty() {
+                    cdb_common::log!(Module::Core, Level::Warn, "kv: no node has the records of the former primary"; shard = shard as u64);
+                }
                 cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), shard = shard as u64, offset = off, previous = primary.as_deref().unwrap_or(""));
                 let _ = node.server.meta_put("kv", &key, json!({"node": name}));
             }
@@ -950,8 +1069,10 @@ fn cluster(
             if let (Some(a), Some(b)) = (my_shard, now) {
                 if a != b {
                     end(&mut follow);
-                    kv.repl.replica.store(true, Ordering::Relaxed);
-                    let _ = kv.call(vec![b"FLUSHALL".to_vec()]);
+                    if let Err(e) = kv.forget() {
+                        cdb_common::log!(Module::Core, Level::Error, "kv node in a new shard: its keys cannot be dropped"; from = a as u64, to = b as u64, error = e.as_str());
+                        continue;
+                    }
                     cdb_common::log!(Module::Core, Level::Info, "kv node in a new shard: its keys dropped"; from = a as u64, to = b as u64);
                 }
             }
@@ -968,7 +1089,7 @@ fn cluster(
             Some(p) if p == me => {
                 if kv.repl.replica.load(Ordering::Relaxed) {
                     end(&mut follow);
-                    kv.repl.promote();
+                    kv.promote();
                     cdb_common::log!(Module::Core, Level::Info, "kv primary on this node"; offset = kv.repl.end());
                 }
             }
@@ -980,7 +1101,6 @@ fn cluster(
                     continue;
                 }
                 end(&mut follow);
-                kv.repl.replica.store(true, Ordering::Relaxed);
                 let (k2, a2, au, flag) = (kv.clone(), addr.clone(), auth.clone(), Arc::new(AtomicBool::new(false)));
                 let f2 = flag.clone();
                 if let Ok(h) = std::thread::Builder::new()
@@ -1044,6 +1164,13 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         let auth = auth::clients_enabled()
             .then(|| cfg.cluster_secret.clone().map(|s| (CLUSTER_USER.to_string(), s)))
             .flatten();
+        let (k3, w3, st3) = (kv.clone(), w.clone(), stop.clone());
+        threads.push(
+            std::thread::Builder::new()
+                .name("kv-lease".into())
+                .spawn(move || lease(k3, w3, st3))
+                .map_err(|e| Error::Start(e.to_string()))?,
+        );
         threads.push(
             std::thread::Builder::new()
                 .name("kv-cluster".into())

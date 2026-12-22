@@ -40,15 +40,6 @@ fn range(a: &[Bytes]) -> Option<(u16, u16)> {
     (f <= t && t < crate::cluster::SLOTS).then_some((f, t))
 }
 
-/// The keys of the slots `from..=to`.
-fn keys(kv: &Kv, from: u16, to: u16) -> Vec<Bytes> {
-    let mut out = Vec::new();
-    for s in from..=to {
-        out.extend(kv.keys_in_slot(s, usize::MAX));
-    }
-    out
-}
-
 fn run(kv: &Arc<Kv>, argv: Vec<Bytes>) -> Reply {
     kv.run(&argv, &crate::Opts::default()).reply
 }
@@ -66,8 +57,19 @@ pub fn migrate(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
     // (a write that was running when the block began settles before the keys are read)
     std::thread::sleep(std::time::Duration::from_millis(20));
     let mut ups = crate::proxy::Upstreams::default();
+    // (what an earlier copy that failed left there: keys deleted here since would come back)
+    let clear = vec![
+        b"RYNTAR.CLEARSLOTS".to_vec(),
+        from.to_string().into_bytes(),
+        to.to_string().into_bytes(),
+    ];
+    match ups.call(kv, &addr, false, &[clear]) {
+        Ok(r) if r[0].first() != Some(&b'-') => {}
+        Ok(r) => return Reply::err(format!("ERR copy to {addr}: {}", String::from_utf8_lossy(&r[0]).trim())),
+        Err(e) => return Reply::err(format!("ERR copy to {addr}: {e}")),
+    }
     let mut n = 0i64;
-    for chunk in keys(kv, from, to).chunks(256) {
+    for chunk in kv.keys_in_slots(from, to).chunks(256) {
         let mut cmds = Vec::with_capacity(chunk.len());
         for k in chunk {
             let Reply::Bulk(payload) = run(kv, vec![b"DUMP".to_vec(), k.clone()]) else {
@@ -105,6 +107,33 @@ pub fn migrate(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
     Reply::Int(n)
 }
 
+fn delete(kv: &Arc<Kv>, from: u16, to: u16) -> i64 {
+    let mut n = 0i64;
+    for chunk in kv.keys_in_slots(from, to).chunks(512) {
+        let mut argv = vec![b"DEL".to_vec()];
+        argv.extend(chunk.iter().cloned());
+        if let Reply::Int(d) = run(kv, argv) {
+            n += d;
+        }
+    }
+    n
+}
+
+/// `RYNTAR.CLEARSLOTS <from> <to>`: deletes the keys of slots that belong to another shard, before they are copied
+/// here; the number deleted.
+pub fn clear_slots(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
+    let Some((from, to)) = range(a) else {
+        return Reply::err("ERR RYNTAR.CLEARSLOTS <from> <to>");
+    };
+    let mine = |v: &crate::cluster::View| {
+        (from..=to).any(|s| v.owner(s).is_some_and(|o| o.nodes().any(|(n, _)| n.id == v.me)))
+    };
+    if kv.cluster().is_none_or(|v| mine(&v)) {
+        return Reply::err("ERR this node has the slots");
+    }
+    Reply::Int(delete(kv, from, to))
+}
+
 /// `RYNTAR.DROPSLOTS <from> <to>`: deletes the keys of the slots and ends their block; the number deleted.
 pub fn drop_slots(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
     let Some((from, to)) = range(a) else {
@@ -121,14 +150,7 @@ pub fn drop_slots(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let mut n = 0i64;
-    for chunk in keys(kv, from, to).chunks(512) {
-        let mut argv = vec![b"DEL".to_vec()];
-        argv.extend(chunk.iter().cloned());
-        if let Reply::Int(d) = run(kv, argv) {
-            n += d;
-        }
-    }
+    let n = delete(kv, from, to);
     kv.unblock(from, to);
     Reply::Int(n)
 }

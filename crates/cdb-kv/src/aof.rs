@@ -7,7 +7,7 @@
 //! `always` (one `fsync` serves every command waiting, the group commit), with an `fsync` each second for
 //! `everysec`, and leaving it to the system for `no`.
 use crate::db::Entry;
-use crate::resp::{self, Parsed};
+use crate::resp::{self, Parsed, Reply};
 use crate::types::{Bytes, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -58,6 +58,16 @@ struct State {
     size: u64,
 }
 
+/// What of the current file is good.
+struct Written {
+    /// Its length up to the last whole write.
+    len: u64,
+    /// A write failed in the middle: what is past `len` has to go first.
+    torn: bool,
+    /// Something was written that is not synced yet.
+    unsynced: bool,
+}
+
 pub struct Aof {
     dir: PathBuf,
     fsync: AtomicU8,
@@ -65,7 +75,7 @@ pub struct Aof {
     /// Signals the writer that something was appended.
     more: Condvar,
     /// Held while the writer writes a buffer, and by a rotation.
-    wlock: Mutex<()>,
+    wlock: Mutex<Written>,
     /// The last sequence number on disk (fsynced for `always`).
     synced: Mutex<u64>,
     done: Condvar,
@@ -201,6 +211,7 @@ impl Replay {
                     OpenOptions::new().write(true).open(p)?.set_len(end)?;
                 }
                 self.aof.st.lock().unwrap_or_else(|p| p.into_inner()).size = end;
+                self.aof.wlock.lock().unwrap_or_else(|p| p.into_inner()).len = end;
             }
         }
         Ok(())
@@ -251,7 +262,11 @@ impl Aof {
                 size,
             }),
             more: Condvar::new(),
-            wlock: Mutex::new(()),
+            wlock: Mutex::new(Written {
+                len: size,
+                torn: false,
+                unsynced: false,
+            }),
             synced: Mutex::new(0),
             done: Condvar::new(),
             rewriting: AtomicBool::new(false),
@@ -292,15 +307,24 @@ impl Aof {
         s
     }
 
-    /// Waits until record `seq` is on disk (only `always` waits).
-    pub fn wait(&self, seq: u64) {
+    /// Waits until record `seq` is on disk (only `always` waits); `false`: it could not be written.
+    pub fn wait(&self, seq: u64) -> bool {
         if seq == 0 || self.fsync() != Fsync::Always {
-            return;
+            return true;
         }
         let g = self.synced.lock().unwrap_or_else(|p| p.into_inner());
-        let _g = self
+        let g = self
             .done
-            .wait_while(g, |s| *s < seq && !self.failed.load(Ordering::Relaxed));
+            .wait_while(g, |s| *s < seq && !self.failed.load(Ordering::Relaxed))
+            .unwrap_or_else(|p| p.into_inner());
+        *g >= seq
+    }
+
+    /// Why no more is written: the last write of the journal failed (`MISCONF`, as Redis answers).
+    pub fn refusal(&self) -> Option<Reply> {
+        self.failed.load(Ordering::Relaxed).then(|| {
+            Reply::err("MISCONF Errors writing to the AOF file: the journal of this server cannot be written now")
+        })
     }
 
     /// The writer thread: runs until `stop`, then writes what is left.
@@ -338,19 +362,41 @@ impl Aof {
         }
     }
 
-    /// Writes the buffer to the file, with `fsync` when `sync`.
+    /// Appends `buf` to the file: whole, or not at all (what a failed write left is cut off).
+    fn put(file: &mut File, w: &mut Written, buf: &[u8]) -> io::Result<()> {
+        if w.torn {
+            file.set_len(w.len)?;
+            w.torn = false;
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        w.torn = true;
+        file.write_all(buf)?;
+        w.torn = false;
+        w.len += buf.len() as u64;
+        w.unsynced = true;
+        Ok(())
+    }
+
+    /// Writes the buffer to the file, with `fsync` when `sync`. After an error nothing is lost: the buffer waits
+    /// for the next try.
     pub fn flush(&self, sync: bool) -> io::Result<()> {
-        let _w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
         let (buf, seq, mut file) = {
             let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
             let f = st.file.try_clone()?;
             (std::mem::take(&mut st.buf), st.seq, f)
         };
-        if !buf.is_empty() {
-            file.write_all(&buf)?;
+        if let Err(e) = Aof::put(&mut file, &mut w, &buf) {
+            let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+            let later = std::mem::replace(&mut st.buf, buf);
+            st.buf.extend(later);
+            return Err(e);
         }
-        if sync && !buf.is_empty() {
+        if sync && w.unsynced {
             file.sync_data()?;
+            w.unsynced = false;
         }
         self.failed.store(false, Ordering::Relaxed);
         let mut s = self.synced.lock().unwrap_or_else(|p| p.into_inner());
@@ -363,20 +409,23 @@ impl Aof {
 
     /// Starts a new journal file: what follows goes there. Called while every shard is locked; returns its number.
     pub fn rotate(&self) -> io::Result<u64> {
-        let _w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
-        let buf = std::mem::take(&mut st.buf);
-        st.file.write_all(&buf)?;
+        let st = &mut *st;
+        Aof::put(&mut st.file, &mut w, &st.buf)?;
+        st.buf.clear();
         st.file.sync_data()?;
+        w.unsynced = false;
         let gen = st.gen + 1;
         st.file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(journal_path(&self.dir, gen))?;
+        sync_dir(&self.dir)?;
+        w.len = 0;
         st.gen = gen;
         st.size = 0;
         let seq = st.seq;
-        drop(st);
         let mut s = self.synced.lock().unwrap_or_else(|p| p.into_inner());
         if seq > *s {
             *s = seq;
@@ -545,5 +594,94 @@ fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
     match File::open(dir).and_then(|d| d.sync_all()) {
         Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) => Ok(()),
         r => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ryntar-aof-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    fn all(dir: &Path) -> Vec<String> {
+        let (_, r) = Aof::open(dir, Fsync::No).unwrap();
+        let mut out = Vec::new();
+        r.each(&mut |r| out.push(String::from_utf8_lossy(&r.join(&b' ')).into_owned()))
+            .unwrap();
+        out.retain(|x| x != "RYNTAR.JOURNAL");
+        out
+    }
+
+    fn rec(s: &str) -> Vec<Bytes> {
+        s.split(' ').map(|w| w.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn a_transaction_cut_by_a_crash_goes_and_what_follows_stays() {
+        let d = temp("multi");
+        let (a, _) = Aof::open(&d, Fsync::No).unwrap();
+        a.append(&[rec("SET a 1"), rec("MULTI"), rec("SET a 2"), rec("SET b 2")]);
+        a.flush(true).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(journal_path(&d, 1))
+            .unwrap()
+            .write_all(b"*3\r\n$3\r\nSET\r\n$1")
+            .unwrap();
+        assert_eq!(all(&d), ["SET a 1"]);
+        for i in 0..3 {
+            let (a, r) = Aof::open(&d, Fsync::No).unwrap();
+            r.each(&mut |_| {}).unwrap();
+            a.append(&[rec("MULTI"), rec(&format!("SET c {i}")), rec("EXEC"), rec("SET d 1")]);
+            a.flush(true).unwrap();
+        }
+        assert_eq!(all(&d).len(), 1 + 3 * 4);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_its_records_and_leaves_no_half_of_them() {
+        let d = temp("fail");
+        let (a, _) = Aof::open(&d, Fsync::Always).unwrap();
+        a.append(&[rec("SET a 1")]);
+        a.flush(true).unwrap();
+        // (a file that cannot be written, with the start of a record in the journal as a full disk leaves it)
+        let good = a.st.lock().unwrap().file.try_clone().unwrap();
+        a.st.lock().unwrap().file = File::open(journal_path(&d, 1)).unwrap();
+        let seq = a.append(&[rec("SET b 1")]);
+        assert!(a.flush(true).is_err());
+        a.failed.store(true, Ordering::Relaxed);
+        assert!(!a.wait(seq));
+        assert!(a.refusal().is_some());
+        (&good).write_all(b"*3\r\n$3\r\nSE").unwrap();
+        a.st.lock().unwrap().file = good;
+        a.append(&[rec("SET c 1")]);
+        a.flush(true).unwrap();
+        assert!(a.wait(seq) && a.refusal().is_none());
+        assert_eq!(all(&d), ["SET a 1", "SET b 1", "SET c 1"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn long_records_are_read_in_parts() {
+        let d = temp("long");
+        let (a, _) = Aof::open(&d, Fsync::No).unwrap();
+        let mut srem = rec("SREM s");
+        srem.extend((0..(1 << 20) + 5).map(|_| b"m".to_vec()));
+        a.append(&[
+            rec("SET a 1"),
+            srem,
+            vec![b"SET".to_vec(), b"b".to_vec(), vec![b'x'; 5 << 20]],
+            rec("SET c 1"),
+        ]);
+        a.flush(true).unwrap();
+        let l: Vec<usize> = all(&d).iter().map(|x| x.len()).collect();
+        assert_eq!(l.len(), 4);
+        assert_eq!(l[2], 6 + (5 << 20));
+        let _ = fs::remove_dir_all(&d);
     }
 }

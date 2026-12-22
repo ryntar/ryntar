@@ -16,7 +16,19 @@ pub enum J {
     Obj(IndexMap<String, J>),
 }
 
+/// Arrays and objects in each other in a document.
+pub const MAX_DEPTH: usize = 128;
+
 impl J {
+    /// Levels of arrays and objects.
+    pub fn depth(&self) -> usize {
+        match self {
+            J::Arr(a) => 1 + a.iter().map(J::depth).max().unwrap_or(0),
+            J::Obj(m) => 1 + m.values().map(J::depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
     /// The type as `JSON.TYPE` names it.
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -330,7 +342,7 @@ impl P<'_> {
 
     fn nest(&mut self) -> Result<(), String> {
         self.depth += 1;
-        if self.depth > 128 {
+        if self.depth > MAX_DEPTH {
             return Err(self.err("recursion limit exceeded"));
         }
         Ok(())

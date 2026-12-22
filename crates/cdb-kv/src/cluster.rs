@@ -11,18 +11,27 @@ pub const SLOTS: u16 = 16384;
 
 /// CRC16-CCITT (XModem), the one of Redis Cluster.
 fn crc16(b: &[u8]) -> u16 {
-    let mut crc: u16 = 0;
-    for &x in b {
-        crc ^= (x as u16) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
+    const TABLE: [u16; 256] = {
+        let mut t = [0u16; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut crc = (i as u16) << 8;
+            let mut k = 0;
+            while k < 8 {
+                crc = if crc & 0x8000 != 0 {
+                    (crc << 1) ^ 0x1021
+                } else {
+                    crc << 1
+                };
+                k += 1;
+            }
+            t[i] = crc;
+            i += 1;
         }
-    }
-    crc
+        t
+    };
+    b.iter()
+        .fold(0, |crc, &x| (crc << 8) ^ TABLE[((crc >> 8) as u8 ^ x) as usize])
 }
 
 /// The slot of a key: of the part between the first `{` and the next `}` when that part is not empty.
@@ -66,7 +75,7 @@ impl Shard {
     pub fn owns(&self, s: u16) -> bool {
         self.slots.iter().any(|&(a, b)| a <= s && s <= b)
     }
-    fn nodes(&self) -> impl Iterator<Item = (&Node, bool)> {
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = (&Node, bool)> {
         self.primary
             .iter()
             .map(|n| (n, true))
@@ -455,13 +464,11 @@ pub mod fanout {
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::sync::atomic::Ordering;
-    use std::sync::{Arc, Condvar};
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// The most messages waiting; past it the oldest are dropped (pub/sub delivers at most once).
     const MAX: usize = 100_000;
-
-    pub(crate) static WAKE: Condvar = Condvar::new();
 
     pub fn push(kv: &crate::Kv, ch: &[u8], msg: &[u8]) {
         let mut q = kv.pub_out.lock().unwrap_or_else(|p| p.into_inner());
@@ -470,13 +477,15 @@ pub mod fanout {
         }
         q.push_back((ch.to_vec(), msg.to_vec()));
         drop(q);
-        WAKE.notify_one();
+        kv.pub_more.notify_one();
     }
 
     fn connect(addr: &str, auth: Option<&(String, String)>) -> Option<TcpStream> {
         let sa = std::net::ToSocketAddrs::to_socket_addrs(addr).ok()?.next()?;
         let s = TcpStream::connect_timeout(&sa, Duration::from_secs(1)).ok()?;
         let _ = s.set_nodelay(true);
+        // (a node that takes nothing must not hold up the others)
+        s.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
         let mut w = s.try_clone().ok()?;
         if let Some((u, p)) = auth {
             let mut b = Vec::new();
@@ -501,7 +510,8 @@ pub mod fanout {
         while !kv.stop.load(Ordering::Relaxed) {
             let batch: Vec<(Vec<u8>, Vec<u8>)> = {
                 let q = kv.pub_out.lock().unwrap_or_else(|p| p.into_inner());
-                let (mut q, _) = WAKE
+                let (mut q, _) = kv
+                    .pub_more
                     .wait_timeout_while(q, Duration::from_millis(500), |q| q.is_empty())
                     .unwrap_or_else(|p| p.into_inner());
                 q.drain(..).collect()

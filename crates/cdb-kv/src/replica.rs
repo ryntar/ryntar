@@ -27,6 +27,39 @@ impl Drop for Removed {
 }
 
 impl Kv {
+    /// This replica takes writes from now on.
+    pub fn promote(&self) {
+        self.db.renew_versions();
+        self.repl.promote();
+    }
+
+    /// Throws away all keys and the history they came from: this store joins another shard as a replica of it.
+    pub fn forget(self: &Arc<Self>) -> Result<(), String> {
+        {
+            let _lk = self.db.lock_all();
+            self.repl.demote();
+        }
+        let o = Opts {
+            loading: true,
+            ..Default::default()
+        };
+        if let Reply::Err(e) = self.run(&[b"FLUSHALL".to_vec()], &o).reply {
+            return Err(e);
+        }
+        for (n, _) in self.indices() {
+            self.drop_index_local(&n);
+        }
+        for (k, _) in self.meta() {
+            self.meta_local(&k, None);
+        }
+        self.repl.reset(&crate::repl::new_id(), 0);
+        // (the journal of the keys goes with them)
+        if self.aof.is_some() {
+            self.rewrite(true)?;
+        }
+        Ok(())
+    }
+
     /// The keys and the offset they are at, taken together; records after it are kept for the replica.
     pub fn begin_sync(&self) -> (Dump, u64, String) {
         let mut entries = Vec::new();
@@ -91,7 +124,11 @@ impl Kv {
     /// Makes this store a replica of `primary` (`host:port`), until `stop` or a promotion; `auth` is the user
     /// and password for the primary. Runs in a thread of its own and reconnects after failures.
     pub fn replicate(self: &Arc<Self>, primary: String, auth: Option<(String, String)>, stop: Arc<AtomicBool>) {
-        self.repl.replica.store(true, Relaxed);
+        {
+            // (under every lock: no write is between the check of a command and its record)
+            let _lk = self.db.lock_all();
+            self.repl.demote();
+        }
         *self.repl.primary.lock().unwrap_or_else(|p| p.into_inner()) = Some(primary.clone());
         let mut fails = 0u32;
         while !stop.load(Relaxed) && self.repl.replica.load(Relaxed) && !self.stop.load(Relaxed) {
@@ -233,7 +270,9 @@ impl Kv {
                 .as_ref()
                 .is_some_and(|a| a.fsync() == crate::aof::Fsync::Always);
             if off != acked && (always || last_ack.elapsed() >= Duration::from_millis(100)) {
-                self.wait_durable(seq);
+                if !self.wait_durable(seq) {
+                    return Err("the journal of this replica cannot be written".into());
+                }
                 let mut b = Vec::new();
                 resp::encode_cmd(&mut b, &[b"RYNTAR.ACK".to_vec(), off.to_string().into_bytes()]);
                 w.write_all(&b).map_err(e)?;

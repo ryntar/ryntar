@@ -37,55 +37,64 @@ impl List {
     /// The bytes of the listpack Redis would hold this in (`lpBytes`): 7 of header and end, and per entry
     /// its encoding, the data and the length of the entry written backwards.
     pub fn lp_bytes(&self) -> usize {
-        let entry = |b: &Bytes| {
-            let n = match crate::num::parse_i64(b).filter(|_| b.len() <= 20) {
-                Some(i) if (0..=127).contains(&i) => 1,
-                Some(i) if (-4096..4096).contains(&i) => 2,
-                Some(i) if (-32768..32768).contains(&i) => 3,
-                Some(i) if (-8_388_608..8_388_608).contains(&i) => 4,
-                Some(i) if (i32::MIN as i64..=i32::MAX as i64).contains(&i) => 5,
-                Some(_) => 9,
-                None if b.len() < 64 => 1 + b.len(),
-                None if b.len() < 4096 => 2 + b.len(),
-                None => 5 + b.len(),
-            };
-            let back = match n {
-                0..=127 => 1,
-                128..=16382 => 2,
-                16383..=2_097_150 => 3,
-                2_097_151..=268_435_454 => 4,
-                _ => 5,
-            };
-            n + back
+        7 + self.v.iter().map(Self::lp_entry).sum::<usize>()
+    }
+
+    fn lp_entry(b: &Bytes) -> usize {
+        let n = match crate::num::parse_i64(b).filter(|_| b.len() <= 20) {
+            Some(i) if (0..=127).contains(&i) => 1,
+            Some(i) if (-4096..4096).contains(&i) => 2,
+            Some(i) if (-32768..32768).contains(&i) => 3,
+            Some(i) if (-8_388_608..8_388_608).contains(&i) => 4,
+            Some(i) if (i32::MIN as i64..=i32::MAX as i64).contains(&i) => 5,
+            Some(_) => 9,
+            None if b.len() < 64 => 1 + b.len(),
+            None if b.len() < 4096 => 2 + b.len(),
+            None => 5 + b.len(),
         };
-        7 + self.v.iter().map(entry).sum::<usize>()
+        let back = match n {
+            0..=127 => 1,
+            128..=16382 => 2,
+            16383..=2_097_150 => 3,
+            2_097_151..=268_435_454 => 4,
+            _ => 5,
+        };
+        n + back
     }
 
     /// Moves `quick` as Redis converts after a write: to a quicklist past the limit of one node, back to a
     /// listpack below half of it. `fresh`: the list was made by this command (it gets the encoding that fits).
     pub fn reencode(&mut self, fresh: bool) {
+        self.quick = self.quick_after(fresh);
+    }
+
+    /// The bytes of the listpack are past `max` (looks at no more entries than that takes).
+    fn lp_over(&self, max: usize) -> bool {
+        let mut n = 7;
+        self.v.iter().any(|b| {
+            n += Self::lp_entry(b);
+            n > max
+        }) || n > max
+    }
+
+    /// What [`List::reencode`] makes of `quick`.
+    pub fn quick_after(&self, fresh: bool) -> bool {
         let (sz, count) = limits::list_node_limit();
-        let bytes = self.lp_bytes();
         if !self.quick {
-            let over = match sz {
-                Some(s) => bytes > s,
+            return match sz {
+                Some(s) => self.lp_over(s),
                 // (a node of a counted size still has a safety limit of 8 KB)
-                None => bytes > 8192 || self.v.len() > count,
+                None => self.v.len() > count || self.lp_over(8192),
             };
-            self.quick = over;
+        }
+        let (s, c) = if fresh {
+            (sz, count)
         } else {
-            let (s, c) = if fresh {
-                (sz, count)
-            } else {
-                (sz.map(|s| s / 2), count / 2)
-            };
-            let under = match s {
-                Some(s) => bytes <= s,
-                None => self.v.len() <= c && bytes <= 8192,
-            };
-            if under {
-                self.quick = false;
-            }
+            (sz.map(|s| s / 2), count / 2)
+        };
+        match s {
+            Some(s) => self.lp_over(s),
+            None => self.v.len() > c || self.lp_over(8192),
         }
     }
 }
@@ -225,25 +234,28 @@ impl Value {
         }
     }
 
-    /// Memory of the value, estimated from a few of its elements: kept O(1) so that each write can update it.
+    /// Memory of the value, estimated from a few of its elements all over it (the first ones say little about a
+    /// list or hash that began small): kept O(1) so that each write can update it.
     pub fn mem(&self) -> usize {
-        fn sample<I: Iterator<Item = usize>>(n: usize, it: I) -> usize {
-            if n == 0 {
-                return 0;
+        const MANY: usize = 16;
+        fn sample(n: usize, size: impl Fn(usize) -> usize) -> usize {
+            if n <= MANY {
+                return (0..n).map(size).sum();
             }
-            let (mut s, mut k) = (0, 0);
-            for x in it.take(8) {
-                s += x;
-                k += 1;
-            }
-            s.checked_div(k).map_or(0, |avg| avg * n)
+            (0..MANY).map(|i| size(i * (n - 1) / (MANY - 1))).sum::<usize>() * n / MANY
         }
         48 + match self {
             Value::Str(b) => b.capacity(),
-            Value::List(l) => sample(l.len(), l.iter().map(|x| x.len() + 32)),
-            Value::Hash(h) => sample(h.m.len(), h.m.iter().map(|(k, v)| k.len() + v.len() + 64)),
-            Value::Set(s) => sample(s.m.len(), s.m.iter().map(|k| k.len() + 40)),
-            Value::ZSet(z) => sample(z.len(), z.by_member.keys().map(|k| 2 * k.len() + 96)),
+            Value::List(l) => sample(l.len(), |i| l[i].len() + 32),
+            Value::Hash(h) => sample(h.m.len(), |i| {
+                h.m.get_index(i).map_or(0, |(k, v)| k.len() + v.len() + 64)
+            }),
+            Value::Set(s) => sample(s.m.len(), |i| s.m.get_index(i).map_or(0, |k| k.len() + 40)),
+            // (in the order of their hashes: the first are as good as any)
+            Value::ZSet(z) => {
+                let some: usize = z.by_member.keys().take(MANY).map(|k| 2 * k.len() + 96).sum();
+                some * z.len() / z.len().clamp(1, MANY)
+            }
             Value::Stream(st) => st.mem(),
             Value::Json(j) => j.mem_estimate(),
         }

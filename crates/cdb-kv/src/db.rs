@@ -205,6 +205,12 @@ pub struct Db {
     pub used: AtomicUsize,
 }
 
+fn now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_micros() as u64)
+}
+
 impl Default for Db {
     fn default() -> Self {
         Db::new()
@@ -216,7 +222,7 @@ impl Db {
         Db {
             shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
             hasher: RandomState::new(),
-            ver: AtomicU64::new(1),
+            ver: AtomicU64::new(now_us()),
             epoch: AtomicU64::new(0),
             used: AtomicUsize::new(0),
         }
@@ -227,6 +233,10 @@ impl Db {
     }
     pub fn shard_of(h: u64) -> usize {
         (h >> (64 - SHARD_BITS)) as usize
+    }
+    /// Versions go on from the clock: above all that were given before a restart, or by another primary.
+    pub fn renew_versions(&self) {
+        self.ver.fetch_max(now_us(), Ordering::Relaxed);
     }
     pub fn next_ver(&self) -> u64 {
         self.ver.fetch_add(1, Ordering::Relaxed)

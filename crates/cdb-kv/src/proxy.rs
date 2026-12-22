@@ -85,7 +85,8 @@ struct Up {
 }
 
 impl Up {
-    fn read_values(&mut self, n: usize) -> io::Result<Vec<Vec<u8>>> {
+    /// `n` replies, however long they take, unless `gone` says that nobody waits for them any more.
+    fn read_values(&mut self, n: usize, gone: &dyn Fn() -> bool) -> io::Result<Vec<Vec<u8>>> {
         let mut out = Vec::with_capacity(n);
         let mut tmp = [0u8; 16 << 10];
         while out.len() < n {
@@ -93,13 +94,39 @@ impl Up {
                 out.push(self.buf.drain(..l).collect());
                 continue;
             }
-            let r = self.s.read(&mut tmp)?;
+            let r = match self.s.read(&mut tmp) {
+                Ok(r) => r,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if gone() {
+                        return Err(io::ErrorKind::ConnectionAborted.into());
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             if r == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             self.buf.extend_from_slice(&tmp[..r]);
         }
         Ok(out)
+    }
+}
+
+/// A peer that vanished without a word is noticed by the system.
+fn keep_alive(s: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    // SAFETY: an open descriptor, and a pointer to an int with its size.
+    unsafe {
+        libc::setsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&raw const on).cast(),
+            std::mem::size_of_val(&on) as libc::socklen_t,
+        );
     }
 }
 
@@ -122,6 +149,8 @@ impl Upstreams {
                 .ok_or(io::ErrorKind::AddrNotAvailable)?;
             let s = TcpStream::connect_timeout(&sa, Duration::from_secs(2))?;
             let _ = s.set_nodelay(true);
+            s.set_read_timeout(Some(Duration::from_millis(250)))?;
+            keep_alive(&s);
             let mut up = Up { s, buf: Vec::new() };
             let mut b = Vec::new();
             let mut n = 0;
@@ -135,7 +164,8 @@ impl Upstreams {
             }
             if n > 0 {
                 up.s.write_all(&b)?;
-                for r in up.read_values(n)? {
+                let t = std::time::Instant::now();
+                for r in up.read_values(n, &|| t.elapsed() > Duration::from_secs(5))? {
                     if r.first() == Some(&b'-') {
                         return Err(io::Error::other(String::from_utf8_lossy(&r).trim().to_string()));
                     }
@@ -148,6 +178,19 @@ impl Upstreams {
 
     /// Sends `cmds` to `addr` and returns their replies, as they came.
     pub fn call(&mut self, kv: &crate::Kv, addr: &str, v3: bool, cmds: &[Vec<Bytes>]) -> io::Result<Vec<Vec<u8>>> {
+        self.call_for(kv, addr, v3, cmds, &|| false)
+    }
+
+    /// [`Upstreams::call`] for a client: when it is `gone`, the connection is closed, so that a command that waits
+    /// there (`BLPOP`) takes nothing for it.
+    pub fn call_for(
+        &mut self,
+        kv: &crate::Kv,
+        addr: &str,
+        v3: bool,
+        cmds: &[Vec<Bytes>],
+        gone: &dyn Fn() -> bool,
+    ) -> io::Result<Vec<Vec<u8>>> {
         let r = (|| {
             let up = self.conn(kv, addr, v3)?;
             let mut b = Vec::new();
@@ -155,7 +198,9 @@ impl Upstreams {
                 crate::resp::encode_cmd(&mut b, c);
             }
             up.s.write_all(&b)?;
-            up.read_values(cmds.len())
+            up.read_values(cmds.len(), &|| {
+                gone() || kv.stop.load(std::sync::atomic::Ordering::Relaxed)
+            })
         })();
         if r.is_err() {
             // (a broken connection is made again by the next command)

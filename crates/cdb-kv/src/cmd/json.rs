@@ -172,6 +172,17 @@ fn shaped(p: &Path, items: Vec<Result<Reply, String>>) -> Reply {
 }
 
 /// Sets `v` at the path; Ok(false) when nothing was set (NX/XX, or no parent).
+/// Refuses a value of `depth` levels where it would make a document deeper than one that can be read again
+/// (`more`: levels between the place and the value).
+fn fits(c: &mut Ctx, key: &[u8], p: &Path, more: usize, depth: usize) -> Result<(), Reply> {
+    let Ok(Some(root)) = doc(c, key) else { return Ok(()) };
+    let place = p.find(root).iter().map(|q| q.len() + more).max();
+    if place.unwrap_or(0) + depth > json::MAX_DEPTH {
+        return Err(Reply::err("ERR recursion limit exceeded"));
+    }
+    Ok(())
+}
+
 fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result<bool, Reply> {
     let exists = match c.peek(key) {
         None => false,
@@ -213,6 +224,14 @@ fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result
         };
         (found, parents, name)
     };
+    let deepest = found
+        .iter()
+        .map(Vec::len)
+        .chain(parents.iter().map(|q| q.len() + 1))
+        .max();
+    if deepest.unwrap_or(0) + v.depth() > json::MAX_DEPTH {
+        return Err(Reply::err("ERR recursion limit exceeded"));
+    }
     if !found.is_empty() {
         if nx {
             return Ok(false);
@@ -615,6 +634,9 @@ pub fn arrappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(v) => v,
         Err(e) => return e,
     };
+    if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0)) {
+        return e;
+    }
     match write_each_or(c, &a[1], &p, Some((true, "an array")), |v| match v {
         J::Arr(x) => {
             x.extend(vs.iter().cloned());
@@ -640,6 +662,9 @@ pub fn arrinsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(v) => v,
         Err(e) => return e,
     };
+    if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0)) {
+        return e;
+    }
     match write_each_or(c, &a[1], &p, Some((false, "an array")), |v| match v {
         J::Arr(x) => {
             let len = x.len() as i64;
@@ -795,6 +820,9 @@ pub fn merge(c: &mut Ctx, a: &[Bytes]) -> Reply {
             Ok(_) => Reply::Ok,
             Err(e) => e,
         };
+    }
+    if let Err(e) = fits(c, &a[1], &p, 0, patch.depth()) {
+        return e;
     }
     let Ok(Some(root)) = doc_mut(c, &a[1]) else {
         return Reply::Ok;
