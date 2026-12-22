@@ -262,8 +262,8 @@ fn run_action(
                 Some(_) => {
                     srv.dispatch(
                         "POST",
-                        &format!("/{}/_forcemerge?max_num_segments={n}", i.name),
-                        vec![],
+                        &format!("/{}/_forcemerge", i.name),
+                        vec![("max_num_segments".into(), n.to_string())],
                         &J::Null,
                     )?;
                 }
@@ -317,7 +317,25 @@ fn run_action(
         }
         "rollover" => rollover(srv, i, p, st),
         "delete" => {
-            match srv.delete_index_shared(&i.name) {
+            // the write index of a data stream goes with the stream when it is its only one, else it stays until a
+            // rollover
+            let stream = crate::datastream::all(srv)
+                .into_iter()
+                .find(|(_, ds)| crate::datastream::indices_of(ds).last() == Some(&i.name));
+            let gone = match stream {
+                Some((name, ds)) if crate::datastream::indices_of(&ds).len() == 1 => {
+                    crate::datastream::delete(srv, &name).map(|_| ())
+                }
+                Some((name, _)) => {
+                    let why = format!(
+                        "index [{}] is the write index for data stream [{name}]. stopping execution of lifecycle as a data stream's write index cannot be deleted. manually rolling over the index will resume the execution of the policy as the index will not be the data stream's write index anymore",
+                        i.name
+                    );
+                    return Ok(Outcome::Wait("delete", Some(json!({ "message": why }))));
+                }
+                None => srv.delete_index_shared(&i.name),
+            };
+            match gone {
                 Ok(()) => Ok(Outcome::Deleted),
                 // (Elasticsearch tries again once the snapshot has finished)
                 Err(e) if e.typ == "snapshot_in_progress_exception" => {
@@ -391,7 +409,7 @@ fn rollover(srv: &Server, i: &Arc<Index>, p: &J, st: &mut Map<String, J>) -> EsR
 
 /// The state document of an index, fresh when there is none or it belongs to an older index of the name or
 /// another policy.
-fn load(srv: &Server, i: &Index, policy: &str) -> Map<String, J> {
+pub(crate) fn load(srv: &Server, i: &Index, policy: &str) -> Map<String, J> {
     let st = srv.meta(STATE).get(&i.name).and_then(|s| s.as_object().cloned());
     match st {
         Some(s)
@@ -400,9 +418,14 @@ fn load(srv: &Server, i: &Index, policy: &str) -> Map<String, J> {
         {
             s
         }
-        _ => {
+        old => {
             let t = now();
             let mut s = Map::new();
+            // (the age of a rolled-over index counts from its rollover under another policy too)
+            let same = old.filter(|o| o.get("uuid").and_then(|u| u.as_str()) == Some(&i.uuid));
+            if let Some(d) = same.and_then(|o| o.get("lifecycle_date").cloned()) {
+                s.insert("lifecycle_date".into(), d);
+            }
             s.insert("uuid".into(), json!(i.uuid));
             s.insert("policy".into(), json!(policy));
             s.insert("phase".into(), json!("new"));

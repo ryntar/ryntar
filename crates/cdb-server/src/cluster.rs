@@ -200,6 +200,16 @@ impl Sm {
     }
 }
 
+/// Takes an index out of the state, its aliases and its data stream.
+fn remove_index(s: &mut CState, name: &str) {
+    s.indices.remove(name);
+    for m in s.aliases.values_mut() {
+        m.remove(name);
+    }
+    s.aliases.retain(|_, m| !m.is_empty());
+    crate::datastream::forget(&mut s.meta, name);
+}
+
 fn apply_cmd(s: &mut CState, c: &J) -> J {
     let op = c["op"].as_str().unwrap_or("");
     let name = c["name"].as_str().unwrap_or("").to_string();
@@ -269,11 +279,7 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             }
         }
         "delete_index" => {
-            s.indices.remove(&name);
-            for m in s.aliases.values_mut() {
-                m.remove(&name);
-            }
-            s.aliases.retain(|_, m| !m.is_empty());
+            remove_index(s, &name);
             J::Bool(true)
         }
         "mapping_merge" => match (
@@ -315,6 +321,31 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             }
             _ => json!({"error": "no index"}),
         },
+        "alias_changes" => {
+            let list = |k: &str| c[k].as_array().cloned().unwrap_or_default();
+            for x in list("remove") {
+                if let (Some(a), Some(i)) = (x[0].as_str(), x[1].as_str()) {
+                    if let Some(m) = s.aliases.get_mut(a) {
+                        m.remove(i);
+                    }
+                }
+            }
+            for x in list("set") {
+                if let (Some(a), Some(i), Ok(m)) = (x[0].as_str(), x[1].as_str(), serde_json::from_value(x[2].clone()))
+                {
+                    // (the index may have been deleted meanwhile)
+                    if s.indices.contains_key(i) {
+                        s.aliases.entry(a.to_string()).or_default().insert(i.to_string(), m);
+                    }
+                }
+            }
+            for i in list("delete").iter().filter_map(|i| i.as_str()) {
+                remove_index(s, i);
+            }
+            s.aliases.retain(|_, m| !m.is_empty());
+            J::Bool(true)
+        }
+        // (of nodes of an older version)
         "set_aliases" => {
             if let Ok(a) = serde_json::from_value(c["aliases"].clone()) {
                 s.aliases = a;
@@ -873,6 +904,11 @@ impl Node {
             Some(t) => r.set("traceparent", &t.traceparent()),
             None => r,
         }
+    }
+
+    /// `post` for work whose time grows with the data.
+    pub(crate) fn post_long(&self, addr: &str, path: &str, body: &J) -> EsResult<J> {
+        self.post_timeout(addr, path, body, Some(Duration::from_secs(6 * 3600)))
     }
 
     fn post(&self, addr: &str, path: &str, body: &J) -> EsResult<J> {
@@ -2784,6 +2820,9 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             ok(serde_json::to_value(&*n.sm.get()).unwrap_or(J::Null))
         }
         ("GET", ["_internal", "ping"]) => ok(json!({"id": n.conf.id, "ready": n.ready()})),
+        ("POST", ["_internal", "kv", what @ ("dump" | "restore")]) => {
+            crate::kvglue::shard_snapshot(n, what, &body(req)).and_then(ok)
+        }
         ("GET", ["_internal", "kv", "lease"]) => {
             ok(json!({"granted": crate::kvglue::may_lead(n, req.param("node").unwrap_or(""))}))
         }
@@ -2905,6 +2944,19 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", ["_internal", "shard", "get"]) => {
             let b = body(req);
             n.index_by_uuid(b["uuid"].as_str().unwrap_or("")).and_then(|i| {
+                // (the routing the other node knows may be older than what happened to this copy)
+                let sh = i.shard_of(b["id"].as_str().unwrap_or(""), b["routing"].as_str());
+                let started = n
+                    .copies
+                    .lock()
+                    .is_ok_and(|c| c.get(&(i.uuid.clone(), sh)).is_some_and(|c| c.started));
+                if !started {
+                    return Err(EsError::new(
+                        503,
+                        "no_shard_available_action_exception",
+                        format!("the copy of [{}][{sh}] on this node is not started", i.name),
+                    ));
+                }
                 match i.get_doc(b["id"].as_str().unwrap_or(""), b["routing"].as_str(), true)? {
                     Some((src, seq, ver)) => {
                         let routing = i.get_routing(b["id"].as_str().unwrap_or(""), b["routing"].as_str());
@@ -2932,11 +2984,17 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("PUT", [idx, "_block", block]) => set_block(n, idx, block, true),
         ("DELETE", [idx, "_block", block]) => set_block(n, idx, block, false),
         ("PUT", [idx]) if !idx.starts_with('_') => create_index(n, idx, req),
-        ("DELETE", [idx]) if !idx.starts_with('_') => delete_index(n, idx),
+        ("DELETE", [idx]) if !idx.starts_with('_') => match crate::datastream::deletable(&n.server, idx) {
+            Ok(Some(list)) => delete_index(n, &list),
+            Ok(None) => ok(json!({"acknowledged": true})),
+            Err(e) => Err(e),
+        },
         ("PUT" | "POST", [idx, "_mapping"]) => put_mapping(n, idx, req),
         ("PUT", [idx, "_settings"]) => put_settings(n, idx, req),
         ("POST" | "GET", [idx, "_reload_search_analyzers"]) => reload_analyzers(n, idx),
-        ("POST", ["_aliases"]) | ("PUT" | "POST" | "DELETE", [_, "_alias" | "_aliases", _]) => aliases(n, req),
+        ("POST", ["_aliases"]) | ("PUT" | "POST" | "DELETE", [_, "_alias" | "_aliases", _]) => {
+            n.server.route_local(req)
+        }
         ("POST" | "PUT", ["_bulk"]) => bulk(n, req, None),
         ("POST" | "PUT", [idx, "_bulk"]) => bulk(n, req, Some(idx)),
         ("PUT" | "POST", [idx, "_doc" | "_create", id]) => single_write(n, req, idx, Some(id), parts[1] == "_create"),
@@ -3133,17 +3191,21 @@ pub(crate) fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
     crate::snapshot::check_not_in_snapshot(&n.server, &list)?;
     for i in list {
         n.propose_sync(json!({"op": "delete_index", "name": i.name}))?;
-        // objects of the deleted index in the object store — in the background (snapshots keep their own copies)
-        let (store, uuid) = (n.store.clone(), i.uuid.clone());
-        std::thread::spawn(move || {
-            if let Ok(names) = store.list(&format!("idx/{uuid}/")) {
-                for x in names {
-                    let _ = store.delete(&x);
-                }
-            }
-        });
+        drop_objects(n, &i.uuid);
     }
     ok(json!({"acknowledged": true}))
+}
+
+/// Deletes the objects of a deleted index in the object store, in the background (snapshots keep their own copies).
+fn drop_objects(n: &Node, uuid: &str) {
+    let (store, uuid) = (n.store.clone(), uuid.to_string());
+    std::thread::spawn(move || {
+        if let Ok(names) = store.list(&format!("idx/{uuid}/")) {
+            for x in names {
+                let _ = store.delete(&x);
+            }
+        }
+    });
 }
 
 fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
@@ -3235,14 +3297,38 @@ fn reload_analyzers(n: &Node, expr: &str) -> EsResult<Response> {
     ok(crate::api::reload_response(details))
 }
 
-fn aliases(n: &Node, req: &Request) -> EsResult<Response> {
-    // validation and application on the local catalog, then — the result into Raft
-    let resp = n.server.route_local(req)?;
-    if resp.status < 300 {
-        let a = n.server.cat().aliases.clone();
-        n.propose_sync(json!({"op": "set_aliases", "aliases": a}))?;
+/// Puts the differences of the aliases, and the removal of the indices `gone`, into the cluster state in one step.
+pub(crate) fn change_aliases(
+    n: &Node,
+    before: &crate::api::Aliases,
+    after: &crate::api::Aliases,
+    gone: &[Arc<Index>],
+) -> EsResult<()> {
+    let (mut set, mut remove) = (Vec::new(), Vec::new());
+    for (a, members) in after {
+        for (i, m) in members {
+            let m = json!(m);
+            if before.get(a).and_then(|b| b.get(i)).is_none_or(|b| json!(b) != m) {
+                set.push(json!([a, i, m]));
+            }
+        }
     }
-    Ok(resp)
+    for (a, members) in before {
+        for i in members.keys() {
+            if !after.get(a).is_some_and(|m| m.contains_key(i)) {
+                remove.push(json!([a, i]));
+            }
+        }
+    }
+    let delete: Vec<&str> = gone.iter().map(|i| i.name.as_str()).collect();
+    if set.is_empty() && remove.is_empty() && delete.is_empty() {
+        return Ok(());
+    }
+    n.propose_sync(json!({"op": "alias_changes", "set": set, "remove": remove, "delete": delete}))?;
+    for i in gone {
+        drop_objects(n, &i.uuid);
+    }
+    Ok(())
 }
 
 fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
@@ -4026,10 +4112,13 @@ fn get_doc(n: &Node, idx: &str, id: &str, routing: Option<&str>, no_source: bool
         let mut copies: Vec<String> = r
             .primary
             .iter()
+            .chain(r.replicas.iter())
+            // (a copy that is still recovering does not know its documents)
+            .filter(|x| r.is_started(x))
             .cloned()
-            .chain(r.replicas.iter().filter(|x| r.is_started(x)).cloned())
             .collect();
         copies.dedup();
+        let mut answered = false;
         for c in copies {
             let Some(addr) = s.nodes.get(&c).map(|x| x.addr.clone()) else {
                 continue;
@@ -4052,8 +4141,20 @@ fn get_doc(n: &Node, idx: &str, id: &str, routing: Option<&str>, no_source: bool
                     }
                     return ok(out);
                 }
+                answered = true;
                 break;
             }
+        }
+        if !answered {
+            return Err(EsError::new(
+                503,
+                "no_shard_available_action_exception",
+                format!(
+                    "No shard available for [get [{}][{id}]: routing [{}]]",
+                    index.name,
+                    routing.unwrap_or("null")
+                ),
+            ));
         }
     }
     let name = list.first().map(|i| i.name.clone()).unwrap_or_else(|| idx.to_string());
@@ -4432,8 +4533,7 @@ fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResu
             return Err(EsError::exists(&new, r["uuid"].as_str().unwrap_or("")));
         }
         wait_primaries(n, &new, Duration::from_secs(30));
-        crate::datastream::move_alias(&n.server, target, &old, &new, explicit_write);
-        n.server.aliases_changed()?;
+        crate::datastream::move_alias(&n.server, target, &old, &new, explicit_write)?;
     }
     ok(json!({
         "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,

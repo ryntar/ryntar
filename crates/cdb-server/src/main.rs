@@ -137,7 +137,10 @@ fn main() {
         }
         stop.stop();
     });
-    server.wait();
-    // (the buffers are written out; requests still running end with the process)
+    // (running requests end, and what they wrote after the first flush is written out too)
+    if let Err(e) = server.shutdown_at_stop() {
+        cdb_common::log!(Module::Core, Level::Error, "shutdown is not clean"; error = e.to_string().as_str());
+        std::process::exit(1);
+    }
     std::process::exit(0);
 }

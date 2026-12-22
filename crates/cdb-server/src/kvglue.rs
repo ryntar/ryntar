@@ -3,8 +3,10 @@
 //! documents of a search index, and a stream can feed an index (a sink); `/_kv` and `/_queue` reach it over HTTP.
 use crate::auth::{self, Role};
 use crate::embed::Core;
+use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use crate::settings::{Config, Error, KvConfig, Memory};
+use crate::snaprepo::Store;
 use cdb_common::log::{Level, Module};
 use cdb_kv::ctx::HashChange;
 use cdb_kv::resp::Reply;
@@ -696,6 +698,124 @@ fn kv_call(addr: &str, auth: Option<&(String, String)>, argv: &[&str], timeout: 
     }
     r.read_line(&mut line).ok()?;
     Some(line.trim_end().to_string())
+}
+
+/// The nodes that have the kv shards now, in the order of the shards; none when no node runs the module.
+fn shard_nodes(node: &crate::cluster::Node) -> EsResult<Vec<String>> {
+    let s = node.sm.get();
+    let (count, _) = layout(&s);
+    if !s.nodes.values().any(|n| n.data && !n.kv.is_empty()) {
+        return Ok(Vec::new());
+    }
+    (0..count)
+        .map(|i| {
+            let key = if count == 1 {
+                "primary".to_string()
+            } else {
+                primary_key(count, i)
+            };
+            primary_of(&s, &key)
+                .and_then(|p| s.nodes.get(&p).filter(|n| n.alive).map(|n| n.addr.clone()))
+                .ok_or_else(|| {
+                    EsError::new(
+                        503,
+                        "no_shard_available_action_exception",
+                        format!("kv shard [{i}] has no primary now"),
+                    )
+                })
+        })
+        .collect()
+}
+
+/// Objects in the store of the cluster on their way between a node and a repository, which only the node that makes
+/// or restores the snapshot may reach; deleted when dropped.
+struct OnTheWay<'a>(&'a crate::cluster::Node, Vec<String>);
+
+impl Drop for OnTheWay<'_> {
+    fn drop(&mut self) {
+        for x in &self.1 {
+            let _ = self.0.store.delete(x);
+        }
+    }
+}
+
+/// The keys of every kv shard as blobs of a repository: what the snapshot keeps of them.
+pub(crate) fn dump_shards(node: &crate::cluster::Node, st: &Store, uuid: &str) -> EsResult<J> {
+    let nodes = shard_nodes(node)?;
+    if nodes.is_empty() {
+        return Ok(J::Null);
+    }
+    let mut way = OnTheWay(node, Vec::new());
+    let (mut shards, mut keys, mut size) = (Vec::new(), 0, 0);
+    for (i, addr) in nodes.iter().enumerate() {
+        let name = format!("kv-snapshots/{uuid}/{i}");
+        way.1.push(name.clone());
+        let r = node.post_long(addr, "/_internal/kv/dump", &json!({ "name": name }))?;
+        let Some((len, mut f)) = node.store.open(&name)? else {
+            return Err(EsError::new(
+                500,
+                "snapshot_exception",
+                format!("the keys of kv shard [{i}] are missing"),
+            ));
+        };
+        let blob = crate::snaprepo::blob_name(&format!("kv~{uuid}~{i}"), "resp");
+        st.put_stream(&blob, &mut f, len)?;
+        let n = r["keys"].as_u64().unwrap_or(0);
+        keys += n;
+        size += len;
+        shards.push(json!({"blob": blob, "keys": n, "size_in_bytes": len}));
+    }
+    Ok(json!({"shards": shards, "keys": keys, "size_in_bytes": size}))
+}
+
+/// Loads the kv keys of a snapshot into the shards there are now, however many there were.
+pub(crate) fn restore_shards(node: &crate::cluster::Node, st: &Store, blobs: &[&str]) -> EsResult<()> {
+    let nodes = shard_nodes(node)?;
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let mut way = OnTheWay(node, Vec::new());
+    let id = crate::util::uuid();
+    for (i, b) in blobs.iter().enumerate() {
+        let Some((len, mut f)) = st.open(b)? else {
+            return Err(EsError::new(
+                500,
+                "snapshot_restore_exception",
+                format!("the kv keys of the snapshot are missing: {b}"),
+            ));
+        };
+        let name = format!("kv-snapshots/{id}/{i}");
+        way.1.push(name.clone());
+        node.store.put_stream(&name, &mut f, len)?;
+    }
+    for addr in &nodes {
+        node.post_long(addr, "/_internal/kv/restore", &json!({ "names": way.1 }))?;
+    }
+    Ok(())
+}
+
+/// `/_internal/kv/dump` and `/_internal/kv/restore`: the part of the primary of a shard.
+pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> EsResult<J> {
+    let kv = node.server.kv.get().filter(|k| !k.repl.replica.load(Ordering::Relaxed));
+    let kv = kv.ok_or_else(|| {
+        EsError::new(
+            503,
+            "no_shard_available_action_exception",
+            "this node is not the primary of a kv shard",
+        )
+    })?;
+    if what == "dump" {
+        let (keys, _) = crate::snapshot::put_kv(&node.store, kv, b["name"].as_str().unwrap_or(""), &kv.dump())?;
+        return Ok(json!({ "keys": keys }));
+    }
+    let names: Vec<&str> = b["names"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n.as_str())
+        .collect();
+    crate::snaprestore::load_kv(&node.store, kv, &names)?;
+    Ok(json!({"acknowledged": true}))
 }
 
 /// How long a kv primary takes writes after it asked the leader of the masters for that right. Above the time an

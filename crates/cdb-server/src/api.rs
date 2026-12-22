@@ -12,6 +12,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
+/// alias → its indices, with what it means for each
+pub(crate) type Aliases = std::collections::BTreeMap<String, std::collections::BTreeMap<String, AliasMeta>>;
+
 pub struct ServerConf {
     pub version: String,
     pub cluster_name: String,
@@ -840,9 +843,15 @@ impl Server {
                     util::check_destructive(idx)?;
                     return ok(json!({"acknowledged": true}));
                 }
-                self.delete_index(&kept.join(","))
+                match crate::datastream::deletable(self, &kept.join(","))? {
+                    Some(list) => self.delete_index(&list),
+                    None => ok(json!({"acknowledged": true})),
+                }
             }
-            ("DELETE", [idx]) => self.delete_index(idx),
+            ("DELETE", [idx]) => match crate::datastream::deletable(self, idx)? {
+                Some(list) => self.delete_index(&list),
+                None => ok(json!({"acknowledged": true})),
+            },
             ("HEAD", [idx]) => self.exists_index(idx),
             ("GET", [idx]) => self.get_index(req, idx),
             (_, [p, ..]) if p.starts_with('_') => Err(EsError::new(
@@ -1292,8 +1301,13 @@ impl Server {
         if actions.is_empty() {
             return Err(EsError::illegal("No action specified"));
         }
-        // atomic: check and apply to a copy, then swap it in
-        let mut cat = self.cat_mut();
+        // atomic: checked and applied to a copy, then swapped in
+        self.change_aliases(|cat| Self::apply_actions(cat, actions))?;
+        ok(json!({"acknowledged": true, "errors": false}))
+    }
+
+    /// The aliases after `actions`, and the indices these remove.
+    fn apply_actions(cat: &Catalog, actions: &[J]) -> EsResult<(Aliases, Vec<Arc<Index>>)> {
         let mut aliases = cat.aliases.clone();
         let mut removed_indices: Vec<String> = Vec::new();
         for a in actions {
@@ -1373,15 +1387,44 @@ impl Server {
                 check_alias_filter(a, f)?;
             }
         }
-        for i in &removed_indices {
-            cat.indices.remove(i);
-            for m in aliases.values_mut() {
-                m.remove(i);
-            }
+        for m in aliases.values_mut() {
+            m.retain(|i, _| !removed_indices.contains(i));
         }
         aliases.retain(|_, m| !m.is_empty());
-        cat.aliases = aliases;
-        ok(json!({"acknowledged": true, "errors": false}))
+        let gone = removed_indices
+            .iter()
+            .filter_map(|i| cat.indices.get(i).cloned())
+            .collect();
+        Ok((aliases, gone))
+    }
+
+    /// Changes aliases, and removes the indices given with them, in one step: `f` makes the new ones of the
+    /// catalog. In cluster mode the differences go through the cluster state, so that changes of other aliases made
+    /// at the same time, on this node or another, stay.
+    pub(crate) fn change_aliases(
+        &self,
+        f: impl FnOnce(&Catalog) -> EsResult<(Aliases, Vec<Arc<Index>>)>,
+    ) -> EsResult<()> {
+        let Some(n) = self.node.get() else {
+            let mut cat = self.cat_mut();
+            let (aliases, gone) = f(&cat)?;
+            crate::datastream::check_no_write_index(&cat, &gone)?;
+            crate::snapshot::check_not_in_snapshot(self, &gone)?;
+            cat.aliases = aliases;
+            for i in gone {
+                cat.indices.remove(&i.name);
+                crate::datastream::forget(&mut cat.meta, &i.name);
+            }
+            return Ok(());
+        };
+        let (before, after, gone) = {
+            let cat = self.cat();
+            let (after, gone) = f(&cat)?;
+            crate::datastream::check_no_write_index(&cat, &gone)?;
+            (cat.aliases.clone(), after, gone)
+        };
+        crate::snapshot::check_not_in_snapshot(self, &gone)?;
+        crate::cluster::change_aliases(n, &before, &after, &gone)
     }
 
     fn put_alias(&self, idx: &str, name: &str, req: &Request) -> EsResult<Response> {
@@ -1389,36 +1432,41 @@ impl Server {
         if let Some(f) = body.get("filter") {
             check_alias_filter(name, f)?;
         }
-        let mut cat = self.cat_mut();
-        let targets: Vec<String> = cat.resolve(idx, false)?.iter().map(|i| i.name.clone()).collect();
-        for t in targets {
-            cat.aliases
-                .entry(name.to_string())
-                .or_default()
-                .insert(t, AliasMeta::from_def(&body));
-        }
+        self.change_aliases(|cat| {
+            let mut aliases = cat.aliases.clone();
+            for i in cat.resolve(idx, false)? {
+                aliases
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(i.name.clone(), AliasMeta::from_def(&body));
+            }
+            Ok((aliases, Vec::new()))
+        })?;
         ok(json!({"acknowledged": true, "errors": false}))
     }
 
     fn delete_alias(&self, idx: &str, name: &str) -> EsResult<Response> {
-        let mut cat = self.cat_mut();
-        let targets: Vec<String> = cat.resolve(idx, false)?.iter().map(|i| i.name.clone()).collect();
-        let mut any = false;
-        for (a, m) in cat.aliases.iter_mut() {
-            if name.split(',').any(|n| util::wildcard(n, a)) {
-                for t in &targets {
-                    any |= m.remove(t).is_some();
+        self.change_aliases(|cat| {
+            let targets = cat.resolve(idx, false)?;
+            let mut aliases = cat.aliases.clone();
+            let mut any = false;
+            for (a, m) in aliases.iter_mut() {
+                if name.split(',').any(|n| util::wildcard(n, a)) {
+                    for t in &targets {
+                        any |= m.remove(&t.name).is_some();
+                    }
                 }
             }
-        }
-        cat.aliases.retain(|_, m| !m.is_empty());
-        if !any {
-            return Err(EsError::new(
-                404,
-                "aliases_not_found_exception",
-                format!("aliases [{name}] missing"),
-            ));
-        }
+            aliases.retain(|_, m| !m.is_empty());
+            if !any {
+                return Err(EsError::new(
+                    404,
+                    "aliases_not_found_exception",
+                    format!("aliases [{name}] missing"),
+                ));
+            }
+            Ok((aliases, Vec::new()))
+        })?;
         ok(json!({"acknowledged": true}))
     }
 
@@ -1582,15 +1630,6 @@ impl Server {
         }
     }
 
-    /// After the aliases of this node's catalog changed: in cluster mode they go into the cluster state.
-    pub(crate) fn aliases_changed(&self) -> EsResult<()> {
-        if let Some(n) = self.node.get() {
-            let a = self.cat().aliases.clone();
-            n.propose_sync(json!({"op": "set_aliases", "aliases": a}))?;
-        }
-        Ok(())
-    }
-
     /// Whether this server runs background work that the cluster does once (on the leader).
     pub(crate) fn runs_cluster_work(&self) -> bool {
         self.node
@@ -1622,6 +1661,7 @@ impl Server {
             for m in cat.aliases.values_mut() {
                 m.remove(&i.name);
             }
+            crate::datastream::forget(&mut cat.meta, &i.name);
         }
         cat.aliases.retain(|_, m| !m.is_empty());
         ok(json!({"acknowledged": true}))
@@ -3187,7 +3227,9 @@ impl Server {
             && pit.is_none()
             // (a `knn` section runs two shard phases under one request text)
             && sreq.knn.is_none()
-            && sreq.rank.is_none();
+            && sreq.rank.is_none()
+            // (`children` and `parent` left the request: `joins` has what they ask)
+            && joins.is_empty();
         let cache_key = cache_on.then(|| {
             let mut params: Vec<&(String, String)> = req.query.iter().filter(|(k, _)| k != "request_cache").collect();
             params.sort();
@@ -4976,6 +5018,149 @@ mod server_tests {
             ));
         }
         b
+    }
+
+    #[test]
+    fn data_streams_lose_deleted_indices_but_not_their_write_index() {
+        let (s, dir) = server();
+        let t = r#"{"index_patterns":["logs-a*"],"data_stream":{}}"#;
+        assert_eq!(call(&s, "PUT", "/_index_template/t", t).0, 200);
+        let doc = r#"{"@timestamp":"2026-01-01"}"#;
+        for _ in 0..2 {
+            let (st, r) = call(&s, "POST", "/logs-a/_doc?op_type=create&refresh=true", doc);
+            assert_eq!(st, 201, "{r}");
+            assert_eq!(call(&s, "POST", "/logs-a/_rollover", "").0, 200);
+        }
+        let list = |s: &Server| {
+            let (_, d) = call(s, "GET", "/_data_stream/logs-a", "");
+            let l = d["data_streams"][0]["indices"].as_array().cloned().unwrap_or_default();
+            l.iter()
+                .map(|i| i["index_name"].as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+        };
+        let l = list(&s);
+        assert_eq!(l.len(), 3);
+        let (st, r) = call(&s, "DELETE", &format!("/{}", l[2]), "");
+        assert_eq!(st, 400, "{r}");
+        assert!(
+            r["error"]["reason"]
+                .as_str()
+                .is_some_and(|m| m.contains("is the write index")),
+            "{r}"
+        );
+        let remove = format!(r#"{{"actions":[{{"remove_index":{{"index":"{}"}}}}]}}"#, l[2]);
+        assert_eq!(call(&s, "POST", "/_aliases", &remove).0, 400);
+        // (a wildcard leaves streams alone)
+        call(&s, "PUT", "/logs-plain", "");
+        let names = |e: &str| crate::datastream::names_to_delete(&s, e).unwrap();
+        assert_eq!(names("logs*").as_deref(), Some("logs-plain"));
+        assert_eq!(names("logs-a*"), None);
+        assert_eq!(list(&s), l);
+        assert_eq!(call(&s, "DELETE", &format!("/{}", l[0]), "").0, 200);
+        assert_eq!(list(&s), l[1..]);
+        assert_eq!(call(&s, "DELETE", "/_data_stream/logs-a", "").0, 200);
+        assert!(s.cat().indices.keys().all(|n| !n.contains("logs-a")));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_index_keeps_its_rollover_date_under_another_policy() {
+        let (s, dir) = server();
+        call(&s, "PUT", "/i", "");
+        let i = s.cat().indices["i"].clone();
+        let mut st = crate::ilmrun::load(&s, &i, "p1");
+        assert!(!st.contains_key("lifecycle_date"));
+        st.insert("lifecycle_date".into(), json!(42));
+        s.meta_put("ilm_state", "i", J::Object(st)).unwrap();
+        let st = crate::ilmrun::load(&s, &i, "p2");
+        assert_eq!((&st["lifecycle_date"], &st["phase"]), (&json!(42), &json!("new")));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answers_of_different_children_aggregations_are_not_mixed_up() {
+        let (s, dir) = server();
+        call(
+            &s,
+            "PUT",
+            "/j",
+            r#"{"mappings":{"properties":{"r":{"type":"join","relations":{"q":"a"}},"n":{"type":"long"}}}}"#,
+        );
+        call(&s, "PUT", "/j/_doc/1", r#"{"r":"q"}"#);
+        call(
+            &s,
+            "PUT",
+            "/j/_doc/2?routing=1&refresh=true",
+            r#"{"r":{"name":"a","parent":"1"},"n":7}"#,
+        );
+        let ask = |f: &str| {
+            let b = format!(
+                r#"{{"size":0,"aggs":{{"c":{{"children":{{"type":"a"}},"aggs":{{"{f}":{{"{f}":{{"field":"n"}}}}}}}}}}}}"#
+            );
+            call(&s, "POST", "/j/_search", &b).1["aggregations"]["c"].clone()
+        };
+        assert_eq!(ask("max")["max"]["value"], json!(7.0));
+        assert_eq!(ask("value_count")["value_count"]["value"], json!(1));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipelines_in_a_random_sampler_see_the_scaled_counts() {
+        let (s, dir) = server();
+        call(&s, "PUT", "/rs", r#"{"settings":{"number_of_shards":1}}"#);
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rs", 3000));
+        let q = r#"{"size":0,"aggs":{"s":{"random_sampler":{"probability":0.1,"seed":7},"aggs":{
+            "h":{"histogram":{"field":"v","interval":1000},"aggs":{
+                "c":{"cumulative_sum":{"buckets_path":"_count"}},
+                "big":{"bucket_selector":{"buckets_path":{"n":"_count"},"script":"params.n > 300"}}}},
+            "all":{"sum_bucket":{"buckets_path":"h>_count"}}}}}}"#;
+        let (st, r) = call(&s, "POST", "/rs/_search", q);
+        assert_eq!(st, 200, "{r}");
+        let a = &r["aggregations"]["s"];
+        let b = a["h"]["buckets"].as_array().unwrap();
+        assert_eq!(b.len(), 3, "{r}");
+        let mut sum = 0.0;
+        for b in b {
+            sum += b["doc_count"].as_f64().unwrap();
+            assert_eq!(b["c"]["value"].as_f64(), Some(sum), "{r}");
+        }
+        assert!(sum > 2000.0, "{r}");
+        assert_eq!(a["all"]["value"].as_f64(), Some(sum), "{r}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reindex_keeps_the_routing_of_documents() {
+        let (s, dir) = server();
+        call(&s, "PUT", "/from", r#"{"settings":{"number_of_shards":4}}"#);
+        for i in 0..8 {
+            call(&s, "PUT", &format!("/from/_doc/{i}?routing=r{i}"), r#"{"n":1}"#);
+        }
+        call(&s, "POST", "/from/_refresh", "");
+        for (to, extra, want) in [
+            ("a", "", Some("r3")),
+            ("b", r#","routing":"discard""#, None),
+            ("c", r#","routing":"=x""#, Some("x")),
+        ] {
+            call(&s, "PUT", &format!("/{to}"), r#"{"settings":{"number_of_shards":4}}"#);
+            let b = format!(r#"{{"source":{{"index":"from"}},"dest":{{"index":"{to}"{extra}}}}}"#);
+            let (st, r) = call(&s, "POST", "/_reindex?refresh=true", &b);
+            assert_eq!((st, &r["created"]), (200, &json!(8)), "{r}");
+            let q = want.map_or(String::new(), |w| format!("?routing={w}"));
+            let (st, d) = call(&s, "GET", &format!("/{to}/_doc/3{q}"), "");
+            assert_eq!((st, d["_routing"].as_str()), (200, want), "{d}");
+        }
+        let b = r#"{"source":{"index":"from"},"dest":{"index":"d"},"script":{"source":"ctx._routing = 'z'"}}"#;
+        assert_eq!(call(&s, "POST", "/_reindex?refresh=true", b).0, 200);
+        assert_eq!(call(&s, "GET", "/d/_doc/3?routing=z", "").1["_routing"], json!("z"));
+        let b = r#"{"source":{"index":"from"},"dest":{"index":"e","routing":"x"}}"#;
+        assert_eq!(call(&s, "POST", "/_reindex", b).0, 400);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A traced search records its stages (level 0 one after the other, shards and segments below) and answers

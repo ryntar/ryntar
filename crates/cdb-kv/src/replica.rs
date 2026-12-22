@@ -218,7 +218,7 @@ impl Kv {
                     loading: true,
                     ..Default::default()
                 };
-                self.restore_as(&tmp.0, &o2).map_err(e)?;
+                self.restore_as(std::slice::from_ref(&tmp.0), &o2).map_err(e)?;
                 self.repl.reset(id, o);
                 // (a snapshot with the history and offset: the journal of a replica starts from it)
                 if self.aof.is_some() {

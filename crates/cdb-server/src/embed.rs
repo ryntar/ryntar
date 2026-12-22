@@ -591,6 +591,12 @@ impl Server {
         self.end()
     }
 
+    /// [`Server::shutdown`] once somebody else asked the server to stop ([`StopHandle::stop`]).
+    pub fn shutdown_at_stop(mut self) -> Result<(), Error> {
+        self.wait();
+        self.end()
+    }
+
     fn end(&mut self) -> Result<(), Error> {
         self.term.set();
         self.wait();

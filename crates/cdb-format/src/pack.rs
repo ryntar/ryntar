@@ -64,14 +64,17 @@ fn parse_dir(path: &str, b: &[u8]) -> Result<Dir> {
     Ok(dir)
 }
 
+/// The most bytes of a member read at once.
+const PIECE: u64 = 4 << 20;
+
 /// Writes `{base}.pack` from the files `{base}.{suffix}` of `suffixes` that exist, then deletes them; the
 /// number of files packed. Through a temporary file and a rename: a pack is whole or absent.
 pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<usize> {
-    let mut members: Vec<(&String, Vec<u8>)> = Vec::new();
+    let mut members: Vec<(&String, u64)> = Vec::new();
     for s in suffixes {
         let p = format!("{base}.{s}");
         if st.exists(&p)? {
-            members.push((s, st.read_all(&p)?));
+            members.push((s, st.size(&p)?));
         }
     }
     if members.len() < 2 {
@@ -84,16 +87,23 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
     let mut dir = Vec::new();
     dir.extend_from_slice(&(members.len() as u32).to_le_bytes());
     let zeros = vec![0u8; ALIGN as usize];
-    for (s, data) in &members {
+    for (s, len) in &members {
         let pad = (ALIGN - at % ALIGN) % ALIGN;
         w.write_all(&zeros[..pad as usize])?;
         at += pad;
-        w.write_all(data)?;
+        // (piece by piece: a member may be larger than the memory there is)
+        let p = format!("{base}.{s}");
+        let mut off = 0;
+        while off < *len {
+            let n = (len - off).min(PIECE);
+            w.write_all(&st.read_at(&p, off, n as usize)?)?;
+            off += n;
+        }
         dir.extend_from_slice(&(s.len() as u16).to_le_bytes());
         dir.extend_from_slice(s.as_bytes());
         dir.extend_from_slice(&at.to_le_bytes());
-        dir.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        at += data.len() as u64;
+        dir.extend_from_slice(&len.to_le_bytes());
+        at += len;
     }
     w.write_all(&dir)?;
     w.write_all(&at.to_le_bytes())?;

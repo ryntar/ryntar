@@ -1051,16 +1051,29 @@ impl Kv {
         }
     }
 
-    /// Replaces the whole store with the records of a dump (`restore` of a snapshot with its global state):
-    /// keys, declared indices and metadata. The new contents are journaled like any write. Returns the keys.
-    pub fn restore(self: &Arc<Self>, path: &std::path::Path) -> io::Result<usize> {
-        self.restore_as(path, &Opts::default())
+    /// Replaces the whole store with the records of dumps (`restore` of a snapshot with its global state): keys,
+    /// declared indices and metadata. With shards there is a dump of each, and only the keys whose slots this node
+    /// has are taken. The new contents are journaled like any write. Returns the keys.
+    pub fn restore(self: &Arc<Self>, paths: &[std::path::PathBuf]) -> io::Result<usize> {
+        self.restore_as(paths, &Opts::default())
     }
 
     /// `restore` with the options of its commands (a replica loads its primary's keys as a journal is read).
-    pub(crate) fn restore_as(self: &Arc<Self>, path: &std::path::Path, o: &Opts) -> io::Result<usize> {
+    pub(crate) fn restore_as(self: &Arc<Self>, paths: &[std::path::PathBuf], o: &Opts) -> io::Result<usize> {
         // (whole and readable, before anything is thrown away)
-        aof::records(path, &mut |_| Ok(()))?;
+        for path in paths {
+            aof::records(path, &mut |_| Ok(()))?;
+        }
+        let view = self.cluster().filter(|_| !o.loading);
+        let foreign = |r: &[Bytes]| {
+            let (Some(v), Some(spec)) = (&view, cmd::lookup(&r[0])) else {
+                return false;
+            };
+            let slots = spec.keys(r).into_iter().map(|i| cluster::slot(&r[i]));
+            slots
+                .into_iter()
+                .any(|s| !matches!(v.route(&[s], true, false), cluster::Route::Here))
+        };
         let _ = self.run(&[b"FLUSHALL".to_vec()], o);
         for (n, _) in self.indices() {
             self.drop_index(&n);
@@ -1068,9 +1081,10 @@ impl Kv {
         for (k, _) in self.meta() {
             self.del_meta(&k);
         }
-        aof::records(path, &mut |r| {
+        let mut load = |r: Vec<Bytes>| {
             match r.first().map(|c| c.as_slice()) {
                 Some(b"RYNTAR.SNAPSHOT") | None => {}
+                Some(_) if foreign(&r) => {}
                 Some(b"RYNTAR.INDEX") if r.len() == 3 => {
                     let _ = self.declare_index(&String::from_utf8_lossy(&r[1]), &r[2]);
                 }
@@ -1089,7 +1103,10 @@ impl Kv {
                 }
             }
             Ok(())
-        })?;
+        };
+        for path in paths {
+            aof::records(path, &mut load)?;
+        }
         Ok(self.db.len())
     }
 

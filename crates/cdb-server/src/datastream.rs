@@ -6,6 +6,7 @@
 //! The streams are kept as cluster-wide documents of the section `data_streams`:
 //! `{"template", "generation", "indices": [...]}`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{json, Value as J};
@@ -378,20 +379,90 @@ pub fn write_of(srv: &Server, alias: &str) -> EsResult<(String, bool)> {
 }
 
 /// Moves an alias from the old write index to the new one, in the catalog of this node.
-pub fn move_alias(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool) {
-    let mut cat = srv.cat_mut();
-    if let Some(members) = cat.aliases.get_mut(alias) {
-        let mut meta = members.get(old).cloned().unwrap_or_default();
-        if explicit_write {
-            if let Some(m) = members.get_mut(old) {
-                m.is_write = Some(false);
+pub fn move_alias(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool) -> EsResult<()> {
+    srv.change_aliases(|cat| {
+        let mut aliases = cat.aliases.clone();
+        if let Some(members) = aliases.get_mut(alias) {
+            let mut meta = members.get(old).cloned().unwrap_or_default();
+            if explicit_write {
+                if let Some(m) = members.get_mut(old) {
+                    m.is_write = Some(false);
+                }
+            } else {
+                members.remove(old);
             }
-        } else {
-            members.remove(old);
+            meta.is_write = if explicit_write { Some(true) } else { None };
+            members.insert(new.to_string(), meta);
         }
-        meta.is_write = if explicit_write { Some(true) } else { None };
-        members.insert(new.to_string(), meta);
+        Ok((aliases, Vec::new()))
+    })
+}
+
+/// Takes a deleted index out of the list of its data stream.
+pub(crate) fn forget(meta: &mut BTreeMap<String, BTreeMap<String, J>>, index: &str) {
+    for ds in meta.get_mut(SECTION).into_iter().flat_map(|m| m.values_mut()) {
+        if let Some(l) = ds["indices"].as_array_mut() {
+            l.retain(|i| i != index);
+        }
     }
+}
+
+/// The data stream whose write index is `index`.
+fn stream_writing_to(meta: &BTreeMap<String, BTreeMap<String, J>>, index: &str) -> Option<String> {
+    let streams = meta.get(SECTION)?;
+    let found = streams.iter().find(|(_, ds)| {
+        ds["indices"]
+            .as_array()
+            .and_then(|l| l.last())
+            .is_some_and(|i| i == index)
+    });
+    found.map(|(n, _)| n.clone())
+}
+
+/// Refuses to delete the index a data stream writes to: every write to the stream would fail after it.
+pub(crate) fn check_no_write_index(cat: &crate::index::Catalog, gone: &[Arc<Index>]) -> EsResult<()> {
+    for i in gone {
+        if let Some(ds) = stream_writing_to(&cat.meta, &i.name) {
+            return Err(EsError::illegal(format!(
+                "index [{}] is the write index for data stream [{ds}] and cannot be deleted",
+                i.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What `DELETE /<expr>` deletes, as names of indices: a wildcard leaves data streams alone, and a write index is
+/// refused. None: nothing matches the wildcard.
+pub(crate) fn deletable(srv: &Server, expr: &str) -> EsResult<Option<String>> {
+    crate::util::check_destructive(expr)?;
+    names_to_delete(srv, expr)
+}
+
+/// [`deletable`] without the check that wildcards are allowed.
+pub(crate) fn names_to_delete(srv: &Server, expr: &str) -> EsResult<Option<String>> {
+    let cat = srv.cat();
+    if !cat.meta.get(SECTION).is_some_and(|m| !m.is_empty()) {
+        return Ok(Some(expr.to_string()));
+    }
+    let mut list = cat.resolve(expr, true)?;
+    let named: Vec<&str> = expr.split(',').map(str::trim).collect();
+    let wild = |i: &Index| {
+        let ds = cat.meta[SECTION]
+            .iter()
+            .find(|(_, ds)| ds["indices"].as_array().is_some_and(|l| l.iter().any(|x| *x == i.name)));
+        ds.is_some_and(|(n, _)| !named.contains(&i.name.as_str()) && !named.contains(&n.as_str()))
+    };
+    list.retain(|i| !wild(i));
+    check_no_write_index(&cat, &list)?;
+    let names: Vec<&str> = list.iter().map(|i| i.name.as_str()).collect();
+    if names.is_empty() {
+        if !expr.contains('*') {
+            return Err(EsError::index_not_found(expr));
+        }
+        return Ok(None);
+    }
+    Ok(Some(names.join(",")))
 }
 
 /// The index an alias rolls over to: the number at the end of the name, plus one, in six digits.
@@ -438,8 +509,7 @@ pub fn rollover_alias(
             }
         }
         srv.create_index_shared(&new, &J::Object(create))?;
-        move_alias(srv, alias, &old, &new, explicit_write);
-        srv.aliases_changed()?;
+        move_alias(srv, alias, &old, &new, explicit_write)?;
     }
     Ok(json!({
         "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,
@@ -545,7 +615,10 @@ pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
         return Err(EsError::index_not_found(expr));
     }
     for (name, ds) in names {
-        let list = indices_of(&ds).join(",");
+        // (those that are still there)
+        let mut list = indices_of(&ds);
+        list.retain(|i| srv.cat().indices.contains_key(i));
+        let list = list.join(",");
         if !list.is_empty() {
             srv.delete_index_shared(&list)?;
         }

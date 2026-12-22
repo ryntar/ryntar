@@ -1132,13 +1132,13 @@ fn run_cluster(srv: &Server, n: &Node, st: &Store, def: &J, plan: &Plan, jobs: &
             }
         }
         if plan.indices.iter().any(|p| !p.aliases.is_empty()) {
-            let mut all = n.sm.get().aliases.clone();
+            let mut all = crate::api::Aliases::new();
             for p in &plan.indices {
                 for (a, m) in &p.aliases {
                     all.entry(a.clone()).or_default().insert(p.target.clone(), m.clone());
                 }
             }
-            n.propose_sync(json!({"op": "set_aliases", "aliases": all}))?;
+            crate::cluster::change_aliases(n, &Default::default(), &all, &[])?;
         }
         Ok(())
     })();
@@ -1204,28 +1204,41 @@ pub(crate) fn sweep_cluster(srv: &Server) -> EsResult<()> {
 
 /// The keys of the kv module replace those there are, when the snapshot has them and the module is on.
 fn restore_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
-    let (Some(blob), Some(kv)) = (g["kv"]["blob"].as_str(), srv.kv.get()) else {
+    let g = &g["kv"];
+    let mut blobs: Vec<&str> = g["blob"].as_str().into_iter().collect();
+    blobs.extend(
+        g["shards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["blob"].as_str()),
+    );
+    if blobs.is_empty() {
         return Ok(());
-    };
-    let fail = |e: std::io::Error| {
-        EsError::new(
-            500,
-            "snapshot_restore_exception",
-            format!("restoring the kv keys failed: {e}"),
-        )
-    };
-    let Some((_, mut r)) = st.open(blob)? else {
-        return Err(EsError::new(
-            500,
-            "snapshot_restore_exception",
-            format!("the kv keys of the snapshot are missing: {blob}"),
-        ));
-    };
-    let tmp = crate::snapshot::TempFile::new(kv, "kv-restore");
-    let mut f = std::fs::File::create_new(&tmp.0).map_err(fail)?;
-    std::io::copy(&mut r, &mut f).map_err(fail)?;
-    drop(f);
-    kv.restore(&tmp.0).map_err(fail)?;
+    }
+    match (srv.node.get(), srv.kv.get()) {
+        (Some(n), _) => crate::kvglue::restore_shards(n, st, &blobs),
+        (None, Some(kv)) => load_kv(st, kv, &blobs),
+        (None, None) => Ok(()),
+    }
+}
+
+/// Loads the keys of these objects into a kv module, in the place of its own.
+pub(crate) fn load_kv(st: &Store, kv: &std::sync::Arc<cdb_kv::Kv>, names: &[&str]) -> EsResult<()> {
+    let bad = |why: String| EsError::new(500, "snapshot_restore_exception", why);
+    let fail = |e: std::io::Error| bad(format!("restoring the kv keys failed: {e}"));
+    let mut files = Vec::new();
+    for name in names {
+        let Some((_, mut r)) = st.open(name)? else {
+            return Err(bad(format!("the kv keys of the snapshot are missing: {name}")));
+        };
+        let tmp = crate::snapshot::TempFile::new(kv, "kv-restore");
+        let mut f = std::fs::File::create_new(&tmp.0).map_err(fail)?;
+        std::io::copy(&mut r, &mut f).map_err(fail)?;
+        files.push(tmp);
+    }
+    let paths: Vec<std::path::PathBuf> = files.iter().map(|t| t.0.clone()).collect();
+    kv.restore(&paths).map_err(fail)?;
     Ok(())
 }
 

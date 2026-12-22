@@ -7929,6 +7929,19 @@ fn render_subs(d: &AggDef, mut states: Vec<St>, cx: &RenderCx<'_>, o: &mut Map<S
 
 /// Sibling pipelines of a level, computed from the aggregations rendered next to them.
 fn sibling_pipelines(defs: &[AggDef], o: &mut Map<String, J>) -> EsResult<()> {
+    let siblings = |d: &&AggDef| matches!(&d.kind, Kind::Pipe(p) if p.is_sibling());
+    if let Some(p) = SAMPLED.get().filter(|_| defs.iter().any(|d| siblings(&d))) {
+        // (they see the scaled counts; the response itself is scaled at the end, once: see `SAMPLED`)
+        let mut scaled = o.clone();
+        rsampler::scale_rendered(defs, &mut scaled, p);
+        unscaled(|| sibling_pipelines(defs, &mut scaled))?;
+        for d in defs.iter().filter(siblings) {
+            if let Some(v) = scaled.remove(&d.name) {
+                o.insert(d.name.clone(), v);
+            }
+        }
+        return Ok(());
+    }
     for d in defs {
         if let Kind::Pipe(p) = &d.kind {
             if p.is_sibling() {
@@ -7952,7 +7965,53 @@ fn pipeline_format(d: &AggDef) -> EsResult<Option<crate::decfmt::DecFmt>> {
         .transpose()
 }
 
+thread_local! {
+    /// The probability of the `random_sampler` being rendered. Its doc counts are scaled when all below it is
+    /// rendered, but the pipelines in it work on scaled ones, as in Elasticsearch, where they run after the reduce.
+    static SAMPLED: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`SAMPLED`] set.
+fn sampled<T>(p: Option<f64>, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<f64>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            SAMPLED.set(self.0);
+        }
+    }
+    let _back = Back(SAMPLED.replace(p));
+    f()
+}
+
+fn unscaled<T>(f: impl FnOnce() -> T) -> T {
+    sampled(None, f)
+}
+
 fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResult<()> {
+    if let Some(p) = SAMPLED.get().filter(|_| subs.iter().any(|d| is_pipeline(&d.kind))) {
+        const AT: &str = "\0at";
+        let mut scaled = buckets.clone();
+        for (i, b) in scaled.iter_mut().enumerate() {
+            rsampler::scale_bucket(subs, b, p);
+            b.insert(AT.into(), json!(i));
+        }
+        unscaled(|| apply_pipelines(subs, &mut scaled))?;
+        // (what the pipelines computed, and the buckets they left in their order)
+        let mut from: Vec<Option<Map<String, J>>> = std::mem::take(buckets).into_iter().map(Some).collect();
+        for mut s in scaled {
+            let at = s.get(AT).and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+            let Some(mut b) = from.get_mut(at).and_then(Option::take) else {
+                continue;
+            };
+            for d in subs.iter().filter(|d| is_pipeline(&d.kind)) {
+                if let Some(v) = s.remove(&d.name) {
+                    b.insert(d.name.clone(), v);
+                }
+            }
+            buckets.push(b);
+        }
+        return Ok(());
+    }
     for d in subs {
         apply_pipeline(d, buckets)?;
         if !matches!(d.kind, Kind::Pipe(_) | Kind::BucketScript { .. }) {

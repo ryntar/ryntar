@@ -2380,7 +2380,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 Some(p) => {
                     rsampler::scale_states(&d.subs, &mut bucket.subs, p);
                     let mut subs = Map::new();
-                    render_subs(d, bucket.subs, cx, &mut subs)?;
+                    sampled(Some(p), || render_subs(d, bucket.subs, cx, &mut subs))?;
                     rsampler::scale_rendered(&d.subs, &mut subs, p);
                     o.extend(subs);
                 }

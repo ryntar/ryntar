@@ -46,6 +46,9 @@ entries then go to disk. The files are a spill, not a record: the journal and sn
 Snapshots of ryntar with `include_global_state` (the default) take the keys of kv as well, at the same
 moment as the shards; a restore with `include_global_state: true` replaces the keys with those of the
 snapshot.
+In a cluster the primary of every kv shard writes its keys when the files of the indices have been copied
+(each shard at one moment of its own), and the snapshot fails when a shard has no primary. A restore puts each
+key into the shard that has its slot now, however many shards there were.
 
 ## In a cluster
 

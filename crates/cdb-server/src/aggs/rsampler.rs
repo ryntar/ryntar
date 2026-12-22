@@ -463,6 +463,14 @@ pub fn scale_rendered(defs: &[AggDef], o: &mut Map<String, J>, p: f64) {
     }
 }
 
+/// The doc count of a rendered bucket and all counts below it.
+pub fn scale_bucket(defs: &[AggDef], b: &mut Map<String, J>, p: f64) {
+    if let Some(n) = b.get("doc_count").and_then(|v| v.as_i64()) {
+        b.insert("doc_count".into(), json!(scale_long(n, p)));
+    }
+    scale_rendered(defs, b, p);
+}
+
 fn scale_json(d: &AggDef, j: &mut J, p: f64) {
     let scale = |v: &mut J| {
         if let Some(n) = v.as_i64() {

@@ -410,7 +410,16 @@ pub fn referenced(v: &J, used: &mut HashSet<String>) -> Option<()> {
     {
         return None;
     }
-    if let Some(b) = v["global"]["kv"]["blob"].as_str() {
+    let kv = &v["global"]["kv"];
+    // (one blob, or one of each shard of a cluster)
+    let kv = kv["blob"].as_str().into_iter().chain(
+        kv["shards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["blob"].as_str()),
+    );
+    for b in kv {
         used.insert(b.to_string());
     }
     for idx in v["payload"].as_object()?.values() {

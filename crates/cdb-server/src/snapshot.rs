@@ -1976,7 +1976,11 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
         doc["global"] = global_state(srv);
     }
     // the keys of the kv module belong to the global state; taken at the same moment as the shards
-    let kv = if global { srv.kv.get().map(|k| k.dump()) } else { None };
+    // (in a cluster each shard writes its own, right before the snapshot is finished)
+    let kv = match srv.kv.get() {
+        Some(k) if global && srv.node.get().is_none() => Some(k.dump()),
+        _ => None,
+    };
     if !streams.is_empty() {
         let all = srv.meta("data_streams");
         let defs: Map<String, J> = streams
@@ -2030,9 +2034,14 @@ struct Taken {
 /// The copy and the write that makes the snapshot. On an error the marker is removed.
 fn finish(srv: &Server, st: &Store, def: &J, run: &Running, claim: Claim, taken: Taken, doc: J) -> EsResult<J> {
     let mut info = upload(srv, st, def, run, &claim, taken.copies, doc)?;
-    if let Some(d) = taken.kv {
-        if info["global"].is_object() {
-            info["global"]["kv"] = put_kv(srv, st, &run.uuid, &d)?;
+    if info["global"].is_object() {
+        if let (Some(d), Some(kv)) = (&taken.kv, srv.kv.get()) {
+            let blob = blob_name(&format!("kv~{}", run.uuid), "resp");
+            let (keys, len) = put_kv(st, kv, &blob, d)?;
+            info["global"]["kv"] = json!({"blob": blob, "keys": keys, "size_in_bytes": len});
+        }
+        if let Some(n) = srv.node.get() {
+            info["global"]["kv"] = crate::kvglue::dump_shards(n, st, &run.uuid)?;
         }
     }
     let mut blobs = HashSet::new();
@@ -2069,12 +2078,9 @@ impl Drop for TempFile {
     }
 }
 
-/// Writes the keys of the kv module as one blob of the repository: the commands that make them again.
-fn put_kv(srv: &Server, st: &Store, uuid: &str, d: &cdb_kv::Dump) -> EsResult<J> {
+/// Writes the keys of a kv module as one object: the commands that make them again; their number and its size.
+pub(crate) fn put_kv(st: &Store, kv: &cdb_kv::Kv, name: &str, d: &cdb_kv::Dump) -> EsResult<(usize, u64)> {
     let fail = |e: std::io::Error| EsError::new(500, "snapshot_exception", format!("writing the kv keys failed: {e}"));
-    let Some(kv) = srv.kv.get() else {
-        return Ok(J::Null);
-    };
     let tmp = TempFile::new(kv, "kv-snapshot");
     let mut f = std::fs::OpenOptions::new()
         .read(true)
@@ -2089,9 +2095,8 @@ fn put_kv(srv: &Server, st: &Store, uuid: &str, d: &cdb_kv::Dump) -> EsResult<J>
         n
     };
     std::io::Seek::rewind(&mut f).map_err(fail)?;
-    let blob = repo::blob_name(&format!("kv~{uuid}"), "resp");
-    st.put_stream(&blob, &mut f, len)?;
-    Ok(json!({"blob": blob, "keys": d.keys(), "size_in_bytes": len}))
+    st.put_stream(name, &mut f, len)?;
+    Ok((d.keys(), len))
 }
 
 fn collect_now(srv: &Server, rname: &str, st: &Store) {
@@ -2112,12 +2117,16 @@ fn after(srv: &Server, rname: &str, st: &Store, def: &J, created: bool) {
     if let Some(max) = max.filter(|_| created) {
         let done = repo::read_docs(&**st, |v| {
             (!in_progress(&v))
-                .then(|| v["snapshot"].as_str().map(String::from))
+                .then(|| Some((v["snapshot"].as_str()?.to_string(), v["state"] == "SUCCESS")))
                 .flatten()
         });
         match done {
             Ok(done) => {
-                let old = &done[..done.len().saturating_sub(max.max(1))];
+                // (only whole snapshots count: failed ones must not push out the good ones)
+                let good: Vec<usize> = (0..done.len()).filter(|&i| done[i].1).collect();
+                let keep = good.len().checked_sub(max.max(1)).map_or(0, |k| good[k]);
+                let old: Vec<String> = done[..keep].iter().map(|d| d.0.clone()).collect();
+                let old = &old[..];
                 if !old.is_empty() {
                     collect = false;
                     match repo::delete_snapshots(st, rname, old, &identity(srv)) {

@@ -624,6 +624,43 @@ fn retention_drops_the_oldest_not_the_first_by_name() {
     assert_eq!(restored(&s, "r", "a", "i").len(), 30);
 }
 
+#[test]
+fn failed_snapshots_do_not_push_out_the_good_ones() {
+    let (d, rd) = (Dir::new("keepgood"), Dir::new("repo"));
+    let s = server(&d.0);
+    let st = fs(&rd.0);
+    let reg = Reg::new(st.clone());
+    let mut def = reg.def();
+    def["settings"]["max_snapshots"] = json!(2);
+    good(&s, "PUT", "/_snapshot/r", def);
+    let take = |name: &str| {
+        good(
+            &s,
+            "PUT",
+            &format!("/_snapshot/r/{name}?wait_for_completion=true"),
+            J::Null,
+        );
+        std::thread::sleep(Duration::from_millis(3));
+    };
+    bulk(&s, "i", 0..10, "x");
+    take("g1");
+    take("g2");
+    for f in ["f1", "f2", "f3"] {
+        let doc = json!({"snapshot": f, "uuid": f, "state": "FAILED", "payload": {},
+            "start_time_in_millis": crate::util::now_ms()});
+        st.put(&crate::snaprepo::snap_key(f), doc.to_string().as_bytes())
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    take("g3");
+    assert_eq!(
+        states(&s, "r").into_keys().collect::<Vec<_>>(),
+        ["f1", "f2", "f3", "g2", "g3"]
+    );
+    take("g4");
+    assert_eq!(states(&s, "r").into_keys().collect::<Vec<_>>(), ["g3", "g4"]);
+}
+
 // ------------------------------------------------------------------ a point in time
 
 /// One writer makes a known sequence of changes while snapshots are taken, the shard is refreshed and merged,

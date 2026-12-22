@@ -93,6 +93,8 @@ impl Cluster {
             .arg("--data-dir")
             .arg(dir.join(format!("n{i}")))
             .args(["--store", &format!("file://{}", dir.join("store").display())])
+            .arg("--path-repo")
+            .arg(dir)
             .args(["--memory-limit", "200MB"])
             .env("RYNTAR_CLUSTER_SECRET", "a secret of this test only")
             .stdout(log.try_clone().expect("log"))
@@ -430,6 +432,81 @@ fn an_alias_rolls_over_on_the_numbers_of_all_nodes() {
     }
 }
 
+/// Aliases changed on every node at once all stay, and an index removed with them is gone everywhere.
+#[test]
+fn alias_changes_of_several_nodes_do_not_undo_each_other() {
+    let c = Cluster::start("aliases");
+    for i in ["old", "new"] {
+        c.call(0, "PUT", &format!("/{i}"), r#"{"settings":{"number_of_replicas":0}}"#);
+    }
+    c.call(0, "PUT", "/old/_doc/1?refresh=true", r#"{"n":1}"#);
+    std::thread::scope(|s| {
+        for n in 0..3 {
+            let c = &c;
+            s.spawn(move || {
+                for k in 0..10 {
+                    c.call(n, "PUT", &format!("/new/_alias/a{n}-{k}"), "");
+                }
+            });
+        }
+    });
+    for n in 0..3 {
+        let r = c.call(n, "GET", "/new/_alias", "");
+        assert_eq!(r["new"]["aliases"].as_object().map(|a| a.len()), Some(30), "{r}");
+    }
+    let swap = r#"{"actions":[{"remove_index":{"index":"old"}},{"add":{"index":"new","alias":"x"}}]}"#;
+    c.call(1, "POST", "/_aliases", swap);
+    for n in 0..3 {
+        assert_eq!(c.try_call(n, "GET", "/old/_doc/1", "").map(|r| r.0), Some(404));
+        assert_eq!(c.call(n, "POST", "/x/_count", "")["count"], json!(0));
+    }
+}
+
+/// A snapshot holds the kv keys of every shard, and a restore puts each where its slot is.
+#[test]
+fn a_snapshot_has_the_keys_of_every_kv_shard() {
+    let c = Cluster::start_kv("kvsnap", true, &["--kv-shards", "2"]);
+    let t0 = Instant::now();
+    while !(0..3).all(|i| redis(c.kv[i], &["CLUSTER", "INFO"]).is_ok_and(|r| r == "cluster_state:ok")) {
+        assert!(t0.elapsed() < Duration::from_secs(60), "the kv shards did not start");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    for i in 0..100 {
+        let r = redis_routed(c.kv[0], &["SET", &format!("key{i}"), &i.to_string()]);
+        assert_eq!(r.unwrap(), "+OK");
+    }
+    let def = json!({"type": "fs", "settings": {"location": c.dir.join("repo")}});
+    c.call(0, "PUT", "/_snapshot/r", &def.to_string());
+    let r = c.call(
+        2,
+        "PUT",
+        "/_snapshot/r/s?wait_for_completion=true",
+        r#"{"include_global_state":true}"#,
+    );
+    assert_eq!(r["snapshot"]["state"], json!("SUCCESS"), "{r}");
+    for i in 0..100 {
+        redis_routed(c.kv[1], &["SET", &format!("key{i}"), "changed"]).unwrap();
+    }
+    redis_routed(c.kv[1], &["SET", "later", "1"]).unwrap();
+    c.call(
+        1,
+        "POST",
+        "/_snapshot/r/s/_restore?wait_for_completion=true",
+        r#"{"include_global_state":true}"#,
+    );
+    for i in 0..100 {
+        let r = redis_routed(c.kv[2], &["GET", &format!("key{i}")]).unwrap();
+        assert_eq!(r, i.to_string(), "key{i}");
+    }
+    assert_eq!(redis_routed(c.kv[0], &["GET", "later"]).unwrap(), "(nil)");
+    let left = std::fs::read_dir(c.dir.join("store/kv-snapshots")).map_or(0, |d| {
+        d.flatten()
+            .map(|d| std::fs::read_dir(d.path()).map_or(1, |f| f.count()))
+            .sum()
+    });
+    assert_eq!(left, 0, "objects left in the store of the cluster");
+}
+
 /// A data stream made by the first write, written and read through every node, rolled over and deleted.
 #[test]
 fn a_data_stream_works_through_every_node() {
@@ -495,7 +572,7 @@ fn a_lifecycle_policy_rolls_over_in_a_cluster() {
         1,
         "PUT",
         "/_ilm/policy/p",
-        r#"{"policy":{"phases":{"hot":{"actions":{"rollover":{"max_docs":6}}}}}}"#,
+        r#"{"policy":{"phases":{"hot":{"actions":{"rollover":{"max_docs":6},"forcemerge":{"max_num_segments":1}}}}}}"#,
     );
     c.call(
         2,
