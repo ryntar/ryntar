@@ -617,3 +617,53 @@ fn values_rows_and_ties_have_limits() {
     let r = call("GET", "/w*,-w1,-w2,v/_count", "").1;
     assert_eq!(r["count"], json!(402));
 }
+
+/// A script over all rows of a segment is computed in parallel parts: as one document at a time gives it.
+#[test]
+fn scripts_over_whole_segments_score_as_row_by_row() {
+    let srv = crate::oracle::server();
+    let call = |m: &str, p: &str, b: &str| call(&srv, &format!("{m} {p}"), b);
+    let index =
+        r#"{"settings":{"refresh_interval":-1},"mappings":{"properties":{"n":{"type":"long"},"m":{"type":"long"}}}}"#;
+    assert_eq!(call("PUT", "/s", index).0, 200);
+    let mut bulk = String::new();
+    for i in 0..20_000u64 {
+        // (`m`: not in every document)
+        let m = if i % 1000 == 7 {
+            String::new()
+        } else {
+            format!(",\"m\":{}", i % 13)
+        };
+        bulk += &format!(
+            "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{}{m}}}\n",
+            (i * 7919) % 20_011
+        );
+    }
+    let r = call("POST", "/s/_bulk?refresh=true", &bulk).1;
+    assert_eq!(r["errors"], json!(false));
+    assert_eq!(call("POST", "/s/_forcemerge?max_num_segments=1", "").0, 200);
+    for (lang, src) in [
+        ("painless", "Math.log(doc['n'].value + 1) / _score"),
+        ("expression", "ln(doc['n'] + 1) * _score + doc['m']"),
+    ] {
+        for (mode, boost) in [("sum", "multiply"), ("avg", "sum"), ("max", "replace")] {
+            // a second function without effect, or a filter for all, takes the general way
+            let q = |filter: Option<J>| {
+                let mut f = json!({"script_score": {"script": {"source": src, "lang": lang}}, "weight": 1.7});
+                if let Some(q) = filter {
+                    f["filter"] = q;
+                }
+                json!({"size": 200, "query": {"function_score": {"query": {"match_all": {}}, "functions": [f],
+                    "score_mode": mode, "boost_mode": boost, "max_boost": 12, "boost": 1.3}}})
+            };
+            let (a, x) = call("POST", "/s/_search", &q(None).to_string());
+            let (b, y) = call("POST", "/s/_search", &q(Some(json!({"match_all": {}}))).to_string());
+            assert_eq!((a, b), (200, 200), "{x}");
+            assert_eq!(x["hits"], y["hits"], "{lang} {mode}");
+        }
+    }
+    // a document without the value: the error of the script, as before
+    let q = json!({"query": {"function_score": {"query": {"match_all": {}},
+        "script_score": {"script": "doc['m'].value"}}}});
+    assert_eq!(call("POST", "/s/_search", &q.to_string()).0, 400);
+}

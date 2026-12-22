@@ -714,6 +714,12 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
             scores: need.then_some(scores),
         });
     }
+    if let Some(scores) = script_only(fs, &bound, &base.docs, base.scores.as_deref(), rows) {
+        return Ok(Res {
+            docs: base.docs,
+            scores: need.then_some(scores),
+        });
+    }
     let mut docs = base.docs;
     let mut scores = vec![0f32; rows];
     let mut dropped: Vec<u32> = Vec::new();
@@ -725,6 +731,7 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
         if chunk.is_empty() {
             break;
         }
+        crate::util::in_time();
         let chunk = &chunk[..];
         let pre: Vec<Vec<Option<f64>>> = bound
             .iter()
@@ -783,6 +790,48 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
         docs,
         scores: need.then_some(scores),
     })
+}
+
+/// The scores of `function_score` over all rows of a segment with one script that compiles to arithmetic and no filter:
+/// the same arithmetic as the general loop, in parallel parts. `None` where a row needs the interpreter, too.
+fn script_only(
+    fs: &FunctionScore,
+    bound: &[(Option<RoaringBitmap>, Option<f32>, Bound<'_>)],
+    docs: &RoaringBitmap,
+    base: Option<&[f32]>,
+    rows: usize,
+) -> Option<Vec<f32>> {
+    use rayon::prelude::*;
+    const PART: usize = 1 << 12;
+    let [(None, weight, Bound::Script(_, Some(f), _))] = bound else {
+        return None;
+    };
+    if fs.min_score.is_some() || docs.len() != rows as u64 || rows < 4 * PART {
+        return None;
+    }
+    let w = weight.unwrap_or(1.0) as f64;
+    let mut scores = vec![0f32; rows];
+    let part = |(p, out): (usize, &mut [f32])| -> Option<()> {
+        for (i, out) in out.chunks_mut(512).enumerate() {
+            let from = p * PART + i * 512;
+            let chunk: Vec<u32> = (from as u32..(from + out.len()) as u32).collect();
+            let of = |row: usize| base.map_or(1.0, |s| s[row]);
+            let qs: Vec<f64> = (from..from + out.len()).map(|r| of(r) as f64).collect();
+            let vals = f.eval_many(&chunk, &qs);
+            for ((s, v), qs) in out.iter_mut().zip(vals).zip(qs) {
+                // one function: score_mode combines nothing (`avg` divides by its own weight)
+                let factor = match fs.score_mode {
+                    Mode::Avg if w != 0.0 => v? * w / w,
+                    _ => v? * w,
+                }
+                .min(fs.max_boost as f64);
+                *s = (combine(fs.boost_mode, qs, factor) * fs.boost as f64) as f32;
+            }
+        }
+        Some(())
+    };
+    scores.par_chunks_mut(PART).enumerate().try_for_each(part)?;
+    Some(scores)
 }
 
 /// The scores of `function_score` with one geo decay function and no filter, over single-valued points in
