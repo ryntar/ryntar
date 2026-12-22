@@ -1392,7 +1392,7 @@ impl Server {
                 "add" => {
                     for n in &names {
                         if !going.contains(n) {
-                            check_alias_name(&cat, n)?;
+                            check_alias_name(cat, n)?;
                         }
                         for t in &targets {
                             aliases
@@ -1490,7 +1490,7 @@ impl Server {
         self.change_aliases(|cat| {
             let mut aliases = cat.aliases.clone();
             let members = cat.resolve(idx, false)?;
-            check_alias_name(&cat, name)?;
+            check_alias_name(cat, name)?;
             for i in members {
                 aliases
                     .entry(name.to_string())
@@ -2635,7 +2635,7 @@ impl Server {
             // (streams are created here: it may have to wait, which the threads below must not)
             if target.is_none() {
                 let docs = ops.iter().filter(|op| op.1 == *idx);
-                failed.create(self, idx, docs.map(|op| (op.0 == "create", op.3.as_deref())));
+                failed.create(self, idx, docs.map(|op| (op.0 == "create", op.3)));
             }
             targets.insert(idx.as_str(), target);
         }

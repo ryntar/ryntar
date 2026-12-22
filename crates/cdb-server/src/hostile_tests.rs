@@ -193,15 +193,24 @@ fn values_of_scripts_are_counted_before_they_are_made() {
     let metric = json!({"size": 0, "aggs": {"m": {"scripted_metric": {"init_script": "state.a = 1", "map_script": "state.a = 1",
         "combine_script": combine, "reduce_script": "return 1"}}}});
     refused(&s, "POST /few/_search", &metric);
-    let long = "def s='xxxxxxxxxxxxxxxx'; for(int i=0;i<18;i++){s+=s} def l=[]; for(int i=0;i<5000;i++){l.add(s)} ";
+    let run = |s: String| {
+        json!({"size": 0, "aggs": {"m": {"scripted_metric": {"init_script": "state.a = 1", "map_script": "state.a = 1",
+            "combine_script": s, "reduce_script": "return states"}}}})
+    };
+    let list = |doublings: usize, n: usize| {
+        format!("def s='xxxxxxxxxxxxxxxx'; for(int i=0;i<{doublings};i++){{s+=s}} def l=[]; for(int i=0;i<{n};i++){{l.add(s)}} ")
+    };
     for end in [
         "return l.join('')",
         "return String.join('', l)",
         "return '' + l",
         "return l.toString()",
     ] {
-        let f = json!({"script_fields": {"x": {"script": format!("{long}{end}")}}});
-        refused(&s, "POST /few/_search", &f);
+        // (the script itself is a good one)
+        let (st, r) = ask(&s, "POST /few/_search", &run(format!("{}{end}", list(1, 2))));
+        assert_eq!(st, 200, "{end}: {r}");
+        let r = refused(&s, "POST /few/_search", &run(format!("{}{end}", list(18, 5000))));
+        assert!(!r.contains("compile error"), "{end}: {r}");
     }
 }
 

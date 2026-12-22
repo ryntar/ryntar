@@ -1103,8 +1103,16 @@ fn a_kv_shard_waits_for_its_only_node() {
         wait_writable(&c);
         for r in 0..=round {
             for i in 0..100 {
-                let got = redis_routed(c.kv[(n + 1) % 3], &["GET", &format!("r{r}k{i}")]);
-                assert_eq!(got.unwrap(), i.to_string(), "r{r}k{i} after the stop of n{n}");
+                // (the other nodes hear of the one that is back a moment later than that one)
+                let end = Instant::now() + Duration::from_secs(10);
+                let got = loop {
+                    let got = redis_routed(c.kv[(n + 1) % 3], &["GET", &format!("r{r}k{i}")]).unwrap();
+                    if !got.starts_with("-CLUSTERDOWN") || Instant::now() > end {
+                        break got;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                assert_eq!(got, i.to_string(), "r{r}k{i} after the stop of n{n}");
             }
         }
     }

@@ -978,7 +978,7 @@ impl Form {
     /// One query has no more clauses than Lucene takes, those pulled up included.
     fn check(&self) -> EsResult<()> {
         let n = self.must.len() + self.filter.len() + self.should.len() + self.must_not.len();
-        crate::query::limits::check_clauses(n).map_err(Into::into)
+        crate::query::limits::check_clauses(n)
     }
 
     fn merge(&mut self) {
