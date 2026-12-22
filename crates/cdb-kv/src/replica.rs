@@ -75,6 +75,13 @@ impl Kv {
         Ok(())
     }
 
+    /// Whether the replica that sends this `RYNTAR.SYNC <id> <offset>` can go on from what it has.
+    pub(crate) fn has_records(&self, argv: &[Bytes]) -> bool {
+        let text = |i: usize| argv.get(i).and_then(|b| std::str::from_utf8(b).ok());
+        let off = text(2).and_then(|o| o.parse().ok());
+        text(1).zip(off).is_some_and(|(id, o)| self.repl.can_continue(id, o))
+    }
+
     /// The keys and the offset they are at, taken together; records after it are kept for the replica.
     pub fn begin_sync(&self) -> (Dump, u64, String) {
         let mut entries = Vec::new();

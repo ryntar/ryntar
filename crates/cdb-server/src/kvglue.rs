@@ -256,8 +256,16 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
         return (again, refused);
     }
     let declared: std::collections::HashSet<String> = kv.indices().into_iter().map(|(n, _)| n).collect();
-    let changes: Vec<HashChange> = changes.into_iter().filter(|c| declared.contains(&c.index)).collect();
-    let mut parts = vec![changes];
+    let mut mine = Vec::new();
+    for c in changes.into_iter().filter(|c| declared.contains(&c.index)) {
+        match kv.place(&c.key) {
+            cdb_kv::Place::Here => mine.push(c),
+            // (the shard that has the slot now indexes it: here the key goes because it moved)
+            cdb_kv::Place::Elsewhere => {}
+            cdb_kv::Place::Unknown => again.push(c),
+        }
+    }
+    let mut parts = vec![mine];
     while let Some(mut part) = parts.pop() {
         if part.is_empty() {
             continue;
@@ -1426,11 +1434,10 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     let now = s.nodes.get(p).and_then(|n| records_of(&n.kv, auth.as_ref()));
                     // (one that restarted without the end of its journal waits until it is chosen again, or another
                     // node that has more of the same records)
-                    if let Some(r) = now
-                        .as_ref()
-                        .filter(|r| r.replica && !history.is_empty() && r.id == history)
-                    {
-                        lost = others_off(&s, Some(shard), p, &history, auth.as_ref()).is_some_and(|o| o > r.off);
+                    // (nor does one that restarted with none of them)
+                    if let Some(r) = now.as_ref().filter(|r| r.replica && !history.is_empty()) {
+                        lost = others_off(&s, Some(shard), p, &history, auth.as_ref())
+                            .is_some_and(|o| r.id != history || o > r.off);
                     }
                     if let Some(r) = now.filter(|r| r.id != history && !r.id.is_empty() && !r.replica) {
                         // (a primary without a journal that restarted has none of the records: a replica that has

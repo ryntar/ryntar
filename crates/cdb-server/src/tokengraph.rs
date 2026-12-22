@@ -64,6 +64,8 @@ pub struct SynonymMap {
     /// hashes of the beginnings of the sequences and of the sequences themselves (n words have n beginnings: kept as
     /// text they would take n * n; two with one hash cost a look into `entries`)
     starts: HashSet<u64>,
+    /// hashes of the sequences themselves
+    whole: HashSet<u64>,
 }
 
 /// A hash that goes on from the one of the words before.
@@ -90,6 +92,7 @@ impl SynonymMap {
             hash = go_on(hash, w);
             self.starts.insert(hash);
         }
+        self.whole.insert(hash);
         let e = self.entries.entry(key).or_default();
         e.keep |= keep;
         // (a rule of n words makes n * n of these)
@@ -113,17 +116,26 @@ impl SynonymMap {
             return None;
         }
         let mut best = None;
-        let mut key = String::new();
+        // (the text of the sequence, made up to `made` tokens when one with its hash is there)
+        let (mut key, mut made) = (String::new(), 0);
         let mut hash = START;
         for (n, t) in toks[i..].iter().enumerate() {
-            if n > 0 {
-                key.push('\0');
-            }
-            key.push_str(&t.term);
+            crate::analysis::work(16 + t.term.len());
             hash = go_on(hash, &t.term);
             if !self.starts.contains(&hash) {
                 break;
             }
+            if !self.whole.contains(&hash) {
+                continue;
+            }
+            for t in &toks[i + made..=i + n] {
+                if made > 0 {
+                    key.push('\0');
+                }
+                key.push_str(&t.term);
+                made += 1;
+            }
+            crate::analysis::work(key.len());
             if let Some(e) = self.entries.get(&key) {
                 best = Some((n + 1, e));
             }
@@ -347,50 +359,56 @@ impl Flatten {
     fn release(&mut self, toks: &[Token], out: &mut Vec<Token>) -> bool {
         while self.output_from < self.outputs.last() {
             let at = self.output_from;
-            let node = self.outputs.at(at).clone();
-            if node.inputs.is_empty() {
+            // (many tokens may start at one node, and as many calls come here for them: no list is copied)
+            let node = self.outputs.at(at);
+            let (inputs, next_out, node_start) = (node.inputs.len(), node.next_out, node.start);
+            let first = node.inputs.get(next_out).copied();
+            if inputs == 0 {
                 self.output_from += 1;
                 continue;
             }
-            let max_to = node
-                .inputs
-                .iter()
-                .map(|i| self.inputs.at(*i).max_to)
-                .max()
-                .unwrap_or(-1);
+            crate::analysis::work(inputs);
+            let mut max_to = -1;
+            for k in 0..inputs {
+                let i = self.outputs.at(at).inputs[k];
+                max_to = max_to.max(self.inputs.at(i).max_to);
+            }
             if max_to > self.input_from && !self.done {
                 return false;
             }
-            let Some(&input_id) = node.inputs.get(node.next_out) else {
+            let Some(input_id) = first else {
                 self.free();
                 continue;
             };
-            let input = self.inputs.at(input_id).clone();
-            if input.tokens.is_empty() {
-                if node.inputs.len() > 1 {
+            let input = self.inputs.at(input_id);
+            let (tokens, input_next) = (input.tokens.len(), input.next_out);
+            let token = input.tokens.get(input_next).copied();
+            if tokens == 0 {
+                if inputs > 1 {
                     self.outputs.at(at).next_out += 1;
-                    if node.next_out + 1 < node.inputs.len() {
+                    if next_out + 1 < inputs {
                         continue;
                     }
                 }
                 self.free();
                 continue;
             }
-            let mut t = toks[input.tokens[input.next_out]].clone();
+            let Some(token) = token else { return false };
+            let mut t = toks[token].clone();
             let to = self.inputs.at(input_id + t.len as i64).output;
             t.pos = at.max(0) as u32;
             t.len = length((to - at).max(1) as usize);
             self.last_output = at;
-            let start = self.last_start.max(node.start);
+            let start = self.last_start.max(node_start);
             let end = start.max(self.outputs.at(to).end);
             t.start = start.max(0) as u32;
             t.end = end.max(0) as u32;
             self.last_start = start;
-            let next = input.next_out + 1;
+            let next = input_next + 1;
             self.inputs.at(input_id).next_out = next;
-            if next == input.tokens.len() {
+            if next == tokens {
                 self.outputs.at(at).next_out += 1;
-                if node.next_out + 1 == node.inputs.len() {
+                if next_out + 1 == inputs {
                     self.free();
                 }
             }
@@ -410,7 +428,7 @@ impl Flatten {
         } else {
             let mut output = self.inputs.at(from).output;
             if inc > 1 {
-                let before = self.inputs.at(from - inc).clone();
+                let before = self.inputs.at(from - inc);
                 if output - before.output <= 1 && before.min_to != from {
                     // a hole between two tokens that a path around it had closed
                     self.outputs.at(output).inputs.retain(|i| *i != from);
@@ -871,6 +889,8 @@ pub fn word_delimiter_graph(o: &WordDelimiter, toks: Vec<Token>, src: &str) -> V
             }
             continue;
         }
+        // (its units with an offset each)
+        crate::analysis::charge(it.text.len() * 10);
         let own_offsets = o.adjust_offsets && covers(&t, src);
         let mut parts: Vec<Part> = Vec::new();
         let mut pos = 0usize;
@@ -925,6 +945,10 @@ pub fn word_delimiter_graph(o: &WordDelimiter, toks: Vec<Token>, src: &str) -> V
             pos += 1;
         } else {
             while let Some(end) = it.end {
+                // (up to two parts and two tokens, and three times the text: itself, joined, all joined)
+                crate::analysis::charge(
+                    2 * (std::mem::size_of::<Part>() + std::mem::size_of::<Token>() + 16) + 9 * (end - it.current),
+                );
                 let kind = it.kind();
                 if !joined.units.is_empty() && joined.kind & kind == 0 {
                     flush(&mut parts, &mut joined, &mut pos, &mut last_joined);
@@ -1022,6 +1046,7 @@ pub fn word_delimiter(o: &WordDelimiter, toks: Vec<Token>, src: &str) -> Vec<Tok
             }
             continue;
         }
+        crate::analysis::charge(it.text.len() * 10);
         let covered = covers(&t, src);
         let offs = match covered {
             true => offsets_after(src, t.start as usize, it.text.len()),
@@ -1084,6 +1109,7 @@ pub fn word_delimiter(o: &WordDelimiter, toks: Vec<Token>, src: &str) -> Vec<Tok
             j.to = end;
         };
         while let Some(end) = it.end {
+            crate::analysis::charge(16 + std::mem::size_of::<Token>() + 4 * (end - it.current));
             let kind = it.kind();
             if !joined.units.is_empty() && joined.kind & kind == 0 {
                 last_joined = joined.parts;
@@ -1171,6 +1197,7 @@ pub fn decompound(o: &Decompounder, toks: Vec<Token>) -> Vec<Token> {
             while i + o.min_subword <= units.len() {
                 let mut best = None;
                 for n in o.min_subword..=o.max_subword.min(units.len() - i) {
+                    crate::analysis::work(n);
                     if let Ok(w) = String::from_utf16(&units[i..i + n]) {
                         if o.words.contains(&w) {
                             best = Some((n, w));
@@ -1178,6 +1205,8 @@ pub fn decompound(o: &Decompounder, toks: Vec<Token>) -> Vec<Token> {
                     }
                 }
                 if let Some((n, w)) = best {
+                    // (as a part, and as a token)
+                    crate::analysis::charge(80 + std::mem::size_of::<Token>() + 2 * w.len());
                     parts.push(w);
                     i += n.saturating_sub(1);
                 }
@@ -1193,7 +1222,6 @@ pub fn decompound(o: &Decompounder, toks: Vec<Token>) -> Vec<Token> {
             attr: t.attr.clone(),
             ..t
         };
-        crate::analysis::charge(parts.iter().map(|w| std::mem::size_of::<Token>() + w.len()).sum());
         let mut rest: Vec<Token> = parts
             .into_iter()
             .map(|w| Token {

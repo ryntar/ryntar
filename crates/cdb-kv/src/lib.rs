@@ -563,6 +563,8 @@ impl Kv {
         if let Some(name) = k.strip_prefix(cmd::search::META_PREFIX) {
             let mut ft = self.ft.lock().unwrap_or_else(|p| p.into_inner());
             cmd::search::load(&mut ft, name, v.as_deref());
+            // (nothing else looks at it once the last index is gone)
+            self.ft_mem.store(ft.mem(), Ordering::Relaxed);
             self.ft_on.store(!ft.idx.is_empty(), Ordering::Release);
         }
         let mut m = self.meta.write().unwrap_or_else(|p| p.into_inner());
@@ -1068,6 +1070,10 @@ impl Kv {
 
     /// Evicts keys by the policy until memory is under `maxmemory`; Err when it cannot.
     pub fn make_room(&self) -> Result<(), Reply> {
+        // (what a search built can be built again: it goes before any key, and before a write is refused)
+        if self.over_limit() && self.ft_mem.load(Ordering::Relaxed) > 0 {
+            cmd::search::drop_caches(self);
+        }
         let t0 = std::time::Instant::now();
         let mut n = 0u32;
         while self.over_limit() {
@@ -1493,6 +1499,36 @@ impl Kv {
         self.cluster()
             .is_none_or(|v| matches!(v.route(&[cluster::slot(key)], true, false), cluster::Route::Here))
     }
+
+    /// Which shard has `key`. A slot that is being copied here is still elsewhere: its keys wait for the move to end.
+    pub fn place(&self, key: &[u8]) -> Place {
+        let Some(v) = self.cluster() else { return Place::Here };
+        match v.route(&[cluster::slot(key)], true, false) {
+            cluster::Route::Here => Place::Here,
+            cluster::Route::Moved(..) => {
+                let comes = now_ms().saturating_sub(self.import_at.load(Ordering::Relaxed)) < 600_000;
+                let there = || {
+                    let h = self.db.hash(key);
+                    self.db.shard(Db::shard_of(h)).get(h, key).is_some()
+                };
+                if comes && there() {
+                    Place::Unknown
+                } else {
+                    Place::Elsewhere
+                }
+            }
+            _ => Place::Unknown,
+        }
+    }
+}
+
+/// Where a key is ([`Kv::place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Here,
+    Elsewhere,
+    /// The slot is on its way here, or this node does not know now.
+    Unknown,
 }
 
 /// A capture of the whole store ([`Kv::dump`]).
@@ -1672,7 +1708,7 @@ fn cron(kv: Arc<Kv>) {
         tick += 1;
         kv.db.follow_clock();
         kv.sweep();
-        if tick.is_multiple_of(100) && kv.ft_on.load(Ordering::Acquire) {
+        if tick.is_multiple_of(100) && (kv.ft_on.load(Ordering::Acquire) || kv.ft_mem.load(Ordering::Relaxed) != 0) {
             cmd::search::tidy(&kv);
         }
         if tick.is_multiple_of(50) {

@@ -48,7 +48,11 @@ fn romanize(s: &str) -> String {
 pub fn reading_form(romaji: bool, mut toks: Vec<Token>) -> Vec<Token> {
     for t in &mut toks {
         let reading = match t.attr.as_ref().and_then(|a| a.japanese_reading()) {
-            Some(r) => Some(r.to_string()),
+            Some(r) => {
+                // (one of a user dictionary may be of any length; in Latin letters up to three times as long)
+                crate::analysis::charge(r.len() * if romaji { 4 } else { 1 });
+                Some(r.to_string())
+            }
             None if t.term.chars().any(|c| ('\u{3041}'..='\u{3096}').contains(&c)) => Some(katakana_of(&t.term)),
             None => None,
         };
@@ -373,8 +377,13 @@ fn keystrokes(reading: &str) -> Vec<String> {
             out.truncate(MAX_SPELLINGS);
         }
     }
+    let rest = &reading[bounds[i]..];
+    if let Some(w) = out.first() {
+        // (what no syllable is known for goes to every spelling)
+        out.truncate((MAX_SPELLED / (w.len() + rest.len()).max(1)).max(1));
+    }
     for o in &mut out {
-        o.push_str(&reading[bounds[i]..]);
+        o.push_str(rest);
     }
     out
 }
@@ -409,7 +418,10 @@ pub fn completion(query: bool, toks: Vec<Token>) -> Vec<Token> {
     let mut pending: Option<Pending> = None;
     for t in toks {
         let reading = match t.attr.filter(|a| a.korean_tag.is_none()).and_then(|a| a.reading) {
-            Some(r) => r.into_string(),
+            Some(r) => {
+                crate::analysis::charge(r.len());
+                r.to_string()
+            }
             None if kana(&t.term) => t
                 .term
                 .chars()

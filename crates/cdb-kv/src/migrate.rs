@@ -63,13 +63,26 @@ impl Kv {
         !m.is_empty() && m.iter().any(|m| m.has(s))
     }
 
-    /// False when some of the slots move already.
+    /// Only the leader of the masters moves slots, one range at a time: a move that is there is of a leader before it.
+    /// The same slots are taken over once they are copied; a copy that still runs is called off, so that the next try
+    /// gets in. False then, and when the other move has more slots than this one (their writes must go on waiting).
     fn block(&self, from: u16, to: u16, token: &[u8]) -> bool {
+        // (keys that another shard has by now are deleted first: `settle_moves`)
+        let gone = self.owner_of(from, to) == Owner::Other;
         {
             let mut m = self.moves_mut();
-            if m.iter().any(|m| m.from <= to && from <= m.to) {
+            let mut free = true;
+            for m in m.iter_mut().filter(|m| m.from <= to && from <= m.to) {
+                match m.state {
+                    State::Copied(_) if !gone && from <= m.from && m.to <= to => {}
+                    State::Copied(_) => free = false,
+                    _ => (m.state, free) = (State::Off, false),
+                }
+            }
+            if !free {
                 return false;
             }
+            m.retain(|m| m.to < from || to < m.from);
             m.push(Move {
                 from,
                 to,
@@ -153,7 +166,7 @@ fn token(a: &[Bytes], at: usize) -> &[u8] {
 
 /// `RYNTAR.MIGRATE <host:port> <from> <to> [token]`: blocks writes to the slots and copies their keys, with their
 /// time to live, to `host:port` (replacing keys there); the number of keys copied. Refused while some of the slots
-/// move already.
+/// are copied already.
 pub fn migrate(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
     let (Some(addr), Some((from, to))) = (
         a.get(1).map(|x| String::from_utf8_lossy(x).to_string()),

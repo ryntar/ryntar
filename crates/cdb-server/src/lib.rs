@@ -92,6 +92,8 @@ mod hitfields;
 mod hll;
 mod hll_tables;
 mod hnsw;
+#[cfg(test)]
+mod hostile_tests;
 mod http;
 mod idtable;
 mod ilm;

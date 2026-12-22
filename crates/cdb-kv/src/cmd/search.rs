@@ -234,7 +234,7 @@ impl Ft {
     }
 
     /// What is built takes this many bytes.
-    fn mem(&self) -> usize {
+    pub(crate) fn mem(&self) -> usize {
         self.cache.values().map(|c| c.mem).sum()
     }
 
@@ -252,6 +252,16 @@ impl Ft {
     pub fn forget(&mut self, name: &str) {
         self.cache.remove(name);
     }
+}
+
+/// Forgets what was built for the indexes: the next query builds it again.
+pub(crate) fn drop_caches(kv: &crate::Kv) {
+    let old = {
+        let mut ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+        kv.ft_mem.store(0, std::sync::atomic::Ordering::Relaxed);
+        std::mem::take(&mut ft.cache)
+    };
+    drop(old);
 }
 
 /// Forgets the ids of keys that are gone: every write gives its key one, the last one too.
@@ -753,6 +763,11 @@ fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>
     };
     let r = f(&cache.by_id, &cache.st);
     kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+    // (there is no room to keep it: a query must not make writes fail, or push keys out)
+    if kv.over_limit() {
+        ft.cache.clear();
+        kv.ft_mem.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
     r
 }
 

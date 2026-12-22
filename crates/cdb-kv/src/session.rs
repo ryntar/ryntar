@@ -60,6 +60,17 @@ enum Flow {
     Close,
 }
 
+/// Before the text of an error that a script made and that reads like one of the cluster, for the proxies.
+const OF_SCRIPT: &str = "RYNTAR.OFSCRIPT ";
+
+/// What a client of a proxy watches: on one shard, which the connection to it knows.
+struct Watched {
+    slot: u16,
+    addr: String,
+    /// None: the connection of an earlier `WATCH` is gone.
+    conn: Option<u64>,
+}
+
 struct Session {
     /// Authenticated as the cluster's own user (`Kv::cluster_auth`): may run the internal commands of resharding.
     cluster_peer: bool,
@@ -67,6 +78,9 @@ struct Session {
     importing: bool,
     /// Connections to the primaries, on a node that holds no keys (`proxy.rs`).
     ups: crate::proxy::Upstreams,
+    watched: Option<Watched>,
+    /// The other end is a proxy of the cluster (`RYNTAR.PROXY`).
+    from_proxy: bool,
     /// READONLY of a cluster client: a replica serves its reads.
     cluster_ro: bool,
     /// The state of the slots the command was routed in (`Opts::slots`).
@@ -125,6 +139,8 @@ impl Session {
             cluster_peer: false,
             importing: false,
             ups: Default::default(),
+            watched: None,
+            from_proxy: false,
             cluster_ro: false,
             slots: 0,
             multi_slot: None,
@@ -493,17 +509,30 @@ impl Session {
 
     /// The reply of `addr` to `argv`, as it came; an error reply when it cannot be reached.
     fn forward(&mut self, addr: &str, argv: &[Bytes]) -> Vec<u8> {
+        self.forward_to(addr, argv).0
+    }
+
+    /// [`Session::forward`], with the address that answered.
+    fn forward_to(&mut self, addr: &str, argv: &[Bytes]) -> (Vec<u8>, String) {
         // (a slot that moves to another shard answers TRYAGAIN for a moment, and MOVED after it: clients of a proxy know
         // neither)
         let (mut addr, mut hops) = (addr.to_string(), 0);
         for _ in 0..100 {
             let r = match self.upstream(&addr, &[argv.to_vec()]) {
                 Ok(mut r) => r.pop().unwrap_or_default(),
-                Err(e) => return crate::proxy::err(format!("CLUSTERDOWN the primary {addr} cannot be reached: {e}")),
+                Err(e) => {
+                    let e = crate::proxy::err(format!("CLUSTERDOWN the primary {addr} cannot be reached: {e}"));
+                    return (e, addr);
+                }
             };
+            // (a script chose these words: it ran, and may name any address)
+            if let Some(own) = r.strip_prefix(b"-").and_then(|r| r.strip_prefix(OF_SCRIPT.as_bytes())) {
+                return ([b"-", own].concat(), addr);
+            }
             // (the shard knows of a move before this node does)
             if let Some(a) = r.strip_prefix(b"-MOVED ").and_then(moved_to) {
-                if hops < 5 {
+                // (only nodes of the cluster: they are told its secret)
+                if hops < 5 && self.kv.cluster().is_some_and(|v| v.knows(&a)) {
                     hops += 1;
                     addr = a;
                     continue;
@@ -512,7 +541,7 @@ impl Session {
             } else if r.starts_with(b"-TRYAGAIN") {
                 std::thread::sleep(std::time::Duration::from_millis(30));
             } else {
-                return r;
+                return (r, addr);
             }
             // (the slot may belong to another shard by now)
             if let Some(v) = self.kv.cluster() {
@@ -529,7 +558,8 @@ impl Session {
                 }
             }
         }
-        crate::proxy::err("TRYAGAIN the slot is moving to another shard, try again")
+        let e = crate::proxy::err("TRYAGAIN the slot is moving to another shard, try again");
+        (e, addr)
     }
 
     /// Sent to every primary: the first error, or the first reply.
@@ -597,6 +627,18 @@ impl Session {
         }
     }
 
+    fn unwatch_upstream(&mut self) {
+        self.watched = None;
+        self.ups.unwatch(&self.kv);
+    }
+
+    /// Ends a transaction of a proxy that is not run.
+    fn drop_multi(&mut self) {
+        (self.multi, self.multi_slot) = (None, None);
+        self.watch.clear();
+        self.unwatch_upstream();
+    }
+
     /// `WATCH`, `UNWATCH` and `EXEC` on a proxy; false: as anywhere.
     fn proxy_session(&mut self, name: &str, argv: &[Bytes], out: &mut Vec<u8>) -> bool {
         let Some(v) = self.kv.cluster() else { return false };
@@ -608,7 +650,21 @@ impl Session {
             "watch" if argv.len() >= 2 && self.multi.is_none() => {
                 let slots: Vec<u16> = argv[1..].iter().map(|k| crate::cluster::slot(k)).collect();
                 let raw = match v.route(&slots, false, false) {
-                    crate::cluster::Route::Moved(_, a) => self.forward(&a, argv),
+                    // (one shard runs the transaction)
+                    crate::cluster::Route::Moved(s, _) if self.watched.as_ref().is_some_and(|w| w.slot != s) => {
+                        crate::proxy::err("CROSSSLOT Keys in request don't hash to the same slot")
+                    }
+                    crate::cluster::Route::Moved(slot, a) => {
+                        let (r, addr) = self.forward_to(&a, argv);
+                        if r.first() != Some(&b'-') {
+                            let conn = self.ups.conn_id(&addr);
+                            let same = self.watched.as_ref().is_none_or(|w| w.conn == conn);
+                            // (what was watched on a connection that is gone may have changed)
+                            let conn = conn.filter(|_| same);
+                            self.watched = Some(Watched { slot, addr, conn });
+                        }
+                        r
+                    }
                     crate::cluster::Route::Cross => {
                         crate::proxy::err("CROSSSLOT Keys in request don't hash to the same slot")
                     }
@@ -617,22 +673,59 @@ impl Session {
                 out.extend_from_slice(&raw);
                 true
             }
-            "unwatch" => {
-                self.ups.unwatch(&self.kv);
+            "unwatch" if self.multi.is_none() => {
+                self.unwatch_upstream();
                 false
             }
-            "exec" if self.multi.is_some() && !self.multi_err => {
-                let Some(owner) = self.multi_slot.and_then(|s| v.owner(s)).and_then(|o| o.primary.clone()) else {
-                    // (no keys: it runs here)
-                    return false;
+            "reset" => {
+                self.unwatch_upstream();
+                false
+            }
+            "discard" if self.multi.is_some() => {
+                self.unwatch_upstream();
+                false
+            }
+            "exec" if self.multi.is_some() && self.multi_err => {
+                self.unwatch_upstream();
+                false
+            }
+            "exec" if self.multi.is_some() => {
+                let watched = self.watched.take();
+                let addr = match (&watched, self.multi_slot) {
+                    (Some(w), Some(s)) if w.slot != s => {
+                        self.drop_multi();
+                        self.reply(
+                            out,
+                            &Reply::err(
+                                "CROSSSLOT The watched keys and those of the transaction don't hash to the same slot",
+                            ),
+                        );
+                        return true;
+                    }
+                    (w, slot) => match slot.or(w.as_ref().map(|w| w.slot)) {
+                        // (no keys: it runs here)
+                        None => return false,
+                        Some(s) => v.owner(s).and_then(|o| o.primary.as_ref()).map(|p| p.addr()),
+                    },
+                };
+                if let Some(w) = watched {
+                    // (another node, or a new connection, does not know what was watched)
+                    if addr.as_ref() != Some(&w.addr) || w.conn.is_none() || self.ups.conn_id(&w.addr) != w.conn {
+                        self.drop_multi();
+                        self.reply(out, &Reply::NilArray);
+                        return true;
+                    }
+                }
+                let Some(addr) = addr else {
+                    self.drop_multi();
+                    self.reply(out, &Reply::err("CLUSTERDOWN Hash slot not served"));
+                    return true;
                 };
                 let mut queued = self.multi.take().unwrap_or_default();
                 // (the shard knows the proxy, not the user: see proxied_script)
                 if self.read_only {
                     if let Some(no) = queued.iter().find_map(|c| self.refused(c)) {
-                        self.multi_slot = None;
-                        self.watch.clear();
-                        self.ups.unwatch(&self.kv);
+                        self.drop_multi();
                         self.reply(out, &no);
                         return true;
                     }
@@ -648,12 +741,9 @@ impl Session {
                 cmds.push(vec![b"EXEC".to_vec()]);
                 self.multi_slot = None;
                 self.watch.clear();
-                let raw = match self.upstream(&owner.addr(), &cmds) {
+                let raw = match self.upstream(&addr, &cmds) {
                     Ok(mut r) => r.pop().unwrap_or_default(),
-                    Err(e) => crate::proxy::err(format!(
-                        "CLUSTERDOWN the primary {} cannot be reached: {e}",
-                        owner.addr()
-                    )),
+                    Err(e) => crate::proxy::err(format!("CLUSTERDOWN the primary {addr} cannot be reached: {e}")),
                 };
                 out.extend_from_slice(&raw);
                 true
@@ -848,9 +938,23 @@ impl Session {
                 self.reply(out, &Reply::err("NOPERM this command is for the nodes of the cluster"));
                 return Flow::Go;
             }
+            // (what its scripts answer is marked: [`OF_SCRIPT`])
+            "ryntar.proxy" if argv.len() == 1 => {
+                self.from_proxy = true;
+                self.reply(out, &Reply::Ok);
+                return Flow::Go;
+            }
             "ryntar.publish" if argv.len() == 3 => {
                 let n = self.kv.ps.publish(&argv[1], &argv[2]);
                 self.reply(out, &Reply::Int(n));
+                return Flow::Go;
+            }
+            // (a node that restarted, or was chosen and has not taken over yet, may have less than its replicas: with
+            // its keys they would lose theirs)
+            "ryntar.sync"
+                if argv.len() == 3 && self.kv.repl.replica.load(Ordering::Relaxed) && !self.kv.has_records(&argv) =>
+            {
+                self.reply(out, &Reply::err("NOTPRIMARY this node is not the primary"));
                 return Flow::Go;
             }
             // a replica takes this connection over
@@ -1328,7 +1432,15 @@ impl Session {
             "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" => {
                 let r = self.kv.script(a, &self.opts(false));
                 self.seq = self.seq.max(r.seq);
-                r.reply
+                match r.reply {
+                    // (a proxy would take it for this node's word)
+                    Reply::Err(e)
+                        if self.from_proxy && ["MOVED", "TRYAGAIN", OF_SCRIPT].iter().any(|w| e.starts_with(w)) =>
+                    {
+                        Reply::Err(format!("{OF_SCRIPT}{e}"))
+                    }
+                    r => r,
+                }
             }
             "wait" => wait(&self.kv, a, None, &|| self.gone()),
             "script" => self.kv.script_cmd(a),

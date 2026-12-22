@@ -120,6 +120,7 @@ impl UserDict {
         let lens = self.starts.get(text.get(pos)?)?;
         lens.iter()
             .filter_map(|n| text.get(pos..pos + n))
+            .inspect(|w| crate::analysis::work(2 * w.len()))
             .find_map(|w| self.places.get(w).copied())
     }
 }

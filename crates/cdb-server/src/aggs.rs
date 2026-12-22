@@ -310,7 +310,7 @@ pub enum Kind {
         /// `keyed: false`: named buckets as a list, each with its `key`
         listed: bool,
         /// `adjacency_matrix` with this separator: the filters by name and then every pair of them (`a&b`, without
-        /// a query of its own: see [`named_docs`]), rendered as a list of the non-empty buckets by key
+        /// a name or a query of its own: see [`named_docs`]), rendered as a list of the non-empty buckets by key
         adjacency: Option<String>,
     },
     /// `months` > 0 — calendar interval in months (month, quarter, year), otherwise a fixed `interval`
@@ -2598,12 +2598,10 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         .collect::<EsResult<_>>()?;
                     // (`Comparator.comparing(KeyedFilter::key)`: Java strings compare by UTF-16 units)
                     singles.sort_by(|a, b| utf16_cmp(&a.0, &b.0));
-                    let mut named = singles.clone();
-                    for i in 0..singles.len() {
-                        for j in i + 1..singles.len() {
-                            named.push((format!("{}{sep}{}", singles[i].0, singles[j].0), Q::MatchNone));
-                        }
-                    }
+                    // (a pair gets its name when its bucket is rendered: all names may be far longer than the request)
+                    let pairs = singles.len() * (singles.len() - 1) / 2;
+                    let mut named = singles;
+                    named.resize_with(named.len() + pairs, || (String::new(), Q::MatchNone));
                     Kind::Filters {
                         named,
                         keyed: true,
@@ -3718,6 +3716,11 @@ fn gather_zero(defs: &[AggDef], preps: &[Prep], path: &str, out: &mut HashMap<St
     }
 }
 
+/// How many filters an adjacency matrix with `buckets` has: n and their pairs are n + n(n - 1) / 2.
+fn filters_of(buckets: usize) -> usize {
+    (0..).find(|n| n * (n + 1) / 2 >= buckets).unwrap_or(0)
+}
+
 /// The documents of the buckets of [`Kind::Filters`]. The pairs of an adjacency matrix are what two of its filters have
 /// in common: a query for each pair would copy every filter as often as there are filters.
 fn named_docs(
@@ -3726,12 +3729,7 @@ fn named_docs(
     named: &[(String, Q)],
     pairs: bool,
 ) -> EsResult<Vec<RoaringBitmap>> {
-    // (n filters and their pairs: n + n(n - 1) / 2)
-    let n = if pairs {
-        (0..).find(|n| n * (n + 1) / 2 >= named.len()).unwrap_or(0)
-    } else {
-        named.len()
-    };
+    let n = if pairs { filters_of(named.len()) } else { named.len() };
     let mut docs: Vec<RoaringBitmap> = named[..n]
         .iter()
         .map(|(_, q)| crate::exec::filter_docs(ctx, q, st))
@@ -3741,7 +3739,10 @@ fn named_docs(
         for i in 0..n {
             crate::memgov::check_search("adjacency_matrix")?;
             for j in i + 1..n {
-                docs.push(&docs[i] & &docs[j]);
+                let both = &docs[i] & &docs[j];
+                ctx.mem
+                    .reserve(crate::qmem::bitmap_bytes(&both), "<adjacency_matrix>")?;
+                docs.push(both);
             }
         }
     }
@@ -7489,17 +7490,36 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
         (
             Kind::Filters {
                 named,
-                adjacency: Some(_),
+                adjacency: Some(sep),
                 ..
             },
             St::Many(bs),
         ) => {
             // the buckets with documents, by key
+            const MAX_KEYS: usize = 32 << 20;
             let mut out: Vec<(String, J)> = Vec::new();
-            for ((n, _), b) in named.iter().zip(bs) {
+            let mut bytes = 0;
+            let n = filters_of(named.len());
+            // (the order of `named_docs`)
+            let of = (0..n)
+                .map(|i| (i, None))
+                .chain((0..n).flat_map(|i| (i + 1..n).map(move |j| (i, Some(j)))));
+            for ((i, j), b) in of.zip(bs) {
                 if b.count == 0 {
                     continue;
                 }
+                let one = &named[i].0;
+                let other = j.map(|j| &named[j].0);
+                bytes += one.len() + other.map_or(0, |o| sep.len() + o.len());
+                if bytes > MAX_KEYS {
+                    return Err(EsError::illegal(format!(
+                        "The keys of the buckets of an [adjacency_matrix] are longer than [{MAX_KEYS}] bytes together"
+                    )));
+                }
+                let n = match other {
+                    Some(o) => format!("{one}{sep}{o}"),
+                    None => one.clone(),
+                };
                 let mut o = Map::new();
                 o.insert("key".into(), json!(n));
                 o.insert("doc_count".into(), json!(b.count));

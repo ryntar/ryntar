@@ -29,25 +29,49 @@ pub struct Token {
 thread_local! {
     /// Bytes the analysis under way on this thread may still make (see [`within`]).
     static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// Steps (bytes compared or hashed, places looked at) it may still take.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
 /// What [`charge`] unwinds with.
 struct TooMuch;
 
-/// Counts `bytes` made by a tokenizer or filter; ends the analysis when [`within`] set a limit and it is reached.
+/// Takes `n` off what is left; ends the analysis when there is less.
 #[inline]
-pub(crate) fn charge(bytes: usize) {
-    LEFT.with(|l| {
+fn take(of: &'static std::thread::LocalKey<std::cell::Cell<usize>>, n: usize) {
+    of.with(|l| {
         let left = l.get();
         if left == usize::MAX {
             return;
         }
-        if bytes > left {
+        if n > left {
             // (unwinds without the panic hook, up to `within`)
             std::panic::resume_unwind(Box::new(TooMuch));
         }
-        l.set(left - bytes);
+        l.set(left - n);
     })
+}
+
+/// Counts `bytes` a tokenizer or filter is about to make, its working memory included; ends the analysis when
+/// [`within`] set a limit and it is reached. To be called BEFORE the memory is taken: one piece may be larger than all
+/// there is.
+#[inline]
+pub(crate) fn charge(bytes: usize) {
+    take(&LEFT, bytes)
+}
+
+/// Counts steps of a loop that may be longer than the text and what is made of it.
+#[inline]
+pub(crate) fn work(steps: usize) {
+    take(&STEPS, steps)
+}
+
+/// Ends the analysis when `bytes` are more than is left, for a piece that is counted once it is made.
+#[inline]
+fn fits(bytes: usize) {
+    if bytes > LEFT.with(|l| l.get()) {
+        charge(bytes);
+    }
 }
 
 /// [`charge`] for a list of tokens a filter made or is about to copy.
@@ -57,16 +81,20 @@ fn charge_all(toks: &[Token]) {
     }
 }
 
-/// Runs an analysis that may make `bytes` of text and tokens; `None`: it was about to make more. Filters of a
-/// request multiply: twelve small ones make 10^12 characters of one.
+/// Runs an analysis that may make `bytes` of text and tokens, and take 32 steps for each; `None`: it was about to
+/// go over. Filters of a request multiply: twelve small ones make 10^12 characters of one.
 pub(crate) fn within<T>(bytes: usize, f: impl FnOnce() -> T) -> Option<T> {
-    struct Back(usize);
+    struct Back(usize, usize);
     impl Drop for Back {
         fn drop(&mut self) {
             LEFT.with(|l| l.set(self.0));
+            STEPS.with(|l| l.set(self.1));
         }
     }
-    let _back = Back(LEFT.with(|l| l.replace(bytes)));
+    let _back = Back(
+        LEFT.with(|l| l.replace(bytes)),
+        STEPS.with(|l| l.replace(bytes.saturating_mul(32))),
+    );
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => Some(v),
         Err(e) if e.is::<TooMuch>() => None,
@@ -182,10 +210,10 @@ pub fn unknown_global(e: &EsError) -> Option<EsError> {
 pub struct DictAttr {
     /// the Japanese part of speech: its number, or as a user dictionary spells it
     pub japanese_pos: u16,
-    pub user_pos: Option<Box<str>>,
+    pub user_pos: Option<Arc<str>>,
     /// the base form of an inflected Japanese word
     pub base: Option<Box<str>>,
-    pub reading: Option<Box<str>>,
+    pub reading: Option<Arc<str>>,
     /// the Korean part of speech (`None` — a Japanese word)
     pub korean_tag: Option<u8>,
 }
@@ -424,19 +452,17 @@ fn default_ignorable(c: char) -> bool {
 /// NFKC_Casefold of a text (the `icu_normalizer` character filter), and for every byte offset of the result
 /// (and its end) the byte offset in the source it corresponds to: the start of the source character whose
 /// normalized form begins at or contains that offset.
-fn nfkc_casefold(text: &str) -> (String, Vec<usize>) {
+fn nfkc_casefold(text: &str) -> (String, Vec<u32>) {
     let mut norm = String::with_capacity(text.len());
-    let mut source: Vec<usize> = Vec::with_capacity(text.len() + 1);
+    let mut source: Vec<u32> = Vec::with_capacity(text.len() + 1);
     // a base character is normalized together with the combining marks that follow it
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let mut j = i + 1;
-        while j < chars.len() && unicode_normalization::char::canonical_combining_class(chars[j].1) != 0 {
-            j += 1;
-        }
-        let start = chars[i].0;
-        let end = chars.get(j).map_or(text.len(), |c| c.0);
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, _)) = chars.next() {
+        while chars
+            .next_if(|c| unicode_normalization::char::canonical_combining_class(c.1) != 0)
+            .is_some()
+        {}
+        let end = chars.peek().map_or(text.len(), |c| c.0);
         let before = norm.len();
         for c in text[start..end].nfkc() {
             if default_ignorable(c) {
@@ -447,11 +473,11 @@ fn nfkc_casefold(text: &str) -> (String, Vec<usize>) {
                 norm.extend(std::iter::once(l).nfkc());
             }
         }
-        source.resize(norm.len(), start);
-        debug_assert!(norm.len() >= before);
-        i = j;
+        // (one character may become eighteen; a list that grows is there twice)
+        charge((norm.len() - before) * 10);
+        source.resize(norm.len(), start as u32);
     }
-    source.push(text.len());
+    source.push(text.len() as u32);
     (norm, source)
 }
 
@@ -633,8 +659,8 @@ impl Tokenizer {
                 let first = out.len();
                 icu_tokens(&norm, 255, out);
                 for t in &mut out[first..] {
-                    t.start = source[t.start as usize] as u32;
-                    t.end = source[t.end as usize] as u32;
+                    t.start = source[t.start as usize];
+                    t.end = source[t.end as usize];
                 }
             }
             Tokenizer::SmartCn => crate::smartcn::tokenize(text, out),
@@ -783,7 +809,10 @@ impl Filter {
         // (in place: the tokens are not moved unless one is dropped)
         let map = |mut toks: Vec<Token>, f: &dyn Fn(&str) -> String| -> Vec<Token> {
             toks.retain_mut(|t| {
-                t.term = f(&t.term);
+                let new = f(&t.term);
+                // (a letter may become a dozen)
+                charge(new.len().saturating_sub(t.term.len()));
+                t.term = new;
                 !t.term.is_empty()
             });
             toks
@@ -840,7 +869,9 @@ impl Filter {
                 toks.retain_mut(|t| {
                     // (ASCII folds to itself)
                     if !t.term.is_ascii() {
-                        t.term = fold_diacritics(&t.term).nfc().collect();
+                        let new: String = fold_diacritics(&t.term).nfc().collect();
+                        charge(new.len().saturating_sub(t.term.len()));
+                        t.term = new;
                     }
                     !t.term.is_empty()
                 });
@@ -961,6 +992,7 @@ impl Filter {
                 for t in toks {
                     let folded: String = fold_diacritics(&t.term).nfc().collect();
                     if folded != t.term {
+                        charge(std::mem::size_of::<Token>() + folded.len());
                         out.push(Token {
                             term: folded,
                             ..t.clone()
@@ -1007,6 +1039,7 @@ impl DictionaryStep {
             DictionaryStep::KoreanReading => {
                 for t in &mut toks {
                     if let Some(reading) = t.attr.as_deref().and_then(DictAttr::korean_reading) {
+                        charge(reading.len());
                         t.term = reading.to_string();
                     }
                 }
@@ -1055,10 +1088,13 @@ fn shingles(o: &ShingleOpts, toks: Vec<Token>) -> Vec<Token> {
                 break;
             }
             let w = &slots[i..i + n];
+            work(n);
             if w.iter().all(|t| t.term == o.filler) {
                 continue;
             }
             any = true;
+            // (the separator is there n - 1 times)
+            fits(w.iter().map(|t| 16 + t.term.len()).sum::<usize>() + (n - 1).saturating_mul(o.sep.len()));
             let mut t = Token::word(
                 w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(&o.sep),
                 w[0].pos,
@@ -1156,6 +1192,8 @@ impl Analyzer {
     }
     /// The tokens before the token filters, their offsets in the source text.
     pub fn tokens(&self, text: &str) -> Vec<Token> {
+        // (the units of the text, and where each is in it)
+        charge(text.len().saturating_mul(16));
         let mut toks = Vec::new();
         if self.char_filters.is_empty() {
             self.tokenizer.tokenize(text, &mut toks);
@@ -1230,6 +1268,8 @@ fn cjk_bigram(toks: Vec<Token>) -> Vec<Token> {
                 at += c.len_utf8() as u32;
                 chars.push((c, s as usize, e as usize));
             }
+            // (per character: itself, and its bigram twice, as a tuple and as a token)
+            charge(n * 160);
             prev_pos = t.pos as i64;
             j += 1;
         }

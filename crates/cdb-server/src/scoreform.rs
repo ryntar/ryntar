@@ -301,6 +301,8 @@ fn alike(a: &Q, b: &Q) -> bool {
 }
 
 /// A number that is the same for clauses that are [`same`] (and seldom for others).
+///
+/// Clauses that differ must seldom have the same: those that do are compared with each other.
 fn print_of(q: &Q) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = rustc_hash::FxHasher::default();
@@ -319,7 +321,6 @@ fn print_of(q: &Q) -> u64 {
                 field.hash(h);
                 value.to_string().hash(h);
             }
-            Q::Match { field, query, .. } => (field, query.to_string()).hash(h),
             Q::Bool {
                 must,
                 filter,
@@ -333,8 +334,17 @@ fn print_of(q: &Q) -> u64 {
             }
             Q::DisMax { queries, .. } => set(queries, h),
             Q::Exists { field, .. } => field.hash(h),
-            // (what is compared as text)
-            Q::Range { .. } | Q::MatchPhrasePrefix { .. } | Q::BoolPrefix { .. } => {
+            Q::ConstantScore { filter, .. } => print_into(filter, h),
+            Q::Prefix { field, value, .. } => (field, value).hash(h),
+            // (all that is said beside the boost, as text)
+            Q::Match { .. }
+            | Q::Synonyms { .. }
+            | Q::MultiPhrase { .. }
+            | Q::MatchPhrase { .. }
+            | Q::Fuzzy { .. }
+            | Q::Range { .. }
+            | Q::MatchPhrasePrefix { .. }
+            | Q::BoolPrefix { .. } => {
                 format!("{:?}", unboosted(q)).hash(h);
             }
             _ => {}
@@ -344,6 +354,9 @@ fn print_of(q: &Q) -> u64 {
 
 /// Clauses named several times become one with the sum of the boosts; whether there were any.
 fn merge(clauses: &mut Vec<Q>) -> bool {
+    if clauses.len() < 2 {
+        return false;
+    }
     let mut sums: std::collections::BTreeMap<usize, f64> = Default::default();
     let all = std::mem::take(clauses);
     let n = all.len();
@@ -637,6 +650,7 @@ impl ShardCtx<'_> {
                 }
                 _ => form.must.push(c),
             }
+            form.check()?;
         }
         if form.min > 1 {
             return Ok(());
@@ -649,6 +663,7 @@ impl ShardCtx<'_> {
                 }
                 _ => form.should.push(c),
             }
+            form.check()?;
         }
         Ok(())
     }
@@ -658,14 +673,26 @@ impl ShardCtx<'_> {
         if form.filter.is_empty() {
             return Ok(());
         }
+        if form.should.is_empty() && form.must.len() != 1 {
+            return Ok(());
+        }
         let mut filters = Vec::new();
         for f in &form.filter {
             self.filter_parts(f, &mut filters)?;
+            crate::query::limits::check_clauses(filters.len())?;
         }
-        let is_filter = |c: &Q| {
-            filters
-                .iter()
-                .any(|f| same(f, c).is_some_and(|(_, boost)| boost == 1.0))
+        // (few are compared as they are, many are looked up: not each clause with each filter)
+        const FEW: usize = 8;
+        let mut known: HashMap<u64, Vec<&Q>> = HashMap::new();
+        if filters.len() > FEW {
+            for f in &filters {
+                known.entry(print_of(f)).or_default().push(f);
+            }
+        }
+        let is = |f: &Q, c: &Q| same(f, c).is_some_and(|(_, boost)| boost == 1.0);
+        let is_filter = |c: &Q| match filters.len() > FEW {
+            true => known.get(&print_of(c)).is_some_and(|fs| fs.iter().any(|f| is(f, c))),
+            false => filters.iter().any(|f| is(f, c)),
         };
         // any of several words, with nothing else to score, are optional clauses beside the filter
         if let ([one], true) = (form.must.as_slice(), form.should.is_empty()) {
@@ -948,6 +975,12 @@ struct Form {
 }
 
 impl Form {
+    /// One query has no more clauses than Lucene takes, those pulled up included.
+    fn check(&self) -> EsResult<()> {
+        let n = self.must.len() + self.filter.len() + self.should.len() + self.must_not.len();
+        crate::query::limits::check_clauses(n).map_err(Into::into)
+    }
+
     fn merge(&mut self) {
         self.changed |= merge(&mut self.must);
         self.changed |= self.min <= 1 && merge(&mut self.should);

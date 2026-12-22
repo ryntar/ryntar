@@ -1352,10 +1352,19 @@ fn sorted_set_ranges_seek() {
 fn replicas_learn_the_history_that_begins_with_a_promotion() {
     use std::sync::atomic::Ordering::Relaxed;
     let (p, r) = (start(None), start(None));
+    let follow = || {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
+        (stop, std::thread::spawn(move || kv.replicate(addr, None, st)))
+    };
+    let (stop, t) = follow();
+    until("the first copy", || {
+        r.kv.repl.linked.load(Relaxed) && r.kv.repl.id() == p.kv.repl.id()
+    });
+    stop.store(true, Relaxed);
+    t.join().unwrap();
     p.kv.repl.demote();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
-    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    let (stop, t) = follow();
     until("the replica to follow", || {
         r.kv.repl.linked.load(Relaxed) && r.kv.repl.id() == p.kv.repl.id()
     });
@@ -1736,7 +1745,11 @@ fn a_move_of_slots_is_ended_by_its_own_leader_only() {
     sa.kv.settle_moves();
     sa.kv.set_cluster(Some(view("a", 8192, true)));
     assert_eq!(c.cmd(&["GET", "bar"]), b("1"));
+    // a new leader takes the slots over at once, and the former one has no say in it any more
+    assert_eq!(c.cmd(&["RYNTAR.MIGRATE", &to, "5000", "8191", "t1b"]), V::I(1));
     c.cmd(&["RYNTAR.UNBLOCK", "5000", "8191", "t1"]);
+    assert!(moving(c.cmd(&["SET", "bar", "2"])));
+    c.cmd(&["RYNTAR.UNBLOCK", "5000", "8191", "t1b"]);
     assert_eq!(c.cmd(&["SET", "bar", "3"]), V::S("OK".into()));
     // the whole way: copied, given away, dropped
     assert_eq!(c.cmd(&["RYNTAR.MIGRATE", &to, "5000", "8191", "t3"]), V::I(1));
@@ -1804,8 +1817,11 @@ fn search_parameters_and_the_memory_of_what_is_built() {
         c.cmd(&["FT.SEARCH", "ix", "$a", "PARAMS", "2", &long, "1", "DIALECT", "2"]),
         V::E(_)
     ));
-    // evicted keys leave what was built too, so that it does not cost all the others
+    // what was built goes before any key, then keys go
     c.cmd(&["CONFIG", "SET", "maxmemory-policy", "allkeys-lru"]);
+    c.cmd(&["CONFIG", "SET", "maxmemory", &(before + 10_000).to_string()]);
+    c.cmd(&["SET", "x", "1"]);
+    assert_eq!(c.cmd(&["DBSIZE"]), V::I(201));
     let half = s.kv.used_memory() / 2;
     c.cmd(&["CONFIG", "SET", "maxmemory", &half.to_string()]);
     c.cmd(&["SET", "x", "1"]);
@@ -1999,6 +2015,185 @@ fn a_proxy_follows_the_shard_and_finds_the_script_to_kill() {
     for s in [sa, sb, p] {
         s.stop();
     }
+}
+
+/// Two shards (the first has the slots up to 8191) and a proxy; `auth`: the secret of the cluster.
+fn proxied() -> (Server, Server, Server, impl Fn(&str, u16) -> cdb_kv::cluster::View) {
+    use cdb_kv::cluster::{Node, Shard, View};
+    let (sa, sb, p) = (start(None), start(None), start(None));
+    let node = |id: &str, s: &Server| Node {
+        id: id.into(),
+        host: "127.0.0.1".into(),
+        port: s.addr.port(),
+        offset: 0,
+    };
+    let (a, b, x) = (node("a", &sa), node("b", &sb), node("p", &p));
+    let view = move |me: &str, at: u16| View {
+        shards: vec![
+            Shard {
+                slots: vec![(0, at)],
+                primary: Some(a.clone()),
+                replicas: vec![],
+            },
+            Shard {
+                slots: vec![(at + 1, 16383)],
+                primary: Some(b.clone()),
+                replicas: vec![],
+            },
+        ],
+        me: me.into(),
+        epoch: 1,
+        extra: vec![x.clone()],
+    };
+    for (s, me) in [(&sa, "a"), (&sb, "b"), (&p, "p")] {
+        s.kv.set_cluster(Some(view(me, 8191)));
+    }
+    p.kv.proxy.store(true, std::sync::atomic::Ordering::Relaxed);
+    (sa, sb, p, view)
+}
+
+#[test]
+fn a_script_does_not_send_a_proxy_anywhere() {
+    let (sa, sb, p, _) = proxied();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let mut c = Cli::new(p.addr);
+    let to = other.local_addr().unwrap().to_string();
+    for addr in [to, sa.addr.to_string(), sb.addr.to_string()] {
+        for word in ["MOVED 1", "TRYAGAIN"] {
+            let s = format!("redis.call('INCR', KEYS[1]) return redis.error_reply('{word} {addr}')");
+            c.cmd(&["DEL", "n"]);
+            assert_eq!(c.cmd(&["EVAL", &s, "1", "n"]), V::E(format!("{word} {addr}")));
+            // (it ran once)
+            assert_eq!(c.cmd(&["GET", "n"]), b("1"));
+        }
+    }
+    assert!(
+        other.accept().is_err(),
+        "the proxy connected to an address of the script"
+    );
+    for s in [sa, sb, p] {
+        s.stop();
+    }
+}
+
+#[test]
+fn a_transaction_of_a_proxy_knows_what_was_watched() {
+    // ("bar" is in slot 5061, on a; "foo" in slot 12182, on b)
+    let (sa, sb, p, view) = proxied();
+    let (mut c, mut o) = (Cli::new(p.addr), Cli::new(p.addr));
+    let ok = || V::S("OK".into());
+    let run = |c: &mut Cli, cmd: &[&str]| {
+        assert_eq!(c.cmd(&["MULTI"]), V::S("OK".into()));
+        c.cmd(cmd);
+        c.cmd(&["EXEC"])
+    };
+    // the keys of another shard
+    assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+    assert!(matches!(run(&mut c, &["SET", "foo", "1"]), V::E(e) if e.starts_with("CROSSSLOT")));
+    assert_eq!(c.cmd(&["GET", "foo"]), V::Nil);
+    assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+    assert!(matches!(c.cmd(&["WATCH", "foo"]), V::E(e) if e.starts_with("CROSSSLOT")));
+    // a change, with and without keys in the transaction
+    for cmd in [&["SET", "bar", "2"][..], &["PING"]] {
+        c.cmd(&["UNWATCH"]);
+        assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+        o.cmd(&["SET", "bar", "1"]);
+        assert_eq!(run(&mut c, cmd), V::Nil, "{cmd:?}");
+        // (nothing is watched any more)
+        o.cmd(&["SET", "bar", "1"]);
+        assert!(matches!(run(&mut c, cmd), V::A(_)), "{cmd:?}");
+    }
+    // no change
+    assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+    assert!(matches!(run(&mut c, &["SET", "bar", "3"]), V::A(_)));
+    // given up
+    assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+    c.cmd(&["MULTI"]);
+    c.cmd(&["DISCARD"]);
+    o.cmd(&["SET", "bar", "4"]);
+    assert!(matches!(run(&mut c, &["SET", "bar", "5"]), V::A(_)));
+    // the slot goes to another node meanwhile
+    assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+    for (s, me) in [(&sa, "a"), (&sb, "b"), (&p, "p")] {
+        s.kv.set_cluster(Some(view(me, 5000)));
+    }
+    assert_eq!(run(&mut c, &["SET", "bar", "6"]), V::Nil);
+    assert_eq!(c.cmd(&["GET", "bar"]), V::Nil);
+    for s in [sa, sb, p] {
+        s.stop();
+    }
+}
+
+/// A primary that restarted with fewer records than its replica waits to be chosen, or not: until then nobody copies it.
+#[test]
+fn a_node_that_is_no_primary_gives_nobody_its_keys() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (p, r) = (start(None), start(None));
+    Cli::new(r.addr).cmd(&["SET", "a", "1"]);
+    p.kv.repl.replica.store(true, Relaxed);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
+    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(Cli::new(r.addr).cmd(&["GET", "a"]), b("1"));
+    p.kv.promote();
+    until("the replica to follow", || r.kv.repl.linked.load(Relaxed));
+    stop.store(true, Relaxed);
+    t.join().unwrap();
+    r.stop();
+    p.stop();
+}
+
+/// What a search builds is not kept where there is no room, and goes with its index.
+#[test]
+fn what_a_search_built_makes_no_write_fail() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let make = [
+        "FT.CREATE",
+        "i",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "d:",
+        "SCHEMA",
+        "t",
+        "TEXT",
+    ];
+    c.cmd(&make);
+    for i in 0..500 {
+        let t = (0..40).map(|w| format!("w{i}x{w}")).collect::<Vec<_>>().join(" ");
+        c.cmd(&["HSET", &format!("d:{i}"), "t", &t]);
+    }
+    let bare = s.kv.used_memory();
+    let found = |c: &mut Cli| match c.cmd(&["FT.SEARCH", "i", "*", "LIMIT", "0", "0"]) {
+        V::A(v) => v[0] == V::I(500),
+        _ => false,
+    };
+    assert!(found(&mut c));
+    assert!(s.kv.used_memory() > bare + 100_000);
+    // room for the keys and a little more
+    for policy in ["noeviction", "allkeys-lru"] {
+        c.cmd(&["CONFIG", "SET", "maxmemory-policy", policy]);
+        c.cmd(&["CONFIG", "SET", "maxmemory", "0"]);
+        assert!(found(&mut c));
+        c.cmd(&["CONFIG", "SET", "maxmemory", &(bare + 20_000).to_string()]);
+        assert_eq!(c.cmd(&["SET", "x", "1"]), V::S("OK".into()), "{policy}");
+        assert!(found(&mut c));
+        assert_eq!(c.cmd(&["SET", "x", "2"]), V::S("OK".into()), "{policy}");
+        assert_eq!(c.cmd(&["DBSIZE"]), V::I(501), "{policy}");
+    }
+    c.cmd(&["CONFIG", "SET", "maxmemory", "0"]);
+    assert!(found(&mut c));
+    c.cmd(&["FT.DROPINDEX", "i"]);
+    assert!(s.kv.used_memory() < bare + 10_000);
+    c.cmd(&make);
+    assert!(found(&mut c));
+    c.cmd(&["FLUSHALL"]);
+    assert!(s.kv.used_memory() < 10_000, "{}", s.kv.used_memory());
+    s.stop();
 }
 
 #[test]

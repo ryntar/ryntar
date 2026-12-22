@@ -122,6 +122,7 @@ impl Mapping {
             // the longest rule from here
             let (mut at, mut longest) = (0, 0);
             for (k, u) in units[i..].iter().enumerate() {
+                crate::analysis::work(8);
                 let Some(n) = self.next.get(&(at, *u)) else { break };
                 at = *n;
                 if self.ends[at as usize] {

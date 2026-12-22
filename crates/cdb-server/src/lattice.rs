@@ -45,6 +45,7 @@ pub(crate) fn trace<A: Link>(arcs: &[Vec<A>], committed: usize, end: usize, inde
 
 impl<A: Link> Lattice<A> {
     pub fn new(len: usize, start: A) -> Self {
+        crate::analysis::charge((len + 1) * std::mem::size_of::<Vec<A>>());
         let mut arcs = vec![Vec::new(); len + 1];
         arcs[0].push(start);
         Self {
@@ -66,7 +67,7 @@ impl<A: Link> Lattice<A> {
     pub fn settle(&mut self, pos: usize, trace: &mut impl Trace<A>) -> usize {
         if pos > self.committed && self.arcs[pos].len() == 1 && self.reach <= pos {
             trace(&mut self.arcs, self.committed, pos, 0);
-            self.committed = pos;
+            self.commit(pos);
             // costs restart, so a long text does not overflow them
             self.arcs[pos][0].set_cost(0);
         }
@@ -98,7 +99,7 @@ impl<A: Link> Lattice<A> {
         self.arcs[at].clear();
         self.arcs[at].push(arc);
         trace(&mut self.arcs, self.committed, at, 0);
-        self.committed = at;
+        self.commit(at);
         for a in &mut self.arcs[at] {
             a.set_cost(0);
         }
@@ -109,7 +110,15 @@ impl<A: Link> Lattice<A> {
     pub fn finish(&mut self, index: usize, trace: &mut impl Trace<A>) {
         let end = self.arcs.len() - 1;
         trace(&mut self.arcs, self.committed, end, index);
-        self.committed = end;
+        self.commit(end);
+    }
+
+    /// The path is final up to `to`: no arc before it is looked at again (a long text would keep them all).
+    fn commit(&mut self, to: usize) {
+        for arcs in &mut self.arcs[self.committed..to] {
+            *arcs = Vec::new();
+        }
+        self.committed = to;
     }
 }
 

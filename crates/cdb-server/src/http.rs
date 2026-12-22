@@ -525,7 +525,7 @@ fn receive<S: Read>(
             clock.waited += t.elapsed();
             r?;
         }
-        r.get_mut().deadline = Some(body_deadline(clock.start + clock.waited, body.len(), limits));
+        r.get_mut().deadline = Some(piece_deadline(clock.start + clock.waited, body.len(), limits));
         read_body(r, body, piece)?;
     }
     Ok(())
@@ -539,7 +539,7 @@ fn skip_chunks<S: Read + Write>(r: &mut Reader<S>, mut left: usize, limits: &Lim
         // (the end of the line after the chunk goes with it)
         left += 2;
         while left > 0 {
-            r.get_mut().deadline = Some(body_deadline(start, got, limits));
+            r.get_mut().deadline = Some(piece_deadline(start, got, limits));
             match std::io::copy(&mut r.by_ref().take(left.min(BODY_PIECE) as u64), &mut std::io::sink()) {
                 Ok(n) if n > 0 => {
                     left -= n as usize;
@@ -556,6 +556,12 @@ fn skip_chunks<S: Read + Write>(r: &mut Reader<S>, mut left: usize, limits: &Lim
             _ => return,
         }
     }
+}
+
+/// When the next piece of a body must be there: what came earlier gives time, but not to a client that went silent (the
+/// memory of its body is held meanwhile).
+fn piece_deadline(start: Instant, received: usize, limits: &Limits) -> Instant {
+    body_deadline(start, received, limits).min(Instant::now() + limits.body_timeout)
 }
 
 fn body_deadline(start: Instant, received: usize, limits: &Limits) -> Instant {
@@ -702,7 +708,7 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
     let mut room = Room::default();
     if chunked {
         loop {
-            r.get_mut().deadline = Some(body_deadline(clock.start + clock.waited, body.len(), limits));
+            r.get_mut().deadline = Some(piece_deadline(clock.start + clock.waited, body.len(), limits));
             if !read_line(r, &mut line, 1024, 400)? {
                 return Err(ReadErr::Closed);
             }
@@ -1652,6 +1658,17 @@ mod tests {
         };
         assert_eq!(status(&exchange(slow, big)), "408");
         assert!(t.elapsed() < Duration::from_secs(5));
+        // what came gives time for the rest, but not to a client that sends no more
+        let quiet = Limits {
+            min_body_rate: 1000,
+            ..fast()
+        };
+        let at = Instant::now();
+        let mut part = b"POST / HTTP/1.1\r\nContent-Length: 500000\r\n\r\n".to_vec();
+        part.resize(200_000, b'x');
+        assert_eq!(status(&exchange(quiet, &part)), "408");
+        assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
+
         // a trickle keeps resetting the socket timeout but not the absolute deadline
         let mut c = connect(fast());
         c.write_all(b"GET / HTTP/1.1\r\n").unwrap();

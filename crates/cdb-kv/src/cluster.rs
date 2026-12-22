@@ -102,6 +102,11 @@ pub enum Route {
 }
 
 impl View {
+    /// Whether `addr` is that of a node of the cluster.
+    pub fn knows(&self, addr: &str) -> bool {
+        let of_shards = self.shards.iter().flat_map(|s| s.nodes()).map(|(n, _)| n);
+        of_shards.chain(&self.extra).any(|n| n.addr() == addr)
+    }
     pub fn owner(&self, s: u16) -> Option<&Shard> {
         self.shards.iter().find(|sh| sh.owns(s))
     }

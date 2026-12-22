@@ -302,6 +302,18 @@ pub(crate) fn enforce_result_window(max: usize, req: &SearchReq, scroll: bool) -
 /// Shards a single node may hold (ES `cluster.max_shards_per_node`).
 pub(crate) const MAX_SHARDS: u64 = 1000;
 
+/// An alias has the name of no index and no data stream: the index would hide it.
+pub(crate) fn check_alias_name(cat: &Catalog, name: &str) -> EsResult<()> {
+    if cat.indices.contains_key(name) || crate::datastream::is_in(&cat.meta, name) {
+        return Err(EsError::new(
+            400,
+            "invalid_alias_name_exception",
+            format!("Invalid alias name [{name}]: an index or data stream exists with the same name as the alias"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn valid_index_name(n: &str) -> EsResult<()> {
     let bad = n.is_empty()
         || n.starts_with(['-', '_', '+'])
@@ -1376,8 +1388,8 @@ impl Server {
             match kind.as_str() {
                 "add" => {
                     for n in &names {
-                        if cat.indices.contains_key(n) && !going.contains(n) {
-                            return Err(EsError::new(400, "invalid_alias_name_exception", format!("Invalid alias name [{n}]: an index or data stream exists with the same name as the alias")));
+                        if !going.contains(n) {
+                            check_alias_name(&cat, n)?;
                         }
                         for t in &targets {
                             aliases
@@ -1474,7 +1486,9 @@ impl Server {
         }
         self.change_aliases(|cat| {
             let mut aliases = cat.aliases.clone();
-            for i in cat.resolve(idx, false)? {
+            let members = cat.resolve(idx, false)?;
+            check_alias_name(&cat, name)?;
+            for i in members {
                 aliases
                     .entry(name.to_string())
                     .or_default()
@@ -1535,6 +1549,9 @@ impl Server {
                 "invalid_index_name_exception",
                 format!("Invalid index name [{name}], already exists as alias"),
             ));
+        }
+        for a in body.get("aliases").and_then(|x| x.as_object()).into_iter().flatten() {
+            check_alias_name(&cat, a.0)?;
         }
         let settings_probe = body.get("settings").and_then(|s| {
             s.get("number_of_shards")
@@ -2588,6 +2605,7 @@ impl Server {
         // the write targets that are an index or an alias of the catalog (not a data stream, which looks at each
         // document) are resolved once per request, with their blocks and whether their mapping has a join field
         let mut targets: HashMap<&str, Option<EsResult<(Arc<Index>, bool)>>> = HashMap::new();
+        let mut failed = crate::datastream::Failed::default();
         for (_, idx, ..) in &ops {
             if targets.contains_key(idx.as_str()) {
                 continue;
@@ -2611,6 +2629,11 @@ impl Server {
                 Ok(()) => plain.then(resolve),
                 Err(e) => Some(Err(e)),
             };
+            // (streams are created here: it may have to wait, which the threads below must not)
+            if target.is_none() {
+                let docs = ops.iter().filter(|op| op.1 == *idx);
+                failed.create(self, idx, docs.map(|op| (op.0 == "create", op.3.as_deref())));
+            }
             targets.insert(idx.as_str(), target);
         }
         // parse documents in parallel; apply in order
@@ -2633,7 +2656,10 @@ impl Server {
                         let i = window.start + k;
                         let (index, join) = match targets.get(idx.as_str()) {
                             Some(Some(r)) => r.clone()?,
-                            _ => (self.write_target_op(idx, action == "create", src.as_deref())?, true),
+                            _ => {
+                                failed.check(idx, action == "create", src.as_deref())?;
+                                (self.write_target_op(idx, action == "create", src.as_deref())?, true)
+                            }
                         };
                         let parsed = match (action.as_str(), src) {
                             // dropped or failed in a pipeline: nothing to parse
@@ -3768,7 +3794,8 @@ impl Server {
         const BYTES: usize = 64 << 20;
         crate::analysis::within(BYTES, || self.analyze_within(req, idx)).unwrap_or_else(|| {
             Err(EsError::illegal(format!(
-                "The analysis was stopped: its char filters, tokenizer and token filters make more than [{BYTES}] bytes"
+                "The analysis was stopped: its char filters, tokenizer and token filters make more than [{BYTES}] bytes or \
+                 take too many steps"
             )))
         })
     }
@@ -3857,6 +3884,7 @@ impl Server {
                 last_pos += gap;
             }
             // offsets are in UTF-16 units: one pass over the text gives the unit offset of every byte offset
+            crate::analysis::charge(t.len() * 8);
             let mut units = vec![0usize; t.len() + 1];
             let mut n = 0;
             for (b, c) in t.char_indices() {

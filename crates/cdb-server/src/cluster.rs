@@ -746,6 +746,8 @@ pub struct Node {
     copies: Mutex<HashMap<(String, u32), Copy>>,
     /// See [`Node::masters_know`]: once they all do, they are not asked again.
     all_know: AtomicBool,
+    /// When those that answered knew them, while others were away.
+    asked_know: Mutex<Option<Instant>>,
     /// segments known to be in the object store: base → (ext, size, crc32) of its files (no re-reading to publish)
     uploaded: Mutex<HashMap<String, Vec<(String, u64, u32)>>>,
     shard_locks: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
@@ -882,6 +884,7 @@ impl Node {
             agent,
             copies: Mutex::new(HashMap::new()),
             all_know: AtomicBool::new(false),
+            asked_know: Mutex::new(None),
             uploaded: Mutex::new(HashMap::new()),
             shard_locks: Mutex::new(HashMap::new()),
             install_locks: Mutex::default(),
@@ -1096,22 +1099,39 @@ impl Node {
     }
 
     /// Whether every master runs a version that knows the changes of aliases and streams made together with an index
-    /// (1.3): a master that does not would leave them out, and its state would differ from that of the others.
+    /// (1.3): a master that does not would leave them out, and its state would differ from that of the others. One that
+    /// does not answer is not taken for an old one: the commands of the version before put whole tables in the place of
+    /// what others changed.
     pub(crate) fn masters_know(&self) -> bool {
         if self.all_know.load(Ordering::Relaxed) {
             return true;
         }
-        let all = self.conf.masters.iter().all(|(_, addr)| {
-            self.internal_get(&crate::tls::peer_url(addr, "/_internal/state/form"))
+        // (for a while nobody waits for those that are away)
+        const AGAIN: Duration = Duration::from_secs(10);
+        let mut asked = self.asked_know.lock().unwrap_or_else(|p| p.into_inner());
+        if asked.is_some_and(|t| t.elapsed() < AGAIN) {
+            return true;
+        }
+        let mut away = false;
+        for (_, addr) in &self.conf.masters {
+            let form = self
+                .internal_get(&crate::tls::peer_url(addr, "/_internal/state/form"))
                 .timeout(Duration::from_secs(2))
-                .call()
-                .ok()
-                .and_then(|r| r.into_string().ok())
-                .and_then(|t| t.trim().parse::<u64>().ok())
-                .is_some_and(|f| f >= STATE_FORM)
-        });
-        self.all_know.store(all, Ordering::Relaxed);
-        all
+                .call();
+            match form {
+                Ok(r) => match r.into_string().map(|t| t.trim().parse::<u64>()) {
+                    Ok(Ok(f)) if f >= STATE_FORM => {}
+                    Ok(_) => return false,
+                    Err(_) => away = true,
+                },
+                // (it does not know the path. 5xx: it starts, or stops)
+                Err(ureq::Error::Status(400..=499, _)) => return false,
+                Err(_) => away = true,
+            }
+        }
+        *asked = Some(Instant::now());
+        self.all_know.store(!away, Ordering::Relaxed);
+        true
     }
 
     /// Highest state version among masters (the leader knows the last committed one).
@@ -3316,6 +3336,13 @@ fn created(name: &str, r: &J) -> EsResult<bool> {
 fn create_index_cmd(n: &Node, name: &str, b: &J, moves: Option<J>) -> EsResult<J> {
     // index templates contribute settings, mappings and aliases; the request goes on top
     let b = &n.sm.get().templates.apply(name, b);
+    if let Some(a) = b.get("aliases").and_then(|x| x.as_object()) {
+        let cat = n.server.cat();
+        // (an index that is there already gets the error of its own)
+        for a in a.keys().filter(|_| !cat.indices.contains_key(name)) {
+            crate::api::check_alias_name(&cat, a)?;
+        }
+    }
     // validation and parsing as on a single node
     let mut settings = Settings::parse(b.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
     settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?;
@@ -4164,6 +4191,7 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
     let mut pos = 0;
     // each index name is resolved (and auto-created) once per request, not once per operation
     let mut resolved: HashMap<String, EsResult<Arc<Index>>> = HashMap::new();
+    let mut failed = crate::datastream::Failed::default();
     let ingest_any = req.param("pipeline").is_some() || crate::ingest::any_index_pipeline(&n.server);
     while let Some(line) = lines.next() {
         let meta: J = serde_json::from_slice(line)
@@ -4228,7 +4256,13 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
         }
         // (a data stream judges each document: its action and `@timestamp`)
         let target = match resolved.get(&idx) {
-            _ if is_stream(n, &idx) => write_index(n, &idx, action == "create", Some(&src)),
+            _ if is_stream(n, &idx) => {
+                let create = action == "create";
+                failed
+                    .check(&idx, create, Some(&src))
+                    .and_then(|_| write_index(n, &idx, create, Some(&src)))
+                    .inspect_err(|e| failed.note(&n.server, &idx, create, Some(&src), e))
+            }
             Some(r) => r.clone(),
             None => {
                 let r = write_index(n, &idx, action == "create", None);

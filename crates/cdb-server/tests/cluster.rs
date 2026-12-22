@@ -1009,6 +1009,61 @@ fn redis_routed(port: u16, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// A primary without a journal that is back at once has no keys: a replica takes its place, and is not emptied by it.
+#[test]
+fn a_kv_primary_in_memory_that_restarts_gives_way_to_its_replica() {
+    let mut c = Cluster::start_kv("kvmem", true, &["--kv-persist", "false"]);
+    let mut n = wait_primary(&c, &[0, 1, 2], "at the start");
+    // (a node chosen before the others are there has them follow it first)
+    std::thread::sleep(Duration::from_secs(3));
+    for round in 0..3 {
+        for i in 0..50 {
+            let r = redis(c.kv[n], &["SET", &format!("r{round}k{i}"), "v"]);
+            assert_eq!(r.unwrap(), "+OK");
+        }
+        redis(c.kv[n], &["WAIT", "2", "5000"]).unwrap();
+        // (the history of the primary gets into the state)
+        std::thread::sleep(Duration::from_secs(4));
+        let _ = c.nodes[n].kill();
+        let _ = c.nodes[n].wait();
+        c.nodes[n] = c.spawn(n);
+        n = wait_primary(&c, &[0, 1, 2], "after the restart");
+        for r in 0..=round {
+            for i in 0..50 {
+                let got = redis(c.kv[n], &["GET", &format!("r{r}k{i}")]);
+                assert_eq!(got.unwrap(), "v", "r{r}k{i} in round {round}");
+            }
+        }
+    }
+}
+
+/// A master that is away is not an old one: changes of two nodes at once stay both.
+#[test]
+fn alias_changes_stay_while_a_master_is_away() {
+    let mut c = Cluster::start("aliasaway");
+    c.call(0, "PUT", "/x", r#"{"settings":{"number_of_replicas":0}}"#);
+    let _ = c.nodes[2].kill();
+    let _ = c.nodes[2].wait();
+    let up = Instant::now() + Duration::from_secs(40);
+    while c.try_call(0, "PUT", "/x/_alias/first", "").map(|r| r.0) != Some(200) {
+        assert!(Instant::now() < up, "no leader");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::scope(|s| {
+        for n in 0..2 {
+            let c = &c;
+            s.spawn(move || {
+                for i in 0..15 {
+                    c.call(n, "PUT", &format!("/x/_alias/n{n}a{i}"), "");
+                }
+            });
+        }
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let r = c.call(0, "GET", "/x/_alias", "");
+    assert_eq!(r["x"]["aliases"].as_object().map(|a| a.len()), Some(31), "{r}");
+}
+
 /// Three nodes and two shards: one of the shards has a single node. A clean stop of it, as in an upgrade one node at a
 /// time, must not give its shard to a node without the records.
 #[test]
@@ -1162,6 +1217,27 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
         redis_routed(c.kv[0], &["SET", "ttl1", "x", "EX", "1000"]).unwrap(),
         "+OK"
     );
+    // (hashes that are documents too, whatever shard has them)
+    for n in 0..3 {
+        c.try_call(n, "PUT", "/_kv/_index/users", r#"{"prefix":"user:"}"#);
+    }
+    for i in 0..200 {
+        let k = format!("user:{i}");
+        assert_eq!(redis_routed(c.kv[0], &["HSET", &k, "f", "v"]).unwrap(), ":1");
+    }
+    let documents = |what: &str| {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            c.try_call(0, "POST", "/users/_refresh", "");
+            let r = c.try_call(0, "GET", "/users/_count", "");
+            if r.as_ref().is_some_and(|r| r.1["count"] == json!(200)) {
+                break;
+            }
+            assert!(Instant::now() < end, "{what}: {r:?}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    documents("before the move");
     let r = c.call(0, "PUT", "/_kv/_shards", r#"{"count":3}"#);
     assert_eq!(r["count"], json!(3), "{r}");
     // writers keep going while slots move: TRYAGAIN is retried, as clients of Redis Cluster do
@@ -1211,6 +1287,7 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
     let acked = w.join().unwrap();
     // (every node knows the new owners)
     std::thread::sleep(Duration::from_secs(2));
+    documents("after the move");
     for i in 0..300 {
         for n in 0..3 {
             assert_eq!(

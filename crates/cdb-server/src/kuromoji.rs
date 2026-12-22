@@ -290,7 +290,8 @@ pub struct UserDict {
     /// (surface in UTF-16 units, lengths of its segments in units)
     entries: Vec<(Vec<u16>, Vec<usize>)>,
     /// per entry: the readings of its segments and its part of speech
-    details: Vec<(Vec<String>, String)>,
+    /// (shared by the tokens: a reading may be longer than all of the text)
+    details: Vec<(Vec<std::sync::Arc<str>>, std::sync::Arc<str>)>,
     /// surface → its entry
     places: std::collections::HashMap<Vec<u16>, usize>,
     /// first unit → the lengths of the surfaces that start with it, the longest first
@@ -349,7 +350,7 @@ impl UserDict {
                 ));
             }
             entries.push((surface, lens));
-            details.push((readings.iter().map(|r| r.to_string()).collect(), parts[3].to_string()));
+            details.push((readings.iter().map(|r| (*r).into()).collect(), parts[3].into()));
         }
         let mut places = std::collections::HashMap::new();
         let mut starts: std::collections::HashMap<u16, Vec<usize>> = Default::default();
@@ -376,6 +377,7 @@ impl UserDict {
         let lens = self.starts.get(text.get(pos)?)?;
         lens.iter()
             .filter_map(|n| text.get(pos..pos + n))
+            .inspect(|w| crate::analysis::work(2 * w.len()))
             .find_map(|w| self.places.get(w).copied())
     }
 }
@@ -468,7 +470,7 @@ impl DictAttr {
 }
 
 /// The reading of dictionary entry `k` in katakana; an entry without one reads as it is written.
-fn reading(k: usize, surface: &str) -> Box<str> {
+fn reading(k: usize, surface: &str) -> std::sync::Arc<str> {
     // per entry: a length `n << 1 | 1` and `n` katakana as offsets from U+30A0, or `n << 1` and `n` UTF-16 units
     static R: std::sync::LazyLock<(Vec<u8>, Vec<u32>)> = std::sync::LazyLock::new(|| {
         let raw = unpack(READINGS);
@@ -833,9 +835,9 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
                 if o.attributes {
                     t.attr = Some(Box::new(DictAttr {
                         japanese_pos: USER_POS,
-                        user_pos: Some(part_of_speech.as_str().into()),
+                        user_pos: Some(part_of_speech.clone()),
                         base: None,
-                        reading: readings.get(k).map(|r| r.as_str().into()),
+                        reading: readings.get(k).cloned(),
                         korean_tag: None,
                     }));
                 }

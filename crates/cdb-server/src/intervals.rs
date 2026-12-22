@@ -11,6 +11,7 @@ use crate::query::{limits, ShardCtx};
 use crate::spans::{postings_docs, Rel, SpanQ, UNBOUNDED};
 use crate::text::{Postings, TextField};
 use roaring::RoaringBitmap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// The end of an iterator.
@@ -72,13 +73,19 @@ impl PartialEq for Source {
 
 fn or(parts: Vec<Source>) -> Source {
     let mut set: Vec<Source> = Vec::new();
+    // (the words are looked up: there may be very many)
+    let mut words = HashSet::new();
     for p in parts {
         let each = match p {
             Source::Or(inner) => inner,
             p => vec![p],
         };
         for p in each {
-            if !set.contains(&p) {
+            let new = match &p {
+                Source::Term(t) => words.insert(t.clone()),
+                p => !set.contains(p),
+            };
+            if new {
                 set.push(p);
             }
         }
@@ -103,17 +110,23 @@ fn alternatives(s: &Source) -> EsResult<Vec<Source>> {
 /// `of` every row of alternatives of the parts.
 fn pull_up(parts: &[Source], of: impl Fn(Vec<Source>) -> Source) -> EsResult<Vec<Source>> {
     let mut rows: Vec<Vec<Source>> = vec![Vec::new()];
+    // the parts of all rows
+    let mut size = 0usize;
     for p in parts {
         let alt = alternatives(p)?;
+        // (before the copies are made: one part may be a text of any length)
+        size = size
+            .saturating_mul(alt.len())
+            .saturating_add(rows.len().saturating_mul(alt.iter().map(Source::parts).sum()));
+        if rows.len() * alt.len() > 1 && size > MAX_PARTS {
+            return Err(EsError::illegal("Too many disjunctions to expand"));
+        }
         if alt.len() == 1 {
             rows.iter_mut().for_each(|r| r.push(alt[0].clone()));
             continue;
         }
         if rows.len() * alt.len() > limits::MAX_CLAUSE_COUNT {
             return Err(EsError::illegal("Too many disjunctions to expand"));
-        }
-        for r in rows.iter().take(1) {
-            check_copies(alt.len() * rows.len(), &Source::Ordered(r.clone()))?;
         }
         rows = alt
             .iter()
@@ -171,9 +184,20 @@ fn ordered(parts: Vec<Source>) -> Source {
 
 fn unordered(parts: Vec<Source>) -> Source {
     let mut counts: Vec<(Source, usize)> = Vec::new();
+    let mut words: HashMap<String, usize> = HashMap::new();
     for p in parts {
-        match counts.iter_mut().find(|(s, _)| *s == p) {
-            Some((_, n)) => *n += 1,
+        let at = match &p {
+            Source::Term(t) => match words.get(t) {
+                Some(i) => Some(*i),
+                None => {
+                    words.insert(t.clone(), counts.len());
+                    None
+                }
+            },
+            p => counts.iter().position(|(s, _)| s == p),
+        };
+        match at {
+            Some(i) => counts[i].1 += 1,
             None => counts.push((p, 1)),
         }
     }

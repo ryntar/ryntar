@@ -45,6 +45,11 @@ pub fn get(srv: &Server, name: &str) -> Option<J> {
     srv.meta(SECTION).get(name).cloned()
 }
 
+/// Whether `meta` has a stream of this name.
+pub(crate) fn is_in(meta: &crate::index::MetaDocs, name: &str) -> bool {
+    meta.get(SECTION).is_some_and(|s| s.contains_key(name))
+}
+
 /// Every stream: name → state.
 pub fn all(srv: &Server) -> std::collections::BTreeMap<String, J> {
     srv.meta(SECTION)
@@ -91,6 +96,12 @@ fn add_backing(srv: &Server, name: &str, index: &str, doc: J, old: Option<&str>)
     });
     let made = match create_backing(srv, name, index, with) {
         Err(e) if e.typ == "resource_already_exists_exception" => {
+            // (one with documents was not made for the stream just now)
+            let full = |i: &Arc<Index>| srv.rollover_measure(i).is_ok_and(|m| m.0 > 0);
+            let there = srv.cat().indices.get(index).cloned();
+            if there.as_ref().is_some_and(full) && !told() {
+                return Err(e);
+            }
             // (another request made it and is about to tell the stream)
             let wait = std::time::Duration::from_secs(if srv.node.get().is_some() { 30 } else { 1 });
             let end = std::time::Instant::now() + wait;
@@ -145,6 +156,26 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
     if existing.is_none() && srv.templates().data_stream_template(name).is_none() {
         return Ok(None);
     }
+    check_doc(name, create_op, source)?;
+    let ds = match existing {
+        Some(ds) => ds,
+        None => match create(srv, name) {
+            Ok(_) => get(srv, name).unwrap_or(J::Null),
+            Err(e) if e.typ == "resource_already_exists_exception" => get(srv, name).unwrap_or(J::Null),
+            Err(e) => return Err(e),
+        },
+    };
+    let last = indices_of(&ds).pop().unwrap_or_default();
+    srv.cat()
+        .indices
+        .get(&last)
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| EsError::index_not_found(name))
+}
+
+/// What a data stream asks of a document written to it.
+fn check_doc(name: &str, create_op: bool, source: Option<&[u8]>) -> EsResult<()> {
     if !create_op {
         let mut e = EsError::illegal("only write ops with an op_type of create are allowed in data streams");
         let mut c = EsError::index_not_found(name);
@@ -168,21 +199,42 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
             return Err(e);
         }
     }
-    let ds = match existing {
-        Some(ds) => ds,
-        None => match create(srv, name) {
-            Ok(_) => get(srv, name).unwrap_or(J::Null),
-            Err(e) if e.typ == "resource_already_exists_exception" => get(srv, name).unwrap_or(J::Null),
-            Err(e) => return Err(e),
-        },
-    };
-    let last = indices_of(&ds).pop().unwrap_or_default();
-    srv.cat()
-        .indices
-        .get(&last)
-        .cloned()
-        .map(Some)
-        .ok_or_else(|| EsError::index_not_found(name))
+    Ok(())
+}
+
+/// The streams that a bulk request could not create: tried once, not for each of its documents (it may take long).
+#[derive(Default)]
+pub struct Failed(std::collections::HashMap<String, EsError>);
+
+impl Failed {
+    /// Why the document cannot be written, when its stream could not be created.
+    pub fn check(&self, name: &str, create_op: bool, source: Option<&[u8]>) -> EsResult<()> {
+        let Some(e) = self.0.get(name) else { return Ok(()) };
+        check_doc(name, create_op, source)?;
+        Err(e.clone())
+    }
+
+    /// `e`: what a write to `name` gave.
+    pub fn note(&mut self, srv: &Server, name: &str, create_op: bool, source: Option<&[u8]>, e: &EsError) {
+        if get(srv, name).is_none() && check_doc(name, create_op, source).is_ok() {
+            self.0.insert(name.to_string(), e.clone());
+        }
+    }
+
+    /// Creates the stream `name` for the first of its documents that it takes (`docs`: the action and the source).
+    pub fn create<'a>(&mut self, srv: &Server, name: &str, mut docs: impl Iterator<Item = (bool, Option<&'a [u8]>)>) {
+        if get(srv, name).is_some() || srv.templates().data_stream_template(name).is_none() {
+            return;
+        }
+        if docs.any(|(create_op, source)| check_doc(name, create_op, source).is_ok()) {
+            match create(srv, name) {
+                Err(e) if get(srv, name).is_none() => {
+                    self.0.insert(name.to_string(), e);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// A rollover condition: its name (`max_docs`, ...) and limit (a count, milliseconds or bytes).
