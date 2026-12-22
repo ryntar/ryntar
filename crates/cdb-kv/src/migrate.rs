@@ -104,6 +104,10 @@ impl Kv {
 
     /// Whether the copy of a move goes on.
     fn goes_on(&self, from: u16, to: u16, token: &[u8]) -> bool {
+        // (another node may be the primary by now, with newer values)
+        if self.no_writes().is_some() || self.repl.replica.load(Relaxed) {
+            return false;
+        }
         self.moves()
             .iter()
             .any(|m| m.is(from, to, token) && m.state == State::Copying)

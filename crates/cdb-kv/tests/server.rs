@@ -2145,6 +2145,46 @@ fn a_node_that_is_no_primary_gives_nobody_its_keys() {
     p.stop();
 }
 
+#[test]
+fn blocking_reads_take_their_options_in_any_order() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["XGROUP", "CREATE", "s", "block", "$", "MKSTREAM"]);
+    for q in [
+        [
+            "XREADGROUP",
+            "BLOCK",
+            "5000",
+            "GROUP",
+            "block",
+            "block",
+            "STREAMS",
+            "s",
+            ">",
+        ],
+        [
+            "XREADGROUP",
+            "GROUP",
+            "block",
+            "block",
+            "BLOCK",
+            "5000",
+            "STREAMS",
+            "s",
+            ">",
+        ],
+    ] {
+        let addr = s.addr;
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            Cli::new(addr).cmd(&["XADD", "s", "*", "f", "v"])
+        });
+        assert!(matches!(c.cmd(&q), V::A(_)), "{q:?}");
+        t.join().unwrap();
+    }
+    s.stop();
+}
+
 /// What a search builds is not kept where there is no room, and goes with its index.
 #[test]
 fn what_a_search_built_makes_no_write_fail() {

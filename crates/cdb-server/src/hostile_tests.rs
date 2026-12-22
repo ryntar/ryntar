@@ -283,6 +283,8 @@ fn an_alias_has_the_name_of_no_index() {
         json!({"actions": [{"add": {"index": "a", "alias": "b"}}]}),
     );
     assert_eq!(ask(&s, "GET /c", &J::Null).0, 404);
+    let two = json!({"actions": [{"add": {"index": "b", "alias": "a"}, "remove_index": {"index": "a"}}]});
+    assert!(refused(&s, "POST /_aliases", &two).contains("Too many operations"));
     let t = json!({"index_patterns": ["logs-*"], "data_stream": {}});
     assert_eq!(ask(&s, "PUT /_index_template/t", &t).0, 200);
     assert_eq!(ask(&s, "PUT /_data_stream/logs-x", &J::Null).0, 200);

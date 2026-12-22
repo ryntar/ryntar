@@ -1328,6 +1328,15 @@ impl Session {
                 first = j == i && j < q.len();
             }
             if j < q.len() {
+                // (what changes something has been done: "nothing was run" is no answer after it)
+                let sub = q[j].get(1).map(|x| x.to_ascii_lowercase()).unwrap_or_default();
+                let looks = match names[j].as_str() {
+                    "config" => sub == b"get",
+                    "script" => sub == b"exists",
+                    "function" => matches!(sub.as_slice(), b"list" | b"stats" | b"dump"),
+                    n => matches!(n, "info" | "memory" | "lastsave" | "object" | "debug"),
+                };
+                first &= looks;
                 replies.push(match self.session_cmd(&names[j], &q[j], out) {
                     Some(r) => r,
                     None => admin(&self.kv, &q[j], true).unwrap_or_else(|| unknown_command(&q[j])),
@@ -2116,14 +2125,20 @@ fn block_timeout(name: &str, a: &[Bytes]) -> Option<u64> {
         "bzmpop" | "blmpop" => secs(&a[1]),
         "xread" | "xreadgroup" => {
             let p = cmd::streams_at(a).unwrap_or(a.len());
-            // (a group or a consumer may be named `block`)
-            let from = match a.iter().position(|x| eq(x, "group")) {
-                Some(g) if name == "xreadgroup" && g < p => g + 3,
-                _ => 1,
-            };
-            let b = from + a.get(from..p)?.iter().position(|x| eq(x, "block"))?;
-            let ms = crate::num::parse_i64(a.get(b + 1)?)?;
-            (ms >= 0).then_some(ms as u64)
+            // (word by word: a group or a consumer may be named `block`)
+            let mut i = 1;
+            while i < p {
+                i += match &a[i] {
+                    x if eq(x, "block") => {
+                        let ms = crate::num::parse_i64(a.get(i + 1)?)?;
+                        return (ms >= 0).then_some(ms as u64);
+                    }
+                    x if eq(x, "group") => 3,
+                    x if eq(x, "count") || eq(x, "claim") => 2,
+                    _ => 1,
+                };
+            }
+            None
         }
         _ => None,
     }

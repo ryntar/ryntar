@@ -1473,6 +1473,15 @@ impl Kv {
                 .filter_map(|i| argv.get(i))
                 .map(|k| cluster::slot(k))
                 .collect();
+            // (what no key gives a shard goes where scripts are loaded: to a primary)
+            let of_scripts =
+                matches!(name.as_str(), "script" | "function") || session::script_keys(&name, &argv).is_some();
+            if slots.is_empty() && forward && of_scripts && !v.am_primary() {
+                return match proxy::primaries(&v).first() {
+                    Some(a) => there(a, argv),
+                    None => Reply::err("CLUSTERDOWN no shard has a primary"),
+                };
+            }
             if !slots.is_empty() {
                 match v.route(&slots, write, false) {
                     Route::Here if write && slots.iter().any(|&s| self.slot_moving(s)) => return moved_since(),
@@ -1492,6 +1501,13 @@ impl Kv {
             return Reply::err("NOREPLICAS the write reached no replica in time: it may be lost");
         }
         r
+    }
+
+    /// The slots this node's shard has, as this node knows it; None: no shards.
+    pub fn slots_here(&self) -> Option<Vec<bool>> {
+        let v = self.cluster()?;
+        let mine = v.mine();
+        Some((0..cluster::SLOTS).map(|s| mine.is_some_and(|m| m.owns(s))).collect())
     }
 
     /// Whether this node holds the slot of `key` (always, without shards).

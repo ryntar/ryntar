@@ -128,6 +128,7 @@ impl Kv {
             let _lk = self.db.lock_all();
             self.repl.demote();
         }
+        self.forget_moves();
         *self.repl.primary.lock().unwrap_or_else(|p| p.into_inner()) = Some(primary.clone());
         let mut fails = 0u32;
         while !stop.load(Relaxed) && self.repl.replica.load(Relaxed) && !self.stop.load(Relaxed) {
@@ -236,17 +237,22 @@ impl Kv {
                 if let Some(aof) = &self.aof {
                     // (one that runs already is of the state before: a replica with the new offset and the old keys on
                     // disk would continue from there after a restart)
-                    loop {
-                        while aof.rewriting.load(Relaxed) {
-                            if over() {
-                                return Ok(());
-                            }
+                    let kept = loop {
+                        while aof.rewriting.load(Relaxed) && !over() {
                             std::thread::sleep(Duration::from_millis(20));
+                        }
+                        if over() {
+                            break Err("stopped before the keys were on disk".to_string());
                         }
                         match self.rewrite(true) {
                             Err(e) if e.contains("already in progress") => {}
-                            r => break r?,
+                            r => break r.map(|_| ()),
                         }
+                    };
+                    if let Err(e) = kept {
+                        // (nor may it continue without one: the next copy is whole again)
+                        self.repl.reset("", 0);
+                        return Err(e);
                     }
                 }
                 crate::cdb_log(&format!("kv: replica of {primary}: {} keys taken", self.db.len()));

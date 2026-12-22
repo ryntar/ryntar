@@ -31,7 +31,9 @@ search caches follow what the keys hold, and what the caches hold above their sh
 `--kv-maxmemory` the split is fixed as before: that much comes off `memory_limit`.
 
 When kv is full, writes fail with the Redis error
-`OOM command not allowed when used memory > 'maxmemory'.`, or keys are evicted, as the policy says.
+`OOM command not allowed when used memory > 'maxmemory'.`, or keys are evicted, as the policy says. What `FT.SEARCH`
+built to search faster is dropped before that, and not kept while there is no room for it: leave some, or every query
+builds it again.
 
 Data lives in `<data dir>/kv`: a journal of write commands (`journal.<n>.resp`) and a snapshot
 (`snapshot.resp`), both in the Redis protocol. The journal is rewritten into a snapshot in the background
@@ -115,7 +117,8 @@ one shard is refused, as is resharding a cluster started with one shard (all key
 Nodes without the `data` role (coordinators) that run kv hold no keys: they are a proxy for clients that do
 not speak Redis Cluster. A command with keys goes to the primary of its shard, over connections of that
 client of their own, so blocking pops, `WATCH` and `MULTI` keep their meaning (a transaction stays on the
-slot of its first key); `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` and `TOUCH` with keys of several shards
+slot of its first key, and what it watches has to be in that slot too: `CROSSSLOT` otherwise. When the slot moved
+since `WATCH`, `EXEC` answers nil); `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` and `TOUCH` with keys of several shards
 are split and their replies put together (not atomic, as in other Redis proxies); `FLUSHALL`, `FLUSHDB`,
 `SCRIPT LOAD` and `FUNCTION LOAD` go to every primary, `DBSIZE` and `KEYS` add up the shards. `SCAN`,
 `RANDOMKEY` and `FT.*` are refused there: use a cluster client or a node of a shard.
@@ -216,8 +219,8 @@ redis-cli HSET user:1 name Ann city Oslo
 curl 'localhost:9200/users/_search?q=city:Oslo'
 ```
 
-Each document carries the version of its key (external versioning), so a late update never overwrites a
-newer one. The hashes that exist when the index is declared are indexed at once; the answer counts them in `indexed`,
+The index belongs to the hashes: after a crash, or a change of the primary, documents under the prefix whose hash is
+gone are deleted (with an empty prefix none are, as nothing would tell them from documents written by others). The hashes that exist when the index is declared are indexed at once; the answer counts them in `indexed`,
 and those the index does not take (a value that does not fit the mapping) in `refused`, with the first errors.
 
 **A stream into an index.** A sink reads a stream with a consumer group and bulk-indexes its entries; an

@@ -224,6 +224,10 @@ fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result
         };
         (found, parents, name)
     };
+    // (before anything is changed: what was not found whole is not written in part)
+    if json::too_many() {
+        return Err(json::too_many_error());
+    }
     let deepest = found
         .iter()
         .map(Vec::len)

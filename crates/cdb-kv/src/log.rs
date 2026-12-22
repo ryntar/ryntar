@@ -427,7 +427,8 @@ impl Log {
         }
     }
     pub fn last_id(&self) -> Option<Sid> {
-        match self.hot.last().and_then(|b| b.ids.last()) {
+        // (the last block is empty where the one before it could not be written out)
+        match self.hot.iter().rev().find_map(|b| b.ids.last()) {
             Some(id) => Some(*id),
             None => self.cold.last().and_then(|s| s.ids.last().copied()),
         }

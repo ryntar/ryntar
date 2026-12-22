@@ -1525,7 +1525,7 @@ impl Node {
         }
         for (uuid, shard) in to_reset {
             let lock = self.shard_lock(&uuid, shard);
-            let _g = lock.lock().map_err(err500)?;
+            let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
             // (a recovery of the copy that went ends first)
             let installs = self.install_lock(&uuid, shard);
             let _i = installs.lock().unwrap_or_else(|p| p.into_inner());

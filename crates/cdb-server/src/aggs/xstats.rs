@@ -614,16 +614,22 @@ pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
         return;
     }
     let mapped = script_init(def, state, init).and_then(|_| run_map(def, state, waiting));
+    // (no fault of the script: it is the server that has no memory)
+    let busy = |e: &EsError| e.status == 429;
     let out = mapped.and_then(|_| {
         let sv = crate::painless::V::from_json(state);
         run_script(&def.combine, &def.params, vec![("state", sv)])?.checked_json()
     });
     match out {
         Ok(v) => parts.push(v),
+        Err(e) if busy(&e) => *error = Some(format!("{BUSY}{}", e.reason)),
         Err(e) => *error = Some(e.reason),
     }
     *state = J::Null;
 }
+
+/// Before the reason of a refusal for want of memory, in the `error` of a shard.
+const BUSY: &str = "\u{1}busy:";
 
 /// `scripted_metric`: the reduce script over the shards' results, as `{"value": ...}`.
 pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
@@ -631,7 +637,10 @@ pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
         return Ok(J::Null);
     };
     if let Some(e) = error {
-        return Err(EsError::new(400, "script_exception", e));
+        return Err(match e.strip_prefix(BUSY) {
+            Some(e) => EsError::new(429, "circuit_breaking_exception", e),
+            None => EsError::new(400, "script_exception", e),
+        });
     }
     let states = crate::painless::V::from_json(&J::Array(parts));
     let v = run_script(&def.reduce, &def.params, vec![("states", states)])?.checked_json()?;

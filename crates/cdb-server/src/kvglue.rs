@@ -310,6 +310,10 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
 fn stale_docs(core: &Core, kv: &cdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut dyn FnMut(Vec<HashChange>)) -> bool {
     let mut whole = true;
     for (index, prefix) in kv.indices() {
+        // (nothing tells its documents from those that others wrote)
+        if prefix.is_empty() {
+            continue;
+        }
         let first = json!({"size": 1000, "_source": false, "sort": ["_doc"]});
         let (mut st, mut v) = ask(
             core,
@@ -1111,7 +1115,7 @@ pub(crate) fn dump_shards(node: &crate::cluster::Node, st: &Store, uuid: &str, p
         let gone = before.2.iter().position(Option::is_none);
         let r = match gone {
             Some(i) if !(partial && last) => Err(no_primary(i)),
-            _ => dump_nodes(node, st, uuid, &before.2, partial && last),
+            _ => dump_nodes(node, st, uuid, (&before.2, &before.1), partial && last),
         };
         let rest = layout_now() == before;
         match r {
@@ -1133,7 +1137,13 @@ pub(crate) fn dump_shards(node: &crate::cluster::Node, st: &Store, uuid: &str, p
 }
 
 /// `lax`: a shard that cannot be read is left out, and named in `missing`.
-fn dump_nodes(node: &crate::cluster::Node, st: &Store, uuid: &str, nodes: &[Option<String>], lax: bool) -> EsResult<J> {
+fn dump_nodes(
+    node: &crate::cluster::Node,
+    st: &Store,
+    uuid: &str,
+    (nodes, table): (&[Option<String>], &[(u16, u16, usize)]),
+    lax: bool,
+) -> EsResult<J> {
     let mut way = OnTheWay(node, Vec::new());
     let (mut shards, mut missing, mut keys, mut size) = (Vec::new(), Vec::new(), 0, 0);
     let bad = |i: usize, why: &str| {
@@ -1145,7 +1155,10 @@ fn dump_nodes(node: &crate::cluster::Node, st: &Store, uuid: &str, nodes: &[Opti
         way.1.push(name.clone());
         let one = || -> EsResult<(u64, u64, J)> {
             let addr = addr.as_ref().ok_or_else(|| no_primary(i))?;
-            let r = node.post_long(addr, "/_internal/kv/dump", &json!({ "name": name }))?;
+            let r = node.post_long(addr, "/_internal/kv/dump", &{
+                let slots: Vec<J> = table.iter().filter(|r| r.2 == i).map(|r| json!([r.0, r.1])).collect();
+                json!({"name": name, "slots": slots})
+            })?;
             let (len, mut f) = node.store.open(&name)?.ok_or_else(|| bad(i, "are missing"))?;
             let blob = crate::snaprepo::kv_name(uuid, i);
             let crc = crate::snapshot::put_with_crc(st, &blob, &mut f, len)?;
@@ -1215,6 +1228,28 @@ pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> 
     })?;
     if what == "dump" {
         let name = b["name"].as_str().unwrap_or("");
+        // (this node may hear of the last move of slots a little later than the one that asks: it would leave out keys
+        // that no other shard has any more)
+        if let Some(r) = b["slots"].as_array() {
+            let mut want = vec![false; cdb_kv::cluster::SLOTS as usize];
+            for r in r {
+                let at = |i: usize| r[i].as_u64().unwrap_or(0) as usize;
+                if let Some(w) = want.get_mut(at(0)..=at(1)) {
+                    w.fill(true);
+                }
+            }
+            let end = Instant::now() + Duration::from_secs(5);
+            while kv.slots_here().is_some_and(|h| h != want) {
+                if Instant::now() > end {
+                    return Err(EsError::new(
+                        503,
+                        "snapshot_exception",
+                        "the slots of this kv shard are changing",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         let (keys, _, crc) = crate::snapshot::put_kv(&node.store, kv, name, &kv.dump())?;
         return Ok(json!({"keys": keys, "crc32": crc}));
     }
@@ -1501,6 +1536,10 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 if t.elapsed() < COME_BACK {
                     continue;
                 }
+            }
+            // (one that left before the history of its records was noted is given up after a while too)
+            if best.is_none() && history.is_empty() {
+                away_since.entry(shard).or_insert_with(std::time::Instant::now);
             }
             if let Some((same, off, name)) = best {
                 away_since.remove(&shard);

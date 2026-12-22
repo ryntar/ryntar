@@ -1366,6 +1366,9 @@ impl Server {
             let o = a
                 .as_object()
                 .ok_or_else(|| EsError::parsing("[aliases] action malformed"))?;
+            if o.len() > 1 {
+                return Err(EsError::illegal("Too many operations declared on operation entry"));
+            }
             let (kind, p) = o
                 .iter()
                 .next()
