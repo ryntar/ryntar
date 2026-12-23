@@ -201,11 +201,7 @@ pub fn parse_weighted(body: &J) -> EsResult<Q> {
 }
 
 /// The parameters of a `sparse_vector` field, checked and as the mapping prints them.
-pub fn mapping_options(
-    path: &str,
-    o: &Map<String, J>,
-    extra: &mut std::collections::BTreeMap<String, J>,
-) -> EsResult<()> {
+pub fn mapping_options(path: &str, o: &Map<String, J>, extra: &mut crate::btree::BTreeMap<String, J>) -> EsResult<()> {
     let fail = |why: String| EsError::mapper_parsing(format!("Failed to parse mapping: {why}"));
     for (k, v) in o {
         match k.as_str() {

@@ -751,11 +751,11 @@ impl SegPart for TextPart {
 mod tests {
     use super::*;
     use crate::api::{Server, ServerConf};
+    use crate::btree::BTreeSet;
     use crate::oracle::http;
     use cdb_common::sync::Mutex;
     use cdb_format::storage::MemStorage;
     use serde_json::{json, Value as J};
-    use std::collections::BTreeSet;
 
     fn server(storage: Arc<dyn Storage>) -> Server {
         let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);

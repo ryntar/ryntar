@@ -10,6 +10,7 @@
 //! * cluster: an index enters the cluster state with its segments already in the object store. A note with a
 //!   heartbeat (`restoring/<id>.json`) lets any node remove what a dead one left ([`sweep_cluster`]).
 use crate::api::{body_json, ok, Server};
+use crate::btree::BTreeMap;
 use crate::cluster::{settings_for, IndexMeta, Node, Routing};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
@@ -23,7 +24,7 @@ use crate::snapshot::{
 use crate::util;
 use cdb_common::sync::Mutex;
 use serde_json::{json, Map, Value as J};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};

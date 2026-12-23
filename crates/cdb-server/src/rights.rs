@@ -7,12 +7,13 @@
 //! beyond what it says; a privilege that has no counterpart gives nothing. Security of documents and fields is refused.
 use crate::api::{body_json, Server};
 use crate::auth::{self, Credential, Role};
+use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use cdb_common::sync::{Mutex, OnceLock};
 use serde_json::{json, Map, Value as J};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 
 const ROLES: &str = "security_roles";

@@ -3747,8 +3747,12 @@ impl ReqCache {
             }
         }
     }
+    /// Bytes an entry may have at most.
+    pub fn largest(&self) -> usize {
+        self.cap / 8
+    }
     pub fn put(&mut self, k: String, v: Vec<u8>) {
-        if v.len() > self.cap / 8 {
+        if v.len() > self.largest() {
             return;
         }
         self.tick += 1;
@@ -3825,7 +3829,7 @@ impl ShardExec for Local<'_> {
         }
         let r = run_shard(t, i, req, specs, k, after)?;
         // (a result too large for the cache is not serialized to its end)
-        let largest = REQ_CACHE.lock().map_or(0, |c| c.cap / 8);
+        let largest = REQ_CACHE.lock().map_or(0, |c| c.largest());
         let mut b = AtMost(Vec::new(), largest);
         if !r.timed_out && bincode::serialize_into(&mut b, &r).is_ok() {
             if let Ok(mut c) = REQ_CACHE.lock() {
@@ -6371,7 +6375,7 @@ mod fetch_bench {
         }
         eprintln!("scroll: {:?}/iter (25 pages, {} bytes)", t.elapsed() / n, sample.len());
         // per-span sums over traced scrolls
-        let mut sums: std::collections::BTreeMap<(u8, String), u64> = Default::default();
+        let mut sums: crate::btree::BTreeMap<(u8, String), u64> = Default::default();
         for _ in 0..n {
             let tr = crate::obs::Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")).unwrap();
             crate::obs::set_current(Some(tr.clone()));

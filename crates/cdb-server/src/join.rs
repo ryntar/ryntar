@@ -50,7 +50,7 @@ pub fn check_mapping(path: &str, v: &J) -> EsResult<()> {
     let Some(r) = v.get("relations").and_then(|r| r.as_object()) else {
         return Ok(());
     };
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = crate::btree::BTreeSet::new();
     for (p, c) in r {
         let list: Vec<&str> = match c {
             J::String(s) => vec![s.as_str()],

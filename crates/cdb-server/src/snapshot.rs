@@ -11,6 +11,7 @@
 //!
 //! `max_snapshots` in the repository settings (an extension) keeps the last N snapshots.
 use crate::api::{body_json, ok, Server};
+use crate::btree::BTreeMap;
 use crate::cluster::{IndexMeta, Node};
 use crate::embed::nap;
 use crate::error::{EsError, EsResult};
@@ -22,7 +23,7 @@ use crate::snaprepo::{self as repo, blob_name, concurrent, in_progress, is_stale
 use crate::util;
 use cdb_common::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use serde_json::{json, Map, Value as J};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -1127,7 +1128,7 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
     };
     let pats = body_indices(b)?.unwrap_or_else(|| vec!["*".into()]);
     let mut picked: BTreeMap<String, Arc<Index>> = BTreeMap::new();
-    let mut ds: std::collections::BTreeSet<String> = Default::default();
+    let mut ds: crate::btree::BTreeSet<String> = Default::default();
     let mut wild = false;
     let backing = |name: &str| -> Vec<Arc<Index>> {
         crate::datastream::indices_of(&streams[name])

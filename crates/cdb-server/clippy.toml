@@ -1,0 +1,4 @@
+disallowed-types = [
+    { path = "std::collections::BTreeMap", reason = "use crate::btree::BTreeMap in cdb-server: a refused allocation inside the standard one ends the process", allow-invalid = true },
+    { path = "std::collections::BTreeSet", reason = "use crate::btree::BTreeSet in cdb-server: a refused allocation inside the standard one ends the process", allow-invalid = true },
+]

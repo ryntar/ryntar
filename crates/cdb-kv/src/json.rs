@@ -520,7 +520,7 @@ impl P<'_> {
 // ---- paths ----
 
 /// A step from a value to one of its children.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Step {
     Key(String),
     Idx(usize),
@@ -617,6 +617,7 @@ impl Path {
     pub fn find(&self, root: &J) -> Vec<Vec<Step>> {
         let mut out = Vec::new();
         LEFT.set(WORK);
+        FOUND.set(0);
         let max = if self.legacy { 1 } else { usize::MAX };
         walk(root, root, &self.segs, &mut Vec::new(), &mut out, max);
         if LEFT.get() == 0 {
@@ -672,9 +673,19 @@ const WORK: usize = 1 << 26;
 
 thread_local! {
     static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(WORK) };
+    /// bytes of the paths found so far
+    static FOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// how deep [`walk`] is in itself
     static LEVELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOO_MANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`limit_paths`].
+    static MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// How many bytes of paths one path of this thread may give from now on: what fits the memory of the server, and without
+/// a limit where a command is run that another server or this one, before it was started again, has answered.
+pub fn limit_paths(most: usize) {
+    MOST.set(most);
 }
 
 /// Whether a path of this thread selected too much since the last call (`$..*..*..*`).
@@ -738,6 +749,12 @@ fn walk(root: &J, v: &J, segs: &[Seg], cur: &mut Vec<Step>, out: &mut Vec<Vec<St
     let Some((seg, rest)) = segs.split_first() else {
         // (the names in it are copied too)
         let names: usize = cur.iter().map(key_len).sum();
+        // (a list of them grows by being copied into one twice as large)
+        FOUND.set(FOUND.get() + 48 + cur.len() * std::mem::size_of::<Step>() + names);
+        if FOUND.get() > MOST.get() {
+            LEFT.set(0);
+            return;
+        }
         if work(4 * (cur.len() + 1) + names / 4) {
             out.push(cur.clone());
         }
@@ -834,7 +851,10 @@ fn operand<'a>(root: &'a J, cur: &'a J, o: &'a Operand) -> Option<std::borrow::C
         Operand::Rel(segs) | Operand::Abs(segs) => {
             let base = if matches!(o, Operand::Rel(_)) { cur } else { root };
             let mut out = Vec::new();
+            // (this path goes at once, and there is one for each value the filter looks at)
+            let found = FOUND.get();
             walk(root, base, segs, &mut Vec::new(), &mut out, 1);
+            FOUND.set(found);
             let p = out.into_iter().next()?;
             at(base, &p).map(std::borrow::Cow::Borrowed)
         }

@@ -143,7 +143,7 @@ fn fits(bytes: usize) {
 
 /// The next filter goes over `toks`: what the ones before it made besides is freed again. So the limit of a text is for
 /// what a filter holds at a time, its input and its output, and a long chain that makes nothing is not refused.
-fn next_pass(toks: &[Token]) {
+fn next_pass(toks: &[Token], in_place: bool) {
     UNSEEN.set(0);
     SO_FAR.set(0);
     if LEFT.get() == usize::MAX {
@@ -153,9 +153,11 @@ fn next_pass(toks: &[Token]) {
     if PASS.get() != usize::MAX {
         LEFT.set(PASS.get());
     }
-    // (once as it is, once as the filter may copy it)
     charge(held);
-    charge(held);
+    // (the filter may copy it)
+    if !in_place {
+        charge(held);
+    }
 }
 
 /// Runs an analysis that may make `bytes` of text and tokens, and take 32 steps for each; `None`: it was about to
@@ -984,6 +986,47 @@ impl Filter {
     }
 
     /// Apply the filter to the token stream.
+    /// Whether the filter changes the tokens where they are, or moves them: there are never two lists of them.
+    fn in_place(&self) -> bool {
+        matches!(
+            self,
+            Filter::Lowercase
+                | Filter::TurkishLowercase
+                | Filter::IcuNormalizer
+                | Filter::IcuFolding
+                | Filter::CjkWidth
+                | Filter::KatakanaStem(_)
+                | Filter::KanaUppercase(_)
+                | Filter::Dictionary(_)
+                | Filter::AsciiFolding
+                | Filter::Stop(_)
+                | Filter::StopSet(_)
+                | Filter::Keep(_)
+                | Filter::Porter
+                | Filter::Krovetz
+                | Filter::Snowball(_)
+                | Filter::Stem(_)
+                | Filter::StemOverride(_)
+                | Filter::KeywordMarker(_)
+                | Filter::GermanNormalization
+                | Filter::GermanLightStem
+                | Filter::SpanishLightStem
+                | Filter::FrenchLightStem
+                | Filter::ItalianLightStem
+                | Filter::PortugueseLightStem
+                | Filter::Elision(_)
+                | Filter::ElisionSet(_)
+                | Filter::ArabicNormalization
+                | Filter::ArabicStem
+                | Filter::HindiNormalization
+                | Filter::HindiStem
+                | Filter::IndicNormalization
+                | Filter::DecimalDigit
+                | Filter::Apostrophe
+                | Filter::EnglishPossessive
+        )
+    }
+
     fn apply(&self, toks: Vec<Token>, text: &str) -> Vec<Token> {
         // (in place: the tokens are not moved unless one is dropped)
         let map = |mut toks: Vec<Token>, f: &dyn Fn(&str) -> String| -> Vec<Token> {
@@ -1341,13 +1384,14 @@ impl Analyzer {
 
     /// The tokens of a text of a stored document, for the index of its segment. It was [checked](Analyzer::check) when
     /// it came, unless the field was added to the mapping later: `None` when there is too much of it then.
-    pub fn analyze_stored(&self, text: &str) -> Option<Vec<Token>> {
+    /// `f` takes them within the [turn](alone) of the text: they are what takes the memory.
+    pub fn analyze_stored<R>(&self, text: &str, f: impl FnOnce(Option<Vec<Token>>) -> R) -> R {
         alone(|| {
-            if self.may_grow(text) {
+            f(if self.may_grow(text) {
                 self.limited(text)
             } else {
                 Some(self.analyze_all(text))
-            }
+            })
         })
     }
 
@@ -1423,7 +1467,7 @@ impl Analyzer {
     }
     fn filtered(&self, mut toks: Vec<Token>, text: &str) -> Vec<Token> {
         for f in &self.filters {
-            next_pass(&toks);
+            next_pass(&toks, f.in_place());
             toks = f.apply(toks, text);
         }
         toks

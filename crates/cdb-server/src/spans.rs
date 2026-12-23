@@ -836,7 +836,7 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
     }
     let mut terms = Vec::new();
     let of_index = |m: &TermMatcher| -> EsResult<Vec<String>> {
-        let mut out = std::collections::BTreeSet::new();
+        let mut out = crate::btree::BTreeSet::new();
         for st in ctx.snap.segs.iter().filter(|_| need) {
             let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
             let dict = tf.terms()?;

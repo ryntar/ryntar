@@ -389,7 +389,7 @@ struct Parser<'a> {
     toks: Vec<Token>,
     pos: usize,
     srv: &'a Server,
-    fields: std::collections::BTreeSet<String>,
+    fields: crate::btree::BTreeSet<String>,
     /// nesting depth of conditions and function calls
     depth: usize,
 }
@@ -708,7 +708,7 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         .unwrap_or("event.category");
 
     let indices = srv.cat().resolve(target, false)?;
-    let mut fields = std::collections::BTreeSet::new();
+    let mut fields = crate::btree::BTreeSet::new();
     for i in &indices {
         fields.extend(i.mapping().fields.keys().cloned());
     }

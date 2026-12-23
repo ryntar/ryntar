@@ -259,13 +259,12 @@ fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mu
         });
         return;
     }
-    let Some(toks) = an.analyze_stored(text) else {
+    an.analyze_stored(text, |toks| match toks {
+        Some(toks) => shingles(shingle, &toks, |term, w| f(term, w[0].pos)),
         // (a text that was there before the field, which Elasticsearch does not index at all, or that came with more
         // memory than there is now)
-        cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a text is left out of the index: its analyzer makes too much of it"; analyzer = an.name.as_str(), text_bytes = text.len() as u64);
-        return;
-    };
-    shingles(shingle, &toks, |term, w| f(term, w[0].pos));
+        None => cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a text is left out of the index: its analyzer makes too much of it"; analyzer = an.name.as_str(), text_bytes = text.len() as u64),
+    });
 }
 
 /// The postings of the rows of a range as they come.
@@ -1387,6 +1386,7 @@ impl TextField {
             let mut out = PackedTerms::default();
             let mut it = self.file.all_terms();
             while it.next()? {
+                crate::memgov::try_made(it.term().len() + 8, "<terms>")?;
                 out.push(&String::from_utf8_lossy(it.term()));
             }
             out.finish();
@@ -1856,14 +1856,14 @@ mod tests {
         let rows = sample_rows(n);
         // the reference: term -> doc -> positions, by analysing every row
         let an = analyzer_of(&f, &reg).unwrap();
-        let mut want: std::collections::BTreeMap<Vec<u8>, Vec<(u32, Vec<u32>)>> = Default::default();
+        let mut want: crate::btree::BTreeMap<Vec<u8>, Vec<(u32, Vec<u32>)>> = Default::default();
         let mut norms = vec![0u8; n as usize];
         let mut present = roaring::RoaringBitmap::new();
         let (mut dc, mut ttf) = (0u64, 0u64);
         for (r, v) in rows.iter().enumerate() {
             let Some(v) = v else { continue };
             present.insert(r as u32);
-            let mut per: std::collections::BTreeMap<Vec<u8>, Vec<u32>> = Default::default();
+            let mut per: crate::btree::BTreeMap<Vec<u8>, Vec<u32>> = Default::default();
             let (mut base, mut len) = (0u32, 0u32);
             for s in v {
                 let toks = an.analyze(s);

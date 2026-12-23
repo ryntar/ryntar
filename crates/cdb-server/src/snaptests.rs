@@ -2,6 +2,7 @@
 //! step, damaged repositories, several servers with one repository, and S3 against a fake service that checks
 //! signatures and misbehaves on request.
 use crate::api::{Server, ServerConf};
+use crate::btree::{BTreeMap, BTreeSet};
 use crate::error::{EsError, EsResult};
 use crate::http::Request;
 use crate::objstore::{FsStore, ObjectStore, TEST_STORES};
@@ -9,7 +10,7 @@ use crate::snaprepo;
 use crate::util;
 use cdb_common::sync::{Arc, Mutex};
 use serde_json::{json, Value as J};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

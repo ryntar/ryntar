@@ -403,8 +403,8 @@ fn check_options_dims(ty: &str, dims: u32) -> Result<(), String> {
 }
 
 /// The parameters of a definition as `_mapping` prints them.
-fn printed(path: &str, spec: &VecSpec, o: &Map<String, J>) -> EsResult<std::collections::BTreeMap<String, J>> {
-    let mut extra = std::collections::BTreeMap::new();
+fn printed(path: &str, spec: &VecSpec, o: &Map<String, J>) -> EsResult<crate::btree::BTreeMap<String, J>> {
+    let mut extra = crate::btree::BTreeMap::new();
     for (k, x) in o {
         match k.as_str() {
             "type" | "dims" | "element_type" | "index" | "similarity" | "index_options" => {}
@@ -790,20 +790,8 @@ pub fn index_value(index: &Index, f: &FieldDef, spec: &VecSpec, v: &J, out: &mut
     if spec.dims == 0 {
         // the first vector of the field decides its dimensions
         let bits = if spec.elem == Elem::Bit { 8 } else { 1 };
-        let mut m = index
-            .mapping
-            .write()
-            .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
-        if let Some(def) = m.fields.get_mut(&f.path) {
-            if matches!(&def.ty, FType::DenseVector(s) if s.dims == 0) {
-                if crate::mapping::is_fixed() {
-                    return Err(crate::mapping::not_agreed(&f.path));
-                }
-                set_dims(def, (raw.len() * bits) as u32)?;
-            }
-            if let FType::DenseVector(s) = &def.ty {
-                spec = std::borrow::Cow::Owned(s.clone());
-            }
+        if let Some(known) = index.first_dims(&f.path, |def| set_dims(def, (raw.len() * bits) as u32))? {
+            spec = std::borrow::Cow::Owned(known);
         }
     }
     let val = stored_form(&spec, raw, |got| {

@@ -9,11 +9,11 @@
 //!   create request on top;
 //! * legacy templates apply only when no composable template matches: all matching ones, merged by
 //!   ascending `order`.
+use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::index::Docs;
 use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {

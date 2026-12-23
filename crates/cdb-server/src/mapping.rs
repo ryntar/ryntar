@@ -1,8 +1,8 @@
 //! Index mapping in the Elasticsearch style: field types, multi-fields, nested objects (dotted paths),
 //! dynamic mapping and dynamic_templates. Every indexable field gets a core column number.
+use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use serde_json::{json, Map, Value as J};
-use std::collections::BTreeMap;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum FType {
@@ -227,11 +227,6 @@ pub fn fix() -> Fixed {
     Fixed(FIXED.with(|f| f.replace(true)))
 }
 
-/// The opposite for a while: a copy of the mapping is to learn from documents.
-pub fn unfix() -> Fixed {
-    Fixed(FIXED.with(|f| f.replace(false)))
-}
-
 pub fn is_fixed() -> bool {
     FIXED.with(|f| f.get())
 }
@@ -255,7 +250,7 @@ pub struct Mapping {
     /// Flat list of fields by path.
     pub fields: BTreeMap<String, FieldDef>,
     /// Object paths (for `_mapping` and field lookup by pattern).
-    pub objects: std::collections::BTreeSet<String>,
+    pub objects: crate::btree::BTreeSet<String>,
     pub dynamic: Dynamic,
     pub dynamic_templates: Vec<(String, J)>,
     next_col: u32,
@@ -265,10 +260,10 @@ pub struct Mapping {
     pub declared: BTreeMap<String, J>,
     /// Objects whose content is not indexed (`enabled: false`) and `binary` fields.
     #[serde(default)]
-    pub disabled: std::collections::BTreeSet<String>,
+    pub disabled: crate::btree::BTreeSet<String>,
     /// `flattened` fields: every leaf below is a keyword
     #[serde(default)]
-    pub flattened: std::collections::BTreeSet<String>,
+    pub flattened: crate::btree::BTreeSet<String>,
     /// `_meta` of the mapping
     #[serde(default)]
     pub meta: Option<J>,
@@ -1450,9 +1445,7 @@ impl Mapping {
             }
         }
         let weight = self.weigh();
-        if weight > self.weight {
-            self.check_weight(weight - self.weight)?;
-        }
+        self.check_weight(weight, self.weight)?;
         self.weight = weight;
         Ok(())
     }
@@ -1468,14 +1461,14 @@ impl Mapping {
             + self.meta.as_ref().map_or(0, json_heap)
     }
 
-    /// Whether the definitions may take `more` bytes than now. A mapping is copied while it is changed, for every node
-    /// of a cluster and for the catalog, and most of that cannot be refused.
-    fn check_weight(&self, more: usize) -> EsResult<()> {
+    /// Whether the definitions may take `weight` bytes, `before` until now. A mapping is copied while it is changed, for
+    /// every node of a cluster and for the catalog, and most of that cannot be refused.
+    fn check_weight(&self, weight: usize, before: usize) -> EsResult<()> {
         const SMALL: usize = 4 << 10;
         let most = 4 * most_path_bytes();
-        if self.weight + more <= most
+        if weight <= most.max(before)
             // (many plain fields are limited by their number, which the user has raised)
-            || self.weight + more <= self.fields.len() * SMALL
+            || weight <= self.fields.len() * SMALL
             || crate::memgov::is_acknowledged()
             || is_fixed()
         {
@@ -1498,8 +1491,18 @@ impl Mapping {
 
     /// Type for a new field from a document value (dynamic: true), taking dynamic_templates into account.
     /// Whether new fields at `path` are left out (`dynamic: false`).
-    pub fn adds_nothing(&self, path: &str) -> bool {
-        self.dynamic_at(path).0 == Dynamic::False
+    pub fn adds_nothing(&self, path: &str, v: &J) -> bool {
+        match self.dynamic_at(path).0 {
+            Dynamic::False => true,
+            Dynamic::True => matches!(v, J::Array(_) | J::Null),
+            Dynamic::Strict => false,
+        }
+    }
+
+    /// Whether an index may have what documents added to `before`.
+    pub fn check_learned(&self, before: &Mapping) -> EsResult<()> {
+        self.check_paths(0, self.path_bytes().saturating_sub(before.path_bytes()))?;
+        self.check_weight(self.weigh(), before.weight)
     }
 
     /// Whether an index may have `new` bytes of paths more, and whether there is memory for them and the `more` that are
@@ -1596,16 +1599,11 @@ impl Mapping {
             _ => return Ok(None),
         };
         let name = path.rsplit('.').next().unwrap_or(path);
-        // (the field and what it may have beside its options)
-        let plain = 2 * std::mem::size_of::<FieldDef>() + 6 * path.len();
         let found = self.dynamic_templates.iter().find_map(|(_, t)| {
             let m = t.get("mapping")?;
             template_matches(t, name, path, mtype).then_some(m)
         });
-        let more = plain + found.map_or(0, crate::util::json_heap);
-        self.check_weight(more)?;
         let found = found.cloned();
-        self.weight += more;
         {
             {
                 if let Some(mut m) = found {

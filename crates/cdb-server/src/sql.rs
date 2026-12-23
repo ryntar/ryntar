@@ -771,7 +771,7 @@ fn is_integer(t: &str) -> bool {
 
 /// The fields of the target, with their SQL types: path → (type, field).
 struct Schema {
-    fields: std::collections::BTreeMap<String, (&'static str, FieldDef)>,
+    fields: crate::btree::BTreeMap<String, (&'static str, FieldDef)>,
 }
 
 impl Schema {
@@ -781,7 +781,7 @@ impl Schema {
         if indices.is_empty() {
             return Err(verification(vec![(at, format!("Unknown index [{from}]"))]));
         }
-        let mut fields = std::collections::BTreeMap::new();
+        let mut fields = crate::btree::BTreeMap::new();
         for i in indices {
             for (p, f) in &i.mapping().fields {
                 if f.hidden || f.alias_of.is_some() {

@@ -294,13 +294,18 @@ fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> (Vec<u8>, usize) {
     (out, changes.len())
 }
 
+/// The body of a request as a tree; `null`: it is none.
+fn body_tree(req: &Request) -> EsResult<J> {
+    crate::api::guarded_reading(|| Ok(serde_json::from_slice(&req.body).unwrap_or(J::Null)))
+}
+
 /// Held from reading hashes until they are indexed: `_bulk` knows no order of its own, and one that read a hash
 /// earlier must not write it later.
-static INDEXING: Mutex<()> = Mutex::new(());
+static INDEXING: cdb_common::sync::Turn = cdb_common::sync::Turn::new();
 
 /// Indexes hash changes: those to try again (the index is busy or away), and the errors of those it will never take.
 fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<HashChange>, Vec<String>) {
-    let _one = INDEXING.lock().unwrap_or_else(|p| p.into_inner());
+    let _one = INDEXING.wait();
     let (mut again, mut refused) = (Vec::new(), Vec::new());
     // (a node that is no primary any more leaves its changes to the one that is; an index may be gone meanwhile)
     if kv.repl.replica.load(Ordering::Relaxed) {
@@ -846,7 +851,7 @@ fn others_off(
 
 /// Shards of kv in the cluster state (`kv` → `shards`): their number, and the shard of each node that holds
 /// keys. One shard (no entry): every kv node holds all keys, as before shards.
-fn layout(s: &crate::cluster::CState) -> (usize, std::collections::BTreeMap<String, usize>) {
+fn layout(s: &crate::cluster::CState) -> (usize, crate::btree::BTreeMap<String, usize>) {
     let Some(l) = s.meta.get("kv").and_then(|m| m.get("shards")) else {
         return (1, Default::default());
     };
@@ -1679,7 +1684,7 @@ fn views(
     s: &crate::cluster::CState,
     me: &str,
     count: usize,
-    members: &std::collections::BTreeMap<String, usize>,
+    members: &crate::btree::BTreeMap<String, usize>,
     sentinel_name: &str,
 ) -> (Option<cdb_kv::cluster::View>, Option<cdb_kv::sentinel::View>) {
     let live = |name: &String| s.nodes.get(name).filter(|n| n.alive && !n.kv.is_empty());
@@ -2071,20 +2076,25 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
     }
     Some(match (m, parts.as_slice()) {
         ("POST", ["_kv", "_command"]) => {
-            let Ok(J::Array(a)) = serde_json::from_slice::<J>(&req.body) else {
-                return Some(err(
-                    400,
-                    "parse_exception",
-                    "the body must be a JSON array of strings: [\"SET\", \"key\", \"value\"]",
-                ));
+            let argv: EsResult<Vec<Vec<u8>>> = crate::api::guarded_reading(|| {
+                let Ok(J::Array(a)) = serde_json::from_slice::<J>(&req.body) else {
+                    return Err(EsError::new(
+                        400,
+                        "parse_exception",
+                        "the body must be a JSON array of strings: [\"SET\", \"key\", \"value\"]",
+                    ));
+                };
+                Ok(a.into_iter()
+                    .map(|x| match x {
+                        J::String(s) => s.into_bytes(),
+                        o => o.to_string().into_bytes(),
+                    })
+                    .collect())
+            });
+            let argv = match argv {
+                Ok(a) => a,
+                Err(e) => return Some(err(e.status, &e.typ, e.reason)),
             };
-            let argv: Vec<Vec<u8>> = a
-                .iter()
-                .map(|x| match x {
-                    J::String(s) => s.as_bytes().to_vec(),
-                    o => o.to_string().into_bytes(),
-                })
-                .collect();
             if argv.is_empty() {
                 return Some(err(400, "parse_exception", "empty command"));
             }
@@ -2104,7 +2114,10 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                 .collect::<Vec<_>>()),
         ),
         ("PUT", ["_kv", "_index", name]) => {
-            let body: J = serde_json::from_slice(&req.body).unwrap_or(J::Null);
+            let body = match body_tree(req) {
+                Ok(b) => b,
+                Err(e) => return Some(err(e.status, &e.typ, e.reason)),
+            };
             let Some(prefix) = body["prefix"].as_str() else {
                 return Some(err(
                     400,
@@ -2162,7 +2175,10 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                 .collect::<Vec<_>>()),
         ),
         ("PUT", ["_kv", "_sink", name]) => {
-            let body: J = serde_json::from_slice(&req.body).unwrap_or(J::Null);
+            let body = match body_tree(req) {
+                Ok(b) => b,
+                Err(e) => return Some(err(e.status, &e.typ, e.reason)),
+            };
             let (Some(stream), Some(index)) = (body["stream"].as_str(), body["index"].as_str()) else {
                 return Some(err(
                     400,

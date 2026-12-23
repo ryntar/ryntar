@@ -1,10 +1,10 @@
 //! Query rules: named lists of rules (`_query_rules`) that pin documents to the top of the results of a search, or
 //! leave them out, when the metadata sent with the `rule` query match.
 use crate::api::{body_json, Server};
+use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use serde_json::{json, Map, Value as J};
-use std::collections::BTreeMap;
 
 const SECTION: &str = "query_rules";
 const DEFAULT_MAX_RULES: usize = 100;

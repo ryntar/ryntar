@@ -137,8 +137,16 @@ pub(crate) fn max_reply() -> usize {
     MAX_REPLY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// For a server with `memory` bytes in all: a quarter of them, at most 512 MB.
+/// The most memory the documents of one search index may take as they are built for a query.
+static MAX_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+pub(crate) fn max_index() -> usize {
+    MAX_INDEX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// For a server with `memory` bytes in all: replies take a quarter of them, at most 512 MB, and a search index half.
 pub fn limit_replies(memory: usize) {
+    MAX_INDEX.store((memory / 2).max(64 << 20), std::sync::atomic::Ordering::Relaxed);
     MAX_REPLY.store(
         (memory / 4).clamp(16 << 20, 512 << 20),
         std::sync::atomic::Ordering::Relaxed,

@@ -260,7 +260,7 @@ fn bulk_of(srv: &Server, hits: &[J], lines: &str, s: &mut Stats, o: &Options) ->
     if !crate::scope::is_limited() {
         return bulk(srv, lines, s, o);
     }
-    let names: std::collections::BTreeSet<String> = hits
+    let names: crate::btree::BTreeSet<String> = hits
         .iter()
         .filter_map(|h| h["_index"].as_str().map(String::from))
         .collect();

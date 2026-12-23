@@ -2,11 +2,11 @@
 //! (`_forcemerge?wait_for_completion=false`). A task belongs to the node that started it; the results of
 //! finished tasks are kept in memory (the last [`KEPT`]) and do not survive a restart.
 use crate::api::{ok, Server};
+use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use cdb_common::sync::{LazyLock, Mutex};
 use serde_json::{json, Map, Value as J};
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 

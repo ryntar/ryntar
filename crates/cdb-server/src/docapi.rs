@@ -462,8 +462,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     let names: Vec<String> = indices.iter().map(|i| i.name.clone()).collect();
     // field → type → (searchable, aggregatable, metadata, indices that map it so)
     type Caps = (bool, bool, bool, Vec<String>);
-    let mut fields: std::collections::BTreeMap<String, std::collections::BTreeMap<&'static str, Caps>> =
-        Default::default();
+    let mut fields: crate::btree::BTreeMap<String, crate::btree::BTreeMap<&'static str, Caps>> = Default::default();
     let mut add = |field: &str, ty: &'static str, searchable: bool, aggregatable: bool, meta: bool, index: &str| {
         let e = fields.entry(field.to_string()).or_default().entry(ty).or_insert((
             searchable,
@@ -519,7 +518,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                             && wanted(&f.path)
                     })
                 };
-                let parents: std::collections::BTreeSet<&String> = m.objects.iter().chain(m.nested.keys()).collect();
+                let parents: crate::btree::BTreeSet<&String> = m.objects.iter().chain(m.nested.keys()).collect();
                 for o in parents {
                     let in_nested = m.nested.keys().any(|n| o == n || o.starts_with(&format!("{n}.")));
                     if (wanted(o) || below(o)) && !(no_nested && in_nested) {
@@ -772,7 +771,7 @@ fn terms_enum_dict(
         return Ok(None);
     }
     let want = size as usize + 1;
-    let mut terms: std::collections::BTreeSet<Vec<u8>> = Default::default();
+    let mut terms: crate::btree::BTreeSet<Vec<u8>> = Default::default();
     for t in &targets {
         let mapping = t.index.mapping();
         if !mapping.nested_chain(field).is_empty() {
@@ -923,7 +922,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
         };
         crate::hitfields::source_values(&source, path, &mut values);
         // term → (position, start, end) of every occurrence; arrays leave a position gap between values
-        let mut terms: std::collections::BTreeMap<String, Vec<(u32, usize, usize)>> = Default::default();
+        let mut terms: crate::btree::BTreeMap<String, Vec<(u32, usize, usize)>> = Default::default();
         let (mut pos_base, mut off_base) = (0u32, 0usize);
         for v in values {
             let text = match v {

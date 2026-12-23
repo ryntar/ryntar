@@ -357,7 +357,7 @@ fn merge(clauses: &mut Vec<Q>) -> bool {
     if clauses.len() < 2 {
         return false;
     }
-    let mut sums: std::collections::BTreeMap<usize, f64> = Default::default();
+    let mut sums: crate::btree::BTreeMap<usize, f64> = Default::default();
     let all = std::mem::take(clauses);
     let n = all.len();
     // (the places in `clauses` of those that may be the same: thousands of clauses are not compared in pairs)

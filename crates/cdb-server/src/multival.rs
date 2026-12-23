@@ -1006,11 +1006,11 @@ mod tests {
 #[cfg(test)]
 mod server_tests {
     use crate::api::{Server, ServerConf};
+    use crate::btree::{BTreeMap, BTreeSet};
     use crate::oracle::http;
     use cdb_common::sync::Arc;
     use cdb_format::storage::{MemStorage, Storage};
     use serde_json::{json, Value as J};
-    use std::collections::{BTreeMap, BTreeSet};
 
     fn server(storage: Arc<dyn Storage>) -> Server {
         let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);

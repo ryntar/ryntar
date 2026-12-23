@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 /// alias → its indices, with what it means for each
-pub(crate) type Aliases = std::collections::BTreeMap<String, std::collections::BTreeMap<String, AliasMeta>>;
+pub(crate) type Aliases = crate::btree::BTreeMap<String, crate::btree::BTreeMap<String, AliasMeta>>;
 
 pub struct ServerConf {
     pub version: String,
@@ -33,7 +33,7 @@ struct Pit {
 struct Scroll {
     targets: Vec<Target>,
     owner: Option<&'static str>,
-    req: SearchReq,
+    req: Arc<SearchReq>,
     /// the last hit returned so far; `None` until a page has returned a hit
     cursor: Option<search::Cursor>,
     expires: Instant,
@@ -179,7 +179,7 @@ pub(crate) fn check_bulk_body(req: &Request) -> EsResult<()> {
 /// The settings of a request to update them; Elasticsearch refuses one without any.
 pub(crate) fn settings_to_update(body: &J) -> EsResult<&J> {
     let s = body.get("settings").unwrap_or(body);
-    let mut flat = std::collections::BTreeMap::new();
+    let mut flat = crate::btree::BTreeMap::new();
     crate::mapping::flatten_settings("", s, &mut flat);
     if flat.is_empty() && s.as_object().is_none_or(|o| o.is_empty()) {
         return Err(EsError::new(
@@ -310,7 +310,7 @@ fn read_catalog(
 /// Whether a request may be ended at any allocation until it changes something (see `memgov::request`): all but those of
 /// the other nodes that change something, which are parts of a write that has begun, and those of snapshots, which leave
 /// files in a repository on their way.
-fn may_end(req: &Request) -> bool {
+pub(crate) fn may_end(req: &Request) -> bool {
     let segments = req.segments();
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     match parts.as_slice() {
@@ -546,8 +546,13 @@ impl Server {
 
     pub fn handle(&self, req: &Request) -> Response {
         let t = Instant::now();
+        let mut changed = !may_end(req);
         let r = crate::memgov::guarded(|| match may_end(req) {
-            true => crate::memgov::request(|| self.route(req)),
+            true => crate::memgov::request(|| {
+                let r = self.route(req);
+                changed = crate::memgov::has_changed();
+                r
+            }),
             false => self.route(req),
         });
         let mut resp = match r {
@@ -586,6 +591,8 @@ impl Server {
             match filtered {
                 Ok(Some(body)) => resp.body = body,
                 Ok(None) => {}
+                // (what was done was done: the whole answer says so, too)
+                Err(_) if changed => {}
                 Err(e) => resp = Response::json(e.status, crate::util_fmt::to_vec(&e.to_json())),
             }
         }
@@ -2398,7 +2405,8 @@ impl Server {
 
     fn write_target_op(&self, name: &str, create: bool, source: Option<&[u8]>) -> EsResult<Arc<Index>> {
         crate::scope::check_write(self, name)?;
-        let i = self.write_target_unchecked(name, create, source)?;
+        // (an index that is made for them stays, whatever becomes of the documents)
+        let i = crate::memgov::apart(|| self.write_target_unchecked(name, create, source))?;
         i.check_write_block()?;
         Ok(i)
     }
@@ -2868,15 +2876,8 @@ impl Server {
         let mut lines = body
             .split(|b| *b == b'\n')
             .filter(|l| !l.iter().all(|b| b.is_ascii_whitespace()));
-        // the items, serialized as they come (comma-separated)
-        let mut items: Vec<u8> = Vec::with_capacity(160 * 1024);
-        let push_item = |items: &mut Vec<u8>, v: &J| {
-            if !items.is_empty() {
-                items.push(b',');
-            }
-            items.extend_from_slice(&util::to_json_bytes(v));
-        };
         let mut errors = false;
+        let mut kept = crate::error::KeptErrors::new();
         let mut touched: Vec<Arc<Index>> = Vec::new();
         // parse lines: (action, index, id, source)
         // (action, index, id, source, retry_on_conflict, if_seq_no + if_primary_term)
@@ -2985,7 +2986,7 @@ impl Server {
                     Ok(crate::ingest::Ingested::Unchanged) => {}
                     Ok(crate::ingest::Ingested::Doc { index, id, source }) => replaced[i] = Some((index, id, source)),
                     Ok(crate::ingest::Ingested::Dropped) => dropped[i] = true,
-                    Err(e) => ingest_errors[i] = Some(e),
+                    Err(e) => ingest_errors[i] = Some(kept.keep(e)),
                 }
             }
             ingest_took = Some(ingest_t0.elapsed().as_millis() as u64);
@@ -3064,15 +3065,27 @@ impl Server {
             ops.iter().map(|op| 256 + op.3.map_or(0, |s| s.len())),
             crate::memgov::sizes().bulk_window,
         );
+        // the items, serialized as they come (comma-separated), after a place for the head of the answer. They have their
+        // place before the first operation is done: from there on nothing is refused but single operations.
+        const HEAD: usize = 64;
+        const ITEM: usize = 224;
+        let place = |op: &Op| ITEM + op.0.len() + op.1.len() + op.2.as_ref().map_or(20, |id| id.len());
+        let place = HEAD + ops.iter().map(place).sum::<usize>();
+        crate::memgov::take(2 * place, "<http_response>");
+        let mut items: Vec<u8> = Vec::with_capacity(place);
+        items.resize(HEAD, b' ');
+        let push_item = |items: &mut Vec<u8>, v: &J| {
+            if items.len() > HEAD {
+                items.push(b',');
+            }
+            items.extend_from_slice(&util::to_json_bytes(v));
+        };
+        crate::memgov::commit();
         for window in windows {
             if window.start > 0 {
                 crate::memgov::settle();
             }
-            // (the answer has to have its place before the operations are done: none of them is refused after that)
-            let answer = window.len() * 256;
-            crate::memgov::check_growth(&items, 4 * answer, "<http_response>")?;
-            items.reserve(answer);
-            let prepared: Vec<Prepared> = self.pool.install(|| {
+            let prepare = || -> Vec<Prepared> {
                 use rayon::prelude::*;
                 ops[window.clone()]
                     .par_iter()
@@ -3122,7 +3135,11 @@ impl Server {
                         })
                     })
                     .collect()
-            });
+            };
+            let prepared = match crate::memgov::guarded(|| Ok(self.pool.install(prepare))) {
+                Ok(p) => p,
+                Err(e) => window.clone().map(|_| Err(e.clone())).collect(),
+            };
             // a bulk of only index/create operations takes each shard's lock once (see `Index::index_docs`); with
             // deletes or updates among them the operations stay one by one, in order
             type Applied = EsResult<(Arc<Index>, String, crate::index::OpOutcome, u16)>;
@@ -3248,7 +3265,7 @@ impl Server {
                 })();
                 match res {
                     Ok((index, id, o, st)) => {
-                        if !items.is_empty() {
+                        if items.len() > HEAD {
                             items.push(b',');
                         }
                         Self::write_item_ok(&mut items, action.as_str(), &index, &id, &o, st, Self::forced(req));
@@ -3258,6 +3275,7 @@ impl Server {
                     }
                     Err(e) => {
                         errors = true;
+                        let e = kept.keep(e);
                         push_item(
                             &mut items,
                             &json!({ action.as_str(): Self::item_err(idx, id.as_deref().unwrap_or(""), &e) }),
@@ -3267,20 +3285,17 @@ impl Server {
             }
         }
         self.after_write(req, &touched)?;
-        use std::io::Write;
-        let mut out = Vec::with_capacity(items.len() + 64);
-        let _ = write!(
-            out,
-            "{{\"errors\":{errors},\"took\":{},\"items\":[",
-            t0.elapsed().as_millis() as u64
-        );
-        out.extend_from_slice(&items);
-        out.push(b']');
+        items.push(b']');
         if let Some(t) = ingest_took {
-            let _ = write!(out, ",\"ingest_took\":{}", json!(t));
+            items.extend_from_slice(format!(",\"ingest_took\":{t}").as_bytes());
         }
-        out.push(b'}');
-        Ok(Response::json(200, out))
+        items.push(b'}');
+        let took = t0.elapsed().as_millis() as u64;
+        let head = format!("{{\"errors\":{errors},\"took\":{took},\"items\":[");
+        let start = HEAD - head.len();
+        items[start..HEAD].copy_from_slice(head.as_bytes());
+        items.drain(..start);
+        Ok(Response::json(200, items))
     }
 
     fn index_one(&self, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
@@ -3797,21 +3812,26 @@ impl Server {
         if let Some(p) = pit {
             out["pit_id"] = p.get("id").cloned().unwrap_or(J::Null);
         }
-        if let Some(rk) = resp_key {
-            if out
-                .get("_shards")
-                .and_then(|s| s.get("failed"))
-                .and_then(|x| x.as_u64())
-                == Some(0)
-                && out["timed_out"] != json!(true)
-            {
+        let whole = out
+            .get("_shards")
+            .and_then(|s| s.get("failed"))
+            .and_then(|x| x.as_u64())
+            == Some(0)
+            && out["timed_out"] != json!(true);
+        crate::obs::stage(&trace, 0, "post", c, || J::Null);
+        let answer = ok(with_took_first(out, t0))?;
+        if let Some(rk) = resp_key.filter(|_| whole) {
+            // (without the time it took, which comes first)
+            let took = answer.body.iter().position(|b| *b == b',');
+            let largest = search::REQ_CACHE.lock().map_or(0, |c| c.largest());
+            if let Some(at) = took.filter(|_| answer.body.starts_with(b"{\"took\":") && answer.body.len() <= largest) {
+                let mut b = answer.body[at..].to_vec();
+                b[0] = b'{';
                 if let Ok(mut c) = search::REQ_CACHE.lock() {
-                    c.put(rk, util::to_json_bytes(&out));
+                    c.put(rk, b);
                 }
             }
         }
-        crate::obs::stage(&trace, 0, "post", c, || J::Null);
-        let answer = ok(with_took_first(out, t0))?;
         // (last: nobody would give back the context of an answer that was not made)
         if let (Some(ka), Some(id)) = (scroll, scroll_id) {
             let mut scrolls = self
@@ -3827,7 +3847,7 @@ impl Server {
                 Scroll {
                     targets: targets.clone(),
                     owner: crate::scope::caller(),
-                    req: sreq,
+                    req: Arc::new(sreq),
                     cursor: page.last().map(search::Cursor::of),
                     expires: Instant::now() + ka,
                 },
@@ -3887,7 +3907,7 @@ impl Server {
         }
         let id = scroll_id_decode(&raw_id);
         let ka = body_keep.or(req.param("scroll").map(String::from));
-        let (targets, mut sreq) = {
+        let (targets, sreq, cursor) = {
             let mut sc = self
                 .scrolls
                 .lock()
@@ -3904,22 +3924,25 @@ impl Server {
             if let Some(k) = &ka {
                 s.expires = Instant::now() + parse_keep_alive(k)?;
             }
-            let mut r = s.req.clone();
-            r.cursor = s.cursor.clone();
-            r.aggs = None;
-            (s.targets.clone(), r)
+            (s.targets.clone(), s.req.clone(), s.cursor.clone())
         };
+        let mut sreq = SearchReq::clone(&sreq);
+        sreq.cursor = cursor;
+        sreq.aggs = None;
         sreq.track_total = sreq.track_total.or(Some(10_000));
         crate::obs::stage(&trace, 0, "plan", c, || json!({"part": "scroll context"}));
         let (mut out, page) = search::with_serialized_hits(|| search::search(&targets, &sreq, &self.pool))?;
+        out["_scroll_id"] = J::String(raw_id);
+        let answer = ok(with_took_first(out, t0))?;
+        // (last: the hits of an answer that was not made come again)
         if let Some(last) = page.last() {
+            crate::memgov::commit();
             // a scroll is consumed by one client at a time; if the context expired meanwhile, there is nothing to advance
             if let Some(s) = self.scrolls.lock().ok().as_mut().and_then(|sc| sc.get_mut(&id)) {
                 s.cursor = Some(search::Cursor::of(last));
             }
         }
-        out["_scroll_id"] = J::String(raw_id);
-        ok(with_took_first(out, t0))
+        Ok(answer)
     }
 
     fn clear_scroll(&self, req: &Request, path_id: Option<&&str>) -> EsResult<Response> {
@@ -10969,7 +10992,7 @@ mod action_line_tests {
 
 /// Whether the blocks of these indices allow a change of their settings `s`.
 pub(crate) fn check_settings_change(list: &[Arc<Index>], s: &J) -> EsResult<()> {
-    let mut flat = std::collections::BTreeMap::new();
+    let mut flat = crate::btree::BTreeMap::new();
     crate::mapping::flatten_settings("", s, &mut flat);
     let has = |b: &str| {
         flat.keys()

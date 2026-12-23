@@ -46,7 +46,7 @@ pub const SETTINGS: [&str; 6] = [
 ];
 
 /// Checks the `index.lifecycle.*` settings of an index definition or settings change.
-pub fn check_settings(flat: &std::collections::BTreeMap<String, J>) -> EsResult<()> {
+pub fn check_settings(flat: &crate::btree::BTreeMap<String, J>) -> EsResult<()> {
     for (k, v) in flat {
         if !k.starts_with("index.lifecycle.") {
             continue;
@@ -842,7 +842,7 @@ pub fn template_users(srv: &Server, policy: &str) -> (Vec<String>, Vec<String>) 
         .index
         .iter()
         .filter(|(_, body)| {
-            let mut flat = std::collections::BTreeMap::new();
+            let mut flat = crate::btree::BTreeMap::new();
             crate::mapping::flatten_settings("", body.pointer("/template/settings").unwrap_or(&J::Null), &mut flat);
             flat.get("index.lifecycle.name").and_then(|v| v.as_str()) == Some(policy)
         })

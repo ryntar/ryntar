@@ -1685,6 +1685,7 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     let before = c.fx.journal.len();
     // (what a command before left behind says nothing about this one)
     json::too_many();
+    json::limit_paths(if c.loading { usize::MAX } else { cmd::max_reply() });
     let mut r = (spec.f)(c, argv);
     if spec.name.starts_with("json.") && json::too_many() {
         r = json::too_many_error();

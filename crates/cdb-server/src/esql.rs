@@ -2692,7 +2692,7 @@ fn field_cols(srv: &Server, names: &[String], src: &str) -> EsResult<(String, Ve
             format!("Unknown index [{expr}]"),
         ));
     }
-    let mut types: std::collections::BTreeMap<String, Ty> = std::collections::BTreeMap::new();
+    let mut types: crate::btree::BTreeMap<String, Ty> = crate::btree::BTreeMap::new();
     for i in indices.iter() {
         let m = i.mapping();
         for (path, f) in m.fields.iter() {

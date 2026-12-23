@@ -22,6 +22,7 @@ use crate::embed::Core;
 use crate::http::{Request, Response};
 use crate::routes::Database;
 use crate::settings::McpConfig;
+use crate::util::object;
 use cdb_common::sync::{Arc, Mutex};
 use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -65,8 +66,10 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
         // (no server-sent event stream: every answer is the response to its POST)
         return Response::json(405, b"{\"error\":\"POST JSON-RPC messages to /_mcp\"}".to_vec());
     }
-    let Ok(msg) = serde_json::from_slice::<J>(&req.body) else {
-        return out(400, &rpc_error(&J::Null, -32700, "parse error"));
+    let msg = match crate::api::guarded_reading(|| Ok(serde_json::from_slice::<J>(&req.body))) {
+        Ok(Ok(m)) => m,
+        Ok(Err(_)) => return out(400, &rpc_error(&J::Null, -32700, "parse error")),
+        Err(e) => return out(e.status, &rpc_error(&J::Null, -32000, e.reason)),
     };
     let role = caller.map_or(Role::Admin, |c| c.role);
     let db = Database::new(core.clone(), caller, role);
@@ -247,6 +250,12 @@ fn fail(e: impl Into<String>) -> String {
     json!({"ok": false, "e": e.into()}).to_string()
 }
 
+/// The text of what `make` makes of an answer; the operation is done, and only its answer may be too much. (The error
+/// is one of the program: nothing goes up through the interpreter.)
+fn told(make: impl FnOnce() -> J) -> String {
+    crate::api::guarded_reading(|| Ok(make().to_string())).unwrap_or_else(|e| fail(e.reason))
+}
+
 fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max: usize) -> String {
     if let Err(e) = call.admit() {
         return fail(e);
@@ -263,17 +272,20 @@ fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max
             r.body().len()
         ));
     }
-    let v: J =
-        serde_json::from_slice(r.body()).unwrap_or_else(|_| J::String(String::from_utf8_lossy(r.body()).into_owned()));
-    if status >= 400 {
-        let reason = v["error"]["reason"]
-            .as_str()
-            .or(v["error"].as_str())
-            .unwrap_or("request failed")
-            .to_string();
-        return json!({"ok": false, "e": format!("{status}: {reason}"), "status": status, "body": v}).to_string();
-    }
-    json!({"ok": true, "v": v}).to_string()
+    told(|| {
+        let v: J = serde_json::from_slice(r.body())
+            .unwrap_or_else(|_| J::String(String::from_utf8_lossy(r.body()).into_owned()));
+        if status >= 400 {
+            let reason = v["error"]["reason"]
+                .as_str()
+                .or(v["error"].as_str())
+                .unwrap_or("request failed")
+                .to_string();
+            let e = J::String(format!("{status}: {reason}"));
+            return object([("ok", J::Bool(false)), ("e", e), ("status", json!(status)), ("body", v)]);
+        }
+        object([("ok", J::Bool(true)), ("v", v)])
+    })
 }
 
 fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String, max: usize) -> String {
@@ -298,12 +310,19 @@ fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String, max: usize)
             r.body.len()
         ));
     }
-    let mut v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
-    if r.status >= 400 {
-        let reason = v["error"]["reason"].as_str().unwrap_or("command failed").to_string();
-        return json!({"ok": false, "e": reason, "status": r.status, "body": v}).to_string();
-    }
-    json!({"ok": true, "v": v["result"].take()}).to_string()
+    told(|| {
+        let mut v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
+        if r.status >= 400 {
+            let e = J::String(v["error"]["reason"].as_str().unwrap_or("command failed").to_string());
+            return object([
+                ("ok", J::Bool(false)),
+                ("e", e),
+                ("status", json!(r.status)),
+                ("body", v),
+            ]);
+        }
+        object([("ok", J::Bool(true)), ("v", v["result"].take())])
+    })
 }
 
 /// Runs one program: the text of its result (JSON, with the log lines when there are any), or of its error.

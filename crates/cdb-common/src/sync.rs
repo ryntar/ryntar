@@ -53,6 +53,25 @@ pub fn firm<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Lets one thread at a time do a long piece of work, and protects nothing itself: what the work makes is put in its place
+/// at the end, under the lock of that. So whoever has the turn may be ended at any allocation, unlike one that holds a
+/// [`Mutex`], and leaves nothing half done.
+///
+/// A thread that waits for its turn must hold no lock that the one who has it may ask for.
+#[derive(Debug, Default)]
+pub struct Turn(std::sync::Mutex<()>);
+
+impl Turn {
+    pub const fn new() -> Turn {
+        Turn(std::sync::Mutex::new(()))
+    }
+
+    /// Waits for the turn, which ends with what is returned.
+    pub fn wait(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 fn with<G, H>(r: R<G>, f: impl Fn(G) -> H) -> R<H> {
     match r {
         Ok(g) => Ok(f(g)),

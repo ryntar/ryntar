@@ -4,10 +4,10 @@
 //! requests by kind/status, errors by type, stage latencies by index and shard, storage operations, etc.
 //! The number of series is bounded: request kinds — a fixed list, indices — names from the catalog, shards — numbers.
 
+use crate::btree::BTreeMap;
 use cdb_common::metrics::Histogram;
 use cdb_common::sync::{Arc, Mutex, OnceLock, RwLock};
 use serde_json::{json, Value as J};
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

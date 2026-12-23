@@ -2440,3 +2440,113 @@ fn a_restore_goes_on_past_the_memory_limit() {
     from.stop();
     to.stop();
 }
+
+/// Requests that name one thing again and again: the answer or the index would be many thousand times the document.
+#[test]
+fn what_a_command_repeats_is_counted() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let ok = V::S("OK".into());
+    // an error for each of the values that are no numbers, with the path in it
+    let words = format!(r#"{{"a":[{}]}}"#, vec!["\"x\""; 20_000].join(","));
+    assert_eq!(c.cmd(&["JSON.SET", "words", "$", &words]), ok);
+    let path = format!("$[{},'a'][*]", vec!["'none'"; 20_000].join(","));
+    let nulls = format!("[{}]", vec!["null"; 20_000].join(","));
+    assert_eq!(c.cmd(&["JSON.NUMINCRBY", "words", &path, "1"]), b(&nulls));
+    assert!(
+        matches!(c.cmd(&["JSON.NUMINCRBY", "words", ".a[0]", "1"]), V::E(e) if e.contains("does not contains a number"))
+    );
+    // an index of one value named many times
+    let text = "word ".repeat(20_000);
+    let path = format!("$[{}]", vec!["'t'"; 20_000].join(","));
+    let new = [
+        "FT.CREATE",
+        "many",
+        "ON",
+        "JSON",
+        "SCHEMA",
+        &path,
+        "AS",
+        "t",
+        "TEXT",
+        "$.n",
+        "AS",
+        "n",
+        "NUMERIC",
+    ];
+    assert_eq!(c.cmd(&new), ok);
+    assert_eq!(
+        c.cmd(&["JSON.SET", "d", "$", &format!(r#"{{"t":"{text}","n":1}}"#)]),
+        ok
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "many", "word", "NOCONTENT"]),
+        V::A(vec![V::I(1), b("d")])
+    );
+    // (a value named twice is there once, so the document of an ordinary size is indexed)
+    let new = [
+        "FT.CREATE",
+        "twice",
+        "ON",
+        "JSON",
+        "SCHEMA",
+        "$['w','w','w']",
+        "AS",
+        "w",
+        "TEXT",
+    ];
+    assert_eq!(c.cmd(&new), ok);
+    assert_eq!(c.cmd(&["JSON.SET", "e", "$", r#"{"w":"x x x"}"#]), ok);
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "twice", "x", "NOCONTENT"]),
+        V::A(vec![V::I(1), b("e")])
+    );
+    // a word repeated in a union: the places of it are read once
+    assert_eq!(
+        c.cmd(&["FT.CREATE", "words", "PREFIX", "1", "w:", "SCHEMA", "t", "TEXT"]),
+        ok
+    );
+    assert_eq!(
+        c.cmd(&["HSET", "w:1", "t", &format!("{} x", "w ".repeat(100_000))]),
+        V::I(1)
+    );
+    let q = format!("({}) x", vec!["w"; 20_000].join("|"));
+    assert!(matches!(c.cmd(&["FT.SEARCH", "words", &q, "NOCONTENT"]), V::A(a) if a.len() == 2));
+    // a property to group by named many times
+    assert_eq!(
+        c.cmd(&["FT.CREATE", "one", "PREFIX", "1", "h", "SCHEMA", "g", "TAG", "SORTABLE"]),
+        ok
+    );
+    let long = "g".repeat(1 << 20);
+    assert_eq!(c.cmd(&["HSET", "h", "g", &long]), V::I(1));
+    let count = "5000".to_string();
+    let mut q = vec!["FT.AGGREGATE", "one", "*", "GROUPBY", &count];
+    q.extend(vec!["@g"; 5000]);
+    assert_eq!(c.cmd(&q), V::A(vec![V::I(1), arr(&["g", &long])]));
+    s.stop();
+}
+
+/// The deepest path on the deepest document, on the stack of a thread that runs commands.
+#[test]
+fn a_path_of_nested_filters_ends_on_the_stack_there_is() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let doc = format!("{}[1]{}", r#"{"a":"#.repeat(120), "}".repeat(120));
+    assert_eq!(c.cmd(&["JSON.SET", "deep", "$", &doc]), V::S("OK".into()));
+    let to = format!("$.{}", vec!["a"; 120].join("."));
+    let mut path = format!("{to}[?(@==1)]");
+    for _ in 0..62 {
+        path = format!("{to}[?({path})]");
+    }
+    let refused = |v: V| matches!(v, V::E(e) if e.contains("selects too many values"));
+    assert!(refused(c.cmd(&["JSON.GET", "deep", &path])));
+    assert!(refused(c.cmd(&["JSON.DEL", "deep", &path])));
+    // (the thread of a replica that applies the command may have the usual stack of 2 MB only)
+    let kv = s.kv.clone();
+    let del = ["JSON.DEL", "deep", &path].map(|a| a.as_bytes().to_vec()).to_vec();
+    let small = std::thread::Builder::new().stack_size(2 << 20);
+    let r = small.spawn(move || kv.call(del)).unwrap().join().unwrap();
+    assert!(matches!(r, cdb_kv::resp::Reply::Err(_)));
+    assert_eq!(c.cmd(&["PING"]), V::S("PONG".into()));
+    s.stop();
+}

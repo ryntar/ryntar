@@ -385,7 +385,7 @@ impl ObjectStore for FsStore {
     /// pass. A marker is replaced at most three times in a row (a heartbeat, the last one, the description), and
     /// then not for a whole heartbeat, so one of five passes sees it.
     fn list_replaced(&self, prefix: &str) -> EsResult<Vec<String>> {
-        let mut all = std::collections::BTreeSet::new();
+        let mut all = crate::btree::BTreeSet::new();
         for _ in 0..5 {
             all.extend(self.list(prefix)?);
         }

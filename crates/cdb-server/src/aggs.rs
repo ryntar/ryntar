@@ -1,6 +1,7 @@
 //! Aggregations with Elasticsearch semantics: state is collected on each shard (with the same limits
 //! as ES: shard_size for terms, Kahan compensated summation in document order), then reduced
 //! in shard order. Pipelines (bucket_script, bucket_sort) run after the reduce.
+use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::index::{Dv, SegState};
 use crate::mapping::{FType, FieldDef};
@@ -9,7 +10,7 @@ use crate::script;
 use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 mod autodate;
 mod block;

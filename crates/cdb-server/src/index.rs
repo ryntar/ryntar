@@ -5,6 +5,7 @@
 //! segment (doc values columns) from the buffer and atomically swaps the snapshot — readers see either the old version entirely
 //! or the new one. `_source` is stored next to the segment in lz4 blocks; text indices are built lazily.
 use crate::analysis::Registry;
+use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef, Mapping, Settings};
 use crate::text::TextField;
@@ -20,7 +21,7 @@ use cdb_format::storage::Storage;
 use cdb_format::{BlockCache, ColType, SegmentReader, StrVec};
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Document field value (after coercion to the mapping type).
@@ -64,7 +65,7 @@ pub struct ParsedDoc {
     pub vals: Vec<(u32, Val)>,
     /// the further values of multi-valued fields, ascending within a column
     pub extra: Vec<(u32, Val)>,
-    pub ignored: std::collections::BTreeSet<String>,
+    pub ignored: crate::btree::BTreeSet<String>,
     /// what parsing made since the memory of the process was looked at
     unseen: usize,
     /// `_routing`: the routing the document was written with
@@ -2249,6 +2250,19 @@ impl MappingCell {
         self.0.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// Changes a mapping nobody else has (see [`Index::learner`]): not under the lock, so the change may be ended. It is
+    /// lost with the mapping then.
+    pub(crate) fn change_own<T>(&self, f: impl FnOnce(&mut Mapping) -> T) -> T {
+        let mut m = std::mem::take(&mut *self.0.write().unwrap_or_else(|p| p.into_inner()));
+        let r = f(Arc::make_mut(&mut m));
+        self.put_own(m);
+        r
+    }
+
+    pub(crate) fn put_own(&self, m: Arc<Mapping>) {
+        *self.0.write().unwrap_or_else(|p| p.into_inner()) = m;
+    }
+
     pub fn write(&self) -> Result<MappingWrite<'_>, cdb_common::sync::PoisonError<MappingWrite<'_>>> {
         match self.0.write() {
             Ok(g) => Ok(MappingWrite(g, &self.1)),
@@ -2289,9 +2303,9 @@ impl std::ops::DerefMut for MappingWrite<'_> {
 pub struct Index {
     pub name: String,
     pub uuid: String,
-    pub settings: RwLock<Settings>,
+    pub settings: Arc<RwLock<Settings>>,
     pub mapping: MappingCell,
-    pub analyzers: Registry,
+    pub analyzers: Arc<Registry>,
     pub shards: Vec<Shard>,
     next_seg: AtomicU64,
     storage: Arc<dyn Storage>,
@@ -2302,7 +2316,7 @@ pub struct Index {
     last_search: AtomicU64,
     /// The index has, or has had, a `dense_vector` field with values: `_source` is then looked at for
     /// vectors before it is returned (see `vectors::hit_source`). Never reset.
-    pub has_vectors: std::sync::atomic::AtomicBool,
+    pub has_vectors: Arc<std::sync::atomic::AtomicBool>,
     /// The index itself, when it is shared ([`Index::into_shared`]): batches over the buffer budget are then
     /// written out in threads of their own, and the request that filled the buffer does not wait for them.
     this: cdb_common::sync::OnceLock<cdb_common::sync::Weak<Index>>,
@@ -2310,6 +2324,29 @@ pub struct Index {
     names: RwLock<Arc<Vec<String>>>,
     /// the number of the mapping in `{uuid}/mapping.json` (see [`Index::keep_mapping`])
     mapping_kept: Mutex<Option<u64>>,
+    /// the documents that bring new fields, one after another (see [`Index::learn`])
+    learning: cdb_common::sync::Turn,
+    /// it is a copy that takes the new fields of a document (see [`Index::learner`])
+    learns: bool,
+}
+
+/// A file of the storage as a writer of `std`; the error of the storage is kept.
+struct Written(Box<dyn cdb_format::storage::StorageWrite>, Option<cdb_common::Error>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self.0.write_all(b) {
+            Ok(()) => Ok(b.len()),
+            Err(e) => {
+                self.1 = Some(e);
+                Err(std::io::ErrorKind::Other.into())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// What a new mapping is checked for (an index that exists is opened as it is): its analyzers exist, and no
@@ -2668,18 +2705,7 @@ impl Index {
 
     /// [`Index::update_mapping`] of this process alone.
     pub fn put_mapping(&self, body: &J) -> EsResult<()> {
-        self.update_mapping(body, |generation, copy| {
-            crate::memgov::commit();
-            let mut m = self
-                .mapping
-                .write()
-                .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
-            if self.mapping.generation() != generation {
-                return Ok(false);
-            }
-            m.replace(copy);
-            Ok(true)
-        })
+        self.update_mapping(body, |generation, copy| self.adopt(generation, copy))
     }
 
     /// Builds the analyzers from `files` and keeps them.
@@ -2761,9 +2787,9 @@ impl Index {
         Ok(Index {
             name: name.to_string(),
             uuid: settings.uuid.clone(),
-            settings: RwLock::new(settings),
+            settings: Arc::new(RwLock::new(settings)),
             mapping: MappingCell::new(mapping),
-            analyzers,
+            analyzers: Arc::new(analyzers),
             shards,
             // unique across nodes and restarts: segments of a shard do not overlap after the primary copy changes
             next_seg: AtomicU64::new((util::now_ms() as u64) << 10),
@@ -2771,11 +2797,83 @@ impl Index {
             cache,
             last_refresh: Mutex::new(std::time::Instant::now()),
             last_search: AtomicU64::new(crate::util::now_ms() as u64),
-            has_vectors: std::sync::atomic::AtomicBool::new(has_vectors),
+            has_vectors: Arc::new(std::sync::atomic::AtomicBool::new(has_vectors)),
             names: Default::default(),
             mapping_kept: Mutex::new(None),
             this: cdb_common::sync::OnceLock::new(),
+            learning: Default::default(),
+            learns: false,
         })
+    }
+
+    /// This index without its documents and with a mapping of its own, `mapping`: that takes the new fields of a
+    /// document parsed with it. Nobody sees them there.
+    pub fn learner(&self, mapping: Arc<Mapping>) -> Index {
+        Index {
+            name: self.name.clone(),
+            uuid: self.uuid.clone(),
+            settings: self.settings.clone(),
+            mapping: MappingCell(RwLock::new(mapping), AtomicU64::new(0)),
+            analyzers: self.analyzers.clone(),
+            shards: Vec::new(),
+            next_seg: AtomicU64::new(0),
+            storage: self.storage.clone(),
+            cache: self.cache.clone(),
+            last_refresh: Mutex::new(std::time::Instant::now()),
+            last_search: AtomicU64::new(0),
+            has_vectors: self.has_vectors.clone(),
+            names: Default::default(),
+            mapping_kept: Mutex::new(None),
+            this: cdb_common::sync::OnceLock::new(),
+            learning: Default::default(),
+            learns: true,
+        }
+    }
+
+    /// Parses a document that has fields the mapping has not, as of its number `seen`. As in Elasticsearch it gets them
+    /// all once the whole document is good, and none of a document that is refused: they are found on a copy, in work
+    /// that may be ended, and the copy is then put in place.
+    fn learn(&self, root: &serde_json::Map<String, J>, mut seen: u64) -> EsResult<ParsedDoc> {
+        let _turn = self.learning.wait();
+        loop {
+            // (the document before may have brought them)
+            if self.mapping.generation() != seen {
+                seen = self.mapping.generation();
+                match self.parse_root(root) {
+                    Err(e) if crate::mapping::is_not_agreed(&e) => {}
+                    r => return r,
+                }
+            }
+            let (generation, known) = self.mapping.stamped();
+            let copy = self.learner(known.clone());
+            let doc = copy.parse_root(root)?;
+            let learned = copy.mapping();
+            drop(copy);
+            if !learned.learned_over(&known) {
+                return Ok(doc);
+            }
+            learned.check_learned(&known)?;
+            let learned = Arc::try_unwrap(learned).unwrap_or_else(|m| (*m).clone());
+            drop(known);
+            // (the fields stay whatever becomes of the document)
+            if crate::memgov::apart(|| self.adopt(generation, learned))? {
+                return Ok(doc);
+            }
+        }
+    }
+
+    /// Puts `new` in place of the mapping, or says that this is another one than that of the number `generation`.
+    fn adopt(&self, generation: u64, new: Mapping) -> EsResult<bool> {
+        crate::memgov::commit();
+        let mut m = self
+            .mapping
+            .write()
+            .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
+        if self.mapping.generation() != generation {
+            return Ok(false);
+        }
+        m.replace(new);
+        Ok(true)
     }
 
     /// Writes the mapping next to the shards when it has changed. A manifest names segments whose columns the mapping
@@ -2787,13 +2885,29 @@ impl Index {
         if *kept == Some(generation) {
             return Ok(());
         }
-        let body = serde_json::to_vec(&serde_json::json!({"generation": generation, "mapping": &*mapping}))
-            .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        #[derive(serde::Serialize)]
+        struct Kept<'a> {
+            generation: u64,
+            mapping: &'a Mapping,
+        }
         let path = format!("{}/mapping.json", self.uuid);
         let tmp = format!("{path}.tmp");
-        let mut w = self.storage.create(&tmp)?;
-        w.write_all(&body)?;
-        w.finish()?;
+        // (written as it is read: this cannot be refused)
+        let mut w = Written(self.storage.create(&tmp)?, None);
+        let mapping = &*mapping;
+        let done = {
+            let mut out = std::io::BufWriter::with_capacity(64 << 10, &mut w);
+            serde_json::to_writer(&mut out, &Kept { generation, mapping })
+                .map_err(|e| e.to_string())
+                .and_then(|_| std::io::Write::flush(&mut out).map_err(|e| e.to_string()))
+        };
+        if let Err(why) = done {
+            return Err(match w.1 {
+                Some(e) => e.into(),
+                None => EsError::new(500, "exception", why),
+            });
+        }
+        w.0.finish()?;
         self.storage.rename(&tmp, &path)?;
         *kept = Some(generation);
         Ok(())
@@ -2869,10 +2983,23 @@ impl Index {
         crate::memgov::check_search("<bulk>")?;
         // An error that is raised from below (an analyzer that makes too much) ends here: callers hold the lock of a
         // shard, which would stay poisoned.
-        crate::api::guarded_reading(|| match self.parse_known(root)? {
+        crate::api::guarded_reading(|| {
+            let seen = self.mapping.generation();
+            match self.parse_root(root) {
+                // (in a cluster the caller asks the masters for the fields)
+                Err(e) if crate::mapping::is_not_agreed(&e) && !self.learns && !crate::mapping::is_fixed() => {
+                    self.learn(root, seen)
+                }
+                r => r,
+            }
+        })
+    }
+
+    fn parse_root(&self, root: &serde_json::Map<String, J>) -> EsResult<ParsedDoc> {
+        match self.parse_known(root)? {
             Some(out) => Ok(out),
             None => self.parse_slow(root),
-        })
+        }
     }
 
     /// `parse_doc` for a document that was accepted before: it comes from a segment or from the journal, and a
@@ -2881,7 +3008,8 @@ impl Index {
         crate::memgov::acknowledged(|| self.parse_doc(src))
     }
 
-    /// `parse_doc` key by key (any mapping; may extend it).
+    /// `parse_doc` key by key, for any mapping. A field that is not in it is an error ([`crate::mapping::not_agreed`]),
+    /// but for a [`Index::learner`], which gets it.
     pub(crate) fn parse_slow(&self, root: &serde_json::Map<String, J>) -> EsResult<ParsedDoc> {
         let mut out = ParsedDoc::default();
         let mut state = NestState {
@@ -2904,7 +3032,7 @@ impl Index {
     /// The common case of `parse_doc` under one read of the mapping: every key is a mapped field, a mapped
     /// object or a `nested` field without `include_in_parent`/`include_in_root`, and no field has `copy_to`, is
     /// an alias, a range or a vector; the mapping has no flattened fields. `None` — something else was met, and
-    /// the document is parsed again by `parse_into`, which may extend the mapping. Bulk indexing runs this on
+    /// the document is parsed again by `parse_into`. Bulk indexing runs this on
     /// every core: a read of the mapping lock per key made all of them contend on its counter.
     pub(crate) fn parse_known(&self, root: &serde_json::Map<String, J>) -> EsResult<Option<ParsedDoc>> {
         let mut out = ParsedDoc::default();
@@ -3110,18 +3238,12 @@ impl Index {
                 if !known {
                     if let J::Object(o) = v {
                         let (mut as_field, mut as_nested) = (false, false);
-                        let m = self.mapping();
-                        if m.objects.contains(&path) || !m.fields.keys().any(|f| f.starts_with(&format!("{path}."))) {
-                            let mut m = self
-                                .mapping
-                                .write()
-                                .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
-                            if !m.objects.contains(&path) {
-                                self.add_dynamic(&mut m, &path, v)?;
-                                // a dynamic template may map the object as a field that is written as one
-                                as_field = m.get(&path).is_some();
-                                as_nested = m.nested.contains_key(&path);
-                            }
+                        if self.new_object(&path) {
+                            self.add_dynamic(&path, v)?;
+                            let m = self.mapping_brief();
+                            // a dynamic template may map the object as a field that is written as one
+                            as_field = m.get(&path).is_some();
+                            as_nested = m.nested.contains_key(&path);
                         }
                         if as_nested {
                             self.index_nested(&path, v, out, scope, state, &mut stack)?;
@@ -3164,25 +3286,20 @@ impl Index {
                         };
                         // An array of objects (type `object`, not `nested`) is flattened, as in Elasticsearch:
                         // every leaf field collects its values from all the objects.
-                        let m = self.mapping();
-                        if m.objects.contains(&path) || !m.fields.keys().any(|f| f.starts_with(&format!("{path}."))) {
-                            let mut m = self
-                                .mapping
-                                .write()
-                                .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
-                            if !m.objects.contains(&path) {
-                                self.add_dynamic(&mut m, &path, probe)?;
-                                if m.get(&path).is_some() {
-                                    // mapped by a dynamic template as a field that is written as an object
-                                    drop(m);
-                                    self.index_value(&path, v, out)?;
-                                    continue;
-                                }
-                                if m.nested.contains_key(&path) {
-                                    drop(m);
-                                    self.index_nested(&path, v, out, scope, state, &mut stack)?;
-                                    continue;
-                                }
+                        if self.new_object(&path) {
+                            self.add_dynamic(&path, probe)?;
+                            let (as_field, as_nested) = {
+                                let m = self.mapping_brief();
+                                (m.get(&path).is_some(), m.nested.contains_key(&path))
+                            };
+                            if as_field {
+                                // mapped by a dynamic template as a field that is written as an object
+                                self.index_value(&path, v, out)?;
+                                continue;
+                            }
+                            if as_nested {
+                                self.index_nested(&path, v, out, scope, state, &mut stack)?;
+                                continue;
                             }
                         }
                         // (one path for all of them)
@@ -3201,11 +3318,7 @@ impl Index {
                         out.mixed = true;
                         continue;
                     }
-                    let mut m = self
-                        .mapping
-                        .write()
-                        .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
-                    if m.get(&path).is_none() && self.add_dynamic(&mut m, &path, probe)?.is_none() {
+                    if !self.add_dynamic(&path, probe)? {
                         continue; // dynamic: false
                     }
                 }
@@ -3259,14 +3372,47 @@ impl Index {
         Ok(())
     }
 
+    /// The spec of the vector field `path`, whose dimensions `set` gives it unless it has some.
+    pub(crate) fn first_dims(
+        &self,
+        path: &str,
+        set: impl FnOnce(&mut FieldDef) -> EsResult<()>,
+    ) -> EsResult<Option<crate::vectors::VecSpec>> {
+        let spec = |def: Option<&FieldDef>| match def.map(|d| &d.ty) {
+            Some(FType::DenseVector(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let known = spec(self.mapping_brief().get(path));
+        if known.as_ref().is_none_or(|s| s.dims != 0) {
+            return Ok(known);
+        }
+        if !self.learns {
+            return Err(crate::mapping::not_agreed(path));
+        }
+        self.mapping.change_own(|m| {
+            if let Some(def) = m.fields.get_mut(path) {
+                set(def)?;
+            }
+            Ok(spec(m.get(path)))
+        })
+    }
+
+    /// Whether `path` is an object the mapping has to be told of.
+    fn new_object(&self, path: &str) -> bool {
+        let m = self.mapping_brief();
+        let below = format!("{path}.");
+        let known = |f: (&String, &FieldDef)| f.0.starts_with(&below);
+        !m.objects.contains(path) && !m.fields.range(below.clone()..).next().is_some_and(known)
+    }
+
     /// Adds the field of a new value to the mapping, unless there would be more than
-    /// `index.mapping.total_fields.limit`: then the mapping stays as it was.
-    fn add_dynamic(&self, m: &mut MappingWrite<'_>, path: &str, probe: &J) -> EsResult<Option<()>> {
-        /// More than one value adds: the field and its subfields.
-        const NEAR: usize = 64;
-        // (before anything is copied or marked as changed: every document may have such fields)
-        if m.adds_nothing(path) {
-            return Ok(None);
+    /// `index.mapping.total_fields.limit`. `false`: such values are left out.
+    fn add_dynamic(&self, path: &str, probe: &J) -> EsResult<bool> {
+        if self.mapping_brief().adds_nothing(path, probe) {
+            return Ok(false);
+        }
+        if !self.learns {
+            return Err(crate::mapping::not_agreed(path));
         }
         // (an object is a level of its own)
         let levels = self.settings.read().map_or(20, |s| crate::nested::depth_limit(&s));
@@ -3275,35 +3421,19 @@ impl Index {
         } else {
             crate::mapping::check_levels(path, levels)?;
         }
-        m.check_paths(path.len(), 0)?;
-        m.check_copy()?;
-        if crate::mapping::is_fixed() {
-            let before = (**m).clone();
-            let r = m.dynamic_field(path, probe);
-            if r.is_ok() && !m.learned_over(&before) {
-                return r;
-            }
-            **m = before;
-            return Err(r.err().unwrap_or_else(|| crate::mapping::not_agreed(path)));
-        }
         let limit = self.settings.read().map(|s| s.total_fields_limit).unwrap_or(1000);
-        let most = m.fields.len().max(m.objects.len());
-        let before = (most + NEAR > limit).then(|| (**m).clone());
-        let over = m.fields.len() > limit;
-        let r = m.dynamic_field(path, probe)?;
-        // (an index over the limit already, which was lowered, still takes documents without new fields)
-        let grew = before
-            .as_ref()
-            .is_some_and(|b| m.fields.len() > b.fields.len() || m.objects.len() > b.objects.len());
-        if grew && (over || m.fields.len() > limit || m.objects.len() > limit) {
-            if let Some(b) = before {
-                **m = b;
+        self.mapping.change_own(|m| {
+            let before = (m.fields.len(), m.objects.len());
+            let added = m.dynamic_field(path, probe)?;
+            // (an index over the limit already, which was lowered, still takes documents without new fields)
+            let grew = m.fields.len() > before.0 || m.objects.len() > before.1;
+            if grew && (m.fields.len() > limit || m.objects.len() > limit) {
+                return Err(EsError::illegal(format!(
+                    "Limit of total fields [{limit}] has been exceeded while adding new fields [1]"
+                )));
             }
-            return Err(EsError::illegal(format!(
-                "Limit of total fields [{limit}] has been exceeded while adding new fields [1]"
-            )));
-        }
-        Ok(r)
+            Ok(added.is_some())
+        })
     }
 
     /// Completes a parsed document or nested object (`scope`): constants, the order of multiple values.
@@ -3502,7 +3632,7 @@ impl Index {
             _ => {}
         }
         // values per key (each key kept once), and all of them together for the field itself
-        type ByKey = std::collections::BTreeMap<String, Vec<J>>;
+        type ByKey = crate::btree::BTreeMap<String, Vec<J>>;
         struct Leaves {
             /// the path of the object at hand, one buffer for all levels
             path: String,
@@ -3656,6 +3786,19 @@ impl Index {
     /// `index.mapping.total_fields.limit` (as in ES), but they live in the mapping here, so their number is capped
     /// to keep documents with random keys from growing it without bound.
     fn add_flattened_key(&self, key: &str, root: &str) -> EsResult<()> {
+        let most = self.most_flattened();
+        if self.mapping_brief().fields.len() >= most {
+            return Err(too_many_flattened(key));
+        }
+        if self.learns {
+            return self.mapping.change_own(|m| m.flattened_key(key, root));
+        }
+        if crate::mapping::is_fixed() {
+            return Err(crate::mapping::not_agreed(key));
+        }
+        self.mapping().check_copy()?;
+        // (nobody misses such a key when the document is refused, so it needs no copy of the mapping: every document
+        // may have new ones)
         let mut m = self
             .mapping
             .write()
@@ -3663,13 +3806,9 @@ impl Index {
         if m.get(key).is_some() {
             return Ok(());
         }
-        if m.fields.len() >= self.most_flattened() {
+        if m.fields.len() >= most {
             return Err(too_many_flattened(key));
         }
-        if crate::mapping::is_fixed() {
-            return Err(crate::mapping::not_agreed(key));
-        }
-        m.check_copy()?;
         m.flattened_key(key, root)
     }
 
@@ -3758,16 +3897,12 @@ impl Index {
             for target in &f.copy_to {
                 if self.mapping_brief().get(target).is_none() {
                     // an unmapped target is mapped by the first value it receives, like any new field
-                    let mut m = self
-                        .mapping
-                        .write()
-                        .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
-                    if m.get(target).is_none() {
-                        self.add_dynamic(&mut m, target, values[0])?;
-                        let source = f.source_path.clone();
-                        if let Some(t) = m.fields.get_mut(target) {
-                            t.copy_from.push(source);
-                        }
+                    if self.add_dynamic(target, values[0])? {
+                        self.mapping.change_own(|m| {
+                            if let Some(t) = m.fields.get_mut(target) {
+                                t.copy_from.push(f.source_path.clone());
+                            }
+                        });
                     }
                 }
                 if f.nested.is_some() && self.mapping_brief().get(target).is_some_and(|t| t.nested != f.nested) {
@@ -4612,7 +4747,14 @@ impl Index {
 
     /// Publish buffered changes of all shards (refresh).
     pub fn refresh(&self) -> EsResult<()> {
-        crate::memgov::commit();
+        // (nobody misses what a search or a write has published on its way)
+        crate::memgov::apart(|| {
+            crate::memgov::commit();
+            self.refresh_now()
+        })
+    }
+
+    fn refresh_now(&self) -> EsResult<()> {
         // the shards side by side: a shard's build is partly sequential (the term maps of a text field)
         let results: Vec<EsResult<()>> = if self.shards.len() > 1 {
             std::thread::scope(|sc| {
@@ -7346,7 +7488,8 @@ mod tests {
 pub struct StructCache {
     map: RwLock<(HashMap<StructKey, StructEntry>, usize)>,
     tick: AtomicU64,
-    building: Mutex<HashMap<StructKey, Arc<Mutex<()>>>>,
+    /// one builder of a structure at a time (no lock of `cdb_common`: a builder may be refused memory)
+    building: Mutex<HashMap<StructKey, Arc<std::sync::Mutex<()>>>>,
     pub cap: std::sync::atomic::AtomicUsize,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
@@ -7440,17 +7583,25 @@ impl StructCache {
             .entry(k)
             .or_default()
             .clone();
+        /// However the build ends, the next request is not kept waiting for it.
+        struct Building<'a>(&'a StructCache, StructKey);
+        impl Drop for Building<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .building
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&self.1);
+            }
+        }
         let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(v) = self.get::<T>(k) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(v);
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let built = f();
-        if built.is_err() {
-            self.building.lock().unwrap_or_else(|p| p.into_inner()).remove(&k);
-        }
-        let (v, w) = built?;
+        let _building = Building(self, k);
+        let (v, w) = f()?;
         let v = Arc::new(v);
         {
             let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
@@ -7470,7 +7621,6 @@ impl StructCache {
             self.evict(&mut g, cap, k);
             self.charge(&mut g, k, w);
         }
-        self.building.lock().unwrap_or_else(|p| p.into_inner()).remove(&k);
         Ok(v)
     }
 

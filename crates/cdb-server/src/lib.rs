@@ -66,6 +66,7 @@ mod anatests;
 mod api;
 mod auth;
 mod brstem;
+mod btree;
 mod byquery;
 mod charfilter;
 mod cjkfilters;

@@ -160,6 +160,9 @@ pub fn allocated(n: isize) {
             d.set(sum);
         } else {
             d.set(0);
+            if n < 0 {
+                meter(sum);
+            }
             LIVE.fetch_add(sum, Ordering::Relaxed);
         }
     });
@@ -184,8 +187,68 @@ fn admitted(n: usize, more: isize) -> bool {
     if must_stop(n) {
         return false;
     }
+    if STOPPABLE.get() && cdb_common::sync::is_firm() {
+        // (it is only put off: the first allocation after the critical section is looked at)
+        let _ = DELTA.try_with(|d| {
+            LIVE.fetch_add(d.get() + more - (DELTA_MAX - 1), Ordering::Relaxed);
+            d.set(DELTA_MAX - 1);
+        });
+        meter(more);
+        return true;
+    }
+    meter(DELTA.try_with(|d| d.get()).unwrap_or(0) + more);
     allocated(more);
     true
+}
+
+/// See [`watch_unstoppable`].
+static WATCH: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Bytes the thread took since it could last be ended.
+    static TAKEN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// For tests: work that cannot be ended and takes more than `most` bytes is told on the standard error output, with
+/// where it is ([`UNSTOPPABLE`]). A request that is refused nowhere is one that may end the server.
+pub fn watch_unstoppable(most: usize) {
+    WATCH.store(most, Ordering::Relaxed);
+}
+
+/// What the report of [`watch_unstoppable`] begins with.
+pub const UNSTOPPABLE: &str = "UNSTOPPABLE";
+
+/// `n` more bytes are taken by a thread, those before counted in pieces of [`DELTA_MAX`].
+#[inline]
+fn meter(n: isize) {
+    if WATCH.load(Ordering::Relaxed) != 0 {
+        metered(n);
+    }
+}
+
+#[cold]
+fn metered(n: isize) {
+    if STOPPABLE.get() && may_end() {
+        TAKEN.set(0);
+        return;
+    }
+    let sum = (TAKEN.get() + n).max(0);
+    TAKEN.set(sum);
+    if sum as usize > WATCH.load(Ordering::Relaxed) {
+        // (once for each place it is passed at; the report allocates too)
+        TAKEN.set(isize::MIN / 2);
+        with_stop(false, || {
+            eprintln!(
+                "{UNSTOPPABLE} {} bytes on `{}`{}{}\n{}",
+                sum,
+                std::thread::current().name().unwrap_or(""),
+                if is_acknowledged() { ", acknowledged" } else { "" },
+                if cdb_common::sync::is_firm() { ", firm" } else { "" },
+                std::backtrace::Backtrace::force_capture()
+            )
+        });
+        TAKEN.set(0);
+    }
 }
 
 thread_local! {
@@ -254,7 +317,13 @@ fn must_stop(n: usize) -> bool {
     !fits
 }
 
-/// Whether the work of this thread may be ended where it is.
+/// Whether an error may be sent up from here ([`raise`]).
+#[inline]
+fn may_raise() -> bool {
+    STOPPABLE.get() && may_end()
+}
+
+/// Whether the work of this thread may be ended where it is, if it is stoppable.
 #[inline]
 fn may_end() -> bool {
     // (an unwinding out of a `Drop` that runs in another one ends the process)
@@ -315,6 +384,34 @@ pub fn commit() {
     }
     // (outside of a request: until the end of the [`stoppable`] part this is in)
     STOPPABLE.set(false);
+}
+
+/// Runs a step that changes something within a larger piece of work, which goes on as it was before: what follows may
+/// be ended again. Who calls it takes care that the change is told, whatever becomes of the rest.
+pub fn apart<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Phase, bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            PHASE.set(self.0);
+            STOPPABLE.set(self.1);
+        }
+    }
+    let _back = Back(PHASE.replace(Phase::None), STOPPABLE.get());
+    f()
+}
+
+/// Runs a request that is not to be ended anywhere but in its [`stoppable`] parts: one step of a change that has begun
+/// elsewhere.
+pub fn begun<T>(f: impl FnOnce() -> T) -> T {
+    request(|| {
+        commit();
+        f()
+    })
+}
+
+/// Whether the request of this thread has begun to change something ([`commit`]).
+pub fn has_changed() -> bool {
+    PHASE.get() == Phase::Changed
 }
 
 fn with_stop<T>(on: bool, f: impl FnOnce() -> T) -> T {
@@ -609,7 +706,7 @@ struct Raised(EsError);
 /// [`check_search`] where no error can be returned: the request ends here ([`guarded`]).
 #[inline]
 pub fn tick(what: &str) {
-    if GOV.short() && may_end() {
+    if GOV.short() && may_raise() {
         raise(GOV.search_error(what));
     }
 }
@@ -618,7 +715,7 @@ pub fn tick(what: &str) {
 #[inline]
 pub fn take(bytes: usize, what: &str) {
     let c = GOV.ceiling();
-    if c != 0 && GOV.used().saturating_add(bytes) > c / 100 * REFUSE && may_end() {
+    if c != 0 && GOV.used().saturating_add(bytes) > c / 100 * REFUSE && may_raise() {
         if let Err(e) = check_room(bytes, what) {
             raise(e);
         }
@@ -672,7 +769,7 @@ pub fn check_growth<T>(list: &Vec<T>, n: usize, what: &str) -> EsResult<()> {
 /// [`check_growth`] where no error can be returned.
 #[inline]
 pub fn grow<T>(list: &Vec<T>, n: usize, what: &str) {
-    if list.len() + n > list.capacity() && may_end() {
+    if list.len() + n > list.capacity() && may_raise() {
         if let Err(e) = check_growth(list, n, what) {
             raise(e);
         }

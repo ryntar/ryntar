@@ -132,7 +132,11 @@ struct Cached {
 fn entry_mem(key: &[u8], d: Option<&Doc>) -> usize {
     let mut n = 200 + 2 * key.len();
     if let Some(d) = d {
-        n += 300 + d.terms.keys().map(|t| t.len() + 100).sum::<usize>();
+        n += 300
+            + d.terms
+                .iter()
+                .map(|(t, e)| t.len() + 200 + 4 * e.pos.capacity())
+                .sum::<usize>();
         n += d.tags.iter().flatten().map(|t| t.len() + 60).sum::<usize>();
         n += d.nums.iter().map(|v| 24 + 40 * v.len()).sum::<usize>();
         n += d
@@ -601,16 +605,22 @@ fn fmt_num(x: f64) -> String {
     crate::num::fmt_f64(x)
 }
 
-/// The values of a field in a document: (text values, numbers or None when one is not a number).
 /// The values of a path in a document that is indexed: those of one that takes too much are not, and the command that
 /// wrote the document is none the worse for it.
 fn found(p: &Path, root: &J) -> Vec<Vec<json::Step>> {
-    let paths = p.find(root);
+    let mut paths = p.find(root);
     json::too_many();
+    // (a value named twice says no more than once)
+    let mut seen = HashSet::new();
+    let once: Vec<bool> = paths.iter().map(|q| seen.insert(q)).collect();
+    let mut once = once.into_iter();
+    paths.retain(|_| once.next().unwrap_or(true));
     paths
 }
 
-fn field_values(ix: &Index, f: &Field, v: &Value) -> Vec<String> {
+/// The values of a field in a document as texts, none when they take more than `room`: a path may name one value again
+/// and again (`$['a','a','a']`), and values that are in one another.
+fn field_values(ix: &Index, f: &Field, v: &Value, room: &mut usize) -> Vec<String> {
     match v {
         Value::Hash(h) if !ix.json => h
             .map()
@@ -623,7 +633,15 @@ fn field_values(ix: &Index, f: &Field, v: &Value) -> Vec<String> {
             };
             let mut out = Vec::new();
             for q in found(&p, root) {
-                match json::at(root, &q) {
+                let v = json::at(root, &q);
+                match room.checked_sub(32 + v.map_or(0, J::held)) {
+                    Some(left) => *room = left,
+                    None => {
+                        *room = 0;
+                        return Vec::new();
+                    }
+                }
+                match v {
                     Some(J::Str(s)) => out.push(s.clone()),
                     Some(J::Arr(a)) => {
                         for x in a {
@@ -671,8 +689,13 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
         _ => return None,
     }
     let mut pos = 0u32;
+    // (what all fields read of a JSON document together)
+    let mut room = match v {
+        Value::Json(root) => (8 * root.held() + (1 << 20)).min(super::max_reply()),
+        _ => 0,
+    };
     for (fi, f) in ix.fields.iter().enumerate() {
-        let vals = field_values(ix, f, v);
+        let vals = field_values(ix, f, v, &mut room);
         if vals.is_empty() {
             continue;
         }
@@ -763,8 +786,10 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
 }
 
 /// The documents of the index now, in the order of their ids, and the counts to score with: the cache of
-/// the index brought up to date with the keys as they are (the keys are locked by the command).
-fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>, &Stats) -> T) -> T {
+/// the index brought up to date with the keys as they are (the keys are locked by the command). An error when they take
+/// more than the server has for them.
+fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>, &Stats) -> T) -> Result<T, Reply> {
+    let most = if c.loading { usize::MAX } else { super::max_index() };
     let now = c.now;
     let kv = c.kv;
     let mut g = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
@@ -791,7 +816,9 @@ fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>
                 let h = kv.db.hash(&k);
                 let sh = c.lk.shard(h);
                 let e = sh.get(h, &k).filter(|e| !e.expired(now) && mine(&e.key));
-                cache.set(ix, &k, e, force, || doc_id(ids, next, &k));
+                if cache.mem <= most {
+                    cache.set(ix, &k, e, force, || doc_id(ids, next, &k));
+                }
             }
             cache
         }
@@ -799,7 +826,7 @@ fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>
             let cache = v.insert(Cache::default());
             for sh in c.lk.shards() {
                 for e in sh.all() {
-                    if !e.expired(now) && mine(&e.key) {
+                    if cache.mem <= most && !e.expired(now) && mine(&e.key) {
                         cache.set(ix, &e.key, Some(e), false, || doc_id(ids, next, &e.key));
                     }
                 }
@@ -807,6 +834,15 @@ fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>
             cache
         }
     };
+    if cache.mem > most {
+        // (some of its documents are missing now)
+        ft.cache.remove(&ix.name);
+        kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+        return Err(Reply::err(format!(
+            "OOM the documents of the index take more than {}MB",
+            most >> 20
+        )));
+    }
     let r = f(&cache.by_id, &cache.st);
     kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
     // (there is no room to keep it: a query must not make writes fail, or push keys out)
@@ -814,11 +850,11 @@ fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>
         ft.cache.clear();
         kv.ft_mem.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    r
+    Ok(r)
 }
 
 /// The documents of the index now, in the order of their ids.
-fn docs(c: &mut Ctx, ix: &Index) -> Vec<Arc<Doc>> {
+fn docs(c: &mut Ctx, ix: &Index) -> Result<Vec<Arc<Doc>>, Reply> {
     with_docs(c, ix, |ds, _| ds.values().cloned().collect())
 }
 
@@ -1562,12 +1598,25 @@ impl R<'_> {
         }
     }
 
-    fn offsets(&self, out: &mut Vec<u32>) {
+    /// The lists of positions of its words.
+    fn lists<'b>(&'b self, out: &mut Vec<&'b [u32]>) {
         match self {
-            R::Term { pos, .. } => out.extend_from_slice(pos),
-            R::Agg { kids } => kids.iter().for_each(|k| k.offsets(out)),
+            R::Term { pos, .. } => out.push(pos),
+            R::Agg { kids } => kids.iter().for_each(|k| k.lists(out)),
             R::Virt { .. } => {}
         }
+    }
+
+    /// The positions of its words in rising order. A word the query repeats has one list, taken once: only how near
+    /// the words are to each other is asked.
+    fn offsets(&self) -> Vec<u32> {
+        let mut lists = Vec::new();
+        self.lists(&mut lists);
+        lists.sort_unstable_by_key(|l| l.as_ptr());
+        lists.dedup_by_key(|l| l.as_ptr());
+        let mut v = lists.concat();
+        v.sort_unstable();
+        v
     }
 
     /// Whether one of the words is at `p`.
@@ -1597,12 +1646,7 @@ impl R<'_> {
         fn offs<'b>(k: &'b R<'_>) -> std::borrow::Cow<'b, [u32]> {
             match k {
                 R::Term { pos, .. } => std::borrow::Cow::Borrowed(*pos),
-                _ => {
-                    let mut v = Vec::new();
-                    k.offsets(&mut v);
-                    v.sort_unstable();
-                    std::borrow::Cow::Owned(v)
-                }
+                _ => std::borrow::Cow::Owned(k.offsets()),
             }
         }
         let mut dist: i64 = 0;
@@ -1755,8 +1799,7 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'
             }
             if *exact {
                 // (the places of the first word only: a word may be in the phrase, and in the text, very often)
-                let mut first = Vec::new();
-                m[0].offsets(&mut first);
+                let first = m[0].offsets();
                 let mut ok = false;
                 for &p in &first {
                     cost.step(1 + m.len() / 8)?;
@@ -1886,13 +1929,13 @@ fn run_query(
     let node = parse_query(q, ix, verbatim, stop)?;
     let Some(mut node) = node else {
         // (the documents are still brought up to date: ids follow writes)
-        with_docs(c, ix, |_, _| ());
+        with_docs(c, ix, |_, _| ())?;
         return Ok(Vec::new());
     };
     if let Some(m) = mask {
         node.set_mask(m);
     }
-    with_docs(c, ix, |ds, st| scored(&node, ds, st))
+    with_docs(c, ix, |ds, st| scored(&node, ds, st))?
 }
 
 /// The union of two rising lists of ids.
@@ -2543,7 +2586,10 @@ pub fn dropindex(c: &mut Ctx, a: &[Bytes]) -> Reply {
         _ => return cmd::syntax(),
     };
     if dd {
-        let ds = docs(c, &ix);
+        let ds = match docs(c, &ix) {
+            Ok(ds) => ds,
+            Err(e) => return e,
+        };
         for d in ds {
             c.del(&d.key);
             c.journal(vec![b"DEL".to_vec(), d.key.clone()]);
@@ -2620,7 +2666,11 @@ pub fn tagvals(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::err(format!("Field `{f}` is not a tag field"));
     }
     let mut vals = BTreeSet::new();
-    for d in docs(c, &ix) {
+    let ds = match docs(c, &ix) {
+        Ok(ds) => ds,
+        Err(e) => return e,
+    };
+    for d in ds {
         vals.extend(d.tags[fi].iter().cloned());
     }
     Reply::Set(vals.into_iter().map(|v| Reply::Bulk(v.into_bytes())).collect())
@@ -2630,13 +2680,17 @@ pub fn info(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Ok(ix) = index_of(c, a) else {
         return Reply::err("Unknown index name");
     };
-    let (ndocs, nterms, records, with_max_id) = with_docs(c, &ix, |ds, st| {
+    let counts = with_docs(c, &ix, |ds, st| {
         let records: usize = ds
             .values()
             .map(|d| d.terms.values().map(|t| t.pos.len()).sum::<usize>())
             .sum();
         (ds.len(), st.df.len(), records, ds.keys().next_back().copied())
     });
+    let (ndocs, nterms, records, with_max_id) = match counts {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
     let b = |s: &str| Reply::Simple(s.to_string());
     let bv = |s: &str| Reply::Bulk(s.as_bytes().to_vec());
     let mut attrs = Vec::new();
@@ -2928,8 +2982,11 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 }
                 reducers.push((f, args, name));
             }
+            // (a property named again changes neither the groups nor what is shown of them)
+            let mut seen = HashSet::new();
+            let by = by.iter().map(|b| b.trim_start_matches('@').to_string());
             steps.push(Step::Group {
-                by: by.iter().map(|b| b.trim_start_matches('@').to_string()).collect(),
+                by: by.filter(|b| seen.insert(b.clone())).collect(),
                 reducers,
             });
         } else if eq(w, "sortby") {

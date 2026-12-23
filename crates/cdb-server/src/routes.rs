@@ -485,7 +485,7 @@ mod tests {
     #[test]
     fn api_roots_cover_the_router() {
         let pattern = regex::Regex::new(r#"\[\s*"(_[a-z_]+)""#).unwrap();
-        let mut found = std::collections::BTreeSet::new();
+        let mut found = crate::btree::BTreeSet::new();
         for source in [
             include_str!("api.rs"),
             include_str!("cluster.rs"),

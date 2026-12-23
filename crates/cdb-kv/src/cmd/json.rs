@@ -593,7 +593,11 @@ fn num_op(c: &mut Ctx, a: &[Bytes], mul: bool) -> Reply {
         }
         Err(e) => return e,
     };
-    let ptext = p.text.clone();
+    // (a JSONPath shows null for each value that is no number, and may select a hundred thousand of them)
+    let none = match p.legacy {
+        true => format!("ERR Path '{}' does not exist or does not contains a number", p.text),
+        false => String::new(),
+    };
     let items = match write_each(c, &a[1], &p, |v| {
         let r = match (&*v, &by) {
             (J::Int(x), J::Int(y)) => {
@@ -609,12 +613,7 @@ fn num_op(c: &mut Ctx, a: &[Bytes], mul: bool) -> Reply {
             }
             (x, y) => match (x.num(), y.num()) {
                 (Some(x), Some(y)) => J::Float(if mul { x * y } else { x + y }),
-                _ => {
-                    return Err(format!(
-                        "ERR Path '{}' does not exist or does not contains a number",
-                        ptext
-                    ))
-                }
+                _ => return Err(none.clone()),
             },
         };
         if let J::Float(f) = r {

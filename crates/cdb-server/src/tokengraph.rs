@@ -614,7 +614,7 @@ impl Default for WordDelimiter {
 
 /// `type_table`: rules `character => TYPE`.
 pub fn parse_types(rules: &[String]) -> Result<Vec<u8>, String> {
-    let mut types: std::collections::BTreeMap<u16, u8> = Default::default();
+    let mut types: crate::btree::BTreeMap<u16, u8> = Default::default();
     for rule in rules {
         let Some((left, right)) = split_rule(rule) else {
             return Err(format!("Invalid Mapping Rule : [{rule}]"));

@@ -83,7 +83,53 @@ fn fill_json(v: &mut J, fill: &dyn Fn(&mut String)) {
     }
 }
 
+/// The errors an answer consists of besides what was done (the items of a bulk). They have to have their place before
+/// anything is done, and the text of one may be of any size: a script says what it wants to, and a message may name what
+/// it is about. So they are whole up to a sum, and shortened beyond that.
+pub struct KeptErrors(usize);
+
+impl KeptErrors {
+    pub fn new() -> KeptErrors {
+        KeptErrors(match crate::memgov::GOV.ceiling() {
+            0 => 16 << 20,
+            c => (c / 128).clamp(1 << 20, 16 << 20),
+        })
+    }
+
+    pub fn keep(&mut self, e: EsError) -> EsError {
+        let n = e.heap();
+        if n <= self.0 {
+            self.0 -= n;
+            return e;
+        }
+        e.shortened()
+    }
+}
+
 impl EsError {
+    /// About how many bytes it holds.
+    fn heap(&self) -> usize {
+        let more = |l: &[(String, J)]| {
+            l.iter()
+                .map(|(k, v)| 96 + k.len() + crate::util::json_heap(v))
+                .sum::<usize>()
+        };
+        self.typ.len()
+            + self.reason.len()
+            + more(&self.extra)
+            + self
+                .doc_at
+                .as_ref()
+                .map_or(0, |d| d.0.len() + crate::util::json_heap(&d.1))
+            + self.inner.as_ref().map_or(0, |i| 256 + i.heap())
+    }
+
+    /// What it says in a few hundred bytes.
+    fn shortened(&self) -> EsError {
+        let reason = crate::util::shortened(&self.reason).into_owned();
+        EsError::new(self.status, &crate::util::shortened(&self.typ), reason)
+    }
+
     pub fn new(status: u16, typ: &str, reason: impl Into<String>) -> Self {
         EsError {
             status,

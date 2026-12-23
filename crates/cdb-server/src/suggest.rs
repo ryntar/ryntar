@@ -399,7 +399,7 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
         if !skip {
             // candidates within `max_edits` sharing the first `prefix_length` characters: term → live documents
             let prefix: String = word[..prefix_len].iter().collect();
-            let mut cands: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+            let mut cands: crate::btree::BTreeMap<String, u64> = crate::btree::BTreeMap::new();
             let mut rows = Default::default();
             for (st, tf) in &segs {
                 for (i, cand) in tf.prefix(&prefix) {

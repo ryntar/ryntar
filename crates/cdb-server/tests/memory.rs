@@ -93,6 +93,7 @@ impl Target {
 
     /// A request, its status and the beginning of the answer (all of it is read).
     fn send(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+        let start = Instant::now();
         let mut c = TcpStream::connect(self.http).expect("connect");
         c.set_read_timeout(Some(Duration::from_secs(90))).unwrap();
         let head = format!(
@@ -124,6 +125,9 @@ impl Target {
             self.part,
             body.len()
         );
+        if start.elapsed() > Duration::from_secs(1) {
+            println!("  slow: {} ms", start.elapsed().as_millis());
+        }
         // (500 is a bug of the server, or a panic)
         assert_ne!(status, 500, "{shown}");
         (status, shown)
@@ -376,7 +380,268 @@ const ATTACKS: &[Attack] = &[
             );
         }
     }),
+    ("small values that are large trees", |t| {
+        let i = t.ix();
+        t.ok("PUT", &format!("/{i}"), json!({"mappings": {"dynamic": false}}));
+        let (arrays, numbers) = (many("[[]]", t.n(4_000_000)), many("1", t.n(10_000_000)));
+        for v in [&arrays, &numbers] {
+            let doc = format!("{{\"a\":[{v}]}}");
+            t.send("PUT", &format!("/{i}/_doc/1"), &doc);
+            t.send("PUT", &format!("/{i}/_create/2"), &doc);
+            t.send(
+                "POST",
+                &format!("/{i}/_update/1"),
+                &format!("{{\"doc\":{doc},\"doc_as_upsert\":true}}"),
+            );
+            t.send(
+                "POST",
+                &format!("/{i}/_update/3"),
+                &format!("{{\"doc\":{{}},\"upsert\":{doc}}}"),
+            );
+            let bulk = format!(
+                "{{\"update\":{{\"_id\":\"1\"}}}}\n{{\"doc\":{doc}}}\n{{\"index\":{{\"_id\":\"4\"}}}}\n{doc}\n"
+            );
+            t.send("POST", &format!("/{i}/_bulk"), &bulk);
+            t.send(
+                "POST",
+                &format!("/{i}/_search"),
+                &format!("{{\"query\":{{\"terms\":{{\"n\":[{v}]}}}}}}"),
+            );
+        }
+        t.json("POST", &format!("/{i}/_update_by_query?refresh=true"), json!({}));
+        t.json(
+            "POST",
+            "/_reindex",
+            json!({"source": {"index": i}, "dest": {"index": format!("{i}-copy")}}),
+        );
+    }),
+    ("operations of a bulk", |t| {
+        let i = t.ix();
+        t.ok("PUT", &format!("/{i}"), json!({"mappings": {"dynamic": false}}));
+        t.send(
+            "POST",
+            &format!("/{i}/_bulk"),
+            &"{\"delete\":{\"_id\":\"1\"}}\n".repeat(t.n(600_000)),
+        );
+        t.send(
+            "POST",
+            &format!("/{i}/_bulk"),
+            &"{\"index\":{}}\n{}\n".repeat(t.n(600_000)),
+        );
+        t.send(
+            "POST",
+            &format!("/{i}/_bulk"),
+            &"{\"index\":{}}\n[]\n".repeat(t.n(600_000)),
+        );
+    }),
+    ("a mapping of long copies", |t| {
+        let i = t.ix();
+        let to: Vec<String> = (0..t.n(4000)).map(|i| format!("t{i}")).collect();
+        let mut props = map(t.n(4000), |i| (format!("t{i}"), json!({"type": "text"})));
+        for from in 0..4 {
+            props[format!("{from}{}", "s".repeat(250_000))] = json!({"type": "text", "copy_to": to});
+        }
+        let settings = json!({"index.mapping.total_fields.limit": 20_000});
+        t.json(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": settings, "mappings": {"properties": props}}),
+        );
+        let many = vec!["t1"; t.n(1_000_000)];
+        t.json(
+            "PUT",
+            &format!("/{i}-2"),
+            json!({"mappings": {"properties": {"t1": {"type": "text"}, "s": {"type": "text", "copy_to": many}}}}),
+        );
+        t.json("PUT", &format!("/{i}-2/_doc/1"), json!({"s": "a b"}));
+    }),
+    ("options of a dynamic template for every field", |t| {
+        let i = t.ix();
+        let mapping = json!({"type": "keyword", "x": "y".repeat(t.n(1 << 20))});
+        for (n, option) in [("a", "x"), ("b", "null_value"), ("c", "meta")] {
+            let mut m = mapping.clone();
+            m[option] = if option == "meta" {
+                json!({"k": mapping["x"]})
+            } else {
+                mapping["x"].clone()
+            };
+            let templates = json!([{"d": {"match": "*", "mapping": m}}]);
+            t.json(
+                "PUT",
+                &format!("/{i}-{n}"),
+                json!({"mappings": {"dynamic_templates": templates}}),
+            );
+            t.json(
+                "PUT",
+                &format!("/{i}-{n}/_doc/1"),
+                map(900, |i| (format!("f{i}"), json!("v"))),
+            );
+            // (what the fields took is free again)
+            t.send("DELETE", &format!("/{i}-{n}"), "");
+        }
+        let props = json!({"r": {"type": "rank_features", "meta": {"k": "v"}, "x": mapping["x"]}});
+        t.json("PUT", &format!("/{i}-r"), json!({"mappings": {"properties": props}}));
+        t.json(
+            "PUT",
+            &format!("/{i}-r/_doc/1"),
+            json!({"r": map(1000, |i| (format!("f{i}"), json!(1)))}),
+        );
+        t.send("DELETE", &format!("/{i}-r"), "");
+    }),
+    ("aliases of many indices", |t| {
+        let n = t.n(60);
+        for i in 0..n {
+            t.ok(
+                "PUT",
+                &format!("/{}-{i}", t.ix()),
+                json!({"settings": {"number_of_shards": 1}}),
+            );
+        }
+        let all = format!("{}-*", t.ix());
+        // (as many values as one clause may have)
+        let terms = json!({"terms": {"n": vec![1; t.n(60_000)]}});
+        let filter = json!({"bool": {"should": vec![terms; 5]}});
+        let names: Vec<String> = (0..t.n(200)).map(|a| format!("{}a{a}", t.ix())).collect();
+        t.json(
+            "POST",
+            "/_aliases",
+            json!({"actions": [{"add": {"index": all, "aliases": names, "filter": filter}}]}),
+        );
+        t.json(
+            "POST",
+            "/_aliases",
+            json!({"actions": [{"add": {"index": all, "aliases": names, "routing": "r".repeat(t.n(1_000_000))}}]}),
+        );
+        t.json(
+            "PUT",
+            &format!("/{all}/_alias/one{}", t.ix()),
+            json!({ "filter": filter }),
+        );
+        t.json(
+            "PUT",
+            &format!("/{all}/_mapping"),
+            json!({"_meta": {"m": vec![1; t.n(300_000)]}}),
+        );
+        t.json(
+            "PUT",
+            &format!("/{all}/_settings"),
+            json!({"index.x": "y".repeat(t.n(4_000_000))}),
+        );
+        for i in 0..n {
+            t.ok("DELETE", &format!("/{}-{i}", t.ix()), json!({}));
+        }
+    }),
+    ("names of settings", |t| {
+        let i = t.ix();
+        let leaves = map(t.n(20_000), |i| (format!("a{i}"), json!(1)));
+        let mut deep = leaves;
+        for _ in 0..20 {
+            deep = one(&"k".repeat(10_000), deep);
+        }
+        t.json("PUT", &format!("/{i}"), json!({ "settings": deep }));
+        t.json("PUT", "/few/_settings", deep.clone());
+        t.json("PUT", "/_cluster/settings", json!({ "persistent": deep }));
+        for (api, body) in [
+            (
+                "_index_template",
+                json!({"index_patterns": [format!("{i}x*")], "template": {"settings": deep}}),
+            ),
+            ("_component_template", json!({"template": {"settings": deep}})),
+            (
+                "_template",
+                json!({"index_patterns": [format!("{i}y*")], "settings": deep}),
+            ),
+        ] {
+            t.json("PUT", &format!("/{api}/{i}"), body);
+            t.send("GET", &format!("/{api}/{i}?flat_settings=true"), "");
+        }
+        t.json("PUT", &format!("/{i}x1/_doc/1"), json!({"n": 1}));
+        t.json("PUT", &format!("/{i}y1/_doc/1"), json!({"n": 1}));
+    }),
+    ("documents of the catalog", |t| {
+        let big = vec![1; t.n(1_500_000)];
+        let mut parts = Vec::new();
+        for k in 0..6 {
+            let id = format!("{}-{k}", t.ix());
+            let status = t.json(
+                "PUT",
+                &format!("/_component_template/{id}"),
+                json!({"template": {"mappings": {"_meta": {"m": big}}}}),
+            );
+            // (the memory is full: a write waits half a minute before it is refused)
+            if status == 429 {
+                break;
+            }
+            parts.push(id.clone());
+            let script =
+                json!({"script": {"lang": "painless", "source": format!("return 1 // {}", "s".repeat(t.n(60_000)))}});
+            t.json("PUT", &format!("/_scripts/{id}"), script);
+            let set = json!({"set": {"field": "a", "value": big, "if": "ctx.n == 1"}});
+            if t.json("PUT", &format!("/_ingest/pipeline/{id}"), json!({"processors": [set]})) == 429 {
+                break;
+            }
+        }
+        t.json(
+            "PUT",
+            &format!("/_index_template/{}", t.ix()),
+            json!({"index_patterns": [format!("{}*", t.ix())], "composed_of": parts}),
+        );
+        t.send("GET", "/_component_template", "");
+        t.send("GET", "/_ingest/pipeline", "");
+        t.json("PUT", &format!("/{}1/_doc/1", t.ix()), json!({"n": 1}));
+        t.json(
+            "PUT",
+            &format!("/{}1/_doc/2?pipeline={}-0", t.ix(), t.ix()),
+            json!({"n": 1}),
+        );
+        for k in 0..6 {
+            let id = format!("{}-{k}", t.ix());
+            t.send("DELETE", &format!("/_ingest/pipeline/{id}"), "");
+            t.send("DELETE", &format!("/_scripts/{id}"), "");
+        }
+        t.send("DELETE", &format!("/_index_template/{}", t.ix()), "");
+        t.send("DELETE", &format!("/_component_template/{}-*", t.ix()), "");
+    }),
     // --- analysis
+    ("patterns over many terms", |t| {
+        let i = t.ix();
+        let analysis = json!({"filter": {"e": {"type": "edge_ngram", "min_gram": 1, "max_gram": 1000}},
+            "analyzer": {"z": {"type": "custom", "tokenizer": "standard", "filter": ["e"]}}});
+        let props = json!({"t": {"type": "text", "analyzer": "z", "search_analyzer": "standard"}});
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"number_of_shards": 1, "analysis": analysis}, "mappings": {"properties": props}}),
+        );
+        for part in 0..5 {
+            let word = |d: usize| format!("{part}x{d}{}", "y".repeat(240));
+            t.docs(&i, (0..t.n(3000)).map(|d| json!({ "t": word(d) })));
+        }
+        for q in [
+            json!({"wildcard": {"t": "*x*z"}}),
+            json!({"fuzzy": {"t": "1x17"}}),
+            json!({"regexp": {"t": ".*z"}}),
+        ] {
+            t.json("POST", &format!("/{i}/_search"), json!({ "query": q }));
+        }
+    }),
+    ("many texts that make much at once", |t| {
+        let i = t.ix();
+        let analysis = json!({"filter": {"e": {"type": "edge_ngram", "min_gram": 1, "max_gram": 1_000_000}},
+            "analyzer": {"z": {"type": "custom", "tokenizer": "keyword", "filter": ["e"]}}});
+        let props = json!({"t": {"type": "text", "analyzer": "z"}});
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"number_of_shards": 2, "analysis": analysis}, "mappings": {"properties": props}}),
+        );
+        // (each makes some 100 MB of terms)
+        let docs: String = (0..t.n(24))
+            .map(|d| format!("{{\"index\":{{}}}}\n{{\"t\":\"{d:03}{}\"}}\n", "x".repeat(14_000)))
+            .collect();
+        t.send("POST", &format!("/{i}/_bulk?refresh=true"), &docs);
+        t.count(&i, json!({"term": {"t": "000x"}}));
+    }),
     ("ngrams for stored documents", |t| {
         let i = t.ix();
         let analysis = json!({"filter": {"e": {"type": "edge_ngram", "min_gram": 1, "max_gram": 1_000_000}},
@@ -477,7 +742,7 @@ const ATTACKS: &[Attack] = &[
         );
         let n = t.n(1500);
         let text = |d: usize| {
-            let long = if d % 50 == 0 { 20_000 } else { 300 };
+            let long = if d.is_multiple_of(50) { 20_000 } else { 300 };
             let words: Vec<String> = (0..long).map(|w| format!("w{}x{d}y{w}", w * 7919 % 10_007)).collect();
             format!("{} last{d}", words.join(" "))
         };
@@ -1184,7 +1449,10 @@ fn no_request_ends_the_server() {
                         failed.lock().unwrap().push(name.to_string());
                     }
                     // (a request that is refused for its form attacks nothing)
-                    for l in text.lines().filter(|l| l.contains(" bytes): 400 ")) {
+                    for l in text
+                        .lines()
+                        .filter(|l| l.contains(" bytes): 400 ") || l.starts_with("  slow"))
+                    {
                         let (request, answer) = l.split_once(" bytes): 400 ").unwrap_or((l, ""));
                         // (the last reason is the one of the part that failed)
                         let why = answer.rsplit("\"reason\":\"").next().unwrap_or(answer);

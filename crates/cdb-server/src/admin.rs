@@ -566,7 +566,7 @@ fn nest(flat: &J) -> J {
 }
 
 /// Nested settings as flat dotted keys.
-fn flatten(prefix: &str, v: &J, out: &mut std::collections::BTreeMap<String, J>) {
+fn flatten(prefix: &str, v: &J, out: &mut crate::btree::BTreeMap<String, J>) {
     match v {
         J::Object(o) => {
             for (k, x) in o {
@@ -698,7 +698,7 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
     // (validated as a whole first: a refused setting changes nothing)
     for section in ["persistent", "transient"] {
         let Some(change) = o.get(section) else { continue };
-        let mut flat = std::collections::BTreeMap::new();
+        let mut flat = crate::btree::BTreeMap::new();
         flatten("", change, &mut flat);
         for (k, v) in &flat {
             let text = match v {
@@ -713,7 +713,7 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
     let mut out = json!({"acknowledged": true, "persistent": {}, "transient": {}});
     for section in ["persistent", "transient"] {
         let Some(change) = o.get(section) else { continue };
-        let mut flat = std::collections::BTreeMap::new();
+        let mut flat = crate::btree::BTreeMap::new();
         flatten("", change, &mut flat);
         let mut current: Map<String, J> = stored
             .get(section)

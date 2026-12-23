@@ -12,6 +12,7 @@
 //! the upper one are one range.
 //!
 //! Queries compare a requested range with the stored ones by `relation`: `intersects`, `within`, `contains`.
+use crate::btree::BTreeMap;
 use crate::datemath::DateOpts;
 use crate::error::{EsError, EsResult};
 use crate::index::{Dv, MultiCol, MvVals, ParsedDoc, SegState, Val};
@@ -21,7 +22,6 @@ use cdb_engine::scan::Pred;
 use cdb_engine::schema::Value;
 use roaring::RoaringBitmap;
 use serde_json::{Map, Value as J};
-use std::collections::BTreeMap;
 
 const DEFAULT_DATE_FORMAT: &str = "strict_date_optional_time||epoch_millis";
 
