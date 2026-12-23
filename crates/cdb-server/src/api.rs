@@ -333,7 +333,9 @@ pub(crate) fn check_copies(v: &J, n: usize) -> EsResult<()> {
     if bytes < 1 << 20 {
         return Ok(());
     }
-    crate::memgov::check_room(bytes, "<metadata>")
+    crate::memgov::check_room(bytes, "<metadata>")?;
+    crate::memgov::granted(bytes);
+    Ok(())
 }
 
 /// Runs a part of a request that changes nothing: it may end at any allocation, with an error.
@@ -572,7 +574,7 @@ impl Server {
                     &[("type", e.typ.as_str()), ("status", &e.status.to_string())],
                     1,
                 );
-                Response::json(e.status, crate::util_fmt::to_vec(&e.to_json()))
+                crate::http::refusal(&e)
             }
         };
         if let Some(fp) = req.param("filter_path").filter(|f| !f.is_empty()) {
@@ -591,7 +593,7 @@ impl Server {
                 Ok(None) => {}
                 // (what was done was done: the whole answer says so, too)
                 Err(_) if changed => {}
-                Err(e) => resp = Response::json(e.status, crate::util_fmt::to_vec(&e.to_json())),
+                Err(e) => resp = crate::http::refusal(&e),
             }
         }
         cdb_common::metrics::METRICS.queries_total.inc();
@@ -3098,6 +3100,8 @@ impl Server {
             if window.start > 0 {
                 crate::memgov::settle();
             }
+            // (the operations of one window; those of the windows before are in the buffers, which have a limit)
+            crate::memgov::granted(0);
             let prepare = || -> Vec<Prepared> {
                 use rayon::prelude::*;
                 ops[window.clone()]
@@ -8731,13 +8735,15 @@ mod server_tests {
         // effect is one per process and other tests search meanwhile
         for (v, status) in [("\"-1\"", 200), ("\"1h\"", 200), ("\"soon\"", 400), ("null", 200)] {
             let body = format!(r#"{{"transient":{{"search.default_search_timeout":{v}}}}}"#);
-            assert_eq!(call(&s, "PUT", "/_cluster/settings", &body).0, status, "{v}");
             let want = (v == "\"1h\"").then(|| std::time::Duration::from_secs(3600));
-            if status == 200 {
-                // (the settings in force are applied when the next request is routed)
+            // (the settings in force are applied when the next request is routed; the server of another test may do
+            // the same with its own at that moment)
+            let set = || {
+                assert_eq!(call(&s, "PUT", "/_cluster/settings", &body).0, status, "{v}");
                 call(&s, "GET", "/_cluster/settings", "");
-                assert_eq!(crate::query::limits::default_search_timeout(), want, "{v}");
-            }
+                crate::query::limits::default_search_timeout() == want
+            };
+            assert!((0..20).any(|_| set() || status != 200), "{v}");
         }
         assert_eq!(r["defaults"]["search"]["default_search_timeout"], json!("-1"));
         assert_eq!(call(&s, "PUT", "/_cluster/settings", r#"{"bogus":{}}"#).0, 400);

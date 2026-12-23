@@ -232,9 +232,22 @@ fn metered(n: isize) {
         TAKEN.set(0);
         return;
     }
-    let sum = (TAKEN.get() + n).max(0);
+    // (accepted data, and segments built of it: what a document may become is limited where it comes in; what the
+    // masters have decided: a command is refused before it is proposed; and the client of the tests)
+    if is_acknowledged()
+        || std::thread::current().name().is_some_and(|n| {
+            ["build-", "raft", "state-sync", "no_request"]
+                .iter()
+                .any(|p| n.starts_with(p))
+        })
+    {
+        return;
+    }
+    // (less than zero: what there is room for already, see `granted`)
+    let had = TAKEN.get();
+    let sum = (had + n).max(had.min(0));
     TAKEN.set(sum);
-    if sum as usize > WATCH.load(Ordering::Relaxed) {
+    if sum > WATCH.load(Ordering::Relaxed) as isize {
         // (once for each place it is passed at; the report allocates too)
         TAKEN.set(isize::MIN / 2);
         with_stop(false, || {
@@ -248,6 +261,13 @@ fn metered(n: isize) {
             )
         });
         TAKEN.set(0);
+    }
+}
+
+/// Room for `bytes` was found: they are not told of when they are taken.
+pub fn granted(bytes: usize) {
+    if WATCH.load(Ordering::Relaxed) != 0 {
+        TAKEN.set(TAKEN.get().min(0) - bytes as isize);
     }
 }
 
@@ -357,9 +377,11 @@ pub fn request<T>(f: impl FnOnce() -> T) -> T {
     impl Drop for Back {
         fn drop(&mut self) {
             PHASE.set(self.0);
+            TAKEN.set(0);
         }
     }
     let _back = Back(PHASE.replace(Phase::Open));
+    TAKEN.set(0);
     // (within `_back`: what was stoppable before is so again after it)
     let before = STOPPABLE.replace(true);
     struct Stop(bool);
@@ -398,15 +420,6 @@ pub fn apart<T>(f: impl FnOnce() -> T) -> T {
     }
     let _back = Back(PHASE.replace(Phase::None), STOPPABLE.get());
     f()
-}
-
-/// Runs a request that is not to be ended anywhere but in its [`stoppable`] parts: one step of a change that has begun
-/// elsewhere.
-pub fn begun<T>(f: impl FnOnce() -> T) -> T {
-    request(|| {
-        commit();
-        f()
-    })
 }
 
 /// Whether the request of this thread has begun to change something ([`commit`]).
@@ -720,6 +733,7 @@ pub fn take(bytes: usize, what: &str) {
             raise(e);
         }
     }
+    granted(bytes);
 }
 
 thread_local! {
@@ -781,6 +795,8 @@ pub fn grow<T>(list: &Vec<T>, n: usize, what: &str) {
 pub fn raise(e: EsError) -> ! {
     // (nothing is refused on the way out, see `may_end`, and this box must not be either)
     let e = with_stop(false, || Box::new(Raised(e)));
+    // (what comes next is other work)
+    WAITS.set(None);
     std::panic::resume_unwind(e)
 }
 
@@ -806,6 +822,8 @@ pub fn check_room(bytes: usize, what: &str) -> EsResult<()> {
     if is_acknowledged() || has_room(bytes) {
         return Ok(());
     }
+    // (the work that asked ends)
+    WAITS.set(None);
     GOV.refused_searches.fetch_add(1, Ordering::Relaxed);
     Err(crate::qmem::parent_error(
         what,
@@ -814,12 +832,60 @@ pub fn check_room(bytes: usize, what: &str) -> EsResult<()> {
     ))
 }
 
+/// The waits of a thread in [`has_room`] that follow each other closely.
+#[derive(Clone, Copy)]
+struct Waits {
+    first: Instant,
+    last: Instant,
+    waited: Duration,
+}
+
+impl Waits {
+    /// The wait from `start` to `end`, after those `before`.
+    fn after(before: Option<Waits>, start: Instant, end: Instant) -> Waits {
+        let near = before.filter(|w| start.saturating_duration_since(w.last) < Duration::from_secs(1));
+        Waits {
+            first: near.map_or(start, |w| w.first),
+            last: end,
+            waited: near.map_or(Duration::ZERO, |w| w.waited) + (end - start),
+        }
+    }
+
+    /// Whether the work does little else but wait. At the very ceiling there is a little room after every wait, so each
+    /// alone goes well, and a search that takes ten milliseconds goes on for hours with all the memory in its hands: a
+    /// JVM ends such work as well ("GC overhead limit exceeded").
+    fn too_much(&self) -> bool {
+        self.waited >= Duration::from_secs(1) && self.waited * 2 > self.last - self.first
+    }
+}
+
+thread_local! {
+    static WAITS: std::cell::Cell<Option<Waits>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether `bytes` more fit under the ceiling; waits a moment for the caches to give way.
 fn has_room(bytes: usize) -> bool {
     let c = GOV.ceiling();
-    if c == 0 || GOV.used().saturating_add(bytes) <= c / 100 * REFUSE {
+    if c == 0 {
         return true;
     }
+    let start = Instant::now();
+    // (a refusal may be taken for a hint: a hash table that is not given twice its size asks for one more entry, for
+    // each entry anew. The waits before the refusals count, until the work ends)
+    let near = |w: &Waits| start.saturating_duration_since(w.last) < Duration::from_secs(1);
+    if WAITS.get().is_some_and(|w| w.too_much() && near(&w)) {
+        return false;
+    }
+    if GOV.used().saturating_add(bytes) <= c / 100 * REFUSE {
+        return true;
+    }
+    let came = came_free(bytes, c);
+    let waits = Waits::after(WAITS.get(), start, Instant::now());
+    WAITS.set(Some(waits));
+    came && !waits.too_much()
+}
+
+fn came_free(bytes: usize, c: usize) -> bool {
     // (caches give way first: ask for it and look again shortly)
     WANTED.fetch_max(bytes, Ordering::Relaxed);
     let end = Instant::now() + Duration::from_millis(300);
@@ -1025,6 +1091,30 @@ mod tests {
         );
         // a limit far below the container is followed too
         assert_eq!(Sizes::of(64 * MB, 4096 * MB).builds, 1);
+    }
+
+    #[test]
+    fn work_that_only_waits_for_memory_ends() {
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        // a wait of 10 ms and 1 ms of work, again and again
+        let mut w = None;
+        let mut n = 0;
+        while !w.is_some_and(|w: Waits| w.too_much()) {
+            let start = t + ms(11) * n;
+            w = Some(Waits::after(w, start, start + ms(10)));
+            n += 1;
+        }
+        assert_eq!(n, 100);
+        // work that gets on, and waits now and then
+        let mut w = None;
+        for n in 0..1000 {
+            let start = t + ms(40) * n;
+            w = Some(Waits::after(w, start, start + ms(10)));
+            assert!(!w.is_some_and(|w| w.too_much()));
+        }
+        // (long ago does not count)
+        let w = Waits::after(w, t + ms(90_000), t + ms(90_300));
+        assert_eq!(w.waited, ms(300));
     }
 
     #[test]

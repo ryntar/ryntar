@@ -1262,7 +1262,7 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
         }
         let meta = match cluster {
             Some(n) => match n.sm.get().indices.get(&i.name) {
-                Some(im) if im.uuid == i.uuid => im.clone(),
+                Some(im) if im.uuid == i.uuid => IndexMeta::clone(im),
                 _ => {
                     return Err(snap_exc(
                         &run.repo,

@@ -169,7 +169,11 @@ pub(crate) fn scan(
     search["sort"] = json!(["_doc"]);
     search["seq_no_primary_term"] = json!(true);
     search["track_total_hits"] = json!(true);
-    let first = srv.dispatch(
+    // (nobody else knows this scroll: that it goes on changes nothing for the request)
+    let ask = |method: &str, path: &str, query: Vec<(String, String)>, body: &J| {
+        crate::memgov::apart(|| srv.dispatch(method, path, query, body))
+    };
+    let first = ask(
         "POST",
         &format!("/{}/_search", crate::util::url_encode(index)),
         [
@@ -195,7 +199,7 @@ pub(crate) fn scan(
             return Ok(());
         }
         let Some(id) = &scroll_id else { return Ok(()) };
-        page = srv.dispatch(
+        page = ask(
             "POST",
             "/_search/scroll",
             vec![],
@@ -206,7 +210,7 @@ pub(crate) fn scan(
         }
     });
     if let Some(id) = scroll_id {
-        let _ = srv.dispatch("DELETE", "/_search/scroll", vec![], &json!({"scroll_id": id}));
+        let _ = ask("DELETE", "/_search/scroll", vec![], &json!({"scroll_id": id}));
     }
     result
 }

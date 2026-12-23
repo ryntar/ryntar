@@ -12,11 +12,11 @@
 //! Everything derives from one seed; a failure prints the seed, the mapping, the request and the first difference.
 
 use crate::api::{Server, ServerConf};
+use crate::btree::BTreeMap;
 use crate::exec;
 use crate::http::Request;
 use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
-use std::collections::BTreeMap;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Random numbers

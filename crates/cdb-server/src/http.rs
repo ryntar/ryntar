@@ -503,6 +503,9 @@ fn read_body<S: Read>(r: &mut Reader<S>, body: &mut Vec<u8>, n: usize) -> Result
 
 /// The bytes of a body that are read before its deadline is looked at again.
 const BODY_PIECE: usize = 64 << 10;
+/// So long, and so many bytes, a client that has been refused is listened to.
+const LINGER: Duration = Duration::from_secs(1);
+const LINGER_BYTES: u64 = 4 << 20;
 
 /// The time a body has: from its first byte, and how long it waited for memory (which is not the client's).
 struct Clock {
@@ -789,6 +792,14 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             && all(crate::auth::CLUSTER_HEADER)
                 .next()
                 .is_some_and(crate::auth::is_cluster_secret);
+        if node && n >= crate::memgov::BODY_COUNTED {
+            // (it does not wait for the room of bodies, only for memory there is none of)
+            if let Err(e) = crate::memgov::check_room(n, "<http_request>") {
+                std::io::copy(&mut r.by_ref().take(n as u64), &mut std::io::sink()).map_err(|_| ReadErr::Closed)?;
+                return Err(ReadErr::Busy(Box::new(e)));
+            }
+            crate::memgov::granted(n);
+        }
         let held = if node { None } else { Some(&mut room) };
         if let Err(e) = receive(r, &mut body, n, held, &mut clock, limits) {
             if let ReadErr::Busy(_) = e {
@@ -860,6 +871,7 @@ impl Room {
         let want = total.max(self.bytes * 2).min(max.max(total));
         self.held = None;
         self.held = crate::memgov::admit_body(want).map_err(|e| ReadErr::Busy(Box::new(e)))?;
+        crate::memgov::granted(want);
         self.bytes = want;
         Ok(())
     }
@@ -1231,10 +1243,20 @@ pub fn error_body(status: u16, typ: &str, reason: &str) -> Vec<u8> {
     )
 }
 
+/// The answer that tells of `e`. Its text may quote what was sent, and its causes quote it once more each: where there is
+/// no room for that, the answer says so.
+pub fn refusal(e: &crate::error::EsError) -> Response {
+    let body = |e: &crate::error::EsError| Ok(crate::util_fmt::to_vec(&e.to_json()));
+    match crate::api::guarded_reading(|| body(e)) {
+        Ok(b) => Response::json(e.status, b),
+        Err(short) => Response::json(short.status, body(&short).unwrap_or_default()),
+    }
+}
+
 /// The answer to a request whose handler panicked, or was ended by [`crate::memgov::raise`].
 pub fn panicked(p: Box<dyn std::any::Any + Send>) -> Response {
     if let Ok(e) = crate::memgov::raised(p) {
-        return Response::json(e.status, crate::util_fmt::to_vec(&e.to_json()));
+        return refusal(&e);
     }
     Response::json(
         500,
@@ -1324,6 +1346,9 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
                     Response::json(code, error_body(code, typ, &msg)),
                     false,
                 );
+                // (closed while the client is still sending, the connection would be reset, and the answer lost)
+                r.get_mut().deadline = Some(Instant::now() + LINGER);
+                let _ = std::io::copy(&mut r.by_ref().take(LINGER_BYTES), &mut std::io::sink());
                 return;
             }
         };

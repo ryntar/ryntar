@@ -14,7 +14,11 @@ use std::time::{Duration, Instant};
 
 /// State machine: commands are applied strictly in log order.
 pub trait StateMachine: Send + Sync {
-    fn apply(&self, cmd: &J) -> J;
+    fn apply(&self, cmd: J) -> J;
+    /// Whether the state has room for what the command adds: asked of the leader, before the log gets it.
+    fn admit(&self, _cmd: &RawValue) -> EsResult<()> {
+        Ok(())
+    }
     /// (a JSON text)
     fn snapshot(&self) -> Box<RawValue>;
     fn restore(&self, snap: &str);
@@ -580,7 +584,7 @@ impl Raft {
                 J::Null
             } else {
                 match crate::util::read_deep(e.cmd.get().as_bytes()) {
-                    Ok(cmd) => self.sm.apply(&cmd),
+                    Ok(cmd) => self.sm.apply(cmd),
                     // (it was read as JSON before: no master gets here)
                     Err(why) => json!({"error": why.to_string()}),
                 }
@@ -776,9 +780,16 @@ impl Raft {
     /// It is refused before it is appended, or not at all: every master has to hold and apply it then.
     pub fn propose(&self, cmd: Arc<RawValue>) -> EsResult<J> {
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut admitted = false;
         loop {
             let mut i = self.lock();
             if i.role == Role::Leader {
+                if !admitted {
+                    drop(i);
+                    self.sm.admit(&cmd)?;
+                    admitted = true;
+                    continue;
+                }
                 let text = cmd.get();
                 if text.len() > 64 << 10 {
                     // (a text for each master, and the tree that is applied and what stays of it)
@@ -876,8 +887,8 @@ mod tests {
     #[derive(Default)]
     struct Sm(Mutex<Vec<J>>);
     impl StateMachine for Sm {
-        fn apply(&self, cmd: &J) -> J {
-            self.0.lock().unwrap().push(cmd.clone());
+        fn apply(&self, cmd: J) -> J {
+            self.0.lock().unwrap().push(cmd);
             J::Null
         }
         fn snapshot(&self) -> Box<RawValue> {

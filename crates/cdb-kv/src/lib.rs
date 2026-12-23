@@ -374,16 +374,20 @@ pub enum Step {
 }
 
 pub fn unknown_command(argv: &[Bytes]) -> Reply {
-    let mut s = format!("ERR unknown command '{}', with args beginning with: ", trunc(&argv[0]));
+    const MOST: usize = 128;
+    let cut = |b: &[u8], n: usize| String::from_utf8_lossy(&b[..b.len().min(n)]).into_owned();
+    // (as in Redis: all of the arguments together get that much)
+    let mut args = String::new();
     for a in argv.iter().skip(1) {
-        s.push_str(&format!("'{}' ", trunc(a)));
+        if args.len() >= MOST {
+            break;
+        }
+        args.push_str(&format!("'{}' ", cut(a, MOST - args.len())));
     }
-    Reply::err(s)
-}
-
-fn trunc(b: &[u8]) -> String {
-    let s = String::from_utf8_lossy(b);
-    s.chars().take(128).collect()
+    let name = cut(&argv[0], MOST);
+    Reply::err(format!(
+        "ERR unknown command '{name}', with args beginning with: {args}"
+    ))
 }
 
 /// Arity of `argv` against the spec.

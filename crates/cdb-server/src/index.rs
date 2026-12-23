@@ -556,6 +556,14 @@ pub struct PendingDoc {
     pub version: u64,
 }
 
+impl PendingDoc {
+    /// Bytes a document takes in the indexing buffer: itself, its place in the list and its entry in the table of ids.
+    fn held(id: &str, source: &[u8], doc: &ParsedDoc) -> usize {
+        const PLACE: usize = std::mem::size_of::<PendingDoc>() + std::mem::size_of::<(Box<str>, IdEntry)>();
+        PLACE + source.len() + 2 * id.len() + doc.bytes()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Loc {
     Pending(u32),
@@ -2266,10 +2274,14 @@ pub struct Shard {
     /// signalled when a batch written out without the lock is installed
     settled: cdb_common::sync::Condvar,
     /// held while a merge of the shard runs: a forced merge and a background one do not merge the same segments
-    /// side by side (one of them would be thrown away, its sources kept on disk until it is)
-    merging: Mutex<()>,
+    /// side by side (one of them would be thrown away, its sources kept on disk until it is). In it: before when the
+    /// background ones are not tried again, after one that did not fit into the memory
+    merging: Mutex<Option<std::time::Instant>>,
     snap: RwLock<Arc<ShardSnapshot>>,
 }
+
+/// A merge that was refused for want of memory filled it before: it is not tried again at once.
+const MERGE_AGAIN: std::time::Duration = std::time::Duration::from_secs(20);
 
 impl Shard {
     /// The write state once no batch is being written out: what a refresh, a recovery or a replica operation
@@ -2875,7 +2887,7 @@ impl Index {
                     inflight: Vec::new(),
                 }),
                 settled: cdb_common::sync::Condvar::new(),
-                merging: Mutex::new(()),
+                merging: Mutex::new(None),
                 snap: RwLock::new(Arc::new(ShardSnapshot::default())),
             })
             .collect();
@@ -4650,7 +4662,7 @@ impl Index {
         }
         // (a previous version still in the buffer is skipped when the buffer is written out: checked by ids)
         let pi = w.next_pending();
-        w.pending_bytes += source.len() + id.len() + 96 + doc.bytes();
+        w.pending_bytes += PendingDoc::held(&id, &source, &doc);
         w.pending.push(PendingDoc {
             id: id.clone(),
             source,
@@ -6182,7 +6194,10 @@ impl Index {
         let snap = shard.snapshot();
         if let Some(st) = snap.segs.iter().find(|s| s.seg.id == seg_id) {
             // (without the memory for it the first search reads them)
-            let _ = crate::memgov::guarded(|| Ok(crate::pools::merging(|| crate::vectors::warm(&st.seg))));
+            let _ = crate::memgov::guarded(|| {
+                crate::pools::merging(|| crate::vectors::warm(&st.seg));
+                Ok(())
+            });
         }
     }
 
@@ -6364,7 +6379,11 @@ impl Index {
         let Some(shard) = self.shards.get(shard_id as usize) else {
             return Ok(false);
         };
-        let _merging = shard.merging.lock().unwrap_or_else(|p| p.into_inner());
+        let mut merging = shard.merging.lock().unwrap_or_else(|p| p.into_inner());
+        if merging.is_some_and(|t| std::time::Instant::now() < t) {
+            return Ok(false);
+        }
+        *merging = None;
         let snap = shard.snapshot();
         let picks =
             crate::merge_policy::pick_many(&Self::merge_sizes(&snap.segs), width, self.merge_rows_max(&snap.segs));
@@ -6420,7 +6439,12 @@ impl Index {
             }
         }
         match first_err {
-            Some(e) => Err(e),
+            Some(e) => {
+                if e.status == 429 {
+                    *merging = Some(std::time::Instant::now() + MERGE_AGAIN);
+                }
+                Err(e)
+            }
             None => Ok(any),
         }
     }
@@ -6768,20 +6792,17 @@ impl Catalog {
         out
     }
 
-    /// Whether the aliases may be `new`. They stay in memory, and are written and read as a whole: every index of an
-    /// alias has its filter there, which they share as long as the server runs.
+    /// Whether the aliases may be `new`. They stay in memory, and are written, sent to the other nodes and read as a
+    /// whole: there every index of an alias has a filter of its own, which this server may have only once.
     pub fn check_aliases(&self, new: &crate::api::Aliases) -> EsResult<()> {
         let most = match crate::memgov::GOV.ceiling() {
             0 => 256 << 20,
             c => (c / 8).min(256 << 20),
         };
         let weight = |of: &crate::api::Aliases| -> usize {
-            let mut filters: HashMap<*const J, usize> = HashMap::new();
-            let mut filter = |f: &Arc<J>| {
-                *filters
-                    .entry(Arc::as_ptr(f))
-                    .or_insert_with(|| crate::util::json_heap(f))
-            };
+            // (measured once each)
+            let mut known: HashMap<*const J, usize> = HashMap::new();
+            let mut filter = |f: &Arc<J>| *known.entry(Arc::as_ptr(f)).or_insert_with(|| crate::util::json_heap(f));
             let routing = |r: &Option<Arc<str>>| r.as_ref().map_or(0, |r| r.len());
             of.iter()
                 .flat_map(|(a, members)| members.iter().map(move |(i, m)| (a, i, m)))
@@ -8218,8 +8239,10 @@ impl Index {
                 seq_no,
                 version,
             } => {
-                let v: J = serde_json::from_slice(source).map_err(|e| EsError::document_parsing(e.to_string()))?;
-                let mut doc = self.parse_stored(&v)?;
+                let mut doc = crate::api::guarded_reading(|| {
+                    let v: J = serde_json::from_slice(source).map_err(|e| EsError::document_parsing(e.to_string()))?;
+                    self.parse_stored(&v)
+                })?;
                 doc.routing = routing;
                 let mut w = sh.lock_settled()?;
                 let prev = sh.lookup(&w, id.as_str());
@@ -8235,7 +8258,7 @@ impl Index {
                     w.replaced_by.insert((s, r), *seq_no);
                 }
                 let pi = w.next_pending();
-                w.pending_bytes += source.len() + id.len() + 96 + doc.bytes();
+                w.pending_bytes += PendingDoc::held(id, source, &doc);
                 w.pending.push(PendingDoc {
                     id: id.clone(),
                     source: Arc::from(&source[..]),

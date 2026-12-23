@@ -322,6 +322,8 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
         }
     }
     let mut parts = vec![mine];
+    // (so many requests are made smaller: a server that has no memory at all is not asked for each hash)
+    let mut halves = 16;
     while let Some(mut part) = parts.pop() {
         if part.is_empty() {
             continue;
@@ -342,6 +344,14 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
                 } else {
                     refused.push(format!("{}/{}: {e}", part[0].index, text(&part[0].key)));
                 }
+                continue;
+            }
+            // (too much at once: the halves may fit)
+            Err((429, _)) if part.len() > 1 && halves > 0 => {
+                halves -= 1;
+                let rest = part.split_off(part.len() / 2);
+                parts.push(rest);
+                parts.push(part);
                 continue;
             }
             Err((_, e)) => {
@@ -432,6 +442,9 @@ fn stale_docs(core: &Core, kv: &cdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
 /// The mark of a data directory whose hashes were all indexed when it was closed.
 const INDEXED: &str = "indexed";
 
+/// Before hashes that were not taken are sent again.
+const PAUSE: Duration = Duration::from_millis(500);
+
 fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<AtomicBool>) {
     let mark = kv.cfg.dir.as_ref().map(|d| d.join(INDEXED));
     // (after a crash nobody knows what was still to be indexed: every hash goes again, those that are in are refused
@@ -449,6 +462,7 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
     let mut replica = kv.repl.replica.load(Ordering::Relaxed);
     let mut until: Option<std::time::Instant> = None;
     let mut lost = 0u64;
+    let mut pause = PAUSE;
     loop {
         if stop.load(Ordering::Relaxed) {
             // (what is left gets a few seconds)
@@ -486,6 +500,7 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
             continue;
         }
         let Some(core) = core.upgrade() else { return };
+        let n = batch.len();
         let (again, refused) = index_hashes(&core, &kv, batch);
         drop(core);
         if let Some(e) = refused.first() {
@@ -493,8 +508,17 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
             cdb_common::log!(Module::Ingest, Level::Warn, "kv: the index refuses hashes"; hashes = refused.len() as u64, since_start = lost, first = e.chars().take(300).collect::<String>().as_str());
         }
         if !again.is_empty() {
+            // (nothing went in: what fills the memory each time must not do so all the time)
+            pause = if again.len() < n {
+                PAUSE
+            } else {
+                (pause * 2).min(20 * PAUSE)
+            };
             p.add(again, true);
-            std::thread::sleep(Duration::from_millis(500));
+            let end = std::time::Instant::now() + pause;
+            while std::time::Instant::now() < end && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 }

@@ -1,5 +1,7 @@
 //! Three nodes as processes of their own (one process holds at most one node) over a shared file store: what a
 //! client gets must not depend on the node it asks, nor on where the shards are.
+// (the standard collections are kept out of the server, where memory may be refused)
+#![allow(clippy::disallowed_types)]
 
 use serde_json::{json, Value as J};
 use std::collections::BTreeSet;
