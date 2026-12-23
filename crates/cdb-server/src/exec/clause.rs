@@ -30,12 +30,12 @@ use crate::index::SegState;
 use crate::mapping::{FType, FieldDef};
 use crate::query::{parse_msm, range_pred, term_pred, terms_pred, value_text, Fuzz, ShardCtx, Q};
 use crate::vix::VxKind;
+use cdb_common::sync::Arc;
 use cdb_engine::scan::Pred;
 use cdb_format::segment::sort_dedup_by_bytes;
 use cdb_format::SortedKeys;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
-use std::sync::Arc;
 
 /// Estimated matches of a clause: an upper bound of `|M|`, exact when `exact` (see the module documentation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

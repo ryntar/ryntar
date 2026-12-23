@@ -31,10 +31,10 @@
 use crate::error::{EsError, EsResult};
 use crate::objstore::ObjectStore;
 use crate::util;
+use cdb_common::sync::{Arc, Condvar, Mutex};
 use serde_json::{json, Value as J};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub type Store = Arc<dyn ObjectStore>;

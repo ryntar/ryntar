@@ -1,44 +1,13 @@
 //! ryntar-server: the server of the `cdb_server` library as a program. What belongs to a process rather than to a
 //! library is here: the allocator, the limit of open files, the log settings, signals and exit codes.
 use cdb_common::log::{Level, Module};
-use cdb_server::{allocated, Config, Error, Server};
+use cdb_server::{Allocator, Config, Error, Server};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The allocator, with what it gives out counted for the memory governor.
-struct Counted(mimalloc::MiMalloc);
-
-// SAFETY: every call goes on to the allocator inside as it is; the count takes no memory
-unsafe impl std::alloc::GlobalAlloc for Counted {
-    #[inline]
-    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
-        allocated(l.size() as isize);
-        // SAFETY: the caller's contract
-        unsafe { self.0.alloc(l) }
-    }
-    #[inline]
-    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
-        allocated(l.size() as isize);
-        // SAFETY: the caller's contract
-        unsafe { self.0.alloc_zeroed(l) }
-    }
-    #[inline]
-    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
-        allocated(-(l.size() as isize));
-        // SAFETY: the caller's contract
-        unsafe { self.0.dealloc(p, l) }
-    }
-    #[inline]
-    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, size: usize) -> *mut u8 {
-        allocated(size as isize - l.size() as isize);
-        // SAFETY: the caller's contract
-        unsafe { self.0.realloc(p, l, size) }
-    }
-}
-
 #[global_allocator]
-static GLOBAL: Counted = Counted(mimalloc::MiMalloc);
+static GLOBAL: Allocator<mimalloc::MiMalloc> = Allocator(mimalloc::MiMalloc);
 
 /// Keeps freed memory for a second before returning it to the system (mimalloc's default is 10 ms). A
 /// request every half second otherwise faulted in its score columns afresh each time: the 90th percentile of a
@@ -142,6 +111,7 @@ fn fail(e: Error) -> ! {
 fn main() {
     tune_huge_pages();
     tune_allocator();
+    cdb_server::end_requests();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{}", cdb_server::help());

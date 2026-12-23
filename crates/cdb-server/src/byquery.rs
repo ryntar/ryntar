@@ -183,7 +183,8 @@ pub(crate) fn scan(
     )?;
     let mut scroll_id = first["_scroll_id"].as_str().map(String::from);
     let mut page = first;
-    let result = (|| loop {
+    // (whatever ends the loop, the scroll is given back below)
+    let result = crate::memgov::guarded(|| loop {
         check_whole(&page)?;
         crate::memgov::check_search("<by_query>")?;
         let hits = match page["hits"]["hits"].take() {
@@ -203,7 +204,7 @@ pub(crate) fn scan(
         if let Some(next) = page["_scroll_id"].as_str() {
             scroll_id = Some(next.to_string());
         }
-    })();
+    });
     if let Some(id) = scroll_id {
         let _ = srv.dispatch("DELETE", "/_search/scroll", vec![], &json!({"scroll_id": id}));
     }

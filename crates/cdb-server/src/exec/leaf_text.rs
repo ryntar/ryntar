@@ -13,8 +13,8 @@ use super::wand::DocScorer;
 use crate::error::{EsError, EsResult};
 use crate::text::{Bm25, TextField};
 use crate::textfmt::{PostingsCursor, TermInfo, NO_MORE};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
-use std::sync::Arc;
 
 /// One term of a segment's text index.
 pub(crate) struct TermDocs {

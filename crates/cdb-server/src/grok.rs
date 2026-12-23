@@ -4,8 +4,8 @@
 //! look-arounds are dropped and atomic groups become plain groups, which only matters for rare inputs.
 //! A pattern that is not in the library is an error, as in Elasticsearch.
 
+use cdb_common::sync::{Arc, Mutex, OnceLock};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
 
 use regex::Regex;
 use serde_json::{json, Value as J};

@@ -9,11 +9,11 @@ use crate::api::{body_json, Server};
 use crate::auth::{self, Credential, Role};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
+use cdb_common::sync::{Mutex, OnceLock};
 use serde_json::{json, Map, Value as J};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, RandomState};
-use std::sync::{Mutex, OnceLock};
 
 const ROLES: &str = "security_roles";
 const USERS: &str = "security_users";
@@ -273,7 +273,7 @@ fn random() -> String {
 /// One of the derivations that run at once: half of the processors, so that wrong passwords do not take them all.
 struct Turn;
 
-static TURNS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+static TURNS: (Mutex<usize>, cdb_common::sync::Condvar) = (Mutex::new(0), cdb_common::sync::Condvar::new());
 
 impl Turn {
     fn take() -> Turn {

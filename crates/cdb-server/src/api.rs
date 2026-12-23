@@ -5,11 +5,11 @@ use crate::index::{AliasMeta, Catalog, Index, OpResult};
 use crate::mapping::{Mapping, Settings};
 use crate::search::{self, SearchReq, Target};
 use crate::util;
+use cdb_common::sync::{Arc, Mutex, RwLock};
 use cdb_format::storage::Storage;
 use cdb_format::BlockCache;
 use serde_json::{json, Map, Value as J};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 /// alias → its indices, with what it means for each
@@ -49,14 +49,13 @@ pub struct Server {
     pits: Mutex<HashMap<String, Pit>>,
     scrolls: Mutex<HashMap<String, Scroll>>,
     /// cluster node (cluster mode)
-    pub node: std::sync::OnceLock<Arc<crate::cluster::Node>>,
+    pub node: cdb_common::sync::OnceLock<Arc<crate::cluster::Node>>,
     pub cluster_uuid: String,
     /// snapshots and restores under way
     pub snaps: crate::snapshot::State,
     /// the kv module, when it is on: snapshots with the global state include its keys
-    pub kv: std::sync::OnceLock<Arc<cdb_kv::Kv>>,
-    /// the catalog as it was last written to disk
-    /// of the catalog on the disk
+    pub kv: cdb_common::sync::OnceLock<Arc<cdb_kv::Kv>>,
+    /// hash and length of the catalog as it was last written to the disk
     saved: Mutex<Option<(u64, u64)>>,
 }
 
@@ -224,8 +223,100 @@ pub(crate) fn body_json(req: &Request) -> EsResult<J> {
     if req.body.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(J::Null);
     }
-    serde_json::from_slice(&req.body)
+    crate::memgov::stoppable(|| serde_json::from_slice(&req.body))
         .map_err(|e| EsError::x_content(format!("[1:{}] Failed to parse request body: {e}", e.column())))
+}
+
+/// A file of the storage, read from its beginning.
+struct StoredFile<'a> {
+    storage: &'a dyn cdb_format::storage::Storage,
+    at: u64,
+    size: u64,
+}
+
+impl std::io::Read for StoredFile<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (self.size - self.at).min(buf.len() as u64) as usize;
+        let piece = self
+            .storage
+            .read_at("catalog.json", self.at, n)
+            .map_err(std::io::Error::other)?;
+        buf[..piece.len()].copy_from_slice(&piece);
+        self.at += piece.len() as u64;
+        Ok(piece.len())
+    }
+}
+
+type RawJson = Box<serde_json::value::RawValue>;
+
+/// Reads a catalog as [`Server::write_catalog`] writes it: `index` gets the name and the text of every index, one after
+/// another; the other entries are returned.
+fn read_catalog(
+    file: impl std::io::Read,
+    index: impl FnMut(String, &str) -> serde_json::Result<()>,
+) -> serde_json::Result<Vec<(String, RawJson)>> {
+    use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, Visitor};
+    struct Top<F>(F);
+    struct Indices<'f, F>(&'f mut F);
+    impl<'de, F: FnMut(String, &str) -> serde_json::Result<()>> Visitor<'de> for Top<F> {
+        type Value = Vec<(String, RawJson)>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a catalog")
+        }
+        fn visit_map<A: MapAccess<'de>>(mut self, mut m: A) -> Result<Self::Value, A::Error> {
+            let mut rest = Vec::new();
+            while let Some(k) = m.next_key::<String>()? {
+                if k == "indices" {
+                    m.next_value_seed(Indices(&mut self.0))?;
+                } else {
+                    rest.push((k, m.next_value()?));
+                }
+            }
+            Ok(rest)
+        }
+    }
+    impl<'de, F: FnMut(String, &str) -> serde_json::Result<()>> DeserializeSeed<'de> for Indices<'_, F> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de, F: FnMut(String, &str) -> serde_json::Result<()>> Visitor<'de> for Indices<'_, F> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("the indices of a catalog")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
+            while let Some(k) = m.next_key::<String>()? {
+                let text: RawJson = m.next_value()?;
+                (self.0)(k, text.get()).map_err(A::Error::custom)?;
+            }
+            Ok(())
+        }
+    }
+    let mut d = serde_json::Deserializer::from_reader(file);
+    let rest = d.deserialize_map(Top(index))?;
+    d.end()?;
+    Ok(rest)
+}
+
+/// Whether a request changes nothing that others see: it may be ended at any allocation.
+fn reads_only(req: &Request) -> bool {
+    let segments = req.segments();
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        ["_internal", "shard", what] => matches!(
+            *what,
+            "query" | "dfs" | "fetch" | "suggest" | "numbers" | "segments" | "textstats" | "get"
+        ),
+        ["_internal", ..] => false,
+        _ => crate::auth::required_role(&req.method, &parts) == crate::auth::Role::Read,
+    }
+}
+
+/// Runs a part of a request that changes nothing: it may end at any allocation, with an error.
+pub(crate) fn guarded_reading<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
+    crate::memgov::guarded(|| crate::memgov::stoppable(f))
 }
 
 use crate::util::parse_keep_alive;
@@ -389,8 +480,8 @@ impl Server {
             budget,
             pits: Mutex::new(HashMap::new()),
             scrolls: Mutex::new(HashMap::new()),
-            node: std::sync::OnceLock::new(),
-            kv: std::sync::OnceLock::new(),
+            node: cdb_common::sync::OnceLock::new(),
+            kv: cdb_common::sync::OnceLock::new(),
             cluster_uuid: util::uuid(),
             snaps: Default::default(),
             saved: Mutex::default(),
@@ -403,7 +494,7 @@ impl Server {
         self
     }
 
-    pub(crate) fn cat(&self) -> std::sync::RwLockReadGuard<'_, Catalog> {
+    pub(crate) fn cat(&self) -> cdb_common::sync::RwLockReadGuard<'_, Catalog> {
         match self.catalog.read() {
             Ok(c) => c,
             Err(p) => p.into_inner(),
@@ -419,7 +510,10 @@ impl Server {
 
     pub fn handle(&self, req: &Request) -> Response {
         let t = Instant::now();
-        let r = crate::memgov::guarded(|| self.route(req));
+        let r = crate::memgov::guarded(|| match reads_only(req) {
+            true => crate::memgov::stoppable(|| self.route(req)),
+            false => self.route(req),
+        });
         let mut resp = match r {
             Ok(r) => r,
             Err(mut e) => {
@@ -445,7 +539,7 @@ impl Server {
         if let Some(fp) = req.param("filter_path").filter(|f| !f.is_empty()) {
             let trace = crate::obs::current();
             let _t = crate::obs::timer(&trace, 0, "filter_path", || J::Null);
-            let filtered = crate::memgov::guarded(|| {
+            let filtered = guarded_reading(|| {
                 // (the answer as a tree, with the text it is read from beside it)
                 crate::memgov::made(resp.body.len().saturating_mul(2), "<http_response>");
                 Ok(match serde_json::from_slice::<J>(&resp.body) {
@@ -757,35 +851,58 @@ impl Server {
         let Ok(size) = self.storage.size("catalog.json") else {
             return Ok(0);
         };
-        let raw = self.storage.read_at("catalog.json", 0, size as usize)?;
-        let v: J = util::read_deep(&raw).map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
+        let bad = |e: serde_json::Error| EsError::new(500, "corrupt_state_exception", e.to_string());
+        let file = std::io::BufReader::with_capacity(
+            1 << 20,
+            StoredFile {
+                storage: &*self.storage,
+                at: 0,
+                size,
+            },
+        );
         let mut cat = self.cat_mut();
-        for (n, d) in v["indices"].as_object().into_iter().flatten() {
-            let settings: Settings = serde_json::from_value(d["settings"].clone())
-                .map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
-            let mapping: Mapping = serde_json::from_value(d["mapping"].clone())
-                .map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
-            let known = (d["generation"].as_u64().unwrap_or(0), mapping);
-            let (generation, mapping) = Index::later_mapping(&*self.storage, &settings.uuid, known)?;
-            // (an index that is there: no shortage of memory may leave it out)
-            let idx = crate::memgov::acknowledged(|| {
-                Index::new(n, settings, mapping, self.storage.clone(), self.cache.clone())
-            })?
-            .with_generation(generation)
-            .into_shared();
-            idx.load_local()?;
-            cat.indices.insert(n.clone(), idx);
+        let mut failed = None;
+        // (one index at a time: a tree of all mappings beside the mappings may be more than the memory has, and then the
+        // server would never start again)
+        let rest = read_catalog(file, |n, text| {
+            let d: J = util::read_deep(text.as_bytes())?;
+            if let Err(e) = self.load_index(&mut cat, n, d) {
+                failed = Some(e);
+                return Err(serde::de::Error::custom("an index cannot be opened"));
+            }
+            Ok(())
+        });
+        if let Some(e) = failed {
+            return Err(e);
         }
-        if let Ok(a) = serde_json::from_value(v["aliases"].clone()) {
-            cat.aliases = a;
-        }
-        if let Ok(t) = serde_json::from_value(v["templates"].clone()) {
-            cat.templates = t;
-        }
-        if let Ok(m) = serde_json::from_value(v["meta"].clone()) {
-            cat.meta = m;
+        for (what, text) in rest.map_err(bad)? {
+            let v: J = util::read_deep(text.get().as_bytes()).map_err(bad)?;
+            match what.as_str() {
+                "aliases" => cat.aliases = serde_json::from_value(v).unwrap_or_default(),
+                "templates" => cat.templates = serde_json::from_value(v).unwrap_or_default(),
+                "meta" => cat.meta = serde_json::from_value(v).unwrap_or_default(),
+                _ => {}
+            }
         }
         Ok(cat.indices.len())
+    }
+
+    /// Opens the index `n` as the catalog has it.
+    fn load_index(&self, cat: &mut Catalog, n: String, mut d: J) -> EsResult<()> {
+        let bad = |e: serde_json::Error| EsError::new(500, "corrupt_state_exception", e.to_string());
+        let settings: Settings = serde_json::from_value(d["settings"].take()).map_err(bad)?;
+        let mapping: Mapping = serde_json::from_value(d["mapping"].take()).map_err(bad)?;
+        let known = (d["generation"].as_u64().unwrap_or(0), mapping);
+        let (generation, mapping) = Index::later_mapping(&*self.storage, &settings.uuid, known)?;
+        // (an index that is there: no shortage of memory may leave it out)
+        let idx = crate::memgov::acknowledged(|| {
+            Index::new(&n, settings, mapping, self.storage.clone(), self.cache.clone())
+        })?
+        .with_generation(generation)
+        .into_shared();
+        idx.load_local()?;
+        cat.indices.insert(n, idx);
+        Ok(())
     }
 
     /// Routing with the error as a value (internal calls).
@@ -1335,7 +1452,7 @@ impl Server {
             let op = if body.is_some() { "meta_put" } else { "meta_delete" };
             let mut change = json!({"op": op, "section": section, "name": name, "body": body});
             // (every master has to compare, or their states would part)
-            if n.masters_know() {
+            if n.masters_know(1) {
                 change["expect"] = json!(seen);
             }
             let r = n.propose_sync(change)?;
@@ -1694,20 +1811,7 @@ impl Server {
         valid_index_name(name)?;
         // index templates contribute settings, mappings and aliases; the request goes on top
         let body = &self.templates().apply(name, body);
-        let mut cat = self.cat_mut();
-        if let Some(i) = cat.indices.get(name) {
-            return Err(EsError::exists(name, &i.uuid));
-        }
-        if cat.aliases.contains_key(name) {
-            return Err(EsError::new(
-                400,
-                "invalid_index_name_exception",
-                format!("Invalid index name [{name}], already exists as alias"),
-            ));
-        }
-        for a in body.get("aliases").and_then(|x| x.as_object()).into_iter().flatten() {
-            check_alias_name(&cat, a.0)?;
-        }
+        let aliases = body.get("aliases").and_then(|x| x.as_object());
         let settings_probe = body.get("settings").and_then(|s| {
             s.get("number_of_shards")
                 .or_else(|| s.get("index.number_of_shards"))
@@ -1716,44 +1820,70 @@ impl Server {
         let add = settings_probe
             .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
             .unwrap_or(1);
-        // the Elasticsearch shard limit (cluster.max_shards_per_node): it bounds index auto-creation by writes
-        let open: u64 = cat.indices.values().map(|i| i.shard_count() as u64).sum();
-        if open + add > MAX_SHARDS {
-            return Err(EsError::new(
-                400,
-                "validation_exception",
-                format!("Validation Failed: 1: this action would add [{add}] shards, but this cluster currently has [{open}]/[{MAX_SHARDS}] maximum normal shards open;"),
-            ));
-        }
-        let mut settings = Settings::parse(body.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
-        match analysis_of {
-            Some(other) => (settings.analysis_version, settings.analysis_files) = other,
-            None => settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?,
-        }
-        let mapping = match body.get("mappings") {
-            Some(m) => Mapping::from_json(m)?,
-            None => Mapping::new(),
+        let free = |cat: &Catalog| {
+            if let Some(i) = cat.indices.get(name) {
+                return Err(EsError::exists(name, &i.uuid));
+            }
+            if cat.aliases.contains_key(name) {
+                return Err(EsError::new(
+                    400,
+                    "invalid_index_name_exception",
+                    format!("Invalid index name [{name}], already exists as alias"),
+                ));
+            }
+            for a in aliases.into_iter().flatten() {
+                check_alias_name(cat, a.0)?;
+            }
+            // the Elasticsearch shard limit (cluster.max_shards_per_node): it bounds index auto-creation by writes
+            let open: u64 = cat.indices.values().map(|i| i.shard_count() as u64).sum();
+            if open.saturating_add(add) > MAX_SHARDS {
+                return Err(EsError::new(
+                    400,
+                    "validation_exception",
+                    format!("Validation Failed: 1: this action would add [{add}] shards, but this cluster currently has [{open}]/[{MAX_SHARDS}] maximum normal shards open;"),
+                ));
+            }
+            Ok(())
         };
-        mapping.check_index_sort(&settings.sort)?;
-        crate::nested::check_fields_limit(&mapping, &settings)?;
-        if mapping.fields.len() > settings.total_fields_limit {
-            return Err(EsError::illegal(format!(
-                "Limit of total fields [{}] has been exceeded",
-                settings.total_fields_limit
-            )));
-        }
-        let idx = Index::new(name, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
-        crate::index::check_analyzers(&idx.mapping(), &idx.analyzers)?;
-        if let Some(a) = body.get("aliases").and_then(|x| x.as_object()) {
-            for (an, f) in a.iter().filter_map(|(an, ad)| Some((an, ad.get("filter")?))) {
+        free(&self.cat())?;
+        // (made without the lock of the catalog: it may take long, and much memory)
+        let idx = guarded_reading(|| {
+            let mut settings = Settings::parse(body.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
+            match analysis_of {
+                Some(other) => (settings.analysis_version, settings.analysis_files) = other,
+                None => settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?,
+            }
+            let mapping = match body.get("mappings") {
+                Some(m) => Mapping::from_json(m)?,
+                None => Mapping::new(),
+            };
+            mapping.check_index_sort(&settings.sort)?;
+            crate::nested::check_fields_limit(&mapping, &settings)?;
+            if mapping.fields.len() > settings.total_fields_limit {
+                return Err(EsError::illegal(format!(
+                    "Limit of total fields [{}] has been exceeded",
+                    settings.total_fields_limit
+                )));
+            }
+            let idx = Index::new(name, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
+            crate::index::check_analyzers(&idx.mapping(), &idx.analyzers)?;
+            for (an, f) in aliases
+                .into_iter()
+                .flatten()
+                .filter_map(|(an, ad)| Some((an, ad.get("filter")?)))
+            {
                 check_alias_filter(an, f)?;
             }
-            for (an, ad) in a {
-                cat.aliases
-                    .entry(an.clone())
-                    .or_default()
-                    .insert(name.to_string(), AliasMeta::from_def(ad));
-            }
+            Ok(idx)
+        })?;
+        let mut cat = self.cat_mut();
+        // (another request may have been faster)
+        free(&cat)?;
+        for (an, ad) in aliases.into_iter().flatten() {
+            cat.aliases
+                .entry(an.clone())
+                .or_default()
+                .insert(name.to_string(), AliasMeta::from_def(ad));
         }
         cat.indices.insert(name.to_string(), idx.clone());
         Ok(idx)
@@ -2034,8 +2164,8 @@ impl Server {
                 .map_or(4, |n| n.get())
                 .min(list.len());
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let out: Vec<std::sync::Mutex<Option<EsResult<()>>>> =
-                list.iter().map(|_| std::sync::Mutex::new(None)).collect();
+            let out: Vec<cdb_common::sync::Mutex<Option<EsResult<()>>>> =
+                list.iter().map(|_| cdb_common::sync::Mutex::new(None)).collect();
             std::thread::scope(|sc| {
                 for _ in 0..threads {
                     sc.spawn(|| loop {
@@ -2854,45 +2984,48 @@ impl Server {
                     .par_iter()
                     .enumerate()
                     .map(|(k, (action, idx, _, src, _, _))| {
-                        let i = window.start + k;
-                        let (index, join) = match targets.get(idx.as_str()) {
-                            Some(Some(r)) => r.clone()?,
-                            _ => {
-                                failed.check(idx, action == "create", src.as_deref())?;
-                                (self.write_target_op(idx, action == "create", src.as_deref())?, true)
-                            }
-                        };
-                        let parsed = match (action.as_str(), src) {
-                            // dropped or failed in a pipeline: nothing to parse
-                            _ if skipped(i) => None,
-                            ("index" | "create", Some(s)) => {
-                                let v: J = serde_json::from_slice(s).map_err(|e| {
-                                    EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column()))
-                                })?;
-                                if !v.is_object() {
-                                    return Err(EsError::document_parsing(
-                                        "[1:1] failed to parse: root must be an object",
-                                    ));
+                        crate::memgov::guarded(|| {
+                            let i = window.start + k;
+                            // (may create the index)
+                            let (index, join) = crate::memgov::unstoppable(|| match targets.get(idx.as_str()) {
+                                Some(Some(r)) => r.clone(),
+                                _ => {
+                                    failed.check(idx, action == "create", src.as_deref())?;
+                                    Ok((self.write_target_op(idx, action == "create", src.as_deref())?, true))
                                 }
-                                // (only a join field asks for a routing)
-                                if join {
-                                    crate::join::routing_check(&index, &v, routings[i].is_some()).map_err(
-                                        |mut e| {
-                                            e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
-                                            e
-                                        },
-                                    )?;
+                            })?;
+                            let parsed = match (action.as_str(), src) {
+                                // dropped or failed in a pipeline: nothing to parse
+                                _ if skipped(i) => None,
+                                ("index" | "create", Some(s)) => {
+                                    let v: J = serde_json::from_slice(s).map_err(|e| {
+                                        EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column()))
+                                    })?;
+                                    if !v.is_object() {
+                                        return Err(EsError::document_parsing(
+                                            "[1:1] failed to parse: root must be an object",
+                                        ));
+                                    }
+                                    // (only a join field asks for a routing)
+                                    if join {
+                                        crate::join::routing_check(&index, &v, routings[i].is_some()).map_err(
+                                            |mut e| {
+                                                e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
+                                                e
+                                            },
+                                        )?;
+                                    }
+                                    let mut d = index.parse_doc(&v).map_err(|mut e| {
+                                        e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
+                                        e
+                                    })?;
+                                    d.routing = routings[i].clone();
+                                    Some(d)
                                 }
-                                let mut d = index.parse_doc(&v).map_err(|mut e| {
-                                    e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
-                                    e
-                                })?;
-                                d.routing = routings[i].clone();
-                                Some(d)
-                            }
-                            _ => None,
-                        };
-                        Ok((index, parsed))
+                                _ => None,
+                            };
+                            Ok((index, parsed))
+                        })
                     })
                     .collect()
             });
@@ -3348,11 +3481,7 @@ impl Server {
             || json!({"part": "json", "bytes": req.body.len()}),
         );
         let c = crate::obs::clock(&trace);
-        // (the inner hits of join queries this rewrite asks for; those of enclosing searches are kept aside)
-        let saved_inner = crate::join::take_inner();
-        let rewritten = crate::rewrite::rewrite(self, &mut body, idx.copied());
-        let inner = crate::join::take_inner();
-        crate::join::restore_inner(saved_inner);
+        let (rewritten, inner) = crate::join::with_inner(|| crate::rewrite::rewrite(self, &mut body, idx.copied()));
         // (a query the rewrite refuses fails on the shards, as in Elasticsearch: reported once they are known)
         let rewritten = match rewritten {
             Ok(r) => r,
@@ -3501,7 +3630,7 @@ impl Server {
             };
             // (a changed mapping gives other answers over the same segments)
             // (the shards of an index stand together)
-            let first = |i: usize| i == 0 || !std::sync::Arc::ptr_eq(&targets[i].index, &targets[i - 1].index);
+            let first = |i: usize| i == 0 || !cdb_common::sync::Arc::ptr_eq(&targets[i].index, &targets[i - 1].index);
             let mapped: String = (0..targets.len())
                 .filter(|i| first(*i))
                 .map(|i| format!("~{}", targets[i].index.mapping.generation()))
@@ -3922,7 +4051,7 @@ impl Server {
         &self,
         body: &J,
         idx: Option<&&str>,
-    ) -> EsResult<Option<std::sync::Arc<crate::analysis::Analyzer>>> {
+    ) -> EsResult<Option<cdb_common::sync::Arc<crate::analysis::Analyzer>>> {
         let part = |name: &str| body.get(name).filter(|v| !v.is_null() && v.as_array() != Some(&vec![]));
         let tokenizer = match (part("tokenizer"), part("filter"), part("char_filter")) {
             (Some(t), ..) => t.clone(),
@@ -4557,7 +4686,7 @@ mod server_tests {
             bulk(&s, &format!("s{k}"), 300);
             assert_eq!(call(&s, "POST", "/lk/_refresh", "").0, 200);
         }
-        let (done, finished) = std::sync::mpsc::channel();
+        let (done, finished) = cdb_common::sync::mpsc::channel();
         let q: Vec<f32> = (0..32).map(|i| i as f32).collect();
         let query = json!({"knn": {"field": "v", "query_vector": q, "k": 10, "num_candidates": 500}}).to_string();
         for t in 0..4 {

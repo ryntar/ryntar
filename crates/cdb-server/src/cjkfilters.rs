@@ -5,8 +5,8 @@
 //! `KatakanaRomanizer`.
 use crate::analysis::Token;
 use crate::kuromoji::katakana_of;
+use cdb_common::sync::LazyLock;
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 // ------------------------------------------------------------------ readings
 

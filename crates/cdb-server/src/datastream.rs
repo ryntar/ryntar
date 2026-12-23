@@ -6,8 +6,8 @@
 //! The streams are kept as cluster-wide documents of the section `data_streams`:
 //! `{"template", "generation", "indices": [...]}`.
 
+use cdb_common::sync::Arc;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use serde_json::{json, Value as J};
 
@@ -90,7 +90,7 @@ fn create_backing(srv: &Server, name: &str, index: &str, with: Option<J>) -> EsR
 fn add_backing(srv: &Server, name: &str, index: &str, doc: J, old: Option<&str>) -> EsResult<Arc<Index>> {
     let at = crate::util::now_ms() as u64;
     let told = || get(srv, name).is_some_and(|d| indices_of(&d).iter().any(|i| i == index));
-    let with = srv.node.get().filter(|n| n.masters_know()).map(|_| {
+    let with = srv.node.get().filter(|n| n.masters_know(1)).map(|_| {
         let rolled: Vec<J> = old.iter().map(|o| json!([o, name, at])).collect();
         json!({"meta": [[SECTION, name, doc]], "rolled": rolled})
     });
@@ -473,7 +473,7 @@ pub fn write_of(srv: &Server, alias: &str) -> EsResult<(String, bool)> {
 pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool, body: &J) -> EsResult<()> {
     let at = crate::util::now_ms() as u64;
     let i = match srv.node.get() {
-        Some(n) if !n.masters_know() => crate::cluster::create_index_with(n, new, body, None)?,
+        Some(n) if !n.masters_know(1) => crate::cluster::create_index_with(n, new, body, None)?,
         Some(n) => {
             let moves = {
                 let cat = srv.cat();

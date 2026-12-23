@@ -14,9 +14,9 @@
 use crate::api::{Server, ServerConf};
 use crate::exec;
 use crate::http::Request;
+use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Random numbers

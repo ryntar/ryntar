@@ -5,9 +5,9 @@ use crate::index::SegState;
 use crate::multiterm::TermMatcher;
 use crate::query::{Res, ShardCtx};
 use crate::text::{idf, Postings, TextField};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{Map, Value as J};
-use std::sync::Arc;
 
 /// No limit on the distance between the parts (`max_gaps: -1`).
 pub const UNBOUNDED: u32 = u32::MAX;

@@ -100,7 +100,7 @@ impl Reader<'_> {
 }
 
 fn dict() -> &'static Dict {
-    static D: std::sync::LazyLock<Dict> = std::sync::LazyLock::new(|| {
+    static D: cdb_common::sync::LazyLock<Dict> = cdb_common::sync::LazyLock::new(|| {
         let raw = unpack(ENTRIES);
         let mut r = Reader { b: &raw, i: 0 };
         let n = r.u32() as usize;
@@ -275,9 +275,9 @@ pub struct Options {
     /// `kuromoji_baseform`: inflected words are given in their base form
     pub base_form: bool,
     /// `kuromoji_part_of_speech`: per part of speech, whether its words are dropped (leaving a position)
-    pub stop: Option<std::sync::Arc<[bool]>>,
+    pub stop: Option<cdb_common::sync::Arc<[bool]>>,
     /// `user_dictionary_rules`
-    pub user: Option<std::sync::Arc<UserDict>>,
+    pub user: Option<cdb_common::sync::Arc<UserDict>>,
     /// the single characters of `extended` mode are symbols, as in Lucene, not what the unknown word was taken for
     pub symbol_ngrams: bool,
     /// tokens carry what the dictionary says of them, for filters later in the chain
@@ -291,7 +291,7 @@ pub struct UserDict {
     entries: Vec<(Vec<u16>, Vec<usize>)>,
     /// per entry: the readings of its segments and its part of speech
     /// (shared by the tokens: a reading may be longer than all of the text)
-    details: Vec<(Vec<std::sync::Arc<str>>, std::sync::Arc<str>)>,
+    details: Vec<(Vec<cdb_common::sync::Arc<str>>, cdb_common::sync::Arc<str>)>,
     /// surface → its entry
     places: std::collections::HashMap<Vec<u16>, usize>,
     /// first unit → the lengths of the surfaces that start with it, the longest first
@@ -306,7 +306,7 @@ const USER_ID: u16 = 5;
 impl UserDict {
     /// The bytes of the longest reading: one may be of any length.
     pub fn longest_reading(&self) -> usize {
-        let of = |d: &(Vec<std::sync::Arc<str>>, std::sync::Arc<str>)| d.0.iter().map(|r| r.len()).max();
+        let of = |d: &(Vec<cdb_common::sync::Arc<str>>, cdb_common::sync::Arc<str>)| d.0.iter().map(|r| r.len()).max();
         self.details.iter().filter_map(of).max().unwrap_or(0)
     }
 
@@ -419,8 +419,8 @@ impl Options {
 
 /// The parts of speech to drop as a table over the dictionary's list; `None` — the default tags of the
 /// `kuromoji` analyzer.
-pub fn stop_tags(tags: Option<&[String]>) -> std::sync::Arc<[bool]> {
-    static DEFAULT: std::sync::LazyLock<std::sync::Arc<[bool]>> = std::sync::LazyLock::new(|| {
+pub fn stop_tags(tags: Option<&[String]>) -> cdb_common::sync::Arc<[bool]> {
+    static DEFAULT: cdb_common::sync::LazyLock<cdb_common::sync::Arc<[bool]>> = cdb_common::sync::LazyLock::new(|| {
         let tags: std::collections::HashSet<&str> = STOP_TAGS
             .lines()
             .map(str::trim)
@@ -436,8 +436,8 @@ pub fn stop_tags(tags: Option<&[String]>) -> std::sync::Arc<[bool]> {
 
 /// The part of speech of a single character of an unknown word (Lucene's `NGRAM`): a general symbol.
 fn symbol_pos() -> u16 {
-    static AT: std::sync::LazyLock<u16> =
-        std::sync::LazyLock::new(|| POS.lines().position(|p| p == "記号-一般").unwrap_or(0) as u16);
+    static AT: cdb_common::sync::LazyLock<u16> =
+        cdb_common::sync::LazyLock::new(|| POS.lines().position(|p| p == "記号-一般").unwrap_or(0) as u16);
     *AT
 }
 
@@ -478,9 +478,9 @@ impl DictAttr {
 }
 
 /// The reading of dictionary entry `k` in katakana; an entry without one reads as it is written.
-fn reading(k: usize, surface: &str) -> std::sync::Arc<str> {
+fn reading(k: usize, surface: &str) -> cdb_common::sync::Arc<str> {
     // per entry: a length `n << 1 | 1` and `n` katakana as offsets from U+30A0, or `n << 1` and `n` UTF-16 units
-    static R: std::sync::LazyLock<(Vec<u8>, Vec<u32>)> = std::sync::LazyLock::new(|| {
+    static R: cdb_common::sync::LazyLock<(Vec<u8>, Vec<u32>)> = cdb_common::sync::LazyLock::new(|| {
         let raw = unpack(READINGS);
         let mut at = Vec::with_capacity(dict().morphs.len());
         let mut i = 0usize;

@@ -30,13 +30,11 @@ impl Capped {
             return false;
         }
         PEAK.fetch_max(now, Ordering::Relaxed);
-        cdb_server::allocated(n as isize);
         true
     }
 
     fn give(&self, n: usize) {
         LIVE.fetch_sub(n, Ordering::Relaxed);
-        cdb_server::allocated(-(n as isize));
     }
 }
 
@@ -73,7 +71,7 @@ unsafe impl std::alloc::GlobalAlloc for Capped {
 }
 
 #[global_allocator]
-static GLOBAL: Capped = Capped(mimalloc::MiMalloc);
+static GLOBAL: cdb_server::Allocator<Capped> = cdb_server::Allocator(Capped(mimalloc::MiMalloc));
 
 struct Target {
     http: SocketAddr,
@@ -96,7 +94,7 @@ impl Target {
     /// A request, its status and the beginning of the answer (all of it is read).
     fn send(&self, method: &str, path: &str, body: &str) -> (u16, String) {
         let mut c = TcpStream::connect(self.http).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(240))).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(90))).unwrap();
         let head = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             body.len()
@@ -147,6 +145,17 @@ impl Target {
             b.push_str(&format!("{{\"index\":{{\"_index\":\"{index}\"}}}}\n{d}\n"));
         }
         assert_eq!(self.send("POST", "/_bulk?refresh=true", &b).0, 200);
+    }
+
+    /// How many documents the query finds.
+    fn count(&self, index: &str, query: Value) -> u64 {
+        let (status, text) = self.send(
+            "POST",
+            &format!("/{index}/_count"),
+            &json!({ "query": query }).to_string(),
+        );
+        assert_eq!(status, 200, "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()["count"].as_u64().unwrap()
     }
 
     fn sql(&self, q: String) {
@@ -225,6 +234,16 @@ fn script(t: &Target, source: String) {
     let aggs = json!({"m": {"scripted_metric": {
         "init_script": "", "map_script": "", "combine_script": source, "reduce_script": "return 1"}}});
     t.json("POST", "/few/_search", json!({"size": 0, "aggs": aggs}));
+}
+
+/// `field` becomes `text` 2^`times` times.
+fn doubled(field: &str, times: usize) -> Vec<Value> {
+    vec![json!({"set": {"field": field, "value": format!("{{{{{field}}}}}{{{{{field}}}}}")}}); times]
+}
+
+/// Doublings of this round, `full` in the last.
+fn doublings(t: &Target, full: usize) -> usize {
+    full - t.part.ilog2() as usize
 }
 
 fn simulate(t: &Target, processors: Vec<Value>, doc: Value) {
@@ -430,7 +449,133 @@ const ATTACKS: &[Attack] = &[
             json!({"t": words.join(" ")}),
         );
     }),
+    ("texts that make much keep their documents", |t| {
+        let i = t.ix();
+        let analysis = json!({
+            "filter": {"e": {"type": "edge_ngram", "min_gram": 1, "max_gram": 20}},
+            "analyzer": {"z": {"type": "custom", "tokenizer": "standard", "filter": ["e"]}}});
+        let props = json!({"t": {"type": "text", "analyzer": "z"}});
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"number_of_shards": 1, "analysis": analysis}, "mappings": {"properties": props}}),
+        );
+        let n = t.n(1500);
+        let text = |d: usize| {
+            let long = if d % 50 == 0 { 20_000 } else { 300 };
+            let words: Vec<String> = (0..long).map(|w| format!("w{}x{d}y{w}", w * 7919 % 10_007)).collect();
+            format!("{} last{d}", words.join(" "))
+        };
+        t.docs(&i, (0..n).map(|d| json!({ "t": text(d) })));
+        assert_eq!(t.count(&i, json!({"exists": {"field": "t"}})), n as u64);
+        for d in [0, n / 2, n - 1] {
+            assert!(t.count(&i, json!({"term": {"t": format!("last{d}")}})) >= 1, "{d}");
+        }
+    }),
+    ("an array of texts", |t| {
+        let i = t.ix();
+        let analysis = json!({"filter": {"e": {"type": "edge_ngram", "min_gram": 1, "max_gram": 1_000_000}},
+            "analyzer": {"z": {"type": "custom", "tokenizer": "keyword", "filter": ["e"]}}});
+        let props = json!({"t": {"type": "text", "analyzer": "z"}});
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"analysis": analysis}, "mappings": {"properties": props}}),
+        );
+        let texts: Vec<String> = (0..t.n(100)).map(|i| format!("{i:04}{}", "x".repeat(8000))).collect();
+        let status = t.json("PUT", &format!("/{i}/_doc/1?refresh=true"), json!({ "t": texts }));
+        if status < 300 {
+            assert_eq!(t.count(&i, json!({"term": {"t": "0000x"}})), 1);
+        }
+    }),
+    ("graphs of tokens", |t| {
+        let i = t.ix();
+        let analysis =
+            json!({"analyzer": {"z": {"type": "custom", "tokenizer": "whitespace", "filter": ["flatten_graph"]}}});
+        let props = json!({"t": {"type": "text", "analyzer": "z"}});
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"analysis": analysis}, "mappings": {"properties": props}}),
+        );
+        t.json(
+            "PUT",
+            &format!("/{i}/_doc/1?refresh=true"),
+            json!({"t": "b ".repeat(t.n(4_000_000))}),
+        );
+    }),
+    ("search as you type", |t| {
+        let i = t.ix();
+        let props = json!({"t": {"type": "search_as_you_type"}});
+        t.ok("PUT", &format!("/{i}"), json!({"mappings": {"properties": props}}));
+        let words: Vec<String> = (0..t.n(150_000)).map(|i| format!("w{i:05}")).collect();
+        let status = t.json("PUT", &format!("/{i}/_doc/1"), json!({"t": words.join(" ")}));
+        t.ok("PUT", &format!("/{i}/_doc/2"), json!({"t": "x"}));
+        t.ok("POST", &format!("/{i}/_refresh"), json!({}));
+        let all = 1 + (status < 300) as u64;
+        assert_eq!(t.count(&i, json!({"exists": {"field": "t"}})), all);
+    }),
+    ("an ordinary long text", |t| {
+        let i = t.ix();
+        let analysis = json!({"analyzer": {"z": {"type": "custom", "tokenizer": "standard",
+            "filter": ["lowercase", "asciifolding", "stop", "porter_stem"]}}});
+        let props = json!({"t": {"type": "text", "analyzer": "z"}});
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"analysis": analysis}, "mappings": {"properties": props}}),
+        );
+        let words: Vec<String> = (0..t.n(400_000)).map(|i| format!("w{:04}", i % 9000)).collect();
+        t.ok(
+            "PUT",
+            &format!("/{i}/_doc/1?refresh=true"),
+            json!({"t": words.join(" ")}),
+        );
+        assert_eq!(t.count(&i, json!({"match": {"t": "w0001"}})), (words.len() > 1) as u64);
+    }),
     // --- aggregations
+    ("percentiles in every bucket", |t| {
+        let mut subs = map(t.n(300), |i| {
+            (
+                format!("m{i}"),
+                json!({"moving_percentiles": {"buckets_path": "p", "window": 1, "shift": 1}}),
+            )
+        });
+        subs["p"] = json!({"percentiles": {"field": "n"}});
+        histogram(t, json!({}), subs);
+    }),
+    ("percents of a pipeline", |t| {
+        t.few();
+        let p = json!({"percentiles_bucket": {"buckets_path": "h>_count", "keyed": false, "percents": vec![1; t.n(2_500_000)]}});
+        t.json(
+            "POST",
+            "/few/_search",
+            json!({"size": 0, "aggs": {"h": {"histogram": {"field": "n", "interval": 1}}, "p": p}}),
+        );
+    }),
+    ("metrics of many ranges", |t| {
+        t.few();
+        let ranges: Vec<Value> = (0..5000).map(|i| json!({ "from": i })).collect();
+        let subs = map(t.n(200), |i| (format!("v{i}"), json!({"value_count": {"field": "n"}})));
+        t.json(
+            "POST",
+            "/few/_search",
+            json!({"size": 0, "aggs": {"r": {"range": {"field": "n", "ranges": ranges}, "aggs": subs}}}),
+        );
+    }),
+    ("long keys of a bucket_sort", |t| {
+        let i = t.ix();
+        t.docs(
+            &i,
+            (0..t.n(3000)).map(|i| json!({"k": format!("{i:06}{}", "k".repeat(31_000))})),
+        );
+        let subs = json!({"s": {"bucket_sort": {"sort": ["_key"]}}});
+        t.json(
+            "POST",
+            &format!("/{i}/_search"),
+            json!({"size": 0, "aggs": {"a": {"terms": {"field": "k.keyword", "size": 10_000}, "aggs": subs}}}),
+        );
+    }),
     ("sources of multi_terms and composite", |t| {
         let i = t.ix();
         t.docs(&i, (0..9000).map(|i| json!({"n": i})));
@@ -528,7 +673,128 @@ const ATTACKS: &[Attack] = &[
             );
         }
     }),
+    ("a long key many times", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {"k": {"type": "keyword"}, "c": {"type": "long"}}}}),
+        );
+        t.docs(&i, (0..10).map(|_| json!({"k": "k".repeat(32_000), "c": 1})));
+        let sort = vec!["k"; t.n(20_000)];
+        for more in [json!({}), json!({"fields": ["c"]})] {
+            let mut b = json!({"size": 10, "sort": sort});
+            for (k, v) in more.as_object().unwrap() {
+                b[k] = v.clone();
+            }
+            t.json("POST", &format!("/{i}/_search"), b);
+        }
+    }),
+    ("ties of the first key", |t| {
+        let i = t.ix();
+        t.ok("PUT", &format!("/{i}"), json!({"settings": {"number_of_shards": 1}}));
+        t.docs(&i, (0..20_000).map(|i| json!({"c": 1, "n": i})));
+        let mut sort = vec!["c"];
+        sort.extend(vec!["n"; t.n(4000)]);
+        t.json("POST", &format!("/{i}/_search"), json!({"size": 1, "sort": sort}));
+    }),
+    ("copies of shards in lists", |t| {
+        let i = t.ix();
+        let shards = t.n(500);
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"number_of_shards": shards, "number_of_replicas": 0}}),
+        );
+        t.json(
+            "PUT",
+            &format!("/{i}/_settings"),
+            json!({"number_of_replicas": 2_000_000_000}),
+        );
+        for path in [
+            "/_cluster/state/routing_nodes",
+            "/_cluster/state",
+            "/_cat/shards?format=json",
+        ] {
+            t.send("GET", path, "");
+        }
+        t.ok("DELETE", &format!("/{i}"), json!({}));
+    }),
     // --- ingest
+    ("an operand for every item", |t| {
+        let (n, long) = (4000, "p".repeat(t.n(1 << 20)));
+        let list = |f: &dyn Fn(usize) -> String, sep: &str| (0..n).map(f).collect::<Vec<_>>().join(sep);
+        simulate(
+            t,
+            vec![json!({"kv": {"field": "a", "field_split": " ", "value_split": "=", "prefix": long}})],
+            json!({"a": list(&|i| format!("k{i}=1"), " ")}),
+        );
+        simulate(
+            t,
+            vec![json!({"dissect": {"field": "a", "pattern": vec!["%{+x}"; n].join(" "), "append_separator": long}})],
+            json!({"a": vec!["y"; n].join(" ")}),
+        );
+        let fields: Vec<String> = (0..n).map(|i| format!("t{i}")).collect();
+        simulate(
+            t,
+            vec![json!({"csv": {"field": "a", "target_fields": fields, "empty_value": long}})],
+            json!({"a": ",".repeat(n - 1)}),
+        );
+    }),
+    ("trees out of a long text", |t| {
+        let mut p = doubled("a", doublings(t, 22));
+        p.push(json!({"set": {"field": "a", "value": "[{{a}}0]"}}));
+        p.push(json!({"json": {"field": "a"}}));
+        simulate(t, p, json!({"a": "0,0,0,0,"}));
+        let mut p = doubled("a", doublings(t, 22));
+        p.push(json!({"csv": {"field": "a", "target_fields": (0..5000).map(|i| format!("t{i}")).collect::<Vec<_>>()}}));
+        simulate(t, p, json!({"a": "0,0,0,0,"}));
+    }),
+    ("a script after a split", |t| {
+        let a = "x,".repeat(t.n(3_000_000));
+        let split = json!({"split": {"field": "a", "separator": ",", "target_field": "b"}});
+        for next in [
+            json!({"script": {"source": "ctx.q=1"}}),
+            json!({"set": {"if": "true", "field": "q", "value": 1}}),
+            json!({"sort": {"field": "b"}}),
+        ] {
+            simulate(t, vec![split.clone(), next], json!({ "a": a }));
+        }
+    }),
+    ("control characters as text", |t| {
+        let mut p = doubled("a", doublings(t, 22));
+        p.push(json!({"set": {"field": "l", "value": [["{{a}}", "{{a}}", "{{a}}"]]}}));
+        p.push(json!({"convert": {"field": "l", "type": "string"}}));
+        simulate(t, p, json!({"a": "\u{1}".repeat(8)}));
+        let mut p = doubled("a", doublings(t, 23));
+        p.push(json!({"uppercase": {"field": "a"}}));
+        simulate(t, p, json!({"a": "\u{390}".repeat(4)}));
+        let mut p = doubled("a", doublings(t, 23));
+        p.push(json!({"grok": {"field": "a", "patterns": ["^y"]}}));
+        simulate(t, p, json!({"a": "xxxxxxxx"}));
+    }),
+    ("tables of regular expressions", |t| {
+        let sep = |k: usize| format!("\\b\\w{}{k}", "()".repeat(t.n(1390)));
+        let a = "é".repeat(3000);
+        let split = |k: usize| json!({"split": {"field": "a", "separator": sep(k), "target_field": format!("b{k}")}});
+        simulate(t, (0..12).map(split).collect(), json!({ "a": a }));
+        let kv = |k: usize| {
+            json!({"kv": {"field": "a", "field_split": sep(100 + k), "value_split": sep(200 + k),
+                "ignore_failure": true, "target_field": format!("b{k}")}})
+        };
+        simulate(t, (0..6).map(kv).collect(), json!({ "a": a }));
+    }),
+    ("a regular expression refused under pressure", |t| {
+        let i = t.ix();
+        t.ok("PUT", &format!("/{i}"), json!({}));
+        let p = "\\w".repeat(t.n(8000));
+        t.json(
+            "PUT",
+            &format!("/{i}/_mapping"),
+            json!({"dynamic_templates": [{"a": {"match_pattern": "regex", "match": p, "mapping": {"type": "keyword"}}}]}),
+        );
+        t.ok("POST", &format!("/{i}/_doc"), json!({"new_field": 1}));
+    }),
     ("a text that doubles", |t| {
         let mut p = vec![json!({"set": {"field": "a", "value": "{{a}}{{a}}"}}); 20];
         p.push(json!({"gsub": {"field": "a", "pattern": "x", "replacement": "y".repeat(t.n(10_000))}}));
@@ -589,7 +855,85 @@ const ATTACKS: &[Attack] = &[
             script(t, format!("{fill} def k=[{}]; return 1", many(call, t.n(400))));
         }
     }),
+    ("maps and lists of a script", |t| {
+        t.few();
+        let puts: Vec<String> = (0..500).map(|i| format!("a{i}=m.put(i++,1)")).collect();
+        let source = format!(
+            "def m=[:]; int i=0; while(i<{}){{def {};}} return 1",
+            t.n(40_000_000),
+            puts.join(",")
+        );
+        script(t, source.clone());
+        t.json("POST", "/few/_update/1", json!({"script": {"source": source}}));
+        let adds = "l.add(1);".repeat(500);
+        script(
+            t,
+            format!("def l=[]; for(int i=0;i<{};i++){{{adds}}} return 1", t.n(20_000)),
+        );
+        for (inner, outer) in [(1000, 3500), (100, 35_000)] {
+            t.json(
+                "POST",
+                "/few/_update/1",
+                json!({"script": {"source": format!("def l=[]; for(int i=0;i<{inner};i++){{l.add(0)}} def o=[]; for(int i=0;i<{};i++){{o.add(l)}} ctx._source.a=o", t.n(outer))}}),
+            );
+        }
+        t.ok("DELETE", "/few", json!({}));
+    }),
     // --- ES|QL
+    ("a column replaced again and again", |t| {
+        let row: Vec<String> = (1..=t.n(50_000)).map(|i| i.to_string()).collect();
+        t.esql(format!("ROW {} | EVAL {}", row.join(","), many("a=1", 5000)));
+    }),
+    ("literal shapes in conditions", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {"loc": {"type": "geo_point"}}}}),
+        );
+        t.docs(&i, (0..10).map(|_| json!({"loc": {"lat": 1.0, "lon": 1.0}})));
+        let shape = format!("POLYGON((1 1,{}1 1))", "1 1,".repeat(20_000));
+        let c = vec!["ST_INTERSECTS(loc,s)"; t.n(800)].join(" AND ");
+        t.esql(format!("FROM {i} | EVAL s=TO_GEOSHAPE(\"{shape}\") | WHERE {c}"));
+    }),
+    ("aggregates of ES|QL", |t| {
+        let a = "x".repeat(500_000);
+        t.esql(format!("ROW a=\"{a}\" | STATS {}", many("MAX(a)", t.n(1500))));
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {"loc": {"type": "geo_point"}, "k": {"type": "keyword"}}}}),
+        );
+        t.docs(
+            &i,
+            (0..3000).map(|i| json!({"k": format!("k{i}"), "loc": format!("{},{}", i % 80, i % 170)})),
+        );
+        t.esql(format!("FROM {i} | STATS {} BY k", many("COUNT(*)", t.n(100_000))));
+        t.esql(format!(
+            "FROM {i} | STATS {} BY ST_GEOHASH(loc,12)",
+            many("COUNT(*)", t.n(100_000))
+        ));
+    }),
+    // --- EQL
+    ("long sequences", |t| {
+        let i = t.ix();
+        t.docs(
+            &i,
+            (0..2500).map(|i| json!({"@timestamp": 1_700_000_000_000u64 + i, "l": vec![1; 200]})),
+        );
+        let q = format!("sequence {}", "[any where true] ".repeat(t.n(256).max(2)));
+        t.json(
+            "POST",
+            &format!("/{i}/_eql/search"),
+            json!({"size": 10_000, "query": q}),
+        );
+        t.json(
+            "POST",
+            &format!("/{i}/_eql/search"),
+            json!({"size": 10_000, "fetch_size": 10_000, "query": "any where true"}),
+        );
+    }),
     ("columns of ROW", |t| {
         let more: Vec<String> = (0..t.n(40_000)).map(|i| format!("b{i}=a")).collect();
         t.esql(format!("ROW a=\"{}\", {}", "x".repeat(500_000), more.join(", ")));
@@ -639,6 +983,35 @@ const ATTACKS: &[Attack] = &[
             "POST",
             "/_sql?format=csv",
             json!({"query": format!("SELECT {} FROM {i}", many("a", t.n(400_000)))}),
+        );
+    }),
+    ("keys of SQL", |t| {
+        let i = t.ix();
+        t.docs(&i, (0..100).map(|i| json!({"a": i})));
+        t.sql(format!("SELECT a FROM {i} GROUP BY {}", many("a", t.n(490_000))));
+        t.sql(format!("SELECT a FROM {i} ORDER BY {}", many("a", t.n(490_000))));
+    }),
+    ("documents with long lists", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {"o": {"type": "object", "enabled": false}}}}),
+        );
+        for _ in 0..4 {
+            t.docs(
+                &i,
+                (0..250).map(|i| json!({"id": i, "g": "a b", "o": {"l": vec![1; t.n(16_000)]}})),
+            );
+        }
+        t.sql(format!("SELECT id FROM {i}"));
+        t.sql(format!("SELECT g FROM {i}"));
+        t.esql(format!("FROM {i} | LIMIT 1000"));
+        t.esql(format!("FROM {i} | SORT {} | LIMIT 1000", many("id", 1000)));
+        t.json(
+            "POST",
+            "/_sql?format=csv",
+            json!({"query": format!("SELECT {} FROM {i}", many("g", t.n(200_000)))}),
         );
     }),
     ("problems of SQL", |t| {
@@ -701,6 +1074,7 @@ fn attacked(name: &str) {
     let dir = std::env::temp_dir().join(format!("ryntar-memory-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     cdb_server::pretend(TOTAL);
+    cdb_server::end_requests();
     CAP.store(TOTAL, Ordering::Relaxed);
     let server = Server::builder(Config {
         http_addr: "127.0.0.1:0".into(),
@@ -717,7 +1091,7 @@ fn attacked(name: &str) {
     })
     .start()
     .expect("start");
-    for part in [1024, 256, 64, 16, 4, 2, 1] {
+    for part in [1024, 256, 64, 32, 16, 8, 4, 3, 2, 1] {
         let t = Target {
             http: server.addr(),
             kv: server.kv_addr().expect("kv"),

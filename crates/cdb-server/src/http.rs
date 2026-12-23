@@ -5,10 +5,10 @@
 //! an async runtime would only add context switches here. One thread per connection, bounded by `max_connections`.
 use crate::tls::{self, Tls};
 use cdb_common::log::{Level, Module};
+use cdb_common::sync::{Arc, Condvar, Mutex, RwLock};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -107,6 +107,7 @@ struct SentGuard {
 
 impl Drop for SentGuard {
     fn drop(&mut self) {
+        let _firm = cdb_common::sync::Firm::new();
         if std::thread::panicking() {
             return;
         }
@@ -1043,7 +1044,10 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> 
         pool.in_place_scope(|sc| {
             for (i, p) in parts.iter().enumerate().skip(1) {
                 let slot = &done[i];
-                sc.spawn(move |_| *slot.lock().unwrap_or_else(|e| e.into_inner()) = part(p, i + 1 == n));
+                sc.spawn(move |_| {
+                    let done = crate::memgov::unstoppable(|| part(p, i + 1 == n));
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = done;
+                });
             }
             if let Some(p) = parts.first() {
                 *done[0].lock().unwrap_or_else(|e| e.into_inner()) = part(p, n == 1);
@@ -1523,7 +1527,7 @@ mod tests {
     fn on_sent_after_write() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel::<(bool, bool, usize, bool)>();
+        let (tx, rx) = cdb_common::sync::mpsc::channel::<(bool, bool, usize, bool)>();
         let handler: Handler = Arc::new(move |_req: &Request| {
             let started = read_start();
             let mut r = Response::json(200, vec![b' '; 1000]);
@@ -1560,7 +1564,7 @@ mod tests {
         let (mut srv, _) = listener.accept().unwrap();
         drop(client);
         std::thread::sleep(Duration::from_millis(50));
-        let (tx, rx) = std::sync::mpsc::channel::<(bool, bool, usize)>();
+        let (tx, rx) = cdb_common::sync::mpsc::channel::<(bool, bool, usize)>();
         // larger than any socket buffer: the peer's reset fails the write
         let mut r = Response::json(200, vec![b' '; 32 << 20]);
         r.on_sent = Some(Box::new(move |s: Sent| {

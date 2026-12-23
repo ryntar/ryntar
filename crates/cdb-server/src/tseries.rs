@@ -10,9 +10,9 @@ use crate::index::{Dv, SegState, STRUCTS};
 use crate::mapping::{FType, FieldDef, Mapping, Settings};
 use crate::query::ShardCtx;
 use crate::util::{murmur3_x64_128, murmur3_x86_32};
+use cdb_common::sync::Arc;
 use serde_json::{Map, Value as J};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 pub const DEFAULT_SIZE: usize = 10_000;
 

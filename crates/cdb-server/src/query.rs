@@ -8,12 +8,12 @@ use crate::index::{parse_date, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef, Mapping};
 use crate::phrasematch::{Repeats, Sloppy};
 use crate::text::{idf, Bm25, TextField};
+use cdb_common::sync::Arc;
 use cdb_engine::scan::Pred;
 use cdb_engine::schema::Value;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// Request limits with the Elasticsearch defaults. Everything a client can scale a single request with
 /// (clauses, nesting, terms, buckets) is bounded here, in one place.
@@ -2089,20 +2089,20 @@ pub struct ShardCtx<'a> {
     pub scores: bool,
     /// (column, value) → (doc frequency, docs with the field, values of the field) of a keyword term over
     /// the whole shard: computed once per request, not once per segment
-    kw_stats: std::sync::Mutex<HashMap<(u32, Box<str>), (u64, u64, u64)>>,
+    kw_stats: cdb_common::sync::Mutex<HashMap<(u32, Box<str>), (u64, u64, u64)>>,
     /// (segment file id, column) → the segment's text index of the field, as the structure cache gave it:
     /// the BM25 statistics and the scorers of one request ask for it several times per segment, and the
     /// structure cache is shared by every thread of the server
-    text_fields: std::sync::Mutex<HashMap<(u64, u32), Arc<TextField>>>,
+    text_fields: cdb_common::sync::Mutex<HashMap<(u64, u32), Arc<TextField>>>,
     /// Expansions of fuzzy and prefix terms over the shard dictionary, by a key describing the expansion:
     /// (term, weight) list and the blended document frequency. Built once per request — every segment of the
     /// shard reuses it.
-    expansions: std::sync::Mutex<HashMap<String, Arc<Expansion>>>,
+    expansions: cdb_common::sync::Mutex<HashMap<String, Arc<Expansion>>>,
     /// Query strings expanded against this index's mapping, by the address of the parsed syntax tree:
     /// expanded once per request, evaluated on every segment.
-    expanded: std::sync::Mutex<HashMap<usize, Arc<Q>>>,
+    expanded: cdb_common::sync::Mutex<HashMap<usize, Arc<Q>>>,
     /// The tokens left of a pruned `sparse_vector` query, by the address of the query: statistics of all segments.
-    sparse_kept: std::sync::Mutex<HashMap<String, SparseTokens>>,
+    sparse_kept: cdb_common::sync::Mutex<HashMap<String, SparseTokens>>,
     /// `knn` queries: the default `k` and the clauses already evaluated on this shard
     pub knn: crate::vectors::KnnCtx,
     /// The segments term statistics are taken over when not those of the shard: all shards of the index
@@ -2111,11 +2111,11 @@ pub struct ShardCtx<'a> {
     /// statistics of all shards from a DFS phase between nodes (they win over `stat_segs`)
     pub dfs_stats: Option<Arc<DfsStats>>,
     /// the DFS phase itself: the statistics this shard looks up are recorded here
-    pub dfs_collect: Option<Arc<std::sync::Mutex<DfsStats>>>,
+    pub dfs_collect: Option<Arc<cdb_common::sync::Mutex<DfsStats>>>,
     /// set when the segments of the context are the tables of a nested path (see `nested`)
     pub(crate) scope: Option<crate::nested::Scope<'a>>,
     /// the contexts of the nested paths evaluated from this one
-    pub(crate) kids: std::sync::Mutex<Vec<(String, Arc<ShardCtx<'a>>)>>,
+    pub(crate) kids: cdb_common::sync::Mutex<Vec<(String, Arc<ShardCtx<'a>>)>>,
     /// runtime fields of the request read by aggregations and sorting
     pub runtime: Vec<Arc<crate::runtime::RuntimeField>>,
     /// queries and filters run on the clause executor (`exec`), not on `eval`: fixed when the context is made
@@ -2126,10 +2126,10 @@ pub struct ShardCtx<'a> {
     pub(crate) term_lists: Arc<TermLists>,
     /// core predicates of `range` queries (bounds and date options as the key), converted once per request
     /// instead of once per segment (see `exec::clause::range_pred_cached`)
-    pub(crate) range_preds: std::sync::Mutex<RangePreds>,
+    pub(crate) range_preds: cdb_common::sync::Mutex<RangePreds>,
     /// the documents of the filters of aggregations, by the address of the query and the segment: kept while
     /// aggregations are collected for one bucket after another (`aggs::ext::replay`), `None` otherwise
-    pub(crate) agg_filters: std::sync::Mutex<Option<AggFilters>>,
+    pub(crate) agg_filters: cdb_common::sync::Mutex<Option<AggFilters>>,
     /// what this shard's part of the request holds in the query memory pool (`qmem`): given back when the
     /// context is dropped
     pub(crate) mem: crate::qmem::QueryMem,
@@ -2410,9 +2410,9 @@ pub(crate) fn const_scores(docs: &RoaringBitmap, rows: u32, v: f32) -> Vec<f32> 
 /// address cannot be reused by another list while the entry exists. Each entry is converted once: a shard that
 /// asks while another converts it waits for that result.
 #[derive(Default)]
-pub struct TermLists(std::sync::Mutex<HashMap<(usize, String, u32), Arc<TermList>>>);
+pub struct TermLists(cdb_common::sync::Mutex<HashMap<(usize, String, u32), Arc<TermList>>>);
 
-pub(crate) type TermList = (Arc<Vec<J>>, std::sync::Mutex<Option<crate::exec::TermsPred>>);
+pub(crate) type TermList = (Arc<Vec<J>>, cdb_common::sync::Mutex<Option<crate::exec::TermsPred>>);
 
 impl TermLists {
     /// The entry of `values` in `index` over column `col` (made empty when new).
@@ -2420,7 +2420,7 @@ impl TermLists {
         let key = (Arc::as_ptr(values) as usize, index.to_string(), col);
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         m.entry(key)
-            .or_insert_with(|| Arc::new((values.clone(), std::sync::Mutex::new(None))))
+            .or_insert_with(|| Arc::new((values.clone(), cdb_common::sync::Mutex::new(None))))
             .clone()
     }
 }
@@ -2438,22 +2438,22 @@ impl<'a> ShardCtx<'a> {
             snap,
             mapping,
             scores,
-            kw_stats: std::sync::Mutex::new(HashMap::new()),
-            text_fields: std::sync::Mutex::new(HashMap::new()),
-            expansions: std::sync::Mutex::new(HashMap::new()),
-            expanded: std::sync::Mutex::new(HashMap::new()),
+            kw_stats: cdb_common::sync::Mutex::new(HashMap::new()),
+            text_fields: cdb_common::sync::Mutex::new(HashMap::new()),
+            expansions: cdb_common::sync::Mutex::new(HashMap::new()),
+            expanded: cdb_common::sync::Mutex::new(HashMap::new()),
             sparse_kept: Default::default(),
             knn: Default::default(),
             stat_segs: None,
             dfs_stats: None,
             dfs_collect: None,
             scope: None,
-            kids: std::sync::Mutex::new(Vec::new()),
+            kids: cdb_common::sync::Mutex::new(Vec::new()),
             runtime: Vec::new(),
             new_exec: !crate::exec::legacy_enabled(),
             term_lists: Arc::default(),
-            range_preds: std::sync::Mutex::new(Vec::new()),
-            agg_filters: std::sync::Mutex::new(None),
+            range_preds: cdb_common::sync::Mutex::new(Vec::new()),
+            agg_filters: cdb_common::sync::Mutex::new(None),
             mem: crate::qmem::QueryMem::new(index.query_budget()),
         }
     }

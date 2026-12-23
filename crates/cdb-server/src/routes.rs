@@ -7,7 +7,7 @@ use crate::auth::{self, Credential, Role};
 use crate::embed::Core;
 use crate::http;
 use crate::settings::Error;
-use std::sync::Arc;
+use cdb_common::sync::Arc;
 
 /// First path segments the API serves (`route_local` in `api.rs`, `route` in `cluster.rs` and `snapshot.rs`, and
 /// the probes, metrics and node-to-node endpoints). A test compares the list with the sources.

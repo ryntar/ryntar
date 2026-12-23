@@ -33,6 +33,7 @@ use crate::mapping::FieldDef;
 use crate::multival::{MultiCol, MvVals};
 use crate::query::ShardCtx;
 use crate::vix::{f64_key, RunView, ValueIndex, VxKind};
+use cdb_common::sync::{Arc, OnceLock};
 use cdb_engine::scan::{Bound, Pred};
 use cdb_engine::schema::Value;
 use cdb_format::segment::BlockMeta;
@@ -40,7 +41,6 @@ use cdb_format::ColType;
 use cdb_format::SortedKeys;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
-use std::sync::{Arc, OnceLock};
 
 /// Key of a double value (`-0.0` and `+0.0` are both stored; comparisons treat them as one value).
 #[inline]

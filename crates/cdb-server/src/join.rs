@@ -287,14 +287,12 @@ thread_local! {
     static INNER: std::cell::RefCell<Vec<InnerSpec>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Takes the inner hits the join queries rewritten on this thread asked for (searches nest: each one takes
-/// what was there before it and puts it back with [`restore_inner`]).
-pub fn take_inner() -> Vec<InnerSpec> {
-    INNER.with(|v| std::mem::take(&mut *v.borrow_mut()))
-}
-
-pub fn restore_inner(saved: Vec<InnerSpec>) {
-    INNER.with(|v| *v.borrow_mut() = saved);
+/// Runs a rewrite; with its result the inner hits the join queries in it asked for (searches nest: those of
+/// enclosing ones are kept aside).
+pub fn with_inner<T>(f: impl FnOnce() -> T) -> (T, Vec<InnerSpec>) {
+    let kept = crate::util::lend(&INNER, Vec::new());
+    let r = f();
+    (r, kept.end().unwrap_or_default())
 }
 
 fn want_inner(o: &Map<String, J>, children: bool, field: &str, typ: &str, parent: &str, query: &J) -> EsResult<()> {

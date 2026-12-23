@@ -13,6 +13,7 @@ test = false
 [dependencies]
 libm = "0.2"
 cdb-common.workspace = true
+cdb-alloc.workspace = true
 cdb-codec.workspace = true
 cdb-format.workspace = true
 cdb-engine.workspace = true

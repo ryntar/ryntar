@@ -333,7 +333,7 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
     };
     // the term dictionaries of the field's segments: read per token (prefix and length filtered), the whole
     // dictionary is not materialized
-    let mut segs: Vec<(&crate::index::SegState, std::sync::Arc<crate::text::TextField>)> = Vec::new();
+    let mut segs: Vec<(&crate::index::SegState, cdb_common::sync::Arc<crate::text::TextField>)> = Vec::new();
     let mut num_docs = 0u64;
     let mut analyzer = None;
     for tg in targets {

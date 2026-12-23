@@ -6,9 +6,9 @@ use crate::index::{Dv, SegState};
 use crate::mapping::FType;
 use crate::query::{Res, ShardCtx, Q};
 use crate::script::{Script, Val};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {

@@ -16,7 +16,13 @@ fn bad(reason: impl Into<String>) -> EsError {
 }
 
 fn failed(reason: impl Into<String>) -> EsError {
-    EsError::illegal(reason.into())
+    // (it may quote a field of the document, of any length, and is kept for each document of a request)
+    const MOST: usize = 10_000;
+    let mut reason = reason.into();
+    if reason.len() > MOST {
+        reason = crate::util::shortened(&reason).into_owned();
+    }
+    EsError::illegal(reason)
 }
 
 /// What became of a document.
@@ -378,8 +384,8 @@ fn java_replacement(java: &str) -> String {
 }
 
 /// Compiles a processor regex once and reuses it across documents (bounded cache).
-pub(crate) fn cached_regex(pattern: &str) -> Result<std::sync::Arc<crate::util::Groups>, regex::Error> {
-    use std::sync::{Arc, Mutex, OnceLock};
+pub(crate) fn cached_regex(pattern: &str) -> Result<cdb_common::sync::Arc<crate::util::Groups>, regex::Error> {
+    use cdb_common::sync::{Arc, Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<crate::util::Compiled<Arc<crate::util::Groups>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     if let Some(re) = cache.lock().ok().and_then(|c| c.get(pattern)) {
@@ -594,7 +600,7 @@ fn run_list(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 continue;
             }
         }
-        match crate::memgov::guarded(|| run_one(kind, cfg, doc, cx)) {
+        match crate::api::guarded_reading(|| run_one(kind, cfg, doc, cx)) {
             Ok(Step::Drop) => return Ok(Step::Drop),
             Ok(Step::Terminate) => return Ok(Step::Terminate),
             Ok(Step::Reroute) => return Ok(Step::Reroute),
@@ -812,6 +818,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         "split" => {
             let re = cached_regex(need_str(kind, cfg, "separator")?)
                 .map_err(|e| bad(format!("[separator] Invalid regex pattern. {e}")))?;
+            let re = re.get();
             let keep_trailing = flag(cfg, "preserve_trailing", false);
             map_string(doc, cfg, kind, |s| {
                 let mut parts: Vec<&str> = Vec::new();
@@ -1046,6 +1053,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 list("include_keys").is_none_or(|a| a.iter().any(|x| x.as_str() == Some(k)))
                     && !list("exclude_keys").is_some_and(|a| a.iter().any(|x| x.as_str() == Some(k)))
             };
+            let (fs, vs) = (fs.get(), vs.get());
             for pair in fs.split(&s) {
                 let mut kv = vs.splitn(pair, 2);
                 let (Some(k), Some(val)) = (kv.next(), kv.next()) else {
@@ -1443,7 +1451,7 @@ struct Psl {
 }
 
 fn psl() -> &'static Psl {
-    static PSL: std::sync::OnceLock<Psl> = std::sync::OnceLock::new();
+    static PSL: cdb_common::sync::OnceLock<Psl> = cdb_common::sync::OnceLock::new();
     PSL.get_or_init(|| {
         let mut p = Psl {
             rules: Default::default(),

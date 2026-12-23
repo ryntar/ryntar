@@ -136,7 +136,7 @@ pub fn now_ms() -> u128 {
 pub fn new_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    static NODE: std::sync::OnceLock<[u8; 5]> = std::sync::OnceLock::new();
+    static NODE: cdb_common::sync::OnceLock<[u8; 5]> = cdb_common::sync::OnceLock::new();
     let node = NODE.get_or_init(|| {
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -231,6 +231,32 @@ impl<T: Clone> Compiled<T> {
     }
 }
 
+/// A value put into a thread-local until this goes, also when the work between is ended: then the old one is back.
+pub struct Lent<T: 'static> {
+    place: &'static std::thread::LocalKey<std::cell::RefCell<T>>,
+    old: Option<T>,
+}
+
+pub fn lend<T>(place: &'static std::thread::LocalKey<std::cell::RefCell<T>>, value: T) -> Lent<T> {
+    let old = Some(place.replace(value));
+    Lent { place, old }
+}
+
+impl<T> Lent<T> {
+    /// Puts the old value back; what is there now.
+    pub fn end(mut self) -> Option<T> {
+        self.old.take().map(|old| self.place.replace(old))
+    }
+}
+
+impl<T> Drop for Lent<T> {
+    fn drop(&mut self) {
+        if let Some(old) = self.old.take() {
+            self.place.set(old);
+        }
+    }
+}
+
 /// A regular expression and the bytes it takes at most: the smallest limit it compiles under (10 MB, the limit of the
 /// library, at last).
 ///
@@ -263,24 +289,29 @@ fn tree_of_regex(pattern: &str) -> usize {
     pattern.len() * NODE + (escapes + sets) * CLASS
 }
 
-/// A regular expression a client wrote whose groups are read.
+/// A regular expression a client wrote.
 ///
-/// To find the groups the library may keep the place of every group for every state of its program: a table that has
-/// nothing to do with the limit on the program, and that stays with the expression, for each thread that used it.
+/// To search with it the library may keep the place of every group for every state of its program: tables that have
+/// nothing to do with the limit on the program, that are made whether the groups are asked for or not, and that stay
+/// with the expression for each thread that used it. So there is no way to it but [`Groups::get`], which counts them.
 #[derive(Debug)]
 pub struct Groups {
     re: regex::Regex,
-    /// bytes the program takes at most
+    /// bytes it keeps at most: the program and the tables of one thread
     pub bytes: usize,
-    /// the bytes of the table
+    /// the bytes of the tables
     table: usize,
 }
 
 impl Groups {
+    /// Tables of this size stay with the expression.
+    const KEPT: usize = 4 << 20;
+
     pub fn new(pattern: &str) -> Result<Groups, regex::Error> {
         const MOST: usize = 64 << 20;
         let (re, bytes) = regex_and_size(pattern)?;
-        let row = 2 * re.captures_len() * std::mem::size_of::<usize>();
+        // (one table for the states at hand, one for the next)
+        let row = 2 * 2 * re.captures_len() * std::mem::size_of::<usize>();
         // (a state takes 24 bytes and more; counted only where that estimate says much)
         let mut table = bytes / 24 * row;
         if table > 1 << 20 {
@@ -291,26 +322,33 @@ impl Groups {
         if table > MOST {
             return Err(regex::Error::CompiledTooBig(MOST));
         }
-        Ok(Groups { re, bytes, table })
+        let kept = if table > Groups::KEPT { 0 } else { table };
+        Ok(Groups {
+            re,
+            bytes: bytes + kept,
+            table,
+        })
     }
 
-    /// The expression, to find the groups with: a large table is not kept after it.
+    /// The expression, to search with: large tables are not kept after it.
     pub fn get(&self) -> std::borrow::Cow<'_, regex::Regex> {
-        const KEPT: usize = 4 << 20;
         crate::memgov::made(self.table, "regex");
-        if self.table > KEPT {
+        if self.table > Groups::KEPT {
             // (a clone has tables of its own)
             std::borrow::Cow::Owned(self.re.clone())
         } else {
             std::borrow::Cow::Borrowed(&self.re)
         }
     }
-}
 
-impl std::ops::Deref for Groups {
-    type Target = regex::Regex;
-    fn deref(&self) -> &regex::Regex {
-        &self.re
+    /// Whether the replacement may name the group.
+    pub fn has_group(&self, name: &str) -> bool {
+        self.re.capture_names().flatten().any(|n| n == name)
+    }
+
+    /// Groups it has, the whole match included.
+    pub fn groups(&self) -> usize {
+        self.re.captures_len()
     }
 }
 
@@ -389,8 +427,8 @@ pub fn too_many_contexts(kind: &str, max: usize) -> crate::error::EsError {
 /// `action.destructive_requires_name` (default true, as in Elasticsearch 8+): deleting indices by wildcard
 /// or `_all` is refused. Set RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false to allow it.
 pub fn destructive_requires_name() -> bool {
-    static V: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("RYNTAR_DESTRUCTIVE_REQUIRES_NAME").as_deref() != Ok("false"));
+    static V: cdb_common::sync::LazyLock<bool> =
+        cdb_common::sync::LazyLock::new(|| std::env::var("RYNTAR_DESTRUCTIVE_REQUIRES_NAME").as_deref() != Ok("false"));
     *V
 }
 
@@ -419,7 +457,7 @@ pub fn check_destructive(expr: &str) -> crate::error::EsResult<()> {
 /// characters it carries 128 random bits drawn at process start. It never leaves the process — serialization
 /// strips it — so a document cannot contain it, and a string that merely looks similar is serialized as a string.
 pub fn raw_mark() -> &'static str {
-    static MARK: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    static MARK: cdb_common::sync::LazyLock<String> = cdb_common::sync::LazyLock::new(|| {
         use std::hash::{BuildHasher, Hasher};
         // RandomState is seeded from the OS entropy source; each instance yields independent keys
         let word = || std::collections::hash_map::RandomState::new().build_hasher().finish();
@@ -565,15 +603,15 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
 /// in flight. A request over the budget waits up to 30 s for room, then — 429 es_rejected_execution_exception.
 /// A single request larger than the budget is admitted if there are no others in flight.
 pub struct Pressure {
-    used: std::sync::Mutex<usize>,
-    cv: std::sync::Condvar,
+    used: cdb_common::sync::Mutex<usize>,
+    cv: cdb_common::sync::Condvar,
     pub limit: std::sync::atomic::AtomicUsize,
     pub rejected: std::sync::atomic::AtomicU64,
 }
 
-pub static PRESSURE: std::sync::LazyLock<Pressure> = std::sync::LazyLock::new(|| Pressure {
-    used: std::sync::Mutex::new(0),
-    cv: std::sync::Condvar::new(),
+pub static PRESSURE: cdb_common::sync::LazyLock<Pressure> = cdb_common::sync::LazyLock::new(|| Pressure {
+    used: cdb_common::sync::Mutex::new(0),
+    cv: cdb_common::sync::Condvar::new(),
     limit: std::sync::atomic::AtomicUsize::new(512 << 20),
     rejected: std::sync::atomic::AtomicU64::new(0),
 });

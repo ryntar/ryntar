@@ -16,11 +16,11 @@ use cdb_codec::compress::{self, Compression};
 use cdb_codec::{encode_block_f64, encode_block_i64, Bitmap, BlockStats, EncodedBlock, Kind, Rd};
 use cdb_common::hash::hash_bytes;
 use cdb_common::metrics::METRICS;
+use cdb_common::sync::Arc;
 use cdb_common::{Error, Result};
 use roaring::RoaringBitmap;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Instant;
 
 pub const MAGIC_HEAD: &[u8; 8] = b"CDBSEG\x00\x01";
@@ -902,7 +902,7 @@ pub struct ColumnMeta {
     pub blocks: Vec<BlockMeta>,
     pub kw: Option<KwMeta>,
     /// Dictionary index (first keys of chunks) — loaded once and lives together with the metadata.
-    dict_index: std::sync::OnceLock<Arc<DictIndex>>,
+    dict_index: cdb_common::sync::OnceLock<Arc<DictIndex>>,
 }
 
 #[derive(Debug)]
@@ -967,7 +967,7 @@ pub struct SegmentReader {
     /// Own file handle (if the storage provides one): reads without path lookup and shared locks.
     file: Option<Arc<dyn crate::storage::ReadAt>>,
     /// Column metadata: loaded on first access and read without locks afterwards.
-    metas: Vec<std::sync::OnceLock<Arc<ColumnMeta>>>,
+    metas: Vec<cdb_common::sync::OnceLock<Arc<ColumnMeta>>>,
     /// Metadata bytes accounted in the memory budget (returned when the segment is closed).
     pinned: std::sync::atomic::AtomicUsize,
 }
@@ -1085,7 +1085,7 @@ impl SegmentReader {
             block_rows,
             num_rows,
             data_end: dir_off,
-            metas: (0..dir.len()).map(|_| std::sync::OnceLock::new()).collect(),
+            metas: (0..dir.len()).map(|_| cdb_common::sync::OnceLock::new()).collect(),
             pinned: std::sync::atomic::AtomicUsize::new(cache.pin(dir.len() * 40 + 256)),
             dir,
             file,
@@ -1240,7 +1240,7 @@ impl SegmentReader {
             ty: ent.ty,
             blocks,
             kw,
-            dict_index: std::sync::OnceLock::new(),
+            dict_index: cdb_common::sync::OnceLock::new(),
         });
         if self.metas[di].set(m).is_ok() {
             self.pin(96 + nblocks * 40);

@@ -2,7 +2,7 @@
 //! (ES|QL `ST_DISTANCE`), with Lucene's table-based `cos` and `asin`. The tables are built as Lucene builds
 //! them, with fdlibm (`StrictMath` in Java, the `libm` crate here), so every value is bit-identical.
 
-use std::sync::OnceLock;
+use cdb_common::sync::OnceLock;
 
 const TO_METERS: f64 = 6_371_008.771_4;
 const ONE_DIV_F2: f64 = 1.0 / 2.0;

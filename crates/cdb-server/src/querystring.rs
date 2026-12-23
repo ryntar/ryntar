@@ -15,9 +15,9 @@
 use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef, Mapping};
 use crate::query::{Fuzz, Q};
+use cdb_common::sync::Arc;
 use serde_json::{json, Value as J};
 use std::collections::HashSet;
-use std::sync::Arc;
 
 /// Fields a default-field pattern may expand to (the Elasticsearch limit derives from
 /// `indices.query.bool.max_clause_count`).
@@ -457,6 +457,7 @@ impl Classic {
             if self.peek().is_none() || self.peek() == Some(')') {
                 return Err("an operator or modifier without a clause".into());
             }
+            let before = self.clauses;
             let (node, bare) = self.clause(field)?;
             // Adjacent words with no operator between them are one piece of text for the analyzer
             // (the classic parser with split_on_whitespace = false).
@@ -473,8 +474,11 @@ impl Classic {
                 }
             }
             joinable = bare && plain;
-            // (each becomes a clause at least: more of them than a query may have are not kept until it is made)
-            self.clauses += 1;
+            // (each becomes a clause at least: more of them than a query may have are not kept until it is made. A
+            // group is none of its own, its clauses are counted)
+            if self.clauses == before {
+                self.clauses += 1;
+            }
             if self.clauses > crate::query::limits::MAX_CLAUSE_COUNT {
                 return Err("too many boolean clauses".into());
             }
@@ -879,6 +883,8 @@ impl Simple {
                     let sub = self.sub();
                     self.depth -= 1;
                     if let Some((n, h)) = sub {
+                        // (a group is no clause of its own: there is one in it at least, and `push` counts it)
+                        self.clauses = self.clauses.saturating_sub(1);
                         self.push(&mut st, n, h);
                     }
                 }

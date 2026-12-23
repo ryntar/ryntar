@@ -5,8 +5,8 @@ use crate::index::{Dv, MultiCol, SegState};
 use crate::mapping::{FType, FieldDef, Mapping};
 use crate::query::{ShardCtx, Q};
 use crate::script::{DocView, Val};
+use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
-use std::sync::Arc;
 
 /// Columns of one segment bound to the fields a script reads: resolved once per segment, read per row.
 pub struct SegBinding {

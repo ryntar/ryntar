@@ -19,10 +19,17 @@
 //! by that count the process is measured anew: freed memory that is used again was counted twice. Where a function
 //! that returns no error takes the memory, [`tick`] ends the request ([`guarded`]).
 //!
+//! These looks stand where much memory is expected. What a request makes of its own text (lists of copies, trees of
+//! JSON, strings that double) comes from anywhere, so the last word is with the [`Allocator`]: within [`stoppable`]
+//! work an allocation that does not fit is refused, and that ends the request with the same error, as an exception of
+//! ClickHouse's `operator new` or an error of PostgreSQL's `palloc` does. Not stoppable are writes from the moment they
+//! are applied, critical sections ([`cdb_common::sync`]) and [`acknowledged`] work. Code within stoppable work may be
+//! left at any allocation: what it has to put back it puts back in a `Drop`.
+//!
 //! On systems without `/proc` nothing is measured, only the sizes apply.
 use crate::error::{EsError, EsResult};
+use cdb_common::sync::{Condvar, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// The memory limit from which on buffers and parallelism have their full sizes.
@@ -153,6 +160,164 @@ pub fn allocated(n: isize) {
             LIVE.fetch_add(sum, Ordering::Relaxed);
         }
     });
+}
+
+/// [`allocated`] before `n` bytes are taken, `more` of them in addition to what is given back for them; `false`: they
+/// are refused and not counted.
+#[inline]
+fn admitted(n: usize, more: isize) -> bool {
+    let near = DELTA.try_with(|d| {
+        let sum = d.get() + more;
+        let near = n < DELTA_MAX as usize && sum.unsigned_abs() < DELTA_MAX as usize;
+        if near {
+            d.set(sum);
+        }
+        near
+    });
+    // (a thread that ends counts no more)
+    if near.unwrap_or(true) {
+        return true;
+    }
+    if must_stop(n) {
+        return false;
+    }
+    allocated(more);
+    true
+}
+
+thread_local! {
+    /// See [`stoppable`].
+    static STOPPABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// An allocation of the thread was refused just now.
+    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether an allocation that fails ends only the request (see [`end_requests`]).
+static HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// From now on a refused allocation ends the request that asked for it. To be called at the start of a program whose
+/// allocator is an [`Allocator`].
+pub fn end_requests() {
+    let hooked = cdb_alloc::on_failure(|| {
+        // (what the error itself takes is not refused: that would end in here again)
+        let e = with_stop(false, || {
+            let refused = REFUSED.replace(false);
+            if !refused {
+                // (the process ends: say where)
+                eprintln!(
+                    "{} bytes in use of {}, within a part of a request that cannot be ended{}{}\n{}",
+                    GOV.used(),
+                    GOV.ceiling(),
+                    if is_acknowledged() { ", acknowledged" } else { "" },
+                    if cdb_common::sync::is_firm() { ", firm" } else { "" },
+                    std::backtrace::Backtrace::force_capture()
+                );
+            }
+            refused.then(|| GOV.search_error("<request>"))
+        });
+        if let Some(e) = e {
+            raise(e);
+        }
+    });
+    if !hooked {
+        cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn,
+            "built without the permission of .cargo/config.toml: a request that takes more memory than there is may end the server");
+    }
+    HOOKED.store(hooked, Ordering::Relaxed);
+}
+
+/// Whether an allocation of `n` bytes that would be made now has to be refused.
+#[cold]
+fn must_stop(n: usize) -> bool {
+    if !STOPPABLE.get() || !HOOKED.load(Ordering::Relaxed) || !may_end() {
+        return false;
+    }
+    // (looking takes a little memory, too)
+    STOPPABLE.set(false);
+    let fits = has_room(n);
+    STOPPABLE.set(true);
+    REFUSED.set(!fits);
+    !fits
+}
+
+/// Whether the work of this thread may be ended where it is.
+#[inline]
+fn may_end() -> bool {
+    // (an unwinding out of a `Drop` that runs in another one ends the process)
+    !is_acknowledged() && !cdb_common::sync::is_firm() && !std::thread::panicking()
+}
+
+/// Runs work that may be ended at any allocation (see the module documentation); the error arrives at [`guarded`].
+pub fn stoppable<T>(f: impl FnOnce() -> T) -> T {
+    with_stop(true, f)
+}
+
+/// Runs work that must not be ended within [`stoppable`] work.
+pub fn unstoppable<T>(f: impl FnOnce() -> T) -> T {
+    with_stop(false, f)
+}
+
+fn with_stop<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            STOPPABLE.set(self.0);
+        }
+    }
+    let _back = Back(STOPPABLE.replace(on));
+    f()
+}
+
+/// For the threads of a pool that runs nothing but stoppable work.
+pub fn always_stoppable() {
+    STOPPABLE.set(true);
+}
+
+/// Work for another thread that is as [`stoppable`] there as it is here.
+pub fn along<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let on = STOPPABLE.get();
+    move || with_stop(on, f)
+}
+
+/// The allocator of the program around `A`: counts for the governor what it gives out and refuses what a
+/// [`stoppable`] request must not have.
+pub struct Allocator<A>(pub A);
+
+// SAFETY: every call goes on to the allocator inside as it is or fails; counting takes no memory, and looking at the
+// memory asks this allocator again only outside of stoppable work, which ends the recursion
+unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Allocator<A> {
+    #[inline]
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        if !admitted(l.size(), l.size() as isize) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller's contract
+        unsafe { self.0.alloc(l) }
+    }
+    #[inline]
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if !admitted(l.size(), l.size() as isize) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller's contract
+        unsafe { self.0.alloc_zeroed(l) }
+    }
+    #[inline]
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        allocated(-(l.size() as isize));
+        // SAFETY: the caller's contract
+        unsafe { self.0.dealloc(p, l) }
+    }
+    #[inline]
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, size: usize) -> *mut u8 {
+        // (what grows is copied: both are there meanwhile)
+        let new = if size > l.size() { size } else { 0 };
+        if !admitted(new, size as isize - l.size() as isize) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller's contract
+        unsafe { self.0.realloc(p, l, size) }
+    }
 }
 
 /// The measured memory against its ceiling, and who waits for it.
@@ -382,7 +547,7 @@ struct Raised(EsError);
 /// [`check_search`] where no error can be returned: the request ends here ([`guarded`]).
 #[inline]
 pub fn tick(what: &str) {
-    if GOV.short() {
+    if GOV.short() && may_end() {
         raise(GOV.search_error(what));
     }
 }
@@ -391,7 +556,7 @@ pub fn tick(what: &str) {
 #[inline]
 pub fn take(bytes: usize, what: &str) {
     let c = GOV.ceiling();
-    if c != 0 && GOV.used().saturating_add(bytes) > c / 100 * REFUSE {
+    if c != 0 && GOV.used().saturating_add(bytes) > c / 100 * REFUSE && may_end() {
         if let Err(e) = check_room(bytes, what) {
             raise(e);
         }
@@ -408,8 +573,11 @@ thread_local! {
 /// from the request.
 #[inline]
 pub fn made(bytes: usize, what: &str) {
-    if let Err(e) = try_made(bytes, what) {
-        raise(e);
+    const LOOK: usize = 1 << 20;
+    let n = MADE.get().saturating_add(bytes);
+    MADE.set(if n < LOOK { n } else { 0 });
+    if n >= LOOK {
+        take(bytes, what);
     }
 }
 
@@ -442,7 +610,7 @@ pub fn check_growth<T>(list: &Vec<T>, n: usize, what: &str) -> EsResult<()> {
 /// [`check_growth`] where no error can be returned.
 #[inline]
 pub fn grow<T>(list: &Vec<T>, n: usize, what: &str) {
-    if list.len() + n > list.capacity() {
+    if list.len() + n > list.capacity() && may_end() {
         if let Err(e) = check_growth(list, n, what) {
             raise(e);
         }
@@ -452,7 +620,9 @@ pub fn grow<T>(list: &Vec<T>, n: usize, what: &str) {
 /// Ends the request with `e` from a function that returns no error.
 #[cold]
 pub fn raise(e: EsError) -> ! {
-    std::panic::resume_unwind(Box::new(Raised(e)))
+    // (nothing is refused on the way out, see `may_end`, and this box must not be either)
+    let e = with_stop(false, || Box::new(Raised(e)));
+    std::panic::resume_unwind(e)
 }
 
 /// Runs a request or a part of it: what [`raise`] sent up is its error.
@@ -474,9 +644,22 @@ pub fn raised(p: Box<dyn std::any::Any + Send>) -> Result<EsError, Box<dyn std::
 /// Before `bytes` are allocated at once for a search (a decoded column): an error when they do not fit under
 /// the ceiling.
 pub fn check_room(bytes: usize, what: &str) -> EsResult<()> {
-    let c = GOV.ceiling();
-    if c == 0 || GOV.used().saturating_add(bytes) <= c / 100 * REFUSE || is_acknowledged() {
+    if is_acknowledged() || has_room(bytes) {
         return Ok(());
+    }
+    GOV.refused_searches.fetch_add(1, Ordering::Relaxed);
+    Err(crate::qmem::parent_error(
+        what,
+        GOV.used().saturating_add(bytes),
+        GOV.ceiling() / 100 * REFUSE,
+    ))
+}
+
+/// Whether `bytes` more fit under the ceiling; waits a moment for the caches to give way.
+fn has_room(bytes: usize) -> bool {
+    let c = GOV.ceiling();
+    if c == 0 || GOV.used().saturating_add(bytes) <= c / 100 * REFUSE {
+        return true;
     }
     // (caches give way first: ask for it and look again shortly)
     WANTED.fetch_max(bytes, Ordering::Relaxed);
@@ -484,15 +667,10 @@ pub fn check_room(bytes: usize, what: &str) -> EsResult<()> {
     while Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));
         if GOV.used().saturating_add(bytes) <= c / 100 * REFUSE {
-            return Ok(());
+            return true;
         }
     }
-    GOV.refused_searches.fetch_add(1, Ordering::Relaxed);
-    Err(crate::qmem::parent_error(
-        what,
-        GOV.used().saturating_add(bytes),
-        c / 100 * REFUSE,
-    ))
+    false
 }
 
 /// Bytes a search waits for ([`check_room`]): the next round of the governor makes room for them.

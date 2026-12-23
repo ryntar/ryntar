@@ -6,6 +6,7 @@ pub mod log;
 pub mod mem;
 pub mod metrics;
 pub mod stage;
+pub mod sync;
 pub mod sysinfo;
 
 pub use error::{Error, Result};

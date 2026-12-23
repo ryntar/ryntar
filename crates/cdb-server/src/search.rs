@@ -6,10 +6,10 @@ use crate::exec;
 use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{self, ShardCtx, Q};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::cmp::Ordering;
-use std::sync::Arc;
 use std::time::Instant;
 
 /// Search target: a shard of a specific index in a fixed snapshot.
@@ -222,7 +222,7 @@ pub struct SearchReq {
     /// term statistics of all shards from a DFS phase between nodes (cluster mode)
     pub dfs_stats: Option<Arc<crate::query::DfsStats>>,
     /// the DFS phase between nodes: where a shard records the statistics it looks up
-    pub dfs_collect: Option<Arc<std::sync::Mutex<crate::query::DfsStats>>>,
+    pub dfs_collect: Option<Arc<cdb_common::sync::Mutex<crate::query::DfsStats>>>,
     /// only the ranked page is wanted (the first pass of a `knn` section): [`search_with`] returns it without
     /// fetching the hits or building a response (never set from a request body)
     pub page_only: bool,
@@ -1215,7 +1215,7 @@ pub(crate) enum KeySrc {
     Script(
         crate::hitfields::SegBinding,
         Arc<ScriptSort>,
-        std::sync::Mutex<Option<EsError>>,
+        cdb_common::sync::Mutex<Option<EsError>>,
     ),
     Missing(SK),
     /// A field of nested objects: the key of every row, computed from its objects when the segment is
@@ -1332,9 +1332,9 @@ fn build_blocks(dv: &Dv) -> Option<Vec<Blk>> {
 
 /// Block bounds of the columns sorted on, by column. An entry is valid while its column is alive: the weak
 /// reference tells a column that was dropped and whose address was reused.
-static BLOCKS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, (std::sync::Weak<Dv>, Arc<Vec<Blk>>)>>,
-> = std::sync::LazyLock::new(Default::default);
+static BLOCKS: cdb_common::sync::LazyLock<
+    cdb_common::sync::Mutex<std::collections::HashMap<usize, (cdb_common::sync::Weak<Dv>, Arc<Vec<Blk>>)>>,
+> = cdb_common::sync::LazyLock::new(Default::default);
 
 fn blocks_of(dv: &Arc<Dv>) -> Option<Arc<Vec<Blk>>> {
     let key = Arc::as_ptr(dv) as usize;
@@ -1609,7 +1609,7 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
         SortField::Script(sc) => KeySrc::Script(
             crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?,
             sc.clone(),
-            std::sync::Mutex::new(None),
+            cdb_common::sync::Mutex::new(None),
         ),
         SortField::Nested(ns) => {
             let (keys, like, missing) = crate::nested::sort_keys(ctx, st, s, ns)?;
@@ -2561,9 +2561,9 @@ fn search_shard(
                 let base = total;
                 #[cfg(test)]
                 PAR_COUNTS.fetch_add(1, Relaxed);
-                let slots: Vec<std::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = clauses[si..]
+                let slots: Vec<cdb_common::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = clauses[si..]
                     .iter_mut()
-                    .map(|c| std::sync::Mutex::new(c.take()))
+                    .map(|c| cdb_common::sync::Mutex::new(c.take()))
                     .collect();
                 let counts: Vec<EsResult<u64>> = (si..segs.len())
                     .into_par_iter()
@@ -2772,9 +2772,9 @@ fn search_shard(
         }
     }
     let mut pre: Vec<Option<EsResult<query::Res>>> = if !windowed && on_clauses && plain && segs.len() > 1 {
-        let cs: Vec<std::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = std::mem::take(&mut clauses)
+        let cs: Vec<cdb_common::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = std::mem::take(&mut clauses)
             .into_iter()
-            .map(std::sync::Mutex::new)
+            .map(cdb_common::sync::Mutex::new)
             .collect();
         // (a segment whose clause the parallel compile above left out compiles here)
         let take = |i: usize, st: &SegState| cs[i].lock().ok().and_then(|mut c| c.take()).or_else(|| compile_seg(st));
@@ -3718,17 +3718,18 @@ pub struct ReqCache {
     pub evictions: u64,
 }
 
-pub static REQ_CACHE: std::sync::LazyLock<std::sync::Mutex<ReqCache>> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(ReqCache {
-        map: Default::default(),
-        bytes: 0,
-        cap: 64 << 20,
-        tick: 0,
-        hits: 0,
-        misses: 0,
-        evictions: 0,
-    })
-});
+pub static REQ_CACHE: cdb_common::sync::LazyLock<cdb_common::sync::Mutex<ReqCache>> =
+    cdb_common::sync::LazyLock::new(|| {
+        cdb_common::sync::Mutex::new(ReqCache {
+            map: Default::default(),
+            bytes: 0,
+            cap: 64 << 20,
+            tick: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        })
+    });
 
 impl ReqCache {
     pub fn get(&mut self, k: &str) -> Option<Arc<Vec<u8>>> {
@@ -3990,8 +3991,8 @@ pub fn search_with(
     let n = exec.shards();
     let shard_nanos: Vec<std::sync::atomic::AtomicU64> = (0..n).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
     // shards — as tasks in arrival order (FIFO): tasks of earlier requests are not displaced by new ones
-    let slots: Vec<std::sync::Mutex<Option<EsResult<ShardResult>>>> =
-        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let slots: Vec<cdb_common::sync::Mutex<Option<EsResult<ShardResult>>>> =
+        (0..n).map(|_| cdb_common::sync::Mutex::new(None)).collect();
     let trace = crate::obs::current();
     // stage `query`: all shards, until the last one is done (a span of level 1 per shard)
     let t_query = crate::obs::clock(&trace);
@@ -5977,9 +5978,9 @@ mod shard_claim_tests {
 mod serialized_hits_tests {
     use crate::api::Server;
     use crate::http::Request;
+    use cdb_common::sync::Arc;
     use serde_json::{json, Value as J};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     thread_local! {
         /// Searches on this thread build the JSON tree of the hits.
@@ -6264,8 +6265,8 @@ mod serialized_hits_tests {
 mod fetch_bench {
     use crate::api::Server;
     use crate::http::Request;
+    use cdb_common::sync::Arc;
     use serde_json::json;
-    use std::sync::Arc;
     use std::time::Instant;
 
     fn call(s: &Server, method: &str, path: &str, query: &[(&str, &str)], body: &str) -> (u16, Vec<u8>) {

@@ -6,10 +6,10 @@ use crate::index::{Dv, SegState};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{self, limits, ShardCtx, Q};
 use crate::script;
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 
 mod autodate;
 mod block;
@@ -8377,10 +8377,9 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
             classes(&defs, &mut t);
         });
     }
-    KEPT_CARDS.with(|k| *k.borrow_mut() = keep.then(Vec::new));
-    let out = reduce_render(&defs, states, card_parts, &types, n);
-    KEPT_CARDS.with(|k| *k.borrow_mut() = None);
-    let mut out = out?;
+    let kept = crate::util::lend(&KEPT_CARDS, keep.then(Vec::new));
+    let mut out = reduce_render(&defs, states, card_parts, &types, n)?;
+    drop(kept);
     if keep {
         drop_kept_cards(&mut out);
     }

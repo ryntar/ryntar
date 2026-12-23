@@ -20,11 +20,11 @@ use crate::objstore::{self, CrcReader, ObjectStore};
 pub use crate::snaprepo::validate_seg_file;
 use crate::snaprepo::{self as repo, blob_name, concurrent, in_progress, is_stale, Claim, Identity, Store};
 use crate::util;
+use cdb_common::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use serde_json::{json, Map, Value as J};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// Files copied side by side by one snapshot or restore.
@@ -290,7 +290,7 @@ pub(crate) fn in_flight(srv: &Server) -> usize {
     srv.snaps.threads.load(Ordering::SeqCst)
 }
 
-fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn locked<T>(m: &Mutex<T>) -> cdb_common::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 

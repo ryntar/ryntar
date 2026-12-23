@@ -88,6 +88,7 @@ thread_local! {
 
 impl<T: Holds> Drop for Shared<T> {
     fn drop(&mut self) {
+        let _firm = cdb_common::sync::Firm::new();
         let Some(inner) = Rc::get_mut(&mut self.0) else { return };
         let mut inner = inner.get_mut().take_inner();
         if inner.is_empty() {
@@ -2134,17 +2135,19 @@ impl Run {
                 match name {
                     "length" => V::Int(s.chars().count() as i64),
                     "isEmpty" => V::Bool(s.is_empty()),
-                    // (a character may become three)
                     "toLowerCase" | "toUpperCase" => {
-                        made(s.len().saturating_mul(3));
+                        made(s.len());
                         check_made()?;
                         let new = if name == "toLowerCase" {
                             s.to_lowercase()
                         } else {
                             s.to_uppercase()
                         };
-                        check_len(new.len())?;
-                        dropped_bytes(s.len().saturating_mul(3));
+                        // (a character may become three; the text of a document may be longer than a script makes one)
+                        if new.len() > s.len() {
+                            check_len(new.len())?;
+                        }
+                        dropped_bytes(s.len());
                         V::str(new)
                     }
                     "trim" | "strip" => V::str(s.trim()),
@@ -2339,7 +2342,7 @@ impl Program {
     /// variables are shared with the caller: changes the script makes to `ctx` are seen in the map passed in.
     pub fn run(&self, vars: Vec<(&str, V)>) -> EsResult<V> {
         // (an error where a value is made: see `V::str`)
-        crate::memgov::guarded(|| self.run_with(vars))
+        crate::api::guarded_reading(|| self.run_with(vars))
     }
 
     fn run_with(&self, vars: Vec<(&str, V)>) -> EsResult<V> {
@@ -2413,10 +2416,10 @@ pub fn run_update(def: &J, source: J, meta: &[(&str, J)], op: &str) -> EsResult<
     ctx.insert("_now".into(), J::from(crate::util::now_ms() as i64));
     let ctx = V::from_json(&J::Object(ctx));
     program.run(vec![("ctx", ctx.clone()), ("params", V::from_json(&params))])?;
-    let after = ctx.to_json();
+    let mut after = ctx.to_json();
     let outcome = match after["op"].as_str() {
-        Some("index" | "create") => match &after["_source"] {
-            src @ J::Object(_) => Outcome::Index(src.clone()),
+        Some("index" | "create") => match after["_source"].take() {
+            src @ J::Object(_) => Outcome::Index(src),
             _ => return Err(err("ctx._source must stay an object")),
         },
         Some("delete") => Outcome::Delete,

@@ -421,7 +421,7 @@ const LIST_SHARE: u64 = 8;
 /// The selected rows of a segment, shared by the root aggregations over them.
 pub(super) struct Rows<'a> {
     docs: &'a RoaringBitmap,
-    listed: std::sync::OnceLock<Listed>,
+    listed: cdb_common::sync::OnceLock<Listed>,
 }
 
 /// The selected rows block by block: (block, where its rows are in `rows`), the rows as offsets in their block.

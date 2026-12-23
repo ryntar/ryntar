@@ -22,9 +22,9 @@ use crate::embed::Core;
 use crate::http::{Request, Response};
 use crate::routes::Database;
 use crate::settings::McpConfig;
+use cdb_common::sync::{Arc, Mutex};
 use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// The protocol version answered when the client names none it shares with us.

@@ -2,11 +2,11 @@
 //! snapshot repositories only).
 //! Failures: timeouts, retries with exponential backoff; errors — `EsError` 503 `storage_exception`.
 use crate::error::{EsError, EsResult};
+use cdb_common::sync::{Arc, Mutex, RwLock};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub trait ObjectStore: Send + Sync {
@@ -145,7 +145,7 @@ pub struct StoreStats {
     pub healthy: AtomicBool,
 }
 
-pub static STATS: std::sync::LazyLock<StoreStats> = std::sync::LazyLock::new(|| {
+pub static STATS: cdb_common::sync::LazyLock<StoreStats> = cdb_common::sync::LazyLock::new(|| {
     let s = StoreStats::default();
     s.healthy.store(true, Ordering::Relaxed);
     s

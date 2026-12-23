@@ -602,6 +602,14 @@ fn fmt_num(x: f64) -> String {
 }
 
 /// The values of a field in a document: (text values, numbers or None when one is not a number).
+/// The values of a path in a document that is indexed: those of one that takes too much are not, and the command that
+/// wrote the document is none the worse for it.
+fn found(p: &Path, root: &J) -> Vec<Vec<json::Step>> {
+    let paths = p.find(root);
+    json::too_many();
+    paths
+}
+
 fn field_values(ix: &Index, f: &Field, v: &Value) -> Vec<String> {
     match v {
         Value::Hash(h) if !ix.json => h
@@ -614,7 +622,7 @@ fn field_values(ix: &Index, f: &Field, v: &Value) -> Vec<String> {
                 return Vec::new();
             };
             let mut out = Vec::new();
-            for q in p.find(root) {
+            for q in found(&p, root) {
                 match json::at(root, &q) {
                     Some(J::Str(s)) => out.push(s.clone()),
                     Some(J::Arr(a)) => {
@@ -672,7 +680,7 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
             Value::Json(root) => {
                 // (RETURN of a JSON field: a string as it is, any other value as JSON)
                 let p = Path::parse(f.path.as_bytes()).ok();
-                let found = p.as_ref().map(|p| p.find(root)).unwrap_or_default();
+                let found = p.as_ref().map(|p| found(p, root)).unwrap_or_default();
                 match found.first().and_then(|q| json::at(root, q)) {
                     Some(J::Str(s)) => s.clone(),
                     Some(x) => x.to_text(),

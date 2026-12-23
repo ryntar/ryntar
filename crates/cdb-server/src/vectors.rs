@@ -20,11 +20,11 @@ use crate::index::{Index, ParsedDoc, SegState, Val};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{Res, ShardCtx, Q};
 use crate::search::{SearchReq, ShardExec, SourceFilter};
+use cdb_common::sync::{Arc, Mutex};
 use cdb_format::storage::Storage;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 
 /// Largest `dims` of a float or byte vector, and of a bit vector.
 const MAX_DIMS: u32 = 4096;
@@ -1509,19 +1509,20 @@ type GraphJob = (
 /// Graphs of flushed segments are built by one background thread, oldest first, and appear as `{base}.vgr`
 /// when done: a flush (and a refresh waiting for it) does not wait for them, and until then the segment is
 /// scanned exactly. A segment merged away in the meantime is skipped (its vector file is gone).
-static GRAPH_JOBS: std::sync::LazyLock<Mutex<std::sync::mpsc::Sender<GraphJob>>> = std::sync::LazyLock::new(|| {
-    let (tx, rx) = std::sync::mpsc::channel::<GraphJob>();
-    let _ = std::thread::Builder::new().name("vector-graphs".into()).spawn(move || {
-        for (storage, base, fields) in rx {
-            // while kNN searches run, graphs of new segments are built behind them (the searches scan those
-            // segments meanwhile); otherwise (a load) at the thread's own class, keeping pace with the writes
-            hnsw::set_utility_qos(searched_lately());
-            build_later(&*storage, &base, &fields);
-            GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        }
+static GRAPH_JOBS: cdb_common::sync::LazyLock<Mutex<cdb_common::sync::mpsc::Sender<GraphJob>>> =
+    cdb_common::sync::LazyLock::new(|| {
+        let (tx, rx) = cdb_common::sync::mpsc::channel::<GraphJob>();
+        let _ = std::thread::Builder::new().name("vector-graphs".into()).spawn(move || {
+            for (storage, base, fields) in rx {
+                // while kNN searches run, graphs of new segments are built behind them (the searches scan those
+                // segments meanwhile); otherwise (a load) at the thread's own class, keeping pace with the writes
+                hnsw::set_utility_qos(searched_lately());
+                build_later(&*storage, &base, &fields);
+                GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        Mutex::new(tx)
     });
-    Mutex::new(tx)
-});
 
 /// Segments whose graphs are queued or being built.
 static GRAPHS_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

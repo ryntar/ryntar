@@ -2,6 +2,7 @@
 //! for the object stores), TLS 1.2 and 1.3, certificates from PEM files that are read again when they change.
 use crate::settings::{Error, TlsConfig};
 use cdb_common::log::{Level, Module};
+use cdb_common::sync::{Arc, RwLock};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -10,7 +11,6 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often the files are looked at for a change.

@@ -1683,6 +1683,8 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     c.custom_journal = false;
     c.would_block = false;
     let before = c.fx.journal.len();
+    // (what a command before left behind says nothing about this one)
+    json::too_many();
     let mut r = (spec.f)(c, argv);
     if spec.name.starts_with("json.") && json::too_many() {
         r = json::too_many_error();

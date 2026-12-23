@@ -4,12 +4,12 @@
 //! directory fsync) before any RPC reply that depends on it and before the leader counts its own log entry.
 //! A node that cannot persist never acknowledges: it answers "not granted" / "retry" and a leader steps down.
 use crate::error::{EsError, EsResult};
+use cdb_common::sync::{Arc, Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as J};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// State machine: commands are applied strictly in log order.
@@ -196,7 +196,7 @@ impl Raft {
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+    fn lock(&self) -> cdb_common::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -313,7 +313,7 @@ impl Raft {
             (i.p.term, li, i.term_at(li).unwrap_or(0))
         };
         let req = json!({"term": term, "candidate": self.id, "last_index": li, "last_term": lt});
-        let (tx, votes) = std::sync::mpsc::channel();
+        let (tx, votes) = cdb_common::sync::mpsc::channel();
         for (_, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
             let addr = addr.clone();
             let me = self.clone();
@@ -340,7 +340,7 @@ impl Raft {
         while n < self.quorum() && Instant::now() < end {
             match votes.recv_timeout(Duration::from_millis(50)) {
                 Ok(granted) => n += usize::from(granted),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(cdb_common::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 // (another node won meanwhile: there is nothing to wait for)
                 Err(_) if self.lock().role != Role::Candidate => break,
                 Err(_) => {}
@@ -383,7 +383,7 @@ impl Raft {
 
     fn broadcast(self: &Arc<Self>) {
         let start = Instant::now();
-        let (tx, answers) = std::sync::mpsc::channel();
+        let (tx, answers) = cdb_common::sync::mpsc::channel();
         for (pid, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
             // (one that hangs is not sent more, and the others get their heartbeats without waiting for it)
             if !self.sending().insert(pid.clone()) {
@@ -414,7 +414,7 @@ impl Raft {
         std::thread::sleep(HEARTBEAT.saturating_sub(Duration::from_millis(50)));
     }
 
-    fn sending(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn sending(&self) -> cdb_common::sync::MutexGuard<'_, HashSet<String>> {
         self.sending.lock().unwrap_or_else(|p| p.into_inner())
     }
 

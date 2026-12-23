@@ -9,9 +9,9 @@
 //!
 //! The state of each index is kept as a cluster-wide document of the section `ilm_state`, by index name.
 
+use cdb_common::sync::{Arc, Mutex};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value as J};

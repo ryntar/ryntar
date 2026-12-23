@@ -10,9 +10,9 @@
 //! `{base}` when the pack has it. Files written after the pack (a text index built on first use) stay files
 //! of their own; a member and a file of the same name do not occur together for long, and the file wins.
 use crate::storage::{Mapped, ReadAt, Storage, StorageWrite};
+use cdb_common::sync::{Arc, RwLock};
 use cdb_common::{Error, Result};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 
 const MAGIC: &[u8; 8] = b"RPCK0001";
 /// Before the CRC-32 of the directory, after its last entry.

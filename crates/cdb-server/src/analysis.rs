@@ -4,9 +4,9 @@ use crate::analysis_files::Files;
 use crate::charfilter::CharFilter;
 use crate::error::{EsError, EsResult};
 use crate::tokengraph::{Decompounder, SynonymMap, WordDelimiter};
+use cdb_common::sync::Arc;
 use serde_json::Value as J;
 use std::collections::HashMap;
-use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -35,6 +35,8 @@ thread_local! {
     static UNSEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Bytes the text at hand has made so far, as [`look`] saw them.
     static SO_FAR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Bytes one filter of the analysis under way may have in its hands: see [`next_pass`].
+    static PASS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     /// See [`alone`].
     static TURN: std::cell::RefCell<Turn> = const { std::cell::RefCell::new(Turn::Free) };
 }
@@ -43,7 +45,9 @@ thread_local! {
 enum Turn {
     Free,
     Asked(usize),
-    Taken { _turn: std::sync::MutexGuard<'static, ()> },
+    Taken {
+        _turn: cdb_common::sync::MutexGuard<'static, ()>,
+    },
 }
 
 /// What [`charge`] unwinds with.
@@ -86,8 +90,9 @@ pub(crate) fn charge(bytes: usize) {
 /// instead once a single text has made much.
 #[cold]
 fn look(bytes: usize) {
-    const MANY: usize = 16;
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // (as many megabytes as leave room for a dozen texts side by side)
+    let many = (crate::memgov::GOV.ceiling() >> 26).max(16);
+    static ONE: cdb_common::sync::Mutex<()> = cdb_common::sync::Mutex::new(());
     let so_far = SO_FAR.get().saturating_add(bytes.max(1 << 20));
     SO_FAR.set(so_far);
     // (lists of tokens and texts grow by being copied into one twice as large, and the next filter makes them anew:
@@ -96,7 +101,7 @@ fn look(bytes: usize) {
         crate::memgov::take(so_far, "analyzer");
     }
     TURN.with_borrow_mut(|t| match t {
-        Turn::Asked(n) if *n < MANY => *n += 1,
+        Turn::Asked(n) if *n < many => *n += (bytes >> 20).max(1),
         Turn::Asked(_) => {
             *t = Turn::Taken {
                 _turn: ONE.lock().unwrap_or_else(|p| p.into_inner()),
@@ -136,11 +141,21 @@ fn fits(bytes: usize) {
     }
 }
 
-/// [`charge`] for a list of tokens a filter made or is about to copy.
-fn charge_all(toks: &[Token]) {
-    if LEFT.with(|l| l.get()) != usize::MAX {
-        charge(toks.iter().map(|t| std::mem::size_of::<Token>() + t.term.len()).sum());
+/// The next filter goes over `toks`: what the ones before it made besides is freed again. So the limit of a text is for
+/// what a filter holds at a time, its input and its output, and a long chain that makes nothing is not refused.
+fn next_pass(toks: &[Token]) {
+    UNSEEN.set(0);
+    SO_FAR.set(0);
+    if LEFT.get() == usize::MAX {
+        return;
     }
+    let held = toks.iter().map(|t| std::mem::size_of::<Token>() + t.term.len()).sum();
+    if PASS.get() != usize::MAX {
+        LEFT.set(PASS.get());
+    }
+    // (once as it is, once as the filter may copy it)
+    charge(held);
+    charge(held);
 }
 
 /// Runs an analysis that may make `bytes` of text and tokens, and take 32 steps for each; `None`: it was about to
@@ -472,15 +487,18 @@ pub struct Analyzer {
     pub growth: usize,
 }
 
-/// A text that may grow to more than this is analyzed with a limit.
-const UNCHECKED: usize = 4 << 20;
-
 /// What the analysis of one text may make: a quarter of the memory there is, at most 1 GB.
 fn most_made() -> usize {
     match crate::memgov::GOV.ceiling() {
         0 => 1 << 30,
         c => (c / 4).clamp(64 << 20, 1 << 30),
     }
+}
+
+/// A text of an analyzer that does not grow needs no limit up to here: a token takes 72 bytes for two of the text at the
+/// most, and a filter has two lists of them.
+pub fn unchecked() -> usize {
+    most_made() / 72
 }
 
 fn too_much() -> EsError {
@@ -522,6 +540,8 @@ fn growth(a: &Analyzer) -> usize {
         Filter::AsciiFolding => 4,
         Filter::StemOverride(stems) => 1 + stems.values().map(|s| s.len()).max().unwrap_or(0),
         Filter::IcuNormalizer | Filter::IcuFolding => NORMALIZED,
+        // (the nodes of the graph)
+        Filter::FlattenGraph => 4,
         Filter::JapaneseReading(_) | Filter::CjkWidth => 3,
         Filter::Lowercase
         | Filter::TurkishLowercase
@@ -545,7 +565,6 @@ fn growth(a: &Analyzer) -> usize {
         | Filter::DecimalDigit
         | Filter::Apostrophe
         | Filter::EnglishPossessive
-        | Filter::FlattenGraph
         | Filter::KeywordMarker(_)
         | Filter::Keep(_)
         | Filter::StopSet(_)
@@ -1314,7 +1333,7 @@ impl Analyzer {
         if !self.may_grow(text) {
             return self.analyze_all(text);
         }
-        match within(most_made(), || self.analyze_all(text)) {
+        match self.limited(text) {
             Some(toks) => toks,
             None => crate::memgov::raise(too_much()),
         }
@@ -1325,7 +1344,7 @@ impl Analyzer {
     pub fn analyze_stored(&self, text: &str) -> Option<Vec<Token>> {
         alone(|| {
             if self.may_grow(text) {
-                within(most_made(), || self.analyze_all(text))
+                self.limited(text)
             } else {
                 Some(self.analyze_all(text))
             }
@@ -1334,18 +1353,38 @@ impl Analyzer {
 
     /// [`Analyzer::analyze`] without a limit of its own.
     fn analyze_all(&self, text: &str) -> Vec<Token> {
-        SO_FAR.set(0);
         self.filtered(self.tokens(text), text)
     }
 
-    /// Whether the text may grow so much that a limit is needed ([`within`] of the caller goes first).
+    /// The tokens, unless a filter holds more than [`most_made`] on the way to them.
+    fn limited(&self, text: &str) -> Option<Vec<Token>> {
+        struct Back(usize);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                PASS.set(self.0);
+            }
+        }
+        let most = most_made();
+        let _back = Back(PASS.replace(most));
+        within(most, || self.analyze_all(text))
+    }
+
+    /// Whether the text may make so much that a limit is needed ([`within`] of the caller goes first).
     fn may_grow(&self, text: &str) -> bool {
-        self.growth > 1 && text.len().saturating_mul(self.growth) > UNCHECKED && LEFT.with(|l| l.get()) == usize::MAX
+        text.len().saturating_mul(self.growth) > unchecked() && LEFT.get() == usize::MAX
+    }
+
+    /// Whether an index reads the text through [`crate::uax29::scan`], word by word, without a list of tokens.
+    pub fn streams(&self) -> bool {
+        matches!(
+            (&self.char_filters[..], &self.tokenizer, &self.filters[..]),
+            ([], Tokenizer::Standard { .. }, [] | [Filter::Lowercase])
+        )
     }
 
     /// An error when the analysis of `text` makes too much.
     pub fn check(&self, text: &str) -> EsResult<()> {
-        if self.may_grow(text) && within(most_made(), || self.analyze_all(text)).is_none() {
+        if self.may_grow(text) && self.limited(text).is_none() {
             return Err(too_much());
         }
         Ok(())
@@ -1384,13 +1423,14 @@ impl Analyzer {
     }
     fn filtered(&self, mut toks: Vec<Token>, text: &str) -> Vec<Token> {
         for f in &self.filters {
-            charge_all(&toks);
+            next_pass(&toks);
             toks = f.apply(toks, text);
         }
         toks
     }
     /// The tokens before the token filters, their offsets in the source text.
     pub fn tokens(&self, text: &str) -> Vec<Token> {
+        (UNSEEN.set(0), SO_FAR.set(0));
         // (the units of the text, and where each is in it)
         charge(text.len().saturating_mul(16));
         let mut toks = Vec::new();
@@ -3042,7 +3082,7 @@ fn tokenizer_of(t: &str, d: &J, cx: Cx) -> EsResult<Tokenizer> {
             let word = |l: &str| l.split(',').next().unwrap_or("").trim().to_string();
             let user = match cx.user_rules(d, word)? {
                 Some(rules) if rules.is_empty() => None,
-                Some(rules) => Some(std::sync::Arc::new(
+                Some(rules) => Some(cdb_common::sync::Arc::new(
                     crate::kuromoji::UserDict::parse(&rules, cx.version > 0).map_err(|e| {
                         // (ES checks duplicates itself; Lucene's parse errors are runtime ones)
                         if e.starts_with("Found duplicate") {
@@ -3081,7 +3121,7 @@ fn tokenizer_of(t: &str, d: &J, cx: Cx) -> EsResult<Tokenizer> {
             let word = |l: &str| l.split_whitespace().next().unwrap_or("").to_string();
             let user = match cx.user_rules(d, word)? {
                 Some(rules) if rules.is_empty() => None,
-                Some(rules) => Some(std::sync::Arc::new(
+                Some(rules) => Some(cdb_common::sync::Arc::new(
                     crate::nori::UserDict::parse(&rules).map_err(EsError::illegal)?,
                 )),
                 None => None,
@@ -3402,8 +3442,8 @@ fn stop_words(language: Language) -> Filter {
 /// A built-in analyzer, built once: building one is not free (stop word sets, filter chains), and queries ask
 /// for the analyzer of a field every time they run.
 pub fn shared(name: &str) -> Option<Arc<Analyzer>> {
-    static BUILT: std::sync::LazyLock<std::sync::RwLock<HashMap<String, Arc<Analyzer>>>> =
-        std::sync::LazyLock::new(Default::default);
+    static BUILT: cdb_common::sync::LazyLock<cdb_common::sync::RwLock<HashMap<String, Arc<Analyzer>>>> =
+        cdb_common::sync::LazyLock::new(Default::default);
     if let Some(a) = BUILT.read().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Some(a.clone());
     }
@@ -3478,7 +3518,7 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
 /// Index analyzers: built-in + from `index.analysis`.
 #[derive(Debug, Default)]
 pub struct Registry {
-    custom: std::sync::RwLock<HashMap<String, Arc<Analyzer>>>,
+    custom: cdb_common::sync::RwLock<HashMap<String, Arc<Analyzer>>>,
     /// whether one of them may make far more than the text (see [`Analyzer::check`])
     grows: std::sync::atomic::AtomicBool,
     /// how many times the analyzers were replaced
@@ -3490,6 +3530,7 @@ impl Registry {
     pub fn new(analysis: &J, version: u32, files: &Files) -> EsResult<Registry> {
         /// What reading the rules may make in all: large dictionaries fit, and filters that multiply end.
         const MADE: usize = 4 << 30;
+        (UNSEEN.set(0), SO_FAR.set(0));
         // (the limit of a caller goes first)
         if LEFT.with(|l| l.get()) != usize::MAX {
             return Registry::read(analysis, version, files);
@@ -3525,7 +3566,7 @@ impl Registry {
             analyzers.insert(name.clone(), Arc::new(a));
         }
         Ok(Registry {
-            custom: std::sync::RwLock::new(analyzers),
+            custom: cdb_common::sync::RwLock::new(analyzers),
             grows: grows.into(),
             generation: Default::default(),
         })
@@ -3595,8 +3636,8 @@ impl Registry {
 pub fn dictionary_words(run: &str) -> Vec<(usize, usize)> {
     use icu_segmenter::options::WordBreakInvariantOptions;
     use icu_segmenter::WordSegmenter;
-    static SEGMENTER: std::sync::LazyLock<icu_segmenter::WordSegmenterBorrowed<'static>> =
-        std::sync::LazyLock::new(|| WordSegmenter::new_dictionary(WordBreakInvariantOptions::default()));
+    static SEGMENTER: cdb_common::sync::LazyLock<icu_segmenter::WordSegmenterBorrowed<'static>> =
+        cdb_common::sync::LazyLock::new(|| WordSegmenter::new_dictionary(WordBreakInvariantOptions::default()));
     let mut out = Vec::new();
     let mut prev = 0usize;
     let mut it = SEGMENTER.segment_str(run);

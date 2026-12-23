@@ -219,6 +219,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdb-alloc"
+version = "1.3.0"
+
+[[package]]
 name = "cdb-cli"
 version = "1.3.0"
 dependencies = [
@@ -306,6 +310,7 @@ version = "1.3.0"
 dependencies = [
  "base64 0.22.1",
  "bincode",
+ "cdb-alloc",
  "cdb-codec",
  "cdb-common",
  "cdb-engine",

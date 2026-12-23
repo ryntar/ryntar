@@ -4,10 +4,10 @@
 use crate::api::{ok, Server};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
+use cdb_common::sync::{LazyLock, Mutex};
 use serde_json::{json, Map, Value as J};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 /// Finished tasks whose results are kept.
@@ -30,7 +30,7 @@ struct Task {
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static TASKS: LazyLock<Mutex<BTreeMap<u64, Task>>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-fn lock() -> EsResult<std::sync::MutexGuard<'static, BTreeMap<u64, Task>>> {
+fn lock() -> EsResult<cdb_common::sync::MutexGuard<'static, BTreeMap<u64, Task>>> {
     TASKS.lock().map_err(|_| EsError::new(500, "exception", "tasks lock"))
 }
 
@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn a_task_runs_and_keeps_its_result() {
-        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (release, wait) = cdb_common::sync::mpsc::channel::<()>();
         let id = spawn("indices:admin/forcemerge", "test".into(), move || {
             let _ = wait.recv();
             Ok(json!({"done": true}))

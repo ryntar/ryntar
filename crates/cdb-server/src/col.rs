@@ -9,9 +9,9 @@
 use crate::error::{EsError, EsResult};
 use crate::index::Seg;
 use cdb_codec::block::EncodedBlock;
+use cdb_common::sync::Arc;
 use cdb_format::segment::{BlockMeta, ColumnMeta};
 use cdb_format::{ColType, SegmentReader};
-use std::sync::Arc;
 
 /// One column of one segment.
 pub struct Col {

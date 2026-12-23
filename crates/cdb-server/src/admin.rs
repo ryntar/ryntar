@@ -5,12 +5,12 @@ use crate::api::{body_json, format_bytes, ok, Server};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use crate::index::Index;
+use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
-use std::sync::Arc;
 
 /// Process start, for uptimes.
-static STARTED: std::sync::LazyLock<(std::time::Instant, u128)> =
-    std::sync::LazyLock::new(|| (std::time::Instant::now(), crate::util::now_ms()));
+static STARTED: cdb_common::sync::LazyLock<(std::time::Instant, u128)> =
+    cdb_common::sync::LazyLock::new(|| (std::time::Instant::now(), crate::util::now_ms()));
 
 pub fn mark_started() {
     let _ = &*STARTED;
@@ -87,11 +87,14 @@ fn replicas(i: &Index) -> u32 {
     i.settings.read().map(|s| s.replicas).unwrap_or(0)
 }
 
-/// The copies of a shard that are listed one by one: an index may ask for 2^31.
-pub(crate) const MAX_LISTED_REPLICAS: u32 = 1_000;
+/// The copies nowhere to be found that one answer lists one by one: an index may ask for 2^31 of each shard.
+pub(crate) const MAX_LISTED: usize = 20_000;
 
-fn listed_replicas(i: &Index) -> u32 {
-    replicas(i).min(MAX_LISTED_REPLICAS)
+/// How many of `n` such copies are listed, `left` being those the answer has room for.
+pub(crate) fn list_some(left: &mut usize, n: usize) -> usize {
+    let n = n.min(*left);
+    *left -= n;
+    n
 }
 
 /// Health of an index on a single node: replicas have nowhere to go, so an index that asks for them is yellow.
@@ -822,18 +825,19 @@ pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: O
             .iter()
             .flat_map(|i| i.shards.iter().map(move |s| shard_routing(i, s.id, true, Some(node))))
             .collect();
-        let unassigned: Vec<J> = list
-            .iter()
-            .flat_map(|i| {
-                let reps = listed_replicas(i);
-                i.shards
-                    .iter()
-                    .flat_map(move |s| (0..reps).map(move |_| shard_routing(i, s.id, false, None)))
-            })
-            .collect();
+        let mut left = MAX_LISTED;
+        let mut unassigned = Vec::new();
+        for i in &list {
+            for s in &i.shards {
+                let n = list_some(&mut left, replicas(i) as usize);
+                unassigned.extend((0..n).map(|_| shard_routing(i, s.id, false, None)));
+            }
+        }
+        // (moved, not copied)
+        let nodes = crate::util::object([(node, J::Array(assigned))]);
         out.insert(
             "routing_nodes".into(),
-            json!({"unassigned": unassigned, "nodes": {node: assigned}}),
+            crate::util::object([("unassigned", J::Array(unassigned)), ("nodes", nodes)]),
         );
     }
     ok(J::Object(out))
@@ -1377,6 +1381,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
         ["shards"] | ["shards", _] => {
             let list = srv.cat().resolve(parts.get(1).copied().unwrap_or("_all"), true)?;
             let mut rows = Vec::new();
+            let mut left = MAX_LISTED;
             for i in &list {
                 for s in &i.shards {
                     let snap = s.snapshot();
@@ -1392,7 +1397,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
                         "127.0.0.1".into(),
                         name.to_string(),
                     ]);
-                    for _ in 0..listed_replicas(i) {
+                    for _ in 0..list_some(&mut left, replicas(i) as usize) {
                         rows.push(vec![
                             i.name.clone(),
                             s.id.to_string(),

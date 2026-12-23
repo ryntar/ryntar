@@ -7,10 +7,10 @@ use crate::{
     tls, util, vectors, ES_VERSION,
 };
 use cdb_common::log::{Level, Module};
+use cdb_common::sync::{Arc, Condvar, Mutex};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ enum Slot {
 
 static SLOT: Mutex<Slot> = Mutex::new(Slot::Free);
 
-fn slot() -> std::sync::MutexGuard<'static, Slot> {
+fn slot() -> cdb_common::sync::MutexGuard<'static, Slot> {
     SLOT.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -523,6 +523,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
             .thread_name(|i| format!("search-{i}"))
             // (as the connections have: a search is parsed on one of those and may run on one of these)
             .stack_size(8 << 20)
+            .start_handler(|_| crate::memgov::always_stoppable())
             .build()
             .map_err(|e| Error::Start(format!("thread pool: {e}")))?,
     );
@@ -638,7 +639,7 @@ impl Server {
     /// Handlers of routes should use [`Request::database`], which has the permissions of their client.
     pub fn database(&self, role: Role) -> Database {
         // below `read` the endpoints decide, as for a client with such a role
-        static LOW: std::sync::LazyLock<[Credential; 2]> = std::sync::LazyLock::new(|| {
+        static LOW: cdb_common::sync::LazyLock<[Credential; 2]> = cdb_common::sync::LazyLock::new(|| {
             [Role::None, Role::Monitor].map(|r| Credential::new("embedding program", "", r))
         });
         let caller = LOW.iter().find(|c| c.role == role);
@@ -974,7 +975,7 @@ impl Core {
 }
 
 /// What the memory governor may ask of the server.
-struct Relief(std::sync::Weak<Core>);
+struct Relief(cdb_common::sync::Weak<Core>);
 
 impl memgov::Relief for Relief {
     fn evict(&self, bytes: usize) -> usize {
@@ -1017,7 +1018,7 @@ mod node_lock_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let st = cdb_format::storage::LocalFs::new(&dir).unwrap();
         let first = lock_data_dir(&st, &dir).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = cdb_common::sync::mpsc::channel();
         let d = dir.clone();
         let t = std::thread::spawn(move || {
             let st = cdb_format::storage::LocalFs::new(&d).unwrap();

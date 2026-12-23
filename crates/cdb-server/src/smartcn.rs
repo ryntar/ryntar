@@ -22,7 +22,7 @@ struct Dicts {
 }
 
 fn dicts() -> &'static Dicts {
-    static D: std::sync::LazyLock<Dicts> = std::sync::LazyLock::new(|| {
+    static D: cdb_common::sync::LazyLock<Dicts> = cdb_common::sync::LazyLock::new(|| {
         let unpack = |gz: &[u8]| {
             let mut out = Vec::new();
             let _ = flate2::read::GzDecoder::new(gz).read_to_end(&mut out);

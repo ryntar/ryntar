@@ -9,11 +9,11 @@ use crate::objstore::{self, ObjectStore};
 use crate::raft::{Raft, StateMachine};
 use crate::search::{self, Cand, SearchReq, ShardExec, ShardResult, SortSpec, Target, SK};
 use crate::util;
+use cdb_common::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value as J};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------ cluster state
@@ -154,14 +154,14 @@ impl CState {
 pub struct Sm {
     /// immutable state snapshot behind a pointer: reading is an Arc clone, without copying mappings
     pub state: RwLock<Arc<CState>>,
-    changed: (Mutex<u64>, std::sync::Condvar),
+    changed: (Mutex<u64>, cdb_common::sync::Condvar),
 }
 
 impl Sm {
     fn new() -> Arc<Sm> {
         Arc::new(Sm {
             state: RwLock::new(Arc::new(CState::default())),
-            changed: (Mutex::new(0), std::sync::Condvar::new()),
+            changed: (Mutex::new(0), cdb_common::sync::Condvar::new()),
         })
     }
     pub fn get(&self) -> Arc<CState> {
@@ -769,7 +769,7 @@ pub struct Node {
     /// See [`Node::masters_know`]: once they all do, they are not asked again.
     all_know: AtomicBool,
     /// When those that answered knew them, while others were away.
-    asked_know: Mutex<Option<Instant>>,
+    asked_know: Mutex<Option<(Instant, u64)>>,
     /// segments known to be in the object store: base → (ext, size, crc32) of its files (no re-reading to publish)
     uploaded: Mutex<HashMap<String, Vec<(String, u64, u32)>>>,
     shard_locks: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
@@ -784,7 +784,7 @@ pub struct Node {
     pub stop: Arc<AtomicBool>,
     pub draining: AtomicBool,
     /// The address of this node's kv module, once it listens (published in the cluster state).
-    pub kv_addr: std::sync::OnceLock<String>,
+    pub kv_addr: cdb_common::sync::OnceLock<String>,
     applied: AtomicU64,
     gc_at: Mutex<HashMap<(String, u32), Instant>>,
     rr: AtomicU64,
@@ -921,7 +921,7 @@ impl Node {
             bulk_dedupe: Mutex::new(BulkDedupe::default()),
             stop,
             draining: AtomicBool::new(false),
-            kv_addr: std::sync::OnceLock::new(),
+            kv_addr: cdb_common::sync::OnceLock::new(),
             applied: AtomicU64::new(0),
             rr: AtomicU64::new(0),
             incarnation: util::uuid(),
@@ -1121,40 +1121,37 @@ impl Node {
         }
     }
 
-    /// Whether every master runs a version that knows the changes of aliases and streams made together with an index
-    /// (1.3): a master that does not would leave them out, and its state would differ from that of the others. One that
-    /// does not answer is not taken for an old one: the commands of the version before put whole tables in the place of
-    /// what others changed.
-    pub(crate) fn masters_know(&self) -> bool {
+    /// Whether every master runs a version that knows the commands of `form` ([`STATE_FORM`]): a master that does not
+    /// would leave them out, and its state would differ from that of the others. One that does not answer is not taken
+    /// for an old one: the commands of the version before put whole tables in the place of what others changed.
+    pub(crate) fn masters_know(&self, form: u64) -> bool {
         if self.all_know.load(Ordering::Relaxed) {
             return true;
         }
         // (for a while nobody waits for those that are away)
         const AGAIN: Duration = Duration::from_secs(10);
         let mut asked = self.asked_know.lock().unwrap_or_else(|p| p.into_inner());
-        if asked.is_some_and(|t| t.elapsed() < AGAIN) {
-            return true;
+        if let Some((t, least)) = *asked {
+            if least >= form && t.elapsed() < AGAIN {
+                return true;
+            }
         }
-        let mut away = false;
+        let (mut away, mut least) = (false, STATE_FORM);
         for (_, addr) in &self.conf.masters {
             let form = self
                 .internal_get(&crate::tls::peer_url(addr, "/_internal/state/form"))
                 .timeout(Duration::from_secs(2))
                 .call();
-            match form {
-                Ok(r) => match r.into_string().map(|t| t.trim().parse::<u64>()) {
-                    Ok(Ok(f)) if f >= STATE_FORM => {}
-                    Ok(_) => return false,
-                    Err(_) => away = true,
-                },
+            match form.map(|r| r.into_string()) {
+                Ok(Ok(t)) => least = least.min(t.trim().parse().unwrap_or(0)),
                 // (it does not know the path. 5xx: it starts, or stops)
-                Err(ureq::Error::Status(400..=499, _)) => return false,
-                Err(_) => away = true,
+                Err(ureq::Error::Status(400..=499, _)) => least = 0,
+                Ok(Err(_)) | Err(_) => away = true,
             }
         }
-        *asked = Some(Instant::now());
-        self.all_know.store(!away, Ordering::Relaxed);
-        true
+        *asked = Some((Instant::now(), least));
+        self.all_know.store(!away && least >= STATE_FORM, Ordering::Relaxed);
+        least >= form
     }
 
     /// Highest state version among masters (the leader knows the last committed one).
@@ -2238,7 +2235,8 @@ fn moved_away(name: &str, shard: u32) -> EsError {
 /// in it do not take each other's results for something else. Goes up with every change of `ShardResult` or what is in it.
 const WIRE: u64 = 2;
 
-/// Which commands of the cluster state this version knows; see [`Node::masters_know`].
+/// Which commands of the cluster state this version knows; see [`Node::masters_know`]. 1: aliases and streams changed
+/// together with an index, and changes that expect a state (1.3). 2: the limit of shards on changes of settings.
 const STATE_FORM: u64 = 2;
 
 fn other_wire(node: &str) -> EsError {
@@ -2275,7 +2273,7 @@ impl Remote<'_> {
         std::thread::scope(|sc| {
             let hs: Vec<_> = (0..self.shards.len())
                 .map(|i| {
-                    sc.spawn(move || {
+                    sc.spawn(crate::memgov::along(move || {
                         let rs = &self.shards[i];
                         let body = json!({"uuid": rs.uuid, "shard": rs.shard, "suggest": sg});
                         let mut last = EsError::new(
@@ -2299,7 +2297,7 @@ impl Remote<'_> {
                             }
                         }
                         Err(last)
-                    })
+                    }))
                 })
                 .collect();
             hs.into_iter()
@@ -2314,7 +2312,7 @@ impl Remote<'_> {
         let results: Vec<EsResult<crate::query::DfsStats>> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..self.shards.len())
                 .map(|i| {
-                    sc.spawn(move || {
+                    sc.spawn(crate::memgov::along(move || {
                         let rs = &self.shards[i];
                         let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": 1, "ctx": rs.ctx.as_ref().map(|c| c.1.clone())});
                         let mut last = EsError::new(
@@ -2341,7 +2339,7 @@ impl Remote<'_> {
                             }
                         }
                         Err(last)
-                    })
+                    }))
                 })
                 .collect();
             hs.into_iter()
@@ -2380,6 +2378,7 @@ impl Remote<'_> {
 /// reached the node's context limit and every search failed with too_many_scroll_contexts_exception.
 impl Drop for Remote<'_> {
     fn drop(&mut self) {
+        let _firm = cdb_common::sync::Firm::new();
         let used = match self.used.get_mut() {
             Ok(u) => std::mem::take(u),
             Err(_) => return,
@@ -2409,8 +2408,9 @@ const RELEASES_QUEUED: usize = 1024;
 /// Sends a release of search contexts from one long-lived thread. With [`RELEASES_QUEUED`] waiting (a node
 /// that does not answer) it is dropped and counted: the pins it would release expire anyway.
 fn release_later(r: ureq::Request, body: String) {
-    use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-    static TX: std::sync::OnceLock<Option<SyncSender<(ureq::Request, String)>>> = std::sync::OnceLock::new();
+    use cdb_common::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+    static TX: cdb_common::sync::OnceLock<Option<SyncSender<(ureq::Request, String)>>> =
+        cdb_common::sync::OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = sync_channel::<(ureq::Request, String)>(RELEASES_QUEUED);
         std::thread::Builder::new()
@@ -2621,7 +2621,7 @@ const BULK_DEDUPE_ITEMS: usize = 200_000;
 struct BulkSlot {
     /// `Some(Ok)` — applied, the response to repeat; `Some(Err)` — failed, the caller should send it again.
     done: Mutex<Option<Result<J, ()>>>,
-    cv: std::sync::Condvar,
+    cv: cdb_common::sync::Condvar,
 }
 
 /// Makes shard bulks idempotent against coordinator retries. A coordinator retries a shard bulk when the
@@ -2661,6 +2661,7 @@ struct BulkSlotGuard<'a> {
 
 impl Drop for BulkSlotGuard<'_> {
     fn drop(&mut self) {
+        let _firm = cdb_common::sync::Firm::new();
         let outcome = self.result.take();
         if let Ok(mut t) = self.table.lock() {
             match &outcome {
@@ -2701,7 +2702,7 @@ fn shard_bulk_once(n: &Node, b: &J) -> EsResult<J> {
             None => {
                 let s = Arc::new(BulkSlot {
                     done: Mutex::new(None),
-                    cv: std::sync::Condvar::new(),
+                    cv: cdb_common::sync::Condvar::new(),
                 });
                 t.slots.insert(id.to_string(), s.clone());
                 (s, true)
@@ -3378,7 +3379,7 @@ fn over_shard_limit(s: &CState, add: u64) -> Option<String> {
     let copies = |shards: u32, replicas: u32| shards as u64 * (1 + replicas as u64);
     let open: u64 = s.indices.values().map(|i| copies(i.shards, i.replicas)).sum();
     let max = MAX_SHARDS_PER_NODE * s.nodes.values().filter(|n| n.data).count().max(1) as u64;
-    (open + add > max).then(|| {
+    (open.saturating_add(add) > max).then(|| {
         format!(
             "this action would add [{add}] shards, but this cluster currently has [{open}]/[{max}] maximum normal shards open"
         )
@@ -3564,10 +3565,21 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let b = body(req);
     let list = n.server.cat().resolve(expr, false)?;
     crate::api::check_settings_change(&list, crate::api::settings_to_update(&b)?)?;
-    for i in list {
-        // validation on the local copy
+    // all of them, or none: validated on the local copies, and against the limit of shards together
+    for i in &list {
         let mut s = i.settings.read().map_err(err500)?.clone();
         s.update(b.get("settings").unwrap_or(&b))?;
+    }
+    if let Some(r) = replicas_of(&b) {
+        let s = n.sm.get();
+        let metas = list.iter().filter_map(|i| s.indices.get(&i.name));
+        let more = metas.map(|m| r.saturating_sub(m.replicas as u64).saturating_mul(m.shards as u64));
+        let more = more.fold(0, u64::saturating_add);
+        if let Some(reason) = (more > 0).then(|| over_shard_limit(&s, more)).flatten() {
+            return Err(shard_limit_error(&reason));
+        }
+    }
+    for i in list {
         propose_settings(n, &i.name, &b)?;
     }
     ok(json!({"acknowledged": true}))
@@ -3590,7 +3602,7 @@ fn propose_settings(n: &Node, name: &str, update: &J) -> EsResult<()> {
         }
     }
     let mut c = json!({"op": "settings_update", "name": name, "update": update});
-    if n.masters_know() {
+    if n.masters_know(2) {
         c["limited"] = J::Bool(true);
     }
     let r = n.propose_sync(c)?;
@@ -3696,7 +3708,7 @@ pub(crate) fn change_aliases(
     if set.is_empty() && remove.is_empty() && delete.is_empty() {
         return Ok(());
     }
-    if !n.masters_know() {
+    if !n.masters_know(1) {
         // (as the version before did it: in steps)
         applied(&n.propose_sync(json!({"op": "set_aliases", "aliases": after}))?)?;
         for i in gone {
@@ -3807,6 +3819,7 @@ fn cat_shards(n: &Node, req: &Request, only: Option<&&str>) -> EsResult<Response
         ),
         None => None,
     };
+    let mut left = crate::admin::MAX_LISTED;
     for (name, im) in &s.indices {
         if wanted.as_ref().is_some_and(|w: &Vec<String>| !w.contains(name)) {
             continue;
@@ -3822,7 +3835,8 @@ fn cat_shards(n: &Node, req: &Request, only: Option<&&str>) -> EsResult<Response
                 rows.push(vec![name.clone(), sh.to_string(), p.into(), st.into(), c]);
             }
             // (an index of an older version may ask for 2^31)
-            for _ in r.replicas.len()..im.replicas.min(crate::admin::MAX_LISTED_REPLICAS) as usize {
+            let missing = (im.replicas as usize).saturating_sub(r.replicas.len());
+            for _ in 0..crate::admin::list_some(&mut left, missing) {
                 rows.push(vec![
                     name.clone(),
                     sh.to_string(),
@@ -4748,11 +4762,7 @@ fn forcemerge(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
     let mut b = n.server.search_body(req)?;
-    // (the inner hits of join queries this rewrite asks for; those of enclosing searches are kept aside)
-    let saved_inner = crate::join::take_inner();
-    let rewritten = crate::rewrite::rewrite(&n.server, &mut b, idx.copied());
-    let inner = crate::join::take_inner();
-    crate::join::restore_inner(saved_inner);
+    let (rewritten, inner) = crate::join::with_inner(|| crate::rewrite::rewrite(&n.server, &mut b, idx.copied()));
     let rewritten = rewritten?;
     let pit_context = match b.get("pit") {
         Some(p) if idx.is_none() => Some(decode_pit(p["id"].as_str().unwrap_or(""))?),

@@ -7,12 +7,12 @@
 //! was made with when a file changes or disappears.
 use crate::error::{EsError, EsResult};
 use base64::Engine;
+use cdb_common::sync::{Arc, OnceLock, RwLock};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value as J};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
 
 /// The largest file read.
 const MAX_FILE: u64 = 5 << 20;

@@ -452,7 +452,7 @@ struct Sloppy {
 }
 
 fn sloppy_tables() -> &'static Sloppy {
-    static T: std::sync::OnceLock<Sloppy> = std::sync::OnceLock::new();
+    static T: cdb_common::sync::OnceLock<Sloppy> = cdb_common::sync::OnceLock::new();
     T.get_or_init(|| {
         let pio2_hi = f64::from_bits(4609753056924401664);
         let pio2_lo = f64::from_bits(4454258360616903473);

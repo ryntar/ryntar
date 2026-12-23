@@ -326,7 +326,7 @@ fn check_dynamic_template(name: &str, t: &J) -> EsResult<()> {
                 Some("regex") => {
                     for key in ["match", "unmatch"] {
                         for p in template_patterns(o.get(key)).unwrap_or_default() {
-                            crate::util::regex_and_size(&p).map_err(|e| {
+                            crate::ingest::cached_regex(&p).map_err(|e| {
                                 bad(format!("Pattern [{p}] of type [regex] is invalid. Cannot create dynamic template [{name}]: {e}"))
                             })?;
                         }
@@ -351,12 +351,22 @@ fn check_dynamic_template(name: &str, t: &J) -> EsResult<()> {
     Ok(())
 }
 
+/// Bytes the names of the fields of an index may take, and those of its flattened keys: a mapping stays in memory, a
+/// path of it some twenty times, so what it may take does not depend on what is free just now.
+pub fn most_path_bytes() -> usize {
+    const MOST: usize = 32 << 20;
+    match crate::memgov::GOV.ceiling() {
+        0 => MOST,
+        c => (c / 64).clamp(4 << 20, MOST),
+    }
+}
+
 /// Whether a dynamic template matches a new field.
 fn template_matches(t: &J, name: &str, path: &str, mtype: &str) -> bool {
     let regex = t.get("match_pattern").and_then(|x| x.as_str()) == Some("regex");
     let name_like = |p: &str| {
         if regex {
-            crate::ingest::cached_regex(p).is_ok_and(|r| r.is_match(name))
+            crate::ingest::cached_regex(p).is_ok_and(|r| r.get().is_match(name))
         } else {
             crate::util::wildcard(p, name)
         }
@@ -1327,8 +1337,10 @@ impl Mapping {
             self.meta = Some(meta.clone()).filter(|x| !x.is_null());
         }
         if let Some(p) = m.get("properties").and_then(|p| p.as_object()) {
+            let before = self.path_bytes();
             self.merge_properties("", p)?;
-            self.check_paths(0)?;
+            let more = self.path_bytes().saturating_sub(before);
+            self.check_paths(0, more)?;
         }
         Ok(())
     }
@@ -1339,19 +1351,33 @@ impl Mapping {
         self.dynamic_at(path).0 == Dynamic::False
     }
 
-    /// Whether there is memory for the paths of the fields once `more` bytes are added. An index keeps a path some
+    /// Whether an index may have `new` bytes of paths more, and whether there is memory for them and the `more` that are
+    /// there just now. An index keeps a path some
     /// twenty times: in the definition of its field, by name in the maps of the index and of the cluster state, in the
     /// file of the catalog while that is written.
-    pub fn check_paths(&self, more: usize) -> EsResult<()> {
+    pub fn check_paths(&self, new: usize, more: usize) -> EsResult<()> {
         const COPIES: usize = 24;
-        if more != 0 && more < 256 {
+        /// Fields with paths this short are limited by their number.
+        const SHORT: usize = 256;
+        if (new < SHORT && more == 0) || crate::memgov::is_acknowledged() || is_fixed() {
             return Ok(());
         }
-        let all: usize = self.fields.keys().chain(&self.objects).map(|p| p.len()).sum();
-        if (all + more) * COPIES < 1 << 20 {
+        let (all, most) = (self.path_bytes() + new, most_path_bytes());
+        if all > most && all > self.fields.len() * SHORT {
+            return Err(EsError::illegal(format!(
+                "Limit of [{most}] bytes of field names has been exceeded: [{all}]"
+            )));
+        }
+        if (new + more) * COPIES < 1 << 20 {
             return Ok(());
         }
-        crate::memgov::check_room((all + more) * COPIES, "mapping")
+        crate::memgov::check_room((new + more) * COPIES, "mapping")
+    }
+
+    /// Bytes of the paths of all fields (keys of flattened fields have a limit of their own).
+    fn path_bytes(&self) -> usize {
+        let fields = self.fields.values().filter(|f| !f.hidden).map(|f| f.path.len());
+        fields.sum::<usize>() + self.objects.iter().map(|p| p.len()).sum::<usize>()
     }
 
     pub fn dynamic_field(&mut self, path: &str, v: &J) -> EsResult<Option<()>> {

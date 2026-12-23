@@ -1,8 +1,8 @@
 //! Text analysis and the queries of token graphs against recorded answers of Elasticsearch.
 use crate::api::{Server, ServerConf};
 use crate::http::Request;
+use cdb_common::sync::Arc;
 use serde_json::{json, Value as J};
-use std::sync::Arc;
 
 /// An answer with what differs from run to run left out, and its keys in order.
 fn plain(text: &str) -> String {

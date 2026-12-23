@@ -21,11 +21,11 @@ use crate::snapshot::{
     param_bool, rate, valid_snapshot_name, warn, CopyFail, Pace, INVALID_FILENAME_CHARS, INVALID_FILENAME_TEXT,
 };
 use crate::util;
+use cdb_common::sync::Mutex;
 use serde_json::{json, Map, Value as J};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Sections of the cluster-wide documents that `include_global_state` covers, besides the index templates and
@@ -245,6 +245,9 @@ fn compile(p: &str) -> EsResult<crate::util::Groups> {
     })
 }
 
+/// No name is this long; it is not made any longer.
+const MAX_RENAMED: usize = 1024;
+
 /// `rename_pattern` and `rename_replacement`, with the meaning of Java's `String.replaceAll`.
 struct Rename {
     re: crate::util::Groups,
@@ -269,6 +272,10 @@ impl Rename {
         let mut out = String::new();
         let mut it = self.repl.chars().peekable();
         while let Some(ch) = it.next() {
+            // (a group may be named any number of times; the caller refuses what is this long)
+            if out.len() > MAX_RENAMED {
+                break;
+            }
             match ch {
                 '\\' => out.push(
                     it.next()
@@ -277,7 +284,7 @@ impl Rename {
                 '$' if it.peek() == Some(&'{') => {
                     it.next();
                     let name: String = it.by_ref().take_while(|c| *c != '}').collect();
-                    if !self.re.capture_names().flatten().any(|n| n == name) {
+                    if !self.re.has_group(&name) {
                         return Err(EsError::illegal(format!("No group with name {{{name}}}")));
                     }
                     out.push_str(c.name(&name).map_or("", |m| m.as_str()));
@@ -288,7 +295,7 @@ impl Rename {
                         .and_then(|d| d.to_digit(10))
                         .ok_or_else(|| EsError::illegal("Illegal group reference"))?
                         as usize;
-                    if n >= self.re.captures_len() {
+                    if n >= self.re.groups() {
                         return Err(EsError::new(
                             500,
                             "index_out_of_bounds_exception",
@@ -298,7 +305,7 @@ impl Rename {
                     // further digits belong to the number as long as there is such a group
                     while let Some(d) = it.peek().and_then(|d| d.to_digit(10)) {
                         let more = n * 10 + d as usize;
-                        if more >= self.re.captures_len() {
+                        if more >= self.re.groups() {
                             break;
                         }
                         n = more;
@@ -321,7 +328,7 @@ impl Rename {
             out.push_str(&self.expand(&c)?);
             at = m.end();
             // (a pattern may match before every character, and the replacement be of any length)
-            if out.len() > 1024 {
+            if out.len() > MAX_RENAMED {
                 return Err(EsError::illegal(format!(
                     "Invalid index name for [{name}], index name is too long, ({} > 255)",
                     out.len()
@@ -1328,7 +1335,11 @@ fn restore_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
 
 /// Loads the keys of these objects into a kv module, in the place of its own.
 /// The CRC-32 of each, where it is known, is that of what was read here.
-pub(crate) fn load_kv(st: &Store, kv: &std::sync::Arc<cdb_kv::Kv>, names: &[(&str, Option<u32>)]) -> EsResult<()> {
+pub(crate) fn load_kv(
+    st: &Store,
+    kv: &cdb_common::sync::Arc<cdb_kv::Kv>,
+    names: &[(&str, Option<u32>)],
+) -> EsResult<()> {
     let bad = |why: String| EsError::new(500, "snapshot_restore_exception", why);
     let fail = |e: std::io::Error| bad(format!("restoring the kv keys failed: {e}"));
     let mut files = Vec::new();

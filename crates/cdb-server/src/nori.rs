@@ -228,7 +228,7 @@ impl Reader<'_> {
 }
 
 fn dict() -> &'static Dict {
-    static D: std::sync::LazyLock<Dict> = std::sync::LazyLock::new(|| {
+    static D: cdb_common::sync::LazyLock<Dict> = cdb_common::sync::LazyLock::new(|| {
         let raw = unpack(ENTRIES);
         let mut r = Reader { b: &raw, i: 0 };
         let n = r.u32() as usize;
@@ -555,7 +555,7 @@ pub struct Options {
     /// `nori_readingform`: a word written in Hanja is replaced by its Hangul reading
     pub reading: bool,
     /// `user_dictionary_rules`
-    pub user: Option<std::sync::Arc<UserDict>>,
+    pub user: Option<cdb_common::sync::Arc<UserDict>>,
     /// tokens carry what the dictionary says of them, for filters later in the chain
     pub attributes: bool,
 }

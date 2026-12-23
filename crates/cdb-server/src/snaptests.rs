@@ -7,12 +7,12 @@ use crate::http::Request;
 use crate::objstore::{FsStore, ObjectStore, TEST_STORES};
 use crate::snaprepo;
 use crate::util;
+use cdb_common::sync::{Arc, Mutex};
 use serde_json::{json, Value as J};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------ servers and stores

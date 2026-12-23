@@ -10,9 +10,9 @@ use crate::multiterm::TermMatcher;
 use crate::query::{limits, ShardCtx};
 use crate::spans::{postings_docs, Rel, SpanQ, UNBOUNDED};
 use crate::text::{Postings, TextField};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 /// The end of an iterator.
 const END: i64 = i32::MAX as i64;

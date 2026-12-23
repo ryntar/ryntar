@@ -7,9 +7,9 @@
 use crate::error::{EsError, EsResult};
 use crate::query::Q;
 use crate::search::{Cand, SearchReq, ShardExec};
+use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 const DEFAULT_WINDOW: usize = 10;
 /// the default of `index.max_result_window`

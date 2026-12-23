@@ -34,10 +34,10 @@ use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, Mapping};
 use crate::query::{ShardCtx, Q};
 use crate::vix::ValueIndex;
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Value as J};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 
 /// What the native executor needs of the steps before the first blocking one (`STATS`, `SORT`), recorded by
 /// `plan` while it still pushes conditions: expressions over the source's fields (by position, see
@@ -1865,7 +1865,7 @@ fn sparse_stream(src: &Src, an: &Analysis, ex: &mut Exec) -> EsResult<Option<Out
         }
     }
     // the selections of all segments at once, in parallel; the stream takes them as it reaches them
-    let pre = per_segment(src, |sh, _, st| upfront(sh, st).map(std::sync::Mutex::new))?;
+    let pre = per_segment(src, |sh, _, st| upfront(sh, st).map(cdb_common::sync::Mutex::new))?;
     let take = |sh: &Shard, st: &SegState| -> EsResult<Option<RoaringBitmap>> {
         let i = src.shards.iter().position(|s| std::ptr::eq(s, sh));
         let j = sh.snap.segs.iter().position(|s| std::ptr::eq(s, st));

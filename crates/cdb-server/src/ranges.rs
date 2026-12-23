@@ -16,12 +16,12 @@ use crate::datemath::DateOpts;
 use crate::error::{EsError, EsResult};
 use crate::index::{Dv, MultiCol, MvVals, ParsedDoc, SegState, Val};
 use crate::mapping::{FType, FieldDef};
+use cdb_common::sync::Arc;
 use cdb_engine::scan::Pred;
 use cdb_engine::schema::Value;
 use roaring::RoaringBitmap;
 use serde_json::{Map, Value as J};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 const DEFAULT_DATE_FORMAT: &str = "strict_date_optional_time||epoch_millis";
 

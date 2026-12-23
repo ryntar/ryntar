@@ -216,7 +216,7 @@ fn privileges_to_check_are_counted() {
 }
 
 /// The files of a server that was killed: what was written, without the last save of the catalog.
-fn restarted(storage: &std::sync::Arc<dyn cdb_format::storage::Storage>) -> Server {
+fn restarted(storage: &cdb_common::sync::Arc<dyn cdb_format::storage::Storage>) -> Server {
     let s = crate::oracle::server_on(storage.clone());
     s.load_catalog().unwrap();
     s
@@ -226,8 +226,8 @@ fn restarted(storage: &std::sync::Arc<dyn cdb_format::storage::Storage>) -> Serv
 /// name, and the next new field got the column of the old one.
 #[test]
 fn a_crash_keeps_the_columns_of_new_fields() {
-    let storage: std::sync::Arc<dyn cdb_format::storage::Storage> =
-        std::sync::Arc::new(cdb_format::storage::MemStorage::default());
+    let storage: cdb_common::sync::Arc<dyn cdb_format::storage::Storage> =
+        cdb_common::sync::Arc::new(cdb_format::storage::MemStorage::default());
     let s = crate::oracle::server_on(storage.clone());
     good(&s, "PUT /a/_doc/1?refresh=true", r#"{"first":1}"#);
     good(&s, "PUT /a/_doc/2?refresh=true", r#"{"second":"x","third":[1.5,2.5]}"#);

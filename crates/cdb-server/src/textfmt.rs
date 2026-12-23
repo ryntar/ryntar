@@ -25,9 +25,9 @@
 //! trailer is longer than that), which the reader checks once per block.
 
 use crate::error::{EsError, EsResult};
+use cdb_common::sync::Arc;
 use cdb_format::storage::{Mapped, Storage, StorageWrite};
 use roaring::RoaringBitmap;
-use std::sync::Arc;
 
 pub const MAGIC: &[u8; 8] = b"RTXD0003";
 const END: &[u8; 8] = b"RTXD3END";

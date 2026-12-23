@@ -19,11 +19,11 @@
 //! (level 0 first) — for the upper levels the count and the nodes (delta varints) — and per node its degree
 //! and its sorted neighbours (delta varints).
 
+use cdb_common::sync::Mutex;
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::Mutex;
 
 /// Similarity between two stored vectors of a field (larger — closer).
 pub trait Space: Sync {

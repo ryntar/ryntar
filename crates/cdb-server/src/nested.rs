@@ -15,15 +15,13 @@
 //! enclosing level with the row arrays. Term statistics of a nested field are those of the tables of the
 //! shard, which is what Lucene computes over its nested documents.
 use crate::error::{EsError, EsResult};
-use crate::index::{
-    ChildOf, Index, NestedDir, NestedDoc, NestedTable, ParsedDoc, PendingDoc, Seg, SegState, ShardSnapshot,
-};
+use crate::index::{ChildOf, Index, NestedDir, NestedDoc, NestedTable, PendingDoc, Seg, SegState, ShardSnapshot};
 use crate::mapping::{Mapping, Settings};
 use crate::query::{Res, ShardCtx, Q};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::borrow::Cow;
-use std::sync::Arc;
 
 // ------------------------------------------------------------------ settings and limits
 
@@ -36,7 +34,7 @@ fn limit_of(settings: &Settings, key: &str, default: u64) -> u64 {
 }
 
 /// `index.mapping.nested_objects.limit`: nested objects one document may hold, over all its nested fields.
-pub fn objects_limit(settings: &std::sync::RwLock<Settings>) -> u64 {
+pub fn objects_limit(settings: &cdb_common::sync::RwLock<Settings>) -> u64 {
     match settings.read() {
         Ok(s) => limit_of(&s, "index.mapping.nested_objects.limit", 10_000),
         Err(_) => 10_000,
@@ -69,16 +67,6 @@ pub fn check_fields_limit(mapping: &Mapping, settings: &Settings) -> EsResult<()
 /// `index.mapping.depth.limit`
 pub fn depth_limit(settings: &Settings) -> usize {
     limit_of(settings, "index.mapping.depth.limit", 20) as usize
-}
-
-/// Memory estimate of the nested objects of a buffered document.
-pub fn pending_bytes(doc: &ParsedDoc) -> usize {
-    doc.nested
-        .iter()
-        .map(|n| {
-            n.row.source.len() + 96 + (n.row.doc.vals.len() + n.row.doc.extra.len()) * 48 + pending_bytes(&n.row.doc)
-        })
-        .sum()
 }
 
 // ------------------------------------------------------------------ tables: build, merge

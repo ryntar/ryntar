@@ -46,9 +46,9 @@ use crate::index::SegState;
 use crate::query::ShardCtx;
 use crate::search::ColKind;
 use crate::vix::f64_key;
+use cdb_common::sync::{Arc, Mutex};
 use roaring::RoaringBitmap;
 use std::cmp::Ordering;
-use std::sync::{Arc, Mutex};
 
 /// How often each path ran (tests: the oracle prints them to show what it covered).
 #[cfg(test)]
@@ -134,10 +134,8 @@ thread_local! {
 
 /// Runs `f` (a shard's query phase) with the request's shared bound visible to it.
 pub fn with_bound<R>(b: Option<Arc<SharedBound>>, f: impl FnOnce() -> R) -> R {
-    let prev = BOUND.with(|x| x.replace(b));
-    let r = f();
-    BOUND.with(|x| *x.borrow_mut() = prev);
-    r
+    let _back = crate::util::lend(&BOUND, b);
+    f()
 }
 
 fn current_bound() -> Option<Arc<SharedBound>> {

@@ -7,9 +7,9 @@
 //! not its score.
 use crate::error::EsResult;
 use crate::query::{parse_msm, Fuzz, ShardCtx, Q};
+use cdb_common::sync::Arc;
 use serde_json::{json, Value as J};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// The boost of `q`; `None` for a kind that keeps none of its own.
 fn boost_mut(q: &mut Q) -> Option<&mut f32> {

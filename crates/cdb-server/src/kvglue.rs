@@ -8,11 +8,11 @@ use crate::http::{Request, Response};
 use crate::settings::{Config, Error, KvConfig, Memory};
 use crate::snaprepo::Store;
 use cdb_common::log::{Level, Module};
+use cdb_common::sync::{Arc, Mutex, Weak};
 use cdb_kv::ctx::HashChange;
 use cdb_kv::resp::Reply;
 use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -189,7 +189,7 @@ fn auth_fn(secret: Option<String>) -> Option<Arc<cdb_kv::AuthFn>> {
 #[derive(Default)]
 struct Pending {
     q: Mutex<Queue>,
-    more: std::sync::Condvar,
+    more: cdb_common::sync::Condvar,
 }
 
 #[derive(Default)]

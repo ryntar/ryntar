@@ -29,15 +29,16 @@ struct TempIndex<'a> {
 
 impl Drop for TempIndex<'_> {
     fn drop(&mut self) {
+        let _firm = cdb_common::sync::Firm::new();
         let _ = self.srv.delete_index(&self.name);
         live().remove(&self.name);
     }
 }
 
 /// The temporary indices of the queries that run now.
-fn live() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
-    static LIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::LazyLock::new(Default::default);
+fn live() -> cdb_common::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static LIVE: cdb_common::sync::LazyLock<cdb_common::sync::Mutex<std::collections::HashSet<String>>> =
+        cdb_common::sync::LazyLock::new(Default::default);
     LIVE.lock().unwrap_or_else(|p| p.into_inner())
 }
 

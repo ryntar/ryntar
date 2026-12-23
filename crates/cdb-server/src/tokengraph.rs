@@ -364,7 +364,7 @@ impl Flatten {
     }
 
     /// `releaseBufferedToken`: the next token of the result, when no token still to come can change it.
-    fn release(&mut self, toks: &[Token], out: &mut Vec<Token>) -> bool {
+    fn release(&mut self, toks: &mut [Token], out: &mut Vec<Token>) -> bool {
         while self.output_from < self.outputs.last() {
             let at = self.output_from;
             // (many tokens may start at one node, and as many calls come here for them: no list is copied)
@@ -402,7 +402,12 @@ impl Flatten {
                 continue;
             }
             let Some(token) = token else { return false };
-            let mut t = toks[token].clone();
+            // (each token goes out once)
+            let term = std::mem::take(&mut toks[token].term);
+            let mut t = Token {
+                term,
+                ..toks[token].clone()
+            };
             let to = self.inputs.at(input_id + t.len as i64).output;
             t.pos = at.max(0) as u32;
             t.len = length((to - at).max(1) as usize);
@@ -478,7 +483,9 @@ impl Flatten {
 
 /// Lucene's `FlattenGraphFilter`: the side paths of the graph are laid over one another, so that a token ends
 /// where the next one starts (what an index can hold).
-pub fn flatten(toks: Vec<Token>) -> Vec<Token> {
+pub fn flatten(mut toks: Vec<Token>) -> Vec<Token> {
+    // (two nodes for a position, with a list each)
+    crate::analysis::charge(toks.len() * (std::mem::size_of::<InputNode>() + std::mem::size_of::<OutputNode>() + 64));
     let mut f = Flatten {
         inputs: Nodes {
             list: Vec::new(),
@@ -514,12 +521,12 @@ pub fn flatten(toks: Vec<Token>) -> Vec<Token> {
     first.inputs.push(0);
     let mut out = Vec::with_capacity(toks.len());
     for (k, inc) in increments(&toks).into_iter().enumerate() {
-        while f.release(&toks, &mut out) {}
+        while f.release(&mut toks, &mut out) {}
         f.take(k, &toks[k], inc as i64);
     }
-    while f.release(&toks, &mut out) {}
+    while f.release(&mut toks, &mut out) {}
     f.done = true;
-    while f.release(&toks, &mut out) {}
+    while f.release(&mut toks, &mut out) {}
     out
 }
 

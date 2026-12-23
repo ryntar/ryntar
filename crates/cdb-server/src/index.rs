@@ -12,6 +12,7 @@ use crate::util;
 use crate::vectors::{VecCol, VecDir};
 use cdb_codec::compress::{self, Compression};
 use cdb_codec::Bitmap;
+use cdb_common::sync::{Arc, Mutex, RwLock};
 use cdb_engine::scan::SegmentView;
 use cdb_format::cache::CacheKey;
 use cdb_format::segment::{KeywordOpts, PreparedCol, SegmentWriter, WriteOpts};
@@ -21,7 +22,6 @@ use roaring::RoaringBitmap;
 use serde_json::Value as J;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
 
 /// Document field value (after coercion to the mapping type).
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +40,22 @@ pub enum Val {
     Vector(Arc<crate::vectors::VecVal>),
 }
 
+impl Val {
+    /// Bytes behind the value.
+    fn heap(&self) -> usize {
+        match self {
+            Val::I(_) | Val::F(_) | Val::Geo(..) => 0,
+            Val::S(s) => s.len(),
+            Val::Shape(_, rings) => rings.iter().flatten().map(|r| 24 + r.len() * 16).sum(),
+            Val::Range(b) => 96 + b[0].heap() + b[1].heap(),
+            Val::Vector(v) => match &**v {
+                crate::vectors::VecVal::F32 { v, .. } => 48 + v.len() * 4,
+                crate::vectors::VecVal::Bytes(b) => 48 + b.len(),
+            },
+        }
+    }
+}
+
 /// Parsed document: doc-values by column and ignored fields
 /// (text is indexed lazily from `_source`, see `Seg::text_field`).
 #[derive(Clone, Debug, Default)]
@@ -49,10 +65,7 @@ pub struct ParsedDoc {
     /// the further values of multi-valued fields, ascending within a column
     pub extra: Vec<(u32, Val)>,
     pub ignored: std::collections::BTreeSet<String>,
-    /// what the parsed values hold in memory, about: a value goes to every multi-field and `copy_to` target, so a
-    /// small document can become a large one
-    pub(crate) held: usize,
-    /// the part of `held` no look at the memory of the process has seen
+    /// what parsing made since the memory of the process was looked at
     unseen: usize,
     /// `_routing`: the routing the document was written with
     pub routing: Option<String>,
@@ -149,11 +162,10 @@ impl<'s> Waiting<'s> {
 }
 
 impl ParsedDoc {
-    /// Before `bytes` are added to the document: an error when the memory of the process does not allow them.
-    /// The memory is looked at once a megabyte has come together, and once per document (`Index::parse_doc`).
+    /// Before parsing makes `bytes` more: an error when the memory of the process does not allow them. The memory is
+    /// looked at once a megabyte has come together, and once per document (`Index::parse_doc`).
     pub(crate) fn hold(&mut self, bytes: usize) -> EsResult<()> {
         const LOOK: usize = 1 << 20;
-        self.held += bytes;
         self.unseen += bytes;
         if self.unseen >= LOOK {
             self.unseen = 0;
@@ -164,10 +176,7 @@ impl ParsedDoc {
 
     /// Takes over what a nested object holds.
     fn hold_child(&mut self, child: &mut ParsedDoc) -> EsResult<()> {
-        self.held += child.held;
-        let unseen = std::mem::take(&mut child.unseen);
-        self.held -= unseen;
-        self.hold(unseen)
+        self.hold(std::mem::take(&mut child.unseen))
     }
 
     fn ignore(&mut self, path: &str) -> EsResult<()> {
@@ -178,11 +187,17 @@ impl ParsedDoc {
         Ok(())
     }
 
-    /// What the document takes in the buffer beyond what its source and the number of its values say: copies of
-    /// long values in multi-fields and `copy_to` targets, ignored paths.
-    pub(crate) fn beyond(&self, source: usize) -> usize {
-        self.held
-            .saturating_sub(2 * source + (self.vals.len() + self.extra.len()) * 48)
+    /// What the document takes in the indexing buffer, about, without its source: a value goes to every multi-field and
+    /// `copy_to` target, so a small document can become a large one.
+    pub(crate) fn bytes(&self) -> usize {
+        let vals: usize = self.vals.iter().chain(&self.extra).map(|(_, v)| 48 + v.heap()).sum();
+        let ignored: usize = self.ignored.iter().map(|p| p.len() + 48).sum();
+        let nested: usize = self
+            .nested
+            .iter()
+            .map(|n| n.row.source.len() + 96 + n.row.doc.bytes())
+            .sum();
+        vals + ignored + nested
     }
 
     /// Restores "one value per column in `vals`, the further ones ascending in `extra`" after several objects
@@ -496,9 +511,6 @@ fn unsigned_long(v: &str) -> EsResult<i64> {
 
 /// Cap on the distinct keys of `flattened` / `rank_features` fields an index keeps in its mapping.
 const MAX_FLATTENED_KEYS: usize = 100_000;
-/// ... and the bytes of their paths: a key of 64 KB in front of many short ones is in each of them.
-const MAX_FLATTENED_BYTES: usize = 32 << 20;
-
 fn too_many_flattened(key: &str) -> EsError {
     EsError::illegal(format!(
         "Limit of [{MAX_FLATTENED_KEYS}] distinct keys of flattened and rank_features fields has been exceeded while adding [{}]",
@@ -1111,8 +1123,8 @@ fn seg_file(base: &str, child: Option<&ChildOf>, ext: &str) -> String {
 /// How many `Seg` objects in the process are open over the files of each segment. Files are deleted when
 /// the last one is closed: a shard copy removed from the node and returned to it opens the same files, while the old
 /// objects are still alive in queries and pinned contexts (ADR-0032).
-static OPEN_SEGS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static OPEN_SEGS: cdb_common::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    cdb_common::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn seg_opened(base: &str, child: Option<&ChildOf>) {
     *OPEN_SEGS
@@ -1124,6 +1136,7 @@ fn seg_opened(base: &str, child: Option<&ChildOf>) {
 
 impl Drop for Seg {
     fn drop(&mut self) {
+        let _firm = cdb_common::sync::Firm::new();
         {
             let mut m = OPEN_SEGS.lock().unwrap_or_else(|p| p.into_inner());
             let key = seg_file(&self.base, self.child.as_deref(), "");
@@ -1736,7 +1749,8 @@ fn block_rows(storage: &Arc<dyn Storage>) -> u32 {
 
 /// Test override of the rows per column block: (address of the storage, rows).
 #[cfg(test)]
-pub(crate) static TEST_BLOCK_ROWS: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static TEST_BLOCK_ROWS: cdb_common::sync::Mutex<Vec<(usize, u32)>> =
+    cdb_common::sync::Mutex::new(Vec::new());
 
 #[derive(Clone)]
 pub struct SegState {
@@ -1761,7 +1775,7 @@ pub struct ShardSnapshot {
     pub segs: Vec<SegState>,
     pub version: u64,
     /// the tables of nested objects of the segments, as one snapshot per nested path (built on first use)
-    nested: std::sync::OnceLock<Vec<(String, Arc<ShardSnapshot>)>>,
+    nested: cdb_common::sync::OnceLock<Vec<(String, Arc<ShardSnapshot>)>>,
 }
 
 impl ShardSnapshot {
@@ -1769,7 +1783,7 @@ impl ShardSnapshot {
         ShardSnapshot {
             segs,
             version,
-            nested: std::sync::OnceLock::new(),
+            nested: cdb_common::sync::OnceLock::new(),
         }
     }
 
@@ -1823,7 +1837,7 @@ fn inflight_cap() -> usize {
 
 /// Threads of the pool one segment build runs in (`RYNTAR_BUILD_THREADS`).
 fn build_threads() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static N: cdb_common::sync::OnceLock<usize> = cdb_common::sync::OnceLock::new();
     *N.get_or_init(|| env_count("RYNTAR_BUILD_THREADS").unwrap_or(3))
 }
 
@@ -1856,7 +1870,7 @@ static BUILD_POOLS: Mutex<Vec<rayon::ThreadPool>> = Mutex::new(Vec::new());
 /// its batch held in memory and unpublished all that time.
 fn in_build_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     // builds at once (`RYNTAR_BUILD_SLOTS`): each holds the term maps of its text fields in memory
-    static SLOTS: std::sync::OnceLock<(Option<usize>, usize)> = std::sync::OnceLock::new();
+    static SLOTS: cdb_common::sync::OnceLock<(Option<usize>, usize)> = cdb_common::sync::OnceLock::new();
     let (given, by_cores) = *SLOTS.get_or_init(|| {
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         // (measured on pmc, 10 cores: 4 builds at once load in 239 s with a peak footprint of 4.4 GB, 6 in
@@ -1899,7 +1913,7 @@ fn in_build_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     out
 }
 /// Segment builds running now (see `in_build_pool`).
-static BUILDS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+static BUILDS: (Mutex<usize>, cdb_common::sync::Condvar) = (Mutex::new(0), cdb_common::sync::Condvar::new());
 
 /// Another batch of this shard may be written out without the lock now: batches being written out hold memory
 /// too, their bytes at most half the indexing buffer budget of the node ([`inflight_bytes_room`]).
@@ -1992,7 +2006,7 @@ fn lookup_in<'a>(
 impl Shard {
     /// Whether a merge of the shard runs now (index stats: `merges.current`).
     pub fn merging_now(&self) -> bool {
-        matches!(self.merging.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+        matches!(self.merging.try_lock(), Err(cdb_common::sync::TryLockError::WouldBlock))
     }
 
     /// [`lookup_in`] over the written-out and the published segments of the shard.
@@ -2154,7 +2168,7 @@ pub struct Shard {
     pub id: u32,
     write: Mutex<ShardWrite>,
     /// signalled when a batch written out without the lock is installed
-    settled: std::sync::Condvar,
+    settled: cdb_common::sync::Condvar,
     /// held while a merge of the shard runs: a forced merge and a background one do not merge the same segments
     /// side by side (one of them would be thrown away, its sources kept on disk until it is)
     merging: Mutex<()>,
@@ -2164,7 +2178,7 @@ pub struct Shard {
 impl Shard {
     /// The write state once no batch is being written out: what a refresh, a recovery or a replica operation
     /// changes must not race an install.
-    fn lock_settled(&self) -> EsResult<std::sync::MutexGuard<'_, ShardWrite>> {
+    fn lock_settled(&self) -> EsResult<cdb_common::sync::MutexGuard<'_, ShardWrite>> {
         let mut w = self
             .write
             .lock()
@@ -2180,7 +2194,7 @@ impl Shard {
 
     /// The write state once another batch may be written out (see [`inflight_room`]). Batches of other shards
     /// finish without signalling this one: the wait wakes up now and then to look.
-    fn lock_room(&self) -> EsResult<std::sync::MutexGuard<'_, ShardWrite>> {
+    fn lock_room(&self) -> EsResult<cdb_common::sync::MutexGuard<'_, ShardWrite>> {
         let mut w = self
             .write
             .lock()
@@ -2235,16 +2249,19 @@ impl MappingCell {
         self.0.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    pub fn write(&self) -> Result<MappingWrite<'_>, std::sync::PoisonError<MappingWrite<'_>>> {
+    pub fn write(&self) -> Result<MappingWrite<'_>, cdb_common::sync::PoisonError<MappingWrite<'_>>> {
         match self.0.write() {
             Ok(g) => Ok(MappingWrite(g, &self.1)),
-            Err(p) => Err(std::sync::PoisonError::new(MappingWrite(p.into_inner(), &self.1))),
+            Err(p) => Err(cdb_common::sync::PoisonError::new(MappingWrite(
+                p.into_inner(),
+                &self.1,
+            ))),
         }
     }
 }
 
 /// The mapping under its write lock. The first change copies the mapping if a snapshot of it is in use.
-pub struct MappingWrite<'a>(std::sync::RwLockWriteGuard<'a, Arc<Mapping>>, &'a AtomicU64);
+pub struct MappingWrite<'a>(cdb_common::sync::RwLockWriteGuard<'a, Arc<Mapping>>, &'a AtomicU64);
 
 impl std::ops::Deref for MappingWrite<'_> {
     type Target = Mapping;
@@ -2279,7 +2296,7 @@ pub struct Index {
     pub has_vectors: std::sync::atomic::AtomicBool,
     /// The index itself, when it is shared ([`Index::into_shared`]): batches over the buffer budget are then
     /// written out in threads of their own, and the request that filled the buffer does not wait for them.
-    this: std::sync::OnceLock<std::sync::Weak<Index>>,
+    this: cdb_common::sync::OnceLock<cdb_common::sync::Weak<Index>>,
     /// The aliases and data streams it is in (`_index` in a query matches them too), kept by [`Catalog::tell_names`].
     names: RwLock<Arc<Vec<String>>>,
     /// the number of the mapping in `{uuid}/mapping.json` (see [`Index::keep_mapping`])
@@ -2619,16 +2636,21 @@ impl Index {
     /// Builds the analyzers from `files` and keeps them.
     pub fn set_analysis_files(&self, files: crate::analysis_files::Files) -> EsResult<()> {
         let failed = |_| EsError::new(500, "exception", "settings lock");
-        // (read outside of the write lock: when it takes too much the request ends, and the lock would stay poisoned)
-        let (analysis, version) = {
-            let s = self.settings.read().map_err(|_| failed(()))?;
-            (s.analysis.clone(), s.analysis_version)
-        };
-        let analyzers = Registry::new(&analysis, version, &files)?;
-        let mut settings = self.settings.write().map_err(|_| failed(()))?;
-        settings.analysis_files = files;
-        self.analyzers.replace(analyzers);
-        Ok(())
+        loop {
+            // (read outside of the write lock: it takes long and much)
+            let (analysis, version) = {
+                let s = self.settings.read().map_err(|_| failed(()))?;
+                (s.analysis.clone(), s.analysis_version)
+            };
+            let analyzers = Registry::new(&analysis, version, &files)?;
+            let mut settings = self.settings.write().map_err(|_| failed(()))?;
+            // (changed by another request meanwhile: once more)
+            if settings.analysis == analysis && settings.analysis_version == version {
+                settings.analysis_files = files;
+                self.analyzers.replace(analyzers);
+                return Ok(());
+            }
+        }
     }
 
     pub fn new(
@@ -2681,7 +2703,7 @@ impl Index {
                     base: 0,
                     inflight: Vec::new(),
                 }),
-                settled: std::sync::Condvar::new(),
+                settled: cdb_common::sync::Condvar::new(),
                 merging: Mutex::new(()),
                 snap: RwLock::new(Arc::new(ShardSnapshot::default())),
             })
@@ -2702,7 +2724,7 @@ impl Index {
             has_vectors: std::sync::atomic::AtomicBool::new(has_vectors),
             names: Default::default(),
             mapping_kept: Mutex::new(None),
-            this: std::sync::OnceLock::new(),
+            this: cdb_common::sync::OnceLock::new(),
         })
     }
 
@@ -2797,7 +2819,7 @@ impl Index {
         crate::memgov::check_search("<bulk>")?;
         // An error that is raised from below (an analyzer that makes too much) ends here: callers hold the lock of a
         // shard, which would stay poisoned.
-        crate::memgov::guarded(|| match self.parse_known(root)? {
+        crate::api::guarded_reading(|| match self.parse_known(root)? {
             Some(out) => Ok(out),
             None => self.parse_slow(root),
         })
@@ -3203,7 +3225,7 @@ impl Index {
         } else {
             crate::mapping::check_levels(path, levels)?;
         }
-        m.check_paths(path.len())?;
+        m.check_paths(path.len(), 0)?;
         if crate::mapping::is_fixed() {
             let before = (**m).clone();
             let r = m.dynamic_field(path, probe);
@@ -3435,6 +3457,8 @@ impl Index {
             path: String,
             by_key: ByKey,
             all: Vec<J>,
+            /// keys a document may have: as many as the index
+            most: usize,
         }
         impl Leaves {
             fn take(&mut self, root: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
@@ -3458,7 +3482,7 @@ impl Index {
                         match self.by_key.get_mut(&self.path) {
                             Some(values) => values.push(other.clone()),
                             None => {
-                                if self.by_key.len() > MAX_FLATTENED_KEYS {
+                                if self.by_key.len() > self.most && !crate::memgov::is_acknowledged() {
                                     return Err(too_many_flattened(&self.path));
                                 }
                                 out.hold(self.path.len() + 4 * ONE)?;
@@ -3474,6 +3498,7 @@ impl Index {
             path: root.to_string(),
             by_key: ByKey::new(),
             all: Vec::new(),
+            most: self.most_flattened(),
         };
         found.take(root, v, out)?;
         let (by_key, all) = (found.by_key, found.all);
@@ -3505,9 +3530,10 @@ impl Index {
             return Ok(());
         }
         let known: usize = m.fields.iter().filter(|(_, f)| f.hidden).map(|(k, _)| k.len()).sum();
-        if known + new > MAX_FLATTENED_BYTES {
+        let most = crate::mapping::most_path_bytes();
+        if known + new > most {
             return Err(EsError::illegal(format!(
-                "Limit of [{MAX_FLATTENED_BYTES}] bytes for the distinct keys of flattened and rank_features fields has been exceeded while adding [{}]",
+                "Limit of [{most}] bytes for the distinct keys of flattened and rank_features fields has been exceeded while adding [{}]",
                 crate::util::shortened(last)
             )));
         }
@@ -3569,6 +3595,12 @@ impl Index {
         Ok(())
     }
 
+    /// Fields an index may have with the keys of its flattened fields.
+    fn most_flattened(&self) -> usize {
+        let fields = self.settings.read().map(|s| s.total_fields_limit).unwrap_or(1000);
+        fields.saturating_add(MAX_FLATTENED_KEYS)
+    }
+
     /// Adds the hidden field of a `flattened` / `rank_features` key. These fields do not count against
     /// `index.mapping.total_fields.limit` (as in ES), but they live in the mapping here, so their number is capped
     /// to keep documents with random keys from growing it without bound.
@@ -3580,13 +3612,7 @@ impl Index {
         if m.get(key).is_some() {
             return Ok(());
         }
-        let limit = self
-            .settings
-            .read()
-            .map(|s| s.total_fields_limit)
-            .unwrap_or(1000)
-            .saturating_add(MAX_FLATTENED_KEYS);
-        if m.fields.len() >= limit {
+        if m.fields.len() >= self.most_flattened() {
             return Err(too_many_flattened(key));
         }
         if crate::mapping::is_fixed() {
@@ -3647,7 +3673,7 @@ impl Index {
             .collect();
         let f = f.clone();
         drop(mapping);
-        if let J::Array(a) = v {
+        if let (J::Array(a), FType::Range(_)) = (v, &f.ty) {
             out.hold(a.len() * 4 * std::mem::size_of::<Val>())?;
         }
         match &f.ty {
@@ -3710,15 +3736,25 @@ impl Index {
     /// Refuses a text whose analyzer makes too much of it. Now, not when the segment is built: the document is
     /// acknowledged by then.
     fn check_analysis(&self, def: &FieldDef, values: &[&J]) -> EsResult<()> {
-        if !self.analyzers.grows() || crate::memgov::is_acknowledged() {
+        // (nearly all texts are short, and nearly all analyzers do not grow)
+        let long = || {
+            values
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|t| t.len() > crate::analysis::unchecked())
+        };
+        if crate::memgov::is_acknowledged() || !(self.analyzers.grows() || long()) {
             return Ok(());
         }
-        let FType::Text { analyzer, .. } = &def.ty else {
+        let (FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer }) = &def.ty else {
             return Ok(());
         };
         let Ok(an) = self.analyzers.get(analyzer) else {
             return Ok(());
         };
+        if an.streams() && def.shingle == 0 {
+            return Ok(());
+        }
         for text in values.iter().filter_map(|v| v.as_str()) {
             if let Err(e) = an.check(text) {
                 return Err(EsError::document_parsing(format!(
@@ -4202,12 +4238,12 @@ impl Index {
             let locked = if missed < left.len() + 1 {
                 match shard.write.try_lock() {
                     Ok(w) => Ok(w),
-                    Err(std::sync::TryLockError::WouldBlock) => {
+                    Err(cdb_common::sync::TryLockError::WouldBlock) => {
                         missed += 1;
                         left.push_back((sh, group));
                         continue;
                     }
-                    Err(std::sync::TryLockError::Poisoned(_)) => Err(()),
+                    Err(cdb_common::sync::TryLockError::Poisoned(_)) => Err(()),
                 }
             } else {
                 shard.write.lock().map_err(|_| ())
@@ -4243,7 +4279,7 @@ impl Index {
     }
 
     /// Writes the buffer out when it is over its budget (see `flush_unlocked`); takes the lock.
-    fn after_insert(&self, shard: &Shard, w: std::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
+    fn after_insert(&self, shard: &Shard, w: cdb_common::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
         if over_pending_budget(&w) {
             if inflight_room(&w) && w.base < u32::MAX / 2 {
                 // the segment is built without the lock: the other writers of the shard go on meanwhile
@@ -4272,7 +4308,7 @@ impl Index {
     #[allow(clippy::too_many_arguments)]
     fn index_locked<'g>(
         &self,
-        mut w: std::sync::MutexGuard<'g, ShardWrite>,
+        mut w: cdb_common::sync::MutexGuard<'g, ShardWrite>,
         sh: u32,
         id: String,
         source: Arc<[u8]>,
@@ -4280,7 +4316,7 @@ impl Index {
         create: bool,
         if_seq: Option<(u64, u64)>,
         auto_id: bool,
-    ) -> (std::sync::MutexGuard<'g, ShardWrite>, EsResult<OpOutcome>) {
+    ) -> (cdb_common::sync::MutexGuard<'g, ShardWrite>, EsResult<OpOutcome>) {
         if let Err(e) = w.check_writable() {
             return (w, Err(e));
         }
@@ -4320,17 +4356,7 @@ impl Index {
         }
         // (a previous version still in the buffer is skipped when the buffer is written out: checked by ids)
         let pi = w.next_pending();
-        w.pending_bytes += source.len()
-            + id.len()
-            + 96
-            + (doc.vals.len() + doc.extra.len()) * 48
-            + doc
-                .vals
-                .iter()
-                .chain(&doc.extra)
-                .map(|(_, v)| if let Val::S(x) = v { x.len() } else { 0 })
-                .sum::<usize>();
-        w.pending_bytes += doc.beyond(source.len()).max(crate::nested::pending_bytes(&doc));
+        w.pending_bytes += source.len() + id.len() + 96 + doc.bytes();
         w.pending.push(PendingDoc {
             id: id.clone(),
             source,
@@ -4600,7 +4626,7 @@ impl Index {
     /// Writes the buffer out as `flush_locked` does, building the segment without the shard lock: the batch stays
     /// readable by `_id` meanwhile, and a document of it that was overwritten or deleted before the install is
     /// deleted from the new segment.
-    fn flush_unlocked(&self, shard: &Shard, w: std::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
+    fn flush_unlocked(&self, shard: &Shard, w: cdb_common::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
         let batch = Self::take_batch(w);
         self.write_batch(shard, batch)
     }
@@ -4608,13 +4634,13 @@ impl Index {
     /// `flush_unlocked`, the batch written out in a thread of its own when the index is shared: the caller
     /// goes on at once. (A batch that cannot be written goes back into the buffer, as with `flush_unlocked`,
     /// and the error is logged.)
-    fn flush_soon(&self, shard: &Shard, w: std::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
+    fn flush_soon(&self, shard: &Shard, w: cdb_common::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
         let Some(me) = self.this.get().and_then(|x| x.upgrade()) else {
             return self.flush_unlocked(shard, w);
         };
         let batch = Self::take_batch(w);
         let sid = shard.id as usize;
-        let job = std::sync::Mutex::new(Some((me, batch)));
+        let job = cdb_common::sync::Mutex::new(Some((me, batch)));
         let run = move || {
             let Some((me, batch)) = job.lock().ok().and_then(|mut j| j.take()) else {
                 return;
@@ -4650,7 +4676,7 @@ impl Index {
     }
 
     /// Takes the buffer of the shard as a batch being written out (`inflight`), and releases the lock.
-    fn take_batch(mut w: std::sync::MutexGuard<'_, ShardWrite>) -> Batch {
+    fn take_batch(mut w: cdb_common::sync::MutexGuard<'_, ShardWrite>) -> Batch {
         let pending = Arc::new(std::mem::take(&mut w.pending));
         let start = w.base;
         w.base += pending.len() as u32;
@@ -6313,7 +6339,7 @@ impl<'a> ColRows<'a> {
 }
 
 /// The catalog while it is changed: at the end every index learns the names it goes by.
-pub struct CatalogWrite<'a>(pub std::sync::RwLockWriteGuard<'a, Catalog>);
+pub struct CatalogWrite<'a>(pub cdb_common::sync::RwLockWriteGuard<'a, Catalog>);
 
 impl std::ops::Deref for CatalogWrite<'_> {
     type Target = Catalog;
@@ -7090,7 +7116,7 @@ mod tests {
         for round in 0..5 {
             let id = format!("mine-{round}");
             put_k(&index, &id, "x");
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = cdb_common::sync::mpsc::channel();
             let i2 = index.clone();
             std::thread::spawn(move || {
                 let _ = tx.send(i2.refresh());
@@ -7272,7 +7298,7 @@ struct StructEntry {
 
 type StructMap = (HashMap<StructKey, StructEntry>, usize);
 
-pub static STRUCTS: std::sync::LazyLock<StructCache> = std::sync::LazyLock::new(StructCache::new);
+pub static STRUCTS: cdb_common::sync::LazyLock<StructCache> = cdb_common::sync::LazyLock::new(StructCache::new);
 
 impl StructCache {
     fn new() -> StructCache {
@@ -7795,7 +7821,7 @@ impl Index {
                     w.replaced_by.insert((s, r), *seq_no);
                 }
                 let pi = w.next_pending();
-                w.pending_bytes += source.len() + 96 + doc.vals.len() * 48 + doc.beyond(source.len());
+                w.pending_bytes += source.len() + id.len() + 96 + doc.bytes();
                 w.pending.push(PendingDoc {
                     id: id.clone(),
                     source: Arc::from(&source[..]),
