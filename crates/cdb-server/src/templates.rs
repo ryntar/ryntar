@@ -73,6 +73,29 @@ fn check_priority(body: &J) -> EsResult<()> {
 
 /// Whether some string matches both wildcard patterns (only `*` is special in index patterns).
 /// (dynamic programming over suffix pairs: O(len(a) * len(b)), no recursion)
+/// [`any_intersect`] of one change takes no more steps than this (less than a second).
+const MOST_STEPS: usize = 200_000_000;
+
+/// Whether one of `a` and one of `b` match the same name; None: it would take more than `steps`.
+fn any_intersect(a: &[String], b: &[String], steps: &mut usize) -> Option<bool> {
+    let fixed = |p: &str| p.find('*').unwrap_or(p.len());
+    for x in a {
+        for y in b {
+            // (most differ before their first `*`)
+            let n = fixed(x).min(fixed(y));
+            *steps = steps.checked_sub(8 + n)?;
+            if x.as_bytes()[..n] != y.as_bytes()[..n] {
+                continue;
+            }
+            *steps = steps.checked_sub((x.len() + 1) * (y.len() + 1))?;
+            if globs_intersect(x, y) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
 fn globs_intersect(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let (n, m) = (a.len(), b.len());
@@ -100,6 +123,11 @@ mod glob_tests {
     fn intersect() {
         assert!(super::globs_intersect("logs-*", "*-2024"));
         assert!(!super::globs_intersect("a*", "b*"));
+        let of = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let any = |a: &[&str], b: &[&str]| super::any_intersect(&of(a), &of(b), &mut 1000);
+        assert_eq!(any(&["x", "logs-*"], &["y", "*-2024"]), Some(true));
+        assert_eq!(any(&["logs-a", "logs"], &["logs-b*", "log"]), Some(false));
+        assert_eq!(any(&["*a"; 100], &["*b"; 100]), None);
         assert!(super::globs_intersect("abc", "a*c"));
         let long = "*a".repeat(200) + "b";
         assert!(!super::globs_intersect(&long, &("*a".repeat(200) + "c")));
@@ -306,10 +334,17 @@ impl Templates {
             }
             // two templates of equal priority must not be able to match the same index name
             let mine = patterns(&body);
+            // (each with each, while nothing else changes the catalog)
+            let mut steps = MOST_STEPS;
             for (other, ob) in &self.index {
                 if other != name
                     && priority(ob) == priority(&body)
-                    && patterns(ob).iter().any(|p| mine.iter().any(|m| globs_intersect(p, m)))
+                    && any_intersect(&patterns(ob), &mine, &mut steps).ok_or_else(|| {
+                        invalid(format!(
+                            "index_template [{name}] invalid, cause [there are too many index patterns of the priority [{}] to compare them]",
+                            priority(&body)
+                        ))
+                    })?
                 {
                     return Err(EsError::illegal(format!(
                         "index template [{name}] has index patterns [{}] matching patterns from existing templates [{other}] with patterns ({other} => [{}]) that have the same priority [{}], multiple index templates may not match during index creation, please use a different priority",

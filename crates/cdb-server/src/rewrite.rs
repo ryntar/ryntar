@@ -204,7 +204,7 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
                 }) =>
         {
             let x = o.values().next().cloned().unwrap_or(J::Null);
-            *v = crate::qrules::rewrite(srv, &x)?;
+            *v = RULES.with(|w| crate::qrules::rewrite(srv, &x, &mut w.borrow_mut()))?;
             query(srv, v, default_index, depth + 1)?;
         }
         J::Object(o) => {
@@ -231,6 +231,8 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
 thread_local! {
     /// The last document [`fetched`]: a request may name one any number of times.
     static LAST: std::cell::RefCell<Option<(String, std::rc::Rc<Option<J>>)>> = const { std::cell::RefCell::new(None) };
+    /// What the `rule` queries of the request may still take, all together.
+    static RULES: std::cell::RefCell<crate::qrules::Work> = Default::default();
 }
 
 /// [`fetch`] for one of many lookups of a request ([`forget`] ends it).
@@ -247,6 +249,7 @@ fn fetched(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResu
 
 fn forget() {
     LAST.with(|l| *l.borrow_mut() = None);
+    RULES.with(|w| *w.borrow_mut() = Default::default());
 }
 
 /// Values of a document at a dotted path, flattened.

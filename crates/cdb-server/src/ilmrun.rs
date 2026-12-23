@@ -37,7 +37,9 @@ fn enter_phase(srv: &Server, st: &mut Map<String, J>, policy: &str, stored: &J, 
         "policy": policy, "version": stored["version"], "modified_date_in_millis": stored["modified_date"]
     });
     let text = def.to_string();
-    if text.len() <= SHORT_DEF {
+    // (a master of a version before would not find it elsewhere, and leave out what is still to be done in the phase)
+    let all_know = srv.node.get().is_none_or(|n| n.masters_know(2));
+    if text.len() <= SHORT_DEF || !all_know {
         run["phase_definition"] = shown_phase(def);
         st.insert("phase_def".into(), def.clone());
         st.remove("phase_ref");
@@ -60,8 +62,12 @@ fn enter_phase(srv: &Server, st: &mut Map<String, J>, policy: &str, stored: &J, 
 /// The definition of the phase an index is in.
 fn phase_def(srv: &Server, st: &Map<String, J>) -> Arc<J> {
     let null = || Arc::new(J::Null);
+    // (beside a reference it is of a later phase, which a version before 1.3.1 has entered: that leaves the reference)
+    if let Some(def) = st.get("phase_def") {
+        return Arc::new(def.clone());
+    }
     let Some(id) = st.get("phase_ref").and_then(|r| r.as_str()) else {
-        return st.get("phase_def").cloned().map_or_else(null, Arc::new);
+        return null();
     };
     srv.meta_doc(DEFS, id).unwrap_or_else(|| {
         // (as the policy has it now)

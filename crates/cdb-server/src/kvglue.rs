@@ -2024,6 +2024,11 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
             crate::memgov::granted(left);
             left
         },
+        short: |n| {
+            // (who asks goes by the answer: a message in two forms, and its copy)
+            crate::memgov::granted(3 * n);
+            crate::memgov::left() < n.saturating_add(1 << 20)
+        },
         accepted: |f| crate::memgov::acknowledged(f),
         whole: |f| crate::memgov::unstoppable(f),
     });

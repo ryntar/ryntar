@@ -6174,7 +6174,7 @@ mod server_tests {
                 cdb_common::thread::spawn(move || while index.merge_once(0, &|| true).unwrap() {})
             };
             assert_eq!(call(&s, "POST", "/bm/_forcemerge", "").0, 200);
-            assert!(!index.merge_wanted(0));
+            assert!(!index.merge_wanted(0, false));
             bg.join().unwrap();
         }
         assert_eq!(count(), json!(179));

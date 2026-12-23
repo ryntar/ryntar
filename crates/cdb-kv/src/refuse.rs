@@ -31,6 +31,8 @@ pub struct Refuser {
     pub room: fn(usize),
     /// How many bytes there is room for now, for work that has a limit of its own.
     pub left: fn() -> usize,
+    /// Whether there is no room for this many bytes and a little more, as the memory is now.
+    pub short: fn(usize) -> bool,
     /// Runs work of which nothing is refused: what it brings was accepted before.
     pub accepted: fn(&mut dyn FnMut()),
     /// Runs work that is not ended where it is, but for the parts of it that [`run`] on their own.
@@ -121,6 +123,49 @@ pub(crate) fn kept(bytes: usize) -> Result<(), Reply> {
 /// How many bytes there is room for now.
 pub(crate) fn left() -> usize {
     REFUSER.get().map_or(usize::MAX, |r| (r.left)())
+}
+
+/// Whether memory is so short that a client may hold no more than it needs to go on.
+pub(crate) fn short(bytes: usize) -> bool {
+    REFUSER.get().is_some_and(|r| (r.short)(bytes))
+}
+
+/// The bytes that wait for clients to take them, of all clients. No command stands for them: what one client may have
+/// is little, a client that does not read is as many clients as it likes, and what a write has to tell them cannot be
+/// refused any more. So past [`FREE`] they are held against the memory there is with every message, and where that is
+/// short the client goes for whom most waits.
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const FREE: usize = 8 << 20;
+
+/// A part of [`WAITING`], as long as it lives.
+#[derive(Default)]
+pub(crate) struct Waiting(usize);
+
+impl Waiting {
+    pub fn bytes(&self) -> usize {
+        self.0
+    }
+    pub fn add(&mut self, n: usize) {
+        self.0 += n;
+        WAITING.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn sub(&mut self, n: usize) {
+        let n = n.min(self.0);
+        self.0 -= n;
+        WAITING.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.sub(self.0);
+    }
+}
+
+/// Whether `more` bytes for a client are too much beside those that wait.
+pub(crate) fn clogged(more: usize) -> bool {
+    let short = short(more);
+    short && WAITING.load(std::sync::atomic::Ordering::Relaxed) + more > FREE
 }
 
 /// Runs work of which nothing is refused, however short memory is.

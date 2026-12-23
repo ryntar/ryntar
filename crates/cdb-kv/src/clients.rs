@@ -28,9 +28,24 @@ pub struct Track {
     /// A command of the client runs, or replies wait to be sent: what the client is told meanwhile comes after them.
     /// (Before them it would keep the old value for good.)
     busy: bool,
-    later: Vec<Note>,
-    later_bytes: usize,
+    later: Later,
 }
+
+/// What a client is still to be told. (A copy of how it tracks has none of it.)
+#[derive(Default)]
+struct Later {
+    notes: Vec<Note>,
+    bytes: crate::refuse::Waiting,
+}
+
+impl Clone for Later {
+    fn clone(&self) -> Later {
+        Later::default()
+    }
+}
+
+/// A prefix, and the place of the longest other one that it begins with.
+type Nested = (Arc<[u8]>, Option<usize>);
 
 #[derive(Default)]
 struct Tables {
@@ -41,6 +56,8 @@ struct Tables {
     size: usize,
     /// The prefixes of BCAST clients, with those of each.
     prefixes: BTreeMap<Arc<[u8]>, Vec<u64>>,
+    /// `prefixes` in order, once a write asked for them.
+    nested: Option<Vec<Nested>>,
 }
 
 impl Tables {
@@ -57,6 +74,7 @@ impl Tables {
 
     fn without_prefixes(&mut self, id: u64) {
         let had = self.clients.get_mut(&id).map(|t| std::mem::take(&mut t.prefixes));
+        self.nested = None;
         for p in had.unwrap_or_default() {
             if let Some(ids) = self.prefixes.get_mut(&p) {
                 ids.retain(|x| *x != id);
@@ -67,27 +85,37 @@ impl Tables {
         }
     }
 
-    /// The prefixes that any of `keys` (names of the user) begins with.
-    fn prefixes_of<'a>(&'a self, keys: &[&[u8]]) -> BTreeSet<&'a Arc<[u8]>> {
-        use std::ops::Bound::{Included, Unbounded};
+    /// The prefixes that any of `keys` (names of the user) begins with, in order.
+    ///
+    /// Those of a key come before it in the order, and whatever is between one of them and the key begins with it, too: so
+    /// the last one before the key begins with all of them, and only that is compared with the key.
+    fn prefixes_of(&mut self, keys: &[&[u8]]) -> Vec<Arc<[u8]>> {
+        let prefixes = &self.prefixes;
+        let nested = self.nested.get_or_insert_with(|| {
+            let mut all: Vec<Nested> = Vec::with_capacity(prefixes.len());
+            let mut open: Vec<usize> = Vec::new();
+            for p in prefixes.keys() {
+                while open.last().is_some_and(|i| !p.starts_with(&all[*i].0)) {
+                    open.pop();
+                }
+                all.push((p.clone(), open.last().copied()));
+                open.push(all.len() - 1);
+            }
+            all
+        });
         let mut hit = BTreeSet::new();
         for k in keys {
-            // (from the longest to the shortest: each is the last one that is not above what is left of the key)
-            let mut left = *k;
-            while let Some((p, _)) = self.prefixes.range::<[u8], _>((Unbounded, Included(left))).next_back() {
-                let same = p.iter().zip(*k).take_while(|(a, b)| a == b).count();
-                if same < p.len() {
-                    left = &k[..same];
-                    continue;
-                }
-                // (those that are shorter were found with it before)
-                if !hit.insert(p) || p.is_empty() {
+            let mut at = nested.partition_point(|(p, _)| &p[..] <= *k).checked_sub(1);
+            let same = at.map_or(0, |i| nested[i].0.iter().zip(*k).take_while(|(a, b)| a == b).count());
+            while let Some(i) = at {
+                // (those that one begins with were found with it before)
+                if nested[i].0.len() <= same && !hit.insert(i) {
                     break;
                 }
-                left = &k[..same - 1];
+                at = nested[i].1;
             }
         }
-        hit
+        hit.iter().map(|i| nested[*i].0.clone()).collect()
     }
 }
 
@@ -264,9 +292,9 @@ impl Ctl {
             prefixes: std::mem::take(&mut mine.prefixes),
             busy: mine.busy,
             later: std::mem::take(&mut mine.later),
-            later_bytes: mine.later_bytes,
             ..t
         };
+        g.nested = None;
         for p in new {
             if mine.prefixes.contains(p) {
                 continue;
@@ -315,8 +343,7 @@ impl Ctl {
             return Vec::new();
         };
         t.busy = !over;
-        t.later_bytes = 0;
-        std::mem::take(&mut t.later)
+        std::mem::take(&mut t.later).notes
     }
 
     pub fn set_caching(&self, id: u64, v: Option<bool>) {
@@ -445,8 +472,8 @@ impl Ctl {
             .into_iter()
             .map(|p| {
                 let from = names.partition_point(|k| *k < &p[..]);
-                let n = names[from..].partition_point(|k| k.starts_with(p));
-                (from..from + n, g.prefixes.get(p).cloned().unwrap_or_default())
+                let n = names[from..].partition_point(|k| k.starts_with(&p));
+                (from..from + n, g.prefixes.get(&p).cloned().unwrap_or_default())
             })
             .collect();
         // (prefixes of the same keys share one, too. There is one at a time, beside those that wait for clients that do not
@@ -518,14 +545,14 @@ impl Ctl {
             return;
         }
         // (it waits, as what a client does not read does: see `Conn::post`)
-        t.later_bytes += m.len() + 200;
-        let much = t.later_bytes > 1 << 20 && crate::refuse::left() < t.later_bytes;
-        if much || t.later_bytes > crate::pubsub::MAX_QUEUE {
-            (t.later, t.later_bytes) = (Vec::new(), 0);
+        let more = m.len() + 200;
+        if crate::refuse::clogged(more) || t.later.bytes.bytes() + more > crate::pubsub::MAX_QUEUE {
+            t.later = Later::default();
             c.kill();
             return;
         }
-        t.later.push(n.clone());
+        t.later.bytes.add(more);
+        t.later.notes.push(n.clone());
     }
 
     /// `INFO`: tracked keys, (key, client) pairs, BCAST prefixes, tracking clients.
@@ -550,10 +577,10 @@ mod tests {
                 ids.entry(Arc::from(p.as_bytes())).or_default().push(id);
             }
         }
-        let g = c.t.lock().unwrap();
-        let of = |ks: &[&str]| -> Vec<String> {
+        let mut g = c.t.lock().unwrap();
+        let mut of = |ks: &[&str]| -> Vec<String> {
             let ks: Vec<&[u8]> = ks.iter().map(|k| k.as_bytes()).collect();
-            let of = |p: &Arc<[u8]>| String::from_utf8(p.to_vec()).unwrap();
+            let of = |p: Arc<[u8]>| String::from_utf8(p.to_vec()).unwrap();
             g.prefixes_of(&ks).into_iter().map(of).collect()
         };
         assert_eq!(of(&["abcd"]), ["", "a", "ab", "abc"]);

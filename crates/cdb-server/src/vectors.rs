@@ -1589,18 +1589,33 @@ static GRAPH_JOBS: cdb_common::sync::LazyLock<Mutex<cdb_common::sync::mpsc::Send
         let _ = cdb_common::thread::Builder::new()
             .name("vector-graphs".into())
             .spawn(move || {
-                let mut again: std::collections::VecDeque<(Instant, GraphJob)> = Default::default();
+                let mut again: std::collections::VecDeque<(Instant, GraphJob, usize)> = Default::default();
                 loop {
-                    let wait = again.front().map(|(at, _)| at.saturating_duration_since(Instant::now()));
-                    let (mut job, dirs) = match rx.recv_timeout(wait.unwrap_or(Duration::from_secs(3600))) {
-                        Ok((job, dirs)) => (job, Some(dirs)),
+                    let wait = again.front().map(|(at, ..)| at.saturating_duration_since(Instant::now()));
+                    let server = || SERVERS.load(std::sync::atomic::Ordering::SeqCst);
+                    let (mut job, dirs, of) = match rx.recv_timeout(wait.unwrap_or(Duration::from_secs(3600))) {
+                        Ok((job, dirs)) => (job, Some(dirs), server()),
                         Err(cdb_common::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                         Err(_) => match again.pop_front() {
-                            Some((_, job)) if crate::memgov::GOV.writes_wait() => {
-                                again.push_back((Instant::now() + GRAPH_AGAIN, job));
-                                continue;
+                            Some((_, job, of)) => {
+                                // (counted before the look at the server: that waits for those that are counted)
+                                GRAPHS_PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let gone = of != server();
+                                if gone || crate::memgov::GOV.writes_wait() {
+                                    match gone {
+                                        true => {
+                                            GRAPHS_KNOWN
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .remove(&job.key());
+                                        }
+                                        false => again.push_back((Instant::now() + GRAPH_AGAIN, job, of)),
+                                    }
+                                    GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                    continue;
+                                }
+                                (job, None, of)
                             }
-                            Some((_, job)) => (job, None),
                             None => continue,
                         },
                     };
@@ -1619,7 +1634,7 @@ static GRAPH_JOBS: cdb_common::sync::LazyLock<Mutex<cdb_common::sync::mpsc::Send
                                 cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a segment has no graph of its vectors yet"; segment = job.base.as_str(), error = e.reason.as_str());
                                 job.without_vectors(dirs);
                             }
-                            again.push_back((Instant::now() + GRAPH_AGAIN, job));
+                            again.push_back((Instant::now() + GRAPH_AGAIN, job, of));
                         }
                         Ok(()) => {
                             GRAPHS_KNOWN
@@ -1629,9 +1644,7 @@ static GRAPH_JOBS: cdb_common::sync::LazyLock<Mutex<cdb_common::sync::mpsc::Send
                         }
                     }
                     // (those that wait for memory hold nothing up)
-                    if dirs.is_some() {
-                        GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 }
             });
         Mutex::new(tx)
@@ -1649,7 +1662,8 @@ pub fn graphs_pending() -> usize {
 fn build_later(job: &GraphJob) {
     let (storage, base) = (&*job.storage, job.base.as_str());
     let vec = format!("{base}vec");
-    if !storage.exists(&vec).unwrap_or(false) {
+    // (the graph is there where only what comes after it was refused)
+    if !storage.exists(&vec).unwrap_or(false) || storage.exists(&format!("{base}vgr")).unwrap_or(false) {
         return;
     }
     let one = |buf: &FieldBuf, params: &Option<hnsw::Params>, sim: &Option<Sim>| {
@@ -1686,18 +1700,30 @@ fn build_later(job: &GraphJob) {
     if !searched_lately() {
         return;
     }
-    for (col, bytes, quant) in built {
-        if let Some(graph) = bytes.get(4..).and_then(hnsw::Graph::decode) {
-            stage_fresh(
-                base,
-                col,
-                VecGraph {
-                    graph: Some(graph),
-                    quant,
-                },
-            );
+    // (without the memory for it that search reads the file)
+    let _ = crate::memgov::guarded(|| {
+        for (col, bytes, quant) in built {
+            if let Some(graph) = bytes.get(4..).and_then(hnsw::Graph::decode) {
+                stage_fresh(
+                    base,
+                    col,
+                    VecGraph {
+                        graph: Some(graph),
+                        quant,
+                    },
+                );
+            }
         }
-    }
+        Ok(())
+    });
+}
+
+/// Counts the servers this process has had: the jobs that wait for memory are of one of them.
+static SERVERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The server closes: a graph that waits for memory is not built behind it. (The next start builds it.)
+pub fn forget_waiting() {
+    SERVERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Graphs of flushed segments just built, with their int8 forms, waiting for the first search of their

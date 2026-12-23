@@ -796,6 +796,7 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         // (a message of the masters is the heartbeat, too: without it the follower would stand for election)
         if node && n >= crate::memgov::BODY_COUNTED && !target.starts_with("/_internal/raft/") {
             // (it does not wait for the room of bodies, only for memory there is none of)
+            crate::memgov::begin_other();
             if let Err(e) = crate::memgov::check_room(n, "<http_request>") {
                 std::io::copy(&mut r.by_ref().take(n as u64), &mut std::io::sink()).map_err(|_| ReadErr::Closed)?;
                 return Err(ReadErr::Busy(Box::new(e)));

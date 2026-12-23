@@ -4006,7 +4006,7 @@ pub fn search_with(
     let timed_shard = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
         let t0 = Instant::now();
         // the trace is visible in the pool thread (the remote executor passes traceparent to the shard's node)
-        crate::memgov::begin();
+        crate::memgov::begin_other();
         // (a shard that is ended for want of memory is a failed shard, as one that says so itself)
         let r = crate::memgov::guarded(|| crate::obs::with_current(&trace, || exec.query(i, req, specs, k, after)));
         let (index, shard, node) = exec.describe(i);

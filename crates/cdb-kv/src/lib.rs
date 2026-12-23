@@ -273,7 +273,7 @@ pub struct Kv {
     /// About how many bytes the built documents of `FT.SEARCH` take.
     pub(crate) ft_mem: AtomicUsize,
     /// Held while an index is built part by part.
-    pub(crate) ft_build: std::sync::Mutex<()>,
+    pub(crate) ft_build: std::sync::Mutex<cmd::search::Line>,
     /// What this node answers as a Sentinel.
     sentinel_view: RwLock<Option<sentinel::View>>,
     sentinel_on: AtomicBool,
@@ -861,16 +861,17 @@ impl Kv {
     }
 
     /// Runs `n` commands of a transaction under every lock, those `step` gives (which must not take a lock of the
-    /// store); None when a watched key changed. `grows`: one of them may need more memory, `writes`: may write.
+    /// store), and puts their replies to `replies`; false when a watched key changed. `grows`: one of them may need more
+    /// memory, `writes`: may write.
     pub(crate) fn run_multi(
         &self,
-        n: usize,
+        (n, replies): (usize, &mut Vec<Reply>),
         step: &mut dyn FnMut(usize) -> Step,
         (grows, writes): (bool, bool),
         watch: &[(Bytes, u64)],
         room: &mut cmd::Room,
         o: &Opts,
-    ) -> (Option<Vec<Reply>>, u64) {
+    ) -> (bool, u64) {
         // (keys are evicted before the transaction: it holds every lock)
         let full = grows && self.make_room().is_err();
         let lk = self.db.lock_all();
@@ -879,7 +880,8 @@ impl Kv {
         c.v3 = o.v3;
         c.no_block = true;
         if writes && self.slots_moved(o) {
-            return (Some(vec![moved_since(); n]), 0);
+            replies.extend((0..n).map(|_| moved_since()));
+            return (true, 0);
         }
         for (k, ver) in watch {
             if c.watched(k) != *ver {
@@ -887,10 +889,9 @@ impl Kv {
                 let seq = self.journal(&fx.journal);
                 drop(c);
                 self.post(fx);
-                return (None, seq);
+                return (false, seq);
             }
         }
-        let mut replies = Vec::with_capacity(n);
         let mut recs: Vec<Vec<Bytes>> = Vec::new();
         for i in 0..n {
             let argv = match step(i) {
@@ -957,7 +958,7 @@ impl Kv {
         let _firm = c.firm.take();
         drop(c);
         self.post(fx);
-        (Some(replies), seq)
+        (true, seq)
     }
 
     /// The current version of `key` (`WATCH`), see [`db::Shard::watched`].
@@ -1095,8 +1096,13 @@ impl Kv {
     }
 
     pub fn over_limit(&self) -> bool {
+        self.over_limit_with(0)
+    }
+
+    /// Whether `more` bytes do not fit under `maxmemory`.
+    pub(crate) fn over_limit_with(&self, more: usize) -> bool {
         let m = self.maxmemory();
-        m > 0 && self.used_memory() > m
+        m > 0 && self.used_memory().saturating_add(more) > m
     }
 
     /// Evicts keys by the policy until memory is under `maxmemory`; Err when it cannot.

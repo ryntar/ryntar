@@ -202,6 +202,19 @@ const BATCH_BYTES: usize = 4 << 20;
 /// not be sent would end the cluster.
 const MOST_BYTES: usize = 90 << 20;
 
+/// Refuses a command that is too long for the masters.
+pub fn check_size(cmd: &RawValue) -> EsResult<()> {
+    let n = cmd.get().len();
+    if n <= MOST_BYTES {
+        return Ok(());
+    }
+    Err(EsError::new(
+        413,
+        "content_too_large_exception",
+        format!("the change of the cluster state takes {n} bytes, more than the limit of [{MOST_BYTES}]"),
+    ))
+}
+
 fn election_timeout() -> Duration {
     // 1.0–2.0 s: with headroom for scheduler delays in containers
     // (random for each process: taken from the clock, nodes that start together would stand for election together, time
@@ -856,16 +869,7 @@ impl Raft {
     /// Propose a command. On the leader — append and wait for it to be applied; otherwise — forward to the leader.
     /// It is refused before it is appended, or not at all: every master has to hold and apply it then.
     pub fn propose(&self, cmd: Arc<RawValue>) -> EsResult<J> {
-        if cmd.get().len() > MOST_BYTES {
-            return Err(EsError::new(
-                413,
-                "content_too_large_exception",
-                format!(
-                    "the change of the cluster state takes {} bytes, more than the limit of [{MOST_BYTES}]",
-                    cmd.get().len()
-                ),
-            ));
-        }
+        check_size(&cmd)?;
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut admitted = false;
         loop {

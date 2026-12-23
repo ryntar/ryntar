@@ -37,7 +37,13 @@ thread_local! {
     /// Compiled scripts by their definition (a compiled script stays on its thread).
     static SCRIPTS: std::cell::RefCell<HashMap<String, std::rc::Rc<(crate::painless::Program, J)>>> =
         std::cell::RefCell::new(HashMap::new());
+    /// The bytes of their definitions.
+    static SCRIPT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+/// The definitions a thread keeps compiled scripts of. A script takes up to two hundred times its text when it is
+/// compiled, and stays on every thread that ran it.
+const MOST_SCRIPTS: usize = 16 << 10;
 
 /// Runs the script `def` with the variables `vars` (its own `params` over the aggregation's).
 fn run_script(def: &J, agg_params: &J, vars: Vec<(&str, crate::painless::V)>) -> EsResult<crate::painless::V> {
@@ -65,11 +71,14 @@ fn script_of(def: &J, agg_params: &J) -> EsResult<(Script, J)> {
         None => {
             let p = std::rc::Rc::new(crate::painless::parse(def)?);
             // (the parameters are a part of both: those of every request would stay on every thread)
-            if key.len() <= 64 << 10 {
+            if key.len() <= MOST_SCRIPTS / 2 {
                 SCRIPTS.with(|c| {
                     let mut c = c.borrow_mut();
-                    if c.len() > 256 {
+                    let bytes = SCRIPT_BYTES.get() + key.len();
+                    SCRIPT_BYTES.set(bytes);
+                    if bytes > MOST_SCRIPTS {
                         c.clear();
+                        SCRIPT_BYTES.set(key.len());
                     }
                     c.insert(key, p.clone());
                 });

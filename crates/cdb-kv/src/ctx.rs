@@ -152,6 +152,8 @@ pub struct Ctx<'a> {
     pub(crate) firm: Option<cdb_common::sync::Firm>,
     /// bytes of the records of the script or transaction so far, which are journaled and sent to the replicas at its end
     owed: usize,
+    /// What is left of the time to build search indexes with all keys locked.
+    pub(crate) ft_left: std::time::Duration,
 }
 
 impl Drop for Ctx<'_> {
@@ -183,6 +185,7 @@ impl<'a> Ctx<'a> {
             items: 0,
             firm: None,
             owed: 0,
+            ft_left: crate::cmd::search::QUERY_TIME,
         }
     }
 

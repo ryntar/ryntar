@@ -78,7 +78,7 @@ impl Pools {
     fn install<T: Send>(&'static self, f: impl FnOnce() -> T + Send) -> T {
         let trace = crate::obs::current();
         let f = || {
-            crate::memgov::begin();
+            crate::memgov::begin_other();
             crate::obs::with_current(&trace, f)
         };
         match crate::memgov::unstoppable(|| self.place()) {

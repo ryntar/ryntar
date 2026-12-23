@@ -678,13 +678,13 @@ impl Gov {
         self.used.load(Ordering::Relaxed).saturating_add(since.max(0) as usize)
     }
 
-    /// Whether a search has to end: over [`REFUSE`], also by a measurement made now.
-    #[inline]
     /// Whether writes wait for memory now.
     pub fn writes_wait(&self) -> bool {
         self.over(WAIT)
     }
 
+    /// Whether a search has to end: over [`REFUSE`], also by a measurement made now.
+    #[inline]
     fn short(&self) -> bool {
         self.over(REFUSE) && !must() && self.looked()
     }
@@ -1016,6 +1016,13 @@ pub fn begin() {
     WAITED.set(None);
 }
 
+/// [`begin`] with the work of somebody else (a thread of a pool, a connection of another node): it finds out for itself
+/// that there is no room.
+pub fn begin_other() {
+    begin();
+    VAIN.set(None);
+}
+
 /// The waits of a thread in [`has_room`] that follow each other closely.
 #[derive(Clone, Copy)]
 struct Waits {
@@ -1047,9 +1054,9 @@ thread_local! {
     static WAITS: std::cell::Cell<Option<Waits>> = const { std::cell::Cell::new(None) };
     /// The last [`WAITS`] of the thread, whatever became of the work: see [`command`].
     static WAITED: std::cell::Cell<Option<Waits>> = const { std::cell::Cell::new(None) };
-    /// When the thread waited for memory last and none came free. A client of the kv module may have sent thousands of
+    /// When the thread waited for memory last and none came free, and for how much. A client of the kv module may have sent thousands of
     /// commands at once: each that is refused would wait anew, and the connection keep for an hour what it holds.
-    static VAIN: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static VAIN: std::cell::Cell<Option<(Instant, usize)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether `bytes` more fit under the ceiling; waits a moment for the caches to give way.
@@ -1070,12 +1077,12 @@ fn has_room(bytes: usize) -> bool {
     }
     if VAIN
         .get()
-        .is_some_and(|v| start.saturating_duration_since(v) < Duration::from_secs(1))
+        .is_some_and(|(at, n)| bytes >= n && start.saturating_duration_since(at) < Duration::from_secs(1))
     {
         return false;
     }
     let came = came_free(bytes, c);
-    VAIN.set((!came).then(Instant::now));
+    VAIN.set((!came).then(|| (Instant::now(), bytes)));
     let waits = Waits::after(WAITS.get(), start, Instant::now());
     WAITS.set(Some(waits));
     WAITED.set(Some(waits));

@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// So many clients are let in however short memory is.
+const SOME: usize = 100;
+
 pub fn accept(kv: Arc<Kv>, l: TcpListener) {
     crate::cpufit::start(kv.clone());
     let mut gen = 0;
@@ -24,9 +27,15 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
                 let _ = s.set_nonblocking(false);
                 let _ = s.set_nodelay(true);
                 kv.stats.connections.fetch_add(1, Ordering::Relaxed);
-                if open.load(Ordering::Relaxed) >= kv.cfg.maxclients {
-                    let mut s = s;
-                    let _ = std::io::Write::write_all(&mut s, b"-ERR max number of clients reached\r\n");
+                let n = open.load(Ordering::Relaxed);
+                // (some come in always: the memory may be short for another reason, and who frees it has to come in)
+                let full = n >= SOME && crate::refuse::short(0);
+                if n >= kv.cfg.maxclients || full {
+                    let why: &[u8] = match full {
+                        true => b"-OOM no memory for another client\r\n",
+                        false => b"-ERR max number of clients reached\r\n",
+                    };
+                    let _ = std::io::Write::write_all(&mut &s, why);
                     continue;
                 }
                 open.fetch_add(1, Ordering::Relaxed);
@@ -123,6 +132,20 @@ struct Session {
 
 /// The bytes of commands that are not here whole yet, of all clients.
 static PARTIAL: AtomicUsize = AtomicUsize::new(0);
+
+/// What a connection has to read into and to write from while it waits for its client. There may be ten thousand of
+/// them, and what a buffer took once for many commands would stay with each.
+const BUFFER: usize = 16 << 10;
+/// As much is read and written at once where many commands come together.
+const MANY: usize = 64 << 10;
+
+/// Before the client is waited for: gives back what `v` took beyond a [`BUFFER`], if it may be a while or memory is short.
+fn slim(v: &mut Vec<u8>, idle: bool) {
+    let cap = v.capacity();
+    if cap > BUFFER && cap > 2 * v.len() && (idle || cap > 4 * MANY || crate::refuse::short(0)) {
+        v.shrink_to(BUFFER);
+    }
+}
 
 impl Session {
     fn new(kv: Arc<Kv>, sock: TcpStream, addr: String) -> std::io::Result<Session> {
@@ -239,8 +262,9 @@ impl Session {
     }
 
     fn run(&mut self) {
-        let mut buf: Vec<u8> = Vec::with_capacity(16 << 10);
-        let mut tmp = vec![0u8; 64 << 10];
+        let mut buf: Vec<u8> = Vec::with_capacity(BUFFER);
+        let mut tmp = vec![0u8; BUFFER];
+        let mut idle = false;
         let _ = self.sock.set_read_timeout(Some(Duration::from_millis(250)));
         let mut out = Vec::new();
         let mut reader = resp::Reader::default();
@@ -273,7 +297,8 @@ impl Session {
                             return;
                         }
                         // (the replies of a long pipeline go out as they come)
-                        if out.len() > 1 << 20 && !self.flush(&mut out) {
+                        let much = out.len() > MANY || out.len() > BUFFER / 2 && crate::refuse::short(0);
+                        if much && !self.flush(&mut out) {
                             return;
                         }
                     }
@@ -308,9 +333,21 @@ impl Session {
                 return;
             }
             crate::cpufit::follow(&mut self.cpus);
-            match self.sock.read(&mut tmp) {
+            slim(&mut buf, idle);
+            slim(&mut out, idle);
+            if tmp.len() > BUFFER && (idle || crate::refuse::short(0)) {
+                tmp = vec![0; BUFFER];
+            }
+            let got = self.sock.read(&mut tmp);
+            idle = got.is_err();
+            match got {
                 Ok(0) => return,
-                Ok(n) if buf.len() <= LONG => buf.extend_from_slice(&tmp[..n]),
+                Ok(n) if buf.len() <= LONG => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if n == BUFFER && n == tmp.len() && !crate::refuse::short(0) {
+                        tmp = vec![0; MANY];
+                    }
+                }
                 Ok(n) => {
                     if let Err(e) = crate::refuse::run(|| buf.extend_from_slice(&tmp[..n])) {
                         drop(std::mem::take(&mut buf));
@@ -381,8 +418,8 @@ impl Session {
     /// `over`: all replies are sent.
     fn tell(&mut self, over: bool, out: &mut Vec<u8>) {
         for note in self.kv.ctl.told(self.id, over) {
-            out.extend_from_slice(&note[1]);
-            if out.len() > 1 << 20 {
+            out.extend_from_slice(&note[usize::from(self.v3)]);
+            if out.len() > MANY {
                 self.conn.send(out);
                 out.clear();
             }
@@ -1401,7 +1438,8 @@ impl Session {
             None => Some(unknown_command(&argv)),
         };
         // (as much as one client may have the server hold)
-        let size = 64 + argv.iter().map(|x| 32 + x.len()).sum::<usize>();
+        // (with its place in the tables of EXEC, and a short reply)
+        let size = 200 + argv.iter().map(|x| 32 + x.len()).sum::<usize>();
         let queued = self
             .multi
             .as_ref()
@@ -1461,17 +1499,25 @@ impl Session {
             "publish", "spublish", "ping", "echo", "time", "select", "wait", "client", "command", "pubsub", "slowlog",
             "latency",
         ];
-        let names: Vec<String> = q
-            .iter()
-            .map(|c| String::from_utf8_lossy(&c[0]).to_ascii_lowercase())
-            .collect();
-        let together: Vec<bool> = q
-            .iter()
-            .zip(&names)
-            .map(|(c, n)| cmd::lookup(&c[0]).is_some() || is_script(n) || TOGETHER.contains(&n.as_str()))
-            .collect();
+        // (there may be millions of them, and once the first has run none of this can be refused)
+        let tables = crate::refuse::run(|| {
+            crate::refuse::room(q.len().saturating_mul(100));
+            let names: Vec<String> = q
+                .iter()
+                .map(|c| String::from_utf8_lossy(&c[0]).to_ascii_lowercase())
+                .collect();
+            let together: Vec<bool> = q
+                .iter()
+                .zip(&names)
+                .map(|(c, n)| cmd::lookup(&c[0]).is_some() || is_script(n) || TOGETHER.contains(&n.as_str()))
+                .collect();
+            (names, together, Vec::<Reply>::with_capacity(q.len()))
+        });
+        let (names, together, mut replies) = match tables {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
         let kv = self.kv.clone();
-        let mut replies = Vec::with_capacity(q.len());
         // (the replies are held together: past the limit of one, the commands run and their replies are errors)
         let mut room = cmd::Room::new();
         let mut i = 0;
@@ -1507,10 +1553,15 @@ impl Session {
                         })
                     }
                 };
-                let (r, seq) = kv.run_multi(j - i, &mut step, (grows, writes), watch, &mut room, &o);
+                let from = replies.len();
+                let (ran, seq) = kv.run_multi((j - i, &mut replies), &mut step, (grows, writes), watch, &mut room, &o);
                 self.seq = self.seq.max(seq);
-                let Some(r) = r else { return Reply::NilArray };
-                replies.extend(r.into_iter().zip(&names[i..j]).map(|(r, n)| crate::dbs::unmap(n, r)));
+                if !ran {
+                    return Reply::NilArray;
+                }
+                for (r, n) in replies[from..].iter_mut().zip(&names[i..j]) {
+                    *r = crate::dbs::unmap(n, std::mem::replace(r, Reply::Nil));
+                }
                 // (with no command under these locks the watched keys are looked at again before the first that is)
                 first = j == i && j < q.len();
             }

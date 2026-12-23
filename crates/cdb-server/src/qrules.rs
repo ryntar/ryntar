@@ -181,11 +181,13 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
                 .get("match_criteria")
                 .and_then(|c| c.as_object())
                 .ok_or_else(|| EsError::illegal("Required [match_criteria]"))?;
-            let matched: Vec<J> = rules_of(&*get(id)?)
-                .iter()
-                .filter(|r| matches(r, criteria))
-                .map(|r| json!({"ruleset_id": id, "rule_id": r["rule_id"]}))
-                .collect();
+            let mut matched: Vec<J> = Vec::new();
+            let mut work = Work::default();
+            for r in &rules_of(&*get(id)?) {
+                if matches(r, criteria, &mut work)? {
+                    matched.push(json!({"ruleset_id": id, "rule_id": r["rule_id"]}));
+                }
+            }
             json!({"total_matched_rules": matched.len(), "matched_rules": matched})
         }
         ("GET", [id, "_rule", rid]) => rules_of(&*get(id)?)
@@ -304,6 +306,10 @@ fn close(a: &str, b: &str) -> bool {
     if longest > 1000 {
         return a == b;
     }
+    // (each character more is a change)
+    if 1.0 - a.len().abs_diff(b.len()) as f32 / longest as f32 <= 0.5 {
+        return false;
+    }
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.iter().enumerate() {
         let mut diag = std::mem::replace(&mut row[0], i + 1);
@@ -315,41 +321,86 @@ fn close(a: &str, b: &str) -> bool {
     1.0 - row[b.len()] as f32 / longest as f32 > 0.5
 }
 
-fn criterion(c: &J, given: &Map<String, J>) -> bool {
+/// What the rules of one request may take to compare: some seconds at most.
+pub struct Work(usize);
+
+impl Default for Work {
+    fn default() -> Work {
+        Work(1_000_000_000)
+    }
+}
+
+impl Work {
+    fn step(&mut self, n: usize) -> EsResult<()> {
+        self.0 = self.0.checked_sub(n).ok_or_else(|| {
+            EsError::illegal("the query rules of the request have too many or too long values to compare")
+        })?;
+        Ok(())
+    }
+}
+
+/// Whether the criterion `c` holds.
+fn criterion(c: &J, given: &Map<String, J>, work: &mut Work) -> EsResult<bool> {
     let kind = c["type"].as_str().unwrap_or("");
     if kind == "always" {
-        return true;
+        return Ok(true);
     }
     let Some(input) = c["metadata"].as_str().and_then(|m| given.get(m)) else {
-        return false;
+        return Ok(false);
     };
     let values = c["values"].as_array().into_iter().flatten();
     let word = text(input);
-    let mut values = values;
-    values.any(|v| match kind {
-        "exact" => word == text(v),
-        "prefix" => word.starts_with(&text(v)),
-        "suffix" => word.ends_with(&text(v)),
-        "contains" => word.contains(&text(v)),
-        "fuzzy" => close(&word, &text(v)),
-        _ => match (number(input), number(v)) {
-            (Some(x), Some(y)) => match kind {
-                "lt" => x < y,
-                "lte" => x <= y,
-                "gt" => x > y,
-                "gte" => x >= y,
-                _ => false,
-            },
-            _ => false,
-        },
-    })
+    for v in values {
+        let holds = match kind {
+            "exact" | "prefix" | "suffix" | "contains" | "fuzzy" => {
+                let v = text(v);
+                // (longer ones than a thousand characters are not compared by them, see `close`)
+                let cells = if kind == "fuzzy" {
+                    word.len().min(4000) * v.len().min(4000)
+                } else {
+                    0
+                };
+                work.step(cells + word.len() + v.len() + 16)?;
+                match kind {
+                    "exact" => word == v,
+                    "prefix" => word.starts_with(&v),
+                    "suffix" => word.ends_with(&v),
+                    "contains" => word.contains(&v),
+                    _ => close(&word, &v),
+                }
+            }
+            _ => {
+                work.step(word.len() + 64)?;
+                match (number(input), number(v)) {
+                    (Some(x), Some(y)) => match kind {
+                        "lt" => x < y,
+                        "lte" => x <= y,
+                        "gt" => x > y,
+                        "gte" => x >= y,
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+        };
+        if holds {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether all criteria of a rule hold.
-fn matches(rule: &J, given: &Map<String, J>) -> bool {
-    rule["criteria"]
-        .as_array()
-        .is_some_and(|l| !l.is_empty() && l.iter().all(|c| criterion(c, given)))
+fn matches(rule: &J, given: &Map<String, J>, work: &mut Work) -> EsResult<bool> {
+    let Some(l) = rule["criteria"].as_array().filter(|l| !l.is_empty()) else {
+        return Ok(false);
+    };
+    for c in l {
+        if !criterion(c, given, work)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Criteria and their values in one rule.
@@ -357,7 +408,7 @@ const MAX_CRITERIA: usize = 10_000;
 
 /// A `rule` query as the queries it stands for: `organic` with the documents of the matching `pinned` rules on top
 /// and without those of the matching `exclude` rules.
-pub fn rewrite(srv: &Server, body: &J) -> EsResult<J> {
+pub fn rewrite(srv: &Server, body: &J, work: &mut Work) -> EsResult<J> {
     let o = body
         .as_object()
         .ok_or_else(|| EsError::parsing("[rule] query malformed"))?;
@@ -391,6 +442,9 @@ pub fn rewrite(srv: &Server, body: &J) -> EsResult<J> {
             "rulesetIds must not contain more than {MAX_RULESETS} rulesets"
         )));
     }
+    // (the documents of a set are taken once, however often it is named)
+    let mut once = std::collections::HashSet::new();
+    let ids: Vec<&str> = ids.into_iter().filter(|i| once.insert(*i)).collect();
     let (mut pinned, mut excluded): (Vec<J>, Vec<J>) = (vec![], vec![]);
     // (copies: the rules are matched without the lock of the catalog)
     let sets: Vec<cdb_common::sync::Arc<J>> = srv.with_meta(SECTION, |sets| {
@@ -402,7 +456,7 @@ pub fn rewrite(srv: &Server, body: &J) -> EsResult<J> {
     {
         for set in &sets {
             for r in set["rules"].as_array().into_iter().flatten() {
-                if !matches(r, given) {
+                if !matches(r, given, work)? {
                     continue;
                 }
                 let exclude = r["type"] == "exclude";
@@ -472,8 +526,13 @@ mod tests {
             ("exact", "other", json!(["pugs"]), false),
         ] {
             let c = json!({"type": kind, "metadata": key, "values": values});
-            assert_eq!(criterion(&c, given), want, "{c}");
+            assert_eq!(criterion(&c, given, &mut Work::default()).unwrap(), want, "{c}");
         }
-        assert!(criterion(&json!({"type": "always"}), given));
+        assert!(criterion(&json!({"type": "always"}), given, &mut Work(0)).unwrap());
+        let c = json!({"type": "fuzzy", "metadata": "q", "values": ["x".repeat(900)]});
+        let long = json!({"q": "y".repeat(900)});
+        let long = long.as_object().unwrap();
+        assert!(!criterion(&c, long, &mut Work(1_000_000)).unwrap());
+        assert!(criterion(&c, long, &mut Work(100_000)).is_err());
     }
 }

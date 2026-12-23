@@ -2396,6 +2396,8 @@ pub struct Shard {
 const MERGE_AGAIN: std::time::Duration = std::time::Duration::from_secs(20);
 /// For how long merges are smaller after one there was no memory for: what took the memory may be gone.
 const MERGE_LESS: std::time::Duration = std::time::Duration::from_secs(600);
+/// Merges of so many rows are not made smaller.
+const MERGE_ALWAYS: u64 = crate::merge_policy::MERGE_FACTOR as u64 * crate::merge_policy::FLOOR_ROWS;
 
 impl Shard {
     /// The write state once no batch is being written out: what a refresh, a recovery or a replica operation
@@ -6283,7 +6285,7 @@ impl Index {
                 };
                 // a merge that lost its sources to a background merge returns false too: done only once the
                 // policy asks for nothing more
-                while self.merge_some(shard.id, &|| true, width, true)? || self.merge_wanted(shard.id) {}
+                while self.merge_some(shard.id, &|| true, width, true)? || self.merge_wanted(shard.id, true) {}
             }
         };
         cdb_common::thread::scope(|sc| {
@@ -6301,11 +6303,12 @@ impl Index {
         })
     }
 
-    /// Whether the merge policy asks for a merge of the shard as it stands.
-    pub(crate) fn merge_wanted(&self, shard_id: u32) -> bool {
+    /// Whether the merge policy asks for a merge of the shard as it stands; `asked` as in [`Index::merge_some`].
+    pub(crate) fn merge_wanted(&self, shard_id: u32, asked: bool) -> bool {
         self.shards.get(shard_id as usize).is_some_and(|shard| {
             let snap = shard.snapshot();
-            let max_rows = self.merge_rows_max(&snap.segs).min(shard.fewer_rows());
+            let fewer = if asked { u64::MAX } else { shard.fewer_rows() };
+            let max_rows = self.merge_rows_max(&snap.segs).min(fewer);
             crate::merge_policy::pick_within(&Self::merge_sizes(&snap.segs), max_rows).is_some()
         })
     }
@@ -6624,7 +6627,8 @@ impl Index {
         }
         *merging = None;
         let snap = shard.snapshot();
-        let max_rows = self.merge_rows_max(&snap.segs).min(shard.fewer_rows());
+        let fewer = if asked { u64::MAX } else { shard.fewer_rows() };
+        let max_rows = self.merge_rows_max(&snap.segs).min(fewer);
         let sizes = Self::merge_sizes(&snap.segs);
         let picks = crate::merge_policy::pick_many(&sizes, width, max_rows);
         let rows = |p: &Vec<usize>| p.iter().map(|i| sizes[*i].live).sum::<u64>();
@@ -6685,12 +6689,22 @@ impl Index {
                 if e.status == 429 {
                     *merging = Some(std::time::Instant::now() + MERGE_AGAIN);
                     // (the same one again would be refused again, and all it had read would be read for nothing)
-                    let less = (most / 2, std::time::Instant::now() + MERGE_LESS);
+                    // (memory may have been short for any other reason: small ones go on, or segments would pile up)
+                    let less = ((most / 2).max(MERGE_ALWAYS), std::time::Instant::now() + MERGE_LESS);
                     *shard.fewer.lock().unwrap_or_else(|p| p.into_inner()) = Some(less);
                 }
                 Err(e)
             }
-            None => Ok(any),
+            None => {
+                // (one of half that size at least went well: the next may be larger)
+                if any {
+                    let mut fewer = shard.fewer.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(f) = fewer.as_mut().filter(|f| most >= f.0 / 2) {
+                        f.0 = f.0.saturating_mul(2);
+                    }
+                }
+                Ok(any)
+            }
         }
     }
 }

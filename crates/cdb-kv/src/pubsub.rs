@@ -1,12 +1,13 @@
 //! Pub/Sub: channels and patterns, and the connections messages are written to.
 use crate::glob;
+use crate::refuse::Waiting;
 use crate::resp::{self, Reply};
 use crate::types::Bytes;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
 
 /// The writing side of a client connection. Replies are written by the thread of the connection; messages of
 /// others (pub/sub, invalidations) never wait for the client: what its socket does not take at once goes to a
@@ -17,6 +18,8 @@ pub struct Conn {
     /// Held while something is written, so that one message ends before the next begins.
     w: Mutex<()>,
     q: Mutex<Queue>,
+    /// The bytes of `q`, for those that do not lock it.
+    waits: AtomicUsize,
     pub v3: AtomicBool,
     dead: AtomicBool,
 }
@@ -28,9 +31,38 @@ pub type Message = Arc<Vec<u8>>;
 struct Queue {
     /// messages, each from a place on (what the socket took at once is not there); one for all its receivers
     list: VecDeque<(Message, usize)>,
-    bytes: usize,
+    /// of `list`, and of the message that is being written
+    bytes: Waiting,
     /// a thread writes the queue
     writing: bool,
+}
+
+impl Queue {
+    fn push(&mut self, m: Message, at: usize) {
+        self.bytes.add(m.len() - at);
+        self.list.push_back((m, at));
+    }
+}
+
+/// The connections with a queue that is written. (Locked after the queue of a connection, and never before one.)
+static QUEUES: Mutex<Vec<Weak<Conn>>> = Mutex::new(Vec::new());
+
+/// Memory is short: ends the client for whom most waits, if that is more than `own`.
+fn end_longest(own: usize) -> bool {
+    let g = QUEUES.lock().unwrap_or_else(|p| p.into_inner());
+    let longest = g
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|c| !c.is_dead())
+        .max_by_key(|c| c.waits.load(Ordering::Relaxed));
+    drop(g);
+    match longest {
+        Some(c) if c.waits.load(Ordering::Relaxed) > own => {
+            c.end();
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Bytes that may wait for one client (`client-output-buffer-limit pubsub 32mb`).
@@ -43,6 +75,7 @@ impl Conn {
             s,
             w: Mutex::new(()),
             q: Mutex::default(),
+            waits: AtomicUsize::new(0),
             v3: AtomicBool::new(false),
             dead: AtomicBool::new(false),
         }
@@ -57,10 +90,14 @@ impl Conn {
     }
 
     fn next(&self) -> Option<(Message, usize)> {
+        self.q.lock().unwrap_or_else(|p| p.into_inner()).list.pop_front()
+    }
+
+    /// `n` bytes of the queue are written (until then they are held for a client that does not read).
+    fn wrote(&self, n: usize) {
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        let m = q.list.pop_front()?;
-        q.bytes -= m.0.len() - m.1;
-        Some(m)
+        q.bytes.sub(n);
+        self.waits.store(q.bytes.bytes(), Ordering::Relaxed);
     }
 
     /// Writes `b` whole, after what waits; a client that does not read is disconnected (the socket has a write
@@ -84,6 +121,7 @@ impl Conn {
                 self.kill();
                 return false;
             }
+            self.wrote(m.len() - at);
         }
         if !all(&mut |b| s.write_all(b).is_ok()) {
             self.kill();
@@ -97,7 +135,25 @@ impl Conn {
         if let Some(s) = &self.s {
             let _ = s.shutdown(Shutdown::Both);
         }
-        *self.q.lock().unwrap_or_else(|p| p.into_inner()) = Queue::default();
+        self.clear(&mut self.q.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+
+    fn clear(&self, q: &mut Queue) {
+        q.list = VecDeque::new();
+        q.bytes = Waiting::default();
+        self.waits.store(0, Ordering::Relaxed);
+    }
+
+    /// [`Conn::kill`] by one that may have the lock of another queue: where this one is locked, who has it sees that the
+    /// client is gone.
+    fn end(&self) {
+        self.dead.store(true, Ordering::Relaxed);
+        if let Some(s) = &self.s {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        if let Ok(mut q) = self.q.try_lock() {
+            self.clear(&mut q);
+        }
     }
 
     /// Sends `m` without waiting for the client; `false`: it is gone.
@@ -125,35 +181,49 @@ impl Conn {
             }
         }
         // (nobody is refused for a client that does not read: it goes where memory is short, as where its queue is long)
-        const LITTLE: usize = 1 << 20;
-        let waits = q.bytes + m.len() - at;
-        if waits > LITTLE && crate::refuse::left() < waits {
+        let waits = q.bytes.bytes() + m.len() - at;
+        if waits > MAX_QUEUE || crate::refuse::clogged(m.len() - at) && !end_longest(waits) {
             drop(q);
             self.kill();
             return false;
         }
         // (under the lock of the queue: the rest of a message is next, whoever writes)
-        q.bytes += m.len() - at;
-        q.list.push_back((m.clone(), at));
-        if q.bytes > MAX_QUEUE {
+        q.push(m.clone(), at);
+        self.waits.store(waits, Ordering::Relaxed);
+        if self.is_dead() {
             drop(q);
             self.kill();
             return false;
         }
         if !q.writing {
             q.writing = true;
+            QUEUES
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Arc::downgrade(self));
             let me = self.clone();
             let t = cdb_common::thread::Builder::new()
                 .name("kv-push".into())
                 .stack_size(256 << 10)
                 .spawn(move || me.drain());
             if t.is_err() {
+                self.written(&mut q);
                 drop(q);
                 self.kill();
                 return false;
             }
         }
         true
+    }
+
+    /// Nobody writes the queue any more.
+    fn written(&self, q: &mut Queue) {
+        q.writing = false;
+        let me: *const Conn = self;
+        QUEUES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|c| c.as_ptr() != me);
     }
 
     /// Writes the queue until it is empty.
@@ -164,16 +234,17 @@ impl Conn {
             let (m, at) = {
                 let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(m) = q.list.pop_front() else {
-                    q.writing = false;
+                    self.written(&mut q);
                     return;
                 };
-                q.bytes -= m.0.len() - m.1;
                 m
             };
             if s.write_all(&m[at..]).is_err() {
                 self.kill();
+                self.written(&mut self.q.lock().unwrap_or_else(|p| p.into_inner()));
                 return;
             }
+            self.wrote(m.len() - at);
         }
     }
 

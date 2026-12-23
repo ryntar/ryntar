@@ -2417,6 +2417,59 @@ fn what_a_search_built_makes_no_write_fail() {
     s.stop();
 }
 
+/// The same with an index that is built in many parts, by itself, in a transaction, and beside another one.
+#[test]
+fn a_long_index_answers_where_there_is_no_room_to_keep_it() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for i in ["i d:", "j e:"] {
+        let (n, p) = i.split_once(' ').unwrap();
+        c.cmd(&["FT.CREATE", n, "ON", "HASH", "PREFIX", "1", p, "SCHEMA", "t", "TEXT"]);
+    }
+    let write = |c: &mut Cli, p: &str, n: usize| {
+        for i in 0..n {
+            let t = (0..40).map(|w| format!("w{i}x{w}")).collect::<Vec<_>>().join(" ");
+            c.cmd(&["HSET", &format!("{p}{i}"), "t", &t]);
+        }
+    };
+    write(&mut c, "d:", 6000);
+    write(&mut c, "e:", 400);
+    let found = |c: &mut Cli, i: &str, n: i64| match c.cmd(&["FT.SEARCH", i, "*", "LIMIT", "0", "0"]) {
+        V::A(v) => assert_eq!(v[0], V::I(n)),
+        o => panic!("{i}: {o:?}"),
+    };
+    let max = s.kv.used_memory() + 20_000;
+    c.cmd(&["CONFIG", "SET", "maxmemory", &max.to_string()]);
+    for policy in ["noeviction", "allkeys-lru"] {
+        c.cmd(&["CONFIG", "SET", "maxmemory-policy", policy]);
+        found(&mut c, "i", 6000);
+        found(&mut c, "j", 400);
+        c.cmd(&["MULTI"]);
+        c.cmd(&["FT.SEARCH", "i", "*", "LIMIT", "0", "0"]);
+        match c.cmd(&["EXEC"]) {
+            V::A(v) => assert!(matches!(&v[0], V::A(r) if r[0] == V::I(6000)), "{v:?}"),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(c.cmd(&["SET", "x", "1"]), V::S("OK".into()), "{policy}");
+        assert_eq!(c.cmd(&["DBSIZE"]), V::I(6401), "{policy}");
+        assert!(s.kv.used_memory() <= max);
+    }
+    // writes and another index go on while it is built
+    cdb_common::thread::scope(|t| {
+        let long = t.spawn(|| {
+            let mut c = Cli::new(s.addr);
+            for _ in 0..3 {
+                found(&mut c, "i", 6000);
+            }
+        });
+        while !long.is_finished() {
+            assert_eq!(c.cmd(&["SET", "x", "2"]), V::S("OK".into()));
+            found(&mut c, "j", 400);
+        }
+    });
+    s.stop();
+}
+
 #[test]
 fn a_restore_goes_on_past_the_memory_limit() {
     let (from, to) = (start(None), start(None));

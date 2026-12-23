@@ -657,10 +657,12 @@ const GROWING: [&str; 10] = [
     "templates_set",
 ];
 
-/// The documents the server keeps itself: with the state full, a kv shard still gets a primary, and an index its next
-/// step. A part of the limit is for them alone; they have none beyond it.
+/// The primaries of the kv shards: few and little, and no client decides how much of it there is. It has no limit.
+const KV: &str = "kv";
+
+/// The documents the server keeps itself: with the state full, an index still gets its next step. A part of the limit is for them alone; they have none beyond it.
 const OWN: [&str; 4] = [
-    "kv",
+    crate::ilmrun::DEFS,
     crate::ilmrun::STATE,
     crate::ilmrun::STATUS,
     crate::datastream::ROLLOVERS,
@@ -704,6 +706,14 @@ fn weight(s: &CState) -> usize {
     s.indices.values().map(coming).fold(n.0.total(), usize::saturating_add)
 }
 
+/// The part of the limit of the state that is for what clients ask for: the rest is for [`OWN`].
+fn of_clients(limit: usize) -> usize {
+    match limit {
+        usize::MAX => limit,
+        _ => limit / 8 * 7,
+    }
+}
+
 impl StateMachine for Sm {
     fn admit(&self, cmd: &serde_json::value::RawValue) -> EsResult<()> {
         #[derive(Deserialize)]
@@ -724,10 +734,11 @@ impl StateMachine for Sm {
         if limit == usize::MAX {
             return Ok(());
         }
-        let limit = match op.section.as_ref().is_some_and(|s| OWN.contains(&&**s)) {
-            true => limit,
-            false => limit / 8 * 7,
-        };
+        let of = |s: &[&str]| op.section.as_ref().is_some_and(|x| s.contains(&&**x));
+        if of(&[KV]) {
+            return Ok(());
+        }
+        let limit = if of(&OWN) { limit } else { of_clients(limit) };
         // (each of the indices named gets it)
         let own = util::tree_bytes(text.as_bytes()).saturating_mul(op.names.len().max(1)) + (4 << 10);
         let last = || self.size.lock().unwrap_or_else(|p| p.into_inner());
@@ -1320,6 +1331,7 @@ impl Node {
             drop(cmd);
             Ok(text.into())
         })?;
+        crate::raft::check_size(&cmd)?;
         crate::memgov::commit();
         let r = match &self.raft {
             Some(r) => r.propose(cmd)?,
@@ -4079,7 +4091,7 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
             .filter_map(|i| state.indices.get(&i.name))
             .map(|im| tree(&im.mapping).0);
         let more = sizes.iter().map(|s| s.0).sum::<usize>().saturating_sub(had.sum());
-        let after = weight(&state) + more;
+        let (after, limit) = (weight(&state) + more, of_clients(limit));
         if more > 0 && after > limit {
             return Err(crate::qmem::parent_error("<cluster_state>", after, limit));
         }

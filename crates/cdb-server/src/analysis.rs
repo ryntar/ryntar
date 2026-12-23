@@ -1432,6 +1432,10 @@ impl Analyzer {
     /// The tokens of a text that another copy has accepted: as many as there. Unlike those of a stored one they may be
     /// refused for want of memory, and the copy is made anew then.
     pub fn analyze_accepted(&self, text: &str) -> Vec<Token> {
+        // (with a lock held nothing is refused: one long text at a time, then)
+        if cdb_common::sync::is_firm() {
+            return alone(|| self.analyze_all(text));
+        }
         self.analyze_all(text)
     }
 

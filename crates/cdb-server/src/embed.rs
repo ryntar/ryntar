@@ -858,7 +858,7 @@ impl Server {
                 let due: Vec<(Arc<index::Index>, u32)> = server
                     .indices()
                     .iter()
-                    .flat_map(|i| (0..i.shard_count()).filter(|s| i.merge_wanted(*s)).map(|s| (i.clone(), s)))
+                    .flat_map(|i| (0..i.shard_count()).filter(|s| i.merge_wanted(*s, false)).map(|s| (i.clone(), s)))
                     .collect();
                 let alone = due.len() == 1;
                 let next = AtomicUsize::new(0);
@@ -940,6 +940,7 @@ impl Server {
         });
         // what was written since the flush before `stop`
         let failed = if flush { self.core.flush().err() } else { None };
+        vectors::forget_waiting();
         settle("vector graph builds", &vectors::graphs_pending);
         if !left.is_empty() || failed.is_some() {
             return self.unfinished(left, failed);

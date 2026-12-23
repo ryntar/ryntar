@@ -314,12 +314,18 @@ impl Aof {
         }
         // (what is long goes to the file from here: beside the values there may be no room for it once more)
         const LONG: u64 = 4 << 20;
+        const MOST: u64 = 16 << 20;
         let long: u64 = recs.iter().map(|r| crate::repl::encoded_len(r)).sum();
         if long > LONG {
             return self.append_long(recs, long);
         }
         let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
         let before = st.buf.len();
+        // (the writer does not keep up: the commands wait for the disk, not the records in memory)
+        if before as u64 + long > MOST {
+            drop(st);
+            return self.append_long(recs, long);
+        }
         for r in recs {
             resp::encode_cmd(&mut st.buf, r);
         }

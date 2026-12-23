@@ -27,7 +27,7 @@ const MAX_FIELDS: usize = 1024;
 const MAX_LOOKUPS: usize = 1024;
 const MAX_TOKENS: usize = 50_000;
 /// How long a query may take: no command that writes runs beside it.
-const QUERY_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const QUERY_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `?` for a command: its error is its reply.
 macro_rules! tryr {
@@ -119,6 +119,9 @@ pub struct Ft {
     tidy_at: usize,
     /// The documents of each index as last built, brought up to date by each query.
     cache: HashMap<String, Cache>,
+    /// The index that is built for a command now ([`ahead`]): that is memory of the command, as its reply is, and no cache.
+    /// It is not in [`Ft::mem`], and stays when the caches go: a query is answered also where there is no room to keep it.
+    building: Option<String>,
 }
 
 /// The id of each key, in many small tables: one grows at a time, by little, and is gone through by itself.
@@ -175,6 +178,8 @@ struct Cache {
     /// The keys that were there when it was begun and are not looked at yet, with their ids: the lowest id is the last of
     /// them, so that the lists of terms grow at their ends. None: not begun.
     todo: Option<Vec<(u64, Bytes)>>,
+    /// All of them have been looked at once.
+    built: bool,
 }
 
 /// About what a key in [`Cache::todo`] takes.
@@ -345,13 +350,31 @@ impl Ft {
             }
         }
         // (an index nobody asks while its keys are written is built again when asked)
+        let building = self.building.as_ref();
         self.cache
-            .retain(|_, c| c.dirty.len() < 100_000 || c.dirty.len() < c.keys.len());
+            .retain(|n, c| c.dirty.len() < 100_000 || c.dirty.len() < c.keys.len() || building == Some(n));
     }
 
-    /// What is built takes this many bytes.
+    /// What is kept of the indexes takes this many bytes.
     pub(crate) fn mem(&self) -> usize {
-        self.cache.values().map(|c| c.mem).sum()
+        self.cache
+            .iter()
+            .filter(|(n, _)| self.building.as_ref() != Some(*n))
+            .map(|(_, c)| c.mem)
+            .sum()
+    }
+
+    /// Forgets what is kept of the indexes; the next query builds it again.
+    fn drop_kept(&mut self, kv: &crate::Kv) -> Vec<Cache> {
+        let kept: Vec<String> = self
+            .cache
+            .keys()
+            .filter(|n| self.building.as_ref() != Some(*n))
+            .cloned()
+            .collect();
+        let old = kept.iter().filter_map(|n| self.cache.remove(n)).collect();
+        kv.ft_mem.store(self.mem(), std::sync::atomic::Ordering::Relaxed);
+        old
     }
 
     /// A key was evicted: what was built for it goes at once, else memory would stay over its limit.
@@ -374,8 +397,7 @@ impl Ft {
 pub(crate) fn drop_caches(kv: &crate::Kv) {
     let old = {
         let mut ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
-        kv.ft_mem.store(0, std::sync::atomic::Ordering::Relaxed);
-        std::mem::take(&mut ft.cache)
+        ft.drop_kept(kv)
     };
     drop(old);
 }
@@ -879,13 +901,14 @@ fn update(c: &mut Ctx, ix: &Index, ft: &mut Ft, until: &Until) -> Result<bool, R
     // (out of its place while it changes: a command that is ended here leaves no cache that is half up to date, but none)
     let had = ft.cache.remove(&ix.name);
     let mut others: usize = ft.cache.values().map(|c| c.mem).sum();
-    kv.ft_mem.store(others, Relaxed);
+    kv.ft_mem.store(ft.mem(), Relaxed);
+    let building = ft.building.as_ref();
     let (ids, next, caches) = (&mut ft.ids, &mut ft.next, &mut ft.cache);
     let mine = |k: &[u8]| ix.prefixes.iter().any(|p| k.starts_with(p)) && crate::dbs::is_of(0, k);
     let mut fits = |cache: &Cache| {
         if cache.mem.saturating_add(others) > most && others > 0 {
-            // (what was built for the other indexes can be built again)
-            caches.clear();
+            // (what was built for the other indexes can be built again; the one that is being built would never be done)
+            caches.retain(|n, _| building == Some(n));
             others = 0;
         }
         cache.mem <= most
@@ -973,6 +996,7 @@ fn update(c: &mut Ctx, ix: &Index, ft: &mut Ft, until: &Until) -> Result<bool, R
             most >> 20
         )));
     }
+    cache.built |= done;
     ft.cache.insert(ix.name.clone(), cache);
     kv.ft_mem.store(ft.mem(), Relaxed);
     Ok(done)
@@ -982,27 +1006,106 @@ fn update(c: &mut Ctx, ix: &Index, ft: &mut Ft, until: &Until) -> Result<bool, R
 ///
 /// `ix` is of the indexes as they are with the locks that `c` has.
 fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>, &Stats) -> T) -> Result<T, Reply> {
-    use std::sync::atomic::Ordering::Relaxed;
     let kv = c.kv;
     let mut g = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
     let ft = &mut *g;
-    let done = update(c, ix, ft, &Until::new())?;
+    // (all the keys are locked: the commands of one transaction or script have one time together to build indexes)
+    let begins = !ft.cache.get(&ix.name).is_some_and(|c| c.built);
+    if begins && c.ft_left.is_zero() {
+        return Err(timeout());
+    }
+    let t0 = std::time::Instant::now();
+    let until = if begins { Until::after(c.ft_left) } else { Until::new() };
+    let done = update(c, ix, ft, &until);
+    if begins {
+        c.ft_left = c.ft_left.saturating_sub(t0.elapsed());
+    }
+    let done = done?;
     let r = match ft.cache.get(&ix.name) {
         Some(cache) if done => Ok(f(&cache.by_id, &cache.st)),
-        // (all the keys are locked: the next command goes on with it)
+        // (the next command goes on with it, if there is room to keep it)
         _ => Err(timeout()),
     };
-    kv.ft_mem.store(ft.mem(), Relaxed);
     // (there is no room to keep it: a query must not make writes fail, or push keys out)
     if kv.over_limit() {
-        ft.cache.clear();
-        kv.ft_mem.store(0, Relaxed);
+        drop(ft.drop_kept(kv));
+        if !done {
+            c.ft_left = std::time::Duration::ZERO;
+            return Err(crate::oom());
+        }
     }
     r
 }
 
-/// What [`ahead`] built stays while its command runs: another command would build its own index in its place.
-pub(crate) type Built<'a> = Option<std::sync::MutexGuard<'a, ()>>;
+/// Those that wait to build an index, in the order they came: a client that asks for a small one again and again would
+/// keep a long one from its turn.
+#[derive(Default)]
+pub(crate) struct Line {
+    next: u64,
+    waiting: std::collections::VecDeque<u64>,
+    taken: bool,
+}
+
+/// A place in the [`Line`] of a command that builds an index from nothing, then its turn: what it builds stays until it
+/// has run ([`Ft::building`]).
+pub(crate) struct Turn<'a> {
+    kv: &'a crate::Kv,
+    place: u64,
+    mine: bool,
+}
+
+impl<'a> Turn<'a> {
+    fn line(kv: &crate::Kv) -> std::sync::MutexGuard<'_, Line> {
+        kv.ft_build.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn wait(kv: &'a crate::Kv) -> Turn<'a> {
+        let mut l = Turn::line(kv);
+        l.waiting.reserve(1);
+        l.next += 1;
+        let place = l.next;
+        l.waiting.push_back(place);
+        Turn { kv, place, mine: false }
+    }
+
+    /// Whether it is its turn now, to build the index `name`.
+    fn come(&mut self, name: &str) -> bool {
+        if self.mine {
+            return true;
+        }
+        let name = name.to_string();
+        let mut l = Turn::line(self.kv);
+        if l.taken || l.waiting.front() != Some(&self.place) {
+            return false;
+        }
+        l.waiting.pop_front();
+        (l.taken, self.mine) = (true, true);
+        drop(l);
+        let mut ft = self.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+        ft.building = Some(name);
+        self.kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if !self.mine {
+            Turn::line(self.kv).waiting.retain(|p| *p != self.place);
+            return;
+        }
+        let mut ft = self.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+        ft.building = None;
+        self.kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+        // (it is kept where there is room)
+        let old = self.kv.over_limit().then(|| ft.drop_kept(self.kv));
+        drop(ft);
+        drop(old);
+        Turn::line(self.kv).taken = false;
+    }
+}
+
+pub(crate) type Built<'a> = Option<Turn<'a>>;
 
 /// Before a command that reads an index, with nothing locked: builds what is missing of it part by part, so that the
 /// other commands go on meanwhile. (Within a transaction or a script the command does it itself, and has a limit of time.)
@@ -1018,8 +1121,10 @@ pub(crate) fn ahead<'a>(kv: &'a crate::Kv, a: &[Bytes]) -> Result<Built<'a>, Rep
     let name = String::from_utf8_lossy(name).to_string();
     // (one after the other: two that do not fit together would each begin anew when the other has gone on)
     let mut built: Built = None;
+    let began = std::time::Instant::now();
+    let mut spent = std::time::Duration::ZERO;
     loop {
-        {
+        let known = {
             let ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
             if !ft.idx.contains_key(&name) {
                 return Ok(None);
@@ -1028,21 +1133,20 @@ pub(crate) fn ahead<'a>(kv: &'a crate::Kv, a: &[Bytes]) -> Result<Built<'a>, Rep
             if ft.cache.get(&name).is_some_and(ready) {
                 return Ok(built);
             }
-        }
+            // (what is there needs only its changes)
+            ft.cache.get(&name).is_some_and(|c| c.built)
+        };
         if crate::time_is_up() || kv.stop.load(Relaxed) {
             return Err(timeout());
         }
-        if built.is_none() {
-            built = match kv.ft_build.try_lock() {
-                Ok(g) => Some(g),
-                Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) => None,
-            };
-            if built.is_none() {
-                std::thread::sleep(PART / 10);
-                // (it may be the same index)
-                continue;
+        let waits = !known || built.is_some();
+        if waits && !built.get_or_insert_with(|| Turn::wait(kv)).come(&name) {
+            if began.elapsed() > QUERY_TIME {
+                return Err(timeout());
             }
+            std::thread::sleep(PART / 10);
+            // (it may be the same index)
+            continue;
         }
         let mut c = Ctx::new(kv, kv.db.lock_all(), crate::now_ms());
         let done = crate::refuse::run(|| {
@@ -1051,16 +1155,12 @@ pub(crate) fn ahead<'a>(kv: &'a crate::Kv, a: &[Bytes]) -> Result<Built<'a>, Rep
             let Some(ix) = ft.idx.get(&name).cloned() else {
                 return Ok(true);
             };
+            let t0 = std::time::Instant::now();
             let done = update(&mut c, &ix, &mut ft, &Until::after(PART))?;
-            if kv.over_limit() && ft.cache.len() > 1 {
-                // (those of the others can be built again)
-                ft.cache.retain(|n, _| *n == name);
-                kv.ft_mem.store(ft.mem(), Relaxed);
-            }
-            // (what is whole is there for this command, which forgets it if there is no room to keep it)
-            if !done && kv.over_limit() {
-                ft.cache.clear();
-                kv.ft_mem.store(0, Relaxed);
+            spent += t0.elapsed();
+            // (one that is not kept is built for each query anew: that has a limit of time)
+            let mine = ft.cache.get(&name).map_or(0, |c| c.mem);
+            if !done && built.is_some() && spent > QUERY_TIME && kv.over_limit_with(mine) {
                 return Err(crate::oom());
             }
             Ok(done)

@@ -96,6 +96,14 @@ The rules, for whoever changes the code. The module `memgov` has the details.
 * **What stays when a request is over** (subscriptions, watched keys, queued commands of a transaction, tracking tables
   and prefixes) is little each time, so no single request is too large. All of it together is held against the memory
   there is, a megabyte at a time (`refuse::kept`).
+* **What waits for clients** of kv (messages, invalidations) cannot be refused to the command that gave rise to it, and
+  one client that does not read may be a thousand. With every message all that waits is held against the memory there
+  is, and where that is short the client goes for whom most waits (`refuse::clogged`). A connection gives back the
+  buffers of a long pipeline as soon as it waits for its client.
+* **A search index that is built for a query** is memory of that command, not of a cache: it is not counted against
+  `maxmemory` until it is kept, and is kept only where there is room.
+* **Work that grows with two lists at once** (index patterns against those of other templates, words against the
+  values of query rules) takes no memory and has a budget of steps instead.
 * **The state of the cluster has a limit,** of which the server's own documents may take all and those of clients seven
   eighths. A long phase of a lifecycle policy is there once for all indices that are in it, not in each of them.
 * **Ordered maps** are those of `cdb_common::btree`. One of the standard library that is left in the middle of an
