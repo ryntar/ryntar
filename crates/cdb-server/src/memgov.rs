@@ -239,12 +239,12 @@ fn meter(n: isize) {
 #[cold]
 fn metered(n: isize) {
     if STOPPABLE.get() && may_end() {
-        TAKEN.set(0);
+        TAKEN.set(TAKEN.get().min(0));
         return;
     }
     // (accepted data, and segments built of it: what a document may become is limited where it comes in; what the
     // masters have decided: a command is refused before it is proposed; and the client of the tests)
-    if is_acknowledged()
+    if must()
         || std::thread::current().name().is_some_and(|n| {
             ["build-", "raft", "state-sync", "no_request"]
                 .iter()
@@ -265,7 +265,7 @@ fn metered(n: isize) {
                 "{UNSTOPPABLE} {} bytes on `{}`{}{}\n{}",
                 sum,
                 std::thread::current().name().unwrap_or(""),
-                if is_acknowledged() { ", acknowledged" } else { "" },
+                if must() { ", acknowledged" } else { "" },
                 if cdb_common::sync::is_firm() { ", firm" } else { "" },
                 std::backtrace::Backtrace::force_capture()
             )
@@ -319,6 +319,8 @@ thread_local! {
     static STOPPABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`request`].
     static PHASE: std::cell::Cell<Phase> = const { std::cell::Cell::new(Phase::None) };
+    /// See [`note_change`].
+    static NOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// An allocation of the thread was refused just now.
     static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -342,7 +344,7 @@ pub fn end_requests() {
                     "{} bytes in use of {}, within a part of a request that cannot be ended{}{}\n{}",
                     GOV.used(),
                     GOV.ceiling(),
-                    if is_acknowledged() { ", acknowledged" } else { "" },
+                    if must() { ", acknowledged" } else { "" },
                     if cdb_common::sync::is_firm() { ", firm" } else { "" },
                     std::backtrace::Backtrace::force_capture()
                 );
@@ -393,7 +395,7 @@ fn may_raise() -> bool {
 #[inline]
 fn may_end() -> bool {
     // (an unwinding out of a `Drop` that runs in another one ends the process)
-    !is_acknowledged() && !cdb_common::sync::is_firm() && !std::thread::panicking()
+    !must() && !cdb_common::sync::is_firm() && !std::thread::panicking()
 }
 
 /// Runs work that may be ended at any allocation (see the module documentation); the error arrives at [`guarded`].
@@ -430,6 +432,7 @@ pub fn request<T>(f: impl FnOnce() -> T) -> T {
     TAKEN.set(0);
     // (those of the request before)
     WAITS.set(None);
+    NOTED.set(false);
     // (within `_back`: what was stoppable before is so again after it)
     let before = STOPPABLE.replace(true);
     struct Stop(bool);
@@ -440,6 +443,18 @@ pub fn request<T>(f: impl FnOnce() -> T) -> T {
     }
     let _stop = Stop(before);
     f()
+}
+
+/// Before the [`commit`] of a [`request`]: what follows it will take about `bytes`, and could not be refused then. The
+/// request ends here if there is no room for them.
+pub fn reserve(bytes: usize) {
+    if PHASE.get() != Phase::Open || !may_raise() {
+        return;
+    }
+    if let Err(e) = with_stop(false, || check_room(bytes, "request")) {
+        raise(e);
+    }
+    granted(bytes);
 }
 
 /// The [`request`] of this thread begins to change what others see: from here on it is not ended half way, but for parts
@@ -470,9 +485,14 @@ pub fn apart<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Whether the request of this thread has begun to change something ([`commit`]).
+/// Whether the request of this thread has begun to change something ([`commit`], [`note_change`]).
 pub fn has_changed() -> bool {
-    PHASE.get() == Phase::Changed
+    PHASE.get() == Phase::Changed || NOTED.get()
+}
+
+/// The request has changed something in a step [`apart`]: it can still be ended, but its answer has to say so.
+pub fn note_change() {
+    NOTED.set(true);
 }
 
 /// Runs a command of the kv module as a [`request`]; why it was ended, if it was. One that takes little never is, however
@@ -484,10 +504,16 @@ pub fn command(f: &mut dyn FnMut()) -> Option<String> {
             LIVE.fetch_add(d.replace(0), Ordering::Relaxed);
         }
     });
+    let mut left = 0;
     let done = guarded(|| {
-        request(f);
+        request(|| {
+            f();
+            left = TAKEN.get();
+        });
         Ok(())
     });
+    // (the journal and the replicas get what it did after this: a part of what it takes)
+    TAKEN.set(left);
     done.err().map(|e| e.reason)
 }
 
@@ -601,7 +627,7 @@ impl Gov {
     /// Whether a search has to end: over [`REFUSE`], also by a measurement made now.
     #[inline]
     fn short(&self) -> bool {
-        self.over(REFUSE) && !is_acknowledged() && self.looked()
+        self.over(REFUSE) && !must() && self.looked()
     }
 
     #[cold]
@@ -745,33 +771,59 @@ pub fn settle() {
 }
 
 thread_local! {
-    static ACKNOWLEDGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ACKNOWLEDGED: std::cell::Cell<Kept> = const { std::cell::Cell::new(Kept::New) };
 }
 
 /// Work on writes that were acknowledged before, such as the replay of a journal: an error would lose them, so no
 /// check of this module ends it (on this thread), as in the critical sections of PostgreSQL. It takes no more than
 /// the request did that brought the write.
 pub fn acknowledged<T>(f: impl FnOnce() -> T) -> T {
-    struct Back(bool);
+    kept(Kept::Must, f)
+}
+
+/// Runs work on what was accepted elsewhere: no limit applies to it, but where there is no memory it may be refused,
+/// because who sent it knows what to do then (the primary copy gives up a replica, which is made anew).
+pub fn accepted<T>(f: impl FnOnce() -> T) -> T {
+    kept(ACKNOWLEDGED.get().max(Kept::Whole), f)
+}
+
+fn kept<T>(how: Kept, f: impl FnOnce() -> T) -> T {
+    struct Back(Kept);
     impl Drop for Back {
         fn drop(&mut self) {
             ACKNOWLEDGED.set(self.0);
         }
     }
-    let _back = Back(ACKNOWLEDGED.replace(true));
+    let _back = Back(ACKNOWLEDGED.replace(how));
     f()
 }
 
-/// Whether the thread is within [`acknowledged`].
+/// How the data that the thread works on is to be taken.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kept {
+    /// as what a client sends
+    New,
+    /// see [`accepted`]
+    Whole,
+    /// see [`acknowledged`]
+    Must,
+}
+
+/// Whether the thread is within [`acknowledged`] or [`accepted`]: the limits for new data do not apply.
 pub fn is_acknowledged() -> bool {
-    ACKNOWLEDGED.get()
+    ACKNOWLEDGED.get() != Kept::New
+}
+
+/// Whether the thread is within [`acknowledged`]: nothing is refused.
+fn must() -> bool {
+    ACKNOWLEDGED.get() == Kept::Must
 }
 
 /// At the steps of a search that take memory as they go (buckets, decoded columns): an error like the one of
 /// Elasticsearch's parent circuit breaker once the process is close to its ceiling.
 #[inline]
 pub fn check_search(what: &str) -> EsResult<()> {
-    if GOV.short() && !is_acknowledged() {
+    if GOV.short() && !must() {
         return Err(GOV.search_error(what));
     }
     Ok(())
@@ -886,7 +938,7 @@ pub fn raised(p: Box<dyn std::any::Any + Send>) -> Result<EsError, Box<dyn std::
 /// Before `bytes` are allocated at once for a search (a decoded column): an error when they do not fit under
 /// the ceiling.
 pub fn check_room(bytes: usize, what: &str) -> EsResult<()> {
-    if is_acknowledged() || has_room(bytes) {
+    if must() || has_room(bytes) {
         return Ok(());
     }
     // (the work that asked ends)

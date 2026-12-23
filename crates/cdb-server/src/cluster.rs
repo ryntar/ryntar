@@ -4,7 +4,7 @@ use crate::api::Server;
 use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
-use crate::index::{AliasMeta, Index, ReplicaOp, SegFile};
+use crate::index::{AliasMeta, Index, Manifest, ReplicaOp, SegFile};
 use crate::mapping::{Mapping, Settings};
 use crate::objstore::{self, ObjectStore};
 use crate::raft::{Raft, StateMachine};
@@ -33,6 +33,13 @@ pub struct NodeInfo {
     /// The address of the node's kv module (Redis protocol), empty when it is off.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kv: String,
+    /// What the memory of the node may be filled to; 0: there is no limit, or its version does not tell.
+    #[serde(default, skip_serializing_if = "none")]
+    pub memory: u64,
+}
+
+fn none(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -324,12 +331,20 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
         ) {
             (Some(im), Ok(m)) => {
                 im.mapping.merge_new_fields(&m);
+                // (`all`: every master does it, see `MappingMerge`)
+                let all = c["all"] == J::Bool(true);
+                if all {
+                    im.mapping.merge_quiet(&m);
+                }
                 drop(m);
                 if c.get("replace").is_some() {
                     if let Ok(full) = serde_json::from_value::<Mapping>(take(&mut c, "replace")) {
                         // explicit mapping update (PUT _mapping): field parameters; columns already match
                         let mut merged = full;
                         merged.merge_new_fields(&im.mapping);
+                        if all {
+                            merged.merge_quiet(&im.mapping);
+                        }
                         im.mapping = merged;
                     }
                 }
@@ -569,10 +584,13 @@ const OWN: [&str; 4] = [
 /// The most the state may take ([`weight`]). A node has to hold the state, the one in place of which it comes, the text
 /// it is read from and the mappings of the catalog at once: a state that has grown beyond that could not be read by any
 /// of them, and nothing could be changed any more.
-fn state_limit() -> usize {
-    match crate::memgov::GOV.ceiling() {
-        0 => usize::MAX,
-        c => c / 5,
+fn state_limit(s: &CState) -> usize {
+    let own = crate::memgov::GOV.ceiling() as u64;
+    let nodes = s.nodes.values().filter(|n| n.alive).map(|n| n.memory);
+    // (0: it has no limit, or is of a version that does not tell)
+    match nodes.chain([own]).filter(|m| *m > 0).min() {
+        None => usize::MAX,
+        Some(c) => (c / 5) as usize,
     }
 }
 
@@ -590,11 +608,13 @@ fn weight(s: &CState) -> usize {
     }
     let mut n = Count(Default::default());
     let _ = serde_json::to_writer(&mut n, s);
-    let coming = |im: &Arc<IndexMeta>| match im.routing.is_empty() {
-        true => (im.shards as usize)
+    // (the copies that no node has yet)
+    let coming = |im: &Arc<IndexMeta>| {
+        let there = im.routing.iter().map(|r| r.primary.iter().len() + r.replicas.len());
+        (im.shards as usize)
             .saturating_mul(1 + im.replicas as usize)
-            .saturating_mul(1 << 10),
-        false => 0,
+            .saturating_sub(there.sum())
+            .saturating_mul(1 << 10)
     };
     s.indices.values().map(coming).fold(n.0.total(), usize::saturating_add)
 }
@@ -608,7 +628,8 @@ impl StateMachine for Sm {
             #[serde(default, borrow)]
             section: Option<std::borrow::Cow<'a, str>>,
         }
-        let (text, limit) = (cmd.get(), state_limit());
+        let before = self.get();
+        let (text, limit) = (cmd.get(), state_limit(&before));
         let grows = |c: Op| GROWING.contains(&&*c.op) && !c.section.is_some_and(|s| OWN.contains(&&*s));
         if limit == usize::MAX || !serde_json::from_str::<Op>(text).is_ok_and(grows) {
             return Ok(());
@@ -622,7 +643,6 @@ impl StateMachine for Sm {
                 return Ok(());
             }
         }
-        let before = self.get();
         let was = weight(&before);
         if was + own <= limit {
             *last() = Some((was, own, Instant::now()));
@@ -1327,6 +1347,14 @@ impl Node {
         least >= form
     }
 
+    /// A primary copy takes no fields but those the masters have.
+    fn fixed(&self) -> crate::mapping::Fixed {
+        match self.masters_know(2) {
+            true => crate::mapping::fix(),
+            false => crate::mapping::fix_columns(),
+        }
+    }
+
     /// Highest state version among masters (the leader knows the last committed one).
     fn remote_version(&self) -> u64 {
         let mut best = self.sm.version();
@@ -1362,6 +1390,7 @@ impl Node {
                 alive: true,
                 draining: false,
                 kv: self.kv_addr.get().cloned().unwrap_or_default(),
+                memory: crate::memgov::GOV.ceiling() as u64,
             };
             let s = self.sm.get();
             let ok = s.nodes.get(&self.conf.id).is_some_and(|n| {
@@ -1369,6 +1398,8 @@ impl Node {
                     && n.incarnation == self.incarnation
                     && n.addr == self.conf.addr
                     && n.kv == info.kv
+                    // (masters before form 2 leave it out)
+                    && (n.memory == info.memory || !self.masters_know(2))
                     && (!n.draining || self.draining.load(Ordering::Relaxed))
             });
             if !ok {
@@ -1844,7 +1875,7 @@ impl Node {
             Some((mname, m)) => {
                 self.install_newer(&index, shard, Some(&mname), &m, Some(alloc))?;
                 if primary {
-                    self.replay_wal(&index, shard, m["seq"].as_u64().unwrap_or(0))?;
+                    self.replay_wal(&index, shard, m.seq)?;
                 }
             }
             None if primary && self.replay_wal(&index, shard, 0)? > 0 => {}
@@ -1877,11 +1908,11 @@ impl Node {
         Ok(())
     }
 
-    fn latest_manifest(&self, uuid: &str, shard: u32) -> EsResult<Option<J>> {
+    fn latest_manifest(&self, uuid: &str, shard: u32) -> EsResult<Option<Manifest>> {
         Ok(self.latest_manifest_named(uuid, shard)?.map(|x| x.1))
     }
 
-    fn latest_manifest_named(&self, uuid: &str, shard: u32) -> EsResult<Option<(String, J)>> {
+    fn latest_manifest_named(&self, uuid: &str, shard: u32) -> EsResult<Option<(String, Manifest)>> {
         let names = self.store.list(&format!("idx/{uuid}/{shard}/manifest-"))?;
         let Some(last) = names.last() else { return Ok(None) };
         let b = self
@@ -1915,7 +1946,14 @@ impl Node {
 
     /// Installs the manifest `name` unless the copy has that one or a newer one. `alloc`: only into the copy of that
     /// allocation.
-    fn install_newer(&self, index: &Index, shard: u32, name: Option<&str>, m: &J, alloc: Option<u64>) -> EsResult<()> {
+    fn install_newer(
+        &self,
+        index: &Index,
+        shard: u32,
+        name: Option<&str>,
+        m: &Manifest,
+        alloc: Option<u64>,
+    ) -> EsResult<()> {
         let lock = self.install_lock(&index.uuid, shard);
         let _g = lock.wait();
         if alloc.is_some_and(|a| !self.allocated(&index.uuid, shard, a)) {
@@ -1944,16 +1982,21 @@ impl Node {
 
     /// Download missing files (with a crc32 check), open segments and swap in the shard snapshot; `there`: an error
     /// once the copy is not this node's any more.
-    fn install_manifest(&self, index: &Index, shard: u32, m: &J, there: &dyn Fn() -> EsResult<()>) -> EsResult<()> {
-        let segs: Vec<SegFile> = serde_json::from_value(m["segs"].clone()).map_err(err500)?;
+    fn install_manifest(
+        &self,
+        index: &Index,
+        shard: u32,
+        m: &Manifest,
+        there: &dyn Fn() -> EsResult<()>,
+    ) -> EsResult<()> {
         // segment names become object-store and local file paths: a manifest (from a peer or read back from
         // the store) is validated before the first byte is fetched
-        for f in &segs {
+        for f in &m.segs {
             for (ext, ..) in &f.files {
                 crate::snapshot::validate_seg_file(&f.base, ext)?;
             }
         }
-        let upto = m["seq"].as_u64().unwrap_or(0);
+        let upto = m.seq;
         let st = index.storage().clone();
         let current: HashMap<u64, Arc<crate::index::Seg>> = index
             .shard_segments(shard)
@@ -1961,7 +2004,7 @@ impl Node {
             .map(|(s, _)| (s.id, s))
             .collect();
         let mut out = Vec::new();
-        for f in segs {
+        for f in &m.segs {
             for (ext, size, crc) in &f.files {
                 let path = format!("{}.{ext}", f.base);
                 if st.size(&path).ok() == Some(*size) {
@@ -2018,13 +2061,11 @@ impl Node {
         there()?;
         index.install_shared_segments(shard, out, upto)?;
         let mut up = self.uploaded.lock().map_err(err500)?;
-        if let Ok(segs) = serde_json::from_value::<Vec<SegFile>>(m["segs"].clone()) {
-            // (the copy consists of the segments of this manifest: those before it are not asked for again)
-            let of = format!("{}/{shard}/", index.uuid);
-            up.retain(|base, _| !base.starts_with(&of));
-            for f in segs {
-                up.insert(f.base.clone(), f.files);
-            }
+        // (the copy consists of the segments of this manifest: those before it are not asked for again)
+        let of = format!("{}/{shard}/", index.uuid);
+        up.retain(|base, _| !base.starts_with(&of));
+        for f in &m.segs {
+            up.insert(f.base.clone(), f.files.clone());
         }
         Ok(())
     }
@@ -2058,7 +2099,8 @@ impl Node {
             for op in &ops {
                 let q = op.seq_no();
                 if q > upto {
-                    index.apply_replica_op(shard, op)?;
+                    // (there may be no other copy of it)
+                    crate::memgov::acknowledged(|| index.apply_replica_op(shard, op))?;
                     applied += 1;
                 }
             }
@@ -2105,26 +2147,28 @@ impl Node {
         for m in names.iter().filter(|n| n.contains("/manifest-")) {
             // a manifest that cannot be read: skip this round (never delete without the full reference set)
             let Ok(Some(b)) = self.store.get(m) else { return };
-            let Ok(v) = serde_json::from_slice::<J>(&b) else { return };
+            let Ok(v) = serde_json::from_slice::<Manifest>(&b) else {
+                return;
+            };
             // (the pin of a snapshot whose node died)
             if crate::snapshot::dead_pin(m, &v) {
                 let _ = self.store.delete(m);
                 continue;
             }
-            for seg in v["segs"].as_array().into_iter().flatten() {
-                if let Some(b) = seg["base"].as_str() {
-                    keep.insert(b.to_string());
-                }
-            }
+            keep.extend(v.segs.into_iter().map(|s| s.base));
         }
         let mut deleted = 0u64;
+        #[derive(Deserialize)]
+        struct Seq {
+            seq: u64,
+        }
         // journals fully covered by every retained manifest (seq ≤ the oldest retained manifest's seq)
         let min_seq = names
             .iter()
             .filter(|n| n.contains("/manifest-"))
             .filter_map(|m| self.store.get(m).ok().flatten())
-            .filter_map(|b| serde_json::from_slice::<J>(&b).ok())
-            .filter_map(|v| v["seq"].as_u64())
+            .filter_map(|b| serde_json::from_slice::<Seq>(&b).ok())
+            .map(|v| v.seq)
             .min();
         if let Some(ms) = min_seq {
             for n in names.iter().filter(|n| n.contains("/wal/")) {
@@ -2259,8 +2303,8 @@ impl Node {
             .and_then(|c| c.get(&(index.uuid.clone(), shard)).and_then(|c| c.base.clone()));
         let mut last_gen = 0;
         if let Some((lname, last)) = self.latest_manifest_named(&index.uuid, shard)? {
-            last_gen = last["gen"].as_u64().unwrap_or(0);
-            let lt = last["term"].as_u64().unwrap_or(0);
+            last_gen = last.gen.unwrap_or(0);
+            let lt = last.term.unwrap_or(0);
             // a manifest of an older term (a former primary managed to publish after the role handover) does not fence:
             // the new primary was a synchronous replica and contains all operations it acknowledged
             if lt > term || (lt == term && base.as_deref() != Some(lname.as_str())) {
@@ -2277,9 +2321,15 @@ impl Node {
         // (a manifest sorts after those before it whatever the clock does)
         let gen = (util::now_ms() as u64).max(last_gen + 1);
         crate::obs::count("publishes_total", &[("index", &index.name)], 1);
-        let manifest = json!({"term": term, "gen": gen, "seq": seq, "segs": files});
+        let manifest = Manifest {
+            term: Some(term),
+            gen: Some(gen),
+            seq,
+            segs: files,
+            heartbeat_ms: None,
+        };
         let name = format!("idx/{}/{shard}/manifest-{term:010}-{gen:016}.json", index.uuid);
-        self.store.put(&name, manifest.to_string().as_bytes())?;
+        self.store.put(&name, &serde_json::to_vec(&manifest).map_err(err500)?)?;
         self.set_base(&index.uuid, shard, Some(name.clone()));
         // old manifests: keep the last 3 (snapshots reference their own manifest copies)
         if let Ok(all) = self.store.list(&format!("idx/{}/{shard}/manifest-", index.uuid)) {
@@ -2304,17 +2354,24 @@ impl Node {
         let s = self.sm.get();
         if let Some(im) = s.indices.values().find(|m| m.uuid == index.uuid) {
             let r = &im.routing[shard as usize];
-            let body = json!({"uuid": index.uuid, "shard": shard, "manifest": manifest, "name": name});
+            // (one text for all of them)
+            let body = serde_json::to_string(&NewManifest {
+                uuid: index.uuid.as_str().into(),
+                shard,
+                manifest: &manifest,
+                name: Some(name.as_str().into()),
+            })
+            .map_err(err500)?;
             let reps: Vec<String> = r.replicas.clone();
             std::thread::scope(|sc| {
                 for rep in &reps {
                     let Some(addr) = s.nodes.get(rep).map(|n| n.addr.clone()) else {
                         continue;
                     };
-                    let body = body.clone();
+                    let body = &body;
                     let name = index.name.clone();
                     sc.spawn(move || {
-                        if self.post(&addr, "/_internal/shard/apply_manifest", &body).is_err() {
+                        if self.post_text(&addr, "/_internal/shard/apply_manifest", body).is_err() {
                             crate::obs::count(
                                 "replication_failures_total",
                                 &[("index", &name), ("kind", "manifest")],
@@ -2426,7 +2483,8 @@ fn moved_away(name: &str, shard: u32) -> EsError {
 const WIRE: u64 = 2;
 
 /// Which commands of the cluster state this version knows; see [`Node::masters_know`]. 1: aliases and streams changed
-/// together with an index, and changes that expect a state (1.3). 2: the limit of shards on changes of settings.
+/// together with an index, and changes that expect a state (1.3). 2: the limit of shards on changes of settings, new
+/// fields without a column.
 const STATE_FORM: u64 = 2;
 
 fn other_wire(node: &str) -> EsError {
@@ -3455,30 +3513,30 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                 .and_then(|s| ok(json!({"seq": s})))
         }
         ("POST", ["_internal", "shard", "apply_manifest"]) => {
-            let b = body(req);
-            let sh = b["shard"].as_u64().unwrap_or(0) as u32;
+            let b: NewManifest<Manifest> = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(EsError::x_content(e.to_string()))),
+            };
+            let sh = b.shard;
             let local_term = n
                 .copies
                 .lock()
                 .ok()
-                .and_then(|c| {
-                    c.get(&(b["uuid"].as_str().unwrap_or("").to_string(), sh))
-                        .map(|c| c.term)
-                })
+                .and_then(|c| c.get(&(b.uuid.to_string(), sh)).map(|c| c.term))
                 .unwrap_or(0);
-            if b["manifest"]["term"].as_u64().unwrap_or(0) < local_term {
+            if b.manifest.term.unwrap_or(0) < local_term {
                 return Some(Err(EsError::new(
                     409,
                     "stale_primary_term_exception",
                     "manifest from a stale primary term",
                 )));
             }
-            n.index_by_uuid(b["uuid"].as_str().unwrap_or(""))
+            n.index_by_uuid(&b.uuid)
                 .and_then(|i| {
                     let t0 = Instant::now();
-                    let r = n.install_newer(&i, sh, b["name"].as_str(), &b["manifest"], None);
+                    let r = n.install_newer(&i, sh, b.name.as_deref(), &b.manifest, None);
                     crate::obs::observe("replica_apply_seconds", &[("index", &i.name)], t0.elapsed());
-                    if let Some(gen) = b["manifest"]["gen"].as_u64() {
+                    if let Some(gen) = b.manifest.gen {
                         let lag = (util::now_ms() as u64).saturating_sub(gen);
                         crate::obs::observe(
                             "replication_lag_seconds",
@@ -3851,7 +3909,8 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
             // (the masters merge it into what they have by then)
             let cmd = crate::api::guarded_reading(|| {
                 let copy = serde_json::to_value(copy).map_err(err500)?;
-                Ok(json!({"op": "mapping_merge", "name": i.name, "mapping": copy, "replace": copy}))
+                let all = n.masters_know(2);
+                Ok(json!({"op": "mapping_merge", "name": i.name, "mapping": copy, "replace": copy, "all": all}))
             })?;
             n.propose_sync(cmd).map(|_| true)
         })?;
@@ -4484,7 +4543,7 @@ fn shard_bulk(n: &Node, b: &ShardBulk) -> EsResult<J> {
         // (an operation that takes too much ends here, as an item with an error: those before it were done, and their
         // journal has to reach the replicas)
         let apply = || crate::memgov::guarded(apply);
-        let fixed = crate::mapping::fix();
+        let fixed = n.fixed();
         let mut res = apply();
         for _ in 0..3 {
             if !res.as_ref().is_err_and(crate::mapping::is_not_agreed) {
@@ -4716,14 +4775,18 @@ struct MappingMerge<'a> {
     op: &'static str,
     name: &'a str,
     mapping: &'a Mapping,
+    /// with the fields that have no column: masters before form 2 ([`STATE_FORM`]) would leave them out, and the states
+    /// of the masters would differ
+    all: bool,
 }
 
 impl<'a> MappingMerge<'a> {
-    fn new(name: &'a str, mapping: &'a Mapping) -> MappingMerge<'a> {
+    fn new(name: &'a str, mapping: &'a Mapping, all: bool) -> MappingMerge<'a> {
         MappingMerge {
             op: "mapping_merge",
             name,
             mapping,
+            all,
         }
     }
 }
@@ -4759,11 +4822,26 @@ impl NewFields {
         let learned = self.probe.mapping();
         if learned.learned_over(&self.known) {
             let name = &index.name;
-            drop(self);
-            n.propose_sync(MappingMerge::new(name, &learned))?;
+            let all = n.masters_know(2);
+            // (see `Node::fixed` for those without columns)
+            if all || learned.columns_over(&self.known) {
+                drop(self);
+                n.propose_sync(MappingMerge::new(name, &learned, all))?;
+            }
         }
         Ok(())
     }
+}
+
+/// The manifest `name` for a replica.
+#[derive(Serialize, Deserialize)]
+struct NewManifest<'a, M> {
+    #[serde(default)]
+    uuid: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    shard: u32,
+    manifest: M,
+    name: Option<std::borrow::Cow<'a, str>>,
 }
 
 fn replica_ops(n: &Node, b: &J) -> EsResult<J> {
@@ -4790,7 +4868,7 @@ fn replica_ops(n: &Node, b: &J) -> EsResult<J> {
     let ops: Vec<ReplicaOp> =
         crate::api::guarded_reading(|| bincode::deserialize(&unhex(b["ops"].as_str().unwrap_or(""))).map_err(err500))?;
     // (the masters have the fields of these documents already: the state is on its way to this node)
-    let _fixed = crate::mapping::fix();
+    let _fixed = crate::mapping::fix_columns();
     let end = Instant::now() + Duration::from_secs(10);
     for op in &ops {
         loop {
@@ -5779,14 +5857,7 @@ fn cat_indices(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response
         let mut pri = 0u64;
         for sh in 0..im.shards {
             if let Ok(Some(m)) = n.latest_manifest(&im.uuid, sh) {
-                for f in m["segs"].as_array().into_iter().flatten() {
-                    pri += f["files"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|x| x[1].as_u64())
-                        .sum::<u64>();
-                }
+                pri += m.segs.iter().flat_map(|f| &f.files).map(|x| x.1).sum::<u64>();
             }
         }
         let copies: u64 = im.routing.iter().map(|r| r.started.len() as u64).sum::<u64>().max(1);
@@ -6091,6 +6162,7 @@ mod tests {
                     alive: true,
                     draining: false,
                     kv: String::new(),
+                    memory: 0,
                 },
             );
         }

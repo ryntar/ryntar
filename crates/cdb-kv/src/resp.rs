@@ -148,6 +148,49 @@ pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
     }
 }
 
+/// Writes a long reply as it is made: `put` gets one piece after another, and the memory it takes is that of a piece,
+/// whatever the reply. `false`: it could not be written.
+pub fn write_long(r: &Reply, v3: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    fn part(out: &mut Vec<u8>, r: &Reply, v3: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        const PIECE: usize = 64 << 10;
+        let whole = match r {
+            Reply::Bulk(b) if b.len() >= PIECE => {
+                line(out, b'$', b.len().to_string().as_bytes());
+                let done = put(out) && put(b);
+                out.clear();
+                out.extend_from_slice(b"\r\n");
+                done
+            }
+            Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => {
+                let sign = match r {
+                    Reply::Set(_) if v3 => b'~',
+                    Reply::Push(_) if v3 => b'>',
+                    _ => b'*',
+                };
+                line(out, sign, a.len().to_string().as_bytes());
+                a.iter().all(|x| part(out, x, v3, put))
+            }
+            Reply::Map(m) => {
+                let (sign, n) = if v3 { (b'%', m.len()) } else { (b'*', m.len() * 2) };
+                line(out, sign, n.to_string().as_bytes());
+                m.iter().all(|(k, v)| part(out, k, v3, put) && part(out, v, v3, put))
+            }
+            _ => {
+                write(out, r, v3);
+                true
+            }
+        };
+        if whole && out.len() >= PIECE {
+            let done = put(out);
+            out.clear();
+            return done;
+        }
+        whole
+    }
+    let mut out = Vec::new();
+    part(&mut out, r, v3, put) && put(&out)
+}
+
 /// The largest bulk argument (`proto-max-bulk-len` of Redis).
 pub const MAX_BULK: usize = 512 << 20;
 /// The most arguments of one command.

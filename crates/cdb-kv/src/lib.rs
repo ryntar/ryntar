@@ -789,6 +789,7 @@ impl Kv {
             None => self.journal(&c.fx.journal),
         };
         let fx = std::mem::take(&mut c.fx);
+        let _firm = c.firm.take();
         let (would_block, retry_as) = (c.would_block, c.retry_as.take());
         drop(c);
         self.post(fx);
@@ -951,6 +952,7 @@ impl Kv {
             self.journal(&recs)
         };
         let fx = std::mem::take(&mut c.fx);
+        let _firm = c.firm.take();
         drop(c);
         self.post(fx);
         (Some(replies), seq)
@@ -1695,11 +1697,18 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
         // (it was accepted)
         (spec.f)(c, argv)
     } else {
-        refuse::run(|| (spec.f)(c, argv)).unwrap_or_else(|e| {
+        c.firm = None;
+        let r = refuse::run(|| {
+            c.begin(spec.write(), argv);
+            (spec.f)(c, argv)
+        });
+        r.unwrap_or_else(|e| {
             (c.would_block, c.retry_as) = (false, None);
             e
         })
     };
+    // (what it changed is told to everyone who has to know: the journal, the replicas, the indexes)
+    c.firm = Some(cdb_common::sync::Firm::new());
     if spec.name.starts_with("json.") && json::too_many() {
         r = json::too_many_error();
     }

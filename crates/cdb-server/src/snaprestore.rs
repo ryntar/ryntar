@@ -14,7 +14,7 @@ use crate::btree::BTreeMap;
 use crate::cluster::{settings_for, IndexMeta, Node, Routing};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
-use crate::index::{AliasMeta, Index, SegFile};
+use crate::index::{AliasMeta, Index, Manifest, SegFile};
 use crate::objstore::ObjectStore;
 use crate::snaprepo::{self as repo, blob_name, validate_seg_file, Claim, Store};
 use crate::snapshot::{
@@ -553,8 +553,8 @@ fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
         if man["segs"].as_array().is_none_or(|a| a.len() > MAX_SEGS_PER_SHARD) {
             return Err(bad(format!("shard {sh}: segs is missing or too long")));
         }
-        let mut segs: Vec<SegFile> =
-            serde_json::from_value(man["segs"].clone()).map_err(|e| bad(format!("shard {sh}: {e}")))?;
+        let mut segs: Vec<SegFile> = serde::Deserialize::deserialize(&man["segs"])
+            .map_err(|e: serde_json::Error| bad(format!("shard {sh}: {e}")))?;
         for f in &mut segs {
             if f.files.is_empty() || f.files.len() > MAX_FILES_PER_SEG {
                 return Err(bad(format!(
@@ -1055,10 +1055,12 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> Es
                     ..f.clone()
                 })
                 .collect();
-            storage.put_atomic(
-                &format!("{}/{sh}/manifest.json", p.meta.uuid),
-                json!({"seq": seq, "segs": list}).to_string().as_bytes(),
-            )?;
+            let manifest = Manifest {
+                seq: *seq,
+                segs: list,
+                ..Manifest::default()
+            };
+            crate::index::write_json(&**storage, &format!("{}/{sh}/manifest.json", p.meta.uuid), &manifest)?;
         }
         let index = Index::new(
             &p.target,
@@ -1168,9 +1170,16 @@ fn run_cluster(
         })?;
         for p in &plan.indices {
             for (sh, (seq, segs)) in p.shards.iter().enumerate() {
-                let manifest = json!({"term": 0, "gen": 0, "seq": seq, "segs": segs});
+                let manifest = Manifest {
+                    term: Some(0),
+                    gen: Some(0),
+                    seq: *seq,
+                    segs: segs.clone(),
+                    heartbeat_ms: None,
+                };
+                let text = serde_json::to_vec(&manifest).map_err(|e| restore_err(e.to_string()))?;
                 let name = format!("idx/{}/{sh}/manifest-{:010}-{:016}.json", p.meta.uuid, 0, 0);
-                n.store.put(&name, manifest.to_string().as_bytes())?;
+                n.store.put(&name, &text)?;
             }
         }
         check_conflicts(srv, plan, &srv.cat())?;

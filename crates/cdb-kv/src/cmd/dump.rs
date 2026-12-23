@@ -180,6 +180,7 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
         (t, true) => t,
         (t, false) => c.now.saturating_add(t),
     };
+    crate::refuse::records(&recs);
     c.custom_journal = true;
     // (put back when the payload turns out to be bad)
     let old = c.peek(key).cloned();

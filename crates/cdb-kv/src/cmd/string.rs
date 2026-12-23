@@ -263,18 +263,17 @@ pub fn append(c: &mut Ctx, a: &[Bytes]) -> Reply {
             return Reply::err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
         }
     }
-    if let Err(e) = c.grow(a[2].len()) {
-        return e;
-    }
-    match c.str_mut(&a[1], true) {
-        Ok(Some(s)) => {
+    let len = match c.peek(&a[1]).map(|e| &*e.val) {
+        Some(Value::Str(s)) => s.len(),
+        _ => 0,
+    };
+    match c.str_grow(&a[1], len + a[2].len()) {
+        Ok(s) => {
             s.extend_from_slice(&a[2]);
-            s.reserve(1);
             let n = s.len();
             c.notify(note::STRING, "append", &a[1]);
             Reply::Int(n as i64)
         }
-        Ok(None) => Reply::Int(0),
         Err(e) => e,
     }
 }
@@ -393,19 +392,14 @@ pub fn setrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if off + a[3].len() > MAX_BULK {
         return Reply::err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
     }
-    let more = (off + a[3].len()).saturating_sub(c.str_of(&a[1]).ok().flatten().map_or(0, |s| s.len()));
-    if let Err(e) = c.grow(more) {
-        return e;
-    }
-    let Ok(Some(s)) = c.str_mut(&a[1], true) else {
-        return syntax();
+    let s = match c.str_grow(&a[1], off + a[3].len()) {
+        Ok(s) => s,
+        Err(e) => return e,
     };
     if s.len() < off + a[3].len() {
         s.resize(off + a[3].len(), 0);
     }
     s[off..off + a[3].len()].copy_from_slice(&a[3]);
-    // (raw, as Redis leaves a string it changed in place: see Value::encoding)
-    s.reserve(1);
     let n = s.len();
     c.notify(note::STRING, "setrange", &a[1]);
     Reply::Int(n as i64)

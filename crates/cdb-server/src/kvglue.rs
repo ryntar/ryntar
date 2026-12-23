@@ -431,6 +431,7 @@ fn stale_docs(core: &Core, kv: &cdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
                 whole &= st == 404;
                 break;
             }
+            whole &= v["_shards"]["failed"].as_u64().unwrap_or(0) == 0;
             let hits = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
             if hits.is_empty() || over() {
                 break;
@@ -1974,6 +1975,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     cdb_kv::refuse::set(cdb_kv::refuse::Refuser {
         run: crate::memgov::command,
         commit: crate::memgov::commit,
+        room: crate::memgov::reserve,
     });
     cdb_kv::cmd::limit_replies(match SHARED.load(Ordering::Relaxed) {
         0 => Memory::of(cfg)?.limit + k.maxmemory.unwrap_or(0),

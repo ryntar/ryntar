@@ -42,6 +42,10 @@ impl<K, V> BTreeMap<K, V> {
         BTreeMap(std::collections::BTreeMap::new())
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn into_keys(self) -> std_map::IntoKeys<K, V> {
         self.0.into_keys()
     }

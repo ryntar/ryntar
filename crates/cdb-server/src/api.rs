@@ -229,26 +229,6 @@ pub(crate) fn body_json(req: &Request) -> EsResult<J> {
         .map_err(|e| EsError::x_content(format!("[1:{}] Failed to parse request body: {e}", e.column())))
 }
 
-/// A file of the storage, read from its beginning.
-struct StoredFile<'a> {
-    storage: &'a dyn cdb_format::storage::Storage,
-    at: u64,
-    size: u64,
-}
-
-impl std::io::Read for StoredFile<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = (self.size - self.at).min(buf.len() as u64) as usize;
-        let piece = self
-            .storage
-            .read_at("catalog.json", self.at, n)
-            .map_err(std::io::Error::other)?;
-        buf[..piece.len()].copy_from_slice(&piece);
-        self.at += piece.len() as u64;
-        Ok(piece.len())
-    }
-}
-
 type RawJson = Box<serde_json::value::RawValue>;
 
 /// Reads a catalog as [`Server::write_catalog`] writes it: `each` gets the names that lead to an entry (an index, an
@@ -944,25 +924,17 @@ impl Server {
     }
 
     fn read_catalog(&self) -> EsResult<usize> {
-        let Ok(size) = self.storage.size("catalog.json") else {
+        if self.storage.size("catalog.json").is_err() {
             return Ok(0);
-        };
+        }
         let bad = |e: serde_json::Error| EsError::new(500, "corrupt_state_exception", e.to_string());
-        let file = std::io::BufReader::with_capacity(
-            1 << 20,
-            StoredFile {
-                storage: &*self.storage,
-                at: 0,
-                size,
-            },
-        );
+        let file = crate::index::StoredFile::open(&*self.storage, "catalog.json")?;
         let mut cat = self.cat_mut();
         let mut failed = None;
         let read = read_catalog(file, &mut |path, text| {
             let part = match path {
                 [what, n] if what == "indices" => {
-                    let d: J = util::read_deep(text.as_bytes())?;
-                    if let Err(e) = self.load_index(&mut cat, n.clone(), d) {
+                    if let Err(e) = self.load_index(&mut cat, n.clone(), text) {
                         failed = Some(e);
                         return Err(serde::de::Error::custom("an index cannot be opened"));
                     }
@@ -1002,11 +974,22 @@ impl Server {
     }
 
     /// Opens the index `n` as the catalog has it.
-    fn load_index(&self, cat: &mut Catalog, n: String, mut d: J) -> EsResult<()> {
-        let bad = |e: serde_json::Error| EsError::new(500, "corrupt_state_exception", e.to_string());
-        let settings: Settings = serde_json::from_value(d["settings"].take()).map_err(bad)?;
-        let mapping: Mapping = serde_json::from_value(d["mapping"].take()).map_err(bad)?;
-        let known = (d["generation"].as_u64().unwrap_or(0), mapping);
+    fn load_index(&self, cat: &mut Catalog, n: String, text: &str) -> EsResult<()> {
+        // (not by way of a tree of values: that of a mapping is some ten times as large)
+        #[derive(serde::Deserialize)]
+        struct One {
+            settings: Settings,
+            mapping: Mapping,
+            #[serde(default)]
+            generation: u64,
+        }
+        let One {
+            settings,
+            mapping,
+            generation,
+        } = util::read_deep(text.as_bytes())
+            .map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
+        let known = (generation, mapping);
         let (generation, mapping) = Index::later_mapping(&*self.storage, &settings.uuid, known)?;
         let idx = Index::new(&n, settings, mapping, self.storage.clone(), self.cache.clone())?
             .with_generation(generation)

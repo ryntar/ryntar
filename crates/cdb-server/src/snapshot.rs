@@ -16,7 +16,7 @@ use crate::cluster::{IndexMeta, Node};
 use crate::embed::nap;
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
-use crate::index::{Index, SegFile, SegState};
+use crate::index::{Index, Manifest, SegFile, SegState};
 use crate::objstore::{self, CrcReader, ObjectStore};
 pub use crate::snaprepo::validate_seg_file;
 use crate::snaprepo::{self as repo, blob_name, concurrent, in_progress, is_stale, Claim, Identity, Store};
@@ -1004,22 +1004,21 @@ fn pin_name(uuid: &str, shard: u32, snap: &str) -> String {
 }
 
 /// Whether the collector may drop a pin: its node stopped refreshing it.
-pub(crate) fn dead_pin(name: &str, v: &J) -> bool {
-    name.contains("/pin/")
-        && (util::now_ms() as u64).saturating_sub(v["heartbeat_ms"].as_u64().unwrap_or(0)) > PIN_STALE_MS
+pub(crate) fn dead_pin(name: &str, v: &Manifest) -> bool {
+    name.contains("/pin/") && (util::now_ms() as u64).saturating_sub(v.heartbeat_ms.unwrap_or(0)) > PIN_STALE_MS
 }
 
 /// The pins of a snapshot, refreshed by a thread of their own and removed at the end.
 struct Pins {
     st: Store,
-    names: Arc<Mutex<Vec<(String, J)>>>,
+    names: Arc<Mutex<Vec<(String, Arc<Manifest>)>>>,
     stop: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Pins {
     fn new(st: Store) -> Pins {
-        let names: Arc<Mutex<Vec<(String, J)>>> = Arc::default();
+        let names: Arc<Mutex<Vec<(String, Arc<Manifest>)>>> = Arc::default();
         let stop: Arc<(Mutex<bool>, Condvar)> = Arc::default();
         let (st2, n2, s2) = (st.clone(), names.clone(), stop.clone());
         let thread = std::thread::Builder::new()
@@ -1032,9 +1031,13 @@ impl Pins {
                             .unwrap_or_else(|p| p.into_inner());
                     g = h;
                     if t.timed_out() && !*g {
-                        for (name, mut v) in locked(&n2).clone() {
-                            v["heartbeat_ms"] = json!(util::now_ms() as u64);
-                            let _ = st2.put(&name, v.to_string().as_bytes());
+                        let pins = locked(&n2).clone();
+                        for (name, v) in pins {
+                            let mut v = Manifest::clone(&v);
+                            v.heartbeat_ms = Some(util::now_ms() as u64);
+                            if let Ok(b) = serde_json::to_vec(&v) {
+                                let _ = st2.put(&name, &b);
+                            }
                         }
                     }
                 }
@@ -1057,15 +1060,16 @@ impl Pins {
             };
             let Some(b) = self.st.get(&last)? else { continue };
             let bad = |e: String| EsError::new(500, "snapshot_exception", format!("unreadable manifest {last}: {e}"));
-            let mut v: J = crate::util::read_deep(&b).map_err(|e| bad(e.to_string()))?;
-            let segs: Vec<SegFile> = serde_json::from_value(v["segs"].clone()).map_err(|e| bad(e.to_string()))?;
-            v["heartbeat_ms"] = json!(util::now_ms() as u64);
+            let mut v: Manifest = serde_json::from_slice(&b).map_err(|e| bad(e.to_string()))?;
+            v.heartbeat_ms = Some(util::now_ms() as u64);
+            let v = Arc::new(v);
             let name = pin_name(uuid, shard, snap);
-            self.st.put(&name, v.to_string().as_bytes())?;
+            self.st
+                .put(&name, &serde_json::to_vec(&*v).map_err(|e| bad(e.to_string()))?)?;
             locked(&self.names).push((name, v.clone()));
             // the manifest is still there: a collection that did not see the pin saw the manifest
             if self.st.head(&last)?.is_some() {
-                return Ok((v["seq"].as_u64().unwrap_or(0), segs));
+                return Ok((v.seq, v.segs.clone()));
             }
         }
         Err(EsError::new(
@@ -1353,7 +1357,7 @@ fn known_segments(st: &dyn ObjectStore, wanted: &HashSet<String>) -> EsResult<Kn
                 .flat_map(|s| s["segs"].as_array().into_iter().flatten())
             {
                 if f["base"].as_str().is_some_and(|b| wanted.contains(seg_rest(b))) {
-                    let mut f: SegFile = serde_json::from_value(f.clone()).ok()?;
+                    let mut f = <SegFile as serde::Deserialize>::deserialize(f).ok()?;
                     f.deletes = None;
                     out.push(f);
                 }
@@ -1753,7 +1757,7 @@ fn upload(
                 "files": stat.files, "bytes": stat.bytes, "inc_files": stat.inc_files, "inc_bytes": stat.inc_bytes,
                 "start": stat.start, "end": stat.end}});
             match err {
-                None => o["segs"] = json!(segs.into_iter().flatten().collect::<Vec<_>>()),
+                None => o["segs"] = segs.iter().flatten().map(SegFile::tree).collect(),
                 Some(why) => {
                     o["failed"] = json!(true);
                     failures.push(json!({

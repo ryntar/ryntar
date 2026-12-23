@@ -227,6 +227,7 @@ fn bulk(srv: &Server, lines: String, s: &mut Stats, o: &Options) -> EsResult<boo
     };
     // (the batches after it can be refused again: the request then ends with what was done, as with a failure)
     let v = crate::memgov::apart(|| srv.dispatch_raw(&req))?;
+    crate::memgov::note_change();
     s.batches += 1;
     let mut go_on = true;
     for item in v["items"].as_array().into_iter().flatten() {
@@ -328,7 +329,7 @@ fn refresh(srv: &Server, index: &str, o: &Options) {
         // (the search has judged the names: one it left out must not keep the others from being refreshed)
         let lenient = vec![("ignore_unavailable".to_string(), "true".to_string())];
         let path = format!("/{}/_refresh", crate::util::url_encode(index));
-        let _ = srv.dispatch("POST", &path, lenient, &J::Null);
+        let _ = crate::memgov::unstoppable(|| srv.dispatch("POST", &path, lenient, &J::Null));
     }
 }
 
@@ -370,7 +371,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         },
     )?;
     refresh(srv, index, &o);
-    response(t0, s, "delete")
+    crate::memgov::unstoppable(|| response(t0, s, "delete"))
 }
 
 pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Response> {
@@ -427,7 +428,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;
     refresh(srv, index, &o);
-    response(t0, s, "update")
+    crate::memgov::unstoppable(|| response(t0, s, "update"))
 }
 
 pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
@@ -558,5 +559,5 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;
     refresh(srv, to, &o);
-    response(t0, s, "reindex")
+    crate::memgov::unstoppable(|| response(t0, s, "reindex"))
 }

@@ -79,12 +79,20 @@ The rules, for whoever changes the code. The module `memgov` has the details.
   answer). A step that changes something within a larger reading piece of work stands in `memgov::apart`.
 * **Critical sections** (`cdb_common::sync::firm`, the locks of data) are never left half way. What only orders
   requests is a `Turn`, not a lock of data: one may be ended while it is held.
-* **What is accepted has to be readable.** Files are read back at a start entry by entry, never with their text
-  beside them. A new kind of metadata must not take more to read than it takes to keep.
+* **What a change needs is had before it.** `memgov::reserve` counts what the change will take (a copy of a shared
+  value, the room of a table that grows, the records of the journal) and refuses it while that is still possible.
+  Tests watch how much a request takes after its commit (`watch_unstoppable`), and fail over a tenth of the memory.
+* **Replicas may refuse, the last copy may not.** What the primary has accepted passes the limits for new data on a
+  replica (`memgov::accepted`), but where there is no memory the copy is given up and made anew. A journal replayed
+  from storage may be the only copy (`memgov::acknowledged`).
+* **What is accepted has to be readable.** Files are read back at a start entry by entry, into the types they are of
+  and never into trees of JSON values, which take up to seventy times as much; never with their text beside them. A new kind of metadata must not take more to read than it takes to keep.
 * **Shared pools** do not mix pieces of work: a thread that waits for a part takes up whatever its pool has. Each
   merge and each request of another node has a pool of its own (`pools`).
 * **kv commands** are requests too (`cdb_kv::refuse`): one is refused before its first change of a key, or not at
-  all. Commands that take less than 128 KB never are, so those that free memory work when it is short.
+  all. Commands that take less than 128 KB never are, so those that free memory work when it is short. A command
+  first plans: it reads, makes its records and its reply, reserves the room; then it changes. Long replies go to the
+  socket in pieces.
 
 `crates/cdb-server/tests/memory.rs` attacks a server, a node and a cluster of two in 640 MB with requests of growing
 size, and starts each again over its files. Whatever is added to the API and can be made long gets an attack there.

@@ -81,33 +81,61 @@ pub fn spop(c: &mut Ctx, a: &[Bytes]) -> Reply {
         },
         _ => return syntax(),
     };
-    let s = match c.set_mut(&a[1], false) {
+    let s = match c.set_of(&a[1]) {
         Ok(Some(s)) => s,
         Ok(None) => return if n.is_some() { Reply::Set(vec![]) } else { Reply::Nil },
         Err(e) => return e,
     };
-    let want = n.unwrap_or(1).min(s.all().len());
-    let mut out = Vec::with_capacity(want);
-    for _ in 0..want {
-        let i = crate::rand_below(s.all().len());
-        if let Some(m) = s.all().get_index(i).cloned() {
-            s.remove(&m);
-            out.push(m);
-        }
-    }
-    if !out.is_empty() {
-        for part in out.chunks(10_000) {
-            let mut rec = vec![b"SREM".to_vec(), a[1].clone()];
-            rec.extend(part.iter().cloned());
-            c.journal(rec);
-        }
-        c.notify(note::SET, "spop", &a[1]);
-    } else {
+    let len = s.all().len();
+    let want = n.unwrap_or(1).min(len);
+    if want == 0 {
         c.custom_journal = true;
+        return Reply::Set(vec![]);
     }
+    // (the reply and the records are made before anything goes)
+    let mut out = Vec::with_capacity(want);
+    let mut recs = Vec::new();
+    {
+        let mut pick = |i: usize| {
+            let Some(m) = s.all().get_index(i) else { return };
+            if out.len().is_multiple_of(10_000) {
+                recs.push(vec![b"SREM".to_vec(), a[1].clone()]);
+            }
+            if let Some(r) = recs.last_mut() {
+                r.push(m.clone());
+            }
+            out.push(Reply::Bulk(m.clone()));
+        };
+        if want < len / 4 {
+            let mut had = std::collections::HashSet::new();
+            while had.len() < want {
+                let i = crate::rand_below(len);
+                if had.insert(i) {
+                    pick(i);
+                }
+            }
+        } else {
+            let mut all: Vec<usize> = (0..len).collect();
+            for i in 0..want {
+                let j = i + crate::rand_below(len - i);
+                all.swap(i, j);
+                pick(all[i]);
+            }
+        }
+    }
+    c.custom_journal = true;
+    c.journals(recs);
+    if let Ok(Some(s)) = c.set_mut(&a[1], false) {
+        for m in &out {
+            if let Reply::Bulk(m) = m {
+                s.remove(m);
+            }
+        }
+    }
+    c.notify(note::SET, "spop", &a[1]);
     match n {
-        None => Reply::opt(out.pop()),
-        Some(_) => Reply::Set(out.into_iter().map(Reply::Bulk).collect()),
+        None => out.pop().unwrap_or(Reply::Nil),
+        Some(_) => Reply::Set(out),
     }
 }
 
@@ -314,6 +342,9 @@ pub fn smove(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     if src == dst || !has {
         return Reply::Int(has as i64);
+    }
+    if !in_dst {
+        c.prepare(dst);
     }
     if let Ok(Some(s)) = c.set_mut(src, false) {
         s.remove(m);

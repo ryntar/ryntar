@@ -140,6 +140,14 @@ impl Shard {
             self.volatile -= 1;
         }
     }
+    /// Removes an entry of the hash `h` whose key is one of `which`.
+    pub fn remove_any(&mut self, h: u64, which: impl Fn(&[u8]) -> bool) -> Option<Entry> {
+        let key = match self.map.get(&h)? {
+            Bucket::One(e) => which(&e.key).then(|| e.key.clone()),
+            Bucket::Many(v) => v.iter().find(|e| which(&e.key)).map(|e| e.key.clone()),
+        }?;
+        self.remove(h, &key)
+    }
     pub fn remove(&mut self, h: u64, key: &[u8]) -> Option<Entry> {
         let out = match self.map.get_mut(&h)? {
             Bucket::One(e) => {

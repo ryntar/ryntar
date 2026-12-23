@@ -1434,12 +1434,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         }
         let size = sel.limit.unwrap_or(fetch + 1).min(fetch + 1);
         let req = json!({"size": size, "query": query, "sort": sort, "track_total_hits": false});
-        let res = srv.dispatch(
+        let res = crate::join::whole(srv.dispatch(
             "POST",
             &format!("/{}/_search", crate::util::url_encode(&sel.from)),
             vec![],
             &req,
-        )?;
+        )?)?;
         let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
         if hits.len() > fetch && sel.limit.is_none_or(|l| l > fetch) {
             return Err(EsError::unsupported("SQL results larger than [fetch_size] (cursors)"));
@@ -1527,12 +1527,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
     let mut buckets: Vec<J> = Vec::new();
     if groups.is_empty() {
         let req = json!({"size": 0, "query": query, "track_total_hits": true, "aggs": aggs});
-        let res = srv.dispatch(
+        let res = crate::join::whole(srv.dispatch(
             "POST",
             &format!("/{}/_search", crate::util::url_encode(&sel.from)),
             vec![],
             &req,
-        )?;
+        )?)?;
         let mut b = res["aggregations"].clone();
         if !b.is_object() {
             b = json!({});
@@ -1552,12 +1552,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                 comp["after"] = a.clone();
             }
             let req = json!({"size": 0, "query": query, "aggs": {"g": {"composite": comp, "aggs": aggs}}});
-            let res = srv.dispatch(
+            let res = crate::join::whole(srv.dispatch(
                 "POST",
                 &format!("/{}/_search", crate::util::url_encode(&sel.from)),
                 vec![],
                 &req,
-            )?;
+            )?)?;
             let page = res["aggregations"]["g"]["buckets"]
                 .as_array()
                 .cloned()
@@ -1636,20 +1636,19 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         }
         rows.push(row);
     }
-    if let Some(h) = &sel.having {
-        let mut kept = Vec::new();
-        for r in rows {
-            if having(h, &r, &columns, &sel.items)? {
-                kept.push(r);
-            }
-        }
-        rows = kept;
+    let written: Vec<Expr> = match sel.having.is_some() || !sel.order.is_empty() {
+        true => sel.items.iter().map(|i| unplaced(&i.expr)).collect(),
+        false => vec![],
+    };
+    if let (Some(h), false) = (&sel.having, rows.is_empty()) {
+        let h = Having::new(h, &|e| column_index(e, &columns, &written))?;
+        rows.retain(|r| h.holds(r));
     }
     // ordering: by output column (name, alias or the aggregate as written)
     if !sel.order.is_empty() {
         let mut keys = Vec::new();
         for (e, desc) in &sel.order {
-            let i = column_index(e, &columns, &sel.items)
+            let i = column_index(e, &columns, &written)
                 .ok_or_else(|| EsError::unsupported("ORDER BY a value that is not a column of the result"))?;
             keys.push((i, *desc));
         }
@@ -1686,8 +1685,8 @@ fn unplaced(e: &Expr) -> Expr {
     }
 }
 
-/// The result column an expression of ORDER BY / HAVING stands for.
-fn column_index(e: &Expr, columns: &[Column], items: &[Item]) -> Option<usize> {
+/// The result column an expression of ORDER BY / HAVING stands for; `written`: the select items, [`unplaced`].
+fn column_index(e: &Expr, columns: &[Column], written: &[Expr]) -> Option<usize> {
     if let Expr::Col(c, _) = e {
         if let Some(i) = columns.iter().position(|x| &x.name == c) {
             return Some(i);
@@ -1696,42 +1695,73 @@ fn column_index(e: &Expr, columns: &[Column], items: &[Item]) -> Option<usize> {
     }
     // the same aggregate as a select item
     let plain = unplaced(e);
-    items
-        .iter()
-        .position(|it| unplaced(&it.expr) == plain)
-        .filter(|i| *i < columns.len())
+    written.iter().position(|w| *w == plain).filter(|i| *i < columns.len())
 }
 
-fn having(e: &Expr, row: &[J], columns: &[Column], items: &[Item]) -> EsResult<bool> {
-    Ok(match e {
-        Expr::And(a, b) => having(a, row, columns, items)? && having(b, row, columns, items)?,
-        Expr::Or(a, b) => having(a, row, columns, items)? || having(b, row, columns, items)?,
-        Expr::Not(a) => !having(a, row, columns, items)?,
-        Expr::Cmp(op, l, r) => {
-            let value = |x: &Expr| -> EsResult<J> {
-                match literal(x) {
-                    Some(v) => Ok(v),
-                    None => column_index(x, columns, items)
-                        .map(|i| row[i].clone())
+/// A HAVING condition whose values are places in the row: they are looked up once, not for every row.
+enum Having<'a> {
+    And(Box<Having<'a>>, Box<Having<'a>>),
+    Or(Box<Having<'a>>, Box<Having<'a>>),
+    Not(Box<Having<'a>>),
+    Cmp(&'a str, Side, Side),
+}
+
+enum Side {
+    Is(J),
+    At(usize),
+}
+
+impl Side {
+    fn of<'r>(&'r self, row: &'r [J]) -> &'r J {
+        match self {
+            Side::Is(v) => v,
+            Side::At(i) => &row[*i],
+        }
+    }
+}
+
+impl<'a> Having<'a> {
+    fn new(e: &'a Expr, column: &dyn Fn(&Expr) -> Option<usize>) -> EsResult<Having<'a>> {
+        let of = |e| Having::new(e, column).map(Box::new);
+        Ok(match e {
+            Expr::And(a, b) => Having::And(of(a)?, of(b)?),
+            Expr::Or(a, b) => Having::Or(of(a)?, of(b)?),
+            Expr::Not(a) => Having::Not(of(a)?),
+            Expr::Cmp(op, l, r) => {
+                let side = |x: &Expr| match literal(x) {
+                    Some(v) => Ok(Side::Is(v)),
+                    None => column(x)
+                        .map(Side::At)
                         .ok_or_else(|| EsError::unsupported("HAVING on a value that is not a column of the result")),
-                }
-            };
-            let (a, b) = (value(l)?, value(r)?);
-            if a.is_null() || b.is_null() {
-                return Ok(false);
+                };
+                Having::Cmp(op, side(l)?, side(r)?)
             }
-            let o = cmp_values(&a, &b);
-            match *op {
-                "=" => o == Ordering::Equal,
-                "!=" => o != Ordering::Equal,
-                "<" => o == Ordering::Less,
-                ">" => o == Ordering::Greater,
-                "<=" => o != Ordering::Greater,
-                _ => o != Ordering::Less,
+            _ => return Err(EsError::unsupported("this HAVING condition")),
+        })
+    }
+
+    fn holds(&self, row: &[J]) -> bool {
+        match self {
+            Having::And(a, b) => a.holds(row) && b.holds(row),
+            Having::Or(a, b) => a.holds(row) || b.holds(row),
+            Having::Not(a) => !a.holds(row),
+            Having::Cmp(op, l, r) => {
+                let (a, b) = (l.of(row), r.of(row));
+                if a.is_null() || b.is_null() {
+                    return false;
+                }
+                let o = cmp_values(a, b);
+                match *op {
+                    "=" => o == Ordering::Equal,
+                    "!=" => o != Ordering::Equal,
+                    "<" => o == Ordering::Less,
+                    ">" => o == Ordering::Greater,
+                    "<=" => o != Ordering::Greater,
+                    _ => o != Ordering::Less,
+                }
             }
         }
-        _ => return Err(EsError::unsupported("this HAVING condition")),
-    })
+    }
 }
 
 // ---------------------------------------------------------------- output

@@ -412,14 +412,39 @@ fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MetaMulti, Vec<VecD
 }
 
 /// A file of the storage, read from its beginning in large pieces, and how much of it is left.
-struct MetaFile<'a> {
+pub(crate) struct StoredFile<'a> {
     storage: &'a dyn Storage,
     path: String,
     at: u64,
     size: u64,
 }
 
-impl std::io::Read for MetaFile<'_> {
+impl<'a> StoredFile<'a> {
+    /// The file `path` through a buffer; what cannot be read stays an error of the storage.
+    pub(crate) fn open(storage: &'a dyn Storage, path: &str) -> EsResult<std::io::BufReader<StoredFile<'a>>> {
+        let size = storage.size(path)?;
+        let file = StoredFile {
+            storage,
+            path: path.to_string(),
+            at: 0,
+            size,
+        };
+        Ok(std::io::BufReader::with_capacity(256 << 10, file))
+    }
+
+    /// Reads the file as JSON straight into a `T`: a tree of its values would take many times as much as they do, and a
+    /// server that could not hold it would not start again with what it has accepted.
+    pub(crate) fn json<T: serde::de::DeserializeOwned>(storage: &'a dyn Storage, path: &str) -> EsResult<T> {
+        let mut d = serde_json::Deserializer::from_reader(StoredFile::open(storage, path)?);
+        // (it was written by this server, of what has limits)
+        d.disable_recursion_limit();
+        T::deserialize(&mut d)
+            .and_then(|v| d.end().map(|_| v))
+            .map_err(|e| EsError::new(500, "corrupt_index_exception", format!("{path}: {e}")))
+    }
+}
+
+impl std::io::Read for StoredFile<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = (self.size - self.at).min(buf.len() as u64) as usize;
         if n == 0 {
@@ -439,14 +464,9 @@ impl std::io::Read for MetaFile<'_> {
 /// many times that (each row has the names of its ignored fields in full), and a server that must have both at once
 /// may not start again with what it has accepted.
 fn read_meta(storage: &dyn Storage, path: String, base: &str) -> EsResult<Decoded> {
-    let size = storage.size(&path)?;
-    let file = MetaFile {
-        storage,
-        path,
-        at: 0,
-        size,
-    };
-    decode_meta_r(std::io::BufReader::with_capacity(256 << 10, file), size, base)
+    let file = StoredFile::open(storage, &path)?;
+    let size = file.get_ref().size;
+    decode_meta_r(file, size, base)
 }
 
 /// `_routing` by row, each value made one string as it is read.
@@ -2535,6 +2555,27 @@ impl std::io::Write for Written {
     }
 }
 
+/// Puts `v` in the place of the file `path`, as JSON. It is written as it is made: this cannot be refused.
+pub(crate) fn write_json(storage: &dyn Storage, path: &str, v: &impl serde::Serialize) -> EsResult<()> {
+    let tmp = format!("{path}.tmp");
+    let mut w = Written(storage.create(&tmp)?, None);
+    let done = {
+        let mut out = std::io::BufWriter::with_capacity(64 << 10, &mut w);
+        serde_json::to_writer(&mut out, v)
+            .map_err(|e| e.to_string())
+            .and_then(|_| std::io::Write::flush(&mut out).map_err(|e| e.to_string()))
+    };
+    if let Err(why) = done {
+        return Err(match w.1 {
+            Some(e) => e.into(),
+            None => EsError::new(500, "exception", why),
+        });
+    }
+    w.0.finish()?;
+    storage.rename(&tmp, path)?;
+    Ok(())
+}
+
 /// What a new mapping is checked for (an index that exists is opened as it is): its analyzers exist, and no
 /// field is indexed with one that is for searches only.
 pub fn check_analyzers(mapping: &Mapping, analyzers: &Registry) -> EsResult<()> {
@@ -3076,25 +3117,12 @@ impl Index {
             generation: u64,
             mapping: &'a Mapping,
         }
-        let path = format!("{}/mapping.json", self.uuid);
-        let tmp = format!("{path}.tmp");
-        // (written as it is read: this cannot be refused)
-        let mut w = Written(self.storage.create(&tmp)?, None);
         let mapping = &*mapping;
-        let done = {
-            let mut out = std::io::BufWriter::with_capacity(64 << 10, &mut w);
-            serde_json::to_writer(&mut out, &Kept { generation, mapping })
-                .map_err(|e| e.to_string())
-                .and_then(|_| std::io::Write::flush(&mut out).map_err(|e| e.to_string()))
-        };
-        if let Err(why) = done {
-            return Err(match w.1 {
-                Some(e) => e.into(),
-                None => EsError::new(500, "exception", why),
-            });
-        }
-        w.0.finish()?;
-        self.storage.rename(&tmp, &path)?;
+        write_json(
+            &*self.storage,
+            &format!("{}/mapping.json", self.uuid),
+            &Kept { generation, mapping },
+        )?;
         *kept = Some(generation);
         Ok(())
     }
@@ -3103,19 +3131,23 @@ impl Index {
     /// shards when that is the later one.
     pub fn later_mapping(storage: &dyn Storage, uuid: &str, catalog: (u64, Mapping)) -> EsResult<(u64, Mapping)> {
         let path = format!("{uuid}/mapping.json");
-        let Ok(size) = storage.size(&path) else {
+        #[derive(serde::Deserialize)]
+        struct Kept<M> {
+            #[serde(default)]
+            generation: u64,
+            mapping: M,
+        }
+        if storage.size(&path).is_err() {
             return Ok(catalog);
-        };
-        let corrupt = |e: serde_json::Error| EsError::new(500, "corrupt_index_exception", format!("{path}: {e}"));
-        let mut v: J = serde_json::from_slice(&storage.read_at(&path, 0, size as usize)?).map_err(corrupt)?;
-        let generation = v["generation"].as_u64().unwrap_or(0);
+        }
+        // (twice: the two mappings are not there at once)
+        let stamp: Kept<serde::de::IgnoredAny> = StoredFile::json(storage, &path)?;
+        let Kept { generation, .. } = stamp;
         if generation <= catalog.0 {
             return Ok(catalog);
         }
-        Ok((
-            generation,
-            serde_json::from_value(v["mapping"].take()).map_err(corrupt)?,
-        ))
+        drop(catalog);
+        Ok((generation, StoredFile::json::<Kept<Mapping>>(storage, &path)?.mapping))
     }
 
     /// Goes on counting the changes of the mapping where the files on the disk ended.
@@ -3198,10 +3230,11 @@ impl Index {
         }
     }
 
-    /// `parse_doc` for a document that was accepted before: it comes from a segment or from the journal, and a
-    /// limit that would refuse it as a new one, or memory that is short right now, must not lose it.
+    /// `parse_doc` for a document that was accepted before: it comes from a segment or from another copy, and a
+    /// limit that would refuse it as a new one must not lose it. (Nor may memory that is short right now, where the
+    /// caller has no other copy of it: that is up to the caller, see [`crate::memgov::acknowledged`].)
     pub fn parse_stored(&self, src: &J) -> EsResult<ParsedDoc> {
-        crate::memgov::acknowledged(|| self.parse_doc(src))
+        crate::memgov::accepted(|| self.parse_doc(src))
     }
 
     /// `parse_doc` key by key, for any mapping. A field that is not in it is an error ([`crate::mapping::not_agreed`]),
@@ -3605,6 +3638,9 @@ impl Index {
     /// `index.mapping.total_fields.limit`. `false`: such values are left out.
     fn add_dynamic(&self, path: &str, probe: &J) -> EsResult<bool> {
         if self.mapping_brief().adds_nothing(path, probe) {
+            return Ok(false);
+        }
+        if !self.learns && crate::mapping::is_fixed_but_quiet() && self.mapping_brief().adds_quiet(path, probe) {
             return Ok(false);
         }
         if !self.learns {
@@ -8062,7 +8098,66 @@ pub struct SegFile {
     /// (file suffix, size, crc32)
     pub files: Vec<(String, u64, u32)>,
     /// deleted rows (serialized RoaringBitmap)
+    #[serde(deserialize_with = "bytes_or_text")]
     pub deletes: Option<Vec<u8>>,
+}
+
+impl SegFile {
+    /// As a tree of values, where one is needed: the deleted rows as base64. As a list each of their bytes would be a
+    /// value of its own, seventy bytes long.
+    pub fn tree(&self) -> J {
+        use base64::Engine;
+        let text = self
+            .deletes
+            .as_ref()
+            .map(|d| base64::engine::general_purpose::STANDARD.encode(d));
+        serde_json::json!({"id": self.id, "base": self.base, "files": self.files, "deletes": text})
+    }
+}
+
+/// Bytes as a list of numbers, as manifests have them, or as base64 ([`SegFile::tree`]).
+fn bytes_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+    struct Bytes;
+    impl<'de> serde::de::Visitor<'de> for Bytes {
+        type Value = Option<Vec<u8>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("bytes")
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .map(Some)
+                .map_err(E::custom)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(b) = s.next_element::<u8>()? {
+                out.push(b);
+            }
+            Ok(Some(out))
+        }
+    }
+    d.deserialize_any(Bytes)
+}
+
+/// The segments of a shard and the operations in them, as files and messages have it. (Not as a tree of values, see
+/// [`SegFile::tree`].)
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+pub struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gen: Option<u64>,
+    #[serde(default)]
+    pub seq: u64,
+    pub segs: Vec<SegFile>,
+    /// of the pin of a snapshot
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_ms: Option<u64>,
 }
 
 impl Index {
@@ -8442,29 +8537,28 @@ impl Index {
                 deletes,
             });
         }
-        let body = serde_json::to_vec(&serde_json::json!({"seq": seq, "segs": list}))
-            .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-        let path = format!("{}/{shard}/manifest.json", self.uuid);
-        let tmp = format!("{path}.tmp");
-        let mut w = self.storage.create(&tmp)?;
-        w.write_all(&body)?;
-        w.finish()?;
-        self.storage.rename(&tmp, &path)?;
-        Ok(())
+        let manifest = Manifest {
+            seq,
+            segs: list,
+            ..Manifest::default()
+        };
+        write_json(
+            &*self.storage,
+            &format!("{}/{shard}/manifest.json", self.uuid),
+            &manifest,
+        )
     }
 
     /// Open shards from local manifests (single-node mode after a restart).
     pub fn load_local(&self) -> EsResult<()> {
         for sh in 0..self.shard_count() {
             let path = format!("{}/{sh}/manifest.json", self.uuid);
-            let Ok(size) = self.storage.size(&path) else { continue };
-            let raw = self.storage.read_at(&path, 0, size as usize)?;
-            let m: J = serde_json::from_slice(&raw)
-                .map_err(|e| EsError::new(500, "corrupt_index_exception", e.to_string()))?;
-            let files: Vec<SegFile> = serde_json::from_value(m["segs"].clone())
-                .map_err(|e| EsError::new(500, "corrupt_index_exception", format!("{path}: {e}")))?;
+            if self.storage.size(&path).is_err() {
+                continue;
+            }
+            let m: Manifest = StoredFile::json(&*self.storage, &path)?;
             let mut segs = Vec::new();
-            for f in files {
+            for f in m.segs {
                 let del = match &f.deletes {
                     Some(b) => Some(
                         RoaringBitmap::deserialize_from(&b[..])
@@ -8474,7 +8568,7 @@ impl Index {
                 };
                 segs.push((Arc::new(self.open_segment(f.id, &f.base)?), del));
             }
-            self.install_shared_segments(sh, segs, m["seq"].as_u64().unwrap_or(0))?;
+            self.install_shared_segments(sh, segs, m.seq)?;
         }
         Ok(())
     }

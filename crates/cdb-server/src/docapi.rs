@@ -214,6 +214,7 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
     if status >= 400 {
         return Err(error_of(status, &r));
     }
+    let r = crate::join::whole(r)?;
     let hit = r["hits"]["hits"].get(0);
     let explanation = match hit {
         Some(h) => h["_explanation"].clone(),
@@ -453,6 +454,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
             if status >= 400 {
                 return Err(error_of(status, &r));
             }
+            let r = crate::join::whole(r)?;
             if r["hits"]["total"]["value"].as_u64().unwrap_or(0) > 0 {
                 kept.push(i);
             }
@@ -700,6 +702,7 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
         if status >= 400 {
             return Err(error_of(status, &r));
         }
+        let r = crate::join::whole(r)?;
         let buckets = r["aggregations"]["t"]["buckets"].as_array().map_or(&[][..], |b| b);
         let terms: Vec<String> = buckets
             .iter()

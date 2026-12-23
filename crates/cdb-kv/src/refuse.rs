@@ -6,6 +6,12 @@
 //! left at any allocation, from there on none is refused. What a command only reads or makes for its reply needs no
 //! limit of its own.
 //!
+//! From the commit on nothing can be refused, so what the change takes has to be there before it: a command makes its
+//! copies, its reply and its journal records first, a value that a snapshot or a `COPY` holds too is copied first, a
+//! table that will hold more grows first ([`crate::ctx::Ctx::entry_mut`], [`crate::ctx::Ctx::str_grow`]), and for what
+//! can only be made later (the copies of the keys it touches, the records written into the journal and for the replicas)
+//! it asks for [`room`].
+//!
 //! What a command changes without a [`commit`], because it goes on reading after that (an expired key it removes, the
 //! table a map keeps), is a critical section: `cdb_common::sync::Firm`. Those of `std::collections::BTreeMap` are, too:
 //! the standard library does not expect one to be left while it splits a node.
@@ -18,6 +24,9 @@ pub struct Refuser {
     pub run: fn(&mut dyn FnMut()) -> Option<String>,
     /// The work begins to change something: it is not ended any more.
     pub commit: fn(),
+    /// The work will take this many bytes after it began to change something: it ends here if there is no room for
+    /// them.
+    pub room: fn(usize),
 }
 
 static REFUSER: OnceLock<Refuser> = OnceLock::new();
@@ -37,6 +46,30 @@ pub(crate) fn run<T>(f: impl FnOnce() -> T) -> Result<T, Reply> {
         (Some(x), _) => Ok(x),
         (None, why) => Err(Reply::err(format!("OOM {}", why.unwrap_or_default()))),
     }
+}
+
+/// Before the [`commit`]: the command will take about `bytes` more after it.
+#[inline]
+pub(crate) fn room(bytes: usize) {
+    // (little of it is never refused)
+    if bytes >= 128 << 10 {
+        if let Some(r) = REFUSER.get() {
+            (r.room)(bytes);
+        }
+    }
+}
+
+/// [`room`] for `n` things of `bytes` bytes together, which are copied into the journal, for the replicas and for those
+/// that are told of them.
+#[inline]
+pub(crate) fn copies(n: usize, bytes: usize) {
+    room(bytes.saturating_mul(4).saturating_add(n.saturating_mul(250)));
+}
+
+/// [`copies`] of journal records.
+pub(crate) fn records(recs: &[Vec<Vec<u8>>]) {
+    let n = recs.iter().map(Vec::len).sum();
+    copies(n, recs.iter().flatten().map(Vec::len).sum());
 }
 
 /// The command begins to change what others see.

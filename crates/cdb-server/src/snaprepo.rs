@@ -69,6 +69,45 @@ pub fn blob_name(base: &str, ext: &str) -> String {
     format!("blobs/{}.{ext}", base.replace('/', "_"))
 }
 
+/// The text of a snapshot document for the repository. There the deleted rows of a segment are a list of numbers, which
+/// is what the servers before this one read; in memory they are base64 ([`crate::index::SegFile::tree`]).
+fn text_of(doc: &J) -> Vec<u8> {
+    #[derive(Clone, Copy)]
+    struct At<'a>(&'a J, &'a [&'a str]);
+    impl serde::Serialize for At<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use base64::Engine;
+            let At(v, path) = *self;
+            let Some((next, below)) = path.split_first() else {
+                let bytes = v
+                    .as_str()
+                    .and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok());
+                return match bytes {
+                    Some(b) => s.collect_seq(b),
+                    None => v.serialize(s),
+                };
+            };
+            match v {
+                J::Object(o) => s.collect_map(o.iter().map(|(k, v)| match *next == "*" || next == k {
+                    true => (k, Part::Path(At(v, below))),
+                    false => (k, Part::Whole(v)),
+                })),
+                J::Array(a) if *next == "*" => s.collect_seq(a.iter().map(|v| At(v, below))),
+                v => v.serialize(s),
+            }
+        }
+    }
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum Part<'a> {
+        Path(At<'a>),
+        Whole(&'a J),
+    }
+    let path = ["payload", "*", "shards", "*", "segs", "*", "deletes"];
+    // (a map with text for keys has no errors)
+    serde_json::to_vec(&At(doc, &path)).unwrap_or_default()
+}
+
 /// Segment file names as they appear in manifests and snapshot payloads. They end up in object names of
 /// both the repository and the node's store, so they are validated wherever such metadata is read.
 pub fn validate_seg_file(base: &str, ext: &str) -> EsResult<()> {
@@ -165,7 +204,7 @@ impl Claim {
         for _ in 0..3 {
             let t = Instant::now();
             doc["heartbeat_ms"] = json!(util::now_ms() as u64);
-            if st.put_if_absent(key, doc.to_string().as_bytes())? {
+            if st.put_if_absent(key, &text_of(&doc))? {
                 let i = Arc::new(ClaimInner {
                     st: st.clone(),
                     key: key.to_string(),
@@ -254,7 +293,7 @@ impl Claim {
         self.i.beat()?;
         self.check()?;
         let t = Instant::now();
-        crate::objstore::in_time(FENCE, || self.i.st.put(&self.i.key, doc.to_string().as_bytes()))?;
+        crate::objstore::in_time(FENCE, || self.i.st.put(&self.i.key, &text_of(doc)))?;
         if t.elapsed() > FENCE {
             let mut have: HashSet<String> = self.i.st.list("blobs/")?.into_iter().collect();
             have.extend(self.i.st.list("kv/")?);
@@ -312,7 +351,7 @@ impl ClaimInner {
             return Ok(());
         }
         doc["heartbeat_ms"] = json!(util::now_ms() as u64);
-        crate::objstore::in_time(FENCE, || self.st.put(&self.key, doc.to_string().as_bytes()))?;
+        crate::objstore::in_time(FENCE, || self.st.put(&self.key, &text_of(&doc)))?;
         // (a write that took so long may have replaced the marker of a server that took this one for dead)
         if t.elapsed() > FENCE {
             self.lost.store(true, Ordering::SeqCst);
@@ -624,6 +663,17 @@ mod tests {
     fn snap_doc(name: &str, base: &str) -> J {
         json!({"snapshot": name, "state": "SUCCESS", "start_time_in_millis": 1,
                "payload": {"i": {"shards": [{"seq": 1, "segs": [{"id": 1, "base": base, "files": [["seg", 3, 7]], "deletes": null}]}]}}})
+    }
+
+    #[test]
+    fn deleted_rows_are_a_list_in_the_repository() {
+        let doc = json!({"state": "SUCCESS", "payload": {"i": {
+            "meta": {"deletes": "AQI=", "segs": [{"deletes": "AQI="}]},
+            "shards": [{"seq": 1, "segs": [{"id": 1, "deletes": "AQL/"}, {"id": 2, "deletes": null}]}, "odd"]}}});
+        let mut want = doc.clone();
+        want["payload"]["i"]["shards"][0]["segs"][0]["deletes"] = json!([1, 2, 255]);
+        assert_eq!(serde_json::from_slice::<J>(&text_of(&doc)).unwrap(), want);
+        assert_eq!(serde_json::from_slice::<J>(&text_of(&want)).unwrap(), want);
     }
 
     #[test]

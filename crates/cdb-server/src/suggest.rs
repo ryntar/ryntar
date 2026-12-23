@@ -134,12 +134,12 @@ fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) 
     let size = c.get("size").and_then(|x| x.as_u64()).unwrap_or(5) as usize;
     let skip_dups = c.get("skip_duplicates").and_then(|x| x.as_bool()).unwrap_or(false);
     let prefix = analyze(text);
-    let found = srv.dispatch(
+    let found = crate::join::whole(srv.dispatch(
         "POST",
         &format!("/{}/_search", crate::util::url_encode(index)),
         vec![],
         &json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": 10001}),
-    )?;
+    )?)?;
     // options are ranked by weight over the hits read here: past 10000 matches the best ones could be missed
     if found["hits"]["total"]["value"].as_u64().unwrap_or(0) > 10000 {
         return Err(EsError::unsupported(format!(
@@ -149,12 +149,12 @@ fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) 
     // the source shown, filtered as the request asks
     let shown = match source {
         None => None,
-        Some(f) => Some(srv.dispatch(
+        Some(f) => Some(crate::join::whole(srv.dispatch(
             "POST",
             &format!("/{}/_search", crate::util::url_encode(index)),
             vec![],
             &json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": false, "_source": f}),
-        )?),
+        )?)?),
     };
     let shown_by: std::collections::HashMap<(String, String), &J> = shown
         .as_ref()

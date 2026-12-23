@@ -330,9 +330,12 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
             }
         }
         let path = format!("/{temp}/_refresh");
-        crate::memgov::apart(|| srv.call("POST", &path, vec![], &J::Null));
+        let (status, v) = crate::memgov::apart(|| srv.call("POST", &path, vec![], &J::Null));
+        if status >= 400 {
+            return Err(crate::docapi::error_of(status, &v));
+        }
         // every stored query
-        let stored = crate::join::in_time(srv.dispatch(
+        let stored = crate::join::whole(srv.dispatch(
             "POST",
             &format!("/{}/_search", crate::util::url_encode(target)),
             vec![],
@@ -347,7 +350,7 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         for h in stored["hits"]["hits"].as_array().into_iter().flatten() {
             let src = source_of(h);
             let Some(q) = value_at(&src, field) else { continue };
-            let res = crate::join::in_time(srv.dispatch(
+            let res = crate::join::whole(srv.dispatch(
                 "POST",
                 &format!("/{temp}/_search"),
                 vec![],

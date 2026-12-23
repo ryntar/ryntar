@@ -1648,6 +1648,7 @@ impl Kv {
                 self.journal(&recs)
             };
             let fx = std::mem::take(&mut c.fx);
+            let _firm = c.firm.take();
             drop(c);
             self.post(fx);
         }

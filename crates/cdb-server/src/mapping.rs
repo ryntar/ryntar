@@ -85,6 +85,11 @@ impl FType {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+/// (What has its default is not written: there may be a hundred thousand of them, with little beside a path.)
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct FieldDef {
     pub path: String,
@@ -100,50 +105,50 @@ pub struct FieldDef {
     pub index: bool,
     /// The type as declared when it is stored as another one (`scaled_float` as a double, `wildcard` as a
     /// keyword, ...): `_mapping` prints the declared name.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<String>,
     /// Parameters that are printed back in `_mapping` as given.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, J>,
     /// `null_value`: what an explicit `null` is indexed as
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub null_value: Option<J>,
     /// `copy_to`: fields that also receive the values of this one
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy_to: Vec<String>,
     /// Source paths whose values are copied into this field (the other side of `copy_to`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy_from: Vec<String>,
     /// `ignore_malformed`: a value that does not parse is skipped (and the field listed in `_ignored`)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub ignore_malformed: bool,
     /// `normalizer` of a keyword field, by name, and the operations it stands for
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normalizer: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub norm_ops: Vec<NormOp>,
     /// `scaling_factor` of a `scaled_float`: values are rounded to a multiple of its reciprocal
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scaling: Option<f64>,
     /// `constant_keyword`: the value every document has
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constant: Option<String>,
     /// `token_count`: the analyzer whose tokens are counted
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_count: Option<String>,
     /// A field alias: the path it stands for. The definition is a copy of the target's.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_of: Option<String>,
     /// An internal field (a key of a `flattened` object): not printed, not matched by patterns.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub hidden: bool,
     /// The innermost `nested` object the field is in: its values are stored per nested object, in the table
     /// of that path (see `nested`), and not with the document.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested: Option<String>,
     /// The enclosing levels that hold the values too (`include_in_parent`, `include_in_root`): paths of
     /// nested objects, the empty string for the document itself.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<String>,
 }
 
@@ -209,11 +214,11 @@ fn vector_dims(f: &FieldDef) -> Option<u32> {
 }
 
 thread_local! {
-    static FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FIXED: std::cell::Cell<Fix> = const { std::cell::Cell::new(Fix::Nothing) };
 }
 
 /// While it lives, documents parsed on this thread do not extend a mapping (see [`fix`]).
-pub struct Fixed(bool);
+pub struct Fixed(Fix);
 
 impl Drop for Fixed {
     fn drop(&mut self) {
@@ -224,11 +229,28 @@ impl Drop for Fixed {
 /// In a cluster the masters give new fields their columns. A write that would add one to the mapping of this node
 /// alone fails with [`not_agreed`] from here on; the caller agrees the field and tries again.
 pub fn fix() -> Fixed {
-    Fixed(FIXED.with(|f| f.replace(true)))
+    Fixed(FIXED.with(|f| f.replace(Fix::All)))
+}
+
+/// [`fix`], but fields without a column (see [`Mapping::adds_quiet`]) need no agreement: for a replica, whose documents
+/// the primary has taken, and while there are masters that do not know how to take such fields.
+pub fn fix_columns() -> Fixed {
+    Fixed(FIXED.with(|f| f.replace(Fix::Columns)))
 }
 
 pub fn is_fixed() -> bool {
-    FIXED.with(|f| f.get())
+    FIXED.with(|f| f.get()) != Fix::Nothing
+}
+
+pub fn is_fixed_but_quiet() -> bool {
+    FIXED.with(|f| f.get()) == Fix::Columns
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fix {
+    Nothing,
+    Columns,
+    All,
 }
 
 const NOT_AGREED: &str = "mapping_not_agreed_exception";
@@ -633,14 +655,57 @@ impl Mapping {
         }
     }
 
+    /// What has no column of a mapping made from this one: fields that are only kept (`binary`, `enabled: false`).
+    pub fn merge_quiet(&mut self, other: &Mapping) {
+        for path in other
+            .disabled
+            .iter()
+            .filter(|p| !self.disabled.contains(*p))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            self.disabled.insert(path);
+        }
+        for (path, d) in &other.declared {
+            if !self.declared.contains_key(path) {
+                self.declared.insert(path.clone(), d.clone());
+            }
+        }
+    }
+
+    /// Whether the field that a value at `path` would get is one that is only kept ([`Mapping::merge_quiet`]).
+    pub fn adds_quiet(&self, path: &str, v: &J) -> bool {
+        let mut alone = Mapping {
+            dynamic_templates: self.dynamic_templates.clone(),
+            dynamic_date_formats: self.dynamic_date_formats.clone(),
+            date_detection: self.date_detection,
+            numeric_detection: self.numeric_detection,
+            ..Mapping::default()
+        };
+        matches!(self.dynamic_at(path).0, Dynamic::True)
+            && matches!(alone.dynamic_field(path, v), Ok(Some(())))
+            && alone.fields.is_empty()
+            && alone.objects.is_empty()
+            && !alone.disabled.is_empty()
+    }
+
     /// Whether this mapping knows something from documents that `base` does not.
     pub fn learned_over(&self, base: &Mapping) -> bool {
+        self.columns_over(base) || self.quiet_over(base)
+    }
+
+    /// [`Mapping::learned_over`] of what [`Mapping::merge_new_fields`] takes over.
+    pub fn columns_over(&self, base: &Mapping) -> bool {
         self.fields.iter().any(|(path, f)| match base.fields.get(path) {
             None => true,
             Some(b) => vector_dims(b) == Some(0) && vector_dims(f) != Some(0),
         }) || self.objects.iter().any(|o| !base.objects.contains(o))
             || self.nested.keys().any(|n| !base.nested.contains_key(n))
-            || self.disabled.iter().any(|n| !base.disabled.contains(n))
+    }
+
+    /// [`Mapping::learned_over`] of what [`Mapping::merge_quiet`] takes over.
+    pub fn quiet_over(&self, base: &Mapping) -> bool {
+        self.disabled.iter().any(|n| !base.disabled.contains(n))
             || self.declared.keys().any(|n| !base.declared.contains_key(n))
     }
 

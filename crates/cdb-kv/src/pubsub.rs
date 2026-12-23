@@ -62,8 +62,16 @@ impl Conn {
     /// Writes `b` whole, after what waits; a client that does not read is disconnected (the socket has a write
     /// timeout). For the thread of the connection.
     pub fn send(&self, b: &[u8]) -> bool {
-        if self.is_dead() || b.is_empty() {
+        if b.is_empty() {
             return !self.is_dead();
+        }
+        self.send_pieces(|put| put(b))
+    }
+
+    /// [`Conn::send`] of what `all` gives in pieces; nothing else is written between them.
+    pub fn send_pieces(&self, all: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) -> bool) -> bool {
+        if self.is_dead() {
+            return false;
         }
         let Some(mut s) = self.s.as_ref() else { return true };
         let _w = self.w.lock().unwrap_or_else(|p| p.into_inner());
@@ -73,7 +81,7 @@ impl Conn {
                 return false;
             }
         }
-        if s.write_all(b).is_err() {
+        if !all(&mut |b| s.write_all(b).is_ok()) {
             self.kill();
             return false;
         }

@@ -173,7 +173,31 @@ fn join_field(srv: &Server, target: &str) -> EsResult<Option<(String, Vec<(Strin
 }
 
 /// The answer of a search inside another one: with a part of its hits the outer one would be wrong without a sign.
-pub(crate) fn in_time(res: J) -> EsResult<J> {
+/// (A field that some indices do not have fails there, as it always did: they have nothing to give.)
+pub(crate) fn whole(res: J) -> EsResult<J> {
+    let failures = res["_shards"]["failures"].as_array();
+    let failed = failures
+        .into_iter()
+        .flatten()
+        .find(|f| f["reason"]["type"] != "query_shard_exception");
+    if let Some(f) = failed {
+        let why = &f["reason"];
+        let short = why["type"] == "circuit_breaking_exception";
+        return Err(EsError::new(
+            if short { 429 } else { 503 },
+            if short {
+                "circuit_breaking_exception"
+            } else {
+                "search_phase_execution_exception"
+            },
+            format!(
+                "an inner search of the request has no answer of the shard [{}] of [{}]: {}",
+                f["shard"],
+                f["index"].as_str().unwrap_or(""),
+                why["reason"].as_str().unwrap_or("")
+            ),
+        ));
+    }
     if res["timed_out"].as_bool() == Some(true) {
         return Err(EsError::new(
             504,
@@ -197,7 +221,7 @@ fn matches(srv: &Server, target: &str, query: J, scores: bool) -> EsResult<Vec<(
         "sort": if scores { json!(["_score"]) } else { json!(["_doc"]) },
         "track_scores": scores
     });
-    let res = in_time(srv.dispatch(
+    let res = whole(srv.dispatch(
         "POST",
         &format!("/{}/_search", crate::util::url_encode(target)),
         vec![],
@@ -383,7 +407,7 @@ pub fn fill_inner_hits(srv: &Server, target: &str, out: &mut J, specs: &[InnerSp
                     req[k] = v.clone();
                 }
             }
-            let res = in_time(srv.dispatch(
+            let res = whole(srv.dispatch(
                 "POST",
                 &format!("/{}/_search", crate::util::url_encode(&index)),
                 vec![],

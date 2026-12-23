@@ -250,6 +250,276 @@ impl Target {
     }
 }
 
+/// Every command that writes, on a large value and on a shared copy of one: what a command needs, it has to have before
+/// it changes anything.
+fn kv_writes(t: &Target, kind: &str) {
+    if t.kv.is_none() {
+        return;
+    }
+    let args = |x: &str| x.split(' ').map(String::from).collect::<Vec<String>>();
+    let long = |x: &str, n: usize| -> Vec<String> {
+        let v = t.n(n);
+        args(x)
+            .into_iter()
+            .map(|a| if a == "LONG" { "v".repeat(v) } else { a })
+            .collect()
+    };
+    let n = t.n(600_000);
+    let fill = "f".repeat(100);
+    // (the value `a`, and `o` with half of it)
+    let one = |i: usize| -> Vec<String> {
+        match kind {
+            "list" => vec![format!("{i}{fill}")],
+            "set" => vec![format!("{i}{fill}")],
+            "zset" => vec![i.to_string(), format!("{i}{fill}")],
+            "hash" => vec![format!("f{i}"), format!("{i}{fill}")],
+            "geo" => vec![(i % 170).to_string(), (i % 80).to_string(), format!("{i}{fill}")],
+            _ => vec![],
+        }
+    };
+    let push = match kind {
+        "list" => "RPUSH",
+        "set" => "SADD",
+        "zset" => "ZADD",
+        "hash" => "HSET",
+        "geo" => "GEOADD",
+        _ => "",
+    };
+    let mut answers = Vec::new();
+    let mut run = |c: &[Vec<String>]| {
+        let shown: String = c.last().unwrap().join(" ").chars().take(60).collect();
+        let a = t.redis(c).replace("\r\n", " ");
+        let a: String = a.chars().take(70).collect();
+        answers.push(format!("{shown}: {a}"));
+    };
+    let text = |key: &str, n: usize| vec!["SET".to_string(), key.into(), "x".repeat(n)];
+    match kind {
+        "string" => {
+            run(&[text("a", t.n(100 << 20))]);
+            run(&[text("o", t.n(50 << 20))]);
+        }
+        "json" => {
+            let list = |n: usize| format!("{{\"l\":[{}],\"n\":1,\"b\":true,\"s\":\"x\"}}", many("\"abcdefgh\"", n));
+            run(&[["JSON.SET", "a", "$", &list(t.n(1_500_000))].map(String::from).to_vec()]);
+            run(&[["JSON.SET", "o", "$", &list(t.n(500_000))].map(String::from).to_vec()]);
+        }
+        "stream" => {
+            for key in ["a", "o"] {
+                let all: Vec<_> = (0..n / 2)
+                    .map(|i| args(&format!("XADD {key} {}-1 f {i}{fill}", i + 1)))
+                    .collect();
+                all.chunks(20_000).for_each(&mut run);
+                run(&[args(&format!("XGROUP CREATE {key} g 0"))]);
+            }
+        }
+        _ => {
+            for (key, n) in [("a", n), ("o", n / 2)] {
+                for from in (0..n).step_by(10_000) {
+                    let mut c = vec![push.to_string(), key.into()];
+                    c.extend((from..n.min(from + 10_000)).flat_map(&one));
+                    run(&[c]);
+                }
+            }
+        }
+    }
+    // `c` is a copy of `a` each time
+    let commands: &[&str] = match kind {
+        "list" => &[
+            "LPUSH c x",
+            "RPUSH c x",
+            "LPUSHX c x",
+            "RPUSHX c x",
+            "RPUSH c LONG",
+            "LPOP c",
+            "RPOP c",
+            "LPOP c 9999999",
+            "LSET c 5 y",
+            "LSET c 5 LONG",
+            "LREM c 0 x",
+            "LTRIM c 1 -2",
+            "LINSERT c BEFORE x y",
+            "LMOVE c d LEFT RIGHT",
+            "LMOVE c c LEFT RIGHT",
+            "LMOVE d c LEFT RIGHT",
+            "RPOPLPUSH c d",
+            "BLPOP c 1",
+            "BRPOP c 1",
+            "BLMOVE c d LEFT RIGHT 1",
+            "LMPOP 1 c LEFT COUNT 9999999",
+            "BLMPOP 1 1 c LEFT COUNT 9999999",
+            "BRPOPLPUSH c d 1",
+            "SORT c ALPHA STORE d",
+            "SORT c ALPHA STORE c",
+        ],
+        "set" => &[
+            "SADD c x",
+            "SADD c LONG",
+            "SREM c x",
+            "SPOP c",
+            "SPOP c 9999999",
+            "SPOP c 1000",
+            "SMOVE c d x",
+            "SMOVE d c x",
+            "SINTERSTORE d c a",
+            "SUNIONSTORE d c o",
+            "SDIFFSTORE d c o",
+            "SUNIONSTORE c c o",
+            "SORT c ALPHA STORE d",
+        ],
+        "zset" => &[
+            "ZADD c 1 x",
+            "ZADD c 1 LONG",
+            "ZINCRBY c 1 x",
+            "ZREM c x",
+            "ZREMRANGEBYSCORE c 0 9999999",
+            "ZREMRANGEBYRANK c 1 -2",
+            "ZREMRANGEBYLEX c - +",
+            "ZPOPMIN c",
+            "ZPOPMAX c 9999999",
+            "ZPOPMIN c 9999999",
+            "ZUNIONSTORE d 2 c o",
+            "ZINTERSTORE d 2 c a",
+            "ZDIFFSTORE d 2 c o",
+            "ZUNIONSTORE c 2 c o",
+            "ZRANGESTORE d c 0 -1",
+            "ZMPOP 1 c MIN COUNT 9999999",
+            "BZMPOP 1 1 c MIN COUNT 9999999",
+            "BZPOPMIN c 1",
+            "BZPOPMAX c 1",
+            "SORT c ALPHA STORE d",
+        ],
+        "hash" => &[
+            "HSET c x y",
+            "HSET c x LONG",
+            "HMSET c x y",
+            "HSETNX c x y",
+            "HDEL c f1",
+            "HINCRBY c x 1",
+            "HINCRBYFLOAT c x 1.5",
+        ],
+        "geo" => &[
+            "GEOADD c 1 1 x",
+            "GEORADIUS c 0 0 30000 km STORE d",
+            "GEORADIUSBYMEMBER c x 30000 km STORE d",
+            "GEOSEARCHSTORE d c FROMLONLAT 0 0 BYRADIUS 30000 km",
+        ],
+        "string" => &[
+            "SET c LONG",
+            "SETNX c LONG",
+            "SETEX c 100 LONG",
+            "PSETEX c 100000 LONG",
+            "GETSET c LONG",
+            "GETDEL c",
+            "GETEX c EX 100",
+            "SET c x GET",
+            "MSET c LONG d LONG",
+            "MSETNX e LONG f LONG",
+            "APPEND c x",
+            "APPEND c LONG",
+            "SETRANGE c 5 x",
+            "SETRANGE c 250000000 x",
+            "SETBIT c 1 1",
+            "SETBIT c 2000000000 1",
+            "SETRANGE new 200000000 x",
+            "BITOP NOT d c",
+            "BITOP AND d c o",
+            "BITFIELD c SET u8 0 1",
+            "BITFIELD c SET u8 2000000000 1",
+            "PFADD p a b",
+            "PFMERGE p p q",
+            "INCR i",
+            "DECR i",
+            "INCRBY i 5",
+            "DECRBY i 5",
+            "INCRBYFLOAT i 1.5",
+        ],
+        "json" => &[
+            "JSON.SET c $.n 2",
+            "JSON.SET c $.l[*] 2",
+            "JSON.SET c $.l[*] {\"a\":[1,2,3]}",
+            "JSON.MSET c $.n 2 d $ [1]",
+            "JSON.DEL c $.l[*]",
+            "JSON.FORGET c $.n",
+            "JSON.NUMINCRBY c $.n 1",
+            "JSON.NUMMULTBY c $.n 2",
+            "JSON.STRAPPEND c $.s \"abc\"",
+            "JSON.STRAPPEND c $.l[*] \"abcdefghabcdefghabcdefgh\"",
+            "JSON.ARRAPPEND c $.l 1",
+            "JSON.ARRINSERT c $.l 0 1",
+            "JSON.ARRPOP c $.l",
+            "JSON.ARRTRIM c $.l 1 5",
+            "JSON.TOGGLE c $.b",
+            "JSON.CLEAR c $",
+            "JSON.MERGE c $ {\"m\":1}",
+            "JSON.MERGE c $.l null",
+        ],
+        _ => &[
+            "XADD c * f v",
+            "XADD c * f LONG",
+            "XADD c MAXLEN 1 * f v",
+            "XDEL c 1-1",
+            "XTRIM c MAXLEN 1",
+            "XREADGROUP GROUP g one STREAMS c >",
+            "XREADGROUP GROUP g one NOACK STREAMS c >",
+            "XGROUP CREATE c h 0",
+            "XGROUP SETID c g 0",
+            "XGROUP DESTROY c g",
+            "XGROUP CREATECONSUMER c g two",
+            "XACK c g 1-1",
+            "XCLAIM c g two 0 1-1",
+            "XSETID c 99999999-1",
+            "XREADGROUP GROUP g one COUNT 9 STREAMS c >",
+        ],
+    };
+    let keys = [
+        "DEL c",
+        "UNLINK c",
+        "EXPIRE c 100",
+        "PEXPIRE c 100000",
+        "EXPIREAT c 99999999999",
+        "PEXPIREAT c 99999999999999",
+        "PERSIST c",
+        "RENAME c d",
+        "RENAMENX c e",
+        "COPY c e",
+        "MOVE c 1",
+        "SWAPDB 0 1",
+        "DEL c d",
+        "GETDEL c",
+    ];
+    for c in commands.iter().chain(&keys) {
+        let copy = args("COPY a c REPLACE");
+        run(&[copy.clone(), long(c, 80 << 20)]);
+        if *c == "SWAPDB 0 1" {
+            run(&[args(c)]);
+        }
+        // the same as a part of a transaction, after which another change is made
+        run(&[
+            copy,
+            args("MULTI"),
+            long(c, 80 << 20),
+            args("DEL e f new"),
+            args("EXEC"),
+        ]);
+        run(&[args("DEL c d e f new p q i")]);
+    }
+    if kind == "stream" {
+        // (all of it is pending, and another consumer gets it)
+        let copy = args("COPY a c REPLACE");
+        run(&[copy, args("XREADGROUP GROUP g one STREAMS c >")]);
+        run(&[args("XAUTOCLAIM c g two 0 0 COUNT 9999999")]);
+        run(&[args("XTRIM c MAXLEN 0")]);
+    }
+    // what is there in the text of a dump, and from a script
+    run(&[args("COPY a c REPLACE"), args("DUMP c")]);
+    let script = "redis.call('COPY','a','c','REPLACE') redis.call('RENAME','c','d') return redis.call('DEL','d')";
+    run(&[vec!["EVAL".into(), script.into(), "0".into()]]);
+    run(&[args("COPY a c"), args("FLUSHDB")]);
+    println!("  1/{}:\n    {}", t.part, answers.join("\n    "));
+    let refused = answers.iter().filter(|a| a.contains("OOM")).count();
+    println!("  1/{}: {refused} of {} refused", t.part, answers.len());
+}
+
 fn many(what: &str, n: usize) -> String {
     vec![what; n].join(",")
 }
@@ -1762,6 +2032,55 @@ const ATTACKS: &[Attack] = &[
         c.push(s(&["FT.SEARCH", "i", &format!("@s:{{{tags}}}")]));
         println!("  1/{}: {:?}", t.part, t.redis(&c));
     }),
+    ("flattened keys of three indices", |t| {
+        let keys = t.n(100_000);
+        for x in 0..3 {
+            let i = format!("{}x{x}", t.ix());
+            t.ok(
+                "PUT",
+                &format!("/{i}"),
+                json!({"mappings": {"properties": {"f": {"type": "flattened"}}}}),
+            );
+            for from in (0..keys).step_by(5_000) {
+                let f = map(keys.min(from + 5_000) - from, |k| {
+                    (format!("k{}", from + k), json!("v"))
+                });
+                t.json("POST", &format!("/{i}/_doc"), json!({"f": f}));
+            }
+            t.send("POST", &format!("/{i}/_refresh"), "");
+            t.send("GET", &format!("/{i}/_mapping"), "");
+        }
+    }),
+    ("kv writes to a list", |t| kv_writes(t, "list")),
+    ("kv writes to a set", |t| kv_writes(t, "set")),
+    ("kv writes to a zset", |t| kv_writes(t, "zset")),
+    ("kv writes to a hash", |t| kv_writes(t, "hash")),
+    ("kv writes to a geo set", |t| kv_writes(t, "geo")),
+    ("kv writes to a string", |t| kv_writes(t, "string")),
+    ("kv writes to a json value", |t| kv_writes(t, "json")),
+    ("kv writes to a stream", |t| kv_writes(t, "stream")),
+    ("kv commands over long keys", |t| {
+        let s = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let long = "k".repeat(t.n(2 << 20));
+        let mut c: Vec<_> = (0..60)
+            .map(|k| s(&["HSET", &format!("{long}{k}"), "v", "a b"]))
+            .collect();
+        c.push(s(&["DBSIZE"]));
+        println!("  1/{}: {}", t.part, t.redis(&c));
+        for c in [
+            s(&["FT.CREATE", "x", "PREFIX", "1", "k", "SCHEMA", "v", "TEXT"]),
+            s(&["FT.SEARCH", "x", "a", "LIMIT", "0", "1000"]),
+            s(&["KEYS", "*"]),
+            s(&["SCAN", "0", "COUNT", "1000"]),
+            s(&["SWAPDB", "0", "1"]),
+            s(&["SWAPDB", "0", "1"]),
+            s(&["FT.DROPINDEX", "x", "DD"]),
+            s(&["FLUSHDB"]),
+        ] {
+            let a: String = t.redis(std::slice::from_ref(&c)).chars().take(100).collect();
+            println!("  1/{}: {}: {a:?}", t.part, c[0]);
+        }
+    }),
     ("filters in filters of a path", |t| {
         // (levels of the document, and filters that start at its root again)
         for (deep, filters) in [(120, 60), (120, 4), (8, 60)] {
@@ -1862,10 +2181,10 @@ fn has_all(now: &str, before: &str) -> bool {
             .collect()
     };
     let now = counts(now);
-    now.len() == before.lines().count()
-        && counts(before)
-            .iter()
-            .all(|(name, n)| now.iter().any(|(o, m)| o == name && m >= n))
+    let had = counts(before);
+    // (an index without a number was not open: it has lost what it had)
+    assert_eq!(had.len(), before.lines().count(), "an index has no number: {before}");
+    now.len() == had.len() && had.iter().all(|(name, n)| now.iter().any(|(o, m)| o == name && m >= n))
 }
 
 /// Waits until the server is a cluster of `nodes`; 0: it is none.
@@ -1943,6 +2262,15 @@ fn attacked(name: &str, nodes: usize) {
     little_memory();
     let start = || {
         let config = match nodes {
+            0 if name.starts_with("kv ") => Config {
+                memory_limit: Some(TOTAL / 4 * 3),
+                kv: Some(KvConfig {
+                    addr: "127.0.0.1:0".into(),
+                    maxmemory: Some(TOTAL / 8 * 5),
+                    ..KvConfig::default()
+                }),
+                ..config(&dir)
+            },
             0 => Config {
                 kv: Some(KvConfig {
                     addr: "127.0.0.1:0".into(),
@@ -2089,10 +2417,15 @@ fn attack(nodes: usize, side_by_side: usize) {
                     let err = String::from_utf8_lossy(&out.stderr);
                     let took = start.elapsed().as_secs();
                     let told = err.contains(cdb_server::UNSTOPPABLE);
-                    let good = out.status.success() && !told;
+                    let said = answers(&text);
+                    // (an attack whose every request is refused for its form attacks nothing)
+                    let formless = !said.is_empty() && said.split(", ").all(|a| a.ends_with("x 400"));
+                    let good = out.status.success() && !told && !formless;
                     let name = &format!("{nodes}: {name}");
-                    if good {
-                        println!("ok     {name} ({took} s): {}", answers(&text));
+                    if good && said.is_empty() && nodes > 0 && !text.contains("+OK") {
+                        println!("ok     {name} ({took} s): nothing to attack in a cluster");
+                    } else if good {
+                        println!("ok     {name} ({took} s): {said}");
                     } else {
                         println!("FAILED {name} ({took} s): {}", out.status);
                         failed.lock().unwrap().push(name.to_string());

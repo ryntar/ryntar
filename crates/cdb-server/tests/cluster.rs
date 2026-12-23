@@ -1516,6 +1516,35 @@ fn what_updates_add_to_the_mapping_every_node_keeps() {
     }
 }
 
+/// Fields that are only kept have no column, and the masters have to take them all the same.
+#[test]
+fn a_dynamic_template_may_make_a_field_that_is_only_kept() {
+    let c = Cluster::start("kept");
+    c.call(
+        0,
+        "PUT",
+        "/b",
+        r#"{"settings":{"number_of_replicas":2},"mappings":{"dynamic_templates":[{"b":{"match":"b_*","mapping":{"type":"binary"}}}]}}"#,
+    );
+    for n in 0..3 {
+        let doc = format!(r#"{{"b_{n}":"aGVsbG8="}}"#);
+        c.call(n, "PUT", &format!("/b/_doc/{n}"), &doc);
+        c.call(n, "PUT", &format!("/b/_doc/again{n}"), &doc);
+    }
+    c.call(0, "POST", "/b/_refresh", "");
+    for n in 0..3 {
+        let m = c.call(n, "GET", "/b/_mapping", "");
+        for f in ["b_0", "b_1", "b_2"] {
+            assert_eq!(
+                m["b"]["mappings"]["properties"][f]["type"],
+                json!("binary"),
+                "node {n}: {m}"
+            );
+        }
+        assert_eq!(c.call(n, "GET", "/b/_count", "")["count"], json!(6), "node {n}");
+    }
+}
+
 /// A primary that is stopped in order hands its shard over: it took writes for the rest of its lease after another
 /// node had become the primary.
 #[cfg(unix)]

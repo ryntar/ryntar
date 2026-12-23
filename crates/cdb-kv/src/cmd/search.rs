@@ -887,11 +887,6 @@ fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>
     Ok(r)
 }
 
-/// The documents of the index now, in the order of their ids.
-fn docs(c: &mut Ctx, ix: &Index) -> Result<Vec<Arc<Doc>>, Reply> {
-    with_docs(c, ix, |ds, _| ds.values().cloned().collect())
-}
-
 // ---- queries ----
 
 #[derive(Clone, Debug)]
@@ -2536,7 +2531,6 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(i) => i,
         Err(e) => return e,
     };
-    save(c, &ix);
     // (the documents there now get their ids in the order the keys are found)
     let now = c.now;
     let mut keys: Vec<Bytes> = Vec::new();
@@ -2547,10 +2541,15 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
         }
     }
+    crate::refuse::room(keys.len() * 200);
+    save(c, &ix);
     let mut ft = c.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
     let ft = &mut *ft;
     for k in keys {
-        doc_id(&mut ft.ids, &mut ft.next, &k);
+        if let std::collections::hash_map::Entry::Vacant(v) = ft.ids.entry(k) {
+            ft.next += 1;
+            v.insert(ft.next);
+        }
     }
     Reply::Ok
 }
@@ -2621,13 +2620,22 @@ pub fn dropindex(c: &mut Ctx, a: &[Bytes]) -> Reply {
         _ => return cmd::syntax(),
     };
     if dd {
-        let ds = match docs(c, &ix) {
-            Ok(ds) => ds,
-            Err(e) => return e,
-        };
-        for d in ds {
-            c.del(&d.key);
-            c.journal(vec![b"DEL".to_vec(), d.key.clone()]);
+        // (looked at one by one: what is built for a search may not fit)
+        let now = c.now;
+        let mut recs = Vec::new();
+        for g in c.lk.shards() {
+            for e in g.all() {
+                let mine =
+                    !e.expired(now) && crate::dbs::is_of(0, &e.key) && ix.prefixes.iter().any(|p| e.key.starts_with(p));
+                if mine && build_doc(&ix, &e.key, &e.val, 0).is_some() {
+                    recs.push(vec![b"DEL".to_vec(), e.key.clone()]);
+                }
+            }
+        }
+        let keys: Vec<Bytes> = recs.iter().map(|r| r[1].clone()).collect();
+        c.journals(recs);
+        for k in &keys {
+            c.del(k);
         }
     }
     let k = format!("{META_PREFIX}{}", ix.name);

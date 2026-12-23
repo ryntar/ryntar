@@ -58,6 +58,18 @@ fn doc_mut<'c>(c: &'c mut Ctx, key: &[u8]) -> Result<Option<&'c mut J>, Reply> {
     }
 }
 
+/// About what the values at `places` take when each of them grows by a little: a text or a table is copied into one twice
+/// as large.
+fn grown(root: &J, places: &[Vec<Step>]) -> usize {
+    let one = |v: &J| match v {
+        J::Str(s) => 2 * s.len(),
+        J::Arr(a) => 2 * a.len() * std::mem::size_of::<J>(),
+        J::Obj(o) => 2 * o.len() * (std::mem::size_of::<J>() + 64),
+        _ => 0,
+    };
+    places.iter().filter_map(|q| at(root, q)).map(one).sum()
+}
+
 fn text(v: &J) -> Reply {
     Reply::Bulk(v.to_text().into_bytes())
 }
@@ -143,7 +155,7 @@ fn write_each(
     p: &Path,
     mut f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
-    let root = match doc_mut(c, key)? {
+    let root = match doc(c, key)? {
         Some(r) => r,
         None => return Err(no_key()),
     };
@@ -151,7 +163,11 @@ fn write_each(
     if p.legacy && found.is_empty() {
         return Err(missing(p));
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(found.len());
+    crate::refuse::room(found.len() * 100 + grown(root, &found));
+    let Some(root) = doc_mut(c, key)? else {
+        return Err(no_key());
+    };
     for q in &found {
         if let Some(v) = at_mut(root, q) {
             out.push(f(v));
@@ -186,6 +202,7 @@ fn fits(c: &mut Ctx, key: &[u8], p: &Path, more: usize, depth: usize) -> Result<
 
 /// Refuses a change that puts `each` bytes into every one of `n` places when they do not fit.
 fn copies(c: &mut Ctx, n: usize, each: usize) -> Result<(), Reply> {
+    crate::refuse::room(n.saturating_mul(each));
     if n < 2 {
         return Ok(());
     }
@@ -261,17 +278,24 @@ fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result
     copies(c, found.len().max(parents.len()), v.held() + name.len())?;
     if !found.is_empty() {
         let Some(root) = doc_mut(c, key)? else { return Ok(false) };
-        for q in &found {
-            if let Some(x) = at_mut(root, q) {
-                *x = v.clone();
+        // (the last of them gets the value itself)
+        let mut v = Some(v);
+        for (i, q) in found.iter().enumerate() {
+            let one = if i + 1 == found.len() { v.take() } else { v.clone() };
+            if let (Some(x), Some(one)) = (at_mut(root, q), one) {
+                *x = one;
             }
         }
         return Ok(true);
     }
+    let more = doc(c, key)?.map_or(0, |r| grown(r, &parents));
+    crate::refuse::room(more);
     let Some(root) = doc_mut(c, key)? else { return Ok(false) };
-    for q in &parents {
-        if let Some(J::Obj(m)) = at_mut(root, q) {
-            m.insert(name.clone(), v.clone());
+    let mut v = Some(v);
+    for (i, q) in parents.iter().enumerate() {
+        let one = if i + 1 == parents.len() { v.take() } else { v.clone() };
+        if let (Some(J::Obj(m)), Some(one)) = (at_mut(root, q), one) {
+            m.insert(name.clone(), one);
         }
     }
     Ok(true)
@@ -637,14 +661,18 @@ fn num_op(c: &mut Ctx, a: &[Bytes], mul: bool) -> Reply {
         return shaped(&p, items);
     }
     // (a JSONPath gives one text: the new values, null where there was no number)
-    let vals: Vec<J> = items
-        .into_iter()
-        .map(|r| match r {
-            Ok(Reply::Bulk(b)) => json::parse(&b).unwrap_or(J::Null),
-            _ => J::Null,
-        })
-        .collect();
-    text(&J::Arr(vals))
+    let mut out = b"[".to_vec();
+    for (i, r) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(match r {
+            Ok(Reply::Bulk(b)) => b,
+            _ => b"null",
+        });
+    }
+    out.push(b']');
+    Reply::Bulk(out)
 }
 
 pub fn numincrby(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -897,6 +925,11 @@ pub fn merge(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if let Err(e) = fits(c, &a[1], &p, 0, patch.depth()).and_then(|()| copies(c, found.len(), patch.held())) {
         return e;
     }
+    let more = match doc(c, &a[1]) {
+        Ok(Some(r)) => grown(r, &found),
+        _ => 0,
+    };
+    crate::refuse::room(more);
     let Ok(Some(root)) = doc_mut(c, &a[1]) else {
         return Reply::Ok;
     };

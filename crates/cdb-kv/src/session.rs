@@ -295,7 +295,7 @@ impl Session {
         }
     }
 
-    fn reply(&self, out: &mut Vec<u8>, r: &Reply) {
+    fn reply(&mut self, out: &mut Vec<u8>, r: &Reply) {
         if let Reply::Err(e) = r {
             count_error(e);
         }
@@ -306,7 +306,7 @@ impl Session {
         if self.reply_off.get() {
             return;
         }
-        // (a long one is written while the reply it is made of is there)
+        // (a long one as text beside the reply it is made of would take the memory twice)
         let short = match r {
             Reply::Bulk(b) => b.len() < LONG,
             Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => a.is_empty(),
@@ -317,11 +317,10 @@ impl Session {
             resp::write(out, r, self.v3);
             return;
         }
-        let was = out.len();
-        if let Err(e) = crate::refuse::run(|| resp::write(out, r, self.v3)) {
-            out.truncate(was);
-            count_error("OOM");
-            resp::write(out, &e, self.v3);
+        // (what it says has been done, so it cannot be refused any more: it goes out as it is written)
+        if self.flush(out) {
+            let v3 = self.v3;
+            self.conn.send_pieces(|put| resp::write_long(r, v3, put));
         }
     }
 

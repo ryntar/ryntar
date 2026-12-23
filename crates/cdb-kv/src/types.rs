@@ -282,6 +282,18 @@ impl Value {
 
     /// Memory of the value. O(1), so that each write can update it: the collections count the bytes of what they
     /// hold (a few elements would say little about a list with one large one).
+    /// Makes room for the arguments of a command, `n` of them.
+    pub fn reserve(&mut self, n: usize) {
+        match self {
+            Value::List(l) => l.v.reserve(n),
+            Value::Set(s) => s.m.reserve(n),
+            // (a member and its score, a field and its value)
+            Value::Hash(h) => h.m.reserve(n / 2),
+            Value::ZSet(z) => z.by_member.reserve(n / 2),
+            Value::Str(_) | Value::Stream(_) | Value::Json(_) => {}
+        }
+    }
+
     pub fn mem(&self) -> usize {
         48 + match self {
             Value::Str(b) => b.capacity(),

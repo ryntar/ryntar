@@ -135,6 +135,20 @@ pub fn randomkey(c: &mut Ctx, _a: &[Bytes]) -> Reply {
     Reply::Nil
 }
 
+/// The hashes of these keys leave their indexes.
+fn gone(c: &mut Ctx, keys: Vec<Bytes>) {
+    for k in keys {
+        if let Some(ix) = c.kv.index_of(&k) {
+            c.fx.hashes.push(crate::ctx::HashChange {
+                index: ix,
+                key: k,
+                ver: c.kv.db.next_ver(),
+                gone: true,
+            });
+        }
+    }
+}
+
 pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match a.len() {
         1 => {}
@@ -146,23 +160,31 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if dbs::used() && eq(&a[0], "flushdb") {
         // one database: its keys go one by one, journaled as DEL
         let db = c.db;
-        let ks: Vec<Bytes> =
-            c.lk.shards()
-                .flat_map(|g| {
-                    g.all()
-                        .filter(|e| dbs::of(&e.key) == db)
-                        .map(|e| e.key.clone())
-                        .collect::<Vec<_>>()
-                })
+        // (the records take the keys out of the entries that go: there is no copy of them beside the values)
+        let mut rec = vec![b"DEL".to_vec()];
+        let mut indexed = Vec::new();
+        for g in c.lk.shards() {
+            let hs: Vec<u64> = g
+                .from(0)
+                .filter(|(_, e)| dbs::of(&e.key) == db)
+                .map(|(h, _)| h)
                 .collect();
-        for ch in ks.chunks(256) {
-            for k in ch {
-                c.del(k);
+            for h in hs {
+                while let Some(e) = g.remove_any(h, |k| dbs::of(k) == db) {
+                    if c.kv.index_of(&e.key).is_some() {
+                        indexed.push(e.key.clone());
+                    }
+                    rec.push(e.key);
+                    if rec.len() > 256 {
+                        c.fx.journal.push(std::mem::replace(&mut rec, vec![b"DEL".to_vec()]));
+                    }
+                }
             }
-            let mut rec = vec![b"DEL".to_vec()];
-            rec.extend(ch.iter().cloned());
-            c.journal(rec);
         }
+        if rec.len() > 1 {
+            c.fx.journal.push(rec);
+        }
+        gone(c, indexed);
         c.custom_journal = true;
         c.kv.db.epoch.fetch_add(1, Ordering::Relaxed);
         c.fx.wake = true;
@@ -172,24 +194,16 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     c.fx.flushed = true;
     crate::cmd::search::drop_all(c);
-    let mut gone = Vec::new();
-    let indexed = c.kv.has_indices();
+    let mut indexed = Vec::new();
+    let any = c.kv.has_indices();
     for g in c.lk.shards() {
-        if indexed {
-            gone.extend(g.all().map(|e| e.key.clone()));
+        if any {
+            let of = g.all().filter(|e| c.kv.index_of(&e.key).is_some());
+            indexed.extend(of.map(|e| e.key.clone()));
         }
         g.clear();
     }
-    for k in gone {
-        if let Some(ix) = c.kv.index_of(&k) {
-            c.fx.hashes.push(crate::ctx::HashChange {
-                index: ix,
-                key: k,
-                ver: c.kv.db.next_ver(),
-                gone: true,
-            });
-        }
-    }
+    gone(c, indexed);
     c.kv.db.epoch.fetch_add(1, Ordering::Relaxed);
     c.kv.db.used.store(0, Ordering::Relaxed);
     c.journal(vec![b"FLUSHALL".to_vec()]);

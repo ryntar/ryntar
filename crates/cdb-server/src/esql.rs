@@ -2989,17 +2989,20 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                 p.steps.push(Step::LimitBy(n, keys));
             }
             Cmd::Keep(names) => {
-                let mut keep = Vec::new();
-                for (n, at) in names {
-                    let matched: Vec<usize> = (0..cols.len()).filter(|&i| wildcard(&n, &cols[i].name)).collect();
-                    if matched.is_empty() && !n.contains('*') {
-                        return Err(verification(src, at, format!("Unknown column [{n}]")));
+                // (a column stands where the last name that matches it puts it)
+                let mut place: Vec<Option<usize>> = vec![None; cols.len()];
+                let by_name = Names::of(&cols);
+                let last: HashMap<&str, usize> = names.iter().enumerate().map(|(k, (n, _))| (n.as_str(), k)).collect();
+                for (k, (n, at)) in names.iter().enumerate() {
+                    if last.get(n.as_str()) != Some(&k) {
+                        continue;
                     }
-                    for i in matched {
-                        keep.retain(|&k| k != i);
-                        keep.push(i);
+                    if !by_name.each(n, &cols, |i| place[i] = Some(k))? && !n.contains('*') {
+                        return Err(verification(src, *at, format!("Unknown column [{n}]")));
                     }
                 }
+                let mut keep: Vec<usize> = (0..cols.len()).filter(|&i| place[i].is_some()).collect();
+                keep.sort_by_key(|&i| place[i]);
                 cols = keep.iter().map(|&i| cols[i].clone()).collect();
                 if pushable {
                     origins = keep.iter().map(|&i| origins[i].clone()).collect();
@@ -3008,16 +3011,14 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
             }
             Cmd::Drop(names) => {
                 let mut dropped = vec![false; cols.len()];
-                for (n, at) in names {
-                    let mut any = false;
-                    for (i, c) in cols.iter().enumerate() {
-                        if wildcard(&n, &c.name) {
-                            dropped[i] = true;
-                            any = true;
-                        }
+                let by_name = Names::of(&cols);
+                let mut had = std::collections::HashSet::new();
+                for (n, at) in &names {
+                    if !had.insert(n.as_str()) {
+                        continue;
                     }
-                    if !any && !n.contains('*') {
-                        return Err(verification(src, at, format!("Unknown column [{n}]")));
+                    if !by_name.each(n, &cols, |i| dropped[i] = true)? && !n.contains('*') {
+                        return Err(verification(src, *at, format!("Unknown column [{n}]")));
                     }
                 }
                 let keep: Vec<usize> = (0..cols.len()).filter(|&i| !dropped[i]).collect();
@@ -3034,6 +3035,35 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
     p.steps.push(Step::Limit(DEFAULT_LIMIT));
     p.cols = cols;
     Ok(p)
+}
+
+/// The columns by name, for `KEEP` and `DROP` with many names.
+struct Names(HashMap<String, Vec<usize>>);
+
+impl Names {
+    fn of(cols: &[Col]) -> Names {
+        let mut by: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, c) in cols.iter().enumerate() {
+            by.entry(c.name.clone()).or_default().push(i);
+        }
+        Names(by)
+    }
+
+    /// Gives `f` the columns that `pattern` matches, in their order; whether there are any.
+    fn each(&self, pattern: &str, cols: &[Col], mut f: impl FnMut(usize)) -> EsResult<bool> {
+        if !pattern.contains('*') {
+            let found = self.0.get(pattern);
+            found.into_iter().flatten().for_each(|&i| f(i));
+            return Ok(found.is_some());
+        }
+        crate::util::in_time();
+        let mut any = false;
+        for (i, _) in cols.iter().enumerate().filter(|(_, c)| wildcard(pattern, &c.name)) {
+            f(i);
+            any = true;
+        }
+        Ok(any)
+    }
 }
 
 fn wildcard(pattern: &str, name: &str) -> bool {

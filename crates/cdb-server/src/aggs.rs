@@ -6780,17 +6780,25 @@ pub(crate) fn moving_percentiles(
     }
     let n = buckets.len() as i64;
     let clamp = |i: i64| i.clamp(0, n) as usize;
+    // (the window of the bucket before, while this one only goes on from it, as each does until the first is full)
+    let (mut at, mut merged): (std::ops::Range<usize>, Option<crate::aggmath::Digest>) = (0..0, None);
     for (i, b) in buckets.iter_mut().enumerate() {
-        let (from, to) = (clamp(i as i64 - window as i64 + shift), clamp(i as i64 + shift));
-        let mut state: Option<crate::aggmath::Digest> = None;
-        for d in digests[from..to.max(from)].iter().flatten() {
-            match &mut state {
+        let from = clamp(i as i64 - window as i64 + shift);
+        let to = clamp(i as i64 + shift).max(from);
+        if from != at.start || to < at.end {
+            (at, merged) = (from..from, None);
+        }
+        for d in digests[at.end..to].iter().flatten() {
+            crate::util::in_time();
+            match &mut merged {
                 Some(s) => s.merge(d.clone()),
-                None => state = Some(d.clone()),
+                None => merged = Some(d.clone()),
             }
         }
+        at.end = to;
+        crate::memgov::tick("<reduce_aggs>");
         // (a bucket whose window has no digest gets no value)
-        let Some(state) = state.as_mut() else { continue };
+        let Some(mut state) = merged.clone() else { continue };
         let mut map = Map::new();
         let mut list = Vec::new();
         for p in &points {
