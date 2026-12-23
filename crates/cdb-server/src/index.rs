@@ -2320,7 +2320,7 @@ pub struct Index {
     /// The index itself, when it is shared ([`Index::into_shared`]): batches over the buffer budget are then
     /// written out in threads of their own, and the request that filled the buffer does not wait for them.
     this: cdb_common::sync::OnceLock<cdb_common::sync::Weak<Index>>,
-    /// The aliases and data streams it is in (`_index` in a query matches them too), kept by [`Catalog::tell_names`].
+    /// The aliases and data streams it is in (`_index` in a query matches them too), kept by [`CatalogWrite::put`].
     names: RwLock<Arc<Vec<String>>>,
     /// the number of the mapping in `{uuid}/mapping.json` (see [`Index::keep_mapping`])
     mapping_kept: Mutex<Option<u64>>,
@@ -6459,8 +6459,8 @@ fn merge_keyword(
     Ok(Some((p, mc)))
 }
 
-/// Registry of indices and aliases.
-#[derive(Default)]
+/// Registry of indices and aliases. (A copy shares the indices and all documents.)
+#[derive(Default, Clone)]
 pub struct Catalog {
     pub indices: BTreeMap<String, Arc<Index>>,
     /// alias → indices (and the is_write_index flag)
@@ -6480,7 +6480,7 @@ pub type Docs = BTreeMap<String, Arc<J>>;
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct AliasMeta {
     pub is_write: Option<bool>,
-    /// (shared by all indices the alias was given to, and by the copies of the aliases a change works on)
+    /// (shared by all indices the alias was given to, and by the copies of the catalog)
     pub filter: Option<Arc<J>>,
     #[serde(default)]
     pub index_routing: Option<Arc<str>>,
@@ -6503,11 +6503,19 @@ fn immense_term(field: &str, s: &str) -> EsError {
 }
 
 impl AliasMeta {
-    /// A copy with a filter of its own.
-    pub fn own(&self) -> AliasMeta {
-        AliasMeta {
-            filter: self.filter.as_ref().map(|f| Arc::new((**f).clone())),
-            ..self.clone()
+    /// Lets the indices of an alias share again what they shared before it was written.
+    pub fn share(members: &mut BTreeMap<String, AliasMeta>) {
+        fn same<T: PartialEq + ?Sized>(a: &mut Option<Arc<T>>, b: &Option<Arc<T>>) {
+            if *a == *b {
+                a.clone_from(b);
+            }
+        }
+        let mut last = AliasMeta::default();
+        for m in members.values_mut() {
+            same(&mut m.filter, &last.filter);
+            same(&mut m.index_routing, &last.index_routing);
+            same(&mut m.search_routing, &last.search_routing);
+            last = m.clone();
         }
     }
 
@@ -6548,25 +6556,47 @@ impl<'a> ColRows<'a> {
     }
 }
 
-/// The catalog while it is changed: at the end every index learns the names it goes by.
-pub struct CatalogWrite<'a>(pub cdb_common::sync::RwLockWriteGuard<'a, Catalog>);
+/// A copy of the catalog that is changed, one request at a time; [`CatalogWrite::put`] puts it in place. Until then
+/// nothing has happened: the work on it may be ended, and an error on the way leaves the catalog as it was.
+#[must_use]
+pub struct CatalogWrite<'a> {
+    new: Catalog,
+    at: &'a RwLock<Catalog>,
+    _turn: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> CatalogWrite<'a> {
+    pub fn new(at: &'a RwLock<Catalog>, turn: &'a cdb_common::sync::Turn) -> CatalogWrite<'a> {
+        let _turn = turn.wait();
+        let new = at.read().unwrap_or_else(|p| p.into_inner()).clone();
+        CatalogWrite { new, at, _turn }
+    }
+
+    /// Puts the changed catalog in place, and every index learns the names it goes by.
+    pub fn put(self) {
+        let names = self.new.new_names();
+        crate::memgov::commit();
+        let mut now = self.at.write().unwrap_or_else(|p| p.into_inner());
+        let old = std::mem::replace(&mut *now, self.new);
+        for (i, names) in names {
+            *i.names.write().unwrap_or_else(|p| p.into_inner()) = names;
+        }
+        drop(now);
+        // (an index that is gone deletes its files)
+        drop(old);
+    }
+}
 
 impl std::ops::Deref for CatalogWrite<'_> {
     type Target = Catalog;
     fn deref(&self) -> &Catalog {
-        &self.0
+        &self.new
     }
 }
 
 impl std::ops::DerefMut for CatalogWrite<'_> {
     fn deref_mut(&mut self) -> &mut Catalog {
-        &mut self.0
-    }
-}
-
-impl Drop for CatalogWrite<'_> {
-    fn drop(&mut self) {
-        self.0.tell_names();
+        &mut self.new
     }
 }
 
@@ -6583,7 +6613,9 @@ impl Index {
 }
 
 impl Catalog {
-    fn tell_names(&self) {
+    /// The indices that go by other names now, with these.
+    fn new_names(&self) -> Vec<(Arc<Index>, Arc<Vec<String>>)> {
+        let mut out = Vec::new();
         let mut of: HashMap<&str, Vec<String>> = HashMap::new();
         for (a, members) in &self.aliases {
             for m in members.keys() {
@@ -6603,9 +6635,42 @@ impl Catalog {
         for (name, i) in &self.indices {
             let now = of.remove(name.as_str()).unwrap_or_default();
             if *i.names() != now {
-                *i.names.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(now);
+                out.push((i.clone(), Arc::new(now)));
             }
         }
+        out
+    }
+
+    /// Whether the aliases may be `new`. They stay in memory, and are written and read as a whole: every index of an
+    /// alias has its filter there, which they share as long as the server runs.
+    pub fn check_aliases(&self, new: &crate::api::Aliases) -> EsResult<()> {
+        let most = match crate::memgov::GOV.ceiling() {
+            0 => 256 << 20,
+            c => (c / 8).min(256 << 20),
+        };
+        let weight = |of: &crate::api::Aliases| -> usize {
+            let mut filters: HashMap<*const J, usize> = HashMap::new();
+            let mut filter = |f: &Arc<J>| {
+                *filters
+                    .entry(Arc::as_ptr(f))
+                    .or_insert_with(|| crate::util::json_heap(f))
+            };
+            let routing = |r: &Option<Arc<str>>| r.as_ref().map_or(0, |r| r.len());
+            of.iter()
+                .flat_map(|(a, members)| members.iter().map(move |(i, m)| (a, i, m)))
+                .map(|(a, i, m)| {
+                    let own = routing(&m.index_routing) + routing(&m.search_routing);
+                    192 + a.len() + i.len() + own + m.filter.as_ref().map_or(0, &mut filter)
+                })
+                .sum()
+        };
+        let now = weight(new);
+        if now > most && now > weight(&self.aliases) {
+            return Err(EsError::illegal(format!(
+                "Limit of [{most}] bytes for the aliases of all indices has been exceeded: [{now}]"
+            )));
+        }
+        Ok(())
     }
 
     /// The filters of the aliases through which `expr` reaches each index, or `None` for an index reached

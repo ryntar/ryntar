@@ -743,6 +743,28 @@ pub fn read_deep<T: serde::de::DeserializeOwned>(b: &[u8]) -> serde_json::Result
     Ok(v)
 }
 
+/// About how many bytes the tree of the JSON text `b` takes.
+pub fn tree_bytes(b: &[u8]) -> usize {
+    const ONE: usize = std::mem::size_of::<serde_json::Value>();
+    let (mut n, mut i) = (0usize, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            // (a value of an object has a name and its place in the table)
+            b':' => n += ONE + 32,
+            b',' | b'{' | b'[' => n += ONE,
+            _ => {}
+        }
+        i += 1;
+    }
+    n + b.len()
+}
+
 /// How long all full names (`a.b.c`) of the JSON text `b` are together.
 pub fn names_bytes(b: &[u8]) -> usize {
     // of every open object or array: the length of the name that leads to it, and whether it is an object
@@ -767,7 +789,10 @@ pub fn names_bytes(b: &[u8]) -> usize {
                 key = c == b'{';
             }
             b'}' | b']' => {
-                open.pop();
+                // (what follows is beside this object, not in it)
+                if let Some(o) = open.pop() {
+                    name = o.0;
+                }
                 key = false;
             }
             b',' => key = open.last().is_some_and(|o| o.1),
@@ -837,6 +862,9 @@ mod tests {
             2 + 5 + 2 + 4 + 2
         );
         assert_eq!(names_bytes(b"[1, 2, \"abc\"]"), 0);
+        // (what follows an object is beside it, not in it)
+        let many = format!("[{}]", vec![r#"{"a":{"b":1}}"#; 100].join(","));
+        assert_eq!(names_bytes(many.as_bytes()), 100 * (2 + 4));
         let deep = format!(
             "{}1{}",
             format!("{{\"{}\":", "k".repeat(1000)).repeat(100),

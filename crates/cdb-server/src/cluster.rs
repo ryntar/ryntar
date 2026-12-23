@@ -524,11 +524,11 @@ impl StateMachine for Sm {
         self.bump(v);
         r
     }
-    fn snapshot(&self) -> J {
-        serde_json::to_value(&*self.get()).unwrap_or(J::Null)
+    fn snapshot(&self) -> Box<serde_json::value::RawValue> {
+        crate::raft::text_of(&*self.get())
     }
-    fn restore(&self, snap: &J) {
-        if let Ok(s) = serde_json::from_value::<CState>(snap.clone()) {
+    fn restore(&self, snap: &str) {
+        if let Ok(s) = util::read_deep::<CState>(snap.as_bytes()) {
             self.set(s);
         }
     }
@@ -1018,6 +1018,10 @@ impl Node {
     }
 
     pub fn propose(&self, cmd: J) -> EsResult<J> {
+        let cmd: Arc<serde_json::value::RawValue> = {
+            let cmd = cmd;
+            crate::raft::text_of(&cmd).into()
+        };
         crate::memgov::commit();
         let r = match &self.raft {
             Some(r) => r.propose(cmd)?,
@@ -1026,11 +1030,13 @@ impl Node {
                 let mut out = None;
                 for _ in 0..50 {
                     for (_, addr) in &self.conf.masters {
-                        match self.post(addr, "/_internal/raft/propose", &cmd) {
+                        match self.post_text(addr, "/_internal/raft/propose", cmd.get()) {
                             Ok(v) => {
                                 out = Some(v["result"].clone());
                                 break;
                             }
+                            // (the leader has no memory for it)
+                            Err(e) if e.status == 429 => return Err(e),
                             Err(e) => last = Some(e),
                         }
                     }
@@ -1449,6 +1455,7 @@ impl Node {
             cat.aliases = s.aliases.clone();
             // (data streams and other cluster-wide documents are read through the catalog too)
             cat.meta = s.meta.clone();
+            cat.put();
         }
         // shard copies of this node
         let me = self.conf.id.clone();
@@ -3105,11 +3112,14 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
     let r = match (m, parts) {
         ("POST", ["_internal", "raft", what]) => {
             let raft = n.raft.as_ref()?;
-            let b = body(req);
             match *what {
-                "vote" => ok(raft.on_vote(&b)),
-                "append" => ok(raft.on_append(&b)),
-                "propose" => raft.propose(b).map(|r| json!({"result": r})).and_then(ok),
+                "vote" => ok(raft.on_vote(&body(req))),
+                "append" => raft.append(&req.body).and_then(ok),
+                "propose" => util::read_deep(&req.body)
+                    .map_err(|e| EsError::x_content(e.to_string()))
+                    .and_then(|cmd| raft.propose(cmd))
+                    .map(|r| json!({"result": r}))
+                    .and_then(ok),
                 _ => return None,
             }
         }

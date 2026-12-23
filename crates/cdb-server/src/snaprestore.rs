@@ -1096,6 +1096,8 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> Es
             }
             cat.indices.insert(p.target.clone(), i);
         }
+        srv.cat().check_aliases(&cat.aliases)?;
+        cat.put();
     }
     // from here on the files belong to indices of the catalog
     staged.done = true;
@@ -1116,7 +1118,7 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> Es
                 m.remove(n);
             }
         }
-        drop(cat);
+        cat.put();
         staged.done = false;
         return Err(e);
     }
@@ -1401,6 +1403,7 @@ fn restore_global(srv: &Server, g: &J) -> EsResult<()> {
             None => {
                 let mut cat = srv.cat_mut();
                 cat.templates = merge(&cat.templates);
+                cat.put();
             }
         }
     }

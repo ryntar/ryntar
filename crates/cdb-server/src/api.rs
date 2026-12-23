@@ -42,6 +42,8 @@ struct Scroll {
 pub struct Server {
     pub conf: ServerConf,
     pub catalog: RwLock<Catalog>,
+    /// the changes of the catalog, one after another (see [`crate::index::CatalogWrite`])
+    changing: cdb_common::sync::Turn,
     pub storage: Arc<dyn Storage>,
     pub cache: Arc<BlockCache>,
     pub pool: Arc<rayon::ThreadPool>,
@@ -324,21 +326,6 @@ pub(crate) fn may_end(req: &Request) -> bool {
     }
 }
 
-/// Before each of `names` is an alias of each of `targets` as `meta` says: a place in the aliases for every pair, with
-/// the name of the index and a filter of its own (what is shared here is not after a restart).
-fn check_pairs<'a>(names: &[String], targets: impl Iterator<Item = &'a String>, meta: &AliasMeta) -> EsResult<()> {
-    let routing = |r: &Option<Arc<str>>| r.as_ref().map_or(0, |r| r.len());
-    let own = meta.filter.as_ref().map_or(0, |f| util::json_heap(f))
-        + routing(&meta.index_routing)
-        + routing(&meta.search_routing);
-    let one: usize = targets.map(|t| 256 + 2 * t.len() + own).sum();
-    let bytes = one.saturating_mul(names.len());
-    if bytes < 1 << 20 {
-        return Ok(());
-    }
-    crate::memgov::check_room(bytes, "<aliases>")
-}
-
 /// Before the first of `n` indices is given a copy of `v` to keep: all of them get it, or none.
 pub(crate) fn check_copies(v: &J, n: usize) -> EsResult<()> {
     // (twice: in the index, and beside what it replaces)
@@ -482,6 +469,17 @@ pub(crate) fn check_alias_name(cat: &Catalog, name: &str) -> EsResult<()> {
             format!("Invalid alias name [{name}]: an index or data stream exists with the same name as the alias"),
         ));
     }
+    if name.len() > 255 {
+        let short = util::shortened(name);
+        return Err(EsError::new(
+            400,
+            "invalid_alias_name_exception",
+            format!(
+                "Invalid alias name [{short}]: index name is too long, ({} > 255)",
+                name.len()
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -509,6 +507,7 @@ impl Server {
         Server {
             conf,
             catalog: RwLock::new(Catalog::default()),
+            changing: Default::default(),
             storage,
             cache,
             pool,
@@ -540,8 +539,7 @@ impl Server {
         self.cat().indices.values().cloned().collect()
     }
     pub(crate) fn cat_mut(&self) -> crate::index::CatalogWrite<'_> {
-        crate::memgov::commit();
-        crate::index::CatalogWrite(self.catalog.write().unwrap_or_else(|p| p.into_inner()))
+        crate::index::CatalogWrite::new(&self.catalog, &self.changing)
     }
 
     pub fn handle(&self, req: &Request) -> Response {
@@ -795,6 +793,18 @@ impl Server {
                     util::MAX_KEPT_DEPTH
                 )));
             }
+            // (what the catalog and the masters keep is copied while it is changed, and most of that cannot be refused)
+            let most = match crate::memgov::GOV.ceiling() {
+                0 => usize::MAX,
+                c => (c / 16).max(16 << 20),
+            };
+            if util::tree_bytes(&req.body) > most {
+                return Err(EsError::new(
+                    429,
+                    "circuit_breaking_exception",
+                    format!("[<metadata>] the request body would take more than [{most}] bytes"),
+                ));
+            }
             let most = crate::mapping::most_path_bytes() + 2 * req.body.len();
             if util::names_bytes(&req.body) > most {
                 return Err(EsError::x_content(format!(
@@ -895,7 +905,7 @@ impl Server {
             i.keep_files();
         }
         *cat = Catalog::default();
-        drop(cat);
+        cat.put();
         if let Ok(mut m) = self.pits.lock() {
             m.clear();
         }
@@ -930,9 +940,10 @@ impl Server {
                     }
                     return Ok(());
                 }
-                [what, a] if what == "aliases" => {
-                    util::read_deep(text.as_bytes()).map(|m| cat.aliases.insert(a.clone(), m).is_some())
-                }
+                [what, a] if what == "aliases" => util::read_deep(text.as_bytes()).map(|mut m| {
+                    AliasMeta::share(&mut m);
+                    cat.aliases.insert(a.clone(), m).is_some()
+                }),
                 [what, kind, n] if what == "templates" => match cat.templates.of(kind) {
                     Some(of) => util::read_deep(text.as_bytes()).map(|t| of.insert(n.clone(), t).is_some()),
                     None => Ok(false),
@@ -953,7 +964,9 @@ impl Server {
             return Err(e);
         }
         read.map_err(bad)?;
-        Ok(cat.indices.len())
+        let n = cat.indices.len();
+        cat.put();
+        Ok(n)
     }
 
     /// Opens the index `n` as the catalog has it.
@@ -1506,11 +1519,10 @@ impl Server {
                 n.propose_sync(json!({"op": "meta_put", "section": section, "name": name, "body": body}))?;
             }
             None => {
-                self.cat_mut()
-                    .meta
-                    .entry(section.to_string())
-                    .or_default()
-                    .insert(name.to_string(), Arc::new(body));
+                let mut cat = self.cat_mut();
+                let of = cat.meta.entry(section.to_string()).or_default();
+                of.insert(name.to_string(), Arc::new(body));
+                cat.put();
             }
         }
         Ok(())
@@ -1538,6 +1550,7 @@ impl Server {
             Some(b) => of.insert(name.to_string(), Arc::new(b)),
             None => of.remove(name),
         };
+        cat.put();
         Ok(true)
     }
 
@@ -1587,17 +1600,11 @@ impl Server {
                 change(&mut t)?;
                 n.propose_sync(json!({"op": "templates_set", "name": "", "body": t}))?;
             }
-            // (checked without the lock of the catalog, and again if another request changed them meanwhile)
-            None => loop {
-                let seen = self.templates();
-                let mut t = seen.clone();
-                guarded_reading(|| change(&mut t))?;
+            None => {
                 let mut cat = self.cat_mut();
-                if cat.templates.same(&seen) {
-                    cat.templates = t;
-                    break;
-                }
-            },
+                change(&mut cat.templates)?;
+                cat.put();
+            }
         }
         ok(json!({"acknowledged": true}))
     }
@@ -1737,13 +1744,12 @@ impl Server {
             let names = list("alias", "aliases");
             match kind.as_str() {
                 "add" => {
-                    check_pairs(&names, targets.iter(), meta)?;
                     for n in &names {
                         if !going.contains(n) {
                             check_alias_name(cat, n)?;
                         }
                         for t in &targets {
-                            aliases.entry(n.clone()).or_default().insert(t.clone(), meta.own());
+                            aliases.entry(n.clone()).or_default().insert(t.clone(), meta.clone());
                         }
                     }
                 }
@@ -1803,6 +1809,7 @@ impl Server {
         let Some(n) = self.node.get() else {
             let mut cat = self.cat_mut();
             let (aliases, gone) = f(&cat)?;
+            cat.check_aliases(&aliases)?;
             crate::datastream::check_no_write_index(&cat, &gone)?;
             crate::snapshot::check_not_in_snapshot(self, &gone)?;
             cat.aliases = aliases;
@@ -1810,11 +1817,13 @@ impl Server {
                 cat.indices.remove(&i.name);
                 crate::datastream::forget(&mut cat.meta, &i.name);
             }
+            cat.put();
             return Ok(());
         };
         let (before, after, gone) = {
             let cat = self.cat();
             let (after, gone) = f(&cat)?;
+            cat.check_aliases(&after)?;
             crate::datastream::check_no_write_index(&cat, &gone)?;
             (cat.aliases.clone(), after, gone)
         };
@@ -1832,12 +1841,11 @@ impl Server {
             let mut aliases = cat.aliases.clone();
             let members = cat.resolve(idx, false)?;
             check_alias_name(cat, name)?;
-            check_pairs(&[name.to_string()], members.iter().map(|i| &i.name), &meta)?;
             for i in members {
                 aliases
                     .entry(name.to_string())
                     .or_default()
-                    .insert(i.name.clone(), meta.own());
+                    .insert(i.name.clone(), meta.clone());
             }
             Ok((aliases, Vec::new()))
         })?;
@@ -1978,6 +1986,7 @@ impl Server {
                 .insert(name.to_string(), made.next().unwrap_or_default());
         }
         cat.indices.insert(name.to_string(), idx.clone());
+        cat.put();
         Ok(idx)
     }
 
@@ -2113,7 +2122,7 @@ impl Server {
             crate::datastream::forget(&mut cat.meta, &i.name);
         }
         cat.aliases.retain(|_, m| !m.is_empty());
-        drop(cat);
+        cat.put();
         // (first the catalog, then the files, which go with the last user of `list`)
         self.keep_catalog();
         drop(list);
@@ -2737,9 +2746,11 @@ impl Server {
                 n.propose_sync(json!({"op": "meta_delete", "section": section, "name": name}))?;
             }
             None => {
-                if let Some(m) = self.cat_mut().meta.get_mut(section) {
+                let mut cat = self.cat_mut();
+                if let Some(m) = cat.meta.get_mut(section) {
                     m.remove(name);
                 }
+                cat.put();
             }
         }
         Ok(true)

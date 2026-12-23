@@ -221,14 +221,6 @@ impl Templates {
         }
     }
 
-    /// Whether these are the very same templates: nothing was put or deleted since the copy was made.
-    pub(crate) fn same(&self, copy: &Templates) -> bool {
-        [Kind::Index, Kind::Component, Kind::Legacy].into_iter().all(|k| {
-            let (a, b) = (self.map(k), copy.map(k));
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(a.1, b.1))
-        })
-    }
-
     /// Names matching a comma-separated expression with wildcards.
     fn matching(&self, kind: Kind, expr: &str) -> Vec<String> {
         self.map(kind)
