@@ -31,15 +31,16 @@ fn small_memory() -> bool {
     cdb_common::sysinfo::total_memory() < 2 << 30
 }
 
-/// Huge pages off in a small container: the kernel charges a huge page whole while any part of it is in use, also
-/// after the allocator gave the rest back (90 to 170 MB of a 512 MB container after a load). To be called before
-/// threads start and anything large is allocated.
+/// Huge pages off: the kernel charges a huge page whole while any part of it is in use. Each thread has regions of its
+/// own in the allocator, so a connection that held 256 KB took 4 MB, which no counter saw: 1,500 of them ended a server
+/// with 2.5 GB. (90 to 170 MB of a 512 MB container after a load, too.) To be called before threads start and anything
+/// large is allocated.
 fn tune_huge_pages() {
     #[cfg(target_os = "linux")]
-    if small_memory() {
-        // SAFETY: sets an attribute of the process, no pointers involved
-        unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
-    }
+    // SAFETY: sets an attribute of the process, no pointers involved
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0)
+    };
 }
 
 /// Returns the freed memory the allocator keeps to the system.
