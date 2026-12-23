@@ -2952,7 +2952,7 @@ fn save(c: &mut Ctx, ix: &Index) -> Result<(), Reply> {
         crate::refuse::kept(6 * v.len() + 1000)?;
     }
     crate::refuse::commit();
-    c.kv.meta_local(&k, Some(v.clone()));
+    c.kv.meta_local(&k, Some(v.as_str().into()));
     c.journal(vec![b"RYNTAR.META".to_vec(), k.into_bytes(), v.into_bytes()]);
     Ok(())
 }

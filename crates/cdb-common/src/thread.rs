@@ -101,7 +101,16 @@ pub struct Scope<'scope, 'env: 'scope>(&'scope t::Scope<'scope, 'env>);
 
 impl<'scope, 'env> Scope<'scope, 'env> {
     pub fn spawn<T: Send + 'scope>(&self, f: impl FnOnce() -> T + Send + 'scope) -> ScopedJoinHandle<'scope, T> {
-        Builder::new().spawn_scoped(self.0, f).expect("failed to spawn thread")
+        self.spawn_as(Builder::new(), f)
+    }
+
+    /// `spawn` of a thread with a name.
+    pub fn spawn_as<T: Send + 'scope>(
+        &self,
+        b: Builder,
+        f: impl FnOnce() -> T + Send + 'scope,
+    ) -> ScopedJoinHandle<'scope, T> {
+        b.spawn_scoped(self.0, f).expect("failed to spawn thread")
     }
 }
 

@@ -347,7 +347,9 @@ impl Target {
         let sent = AtomicUsize::new(0);
         let sent = &sent;
         cdb_common::thread::scope(|s| {
-            s.spawn(move || -> std::io::Result<()> {
+            // (named as the client of the tests: what it makes to send is not taken by the server)
+            let client = cdb_common::thread::Builder::new().name("no_request-sends".into());
+            s.spawn_as(client, move || -> std::io::Result<()> {
                 for i in 0..n {
                     let args = command(i);
                     sent.fetch_add(args.iter().map(String::len).sum(), Ordering::Relaxed);
@@ -857,6 +859,8 @@ const ATTACKS: &[Attack] = &[
         t.many_docs(&i, docs);
         t.send("POST", &format!("/{i}/_forcemerge?max_num_segments=1"), "");
         t.send("GET", &format!("/{i}/_search?size=10"), "");
+        // (a segment has its routings in memory: those of all sizes together are more than there is)
+        t.wipe(&i);
     }),
     ("aliases of a new index", |t| {
         let i = t.ix();
@@ -3430,7 +3434,12 @@ const ATTACKS: &[Attack] = &[
         t.send("GET", &format!("/{i}-*/_ilm/explain"), "");
         let step = |phase: &str, action: &str, name: &str| json!({"phase": phase, "action": action, "name": name});
         for x in 0..4 {
-            let to = json!({"current_step": step("new", "complete", "complete"), "next_step": step("warm", "allocate", "allocate")});
+            // (where it is now: the policies run meanwhile)
+            let (_, at) = t.send("GET", &format!("/{i}-{x}/_ilm/explain"), "");
+            let at: Value = serde_json::from_str(at.split_once("\r\n\r\n").map_or(&at, |a| a.1)).unwrap_or_default();
+            let at = &at["indices"][format!("{i}-{x}")];
+            let now = |k: &str| at[k].as_str().unwrap_or("new").to_string();
+            let to = json!({"current_step": step(&now("phase"), &now("action"), &now("step")), "next_step": step("warm", "allocate", "allocate")});
             t.json("POST", &format!("/_ilm/move/{i}-{x}"), to);
             t.send("POST", &format!("/{i}-{x}/_ilm/retry"), "");
         }
@@ -3878,7 +3887,7 @@ const ATTACKS: &[Attack] = &[
         );
         let auth = if signs_in() { BASIC } else { "" };
         let (body, line) = ("b".repeat(262_142), format!("X-a: {}\r\n", "h".repeat(15_000)));
-        for kind in 0..4 {
+        for kind in 0..5 {
             let mut open: Vec<TcpStream> = (0..t.n(2_500))
                 .filter_map(|_| {
                     let c = TcpStream::connect(t.http).ok()?;
@@ -3894,7 +3903,15 @@ const ATTACKS: &[Attack] = &[
                     0 => format!("POST /_bulk HTTP/1.1\r\n{head}{auth}Content-Length: 262143\r\n\r\n{body}"),
                     1 => format!("GET / HTTP/1.1\r\n{head}{}", line.repeat(4)),
                     // a cluster that gets no better
-                    2 => format!("GET /_cluster/health?wait_for_status=green&timeout=60s HTTP/1.1\r\n{head}{auth}Content-Length: 262142\r\n\r\n{body}"),
+                    2 => format!(
+                        "GET /_cluster/health?wait_for_status=green&timeout=60s HTTP/1.1\r\n{head}{auth}{}\r\n",
+                        line.repeat(3)
+                    ),
+                    // the room of bodies: the last byte does not come, and each has more than what is not counted
+                    4 => format!(
+                        "POST /_bulk HTTP/1.1\r\n{head}{auth}Content-Length: 400000\r\n\r\n{body}{}",
+                        &body[..100_000]
+                    ),
                     // an answer that is not read
                     _ => format!("GET /{i}/_doc/1 HTTP/1.1\r\n{head}{auth}\r\n").repeat(20),
                 };
@@ -4190,13 +4207,16 @@ const ATTACKS: &[Attack] = &[
                 }
             }
             t.held(&format!("PARAMETERS {what}"), open.len(), t.n(2_500));
-            // (they do wait: the first has no answer that is a success)
-            if let Some(c) = open.first_mut() {
-                c.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
-                let mut said = [0u8; 12];
-                if c.read_exact(&mut said).is_ok() {
-                    assert_ne!(&said, b"HTTP/1.1 200", "it did not wait");
-                }
+            // (they do wait, but for those that were ended for the memory they hold. A server that is no node of a
+            // cluster answers at once that it does not get green)
+            if !std::env::var(NODES).is_ok_and(|n| n == "0") {
+                let some = open.len().min(20);
+                let answered = open.iter_mut().take(some).filter(|c| {
+                    c.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+                    let mut said = [0u8; 12];
+                    (&mut &**c).read_exact(&mut said).is_ok() && matches!(&said[9..], b"200" | b"408" | b"400")
+                });
+                assert_eq!(answered.count(), 0, "they did not wait");
             }
             let live = format!("GET /_health/live HTTP/1.1\r\n{auth}\r\n");
             t.comes_in(t.http, &live, "HTTP/1.1 200");
@@ -4247,6 +4267,13 @@ const ATTACKS: &[Attack] = &[
             ("EVAL", cmd(&["EVAL", &deep, "0"]) + &cmd(&["BLPOP", "nokey", "0"])),
             // a transaction that is not over
             ("MULTI", cmd(&["MULTI"]) + &cmd(&["SET", "v", &long]).repeat(4)),
+            // names that were watched
+            (
+                "UNWATCH",
+                format!("*30001\r\n$5\r\nWATCH\r\n{}", "$1\r\nk\r\n".repeat(30_000))
+                    + &cmd(&["UNWATCH"])
+                    + &cmd(&["BLPOP", "nokey", "0"]),
+            ),
             // names that are watched and subscribed to
             (
                 "WATCH",
@@ -4336,6 +4363,77 @@ const ATTACKS: &[Attack] = &[
             after.starts_with(":1"),
             "the memory of the functions is not given back: {after}"
         );
+    }),
+    ("kv the code of libraries", |t| {
+        let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        // (long texts that take nothing of the interpreter: they are kept, and never copied to be looked at)
+        let pad = "c".repeat(t.n(5_000_000));
+        t.redis_each(26, |i| {
+            let code = format!("#!lua name=l{i}\n--{pad}\nredis.register_function('f{i}', function() return 1 end)");
+            std::borrow::Cow::Owned(s(&["FUNCTION", "LOAD", &code]))
+        });
+        t.redis(&[words("SCRIPT FLUSH")]);
+        let v = "v".repeat(1_000_000);
+        t.redis_each(400, |i| std::borrow::Cow::Owned(s(&["SET", &format!("k{i}"), &v])));
+        let mut c = vec![s(&["EVAL", "return 1", "0"]), words("FUNCTION DELETE nosuch")];
+        c.extend([words("FUNCTION LIST"), words("FUNCTION FLUSH")]);
+        for c in &c {
+            t.redis(std::slice::from_ref(c));
+        }
+        // (whatever was said: they are gone, or it was refused)
+        t.redis(&[words("FLUSHALL")]);
+        t.redis(&[words("FUNCTION FLUSH")]);
+        let left = t.redis(&[words("FUNCTION LIST")]);
+        assert!(left.starts_with("*0"), "FUNCTION FLUSH left some: {left}");
+    }),
+    ("kv long names and texts of scripts", |t| {
+        // (one at a time, and made as it is sent: they are in the memory of the server, too)
+        let long = || "\u{e9}".repeat(t.n(20_000_000));
+        let one = |c: &(dyn Fn() -> Vec<String> + Sync)| t.redis_each(1, |_| std::borrow::Cow::Owned(c()));
+        let s = |a: &[&str], last: String| {
+            let mut c: Vec<String> = a.iter().map(|x| x.to_string()).collect();
+            c.push(last);
+            c
+        };
+        let with = |mut c: Vec<String>| {
+            c.push("0".into());
+            c
+        };
+        one(&|| with(s(&["EVALSHA"], long())));
+        one(&|| with(s(&["FCALL"], long())));
+        one(&|| s(&["SCRIPT"], long()));
+        one(&|| s(&["SCRIPT", "EXISTS"], long()));
+        one(&|| s(&["SCRIPT", "LOAD"], ["--", &long(), "\nreturn 1"].concat()));
+        one(&|| with(s(&["EVAL"], ["--", &long(), "\nreturn 1"].concat())));
+        one(&|| with(s(&["EVAL"], ["return '", &long()].concat())));
+        t.redis(&[words("SCRIPT FLUSH")]);
+    }),
+    ("tokens of sparse vectors", |t| {
+        let i = t.ix();
+        let map = json!({"mappings": {"properties": {"v": {"type": "sparse_vector"}}}});
+        t.ok("PUT", &format!("/{i}"), map);
+        // (all of them others)
+        let mut next = 0;
+        for _ in 0..12 {
+            let mut bulk = String::new();
+            for _ in 0..40 {
+                let tokens: serde_json::Map<String, Value> = (0..t.n(10_000))
+                    .map(|_| {
+                        next += 1;
+                        (format!("t{next:07}"), json!(1))
+                    })
+                    .collect();
+                bulk += &format!("{{\"index\":{{}}}}\n{}\n", json!({"v": tokens}));
+            }
+            t.send("POST", &format!("/{i}/_bulk"), &bulk);
+        }
+        t.send("POST", &format!("/{i}/_forcemerge?max_num_segments=1"), "");
+        t.send("POST", &format!("/{i}/_refresh"), "");
+        for _ in 0..3 {
+            let q = json!({"query": {"sparse_vector": {"field": "v", "query_vector": {"t0000001": 1}}}});
+            t.json("POST", &format!("/{i}/_search"), q);
+        }
+        t.wipe(&i);
     }),
     ("changes of a large document at once", |t| {
         // (each round compares and sends the whole of it again)
@@ -4794,7 +4892,10 @@ fn formless_kinds(text: &str) -> Vec<String> {
     let mut kinds: std::collections::BTreeMap<String, (bool, &str)> = Default::default();
     for (_, from, first, said) in attacks(text) {
         let good = match said.starts_with("kv") {
-            true => !said.starts_with("kv-error") && !said.starts_with("kv-closed"),
+            true => {
+                !said.starts_with("kv-error") && !said.starts_with("kv-closed")
+                    || MEANT.iter().any(|m| said.contains(m))
+            }
             false => {
                 done(said)
                     || said.starts_with("429")
@@ -4821,6 +4922,13 @@ const MEANT: &[&str] = &[
     "Provided Grok expressions do not match field value",
     " problems\\nline 1:8: ",
     "only write ops with an op_type of create are allowed in data streams",
+    "failed to parse: root must be an object",
+    "that has not encountered an error when running a Lifecycle Policy",
+    "NOSCRIPT No matching script",
+    "ERR Function not found",
+    "ERR Library not found",
+    "unfinished string near",
+    "ERR unknown subcommand '\u{e9}",
 ];
 
 /// Attacks that a limit refuses in every size.

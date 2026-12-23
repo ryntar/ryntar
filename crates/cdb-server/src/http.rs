@@ -298,8 +298,8 @@ impl Gate {
                 s.1 -= 1;
                 return Admit::Rejected;
             }
-            // (one that is ended for what it holds does not wait for its turn)
-            if cdb_common::holders::is_ended() {
+            // (one that is ended for what it holds does not wait for its turn, nor one whose client is gone)
+            if cdb_common::holders::is_over() {
                 s.1 -= 1;
                 return Admit::Rejected;
             }
@@ -432,7 +432,7 @@ struct Timed<S> {
 /// The stack a connection keeps where it waits, whatever the requests before used of it: nobody counts it, and there may be
 /// thousands of them. All waits of HTTP give it back: for bytes ([`Timed`]), for the client to take some ([`Sock`]), for a
 /// turn ([`Gate::enter`]), for the health of the cluster.
-const WAITS_WITH: usize = 32 << 10;
+pub(crate) const WAITS_WITH: usize = 32 << 10;
 
 /// What a connection reads into. (Long bodies are read right to where they stay.)
 const BUFFER: usize = 16 << 10;
@@ -459,6 +459,39 @@ impl<S: Slim> Timed<S> {
 /// The socket of a client, which another thread may close.
 #[derive(Clone)]
 pub struct Sock(Arc<TcpStream>);
+
+impl Sock {
+    /// Whether the client has closed it, also when there is something from it that nobody has read.
+    #[cfg(target_os = "linux")]
+    fn is_closed(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut p = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: one entry, that of `p`; the socket is open as long as `self`
+        let n = unsafe { libc::poll(&mut p, 1, 0) };
+        n > 0 && p.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    }
+
+    /// Whether the client has closed it. (Not where it has sent something that nobody has read.)
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn is_closed(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut b = 0u8;
+        let how = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+        // SAFETY: writes at most the one byte there is room for; the socket is open as long as `self`
+        let n = unsafe { libc::recv(self.0.as_raw_fd(), (&raw mut b).cast(), 1, how) };
+        let waits = || std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
+        n == 0 || (n < 0 && !waits())
+    }
+
+    #[cfg(not(unix))]
+    fn is_closed(&self) -> bool {
+        false
+    }
+}
 
 impl std::ops::Deref for Sock {
     type Target = TcpStream;
@@ -1641,10 +1674,11 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let stream = Sock(Arc::new(stream));
-                let s = stream.clone();
-                let holder = cdb_common::holders::Holder::new(move || {
+                let (s, peer) = (stream.clone(), stream.clone());
+                let end = move || {
                     let _ = s.shutdown(std::net::Shutdown::Both);
-                });
+                };
+                let holder = cdb_common::holders::Holder::of(end, move || peer.is_closed());
                 let open = conns.load(Ordering::Relaxed);
                 if open >= limits.max_connections || !new.let_in(&holder, open, crate::memgov::is_short) {
                     if tls.is_some() {
@@ -1687,6 +1721,49 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_ends_with_its_client() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let addr = l.local_addr().unwrap();
+        let handler: Handler = Arc::new(|_| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < end && !cdb_common::holders::is_over() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Response::json(200, b"{}".to_vec())
+        });
+        let (gate, stop) = (Gate::new(Limits::default()), Arc::new(AtomicBool::new(false)));
+        let (g, s) = (gate.clone(), stop.clone());
+        let t = cdb_common::thread::spawn(move || serve(l, None, handler, g, s));
+        let until = |busy: usize| {
+            let start = Instant::now();
+            while gate.busy() != busy {
+                assert!(start.elapsed() < Duration::from_secs(10), "{} busy", gate.busy());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let mut open: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        for c in &mut open {
+            c.write_all(b"GET /a HTTP/1.1\r\n\r\n").unwrap();
+        }
+        // (what one sends after it says that it is there)
+        open[0].write_all(b"GET /b HTTP/1.1\r\n\r\n").unwrap();
+        until(2);
+        open.pop();
+        until(1);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(gate.busy(), 1);
+        open.clear();
+        // (elsewhere what it sent hides that it is gone)
+        if cfg!(target_os = "linux") {
+            until(0);
+        }
+        stop.store(true, Ordering::Relaxed);
+        gate.close();
+        t.join().unwrap();
+    }
 
     #[test]
     fn probes_and_nodes_do_not_wait_for_clients() {

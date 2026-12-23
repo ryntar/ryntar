@@ -34,6 +34,7 @@ pub struct Holder {
     kept: AtomicBool,
     ended: AtomicBool,
     end: Box<dyn Fn() + Send + Sync>,
+    gone: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 static HELD: AtomicIsize = AtomicIsize::new(0);
@@ -55,6 +56,11 @@ fn mine<T>(f: impl FnOnce(&Holder) -> T) -> Option<T> {
 impl Holder {
     /// `end`: closes the connection, so that what waits for its client returns.
     pub fn new(end: impl Fn() + Send + Sync + 'static) -> Arc<Holder> {
+        Holder::of(end, || false)
+    }
+
+    /// `gone`: whether the client has closed the connection (see [`is_over`]).
+    pub fn of(end: impl Fn() + Send + Sync + 'static, gone: impl Fn() -> bool + Send + Sync + 'static) -> Arc<Holder> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let h = Arc::new(Holder {
             id: NEXT.fetch_add(1, Relaxed),
@@ -63,6 +69,7 @@ impl Holder {
             kept: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             end: Box::new(end),
+            gone: Box::new(gone),
         });
         let mut all = ALL.lock().unwrap_or_else(|p| p.into_inner());
         all.get_or_insert_with(HashMap::new).insert(h.id, Arc::downgrade(&h));
@@ -146,6 +153,12 @@ pub fn fits(n: usize, short: impl FnOnce() -> bool) -> bool {
 #[inline]
 pub fn is_ended() -> bool {
     mine(|h| h.ended.load(Relaxed)).unwrap_or(false)
+}
+
+/// [`is_ended`], or its client is gone: asks the system, so it is for waits of some length. Without it a client that
+/// comes, asks for what takes a minute and leaves, again and again, has all the connections there may be.
+pub fn is_over() -> bool {
+    mine(|h| h.ended.load(Relaxed) || (h.gone)()).unwrap_or(false)
 }
 
 /// The connection of this thread serves another node, and is not ended for want of memory.

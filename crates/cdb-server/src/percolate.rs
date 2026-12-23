@@ -350,12 +350,10 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         for h in stored["hits"]["hits"].as_array().into_iter().flatten() {
             let src = source_of(h);
             let Some(q) = value_at(&src, field) else { continue };
-            let res = crate::join::whole(srv.dispatch(
-                "POST",
-                &format!("/{temp}/_search"),
-                vec![],
-                &json!({"size": docs.len(), "query": q, "_source": false, "track_total_hits": false}),
-            )?)?;
+            // (a search of its own: each was accepted by itself, and how many there may be has its own limit)
+            let one = json!({"size": docs.len(), "query": q, "_source": false, "track_total_hits": false});
+            let search = || srv.dispatch("POST", &format!("/{temp}/_search"), vec![], &one);
+            let res = crate::join::whole(crate::util::names_anew(search)?)?;
             let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
             if hits.is_empty() {
                 continue;

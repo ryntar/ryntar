@@ -616,15 +616,15 @@ impl Aof {
     }
 
     /// Writes a snapshot of `entries` (the state when journal `gen` started) and drops the journals before `gen`.
-    pub fn write_snapshot(&self, gen: u64, entries: Vec<Entry>, meta: Vec<Vec<Bytes>>) -> io::Result<()> {
+    pub(crate) fn write_snapshot(&self, gen: u64, entries: Vec<Entry>, meta: Vec<crate::MetaRec>) -> io::Result<()> {
         let tmp = self.dir.join("snapshot.tmp");
         let mut f = io::BufWriter::new(File::create(&tmp)?);
         let mut buf = Vec::new();
         resp::encode_cmd(&mut buf, &[b"RYNTAR.SNAPSHOT".to_vec(), gen.to_string().into_bytes()]);
-        for r in &meta {
-            resp::encode_cmd(&mut buf, r);
-        }
         f.write_all(&buf)?;
+        for r in &meta {
+            r.write(&mut f)?;
+        }
         for e in entries {
             write_entry(&mut f, &e)?;
         }

@@ -110,7 +110,7 @@ impl Kv {
         match (r[0].to_ascii_lowercase().as_slice(), r.len()) {
             (b"ryntar.index", 3) => self.declare_index_local(&text(1), &r[2]),
             (b"ryntar.unindex", 2) => self.drop_index_local(&text(1)),
-            (b"ryntar.meta", 3) => self.meta_local(&text(1), Some(text(2))),
+            (b"ryntar.meta", 3) => self.meta_local(&text(1), Some(text(2).into())),
             (b"ryntar.unmeta", 2) => self.meta_local(&text(1), None),
             _ => {}
         }

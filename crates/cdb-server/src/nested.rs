@@ -315,6 +315,7 @@ impl<'a> ShardCtx<'a> {
         ctx.knn.k = self.knn.k;
         ctx.new_exec = self.new_exec;
         ctx.until = self.until;
+        ctx = ctx.with_names(self.names());
         ctx.stat_segs = root_stats.as_ref().map(|all| {
             let tables = all.iter().flat_map(|st| {
                 st.seg.nested.iter().filter(|t| t.dir.path == path).map(|t| SegState {
@@ -784,7 +785,7 @@ impl<'a> ShardCtx<'a> {
         let Some(ti) = root.seg.nested.iter().position(|t| Arc::ptr_eq(&t.seg, &st.seg)) else {
             return Ok(docs);
         };
-        let root_ctx = ShardCtx::new(self.index, self.root_snap(), self.mapping, false);
+        let root_ctx = ShardCtx::new(self.index, self.root_snap(), self.mapping, false).with_names(self.names());
         let matched = root_ctx.eval(q, root, false)?.docs;
         for (row, r) in root.seg.nested[ti].dir.root.iter().enumerate() {
             if matched.contains(*r) {
@@ -1586,7 +1587,7 @@ pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, 
         .iter()
         .position(|t| Arc::ptr_eq(&t.seg, &st.seg))
         .ok_or_else(lost)?;
-    let mut root_ctx = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, ctx.scores);
+    let mut root_ctx = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, ctx.scores).with_names(ctx.names());
     root_ctx.new_exec = ctx.new_exec;
     root_ctx.stat_segs = ctx.scope.as_ref().and_then(|s| s.root_stats.clone());
     let (up_ctx, up_st) = match path {

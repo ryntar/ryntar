@@ -4344,7 +4344,7 @@ fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let s = n.sm.get();
         let (status, ap, a, init, un) = s.health(only.as_deref());
         let timed_out = wait.is_some_and(|w| rank(w) < rank(status));
-        if !timed_out || Instant::now() >= end || cdb_common::holders::is_ended() {
+        if !timed_out || Instant::now() >= end || cdb_common::holders::is_over() {
             let nodes = s.nodes.values().filter(|x| x.alive).count();
             let data = s.nodes.values().filter(|x| x.alive && x.data).count();
             let total = a + init + un;
@@ -5175,7 +5175,12 @@ fn replica_ops(n: &Node, b: &J) -> EsResult<J> {
     Ok(json!({"ok": true}))
 }
 
-fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<(Vec<WOp>, Vec<(usize, String, J)>)> {
+fn parse_bulk(
+    n: &Node,
+    req: &Request,
+    default_index: Option<&&str>,
+    press: &mut util::PressureGuard,
+) -> EsResult<(Vec<WOp>, Vec<(usize, String, J)>)> {
     crate::api::check_bulk_body(req)?;
     let count = req.body.iter().filter(|b| **b == b'\n').count();
     crate::memgov::check_room(count * 1024 + req.body.len(), "<bulk>")?;
@@ -5225,7 +5230,14 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
         // ingest pipelines run on the coordinator, before the document is routed to its shard
         if matches!(action.as_str(), "index" | "create") && (ingest_any || m.get("pipeline").is_some()) {
             let requested = m.get("pipeline").and_then(|p| p.as_str()).or(req.param("pipeline"));
-            match crate::ingest::apply(&n.server, requested, &idx, id.as_deref(), &src) {
+            let done = crate::ingest::apply(&n.server, requested, &idx, id.as_deref(), &src);
+            let done = done.and_then(|d| {
+                if let crate::ingest::Ingested::Doc { source, .. } = &d {
+                    press.longer(src.len(), source.len())?;
+                }
+                Ok(d)
+            });
+            match done {
                 Ok(crate::ingest::Ingested::Unchanged) => {}
                 Ok(crate::ingest::Ingested::Doc {
                     index,
@@ -5333,10 +5345,10 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
 fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
     // parsing, source copies and the replica journal — roughly triple the body size
-    let _press = util::PRESSURE.acquire(req.body.len() * 3)?;
+    let mut press = util::PRESSURE.acquire(req.body.len() * 3)?;
     crate::memgov::admit_write(req.body.len())?;
     let refresh = matches!(req.param("refresh"), Some("" | "true" | "wait_for"));
-    let (ops, errs) = parse_bulk(n, req, default_index)?;
+    let (ops, errs) = parse_bulk(n, req, default_index, &mut press)?;
     let held = errs
         .iter()
         .map(|(_, a, it): &(usize, String, J)| 128 + a.len() + util::json_heap(it));

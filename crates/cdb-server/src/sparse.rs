@@ -498,7 +498,8 @@ impl SparseCol {
                     }
                 }
             }
-            crate::memgov::check_room(total * 14, "<sparse_vector>")?;
+            // (a posting in a list that grows, and each token once more: its text, its list and its place in the maps)
+            crate::memgov::check_room(total * 14 + merged.len() * 120, "<sparse_vector>")?;
         }
         if total > u32::MAX as usize {
             return Err(EsError::illegal(format!(

@@ -398,8 +398,10 @@ impl Repl {
     /// A new history begins: a replica that became the primary.
     pub fn promote(&self) {
         let end = self.end();
-        let old = std::mem::replace(&mut *lock(&self.id), new_id());
+        // (first: who sees the new history finds the one before it)
+        let old = lock(&self.id).clone();
         *lock(&self.prev) = (old, end);
+        *lock(&self.id) = new_id();
         // (before the first write of the new history)
         self.renamed.fetch_add(1, SeqCst);
         self.on.store(true, Relaxed);

@@ -368,7 +368,9 @@ impl Conn {
         while self.at == self.end {
             match self.sock.read(&mut self.buf) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Ok(0) => return Ok(0),
+                // (it has to know: without a word of the client that this is the end, reading is an error from now on.
+                // Else nothing would block any more, and nothing come)
+                Ok(0) => return self.tls.read_tls(&mut std::io::empty()),
                 r => (self.at, self.end) = (0, r?),
             }
         }
@@ -554,6 +556,26 @@ mod tests {
         // (fails without the close_notify of the server)
         c.read_to_string(&mut out)?;
         Ok(out)
+    }
+
+    #[test]
+    fn a_client_that_is_gone_without_a_word_leaves_no_thread_behind() {
+        let (ca, d) = (ca(), Dir::new("gone"));
+        let tls = Arc::new(Tls::load(d.pair(&leaf(&ca, (2020, 2090)))).unwrap().0);
+        let s = serve(tls, Limits::default());
+        for half in ["", "POST /a HTTP/1.1\r\nContent-Length: 9\r\n\r\nx"] {
+            let mut c = connect(s.addr, &ca, BOTH, None);
+            c.write_all(b"GET /a HTTP/1.1\r\n\r\n").unwrap();
+            let mut said = [0u8; 12];
+            c.read_exact(&mut said).unwrap();
+            assert_eq!(&said, b"HTTP/1.1 200");
+            c.write_all(half.as_bytes()).unwrap();
+            // (its end without the message of TLS that says so; the answer to that is the end of the server)
+            c.sock.shutdown(std::net::Shutdown::Write).unwrap();
+            c.sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut rest = Vec::new();
+            c.sock.read_to_end(&mut rest).expect("the server goes on with it");
+        }
     }
 
     const BOTH: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12, &rustls::version::TLS13];

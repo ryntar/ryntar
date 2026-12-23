@@ -631,6 +631,11 @@ pub fn always_stoppable() {
     STOPPABLE.set(true);
 }
 
+/// Whether this thread is within [`stoppable`] work.
+pub fn is_stoppable() -> bool {
+    STOPPABLE.get()
+}
+
 /// Work for another thread that is as [`stoppable`] there as it is here.
 pub fn along<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let on = STOPPABLE.get();
@@ -810,11 +815,21 @@ impl Gov {
     /// there is gets in when there is no other.
     fn body(&'static self, bytes: usize, room: usize, limit: Duration) -> Option<BodyRoom> {
         let end = Instant::now() + limit;
+        let mut waits = false;
         let mut g = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
         while self.over(WAIT) || (*g > 0 && g.saturating_add(bytes) > room) {
             let now = Instant::now();
-            if now >= end {
+            // (one that was ended for the memory it holds gives it back now)
+            if now >= end || cdb_common::holders::is_ended() {
                 return None;
+            }
+            if !waits {
+                // (as before every wait of a connection)
+                waits = true;
+                drop(g);
+                cdb_common::thread::shed_stack(crate::http::WAITS_WITH);
+                g = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
+                continue;
             }
             g = self
                 .cv
@@ -869,6 +884,16 @@ pub fn admit_write(bytes: usize) -> EsResult<()> {
 /// memory. It then goes on in any case: buffers only become free by being written out.
 pub fn settle() {
     GOV.wait(Duration::from_secs(5));
+}
+
+/// [`settle`] between the parts of a request, which has memory itself: where none comes free its other parts are refused.
+/// (To go on, waiting before each, would keep what it has for minutes, and all others from theirs.)
+pub fn settled(bytes: usize) -> EsResult<()> {
+    if must() || GOV.wait(Duration::from_secs(5)) {
+        Ok(())
+    } else {
+        Err(GOV.write_error(bytes))
+    }
 }
 
 thread_local! {

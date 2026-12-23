@@ -70,9 +70,7 @@ pub(crate) fn marks(
 /// Whether the query can mark something in the field.
 pub(crate) fn touches(ctx: &ShardCtx<'_>, q: &Q, field: &str) -> bool {
     match q {
-        Q::MultiMatch { fields, .. } => fields
-            .iter()
-            .any(|(pat, _)| crate::util::names_of_all(|| crate::util::named(pat, field))),
+        Q::MultiMatch { fields, .. } => ctx.multi_match_names(fields, field),
         // (an error of the query is reported where it is used)
         Q::QueryString { ast, opts } => ctx.query_string(ast, opts).map_or(true, |q| touches(ctx, &q, field)),
         Q::MoreLikeThis(_) => true,

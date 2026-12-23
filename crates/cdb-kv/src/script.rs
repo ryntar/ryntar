@@ -8,7 +8,7 @@ use crate::cmd::{self, Spec};
 use crate::ctx::Ctx;
 use crate::resp::Reply;
 use crate::types::Bytes;
-use crate::{apply, arity_ok, now_ms, oom, refuse, Kv, Opts, Out, Policy};
+use crate::{apply, arity_ok, now_ms, oom, refuse, Arc, Kv, Opts, Out, Policy};
 use cdb_common::btree::BTreeMap;
 use mlua::{Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value, Variadic};
 use std::cell::RefCell;
@@ -47,7 +47,8 @@ type Found = Vec<(String, Func, Function)>;
 
 struct Lib {
     name: String,
-    code: String,
+    /// (that of the metadata, no copy)
+    code: Arc<str>,
     funcs: Vec<String>,
 }
 
@@ -64,9 +65,9 @@ pub(crate) struct Engine {
     live: usize,
     /// The generation of the libraries in the metadata that `funcs` was loaded from.
     gen: u64,
-    /// Cached scripts: their flags and code; the compiled ones are in `script_fns` by their SHA1 (mlua has
+    /// Cached scripts: their flags and how long they are; the compiled ones are in `script_fns` by their SHA1 (mlua has
     /// room for only a few thousand references to Lua values: tables of Lua keep them).
-    scripts: HashMap<String, (u32, Vec<u8>)>,
+    scripts: HashMap<String, (u32, usize)>,
     script_bytes: usize,
     script_fns: Table,
     funcs: HashMap<String, Func>,
@@ -171,13 +172,14 @@ fn said(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..b.len().min(MOST)]).into_owned()
 }
 
-/// The flags of a shebang line (`#!lua flags=no-writes,allow-oom name=lib`); the code with that line blanked.
-fn shebang(code: &[u8], need_name: bool) -> Result<(u32, Option<String>, Vec<u8>), String> {
+/// The flags of a shebang line (`#!lua flags=no-writes,allow-oom name=lib`); the code with that line blanked (a part of
+/// `code`: a script may be long, and nothing refuses a copy of it here).
+fn shebang(code: &[u8], need_name: bool) -> Result<(u32, Option<String>, &[u8]), String> {
     if !code.starts_with(b"#!") {
         if need_name {
             return Err("ERR Missing library metadata".into());
         }
-        return Ok((0, None, code.to_vec()));
+        return Ok((0, None, code));
     }
     let end = code.iter().position(|&b| b == b'\n').unwrap_or(code.len());
     let line = s(&code[2..end]);
@@ -220,7 +222,7 @@ fn shebang(code: &[u8], need_name: bool) -> Result<(u32, Option<String>, Vec<u8>
         return Err("ERR Library name was not given".into());
     }
     // (the line stays, blank, so that the lines of errors are those of the code)
-    Ok((flags, name, code[end..].to_vec()))
+    Ok((flags, name, &code[end..]))
 }
 
 /// A Lua value as an argument of a command.
@@ -1525,7 +1527,7 @@ impl Engine {
         let (flags, _, code) = shebang(body, false)?;
         let f = self
             .lua
-            .load(&code[..])
+            .load(code)
             .set_name("@user_script")
             .set_mode(mlua::ChunkMode::Text)
             .set_environment(self.env.clone())
@@ -1544,7 +1546,7 @@ impl Engine {
         self.script_fns
             .raw_set(sha.as_str(), f)
             .map_err(|e| format!("ERR {e}"))?;
-        self.scripts.insert(sha.clone(), (flags, body.to_vec()));
+        self.scripts.insert(sha.clone(), (flags, body.len()));
         Ok(sha)
     }
 
@@ -1566,7 +1568,7 @@ impl Engine {
         }
         let chunk = self
             .lua
-            .load(&body[..])
+            .load(body)
             .set_name("@user_function")
             .set_mode(mlua::ChunkMode::Text)
             .set_environment(self.env.clone())
@@ -1608,14 +1610,12 @@ impl Engine {
         if let Ok(t) = self.lua.create_table() {
             self.fn_tab = t;
         }
-        for (k, code) in kv.meta() {
-            let Some(_) = k.strip_prefix(LIB_PREFIX) else { continue };
+        for (k, code) in kv.meta_of(LIB_PREFIX) {
             // (they were accepted, but what they build is as large as they like: there may be no room for it by now)
-            kv.limit_lua(&self.lua);
-            match self.load_lib(code.as_bytes()) {
-                Ok((name, fs)) => self.add(name, code, fs),
+            match self.take_in(kv, &code) {
                 Err(e) if no_room(&e) => return false,
                 Err(e) => crate::cdb_log(&format!("kv: library {k} not loaded: {e}")),
+                Ok(()) => {}
             }
         }
         self.gen = gen;
@@ -1623,12 +1623,32 @@ impl Engine {
         true
     }
 
+    /// Loads a library that was accepted. What the ones before it left behind goes first where it is in the way: the
+    /// interpreter does not look for it before it says that it has no more.
+    fn take_in(&mut self, kv: &Kv, code: &Arc<str>) -> Result<(), String> {
+        for again in [false, true] {
+            kv.limit_lua(&self.lua);
+            let r = self
+                .load_lib(code.as_bytes())
+                .and_then(|(name, fs)| self.add(name, code.clone(), fs));
+            match r {
+                Err(e) if no_room(&e) && !again => {
+                    let _ = self.lua.gc_collect();
+                }
+                r => return r,
+            }
+        }
+        Ok(())
+    }
+
     /// Adds a loaded library (names are kept in lower case: they are matched ignoring case).
-    fn add(&mut self, name: String, code: String, fs: Found) {
+    fn add(&mut self, name: String, code: Arc<str>, fs: Found) -> Result<(), String> {
         let names = fs.iter().map(|(n, _, _)| n.to_ascii_lowercase()).collect();
         for (n, f, lf) in fs {
             let k = n.to_ascii_lowercase();
-            let _ = self.fn_tab.raw_set(k.as_str(), lf);
+            self.fn_tab
+                .raw_set(k.as_str(), lf)
+                .map_err(|e| format!("not enough memory: {}", err_text(&e)))?;
             self.funcs.insert(k, f);
         }
         self.libs.insert(
@@ -1639,7 +1659,29 @@ impl Engine {
                 funcs: names,
             },
         );
+        Ok(())
     }
+}
+
+/// A name in the case it is known by; None for one that nothing can have. (A name of a client may be as long as a
+/// request, and nothing refuses a copy of it here: see [`room_for`].)
+fn known_as(name: &[u8]) -> Option<String> {
+    Some(std::str::from_utf8(name).ok()?.to_ascii_lowercase())
+}
+
+/// [`known_as`] for the SHA1 of a script.
+fn sha_of(name: &[u8]) -> Option<String> {
+    known_as(name).filter(|n| n.len() == 40)
+}
+
+/// Before the work on a script that nothing refuses: what it makes of its text or name `x` beside the interpreter (which
+/// has a limit of its own) are a copy of the name, and errors that repeat a part of the text.
+fn room_for(x: Option<&Bytes>) -> Result<(), Reply> {
+    refuse::fits(x.map_or(0, |x| x.len().saturating_mul(4))).map_err(|e| Reply::Err(no_space(&e)))
+}
+
+fn no_space(e: &str) -> String {
+    format!("OOM {}", e.trim_start_matches("OOM "))
 }
 
 /// Whether a library ended for want of memory.
@@ -1698,7 +1740,7 @@ impl Kv {
         match g.as_ref() {
             Some(e) => (
                 e.lua.used_memory(),
-                e.scripts.values().map(|x| x.1.len()).sum(),
+                e.scripts.values().map(|x| x.1).sum(),
                 e.scripts.len(),
                 e.funcs.len(),
                 e.libs.len(),
@@ -1765,7 +1807,7 @@ impl Kv {
     /// Whether an EVAL/EVALSHA/FCALL may write (`CLIENT PAUSE WRITE` holds it): unless `*_RO` or the script
     /// declares no-writes.
     pub(crate) fn script_may_write(&self, argv: &[Bytes]) -> bool {
-        refuse::whole(|| self.may_write(argv))
+        room_for(argv.get(1)).is_err() || refuse::whole(|| self.may_write(argv))
     }
 
     fn may_write(&self, argv: &[Bytes]) -> bool {
@@ -1776,9 +1818,9 @@ impl Kv {
         let mut g = self.engine();
         let Some(e) = g.as_mut() else { return true };
         let flags = if name.starts_with("fcall") {
-            e.funcs.get(&s(&argv[1]).to_ascii_lowercase()).map(|x| x.flags)
+            known_as(&argv[1]).and_then(|f| e.funcs.get(&f)).map(|x| x.flags)
         } else if name.starts_with("evalsha") {
-            e.scripts.get(&s(&argv[1]).to_ascii_lowercase()).map(|x| x.0)
+            sha_of(&argv[1]).and_then(|f| e.scripts.get(&f)).map(|x| x.0)
         } else {
             e.compile(&argv[1]).ok().map(|sha| e.scripts[&sha].0)
         };
@@ -1814,6 +1856,9 @@ impl Kv {
     /// Runs a script under the locks of `held` (a transaction), or takes every lock; its reply, and the locks with
     /// what is to be journaled. Without `held` there are none when it did not run.
     pub(crate) fn script_in<'k>(&'k self, held: Option<Ctx<'k>>, argv: &[Bytes], o: &Opts) -> (Reply, Option<Ctx<'k>>) {
+        if let Err(e) = room_for(argv.get(1)) {
+            return (e, held);
+        }
         refuse::whole(|| self.run_script_in(held, argv, o))
     }
 
@@ -1853,15 +1898,13 @@ impl Kv {
                 out!(Reply::err(NO_LUA));
             };
             let r = if fcall {
-                let f = s(&argv[1]).to_ascii_lowercase();
-                e.funcs
-                    .get(&f)
+                known_as(&argv[1])
+                    .and_then(|f| e.funcs.get(&f))
                     .map(|x| x.flags)
                     .ok_or_else(|| "ERR Function not found".to_string())
             } else if name.starts_with("evalsha") {
-                let sha = s(&argv[1]).to_ascii_lowercase();
-                e.scripts
-                    .get(&sha)
+                sha_of(&argv[1])
+                    .and_then(|sha| e.scripts.get(&sha))
                     .map(|x| x.0)
                     .ok_or_else(|| "NOSCRIPT No matching script. Please use EVAL.".to_string())
             } else {
@@ -1916,13 +1959,13 @@ impl Kv {
             out!(Reply::err(NO_LUA));
         };
         let (f, sha) = if fcall {
-            match e.fn_tab.raw_get::<Value>(s(&argv[1]).to_ascii_lowercase()) {
+            match e.fn_tab.raw_get::<Value>(known_as(&argv[1]).unwrap_or_default()) {
                 Ok(Value::Function(f)) => (f, s(&argv[1])),
                 _ => out!(Reply::err("ERR Function not found")),
             }
         } else {
             let sha = if name.starts_with("evalsha") {
-                s(&argv[1]).to_ascii_lowercase()
+                sha_of(&argv[1]).unwrap_or_default()
             } else {
                 sha1_hex(&argv[1])
             };
@@ -1974,11 +2017,15 @@ impl Kv {
 
     /// `SCRIPT ...`.
     pub fn script_cmd(&self, a: &[Bytes]) -> Reply {
+        // (LOAD has the text there)
+        if let Err(e) = room_for(a.get(2)) {
+            return e;
+        }
         refuse::whole(|| self.script_cmd_in(a))
     }
 
     fn script_cmd_in(&self, a: &[Bytes]) -> Reply {
-        let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
+        let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
         match sub.as_str() {
             "load" if a.len() == 3 => {
                 let mut g = self.engine();
@@ -1994,8 +2041,8 @@ impl Kv {
                     a[2..]
                         .iter()
                         .map(|x| {
-                            let sha = s(x).to_ascii_lowercase();
-                            Reply::Int(g.as_ref().is_some_and(|e| e.scripts.contains_key(&sha)) as i64)
+                            let has = |sha: String| g.as_ref().is_some_and(|e| e.scripts.contains_key(&sha));
+                            Reply::Int(sha_of(x).is_some_and(has) as i64)
                         })
                         .collect(),
                 )
@@ -2084,11 +2131,7 @@ impl Kv {
             .get(1)
             .is_some_and(|x| x.eq_ignore_ascii_case(b"dump") || x.eq_ignore_ascii_case(b"list"));
         if tells {
-            let code = refuse::whole(|| {
-                let g = self.engine();
-                g.as_ref()
-                    .map_or(0, |e| e.libs.values().map(|l| l.code.len()).sum::<usize>())
-            });
+            let code = self.meta_of(LIB_PREFIX).iter().map(|(_, c)| c.len()).sum::<usize>();
             if let Err(e) = refuse::fits(code.saturating_mul(2)) {
                 return (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
             }
@@ -2113,11 +2156,7 @@ impl Kv {
             "delete" if a.len() == 3 => {
                 let name = s(&a[2]).to_ascii_lowercase();
                 // (also one there is no memory to load)
-                if !self
-                    .meta()
-                    .iter()
-                    .any(|(k, _)| k.strip_prefix(LIB_PREFIX) == Some(name.as_str()))
-                {
+                if !self.has_meta(&format!("{LIB_PREFIX}{name}")) {
                     return (Reply::err("ERR Library not found"), 0);
                 }
                 return (Reply::Ok, self.set_libs(vec![(name, None)]));
@@ -2128,12 +2167,12 @@ impl Kv {
                         return (Reply::err("ERR FUNCTION FLUSH only supports SYNC|ASYNC option"), 0);
                     }
                 }
-                let names: Vec<(String, Option<String>)> = self
-                    .engine()
-                    .as_ref()
-                    .map(|e| e.libs.keys().map(|n| (n.clone(), None)).collect())
-                    .unwrap_or_default();
-                return (Reply::Ok, self.set_libs(names));
+                // (also those there is no memory to load)
+                let all = self.meta_of(LIB_PREFIX);
+                return (
+                    Reply::Ok,
+                    self.set_libs(all.into_iter().map(|(n, _)| (n, None)).collect()),
+                );
             }
             "list" => {
                 let mut pattern = None;
@@ -2157,7 +2196,7 @@ impl Kv {
                 }
                 let g = self.engine();
                 let Some(e) = g.as_ref() else {
-                    return (Reply::Array(vec![]), 0);
+                    return (Reply::err(NO_LUA), 0);
                 };
                 Reply::Array(
                     e.libs
@@ -2228,14 +2267,12 @@ impl Kv {
             }
             "kill" if a.len() == 2 => self.kill_script(true),
             "dump" if a.len() == 2 => {
-                let g = self.engine();
+                let all = self.meta_of(LIB_PREFIX);
                 let mut buf = b"RYNTARFN1".to_vec();
-                if let Some(e) = g.as_ref() {
-                    buf.reserve_exact(e.libs.values().map(|l| l.code.len() + 4).sum());
-                    for l in e.libs.values() {
-                        buf.extend_from_slice(&(l.code.len() as u32).to_be_bytes());
-                        buf.extend_from_slice(l.code.as_bytes());
-                    }
+                buf.reserve_exact(all.iter().map(|(_, c)| c.len() + 4).sum());
+                for (_, code) in &all {
+                    buf.extend_from_slice(&(code.len() as u32).to_be_bytes());
+                    buf.extend_from_slice(code.as_bytes());
                 }
                 Reply::Bulk(buf)
             }
@@ -2305,7 +2342,7 @@ impl Kv {
             }
             name
         };
-        let seq = self.set_libs(vec![(name.clone(), Some(s(code)))]);
+        let seq = self.set_libs(vec![(name.clone(), Some(s(code).into()))]);
         (Reply::Bulk(name.into_bytes()), seq)
     }
 
@@ -2356,19 +2393,20 @@ impl Kv {
                 }
             }
         }
-        let mut changes: Vec<(String, Option<String>)> = Vec::new();
+        let mut changes: Vec<(String, Option<Arc<str>>)> = Vec::new();
         if policy == "flush" {
-            changes.extend(e.libs.keys().map(|n| (n.clone(), None)));
+            // (also those there is no memory to load)
+            changes.extend(self.meta_of(LIB_PREFIX).into_iter().map(|(n, _)| (n, None)));
         }
         drop(g);
         for (c, (n, _)) in codes.iter().zip(libs) {
-            changes.push((n, Some(s(c))));
+            changes.push((n, Some(s(c).into())));
         }
         (Reply::Ok, self.set_libs(changes))
     }
 
     /// Changes libraries: their records go to the journal and to the replicas like data.
-    fn set_libs(&self, changes: Vec<(String, Option<String>)>) -> u64 {
+    fn set_libs(&self, changes: Vec<(String, Option<Arc<str>>)>) -> u64 {
         if changes.is_empty() {
             return 0;
         }
@@ -2384,7 +2422,7 @@ impl Kv {
                     recs.push(vec![
                         b"RYNTAR.META".to_vec(),
                         k.clone().into_bytes(),
-                        c.clone().into_bytes(),
+                        c.as_bytes().to_vec(),
                     ]);
                     self.meta_local(&k, Some(c));
                 }
@@ -2405,7 +2443,6 @@ impl Kv {
             }
             let mut fits = true;
             for (name, code) in applied {
-                self.limit_lua(&e.lua);
                 if let Some(old) = e.libs.remove(&name.to_ascii_lowercase()) {
                     for f in old.funcs {
                         let _ = e.fn_tab.raw_set(f.as_str(), Value::Nil);
@@ -2413,8 +2450,8 @@ impl Kv {
                     }
                 }
                 if let Some(c) = code {
-                    match e.load_lib(c.as_bytes()) {
-                        Ok((n, fs)) => e.add(n, c, fs),
+                    match e.take_in(self, &c) {
+                        Ok(()) => {}
                         Err(m) if no_room(&m) => fits = false,
                         Err(m) => crate::cdb_log(&format!("kv: library {name} not loaded: {m}")),
                     }

@@ -4639,6 +4639,8 @@ fn fetch_part(
         .into_iter()
         .chain(req.post_filter.iter().flat_map(|q| q.named()))
         .collect();
+    // (each hit has a context of its own; what names mean is found once for a shard)
+    let found: Vec<Arc<crate::query::Named>> = targets.iter().map(|_| Default::default()).collect();
     let mut named_rows: std::collections::HashMap<(usize, usize, usize), RoaringBitmap> =
         std::collections::HashMap::new();
     // per target: which sort positions hold `ip` keys (resolved on the first hit of the target; only sorts
@@ -4822,7 +4824,7 @@ fn fetch_part(
                 };
                 match nest {
                     Some(level) => at(level.ctx)?,
-                    None => at(&ShardCtx::new(t.index, t.snap, &mapping, true))?,
+                    None => at(&ShardCtx::new(t.index, t.snap, &mapping, true).with_names(&found[c.shard_idx]))?,
                 }
             }
         }
@@ -4851,7 +4853,7 @@ fn fetch_part(
             };
             match nest {
                 Some(level) => at(level.ctx)?,
-                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false))?,
+                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false).with_names(&found[c.shard_idx]))?,
             }
             if !matched.is_empty() {
                 h.insert("matched_queries".into(), J::Array(matched));
@@ -4873,7 +4875,7 @@ fn fetch_part(
             };
             match nest {
                 Some(level) => at(level.ctx)?,
-                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false))?,
+                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false).with_names(&found[c.shard_idx]))?,
             }
             if !hm.is_empty() {
                 let order = hm.keys().collect();
@@ -4901,7 +4903,7 @@ fn fetch_part(
                 Some(level) => crate::nested::inner_hits(level.ctx, t.shard, st, c.row, &req.inner, inner_cache)?,
                 None => {
                     let mapping = t.index.mapping();
-                    let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true);
+                    let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true).with_names(&found[c.shard_idx]);
                     if let Some(dfs) = &req.dfs {
                         ctx.stat_segs = dfs.0.get(&t.index.uuid).cloned();
                     }

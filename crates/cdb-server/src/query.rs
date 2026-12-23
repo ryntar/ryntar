@@ -1039,11 +1039,28 @@ type Once<K, A, T> = cdb_common::sync::Mutex<HashMap<K, (A, T)>>;
 type IndexPattern = Option<Arc<crate::multiterm::TermMatcher>>;
 type Fields = Arc<Vec<(String, f32)>>;
 
-/// See [`ShardCtx::index_named`] and [`ShardCtx::multi_match_resolve`].
+/// What is asked of the fields a query names.
+#[derive(PartialEq, Eq, Hash)]
+enum Asked {
+    /// the text fields among them
+    Texts,
+    /// those that are searched, whatever the text of the query is; None: that depends on it
+    Any,
+    /// those that are searched for this text
+    For(String),
+    /// whether this field is one of them
+    Field(String),
+}
+
+/// See [`ShardCtx::index_named`], [`ShardCtx::multi_match_resolve`] and [`ShardCtx::query_string`]. One for all contexts of
+/// a shard that serve a request one after another, a context for each hit: the comparisons of names count for the
+/// request, and they are the same for each of those.
 #[derive(Default)]
 pub struct Named {
     index: Once<(usize, usize), (Arc<IndexNames>, IndexPattern), bool>,
-    fields: Once<(usize, Option<String>), Fields, Fields>,
+    fields: Once<(usize, Asked), Fields, Option<Fields>>,
+    /// Query strings expanded against this index's mapping, by the address of the parsed syntax tree.
+    expanded: Once<usize, Option<Arc<crate::querystring::Node>>, Arc<Q>>,
 }
 
 impl ShardCtx<'_> {
@@ -1069,12 +1086,17 @@ impl ShardCtx<'_> {
     }
 
     /// `build` of the fields a query names, once for the shard, its comparisons of names counted for the request.
-    fn fields_once(&self, fields: &Fields, query: Option<&str>, build: impl FnOnce() -> Vec<(String, f32)>) -> Fields {
-        let key = (Arc::as_ptr(fields) as usize, query.map(String::from));
+    fn fields_once(
+        &self,
+        fields: &Fields,
+        asked: Asked,
+        build: impl FnOnce() -> Option<Vec<(String, f32)>>,
+    ) -> Option<Fields> {
+        let key = (Arc::as_ptr(fields) as usize, asked);
         if let Some((_, f)) = self.named.fields.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
             return f.clone();
         }
-        let found = Arc::new(crate::util::names_of_all(build));
+        let found = crate::util::names_of_all(build).map(Arc::new);
         let mut m = self.named.fields.lock().unwrap_or_else(|p| p.into_inner());
         m.insert(key, (fields.clone(), found.clone()));
         found
@@ -1082,7 +1104,7 @@ impl ShardCtx<'_> {
 
     /// The text fields a `multi_match` names, in their order.
     pub(crate) fn multi_match_texts(&self, fields: &Fields) -> Fields {
-        self.fields_once(fields, None, || {
+        let texts = || {
             let mut seen = std::collections::HashSet::new();
             let mut out = Vec::new();
             for (p, _) in fields.iter() {
@@ -1093,8 +1115,18 @@ impl ShardCtx<'_> {
                     }
                 }
             }
-            out
-        })
+            Some(out)
+        };
+        self.fields_once(fields, Asked::Texts, texts).unwrap_or_default()
+    }
+
+    /// Whether the fields a `multi_match` names, by themselves or by a pattern, have `field` among them.
+    pub(crate) fn multi_match_names(&self, fields: &Fields, field: &str) -> bool {
+        let named = || {
+            let is = fields.iter().any(|(pat, _)| crate::util::named(pat, field));
+            is.then(Vec::new)
+        };
+        self.fields_once(fields, Asked::Field(field.into()), named).is_some()
     }
 }
 
@@ -2179,10 +2211,9 @@ pub struct ShardCtx<'a> {
     /// (term, weight) list and the blended document frequency. Built once per request — every segment of the
     /// shard reuses it.
     expansions: cdb_common::sync::Mutex<HashMap<String, Arc<Expansion>>>,
-    /// Query strings expanded against this index's mapping, by the address of the parsed syntax tree:
-    /// expanded once per request, evaluated on every segment.
+    /// The queries this one stands for ([`ShardCtx::stands_for`]), by the address of its definition.
     expanded: cdb_common::sync::Mutex<HashMap<usize, Arc<Q>>>,
-    named: Named,
+    named: Arc<Named>,
     /// When the work this search is a part of ends (see [`crate::search::until`]): what it found then is of no use, so it
     /// is left at the next segment.
     pub(crate) until: Option<std::time::Instant>,
@@ -2545,10 +2576,21 @@ impl<'a> ShardCtx<'a> {
         }
     }
 
-    /// Before a segment is looked at, whichever way that is done.
+    pub(crate) fn names(&self) -> &Arc<Named> {
+        &self.named
+    }
+
+    /// With what was found of names by another context of this shard for the same request.
+    pub(crate) fn with_names(mut self, named: &Arc<Named>) -> Self {
+        self.named = named.clone();
+        self
+    }
+
+    /// Before a segment is looked at, whichever way that is done. (The time the client gave is another thing: what was
+    /// found until then is the answer.)
     #[inline]
     pub(crate) fn next_segment(&self) {
-        if self.until.is_some() {
+        if self.until.is_some_and(|t| std::time::Instant::now() >= t) {
             crate::util::in_time();
         }
     }
@@ -4323,10 +4365,16 @@ impl<'a> ShardCtx<'a> {
 
     /// The fields a `multi_match` searches, with their boosts: the patterns resolved in the mapping.
     fn multi_match_resolve(&self, fields: &Fields, query: &str) -> Fields {
-        self.fields_once(fields, Some(query), || self.multi_match_find(fields, query))
+        self.fields_once(fields, Asked::Any, || self.multi_match_find(fields, None))
+            .or_else(|| {
+                let of = || self.multi_match_find(fields, Some(query));
+                self.fields_once(fields, Asked::For(query.into()), of)
+            })
+            .unwrap_or_default()
     }
 
-    fn multi_match_find(&self, fields: &[(String, f32)], query: &str) -> Vec<(String, f32)> {
+    /// None: without the text of the query it cannot be told.
+    fn multi_match_find(&self, fields: &[(String, f32)], query: Option<&str>) -> Option<Vec<(String, f32)>> {
         let mut resolved: Vec<(String, f32)> = Vec::new();
         let mut known: std::collections::HashMap<String, usize> = Default::default();
         // (named by several patterns: once, with the boosts multiplied)
@@ -4340,10 +4388,14 @@ impl<'a> ShardCtx<'a> {
         for (f, b) in fields {
             crate::util::in_time();
             for d in self.mapping.matching(f) {
+                let in_range = match d.ty {
+                    FType::Range(_) if d.shingle == 0 => self.range_in_fields(d, f, query?),
+                    _ => false,
+                };
                 if d.shingle == 0
                     && (d.ty.is_text()
                         || d.ty.is_keyword_column()
-                        || (matches!(d.ty, FType::Range(_)) && self.range_in_fields(d, f, query))
+                        || in_range
                         // (a vector field that is named is searched, and refuses)
                         || (matches!(d.ty, FType::DenseVector(_)) && !f.contains('*')))
                 {
@@ -4362,7 +4414,7 @@ impl<'a> ShardCtx<'a> {
                 resolved.len()
             )));
         }
-        resolved
+        Some(resolved)
     }
 
     /// A field-centric `multi_match` (every type but `cross_fields` and `combined_fields`) over the fields it
@@ -4554,17 +4606,16 @@ impl<'a> ShardCtx<'a> {
         opts: &crate::querystring::Opts,
     ) -> EsResult<Arc<Q>> {
         let key = Arc::as_ptr(ast) as usize;
-        if let Some(q) = self.expanded.lock().ok().and_then(|m| m.get(&key).cloned()) {
-            return Ok(q);
+        if let Some((_, q)) = self.named.expanded.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return Ok(q.clone());
         }
         let q = crate::util::names_of_all(|| crate::querystring::expand(ast, opts, self.mapping))?;
         // the limits of hand-written queries apply to what the string expands to
         let mut clauses = 0usize;
         check_limits(&q, 0, &mut clauses)?;
         let q = Arc::new(q);
-        if let Ok(mut m) = self.expanded.lock() {
-            m.insert(key, q.clone());
-        }
+        let mut m = self.named.expanded.lock().unwrap_or_else(|p| p.into_inner());
+        m.insert(key, (Some(ast.clone()), q.clone()));
         Ok(q)
     }
 
@@ -6399,33 +6450,30 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             fuzz,
             prefix_length,
             ..
-        } => {
-            for (pat, _) in fields.iter() {
-                if crate::util::names_of_all(|| crate::util::named(pat, field)) {
-                    let sub = if typ == "bool_prefix" {
-                        Q::BoolPrefix {
-                            field: field.into(),
-                            query: query.clone(),
-                            boost: 1.0,
-                            more: crate::scoreform::PrefixMore::none(),
-                        }
-                    } else {
-                        Q::Match {
-                            field: field.into(),
-                            query: query.clone(),
-                            and: false,
-                            fuzz: fuzz.clone(),
-                            prefix_length: *prefix_length,
-                            max_expansions: 50,
-                            msm: None,
-                            boost: 1.0,
-                            analyzer: None,
-                            split_synonyms: false,
-                        }
-                    };
-                    highlight_terms(&sub, field, ctx, out)?;
+        } if ctx.multi_match_names(fields, field) => {
+            // (a field that several patterns name has its terms once)
+            let sub = if typ == "bool_prefix" {
+                Q::BoolPrefix {
+                    field: field.into(),
+                    query: query.clone(),
+                    boost: 1.0,
+                    more: crate::scoreform::PrefixMore::none(),
                 }
-            }
+            } else {
+                Q::Match {
+                    field: field.into(),
+                    query: query.clone(),
+                    and: false,
+                    fuzz: fuzz.clone(),
+                    prefix_length: *prefix_length,
+                    max_expansions: 50,
+                    msm: None,
+                    boost: 1.0,
+                    analyzer: None,
+                    split_synonyms: false,
+                }
+            };
+            highlight_terms(&sub, field, ctx, out)?;
         }
         Q::BoolPrefix { field: f, .. } if f == field => {
             out.extend(match_words(q, field, ctx)?.0.into_iter().flatten());

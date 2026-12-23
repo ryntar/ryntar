@@ -3013,7 +3013,7 @@ impl Server {
     fn bulk(&self, req: &Request, default_index: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
         check_bulk_body(req)?;
-        let _press = util::PRESSURE.acquire(req.body.len() * 3)?;
+        let mut press = util::PRESSURE.acquire(req.body.len() * 3)?;
         crate::memgov::admit_write(req.body.len())?;
         let body = &req.body;
         let mut lines = body
@@ -3127,7 +3127,14 @@ impl Server {
                     .or(req.param("pipeline"));
                 match crate::ingest::apply(self, requested, idx, id.as_deref(), source) {
                     Ok(crate::ingest::Ingested::Unchanged) => {}
-                    Ok(crate::ingest::Ingested::Doc { index, id, source }) => replaced[i] = Some((index, id, source)),
+                    Ok(crate::ingest::Ingested::Doc {
+                        index,
+                        id: new,
+                        source: s,
+                    }) => match press.longer(source.len(), s.len()) {
+                        Ok(()) => replaced[i] = Some((index, new, s)),
+                        Err(e) => ingest_errors[i] = Some(kept.keep(e)),
+                    },
                     Ok(crate::ingest::Ingested::Dropped) => dropped[i] = true,
                     Err(e) => ingest_errors[i] = Some(kept.keep(e)),
                 }
@@ -3226,9 +3233,18 @@ impl Server {
             items.extend_from_slice(&util::to_json_bytes(v));
         };
         crate::memgov::commit();
+        let mut full: Option<EsError> = None;
         for window in windows {
-            if window.start > 0 {
-                crate::memgov::settle();
+            if window.start > 0 && full.is_none() {
+                full = crate::memgov::settled(req.body.len()).err();
+            }
+            if let Some(e) = &full {
+                errors = true;
+                for (action, idx, id, ..) in &ops[window] {
+                    let it = Self::item_err(idx, id.as_deref().unwrap_or(""), e);
+                    push_item(&mut items, &json!({ action.as_str(): it }));
+                }
+                continue;
             }
             // (the operations of one window; those of the windows before are in the buffers, which have a limit)
             crate::memgov::next_part();

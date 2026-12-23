@@ -3464,7 +3464,7 @@ fn nearest_objects(
     let threshold = q.similarity.map(|s| score_threshold(spec, sim, s));
     // the level the objects are gathered to, and where filters on what encloses them are evaluated
     let up = ctx.scope.as_ref().and_then(|s| s.up.as_deref());
-    let documents = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, false);
+    let documents = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, false).with_names(ctx.names());
     let own: Vec<bool> = q.filter.iter().map(|q| about_objects(q, path, ctx.mapping)).collect();
     let mut base = 0i64;
     let jobs: Vec<(usize, i64)> = segs

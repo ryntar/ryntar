@@ -236,7 +236,8 @@ pub struct Kv {
     indices: RwLock<Vec<(String, Bytes)>>,
     has_indices: AtomicBool,
     /// Settings of the embedding program (stream sinks), journaled with the data.
-    meta: RwLock<BTreeMap<String, String>>,
+    /// (shared: the code of a library of functions is as long as it likes, and nobody copies it to look at it)
+    meta: RwLock<BTreeMap<String, Arc<str>>>,
     hooks: RwLock<Option<Arc<dyn Hooks>>>,
     pub cfg: Config,
     pub stop: Arc<AtomicBool>,
@@ -502,7 +503,7 @@ impl Kv {
             if r[0] == b"RYNTAR.META" && r.len() == 3 {
                 kv.meta_local(
                     &String::from_utf8_lossy(&r[1]),
-                    Some(String::from_utf8_lossy(&r[2]).into_owned()),
+                    Some(String::from_utf8_lossy(&r[2]).into()),
                 );
                 return;
             }
@@ -573,7 +574,7 @@ impl Kv {
         ix.iter().find(|(_, p)| key.starts_with(p)).map(|(n, _)| n.clone())
     }
 
-    pub(crate) fn meta_local(&self, k: &str, v: Option<String>) {
+    pub(crate) fn meta_local(&self, k: &str, v: Option<Arc<str>>) {
         if k.starts_with(script::LIB_PREFIX) {
             self.lua_gen.fetch_add(1, Ordering::AcqRel);
         }
@@ -592,19 +593,29 @@ impl Kv {
     }
 
     /// The settings of the embedding program.
-    pub fn meta(&self) -> Vec<(String, String)> {
+    pub fn meta(&self) -> Vec<(String, Arc<str>)> {
+        self.meta_of("")
+    }
+
+    /// Those whose names begin with `prefix`, named without it.
+    pub fn meta_of(&self, prefix: &str) -> Vec<(String, Arc<str>)> {
         self.meta
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .map_while(|(k, v)| Some((k.strip_prefix(prefix)?.to_string(), v.clone())))
             .collect()
+    }
+
+    /// Whether there is one of this name.
+    pub(crate) fn has_meta(&self, k: &str) -> bool {
+        self.meta.read().unwrap_or_else(|p| p.into_inner()).contains_key(k)
     }
 
     pub fn set_meta(&self, k: &str, v: &str) {
         refuse::commit();
         let _lk = self.db.lock_all();
-        self.meta_local(k, Some(v.to_string()));
+        self.meta_local(k, Some(v.into()));
         self.journal(&[vec![
             b"RYNTAR.META".to_vec(),
             k.as_bytes().to_vec(),
@@ -866,8 +877,9 @@ impl Kv {
         c.loading = true;
         c.fed = true;
         c.no_block = true;
-        // (as the primary did: room for the copies of all of it is there before the first change)
-        if in_a_moment(|| refuse::records(recs)).is_err() {
+        // (room for the copies of all of it is there before the first change: as much as the primary asked for, which
+        // has it done already)
+        if in_a_moment(|| refuse::room(takes(recs))).is_err() {
             self.repl.no_room.store(true, Ordering::Relaxed);
             return 0;
         }
@@ -1301,20 +1313,12 @@ impl Kv {
         }
     }
 
-    /// Writes a snapshot now; the journal starts over after it.
     /// The records of the declared indices and of the metadata (they come first in a snapshot).
-    pub(crate) fn meta_records(&self) -> Vec<Vec<Bytes>> {
-        let mut meta: Vec<Vec<Bytes>> = self
-            .indices()
-            .into_iter()
-            .map(|(n, p)| vec![b"RYNTAR.INDEX".to_vec(), n.into_bytes(), p])
-            .collect();
-        meta.extend(
-            self.meta()
-                .into_iter()
-                .map(|(k, v)| vec![b"RYNTAR.META".to_vec(), k.into_bytes(), v.into_bytes()]),
-        );
-        meta
+    pub(crate) fn meta_records(&self) -> Vec<MetaRec> {
+        let indices = self.indices().into_iter();
+        let indices = indices.map(|(n, p)| MetaRec::Own(vec![b"RYNTAR.INDEX".to_vec(), n.into_bytes(), p]));
+        let meta = self.meta().into_iter().map(|(k, v)| MetaRec::Meta(k, v));
+        indices.chain(meta).collect()
     }
 
     /// The whole store at this moment, to be written out afterwards (the snapshots of ryntar take it): only
@@ -1504,6 +1508,7 @@ impl Kv {
         Ok(self.db.len())
     }
 
+    /// Writes a snapshot now; the journal starts over after it.
     pub fn rewrite(self: &Arc<Self>, wait: bool) -> Result<(), String> {
         let Some(aof) = self.aof.clone() else {
             return Err("ERR the journal is off (no data directory)".into());
@@ -1526,7 +1531,7 @@ impl Kv {
             (old, v, r)
         };
         let gen = old.settle().map_err(failed)?;
-        let mut meta = vec![repl_rec];
+        let mut meta = vec![MetaRec::Own(repl_rec)];
         meta.extend(self.meta_records());
         let me = self.clone();
         let job = move || {
@@ -1774,7 +1779,28 @@ pub enum Place {
 /// A capture of the whole store ([`Kv::dump`]).
 pub struct Dump {
     entries: Vec<db::Entry>,
-    meta: Vec<Vec<Bytes>>,
+    meta: Vec<MetaRec>,
+}
+
+/// A record of what the store knows besides the keys.
+pub(crate) enum MetaRec {
+    Own(Vec<Bytes>),
+    /// A name and its value, the one of the store: the texts of all libraries together may be a large part of the memory
+    /// there is, and nothing refuses the threads that write them out.
+    Meta(String, Arc<str>),
+}
+
+impl MetaRec {
+    /// Writes it as a command, from where it is.
+    pub(crate) fn write(&self, w: &mut dyn io::Write) -> io::Result<()> {
+        match self {
+            MetaRec::Own(r) => resp::write_cmd(w, r),
+            MetaRec::Meta(k, v) => {
+                let parts = [b"RYNTAR.META", k.as_bytes(), v.as_bytes()].map(resp::Part::Bytes);
+                resp::write_parts(w, &parts)
+            }
+        }
+    }
 }
 
 impl Kv {
@@ -1852,7 +1878,7 @@ impl Dump {
         let mut n = Counted(w, 0);
         let mut out = io::BufWriter::with_capacity(1 << 16, &mut n);
         for r in &self.meta {
-            resp::write_cmd(&mut out, r)?;
+            r.write(&mut out)?;
         }
         for e in &self.entries {
             aof::write_entry(&mut out, e)?;
@@ -1929,12 +1955,16 @@ fn fed(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
 /// [`aof::AT_ONCE`] of them in one piece, and for the replicas of this one, and nothing refuses that. (There was room for
 /// that before they were applied: only what others took meanwhile can be in the way.)
 fn may_note(kv: &Kv, recs: &[Vec<Bytes>]) -> bool {
-    let bytes = recs.iter().flatten().map(|a| a.len() + 32).sum::<usize>();
-    let takes = bytes + bytes.min(aof::AT_ONCE);
-    if !kv.repl.no_room.load(Ordering::Relaxed) && in_a_moment(|| refuse::room(takes)).is_err() {
+    if !kv.repl.no_room.load(Ordering::Relaxed) && in_a_moment(|| refuse::room(takes(recs))).is_err() {
         kv.repl.no_room.store(true, Ordering::Relaxed);
     }
     !kv.repl.no_room.load(Ordering::Relaxed)
+}
+
+/// What a replica needs to write `recs` down and to pass them on.
+fn takes(recs: &[Vec<Bytes>]) -> usize {
+    let bytes = recs.iter().flatten().map(|a| a.len() + 32).sum::<usize>();
+    bytes + bytes.min(aof::AT_ONCE)
 }
 
 /// [`refuse::run`] for what a replica has to do: it waits a moment for memory first.

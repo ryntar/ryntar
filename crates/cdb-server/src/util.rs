@@ -940,12 +940,32 @@ pub static PRESSURE: cdb_common::sync::LazyLock<Pressure> = cdb_common::sync::La
     rejected: std::sync::atomic::AtomicU64::new(0),
 });
 
-pub struct PressureGuard(usize);
+/// Bytes of a request, and what its documents became longer by in pipelines ([`PressureGuard::longer`]).
+pub struct PressureGuard(usize, usize);
+
+impl PressureGuard {
+    /// Counts a document of `from` bytes that a pipeline made `to` bytes long. All documents of a request are there before
+    /// the first is written, and a pipeline can make each a thousand times as long: what has no room is refused, as the
+    /// operation it is, and may come again. It does not wait: this request has what others would wait for. (The first
+    /// that grows always has room, or it would never have.)
+    pub fn longer(&mut self, from: usize, to: usize) -> Result<(), crate::error::EsError> {
+        let more = to.saturating_sub(from);
+        let mut u = PRESSURE.used.lock().unwrap_or_else(|p| p.into_inner());
+        let limit = PRESSURE.limit.load(std::sync::atomic::Ordering::Relaxed);
+        if more > 0 && self.1 > 0 && *u + more > limit {
+            drop(u);
+            return Err(PRESSURE.refused(more, limit));
+        }
+        *u += more;
+        self.1 += more;
+        Ok(())
+    }
+}
 
 impl Drop for PressureGuard {
     fn drop(&mut self) {
         let mut u = PRESSURE.used.lock().unwrap_or_else(|p| p.into_inner());
-        *u = u.saturating_sub(self.0);
+        *u = u.saturating_sub(self.0 + self.1);
         PRESSURE.cv.notify_all();
     }
 }
@@ -958,12 +978,9 @@ impl Pressure {
         while *u > 0 && *u + bytes > limit {
             let now = std::time::Instant::now();
             if now >= end {
-                self.rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Err(crate::error::EsError::new(
-                    429,
-                    "es_rejected_execution_exception",
-                    format!("rejected execution of coordinating operation [coordinating_and_primary_bytes={}, max_coordinating_and_primary_bytes={limit}]", *u + bytes),
-                ));
+                let all = *u + bytes;
+                drop(u);
+                return Err(self.refused(all, limit));
             }
             u = self
                 .cv
@@ -972,8 +989,18 @@ impl Pressure {
                 .unwrap_or_else(|p| p.into_inner().0);
         }
         *u += bytes;
-        Ok(PressureGuard(bytes))
+        Ok(PressureGuard(bytes, 0))
     }
+
+    fn refused(&self, bytes: usize, limit: usize) -> crate::error::EsError {
+        self.rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::error::EsError::new(
+            429,
+            "es_rejected_execution_exception",
+            format!("rejected execution of coordinating operation [coordinating_and_primary_bytes={bytes}, max_coordinating_and_primary_bytes={limit}]"),
+        )
+    }
+
     pub fn used(&self) -> usize {
         *self.used.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -1191,6 +1218,44 @@ mod tests {
         assert!(try_name_steps(1_000_000).is_err());
         count_names(false);
         assert!(try_name_steps(NAME_STEPS * 2).is_ok());
+    }
+
+    #[test]
+    fn what_pipelines_add_to_a_bulk_has_a_limit() {
+        // (other tests write meanwhile: what is asked for is more than any limit)
+        let limit = PRESSURE.limit.load(std::sync::atomic::Ordering::Relaxed);
+        let mut press = PressureGuard(0, 0);
+        assert!(press.longer(10, 10).is_ok() && press.longer(10, 5).is_ok());
+        assert!(press.longer(10, limit).is_ok(), "the first always has room");
+        assert_eq!(press.longer(0, limit).unwrap_err().status, 429);
+        assert!(press.longer(limit, limit).is_ok(), "it is no longer than it was");
+        drop(press);
+        assert!(PRESSURE.used() < limit, "it is given back");
+    }
+
+    #[test]
+    fn a_field_is_compared_with_the_patterns_once_for_a_shard() {
+        use crate::query::{Named, ShardCtx};
+        let s = crate::oracle::server();
+        let fields: serde_json::Map<String, serde_json::Value> = (0..200)
+            .map(|i| (format!("f{i}_en"), serde_json::json!({"type": "text"})))
+            .collect();
+        let body = serde_json::json!({"mappings": {"properties": fields}});
+        assert_eq!(s.dispatch("PUT", "/i", vec![], &body).unwrap()["acknowledged"], true);
+        let index = s.cat().indices["i"].clone();
+        let (snap, mapping) = (index.shards[0].snapshot(), index.mapping());
+        let named: std::sync::Arc<Named> = Default::default();
+        let fields = std::sync::Arc::new(vec![("*_de".to_string(), 1.0), ("*_en".to_string(), 1.0)]);
+        count_names(true);
+        // (as many hits as a page has, a context for each)
+        for hit in 0..10_000 {
+            let ctx = ShardCtx::new(&index, &snap, &mapping, false).with_names(&named);
+            assert!(ctx.multi_match_names(&fields, &format!("f{}_en", hit % 200)));
+            assert!(!ctx.multi_match_names(&fields, "f1"));
+        }
+        let left = NAME_STEPS - 200 * 200;
+        assert!(try_name_steps(left).is_ok(), "counted for each hit");
+        count_names(false);
     }
 
     #[test]

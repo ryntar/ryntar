@@ -805,10 +805,9 @@ fn sink_part(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
 }
 
 fn sinks_of(kv: &cdb_kv::Kv) -> Vec<Sink> {
-    kv.meta()
+    kv.meta_of("sink:")
         .into_iter()
-        .filter_map(|(k, v)| {
-            let name = k.strip_prefix("sink:")?.to_string();
+        .filter_map(|(name, v)| {
             let j: J = serde_json::from_str(&v).ok()?;
             Some(Sink {
                 name,
@@ -948,6 +947,19 @@ fn others_off(
         .filter_map(|(_, n)| records_of(&n.kv, auth).filter(|r| r.id == history))
         .map(|r| r.off)
         .max()
+}
+
+/// Whether the entry of a primary names a node that was chosen for the records of `history` it had, and has not said yet
+/// that it leads.
+fn chosen_for(entry: &J) -> bool {
+    entry["chosen"] == json!(true) && entry["history"].as_str().is_some_and(|h| !h.is_empty())
+}
+
+/// Whether a node that was chosen for the records of `history` becomes the primary: `id` is the history of what it has now
+/// that it follows nobody any more. Without them it waits for a node that has them (`others`: there is one; the leader
+/// chooses that) or gets them back, the former primary, until `waited` is too long.
+fn takes_over(history: &str, id: &str, others: impl FnOnce() -> bool, waited: Duration) -> bool {
+    id == history || waited >= COME_BACK && !others()
 }
 
 /// Shards of kv in the cluster state (`kv` → `shards`): their number, and the shard of each node that holds
@@ -1690,10 +1702,16 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     let now = s.nodes.get(p).and_then(|n| records_of(&n.kv, auth.as_ref()));
                     // (one that restarted without the end of its journal waits until it is chosen again, or another
                     // node that has more of the same records)
-                    // (nor does one that restarted with none of them)
+                    // (nor does one that restarted with none of them. One that was just chosen had the most of all: it
+                    // becomes the primary at any moment, and goes only if it has none any more. Looked at twice: in the
+                    // middle of that it may show a part of either)
+                    let chosen = stored.is_some_and(|e| chosen_for(e));
                     if let Some(r) = now.as_ref().filter(|r| r.replica && !history.is_empty()) {
-                        lost = others_off(&s, Some(shard), p, &history, auth.as_ref())
-                            .is_some_and(|o| r.id != history || o > r.off);
+                        let none = |r: &Records| r.replica && r.id != history && r.before.as_ref() != Some(&history);
+                        let again = || s.nodes.get(p).and_then(|n| records_of(&n.kv, auth.as_ref()));
+                        lost = (!chosen || none(r) && again().is_some_and(|r| none(&r)))
+                            && others_off(&s, Some(shard), p, &history, auth.as_ref())
+                                .is_some_and(|o| r.id != history || o > r.off);
                     }
                     if let Some(r) = now.filter(|r| r.id != history && !r.id.is_empty() && !r.replica) {
                         // (a primary without a journal that restarted has none of the records: a replica that has
@@ -1767,7 +1785,12 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 if !same && !history.is_empty() {
                     cdb_common::log!(Module::Core, Level::Warn, "kv: no node has the records of the former primary"; shard = shard as u64);
                 }
-                if change(&node, &s, &key, Some(json!({"node": name}))) {
+                // (it is chosen for these records: it has to have them still when it becomes the primary)
+                let entry = match same {
+                    true => json!({"node": name, "history": history, "chosen": true}),
+                    false => json!({"node": name}),
+                };
+                if change(&node, &s, &key, Some(entry)) {
                     cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), shard = shard as u64, offset = off, previous = primary.as_deref().unwrap_or(""));
                 }
             }
@@ -1891,8 +1914,8 @@ fn cluster(
     // (the shard of this node: one that moves to another shard starts it empty)
     let mut my_shard: Option<usize> = None;
     let mut behind: Option<std::time::Instant> = None;
-    // (chosen for its records, it gave them up before it was the primary)
-    let mut gave_up: Option<std::time::Instant> = None;
+    // (that it was chosen for records it has no more)
+    let mut told = false;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(300));
         let Some(c) = core.upgrade() else { break };
@@ -1959,44 +1982,48 @@ fn cluster(
                 kv.settle_moves();
                 if kv.repl.replica.load(Ordering::Relaxed) {
                     let shard = members.get(&me).copied();
-                    let history = s
+                    let entry = s
                         .meta
                         .get("kv")
-                        .and_then(|m| m.get(&primary_key(count, shard.unwrap_or(0))))
-                        .and_then(|v| v["history"].as_str())
-                        .unwrap_or("");
+                        .and_then(|m| m.get(&primary_key(count, shard.unwrap_or(0))));
+                    let history = entry.and_then(|v| v["history"].as_str()).unwrap_or("");
                     // (it restarted without a journal and has nothing: a replica that has the records is chosen
                     // instead, and would lose them if it followed this one)
                     // (or without the last part of it: the same, but only for a while. A leader of an older version
                     // does not choose again)
                     let since = *behind.get_or_insert_with(std::time::Instant::now);
-                    if !history.is_empty() {
+                    if entry.is_some_and(|e| chosen_for(e)) {
+                        // (first: what it was still taking in may be too much for it, and then it has no records)
+                        end(&mut follow);
+                        let id = kv.repl.id();
+                        let others = || others_off(&s, shard, &me, history, auth.as_ref()).is_some();
+                        if !takes_over(history, &id, others, since.elapsed()) {
+                            if !told {
+                                told = true;
+                                cdb_common::log!(Module::Core, Level::Warn, "kv: chosen as the primary, this node has no records any more; it waits for another that has them"; seconds = COME_BACK.as_secs());
+                            }
+                            continue;
+                        }
+                    } else if !history.is_empty() {
                         let others = others_off(&s, shard, &me, history, auth.as_ref());
                         let same = kv.repl.id() == history;
                         let wait = match others {
                             Some(o) if same => o > kv.repl.end() && since.elapsed() < Duration::from_secs(30),
                             Some(_) => true,
-                            // (the former primary may come back with them, and would lose them to this one)
-                            None => gave_up.is_some_and(|t| t.elapsed() < COME_BACK),
+                            None => false,
                         };
                         if wait {
                             continue;
                         }
-                        // (what it was still taking in may have been too much for it: then it has none of the records)
-                        end(&mut follow);
-                        if same && kv.repl.id() != history {
-                            gave_up = Some(std::time::Instant::now());
-                            cdb_common::log!(Module::Core, Level::Warn, "kv: chosen as the primary, this node has no records any more; it waits for another that has them"; seconds = COME_BACK.as_secs());
-                            continue;
-                        }
                     }
-                    (behind, gave_up) = (None, None);
+                    (behind, told) = (None, false);
                     end(&mut follow);
                     kv.promote();
                     cdb_common::log!(Module::Core, Level::Info, "kv primary on this node"; offset = kv.repl.end());
                 }
             }
             Some(p) => {
+                (behind, told) = (None, false);
                 let Some(addr) = s.nodes.get(&p).map(|n| n.kv.clone()).filter(|a| !a.is_empty()) else {
                     continue;
                 };
@@ -2527,5 +2554,31 @@ mod memory_tests {
         assert_eq!(search_room(full, 0), full);
         assert_eq!(search_room(full, 300 << 20), 700 << 20);
         assert_eq!(search_room(full, full), search_floor(full));
+    }
+}
+
+#[cfg(test)]
+mod chosen_tests {
+    use super::*;
+
+    #[test]
+    fn a_node_leads_only_with_the_records_it_was_chosen_for() {
+        assert!(chosen_for(&json!({"node": "a", "history": "h", "chosen": true})));
+        // (one that leads already; one that was taken without the records; a word of an older version)
+        for e in [
+            json!({"node": "a", "history": "h"}),
+            json!({"node": "a"}),
+            json!({"node": "a", "history": "", "chosen": true}),
+        ] {
+            assert!(!chosen_for(&e), "{e}");
+        }
+        let (soon, late) = (Duration::ZERO, COME_BACK);
+        assert!(takes_over("h", "h", || panic!("asked for nothing"), soon));
+        // (it gave its copy up: another has the records, or the former primary may bring them back)
+        for id in ["", "other"] {
+            assert!(!takes_over("h", id, || false, soon));
+            assert!(!takes_over("h", id, || true, late));
+            assert!(takes_over("h", id, || false, late));
+        }
     }
 }

@@ -607,6 +607,8 @@ impl Session {
         }
         let slots = spec.keys(argv).filter_map(|i| argv.get(i));
         let slots: Vec<u16> = slots.map(|k| crate::cluster::slot(k)).collect();
+        // (the replies there are, while another shard is waited for)
+        let mut held = Vec::new();
         let raw = if !slots.is_empty() {
             match v.route(&slots, spec.write(), false) {
                 Route::Here => return false,
@@ -656,6 +658,7 @@ impl Session {
                             (Some(b'*'), Some(k)) => {
                                 n += k;
                                 r.drain(..head);
+                                held.push(self.holds(r.capacity()));
                                 parts.push(r);
                             }
                             _ => bad = Some(r),
@@ -704,13 +707,18 @@ impl Session {
         // (of each value, the group it came with and its place there)
         let mut vals: Vec<(u32, std::ops::Range<usize>)> = vec![(0, 0..0); if name == "mget" { n } else { 0 }];
         let mut from: Vec<Vec<u8>> = Vec::new();
+        // (what there is while the next shard is waited for)
+        let mut held = Vec::new();
         let mut sum = 0i64;
         for (a, idx) in groups.values() {
             let mut c = vec![argv[0].clone()];
             for &i in idx {
                 c.extend_from_slice(&argv[1 + i * per..1 + (i + 1) * per]);
             }
-            let r = self.forward(a, &c);
+            let r = {
+                let _held = self.holds(heap(&c));
+                self.forward(a, &c)
+            };
             if r.first() == Some(&b'-') {
                 return Err(r);
             }
@@ -730,6 +738,7 @@ impl Session {
                         vals[i] = (from.len() as u32, at..at + l);
                         at += l;
                     }
+                    held.push(self.holds(r.capacity()));
                     from.push(r);
                 }
                 "mset" => {}
@@ -825,8 +834,16 @@ impl Session {
         if all.is_empty() {
             return crate::proxy::err("CLUSTERDOWN no shard has a primary");
         }
-        let rs: Vec<Vec<u8>> = all.iter().map(|a| self.forward(a, argv)).collect();
-        rs.iter().find(|r| r.first() == Some(&b'-')).unwrap_or(&rs[0]).clone()
+        // (one of them is told: the first, or the first error)
+        let mut told = self.forward(&all[0], argv);
+        for a in &all[1..] {
+            let _held = self.holds(told.capacity());
+            let r = self.forward(a, argv);
+            if r.first() == Some(&b'-') && told.first() != Some(&b'-') {
+                told = r;
+            }
+        }
+        told
     }
 
     /// `SCRIPT KILL` and `FUNCTION KILL`: any shard may be the one that runs the script.
@@ -869,6 +886,7 @@ impl Session {
                     None => return Some(crate::proxy::err("CLUSTERDOWN no shard has a primary")),
                 },
             };
+            let _held = self.holds(heap(&argv));
             return Some(self.forward(&to, &argv));
         }
         let sub = argv
@@ -887,13 +905,18 @@ impl Session {
 
     fn unwatch_upstream(&mut self) {
         self.watched = None;
-        self.ups.unwatch(&self.kv);
+        // (a shard may not answer: a wait as any other)
+        let mut ups = std::mem::take(&mut self.ups);
+        let waits = self.waits(0);
+        ups.unwatch(&self.kv, &|| self.gone());
+        drop(waits);
+        self.ups = ups;
     }
 
     /// Ends a transaction of a proxy that is not run.
     fn drop_multi(&mut self) {
         (self.multi, self.multi_slot) = (None, None);
-        self.watch.clear();
+        self.watch = Default::default();
         self.unwatch_upstream();
     }
 
@@ -946,10 +969,13 @@ impl Session {
                 false
             }
             "discard" if self.multi.is_some() => {
+                // (the commands go before the wait)
+                self.multi = Some(Default::default());
                 self.unwatch_upstream();
                 false
             }
             "exec" if self.multi.is_some() && self.multi_err => {
+                self.multi = Some(Default::default());
                 self.unwatch_upstream();
                 false
             }
@@ -1001,7 +1027,7 @@ impl Session {
                 cmds.extend(queued);
                 cmds.push(vec![b"EXEC".to_vec()]);
                 self.multi_slot = None;
-                self.watch.clear();
+                self.watch = Default::default();
                 let raw = match self.upstream(&addr, &cmds) {
                     Ok(mut r) => r.pop().unwrap_or_default(),
                     Err(e) => crate::proxy::err(format!("CLUSTERDOWN the primary {addr} cannot be reached: {e}")),
@@ -1938,7 +1964,7 @@ impl Session {
             "reset" => {
                 self.multi = None;
                 self.multi_err = false;
-                self.watch.clear();
+                self.watch = Default::default();
                 for c in std::mem::take(&mut self.subs) {
                     self.kv.ps.unsubscribe(&c, self.id);
                 }
@@ -1992,7 +2018,7 @@ impl Session {
                     Reply::err("ERR DISCARD without MULTI")
                 } else {
                     self.multi_err = false;
-                    self.watch.clear();
+                    self.watch = Default::default();
                     Reply::Ok
                 }
             }
@@ -2018,7 +2044,7 @@ impl Session {
                 }
             }
             "unwatch" => {
-                self.watch.clear();
+                self.watch = Default::default();
                 Reply::Ok
             }
             "client" => self.client(a),

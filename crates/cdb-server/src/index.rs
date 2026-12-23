@@ -2050,18 +2050,30 @@ fn env_count(name: &str) -> Option<usize> {
 /// Runs `f`, which hands work to a thread pool, for a caller that holds a lock. A thread of the search pool that waits
 /// for tasks takes other tasks of the pool meanwhile, and one of them may want the same lock: from such a thread `f`
 /// runs in a thread and a pool of its own, and the caller only blocks.
-fn off_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    if rayon::current_thread_index().is_none() {
-        return f();
-    }
-    let run = || match rayon::ThreadPoolBuilder::new()
-        .num_threads(build_threads())
-        .stack_size(cdb_common::thread::STACK)
-        .build()
-    {
-        Ok(p) => p.install(f),
-        Err(_) => f(),
+/// These threads hold no lock: they may be refused memory as the request is, which the caller, with its lock, is not. And
+/// they have the end of the request.
+fn off_pool<R: Send>(f: impl FnOnce() -> EsResult<R> + Send) -> EsResult<R> {
+    let mode = crate::exec::Mode::current();
+    let f = || mode.run(f);
+    let on = crate::memgov::is_stoppable();
+    let begin = move |_| {
+        if on {
+            crate::memgov::always_stoppable()
+        }
     };
+    let run = crate::memgov::along(|| {
+        crate::memgov::guarded(|| {
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(build_threads())
+                .stack_size(cdb_common::thread::STACK)
+                .start_handler(begin)
+                .build()
+            {
+                Ok(p) => p.install(f),
+                Err(_) => f(),
+            }
+        })
+    });
     cdb_common::thread::scope(|s| match s.spawn(run).join() {
         Ok(r) => r,
         Err(panic) => std::panic::resume_unwind(panic),

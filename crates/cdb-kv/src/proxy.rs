@@ -271,11 +271,11 @@ impl Upstreams {
         r
     }
 
-    /// `UNWATCH` on every connection there is.
-    pub fn unwatch(&mut self, kv: &crate::Kv) {
+    /// `UNWATCH` on every connection there is, unless the client is `gone`.
+    pub fn unwatch(&mut self, kv: &crate::Kv, gone: &dyn Fn() -> bool) {
         let addrs: Vec<String> = self.conns.keys().cloned().collect();
         for a in addrs {
-            let _ = self.call(kv, &a, self.v3, &[vec![b"UNWATCH".to_vec()]]);
+            let _ = self.call_for(kv, &a, self.v3, &[vec![b"UNWATCH".to_vec()]], gone);
         }
     }
 }
