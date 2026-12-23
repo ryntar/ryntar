@@ -33,7 +33,7 @@ volume or on the container's own layer made no difference.
    are admitted before they are read; chunked bodies and what a compressed body expands to are not counted.
    Below the full sizes a bulk request is parsed and applied in parts of about 1 MB of documents: parsed documents
    take several times the memory of their JSON, and a 10 MB request killed a 256 MB container.
-5. Below 2 GB `ryntar-server` turns huge pages off for the process and returns freed memory after 50 ms. A program
+5. `ryntar-server` turns huge pages off for the process; below 2 GB it returns freed memory after 50 ms. A program
    that embeds the library decides about both itself and gives `Config::release_memory`; sizes and governor are the
    same there, and the memory of the whole process counts.
 
