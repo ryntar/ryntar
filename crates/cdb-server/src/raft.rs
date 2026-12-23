@@ -192,6 +192,13 @@ pub struct Raft {
 /// elsewhere.
 const LEADERLESS: Duration = Duration::from_secs(3);
 const HEARTBEAT: Duration = Duration::from_millis(150);
+/// A message of so many bytes may take longer to arrive than a follower waits for its leader.
+const LONG: usize = 1 << 20;
+
+/// How long a message of `bytes` bytes and its answer may take.
+fn time_for(bytes: usize) -> Duration {
+    Duration::from_secs(3 + (bytes >> 20) as u64)
+}
 const COMPACT_EVERY: usize = 64;
 /// Bytes of commands after which the log is compacted, too: it is written and read as a whole.
 const COMPACT_BYTES: usize = 8 << 20;
@@ -591,9 +598,27 @@ impl Raft {
         };
         // (the answer tells how it was when this was asked: it may be read long after)
         let asked = Instant::now();
-        let Some(r) = self.rpc_append(addr, req) else {
-            return;
+        let long = match &req.snapshot {
+            Some(s) => s.state.get().len(),
+            None => req.entries.iter().map(|e| e.cmd.get().len()).sum(),
         };
+        let r = match long < LONG {
+            true => self.rpc_append(addr, req),
+            // (a follower hears the leader when a message has come whole: until then it is told that there is one)
+            false => cdb_common::thread::scope(|s| {
+                let (done, over) = cdb_common::sync::mpsc::channel::<()>();
+                s.spawn(move || {
+                    use cdb_common::sync::mpsc::RecvTimeoutError::Timeout;
+                    while matches!(over.recv_timeout(HEARTBEAT), Err(Timeout)) {
+                        self.beat(pid, addr, term);
+                    }
+                });
+                let r = self.rpc_append(addr, req);
+                drop(done);
+                r
+            }),
+        };
+        let Some(r) = r else { return };
         let mut i = self.lock();
         let rt = r["term"].as_u64().unwrap_or(0);
         if rt > i.p.term {
@@ -615,6 +640,30 @@ impl Raft {
             // log mismatch: back off, using the follower's hint to skip ahead
             let n = i.next.get(pid).copied().unwrap_or(1);
             i.next.insert(pid.to_string(), (m + 1).min(n.saturating_sub(1)).max(1));
+        }
+    }
+
+    /// A heartbeat beside a long message: it says nothing of the log.
+    fn beat(&self, pid: &str, addr: &str, term: u64) {
+        let req = Append {
+            term,
+            leader: self.id.clone(),
+            commit: 0,
+            prev_index: 0,
+            prev_term: 0,
+            entries: Vec::new(),
+            snapshot: None,
+        };
+        let asked = Instant::now();
+        let Some(r) = self.rpc(addr, "append", &req) else {
+            return;
+        };
+        let mut i = self.lock();
+        let rt = r["term"].as_u64().unwrap_or(0);
+        if rt > i.p.term {
+            self.step_down(&mut i, rt);
+        } else if i.role == Role::Leader && i.p.term == term {
+            i.heard.insert(pid.to_string(), asked);
         }
     }
 
@@ -689,7 +738,11 @@ impl Raft {
 
     fn rpc(&self, addr: &str, what: &str, body: &impl Serialize) -> Option<J> {
         let body = serde_json::to_string(body).ok()?;
-        let r = self.request(addr, what).send_string(&body).ok()?;
+        let r = self
+            .request(addr, what)
+            .timeout(time_for(body.len()))
+            .send_string(&body)
+            .ok()?;
         serde_json::from_str(&r.into_string().ok()?).ok()
     }
 
@@ -712,8 +765,7 @@ impl Raft {
         let len = head.len() + state.len() + tail.len();
         let r = self
             .request(addr, "append")
-            // (longer than a heartbeat may take)
-            .timeout(Duration::from_secs(3 + (len >> 20) as u64))
+            .timeout(time_for(len))
             .set("content-length", &len.to_string())
             .send(head.as_bytes().chain(state).chain(tail.as_bytes()))
             .ok()?;
@@ -809,6 +861,8 @@ impl Raft {
                     self.sm.restore(i.p.snap.get());
                     i.applied = si;
                 }
+                // (that may have taken longer than the leader has to be heard: nobody could tell of it meanwhile)
+                i.deadline = Instant::now() + election_timeout();
                 i.commit = if keep { i.commit.max(si) } else { si };
             } else if self.persist(&mut i).is_err() {
                 return retry(&i);
@@ -854,7 +908,9 @@ impl Raft {
             }
         }
         // new entries must be durable before they are acknowledged (one fsync per RPC, none for a heartbeat)
-        if self.persist(&mut i).is_err() {
+        let durable = self.persist(&mut i);
+        i.deadline = Instant::now() + election_timeout();
+        if durable.is_err() {
             return retry(&i);
         }
         // commit index: never beyond what this RPC verified, never backwards

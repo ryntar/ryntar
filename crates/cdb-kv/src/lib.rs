@@ -273,7 +273,6 @@ pub struct Kv {
     /// About how many bytes the built documents of `FT.SEARCH` take.
     pub(crate) ft_mem: AtomicUsize,
     /// Held while an index is built part by part.
-    pub(crate) ft_build: std::sync::Mutex<cmd::search::Line>,
     /// What this node answers as a Sentinel.
     sentinel_view: RwLock<Option<sentinel::View>>,
     sentinel_on: AtomicBool,
@@ -457,7 +456,6 @@ impl Kv {
             import_at: AtomicI64::new(0),
             slots_gen: AtomicU64::new(0),
             ft_mem: AtomicUsize::new(0),
-            ft_build: Default::default(),
             sentinel_view: RwLock::new(None),
             sentinel_on: AtomicBool::new(false),
             pub_fwd: std::sync::Once::new(),
@@ -753,19 +751,28 @@ impl Kv {
             }
         }
         // (what was built for this command stays until it has run)
-        let _built;
-        if rec.is_none() && !o.loading && spec.name.starts_with("ft.") {
-            match cmd::search::ahead(self, argv) {
-                Ok(b) => _built = b,
-                Err(e) => return refused(e),
+        let mut _built = None;
+        let searches = rec.is_none() && !o.loading && spec.name.starts_with("ft.");
+        let lk = loop {
+            if searches {
+                match cmd::search::ahead(self, argv) {
+                    Ok(b) => _built = b,
+                    Err(e) => return refused(e),
+                }
             }
-        }
-        let lk = if spec.flags & cmd::ALL != 0 {
-            self.db.lock_all()
-        } else {
-            let pos = spec.keys(argv);
-            let keys: Vec<&[u8]> = pos.iter().map(|&i| argv[i].as_slice()).collect();
-            self.db.lock(&keys)
+            let lk = if spec.flags & cmd::ALL != 0 {
+                self.db.lock_all()
+            } else {
+                let pos = spec.keys(argv);
+                let keys: Vec<&[u8]> = pos.iter().map(|&i| argv[i].as_slice()).collect();
+                self.db.lock(&keys)
+            };
+            // (it may be gone again: to build it here would stop everyone else)
+            if !searches || cmd::search::is_built(self, argv) {
+                break lk;
+            }
+            drop(lk);
+            _built = None;
         };
         // (under the locks: a node that became a replica, or lost its lease, while the command waited for them
         // writes nothing)
@@ -894,7 +901,12 @@ impl Kv {
         }
         let mut recs: Vec<Vec<Bytes>> = Vec::new();
         for i in 0..n {
-            let argv = match step(i) {
+            // (what follows from the last command is done, and this one may need more memory than there is; what is
+            // between two commands is not refused)
+            let firm = c.firm.take();
+            let next = step(i);
+            c.firm = firm;
+            let argv = match next {
                 Step::Done(r) => {
                     replies.push(room.fit(r).unwrap_or_else(|e| e));
                     continue;

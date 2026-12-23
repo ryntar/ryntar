@@ -75,6 +75,7 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
         }
     }
     let _forget = Forget;
+    let _work = OneRequest::new();
     if let Some(q) = body.get_mut("query") {
         percolate(srv, q, default_index, &mut out.slots, 0)?;
     }
@@ -249,7 +250,31 @@ fn fetched(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResu
 
 fn forget() {
     LAST.with(|l| *l.borrow_mut() = None);
-    RULES.with(|w| *w.borrow_mut() = Default::default());
+}
+
+/// The searches on this thread are parts of one request while it lives, as those of an `_msearch` and those within a
+/// query are: what their `rule` queries may take is counted together.
+pub struct OneRequest(std::marker::PhantomData<*const ()>);
+
+thread_local! {
+    static REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl OneRequest {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> OneRequest {
+        REQUESTS.set(REQUESTS.get() + 1);
+        OneRequest(std::marker::PhantomData)
+    }
+}
+
+impl Drop for OneRequest {
+    fn drop(&mut self) {
+        REQUESTS.set(REQUESTS.get() - 1);
+        if REQUESTS.get() == 0 {
+            RULES.with(|w| *w.borrow_mut() = Default::default());
+        }
+    }
 }
 
 /// Values of a document at a dotted path, flattened.

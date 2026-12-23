@@ -143,11 +143,35 @@ pub fn sizes() -> Sizes {
 /// Bytes the allocator gave out less those given back, without what the threads still hold in [`DELTA`].
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 
-/// A thread adds its sum to [`LIVE`] once it is this far from zero.
+/// A thread adds its sum to [`LIVE`] once it is this far from zero: no more than [`DELTA_MAX`], and the less the more
+/// threads there are. With ten thousand connections the rest of each would be more memory than there is.
+#[inline]
+fn share() -> isize {
+    cdb_common::thread::share() as isize
+}
+
 const DELTA_MAX: isize = 256 << 10;
 
 thread_local! {
     static DELTA: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`DELTA`] of a thread whose work is done: it is this far from zero with everything, and counts each at once.
+const ENDED: isize = isize::MIN / 2;
+
+/// A thread ends: what it has not counted yet would be missing for good, one way or the other. A server that had ten
+/// thousand connections would seem to use a gigabyte that it does not have, or to have one that it uses.
+fn thread_ends() {
+    let _ = DELTA.try_with(|d| LIVE.fetch_add(uncounted(d.replace(ENDED)), Ordering::Relaxed));
+}
+
+/// What [`DELTA`] says.
+fn uncounted(delta: isize) -> isize {
+    if delta == ENDED {
+        0
+    } else {
+        delta
+    }
 }
 
 /// For the allocator of the program: `n` bytes were taken (given back: less than zero).
@@ -156,8 +180,10 @@ pub fn allocated(n: isize) {
     // (a thread that ends may still free memory: that is not counted)
     let _ = DELTA.try_with(|d| {
         let sum = d.get() + n;
-        if sum.unsigned_abs() < DELTA_MAX as usize {
+        if sum.unsigned_abs() < share() as usize {
             d.set(sum);
+        } else if d.get() == ENDED {
+            LIVE.fetch_add(n, Ordering::Relaxed);
         } else {
             d.set(0);
             if n < 0 {
@@ -179,7 +205,8 @@ fn admitted(n: usize, more: isize) -> bool {
     }
     let near = DELTA.try_with(|d| {
         let sum = d.get() + more;
-        let near = n < DELTA_MAX as usize && sum.unsigned_abs() < DELTA_MAX as usize;
+        let step = share() as usize;
+        let near = n < step && sum.unsigned_abs() < step;
         if near {
             d.set(sum);
         }
@@ -195,13 +222,14 @@ fn admitted(n: usize, more: isize) -> bool {
     if STOPPABLE.get() && cdb_common::sync::is_firm() {
         // (it is only put off: the first allocation after the critical section is looked at)
         let _ = DELTA.try_with(|d| {
-            LIVE.fetch_add(d.get() + more - (DELTA_MAX - 1), Ordering::Relaxed);
-            d.set(DELTA_MAX - 1);
+            let most = share() - 1;
+            LIVE.fetch_add(uncounted(d.get()) + more - most, Ordering::Relaxed);
+            d.set(most);
         });
         meter(more);
         return true;
     }
-    meter(DELTA.try_with(|d| d.get()).unwrap_or(0) + more);
+    meter(DELTA.try_with(|d| uncounted(d.get())).unwrap_or(0) + more);
     allocated(more);
     true
 }
@@ -362,6 +390,7 @@ pub fn end_requests() {
             raise(e);
         }
     });
+    cdb_common::thread::at_end(thread_ends);
     // (an allocation this large is counted at once)
     let probe = std::hint::black_box(vec![1u8; 2 * DELTA_MAX as usize]);
     let ours = LIVE.load(Ordering::Relaxed) != 0;
@@ -549,7 +578,7 @@ pub fn note_change() {
 pub fn command(f: &mut dyn FnMut()) -> Option<String> {
     let _ = DELTA.try_with(|d| {
         // (what the thread took before this one is counted before it)
-        if d.get() > DELTA_MAX / 2 {
+        if d.get() > share() / 2 {
             LIVE.fetch_add(d.replace(0), Ordering::Relaxed);
         }
     });
@@ -1069,11 +1098,11 @@ fn has_room(bytes: usize) -> bool {
     // (a refusal may be taken for a hint: a hash table that is not given twice its size asks for one more entry, for
     // each entry anew. The waits before the refusals count, until the work ends)
     let near = |w: &Waits| start.saturating_duration_since(w.last) < Duration::from_secs(1);
-    if WAITS.get().is_some_and(|w| w.too_much() && near(&w)) {
-        return false;
-    }
     if GOV.used().saturating_add(bytes) <= c / 100 * REFUSE {
         return true;
+    }
+    if WAITS.get().is_some_and(|w| w.too_much() && near(&w)) {
+        return false;
     }
     if VAIN
         .get()
@@ -1276,6 +1305,24 @@ fn charged(current: usize, stat: &str) -> usize {
 mod tests {
     use super::*;
     const MB: usize = 1 << 20;
+
+    #[test]
+    fn what_a_thread_took_is_counted_when_it_ends() {
+        cdb_common::thread::at_end(thread_ends);
+        // (each less than it counts at once)
+        let part = share() / 2;
+        let run = |n: isize| {
+            let before = LIVE.load(Ordering::Relaxed);
+            for _ in 0..200 {
+                cdb_common::thread::spawn(move || allocated(n)).join().unwrap();
+            }
+            LIVE.load(Ordering::Relaxed) - before
+        };
+        // (other tests run beside it)
+        let (more, less) = (run(part), run(-part));
+        assert!(more > 15 << 20, "{more}");
+        assert!(less < -(15 << 20), "{less}");
+    }
 
     #[test]
     fn sizes_are_full_at_normal_memory_and_shrink_below() {

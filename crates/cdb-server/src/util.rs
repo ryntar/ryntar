@@ -1,4 +1,5 @@
 //! Small helpers: name patterns, murmur3 (routing as in ES), time, identifiers.
+use crate::error::{EsError, EsResult};
 
 /// Pattern with `*` (and `?`), as in ES index and field names.
 pub fn wildcard(pattern: &str, s: &str) -> bool {
@@ -24,6 +25,40 @@ pub fn wildcard(pattern: &str, s: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// The steps that the patterns of one request may take together, each compared with many names: less than a second. (A
+/// pattern that goes back and forth takes as many as its length times that of the name.)
+pub struct Steps(std::cell::Cell<usize>);
+
+impl Default for Steps {
+    fn default() -> Steps {
+        Steps(std::cell::Cell::new(200_000_000))
+    }
+}
+
+impl Steps {
+    pub fn take(&self, n: usize) -> EsResult<()> {
+        let left = self.0.get().checked_sub(n);
+        self.0.set(left.ok_or_else(|| {
+            EsError::illegal("the request has too many or too long patterns to compare with all names")
+        })?);
+        Ok(())
+    }
+
+    /// [`wildcard`]
+    pub fn wildcard(&self, pattern: &str, s: &str) -> EsResult<bool> {
+        // (it differs before the first `*`: most do)
+        let fixed = pattern.bytes().take_while(|b| !matches!(b, b'*' | b'?')).count();
+        self.take(8 + fixed / 8)?;
+        if !s.as_bytes().starts_with(&pattern.as_bytes()[..fixed]) {
+            return Ok(false);
+        }
+        // (one star goes forth only)
+        let back = pattern.bytes().filter(|b| *b == b'*').count().min(1);
+        self.take(pattern.len() + s.len() + back * pattern.trim_matches('*').len() * s.len())?;
+        Ok(wildcard(pattern, s))
+    }
 }
 
 /// MurmurHash3 x86 32-bit (seed 0), like `StringHelper.murmurhash3_x86_32` in Lucene.
@@ -189,6 +224,18 @@ pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<
         Err(p) if p.is::<Expired>() => None,
         Err(p) => std::panic::resume_unwind(p),
     }
+}
+
+/// Runs `f`, which has no end of its own, whatever the thread was doing.
+pub fn without_end<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Option<std::time::Instant>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            BY.with(|u| u.set(self.0));
+        }
+    }
+    let _back = Back(BY.with(|u| u.take()));
+    f()
 }
 
 /// Ends the work of [`finished_by`] on this thread when its time is over.

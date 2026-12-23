@@ -8,13 +8,85 @@ pub use std::thread::{JoinHandle, ScopedJoinHandle};
 /// The stack of a thread. Only what is used of it takes memory.
 pub const STACK: usize = 8 << 20;
 
+/// What every thread does last, however its work ended.
+static LAST: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Has every thread call `f` when its work is done. The first call counts.
+pub fn at_end(f: fn()) {
+    let _ = LAST.set(f);
+}
+
+/// The threads there are.
+static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SHARE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MOST_SHARE);
+const MOST_SHARE: usize = 256 << 10;
+
+/// What a thread may keep to itself of a sum that all of them add to: all together no more than some 32 MB, however
+/// many there are.
+#[inline]
+pub fn share() -> usize {
+    SHARE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn threads_are(n: usize) {
+    let share = ((32 << 20) / n.max(1)).clamp(1 << 10, MOST_SHARE);
+    // (most of the time there are few, and it is what it was)
+    if share != self::share() {
+        SHARE.store(share, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct Last;
+
+impl Last {
+    fn new() -> Last {
+        threads_are(THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        Last
+    }
+}
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        threads_are(THREADS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1);
+        if let Some(f) = LAST.get() {
+            f();
+        }
+    }
+}
+
 /// `std::thread::Builder` with [`STACK`].
-pub struct Builder;
+pub struct Builder(t::Builder);
 
 impl Builder {
-    #[allow(clippy::new_ret_no_self)]
-    pub fn new() -> t::Builder {
-        t::Builder::new().stack_size(STACK)
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Builder {
+        Builder(t::Builder::new().stack_size(STACK))
+    }
+
+    pub fn name(self, name: String) -> Builder {
+        Builder(self.0.name(name))
+    }
+
+    pub fn stack_size(self, size: usize) -> Builder {
+        Builder(self.0.stack_size(size))
+    }
+
+    pub fn spawn<T: Send + 'static>(self, f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<JoinHandle<T>> {
+        self.0.spawn(|| {
+            let _last = Last::new();
+            f()
+        })
+    }
+
+    pub fn spawn_scoped<'scope, T: Send + 'scope>(
+        self,
+        scope: &'scope t::Scope<'scope, '_>,
+        f: impl FnOnce() -> T + Send + 'scope,
+    ) -> std::io::Result<ScopedJoinHandle<'scope, T>> {
+        self.0.spawn_scoped(scope, || {
+            let _last = Last::new();
+            f()
+        })
     }
 }
 

@@ -1739,6 +1739,7 @@ impl Server {
                 }
             }
         }
+        let steps = util::Steps::default();
         for (a, meta) in actions.iter().zip(added) {
             let o = a
                 .as_object()
@@ -1783,12 +1784,21 @@ impl Server {
                 "remove" => {
                     for n in &names {
                         let mut any = false;
-                        for (a, m) in aliases.iter_mut() {
-                            if util::wildcard(n, a) {
-                                for t in &targets {
-                                    any |= m.remove(t).is_some();
+                        let mut take = |m: &mut crate::btree::BTreeMap<String, AliasMeta>| -> EsResult<()> {
+                            steps.take(targets.len())?;
+                            for t in &targets {
+                                any |= m.remove(t).is_some();
+                            }
+                            Ok(())
+                        };
+                        if n.contains(['*', '?']) {
+                            for (a, m) in aliases.iter_mut() {
+                                if steps.wildcard(n, a)? {
+                                    take(m)?;
                                 }
                             }
+                        } else if let Some(m) = aliases.get_mut(n) {
+                            take(m)?;
                         }
                         if !any && !p.get("must_exist").is_some_and(|x| x == &J::Bool(false)) {
                             return Err(EsError::new(

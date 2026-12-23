@@ -297,19 +297,20 @@ fn text(v: &J) -> String {
 }
 
 /// Whether two words are close: one minus the edit distance over the longer length is above a half.
-fn close(a: &str, b: &str) -> bool {
+fn close(a: &str, b: &str, work: &mut Work) -> EsResult<bool> {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let longest = a.len().max(b.len());
     if longest == 0 {
-        return true;
+        return Ok(true);
     }
     if longest > 1000 {
-        return a == b;
+        return Ok(a == b);
     }
     // (each character more is a change)
     if 1.0 - a.len().abs_diff(b.len()) as f32 / longest as f32 <= 0.5 {
-        return false;
+        return Ok(false);
     }
+    work.step(a.len() * b.len())?;
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.iter().enumerate() {
         let mut diag = std::mem::replace(&mut row[0], i + 1);
@@ -318,7 +319,7 @@ fn close(a: &str, b: &str) -> bool {
             diag = std::mem::replace(&mut row[j + 1], next);
         }
     }
-    1.0 - row[b.len()] as f32 / longest as f32 > 0.5
+    Ok(1.0 - row[b.len()] as f32 / longest as f32 > 0.5)
 }
 
 /// What the rules of one request may take to compare: some seconds at most.
@@ -354,19 +355,13 @@ fn criterion(c: &J, given: &Map<String, J>, work: &mut Work) -> EsResult<bool> {
         let holds = match kind {
             "exact" | "prefix" | "suffix" | "contains" | "fuzzy" => {
                 let v = text(v);
-                // (longer ones than a thousand characters are not compared by them, see `close`)
-                let cells = if kind == "fuzzy" {
-                    word.len().min(4000) * v.len().min(4000)
-                } else {
-                    0
-                };
-                work.step(cells + word.len() + v.len() + 16)?;
+                work.step(word.len() + v.len() + 16)?;
                 match kind {
                     "exact" => word == v,
                     "prefix" => word.starts_with(&v),
                     "suffix" => word.ends_with(&v),
                     "contains" => word.contains(&v),
-                    _ => close(&word, &v),
+                    _ => close(&word, &v, work)?,
                 }
             }
             _ => {

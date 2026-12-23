@@ -122,6 +122,7 @@ pub struct Ft {
     /// The index that is built for a command now ([`ahead`]): that is memory of the command, as its reply is, and no cache.
     /// It is not in [`Ft::mem`], and stays when the caches go: a query is answered also where there is no room to keep it.
     building: Option<String>,
+    line: Line,
 }
 
 /// The id of each key, in many small tables: one grows at a time, by little, and is gone through by itself.
@@ -1040,14 +1041,17 @@ fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>
 /// Those that wait to build an index, in the order they came: a client that asks for a small one again and again would
 /// keep a long one from its turn.
 #[derive(Default)]
-pub(crate) struct Line {
+struct Line {
     next: u64,
-    waiting: std::collections::VecDeque<u64>,
-    taken: bool,
+    waiting: std::collections::VecDeque<(u64, String)>,
+    /// Commands that use [`Ft::building`].
+    users: usize,
+    /// Counts what is done meanwhile: whoever waits sees that it goes on.
+    moved: u64,
 }
 
-/// A place in the [`Line`] of a command that builds an index from nothing, then its turn: what it builds stays until it
-/// has run ([`Ft::building`]).
+/// A place in the [`Line`] of a command that needs an index that is not there, then its turn: what is built stays until
+/// all have run that came for it ([`Ft::building`]).
 pub(crate) struct Turn<'a> {
     kv: &'a crate::Kv,
     place: u64,
@@ -1055,120 +1059,168 @@ pub(crate) struct Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
-    fn line(kv: &crate::Kv) -> std::sync::MutexGuard<'_, Line> {
-        kv.ft_build.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    fn wait(kv: &'a crate::Kv) -> Turn<'a> {
-        let mut l = Turn::line(kv);
-        l.waiting.reserve(1);
-        l.next += 1;
-        let place = l.next;
-        l.waiting.push_back(place);
+    fn wait(kv: &'a crate::Kv, ft: &mut Ft, name: &str) -> Turn<'a> {
+        let place = ft.line.next;
+        ft.line.waiting.push_back((place, name.to_string()));
+        ft.line.next += 1;
         Turn { kv, place, mine: false }
     }
 
-    /// Whether it is its turn now, to build the index `name`.
-    fn come(&mut self, name: &str) -> bool {
+    /// Whether it is its turn now: to build the index `name`, or to use it if it is `ready`.
+    fn come(&mut self, ft: &mut Ft, name: &str, ready: bool) -> bool {
         if self.mine {
             return true;
         }
-        let name = name.to_string();
-        let mut l = Turn::line(self.kv);
-        if l.taken || l.waiting.front() != Some(&self.place) {
+        let first = match &ft.building {
+            // (whoever waits for another one is not passed)
+            Some(b) => {
+                let before = ft.line.waiting.iter().take_while(|w| w.0 != self.place);
+                ready && b == name && before.into_iter().all(|w| w.1 == name)
+            }
+            None => ft.line.waiting.front().is_some_and(|w| w.0 == self.place),
+        };
+        if !first {
             return false;
         }
-        l.waiting.pop_front();
-        (l.taken, self.mine) = (true, true);
-        drop(l);
-        let mut ft = self.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
-        ft.building = Some(name);
-        self.kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+        if ft.building.is_none() {
+            ft.building = Some(name.to_string());
+            self.kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+        }
+        ft.line.waiting.retain(|w| w.0 != self.place);
+        ft.line.users += 1;
+        ft.line.moved += 1;
+        self.mine = true;
         true
     }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
+        let mut ft = self.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
         if !self.mine {
-            Turn::line(self.kv).waiting.retain(|p| *p != self.place);
+            ft.line.waiting.retain(|w| w.0 != self.place);
             return;
         }
-        let mut ft = self.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+        ft.line.moved += 1;
+        ft.line.users -= 1;
+        if ft.line.users > 0 {
+            return;
+        }
         ft.building = None;
         self.kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
         // (it is kept where there is room)
         let old = self.kv.over_limit().then(|| ft.drop_kept(self.kv));
         drop(ft);
         drop(old);
-        Turn::line(self.kv).taken = false;
     }
 }
 
 pub(crate) type Built<'a> = Option<Turn<'a>>;
 
+/// The index that the command `a` reads.
+fn read_by(a: &[Bytes]) -> Option<String> {
+    let reads = ["ft.search", "ft.aggregate", "ft.info", "ft.tagvals"];
+    let name = a.get(1).filter(|_| reads.iter().any(|r| eq(&a[0], r)))?;
+    Some(String::from_utf8_lossy(name).to_string())
+}
+
+/// Whether the command `a` finds its index built ([`ahead`] did that, but others may have dropped it since).
+pub(crate) fn is_built(kv: &crate::Kv, a: &[Bytes]) -> bool {
+    let Some(name) = read_by(a) else { return true };
+    let ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+    !ft.idx.contains_key(&name) || ft.cache.get(&name).is_some_and(|c| c.built)
+}
+
 /// Before a command that reads an index, with nothing locked: builds what is missing of it part by part, so that the
 /// other commands go on meanwhile. (Within a transaction or a script the command does it itself, and has a limit of time.)
 pub(crate) fn ahead<'a>(kv: &'a crate::Kv, a: &[Bytes]) -> Result<Built<'a>, Reply> {
     use std::sync::atomic::Ordering::Relaxed;
-    const PART: std::time::Duration = std::time::Duration::from_millis(50);
+    use std::time::{Duration, Instant};
+    const PART: Duration = Duration::from_millis(50);
     // (fewer changes than this are no work)
     const FEW: usize = 256;
-    let reads = ["ft.search", "ft.aggregate", "ft.info", "ft.tagvals"];
-    let Some(name) = a.get(1).filter(|_| reads.iter().any(|r| eq(&a[0], r))) else {
-        return Ok(None);
-    };
-    let name = String::from_utf8_lossy(name).to_string();
+    enum Now {
+        Done,
+        Work,
+        /// and what is [`Line::moved`]
+        Wait(u64),
+    }
+    let Some(name) = read_by(a) else { return Ok(None) };
     // (one after the other: two that do not fit together would each begin anew when the other has gone on)
     let mut built: Built = None;
-    let began = std::time::Instant::now();
-    let mut spent = std::time::Duration::ZERO;
+    // (what is waited for is progress, however long the whole takes)
+    let mut moved = (0, Instant::now());
+    let mut spent = Duration::ZERO;
     loop {
-        let known = {
-            let ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
-            if !ft.idx.contains_key(&name) {
-                return Ok(None);
-            }
-            let ready = |c: &Cache| c.todo.as_ref().is_some_and(Vec::is_empty) && c.dirty.len() < FEW;
-            if ft.cache.get(&name).is_some_and(ready) {
-                return Ok(built);
-            }
+        let now = {
+            let mut ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+            let ft = &mut *ft;
+            let cache = ft.cache.get(&name);
             // (what is there needs only its changes)
-            ft.cache.get(&name).is_some_and(|c| c.built)
+            let known = cache.is_some_and(|c| c.built);
+            // (the time of a part may end with its last document: the next one sees that there is nothing left)
+            let no_work = |c: &Cache| c.todo.as_ref().is_some_and(Vec::is_empty) && c.dirty.len() < FEW;
+            let ready = known && cache.is_some_and(no_work);
+            if !ft.idx.contains_key(&name) || ready && ft.building.as_ref() != Some(&name) {
+                Now::Done
+            } else if known && !ready {
+                Now::Work
+            } else if built
+                .get_or_insert_with(|| Turn::wait(kv, ft, &name))
+                .come(ft, &name, ready)
+            {
+                if ready {
+                    Now::Done
+                } else {
+                    Now::Work
+                }
+            } else {
+                Now::Wait(ft.line.moved)
+            }
         };
         if crate::time_is_up() || kv.stop.load(Relaxed) {
             return Err(timeout());
         }
-        let waits = !known || built.is_some();
-        if waits && !built.get_or_insert_with(|| Turn::wait(kv)).come(&name) {
-            if began.elapsed() > QUERY_TIME {
-                return Err(timeout());
+        match now {
+            Now::Done => return Ok(built.filter(|t| t.mine)),
+            Now::Work => {}
+            Now::Wait(n) => {
+                if n != moved.0 {
+                    moved = (n, Instant::now());
+                }
+                // (a query has that much time itself)
+                if moved.1.elapsed() > 2 * QUERY_TIME {
+                    return Err(timeout());
+                }
+                std::thread::sleep(PART / 10);
+                continue;
             }
-            std::thread::sleep(PART / 10);
-            // (it may be the same index)
-            continue;
         }
+        let mine = built.as_ref().is_some_and(|t| t.mine);
+        let mut old = Vec::new();
         let mut c = Ctx::new(kv, kv.db.lock_all(), crate::now_ms());
-        let done = crate::refuse::run(|| {
+        crate::refuse::run(|| {
             let mut ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
             // (as it is now that nothing changes: it may have been made anew since the last part)
             let Some(ix) = ft.idx.get(&name).cloned() else {
-                return Ok(true);
+                return Ok(());
             };
-            let t0 = std::time::Instant::now();
+            let t0 = Instant::now();
             let done = update(&mut c, &ix, &mut ft, &Until::after(PART))?;
+            ft.line.moved += 1;
             spent += t0.elapsed();
-            // (one that is not kept is built for each query anew: that has a limit of time)
-            let mine = ft.cache.get(&name).map_or(0, |c| c.mem);
-            if !done && built.is_some() && spent > QUERY_TIME && kv.over_limit_with(mine) {
-                return Err(crate::oom());
+            // (one that is not kept is built for each query anew: that has a limit of time. The others go before it)
+            let bytes = ft.cache.get(&name).map_or(0, |c| c.mem);
+            if !done && mine && spent > QUERY_TIME && kv.over_limit_with(bytes) {
+                old = ft.drop_kept(kv);
+                if kv.over_limit_with(bytes) {
+                    return Err(crate::oom());
+                }
             }
-            Ok(done)
+            Ok(())
         })??;
         drop(c);
-        if done {
-            return Ok(built);
-        }
+        drop(old);
         // (those that wait for a lock get it)
         std::thread::sleep(PART / 10);
     }

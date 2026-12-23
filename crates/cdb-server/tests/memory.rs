@@ -75,6 +75,12 @@ unsafe impl std::alloc::GlobalAlloc for Capped {
 #[global_allocator]
 static GLOBAL: cdb_server::Allocator<Capped> = cdb_server::Allocator(Capped(mimalloc::MiMalloc));
 
+/// Where in this file a request is sent from: `@` one of the attack, `=` one that only prepares it.
+#[track_caller]
+fn sent_from(kind: char) -> String {
+    format!("{kind}{}", std::panic::Location::caller().line())
+}
+
 struct Target {
     http: SocketAddr,
     kv: Option<SocketAddr>,
@@ -94,12 +100,18 @@ impl Target {
     }
 
     /// A request, its status and the beginning of the answer (all of it is read).
+    #[track_caller]
     fn send(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+        self.send_from(&sent_from('@'), method, path, body)
+    }
+
+    fn send_from(&self, from: &str, method: &str, path: &str, body: &str) -> (u16, String) {
         let length = format!("Content-Length: {}", body.len());
-        self.answer(method, path, body, &length, |w| w.write_all(body.as_bytes()))
+        self.answer(from, method, path, body, &length, |w| w.write_all(body.as_bytes()))
     }
 
     /// [`Target::send`], with the body (`times` times `body`) and the answer compressed, and the body in chunks.
+    #[track_caller]
     fn sendz(&self, method: &str, path: &str, body: &str, times: usize) -> (u16, String) {
         struct Chunks<'a>(&'a mut TcpStream);
         impl Write for Chunks<'_> {
@@ -117,7 +129,7 @@ impl Target {
             true => "Accept-Encoding: gzip\r\nContent-Length: 0",
             false => "Accept-Encoding: gzip\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked",
         };
-        self.answer(method, path, body, head, |w| {
+        self.answer(&sent_from('@'), method, path, body, head, |w| {
             if body.is_empty() {
                 return Ok(());
             }
@@ -132,6 +144,7 @@ impl Target {
 
     fn answer(
         &self,
+        from: &str,
         method: &str,
         path: &str,
         body: &str,
@@ -170,7 +183,7 @@ impl Target {
             String::from_utf8_lossy(&last)
         );
         println!(
-            "  1/{} {method} {path} ({} bytes): {status} {shown}",
+            "  1/{} {from} {method} {path} ({} bytes): {status} {shown}",
             self.part,
             body.len()
         );
@@ -182,13 +195,15 @@ impl Target {
         (status, shown)
     }
 
+    #[track_caller]
     fn json(&self, method: &str, path: &str, body: Value) -> u16 {
         self.send(method, path, &body.to_string()).0
     }
 
     /// A request that has to work: what the attack needs.
+    #[track_caller]
     fn ok(&self, method: &str, path: &str, body: Value) {
-        let (status, text) = self.send(method, path, &body.to_string());
+        let (status, text) = self.send_from(&sent_from('='), method, path, &body.to_string());
         assert!(status < 300, "{method} {path}: {status} {text}");
     }
 
@@ -197,14 +212,15 @@ impl Target {
         for d in docs {
             b.push_str(&format!("{{\"index\":{{\"_index\":\"{index}\"}}}}\n{d}\n"));
         }
-        let (status, text) = self.send("POST", "/_bulk?refresh=true", &b);
+        let (status, text) = self.send_from("=", "POST", "/_bulk?refresh=true", &b);
         assert_eq!(status, 200);
         assert!(text.starts_with("{\"errors\":false"), "{text}");
     }
 
     /// How many documents the query finds.
     fn count(&self, index: &str, query: Value) -> u64 {
-        let (status, text) = self.send(
+        let (status, text) = self.send_from(
+            "=",
             "POST",
             &format!("/{index}/_count"),
             &json!({ "query": query }).to_string(),
@@ -216,7 +232,7 @@ impl Target {
     /// All indices and how many documents they have.
     fn all(&self) -> String {
         // (one that fails shows in the numbers)
-        self.send("POST", "/_refresh", "");
+        self.send_from("=", "POST", "/_refresh", "");
         let mut c = TcpStream::connect(self.http).expect("connect");
         let get = format!(
             "GET /_cat/indices?h=index,docs.count&s=index HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}\r\n",
@@ -237,14 +253,16 @@ impl Target {
             .filter(|n| n.starts_with(start));
         let names: Vec<&str> = names.collect();
         for some in names.chunks(20) {
-            self.send("DELETE", &format!("/{}", some.join(",")), "");
+            self.send_from("=", "DELETE", &format!("/{}", some.join(",")), "");
         }
     }
 
+    #[track_caller]
     fn sql(&self, q: String) {
         self.json("POST", "/_sql", json!({ "query": q }));
     }
 
+    #[track_caller]
     fn esql(&self, q: String) {
         self.json("POST", "/_query", json!({ "query": q }));
     }
@@ -272,12 +290,14 @@ impl Target {
         send(&b);
     }
 
+    #[track_caller]
     fn redis(&self, commands: &[Vec<String>]) -> String {
         self.redis_each(commands.len(), |i| std::borrow::Cow::Borrowed(&commands[i][..]))
     }
 
     /// [`Target::redis`] with `n` commands that are made as they are sent: this process has the memory of the server, and
     /// all of them together may be as much.
+    #[track_caller]
     fn redis_each<'c>(&self, n: usize, command: impl Fn(usize) -> std::borrow::Cow<'c, [String]> + Sync) -> String {
         let Some(kv) = self.kv else {
             return "no kv".into();
@@ -287,6 +307,9 @@ impl Target {
         let mut w = std::io::BufWriter::new(c.try_clone().unwrap());
         let mut out = Vec::new();
         let start = Instant::now();
+        let from = sent_from('@');
+        // (the first error that no limit gives)
+        let mut wrong: Option<String> = None;
         let command = &command;
         let sent = AtomicUsize::new(0);
         let sent = &sent;
@@ -314,22 +337,34 @@ impl Target {
                 if n == 0 {
                     break;
                 }
-                let from = out.len().saturating_sub(300);
-                out.drain(..from);
+                let old = out.len().saturating_sub(300);
+                out.drain(..old);
+                let seen = out.len().saturating_sub(100);
                 out.extend_from_slice(&buf[..n]);
+                if wrong.is_none() {
+                    let new = String::from_utf8_lossy(&out[seen..]);
+                    wrong = new
+                        .split("\r\n")
+                        .skip(usize::from(seen > 0))
+                        .find(|l| {
+                            let code = l.strip_prefix('-').and_then(|l| l.split(' ').next());
+                            let is = |c: &str| c.len() > 2 && c.bytes().all(|b| b.is_ascii_uppercase());
+                            code.is_some_and(|c| is(c) && c != "OOM") && !of_limit(l)
+                        })
+                        .map(|l| l.chars().take(200).collect());
+                }
             }
         });
         let text = String::from_utf8_lossy(&out).into_owned();
         // (a command that does not fit into the memory is not read to its end: the connection is closed after the error)
         let first = command(0);
         let shown: String = text.replace("\r\n", " ").chars().take(200).collect();
-        // (what the last command before QUIT says)
-        let said = match text.trim_end().trim_end_matches("+OK").trim_end().lines().last() {
-            Some(l) if l.starts_with('-') && !l.starts_with("-OOM") => "kv-error",
-            _ => "kv",
+        let said = match &wrong {
+            Some(e) => format!("kv-error {e}"),
+            None => "kv".into(),
         };
         println!(
-            "  1/{} {:.40} {:.40} x {} ({} bytes): {said} {shown}",
+            "  1/{} {from} {:.40} {:.40} x {} ({} bytes): {said} {shown}",
             self.part,
             first[0],
             first.get(1).map_or("", String::as_str),
@@ -2980,7 +3015,7 @@ const ATTACKS: &[Attack] = &[
             "COMMAND DOCS",
             "CONFIG GET *",
             "INFO everything",
-            "ACL CAT",
+            "SLOWLOG GET",
             "CLIENT LIST",
             "COMMAND LIST",
             "FUNCTION STATS",
@@ -3580,6 +3615,34 @@ const ATTACKS: &[Attack] = &[
             run();
         });
     }),
+    ("kv service commands after a write in a transaction", |t| {
+        let Some(kv) = t.kv else { return };
+        // (channels with long names, which each of these copies)
+        let mut c = TcpStream::connect(kv).expect("connect");
+        c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        for i in 0..t.n(1_000) {
+            let name = format!("{i:06}{}", "c".repeat(10_000));
+            let _ = write!(c, "*2\r\n$9\r\nSUBSCRIBE\r\n${}\r\n{name}\r\n", name.len());
+        }
+        for (service, times) in [("COMMAND", 5_000), ("PUBSUB CHANNELS", 100), ("CLIENT LIST", 5_000)] {
+            let many = format!("{service}\r\n").repeat(t.n(times));
+            let all = format!("MULTI\r\nSET a 1\r\n{many}EXEC\r\n");
+            // (nobody reads the replies, which are all there at once)
+            let open: Vec<TcpStream> = (0..8)
+                .map(|_| {
+                    let mut c = TcpStream::connect(kv).expect("connect");
+                    c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let _ = c.write_all(all.as_bytes());
+                    c
+                })
+                .collect();
+            t.redis(&[words("PING")]);
+            std::thread::sleep(Duration::from_secs(2));
+            t.redis(&[words("PING")]);
+            drop(open);
+        }
+        drop(c);
+    }),
     ("scripted metrics of many statements", |t| {
         t.few();
         let long = ";".repeat(t.n(65_000));
@@ -3595,6 +3658,116 @@ const ATTACKS: &[Attack] = &[
         }
         // (nothing of them is left that stands in the way)
         t.ok("POST", "/few/_search", json!({"query": {"match_all": {}}}));
+    }),
+    ("patterns that go back and forth", |t| {
+        let i = t.ix();
+        // (names of aliases, and patterns that take a step for each of their letters at each letter)
+        let add = |k: usize| json!({"add": {"index": i, "alias": format!("{}{k}", "a".repeat(100))}});
+        t.ok("PUT", &format!("/{i}"), json!({}));
+        t.json(
+            "POST",
+            "/_aliases",
+            json!({"actions": (0..t.n(20_000)).map(add).collect::<Vec<_>>()}),
+        );
+        for (n, pattern) in [(1_000_000, "*b".to_string()), (30_000, format!("*{}b", "a".repeat(50)))] {
+            let names: Vec<String> = (0..t.n(n)).map(|_| pattern.clone()).collect();
+            t.json(
+                "POST",
+                "/_aliases",
+                json!({"actions": [{"remove": {"index": i, "aliases": names, "must_exist": false}}]}),
+            );
+        }
+        let fields = map(900, |f| {
+            (format!("{}{f}", "a".repeat(t.n(5_000))), json!({"type": "keyword"}))
+        });
+        t.json("PUT", &format!("/{i}-f"), json!({"mappings": {"properties": fields}}));
+        let patterns: Vec<String> = (0..t.n(4_000)).map(|p| format!("*{}b{p}", "a".repeat(1_000))).collect();
+        t.json("POST", &format!("/{i}-f/_field_caps"), json!({ "fields": patterns }));
+        t.wipe(&i);
+    }),
+    ("rules in many searches of one request", |t| {
+        let id = t.ix();
+        let values = vec!["b".repeat(1_000); t.n(900)];
+        let rule = json!({"rule_id": "1", "type": "pinned", "criteria": [{"type": "fuzzy", "metadata": "q", "values": values}], "actions": {"ids": ["1"]}});
+        t.json("PUT", &format!("/_query_rules/{id}"), json!({ "rules": [rule] }));
+        let mapping = json!({"mappings": {"properties": {"j": {"type": "join", "relations": {"p": "c"}}}}});
+        t.ok("PUT", &format!("/{id}"), mapping);
+        t.ok(
+            "PUT",
+            &format!("/{id}/_doc/1?routing=1&refresh=true"),
+            json!({"j": {"name": "c", "parent": "0"}}),
+        );
+        let rule = json!({"rule": {"organic": {"match_all": {}}, "ruleset_ids": [id], "match_criteria": {"q": "a".repeat(1_000)}}});
+        let child = json!({"has_child": {"type": "c", "query": rule}});
+        t.json(
+            "POST",
+            &format!("/{id}/_search"),
+            json!({"query": {"bool": {"should": vec![child; t.n(800)]}}}),
+        );
+        let one = format!("{{\"index\":\"{id}\"}}\n{}\n", json!({ "query": rule }));
+        t.send("POST", "/_msearch", &one.repeat(t.n(800)));
+        t.send("DELETE", &format!("/_query_rules/{id}"), "");
+        t.wipe(&id);
+    }),
+    ("kv commands that wait", |t| {
+        let Some(kv) = t.kv else { return };
+        let long = "k".repeat(60_000);
+        for kind in 0..4 {
+            let mut open: Vec<TcpStream> = (0..t.n(2_000))
+                .filter_map(|_| {
+                    let c = TcpStream::connect(kv).ok()?;
+                    c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                    Some(c)
+                })
+                .collect();
+            println!("  1/{}: {} connections", t.part, open.len());
+            // (all of them first, while there is memory for as many)
+            for (i, c) in open.iter_mut().enumerate() {
+                let _ = match kind {
+                    // arguments that are here, of a command that is not
+                    0 => write!(c, "*9\r\n$4\r\nMSET\r\n{}", format!("$60000\r\n{long}\r\n").repeat(5)),
+                    // keys that do not come
+                    1 => write!(c, "*3\r\n$5\r\nBLPOP\r\n$60006\r\n{i:06}{long}\r\n$1\r\n0\r\n"),
+                    // replies that are not read
+                    2 if i == 0 => write!(c, "*3\r\n$3\r\nSET\r\n$1\r\nv\r\n$60000\r\n{long}\r\n"),
+                    2 => c.write_all("GET v\r\n".repeat(200).as_bytes()),
+                    // what a replica does not say
+                    _ => write!(
+                        c,
+                        "RYNTAR.SYNC x 0\r\n*2\r\n$10\r\nRYNTAR.ACK\r\n$536870912\r\n{long}{long}"
+                    ),
+                };
+            }
+            // (one that has something to say comes in however short memory is, if not at once)
+            let start = Instant::now();
+            loop {
+                let mut c = TcpStream::connect(kv).expect("connect");
+                c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let _ = c.write_all(b"PING\r\n");
+                let mut said = [0; 5];
+                if c.read_exact(&mut said).is_ok() && &said == b"+PONG" {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(30), "nobody comes in");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            drop(open);
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(
+                t.redis(&[words("SET small 1")]).starts_with("+OK"),
+                "their memory is not given back"
+            );
+        }
+        // (one that sends without end what it calls an acknowledgement)
+        let mut c = TcpStream::connect(kv).expect("connect");
+        c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = c.write_all(b"RYNTAR.SYNC x 0\r\n*2\r\n$10\r\nRYNTAR.ACK\r\n$536870912\r\n");
+        for _ in 0..t.n(8_000) {
+            if c.write_all(long.as_bytes()).is_err() {
+                break;
+            }
+        }
+        t.redis(&[words("PING")]);
     }),
     ("templates of many index patterns", |t| {
         let i = t.ix();
@@ -4023,7 +4196,7 @@ fn answers(text: &str) -> String {
     for l in text.lines() {
         own = (own || l == BEGIN) && l != END;
         // (what it only prepares says nothing)
-        if !own || !l.contains(" bytes): ") || l.contains(" /few/_doc/1?") || l.contains(" DELETE /") {
+        if !own || !l.contains(" bytes): ") || l.contains(" =") || l.contains(" DELETE /") {
             continue;
         }
         let status = l.split(" bytes): ").nth(1).and_then(|s| s.split(' ').next());
@@ -4035,29 +4208,48 @@ fn answers(text: &str) -> String {
         .join(", ")
 }
 
-/// Whether the smallest attack was one request at least that the server did: one whose every request is refused for want
-/// of memory shows nothing of what the requests would take.
-/// One whose smallest is too much for a limit already shows that limit.
-fn did_some(text: &str) -> bool {
+/// The requests of the attack itself: size, place and kind, and what was said.
+fn attacks(text: &str) -> impl Iterator<Item = (&str, &str, &str, &str)> {
     let mut own = false;
-    text.lines()
-        .filter(|l| l.contains(" bytes): ") || *l == BEGIN || *l == END)
-        .any(|l| {
-            let was = own;
-            own = (own || l == BEGIN) && l != END;
-            let said = l.split_once(" bytes): ").map_or("", |s| s.1);
-            let smallest = l.starts_with("  1/1024 ") || l.starts_with("  1/256 ");
-            was && smallest
-                && !l.contains(" DELETE /")
-                && (said.starts_with('2')
-                    || said.starts_with("kv ") && !said.starts_with("kv -")
-                    || said.starts_with("400") && of_limit(said))
-        })
+    text.lines().filter_map(move |l| {
+        own = (own || l == BEGIN) && l != END;
+        let (request, said) = l.split_once(" bytes): ").filter(|_| own)?;
+        let mut words = request.split_whitespace();
+        let (size, from) = (words.next()?, words.next()?);
+        from.starts_with('@')
+            .then(|| (size, from, words.next().unwrap_or(""), said))
+    })
+}
+
+/// Whether the smallest attack was one request at least that the server did: one whose every request is refused for want
+/// of memory shows nothing of what the requests would take. One whose smallest is too much for a limit shows that limit.
+fn did_some(text: &str) -> bool {
+    let mut smallest = attacks(text)
+        .filter(|a| ["1/1024", "1/256"].contains(&a.0) && a.2 != "DELETE")
+        .peekable();
+    // (every request of some has to work)
+    smallest.peek().is_none()
+        || smallest
+            .any(|(_, _, _, said)| done(said) || said.starts_with("kv ") || said.starts_with("400") && of_limit(said))
+}
+
+/// Whether the server did what it was asked for. (Some answers have the errors in them.)
+fn done(said: &str) -> bool {
+    said.starts_with('2')
+        && !(said.contains("\"error\":{") && !said.contains("\"status\":2") && !said.contains("\"_shards\":"))
 }
 
 /// Whether an answer says that something is more than a limit.
 fn of_limit(answer: &str) -> bool {
     let a = answer.to_lowercase();
+    // (these say what else may stand there, or repeat a name)
+    let form = [
+        "mismatched input",
+        "unknown setting",
+        "unknown field",
+        "does not support more than",
+        "too few",
+    ];
     [
         "limit",
         "too ",
@@ -4067,42 +4259,39 @@ fn of_limit(answer: &str) -> bool {
         "at most",
         "more than",
         "maximum",
+        "max_",
     ]
     .iter()
     .any(|w| a.contains(w))
+        && !form.iter().any(|w| a.contains(w))
 }
 
-/// The kinds of requests of an attack (method and path without numbers and long names, or the command) of which none was
-/// done or refused for a limit or for want of memory: they attack nothing, whatever the others do.
+/// The requests of an attack, by their place in this file, of which none was done or refused for a limit or for want of
+/// memory: they attack nothing, whatever the others do.
 fn formless_kinds(text: &str) -> Vec<String> {
-    let mut kinds: std::collections::BTreeMap<String, bool> = Default::default();
-    let mut own = false;
-    for l in text.lines() {
-        own = (own || l == BEGIN) && l != END;
-        let Some((request, said)) = l.split_once(" bytes): ").filter(|_| own) else {
-            continue;
-        };
-        let mut words = request.split_whitespace().skip(1);
-        let first = words.next().unwrap_or("");
-        let mut kind = first.to_string();
-        let kv = said.starts_with("kv");
-        if !kv {
-            let path = words.next().unwrap_or("").split('?').next().unwrap_or("");
-            for p in path.split('/').skip(1) {
-                let name = !p.starts_with('_') || p.len() > 30;
-                kind.push_str(if name { "/x" } else { "/" });
-                kind.push_str(if name { "" } else { p });
+    let mut kinds: std::collections::BTreeMap<String, (bool, &str)> = Default::default();
+    for (_, from, first, said) in attacks(text) {
+        let good = match said.starts_with("kv") {
+            true => !said.starts_with("kv-error"),
+            false => {
+                done(said)
+                    || said.starts_with("429")
+                    || said.starts_with("413")
+                    || said.contains("circuit_breaking_exception")
+                    || of_limit(said)
+                    // (what is asked for or removed may not be there: what was to make it is another kind)
+                    || matches!(first, "GET" | "DELETE") && said.starts_with("404")
             }
-        }
-        let good = match kv {
-            true => !said.starts_with("kv-error") || of_limit(said),
-            false => said.starts_with('2') || said.starts_with("429") || said.starts_with("413") || of_limit(said),
         };
-        // (what is asked for or removed may not be there: what was to make it is another kind)
-        let good = good || request.contains(" GET ") || request.contains(" DELETE ");
-        *kinds.entry(kind).or_default() |= good;
+        let k = kinds.entry(format!("{from} {first}")).or_insert((false, said));
+        k.0 |= good;
     }
-    kinds.into_iter().filter(|k| !k.1).map(|k| k.0).collect()
+    let short = |s: &str| s.chars().take(300).collect::<String>();
+    kinds
+        .into_iter()
+        .filter(|k| !k.1 .0)
+        .map(|(k, (_, said))| format!("{k}: {}", short(said)))
+        .collect()
 }
 
 /// Attacks that a limit refuses in every size.
@@ -4196,7 +4385,10 @@ fn attack(nodes: usize, side_by_side: usize) {
                         });
                     let kinds = formless_kinds(&text);
                     if !kinds.is_empty() {
-                        println!("       refused for their form in every size: {}", kinds.join(", "));
+                        println!(
+                            "       refused for their form in every size:\n         {}",
+                            kinds.join("\n         ")
+                        );
                     }
                     // (one in a thread ends only that)
                     let idle = !said.is_empty() && !did_some(&text) && !ALWAYS_REFUSED.contains(name);

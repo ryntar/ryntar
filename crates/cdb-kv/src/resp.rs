@@ -27,6 +27,31 @@ pub enum Reply {
 }
 
 impl Reply {
+    /// Whether it takes less than `most` bytes to send; looks at no more of it than that.
+    pub fn is_below(&self, most: usize) -> bool {
+        fn all<'a>(mut i: impl Iterator<Item = &'a Reply>, left: &mut usize) -> bool {
+            i.all(|r| one(r, left))
+        }
+        fn one(r: &Reply, left: &mut usize) -> bool {
+            let own = 32
+                + match r {
+                    Reply::Simple(s) | Reply::Err(s) | Reply::DoubleText(s) | Reply::Verbatim(s) => s.len(),
+                    Reply::Bulk(b) => b.len(),
+                    _ => 0,
+                };
+            if own >= *left {
+                return false;
+            }
+            *left -= own;
+            match r {
+                Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => all(a.iter(), left),
+                Reply::Map(m) => all(m.iter().flat_map(|(k, v)| [k, v]), left),
+                _ => true,
+            }
+        }
+        one(self, &mut { most })
+    }
+
     /// About the bytes it takes in memory.
     pub fn mem(&self) -> usize {
         std::mem::size_of::<Reply>()
@@ -288,6 +313,14 @@ impl Reader {
         Reader {
             records: true,
             ..Reader::default()
+        }
+    }
+
+    /// The bytes of the command that has not come whole yet.
+    pub fn held(&self) -> usize {
+        match self.left {
+            0 => 0,
+            _ => self.bytes + self.args.capacity() * std::mem::size_of::<Vec<u8>>(),
         }
     }
 

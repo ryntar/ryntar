@@ -48,7 +48,7 @@ impl Queue {
 static QUEUES: Mutex<Vec<Weak<Conn>>> = Mutex::new(Vec::new());
 
 /// Memory is short: ends the client for whom most waits, if that is more than `own`.
-fn end_longest(own: usize) -> bool {
+pub(crate) fn end_longest(own: usize) -> bool {
     let g = QUEUES.lock().unwrap_or_else(|p| p.into_inner());
     let longest = g
         .iter()
@@ -106,11 +106,12 @@ impl Conn {
         if b.is_empty() {
             return !self.is_dead();
         }
-        self.send_pieces(|put| put(b))
+        self.send_pieces(0, |put| put(b))
     }
 
-    /// [`Conn::send`] of what `all` gives in pieces; nothing else is written between them.
-    pub fn send_pieces(&self, all: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) -> bool) -> bool {
+    /// [`Conn::send`] of what `all` gives in pieces; nothing else is written between them. They are made of something that
+    /// takes `mem` bytes.
+    pub fn send_pieces(&self, mem: usize, all: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) -> bool) -> bool {
         if self.is_dead() {
             return false;
         }
@@ -123,7 +124,13 @@ impl Conn {
             }
             self.wrote(m.len() - at);
         }
-        if !all(&mut |b| s.write_all(b).is_ok()) {
+        // (what the client does not take is held until it does: the command has run, so where that is too much it goes)
+        let mut held = crate::refuse::Held::default();
+        if !all(&mut |b| match write_now(s, b) {
+            Ok(n) if n == b.len() => true,
+            Ok(n) => held.set(mem + b.len()) && s.write_all(&b[n..]).is_ok(),
+            Err(_) => false,
+        }) {
             self.kill();
             return false;
         }

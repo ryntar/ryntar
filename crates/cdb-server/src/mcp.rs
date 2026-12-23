@@ -93,9 +93,9 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
             let mut answers: Vec<J> = Vec::new();
             for m in &batch {
                 let answer = match left {
-                    0 => m.get("id").map(|_| {
+                    0 => m.get("id").map(|id| {
                         rpc_error(
-                            &J::Null,
+                            valid_id(id).unwrap_or(&J::Null),
                             -32000,
                             format!("the results of the batch are more than {MAX_RESULT} bytes: return less"),
                         )
@@ -121,12 +121,20 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
     }
 }
 
+/// The id of a message, which its answer repeats.
+fn valid_id(id: &J) -> Option<&J> {
+    match id {
+        J::String(s) if s.len() > MAX_ID => None,
+        J::String(_) | J::Number(_) | J::Null => Some(id),
+        _ => None,
+    }
+}
+
 /// The answer to one message; None for a notification or a response.
 fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits: &Arc<Limits>, m: &J) -> Option<J> {
-    let id = match m.get("id")? {
-        J::String(s) if s.len() <= MAX_ID => J::String(s.clone()),
-        id @ (J::Number(_) | J::Null) => id.clone(),
-        _ => {
+    let id = match valid_id(m.get("id")?) {
+        Some(id) => id.clone(),
+        None => {
             let why = format!("[id] must be a number or a string of at most {MAX_ID} bytes");
             return Some(rpc_error(&J::Null, -32600, why));
         }

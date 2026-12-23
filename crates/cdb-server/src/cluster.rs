@@ -3532,11 +3532,12 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             match *what {
                 "vote" => ok(raft.on_vote(&body(req))),
                 "append" => raft.append(&req.body).and_then(ok),
-                "propose" => util::read_deep(&req.body)
-                    .map_err(|e| EsError::x_content(e.to_string()))
-                    .and_then(|cmd| raft.propose(cmd))
-                    .map(|r| json!({"result": r}))
-                    .and_then(ok),
+                "propose" => crate::api::guarded_reading(|| {
+                    util::read_deep(&req.body).map_err(|e| EsError::x_content(e.to_string()))
+                })
+                .and_then(|cmd| raft.propose(cmd))
+                .map(|r| json!({"result": r}))
+                .and_then(ok),
                 _ => return None,
             }
         }

@@ -162,6 +162,39 @@ impl Drop for Waiting {
     }
 }
 
+/// What the threads of all connections hold beyond their buffers while they wait: for the rest of a command, for a key
+/// ([`crate::block`]), for the end of a pause, for a client that does not read its reply. One of them holds little, and
+/// takes it when memory is ample; ten thousand hold ten thousand times as much, for as long as they like.
+static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A part of [`HELD`], as long as it lives. The rule: no thread of a connection waits before it has said here what it
+/// holds meanwhile, and one that is told that it is too much does not wait but ends.
+#[derive(Default)]
+pub(crate) struct Held(usize);
+
+impl Held {
+    /// It is `n` bytes now; false: there is no memory for what came to it. (One that holds no more than before may stay,
+    /// and so may one where the others hold little: what a single command takes was looked at before.)
+    #[must_use]
+    pub fn set(&mut self, n: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if n == self.0 {
+            return true;
+        }
+        let more = n.saturating_sub(self.0);
+        let others = HELD.fetch_add(n, Relaxed) - self.0;
+        HELD.fetch_sub(self.0, Relaxed);
+        self.0 = n;
+        more == 0 || others < 2 * FREE || !short(0)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.set(0);
+    }
+}
+
 /// Whether `more` bytes for a client are too much beside those that wait.
 pub(crate) fn clogged(more: usize) -> bool {
     let short = short(more);

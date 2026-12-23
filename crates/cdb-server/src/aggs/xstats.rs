@@ -34,16 +34,33 @@ pub struct ScriptDef {
 }
 
 thread_local! {
-    /// Compiled scripts by their definition (a compiled script stays on its thread).
+    /// Compiled scripts by their definition, while a [`Compiled`] lives on the thread.
     static SCRIPTS: std::cell::RefCell<HashMap<String, std::rc::Rc<(crate::painless::Program, J)>>> =
         std::cell::RefCell::new(HashMap::new());
-    /// The bytes of their definitions.
-    static SCRIPT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many of those there are.
+    static KEEPERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The definitions a thread keeps compiled scripts of. A script takes up to two hundred times its text when it is
-/// compiled, and stays on every thread that ran it.
-const MOST_SCRIPTS: usize = 16 << 10;
+/// The aggregations of a shard are collected, or the shards are reduced: a script is compiled once for all buckets and
+/// rows. It goes with the work. It takes some hundred times its text, and there are as many threads as connections.
+pub struct Compiled(std::marker::PhantomData<*const ()>);
+
+impl Compiled {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Compiled {
+        KEEPERS.set(KEEPERS.get() + 1);
+        Compiled(std::marker::PhantomData)
+    }
+}
+
+impl Drop for Compiled {
+    fn drop(&mut self) {
+        KEEPERS.set(KEEPERS.get() - 1);
+        if KEEPERS.get() == 0 {
+            let _ = SCRIPTS.try_with(|c| std::mem::take(&mut *c.borrow_mut()));
+        }
+    }
+}
 
 /// Runs the script `def` with the variables `vars` (its own `params` over the aggregation's).
 fn run_script(def: &J, agg_params: &J, vars: Vec<(&str, crate::painless::V)>) -> EsResult<crate::painless::V> {
@@ -70,18 +87,8 @@ fn script_of(def: &J, agg_params: &J) -> EsResult<(Script, J)> {
         Some(p) => p,
         None => {
             let p = std::rc::Rc::new(crate::painless::parse(def)?);
-            // (the parameters are a part of both: those of every request would stay on every thread)
-            if key.len() <= MOST_SCRIPTS / 2 {
-                SCRIPTS.with(|c| {
-                    let mut c = c.borrow_mut();
-                    let bytes = SCRIPT_BYTES.get() + key.len();
-                    SCRIPT_BYTES.set(bytes);
-                    if bytes > MOST_SCRIPTS {
-                        c.clear();
-                        SCRIPT_BYTES.set(key.len());
-                    }
-                    c.insert(key, p.clone());
-                });
+            if KEEPERS.get() > 0 {
+                SCRIPTS.with(|c| c.borrow_mut().insert(key, p.clone()));
             }
             p
         }
@@ -105,6 +112,7 @@ fn run_map(def: &ScriptDef, state: &mut J, waiting: &mut Vec<MapRow>) -> EsResul
     let (prog, params) = script_of(&def.map, &def.params)?;
     // (every bucket has a state of its own, and each run looks at the size of the one it changed)
     crate::memgov::check_search("scripted_metric")?;
+    crate::util::in_time();
     let sv = V::from_json(state);
     // (the documents of a segment share the parameters, as in Elasticsearch)
     let params = V::from_json(&params);

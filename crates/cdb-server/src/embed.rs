@@ -139,6 +139,7 @@ impl Core {
         }
         // whatever a client asks for may end at any allocation, until it changes something: also what is done around
         // the handler, and endpoints that have never heard of it
+        let _one = crate::rewrite::OneRequest::new();
         crate::memgov::guarded(|| Ok(crate::memgov::request(|| self.answer(req)))).unwrap_or_else(|e| http::refusal(&e))
     }
 

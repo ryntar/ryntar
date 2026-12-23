@@ -100,6 +100,12 @@ The rules, for whoever changes the code. The module `memgov` has the details.
   one client that does not read may be a thousand. With every message all that waits is held against the memory there
   is, and where that is short the client goes for whom most waits (`refuse::clogged`). A connection gives back the
   buffers of a long pipeline as soon as it waits for its client.
+* **No thread of a kv connection waits before it has said what it holds** (`refuse::Held`): the arguments of a command
+  that has not come whole, those of a `BLPOP` or of a command in a pause, a reply that is being sent, the buffers of a
+  link to a replica. One of them is little, ten thousand are not. Where memory is short the one whose part grows ends
+  instead of waiting. No more than four replicas take all the keys at a time.
+* **What the threads have not counted yet** is some 32 MB for all of them, whatever their number
+  (`cdb_common::thread::share`), and a thread that ends counts its rest.
 * **A search index that is built for a query** is memory of that command, not of a cache: it is not counted against
   `maxmemory` until it is kept, and is kept only where there is room.
 * **Work that grows with two lists at once** (index patterns against those of other templates, words against the

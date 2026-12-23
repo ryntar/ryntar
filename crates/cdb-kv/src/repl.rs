@@ -105,6 +105,9 @@ impl St {
     }
 }
 
+/// The records that are read at a time for one replica.
+pub const PART: usize = 1 << 20;
+
 pub struct Repl {
     /// The id of this history of records; a replica continues only within the same one.
     pub id: Mutex<String>,
@@ -115,6 +118,8 @@ pub struct Repl {
     st: Mutex<St>,
     more: Condvar,
     acked: Condvar,
+    /// The dumps that are made for replicas now.
+    pub dumps: std::sync::atomic::AtomicUsize,
     /// Records are kept: a replica has connected once.
     pub on: AtomicBool,
     /// This store is a replica: clients may only read.
@@ -135,6 +140,7 @@ impl Default for Repl {
             st: Mutex::default(),
             more: Condvar::new(),
             acked: Condvar::new(),
+            dumps: Default::default(),
             on: AtomicBool::new(false),
             replica: AtomicBool::new(false),
             primary: Mutex::new(None),
@@ -302,7 +308,7 @@ impl Repl {
         }
         let from = (off - st.start) as usize;
         // (one that fell behind does not get a copy of the whole backlog)
-        Some(off + st.buf.read(from, 4 << 20, out) as u64)
+        Some(off + st.buf.read(from, PART, out) as u64)
     }
 
     /// `loading`: until it has the records there are at its first acknowledgement.

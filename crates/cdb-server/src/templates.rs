@@ -71,8 +71,6 @@ fn check_priority(body: &J) -> EsResult<()> {
     }
 }
 
-/// Whether some string matches both wildcard patterns (only `*` is special in index patterns).
-/// (dynamic programming over suffix pairs: O(len(a) * len(b)), no recursion)
 /// [`any_intersect`] of one change takes no more steps than this (less than a second).
 const MOST_STEPS: usize = 200_000_000;
 
@@ -96,6 +94,8 @@ fn any_intersect(a: &[String], b: &[String], steps: &mut usize) -> Option<bool> 
     Some(false)
 }
 
+/// Whether some string matches both wildcard patterns (only `*` is special in index patterns).
+/// (dynamic programming over suffix pairs: O(len(a) * len(b)), no recursion)
 fn globs_intersect(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let (n, m) = (a.len(), b.len());

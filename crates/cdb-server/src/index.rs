@@ -2398,6 +2398,8 @@ const MERGE_AGAIN: std::time::Duration = std::time::Duration::from_secs(20);
 const MERGE_LESS: std::time::Duration = std::time::Duration::from_secs(600);
 /// Merges of so many rows are not made smaller.
 const MERGE_ALWAYS: u64 = crate::merge_policy::MERGE_FACTOR as u64 * crate::merge_policy::FLOOR_ROWS;
+/// The memory those may take: rows with vectors are fewer.
+const MERGE_ALWAYS_BYTES: f64 = (32 << 20) as f64;
 
 impl Shard {
     /// The write state once no batch is being written out: what a refresh, a recovery or a replica operation
@@ -4436,8 +4438,9 @@ impl Index {
                     if let J::String(text) = x {
                         let an = self.analyzers.get(analyzer)?;
                         use crate::memgov;
-                        let n = if memgov::must() {
-                            // (the field may be younger than the document: see `text::each_term`)
+                        let n = if memgov::must() || cdb_common::sync::is_firm() {
+                            // (the field may be younger than the document: see `text::each_term`. With a lock held it
+                            // is one of a replica that has got a manifest)
                             an.analyze_stored(text, |t| t.map(|t| t.len()))
                         } else if memgov::is_acknowledged() {
                             Some(an.analyze_accepted(text).len())
@@ -6309,7 +6312,8 @@ impl Index {
             let snap = shard.snapshot();
             let fewer = if asked { u64::MAX } else { shard.fewer_rows() };
             let max_rows = self.merge_rows_max(&snap.segs).min(fewer);
-            crate::merge_policy::pick_within(&Self::merge_sizes(&snap.segs), max_rows).is_some()
+            let any = fewer == u64::MAX;
+            crate::merge_policy::pick_within(&Self::merge_sizes(&snap.segs), max_rows, any).is_some()
         })
     }
 
@@ -6630,7 +6634,8 @@ impl Index {
         let fewer = if asked { u64::MAX } else { shard.fewer_rows() };
         let max_rows = self.merge_rows_max(&snap.segs).min(fewer);
         let sizes = Self::merge_sizes(&snap.segs);
-        let picks = crate::merge_policy::pick_many(&sizes, width, max_rows);
+        let picks = crate::merge_policy::pick_many(&sizes, width, max_rows, fewer == u64::MAX);
+        let always = MERGE_ALWAYS.min((MERGE_ALWAYS_BYTES / self.merge_bytes_per_row(&snap.segs).max(1.0)) as u64);
         let rows = |p: &Vec<usize>| p.iter().map(|i| sizes[*i].live).sum::<u64>();
         let most = picks.iter().map(rows).max().unwrap_or(0);
         if picks.is_empty() {
@@ -6690,7 +6695,7 @@ impl Index {
                     *merging = Some(std::time::Instant::now() + MERGE_AGAIN);
                     // (the same one again would be refused again, and all it had read would be read for nothing)
                     // (memory may have been short for any other reason: small ones go on, or segments would pile up)
-                    let less = ((most / 2).max(MERGE_ALWAYS), std::time::Instant::now() + MERGE_LESS);
+                    let less = ((most / 2).max(always), std::time::Instant::now() + MERGE_LESS);
                     *shard.fewer.lock().unwrap_or_else(|p| p.into_inner()) = Some(less);
                 }
                 Err(e)

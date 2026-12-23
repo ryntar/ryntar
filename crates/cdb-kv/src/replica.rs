@@ -525,6 +525,24 @@ impl Drop for Spool {
     }
 }
 
+/// One of the few dumps for replicas that are made and sent at a time.
+struct One<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl One<'_> {
+    const MOST: usize = 4;
+
+    fn of(dumps: &std::sync::atomic::AtomicUsize) -> Option<One<'_>> {
+        let one = One(dumps);
+        (dumps.fetch_add(1, SeqCst) < One::MOST).then_some(one)
+    }
+}
+
+impl Drop for One<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
 /// How long a replica may take to load a dump: it reads nothing meanwhile.
 const LOADING: Duration = Duration::from_secs(1800);
 
@@ -536,6 +554,18 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
     let Ok(mut w) = sock.try_clone() else { return };
     let _ = w.set_write_timeout(Some(Duration::from_secs(1)));
     const PATIENCE: Duration = Duration::from_secs(30);
+    // (what a link holds as long as it lasts)
+    let mut out = Vec::with_capacity(crate::repl::PART);
+    let mut held = crate::refuse::Held::default();
+    if !held.set(out.capacity()) {
+        let _ = send(
+            kv,
+            &mut w,
+            b"-OOM there is no memory for one more replica\r\n",
+            PATIENCE,
+        );
+        return;
+    }
     let mut spool = None;
     // (the replica is told the history once: when it gets another name, as after a promotion here, the replica has to
     // come again. With the old name it would not be taken for one that has the records of this node)
@@ -549,6 +579,16 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             o
         }
         None => {
+            // (each writes all the keys to the disk once more; the replica comes again)
+            let Some(_one) = One::of(&kv.repl.dumps) else {
+                let _ = send(
+                    kv,
+                    &mut w,
+                    b"-ERR too many replicas take all the keys now\r\n",
+                    PATIENCE,
+                );
+                return;
+            };
             let (dump, o, id) = match kv.begin_sync() {
                 Ok(s) => s,
                 Err(e) => {
@@ -658,6 +698,10 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
                         }
                     }
                     buf.drain(..at);
+                    // (it acknowledges, and sends nothing else)
+                    if buf.len() > 1 << 10 {
+                        break;
+                    }
                 }
                 gone.store(true, Relaxed);
                 let _ = r.shutdown(std::net::Shutdown::Both);
@@ -673,7 +717,6 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             }
         }
     }
-    let mut out = Vec::with_capacity(1 << 20);
     let mut last = Instant::now();
     while ok && !gone.load(Relaxed) && !kv.stop.load(Relaxed) {
         out.clear();

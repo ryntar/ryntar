@@ -28,6 +28,7 @@ mod sig;
 mod suborder;
 mod vwh;
 mod xstats;
+pub use xstats::Compiled;
 
 /// Compensated sum like `CompensatedSum` in ES.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default)]
@@ -6137,6 +6138,7 @@ impl ShardAggs {
 
     /// Trimming terms to shard_size on the shard (as in ES before sending to the coordinator).
     pub fn finish_shard(&mut self, num_shards: usize) {
+        let _compiled = xstats::Compiled::new();
         self.single_shard = num_shards == 1;
         type Zero = HashMap<String, rustc_hash::FxHashSet<TKey>>;
         /// The error bound a shard reports for the buckets it kept (`len` of them out of the `ssz` it may
@@ -8326,6 +8328,7 @@ fn apply_pipeline(d: &AggDef, buckets: &mut Vec<Map<String, J>>) -> EsResult<()>
 
 /// Reduce shard results (in shard order) and emit the output.
 pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
+    let _compiled = xstats::Compiled::new();
     let mut defs = parse(spec)?;
     let n = shards.len();
     for s in shards.iter_mut() {

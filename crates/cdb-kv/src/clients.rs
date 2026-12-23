@@ -546,7 +546,8 @@ impl Ctl {
         }
         // (it waits, as what a client does not read does: see `Conn::post`)
         let more = m.len() + 200;
-        if crate::refuse::clogged(more) || t.later.bytes.bytes() + more > crate::pubsub::MAX_QUEUE {
+        let waits = t.later.bytes.bytes() + more;
+        if waits > crate::pubsub::MAX_QUEUE || crate::refuse::clogged(more) && !crate::pubsub::end_longest(waits) {
             t.later = Later::default();
             c.kill();
             return;

@@ -95,12 +95,13 @@ fn score(segs: &[SegSize], picked: &[usize]) -> f64 {
 /// A result of one segment is a rewrite that drops its deleted rows.
 #[cfg(test)]
 pub fn pick(segs: &[SegSize]) -> Option<Vec<usize>> {
-    pick_within(segs, MAX_MERGED_ROWS)
+    pick_within(segs, MAX_MERGED_ROWS, true)
 }
 
 /// [`pick`] with merges of at most `max_rows` live rows (what the memory of the node allows; at most
-/// [`MAX_MERGED_ROWS`]).
-pub fn pick_within(segs: &[SegSize], max_rows: u64) -> Option<Vec<usize>> {
+/// [`MAX_MERGED_ROWS`]). `any`: a segment that is larger than that may be rewritten without its deleted rows, where no
+/// smaller one has any.
+pub fn pick_within(segs: &[SegSize], max_rows: u64, any: bool) -> Option<Vec<usize>> {
     let max_rows = max_rows.min(MAX_MERGED_ROWS);
     // by size, largest first; segments at or above half the maximum take no part in size-driven merges
     let mut order: Vec<usize> = (0..segs.len()).collect();
@@ -153,15 +154,19 @@ pub fn pick_within(segs: &[SegSize], max_rows: u64) -> Option<Vec<usize>> {
     });
     let mut picked = Vec::new();
     let mut total = 0u64;
+    let large = dirty.first().copied().filter(|_| any);
     for i in dirty {
         if picked.len() == MERGE_FACTOR {
             break;
         }
-        if !picked.is_empty() && total + segs[i].live > max_rows {
+        if total + segs[i].live > max_rows {
             continue;
         }
         total += segs[i].live;
         picked.push(i);
+    }
+    if picked.is_empty() {
+        picked.extend(large);
     }
     if picked.is_empty() {
         return None;
@@ -172,13 +177,13 @@ pub fn pick_within(segs: &[SegSize], max_rows: u64) -> Option<Vec<usize>> {
 
 /// Up to `width` merges to run at the same time: the first is [`pick`]; each next one is what [`pick`] asks for
 /// once the merges before it are done, as long as it does not take the result of one of them (disjoint sources).
-pub fn pick_many(segs: &[SegSize], width: usize, max_rows: u64) -> Vec<Vec<usize>> {
+pub fn pick_many(segs: &[SegSize], width: usize, max_rows: u64, any: bool) -> Vec<Vec<usize>> {
     // the shard as it will be: sizes, and the index in `segs` (none for the result of a merge picked here)
     let mut cur: Vec<(SegSize, Option<usize>)> = segs.iter().copied().zip((0..segs.len()).map(Some)).collect();
     let mut out = Vec::new();
     while out.len() < width {
         let sizes: Vec<SegSize> = cur.iter().map(|c| c.0).collect();
-        let Some(picked) = pick_within(&sizes, max_rows) else {
+        let Some(picked) = pick_within(&sizes, max_rows, any) else {
             break;
         };
         let Some(orig) = picked.iter().map(|&i| cur[i].1).collect::<Option<Vec<usize>>>() else {
@@ -277,11 +282,11 @@ mod tests {
     #[test]
     fn background_merges_stay_within_the_rows_memory_allows() {
         let segs: Vec<SegSize> = (0..60).map(|_| full(100_000)).collect();
-        let p = pick_within(&segs, 350_000).unwrap();
+        let p = pick_within(&segs, 350_000, true).unwrap();
         assert_eq!(p.len(), 3);
         // large ones are left alone
         let segs: Vec<SegSize> = (0..60).map(|_| full(200_000)).collect();
-        assert_eq!(pick_within(&segs, 350_000), None);
+        assert_eq!(pick_within(&segs, 350_000, true), None);
     }
 
     fn full(rows: u64) -> SegSize {
@@ -410,7 +415,7 @@ mod tests {
     fn merges_side_by_side_are_disjoint_and_what_the_policy_asks_next() {
         // 40 flushed segments: four merges of ten are due
         let segs: Vec<SegSize> = (0..40).map(|i| full(100_000 + i)).collect();
-        let picks = pick_many(&segs, 3, MAX_MERGED_ROWS);
+        let picks = pick_many(&segs, 3, MAX_MERGED_ROWS, true);
         assert_eq!(picks.len(), 3);
         assert_eq!(Some(&picks[0]), pick(&segs).as_ref());
         let mut seen = std::collections::HashSet::new();
@@ -418,13 +423,13 @@ mod tests {
             assert!(p.iter().all(|i| seen.insert(*i)), "{picks:?}");
         }
         // a shard within its budget: nothing
-        assert!(pick_many(&segs[..5], 3, MAX_MERGED_ROWS).is_empty());
+        assert!(pick_many(&segs[..5], 3, MAX_MERGED_ROWS, true).is_empty());
         // a next merge that would take the result of a picked one is not run beside it
         let tier: Vec<SegSize> = (0..11)
             .map(|_| full(100_000))
             .chain((0..9).map(|_| full(1_000_000)))
             .collect();
-        for p in pick_many(&tier, 3, MAX_MERGED_ROWS) {
+        for p in pick_many(&tier, 3, MAX_MERGED_ROWS, true) {
             assert!(p.iter().all(|i| *i < tier.len()));
         }
     }

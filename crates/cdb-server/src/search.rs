@@ -2222,7 +2222,8 @@ pub fn run_shard(
     after: Option<&Vec<SK>>,
 ) -> EsResult<ShardResult> {
     let Some(end) = req.deadline else {
-        return search_shard(t, shard_idx, req, specs, k, after);
+        // (the thread may wait for the parts of another search, which has an end)
+        return crate::util::without_end(|| search_shard(t, shard_idx, req, specs, k, after));
     };
     if let Some(r) = crate::util::finished_by(end, || search_shard(t, shard_idx, req, specs, k, after)) {
         return r;
@@ -2247,6 +2248,7 @@ fn search_shard(
     k: usize,
     after: Option<&Vec<SK>>,
 ) -> EsResult<ShardResult> {
+    let _compiled = aggs::Compiled::new();
     // spans of level 2 (obs): the parts of this shard's work, per segment where the work is per segment
     let trace = crate::obs::current();
     let t_setup = crate::obs::clock(&trace);

@@ -794,10 +794,13 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             return Err(too_large(limits));
         }
         // (a message of the masters is the heartbeat, too: without it the follower would stand for election)
-        if node && n >= crate::memgov::BODY_COUNTED && !target.starts_with("/_internal/raft/") {
-            // (it does not wait for the room of bodies, only for memory there is none of)
-            crate::memgov::begin_other();
+        let masters = ["/_internal/raft/append", "/_internal/raft/vote"].contains(&target.as_str());
+        if node && n >= crate::memgov::BODY_COUNTED && !masters {
+            // (it does not wait for the room of bodies, only for memory there is none of. A command for the leader is
+            // read into one of its own beside the body)
+            let n = if target == "/_internal/raft/propose" { 2 * n } else { n };
             if let Err(e) = crate::memgov::check_room(n, "<http_request>") {
+                let n = content_length.unwrap_or(0);
                 std::io::copy(&mut r.by_ref().take(n as u64), &mut std::io::sink()).map_err(|_| ReadErr::Closed)?;
                 return Err(ReadErr::Busy(Box::new(e)));
             }
@@ -1329,6 +1332,8 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
         },
     );
     loop {
+        // (what follows on a connection of another node is of any client)
+        crate::memgov::begin_other();
         let Read1 { req, http10, _room, .. } = match read_request(&mut r, &limits) {
             Ok(q) => {
                 READ_START.with(|c| c.set(Some(q.started)));

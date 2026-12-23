@@ -49,9 +49,8 @@ fn enter_phase(srv: &Server, st: &mut Map<String, J>, policy: &str, stored: &J, 
             .map(|b| format!("{b:02x}"))
             .collect();
         drop(text);
-        if srv.meta_doc(DEFS, &id).is_none() {
-            srv.meta_put(DEFS, &id, def.clone())?;
-        }
+        // (also if it is there: it may be about to go, because no index was in the phase)
+        srv.meta_put(DEFS, &id, def.clone())?;
         st.insert("phase_ref".into(), json!(id));
         st.remove("phase_def");
     }
@@ -687,6 +686,7 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
         }
         // (in a cluster the leader runs the policies, for every index)
         if !srv.runs_cluster_work() {
+            idle.clear();
             continue;
         }
         let m = mode(&srv);
@@ -738,7 +738,10 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             let used: HashSet<&str> = states.values().filter_map(|s| s["phase_ref"].as_str()).collect();
             idle.retain(|d, _| defs.contains_key(d) && !used.contains(d.as_str()));
             for d in defs.keys().filter(|d| !used.contains(d.as_str())) {
-                if idle.entry(d.clone()).or_insert_with(Instant::now).elapsed() > Duration::from_secs(60) {
+                let old = idle.entry(d.clone()).or_insert_with(Instant::now).elapsed() > Duration::from_secs(60);
+                // (an index may have entered the phase since)
+                let now = || srv.meta(STATE).values().any(|s| s["phase_ref"].as_str() == Some(d));
+                if old && !now() {
                     let _ = srv.meta_delete(DEFS, d);
                 }
             }
