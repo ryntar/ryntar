@@ -7,8 +7,8 @@ edition.workspace = true
 [dependencies]
 toml.workspace = true
 
-# sysinfo.rs reads a sysctl on macOS only
-[target.'cfg(target_os = "macos")'.dependencies]
+# sysinfo.rs reads a sysctl of macOS, thread.rs where the stack of a thread ends
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc.workspace = true
 
 [dev-dependencies]

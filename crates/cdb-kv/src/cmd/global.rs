@@ -155,13 +155,25 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
         2 if eq(&a[1], "async") || eq(&a[1], "sync") => {}
         _ => return syntax(),
     }
+    let one = dbs::used() && eq(&a[0], "flushdb");
+    if one && !c.alone {
+        // (the records of all of it wait for the end of the transaction, and are copied for the journal and the replicas)
+        let db = c.db;
+        let of = |e: &&crate::db::Entry| dbs::of(&e.key) == db;
+        let bytes = c.lk.shards().flat_map(|g| g.all().filter(of).map(|e| e.key.len() + 32));
+        let bytes: usize = bytes.sum();
+        crate::refuse::room(bytes.saturating_mul(3));
+    }
     // (it makes room: it is not refused for want of it)
     crate::refuse::commit();
-    if dbs::used() && eq(&a[0], "flushdb") {
+    if one {
         // one database: its keys go one by one, journaled as DEL
         let db = c.db;
         // (the records take the keys out of the entries that go: there is no copy of them beside the values)
         let mut rec = vec![b"DEL".to_vec()];
+        // (what goes to the journal at once goes to its file and is not kept, see `Aof::append`)
+        const PART: usize = 5 << 20;
+        let (mut bytes, mut waits) = (0, 0);
         let mut indexed = Vec::new();
         for g in c.lk.shards() {
             let hs: Vec<u64> = g
@@ -174,9 +186,18 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     if c.kv.index_of(&e.key).is_some() {
                         indexed.push(e.key.clone());
                     }
+                    bytes += e.key.len();
+                    waits += e.key.len() + 16;
                     rec.push(e.key);
-                    if rec.len() > 256 {
+                    if rec.len() > 256 || bytes > PART {
                         c.fx.journal.push(std::mem::replace(&mut rec, vec![b"DEL".to_vec()]));
+                        bytes = 0;
+                    }
+                    if c.alone && waits > PART && bytes == 0 {
+                        // (the last ones are written by whoever ran the command, and waited for)
+                        c.kv.journal(&c.fx.journal);
+                        c.fx.journal.clear();
+                        waits = 0;
                     }
                 }
             }

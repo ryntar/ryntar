@@ -1507,7 +1507,15 @@ static GRAPH_JOBS: cdb_common::sync::LazyLock<Mutex<cdb_common::sync::mpsc::Send
                     // while kNN searches run, graphs of new segments are built behind them (the searches scan those
                     // segments meanwhile); otherwise (a load) at the thread's own class, keeping pace with the writes
                     hnsw::set_utility_qos(searched_lately());
-                    build_later(&*storage, &base, &fields);
+                    // (without the memory for it the segment has none, and is scanned until it is merged)
+                    let built = crate::memgov::job(|| {
+                        build_later(&*storage, &base, &fields);
+                        Ok(())
+                    });
+                    if let Err(e) = built {
+                        let _ = storage.delete(&format!("{base}vgr.tmp"));
+                        cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a segment has no graph of its vectors"; segment = base.as_str(), error = e.reason.as_str());
+                    }
                     GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 }
             });
@@ -1794,6 +1802,13 @@ pub fn read_col(storage: &dyn Storage, base: &str, d: &VecDir) -> EsResult<VecCo
 // ------------------------------------------------------------------ graphs
 
 /// Graph parameters of a field, `None` — the field gets no graph (not indexed, or a `flat` type).
+/// About the bytes the links of a vector take while the graph of the field is built.
+pub fn link_bytes(def: Option<&FieldDef>) -> u64 {
+    // (200 with the 16 links there are if nothing is said)
+    def.and_then(graph_params)
+        .map_or(200, |p| 200 * p.m.max(16) as u64 / 16)
+}
+
 fn graph_params(def: &FieldDef) -> Option<hnsw::Params> {
     let FType::DenseVector(spec) = &def.ty else { return None };
     if spec.flat || spec.sim.is_none() {

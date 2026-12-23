@@ -268,11 +268,15 @@ pub fn slowlog(
                 .unwrap_or_default()
         })
         .unwrap_or_default();
-    let line = json!({
+    let mut line = json!({
         "type": "slowlog", "ts": now_ns() / 1_000_000, "endpoint": endpoint, "path": path, "status": status,
         "took_ms": took.as_secs_f64() * 1e3, "total_ms": total.map(|d| d.as_secs_f64() * 1e3),
         "trace_id": trace.map(|t| t.trace_id.clone()), "source": src, "stages": stages,
     });
+    let dropped = trace.map_or(0, |t| t.dropped.load(Ordering::Relaxed));
+    if dropped > 0 {
+        line["stages_dropped"] = dropped.into();
+    }
     log_line(line.to_string());
 }
 
@@ -381,7 +385,10 @@ pub struct Trace {
     pub root: String,
     pub parent: Option<String>,
     pub sampled: bool,
+    /// (the first [`Trace::MOST`]: each part of a request adds some, and there may be tens of thousands of parts)
     pub spans: Mutex<Vec<Span>>,
+    /// How many more there were.
+    dropped: AtomicU64,
     /// The trace's clock origin: span times are `base_ns` + the monotonic time since `base`.
     base: Instant,
     base_ns: u64,
@@ -478,6 +485,8 @@ fn asked_for() -> bool {
 }
 
 impl Trace {
+    const MOST: usize = 1_000;
+
     /// Start a request trace: continues an incoming `traceparent` (W3C) or starts a new one with the sampling probability.
     pub fn start(traceparent: Option<&str>) -> Option<Arc<Trace>> {
         let ppm = SAMPLE_PPM.load(Ordering::Relaxed);
@@ -505,6 +514,7 @@ impl Trace {
             parent,
             sampled,
             spans: Mutex::new(Vec::with_capacity(32)),
+            dropped: AtomicU64::new(0),
             base: Instant::now(),
             base_ns: now_ns(),
         }))
@@ -540,6 +550,10 @@ impl Trace {
 
     fn push(&self, level: u8, name: &str, start_ns: u64, end_ns: u64, attrs: J) {
         if let Ok(mut s) = self.spans.lock() {
+            if s.len() >= Trace::MOST {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             s.push(Span {
                 name: name.to_string(),
                 level,

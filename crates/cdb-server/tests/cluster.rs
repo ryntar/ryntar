@@ -980,8 +980,18 @@ fn a_kv_primary_that_was_frozen_acknowledges_no_lost_writes() {
         }
     }
     let t0 = Instant::now();
-    while !redis(port, &["SET", "x", "1"]).is_ok_and(|r| r.starts_with("-READONLY")) {
-        assert!(t0.elapsed() < Duration::from_secs(20), "it does not become a replica");
+    loop {
+        let said = redis(port, &["SET", "x", "1"]);
+        if said.as_ref().is_ok_and(|r| r.starts_with("-READONLY")) {
+            break;
+        }
+        if t0.elapsed() > Duration::from_secs(20) {
+            for i in 0..3 {
+                let log = std::fs::read_to_string(c.dir.join(format!("n{i}.log"))).unwrap_or_default();
+                eprintln!("--- n{i} (frozen: n{p})\n{log}");
+            }
+            panic!("it does not become a replica: {said:?}");
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }

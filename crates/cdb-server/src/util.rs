@@ -216,6 +216,24 @@ impl<T> Default for Compiled<T> {
     }
 }
 
+impl<T> Compiled<T> {
+    /// About what an expression that is searched with keeps beside its program: the automaton the library makes of it as
+    /// it goes, one for each thread, of up to some megabytes. Not known, so not counted against [`Compiled::MOST`].
+    const SEARCHED: usize = 256 << 10;
+
+    /// Forgets the oldest until about `bytes` are free or nothing is left; how many are.
+    pub fn shrink(&mut self, bytes: usize) -> usize {
+        let mut free = 0;
+        while free < bytes {
+            let Some(old) = self.order.pop_front() else { break };
+            let n = self.map.remove(&old).map_or(0, |v| v.1);
+            self.bytes -= n;
+            free += n + Self::SEARCHED;
+        }
+        free
+    }
+}
+
 impl<T: Clone> Compiled<T> {
     const MOST: usize = 32 << 20;
 

@@ -378,11 +378,19 @@ fn java_replacement(java: &str) -> String {
     out
 }
 
+type Regexes = crate::util::Compiled<cdb_common::sync::Arc<crate::util::Groups>>;
+static REGEXES: cdb_common::sync::LazyLock<cdb_common::sync::Mutex<Regexes>> =
+    cdb_common::sync::LazyLock::new(Default::default);
+
+/// Forgets compiled expressions, for the governor (which does not wait for them); about how many bytes.
+pub fn shrink_regexes(bytes: usize) -> usize {
+    REGEXES.try_lock().map_or(0, |mut c| c.shrink(bytes))
+}
+
 /// Compiles a processor regex once and reuses it across documents (bounded cache).
 pub(crate) fn cached_regex(pattern: &str) -> Result<cdb_common::sync::Arc<crate::util::Groups>, regex::Error> {
-    use cdb_common::sync::{Arc, Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<crate::util::Compiled<Arc<crate::util::Groups>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    use cdb_common::sync::Arc;
+    let cache = &*REGEXES;
     if let Some(re) = cache.lock().ok().and_then(|c| c.get(pattern)) {
         return Ok(re);
     }

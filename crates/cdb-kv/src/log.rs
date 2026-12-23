@@ -139,6 +139,15 @@ impl<T> Trimmed<T> {
             self.from = 0;
         }
     }
+
+    /// Takes the first `n` out.
+    fn cut(&mut self, n: usize) {
+        self.from += n;
+        if self.from > self.v.len() / 2 {
+            self.v.drain(..self.from);
+            self.from = 0;
+        }
+    }
 }
 
 impl Seg {
@@ -357,6 +366,20 @@ impl Block {
             *self = b;
         }
     }
+    /// Takes the first `n` entries out.
+    fn cut(&mut self, n: usize) {
+        // (each moves the ones after it: few of them are cheaper than a new block)
+        if n < 8 {
+            (0..n).for_each(|_| self.remove(0));
+            return;
+        }
+        let mut b = Block::default();
+        for k in n..self.ids.len() {
+            b.push(self.ids[k], self.fields(k));
+        }
+        b.shrink();
+        *self = b;
+    }
     /// A full block gives back what it does not use.
     fn shrink(&mut self) {
         if self.data.capacity() - self.data.len() > self.data.capacity() / 8 {
@@ -384,6 +407,9 @@ fn bounds(ids: &[Sid], lo: Bound<&Sid>, hi: Bound<&Sid>) -> std::ops::Range<usiz
     };
     a..b.max(a)
 }
+
+/// About what an entry takes beside its fields.
+const ENTRY: usize = 24;
 
 #[derive(Clone, Debug, Default)]
 pub struct Log {
@@ -547,6 +573,46 @@ impl Log {
         true
     }
 
+    /// Removes every entry up to `last`: whole files and blocks at once.
+    pub fn cut(&mut self, last: Sid) {
+        let done = |ids: &[Sid]| ids.last().is_some_and(|l| *l <= last);
+        let whole = self.cold.partition_point(|s| done(&s.ids));
+        for s in self.cold.drain(..whole) {
+            self.cold_len -= s.ids.len();
+        }
+        if let Some(s) = self.cold.first_mut() {
+            let n = s.ids.partition_point(|i| *i <= last);
+            s.ids.cut(n);
+            s.at.cut(n);
+            s.len.cut(n);
+            self.cold_len -= n;
+        }
+        let whole = self.hot.partition_point(|b| done(&b.ids));
+        let blocks = self.hot.len();
+        for (i, b) in self.hot.drain(..whole).enumerate() {
+            self.hot_len -= b.ids.len();
+            self.hot_bytes -= b.len.iter().map(|l| *l as usize).sum::<usize>();
+            // (the last one is not in it)
+            if i + 1 < blocks {
+                self.hot_mem -= b.mem();
+            }
+        }
+        let grows = self.hot.len() == 1;
+        if let Some(b) = self.hot.first_mut() {
+            let n = b.ids.partition_point(|i| *i <= last);
+            if n > 0 {
+                let before = b.mem();
+                self.hot_len -= n;
+                self.hot_bytes -= b.len[..n].iter().map(|l| *l as usize).sum::<usize>();
+                let b = Arc::make_mut(b);
+                b.cut(n);
+                if !grows {
+                    self.hot_mem = self.hot_mem - before + b.mem();
+                }
+            }
+        }
+    }
+
     pub fn contains_key(&self, id: &Sid) -> bool {
         matches!(self.hot_at(id), Some((_, Ok(_)))) || self.seg_of(id).is_some()
     }
@@ -639,7 +705,10 @@ impl Log {
     pub fn spill(&mut self, sp: &Spill) {
         let max = sp.hot_max.load(Relaxed);
         let Some(dir) = &sp.dir else { return };
-        if max == 0 || self.hot_bytes <= max || self.hot_len < 2 {
+        // (an entry has an id and a place beside its fields, which may be shorter than those)
+        let cost = |bytes: usize, n: usize| bytes + n * ENTRY;
+        let all = cost(self.hot_bytes, self.hot_len);
+        if max == 0 || all <= max || self.hot_len < 2 {
             return;
         }
         // (a growing block that holds it all is closed, so that it can go)
@@ -659,15 +728,21 @@ impl Log {
             }
         };
         let file = SegFile { file, path };
-        let goal = self.hot_bytes / 2;
-        let (mut ids, mut at, mut len) = (Vec::new(), Vec::new(), Vec::new());
-        let mut w = io::BufWriter::with_capacity(1 << 20, &file.file);
-        let (mut pos, mut moved, mut blocks) = (0u64, 0usize, 0usize);
         // (whole blocks, the oldest first; the last one, still growing, stays)
+        let (mut blocks, mut n, mut moved) = (0usize, 0usize, 0usize);
         for b in &self.hot[..self.hot.len() - 1] {
-            if moved >= goal {
+            if cost(moved, n) >= all / 2 {
                 break;
             }
+            blocks += 1;
+            n += b.ids.len();
+            moved += b.len.iter().map(|l| *l as usize).sum::<usize>();
+        }
+        // (the change of the stream has begun: nothing can be refused, so nothing is made larger than it has to be)
+        let (mut ids, mut at, mut len) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        let mut w = io::BufWriter::with_capacity(1 << 20, &file.file);
+        let mut pos = 0u64;
+        for b in &self.hot[..blocks] {
             for k in 0..b.ids.len() {
                 let f = b.fields(k);
                 if let Err(e) = w.write_all(f) {
@@ -678,9 +753,7 @@ impl Log {
                 at.push(pos);
                 len.push(f.len() as u32);
                 pos += f.len() as u64;
-                moved += f.len();
             }
-            blocks += 1;
         }
         if let Err(e) = w.flush() {
             eprintln!("kv: writing a stream segment failed: {e}");
@@ -734,6 +807,33 @@ mod tests {
             let want: usize = l.hot.iter().rev().skip(1).map(|b| b.mem()).sum();
             assert_eq!(l.hot_mem, want, "{i}");
         }
+    }
+
+    #[test]
+    fn what_is_cut_at_the_start_is_gone_and_counted() {
+        let dir = std::env::temp_dir().join(format!("kv-cut-{}", std::process::id()));
+        let sp = Spill::new(Some(dir.clone()), 60_000).unwrap();
+        let mut l = Log::default();
+        for i in 1..=20_000u64 {
+            l.insert(Sid::new(i, 0), f(i));
+            if i <= 12_000 {
+                l.spill(&sp);
+            }
+        }
+        assert!(l.cold.len() > 1 && l.hot.len() > 3);
+        for last in [0, 1, 5, 700, 6000, 11_990, 13_000, 13_003, 19_000, 19_999, 20_000] {
+            l.cut(Sid::new(last, 0));
+            assert_eq!(l.len() as u64, 20_000 - last, "{last}");
+            assert!(l.ids(..).map(|s| s.ms).eq(last + 1..=20_000), "{last}");
+            let want: usize = l.hot.iter().rev().skip(1).map(|b| b.mem()).sum();
+            assert_eq!(l.hot_mem, want, "{last}");
+            let bytes: usize = l.hot.iter().flat_map(|b| b.len.iter()).map(|n| *n as usize).sum();
+            assert_eq!(l.hot_bytes, bytes, "{last}");
+            let next = Sid::new(last + 1, 0);
+            assert_eq!(l.get(&next).is_some(), last < 20_000);
+        }
+        drop(l);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

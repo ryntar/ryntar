@@ -1039,7 +1039,7 @@ pub struct Node {
     copies: Mutex<HashMap<(String, u32), Copy>>,
     /// See [`Node::masters_know`]: once they all do, they are not asked again.
     all_know: AtomicBool,
-    /// When those that answered knew them, while others were away.
+    /// What they knew when they were asked last (1 at most while one was away), and when that was.
     asked_know: Mutex<Option<(Instant, u64)>>,
     /// segments known to be in the object store: base → (ext, size, crc32) of its files (no re-reading to publish)
     uploaded: Mutex<HashMap<String, Vec<(String, u64, u32)>>>,
@@ -1406,20 +1406,38 @@ impl Node {
     }
 
     /// Whether every master runs a version that knows the commands of `form` ([`STATE_FORM`]): a master that does not
-    /// would leave them out, and its state would differ from that of the others. One that does not answer is not taken
-    /// for an old one: the commands of the version before put whole tables in the place of what others changed.
+    /// would leave them out, and its state would differ from that of the others. One that does not answer is taken for
+    /// one of form 1: the commands before that put whole tables in the place of what others changed, those before form 2
+    /// do the same in more steps.
     pub(crate) fn masters_know(&self, form: u64) -> bool {
         if self.all_know.load(Ordering::Relaxed) {
             return true;
         }
-        // (for a while nobody waits for those that are away)
-        const AGAIN: Duration = Duration::from_secs(10);
         let mut asked = self.asked_know.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((t, least)) = *asked {
-            if t.elapsed() < AGAIN {
-                return least >= form;
+        // (the join loop asks again: nobody waits for those that are away)
+        let least = match *asked {
+            Some((_, least)) => least,
+            None => {
+                let least = self.ask_masters();
+                *asked = Some((Instant::now(), least));
+                least
             }
+        };
+        least >= form
+    }
+
+    /// Asks the masters from time to time what they know, until all know all of it ([`Node::masters_know`]).
+    fn ask_again(&self) {
+        const AGAIN: Duration = Duration::from_secs(2);
+        let last = *self.asked_know.lock().unwrap_or_else(|p| p.into_inner());
+        if self.all_know.load(Ordering::Relaxed) || last.is_none_or(|(t, _)| t.elapsed() < AGAIN) {
+            return;
         }
+        let least = self.ask_masters();
+        *self.asked_know.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), least));
+    }
+
+    fn ask_masters(&self) -> u64 {
         let (mut away, mut least) = (false, STATE_FORM);
         for (_, addr) in &self.conf.masters {
             let form = self
@@ -1433,9 +1451,11 @@ impl Node {
                 Ok(Err(_)) | Err(_) => away = true,
             }
         }
-        *asked = Some((Instant::now(), least));
         self.all_know.store(!away && least >= STATE_FORM, Ordering::Relaxed);
-        least >= form
+        match away {
+            true => least.min(1),
+            false => least,
+        }
     }
 
     /// Highest state version among masters (the leader knows the last committed one).
@@ -1475,6 +1495,7 @@ impl Node {
                 kv: self.kv_addr.get().cloned().unwrap_or_default(),
                 memory: crate::memgov::GOV.ceiling() as u64,
             };
+            self.ask_again();
             let s = self.sm.get();
             let ok = s.nodes.get(&self.conf.id).is_some_and(|n| {
                 n.alive
@@ -3787,7 +3808,6 @@ fn shard_limit_exceeded(s: &CState, m: &IndexMeta) -> Option<String> {
     over_shard_limit(s, m.shards as u64 * (1 + m.replicas as u64))
 }
 
-/// [`shard_limit_exceeded`] for an index that is there and is to have `replicas`.
 /// The shard copies that these indices get with `replicas` replicas and do not have.
 fn more_copies(s: &CState, names: &[String], replicas: u64) -> u64 {
     let metas = names.iter().filter_map(|n| s.indices.get(n));
@@ -4005,41 +4025,64 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     // (every index takes it, and there is memory for all of them, before the first is changed)
     let made = Index::updated_mappings(&list, &b)?;
     let all = n.masters_know(2);
-    // (an entry of the log is one message to the other masters)
-    const TOGETHER: usize = 32 << 20;
-    let size = |m: &Mapping| serde_json::to_string(m).map_or(0, |t| t.len());
-    if all && list.len() > 1 && made.iter().map(|m| 2 * size(&m.1)).sum::<usize>() <= TOGETHER {
-        // (one change, which the masters take whole or not at all)
-        #[derive(Serialize)]
-        struct Many<'a> {
-            op: &'static str,
-            cmds: Vec<Merge<'a>>,
-        }
-        let cmds = list.iter().zip(&made).map(|(i, (_, copy))| Merge {
+    #[derive(Serialize)]
+    struct Many<'a> {
+        op: &'static str,
+        cmds: &'a [Merge<'a>],
+    }
+    let cmds: Vec<Merge> = list
+        .iter()
+        .zip(&made)
+        .map(|(i, (_, copy))| Merge {
             op: "mapping_merge",
             name: &i.name,
             mapping: copy,
             replace: copy,
             all,
-        });
-        n.propose_sync(Many {
-            op: "many",
-            cmds: cmds.collect(),
-        })?;
-        return ok(json!({"acknowledged": true}));
+        })
+        .collect();
+    let tree = |m: &Mapping| serde_json::to_vec(m).map_or(0, |t| util::tree_bytes(&t));
+    let sizes: Vec<usize> = match cmds.len() {
+        1 => vec![0],
+        _ => made.iter().map(|m| tree(&m.1)).collect(),
+    };
+    // (one command for all of them, which the masters take whole or not at all, if the smallest node has the memory for
+    // it: as a tree it has every mapping twice)
+    let state = n.sm.get();
+    let limit = state_limit(&state);
+    let most = if all { limit / 8 } else { 0 };
+    let mut parts: Vec<&[Merge]> = Vec::new();
+    let (mut from, mut held) = (0, 0usize);
+    for (k, size) in sizes.iter().enumerate() {
+        if k > from && held + size > most {
+            parts.push(&cmds[from..k]);
+            (from, held) = (k, 0);
+        }
+        held += size;
     }
+    parts.push(&cmds[from..]);
+    if parts.len() > 1 && limit != usize::MAX {
+        // (what no state has the place for is refused before the first part)
+        let had = list
+            .iter()
+            .filter_map(|i| state.indices.get(&i.name))
+            .map(|im| tree(&im.mapping));
+        let more = sizes.iter().sum::<usize>().saturating_sub(had.sum());
+        let after = weight(&state) + more;
+        if more > 0 && after > limit {
+            return Err(crate::qmem::parent_error("<cluster_state>", after, limit));
+        }
+    }
+    drop(state);
     let end = Instant::now() + Duration::from_secs(30);
-    for (k, (i, (_, copy))) in list.iter().zip(made).enumerate() {
+    for (k, part) in parts.iter().enumerate() {
         loop {
             // (the masters merge it into what they have by then)
-            let merge = Merge {
-                op: "mapping_merge",
-                name: &i.name,
-                mapping: &copy,
-                replace: &copy,
-                all,
+            let r = match part {
+                [one] => n.propose(one),
+                _ => n.propose(Many { op: "many", cmds: part }),
             };
-            match n.propose(merge) {
+            match r {
                 // (the ones before have it: memory is waited for, as with a write)
                 Err(e) if e.status == 429 && k > 0 && Instant::now() < end => {
                     std::thread::sleep(Duration::from_millis(250))
@@ -4087,10 +4130,10 @@ pub(crate) fn update_settings(n: &Node, i: &Index, update: &J) -> EsResult<()> {
     Ok(())
 }
 
-/// A settings change through the cluster state. More replicas count against the limit of shards, as in Elasticsearch:
-/// here, and once all masters know the check, where the change is applied (two changes at once cannot pass it then).
-/// The caller waits for the nodes ([`Node::catch_up`]).
-/// One change of the settings of these indices: all of them take it, or none.
+/// A change of the settings of these indices through the cluster state: all of them take it, or none (one after the
+/// other as long as a master may be of a version that knows only that). More replicas count against the limit of shards,
+/// as in Elasticsearch: here, and in the one change where it is applied (two at once cannot pass it then). The caller
+/// waits for the nodes ([`Node::catch_up`]).
 fn propose_settings(n: &Node, names: Vec<String>, update: &J) -> EsResult<()> {
     #[derive(Serialize)]
     struct Update<'a> {

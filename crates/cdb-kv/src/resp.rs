@@ -62,13 +62,20 @@ impl Reply {
     }
 }
 
-fn line(out: &mut Vec<u8>, c: u8, s: &[u8]) {
+fn one_line(b: u8) -> u8 {
+    match b {
+        b'\r' | b'\n' => b' ',
+        b => b,
+    }
+}
+
+pub(crate) fn line(out: &mut Vec<u8>, c: u8, s: &[u8]) {
     out.push(c);
     out.extend_from_slice(s);
     out.extend_from_slice(b"\r\n");
 }
 
-fn bulk(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn bulk(out: &mut Vec<u8>, b: &[u8]) {
     line(out, b'$', b.len().to_string().as_bytes());
     out.extend_from_slice(b);
     out.extend_from_slice(b"\r\n");
@@ -81,11 +88,9 @@ pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
         Reply::Simple(s) => line(out, b'+', s.as_bytes()),
         Reply::Err(s) => {
             // (a line break would end the error early and desynchronize the client)
-            let s: String = s
-                .chars()
-                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-                .collect();
-            line(out, b'-', s.as_bytes())
+            out.push(b'-');
+            out.extend(s.bytes().map(one_line));
+            out.extend_from_slice(b"\r\n");
         }
         Reply::Int(i) => line(out, b':', i.to_string().as_bytes()),
         Reply::Bulk(b) => bulk(out, b),
@@ -151,9 +156,40 @@ pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
 /// Writes a long reply as it is made: `put` gets one piece after another, and the memory it takes is that of a piece,
 /// whatever the reply. `false`: it could not be written.
 pub fn write_long(r: &Reply, v3: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    const PIECE: usize = 64 << 10;
+    // (what it is made of stays as long as it goes out)
+    fn text(out: &mut Vec<u8>, s: &str, clean: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        let done = s.as_bytes().chunks(PIECE).all(|c| {
+            match clean {
+                true => out.extend(c.iter().map(|b| one_line(*b))),
+                false => out.extend_from_slice(c),
+            }
+            let done = put(out);
+            out.clear();
+            done
+        });
+        out.extend_from_slice(b"\r\n");
+        done
+    }
     fn part(out: &mut Vec<u8>, r: &Reply, v3: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-        const PIECE: usize = 64 << 10;
         let whole = match r {
+            Reply::Err(s) if s.len() >= PIECE => {
+                out.push(b'-');
+                text(out, s, true, put)
+            }
+            Reply::Simple(s) if s.len() >= PIECE => {
+                out.push(b'+');
+                text(out, s, false, put)
+            }
+            Reply::Verbatim(s) if s.len() >= PIECE => {
+                if v3 {
+                    line(out, b'=', (s.len() + 4).to_string().as_bytes());
+                    out.extend_from_slice(b"txt:");
+                } else {
+                    line(out, b'$', s.len().to_string().as_bytes());
+                }
+                text(out, s, false, put)
+            }
             Reply::Bulk(b) if b.len() >= PIECE => {
                 line(out, b'$', b.len().to_string().as_bytes());
                 let done = put(out) && put(b);

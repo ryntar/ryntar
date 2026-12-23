@@ -514,8 +514,16 @@ pub fn wrong_args(name: &str) -> Reply {
     ))
 }
 
+/// The name of a command, in lower case.
 pub fn name(argv: &[Bytes]) -> String {
-    String::from_utf8_lossy(&argv[0]).to_ascii_lowercase()
+    word(&argv[0])
+}
+
+/// A word that names something, in lower case. A client may send one of any length: no name there is has as many bytes as
+/// are left of it.
+pub fn word(b: &[u8]) -> String {
+    const MOST: usize = 128;
+    String::from_utf8_lossy(&b[..b.len().min(MOST)]).to_ascii_lowercase()
 }
 
 /// Start and end of a range by Redis's index rules (negative from the end), or None when it is empty.

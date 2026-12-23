@@ -124,6 +124,14 @@ impl Conn {
                 }
             }
         }
+        // (nobody is refused for a client that does not read: it goes where memory is short, as where its queue is long)
+        const LITTLE: usize = 1 << 20;
+        let waits = q.bytes + m.len() - at;
+        if waits > LITTLE && crate::refuse::left() < waits {
+            drop(q);
+            self.kill();
+            return false;
+        }
         // (under the lock of the queue: the rest of a message is next, whoever writes)
         q.bytes += m.len() - at;
         q.list.push_back((m.clone(), at));
@@ -236,6 +244,22 @@ pub struct PubSub {
 }
 
 impl PubSub {
+    /// About the bytes `n` more subscriptions to names of `bytes` bytes together take, here and in the session: a table
+    /// that is full is made anew, twice as large, beside the old one.
+    pub fn room(&self, n: usize, bytes: usize) -> usize {
+        const ENTRY: usize = 64;
+        let table = |len: usize, cap: usize| if len + n > cap { (len + n) * 2 * ENTRY } else { 0 };
+        let channels = {
+            let c = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            table(c.len(), c.capacity())
+        };
+        let patterns = {
+            let p = self.patterns.lock().unwrap_or_else(|p| p.into_inner());
+            table(p.len(), p.capacity())
+        };
+        channels + patterns + n * 300 + bytes * 3
+    }
+
     pub fn subscribe(&self, ch: &[u8], c: &Arc<Conn>) {
         let mut m = self.channels.lock().unwrap_or_else(|p| p.into_inner());
         let v = m.entry(ch.to_vec()).or_default();

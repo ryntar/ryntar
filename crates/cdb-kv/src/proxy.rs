@@ -248,11 +248,14 @@ impl Upstreams {
         };
         let r = (|| {
             let up = self.conn(kv, addr, v3)?;
-            let mut b = Vec::new();
+            // (long ones are not in memory once more)
+            let bytes: u64 = cmds.iter().map(|c| crate::repl::encoded_len(c)).sum();
+            let mut w = io::BufWriter::with_capacity(bytes.min(64 << 10) as usize, &mut up.s);
             for c in cmds {
-                crate::resp::encode_cmd(&mut b, c);
+                crate::resp::write_cmd(&mut w, c)?;
             }
-            up.s.write_all(&b)?;
+            w.flush()?;
+            drop(w);
             up.read_values(cmds.len(), &|| {
                 gone() || kv.stop.load(std::sync::atomic::Ordering::Relaxed) || away()
             })

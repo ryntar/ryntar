@@ -132,10 +132,11 @@ impl Kv {
             let State::Copied(at) = m.state else { continue };
             // (only another shard that has them makes the keys here useless)
             match self.owner_of(m.from, m.to) {
-                Owner::Other if at.elapsed() > Duration::from_secs(10) => {
-                    delete(self, m.from, m.to);
-                    self.unblock(m.from, m.to, &m.token);
-                }
+                Owner::Other if at.elapsed() > Duration::from_secs(10) => match delete(self, m.from, m.to) {
+                    Ok(_) => self.unblock(m.from, m.to, &m.token),
+                    // (tried again soon)
+                    Err(e) => crate::cdb_log(&format!("kv: keys of slots that moved away are not deleted yet: {e:?}")),
+                },
                 // (long after the leader may still give the slots away)
                 Owner::Me if at.elapsed() > Duration::from_secs(120) => self.unblock(m.from, m.to, &m.token),
                 _ => {}
@@ -216,58 +217,106 @@ fn copy(kv: &Arc<Kv>, addr: &str, (from, to): (u16, u16), token: &[u8]) -> Reply
         Ok(r) => return Reply::err(format!("ERR copy to {addr}: {}", String::from_utf8_lossy(&r[0]).trim())),
         Err(e) => return Reply::err(format!("ERR copy to {addr}: {e}")),
     }
+    // (the shard that takes the keys does not own their slots yet)
+    let first = || vec![vec![b"RYNTAR.IMPORTING".to_vec()]];
+    let mut send = |cmds: &[Vec<Bytes>]| match ups.call(kv, addr, false, cmds) {
+        Ok(rs) => match rs.iter().find(|r| r.first() == Some(&b'-')) {
+            Some(e) => Err(Reply::err(format!(
+                "ERR copy to {addr}: {}",
+                String::from_utf8_lossy(e).trim()
+            ))),
+            None => Ok(cmds.len() as i64 - 1),
+        },
+        Err(e) => Err(Reply::err(format!("ERR copy to {addr}: {e}"))),
+    };
     let mut n = 0i64;
-    for chunk in kv.keys_in_slots(from, to).chunks(256) {
-        if !kv.goes_on(from, to, token) {
-            return Reply::err("ERR the move was called off");
-        }
-        let mut cmds = Vec::with_capacity(chunk.len());
-        for k in chunk {
-            let Reply::Bulk(payload) = run(kv, vec![b"DUMP".to_vec(), k.clone()]) else {
-                // (gone meanwhile: expired)
-                continue;
-            };
-            let ttl = match run(kv, vec![b"PTTL".to_vec(), k.clone()]) {
-                Reply::Int(t) if t > 0 => t,
-                Reply::Int(-2) => continue,
-                _ => 0,
-            };
-            cmds.push(vec![
-                b"RESTORE".to_vec(),
-                k.clone(),
-                ttl.to_string().into_bytes(),
-                payload,
-                b"REPLACE".to_vec(),
-            ]);
-        }
-        if cmds.is_empty() {
-            continue;
-        }
-        // (the shard that takes the keys does not own their slots yet)
-        cmds.insert(0, vec![b"RYNTAR.IMPORTING".to_vec()]);
-        match ups.call(kv, addr, false, &cmds) {
-            Ok(rs) => {
-                if let Some(e) = rs.iter().find(|r| r.first() == Some(&b'-')) {
-                    return Reply::err(format!("ERR copy to {addr}: {}", String::from_utf8_lossy(e).trim()));
-                }
-                n += cmds.len() as i64 - 1;
+    let (mut cmds, mut bytes) = (first(), 0);
+    for part in 0..crate::db::SHARDS {
+        for k in kv.keys_in_slots(part, from, to) {
+            if cmds.len() == 1 && !kv.goes_on(from, to, token) {
+                return Reply::err("ERR the move was called off");
             }
-            Err(e) => return Reply::err(format!("ERR copy to {addr}: {e}")),
+            match record(kv, &k) {
+                Ok(Some(r)) => {
+                    bytes += r.iter().map(Vec::len).sum::<usize>();
+                    cmds.push(r);
+                }
+                Ok(None) => continue,
+                Err(e) => return e,
+            }
+            // (what waits is in memory a second time)
+            if cmds.len() > PART_KEYS || bytes >= PART_BYTES {
+                match send(&cmds) {
+                    Ok(sent) => n += sent,
+                    Err(e) => return e,
+                }
+                (cmds, bytes) = (first(), 0);
+            }
+        }
+    }
+    if cmds.len() > 1 {
+        match send(&cmds) {
+            Ok(sent) => n += sent,
+            Err(e) => return e,
         }
     }
     Reply::Int(n)
 }
 
-fn delete(kv: &Arc<Kv>, from: u16, to: u16) -> i64 {
+/// How much is sent to the other shard at once.
+const PART_KEYS: usize = 256;
+const PART_BYTES: usize = 4 << 20;
+
+/// The command that makes the key on the other shard; None when it is gone meanwhile (expired). An error, for want of
+/// memory say, is one of the move: a key that was not read is not copied, and would be deleted here after it.
+fn record(kv: &Arc<Kv>, k: &Bytes) -> Result<Option<Vec<Bytes>>, Reply> {
+    let failed = |what: &str, r: Reply| match r {
+        Reply::Err(e) => Reply::err(format!("ERR a key cannot be copied: {what}: {e}")),
+        _ => Reply::err(format!("ERR a key cannot be copied: {what}")),
+    };
+    let payload = match run(kv, vec![b"DUMP".to_vec(), k.clone()]) {
+        Reply::Bulk(p) => p,
+        Reply::Nil => return Ok(None),
+        r => return Err(failed("DUMP", r)),
+    };
+    let ttl = match run(kv, vec![b"PTTL".to_vec(), k.clone()]) {
+        Reply::Int(-2) => return Ok(None),
+        Reply::Int(-1) => 0,
+        // (0 would keep it for good)
+        Reply::Int(t) => t.max(1),
+        r => return Err(failed("PTTL", r)),
+    };
+    Ok(Some(vec![
+        b"RESTORE".to_vec(),
+        k.clone(),
+        ttl.to_string().into_bytes(),
+        payload,
+        b"REPLACE".to_vec(),
+    ]))
+}
+
+fn delete(kv: &Arc<Kv>, from: u16, to: u16) -> Result<i64, Reply> {
     let mut n = 0i64;
-    for chunk in kv.keys_in_slots(from, to).chunks(512) {
+    let mut del = |keys: &[Bytes]| {
         let mut argv = vec![b"DEL".to_vec()];
-        argv.extend(chunk.iter().cloned());
-        if let Reply::Int(d) = run(kv, argv) {
-            n += d;
+        argv.extend(keys.iter().cloned());
+        match run(kv, argv) {
+            Reply::Int(d) => {
+                n += d;
+                Ok(())
+            }
+            r => Err(r),
+        }
+    };
+    for part in 0..crate::db::SHARDS {
+        for chunk in kv.keys_in_slots(part, from, to).chunks(512) {
+            // (one by one they need no room, however short memory is)
+            if del(chunk).is_err() {
+                chunk.iter().try_for_each(|k| del(std::slice::from_ref(k)))?;
+            }
         }
     }
-    n
+    Ok(n)
 }
 
 /// `RYNTAR.CLEARSLOTS <from> <to>`: deletes the keys of slots that belong to another shard, before they are copied
@@ -281,7 +330,7 @@ pub fn clear_slots(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
         return Reply::err("ERR this node has the slots");
     }
     kv.import_at.store(crate::now_ms(), Relaxed);
-    Reply::Int(delete(kv, from, to))
+    delete(kv, from, to).map_or_else(|e| e, Reply::Int)
 }
 
 /// `RYNTAR.DROPSLOTS <from> <to> [token]`: deletes the keys of the slots and ends their block; the number deleted.
@@ -307,7 +356,11 @@ pub fn drop_slots(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
     if !known && !quiet {
         return Reply::err("ERR no such move");
     }
-    let n = delete(kv, from, to);
+    let n = match delete(kv, from, to) {
+        Ok(n) => n,
+        // (the slots stay blocked: `settle_moves` tries again)
+        Err(e) => return e,
+    };
     kv.unblock(from, to, token);
     Reply::Int(n)
 }

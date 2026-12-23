@@ -4,7 +4,7 @@
 //! look-arounds are dropped and atomic groups become plain groups, which only matters for rare inputs.
 //! A pattern that is not in the library is an error, as in Elasticsearch.
 
-use cdb_common::sync::{Arc, Mutex, OnceLock};
+use cdb_common::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::collections::HashMap;
 
 use regex::Regex;
@@ -207,9 +207,15 @@ fn expand(
     Ok(out)
 }
 
+static COMPILED: LazyLock<Mutex<crate::util::Compiled<Arc<Grok>>>> = LazyLock::new(Default::default);
+
+/// As [`crate::ingest::shrink_regexes`].
+pub fn shrink(bytes: usize) -> usize {
+    COMPILED.try_lock().map_or(0, |mut c| c.shrink(bytes))
+}
+
 impl Grok {
     pub fn compile(pattern: &str, custom: &HashMap<String, String>) -> Result<Arc<Grok>, String> {
-        static CACHE: OnceLock<Mutex<crate::util::Compiled<Arc<Grok>>>> = OnceLock::new();
         // (a digest: the definitions may be megabytes, and every pattern of a pipeline has them)
         let key = {
             use sha2::Digest;
@@ -222,7 +228,7 @@ impl Grok {
             }
             crate::s3::hex(&h.finalize())
         };
-        let cache = CACHE.get_or_init(Default::default);
+        let cache = &*COMPILED;
         if let Some(g) = cache.lock().ok().and_then(|c| c.get(&key)) {
             return Ok(g);
         }

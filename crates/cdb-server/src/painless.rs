@@ -481,6 +481,16 @@ fn err(reason: impl Into<String>) -> EsError {
     EsError::new(400, "script_exception", format!("runtime error: {}", reason.into()))
 }
 
+/// The limits on the depth say how tall a script is; whether the stack of the thread holds that is looked at.
+#[inline]
+fn stack() -> EsResult<()> {
+    const SPARE: usize = 512 << 10;
+    if cdb_common::thread::stack_left() < SPARE {
+        return Err(compile_err("the script is nested too deeply"));
+    }
+    Ok(())
+}
+
 fn compile_err(reason: impl Into<String>) -> EsError {
     EsError::new(400, "script_exception", format!("compile error: {}", reason.into()))
 }
@@ -724,6 +734,7 @@ impl Parser {
         }
     }
     fn deeper(&mut self) -> EsResult<()> {
+        stack()?;
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err(compile_err("the script is nested too deeply"));
@@ -1511,6 +1522,7 @@ impl Run {
     }
 
     fn stmt(&mut self, s: &Stmt) -> EsResult<Flow> {
+        stack()?;
         self.tick()?;
         Ok(match s {
             Stmt::Expr(e) => {
@@ -1669,6 +1681,7 @@ impl Run {
     }
 
     fn eval(&mut self, e: &Expr) -> EsResult<V> {
+        stack()?;
         work(1);
         Ok(match e {
             Expr::Lit(l) => match l {
@@ -2648,4 +2661,36 @@ fn work_inside_one_step_counts() {
     // (what a script does in earnest)
     let ok = "def l = []; for (int i = 0; i < 2000; i++) { if (!l.contains(i)) { l.add(i) } } return l.size()";
     assert_eq!(run(ok).expect("in the limits").to_json(), serde_json::json!(2000));
+}
+
+/// The tallest expressions there may be, and calls within them, fit on the stack of a thread.
+#[test]
+fn the_deepest_script_has_the_stack() {
+    let chain = |x: &str, n: usize| format!("{x}{}", " + 1".repeat(n));
+    let deep = |x: String, n: usize| format!("{}{x}{}", "(".repeat(n), ")".repeat(n));
+    let between: String = (0..190).fold("1".into(), |x, _| format!("({x} + 1 + 1 + 1 + 1 + 1)"));
+    let lists = format!("{}1{}", "[".repeat(190), "]".repeat(190));
+    let scripts = [
+        format!("return {}", deep(chain("1", 800), 190)),
+        format!("return {between}"),
+        format!("return {lists}.size()"),
+        format!("def m = [:]; return m{}", ".a?.b".repeat(490)),
+        format!(
+            "int f(int n) {{ return n < 1 ? 1 : {} }} return f(100000)",
+            deep(chain("f(n - 1)", 700), 150)
+        ),
+        format!(
+            "def f = null; {}return 1;{}",
+            "if (f == null) {".repeat(190),
+            "}".repeat(190)
+        ),
+    ];
+    for s in scripts {
+        let t = cdb_common::thread::spawn(move || {
+            let r = compile(&s).and_then(|p| p.run(vec![]));
+            r.map(|v| v.to_json()).map_err(|e| e.reason)
+        });
+        // (an answer or an error: a stack that ends ends the process)
+        println!("{:?}", t.join().expect("no panic"));
+    }
 }

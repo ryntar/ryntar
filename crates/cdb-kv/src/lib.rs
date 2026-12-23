@@ -749,6 +749,11 @@ impl Kv {
                 };
             }
         }
+        if rec.is_none() && !o.loading && spec.name.starts_with("ft.") {
+            if let Err(e) = cmd::search::ahead(self, argv) {
+                return refused(e);
+            }
+        }
         let lk = if spec.flags & cmd::ALL != 0 {
             self.db.lock_all()
         } else {
@@ -769,6 +774,7 @@ impl Kv {
         let mut c = Ctx::new(self, lk, now_ms());
         c.loading = o.loading;
         c.no_block = !o.may_block;
+        c.alone = rec.is_none() && !o.loading;
         c.client = o.client;
         c.v3 = o.v3;
         c.db = o.db;
@@ -925,8 +931,8 @@ impl Kv {
             }
             let r = apply(&mut c, spec, &argv);
             if spec.flags & cmd::WRITE == 0 && self.ctl.tracks() && !r.is_err() {
-                let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
-                self.ctl.read(o.client, &keys, false);
+                let keys = spec.keys(&argv);
+                self.ctl.read(o.client, keys.iter().map(|i| &argv[*i]), false);
             }
             c.owe(0);
             recs.append(&mut c.fx.journal);
@@ -1632,18 +1638,14 @@ impl Kv {
     }
 
     /// The keys of database 0 in the hash slots `from..=to`.
-    pub fn keys_in_slots(&self, from: u16, to: u16) -> Vec<Bytes> {
+    pub fn keys_in_slots(&self, part: usize, from: u16, to: u16) -> Vec<Bytes> {
         let now = now_ms();
-        let mut out = Vec::new();
-        for i in 0..db::SHARDS {
-            let sh = self.db.shard(i);
-            let here = sh
-                .all()
-                .filter(|e| !e.expired(now) && (from..=to).contains(&cluster::slot(&e.key)))
-                .map(|e| e.key.clone());
-            out.extend(here);
-        }
-        out
+        self.db
+            .shard(part)
+            .all()
+            .filter(|e| !e.expired(now) && (from..=to).contains(&cluster::slot(&e.key)))
+            .map(|e| e.key.clone())
+            .collect()
     }
 
     /// How many keys of database 0 are in hash slot `s`.

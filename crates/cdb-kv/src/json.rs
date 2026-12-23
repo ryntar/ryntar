@@ -673,7 +673,6 @@ impl Path {
     /// command may use: see [`too_many`].
     pub fn find(&self, root: &J) -> Vec<Vec<Step>> {
         let mut out = Vec::new();
-        LEFT.set(WORK);
         FOUND.set(0);
         let max = if self.legacy { 1 } else { usize::MAX };
         walk(root, root, &self.segs, &mut Vec::new(), &mut out, max);
@@ -725,7 +724,7 @@ pub fn at_mut<'a>(root: &'a mut J, p: &[Step]) -> Option<&'a mut J> {
     Some(v)
 }
 
-/// The work one path may take: values looked at, and four for each step of the paths it gives.
+/// The work the paths of one command may take together: values looked at, and four for each step of the paths they give.
 const WORK: usize = 1 << 26;
 
 thread_local! {
@@ -743,11 +742,37 @@ thread_local! {
 /// a limit where a command is run that another server or this one, before it was started again, has answered.
 pub fn limit_paths(most: usize) {
     MOST.set(most);
+    LEFT.set(if most == usize::MAX { usize::MAX } else { WORK });
+}
+
+/// The work begins anew: for a document that is indexed.
+pub fn work_anew() {
+    LEFT.set(WORK);
+}
+
+/// Whether the command has done all the work it may.
+pub fn spent() -> bool {
+    LEFT.get() == 0
+}
+
+/// A value that the command goes through once more, or moves: a path may select it a hundred thousand times.
+pub fn again(v: &J) {
+    let size = match v {
+        J::Str(s) => s.len() / 64,
+        _ => 0,
+    };
+    if work(1 + size) {
+        match v {
+            J::Arr(a) => a.iter().take_while(|_| !spent()).for_each(again),
+            J::Obj(m) => m.values().take_while(|_| !spent()).for_each(again),
+            _ => {}
+        }
+    }
 }
 
 /// Whether a path of this thread selected too much since the last call (`$..*..*..*`).
 pub fn too_many() -> bool {
-    TOO_MANY.replace(false)
+    TOO_MANY.replace(false) || spent()
 }
 
 pub fn too_many_error() -> crate::resp::Reply {
@@ -933,7 +958,7 @@ fn eval(root: &J, cur: &J, e: &Expr) -> bool {
             let ord = match (x.num(), y.num()) {
                 (Some(p), Some(q)) => p.partial_cmp(&q),
                 _ => match (&*x, &*y) {
-                    (J::Str(p), J::Str(q)) => Some(p.cmp(q)),
+                    (J::Str(p), J::Str(q)) => work(p.len().min(q.len()) / 64).then(|| p.cmp(q)),
                     (p, q) if same(p, q) => Some(std::cmp::Ordering::Equal),
                     _ => None,
                 },

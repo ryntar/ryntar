@@ -812,7 +812,7 @@ fn sinks_of(kv: &cdb_kv::Kv) -> Vec<Sink> {
 fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
     let mut started: Vec<String> = Vec::new();
     // (a sink that failed waits by itself, the others go on)
-    let mut waits: std::collections::HashMap<String, std::time::Instant> = Default::default();
+    let mut waits: std::collections::HashMap<String, (std::time::Instant, u32)> = Default::default();
     while !stop.load(Ordering::Relaxed) {
         let Some(c) = core.upgrade() else { return };
         // (sinks run on the primary: a replica follows its groups)
@@ -824,18 +824,17 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
         }
         let mut moved = 0;
         for s in sinks_of(&kv) {
-            if waits
-                .get(&s.name)
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
-            {
+            // (twice as long each time, up to half a minute)
+            let failed = waits.get(&s.name).copied();
+            if failed.is_some_and(|(t, n)| t.elapsed() < Duration::from_millis(500 << n)) {
                 continue;
             }
-            waits.remove(&s.name);
             let first = !started.contains(&s.name);
             // (what was read and is not indexed stays pending, and comes first the next time)
             let step = || sink_step(&kv, &c, &s, first).map_err(|e| EsError::new(500, "exception", e));
             match crate::memgov::job(step).map_err(|e| e.reason) {
                 Ok(n) => {
+                    waits.remove(&s.name);
                     moved += n;
                     if first && n == 0 {
                         started.push(s.name.clone());
@@ -845,7 +844,10 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
                     cdb_common::log!(Module::Ingest, Level::Warn, "kv: stream sink failed"; sink = s.name.as_str(), error = e.as_str());
                     // (what is pending comes before what is new)
                     started.retain(|n| *n != s.name);
-                    waits.insert(s.name.clone(), std::time::Instant::now());
+                    let n = failed.map_or(0, |f| (f.1 + 1).min(6));
+                    waits.insert(s.name.clone(), (std::time::Instant::now(), n));
+                    // (whatever it was, it may have been too much at once)
+                    SINK_COUNT.set((SINK_COUNT.get() / 2).max(1));
                 }
             }
         }

@@ -1230,10 +1230,12 @@ fn write_framed(
         body = Vec::new();
     }
     // (one write for a small answer; a large one is not copied)
-    let small = body
-        .iter()
-        .take_while(|b| out.len() + b.len() <= 2 * WRITE_WHOLE)
-        .count();
+    let mut sum = out.len();
+    let fits = |b: &&Vec<u8>| {
+        sum += b.len();
+        sum <= 2 * WRITE_WHOLE
+    };
+    let small = body.iter().take_while(fits).count();
     for b in body.drain(..small) {
         out.extend_from_slice(&b);
     }

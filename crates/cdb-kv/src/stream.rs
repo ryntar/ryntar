@@ -3,6 +3,7 @@
 use crate::types::Bytes;
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug, Hash)]
@@ -461,23 +462,21 @@ impl Stream {
         } else {
             limit
         };
+        // (what goes is counted first, and goes at once: up to this id)
         let mut deleted = 0usize;
+        let mut last: Option<Sid> = None;
         while let Some(n) = self.nodes.front() {
             if limit > 0 && deleted + n.live > limit {
                 break;
             }
             let whole = match (maxlen, minid) {
-                (Some(m), _) => self.entries.len() - n.live >= m,
+                (Some(m), _) => self.entries.len() - deleted - n.live >= m,
                 (None, Some(min)) => n.last < min,
                 _ => false,
             };
             if whole {
-                let first = Sid::MIN;
-                let ids: Vec<Sid> = self.entries.ids(first..=n.last).collect();
-                for id in &ids {
-                    self.entries.remove(id);
-                }
-                deleted += ids.len();
+                deleted += n.live;
+                last = Some(n.last);
                 self.nodes.pop_front();
                 continue;
             }
@@ -485,18 +484,18 @@ impl Stream {
                 break;
             }
             // entries of this node one by one
-            let ids: Vec<Sid> = self.entries.ids(..=n.last).collect();
+            let after = last.map_or(Bound::Unbounded, Bound::Excluded);
             let mut cut = 0;
-            for id in ids {
+            for id in self.entries.ids((after, Bound::Included(n.last))) {
                 let stop = match (maxlen, minid) {
-                    (Some(m), _) => self.entries.len() <= m,
+                    (Some(m), _) => self.entries.len() - deleted - cut <= m,
                     (None, Some(min)) => id >= min,
                     _ => true,
                 };
                 if stop {
                     break;
                 }
-                self.entries.remove(&id);
+                last = Some(id);
                 cut += 1;
             }
             if let Some(n) = self.nodes.front_mut() {
@@ -507,6 +506,9 @@ impl Stream {
             }
             deleted += cut;
             break;
+        }
+        if let Some(last) = last {
+            self.entries.cut(last);
         }
         // (trimming from the head leaves the counters valid: Redis does not move max-deleted-entry-id)
         deleted

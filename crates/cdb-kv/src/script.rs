@@ -90,14 +90,15 @@ struct Run<'a, 'k> {
 
 pub(crate) fn sha1_hex(data: &[u8]) -> String {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let mut msg = data.to_vec();
-    let bits = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bits.to_be_bytes());
-    for chunk in msg.chunks(64) {
+    // (the text itself is not copied, it may be long: only its last piece gets the padding)
+    let whole = data.len() / 64 * 64;
+    let rest = &data[whole..];
+    let mut end = [0u8; 128];
+    end[..rest.len()].copy_from_slice(rest);
+    end[rest.len()] = 0x80;
+    let n = if rest.len() < 56 { 64 } else { 128 };
+    end[n - 8..n].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
+    for chunk in data[..whole].chunks_exact(64).chain(end[..n].chunks_exact(64)) {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
@@ -144,7 +145,7 @@ fn lerr(e: impl std::fmt::Display) -> mlua::Error {
 fn err_text(e: &mlua::Error) -> String {
     let t = match e {
         mlua::Error::CallbackError { cause, .. } => return err_text(cause),
-        mlua::Error::RuntimeError(m) | mlua::Error::SyntaxError { message: m, .. } => m.clone(),
+        mlua::Error::RuntimeError(m) | mlua::Error::SyntaxError { message: m, .. } => said(m.as_bytes()),
         e => e.to_string(),
     };
     t.split("\nstack traceback:")
@@ -152,6 +153,13 @@ fn err_text(e: &mlua::Error) -> String {
         .unwrap_or("")
         .trim_end()
         .to_string()
+}
+
+/// The text of an error, which a script may make as long as it likes: its beginning says what it is. The interpreter still
+/// has all of it, and nothing is refused where it is copied.
+fn said(b: &[u8]) -> String {
+    const MOST: usize = 64 << 10;
+    String::from_utf8_lossy(&b[..b.len().min(MOST)]).into_owned()
 }
 
 /// The flags of a shebang line (`#!lua flags=no-writes,allow-oom name=lib`); the code with that line blanked.
@@ -323,8 +331,8 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
         return Reply::Nil;
     }
     // (the strings in tables that stand for a reply)
-    let fits = |x: &mlua::String| {
-        let left = LEFT.get().saturating_sub(x.as_bytes().len());
+    let fits = |bytes: usize| {
+        let left = LEFT.get().saturating_sub(bytes);
         LEFT.set(left);
         left > 0
     };
@@ -337,17 +345,21 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
         Value::String(x) => Reply::Bulk(x.as_bytes().to_vec()),
         Value::Table(t) => {
             if let Ok(Value::String(e)) = t.raw_get::<Value>("err") {
-                if !fits(&e) {
+                let m = said(&e.as_bytes());
+                if !fits(m.len()) {
                     return Reply::Nil;
                 }
-                let m = e.to_string_lossy().trim_start_matches('-').to_string();
-                return Reply::Err(if m.is_empty() { "ERR".into() } else { m });
+                let m = m.trim_start_matches('-');
+                return Reply::Err(if m.is_empty() { "ERR" } else { m }.into());
             }
             if let Ok(Value::String(o)) = t.raw_get::<Value>("ok") {
-                if !fits(&o) {
+                let bytes = o.as_bytes();
+                let text = std::str::from_utf8(&bytes).is_ok();
+                // (a byte that is no text becomes three, in a string that grows by being copied into one twice as large)
+                if !fits(bytes.len() * if text { 1 } else { 9 }) {
                     return Reply::Nil;
                 }
-                return Reply::Simple(o.to_string_lossy());
+                return Reply::Simple(String::from_utf8_lossy(&bytes).into_owned());
             }
             match t.raw_get::<Value>("double") {
                 Ok(Value::Number(d)) => return Reply::Double(d),
@@ -375,7 +387,7 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
                 return Reply::Set(out);
             }
             if let Ok(Value::String(x)) = t.raw_get::<Value>("big_number") {
-                if !fits(&x) {
+                if !fits(x.as_bytes().len()) {
                     return Reply::Nil;
                 }
                 return Reply::Bulk(x.as_bytes().to_vec());
@@ -2398,7 +2410,7 @@ fn script_error(e: &Value, sha: &str, fcall: bool) -> Reply {
     match e {
         Value::Table(t) => {
             let msg = match t.raw_get::<Value>("err") {
-                Ok(Value::String(x)) => x.to_string_lossy(),
+                Ok(Value::String(x)) => said(&x.as_bytes()),
                 _ => return Reply::err("ERR unknown error"),
             };
             let line = match t.raw_get::<Value>("line") {
@@ -2413,7 +2425,7 @@ fn script_error(e: &Value, sha: &str, fcall: bool) -> Reply {
             }
         }
         Value::String(x) => {
-            let m = x.to_string_lossy();
+            let m = said(&x.as_bytes());
             if m.contains("Script killed by user") {
                 return Reply::err("ERR Script killed by user with SCRIPT KILL...");
             }
@@ -2456,8 +2468,8 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
                 rr.c.owe(from);
                 // (keys read by a script are tracked for its client)
                 if spec.flags & cmd::WRITE == 0 && rr.kv.ctl.tracks() && !reply.is_err() {
-                    let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
-                    rr.kv.ctl.read(rr.o.client, &keys, true);
+                    let keys = spec.keys(&argv);
+                    rr.kv.ctl.read(rr.o.client, keys.iter().map(|i| &argv[*i]), true);
                 }
                 if spec.write() && !rr.c.fx.journal.is_empty() {
                     rr.kv.script_wrote.store(true, Ordering::Relaxed);
@@ -2578,6 +2590,19 @@ mod tests {
     #[test]
     fn sha1_matches_known_values() {
         assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        // (the padding fits into the last piece, or needs one more)
+        let long: Vec<u8> = (0..200).collect();
+        for (n, want) in [
+            (55, "8ae2d46729cfe68ff927af5eec9c7d1b66d65ac2"),
+            (56, "636e2ec698dac903498e648bd2f3af641d3c88cb"),
+            (63, "6d942da0c4392b123528f2905c713a3ce28364bd"),
+            (64, "c6138d514ffa2135bfce0ed0b8fac65669917ec7"),
+            (119, "41c89d06001bab4ab78736b44efe7ce18ce6ae08"),
+            (120, "d3dbd653bd8597b7475321b60a36891278e6a04a"),
+            (200, "54d11e99127d159799dbce10f51a75e697780478"),
+        ] {
+            assert_eq!(sha1_hex(&long[..n]), want, "{n}");
+        }
         assert_eq!(sha1_hex(b"return 1"), "e0e1f9fabfc9d4800c877a703b823ac0578ff8db");
     }
 

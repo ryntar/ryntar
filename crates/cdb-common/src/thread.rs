@@ -38,8 +38,71 @@ pub fn scope<'env, T>(f: impl for<'scope> FnOnce(Scope<'scope, 'env>) -> T) -> T
     t::scope(|s| f(Scope(s)))
 }
 
+thread_local! {
+    /// The lowest address of the stack of the thread, 0: not asked yet.
+    static LOWEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes left of the stack of this thread, for work whose depth a client decides. How much a call takes is the
+/// compiler's choice, so a limit on the depth alone says little; PostgreSQL's `check_stack_depth` looks, too.
+#[inline]
+pub fn stack_left() -> usize {
+    let here = 0u8;
+    let here = std::ptr::from_ref(std::hint::black_box(&here)) as usize;
+    let lowest = match LOWEST.get() {
+        0 => lowest(),
+        n => n,
+    };
+    here.saturating_sub(lowest)
+}
+
+#[cold]
+fn lowest() -> usize {
+    #[cfg(target_os = "macos")]
+    // SAFETY: both only read what the system knows of the calling thread
+    let n = unsafe {
+        let me = libc::pthread_self();
+        libc::pthread_get_stackaddr_np(me) as usize - libc::pthread_get_stacksize_np(me)
+    };
+    #[cfg(target_os = "linux")]
+    let n = {
+        let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+        let (mut addr, mut size) = (std::ptr::null_mut(), 0);
+        // SAFETY: the attributes are made by the first call, read by the second only if that succeeded, then freed
+        unsafe {
+            if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) == 0 {
+                libc::pthread_attr_getstack(attr.as_ptr(), &mut addr, &mut size);
+                libc::pthread_attr_destroy(attr.as_mut_ptr());
+            }
+        }
+        addr as usize
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let n = 0;
+    // (not known: there is enough)
+    LOWEST.set(n.max(1));
+    n.max(1)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_stack_left_is_known() {
+        #[inline(never)]
+        fn down(n: usize) -> usize {
+            let b = std::hint::black_box([n as u8; 4096]);
+            let left = if n == 0 { super::stack_left() } else { down(n - 1) };
+            std::hint::black_box(&b);
+            left
+        }
+        let (top, below) = super::spawn(|| (super::stack_left(), down(1000))).join().unwrap();
+        assert!(
+            (super::STACK - (256 << 10)..=super::STACK + (64 << 10)).contains(&top),
+            "{top}"
+        );
+        assert!((4096 * 1000..8 << 20).contains(&(top - below)), "{top} {below}");
+    }
+
     /// Takes more than the 2 MB of a thread of the standard library.
     fn deep(n: usize) -> usize {
         let b = std::hint::black_box([n as u8; 4096]);

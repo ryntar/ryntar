@@ -320,6 +320,8 @@ pub fn granted(bytes: usize) {
 thread_local! {
     /// See [`stoppable`].
     static STOPPABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the [`request`] of the thread has asked for with [`reserve`].
+    static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// See [`request`].
     static PHASE: std::cell::Cell<Phase> = const { std::cell::Cell::new(Phase::None) };
     /// how often a [`request`] of the thread came to a [`commit`]
@@ -429,11 +431,13 @@ pub fn request<T>(f: impl FnOnce() -> T) -> T {
     struct Back {
         phase: Phase,
         stoppable: bool,
+        asked: usize,
     }
     impl Drop for Back {
         fn drop(&mut self) {
             let changed = has_changed();
             PHASE.set(self.phase);
+            ASKED.set(self.asked);
             TAKEN.set(0);
             STOPPABLE.set(self.stoppable);
             // (a request within another one: what it changed, that one has changed)
@@ -445,6 +449,7 @@ pub fn request<T>(f: impl FnOnce() -> T) -> T {
     let _back = Back {
         phase: PHASE.replace(Phase::Open),
         stoppable: STOPPABLE.replace(true),
+        asked: ASKED.replace(0),
     };
     TAKEN.set(0);
     // (those of the request before)
@@ -472,9 +477,12 @@ pub fn reserve(bytes: usize) {
     if PHASE.get() != Phase::Open || !may_raise() {
         return;
     }
-    if let Err(e) = with_stop(false, || check_room(bytes, "request")) {
+    // (what was asked for before is not taken yet)
+    let all = ASKED.get().saturating_add(bytes);
+    if let Err(e) = with_stop(false, || check_room(all, "request")) {
         raise(e);
     }
+    ASKED.set(all);
     granted(bytes);
 }
 
@@ -547,6 +555,8 @@ pub fn command(f: &mut dyn FnMut()) -> Option<String> {
     let mut left = 0;
     let done = guarded(|| {
         request(|| {
+            // (a script or a transaction runs many, with the keys locked: each does not wait anew)
+            WAITS.set(WAITED.get());
             f();
             left = TAKEN.get();
         });
@@ -1026,6 +1036,8 @@ impl Waits {
 
 thread_local! {
     static WAITS: std::cell::Cell<Option<Waits>> = const { std::cell::Cell::new(None) };
+    /// The last [`WAITS`] of the thread, whatever became of the work: see [`command`].
+    static WAITED: std::cell::Cell<Option<Waits>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether `bytes` more fit under the ceiling; waits a moment for the caches to give way.
@@ -1047,6 +1059,7 @@ fn has_room(bytes: usize) -> bool {
     let came = came_free(bytes, c);
     let waits = Waits::after(WAITS.get(), start, Instant::now());
     WAITS.set(Some(waits));
+    WAITED.set(Some(waits));
     came && !waits.too_much()
 }
 

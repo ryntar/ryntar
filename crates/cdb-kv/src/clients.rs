@@ -1,12 +1,13 @@
 //! What one client does to the others: `CLIENT KILL`, `CLIENT PAUSE`/`UNPAUSE`, and client-side caching
 //! (`CLIENT TRACKING`, `CLIENT CACHING`): the keys a client read, and invalidation messages when they change.
-use crate::pubsub::Conn;
-use crate::resp::Reply;
+use crate::pubsub::{Conn, Message};
+use crate::resp::{self, Reply};
 use crate::types::Bytes;
+use cdb_common::sync::Mutex;
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// How a client tracks.
 #[derive(Clone, Default)]
@@ -31,8 +32,8 @@ struct Tables {
     keys: IndexMap<Bytes, HashSet<u64>, std::hash::RandomState>,
     /// About the bytes of `keys`.
     size: usize,
-    /// Messages for a client that come after its current reply: client → messages (keys, or null: flush).
-    later: HashMap<u64, Vec<Reply>>,
+    /// Messages for a client that come after its current reply.
+    later: HashMap<u64, Vec<Note>>,
 }
 
 #[derive(Default)]
@@ -56,8 +57,36 @@ fn tracked(k: &[u8]) -> usize {
     160 + k.len()
 }
 
-fn key_reply(k: &[u8]) -> Reply {
-    Reply::Bulk(crate::dbs::user(k).to_vec())
+/// An invalidation message as it is sent: for a client that others are redirected to (RESP2), and in RESP3. All that get the
+/// same share it.
+pub type Note = [Message; 2];
+
+/// The message about `keys` (stored names); None: about all there are.
+fn note(keys: Option<&[&Bytes]>) -> Note {
+    let bytes = 64 + keys.map_or(0, |k| k.iter().map(|k| k.len() + 16).sum::<usize>());
+    let (mut two, mut three) = (Vec::with_capacity(bytes), Vec::with_capacity(bytes));
+    resp::line(&mut two, b'*', b"3");
+    resp::bulk(&mut two, b"message");
+    resp::bulk(&mut two, b"__redis__:invalidate");
+    resp::line(&mut three, b'>', b"2");
+    resp::bulk(&mut three, b"invalidate");
+    match keys {
+        Some(keys) => {
+            let n = keys.len().to_string();
+            resp::line(&mut two, b'*', n.as_bytes());
+            resp::line(&mut three, b'*', n.as_bytes());
+            for k in keys {
+                let k = crate::dbs::user(k);
+                resp::bulk(&mut two, k);
+                resp::bulk(&mut three, k);
+            }
+        }
+        None => {
+            resp::write(&mut two, &Reply::Nil, false);
+            resp::write(&mut three, &Reply::Nil, true);
+        }
+    }
+    [Arc::new(two), Arc::new(three)]
 }
 
 impl Ctl {
@@ -168,7 +197,7 @@ impl Ctl {
 
     /// After a read-only command of `id`: its keys are remembered (unless OPTIN/OPTOUT say no); the one-shot
     /// `CLIENT CACHING` is used up.
-    pub fn read(&self, id: u64, keys: &[Bytes], is_caching_cmd: bool) {
+    pub fn read<'a>(&self, id: u64, keys: impl Iterator<Item = &'a Bytes>, is_caching_cmd: bool) {
         if !self.tracking.load(Ordering::Relaxed) {
             return;
         }
@@ -191,19 +220,34 @@ impl Ctl {
             return;
         }
         for k in keys {
-            if !g.keys.contains_key(k) {
-                g.size += tracked(k);
+            if let Some(ids) = g.keys.get_mut(k) {
+                ids.insert(id);
+                continue;
             }
-            g.keys.entry(k.clone()).or_default().insert(id);
-        }
-        // (too many: some are forgotten, as if they had changed)
-        while g.keys.len() > 1 && (g.keys.len() > MAX_TRACKED || g.size > MAX_TRACKED_BYTES) {
-            let Some((k, ids)) = g.keys.swap_remove_index(0) else {
-                break;
-            };
-            g.size = g.size.saturating_sub(tracked(&k));
-            for id in ids {
-                self.deliver(&mut g, id, Reply::Array(vec![key_reply(&k)]));
+            // (too many, or too little memory: some are forgotten, as if they had changed)
+            loop {
+                // (a table that is full is made anew, twice as large)
+                let table = match g.keys.len() == g.keys.capacity() {
+                    true => 2 * 160 * g.keys.len(),
+                    false => 0,
+                };
+                if g.keys.len() < MAX_TRACKED
+                    && g.size + tracked(k) <= MAX_TRACKED_BYTES
+                    && crate::refuse::left() >= 2 * tracked(k) + table
+                {
+                    g.size += tracked(k);
+                    g.keys.insert(k.clone(), HashSet::from([id]));
+                    break;
+                }
+                let Some((old, ids)) = g.keys.swap_remove_index(0) else {
+                    self.deliver(&mut g, id, &note(Some(&[k])));
+                    break;
+                };
+                g.size = g.size.saturating_sub(tracked(&old));
+                let n = note(Some(&[&old]));
+                for id in ids {
+                    self.deliver(&mut g, id, &n);
+                }
             }
         }
     }
@@ -225,51 +269,71 @@ impl Ctl {
         if !self.tracking.load(Ordering::Relaxed) || keys.is_empty() {
             return;
         }
-        let mut send: HashMap<u64, Vec<Reply>> = HashMap::new();
         let mut g = self.t.lock().unwrap_or_else(|p| p.into_inner());
+        // (keys that the same clients have read go in one message, which they share)
+        let mut same: Option<(HashSet<u64>, Vec<&Bytes>)> = None;
         for k in keys {
-            if let Some(ids) = g.keys.swap_remove(k) {
-                g.size = g.size.saturating_sub(tracked(k));
-                for id in ids {
-                    if id == by && g.clients.get(&id).is_some_and(|t| t.noloop) {
-                        continue;
+            let Some(ids) = g.keys.swap_remove(k) else { continue };
+            g.size = g.size.saturating_sub(tracked(k));
+            match &mut same {
+                Some((of, ks)) if *of == ids => ks.push(k),
+                _ => {
+                    if let Some((of, ks)) = same.replace((ids, vec![k])) {
+                        self.tell(&mut g, of, &note(Some(&ks)), by);
                     }
-                    send.entry(id).or_default().push(key_reply(k));
                 }
             }
+        }
+        if let Some((of, ks)) = same {
+            self.tell(&mut g, of, &note(Some(&ks)), by);
         }
         // (BCAST: one message for every prefix, as Redis sends them)
-        let user = |k: &Bytes| crate::dbs::user(k).to_vec();
-        let mut bcast: Vec<(u64, Vec<Reply>)> = Vec::new();
-        for (id, t) in &g.clients {
-            if !t.bcast || (t.noloop && *id == by) {
-                continue;
-            }
-            for p in &t.prefixes {
-                let ks: Vec<Reply> = keys
-                    .iter()
-                    .map(user)
-                    .filter(|u| u.starts_with(p))
-                    .map(Reply::Bulk)
-                    .collect();
-                if !ks.is_empty() {
-                    bcast.push((*id, ks));
+        let mut bcast: Vec<(&Bytes, u64, usize)> = Vec::new();
+        for (id, t) in g.clients.iter().filter(|(_, t)| t.bcast) {
+            for (i, p) in t.prefixes.iter().enumerate() {
+                if keys.iter().any(|k| crate::dbs::user(k).starts_with(p)) {
+                    bcast.push((p, *id, i));
                 }
             }
         }
-        for (id, ks) in bcast {
-            if id == by {
-                g.later.entry(id).or_default().push(Reply::Array(ks));
-            } else {
-                self.deliver(&mut g, id, Reply::Array(ks));
-            }
-        }
-        for (id, ks) in send {
-            if id == by {
-                g.later.entry(id).or_default().push(Reply::Array(ks));
+        bcast.sort_unstable();
+        let bcast: Vec<(u64, usize)> = bcast.into_iter().map(|(_, id, i)| (id, i)).collect();
+        // (prefixes of the same keys share one, too. There is one at a time, beside those that wait for clients that do not
+        // read.)
+        let mut last: Option<(Vec<&Bytes>, Note)> = None;
+        for (id, i) in bcast {
+            let Some(p) = g.clients.get(&id).and_then(|t| t.prefixes.get(i)) else {
+                continue;
+            };
+            let ks: Vec<&Bytes> = keys.iter().filter(|k| crate::dbs::user(k).starts_with(p)).collect();
+            if ks.is_empty() {
                 continue;
             }
-            self.deliver(&mut g, id, Reply::Array(ks));
+            let known = |(l, _): &(Vec<&Bytes>, Note)| {
+                l.len() == ks.len() && l.iter().zip(&ks).all(|(a, b)| std::ptr::eq(*a, *b))
+            };
+            let (ks, n) = match last.take_if(|l| known(l)) {
+                Some(l) => l,
+                None => {
+                    // (the one before goes first)
+                    drop(last.take());
+                    let n = note(Some(&ks));
+                    (ks, n)
+                }
+            };
+            self.tell(&mut g, [id], &n, by);
+            last = Some((ks, n));
+        }
+    }
+
+    /// Sends a message to `ids`; the one for `by`, whose command it is about, comes after its reply.
+    fn tell(&self, g: &mut Tables, ids: impl IntoIterator<Item = u64>, n: &Note, by: u64) {
+        for id in ids {
+            if id != by {
+                self.deliver(g, id, n);
+            } else if !g.clients.get(&id).is_some_and(|t| t.noloop) {
+                g.later.entry(id).or_default().push(n.clone());
+            }
         }
     }
 
@@ -282,17 +346,18 @@ impl Ctl {
         g.keys.clear();
         g.size = 0;
         let ids: Vec<u64> = g.clients.keys().copied().collect();
+        let n = note(None);
         for id in ids {
             if id == by {
-                g.later.entry(id).or_default().push(Reply::Nil);
+                g.later.entry(id).or_default().push(n.clone());
                 continue;
             }
-            self.deliver(&mut g, id, Reply::Nil);
+            self.deliver(&mut g, id, &n);
         }
     }
 
     /// Messages for `id` that wait for the end of its reply.
-    pub fn take_later(&self, id: u64) -> Vec<Reply> {
+    pub fn take_later(&self, id: u64) -> Vec<Note> {
         if !self.tracking.load(Ordering::Relaxed) {
             return Vec::new();
         }
@@ -305,7 +370,7 @@ impl Ctl {
     }
 
     /// The message for a client that tracks: to itself (RESP3) or to its redirect client.
-    fn deliver(&self, g: &mut Tables, id: u64, keys: Reply) {
+    fn deliver(&self, g: &mut Tables, id: u64, n: &Note) {
         let Some(t) = g.clients.get_mut(&id) else { return };
         let target = if t.redirect != 0 { t.redirect } else { id };
         let me = self.conn(id);
@@ -322,33 +387,22 @@ impl Ctl {
             return;
         };
         if c.v3() {
-            c.push(vec![Reply::Bulk(b"invalidate".to_vec()), keys]);
+            c.post(&n[1]);
         } else if t.redirect != 0 {
-            c.push(vec![
-                Reply::Bulk(b"message".to_vec()),
-                Reply::Bulk(b"__redis__:invalidate".to_vec()),
-                keys,
-            ]);
+            c.post(&n[0]);
         }
     }
 
     /// The message itself for the client's own connection (after its reply).
-    pub fn later_message(&self, id: u64, keys: Reply) -> Option<(Arc<Conn>, Vec<Reply>)> {
+    pub fn later_message<'n>(&self, id: u64, n: &'n Note) -> Option<(Arc<Conn>, &'n Message)> {
         let g = self.t.lock().unwrap_or_else(|p| p.into_inner());
         let t = g.clients.get(&id)?;
         let target = if t.redirect != 0 { t.redirect } else { id };
         let c = self.conn(target)?;
         if c.v3() {
-            Some((c, vec![Reply::Bulk(b"invalidate".to_vec()), keys]))
+            Some((c, &n[1]))
         } else if t.redirect != 0 {
-            Some((
-                c,
-                vec![
-                    Reply::Bulk(b"message".to_vec()),
-                    Reply::Bulk(b"__redis__:invalidate".to_vec()),
-                    keys,
-                ],
-            ))
+            Some((c, &n[0]))
         } else {
             None
         }

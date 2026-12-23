@@ -137,6 +137,8 @@ pub struct Ctx<'a> {
     pub custom_journal: bool,
     /// Called from a Lua script (SORT orders what it would leave unordered, as Redis does there).
     pub script: bool,
+    /// Nothing else is in this transaction: a command that makes many records may write them as it makes them.
+    pub alone: bool,
     /// The database of the client (`SELECT`): the keys in `argv` are already its stored names.
     pub db: u32,
     pub fx: Effects,
@@ -172,6 +174,7 @@ impl<'a> Ctx<'a> {
             retry_as: None,
             custom_journal: false,
             script: false,
+            alone: false,
             db: 0,
             fx: Effects::default(),
             touched: Vec::new(),
@@ -195,7 +198,12 @@ impl<'a> Ctx<'a> {
         if writes {
             // (one copy of the records so far for the journal, one for the replicas, beside what this command takes)
             crate::refuse::room(self.owed.saturating_mul(2));
-            crate::refuse::copies(argv.len(), argv.iter().map(Vec::len).sum());
+            let bytes = argv.iter().map(Vec::len).sum::<usize>();
+            crate::refuse::copies(argv.len(), bytes);
+            // (its keys are kept for the clients that track, and are in two messages for them)
+            if self.kv.ctl.tracks() {
+                crate::refuse::room(bytes.saturating_mul(3));
+            }
         }
     }
 

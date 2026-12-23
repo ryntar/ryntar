@@ -65,6 +65,8 @@ impl crate::Kv {
             if let (Some(a), Some(b)) = (&old.primary, &new.primary) {
                 if a != b {
                     let msg = format!("{} {} {} {} {}", new.name, a.host, a.port, b.host, b.port);
+                    // (said once: it is not refused for want of memory)
+                    let _firm = cdb_common::sync::Firm::new();
                     let _ = self.ps.publish(b"+switch-master", msg.as_bytes());
                 }
             }

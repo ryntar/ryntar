@@ -4421,7 +4421,18 @@ impl Index {
                 // a count of tokens instead of the value itself
                 if let Some(analyzer) = &def.token_count {
                     if let J::String(text) = x {
-                        got.push(Val::I(self.analyzers.get(analyzer)?.terms(text).len() as i64));
+                        let an = self.analyzers.get(analyzer)?;
+                        let n = match crate::memgov::is_acknowledged() {
+                            false => Some(an.analyze(text).len()),
+                            // (the field may be younger than the document: see `text::each_term`)
+                            true => an.analyze_stored(text, |t| t.map(|t| t.len())),
+                        };
+                        match n {
+                            Some(n) => got.push(Val::I(n as i64)),
+                            None => {
+                                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a text has no count of its tokens: its analyzer makes too much of it"; analyzer = analyzer.as_str(), text_bytes = text.len() as u64)
+                            }
+                        }
                     }
                     continue;
                 }
@@ -6286,18 +6297,23 @@ impl Index {
 
     /// About how many bytes a merge of these segments holds per row: its gather list, row map and id table
     /// ([`MERGE_ROW_BYTES`]), one column ([`MERGE_COL_BYTES`]), and the vectors of a field with their graph.
-    fn merge_bytes_per_row(segs: &[SegState]) -> f64 {
+    fn merge_bytes_per_row(&self, segs: &[SegState]) -> f64 {
         let rows: u64 = segs.iter().map(|s| s.seg.rows as u64).sum();
         let nested: u64 = segs
             .iter()
             .flat_map(|s| s.seg.nested.iter())
             .map(|t| t.seg.rows as u64)
             .sum();
+        let mapping = self.mapping();
+        let mut links: HashMap<u32, u64> = HashMap::new();
         let mut vectors: HashMap<u32, u64> = HashMap::new();
         for d in segs.iter().flat_map(|s| s.seg.vectors.iter()) {
             let elem = if d.elem == crate::vectors::Elem::Float { 9 } else { 2 };
             // (read from the sources, gathered, and for floats in their int8 form; the links of the graph)
-            *vectors.entry(d.col).or_default() += d.count as u64 * (d.width as u64 * elem + 200);
+            let links = *links
+                .entry(d.col)
+                .or_insert_with(|| crate::vectors::link_bytes(mapping.fields.values().find(|f| f.col == d.col)));
+            *vectors.entry(d.col).or_default() += d.count as u64 * (d.width as u64 * elem + links);
         }
         let all = (rows + nested) * (MERGE_ROW_BYTES + MERGE_COL_BYTES) as u64;
         let widest = vectors.values().copied().max().unwrap_or(0);
@@ -6310,7 +6326,7 @@ impl Index {
         if bytes == usize::MAX {
             return u64::MAX;
         }
-        (bytes as f64 / Self::merge_bytes_per_row(segs)) as u64
+        (bytes as f64 / self.merge_bytes_per_row(segs)) as u64
     }
 
     /// The segments a `_forcemerge` to `max` merges next; `None`: done. All of them, unless they are more than

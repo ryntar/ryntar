@@ -146,24 +146,28 @@ impl Target {
         );
         let _ = c.write_all(head.as_bytes());
         let _ = write(&mut c);
-        let mut first = Vec::new();
+        let (mut first, mut last) = (Vec::new(), Vec::new());
         let mut buf = [0u8; 16 << 10];
         loop {
             match c.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) if first.len() < 4096 => first.extend_from_slice(&buf[..n]),
-                Ok(_) => {}
+                Ok(n) => {
+                    last.extend_from_slice(&buf[..n]);
+                    last.drain(..last.len().saturating_sub(300));
+                }
                 Err(e) => panic!("{method} {path}: no answer: {e}"),
             }
         }
         let text = String::from_utf8_lossy(&first).into_owned();
         let status = text.split(' ').nth(1).and_then(|s| s.parse().ok()).expect("a status");
-        let shown: String = text
-            .split_once("\r\n\r\n")
-            .map_or("", |t| t.1)
-            .chars()
-            .take(1500)
-            .collect();
+        let shown = text.split_once("\r\n\r\n").map_or("", |t| t.1);
+        // (a reason that repeats a long request says what it is about at its end)
+        let shown = format!(
+            "{}{}",
+            shown.chars().take(1500).collect::<String>(),
+            String::from_utf8_lossy(&last)
+        );
         println!(
             "  1/{} {method} {path} ({} bytes): {status} {shown}",
             self.part,
@@ -273,6 +277,7 @@ impl Target {
         c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let mut w = std::io::BufWriter::new(c.try_clone().unwrap());
         let mut out = Vec::new();
+        let start = Instant::now();
         // (this process has the memory of the server: the commands are not put together in it)
         cdb_common::thread::scope(|s| {
             s.spawn(move || -> std::io::Result<()> {
@@ -289,7 +294,15 @@ impl Target {
             });
             let mut buf = [0u8; 16 << 10];
             loop {
-                let n = c.read(&mut buf).expect("an answer");
+                let n = c.read(&mut buf).unwrap_or_else(|e| {
+                    let c: String = commands
+                        .last()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|a| a.chars().take(300))
+                        .collect();
+                    panic!("no answer after {:?} ({e}): {c}", start.elapsed())
+                });
                 if n == 0 {
                     break;
                 }
@@ -1494,6 +1507,66 @@ const ATTACKS: &[Attack] = &[
             &format!("/{i}/_search"),
             json!({"query": {"match": {"f.z": "a"}}}),
         );
+    }),
+    ("tokens counted in documents of the journal", |t| {
+        // (they are indexed from it by the start that follows, with the mapping there is then)
+        let i = t.ix();
+        let analysis = json!({"filter": {"e": {"type": "edge_ngram", "min_gram": 1, "max_gram": 1_000_000}},
+            "analyzer": {"z": {"type": "custom", "tokenizer": "keyword", "filter": ["e"]}}});
+        let index = json!({"analysis": analysis, "index.refresh_interval": "-1"});
+        t.ok("PUT", &format!("/{i}"), json!({"settings": index}));
+        t.ok("PUT", &format!("/{i}/_doc/1"), json!({"f": "ab ".repeat(t.n(60_000))}));
+        let n = json!({"type": "token_count", "analyzer": "z"});
+        t.json(
+            "PUT",
+            &format!("/{i}/_mapping"),
+            json!({"properties": {"f": {"type": "text", "fields": {"n": n}}}}),
+        );
+        t.json("POST", &format!("/{i}/_doc"), json!({"f": "ab ".repeat(t.n(60_000))}));
+    }),
+    ("graphs of many links", |t| {
+        let i = t.ix();
+        let v = json!({"type": "dense_vector", "element_type": "bit", "dims": 64, "index": true, "similarity": "l2_norm",
+            "index_options": {"type": "hnsw", "m": 512, "ef_construction": 600}});
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"index.number_of_shards": 1}, "mappings": {"properties": {"v": v}}}),
+        );
+        let mut x = 1u64;
+        for _ in 0..3 {
+            let mut b = String::new();
+            for _ in 0..t.n(24_000) {
+                x = x
+                    .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                    .wrapping_add(0x1405_7B7E_F767_814F);
+                b.push_str(&format!("{{\"index\":{{}}}}\n{{\"v\":\"{:016x}\"}}\n", x ^ x >> 31));
+            }
+            t.send("POST", &format!("/{i}/_bulk?refresh=true"), &b);
+        }
+        t.send("POST", &format!("/{i}/_forcemerge?max_num_segments=1"), "");
+        t.send("DELETE", &format!("/{i}"), "");
+    }),
+    ("expressions that are searched with", |t| {
+        let text = "a1 bč2-".repeat(t.n(16_000));
+        for part in 0..4 {
+            let ps: Vec<Value> = (0..t.n(300))
+                .map(|k| {
+                    let k = part * 1_000 + k;
+                    match k % 2 {
+                        0 => json!({"gsub": {"field": "f", "pattern": format!("[\\w-]+\\w{{2,9}}\\s\\d+x{k}"), "replacement": ""}}),
+                        _ => json!({"grok": {"field": "f", "patterns": [format!("%{{WORD:w}}[\\w\\s]*x{k}")], "ignore_failure": true}}),
+                    }
+                })
+                .collect();
+            let simulated = json!({"pipeline": {"processors": ps}, "docs": [{"_source": {"f": text}}]});
+            t.json("POST", "/_ingest/pipeline/_simulate", simulated);
+        }
+    }),
+    ("a slow search of many parts", |t| {
+        t.few();
+        let b = "{}\n{\"query\":{\"match_all\":{}},\"aggs\":{\"a\":{\"terms\":{\"field\":\"n\"}}}}\n";
+        t.send("POST", "/few/_msearch", &b.repeat(t.n(25_000)));
     }),
     ("character filters before synonyms", |t| {
         let analysis = json!({
@@ -2788,7 +2861,11 @@ const ATTACKS: &[Attack] = &[
             &format!("{r}/s?wait_for_completion=true"),
             json!({"indices": "few"}),
         );
-        for (from, to) in [("(.*)", many("$1", t.n(2_000_000))), ("", "x".repeat(t.n(8_000_000)))] {
+        for (from, to) in [
+            ("(.*)".to_string(), many("$1", t.n(2_000_000))),
+            (String::new(), "x".repeat(t.n(8_000_000))),
+            ("\\w".repeat(t.n(1_000_000)), "x".into()),
+        ] {
             let to = to.replace(',', "");
             t.json(
                 "POST",
@@ -2864,6 +2941,9 @@ const ATTACKS: &[Attack] = &[
         t.send("DELETE", &format!("/{i}"), "");
     }),
     ("a sorted row copied by EVAL", |t| {
+        let many: Vec<String> = (0..t.n(4_900)).map(|k| format!("c{k}=a")).collect();
+        let row = format!("ROW a=\"{}\"", "x".repeat(900_000));
+        t.esql(format!("{row} | SORT a | EVAL {}", many.join(",")));
         for n in [500_000, 5_000_000] {
             let copies: Vec<String> = (0..200).map(|k| format!("c{k}=a")).collect();
             let row = format!("ROW a=\"{}\"", "x".repeat(t.n(n)));
@@ -2958,7 +3038,9 @@ const ATTACKS: &[Attack] = &[
             let n = t.n(3_000);
             let mut b = format!("*{}\r\n$10\r\nPSUBSCRIBE\r\n", n + 1);
             for k in 0..n {
-                let p = format!("ch{}*", "*".repeat(k % 50));
+                // (all of them different, and all match)
+                let bits: String = (0..12).map(|b| if k >> b & 1 == 1 { "*" } else { "**" }).collect();
+                let p = format!("c{bits}h{}", "*".repeat(k >> 12));
                 b.push_str(&format!("${}\r\n{p}\r\n", p.len()));
             }
             let _ = c.write_all(b.as_bytes());
@@ -2973,6 +3055,217 @@ const ATTACKS: &[Attack] = &[
             }
         }
         drop(readers);
+    }),
+    ("kv errors and digests that scripts make", |t| {
+        for c in ["x", "\\255"] {
+            let s = format!("local s = string.rep('{c}', {}) ", t.n(100_000_000));
+            for script in [
+                "return {err = s}",
+                "return {ok = s}",
+                "return {{ok = s}, {err = s}, {ok = s}}",
+                "return redis.error_reply(s)",
+                "return redis.status_reply(s)",
+                "error(s)",
+                "error({err = s})",
+                "redis.call(s)",
+                "return redis.pcall(s, s)",
+                "return redis.pcall('SET', s)",
+                "return redis.sha1hex(s)",
+                "for i = 1, 400 do redis.pcall('SET', 'k' .. i, string.rep('y', 1000000)) end return redis.sha1hex(s)",
+                "return {map = {a = s}}",
+            ] {
+                t.redis(&[vec!["EVAL".into(), format!("{s}{script}"), "0".into()]]);
+            }
+            t.json(
+                "POST",
+                "/_kv/_command",
+                json!(["EVAL", format!("{s}return {{ok = s}}"), "0"]),
+            );
+            t.redis(&[words("FLUSHALL")]);
+        }
+        let name = "n".repeat(t.n(100_000_000));
+        t.redis(&[vec![name.clone()]]);
+        t.redis(&[vec!["CLIENT".into(), name]]);
+    }),
+    ("kv work that has no end", |t| {
+        let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let run = |c: &[Vec<String>]| {
+            let start = Instant::now();
+            t.redis(c);
+            // (all of these have the keys locked; the build of the tests is several times slower than a release)
+            assert!(
+                start.elapsed() < Duration::from_secs(40),
+                "{:?}: {:.200}",
+                start.elapsed(),
+                c[0].concat()
+            );
+            t.redis(&[words("FLUSHALL")]);
+        };
+        let n = t.n(1_000_000);
+        let list = format!("{{\"c\":[{}0]}}", "0,1,".repeat(n / 2));
+        let many = |what: &str, k: usize| vec![what.to_string(); k];
+        let path = "$.c[?(@>9)]";
+        run(&[
+            s(&["JSON.SET", "d", "$", &list]),
+            [s(&["JSON.GET", "d"]), many(path, 90_000)].concat(),
+        ]);
+        run(&[
+            s(&["JSON.SET", "d", "$", &list]),
+            [s(&["JSON.MGET"]), many("d", 90_000), s(&[path])].concat(),
+        ]);
+        run(&[s(&["JSON.SET", "d", "$", &list]), s(&["JSON.DEL", "d", "$.c[?(@==1)]"])]);
+        let same = format!("$[{}'c']", "'c',".repeat(100_000));
+        for c in [
+            "JSON.ARRPOP d P 0",
+            "JSON.ARRTRIM d P 1 -1",
+            "JSON.ARRINSERT d P 0 1",
+            "JSON.ARRINDEX d P 7",
+            "JSON.DEBUG MEMORY d P",
+        ] {
+            let c = words(c)
+                .into_iter()
+                .map(|w| if w == "P" { same.clone() } else { w })
+                .collect();
+            run(&[s(&["JSON.SET", "d", "$", &list]), c]);
+        }
+        let x = "x".repeat(t.n(5_000_000));
+        let two = format!("{{\"a\":\"{x}\",\"b\":\"{x}\",\"c\":[{}0]}}", "0,".repeat(n));
+        run(&[
+            s(&["JSON.SET", "d", "$", &two]),
+            s(&["JSON.GET", "d", "$.c[?($.a==$.b)]"]),
+        ]);
+        // searches
+        let stop: Vec<String> = (0..t.n(500_000)).map(|i| format!("w{i}")).collect();
+        let text = "a b ".repeat(n / 2);
+        run(&[
+            [
+                s(&["FT.CREATE", "i", "STOPWORDS", &stop.len().to_string()]),
+                stop.clone(),
+                s(&["SCHEMA", "t", "TEXT"]),
+            ]
+            .concat(),
+            s(&["HSET", "d", "t", &text]),
+            s(&["FT.SEARCH", "i", "x"]),
+        ]);
+        let mut fields = s(&["FT.CREATE", "i", "ON", "JSON", "SCHEMA"]);
+        for i in 0..1000 {
+            fields.extend(s(&[path, "AS", &format!("f{i}"), "NUMERIC"]));
+        }
+        run(&[fields, s(&["JSON.SET", "d", "$", &list]), s(&["FT.SEARCH", "i", "*"])]);
+        run(&[
+            s(&["FT.CREATE", "i", "SCHEMA", "t", "TEXT"]),
+            s(&[
+                "HSET",
+                "d",
+                "t",
+                &format!("{}z {}", "x ".repeat(n / 2), "y ".repeat(n / 2)),
+            ]),
+            s(&["FT.SEARCH", "i", &"x y ".repeat(24_000)]),
+        ]);
+        let docs = t.n(60_000);
+        let sets = (0..docs).map(|i| s(&["HSET", &format!("d{i}"), "t", "a,b,c,d", "n", &i.to_string()]));
+        let index = [s(&["FT.CREATE", "i", "SCHEMA", "t", "TAG", "n", "NUMERIC", "SORTABLE"])];
+        let mut group = s(&["FT.AGGREGATE", "i", "*", "GROUPBY", "0"]);
+        for i in 0..50_000 {
+            group.extend(s(&["REDUCE", "COUNT_DISTINCT", "1", "@n", "AS", &format!("r{i}")]));
+        }
+        run(&index
+            .iter()
+            .cloned()
+            .chain(sets.clone())
+            .chain([group])
+            .collect::<Vec<_>>());
+        let names: Vec<String> = (0..100_000).map(|i| format!("q{i}")).collect();
+        let ret = [
+            s(&["FT.SEARCH", "i", "*", "LIMIT", "0", "1000000", "RETURN", "100000"]),
+            names,
+        ]
+        .concat();
+        run(&index.iter().cloned().chain(sets).chain([ret]).collect::<Vec<_>>());
+        // a stream of many short entries, some of them in files, and all of them gone at once
+        let add = s(&["XADD", "s", "*", "a", "b"]);
+        run(&[vec![add; t.n(600_000)], vec![words("XTRIM s MAXLEN 0")]].concat());
+    }),
+    ("kv others while an index is built", |t| {
+        let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let mut c = vec![s(&["FT.CREATE", "i", "SCHEMA", "t", "TAG"])];
+        c.extend((0..t.n(150_000)).map(|i| s(&["HSET", &format!("d{i}"), "t", "a,b,c,d,e,f,g,h,i,j"])));
+        t.redis(&c);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        cdb_common::thread::scope(|sc| {
+            sc.spawn(|| {
+                t.redis(&[s(&["FT.SEARCH", "i", "@t:{a}", "LIMIT", "0", "1"])]);
+                done.store(true, std::sync::atomic::Ordering::Release);
+            });
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let start = Instant::now();
+                t.redis(&[words("SET other 1")]);
+                assert!(start.elapsed() < Duration::from_secs(3), "waited {:?}", start.elapsed());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        t.redis(&[words("FLUSHALL")]);
+    }),
+    ("kv clients that track", |t| {
+        let Some(kv) = t.kv else { return };
+        // (they read nothing)
+        let mut readers = Vec::new();
+        for k in 0..200 {
+            let mut c = TcpStream::connect(kv).expect("connect");
+            let how = match k % 4 {
+                0 => "CLIENT TRACKING ON".to_string(),
+                1 => format!("CLIENT TRACKING ON BCAST PREFIX {}", "k".repeat(k / 4 + 1)),
+                _ => "CLIENT TRACKING ON BCAST".to_string(),
+            };
+            let _ = c.write_all(format!("HELLO 3\r\n{how}\r\nGET kk\r\n").as_bytes());
+            readers.push(c);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        for n in [100, 4_000_000, 30_000_000] {
+            let key = "k".repeat(t.n(n));
+            for _ in 0..4 {
+                t.redis(&[
+                    vec!["SET".into(), key.clone(), "v".into()],
+                    vec!["GET".into(), key.clone()],
+                    vec!["DEL".into(), key.clone()],
+                ]);
+            }
+        }
+        // (many keys, which one that tracks reads)
+        let keys: Vec<String> = (0..t.n(300_000)).map(|k| format!("kk{k}")).collect();
+        let with = |c: &str| words(c).into_iter().chain(keys.iter().cloned()).collect::<Vec<_>>();
+        t.redis(&[
+            words("HELLO 3"),
+            words("CLIENT TRACKING ON"),
+            with("MGET"),
+            with("MGET"),
+            with("DEL"),
+        ]);
+        let pairs = keys.iter().flat_map(|k| [k.clone(), "v".into()]);
+        t.redis(&[words("MSET").into_iter().chain(pairs).collect()]);
+        t.redis(&[
+            words("HELLO 3"),
+            words("CLIENT TRACKING ON"),
+            with("MGET"),
+            words("FLUSHALL"),
+        ]);
+        drop(readers);
+    }),
+    ("kv channels of one client", |t| {
+        for c in ["SUBSCRIBE", "PSUBSCRIBE"] {
+            // (PSUBSCRIBE looks through those there are)
+            let (n, times) = if c == "SUBSCRIBE" { (300_000, 6) } else { (3_000, 6) };
+            let mut all = Vec::new();
+            for k in 0..times {
+                let names = (0..t.n(n)).map(|i| format!("a{k}-{i}"));
+                all.push(std::iter::once(c.to_string()).chain(names).collect::<Vec<_>>());
+            }
+            all.push(vec![
+                format!("{}{c}", if c == "SUBSCRIBE" { "UN" } else { "" }).replace("PSUB", "PUNSUB")
+            ]);
+            t.redis(&all);
+            t.redis(&[vec![c.into(), "n".repeat(t.n(100_000_000))]]);
+        }
     }),
     ("kv keys of a snapshot restored", |t| {
         let (r, _) = repository(t);
@@ -3021,6 +3314,7 @@ fn config(dir: &std::path::Path) -> Config {
         http_addr: "127.0.0.1:0".into(),
         data_dir: dir.join("data"),
         path_repo: vec![std::env::temp_dir().display().to_string()],
+        slowlog_ms: Some(0),
         memory_limit: Some(if of_kv() { TOTAL / 4 * 3 } else { TOTAL / 4 }),
         threads: 2,
         mcp: Some(McpConfig::default()),
@@ -3224,6 +3518,13 @@ fn attacked(name: &str, nodes: usize) {
         }
     }
     assert!(before.contains("alive"), "{before}");
+    // (a node alone has all it accepted in its journal: it goes without a word, and the test starts it again)
+    if nodes == 1 {
+        std::fs::write(dir.join("before"), before).expect("a file");
+        println!("{KILLED}{at}");
+        std::mem::forget(server);
+        std::process::exit(0);
+    }
     server.shutdown().expect("a clean end");
     // (nothing may refuse what was accepted)
     cdb_server::watch_unstoppable(0);
@@ -3248,6 +3549,8 @@ fn attacked(name: &str, nodes: usize) {
 /// Around the requests of the attack itself.
 const BEGIN: &str = "--- the attack";
 const END: &str = "--- its end";
+/// The node has ended without a shutdown; where it was, as for [`AGAIN`].
+const KILLED: &str = "--- killed ";
 
 /// The answers to the requests of an attack: how many of each status.
 fn answers(text: &str) -> String {
@@ -3323,17 +3626,46 @@ fn attack(nodes: usize, side_by_side: usize) {
                         .output()
                         .expect("a process");
                     let text = String::from_utf8_lossy(&out.stdout);
-                    let err = String::from_utf8_lossy(&out.stderr);
+                    let mut err = String::from_utf8_lossy(&out.stderr).into_owned();
+                    let mut started_again = true;
+                    if let Some(at) = text.lines().find_map(|l| l.strip_prefix(KILLED)) {
+                        let c = once_more(AGAIN, at)
+                            .env(NODES, nodes.to_string())
+                            .output()
+                            .expect("the node");
+                        started_again = c.status.success();
+                        if !started_again {
+                            err.push_str(&format!("the node does not start again: {}\n", c.status));
+                        }
+                        err.push_str(&String::from_utf8_lossy(&c.stderr));
+                        let _ = std::fs::remove_dir_all(place(at).1);
+                    }
                     let took = start.elapsed().as_secs();
                     let told = err.contains(cdb_server::UNSTOPPABLE);
                     let said = answers(&text);
-                    // (an attack whose every request is refused for its form attacks nothing)
+                    // (an attack whose every request is refused for its form attacks nothing; one that a limit refuses in
+                    // every size has shown that)
+                    let limits = [
+                        "limit",
+                        "too ",
+                        "larg",
+                        "longer",
+                        "exceed",
+                        "at most",
+                        "more than",
+                        "maximum",
+                    ];
                     let formless = !said.is_empty()
                         && said
                             .split(", ")
-                            .all(|a| a.ends_with("x 400") || a.ends_with("x kv-error"));
+                            .all(|a| a.ends_with("x 400") || a.ends_with("x kv-error"))
+                        && !text.lines().any(|l| {
+                            let why = l.split_once(" bytes): ").map_or("", |(_, a)| a).to_lowercase();
+                            limits.iter().any(|w| why.contains(w))
+                        });
                     // (one in a thread ends only that)
-                    let good = out.status.success() && !told && !formless && !err.contains("panicked at");
+                    let good =
+                        out.status.success() && started_again && !told && !formless && !err.contains("panicked at");
                     let name = &format!("{nodes}: {name}");
                     if good && said.is_empty() {
                         println!("none   {name} ({took} s): it attacked nothing");

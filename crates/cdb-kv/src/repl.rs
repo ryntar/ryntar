@@ -21,7 +21,7 @@ const LARGE_WAIT: Duration = Duration::from_secs(60);
 struct St {
     /// The offset of the first byte of `buf`.
     start: u64,
-    buf: VecDeque<u8>,
+    buf: Pieces,
     /// Replicas by connection: their address and the offset they acknowledged.
     replicas: BTreeMap<u64, (String, u64)>,
     /// Those of them that take their keys still, or the records that came meanwhile: with the offset they have to
@@ -30,6 +30,72 @@ struct St {
     /// A write larger than a part of the backlog that replicas have not taken yet: where it begins and ends, and
     /// since when it waits. Without it a replica would start over, for ever if such writes go on.
     large: Option<(u64, u64, Instant)>,
+}
+
+/// Bytes in a queue. One buffer for all would be copied into one twice as large when it is full, after the change they are
+/// about: pieces take what is in them.
+#[derive(Default)]
+struct Pieces {
+    list: VecDeque<Vec<u8>>,
+    /// bytes of the first piece that are gone
+    gone: usize,
+    len: usize,
+}
+
+impl Pieces {
+    const PIECE: usize = 1 << 20;
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Drops the first `n` bytes.
+    fn forget(&mut self, n: usize) {
+        self.len -= n;
+        self.gone += n;
+        while let Some(p) = self.list.front().filter(|p| p.len() <= self.gone) {
+            self.gone -= p.len();
+            self.list.pop_front();
+        }
+    }
+
+    /// Appends the bytes from `from` on to `out`, `most` of them at most; how many.
+    fn read(&self, from: usize, most: usize, out: &mut Vec<u8>) -> usize {
+        let (mut skip, mut left) = (from + self.gone, most);
+        for p in &self.list {
+            if skip >= p.len() {
+                skip -= p.len();
+                continue;
+            }
+            let part = &p[skip..p.len().min(skip.saturating_add(left))];
+            out.extend_from_slice(part);
+            left -= part.len();
+            skip = 0;
+            if left == 0 {
+                break;
+            }
+        }
+        most - left
+    }
+}
+
+impl std::io::Write for Pieces {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.list.back().is_none_or(|p| p.len() == p.capacity()) {
+            // (most have few records)
+            let size = if self.list.is_empty() { 16 << 10 } else { Pieces::PIECE };
+            self.list.push_back(Vec::with_capacity(size));
+        }
+        let Some(p) = self.list.back_mut() else { return Ok(0) };
+        let n = b.len().min(p.capacity() - p.len());
+        p.extend_from_slice(&b[..n]);
+        self.len += n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl St {
@@ -136,10 +202,15 @@ impl Repl {
         let n = recs.iter().map(|r| encoded_len(r)).sum::<u64>() as usize;
         let mut st = lock(&self.st);
         let from = st.end();
-        st.buf.reserve(n);
         for r in recs {
             // (a queue in memory has no errors)
             let _ = resp::write_cmd(&mut st.buf, r);
+            // (nobody waits for them: more than are kept are not collected first)
+            if st.replicas.is_empty() && st.large.is_none() && st.buf.len() > BACKLOG {
+                let over = st.buf.len() - BACKLOG;
+                st.buf.forget(over);
+                st.start += over as u64;
+            }
         }
         if n > BACKLOG / 4 && st.large.is_none() && !st.replicas.is_empty() {
             st.large = Some((from, st.end(), Instant::now()));
@@ -157,7 +228,7 @@ impl Repl {
             }
         }
         if over > 0 {
-            st.buf.drain(..over);
+            st.buf.forget(over);
             st.start += over as u64;
         }
         drop(st);
@@ -210,7 +281,7 @@ impl Repl {
     /// replicas, and it after a promotion, count as the primary did.
     pub fn reset(&self, id: &str, off: u64) {
         let mut st = lock(&self.st);
-        st.buf.clear();
+        st.buf = Pieces::default();
         st.start = off;
         *lock(&self.id) = id.to_string();
         self.renamed.fetch_add(1, SeqCst);
@@ -218,8 +289,8 @@ impl Repl {
         self.applied.store(off, Relaxed);
     }
 
-    /// Copies the records from `off` into `out`, waiting up to `wait` for some; None when `off` is no longer
-    /// in the backlog.
+    /// Copies the records from `off` into `out`, some megabytes of them at most, waiting up to `wait` for some; the
+    /// offset after them, or None when `off` is no longer in the backlog.
     pub fn read(&self, off: u64, out: &mut Vec<u8>, wait: Duration) -> Option<u64> {
         let mut st = lock(&self.st);
         if st.end() == off {
@@ -229,15 +300,8 @@ impl Repl {
             return None;
         }
         let from = (off - st.start) as usize;
-        let (a, b) = st.buf.as_slices();
-        let take = |s: &[u8], skip: usize, out: &mut Vec<u8>| {
-            if skip < s.len() {
-                out.extend_from_slice(&s[skip..]);
-            }
-        };
-        take(a, from, out);
-        take(b, from.saturating_sub(a.len()), out);
-        Some(st.end())
+        // (one that fell behind does not get a copy of the whole backlog)
+        Some(off + st.buf.read(from, 4 << 20, out) as u64)
     }
 
     /// `loading`: until it has the records there are at its first acknowledgement.
@@ -332,6 +396,33 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pieces_give_back_what_was_written() {
+        use std::io::Write;
+        let all: Vec<u8> = (0..9_000_000u32).map(|i| (i % 251) as u8).collect();
+        let mut p = Pieces::default();
+        let (mut at, mut gone) = (0, 0);
+        for n in [1, 0, 20_000, 1 << 20, 3, 2_500_000, 700_000]
+            .into_iter()
+            .cycle()
+            .take(14)
+        {
+            p.write_all(&all[at..at + n]).unwrap();
+            at += n;
+            let drop = (p.len() / 3).min(900_001);
+            p.forget(drop);
+            gone += drop;
+            assert_eq!(p.len(), at - gone);
+            for from in [0, 1.min(p.len()), p.len() / 2, p.len()] {
+                let mut out = Vec::new();
+                let got = p.read(from, 1_500_000, &mut out);
+                assert_eq!(got, out.len());
+                assert_eq!(got, (p.len() - from).min(1_500_000));
+                assert!(out == all[gone + from..gone + from + got], "{at} {from}");
+            }
+        }
+    }
 
     /// A replica counts once it has the records that came while it took its keys.
     #[test]

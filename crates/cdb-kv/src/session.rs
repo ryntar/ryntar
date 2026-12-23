@@ -311,6 +311,7 @@ impl Session {
             Reply::Bulk(b) => b.len() < LONG,
             Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => a.is_empty(),
             Reply::Map(m) => m.is_empty(),
+            Reply::Simple(s) | Reply::Err(s) | Reply::Verbatim(s) => s.len() < LONG,
             _ => true,
         };
         if short {
@@ -339,12 +340,12 @@ impl Session {
 
     /// After a command: invalidation messages for keys it wrote come after its reply.
     fn after_command(&mut self, out: &mut Vec<u8>) {
-        for keys in self.kv.ctl.take_later(self.id) {
-            if let Some((c, items)) = self.kv.ctl.later_message(self.id, keys) {
+        for note in self.kv.ctl.take_later(self.id) {
+            if let Some((c, m)) = self.kv.ctl.later_message(self.id, &note) {
                 if c.id == self.id {
-                    resp::write(out, &Reply::Push(items), self.v3);
+                    out.extend_from_slice(m);
                 } else {
-                    c.push(items);
+                    c.post(m);
                 }
             }
         }
@@ -355,7 +356,7 @@ impl Session {
         match name {
             "exec" => self.multi.as_ref().is_some_and(|q| {
                 q.iter().any(|a| {
-                    let n = String::from_utf8_lossy(&a[0]).to_ascii_lowercase();
+                    let n = cmd::word(&a[0]);
                     n != "exec" && self.may_write(&n, a)
                 })
             }),
@@ -584,7 +585,7 @@ impl Session {
             }
             // (the slot may belong to another shard by now)
             if let Some(v) = self.kv.cluster() {
-                let name = String::from_utf8_lossy(&argv[0]).to_ascii_lowercase();
+                let name = cmd::word(&argv[0]);
                 let keys = script_keys(&name, argv)
                     .or_else(|| cmd::lookup(&argv[0]).map(|sp| sp.keys(argv)))
                     .unwrap_or_default();
@@ -850,7 +851,7 @@ impl Session {
     }
 
     fn handle(&mut self, argv: Vec<Bytes>, out: &mut Vec<u8>) -> Flow {
-        let name = String::from_utf8_lossy(&argv[0]).to_ascii_lowercase();
+        let name = cmd::word(&argv[0]);
         // (the client's own slot: the registry of all clients is not locked for every command)
         {
             let mut l = self.last_cmd.lock().unwrap_or_else(|p| p.into_inner());
@@ -876,7 +877,7 @@ impl Session {
             ) {
                 if let Some(sub) = argv.get(1) {
                     l.push('|');
-                    l.push_str(&String::from_utf8_lossy(sub).to_ascii_lowercase());
+                    l.push_str(&cmd::word(sub));
                 }
             }
         }
@@ -1015,7 +1016,7 @@ impl Session {
                 return Flow::Close;
             }
             "subscribe" | "psubscribe" | "unsubscribe" | "punsubscribe" => {
-                self.pubsub(&name, &argv, out);
+                self.pubsub(&name, argv, out);
                 let any = !self.subs.is_empty() || !self.psubs.is_empty();
                 if let Some(c) = self
                     .kv
@@ -1105,8 +1106,8 @@ impl Session {
         }
         if self.kv.ctl.tracks() {
             if spec.flags & cmd::WRITE == 0 && !r_is_err(&o.reply) {
-                let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
-                self.kv.ctl.read(self.id, &keys, false);
+                let keys = spec.keys(&argv);
+                self.kv.ctl.read(self.id, keys.iter().map(|i| &argv[*i]), false);
             } else {
                 self.kv.ctl.command_done(self.id);
             }
@@ -1417,52 +1418,74 @@ impl Session {
         Reply::Array(replies)
     }
 
-    fn pubsub(&mut self, name: &str, argv: &[Bytes], out: &mut Vec<u8>) {
+    /// The tables of the subscriptions have to fit before the first is made, however many there are.
+    fn pubsub(&mut self, name: &str, argv: Vec<Bytes>, out: &mut Vec<u8>) {
         let pattern = name.starts_with('p');
         let unsub = name.contains("unsub");
-        let kind = name.to_string();
-        let mut targets: Vec<Bytes> = argv[1..].to_vec();
-        if !unsub && targets.is_empty() {
-            self.reply(out, &cmd::wrong_args(name));
+        if argv.len() == 1 {
+            if !unsub {
+                self.reply(out, &cmd::wrong_args(name));
+                return;
+            }
+            // (all there are)
+            let mut any = false;
+            while let Some(t) = match pattern {
+                true => self.psubs.pop_first(),
+                false => self.subs.pop_first(),
+            } {
+                any = true;
+                self.unsubscribe(name, t, pattern, out);
+            }
+            if !any {
+                let n = (self.subs.len() + self.psubs.len()) as i64;
+                self.push(out, vec![Reply::str(name), Reply::Nil, Reply::Int(n)]);
+            }
             return;
         }
-        if unsub && targets.is_empty() {
-            targets = if pattern {
-                self.psubs.iter().cloned().collect()
-            } else {
-                self.subs.iter().cloned().collect()
-            };
-            if targets.is_empty() {
-                let n = (self.subs.len() + self.psubs.len()) as i64;
-                self.push(out, vec![Reply::str(&kind), Reply::Nil, Reply::Int(n)]);
+        if !unsub {
+            let ps = &self.kv.ps;
+            let bytes = argv.iter().map(Vec::len).sum();
+            if let Err(e) = crate::refuse::run(|| crate::refuse::room(ps.room(argv.len(), bytes))) {
+                self.reply(out, &e);
                 return;
             }
         }
-        for t in targets {
+        for t in argv.into_iter().skip(1) {
             if unsub {
-                if pattern {
-                    self.psubs.remove(&t);
-                    self.kv.ps.punsubscribe(&t, self.id);
-                } else {
-                    self.subs.remove(&t);
-                    self.kv.ps.unsubscribe(&t, self.id);
-                }
-            } else if pattern {
+                match pattern {
+                    true => self.psubs.remove(&t),
+                    false => self.subs.remove(&t),
+                };
+                self.unsubscribe(name, t, pattern, out);
+                continue;
+            }
+            if pattern {
                 self.psubs.insert(t.clone());
             } else {
                 self.subs.insert(t.clone());
             }
             let n = (self.subs.len() + self.psubs.len()) as i64;
-            self.push(out, vec![Reply::str(&kind), Reply::Bulk(t.clone()), Reply::Int(n)]);
-            if !unsub {
-                // the confirmation goes out before any message of the channel can
-                self.flush(out);
-                if pattern {
-                    self.kv.ps.psubscribe(&t, &self.conn);
-                } else {
-                    self.kv.ps.subscribe(&t, &self.conn);
-                }
+            self.push(out, vec![Reply::str(name), Reply::Bulk(t.clone()), Reply::Int(n)]);
+            // the confirmation goes out before any message of the channel can
+            self.flush(out);
+            if pattern {
+                self.kv.ps.psubscribe(&t, &self.conn);
+            } else {
+                self.kv.ps.subscribe(&t, &self.conn);
             }
+        }
+    }
+
+    fn unsubscribe(&mut self, name: &str, t: Bytes, pattern: bool, out: &mut Vec<u8>) {
+        if pattern {
+            self.kv.ps.punsubscribe(&t, self.id);
+        } else {
+            self.kv.ps.unsubscribe(&t, self.id);
+        }
+        let n = (self.subs.len() + self.psubs.len()) as i64;
+        self.push(out, vec![Reply::str(name), Reply::Bulk(t), Reply::Int(n)]);
+        if out.len() > LONG {
+            self.flush(out);
         }
     }
 
@@ -2349,11 +2372,12 @@ const LONG: usize = 64 << 10;
 fn count_error(e: &str) {
     let code = e.split(' ').next().unwrap_or("ERR");
     let code: String = code.chars().take(128).collect();
-    *ERRORS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .entry(code)
-        .or_default() += 1;
+    let mut all = ERRORS.lock().unwrap_or_else(|p| p.into_inner());
+    // (a script makes as many kinds as it likes: Redis does not count more of them either)
+    const KINDS: usize = 128;
+    if all.len() < KINDS || all.contains_key(&code) {
+        *all.entry(code).or_default() += 1;
+    }
 }
 
 /// Seconds of CPU of this process and of its children, user and system (`/proc/self/stat`; 0 elsewhere).
@@ -2767,7 +2791,7 @@ fn command_entry(s: &cmd::Spec) -> Reply {
 
 /// Commands about the server; None when `argv` is not one of them.
 pub fn admin(kv: &Arc<Kv>, a: &[Bytes], client: bool) -> Option<Reply> {
-    let name = String::from_utf8_lossy(&a[0]).to_ascii_lowercase();
+    let name = cmd::word(&a[0]);
     // (`PUBLISH` says itself when it begins to send)
     let changes = match name.as_str() {
         "config" => !a.get(1).is_some_and(|x| eq(x, "get")),
@@ -2790,7 +2814,7 @@ fn served(a: &[Bytes], changes: bool, f: impl FnOnce() -> Option<Reply>) -> Opti
 }
 
 fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
-    let name = String::from_utf8_lossy(&a[0]).to_ascii_lowercase();
+    let name = cmd::word(&a[0]);
     let s = |x: &[u8]| String::from_utf8_lossy(x).to_string();
     Some(match name.as_str() {
         "ping" => match a.len() {
@@ -3051,7 +3075,7 @@ fn is_script(name: &str) -> bool {
 }
 
 pub(crate) fn is_script_cmd(a: &[Bytes]) -> bool {
-    is_script(&String::from_utf8_lossy(&a[0]).to_ascii_lowercase())
+    is_script(&cmd::word(&a[0]))
 }
 
 /// `WAIT numreplicas timeout`: at most `cap`, and only while the client is there.

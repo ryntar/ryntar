@@ -1003,11 +1003,19 @@ struct Relief(cdb_common::sync::Weak<Core>);
 impl memgov::Relief for Relief {
     fn evict(&self, bytes: usize) -> usize {
         let Some(core) = self.0.upgrade() else { return 0 };
-        let n = core.api.cache.shrink(bytes);
-        if n >= bytes {
-            return n;
+        let caches: [&dyn Fn(usize) -> usize; 4] = [
+            &|n| core.api.cache.shrink(n),
+            &|n| index::STRUCTS.shrink(n),
+            &crate::ingest::shrink_regexes,
+            &crate::grok::shrink,
+        ];
+        let mut free = 0;
+        for shrink in caches {
+            if free < bytes {
+                free += shrink(bytes - free);
+            }
         }
-        n + index::STRUCTS.shrink(bytes - n)
+        free
     }
 
     fn flush(&self) {

@@ -160,6 +160,15 @@ fn read_any(c: &mut Ctx, a: &[Bytes], nil_if_absent: bool, bad: Bad, f: impl Fn(
         };
     }
     // (one value may be selected many times)
+    let mut seen = std::collections::HashSet::new();
+    for v in found.iter().filter_map(|q| at(root, q)) {
+        if found.len() > 1 && !seen.insert(std::ptr::from_ref(v)) {
+            json::again(v);
+            if json::spent() {
+                return json::too_many_error();
+            }
+        }
+    }
     let mut room = super::Room::new();
     super::array(
         found
@@ -204,10 +213,17 @@ fn write_all(
         .filter_map(|q| {
             let n = times.entry(q).or_insert(0usize);
             *n += 1;
-            Some(told(at(root, q)?, *n - 1))
+            let v = at(root, q)?;
+            if *n > 1 {
+                json::again(v);
+            }
+            Some(told(v, *n - 1))
         })
         .sum();
     drop(times);
+    if json::spent() {
+        return Err(json::too_many_error());
+    }
     crate::refuse::room(found.len() * 100 + grown(root, &found) + told);
     let Some(root) = doc_mut(c, key)? else {
         return Err(no_key());
@@ -526,6 +542,64 @@ pub fn mget(c: &mut Ctx, a: &[Bytes]) -> Reply {
     Reply::Array(out)
 }
 
+/// Removes the values at these places; how many went.
+fn take_out(root: &mut J, mut found: Vec<Vec<Step>>) -> i64 {
+    let mut n = 0;
+    // (the last elements of an array first: removing one does not move those still to remove; and nothing under a
+    // value that goes itself, as RedisJSON does)
+    found.sort_by(|x, y| {
+        let steps = x.iter().zip(y).map(|s| match s {
+            (Step::Key(a), Step::Key(b)) => a.cmp(b),
+            (Step::Idx(a), Step::Idx(b)) => b.cmp(a),
+            (Step::Idx(_), Step::Key(_)) => std::cmp::Ordering::Less,
+            (Step::Key(_), Step::Idx(_)) => std::cmp::Ordering::Greater,
+        });
+        steps
+            .fold(std::cmp::Ordering::Equal, |o, s| o.then(s))
+            .then(x.len().cmp(&y.len()))
+    });
+    found.dedup_by(|x, kept| x.starts_with(kept));
+    // (the deepest first: what is taken out of an array moves nothing that is still to be found. Those of one parent
+    // stay together, and go at once)
+    found.sort_by_key(|q| std::cmp::Reverse(q.len()));
+    let parent = |q: &Vec<Step>| q.len().saturating_sub(1);
+    for of in found.chunk_by(|x, y| x.len() == y.len() && x[..parent(x)] == y[..parent(y)]) {
+        let q = &of[0];
+        let lasts = of.iter().filter_map(|q| q.last());
+        match at_mut(root, &q[..parent(q)]) {
+            Some(J::Obj(m)) => {
+                for k in lasts {
+                    // (as RedisJSON removes a key: the last key takes its place)
+                    if let Step::Key(k) = k {
+                        n += i64::from(m.swap_remove(k).is_some());
+                    }
+                }
+            }
+            Some(J::Arr(v)) => {
+                // (from the last to the first)
+                let mut out: Vec<usize> = lasts
+                    .filter_map(|s| match s {
+                        Step::Idx(i) if *i < v.len() => Some(*i),
+                        _ => None,
+                    })
+                    .collect();
+                n += out.len() as i64;
+                let mut i = 0;
+                v.retain(|_| {
+                    let goes = out.last() == Some(&i);
+                    if goes {
+                        out.pop();
+                    }
+                    i += 1;
+                    !goes
+                });
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
 pub fn del(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if a.len() > 3 {
         return cmd::wrong_args(&cmd::name(a));
@@ -553,39 +627,7 @@ pub fn del(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Ok(Some(root)) = doc_mut(c, &a[1]) else {
         return Reply::Int(0);
     };
-    let mut n = 0;
-    // (the last elements of an array first: removing one does not move those still to remove; and nothing under a
-    // value that goes itself, as RedisJSON does)
-    let mut found = found;
-    found.sort_by(|x, y| {
-        let steps = x.iter().zip(y).map(|s| match s {
-            (Step::Key(a), Step::Key(b)) => a.cmp(b),
-            (Step::Idx(a), Step::Idx(b)) => b.cmp(a),
-            (Step::Idx(_), Step::Key(_)) => std::cmp::Ordering::Less,
-            (Step::Key(_), Step::Idx(_)) => std::cmp::Ordering::Greater,
-        });
-        steps
-            .fold(std::cmp::Ordering::Equal, |o, s| o.then(s))
-            .then(x.len().cmp(&y.len()))
-    });
-    found.dedup_by(|x, kept| x.starts_with(kept));
-    for q in &found {
-        let Some((last, parent)) = q.split_last() else { continue };
-        match (at_mut(root, parent), last) {
-            (Some(J::Obj(m)), Step::Key(k)) => {
-                // (as RedisJSON removes a key: the last key takes its place)
-                if m.swap_remove(k).is_some() {
-                    n += 1;
-                }
-            }
-            (Some(J::Arr(v)), Step::Idx(i)) if *i < v.len() => {
-                v.remove(*i);
-                n += 1;
-            }
-            _ => {}
-        }
-    }
-    Reply::Int(n)
+    Reply::Int(take_out(root, found))
 }
 
 pub fn type_(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -1071,7 +1113,61 @@ pub fn debug(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 #[cfg(test)]
 mod tests {
-    use super::nth_popped;
+    use super::*;
+
+    #[test]
+    fn values_taken_out_together_go_as_one_by_one() {
+        let doc =
+            r#"{"a":[0,1,{"x":1,"y":[5,1,1,6],"z":1},1,[1,2,[1,3,1]],1],"b":{"k":1,"l":[1],"m":1,"n":2},"c":1,"d":3}"#;
+        let paths = [
+            "$..[?(@==1)]",
+            "$..*",
+            "$.a[0,2,4]",
+            "$..x",
+            "$.a[*][*]",
+            "$['c','a','c']",
+            "$.b.*",
+            "$..[0]",
+        ];
+        for p in paths {
+            let root = json::parse(doc.as_bytes()).unwrap();
+            let found = Path::parse(p.as_bytes()).unwrap().find(&root);
+            assert!(!found.is_empty(), "{p}");
+            // (each marked where it is, then a document made without them)
+            fn without(v: &J, at: &mut Vec<Step>, found: &[Vec<Step>], n: &mut i64) -> Option<J> {
+                if found.contains(at) {
+                    *n += 1;
+                    return None;
+                }
+                let mut each = |s: Step, x: &J| {
+                    at.push(s);
+                    let r = without(x, at, found, n);
+                    at.pop();
+                    r
+                };
+                Some(match v {
+                    J::Arr(a) => J::Arr(
+                        a.iter()
+                            .enumerate()
+                            .filter_map(|(i, x)| each(Step::Idx(i), x))
+                            .collect(),
+                    ),
+                    J::Obj(m) => J::Obj(
+                        m.iter()
+                            .filter_map(|(k, x)| Some((k.clone(), each(Step::Key(k.clone()), x)?)))
+                            .collect(),
+                    ),
+                    v => v.clone(),
+                })
+            }
+            let mut n = 0;
+            let want = without(&root, &mut Vec::new(), &found, &mut n).unwrap();
+            let mut got = root.clone();
+            assert_eq!(take_out(&mut got, found), n, "{p}");
+            // (the order of names is the one RedisJSON leaves)
+            assert!(got == want, "{p}: {} {}", got.to_text(), want.to_text());
+        }
+    }
 
     #[test]
     fn the_places_of_repeated_pops() {
