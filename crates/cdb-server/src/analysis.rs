@@ -985,7 +985,6 @@ impl Filter {
         }
     }
 
-    /// Apply the filter to the token stream.
     /// Whether the filter changes the tokens where they are, or moves them: there are never two lists of them.
     fn in_place(&self) -> bool {
         matches!(
@@ -1027,6 +1026,7 @@ impl Filter {
         )
     }
 
+    /// Apply the filter to the token stream.
     fn apply(&self, toks: Vec<Token>, text: &str) -> Vec<Token> {
         // (in place: the tokens are not moved unless one is dropped)
         let map = |mut toks: Vec<Token>, f: &dyn Fn(&str) -> String| -> Vec<Token> {
@@ -1376,6 +1376,13 @@ impl Analyzer {
         if !self.may_grow(text) {
             return self.analyze_all(text);
         }
+        // (a text that was accepted has no limit any more)
+        if crate::memgov::is_acknowledged() {
+            return match TURN.with_borrow(|t| matches!(t, Turn::Free)) {
+                true => alone(|| self.analyze_all(text)),
+                false => self.analyze_all(text),
+            };
+        }
         match self.limited(text) {
             Some(toks) => toks,
             None => crate::memgov::raise(too_much()),
@@ -1415,7 +1422,8 @@ impl Analyzer {
 
     /// Whether the text may make so much that a limit is needed ([`within`] of the caller goes first).
     fn may_grow(&self, text: &str) -> bool {
-        text.len().saturating_mul(self.growth) > unchecked() && LEFT.get() == usize::MAX
+        // (what makes no more than the text is of its size, and the memory of the process decides: see `look`)
+        self.growth > 1 && text.len().saturating_mul(self.growth) > unchecked() && LEFT.get() == usize::MAX
     }
 
     /// Whether an index reads the text through [`crate::uax29::scan`], word by word, without a list of tokens.
@@ -3577,8 +3585,8 @@ impl Registry {
         const MADE: usize = 4 << 30;
         UNSEEN.set(0);
         SO_FAR.set(0);
-        // (the limit of a caller goes first)
-        if LEFT.with(|l| l.get()) != usize::MAX {
+        // (the limit of a caller goes first; an index that is there has none)
+        if crate::memgov::is_acknowledged() || LEFT.with(|l| l.get()) != usize::MAX {
             return Registry::read(analysis, version, files);
         }
         within(MADE, || Registry::read(analysis, version, files)).unwrap_or_else(|| {

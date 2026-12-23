@@ -694,7 +694,7 @@ pub fn is_acknowledged() -> bool {
 /// Elasticsearch's parent circuit breaker once the process is close to its ceiling.
 #[inline]
 pub fn check_search(what: &str) -> EsResult<()> {
-    if GOV.short() {
+    if GOV.short() && !is_acknowledged() {
         return Err(GOV.search_error(what));
     }
     Ok(())

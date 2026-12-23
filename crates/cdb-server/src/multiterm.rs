@@ -397,7 +397,7 @@ impl TermMatcher {
                 }
             }
             Kind::Glob(toks) => ends::<false>(toks, term.as_bytes()) && glob::<false>(toks, term.as_bytes()),
-            Kind::Regex(re, _) => re.is_match(term),
+            Kind::Regex(re, _) => crate::util::regex_matches(re, term),
         }
     }
 

@@ -3153,7 +3153,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             ))
         }
         ("POST", ["_internal", "snapshot", "verify"]) => crate::snapshot::verify_here(&body(req)).and_then(ok),
-        ("POST", ["_internal", "shard", "query"]) => match shard_query_wire(n, &body(req)) {
+        ("POST", ["_internal", "shard", "query"]) => match crate::pools::reading(|| shard_query_wire(n, &body(req))) {
             Ok(body) => Ok(Response {
                 status: 200,
                 body,
@@ -3169,17 +3169,22 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("GET", [idx, "_stats", metric]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), Some(metric)),
         ("POST", ["_internal", "shard", "numbers"]) => n.shard_numbers(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "segments"]) => n.shard_segments(&body(req)).and_then(ok),
-        ("POST", ["_internal", "shard", "textstats"]) => n.shard_text_stats(&body(req)).and_then(ok),
-        ("POST", ["_internal", "shard", "suggest"]) => n.shard_suggest(&body(req)).and_then(ok),
-        ("POST", ["_internal", "shard", "dfs"]) => n
-            .shard_dfs(&body(req))
+        ("POST", ["_internal", "shard", "textstats"]) => {
+            crate::pools::reading(|| n.shard_text_stats(&body(req))).and_then(ok)
+        }
+        ("POST", ["_internal", "shard", "suggest"]) => {
+            crate::pools::reading(|| n.shard_suggest(&body(req))).and_then(ok)
+        }
+        ("POST", ["_internal", "shard", "dfs"]) => crate::pools::reading(|| n.shard_dfs(&body(req)))
             .and_then(|st| ok(serde_json::to_value(st).unwrap_or(J::Null))),
         ("POST", ["_internal", "shard", "free"]) => {
             let toks: Vec<String> = serde_json::from_value(body(req)["tokens"].clone()).unwrap_or_default();
             n.free_ctxs(&toks);
             ok(json!({"acknowledged": true}))
         }
-        ("POST", ["_internal", "shard", "fetch"]) => n.shard_fetch(&body(req)).and_then(|h| ok(J::Array(h))),
+        ("POST", ["_internal", "shard", "fetch"]) => {
+            crate::pools::reading(|| n.shard_fetch(&body(req))).and_then(|h| ok(J::Array(h)))
+        }
         ("POST", ["_internal", "shard", "bulk"]) => crate::api::guarded_reading(|| {
             crate::util::read_deep(&req.body).map_err(|e| EsError::x_content(e.to_string()))
         })

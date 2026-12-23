@@ -16,13 +16,8 @@ fn bad(reason: impl Into<String>) -> EsError {
 }
 
 fn failed(reason: impl Into<String>) -> EsError {
-    // (it may quote a field of the document, of any length, and is kept for each document of a request)
-    const MOST: usize = 10_000;
-    let mut reason = reason.into();
-    if reason.len() > MOST {
-        reason = crate::util::shortened(&reason).into_owned();
-    }
-    EsError::illegal(reason)
+    // (it may quote a field of the document, of any length: see [`crate::error::KeptErrors`])
+    EsError::illegal(reason.into())
 }
 
 /// What became of a document.
@@ -1067,8 +1062,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             };
             let (fs, vs) = (fs.get(), vs.get());
             for pair in fs.split(&s) {
-                let mut kv = vs.splitn(pair, 2);
-                let (Some(k), Some(val)) = (kv.next(), kv.next()) else {
+                let Some((k, val)) = vs.split_once(pair) else {
                     return Err(failed(format!(
                         "field [{field}] does not contain value_split [{value_split}]"
                     )));

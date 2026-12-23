@@ -137,6 +137,7 @@ mod percolate;
 mod phrase;
 mod phrasematch;
 mod pipeline;
+mod pools;
 mod qmem;
 mod qrules;
 mod qsyntax;

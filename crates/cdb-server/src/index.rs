@@ -334,7 +334,10 @@ fn encode_meta(
     vectors: &[VecDir],
     nested: &[NestedTable],
 ) -> EsResult<Vec<u8>> {
-    encode_meta_r(meta, multi, vectors, nested, &HashMap::new())
+    let mut out = Vec::new();
+    encode_meta_r(&mut out, meta, multi, vectors, nested, &HashMap::new())
+        .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+    Ok(out)
 }
 
 /// The meta-file entries of the multi-value structures of a segment kept in `.mv` files: markers, by column.
@@ -349,35 +352,49 @@ fn multi_markers(multi: &MultiCols) -> Vec<(u32, LegacyMultiCol)> {
 
 /// The meta file with `_routing` values: a last section, after all the optional ones (written empty).
 fn encode_meta_r(
+    mut out: &mut dyn std::io::Write,
     meta: &SegMeta,
     multi: &[(u32, LegacyMultiCol)],
     vectors: &[VecDir],
     nested: &[NestedTable],
     routing: &HashMap<u32, Arc<str>>,
-) -> EsResult<Vec<u8>> {
-    let e = |e: bincode::Error| EsError::new(500, "exception", e.to_string());
-    let mut out = bincode::serialize(meta).map_err(e)?;
-    if !routing.is_empty() {
-        out.extend(bincode::serialize(multi).map_err(e)?);
-        out.extend(bincode::serialize(vectors).map_err(e)?);
+) -> Result<(), bincode::Error> {
+    bincode::serialize_into(&mut out, meta)?;
+    let routed = !routing.is_empty();
+    if routed || !multi.is_empty() || !vectors.is_empty() || !nested.is_empty() {
+        bincode::serialize_into(&mut out, multi)?;
+    }
+    if routed || !vectors.is_empty() || !nested.is_empty() {
+        bincode::serialize_into(&mut out, vectors)?;
+    }
+    if routed || !nested.is_empty() {
         let dirs: Vec<&NestedDir> = nested.iter().map(|t| &t.dir).collect();
-        out.extend(bincode::serialize(&dirs).map_err(e)?);
+        bincode::serialize_into(&mut out, &dirs)?;
+    }
+    if routed {
         let mut rs: Vec<(u32, &str)> = routing.iter().map(|(r, v)| (*r, &**v)).collect();
         rs.sort_unstable();
-        out.extend(bincode::serialize(&rs).map_err(e)?);
-        return Ok(out);
+        bincode::serialize_into(&mut out, &rs)?;
     }
-    if !multi.is_empty() || !vectors.is_empty() || !nested.is_empty() {
-        out.extend(bincode::serialize(multi).map_err(e)?);
+    Ok(())
+}
+
+/// Writes a meta file piece by piece: the shapes of a segment may be most of the memory it takes.
+fn write_meta(
+    storage: &dyn Storage,
+    path: &str,
+    f: impl FnOnce(&mut dyn std::io::Write) -> Result<(), bincode::Error>,
+) -> EsResult<()> {
+    let mut w = std::io::BufWriter::with_capacity(64 << 10, Written(storage.create(path)?, None));
+    let done = f(&mut w).and_then(|()| Ok(std::io::Write::flush(&mut w)?));
+    // (what is left in the buffer after an error is not written)
+    let (mut w, _) = w.into_parts();
+    if let Some(e) = w.1.take() {
+        return Err(e.into());
     }
-    if !vectors.is_empty() || !nested.is_empty() {
-        out.extend(bincode::serialize(vectors).map_err(e)?);
-    }
-    if !nested.is_empty() {
-        let dirs: Vec<&NestedDir> = nested.iter().map(|t| &t.dir).collect();
-        out.extend(bincode::serialize(&dirs).map_err(e)?);
-    }
-    Ok(out)
+    done.map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+    w.0.finish()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1044,6 +1061,84 @@ impl Dv {
     }
 }
 
+/// The `_ignored` fields of the rows that have any. They stay in memory with the segment, and many rows have the same
+/// ones: equal lists are one, and equal names.
+#[derive(Clone, Debug, Default)]
+pub struct Ignored {
+    rows: HashMap<u32, Arc<[Arc<str>]>>,
+}
+
+impl serde::Serialize for Ignored {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.rows.serialize(s)
+    }
+}
+
+impl std::ops::Deref for Ignored {
+    type Target = HashMap<u32, Arc<[Arc<str>]>>;
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+/// Makes an [`Ignored`].
+#[derive(Default)]
+struct IgnoredRows {
+    out: Ignored,
+    lists: std::collections::HashSet<Arc<[Arc<str>]>>,
+    names: std::collections::HashSet<Arc<str>>,
+}
+
+impl IgnoredRows {
+    fn add<'a>(&mut self, row: u32, names: impl Iterator<Item = &'a str>) {
+        let list: Vec<Arc<str>> = names
+            .map(|n| match self.names.get(n) {
+                Some(n) => n.clone(),
+                None => {
+                    let n: Arc<str> = n.into();
+                    self.names.insert(n.clone());
+                    n
+                }
+            })
+            .collect();
+        if list.is_empty() {
+            return;
+        }
+        let list = match self.lists.get(&list[..]) {
+            Some(l) => l.clone(),
+            None => {
+                let l: Arc<[Arc<str>]> = list.into();
+                self.lists.insert(l.clone());
+                l
+            }
+        };
+        self.out.rows.insert(row, list);
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Ignored {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Ignored, D::Error> {
+        struct Rows;
+        impl<'de> serde::de::Visitor<'de> for Rows {
+            type Value = Ignored;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("the ignored fields by row")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Ignored, A::Error> {
+                let mut out = IgnoredRows::default();
+                while let Some((row, names)) = m.next_entry::<u32, Vec<String>>()? {
+                    out.add(row, names.iter().map(String::as_str));
+                }
+                Ok(out.out)
+            }
+        }
+        d.deserialize_map(Rows)
+    }
+}
+
+/// Rings per row, by field path.
+pub type Shapes = HashMap<String, Arc<Vec<Option<Arc<Vec<Rings>>>>>>;
+
 pub struct Seg {
     pub id: u64,
     /// segment file path without extension: `{uuid}/{shard}/seg-{id}` (.seg, .src, .meta)
@@ -1055,11 +1150,11 @@ pub struct Seg {
     /// `_source` blocks (`src_path`)
     pub src: SrcFile,
     src_path: String,
-    pub ignored: HashMap<u32, Vec<String>>,
+    pub ignored: Arc<Ignored>,
     /// `_routing` of the rows written with one
     pub routing: HashMap<u32, Arc<str>>,
     /// geo_shape: rings per row, by field path.
-    pub shapes: HashMap<String, Arc<Vec<Option<Arc<Vec<Vec<Vec<(f64, f64)>>>>>>>>,
+    pub shapes: Arc<Shapes>,
     /// further values of multi-valued columns (empty for most segments)
     pub multi: MultiCols,
     /// directory of the vector file `{base}.vec` (empty — the segment has no vectors and no such file)
@@ -2992,6 +3087,16 @@ impl Index {
                 }
                 r => r,
             }
+            .and_then(|doc| {
+                // (what is kept of it is built into a segment by work that cannot be ended, and there it is copied)
+                let (most, bytes) = (crate::memgov::GOV.ceiling() / 8, doc.bytes());
+                if most != 0 && bytes > most && !crate::memgov::is_acknowledged() {
+                    return Err(EsError::document_parsing(format!(
+                        "the values of the document take [{bytes}] bytes, more than the limit of [{most}] on this node"
+                    )));
+                }
+                Ok(doc)
+            })
         })
     }
 
@@ -5556,11 +5661,11 @@ impl Index {
         }
         let src_blocks = sw.finish()?;
         drop(memo);
-        let mut ignored = HashMap::new();
+        let mut ignored = IgnoredRows::default();
         let mut routing = HashMap::new();
         for (row, &(si, r)) in rows.iter().enumerate() {
             if let Some(v) = segs[si as usize].seg.ignored.get(&r) {
-                ignored.insert(row as u32, v.clone());
+                ignored.add(row as u32, v.iter().map(|n| &**n));
             }
             if let Some(v) = segs[si as usize].seg.routing.get(&r) {
                 routing.insert(row as u32, v.clone());
@@ -5584,6 +5689,7 @@ impl Index {
         let idt = out.idt.unwrap_or_else(crate::idtable::IdTable::empty);
         let vectors = out.vectors.unwrap_or_default();
         let multi = out.multi.unwrap_or_default();
+        let (ignored, shapes) = (Arc::new(ignored.out), Arc::new(shapes));
         let meta = SegMeta {
             rows: n as u32,
             ids: Vec::new(),
@@ -5592,13 +5698,14 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let mb = encode_meta_r(&meta, &multi_markers(&multi), &vectors, &nested, &routing)?;
         if child.is_none() {
             pack_parts(self.storage.as_ref(), base)?;
         }
-        let mut mw = self.storage.create(&file("meta"))?;
-        mw.write_all(&mb)?;
-        mw.finish()?;
+        write_meta(&*self.storage, &file("meta"), |w| {
+            encode_meta_r(w, &meta, &multi_markers(&multi), &vectors, &nested, &routing)
+        })?;
+        let src = SrcFile::open(&*self.storage, &src_path, src_blocks, n as u32)?;
+        let _firm = cdb_common::sync::Firm::new();
         seg_opened(base, child.as_ref());
         Ok(Seg {
             id: seg_id,
@@ -5606,7 +5713,7 @@ impl Index {
             rows: n as u32,
             reader,
             idt,
-            src: SrcFile::open(&*self.storage, &src_path, src_blocks, n as u32)?,
+            src,
             src_path,
             ignored,
             routing,
@@ -5837,15 +5944,13 @@ impl Index {
             sw.push_all(&in_order)?;
             sw.finish()
         };
-        let mut ignored = HashMap::new();
+        let mut ignored = IgnoredRows::default();
         let mut routing = HashMap::new();
         for (row, &i) in order.iter().enumerate() {
             if let Some(r) = &docs[i].doc.routing {
                 routing.insert(row as u32, Arc::from(r.as_str()));
             }
-            if !docs[i].doc.ignored.is_empty() {
-                ignored.insert(row as u32, docs[i].doc.ignored.iter().cloned().collect::<Vec<String>>());
-            }
+            ignored.add(row as u32, docs[i].doc.ignored.iter().map(String::as_str));
         }
         let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
         // the files of the segment parts (ids, vectors, multi-values, ...), before the meta file
@@ -5871,6 +5976,7 @@ impl Index {
         let idt = out.idt.unwrap_or_else(crate::idtable::IdTable::empty);
         let vectors = out.vectors.unwrap_or_default();
         let multi = out.multi.unwrap_or_default();
+        let (ignored, shapes) = (Arc::new(ignored.out), Arc::new(shapes));
         let meta = SegMeta {
             rows: n as u32,
             ids: Vec::new(),
@@ -5879,13 +5985,14 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let mb = encode_meta_r(&meta, &multi_markers(&multi), &vectors, &nested, &routing)?;
         if child.is_none() {
             pack_parts(self.storage.as_ref(), base)?;
         }
-        let mut mw = self.storage.create(&file("meta"))?;
-        mw.write_all(&mb)?;
-        mw.finish()?;
+        write_meta(&*self.storage, &file("meta"), |w| {
+            encode_meta_r(w, &meta, &multi_markers(&multi), &vectors, &nested, &routing)
+        })?;
+        let src = SrcFile::open(&*self.storage, &src_path, src_blocks, n as u32)?;
+        let _firm = cdb_common::sync::Firm::new();
         seg_opened(base, child.as_ref());
         let seg = Seg {
             id: seg_id,
@@ -5893,7 +6000,7 @@ impl Index {
             rows: n as u32,
             reader,
             idt,
-            src: SrcFile::open(&*self.storage, &src_path, src_blocks, n as u32)?,
+            src,
             src_path,
             ignored,
             routing,
@@ -6074,20 +6181,40 @@ impl Index {
     fn warm_merged(shard: &Shard, seg_id: u64) {
         let snap = shard.snapshot();
         if let Some(st) = snap.segs.iter().find(|s| s.seg.id == seg_id) {
-            crate::vectors::warm(&st.seg);
+            // (without the memory for it the first search reads them)
+            let _ = crate::memgov::guarded(|| Ok(crate::pools::merging(|| crate::vectors::warm(&st.seg))));
         }
     }
 
     /// Merges segments into a new one that is ready to be searched; `None` — they have no live rows.
     fn merge_segments(&self, shard: u32, seg_id: u64, sources: &[SegState]) -> EsResult<Option<Seg>> {
-        // streaming merge by columns: memory — one column, not the whole shard (ADR-0029)
-        let merged = self.merge_streaming(shard, seg_id, sources)?;
-        // derived structures of the merged segment (text indexes) are built immediately (ADR-0031): the first
-        // query does not pay for the build
-        if let Some(seg) = merged.as_ref() {
-            crate::segparts::rebuild_all(self, seg, crate::segparts::Rebuild::Merged)?;
+        let merge = || {
+            // streaming merge by columns: memory — one column, not the whole shard (ADR-0029)
+            let merged = self.merge_streaming(shard, seg_id, sources)?;
+            // derived structures of the merged segment (text indexes) are built immediately (ADR-0031): the first
+            // query does not pay for the build
+            if let Some(seg) = merged.as_ref() {
+                crate::segparts::rebuild_all(self, seg, crate::segparts::Rebuild::Merged)?;
+            }
+            Ok(merged)
+        };
+        // (it may be refused when memory is short, and changes nothing before it is published: the sources stay)
+        let merged = crate::memgov::guarded(|| crate::pools::merging(merge));
+        if merged.is_err() {
+            self.forget_files(shard, seg_id);
         }
-        Ok(merged)
+        merged
+    }
+
+    /// Deletes what was written of a segment that was not finished.
+    fn forget_files(&self, shard: u32, seg_id: u64) {
+        let (dir, name) = (format!("{}/{shard}", self.uuid), format!("seg-{seg_id:08}."));
+        for f in self.storage.list(&dir).unwrap_or_default() {
+            if f.rsplit('/').next().is_some_and(|f| f.starts_with(&name)) {
+                let path = if f.contains('/') { f } else { format!("{dir}/{f}") };
+                let _ = self.storage.delete(&path);
+            }
+        }
     }
 
     /// Publishes a merge: `merged` (the live rows `sources` had when the merge started) replaces `sources` in
@@ -7804,8 +7931,8 @@ pub struct SegMeta {
     /// (offset, length, first row) of the `_source` blocks; empty in segments whose `.src` file carries its
     /// block directory in its tail
     pub src_blocks: Vec<(u64, u32, u32)>,
-    pub ignored: HashMap<u32, Vec<String>>,
-    pub shapes: HashMap<String, Arc<Vec<Option<Arc<Vec<Rings>>>>>>,
+    pub ignored: Arc<Ignored>,
+    pub shapes: Arc<Shapes>,
 }
 
 /// Segment description in the shard manifest.
@@ -7858,6 +7985,9 @@ impl Index {
         } else {
             crate::idtable::IdTable::open(self.storage.clone(), &file("ids"))?
         };
+        let src = SrcFile::open(&*self.storage, &file("src"), m.src_blocks, m.rows)?;
+        let src_path = file("src");
+        let firm = cdb_common::sync::Firm::new();
         seg_opened(base, child.as_ref());
         let seg = Seg {
             id,
@@ -7865,8 +7995,8 @@ impl Index {
             rows: m.rows,
             reader,
             idt,
-            src: SrcFile::open(&*self.storage, &file("src"), m.src_blocks, m.rows)?,
-            src_path: file("src"),
+            src,
+            src_path,
             ignored: m.ignored,
             routing,
             shapes: m.shapes,
@@ -7880,6 +8010,7 @@ impl Index {
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
+        drop(firm);
         crate::segparts::rebuild_one(self, &seg, crate::segparts::Rebuild::Opened)?;
         Ok(seg)
     }
@@ -8276,8 +8407,8 @@ mod multi_tests {
             ids: vec!["a".into(), "b".into(), "c".into()],
             vers: vec![(1, 0), (1, 1), (2, 2)],
             src_blocks: vec![(0, 10, 0)],
-            ignored: HashMap::new(),
-            shapes: HashMap::new(),
+            ignored: Default::default(),
+            shapes: Default::default(),
         }
     }
 
@@ -8376,8 +8507,8 @@ mod multi_tests {
             ids: vec![],
             vers: vec![],
             src_blocks: vec![],
-            ignored: HashMap::new(),
-            shapes: HashMap::new(),
+            ignored: Default::default(),
+            shapes: Default::default(),
         };
         let dirs = vec![
             NestedDir {

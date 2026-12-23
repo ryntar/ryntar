@@ -916,6 +916,11 @@ impl Server {
 
     /// Open indices and their segments after a restart (single-node mode).
     pub fn load_catalog(&self) -> EsResult<usize> {
+        // (all of it was accepted: no shortage of memory may leave any out)
+        crate::memgov::acknowledged(|| self.read_catalog())
+    }
+
+    fn read_catalog(&self) -> EsResult<usize> {
         let Ok(size) = self.storage.size("catalog.json") else {
             return Ok(0);
         };
@@ -976,12 +981,9 @@ impl Server {
         let mapping: Mapping = serde_json::from_value(d["mapping"].take()).map_err(bad)?;
         let known = (d["generation"].as_u64().unwrap_or(0), mapping);
         let (generation, mapping) = Index::later_mapping(&*self.storage, &settings.uuid, known)?;
-        // (an index that is there: no shortage of memory may leave it out)
-        let idx = crate::memgov::acknowledged(|| {
-            Index::new(&n, settings, mapping, self.storage.clone(), self.cache.clone())
-        })?
-        .with_generation(generation)
-        .into_shared();
+        let idx = Index::new(&n, settings, mapping, self.storage.clone(), self.cache.clone())?
+            .with_generation(generation)
+            .into_shared();
         idx.load_local()?;
         cat.indices.insert(n, idx);
         Ok(())

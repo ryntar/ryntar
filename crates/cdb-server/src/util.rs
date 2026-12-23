@@ -301,27 +301,93 @@ pub struct Groups {
     pub bytes: usize,
     /// the bytes of the tables of one thread
     table: usize,
-    /// a copy that is not in use, with large tables
-    spare: cdb_common::sync::Mutex<Option<regex::Regex>>,
+    /// copies that are not in use, with large tables
+    spare: cdb_common::sync::Mutex<Vec<regex::Regex>>,
+    /// so many of them stay
+    spares: usize,
 }
 
-/// An expression with large tables of its own: one of those in use stays for the next search.
+/// An expression with large tables of its own: some of those in use stay for the next search.
 pub struct Borrowed<'a> {
     of: &'a Groups,
     re: Option<regex::Regex>,
 }
 
-impl std::ops::Deref for Borrowed<'_> {
-    type Target = regex::Regex;
-    fn deref(&self) -> &regex::Regex {
+/// The library takes the tables of a search from a pool and gives them back when it is over, or when it is unwound: with
+/// half a state in them, for the next one that searches. So nothing ends a search; the memory is looked at before each,
+/// and it takes no more than the tables, which have a limit.
+fn search<T>(f: impl FnOnce() -> T) -> T {
+    crate::memgov::tick("regex");
+    cdb_common::sync::firm(f)
+}
+
+/// An iterator over the matches of an expression, each found by a [`search`].
+struct Searches<I>(std::mem::ManuallyDrop<I>);
+
+impl<I: Iterator> Searches<I> {
+    fn new(make: impl FnOnce() -> I) -> Searches<I> {
+        Searches(std::mem::ManuallyDrop::new(search(make)))
+    }
+}
+
+impl<I: Iterator> Iterator for Searches<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> {
+        search(|| self.0.next())
+    }
+}
+
+impl<I> Drop for Searches<I> {
+    fn drop(&mut self) {
+        // SAFETY: it is dropped here only, and not used after
+        cdb_common::sync::firm(|| unsafe { std::mem::ManuallyDrop::drop(&mut self.0) });
+    }
+}
+
+/// Whether `re`, which others search with too, matches (see [`search`]).
+#[inline]
+pub fn regex_matches(re: &regex::Regex, text: &str) -> bool {
+    search(|| re.is_match(text))
+}
+
+impl Borrowed<'_> {
+    fn re(&self) -> &regex::Regex {
         self.re.as_ref().unwrap_or(&self.of.re)
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        regex_matches(self.re(), text)
+    }
+
+    pub fn captures<'t>(&self, text: &'t str) -> Option<regex::Captures<'t>> {
+        search(|| self.re().captures(text))
+    }
+
+    pub fn find_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> + 's {
+        Searches::new(move || self.re().find_iter(text))
+    }
+
+    pub fn captures_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Captures<'t>> + 's {
+        Searches::new(move || self.re().captures_iter(text))
+    }
+
+    pub fn split<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = &'t str> + 's {
+        Searches::new(move || self.re().split(text))
+    }
+
+    /// The text before the first match, and what follows it.
+    pub fn split_once<'t>(&self, text: &'t str) -> Option<(&'t str, &'t str)> {
+        let m = search(|| self.re().find(text))?;
+        Some((&text[..m.start()], &text[m.end()..]))
     }
 }
 
 impl Drop for Borrowed<'_> {
     fn drop(&mut self) {
         if let (Some(re), false, Ok(mut spare)) = (self.re.take(), std::thread::panicking(), self.of.spare.try_lock()) {
-            spare.get_or_insert(re);
+            if spare.len() < self.of.spares {
+                spare.push(re);
+            }
         }
     }
 }
@@ -339,7 +405,7 @@ impl Groups {
         let row = 2 * 2 * re.captures_len() * std::mem::size_of::<usize>();
         // (a state takes 24 bytes and more; counted only where that estimate says much)
         let mut table = bytes / 24 * row;
-        if table > 1 << 20 {
+        if table > Groups::KEPT {
             use regex_automata::nfa::thompson::NFA;
             let states = NFA::compiler().build(pattern).map_or(bytes / 24, |n| n.states().len());
             table = states * row;
@@ -347,27 +413,28 @@ impl Groups {
         if table > MOST {
             return Err(regex::Error::CompiledTooBig(MOST));
         }
-        let kept = if table > Groups::KEPT {
-            table
-        } else {
-            table * Groups::THREADS
+        let spares = match table > Groups::KEPT {
+            true => ((8 << 20) / table).clamp(1, Groups::THREADS),
+            false => Groups::THREADS,
         };
+        let kept = table * spares;
         Ok(Groups {
             re,
             bytes: bytes + kept,
             table,
             spare: Default::default(),
+            spares,
         })
     }
 
     /// The expression, to search with.
     pub fn get(&self) -> Borrowed<'_> {
         let re = (self.table > Groups::KEPT).then(|| {
-            let spare = self.spare.try_lock().ok().and_then(|mut s| s.take());
+            let spare = self.spare.try_lock().ok().and_then(|mut s| s.pop());
             spare.unwrap_or_else(|| {
                 crate::memgov::made(self.table, "regex");
                 // (a clone has tables of its own)
-                self.re.clone()
+                cdb_common::sync::firm(|| self.re.clone())
             })
         });
         Borrowed { of: self, re }

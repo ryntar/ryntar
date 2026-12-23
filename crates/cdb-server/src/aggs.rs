@@ -3587,20 +3587,14 @@ fn collect_hist(d: &AggDef, p: &Prep, s: &mut St, row: u32) -> EsResult<()> {
 /// document ignored, the further names in the multi-value structure.
 fn ignored_column(st: &SegState) -> (Arc<Dv>, Arc<crate::index::MultiCol>) {
     let rows = st.seg.rows as usize;
-    let mut dict: Vec<Arc<str>> = st
-        .seg
-        .ignored
-        .values()
-        .flatten()
-        .map(|f| Arc::from(f.as_str()))
-        .collect();
+    let names: std::collections::HashSet<&Arc<str>> = st.seg.ignored.values().flat_map(|l| l.iter()).collect();
+    let mut dict: Vec<Arc<str>> = names.into_iter().cloned().collect();
     dict.sort();
-    dict.dedup();
     let code = |f: &str| dict.binary_search_by(|d| (**d).cmp(f)).unwrap_or(0) as u32;
     let mut codes = vec![0u32; rows];
     let mut has = vec![false; rows];
     let mut extra: Vec<(u32, Vec<u32>)> = Vec::new();
-    for (row, fields) in &st.seg.ignored {
+    for (row, fields) in st.seg.ignored.iter() {
         let mut cs: Vec<u32> = fields.iter().map(|f| code(f)).collect();
         cs.sort_unstable();
         cs.dedup();
@@ -6889,14 +6883,16 @@ fn card_estimate_parts(parts: &[Card], precision: u32, ip: bool) -> u64 {
     let n: usize = parts.iter().map(|p| p.keys.len()).sum();
     let hashes: Vec<u64> = if n >= 1 << 16 {
         use rayon::prelude::*;
-        let lists: Vec<Vec<u64>> = parts
-            .par_iter()
-            .flat_map_iter(|p| {
-                let keys: Vec<&TKey> = p.keys.iter().collect();
-                keys.chunks(1 << 15).map(|c| c.to_vec()).collect::<Vec<_>>()
-            })
-            .map(|c| c.into_iter().map(hash).collect())
-            .collect();
+        let lists: Vec<Vec<u64>> = crate::pools::reading(|| {
+            parts
+                .par_iter()
+                .flat_map_iter(|p| {
+                    let keys: Vec<&TKey> = p.keys.iter().collect();
+                    keys.chunks(1 << 15).map(|c| c.to_vec()).collect::<Vec<_>>()
+                })
+                .map(|c| c.into_iter().map(hash).collect())
+                .collect()
+        });
         lists.concat()
     } else {
         parts.iter().flat_map(|p| p.keys.iter().map(hash)).collect()

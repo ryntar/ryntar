@@ -3287,7 +3287,7 @@ impl<'a> ShardCtx<'a> {
         let rows = st.seg.rows;
         let select = |keep: &dyn Fn(&str) -> bool| {
             let mut docs = RoaringBitmap::new();
-            for (row, fields) in &st.seg.ignored {
+            for (row, fields) in st.seg.ignored.iter() {
                 if st.live(*row) && fields.iter().any(|f| keep(f)) {
                     docs.insert(*row);
                 }
@@ -3307,7 +3307,7 @@ impl<'a> ShardCtx<'a> {
                     for fields in s.seg.ignored.values() {
                         n_docs += 1;
                         entries += fields.len() as u64;
-                        df += u64::from(fields.contains(&term));
+                        df += u64::from(fields.iter().any(|f| **f == *term));
                     }
                 }
                 let idf = (1.0 + (n_docs as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln() as f32;
