@@ -1398,7 +1398,6 @@ impl Session {
         if bytes > 4 << 10 && !self.may_hold(bytes) {
             return Some(Reply::err("OOM too much is held for clients that wait"));
         }
-        let keys: Vec<Bytes> = spec.keys(&argv).map(|i| argv[i].clone()).collect();
         let timeout_reply = Reply::NilArray;
         let kv = self.kv.clone();
         let mut waiting: Option<Waiting> = None;
@@ -1426,7 +1425,10 @@ impl Session {
                 let o = kv.run(&argv, &self.opts(true));
                 // (a key that changed type while the client waited does not wake it: Redis serves only the
                 // keys of the type it waits for)
-                let wrong = waiting.is_some() && o.reply.is_wrongtype() && self.source_changed_type(&keys, name);
+                let wrong = o.reply.is_wrongtype()
+                    && waiting
+                        .as_ref()
+                        .is_some_and(|w| self.source_changed_type(&w.keys, name));
                 let moved = waiting.is_some() && matches!(&o.reply, Reply::Err(e) if e.starts_with("TRYAGAIN"));
                 if !o.would_block && !wrong && !moved {
                     self.seq = self.seq.max(o.seq);
@@ -1438,11 +1440,18 @@ impl Session {
             }
             kv.blk.tried(self.id, seen);
             if waiting.is_none() {
+                let long = |i: usize| size_of::<Bytes>() + argv[i].len();
+                if let Err(e) = crate::refuse::fits(spec.keys(&argv).map(long).sum()) {
+                    return Some(Reply::Err(e));
+                }
+                let keys: Vec<Bytes> = spec.keys(&argv).map(|i| argv[i].clone()).collect();
                 let nokey = name == "xreadgroup";
-                kv.blk.register(&keys, self.id, nokey);
+                if let Err(e) = kv.blk.register(&keys, self.id, nokey) {
+                    return Some(Reply::Err(e));
+                }
                 waiting = Some(Waiting {
                     kv: kv.clone(),
-                    keys: keys.clone(),
+                    keys,
                     id: self.id,
                     nokey,
                 });

@@ -962,6 +962,11 @@ fn chosen_for(entry: &J) -> bool {
     entry["chosen"] == json!(true) && entry["history"].as_str().is_some_and(|h| !h.is_empty())
 }
 
+/// Whether the node this entry has chosen is no `replica` that becomes the primary, but still one of that very history.
+fn leads_again(entry: &J, replica: bool, id: &str) -> bool {
+    !replica && chosen_for(entry) && entry["history"] == json!(id)
+}
+
 /// Whether a node that was chosen for the records of `history` becomes the primary: `id` is the history of what it has now
 /// that it follows nobody any more. Without them it waits for a node that has them (`others`: there is one; the leader
 /// chooses that) or gets them back, the former primary, until `waited` is too long.
@@ -2015,6 +2020,15 @@ fn cluster(
         match primary {
             Some(p) if p == me => {
                 kv.settle_moves();
+                // (it was the primary before the one after it went, and never heard of that one: a new history says that
+                // it leads again, or it would have no right to write, see `may_write`)
+                let key = primary_key(count, members.get(&me).copied().unwrap_or(0));
+                let entry = s.meta.get("kv").and_then(|m| m.get(&key));
+                if entry.is_some_and(|e| leads_again(e, kv.repl.replica.load(Ordering::Relaxed), &kv.repl.id())) {
+                    kv.grant(std::time::Instant::now(), crate::util::now_ms() as u64, Duration::ZERO);
+                    kv.promote();
+                    cdb_common::log!(Module::Core, Level::Info, "kv primary on this node again"; offset = kv.repl.end());
+                }
                 if kv.repl.replica.load(Ordering::Relaxed) {
                     let shard = members.get(&me).copied();
                     let entry = s
@@ -2598,6 +2612,20 @@ mod memory_tests {
 #[cfg(test)]
 mod chosen_tests {
     use super::*;
+
+    #[test]
+    fn a_former_primary_that_is_chosen_leads_again() {
+        let chosen = json!({"node": "a", "history": "h", "chosen": true});
+        assert!(leads_again(&chosen, false, "h"));
+        assert!(!leads_again(&chosen, true, "h"), "a replica takes over in its own way");
+        assert!(!leads_again(&chosen, false, "new"), "it has begun a history already");
+        assert!(!leads_again(&json!({"node": "a", "history": "h"}), false, "h"));
+        assert!(!leads_again(
+            &json!({"node": "a", "history": "", "chosen": true}),
+            false,
+            ""
+        ));
+    }
 
     #[test]
     fn a_node_leads_only_with_the_records_it_was_chosen_for() {

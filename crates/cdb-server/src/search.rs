@@ -522,17 +522,23 @@ fn check_tags(opts: &J, path: &[&str]) -> EsResult<()> {
 /// makes an automaton of them, and refuses one that is too complex.)
 const MAX_MASKS: usize = 4_096;
 
-fn parse_source(v: Option<&J>) -> EsResult<SourceFilter> {
-    let filter = parse_masks(v)?;
-    if let SourceFilter::Filter { includes, excludes } = &filter {
-        let n = includes.iter().chain(excludes).filter(|p| p.contains('*')).count();
-        if n > MAX_MASKS {
-            return Err(EsError::illegal(format!(
-                "[_source] has [{n}] patterns, the most is [{MAX_MASKS}]"
-            )));
+impl SourceFilter {
+    /// Every filter that a request gives goes through here.
+    pub(crate) fn checked(self) -> EsResult<SourceFilter> {
+        if let SourceFilter::Filter { includes, excludes } = &self {
+            let n = includes.iter().chain(excludes).filter(|p| p.contains('*')).count();
+            if n > MAX_MASKS {
+                return Err(EsError::illegal(format!(
+                    "[_source] has [{n}] patterns, the most is [{MAX_MASKS}]"
+                )));
+            }
         }
+        Ok(self)
     }
-    Ok(filter)
+}
+
+fn parse_source(v: Option<&J>) -> EsResult<SourceFilter> {
+    parse_masks(v)?.checked()
 }
 
 fn parse_masks(v: Option<&J>) -> EsResult<SourceFilter> {
@@ -3382,8 +3388,112 @@ pub fn filter_source(src: &J, f: &SourceFilter) -> Option<J> {
         SourceFilter::None => None,
         SourceFilter::Filter { includes, excludes } => {
             let mut path = String::new();
-            Some(filter_obj(src, &mut path, includes, excludes))
+            if includes.len() + excludes.len() <= FEW_MASKS {
+                let (inc, exc) = (Few(includes), Few(excludes));
+                return Some(filter_obj(src, &mut path, &inc, &exc));
+            }
+            crate::util::names_of_all(|| {
+                let (inc, exc) = (Many::new(includes), Many::new(excludes));
+                Some(filter_obj(src, &mut path, &inc, &exc))
+            })
         }
+    }
+}
+
+/// So many masks are compared one after another with each member of a document.
+const FEW_MASKS: usize = 32;
+
+/// The includes or the excludes of a `_source`.
+trait Masks {
+    fn none() -> Self;
+    fn is_empty(&self) -> bool;
+    /// Whether one of them is `path`, or a pattern of it.
+    fn meet(&self, path: &str) -> bool;
+    /// Whether `path` lies under one of them.
+    fn above(&self, path: &str) -> bool;
+    /// Whether one of them lies under `path`.
+    fn below(&self, path: &str) -> bool;
+    /// Whether one of them with a wildcard is a pattern of `path`.
+    fn wild(&self, path: &str) -> bool;
+    fn any_wild(&self) -> bool;
+}
+
+struct Few<'a>(&'a [String]);
+
+impl Masks for Few<'_> {
+    fn none() -> Self {
+        Few(&[])
+    }
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn meet(&self, path: &str) -> bool {
+        self.0.iter().any(|m| crate::util::wildcard(m, path))
+    }
+    fn above(&self, path: &str) -> bool {
+        self.0.iter().any(|m| under(path, m))
+    }
+    fn below(&self, path: &str) -> bool {
+        self.0.iter().any(|m| under(m, path))
+    }
+    fn wild(&self, path: &str) -> bool {
+        self.0.iter().any(|m| m.contains('*') && crate::util::wildcard(m, path))
+    }
+    fn any_wild(&self) -> bool {
+        self.0.iter().any(|m| m.contains('*'))
+    }
+}
+
+/// Of many the names are looked up. Putting them in order, and the comparisons with patterns, count for the request as those
+/// with names of fields do ([`crate::util::named`]).
+struct Many<'a> {
+    sorted: Vec<&'a str>,
+    patterns: Vec<&'a str>,
+}
+
+impl<'a> Many<'a> {
+    fn new(masks: &'a [String]) -> Many<'a> {
+        crate::util::name_steps(4 * masks.len());
+        let mut sorted: Vec<&str> = masks.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        let patterns = sorted.iter().copied().filter(|m| m.contains(['*', '?'])).collect();
+        Many { sorted, patterns }
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.sorted.binary_search(&path).is_ok()
+    }
+}
+
+impl Masks for Many<'_> {
+    fn none() -> Self {
+        Many {
+            sorted: Vec::new(),
+            patterns: Vec::new(),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.sorted.is_empty()
+    }
+    fn meet(&self, path: &str) -> bool {
+        self.has(path) || self.patterns.iter().any(|p| crate::util::named(p, path))
+    }
+    fn above(&self, path: &str) -> bool {
+        path.match_indices('.').any(|(i, _)| self.has(&path[..i]))
+    }
+    fn below(&self, path: &str) -> bool {
+        // (the first that is not before `path` and a dot)
+        let dot = |m: &&str| m.as_bytes().iter().cmp(path.as_bytes().iter().chain(b".")).is_lt();
+        let at = self.sorted.partition_point(dot);
+        self.sorted.get(at).is_some_and(|m| under(m, path))
+    }
+    fn wild(&self, path: &str) -> bool {
+        self.patterns
+            .iter()
+            .any(|p| p.contains('*') && crate::util::named(p, path))
+    }
+    fn any_wild(&self) -> bool {
+        self.patterns.iter().any(|p| p.contains('*'))
     }
 }
 
@@ -3395,7 +3505,7 @@ fn under(path: &str, parent: &str) -> bool {
 
 /// The members of an object that the masks keep. `path` is the dotted path of the object (a buffer the
 /// member names are appended to, so that no string is built per member); an empty `inc` keeps everything.
-fn filter_obj(v: &J, path: &mut String, inc: &[String], exc: &[String]) -> J {
+fn filter_obj<M: Masks>(v: &J, path: &mut String, inc: &M, exc: &M) -> J {
     let J::Object(m) = v else { return v.clone() };
     let mut out = Map::new();
     let base = path.len();
@@ -3414,25 +3524,21 @@ fn filter_obj(v: &J, path: &mut String, inc: &[String], exc: &[String]) -> J {
 }
 
 /// One member at `path`: its value as filtered, or `None` when the masks drop it.
-fn filter_member(x: &J, path: &mut String, inc: &[String], exc: &[String]) -> Option<J> {
-    // (a few take less time than to look at the clock)
-    if inc.len() + exc.len() > 32 {
-        crate::util::in_time();
-    }
-    if exc.iter().any(|e| crate::util::wildcard(e, path)) {
+fn filter_member<M: Masks>(x: &J, path: &mut String, inc: &M, exc: &M) -> Option<J> {
+    if exc.meet(path) {
         return None;
     }
-    let full = inc.is_empty() || inc.iter().any(|i| crate::util::wildcard(i, path) || under(path, i));
+    let full = inc.is_empty() || inc.meet(path) || inc.above(path);
     if full {
         // everything below is included; only the excludes can still remove something
         return Some(match x {
             _ if exc.is_empty() => x.clone(),
-            J::Object(_) => filter_obj(x, path, &[], exc),
+            J::Object(_) => filter_obj(x, path, &M::none(), exc),
             J::Array(a) => J::Array(
                 a.iter()
                     .map(|e| {
                         if e.is_object() {
-                            filter_obj(e, path, &[], exc)
+                            filter_obj(e, path, &M::none(), exc)
                         } else {
                             e.clone()
                         }
@@ -3444,10 +3550,10 @@ fn filter_member(x: &J, path: &mut String, inc: &[String], exc: &[String]) -> Op
     }
     // an include may name something below this member: `a.b` under `a`, or a pattern that can match there
     let len = path.len();
-    let mut deeper = inc.iter().any(|i| under(i, path));
-    if !deeper && inc.iter().any(|i| i.contains('*')) {
+    let mut deeper = inc.below(path);
+    if !deeper && inc.any_wild() {
         path.push_str(".x");
-        deeper = inc.iter().any(|i| i.contains('*') && crate::util::wildcard(i, path));
+        deeper = inc.wild(path);
         path.truncate(len);
     }
     if !deeper {
@@ -3555,6 +3661,9 @@ mod source_filter_tests {
                         Some(reference(&doc, "", &inc, &exc)),
                         "includes {inc:?} excludes {exc:?}"
                     );
+                    let (many, no) = (Many::new(&inc), Many::new(&exc));
+                    let same = filter_obj(&doc, &mut String::new(), &many, &no);
+                    assert_eq!(got, Some(same), "as many: includes {inc:?} excludes {exc:?}");
                 }
             }
         }

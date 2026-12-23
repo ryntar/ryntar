@@ -2532,6 +2532,22 @@ const ATTACKS: &[Attack] = &[
         run("let a = []; for (;;) a.push([1, 2, 3]);");
         run("let a = []; for (let i = 0; i < 50; i++) a.push(es('GET', '/few/_search')); return a;");
         run("return search('few', {}).hits.hits.map(h => JSON.stringify(h).repeat(5));");
+        // (texts out of the interpreter)
+        let n = t.n(14_000_000);
+        for code in [
+            format!("return es('GET', '/?' + '&a'.repeat({n}))"),
+            format!("return es('GET', '/' + '%'.repeat({n}))"),
+            format!("return es('PUT', '/few/_doc/3', '{{\"a\":\"' + 'я'.repeat({n}) + '\"}}')"),
+            format!("throw 'x'.repeat({n})"),
+            format!("const e = new Error('x'.repeat({n})); e.stack = 'я'.repeat({n}); throw e"),
+            format!("console.log('x'.repeat({n})); return 1"),
+            format!("JSON.stringify = () => 'x'.repeat({n}); return 1"),
+            format!("return 'x'.repeat({n})"),
+            format!("return redis('SET', 'k', 'я'.repeat({n}))"),
+        ] {
+            run(&code);
+        }
+        run(&format!("/*{}*/ return 1", "a".repeat(t.n(90_000_000))));
     }),
     // --- kv over HTTP
     ("values and indices of kv over http", |t| {
@@ -4424,6 +4440,116 @@ const ATTACKS: &[Attack] = &[
         ]]);
         t.redis(&[words("FUNCTION FLUSH")]);
     }),
+    ("kv values and libraries that say more than they are", |t| {
+        if t.kv.is_none() {
+            return;
+        }
+        // (libraries of a hundred bytes that say a megabyte each)
+        let mut dump = String::from("RYNTARFN1");
+        for i in 0..t.n(4_000) {
+            let c = format!(
+                "#!lua name=l{i}\nredis.register_function{{function_name='f{i}',callback=function() end,description=('\\255'):rep(349000)}}"
+            );
+            // (288 bytes: a length that is text)
+            dump.push_str(&format!("\0\0\x01\x20{c:<288}"));
+        }
+        t.redis(&[vec!["FUNCTION".into(), "RESTORE".into(), dump]]);
+        // (a sparse HyperLogLog of 32 million runs)
+        for runs in ["\u{3f}".repeat(256), "\0".repeat(t.n(32 << 20))] {
+            let hll = format!("HYLL\x01{}{runs}", "\0".repeat(11));
+            t.redis(&[vec!["SET".into(), "hll".into(), hll]]);
+            t.redis(&[words("PFDEBUG DECODE hll")]);
+        }
+        t.redis(&[words("DEL hll")]);
+        // (lists of one element more than a power of two)
+        for p in 18..=(17 + t.n(8)) {
+            for made in ["t", "{map=t}", "{set=t}"] {
+                let code = format!("local t={{}} for i=1,{} do t[i]=1 end return {made}", (1 << p) + 1);
+                t.redis(&[vec!["EVAL".into(), code, "0".into()]]);
+            }
+        }
+        t.redis(&[words("FUNCTION FLUSH")]);
+    }),
+    ("bulk items of names that are longer when they are told", |t| {
+        let name = "%01".repeat(1_000);
+        for n in [60_000, 150_000] {
+            let b = "{\"delete\":{\"_id\":\"1\"}}\n".repeat(t.n(n));
+            t.send("POST", &format!("/A{name}/_bulk"), &b);
+        }
+        let id = "\\u0001".repeat(80);
+        let b = format!("{{\"delete\":{{\"_id\":\"{id}\"}}}}\n").repeat(t.n(20_000));
+        t.send("POST", "/few/_bulk", &b);
+    }),
+    ("kv notes of long keys for many patterns", |t| {
+        let Some(kv) = t.kv else { return };
+        t.redis(&[words("CONFIG SET notify-keyspace-events KEA")]);
+        let mut c = TcpStream::connect(kv).expect("connect");
+        let n = t.n(1_000);
+        let mut b = format!("*{}\r\n$10\r\nPSUBSCRIBE\r\n", n + 1);
+        for i in 1..=n {
+            b.push_str(&format!("${i}\r\n{}\r\n", "*".repeat(i)));
+        }
+        c.write_all(b.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let key = "k".repeat(t.n(1_000_000));
+        let cmd = |a: &[&str]| t.redis(&[a.iter().map(|x| x.to_string()).collect()]);
+        cmd(&["SET", &key, "v"]);
+        cmd(&["EVAL", "return redis.call('SET', KEYS[1], 'w')", "1", &key]);
+        t.redis(&[
+            words("MULTI"),
+            vec!["SET".into(), key.clone(), "x".into()],
+            words("EXEC"),
+        ]);
+        cmd(&["DEL", &key]);
+        drop(c);
+        t.redis(&[vec![
+            "CONFIG".into(),
+            "SET".into(),
+            "notify-keyspace-events".into(),
+            "".into(),
+        ]]);
+    }),
+    ("kv clients that wait for many keys", |t| {
+        let Some(kv) = t.kv else { return };
+        let n = t.n(458_000);
+        let ask = |head: &str, tail: Vec<String>, names: &dyn Fn(usize) -> String, n: usize| {
+            let mut a = words(head);
+            a.extend((0..n).map(names));
+            a.extend(tail);
+            let mut b = format!("*{}\r\n", a.len());
+            // (this process has the memory of the server)
+            b.reserve_exact(a.iter().map(|x| x.len() + 16).sum());
+            for x in &a {
+                b.push_str(&format!("${}\r\n", x.len()));
+                b.push_str(x);
+                b.push_str("\r\n");
+            }
+            b
+        };
+        let mut open = Vec::new();
+        for c in 0..4 {
+            let mut s = TcpStream::connect(kv).expect("connect");
+            let b = ask(
+                "XREAD BLOCK 0 STREAMS",
+                vec!["1".into(); n],
+                &|i| format!("{c}{i:x}"),
+                n,
+            );
+            let _ = s.write_all(b.as_bytes());
+            open.push(s);
+        }
+        for head in ["BLPOP", "BZPOPMIN"] {
+            let mut s = TcpStream::connect(kv).expect("connect");
+            let _ = s.write_all(ask(head, vec!["0".into()], &|i| format!("{head}{i:x}"), n).as_bytes());
+            open.push(s);
+        }
+        let mut s = TcpStream::connect(kv).expect("connect");
+        let long = "k".repeat(t.n(60_000_000));
+        let _ = s.write_all(ask("XREAD BLOCK 0 STREAMS", vec!["1".into()], &|_| long.clone(), 1).as_bytes());
+        open.push(s);
+        std::thread::sleep(Duration::from_secs(3));
+        t.redis(&[words("SET a b")]);
+    }),
     ("kv changes of values that are shared", |t| {
         let cmd = |a: &[&str]| t.redis(&[a.iter().map(|x| x.to_string()).collect()]);
         // (a power of two each: no room to spare)
@@ -4501,6 +4627,50 @@ const ATTACKS: &[Attack] = &[
                 json!({"_source": {"excludes": masks(n)}}),
             );
         }
+        let docs: Vec<Value> = (0..t.n(200))
+            .map(|_| json!({"_index": i, "_id": "1", "_source": masks(4_000)}))
+            .collect();
+        t.json("POST", "/_mget", json!({"docs": docs}));
+        t.json(
+            "POST",
+            "/_mget",
+            json!({"docs": [{"_index": i, "_id": "1", "_source": masks(200_000)}]}),
+        );
+        t.wipe(&i);
+    }),
+    ("many names and hits to highlight", |t| {
+        let i = t.ix();
+        let fields = map(1_000, |f| (format!("f{f}"), json!({"type": "text"})));
+        t.ok("PUT", &format!("/{i}"), json!({"mappings": {"properties": fields}}));
+        let bulk = "{\"index\":{}}\n{\"f0\":\"a\"}\n".repeat(t.n(10_000));
+        t.send("POST", &format!("/{i}/_bulk?refresh=true"), &bulk);
+        let names: Vec<String> = (0..t.n(200_000)).map(|n| format!("x{n}")).collect();
+        let should = json!([{"match_all": {}}, {"multi_match": {"query": "a", "fields": names}}]);
+        t.json(
+            "POST",
+            &format!("/{i}/_search"),
+            json!({"size": 10_000, "_source": false, "query": {"bool": {"should": should}}, "highlight": {"fields": {"*": {}}}}),
+        );
+        t.wipe(&i);
+    }),
+    ("open scrolls of long query strings", |t| {
+        let i = t.ix();
+        let fields = map(1_000, |f| (format!("f{f}"), json!({"type": "text"})));
+        t.ok("PUT", &format!("/{i}"), json!({"mappings": {"properties": fields}}));
+        for d in 0..3 {
+            t.ok("PUT", &format!("/{i}/_doc/{d}?refresh=true"), json!({"f0": "a"}));
+        }
+        let text = (0..t.n(1_000)).map(|w| format!("w{w}")).collect::<Vec<_>>().join(" ");
+        for _ in 0..20 {
+            t.json(
+                "POST",
+                &format!("/{i}/_search?scroll=1h"),
+                json!({"size": 1, "query": {"query_string": {"query": format!("a {text}"), "fields": ["f*"]}}}),
+            );
+        }
+        // (nothing of what the scrolls found is kept with them)
+        t.ok("GET", &format!("/{i}/_search"), json!({}));
+        t.send("DELETE", "/_search/scroll/_all", "");
         t.wipe(&i);
     }),
     ("kv long names and texts of scripts", |t| {

@@ -71,6 +71,22 @@ pub enum Node {
     Boost(Box<Node>, f32),
 }
 
+impl Node {
+    /// The bytes of all its texts.
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Node::Text { text, .. } | Node::Phrase { text, .. } => text.len(),
+            Node::Prefix { value, .. } => value.len(),
+            Node::Wildcard { pattern, .. } | Node::Regex { pattern, .. } => pattern.len(),
+            Node::Fuzzy { term, .. } => term.len(),
+            Node::Range { lo, hi, .. } => [lo, hi].into_iter().flatten().map(|x| x.0.len()).sum(),
+            Node::Bool(all) => all.iter().map(|x| x.1.bytes()).sum(),
+            Node::Boost(x, _) => x.bytes(),
+            Node::Exists(_) | Node::MatchAll | Node::MatchNone => 0,
+        }
+    }
+}
+
 /// How words become queries: the `query_string` / `simple_query_string` parameters.
 #[derive(Clone, Debug)]
 pub struct Opts {

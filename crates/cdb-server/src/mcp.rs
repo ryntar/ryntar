@@ -34,6 +34,8 @@ const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LOG_LINES: usize = 100;
 const MAX_RESULT: usize = 4 << 20;
 const MAX_BATCH: usize = 100;
+/// Bytes of a program.
+const MAX_CODE: usize = 1 << 20;
 /// Bytes of the id of a message: each answer has a copy of it.
 const MAX_ID: usize = 1024;
 /// The bytes of all log lines together; what is past them is cut.
@@ -160,6 +162,10 @@ fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits:
         "tools/call" => match p["name"].as_str() {
             Some("run") => {
                 let code = p["arguments"]["code"].as_str().unwrap_or("");
+                if code.len() > MAX_CODE {
+                    let why = format!("[code] is {} bytes, more than {MAX_CODE}", code.len());
+                    return Some(rpc_error(&id, -32602, why));
+                }
                 // (nothing is thrown through the interpreter; what the program asks for may end)
                 let run = crate::memgov::unstoppable(|| run(core, cfg, db, role, limits, code));
                 let (ok, text) = match run {
@@ -204,24 +210,41 @@ fn tools(cfg: &McpConfig) -> J {
     }])
 }
 
-/// The JavaScript around the host functions (`__es`, `__redis`, `__log` take and give JSON text).
+/// The JavaScript around the host functions (`__es`, `__redis`, `__log` take and give JSON text). A program does not get at
+/// those themselves: nothing is refused while one takes a text out of the interpreter, so whatever leaves it, the result
+/// and the errors too, goes through `text`, `cut` or `held` here first, which use nothing that a program can replace.
 const PRELUDE: &str = r#"
 (function (g) {
+  const { __es: es0, __redis: redis0, __log: log0, __room: room } = g;
+  delete g.__es; delete g.__redis; delete g.__log; delete g.__room;
+  const { parse, stringify } = JSON, S = String, E = Error, R = RangeError;
+  const call = Reflect.apply, slice = String.prototype.slice;
+  const cut = (s, n) => s.length > n ? call(slice, s, [0, n]) : s;
+  const text = (x, n, what) => {
+    const s = S(x);
+    if (s.length > n) throw new R(what + " is " + s.length + " characters, more than " + n);
+    return s;
+  };
+  const held = (x) => {
+    const s = S(x);
+    if (!room(s.length)) throw new E("the server has no memory for " + s.length + " characters now");
+    return s;
+  };
   const host = (r) => {
-    const o = JSON.parse(r);
+    const o = parse(r);
     if (o.ok) return o.v;
-    const e = new Error(o.e);
+    const e = new E(o.e);
     if (o.status !== undefined) { e.status = o.status; e.body = o.body; }
     throw e;
   };
   g.es = (method, path, body) =>
-    host(__es(String(method), String(path), body === undefined ? "" :
-      (typeof body === "string" ? body : JSON.stringify(body))));
+    host(es0(text(method, 16, "the method"), text(path, 16384, "the path"), body === undefined ? "" :
+      held(typeof body === "string" ? body : stringify(body))));
   g.search = (index, body) => g.es("POST", "/" + encodeURIComponent(index) + "/_search", body || {});
   g.index = (index, doc, id) => id === undefined
     ? g.es("POST", "/" + encodeURIComponent(index) + "/_doc", doc)
     : g.es("PUT", "/" + encodeURIComponent(index) + "/_doc/" + encodeURIComponent(id), doc);
-  g.redis = (...args) => host(__redis(JSON.stringify(args.map(String))));
+  g.redis = (...args) => host(redis0(held(stringify(args.map((x) => S(x))))));
   // (the interpreter does not look at the clock inside these, and an array may be long and empty)
   for (const k of Object.getOwnPropertyNames(Array.prototype)) {
     const f = Array.prototype[k];
@@ -236,7 +259,25 @@ const PRELUDE: &str = r#"
   }
   Object.defineProperty(Array.prototype, Symbol.iterator,
     { value: Array.prototype.values, writable: true, configurable: true, enumerable: false });
-  g.console = { log: (...a) => __log(a.map((x) => typeof x === "string" ? x : JSON.stringify(x)).join(" ")) };
+  g.console = { log: (...a) => log0(cut(S(a.map((x) => typeof x === "string" ? x : stringify(x)).join(" ")), 65536)) };
+  return {
+    result: (v) => {
+      const s = stringify(v);
+      if (s === undefined) return "null";
+      if (s.length > 4194304) throw new R("the result is " + s.length + " bytes, more than 4194304: return less");
+      return s;
+    },
+    error: (e) => {
+      try {
+        if (typeof e === "string") return cut(e, 65536);
+        if (e instanceof E) {
+          const m = cut(S(e.message), 65536), at = e.stack;
+          return at ? m + "\n" + cut(S(at), 65536) : m;
+        }
+      } catch (_) { /* it throws when it is looked at */ }
+      return "the program threw";
+    },
+  };
 })(globalThis);
 "#;
 
@@ -412,26 +453,24 @@ fn run(
             .map_err(js)?,
         )
         .map_err(js)?;
-        ctx.eval::<(), _>(PRELUDE).map_err(js)?;
-        let wrapped = format!("JSON.stringify((function () {{\n{code}\n}})())");
-        match ctx.eval::<rquickjs::Value, _>(wrapped) {
-            Ok(v) => Ok(v
-                .as_string()
-                .and_then(|s| s.to_string().ok())
-                .unwrap_or_else(|| "null".into())),
+        // (a character of the interpreter is up to three bytes here)
+        let room = |n: f64| n < 65536.0 || crate::memgov::fits((n as usize).saturating_mul(3));
+        g.set("__room", Function::new(ctx.clone(), room).map_err(js)?)
+            .map_err(js)?;
+        let out: rquickjs::Object = ctx.eval(PRELUDE).map_err(js)?;
+        let result: Function = out.get("result").map_err(js)?;
+        let error: Function = out.get("error").map_err(js)?;
+        let wrapped = format!("(function () {{\n{code}\n}})()");
+        let done = ctx
+            .eval::<rquickjs::Value, _>(wrapped)
+            .and_then(|v| result.call::<_, String>((v,)));
+        match done {
+            Ok(text) => Ok(text),
             Err(rquickjs::Error::Exception) => {
                 let ex = ctx.catch();
-                let msg = ex
-                    .as_exception()
-                    .map(|e| {
-                        let m = e.message().unwrap_or_default();
-                        match e.stack() {
-                            Some(s) if !s.is_empty() => format!("{m}\n{s}"),
-                            _ => m,
-                        }
-                    })
-                    .or_else(|| ex.as_string().and_then(|s| s.to_string().ok()))
-                    .unwrap_or_else(|| "the program threw".into());
+                let msg = error
+                    .call::<_, String>((ex,))
+                    .unwrap_or_else(|_| "the program threw".into());
                 if Instant::now() >= deadline {
                     Err(format!("the call ran out of time ({} ms)", cfg.timeout.as_millis()))
                 } else {

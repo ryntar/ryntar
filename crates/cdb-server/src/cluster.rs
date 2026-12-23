@@ -4583,13 +4583,13 @@ pub(crate) fn publish_shards(n: &Node, i: &Index) -> HashMap<u32, String> {
 }
 
 /// Send operations to primary copies (in parallel by shard), retrying on primary change.
-/// `held`: bytes the answer has already.
+/// `held`: bytes that what the answer has already will take.
 fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool, held: usize) -> EsResult<Vec<(usize, String, J)>> {
     // (from the first shard on nothing is refused: the texts sent to the nodes and the answers have to have their place)
-    let text: usize = ops.iter().map(|o| o.op.src.len() + o.op.id.len()).sum();
-    let answer: usize = ops.iter().map(|o| ANSWER + o.index.name.len() + o.op.id.len()).sum();
-    // (what there is of it is made into a tree of its own and into a text)
-    crate::memgov::check_room(answer + 2 * text + 2 * held, "<bulk>")?;
+    let ids: usize = ops.iter().map(|o| util::escaped(&o.op.id)).sum();
+    let text: usize = ops.iter().map(|o| util::escaped(&o.op.src)).sum::<usize>() + ids;
+    let answer: usize = ops.iter().map(|o| ANSWER + o.index.name.len()).sum::<usize>() + 3 * ids;
+    crate::memgov::check_room(answer + 2 * text + held, "<bulk>")?;
     let mut groups: BTreeMap<(String, u32), (Vec<usize>, ShardBulk)> = BTreeMap::new();
     for WOp { pos, index, op } in ops {
         let sh = index.shard_of(&op.id, op.routing.as_deref());
@@ -5352,9 +5352,11 @@ fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Respo
     let (ops, errs) = parse_bulk(n, req, default_index, &mut press)?;
     let held = errs
         .iter()
-        .map(|(_, a, it): &(usize, String, J)| 128 + a.len() + util::json_heap(it));
-    let held = held.sum();
+        // (it is made into a tree of its own, and that into a text, which is copied while it grows)
+        .map(|(_, a, it): &(usize, String, J)| 2 * (128 + a.len() + util::json_heap(it)) + 3 * util::json_text(it));
+    let held: usize = held.sum();
     let mut all = send_ops(n, ops, refresh, held)?;
+    crate::memgov::granted(held);
     all.extend(errs);
     all.sort_by_key(|x| x.0);
     let errors = all.iter().any(|(_, _, it)| it.get("error").is_some());

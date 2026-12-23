@@ -30,6 +30,69 @@ struct Pit {
     expires: Instant,
 }
 
+/// The items of the answer to a bulk, as they are written: comma-separated, after a place for the head of the answer.
+/// Operations are done while they are made, so nothing of them is refused. Each has its place from the beginning, in which
+/// it can say what became of its operation; the text of an error that takes more gets it as long as there is room.
+struct BulkItems {
+    buf: Vec<u8>,
+    /// the places of the operations that have no item yet
+    owed: usize,
+}
+
+impl BulkItems {
+    const HEAD: usize = 64;
+    /// What follows the items.
+    const TAIL: usize = 64;
+    /// What an item takes besides the action and the names.
+    const ITEM: usize = 224;
+
+    fn new(owed: usize) -> BulkItems {
+        let mut buf = Vec::with_capacity(Self::HEAD + owed + Self::TAIL);
+        buf.resize(Self::HEAD, b' ');
+        BulkItems { buf, owed }
+    }
+
+    /// An item that keeps to its `place`.
+    fn write(&mut self, place: usize, f: impl FnOnce(&mut Vec<u8>)) {
+        self.owed = self.owed.saturating_sub(place);
+        if self.buf.len() > Self::HEAD {
+            self.buf.push(b',');
+        }
+        f(&mut self.buf);
+    }
+
+    fn push(&mut self, item: &J, place: usize) {
+        let takes = 1 + util::json_text(item);
+        let need = self.buf.len() + takes + self.owed.saturating_sub(place) + Self::TAIL;
+        if need > self.buf.capacity() {
+            // (what grows is copied)
+            let want = need.max(self.buf.capacity() + self.buf.capacity() / 2);
+            if !crate::memgov::fits(want) {
+                return self.write(place, |out| {
+                    out.extend_from_slice(&util::to_json_bytes(&Self::short(item)))
+                });
+            }
+            self.buf.reserve_exact(want - self.buf.len());
+        }
+        self.write(place, |out| out.extend_from_slice(&util::to_json_bytes(item)));
+    }
+
+    /// The item of an error without its text.
+    fn short(item: &J) -> J {
+        let Some((action, it)) = item.as_object().and_then(|o| o.iter().next()) else {
+            return J::Null;
+        };
+        let typ = match it["error"]["type"].as_str() {
+            Some(t) if t.len() <= 64 => t,
+            _ => "exception",
+        };
+        json!({ action.as_str(): {
+            "_index": it["_index"], "_id": it["_id"], "status": it["status"],
+            "error": {"type": typ, "reason": "no memory for the reason"},
+        }})
+    }
+}
+
 struct Scroll {
     targets: Vec<Target>,
     owner: Option<&'static str>,
@@ -3219,19 +3282,27 @@ impl Server {
         );
         // the items, serialized as they come (comma-separated), after a place for the head of the answer. They have their
         // place before the first operation is done: from there on nothing is refused but single operations.
-        const HEAD: usize = 64;
-        const ITEM: usize = 224;
-        let place = |op: &Op| ITEM + op.0.len() + op.1.len() + op.2.as_ref().map_or(20, |id| id.len());
-        let place = HEAD + ops.iter().map(place).sum::<usize>();
-        crate::memgov::take(2 * place, "<http_response>");
-        let mut items: Vec<u8> = Vec::with_capacity(place);
-        items.resize(HEAD, b' ');
-        let push_item = |items: &mut Vec<u8>, v: &J| {
-            if items.len() > HEAD {
-                items.push(b',');
-            }
-            items.extend_from_slice(&util::to_json_bytes(v));
+        const HEAD: usize = BulkItems::HEAD;
+        // (as they are written: a name that is wrong may be all control characters. One that is right tells the index
+        // behind it, whose name is no longer than 255 bytes)
+        let names: HashMap<&str, usize> = targets
+            .iter()
+            .map(|(name, t)| {
+                let index = match t {
+                    Some(Ok((i, _))) => i.name.len(),
+                    Some(Err(_)) => 0,
+                    None => 255,
+                };
+                (*name, util::escaped(name).max(index))
+            })
+            .collect();
+        let place = |op: &Op| {
+            let id = op.2.as_deref().map_or(20, util::escaped);
+            BulkItems::ITEM + op.0.len() + id + names.get(op.1.as_str()).copied().unwrap_or(255)
         };
+        let owed = ops.iter().map(place).sum::<usize>();
+        crate::memgov::take(2 * (HEAD + owed), "<http_response>");
+        let mut items = BulkItems::new(owed);
         crate::memgov::commit();
         // (a `drop` processor: the item is acknowledged and nothing is written)
         let noop = |(action, idx, id, ..): &Op| {
@@ -3240,23 +3311,23 @@ impl Server {
                 "_shards": {"total": 0, "successful": 0, "failed": 0}, "status": 200
             }})
         };
-        let mut patience = std::time::Duration::from_secs(5);
+        // (once a part was refused all after it are: a later operation on a document must not overtake an earlier one that
+        // the client sends again)
+        let mut refused = None;
         for window in windows {
-            let room = match window.start {
-                0 => Ok(()),
-                _ => crate::memgov::settled(req.body.len(), patience),
-            };
-            if let Err(full) = room {
-                patience = std::time::Duration::ZERO;
+            if window.start > 0 && refused.is_none() {
+                refused = crate::memgov::settled(req.body.len(), std::time::Duration::from_secs(5)).err();
+            }
+            if let Some(full) = &refused {
                 for (i, op) in window.clone().zip(&ops[window]) {
                     if dropped.get(i) == Some(&true) {
-                        push_item(&mut items, &noop(op));
+                        items.push(&noop(op), place(op));
                         continue;
                     }
                     errors = true;
                     let own = ingest_errors.get(i).and_then(Option::as_ref);
-                    let it = Self::item_err(&op.1, op.2.as_deref().unwrap_or(""), own.unwrap_or(&full));
-                    push_item(&mut items, &json!({ op.0.as_str(): it }));
+                    let it = Self::item_err(&op.1, op.2.as_deref().unwrap_or(""), own.unwrap_or(full));
+                    items.push(&json!({ op.0.as_str(): it }), place(op));
                 }
                 continue;
             }
@@ -3366,7 +3437,7 @@ impl Server {
             for (k, (op, prep)) in ops[window.clone()].iter().zip(prepared).enumerate() {
                 let i = window.start + k;
                 if dropped.get(i) == Some(&true) {
-                    push_item(&mut items, &noop(op));
+                    items.push(&noop(op), place(op));
                     continue;
                 }
                 let (action, idx, id, src, retry, cas) = op;
@@ -3431,10 +3502,10 @@ impl Server {
                 })();
                 match res {
                     Ok((index, id, o, st)) => {
-                        if items.len() > HEAD {
-                            items.push(b',');
-                        }
-                        Self::write_item_ok(&mut items, action.as_str(), &index, &id, &o, st, Self::forced(req));
+                        let forced = Self::forced(req);
+                        items.write(place(op), |out| {
+                            Self::write_item_ok(out, action.as_str(), &index, &id, &o, st, forced)
+                        });
                         if !touched.iter().any(|t| t.name == index.name) {
                             touched.push(index);
                         }
@@ -3442,15 +3513,14 @@ impl Server {
                     Err(e) => {
                         errors = true;
                         let e = kept.keep(e);
-                        push_item(
-                            &mut items,
-                            &json!({ action.as_str(): Self::item_err(idx, id.as_deref().unwrap_or(""), &e) }),
-                        );
+                        let it = Self::item_err(idx, id.as_deref().unwrap_or(""), &e);
+                        items.push(&json!({ action.as_str(): it }), place(op));
                     }
                 }
             }
         }
         self.after_write(req, &touched)?;
+        let mut items = items.buf;
         items.push(b']');
         if let Some(t) = ingest_took {
             items.extend_from_slice(format!(",\"ingest_took\":{t}").as_bytes());
@@ -3562,26 +3632,28 @@ impl Server {
         for index in &list {
             if let Some((src, seq, ver)) = index.get_doc(id, req.param("routing"), realtime)? {
                 let source: J = serde_json::from_slice(&src).unwrap_or(J::Null);
-                let filter = match (
-                    req.param("_source"),
-                    req.param("_source_includes"),
-                    req.param("_source_excludes"),
-                ) {
-                    (Some("false"), _, _) => search::SourceFilter::None,
-                    (Some(s), _, _) if s != "true" => search::SourceFilter::Filter {
-                        includes: s.split(',').map(String::from).collect(),
-                        excludes: vec![],
+                let filter = search::SourceFilter::checked(
+                    match (
+                        req.param("_source"),
+                        req.param("_source_includes"),
+                        req.param("_source_excludes"),
+                    ) {
+                        (Some("false"), _, _) => search::SourceFilter::None,
+                        (Some(s), _, _) if s != "true" => search::SourceFilter::Filter {
+                            includes: s.split(',').map(String::from).collect(),
+                            excludes: vec![],
+                        },
+                        (_, Some(i), e) => search::SourceFilter::Filter {
+                            includes: i.split(',').map(String::from).collect(),
+                            excludes: e.map(|e| e.split(',').map(String::from).collect()).unwrap_or_default(),
+                        },
+                        (_, None, Some(e)) => search::SourceFilter::Filter {
+                            includes: vec![],
+                            excludes: e.split(',').map(String::from).collect(),
+                        },
+                        _ => search::SourceFilter::All,
                     },
-                    (_, Some(i), e) => search::SourceFilter::Filter {
-                        includes: i.split(',').map(String::from).collect(),
-                        excludes: e.map(|e| e.split(',').map(String::from).collect()).unwrap_or_default(),
-                    },
-                    (_, None, Some(e)) => search::SourceFilter::Filter {
-                        includes: vec![],
-                        excludes: e.split(',').map(String::from).collect(),
-                    },
-                    _ => search::SourceFilter::All,
-                };
+                )?;
                 let mut b =
                     json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1});
                 // (without `_source` Elasticsearch loads no stored metadata fields)
@@ -4013,7 +4085,11 @@ impl Server {
                 Scroll {
                     targets: targets.clone(),
                     owner: crate::scope::caller(),
-                    req: Arc::new(sreq),
+                    // (what was found of names is not kept with it)
+                    req: Arc::new(SearchReq {
+                        names: Default::default(),
+                        ..sreq
+                    }),
                     cursor: page.last().map(search::Cursor::of),
                     expires: Instant::now() + ka,
                 },
@@ -4093,6 +4169,7 @@ impl Server {
             (s.targets.clone(), s.req.clone(), s.cursor.clone())
         };
         let mut sreq = SearchReq::clone(&sreq);
+        sreq.names = Default::default();
         sreq.cursor = cursor;
         sreq.aggs = None;
         sreq.track_total = sreq.track_total.or(Some(10_000));

@@ -324,6 +324,27 @@ thread_local! {
     static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Room for `n` more elements in a list of the reply being made: nothing is refused here, and what grows is copied, so both
+/// have to fit. False: they do not, and the reply ends.
+fn more_room<T>(out: &mut Vec<T>, n: usize) -> bool {
+    let cap = out.len().saturating_add(n);
+    let bytes = cap.saturating_mul(size_of::<T>());
+    // (the elements themselves are counted as they come)
+    let spare = (cap - out.len()).saturating_mul(size_of::<T>());
+    if LEFT.get() <= spare || bytes >= 128 << 10 && refuse::left() < bytes {
+        LEFT.set(0);
+        return false;
+    }
+    out.reserve_exact(n);
+    true
+}
+
+/// [`more_room`] for the next one, twice as many as there are.
+#[inline]
+fn one_more<T>(out: &mut Vec<T>) -> bool {
+    out.len() < out.capacity() || more_room(out, out.len().max(4))
+}
+
 fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
     // (a table that holds itself: Redis stops where its Lua stack ends)
     if depth >= 200 {
@@ -380,6 +401,9 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
             if let Ok(Value::Table(m)) = t.raw_get::<Value>("map") {
                 let mut out = Vec::new();
                 for (k, v) in m.pairs::<Value, Value>().flatten() {
+                    if !one_more(&mut out) {
+                        break;
+                    }
                     out.push((from_lua_at(&k, v3, depth + 1), from_lua_at(&v, v3, depth + 1)));
                     if LEFT.get() == 0 {
                         break;
@@ -390,6 +414,9 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
             if let Ok(Value::Table(m)) = t.raw_get::<Value>("set") {
                 let mut out = Vec::new();
                 for (k, _) in m.pairs::<Value, Value>().flatten() {
+                    if !one_more(&mut out) {
+                        break;
+                    }
                     out.push(from_lua_at(&k, v3, depth + 1));
                     if LEFT.get() == 0 {
                         break;
@@ -403,12 +430,21 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
                 }
                 return Reply::Bulk(x.as_bytes().to_vec());
             }
+            // (a list is as long as the table says, or a little longer where it has holes)
             let mut out = Vec::new();
+            if !more_room(&mut out, t.raw_len()) {
+                return Reply::Nil;
+            }
             let mut i = 1;
             loop {
                 match t.raw_get::<Value>(i) {
                     Ok(Value::Nil) | Err(_) => break,
-                    Ok(x) => out.push(from_lua_at(&x, v3, depth + 1)),
+                    Ok(x) => {
+                        if !one_more(&mut out) {
+                            break;
+                        }
+                        out.push(from_lua_at(&x, v3, depth + 1));
+                    }
                 }
                 if LEFT.get() == 0 {
                     break;
@@ -934,7 +970,11 @@ fn taken(x: &mlua::String) -> mlua::Result<String> {
         left.is_some_and(|left| left.checked_sub(bytes).map(|n| *left = n).is_some())
     });
     match fits {
-        true => Ok(x.to_string_lossy()),
+        true => {
+            let mut s = x.to_string_lossy();
+            s.shrink_to_fit();
+            Ok(s)
+        }
         false => Err(lerr("the names and descriptions of the functions are too long")),
     }
 }
@@ -1854,7 +1894,7 @@ impl Kv {
         let (reply, c) = self.script_in(None, argv, o);
         let mut seq = 0;
         if let Some(mut c) = c {
-            let _firm = cdb_common::sync::Firm::new();
+            let firm = cdb_common::sync::Firm::new();
             let recs = std::mem::take(&mut c.fx.journal);
             seq = if recs.len() > 1 {
                 let mut all = vec![vec![b"MULTI".to_vec()]];
@@ -1866,6 +1906,7 @@ impl Kv {
             };
             let fx = std::mem::take(&mut c.fx);
             drop(c);
+            drop(firm);
             self.post(fx);
         }
         Out {
@@ -2404,11 +2445,27 @@ impl Kv {
             return (Reply::err(NO_LUA), 0);
         };
         let mut libs = Vec::new();
+        // (what the functions of all of them say of themselves: it is here, and once more when they are taken in)
+        let mut told = 0usize;
+        let oom = |e: String| (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
         for c in &codes {
+            // (each may say as much as [`most_told`] lets it, however short it is, and nothing is refused in there)
+            if let Err(e) = refuse::fits(told.saturating_add(2 * most_told(c.len()))) {
+                return oom(e);
+            }
             match e.load_lib(c) {
-                Ok((n, fs)) => libs.push((n, fs)),
+                Ok((n, fs)) => {
+                    let of = |(name, f, _): &(String, Func, Function)| {
+                        200 + name.len() + f.desc.as_ref().map_or(0, |d| d.len())
+                    };
+                    told += fs.iter().map(of).sum::<usize>();
+                    libs.push((n, fs));
+                }
                 Err(m) => return (Reply::Err(m), 0),
             }
+        }
+        if let Err(Reply::Err(e)) = refuse::kept(2 * told) {
+            return oom(e);
         }
         // (the libraries that go first: every one with FLUSH, those of the same names with REPLACE)
         let restored: std::collections::HashSet<String> = libs.iter().map(|(n, _)| n.to_ascii_lowercase()).collect();

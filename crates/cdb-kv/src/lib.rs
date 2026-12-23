@@ -807,7 +807,7 @@ impl Kv {
         c.db = o.db;
         let reply = apply(&mut c, spec, argv);
         let noted = rec.is_none_or(|r| may_note(self, r));
-        let _firm = cdb_common::sync::Firm::new();
+        let firm = cdb_common::sync::Firm::new();
         let seq = match rec {
             Some(_) if !noted => 0,
             Some(r) => self.journal_fed(r, true),
@@ -817,6 +817,7 @@ impl Kv {
         let fx = std::mem::take(&mut c.fx);
         let (would_block, retry_as) = (c.would_block, c.retry_as.take());
         drop(c);
+        drop(firm);
         self.post(fx);
         self.stats.commands.fetch_add(1, Ordering::Relaxed);
         Out {
@@ -900,10 +901,11 @@ impl Kv {
         if !may_note(self, recs) {
             return 0;
         }
-        let _firm = cdb_common::sync::Firm::new();
+        let firm = cdb_common::sync::Firm::new();
         let seq = self.journal_fed(recs, true);
         let fx = std::mem::take(&mut c.fx);
         drop(c);
+        drop(firm);
         self.post(fx);
         seq
     }
@@ -1013,7 +1015,7 @@ impl Kv {
             replies.push(room.keep(r));
             self.stats.commands.fetch_add(1, Ordering::Relaxed);
         }
-        let _firm = cdb_common::sync::Firm::new();
+        let firm = cdb_common::sync::Firm::new();
         let seq = if recs.len() > 1 {
             let mut all = vec![vec![b"MULTI".to_vec()]];
             all.extend(recs);
@@ -1024,6 +1026,7 @@ impl Kv {
         };
         let fx = std::mem::take(&mut c.fx);
         drop(c);
+        drop(firm);
         self.post(fx);
         (true, seq)
     }
@@ -1082,27 +1085,36 @@ impl Kv {
         self.aof.as_ref().is_none_or(|a| a.wait(seq))
     }
 
-    /// Effects of a command after its locks: notifications, index updates, blocked clients.
+    /// Effects of a command after its locks: notifications, index updates, blocked clients. The change is done and
+    /// written down, so its critical section is over ([`Firm`](cdb_common::sync::Firm)): each of these begins one of its
+    /// own, or may be refused.
     fn post(&self, fx: Effects) {
+        let firm = cdb_common::sync::Firm::new();
         if fx.flushed {
             self.ctl.flushed();
         } else if !fx.modified.is_empty() {
             self.ctl.changed(&fx.modified, fx.by);
         }
+        drop(firm);
         for (_, event, key) in fx.notes {
             let f = self.notify_flags();
-            let (db, key) = dbs::split(&key);
-            if f & note::KEYSPACE != 0 {
-                let mut ch = format!("__keyspace@{db}__:").into_bytes();
-                ch.extend_from_slice(key);
-                let _ = self.ps.publish(&ch, event.as_bytes());
-            }
-            if f & note::KEYEVENT != 0 {
-                let mut ch = format!("__keyevent@{db}__:").into_bytes();
-                ch.extend_from_slice(event.as_bytes());
-                let _ = self.ps.publish(&ch, key);
-            }
+            // (a message for each pattern that matches, with the key in it. Nobody was promised one: without the memory
+            // for it there is none)
+            let _ = refuse::run(|| {
+                let (db, key) = dbs::split(&key);
+                if f & note::KEYSPACE != 0 {
+                    let mut ch = format!("__keyspace@{db}__:").into_bytes();
+                    ch.extend_from_slice(key);
+                    let _ = self.ps.publish(&ch, event.as_bytes());
+                }
+                if f & note::KEYEVENT != 0 {
+                    let mut ch = format!("__keyevent@{db}__:").into_bytes();
+                    ch.extend_from_slice(event.as_bytes());
+                    let _ = self.ps.publish(&ch, key);
+                }
+            });
         }
+        let _firm = cdb_common::sync::Firm::new();
         // (the primary indexes hashes; a replica has the same index through it)
         if !fx.hashes.is_empty() && !self.repl.replica.load(Ordering::Relaxed) {
             let h = self.hooks.read().unwrap_or_else(|p| p.into_inner()).clone();

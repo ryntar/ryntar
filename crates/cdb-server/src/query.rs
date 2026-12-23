@@ -1058,29 +1058,59 @@ pub struct Named {
     index: Once<(usize, usize), (Arc<IndexNames>, IndexPattern), bool>,
     fields: Once<(usize, Asked), Fields, Option<Fields>>,
     /// The fields of the mapping that a `multi_match` names, a bit for each: there may be thousands of both.
-    named: Once<usize, Fields, Arc<Vec<u64>>>,
+    named: Once<usize, Fields, Arc<Meant>>,
     /// The bit of each field.
     bits: std::sync::OnceLock<HashMap<String, usize>>,
     /// Query strings expanded against this index's mapping, by the address of the parsed syntax tree.
-    expanded: Once<usize, Option<Arc<crate::querystring::Node>>, Arc<Q>>,
+    expanded: Once<usize, Option<Arc<crate::querystring::Node>>, Kept>,
+    /// What the queries in `expanded` take, of all indices of the request.
+    kept: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// An expanded query string: one that takes little is kept for the request, of others only while a shard uses it.
+enum Kept {
+    For(Arc<Q>),
+    While(std::sync::Weak<Q>),
+}
+
+/// The most bytes of expanded query strings that a request keeps.
+const MOST_KEPT: usize = 16 << 20;
+
+/// What a `multi_match` names.
+struct Meant {
+    /// the fields of the mapping, a bit for each
+    set: Vec<u64>,
+    /// as they stand there, and those with a wildcard: for a field that came to the mapping since
+    exact: std::collections::HashSet<String>,
+    patterns: Vec<String>,
 }
 
 /// The [`Named`] of each index a request searches, for all its shards and the searches it makes itself (the groups of
 /// `collapse`): what a pattern means there is the same for each of them.
 #[derive(Default)]
-pub struct Names(cdb_common::sync::Mutex<HashMap<usize, (Arc<Mapping>, String, Arc<Named>)>>);
+pub struct Names(
+    cdb_common::sync::Mutex<HashMap<usize, (Arc<Mapping>, String, Arc<Named>)>>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
 
 impl Names {
     pub(crate) fn of(&self, index: &Index, mapping: &Arc<Mapping>) -> Arc<Named> {
         let key = Arc::as_ptr(mapping) as usize;
         let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let new = || (mapping.clone(), index.uuid.clone(), Arc::default());
+        let new = || (mapping.clone(), index.uuid.clone(), self.apart());
         let (_, uuid, named) = m.entry(key).or_insert_with(new);
         match *uuid == index.uuid {
             true => named.clone(),
             // (two indices of one mapping have two names)
-            false => Arc::default(),
+            false => self.apart(),
         }
+    }
+
+    fn apart(&self) -> Arc<Named> {
+        Arc::new(Named {
+            kept: self.1.clone(),
+            ..Named::default()
+        })
     }
 }
 
@@ -1153,38 +1183,48 @@ impl ShardCtx<'_> {
     /// Whether the fields a `multi_match` names, by themselves or by a pattern, have `field` among them.
     pub(crate) fn multi_match_names(&self, fields: &Fields, field: &str) -> bool {
         crate::util::in_time();
-        let mut patterns = false;
-        for (p, _) in fields.iter() {
-            if p == field {
-                return true;
-            }
-            patterns |= p.contains(['*', '?']);
-        }
-        if !patterns {
-            return false;
-        }
-        let matches = |field: &str| fields.iter().any(|(p, _)| crate::util::named(p, field));
-        // (the mapping may grow while the request runs: a field that has no bit is compared)
         let names = || self.mapping.fields.keys().cloned().zip(0..).collect();
         let bits = self.named.bits.get_or_init(names);
-        let Some(&bit) = bits.get(field) else {
-            return crate::util::names_of_all(|| matches(field));
+        // (this is asked for each hit and each of its fields: the names of the clause are gone through once)
+        let has = |m: &Meant| match bits.get(field) {
+            Some(bit) => m.set[bit / 64] >> (bit % 64) & 1 == 1,
+            // (the mapping may grow while the request runs: a field that has no bit is compared)
+            None => {
+                m.exact.contains(field)
+                    || crate::util::names_of_all(|| m.patterns.iter().any(|p| crate::util::named(p, field)))
+            }
         };
         let key = Arc::as_ptr(fields) as usize;
-        let has = |set: &[u64]| set[bit / 64] >> (bit % 64) & 1 == 1;
-        if let Some((_, set)) = self.named.named.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-            return has(set);
+        let known = {
+            let m = self.named.named.lock().unwrap_or_else(|p| p.into_inner());
+            m.get(&key).map(|x| x.1.clone())
+        };
+        if let Some(m) = known {
+            return has(&m);
         }
-        let set = crate::util::names_of_all(|| {
-            let mut set = vec![0u64; bits.len().div_ceil(64)];
-            for (_, i) in bits.iter().filter(|(f, _)| matches(f)) {
-                set[i / 64] |= 1 << (i % 64);
-            }
-            Arc::new(set)
+        let all = fields.iter().map(|(p, _)| p.clone());
+        let (patterns, exact): (Vec<_>, Vec<_>) = all.partition(|p| p.contains(['*', '?']));
+        let mut set = vec![0u64; bits.len().div_ceil(64)];
+        for i in exact.iter().filter_map(|f| bits.get(f)) {
+            set[i / 64] |= 1 << (i % 64);
+        }
+        if !patterns.is_empty() {
+            crate::util::names_of_all(|| {
+                for (f, i) in bits {
+                    if patterns.iter().any(|p| crate::util::named(p, f)) {
+                        set[i / 64] |= 1 << (i % 64);
+                    }
+                }
+            });
+        }
+        let meant = Arc::new(Meant {
+            set,
+            exact: exact.into_iter().collect(),
+            patterns,
         });
-        let is = has(&set);
+        let is = has(&meant);
         let mut m = self.named.named.lock().unwrap_or_else(|p| p.into_inner());
-        m.insert(key, (fields.clone(), set));
+        m.insert(key, (fields.clone(), meant));
         is
     }
 }
@@ -4671,16 +4711,47 @@ impl<'a> ShardCtx<'a> {
         opts: &crate::querystring::Opts,
     ) -> EsResult<Arc<Q>> {
         let key = Arc::as_ptr(ast) as usize;
-        if let Some((_, q)) = self.named.expanded.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        // (by the contexts of this shard as long as one of them is there. What is in this map by the address of the text is
+        // in the other one, too, which keeps the text)
+        if let Some(q) = self.expanded.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
             return Ok(q.clone());
+        }
+        let known = {
+            let m = self.named.expanded.lock().unwrap_or_else(|p| p.into_inner());
+            m.get(&key).and_then(|(_, k)| match k {
+                Kept::For(q) => Some(q.clone()),
+                Kept::While(q) => q.upgrade(),
+            })
+        };
+        let hold = |q: &Arc<Q>| {
+            let mut m = self.expanded.lock().unwrap_or_else(|p| p.into_inner());
+            m.insert(key, q.clone());
+        };
+        if let Some(q) = known {
+            hold(&q);
+            return Ok(q);
         }
         let q = crate::util::names_of_all(|| crate::querystring::expand(ast, opts, self.mapping))?;
         // the limits of hand-written queries apply to what the string expands to
         let mut clauses = 0usize;
         check_limits(&q, 0, &mut clauses)?;
         let q = Arc::new(q);
-        let mut m = self.named.expanded.lock().unwrap_or_else(|p| p.into_inner());
-        m.insert(key, (Some(ast.clone()), q.clone()));
+        // (each clause has a part of the text, or all of it)
+        let takes = clauses.saturating_mul(400 + ast.bytes());
+        let before = self.named.kept.fetch_add(takes, std::sync::atomic::Ordering::Relaxed);
+        let kept = match before.saturating_add(takes) <= MOST_KEPT {
+            true => Kept::For(q.clone()),
+            false => {
+                self.named.kept.fetch_sub(takes, std::sync::atomic::Ordering::Relaxed);
+                Kept::While(Arc::downgrade(&q))
+            }
+        };
+        let old = {
+            let mut m = self.named.expanded.lock().unwrap_or_else(|p| p.into_inner());
+            m.insert(key, (Some(ast.clone()), kept))
+        };
+        drop(old);
+        hold(&q);
         Ok(q)
     }
 

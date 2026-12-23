@@ -1185,6 +1185,27 @@ pub fn shortened(s: &str) -> std::borrow::Cow<'_, str> {
     format!("{}... ({} bytes)", &s[..end], s.len()).into()
 }
 
+/// The bytes of `s` as a string of JSON, without the quotes: a control character is six of them.
+pub fn escaped(s: &str) -> usize {
+    let more = |b: u8| match b {
+        b'"' | b'\\' => 1,
+        0..0x20 => 5,
+        _ => 0,
+    };
+    s.len() + s.bytes().map(more).sum::<usize>()
+}
+
+/// The bytes of `v` as JSON, or a few more.
+pub fn json_text(v: &serde_json::Value) -> usize {
+    use serde_json::Value as J;
+    match v {
+        J::String(s) => 2 + escaped(s),
+        J::Array(a) => 2 + a.iter().map(|x| 1 + json_text(x)).sum::<usize>(),
+        J::Object(o) => 2 + o.iter().map(|(k, x)| 4 + escaped(k) + json_text(x)).sum::<usize>(),
+        _ => 24,
+    }
+}
+
 /// About what `v` holds in memory besides itself.
 pub fn json_heap(v: &serde_json::Value) -> usize {
     use serde_json::Value as J;
@@ -1200,6 +1221,13 @@ pub fn json_heap(v: &serde_json::Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_text_of_json_is_measured() {
+        let v = serde_json::json!({"a\u{1}\"\\\n": ["я\u{1f}", 1, null, true, {}, []], "b": -1.5});
+        assert_eq!(escaped("a\u{1}\"\\я"), 1 + 6 + 2 + 2 + 2);
+        assert!(json_text(&v) >= v.to_string().len(), "{v}");
+    }
 
     #[test]
     fn the_threads_of_a_request_compare_names_for_it() {
