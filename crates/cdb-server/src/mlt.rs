@@ -192,7 +192,8 @@ impl Mlt {
             let mut out: Vec<&FieldDef> = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for name in &self.fields {
-                for f in ctx.mapping.matching(name) {
+                crate::util::in_time();
+                for f in crate::util::names_of_all(|| ctx.mapping.matching(name)) {
                     if (f.ty.is_text() || matches!(f.ty, FType::Keyword { .. })) && seen.insert(f.path.as_str()) {
                         out.push(f);
                     }

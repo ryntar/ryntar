@@ -840,6 +840,7 @@ pub(crate) fn sorted_shard(
     // the first key of every segment, and the best key it can hold
     let mut plan: Vec<(usize, Option<ColKey>, Option<SK>)> = Vec::with_capacity(segs.len());
     for (si, st) in segs.iter().enumerate() {
+        ctx.next_segment();
         let Ok(KeyIx::Col(ck)) = KeyIx::of(spec0, ctx, st) else {
             bump!(SORTED_FALLBACK);
             return Ok(None);
@@ -887,6 +888,7 @@ pub(crate) fn sorted_shard(
     // the doc of the candidate that set `local` (the k-th then)
     let mut local_doc = i64::MAX;
     for (si, ck, best) in plan.iter_mut() {
+        ctx.next_segment();
         let si = *si;
         let st = &segs[si];
         let _t = crate::obs::timer(

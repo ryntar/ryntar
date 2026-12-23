@@ -2443,6 +2443,7 @@ fn scored_topk_run(
     // only once the shard is ranked here (a shard that leaves the plan for the legacy path counts again there)
     let shared = super::window::current_total();
     for (si, st) in segs.iter().enumerate() {
+        ctx.next_segment();
         let _t = crate::obs::timer(
             &trace,
             2,

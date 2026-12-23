@@ -1891,6 +1891,8 @@ fn cluster(
     // (the shard of this node: one that moves to another shard starts it empty)
     let mut my_shard: Option<usize> = None;
     let mut behind: Option<std::time::Instant> = None;
+    // (chosen for its records, it gave them up before it was the primary)
+    let mut gave_up: Option<std::time::Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(300));
         let Some(c) = core.upgrade() else { break };
@@ -1974,13 +1976,21 @@ fn cluster(
                         let wait = match others {
                             Some(o) if same => o > kv.repl.end() && since.elapsed() < Duration::from_secs(30),
                             Some(_) => true,
-                            None => false,
+                            // (the former primary may come back with them, and would lose them to this one)
+                            None => gave_up.is_some_and(|t| t.elapsed() < COME_BACK),
                         };
                         if wait {
                             continue;
                         }
+                        // (what it was still taking in may have been too much for it: then it has none of the records)
+                        end(&mut follow);
+                        if same && kv.repl.id() != history {
+                            gave_up = Some(std::time::Instant::now());
+                            cdb_common::log!(Module::Core, Level::Warn, "kv: chosen as the primary, this node has no records any more; it waits for another that has them"; seconds = COME_BACK.as_secs());
+                            continue;
+                        }
                     }
-                    behind = None;
+                    (behind, gave_up) = (None, None);
                     end(&mut follow);
                     kv.promote();
                     cdb_common::log!(Module::Core, Level::Info, "kv primary on this node"; offset = kv.repl.end());

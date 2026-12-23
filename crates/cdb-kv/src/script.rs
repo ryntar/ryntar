@@ -51,10 +51,13 @@ struct Lib {
     funcs: Vec<String>,
 }
 
-/// The interpreter and what it has loaded.
-/// What a script may use however short memory is.
+/// What the interpreter may use beyond what it takes when it is new, however short memory is: once, for all scripts and
+/// libraries together. All else it gets from what there is room for (see `limit_lua`).
 const LITTLE: usize = 1 << 20;
+/// What a caller is told when there is no room for the libraries: they are loaded at the next call.
+const NO_LUA: &str = "OOM there is no memory for the Lua interpreter and its libraries now";
 
+/// The interpreter and what it has loaded.
 pub(crate) struct Engine {
     lua: Lua,
     /// What it uses without the garbage of scripts, as far as it is known.
@@ -1594,11 +1597,11 @@ impl Engine {
         Ok((name, found))
     }
 
-    /// Loads the libraries of the metadata again when they changed.
-    fn sync(&mut self, kv: &Kv) {
+    /// Loads the libraries of the metadata again when they changed. False: there is no room for them now.
+    fn sync(&mut self, kv: &Kv) -> bool {
         let gen = kv.lua_gen.load(Ordering::Acquire);
         if gen == self.gen {
-            return;
+            return true;
         }
         self.funcs.clear();
         self.libs.clear();
@@ -1607,13 +1610,17 @@ impl Engine {
         }
         for (k, code) in kv.meta() {
             let Some(_) = k.strip_prefix(LIB_PREFIX) else { continue };
+            // (they were accepted, but what they build is as large as they like: there may be no room for it by now)
+            kv.limit_lua(&self.lua);
             match self.load_lib(code.as_bytes()) {
                 Ok((name, fs)) => self.add(name, code, fs),
+                Err(e) if no_room(&e) => return false,
                 Err(e) => crate::cdb_log(&format!("kv: library {k} not loaded: {e}")),
             }
         }
         self.gen = gen;
         *kv.lua_counts.lock().unwrap_or_else(|p| p.into_inner()) = (self.libs.len(), self.funcs.len());
+        true
     }
 
     /// Adds a loaded library (names are kept in lower case: they are matched ignoring case).
@@ -1633,6 +1640,29 @@ impl Engine {
             },
         );
     }
+}
+
+/// Whether a library ended for want of memory.
+fn no_room(e: &str) -> bool {
+    e.contains("not enough memory")
+}
+
+/// What FUNCTION STATS shows of the command that runs: not a copy of all it was given.
+fn shown(argv: &[Bytes]) -> Vec<Bytes> {
+    const ARGS: usize = 32;
+    const BYTES: usize = 128;
+    let mut out: Vec<Bytes> = argv
+        .iter()
+        .take(ARGS)
+        .map(|a| match a.len().saturating_sub(BYTES) {
+            0 => a.clone(),
+            more => [&a[..BYTES], format!("... ({more} more bytes)").as_bytes()].concat(),
+        })
+        .collect();
+    if argv.len() > ARGS {
+        out.push(format!("... ({} more arguments)", argv.len() - ARGS).into_bytes());
+    }
+    out
 }
 
 fn lua_err_value(v: &Value) -> String {
@@ -1681,37 +1711,46 @@ impl Kv {
         let mut g = self.lua.lock().unwrap_or_else(|p| p.into_inner());
         if g.is_none() {
             match Engine::new() {
-                Ok(e) => *g = Some(e),
+                Ok(e) => {
+                    let least = e.lua.used_memory().saturating_add(LITTLE);
+                    self.lua_least.store(least, Ordering::Relaxed);
+                    *g = Some(e);
+                }
                 Err(e) => crate::cdb_log(&format!("kv: the Lua interpreter cannot start: {e}")),
             }
         }
         if let Some(e) = g.as_mut() {
             // (what the scripts before left behind counts as used for the limit, and is room for this one once it is
             // collected: with little memory left it goes first)
-            e.live = e.live.min(e.lua.used_memory());
-            if e.lua.used_memory() > e.live.saturating_add(refuse::left() / 4).saturating_add(1 << 20) {
+            let used = e.lua.used_memory();
+            e.live = e.live.min(used);
+            let garbage = (refuse::left() / 4).saturating_add(LITTLE);
+            // (what was in use at the last look may be garbage by now, a library that was deleted: where the limit is near,
+            // nothing but looking again tells. The interpreter does not do it by itself before it says that it has no more)
+            if used > e.live.saturating_add(garbage) || self.limit_lua(&e.lua) < used.saturating_add(LITTLE / 2) {
                 let _ = e.lua.gc_collect();
                 e.live = e.lua.used_memory();
+                self.limit_lua(&e.lua);
             }
-            // (the libraries were accepted: they are loaded however short memory is now)
-            let _ = e.lua.set_memory_limit(self.most_lua());
-            e.sync(self);
-            self.lua_least
-                .store(e.lua.used_memory().saturating_add(LITTLE), Ordering::Relaxed);
-            self.limit_lua(&e.lua);
+            if !e.sync(self) {
+                // (what was loaded goes too: the next call begins again)
+                *g = None;
+            }
         }
         g
     }
 
     /// The memory scripts may have: half of maxmemory, 1GB at most, and what there is room for now. (The interpreter
     /// says itself that it has no more: nothing can be thrown through it, as other commands are ended. A little is left
-    /// to a script however short memory is, as to them. Half of the room: what grows is there twice while it is copied, and
-    /// the interpreter counts the difference only.)
-    fn limit_lua(&self, lua: &Lua) {
-        // (the little is given once: this is asked after every command of the script)
+    /// however short memory is, as to them, counted from what the interpreter takes when it is new: whatever scripts and
+    /// libraries keep, all of them together never have more than that beyond what there was room for. Half of the room:
+    /// what grows is there twice while it is copied, and the interpreter counts the difference only.) Returns the limit.
+    fn limit_lua(&self, lua: &Lua) -> usize {
         let least = self.lua_least.load(Ordering::Relaxed);
         let now = lua.used_memory().saturating_add(refuse::left() / 2).max(least);
-        let _ = lua.set_memory_limit(self.most_lua().min(now));
+        let limit = self.most_lua().min(now);
+        let _ = lua.set_memory_limit(limit);
+        limit
     }
 
     /// What the interpreter may have however much memory there is.
@@ -1811,7 +1850,7 @@ impl Kv {
         let mut flags = {
             let mut g = self.engine();
             let Some(e) = g.as_mut() else {
-                out!(Reply::err("ERR the Lua interpreter is not available"));
+                out!(Reply::err(NO_LUA));
             };
             let r = if fcall {
                 let f = s(&argv[1]).to_ascii_lowercase();
@@ -1874,7 +1913,7 @@ impl Kv {
         held = Some(c);
         let mut g = self.engine();
         let Some(e) = g.as_mut() else {
-            out!(Reply::err("ERR the Lua interpreter is not available"));
+            out!(Reply::err(NO_LUA));
         };
         let (f, sha) = if fcall {
             match e.fn_tab.raw_get::<Value>(s(&argv[1]).to_ascii_lowercase()) {
@@ -1887,6 +1926,12 @@ impl Kv {
             } else {
                 sha1_hex(&argv[1])
             };
+            // (another script may have taken its place meanwhile: they are kept while there is room)
+            if !e.scripts.contains_key(&sha) && !name.starts_with("evalsha") {
+                if let Err(m) = e.compile(&argv[1]) {
+                    out!(Reply::Err(m));
+                }
+            }
             match e.script_fns.raw_get::<Value>(sha.as_str()) {
                 Ok(Value::Function(f)) => (f, sha),
                 _ => out!(Reply::err("NOSCRIPT No matching script. Please use EVAL.")),
@@ -1913,7 +1958,7 @@ impl Kv {
         self.script_wrote.store(false, Ordering::Relaxed);
         self.script_start.store(now_ms(), Ordering::Relaxed);
         self.script_fn.store(fcall, Ordering::Relaxed);
-        *self.script_desc.lock().unwrap_or_else(|p| p.into_inner()) = (sha.clone(), argv.to_vec());
+        *self.script_desc.lock().unwrap_or_else(|p| p.into_inner()) = (sha.clone(), shown(argv));
         self.script_busy.store(true, Ordering::Relaxed);
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             e.exec(&run, &f, keys, args, fcall, &sha)
@@ -1940,7 +1985,7 @@ impl Kv {
                 match g.as_mut().map(|e| e.compile(&a[2])) {
                     Some(Ok(sha)) => Reply::Bulk(sha.into_bytes()),
                     Some(Err(m)) => Reply::Err(m),
-                    None => Reply::err("ERR the Lua interpreter is not available"),
+                    None => Reply::err(NO_LUA),
                 }
             }
             "exists" if a.len() >= 3 => {
@@ -2067,7 +2112,12 @@ impl Kv {
             }
             "delete" if a.len() == 3 => {
                 let name = s(&a[2]).to_ascii_lowercase();
-                if !self.engine().as_ref().is_some_and(|e| e.libs.contains_key(&name)) {
+                // (also one there is no memory to load)
+                if !self
+                    .meta()
+                    .iter()
+                    .any(|(k, _)| k.strip_prefix(LIB_PREFIX) == Some(name.as_str()))
+                {
                     return (Reply::err("ERR Library not found"), 0);
                 }
                 return (Reply::Ok, self.set_libs(vec![(name, None)]));
@@ -2236,7 +2286,7 @@ impl Kv {
         let name = {
             let g = self.engine();
             let Some(e) = g.as_ref() else {
-                return (Reply::err("ERR the Lua interpreter is not available"), 0);
+                return (Reply::err(NO_LUA), 0);
             };
             let (name, fs) = match e.load_lib(code) {
                 Ok(x) => x,
@@ -2278,7 +2328,7 @@ impl Kv {
         }
         let g = self.engine();
         let Some(e) = g.as_ref() else {
-            return (Reply::err("ERR the Lua interpreter is not available"), 0);
+            return (Reply::err(NO_LUA), 0);
         };
         let mut libs = Vec::new();
         for c in &codes {
@@ -2353,8 +2403,9 @@ impl Kv {
             if refuse::left() < 64 << 20 {
                 let _ = e.lua.gc_collect();
             }
-            let _ = e.lua.set_memory_limit(self.most_lua());
+            let mut fits = true;
             for (name, code) in applied {
+                self.limit_lua(&e.lua);
                 if let Some(old) = e.libs.remove(&name.to_ascii_lowercase()) {
                     for f in old.funcs {
                         let _ = e.fn_tab.raw_set(f.as_str(), Value::Nil);
@@ -2364,12 +2415,17 @@ impl Kv {
                 if let Some(c) = code {
                     match e.load_lib(c.as_bytes()) {
                         Ok((n, fs)) => e.add(n, c, fs),
+                        Err(m) if no_room(&m) => fits = false,
                         Err(m) => crate::cdb_log(&format!("kv: library {name} not loaded: {m}")),
                     }
                 }
             }
             e.gen = self.lua_gen.load(Ordering::Acquire);
             *self.lua_counts.lock().unwrap_or_else(|p| p.into_inner()) = (e.libs.len(), e.funcs.len());
+            if !fits {
+                // (they are loaded with the next call, if there is room then)
+                *g = None;
+            }
         }
         seq
     }

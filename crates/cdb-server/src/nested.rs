@@ -314,6 +314,7 @@ impl<'a> ShardCtx<'a> {
         let mut ctx = ShardCtx::new(self.index, snap, self.mapping, self.scores);
         ctx.knn.k = self.knn.k;
         ctx.new_exec = self.new_exec;
+        ctx.until = self.until;
         ctx.stat_segs = root_stats.as_ref().map(|all| {
             let tables = all.iter().flat_map(|st| {
                 st.seg.nested.iter().filter(|t| t.dir.path == path).map(|t| SegState {

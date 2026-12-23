@@ -130,6 +130,13 @@ struct Session {
     sub_bytes: usize,
     /// What it is about to be told of the keys it read.
     told: usize,
+    /// The bytes of its names, as other clients see them, and of the prefixes it tracks.
+    names: usize,
+    prefixes: usize,
+    /// What the buffer of its replies has.
+    outs: usize,
+    /// What the work under way holds, see [`Session::holds`].
+    held: std::rc::Rc<std::cell::Cell<usize>>,
     seq: u64,
     /// `SELECT`.
     db: u32,
@@ -151,6 +158,15 @@ const MANY: usize = 64 << 10;
 
 /// What a name takes in the tables beside its bytes.
 const NAME: usize = 200;
+
+/// See [`Session::holds`].
+struct Holds(std::rc::Rc<std::cell::Cell<usize>>, usize);
+
+impl Drop for Holds {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(self.1));
+    }
+}
 
 /// About the memory `argv` takes.
 fn heap(argv: &[Bytes]) -> usize {
@@ -212,6 +228,10 @@ impl Session {
             psubs: BTreeSet::new(),
             sub_bytes: 0,
             told: 0,
+            names: 0,
+            prefixes: 0,
+            outs: 0,
+            held: Default::default(),
             seq: 0,
             db: 0,
             close_after: false,
@@ -221,12 +241,21 @@ impl Session {
         }
     }
 
-    /// What stays with the client from one command to the next.
+    /// The work under way has `n` bytes while this lives: a command, a reply. Said where they are taken, so that whatever
+    /// waits further down knows of them.
+    fn holds(&self, n: usize) -> Holds {
+        self.held.set(self.held.get() + n);
+        Holds(self.held.clone(), n)
+    }
+
+    /// What the client has now: what stays with it from one command to the next, its buffers, and what is held.
     fn stays(&self) -> usize {
         let queued = self.multi.as_ref().is_some_and(|q| !q.is_empty());
         let queued = if queued { self.multi_bytes } else { 0 };
         let watched = if self.watch.is_empty() { 0 } else { self.watch_bytes };
-        self.buffers + queued + watched + self.sub_bytes + self.told
+        let buffers = (self.buffers + self.outs).saturating_sub(3 * BUFFER);
+        let known = self.sub_bytes + self.told + self.names + self.prefixes;
+        buffers + queued + watched + known + self.held.get()
     }
 
     /// Whether the client may hold `n` bytes beside [`Session::stays`], however long.
@@ -291,7 +320,8 @@ impl Session {
                 return false;
             }
         }
-        let _waits = self.waits(out.capacity());
+        self.outs = out.capacity();
+        let _waits = self.waits(0);
         let ok = self.conn.send(out);
         out.clear();
         ok
@@ -328,7 +358,9 @@ impl Session {
                         // came in is looked at when it is read)
                         let bytes = heap(&argv);
                         let _busy = cdb_common::holders::busy();
-                        let flow = if bytes > 4 << 10 && !self.may_hold(bytes) {
+                        let _held = self.holds(bytes);
+                        self.outs = out.capacity();
+                        let flow = if bytes > 4 << 10 && !self.may_hold(0) {
                             self.multi_err |= self.multi.is_some();
                             self.reply(&mut out, &Reply::err("OOM too much is held for clients that wait"));
                             Flow::Go
@@ -373,7 +405,7 @@ impl Session {
             if tmp.len() > BUFFER && (idle || crate::refuse::short(0)) {
                 tmp = vec![0; BUFFER];
             }
-            self.buffers = (buf.capacity() + out.capacity() + tmp.len()).saturating_sub(3 * BUFFER);
+            (self.buffers, self.outs) = (buf.capacity() + tmp.len(), out.capacity());
             let got = {
                 let _waits = self.waits(reader.held());
                 self.sock.read(&mut tmp)
@@ -408,7 +440,7 @@ impl Session {
                 Err(_) => return,
             }
             if !idle {
-                self.buffers = (buf.capacity() + out.capacity() + tmp.len()).saturating_sub(3 * BUFFER);
+                self.buffers = buf.capacity() + tmp.len();
                 if !self.may_hold(reader.held()) {
                     let e = Reply::err("OOM too many commands are not sent whole");
                     resp::write(&mut out, &e, self.v3);
@@ -436,9 +468,10 @@ impl Session {
             return;
         }
         // (what it says has been done, so it cannot be refused any more: it goes out as it is written)
+        let _held = self.holds(r.mem());
         if self.flush(out) {
             let v3 = self.v3;
-            let _waits = self.waits(r.mem());
+            let _waits = self.waits(0);
             self.conn.send_pieces(|put| resp::write_long(r, v3, put));
         }
     }
@@ -502,7 +535,7 @@ impl Session {
         // (commands that end a pause, or are needed to see it, go through: as in Redis, which exempts none,
         // a client may still get stuck behind CLIENT PAUSE ALL that it gave itself)
         let w = self.may_write(name, argv);
-        let _waits = self.waits(heap(argv));
+        let _waits = self.waits(0);
         self.kv.ctl.paused.fetch_add(1, Ordering::Relaxed);
         let mut ok = true;
         while self.kv.ctl.paused_for(w) {
@@ -553,9 +586,9 @@ impl Session {
             return Some(true);
         }
         // (not once more beside itself)
-        let bytes = raw.iter().map(Vec::capacity).sum();
+        let _held = self.holds(raw.iter().map(Vec::capacity).sum());
         let sent = self.flush(out) && {
-            let _waits = self.waits(bytes);
+            let _waits = self.waits(0);
             self.conn.send_pieces(|put| raw.iter().all(|r| put(r)))
         };
         sent.then_some(true)
@@ -725,15 +758,8 @@ impl Session {
     /// The replies of `addr` to `cmds`, as long as the client is there.
     fn upstream(&mut self, addr: &str, cmds: &[Vec<Bytes>]) -> std::io::Result<Vec<Vec<u8>>> {
         let mut ups = std::mem::take(&mut self.ups);
-        // (it may wait there for a key as it would here)
-        let blocks = |a: &Vec<Bytes>| match cmd::lookup(&a[0]) {
-            Some(s) => s.flags & cmd::BLOCKING != 0,
-            None => cmd::word(&a[0]) == "wait",
-        };
-        let _waits = cmds
-            .iter()
-            .any(blocks)
-            .then(|| self.waits(cmds.iter().map(|a| heap(a)).sum()));
+        // (it may wait there for a key as it would here, or for a shard that does not answer: any command may)
+        let _waits = self.waits(cmds.iter().map(|a| heap(a)).sum());
         let r = ups.call_for(&self.kv, addr, self.v3, cmds, &|| self.gone());
         self.ups = ups;
         r
@@ -1342,7 +1368,7 @@ impl Session {
         }
         let deadline = (t > 0).then(|| Instant::now() + Duration::from_millis(t));
         // (the command, its keys, and those in the queues)
-        let bytes = 5 * heap(&argv);
+        let bytes = 4 * heap(&argv);
         if bytes > 4 << 10 && !self.may_hold(bytes) {
             return Some(Reply::err("OOM too much is held for clients that wait"));
         }
@@ -1351,6 +1377,10 @@ impl Session {
         let kv = self.kv.clone();
         let mut waiting: Option<Waiting> = None;
         loop {
+            // (the server ended it: an element taken now would go nowhere)
+            if waiting.is_some() && (self.conn.is_dead() || cdb_common::holders::is_ended()) {
+                return None;
+            }
             let seen = kv.blk.asked(self.id);
             // (the slot may have gone to another shard, or begun to, meanwhile: also while the replies before this
             // command waited for the disk or a replica)
@@ -1798,7 +1828,14 @@ impl Session {
                 return Some(e);
             }
         }
-        served(a, changes, || self.session_cmd_in(name, a, out))
+        let r = served(a, changes, || self.session_cmd_in(name, a, out));
+        if stays || name == "reset" {
+            let clients = self.kv.clients.lock().unwrap_or_else(|p| p.into_inner());
+            self.names = clients
+                .get(&self.id)
+                .map_or(0, |c| c.name.capacity() + c.lib_name.capacity() + c.lib_ver.capacity());
+        }
+        r
     }
 
     fn session_cmd_in(&mut self, name: &str, a: &[Bytes], out: &mut Vec<u8>) -> Option<Reply> {
@@ -1819,7 +1856,11 @@ impl Session {
                 }
             }
             "wait" => {
-                let _waits = self.waits(heap(a));
+                // (the replies before it go out first: the client may wait long)
+                if !self.flush(out) {
+                    return None;
+                }
+                let _waits = self.waits(0);
                 wait(&self.kv, a, None, &|| self.gone())
             }
             "script" => self.kv.script_cmd(a),
@@ -1914,7 +1955,7 @@ impl Session {
                 self.reply_off.set(false);
                 self.reply_skip.set(0);
                 self.kv.ctl.untrack(self.id);
-                self.tracks = false;
+                (self.tracks, self.prefixes) = (false, 0);
                 self.db = 0;
                 if let Some(c) = self
                     .kv
@@ -2201,15 +2242,16 @@ impl Session {
                 if !t.bcast && !prefixes.is_empty() {
                     return Reply::err("ERR PREFIX option requires BCAST mode to be enabled");
                 }
-                if let Err(e) = self.kv.ctl.track(self.id, t, &prefixes) {
-                    return Reply::err(e);
+                match self.kv.ctl.track(self.id, t, &prefixes) {
+                    Ok(new) => self.prefixes += new,
+                    Err(e) => return Reply::err(e),
                 }
                 self.tracks = true;
                 Reply::Ok
             }
             "off" => {
                 self.kv.ctl.untrack(self.id);
-                self.tracks = false;
+                (self.tracks, self.prefixes) = (false, 0);
                 Reply::Ok
             }
             _ => cmd::syntax(),

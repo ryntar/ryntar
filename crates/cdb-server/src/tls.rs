@@ -8,7 +8,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -318,7 +318,11 @@ pub fn peer_agent(b: ureq::AgentBuilder) -> ureq::AgentBuilder {
 /// A connection of a client. Reads take one read of the socket at most, so that the caller sees the clock between
 /// them whatever the client sends; a timeout of the socket surfaces as it is, and the read can be repeated.
 pub struct Conn {
-    sock: BufReader<Sock>,
+    sock: Sock,
+    /// what came of the socket, from `at` to `end` not taken yet
+    buf: Box<[u8]>,
+    at: usize,
+    end: usize,
     tls: ServerConnection,
 }
 
@@ -326,7 +330,10 @@ impl Conn {
     /// Completes the handshake until `deadline`, unless `closing` says that the server goes down.
     pub fn accept(sock: Sock, tls: &Tls, deadline: Instant, closing: &dyn Fn() -> bool) -> std::io::Result<Conn> {
         let mut c = Conn {
-            sock: BufReader::with_capacity(32 << 10, sock),
+            sock,
+            buf: vec![0; 32 << 10].into_boxed_slice(),
+            at: 0,
+            end: 0,
             tls: ServerConnection::new(tls.server()).map_err(std::io::Error::other)?,
         };
         loop {
@@ -349,7 +356,7 @@ impl Conn {
     /// Writes what the protocol has to send.
     fn send(&mut self) -> std::io::Result<()> {
         while self.tls.wants_write() {
-            if self.tls.write_tls(self.sock.get_mut())? == 0 {
+            if self.tls.write_tls(&mut self.sock)? == 0 {
                 return Err(ErrorKind::WriteZero.into());
             }
         }
@@ -358,13 +365,16 @@ impl Conn {
 
     /// Takes in what one read of the socket gives; 0 at its end.
     fn receive(&mut self) -> std::io::Result<usize> {
-        if self.sock.buffer().is_empty() {
-            match self.sock.fill_buf() {
-                Err(e) if e.kind() == ErrorKind::Interrupted => return self.receive(),
-                r => r?,
-            };
+        while self.at == self.end {
+            match self.sock.read(&mut self.buf) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Ok(0) => return Ok(0),
+                r => (self.at, self.end) = (0, r?),
+            }
         }
-        let n = self.tls.read_tls(&mut self.sock)?;
+        let mut left = &self.buf[self.at..self.end];
+        let n = self.tls.read_tls(&mut left)?;
+        self.at = self.end - left.len();
         if let Err(e) = self.tls.process_new_packets() {
             // the alert that says why
             let _ = self.send();
@@ -378,6 +388,14 @@ fn timed_out(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
+impl crate::http::Slim for Conn {
+    fn slim(&mut self) {
+        if self.at == self.end {
+            cdb_common::thread::shed(&mut self.buf);
+        }
+    }
+}
+
 impl Read for Conn {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
@@ -387,12 +405,12 @@ impl Read for Conn {
             }
             // (key updates are answered here)
             self.send()?;
-            let more = !self.sock.buffer().is_empty();
+            let more = self.at < self.end;
             self.receive()?;
             if !more {
                 // after a read of the socket the caller looks at the clock, if there is nothing for it yet
                 return match self.tls.reader().read(buf) {
-                    Err(e) if e.kind() == ErrorKind::WouldBlock && !self.sock.buffer().is_empty() => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && self.at < self.end => continue,
                     r => r,
                 };
             }
@@ -414,7 +432,7 @@ impl Write for Conn {
 impl Drop for Conn {
     /// Tells the client that nothing was cut off.
     fn drop(&mut self) {
-        let _ = self.sock.get_ref().set_write_timeout(Some(Duration::from_millis(500)));
+        let _ = self.sock.set_write_timeout(Some(Duration::from_millis(500)));
         self.tls.send_close_notify();
         let _ = self.send();
     }

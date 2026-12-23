@@ -2268,6 +2268,8 @@ fn search_shard(
     ctx.knn.k = req.size;
     ctx.runtime = req.runtime.clone();
     ctx.term_lists = req.term_lists.clone();
+    ctx.until = req.until;
+    ctx.next_segment();
     if t.snap.segs.is_empty() {
         ctx.build_check(&req.query)?;
     }
@@ -2619,6 +2621,7 @@ fn search_shard(
                 }
                 break;
             }
+            ctx.next_segment();
             let _t = crate::obs::timer(&trace, 2, "seg.window", || seg_attrs(st));
             if lazy && lazy_par && clauses[si].is_none() {
                 use rayon::prelude::*;
@@ -2711,6 +2714,7 @@ fn search_shard(
     // the matches (and scores) of every segment, in parallel when the whole shard is read
     let scored = uni_score.is_none();
     let match_seg = |c: Option<EsResult<Box<dyn exec::Clause>>>, st: &SegState| -> EsResult<query::Res> {
+        ctx.next_segment();
         let _t = crate::obs::timer(&trace, 2, "seg.match", || seg_attrs(st));
         let Some(c) = c else {
             let mut res = ctx.eval(&req.query, st, scored)?;
@@ -2832,12 +2836,13 @@ fn search_shard(
             doc_base += st.seg.rows as i64;
             continue;
         }
+        ctx.next_segment();
         if !plain {
             if terminated {
                 break;
             }
             // the deadline is looked at between segments: a segment, once started, is finished
-            if si > 0 && req.end().is_some_and(|d| Instant::now() >= d) {
+            if si > 0 && req.deadline.is_some_and(|d| Instant::now() >= d) {
                 timed_out = true;
                 break;
             }

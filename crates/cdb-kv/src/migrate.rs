@@ -108,6 +108,10 @@ impl Kv {
         if self.no_writes().is_some() || self.repl.replica.load(Relaxed) {
             return false;
         }
+        // (the slots may have gone already, with a leader that is no more: the values there are newer)
+        if self.owner_of(from, to) == Owner::Other {
+            return false;
+        }
         self.moves()
             .iter()
             .any(|m| m.is(from, to, token) && m.state == State::Copying)

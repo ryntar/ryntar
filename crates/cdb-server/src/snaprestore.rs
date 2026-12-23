@@ -1454,32 +1454,15 @@ fn restore_global(srv: &Server, g: &mut J) -> EsResult<()> {
         srv.meta_put("cluster_settings", "persistent", persistent)?;
     }
     if let Ok(new) = serde_json::from_value::<crate::templates::Templates>(g["templates"].take()) {
-        let merge = |cur: &crate::templates::Templates| {
-            let mut t = new;
-            for (k, v) in &cur.legacy {
-                t.legacy.entry(k.clone()).or_insert_with(|| v.clone());
+        // (over those there are by then)
+        srv.templates_update(|t| {
+            let mut all = new.clone();
+            for (k, v) in &t.legacy {
+                all.legacy.entry(k.clone()).or_insert_with(|| v.clone());
             }
-            t
-        };
-        match srv.node.get() {
-            Some(n) => {
-                let t = merge(&n.sm.get().templates);
-                #[derive(serde::Serialize)]
-                struct Set {
-                    op: &'static str,
-                    body: crate::templates::Templates,
-                }
-                n.propose_sync(Set {
-                    op: "templates_set",
-                    body: t,
-                })?;
-            }
-            None => {
-                let mut cat = srv.cat_mut();
-                cat.templates = merge(&cat.templates);
-                cat.put();
-            }
-        }
+            *t = all;
+            Ok(())
+        })?;
     }
     if srv.node.get().is_none() {
         srv.save_catalog()?;

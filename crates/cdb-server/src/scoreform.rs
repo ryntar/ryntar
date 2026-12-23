@@ -585,11 +585,10 @@ impl ShardCtx<'_> {
         if !matches!(fuzz, Fuzz::None) {
             return Ok(None);
         }
-        let first = fields
-            .iter()
-            .flat_map(|(f, _)| self.mapping.matching(f))
-            .find(|f| f.ty.is_text());
-        let Some(f) = first else { return Ok(None) };
+        let texts = self.multi_match_texts(fields);
+        let Some(f) = texts.first().and_then(|(f, _)| self.mapping.get(f)) else {
+            return Ok(None);
+        };
         let an = self.search_analyzer(f, more.analyzer.as_deref())?;
         let words = an.terms(query);
         let n = words.len();

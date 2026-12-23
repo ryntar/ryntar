@@ -1393,6 +1393,11 @@ impl Node {
         Ok(r)
     }
 
+    /// Whether the catalog of this node is that of the state it has.
+    pub(crate) fn is_up_to_date(&self) -> bool {
+        self.applied.load(Ordering::SeqCst) >= self.sm.version()
+    }
+
     /// Acknowledgement as in ES (`acknowledged`): all live nodes have applied a state no lower than the current one.
     pub(crate) fn catch_up(&self) {
         let target = self.remote_version();
@@ -2609,7 +2614,7 @@ const WIRE: u64 = 2;
 
 /// Which commands of the cluster state this version knows; see [`Node::masters_know`]. 1: aliases and streams changed
 /// together with an index, and changes that expect a state (1.3). 2: the limit of shards on changes of settings, new
-/// fields without a column.
+/// fields without a column, one more index for a stream as it is by then.
 const STATE_FORM: u64 = 2;
 
 fn other_wire(node: &str) -> EsError {
@@ -3574,7 +3579,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             ))
         }
         ("POST", ["_internal", "snapshot", "verify"]) => crate::snapshot::verify_here(&body(req)).and_then(ok),
-        ("POST", ["_internal", "shard", "query"]) => match crate::pools::reading(|| shard_query_wire(n, &body(req))) {
+        ("POST", ["_internal", "shard", "query"]) => match reading_part(|| shard_query_wire(n, &body(req))) {
             Ok(body) => Ok(Response {
                 status: 200,
                 body,
@@ -3596,15 +3601,16 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", ["_internal", "shard", "suggest"]) => {
             crate::pools::reading(|| n.shard_suggest(&body(req))).and_then(ok)
         }
-        ("POST", ["_internal", "shard", "dfs"]) => crate::pools::reading(|| n.shard_dfs(&body(req)))
-            .and_then(|st| ok(serde_json::to_value(st).unwrap_or(J::Null))),
+        ("POST", ["_internal", "shard", "dfs"]) => {
+            reading_part(|| n.shard_dfs(&body(req))).and_then(|st| ok(serde_json::to_value(st).unwrap_or(J::Null)))
+        }
         ("POST", ["_internal", "shard", "free"]) => {
             let toks: Vec<String> = serde_json::from_value(body(req)["tokens"].clone()).unwrap_or_default();
             n.free_ctxs(&toks);
             ok(json!({"acknowledged": true}))
         }
         ("POST", ["_internal", "shard", "fetch"]) => {
-            crate::pools::reading(|| n.shard_fetch(&body(req))).and_then(|h| ok(J::Array(h)))
+            reading_part(|| n.shard_fetch(&body(req))).and_then(|h| ok(J::Array(h)))
         }
         ("POST", ["_internal", "shard", "bulk"]) => crate::api::guarded_reading(|| {
             crate::util::read_deep(&req.body).map_err(|e| EsError::x_content(e.to_string()))
@@ -4325,7 +4331,15 @@ fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         ),
         None => None,
     };
+    // (as in Elasticsearch; and there may be many that wait here for an hour, each with what it sent)
+    if !req.body.is_empty() {
+        return Err(EsError::illegal(format!(
+            "request [{} {}] does not support having a body",
+            req.method, req.path
+        )));
+    }
     let end = Instant::now() + timeout;
+    let mut waits = false;
     loop {
         let s = n.sm.get();
         let (status, ap, a, init, un) = s.health(only.as_deref());
@@ -4347,6 +4361,10 @@ fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
                 if timed_out { 408 } else { 200 },
                 serde_json::to_vec(&b).unwrap_or_default(),
             ));
+        }
+        // (what the stack was used for by the requests before)
+        if !std::mem::replace(&mut waits, true) {
+            cdb_common::thread::shed_stack(32 << 10);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -4507,6 +4525,11 @@ fn write_index_unchecked(n: &Node, name: &str, create: bool, source: Option<&[u8
         .cat()
         .write_index(name)?
         .ok_or_else(|| EsError::index_not_found(name))
+}
+
+/// Runs a part of a search of another node.
+fn reading_part<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    crate::pools::reading(|| crate::util::names_of_part(f))
 }
 
 /// A shard query of another node: the result after the number of its form ([`WIRE`]).
@@ -6382,6 +6405,12 @@ fn change_aliases_in(s: &mut CState, mut c: J) {
         let body = x.get_mut(2).map_or(J::Null, J::take);
         if let (Some(section), Some(name)) = (x[0].as_str(), x[1].as_str()) {
             let of = s.meta.entry(section.to_string()).or_default();
+            // (one more index for the stream as it is now: others may have gone from it meanwhile, or all of it)
+            let body = match (x[3].as_str(), of.get(name)) {
+                (None, _) => body,
+                (Some(_), None) => continue,
+                (Some(index), Some(now)) => crate::datastream::with_index(now, &body, index),
+            };
             of.insert(name.to_string(), Arc::new(body));
         }
     }

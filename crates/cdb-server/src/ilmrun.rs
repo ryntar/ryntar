@@ -724,7 +724,8 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
         let m = mode(&srv);
         if m != "RUNNING" {
             if m == "STOPPING" {
-                let _ = srv.meta_put(STATUS, "mode", json!("STOPPED"));
+                // (it may have been started again since)
+                let _ = srv.meta_replace(STATUS, "mode", Some(&json!("STOPPING")), Some(json!("STOPPED")));
             }
             continue;
         }

@@ -291,6 +291,7 @@ impl Gate {
         }
         s.1 += 1;
         let deadline = Instant::now() + self.limits.queue_timeout;
+        let mut slim = false;
         while s.0 >= self.limits.max_inflight {
             let now = Instant::now();
             if now >= deadline {
@@ -308,6 +309,15 @@ impl Gate {
             {
                 Ok((g, _)) => s = g,
                 Err(_) => return Admit::Rejected,
+            }
+            if !slim && s.0 >= self.limits.max_inflight {
+                slim = true;
+                drop(s);
+                cdb_common::thread::shed_stack(WAITS_WITH);
+                match self.state.lock() {
+                    Ok(g) => s = g,
+                    Err(_) => return Admit::Rejected,
+                }
             }
             if self.is_closed() {
                 s.1 -= 1;
@@ -415,19 +425,33 @@ struct Timed<S> {
     refused: bool,
     /// The reader of the request has been told so.
     told: bool,
-    /// It has waited for a request so long that its buffers are given back.
+    /// It has waited for this request, or for more of it, so long that its buffers are given back.
     slim: bool,
 }
 
-impl<S> Timed<S> {
-    /// Before it waits for a request: the memory of a connection that has none is given back, at once where memory is short,
-    /// else after the first [`TICK`]. There may be thousands of them, for as long as they like. (`buf` is to be read into:
-    /// nothing is in it.)
+/// The stack a connection keeps where it waits, whatever the requests before used of it: nobody counts it, and there may be
+/// thousands of them. All waits of HTTP give it back: for bytes ([`Timed`]), for the client to take some ([`Sock`]), for a
+/// turn ([`Gate::enter`]), for the health of the cluster.
+const WAITS_WITH: usize = 32 << 10;
+
+/// What a connection reads into. (Long bodies are read right to where they stay.)
+const BUFFER: usize = 16 << 10;
+
+/// A connection that can give back what it has only to read into.
+pub trait Slim {
+    fn slim(&mut self) {}
+}
+
+impl<S: Slim> Timed<S> {
+    /// Before it waits for a request or the rest of one: the memory a connection does not need for that is given back, at
+    /// once where memory is short, else after the first [`TICK`]. There may be thousands of them, for as long as they like.
+    /// (`buf` is to be read into: nothing is in it.)
     fn rest(&mut self, buf: &mut [u8], waited: bool) {
-        if self.deadline.is_none() && !self.slim && (waited || crate::memgov::is_short()) {
+        if !self.slim && (waited || crate::memgov::is_short()) {
             self.slim = true;
             cdb_common::thread::shed(buf);
-            cdb_common::thread::shed_stack(32 << 10);
+            self.s.slim();
+            cdb_common::thread::shed_stack(WAITS_WITH);
         }
     }
 }
@@ -449,8 +473,32 @@ impl Read for Sock {
     }
 }
 
+impl Slim for Sock {}
+
 impl Write for Sock {
+    /// (whether the client keeps it waiting is seen where it does)
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the bytes of a slice are read for as long as the call lasts, and the socket is open
+            let n = unsafe {
+                libc::send(
+                    self.0.as_raw_fd(),
+                    buf.as_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(e);
+            }
+            cdb_common::thread::shed_stack(WAITS_WITH);
+        }
         (&*self.0).write(buf)
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -458,7 +506,7 @@ impl Write for Sock {
     }
 }
 
-impl<S: Read> Read for Timed<S> {
+impl<S: Read + Slim> Read for Timed<S> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.refused && !self.told {
             self.told = true;
@@ -502,7 +550,7 @@ impl<S: Read> Read for Timed<S> {
 
 type Reader<S> = BufReader<Timed<S>>;
 
-fn io_err<S: Read>(r: &Reader<S>) -> ReadErr {
+fn io_err<S: Read + Slim>(r: &Reader<S>) -> ReadErr {
     if r.get_ref().refused {
         ReadErr::Busy(Box::new(crate::memgov::too_much_held(0)))
     } else if r.get_ref().expired {
@@ -514,7 +562,7 @@ fn io_err<S: Read>(r: &Reader<S>) -> ReadErr {
 
 /// Reads one line including its `\n` into `out` (cleared first); at most `max` bytes are ever buffered.
 /// `Ok(false)` — clean end of stream before any byte of the line.
-fn read_line<S: Read>(r: &mut Reader<S>, out: &mut Vec<u8>, max: usize, too_long: u16) -> Result<bool, ReadErr> {
+fn read_line<S: Read + Slim>(r: &mut Reader<S>, out: &mut Vec<u8>, max: usize, too_long: u16) -> Result<bool, ReadErr> {
     out.clear();
     loop {
         let buf = match r.fill_buf() {
@@ -563,7 +611,7 @@ fn too_large(limits: &Limits) -> ReadErr {
 }
 
 /// Appends exactly `n` body bytes to `body`. Memory is committed as bytes arrive, not up front.
-fn read_body<S: Read>(r: &mut Reader<S>, body: &mut Vec<u8>, n: usize) -> Result<(), ReadErr> {
+fn read_body<S: Read + Slim>(r: &mut Reader<S>, body: &mut Vec<u8>, n: usize) -> Result<(), ReadErr> {
     body.reserve(n.min(BODY_RESERVE));
     let want = body.len() + n;
     match r.by_ref().take(n as u64).read_to_end(body) {
@@ -611,7 +659,7 @@ impl Clock {
 
 /// Reads the next `n` bytes of a body. What is announced counts for nothing: the room and the time a body has grow with
 /// the bytes that came. `room`: none for a body that needs none.
-fn receive<S: Read>(
+fn receive<S: Read + Slim>(
     r: &mut Reader<S>,
     body: &mut Vec<u8>,
     n: usize,
@@ -643,7 +691,7 @@ fn receive<S: Read>(
 
 /// Reads the rest of a chunked body and drops it, `left` bytes of the chunk it stands in first: at most as much as a
 /// body may have.
-fn skip_chunks<S: Read + Write>(r: &mut Reader<S>, mut left: usize, limits: &Limits) {
+fn skip_chunks<S: Read + Write + Slim>(r: &mut Reader<S>, mut left: usize, limits: &Limits) {
     let (start, mut got, mut line) = (Instant::now(), 0usize, Vec::new());
     loop {
         // (the end of the line after the chunk goes with it)
@@ -691,7 +739,7 @@ fn chunk_size(line: &[u8]) -> Option<usize> {
 /// Reads one request. Framing is strict where leniency enables request smuggling behind a proxy
 /// (RFC 9112 §6): a header name with whitespace, obsolete line folding, Transfer-Encoding other than `chunked`,
 /// Transfer-Encoding together with Content-Length, and conflicting Content-Length values are all rejected.
-fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<Read1, ReadErr> {
+fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> Result<Read1, ReadErr> {
     // idle phase: wait (up to idle_timeout) for the first byte of the next request
     {
         let t = r.get_mut();
@@ -702,7 +750,11 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         t.taken = Some(0);
         cdb_common::holders::is(0);
         // (a thread keeps the pages its stack once had, and thousands of them wait here)
-        let keep = if crate::memgov::is_short() { 32 << 10 } else { 256 << 10 };
+        let keep = if crate::memgov::is_short() {
+            WAITS_WITH
+        } else {
+            256 << 10
+        };
         cdb_common::thread::shed_stack(keep);
     }
     match r.fill_buf() {
@@ -779,7 +831,9 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             .is_some_and(crate::auth::is_cluster_secret);
     if node {
         cdb_common::holders::keep();
-        r.get_mut().taken = None;
+        // (what came with its first bytes was counted before it was known whose they are)
+        let t = r.get_mut();
+        (t.taken, t.refused, t.told) = (None, false, false);
     }
     let chunked = match all("transfer-encoding").collect::<Vec<_>>().as_slice() {
         [] => false,
@@ -1436,7 +1490,7 @@ fn handle_conn(stream: Sock, tls: Option<&Tls>, handler: Handler, gate: Arc<Gate
 
 /// After an answer that ends the connection: closed while the client is still sending, it would be reset, and the answer
 /// lost.
-fn linger<S: Read>(r: &mut Reader<S>) {
+fn linger<S: Read + Slim>(r: &mut Reader<S>) {
     let t = r.get_mut();
     t.deadline = Some(Instant::now() + LINGER);
     t.taken = None;
@@ -1444,9 +1498,9 @@ fn linger<S: Read>(r: &mut Reader<S>) {
 }
 
 /// Serves the requests of a connection until it ends.
-fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: Limits) {
+fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, limits: Limits) {
     let mut r = BufReader::with_capacity(
-        64 * 1024,
+        BUFFER,
         Timed {
             s: stream,
             gate: gate.clone(),
@@ -1552,10 +1606,6 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
         let method = req.method;
         drop((req.path, req.query, req.headers, req.body, _room));
         cdb_common::holders::is(resp.body.len());
-        // (and the stack that the request had, which nobody counts, is not)
-        if resp.body.len() > WRITE_WHOLE || crate::memgov::is_short() {
-            cdb_common::thread::shed_stack(32 << 10);
-        }
         let w = &mut r.get_mut().s;
         if write_response(w, &method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive {
             return;

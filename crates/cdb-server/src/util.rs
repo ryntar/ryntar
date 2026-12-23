@@ -107,6 +107,21 @@ pub fn names_of_all<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Runs the part of a search that another node asked for: its names are counted here as for a request, those that count for
+/// all of it ([`names_of_all`]).
+pub fn names_of_part<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Steps>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            STEPS_OF.set(self.0);
+        }
+    }
+    let own = OWN_STEPS.with(|o| o.0);
+    own.store(NAME_STEPS, std::sync::atomic::Ordering::Relaxed);
+    let _back = Back(STEPS_OF.replace(Some(own)));
+    f()
+}
+
 /// Takes `n` of the steps that are left; how many there were.
 #[inline]
 fn take_steps(n: usize) -> Option<usize> {

@@ -838,8 +838,9 @@ impl Kv {
             over_limit: true,
             ..Default::default()
         };
-        let _ = self.run(&[b"FLUSHALL".to_vec()], &o);
+        // (first: half of the keys must not pass for all of them)
         self.repl.reset("", 0);
+        let _ = self.run(&[b"FLUSHALL".to_vec()], &o);
     }
 
     fn run_fed(&self, recs: &[Vec<Bytes>]) -> u64 {
@@ -865,6 +866,11 @@ impl Kv {
         c.loading = true;
         c.fed = true;
         c.no_block = true;
+        // (as the primary did: room for the copies of all of it is there before the first change)
+        if in_a_moment(|| refuse::records(recs)).is_err() {
+            self.repl.no_room.store(true, Ordering::Relaxed);
+            return 0;
+        }
         for r in recs {
             if self.own_record(r) {
                 continue;
@@ -1336,20 +1342,49 @@ impl Kv {
 
     /// What the keys of these dumps take beyond those there are now, which go first.
     pub fn restore_needs(&self, paths: &[std::path::PathBuf]) -> io::Result<usize> {
-        let mut need = 0usize;
+        // (of a stream only so much is in memory, and the places of the rest)
+        let hot = match self.cfg.dir {
+            Some(_) if self.cfg.stream_memory > 0 => self.cfg.stream_memory,
+            _ => usize::MAX,
+        };
+        let of_stream = |bytes: usize, n: usize| match bytes + n * log::ENTRY {
+            all if all <= hot => all,
+            _ => hot + n * log::COLD,
+        };
+        let (mut need, mut stream) = (0usize, (Vec::new(), 0usize, 0usize));
         for path in paths {
             aof::records(path, &mut |r| {
+                if let [c, key, _, fields @ ..] = &r[..] {
+                    if c == b"XADD" {
+                        if stream.0 != *key {
+                            need += of_stream(stream.1, stream.2);
+                            stream = (key.clone(), 0, 0);
+                        }
+                        stream.1 += fields.iter().map(|f| f.len() + 4).sum::<usize>();
+                        stream.2 += 1;
+                        return Ok(());
+                    }
+                }
                 need += heap_of(&r);
                 Ok(())
             })?;
         }
+        need += of_stream(stream.1, stream.2);
         Ok(need.saturating_sub(self.used_memory()))
     }
 
     /// `restore` with the options of its commands (a replica loads its primary's keys as a journal is read).
     pub(crate) fn restore_as(self: &Arc<Self>, paths: &[std::path::PathBuf], o: &Opts) -> io::Result<usize> {
         // (whole and readable, before anything is thrown away)
-        let need = self.restore_needs(paths)?;
+        let need = match self.restore_needs(paths) {
+            // (one of them is so long that it cannot be read beside the keys there are. A replica has no use for those: it
+            // asked for new ones)
+            Err(e) if o.loading && e.kind() == io::ErrorKind::OutOfMemory => {
+                self.give_up_copy();
+                self.restore_needs(paths)?
+            }
+            r => r?,
+        };
         refuse::fits(need).map_err(|e| io::Error::other(format!("there is no memory for these keys: {e}")))?;
         if o.loading {
             // (while the keys are replaced this replica has no records of any history: should the primary go now, half of
@@ -1378,6 +1413,8 @@ impl Kv {
         let mut c = Ctx::new(self, self.db.lock(std::iter::once(r[1].as_slice())), now_ms());
         c.loading = true;
         c.put(&r[1], types::Value::Str(v), 0);
+        // (those who track it are told, and the indexes)
+        c.finish();
         let fx = std::mem::take(&mut c.fx);
         drop(c);
         self.post(fx);
@@ -1878,6 +1915,8 @@ fn fed(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     let kv = c.kv;
     in_a_moment(|| {
         (c.would_block, c.retry_as) = (false, None);
+        // (what it takes after its first change has to be there before)
+        c.begin(spec.write(), argv);
         (spec.f)(c, argv)
     })
     .unwrap_or_else(|e| {
@@ -1886,10 +1925,13 @@ fn fed(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     })
 }
 
-/// Whether the records of the primary that were applied can be written down: they are copied into the journal and for the
-/// replicas of this one, and nothing refuses that.
+/// Whether the records of the primary that were applied can be written down: they are copied into the journal, at most
+/// [`aof::AT_ONCE`] of them in one piece, and for the replicas of this one, and nothing refuses that. (There was room for
+/// that before they were applied: only what others took meanwhile can be in the way.)
 fn may_note(kv: &Kv, recs: &[Vec<Bytes>]) -> bool {
-    if !kv.repl.no_room.load(Ordering::Relaxed) && in_a_moment(|| refuse::records(recs)).is_err() {
+    let bytes = recs.iter().flatten().map(|a| a.len() + 32).sum::<usize>();
+    let takes = bytes + bytes.min(aof::AT_ONCE);
+    if !kv.repl.no_room.load(Ordering::Relaxed) && in_a_moment(|| refuse::room(takes)).is_err() {
         kv.repl.no_room.store(true, Ordering::Relaxed);
     }
     !kv.repl.no_room.load(Ordering::Relaxed)

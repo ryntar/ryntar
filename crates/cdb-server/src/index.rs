@@ -7032,6 +7032,11 @@ impl Index {
     }
 }
 
+/// The indices of a data stream.
+fn behind(ds: &J) -> usize {
+    ds["indices"].as_array().map_or(0, Vec::len)
+}
+
 impl Catalog {
     /// The indices that go by other names now, with these.
     fn new_names(&self) -> Vec<(Arc<Index>, Arc<Vec<String>>)> {
@@ -7115,6 +7120,7 @@ impl Catalog {
                     reach(part, None, &mut out);
                 }
                 let stream = self.meta.get("data_streams").and_then(|m| m.get(part));
+                util::name_steps(4 + stream.map_or(0, |ds| behind(ds)));
                 for b in stream.and_then(|ds| ds["indices"].as_array()).into_iter().flatten() {
                     b.as_str().into_iter().for_each(|b| reach(b, None, &mut out));
                 }
@@ -7134,6 +7140,7 @@ impl Catalog {
             // (a data stream reads from its backing indices)
             for (n, ds) in self.meta.get("data_streams").into_iter().flatten() {
                 if n == part || util::named(part, n) {
+                    util::name_steps(behind(ds));
                     for b in ds["indices"]
                         .as_array()
                         .into_iter()
@@ -7225,6 +7232,7 @@ impl Catalog {
                 }
                 for (n, ds) in self.meta.get("data_streams").into_iter().flatten() {
                     if util::named(part, n) {
+                        util::name_steps(behind(ds));
                         for b in ds["indices"]
                             .as_array()
                             .into_iter()
@@ -7243,6 +7251,7 @@ impl Catalog {
                 push(i, &mut out);
             } else if let Some(ds) = self.meta.get("data_streams").and_then(|d| d.get(part)) {
                 // a data stream reads from all its backing indices
+                util::name_steps(behind(ds));
                 for b in ds["indices"]
                     .as_array()
                     .into_iter()

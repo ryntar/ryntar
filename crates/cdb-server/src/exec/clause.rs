@@ -158,6 +158,7 @@ pub(crate) fn score_of(need: bool, v: f32) -> Option<f32> {
 /// context computes them, `ctx.scores`). Every query compiles: what has no native clause (yet) becomes a
 /// [`LegacyClause`] that evaluates it once with `ctx.eval`. Errors are those `ctx.eval` reports.
 pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<Box<dyn Clause>> {
+    ctx.next_segment();
     let need = scored && ctx.scores;
     let rows = st.seg.rows;
     let legacy = || -> EsResult<Box<dyn Clause>> { Ok(Box::new(LegacyClause::new(ctx, q, st, scored, None)?)) };
@@ -235,7 +236,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
     Ok(match q {
         Q::Named { query, .. } => return compile(ctx, query, st, scored),
         Q::MatchAll(b) => Box::new(MatchAll::new(rows, score_of(need, *b))),
-        Q::IndexName { names, pattern, boost } if Q::index_name_matches(names, pattern, ctx.index) => {
+        Q::IndexName { names, pattern, boost } if ctx.index_named(names, pattern) => {
             Box::new(MatchAll::new(rows, score_of(need, *boost)))
         }
         Q::IndexName { .. } | Q::MatchNone => Box::new(MatchNone::new(Some(0.0))),

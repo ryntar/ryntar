@@ -37,8 +37,23 @@ pub struct Templates {
 impl Templates {
     /// Stands for all of them, the same on every node.
     pub fn digest(&self) -> String {
-        let text = serde_json::to_vec(self).unwrap_or_default();
-        let hash = <sha1::Sha1 as sha1::Digest>::digest(&text);
+        struct Into(sha1::Sha1);
+        impl std::io::Write for Into {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                sha1::Digest::update(&mut self.0, b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // (the text itself is as large as all of them)
+        let mut to = std::io::BufWriter::new(Into(sha1::Digest::new()));
+        let _ = serde_json::to_writer(&mut to, self);
+        let hash = match to.into_inner() {
+            Ok(to) => sha1::Digest::finalize(to.0),
+            Err(_) => Default::default(),
+        };
         hash.iter().map(|b| format!("{b:02x}")).collect()
     }
 }

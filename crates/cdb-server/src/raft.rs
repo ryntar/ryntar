@@ -439,18 +439,23 @@ impl Raft {
         self.lock().role == Role::Leader
     }
 
+    /// Whether this node leads `i` for sure, and knows all that was decided before: with the first entry of its own term it
+    /// has applied what the leaders before it committed. Until then the state is an older one.
+    fn decides(&self, i: &Inner) -> bool {
+        i.role == Role::Leader && self.answered(i) >= self.quorum() && i.term_at(i.applied) == Some(i.p.term)
+    }
+
     /// Whether it is the leader for sure: a majority answered what it asked within the last [`LEADERLESS`]. One whose
     /// process stood still finds out only later that there is another.
     pub fn leads_now(&self) -> bool {
-        let i = self.lock();
-        i.role == Role::Leader && self.answered(&i) >= self.quorum()
+        self.decides(&self.lock())
     }
 
     /// This thread decides for the cluster from here on, if this node leads for sure.
     pub fn lead(&self) -> Option<Led> {
         let term = {
             let i = self.lock();
-            (i.role == Role::Leader && self.answered(&i) >= self.quorum()).then_some(i.p.term)
+            self.decides(&i).then_some(i.p.term)
         };
         term.map(Led::of)
     }
@@ -1481,6 +1486,13 @@ mod tests {
         let r = Arc::new(r);
         r.campaign();
         assert!(r.is_leader());
+        // (it decides nothing before it has applied an entry of its own term: what others committed may be missing)
+        {
+            let mut i = r.lock();
+            let was = std::mem::replace(&mut i.applied, 0);
+            assert!(!r.decides(&i));
+            i.applied = was;
+        }
         for t in r.lock().heard.values_mut() {
             *t = Instant::now().checked_sub(LEADERLESS).unwrap();
         }

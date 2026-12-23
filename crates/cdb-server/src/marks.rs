@@ -72,7 +72,7 @@ pub(crate) fn touches(ctx: &ShardCtx<'_>, q: &Q, field: &str) -> bool {
     match q {
         Q::MultiMatch { fields, .. } => fields
             .iter()
-            .any(|(pat, _)| pat == field || crate::util::wildcard(pat, field)),
+            .any(|(pat, _)| crate::util::names_of_all(|| crate::util::named(pat, field))),
         // (an error of the query is reported where it is used)
         Q::QueryString { ast, opts } => ctx.query_string(ast, opts).map_or(true, |q| touches(ctx, &q, field)),
         Q::MoreLikeThis(_) => true,

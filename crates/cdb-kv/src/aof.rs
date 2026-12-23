@@ -404,7 +404,7 @@ impl Aof {
             return 0;
         }
         // (what is long goes to the file from here: beside the values there may be no room for it once more)
-        const LONG: u64 = 4 << 20;
+        const LONG: u64 = AT_ONCE as u64;
         const MOST: u64 = 16 << 20;
         let long: u64 = recs.iter().map(|r| crate::repl::encoded_len(r)).sum();
         if long > LONG {
@@ -664,6 +664,9 @@ pub fn records_of(e: &Entry) -> Vec<Vec<Bytes>> {
     });
     out
 }
+
+/// Records of so many bytes are gathered in memory for the journal; longer ones go to the file from where they are.
+pub(crate) const AT_ONCE: usize = 4 << 20;
 
 /// Gives the commands that make an entry again to `f` one by one. They point into the value: a snapshot writes values
 /// that a command had room for once, and there may be none for a copy.

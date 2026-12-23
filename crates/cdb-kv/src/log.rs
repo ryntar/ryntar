@@ -409,7 +409,9 @@ fn bounds(ids: &[Sid], lo: Bound<&Sid>, hi: Bound<&Sid>) -> std::ops::Range<usiz
 }
 
 /// About what an entry takes beside its fields.
-const ENTRY: usize = 24;
+pub(crate) const ENTRY: usize = 24;
+/// What an entry on disk takes in memory.
+pub(crate) const COLD: usize = 28;
 
 #[derive(Clone, Debug, Default)]
 pub struct Log {
@@ -698,7 +700,7 @@ impl Log {
 
     /// Memory of the entries in memory, and what files cost in memory.
     pub fn mem(&self) -> usize {
-        self.hot_mem + self.hot.last().map_or(0, |b| b.mem()) + self.cold_len * 28 + self.cold.len() * 96
+        self.hot_mem + self.hot.last().map_or(0, |b| b.mem()) + self.cold_len * COLD + self.cold.len() * 96
     }
 
     /// Moves the oldest half of the entries in memory to a file when they take more than the set size.

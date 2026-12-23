@@ -256,8 +256,9 @@ impl Ctl {
             .cloned()
     }
 
-    /// `CLIENT TRACKING ON` with the options `t`, and of BCAST with `prefixes` beside those the client has.
-    pub fn track(&self, id: u64, t: Track, prefixes: &[&[u8]]) -> Result<(), String> {
+    /// `CLIENT TRACKING ON` with the options `t`, and of BCAST with `prefixes` beside those the client has; the bytes that
+    /// the new ones among them take.
+    pub fn track(&self, id: u64, t: Track, prefixes: &[&[u8]]) -> Result<usize, String> {
         use std::ops::Bound::{Excluded, Unbounded};
         let show = String::from_utf8_lossy;
         let mut new = prefixes.to_vec();
@@ -312,10 +313,12 @@ impl Ctl {
             ..t
         };
         g.nested = None;
+        let mut bytes = 0;
         for p in new {
             if mine.prefixes.contains(p) {
                 continue;
             }
+            bytes += 200 + p.len();
             let p = g
                 .prefixes
                 .get_key_value(p)
@@ -327,7 +330,7 @@ impl Ctl {
             }
         }
         self.tracking.store(true, Ordering::Relaxed);
-        Ok(())
+        Ok(bytes)
     }
 
     pub fn untrack(&self, id: u64) {

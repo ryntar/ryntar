@@ -4168,7 +4168,8 @@ const ATTACKS: &[Attack] = &[
     }),
     ("requests of many parameters that wait", |t| {
         let i = t.ix();
-        t.ok("PUT", &format!("/{i}"), json!({}));
+        // (more copies than there are nodes: it never gets green)
+        t.ok("PUT", &format!("/{i}"), json!({"settings": {"number_of_replicas": 5}}));
         let auth = if signs_in() { BASIC } else { "" };
         for (what, more) in [("many", "a&".repeat(7_900)), ("headers", String::new())] {
             let headers = match what {
@@ -4176,7 +4177,7 @@ const ATTACKS: &[Attack] = &[
                 _ => String::new(),
             };
             let text = format!(
-                "GET /_cluster/health?wait_for_nodes=9&timeout=60s&{more} HTTP/1.1\r\nHost: x\r\n{auth}{headers}\r\n"
+                "GET /_cluster/health?wait_for_status=green&timeout=60s&{more} HTTP/1.1\r\nHost: x\r\n{auth}{headers}\r\n"
             );
             let mut open: Vec<TcpStream> = Vec::new();
             for _ in 0..t.n(2_500) {
@@ -4189,6 +4190,14 @@ const ATTACKS: &[Attack] = &[
                 }
             }
             t.held(&format!("PARAMETERS {what}"), open.len(), t.n(2_500));
+            // (they do wait: the first has no answer that is a success)
+            if let Some(c) = open.first_mut() {
+                c.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+                let mut said = [0u8; 12];
+                if c.read_exact(&mut said).is_ok() {
+                    assert_ne!(&said, b"HTTP/1.1 200", "it did not wait");
+                }
+            }
             let live = format!("GET /_health/live HTTP/1.1\r\n{auth}\r\n");
             t.comes_in(t.http, &live, "HTTP/1.1 200");
             drop(open);
@@ -4204,7 +4213,31 @@ const ATTACKS: &[Attack] = &[
         };
         let long = "k".repeat(60_000);
         let deep = format!("return {}1{}", "(".repeat(150), ")".repeat(150));
+        let name = "n".repeat(1_000_000);
         let kinds = [
+            // replies that are not sent yet
+            (
+                "WAIT",
+                cmd(&["SET", "v", &long]) + &cmd(&["GET", "v"]).repeat(4) + &cmd(&["WAIT", "100", "0"]),
+            ),
+            // names that other clients see
+            (
+                "SETNAME",
+                cmd(&["CLIENT", "SETNAME", &name]) + &cmd(&["BLPOP", "nokey", "0"]),
+            ),
+            (
+                "TRACKING",
+                cmd(&[
+                    "CLIENT",
+                    "TRACKING",
+                    "ON",
+                    "BCAST",
+                    "PREFIX",
+                    &format!("a{long}"),
+                    "PREFIX",
+                    &format!("b{long}"),
+                ]) + &cmd(&["BLPOP", "nokey", "0"]),
+            ),
             // arguments that are gone when it waits
             (
                 "DEL",
@@ -4277,6 +4310,48 @@ const ATTACKS: &[Attack] = &[
         let script = "local t = {} for i = 1, tonumber(ARGV[1]) do t[i] = redis.call('GET', 'v') .. i end return #t";
         t.redis(&[vec!["EVAL".into(), script.into(), "0".into(), t.n(5_000).to_string()]]);
         t.redis(&[words("DEL v")]);
+    }),
+    ("kv functions that keep what they made", |t| {
+        let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        // (what a library keeps between its calls grows a little with each)
+        let code = "#!lua name=grows\nlocal kept = {} redis.register_function('grow', function(k, a) \
+                    kept[#kept + 1] = string.rep('x', tonumber(a[1])) .. #kept return #kept end)";
+        t.redis(&[s(&["FUNCTION", "LOAD", code])]);
+        let size = "900000";
+        t.redis_each(t.n(2_000), |_| {
+            std::borrow::Cow::Owned(s(&["FCALL", "grow", "0", size]))
+        });
+        // libraries that build much while they load, when there is little left
+        t.redis_each(t.n(200), |i| {
+            let code = format!(
+                "#!lua name=b{i}\nlocal t = {{}} for i = 1, 40 do t[i] = ('y'):rep(100000) .. i end \
+                 redis.register_function('b{i}', function() return #t end)"
+            );
+            std::borrow::Cow::Owned(s(&["FUNCTION", "LOAD", &code]))
+        });
+        t.redis(&[s(&["FCALL", "b0", "0"])]);
+        t.redis(&[words("FUNCTION FLUSH")]);
+        let after = t.redis(&[s(&["EVAL", "return 1", "0"])]);
+        assert!(
+            after.starts_with(":1"),
+            "the memory of the functions is not given back: {after}"
+        );
+    }),
+    ("changes of a large document at once", |t| {
+        // (each round compares and sends the whole of it again)
+        let pad = "x".repeat(t.n(8_000_000));
+        cdb_common::thread::scope(|sc| {
+            for k in 0..8 {
+                let pad = &pad;
+                sc.spawn(move || {
+                    let body = json!({"index_patterns": [format!("big{k}-*")], "_meta": {"p": pad}});
+                    t.json("PUT", &format!("/_index_template/big{k}"), body);
+                });
+            }
+        });
+        for k in 0..8 {
+            t.json("DELETE", &format!("/_index_template/big{k}"), json!({}));
+        }
     }),
     ("kv many small things that stay", |t| {
         let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<String>>();

@@ -1557,13 +1557,25 @@ impl Server {
     /// Puts `body` (None: removes the document) where `seen` is what there is. `false`: there is something else.
     pub(crate) fn meta_replace(&self, section: &str, name: &str, seen: Option<&J>, body: Option<J>) -> EsResult<bool> {
         if let Some(n) = self.node.get() {
-            let op = if body.is_some() { "meta_put" } else { "meta_delete" };
-            let mut change = json!({"op": op, "section": section, "name": name, "body": body});
-            // (every master has to compare, or their states would part)
-            if n.masters_know(1) {
-                change["expect"] = json!(seen);
+            // (written from the documents, without copies of them)
+            #[derive(serde::Serialize)]
+            struct Change<'a> {
+                op: &'static str,
+                section: &'a str,
+                name: &'a str,
+                body: Option<&'a J>,
+                /// (`null`: over none)
+                #[serde(skip_serializing_if = "Option::is_none")]
+                expect: Option<Option<&'a J>>,
             }
-            let r = n.propose_sync(change)?;
+            let r = n.propose_sync(Change {
+                op: if body.is_some() { "meta_put" } else { "meta_delete" },
+                section,
+                name,
+                body: body.as_ref(),
+                // (every master has to compare, or their states would part)
+                expect: n.masters_know(1).then_some(seen),
+            })?;
             // (or this very change was there already: its answer was lost, and it was sent again)
             return Ok(r == true || self.meta_doc(section, name).as_deref() == body.as_ref());
         }
@@ -1589,7 +1601,8 @@ impl Server {
     ) -> EsResult<()> {
         for _ in 0..50 {
             let seen = self.meta_doc(section, name);
-            let new = change(seen.as_deref())?;
+            // (a request may have changed something before: what it still makes may end it all the same)
+            let new = guarded_reading(|| change(seen.as_deref()))?;
             if self.meta_replace(section, name, seen.as_deref(), Some(new))? {
                 return Ok(());
             }
@@ -1637,23 +1650,37 @@ impl Server {
     }
 
     /// Changes the templates; in a cluster the new set goes through the cluster state.
-    fn templates_update(
+    pub(crate) fn templates_update(
         &self,
         change: impl Fn(&mut crate::templates::Templates) -> EsResult<()>,
     ) -> EsResult<Response> {
+        #[derive(serde::Serialize)]
+        struct Set<'a> {
+            op: &'static str,
+            name: &'static str,
+            body: &'a crate::templates::Templates,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            expect: Option<String>,
+        }
         match self.node.get() {
             Some(n) => {
                 // (all of them are written: only over those the change was made from, or that of another would be lost)
                 let known = n.masters_know(2);
                 for left in (0..50).rev() {
                     let before = n.sm.get().templates.clone();
-                    let mut t = before.clone();
-                    change(&mut t)?;
-                    let mut c = json!({"op": "templates_set", "name": "", "body": t});
-                    if known {
-                        c["expect"] = json!(before.digest());
-                    }
-                    if n.propose_sync(c)? != false {
+                    let t = guarded_reading(|| {
+                        let mut t = before.clone();
+                        change(&mut t)?;
+                        Ok(t)
+                    })?;
+                    let done = n.propose_sync(Set {
+                        op: "templates_set",
+                        name: "",
+                        body: &t,
+                        expect: known.then(|| before.digest()),
+                    })?;
+                    // (or this very change was there already: its answer was lost, and it was sent again)
+                    if done != false || n.sm.get().templates == t {
                         break;
                     }
                     if left == 0 {
@@ -2180,7 +2207,11 @@ impl Server {
     /// Before a round of that work; `None`: this server does not run it. See [`crate::raft::Led`].
     pub(crate) fn lead(&self) -> Option<crate::raft::Led> {
         match self.node.get() {
-            Some(n) => n.raft.as_ref()?.lead(),
+            Some(n) => {
+                let led = n.raft.as_ref()?.lead()?;
+                // (the work reads the catalog, which follows the state)
+                n.is_up_to_date().then_some(led)
+            }
             None => Some(crate::raft::Led::alone()),
         }
     }

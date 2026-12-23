@@ -83,15 +83,33 @@ fn create_backing(srv: &Server, name: &str, index: &str, with: Option<J>) -> EsR
     }
 }
 
+/// The document `now` of a stream with one more index at its end, the generation being that of `next`.
+pub(crate) fn with_index(now: &J, next: &J, index: &str) -> J {
+    let mut d = now.clone();
+    d["generation"] = json!(now["generation"].as_u64().max(next["generation"].as_u64()));
+    let mut all = indices_of(now);
+    if !all.iter().any(|i| i == index) {
+        all.push(index.to_string());
+    }
+    d["indices"] = json!(all);
+    d
+}
+
 /// Creates the backing index `index` of the stream `name`, whose document is `doc` from then on; `old`: the write
 /// index until now, which rolled over. Both or neither where the masters can do that. Where the index was made and the
 /// stream was not told of it (the node stopped between the two), the empty index is taken.
 fn add_backing(srv: &Server, name: &str, index: &str, doc: J, old: Option<&str>) -> EsResult<Arc<Index>> {
     let at = crate::util::now_ms() as u64;
     let told = || get(srv, name).is_some_and(|d| indices_of(&d).iter().any(|i| i == index));
-    let with = srv.node.get().filter(|n| n.masters_know(1)).map(|_| {
+    // (a stream that rolls over is there: only its new index is added to what it is by then)
+    let rolls = doc["generation"].as_u64().is_some_and(|g| g > 1);
+    let with = srv.node.get().filter(|n| n.masters_know(1)).map(|n| {
         let rolled: Vec<J> = old.iter().map(|o| json!([o, name, at])).collect();
-        json!({"meta": [[SECTION, name, doc]], "rolled": rolled})
+        let mut stream = vec![json!(SECTION), json!(name), doc.clone()];
+        if rolls && n.masters_know(2) {
+            stream.push(json!(index));
+        }
+        json!({"meta": [stream], "rolled": rolled})
     });
     let made = match create_backing(srv, name, index, with) {
         Err(e) if e.typ == "resource_already_exists_exception" => {
@@ -122,8 +140,16 @@ fn add_backing(srv: &Server, name: &str, index: &str, doc: J, old: Option<&str>)
     if let Some(old) = old {
         note_rollover(srv, old, name, at)?;
     }
-    srv.meta_put(SECTION, name, doc)?;
-    Ok(made)
+    let told = srv.meta_change(SECTION, name, |now| match now {
+        Some(now) if rolls => Ok(with_index(now, &doc, index)),
+        None if rolls => Err(EsError::index_not_found(name)),
+        _ => Ok(doc.clone()),
+    });
+    if told.as_ref().is_err_and(|e| e.typ == "index_not_found_exception") {
+        // (the stream was deleted meanwhile: this index is of nobody)
+        srv.delete_this_index(&made)?;
+    }
+    told.map(|()| made)
 }
 
 /// Creates the stream `name`; its template must exist and declare `data_stream`.
@@ -836,4 +862,20 @@ pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
         srv.meta_delete(SECTION, &name)?;
     }
     Ok(json!({"acknowledged": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_index_is_added_to_the_stream_as_it_is_by_then() {
+        // (made from a, b; meanwhile a was deleted and the document got a field)
+        let next = json!({"generation": 3, "indices": ["a", "b", "c"]});
+        let now = json!({"generation": 2, "indices": ["b"], "x": 1});
+        let d = with_index(&now, &next, "c");
+        assert_eq!(d, json!({"generation": 3, "indices": ["b", "c"], "x": 1}));
+        // (sent twice: nothing changes)
+        assert_eq!(with_index(&d, &next, "c"), d);
+    }
 }
