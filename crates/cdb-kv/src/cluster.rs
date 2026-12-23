@@ -229,7 +229,7 @@ impl crate::Kv {
         if v.is_some() {
             let k = self.clone();
             self.pub_fwd.call_once(|| {
-                let _ = std::thread::Builder::new()
+                let _ = cdb_common::thread::Builder::new()
                     .name("kv-pubfwd".into())
                     .spawn(move || fanout::run(k));
             });
@@ -394,9 +394,7 @@ pub fn command(kv: &crate::Kv, a: &[Vec<u8>]) -> Reply {
             Reply::Verbatim(lines.join("\n") + "\n")
         }
         "countkeysinslot" => match a.get(2).and_then(|x| crate::num::parse_i64(x)) {
-            Some(s) if a.len() == 3 && (0..SLOTS as i64).contains(&s) => {
-                Reply::Int(kv.keys_in_slot(s as u16, usize::MAX).len() as i64)
-            }
+            Some(s) if a.len() == 3 && (0..SLOTS as i64).contains(&s) => Reply::Int(kv.count_in_slot(s as u16) as i64),
             _ => Reply::err("ERR Invalid slot"),
         },
         "getkeysinslot" => {
@@ -476,24 +474,75 @@ mod tests {
 /// Messages published on this node go to every other node of the view (each delivers them to its own
 /// subscribers with `RYNTAR.PUBLISH`, which goes no further), as the cluster bus of Redis does.
 pub mod fanout {
-    use std::collections::HashMap;
-    use std::io::{Read, Write};
+    use crate::pubsub::Message;
+    use std::collections::{HashMap, VecDeque};
+    use std::io::{BufWriter, Read, Write};
     use std::net::TcpStream;
-    use std::sync::atomic::Ordering;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
-    /// The most messages waiting; past it the oldest are dropped (pub/sub delivers at most once).
+    /// The most messages waiting for a node, and the most bytes of them; past it the oldest are dropped (pub/sub
+    /// delivers at most once). A node that is stuck loses messages, and the others get theirs.
     const MAX: usize = 100_000;
+    const MAX_BYTES: usize = 32 << 20;
 
-    pub fn push(kv: &crate::Kv, ch: &[u8], msg: &[u8]) {
-        let mut q = kv.pub_out.lock().unwrap_or_else(|p| p.into_inner());
-        if q.len() >= MAX {
-            q.pop_front();
+    /// Messages on their way, as they are sent: one text for all the nodes.
+    #[derive(Default)]
+    pub struct Line {
+        q: Mutex<(VecDeque<Message>, usize)>,
+        more: Condvar,
+        /// nothing comes any more
+        over: AtomicBool,
+    }
+
+    impl Line {
+        fn push(&self, m: Message) {
+            let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+            q.1 += m.len();
+            q.0.push_back(m);
+            // (a message that is larger than all that may wait goes alone)
+            while q.0.len() > MAX || (q.1 > MAX_BYTES && q.0.len() > 1) {
+                let Some(old) = q.0.pop_front() else { break };
+                q.1 -= old.len();
+            }
+            drop(q);
+            self.more.notify_one();
         }
-        q.push_back((ch.to_vec(), msg.to_vec()));
-        drop(q);
-        kv.pub_more.notify_one();
+
+        /// The next message; None when none came for `wait`.
+        fn next(&self, wait: Duration) -> Option<Message> {
+            let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+            let none = |q: &mut (VecDeque<Message>, usize)| q.0.is_empty() && !self.over.load(Ordering::Relaxed);
+            let (mut q, _) = self
+                .more
+                .wait_timeout_while(q, wait, none)
+                .unwrap_or_else(|p| p.into_inner());
+            let m = q.0.pop_front()?;
+            q.1 -= m.len();
+            Some(m)
+        }
+    }
+
+    /// The line to a node, whose thread ends with it.
+    struct To(Arc<Line>);
+
+    impl Drop for To {
+        fn drop(&mut self) {
+            self.0.over.store(true, Ordering::Relaxed);
+            self.0.more.notify_all();
+        }
+    }
+
+    /// A message for the other nodes, which may be refused until it is there.
+    pub fn message(ch: &[u8], msg: &[u8]) -> Message {
+        let mut b = Vec::with_capacity(ch.len() + msg.len() + 64);
+        crate::resp::encode_cmd(&mut b, &[b"RYNTAR.PUBLISH".as_slice(), ch, msg]);
+        Arc::new(b)
+    }
+
+    pub fn push(kv: &crate::Kv, m: Message) {
+        kv.pub_out.push(m);
     }
 
     fn connect(addr: &str, auth: Option<&(String, String)>) -> Option<TcpStream> {
@@ -513,26 +562,33 @@ pub mod fanout {
         }
         // (replies are read and dropped by a thread of the connection)
         let mut r = s.try_clone().ok()?;
-        let _ = std::thread::Builder::new().name("kv-pubfwd-r".into()).spawn(move || {
-            let mut b = [0u8; 4096];
-            while matches!(r.read(&mut b), Ok(n) if n > 0) {}
-        });
+        let _ = cdb_common::thread::Builder::new()
+            .name("kv-pubfwd-r".into())
+            .spawn(move || {
+                let mut b = [0u8; 4096];
+                while matches!(r.read(&mut b), Ok(n) if n > 0) {}
+            });
         Some(s)
     }
 
-    /// Batches a node may be behind by: one that is stuck loses messages (as subscribers that do not read do in
-    /// Redis), and the others get theirs.
-    const BEHIND: usize = 256;
-
-    /// Sends what comes to the node at `a`, until the other end of `rx` goes.
-    fn sender(kv: Arc<crate::Kv>, a: String, rx: std::sync::mpsc::Receiver<Arc<Vec<u8>>>) {
-        let mut conn: Option<TcpStream> = None;
-        while let Ok(b) = rx.recv() {
+    /// Sends what comes to the node at `a`, until the line ends.
+    fn sender(kv: Arc<crate::Kv>, a: String, line: Arc<Line>) {
+        let mut conn: Option<BufWriter<TcpStream>> = None;
+        while !line.over.load(Ordering::Relaxed) {
+            let Some(m) = line.next(Duration::ZERO).or_else(|| {
+                // (nothing waits: what is collected goes)
+                if conn.as_mut().is_some_and(|s| s.flush().is_err()) {
+                    conn = None;
+                }
+                line.next(Duration::from_millis(500))
+            }) else {
+                continue;
+            };
             if conn.is_none() {
                 let auth = kv.cluster_auth.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                conn = connect(&a, auth.as_ref());
+                conn = connect(&a, auth.as_ref()).map(|s| BufWriter::with_capacity(64 << 10, s));
             }
-            if conn.as_mut().is_some_and(|s| s.write_all(&b).is_err()) {
+            if conn.as_mut().is_some_and(|s| s.write_all(&m).is_err()) {
                 conn = None;
             }
         }
@@ -540,28 +596,14 @@ pub mod fanout {
 
     /// Runs until the store stops.
     pub fn run(kv: Arc<crate::Kv>) {
-        let mut conns: HashMap<String, std::sync::mpsc::SyncSender<Arc<Vec<u8>>>> = HashMap::new();
+        let mut conns: HashMap<String, To> = HashMap::new();
         while !kv.stop.load(Ordering::Relaxed) {
-            let batch: Vec<(Vec<u8>, Vec<u8>)> = {
-                let q = kv.pub_out.lock().unwrap_or_else(|p| p.into_inner());
-                let (mut q, _) = kv
-                    .pub_more
-                    .wait_timeout_while(q, Duration::from_millis(500), |q| q.is_empty())
-                    .unwrap_or_else(|p| p.into_inner());
-                q.drain(..).collect()
-            };
+            let first = kv.pub_out.next(Duration::from_millis(500));
             let Some(v) = kv.cluster() else {
                 conns.clear();
                 continue;
             };
-            if batch.is_empty() {
-                continue;
-            }
-            let mut b = Vec::new();
-            for (ch, msg) in &batch {
-                crate::resp::encode_cmd(&mut b, &[b"RYNTAR.PUBLISH".to_vec(), ch.clone(), msg.clone()]);
-            }
-            let b = Arc::new(b);
+            let Some(first) = first else { continue };
             let others: Vec<String> = v
                 .shards
                 .iter()
@@ -572,16 +614,46 @@ pub mod fanout {
                 .collect();
             conns.retain(|a, _| others.contains(a));
             for a in others {
-                let tx = conns.entry(a).or_insert_with_key(|a| {
-                    let (tx, rx) = std::sync::mpsc::sync_channel(BEHIND);
-                    let (kv, a) = (kv.clone(), a.clone());
-                    let _ = std::thread::Builder::new()
+                conns.entry(a).or_insert_with_key(|a| {
+                    let line = Arc::new(Line::default());
+                    let (kv, a, l) = (kv.clone(), a.clone(), line.clone());
+                    let _ = cdb_common::thread::Builder::new()
                         .name("kv-pubfwd-w".into())
-                        .spawn(move || sender(kv, a, rx));
-                    tx
+                        .spawn(move || sender(kv, a, l));
+                    To(line)
                 });
-                let _ = tx.try_send(b.clone());
             }
+            // (with those that came meanwhile: the nodes are looked up once for all of them)
+            let mut m = Some(first);
+            while let Some(x) = m {
+                conns.values().for_each(|c| c.0.push(x.clone()));
+                m = kv.pub_out.next(Duration::ZERO);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn what_waits_for_a_node_is_bounded() {
+            let line = Line::default();
+            let long = |b: u8| Arc::new(vec![b; MAX_BYTES / 2]);
+            for b in 0..5 {
+                line.push(long(b));
+            }
+            let mut got = Vec::new();
+            while let Some(m) = line.next(Duration::ZERO) {
+                got.push(m[0]);
+            }
+            assert_eq!(got, [3, 4]);
+            line.push(Arc::new(vec![9; 2 * MAX_BYTES]));
+            assert_eq!(line.next(Duration::ZERO).map(|m| m.len()), Some(2 * MAX_BYTES));
+            for _ in 0..MAX + 5 {
+                line.push(Arc::new(vec![1]));
+            }
+            assert_eq!(line.q.lock().unwrap().0.len(), MAX);
         }
     }
 }

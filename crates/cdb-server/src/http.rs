@@ -1082,7 +1082,7 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<Vec<u
         .clamp(1, 8)
         .min(parts.len());
     let per = parts.len().div_ceil(threads);
-    let done: Vec<Option<Vec<(Vec<u8>, Crc)>>> = std::thread::scope(|sc| {
+    let done: Vec<Option<Vec<(Vec<u8>, Crc)>>> = cdb_common::thread::scope(|sc| {
         let hs: Vec<_> = parts
             .chunks(per)
             .enumerate()
@@ -1490,7 +1490,7 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
                 // and when the thread could not be spawned (the closure, with the guard in it, is dropped)
                 let slot = ConnSlot::take(&conns);
                 let (h, g, l, t) = (handler.clone(), gate.clone(), limits.clone(), tls.clone());
-                let _ = std::thread::Builder::new()
+                let _ = cdb_common::thread::Builder::new()
                     .name("http-conn".into())
                     .stack_size(8 << 20)
                     .spawn(move || {
@@ -1531,7 +1531,7 @@ mod tests {
         let handler: Handler =
             Arc::new(|req: &Request| Response::text(200, format!("{} {} {}", req.method, req.path, req.body.len())));
         let gate = Gate::new(limits.clone());
-        std::thread::spawn(move || {
+        cdb_common::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             handle_conn(s, None, handler, gate, limits);
         });
@@ -1581,7 +1581,7 @@ mod tests {
         });
         let limits = fast();
         let gate = Gate::new(limits.clone());
-        std::thread::spawn(move || {
+        cdb_common::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             handle_conn(s, None, handler, gate, limits);
         });
@@ -1811,7 +1811,7 @@ mod tests {
         let conns = Arc::new(AtomicUsize::new(0));
         let slot = ConnSlot::take(&conns);
         assert_eq!(conns.load(Ordering::Relaxed), 1);
-        let _ = std::thread::spawn(move || {
+        let _ = cdb_common::thread::spawn(move || {
             let _slot = slot;
             panic!("connection thread died");
         })

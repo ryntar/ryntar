@@ -1720,6 +1720,8 @@ enum Having<'a> {
     Or(Box<Having<'a>>, Box<Having<'a>>),
     Not(Box<Having<'a>>),
     Cmp(&'a str, Side, Side),
+    /// One this server does not know: an error only where the condition comes to it.
+    Unknown,
 }
 
 enum Side {
@@ -1755,7 +1757,7 @@ impl<'a> Having<'a> {
                 };
                 Having::Cmp(op, side(l), side(r))
             }
-            _ => return Err(EsError::unsupported("this HAVING condition")),
+            _ => Having::Unknown,
         })
     }
 
@@ -1764,6 +1766,7 @@ impl<'a> Having<'a> {
             Having::And(a, b) => a.holds(row)? && b.holds(row)?,
             Having::Or(a, b) => a.holds(row)? || b.holds(row)?,
             Having::Not(a) => !a.holds(row)?,
+            Having::Unknown => return Err(EsError::unsupported("this HAVING condition")),
             Having::Cmp(op, l, r) => {
                 let (a, b) = (l.of(row)?, r.of(row)?);
                 if a.is_null() || b.is_null() {

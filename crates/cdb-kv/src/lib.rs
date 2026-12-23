@@ -253,8 +253,7 @@ pub struct Kv {
     cluster_view: RwLock<Option<Arc<cluster::View>>>,
     cluster_on: AtomicBool,
     /// Messages published here, for the primaries of the other shards.
-    pub pub_out: Mutex<std::collections::VecDeque<(Bytes, Bytes)>>,
-    pub(crate) pub_more: std::sync::Condvar,
+    pub(crate) pub_out: cluster::fanout::Line,
     /// The user and password this node uses on the others (the cluster's).
     pub cluster_auth: Mutex<Option<(String, String)>>,
     /// This node holds no keys: commands with keys go to the primaries of their shards (`proxy.rs`).
@@ -446,8 +445,7 @@ impl Kv {
             ft_on: AtomicBool::new(false),
             cluster_view: RwLock::new(None),
             cluster_on: AtomicBool::new(false),
-            pub_out: Mutex::new(std::collections::VecDeque::new()),
-            pub_more: std::sync::Condvar::new(),
+            pub_out: Default::default(),
             cluster_auth: Mutex::new(None),
             proxy: AtomicBool::new(false),
             lease: Mutex::new(None),
@@ -852,12 +850,13 @@ impl Kv {
 
     /// Runs `n` commands of a transaction under every lock, those `step` gives (which must not take a lock of the
     /// store); None when a watched key changed. `grows`: one of them may need more memory, `writes`: may write.
-    pub fn run_multi(
+    pub(crate) fn run_multi(
         &self,
         n: usize,
         step: &mut dyn FnMut(usize) -> Step,
         (grows, writes): (bool, bool),
         watch: &[(Bytes, u64)],
+        room: &mut cmd::Room,
         o: &Opts,
     ) -> (Option<Vec<Reply>>, u64) {
         // (keys are evicted before the transaction: it holds every lock)
@@ -881,12 +880,10 @@ impl Kv {
         }
         let mut replies = Vec::with_capacity(n);
         let mut recs: Vec<Vec<Bytes>> = Vec::new();
-        // (the replies are held together: past the limit of one, the commands run and their replies are errors)
-        let mut room = cmd::Room::new();
         for i in 0..n {
             let argv = match step(i) {
                 Step::Done(r) => {
-                    replies.push(r);
+                    replies.push(room.fit(r).unwrap_or_else(|e| e));
                     continue;
                 }
                 Step::Script(argv, db) => {
@@ -931,6 +928,7 @@ impl Kv {
                 let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
                 self.ctl.read(o.client, &keys, false);
             }
+            c.owe(0);
             recs.append(&mut c.fx.journal);
             replies.push(room.fit(r).unwrap_or_else(|e| e));
             self.stats.commands.fetch_add(1, Ordering::Relaxed);
@@ -1017,12 +1015,12 @@ impl Kv {
             if f & note::KEYSPACE != 0 {
                 let mut ch = format!("__keyspace@{db}__:").into_bytes();
                 ch.extend_from_slice(key);
-                self.ps.publish(&ch, event.as_bytes());
+                let _ = self.ps.publish(&ch, event.as_bytes());
             }
             if f & note::KEYEVENT != 0 {
                 let mut ch = format!("__keyevent@{db}__:").into_bytes();
                 ch.extend_from_slice(event.as_bytes());
-                self.ps.publish(&ch, key);
+                let _ = self.ps.publish(&ch, key);
             }
         }
         // (the primary indexes hashes; a replica has the same index through it)
@@ -1270,9 +1268,8 @@ impl Kv {
         self.restore_as(paths, &Opts::default())
     }
 
-    /// `restore` with the options of its commands (a replica loads its primary's keys as a journal is read).
-    pub(crate) fn restore_as(self: &Arc<Self>, paths: &[std::path::PathBuf], o: &Opts) -> io::Result<usize> {
-        // (whole and readable, before anything is thrown away)
+    /// What the keys of these dumps take beyond those there are now, which go first.
+    pub fn restore_needs(&self, paths: &[std::path::PathBuf]) -> io::Result<usize> {
         let mut need = 0usize;
         for path in paths {
             aof::records(path, &mut |r| {
@@ -1280,10 +1277,15 @@ impl Kv {
                 Ok(())
             })?;
         }
+        Ok(need.saturating_sub(self.used_memory()))
+    }
+
+    /// `restore` with the options of its commands (a replica loads its primary's keys as a journal is read).
+    pub(crate) fn restore_as(self: &Arc<Self>, paths: &[std::path::PathBuf], o: &Opts) -> io::Result<usize> {
+        // (whole and readable, before anything is thrown away)
+        let need = self.restore_needs(paths)?;
         if !o.loading {
-            // (the keys there are now go first)
-            refuse::fits(need.saturating_sub(self.used_memory()))
-                .map_err(|e| io::Error::other(format!("there is no memory for these keys: {e}")))?;
+            refuse::fits(need).map_err(|e| io::Error::other(format!("there is no memory for these keys: {e}")))?;
         }
         refuse::accepted(|| self.replace_all(paths, o))
     }
@@ -1386,7 +1388,7 @@ impl Kv {
         if wait {
             job()
         } else {
-            std::thread::Builder::new()
+            cdb_common::thread::Builder::new()
                 .name("kv-snapshot".into())
                 .spawn(move || {
                     let _ = job();
@@ -1616,12 +1618,17 @@ pub struct Dump {
 
 impl Kv {
     /// PUBLISH of a client here: to the subscribers here, and in a cluster to the other nodes.
-    pub fn publish(&self, ch: &[u8], msg: &[u8]) -> i64 {
-        let n = self.ps.publish(ch, msg);
-        if self.cluster_on.load(Ordering::Relaxed) {
-            cluster::fanout::push(self, ch, msg);
-        }
-        n
+    pub fn publish(&self, ch: &[u8], msg: &[u8]) -> Result<i64, Reply> {
+        // (it is made for the other nodes before anyone gets it: all do, or none)
+        refuse::run(|| {
+            let on = self.cluster_on.load(Ordering::Relaxed);
+            let others = on.then(|| cluster::fanout::message(ch, msg));
+            let n = self.ps.publish(ch, msg)?;
+            if let Some(m) = others {
+                cluster::fanout::push(self, m);
+            }
+            Ok(n)
+        })?
     }
 
     /// The keys of database 0 in the hash slots `from..=to`.
@@ -1637,6 +1644,15 @@ impl Kv {
             out.extend(here);
         }
         out
+    }
+
+    /// How many keys of database 0 are in hash slot `s`.
+    pub fn count_in_slot(&self, s: u16) -> usize {
+        let now = now_ms();
+        let here = |e: &&db::Entry| !e.expired(now) && dbs::of(&e.key) == 0 && cluster::slot(&e.key) == s;
+        (0..db::SHARDS)
+            .map(|i| self.db.shard(i).all().filter(here).count())
+            .sum()
     }
 
     /// Up to `max` keys of database 0 in hash slot `s`.
@@ -1797,21 +1813,21 @@ impl Server {
         if let Some(a) = kv.aof.clone() {
             let stop = kv.stop.clone();
             threads.push(
-                std::thread::Builder::new()
+                cdb_common::thread::Builder::new()
                     .name("kv-journal".into())
                     .spawn(move || a.writer(stop))?,
             );
         }
         let k = kv.clone();
         threads.push(
-            std::thread::Builder::new()
+            cdb_common::thread::Builder::new()
                 .name("kv-cron".into())
                 .stack_size(STACK)
                 .spawn(move || cron(k))?,
         );
         let k = kv.clone();
         threads.push(
-            std::thread::Builder::new()
+            cdb_common::thread::Builder::new()
                 .name("kv-accept".into())
                 .spawn(move || session::accept(k, listener))?,
         );

@@ -139,7 +139,7 @@ fn main() {
     }
     let server = Server::builder(config).start().unwrap_or_else(|e| fail(e));
     let stop = server.stop_handle();
-    std::thread::spawn(move || {
+    cdb_common::thread::spawn(move || {
         while !term.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
         }

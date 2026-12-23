@@ -427,9 +427,10 @@ fn init_auth(cfg: &mut Config) -> Result<(), Error> {
     Ok(())
 }
 
-/// Runs a step of a background thread: a panic in it is an error of this step, not the end of the thread.
+/// Runs a step of a background thread: a panic in it is an error of this step, not the end of the thread. As a request it
+/// may be ended for want of memory until it begins to change something: nobody waits for it, and it is done again later.
 pub(crate) fn unpanicked<T>(f: impl FnOnce() -> crate::error::EsResult<T>) -> crate::error::EsResult<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::memgov::guarded(f))).unwrap_or_else(|p| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::memgov::job(f))).unwrap_or_else(|p| {
         let why = p
             .downcast_ref::<String>()
             .map(String::as_str)
@@ -440,7 +441,7 @@ pub(crate) fn unpanicked<T>(f: impl FnOnce() -> crate::error::EsResult<T>) -> cr
 }
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, Error> {
-    std::thread::Builder::new()
+    cdb_common::thread::Builder::new()
         .name(name.into())
         .spawn(f)
         .map_err(|e| Error::Start(format!("cannot start the thread [{name}]: {e}")))
@@ -881,7 +882,7 @@ impl Server {
                     }
                 };
                 if due.len() > 1 && memgov::sizes().merge_shards > 1 {
-                    std::thread::scope(|sc| {
+                    cdb_common::thread::scope(|sc| {
                         sc.spawn(work);
                         work();
                     });
@@ -1042,7 +1043,7 @@ mod node_lock_tests {
         let first = lock_data_dir(&st, &dir).unwrap();
         let (tx, rx) = cdb_common::sync::mpsc::channel();
         let d = dir.clone();
-        let t = std::thread::spawn(move || {
+        let t = cdb_common::thread::spawn(move || {
             let st = cdb_format::storage::LocalFs::new(&d).unwrap();
             let l = lock_data_dir(&st, &d);
             tx.send(()).unwrap();

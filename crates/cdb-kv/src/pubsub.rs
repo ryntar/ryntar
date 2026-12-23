@@ -21,9 +21,13 @@ pub struct Conn {
     dead: AtomicBool,
 }
 
+/// A message as it is sent, shared by those it goes to.
+pub type Message = Arc<Vec<u8>>;
+
 #[derive(Default)]
 struct Queue {
-    list: VecDeque<Vec<u8>>,
+    /// messages, each from a place on (what the socket took at once is not there); one for all its receivers
+    list: VecDeque<(Message, usize)>,
     bytes: usize,
     /// a thread writes the queue
     writing: bool,
@@ -52,10 +56,10 @@ impl Conn {
         self.dead.load(Ordering::Relaxed)
     }
 
-    fn next(&self) -> Option<Vec<u8>> {
+    fn next(&self) -> Option<(Message, usize)> {
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
         let m = q.list.pop_front()?;
-        q.bytes -= m.len();
+        q.bytes -= m.0.len() - m.1;
         Some(m)
     }
 
@@ -75,8 +79,8 @@ impl Conn {
         }
         let Some(mut s) = self.s.as_ref() else { return true };
         let _w = self.w.lock().unwrap_or_else(|p| p.into_inner());
-        while let Some(m) = self.next() {
-            if s.write_all(&m).is_err() {
+        while let Some((m, at)) = self.next() {
+            if s.write_all(&m[at..]).is_err() {
                 self.kill();
                 return false;
             }
@@ -97,12 +101,12 @@ impl Conn {
     }
 
     /// Sends `m` without waiting for the client; `false`: it is gone.
-    pub fn post(self: &Arc<Self>, m: &[u8]) -> bool {
+    pub fn post(self: &Arc<Self>, m: &Message) -> bool {
         let Some(s) = &self.s else { return true };
         if self.is_dead() {
             return false;
         }
-        let mut m = m;
+        let mut at = 0;
         let free = match self.w.try_lock() {
             Ok(g) => Some(g),
             Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
@@ -112,7 +116,7 @@ impl Conn {
         if free.is_some() && q.list.is_empty() {
             match write_now(s, m) {
                 Ok(n) if n == m.len() => return true,
-                Ok(n) => m = &m[n..],
+                Ok(n) => at = n,
                 Err(_) => {
                     drop(q);
                     self.kill();
@@ -121,8 +125,8 @@ impl Conn {
             }
         }
         // (under the lock of the queue: the rest of a message is next, whoever writes)
-        q.bytes += m.len();
-        q.list.push_back(m.to_vec());
+        q.bytes += m.len() - at;
+        q.list.push_back((m.clone(), at));
         if q.bytes > MAX_QUEUE {
             drop(q);
             self.kill();
@@ -131,7 +135,7 @@ impl Conn {
         if !q.writing {
             q.writing = true;
             let me = self.clone();
-            let t = std::thread::Builder::new()
+            let t = cdb_common::thread::Builder::new()
                 .name("kv-push".into())
                 .stack_size(256 << 10)
                 .spawn(move || me.drain());
@@ -149,16 +153,16 @@ impl Conn {
         let Some(mut s) = self.s.as_ref() else { return };
         loop {
             let _w = self.w.lock().unwrap_or_else(|p| p.into_inner());
-            let m = {
+            let (m, at) = {
                 let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(m) = q.list.pop_front() else {
                     q.writing = false;
                     return;
                 };
-                q.bytes -= m.len();
+                q.bytes -= m.0.len() - m.1;
                 m
             };
-            if s.write_all(&m).is_err() {
+            if s.write_all(&m[at..]).is_err() {
                 self.kill();
                 return;
             }
@@ -168,7 +172,7 @@ impl Conn {
     pub fn push(self: &Arc<Self>, items: Vec<Reply>) -> bool {
         let mut out = Vec::new();
         resp::write(&mut out, &Reply::Push(items), self.v3());
-        self.post(&out)
+        self.post(&Arc::new(out))
     }
 }
 
@@ -201,7 +205,7 @@ fn write_now(s: &TcpStream, m: &[u8]) -> std::io::Result<usize> {
 const PER_THREAD: usize = 512;
 
 /// Writes `m` (RESP2, RESP3) to every connection, in parallel for many.
-fn send_all(conns: &[Arc<Conn>], m: &[Vec<u8>; 2]) {
+fn send_all(conns: &[Arc<Conn>], m: &[Message; 2]) {
     if conns.len() <= PER_THREAD {
         for c in conns {
             c.post(&m[c.v3() as usize]);
@@ -214,7 +218,7 @@ fn send_all(conns: &[Arc<Conn>], m: &[Vec<u8>; 2]) {
         .min(conns.len().div_ceil(PER_THREAD))
         .max(1);
     let chunk = conns.len().div_ceil(threads);
-    std::thread::scope(|sc| {
+    cdb_common::thread::scope(|sc| {
         for part in conns.chunks(chunk) {
             sc.spawn(move || {
                 for c in part {
@@ -259,8 +263,13 @@ impl PubSub {
         v.retain(|(p, x)| !(x.id == id && p == pat));
     }
 
-    /// Sends `msg` to the subscribers of `ch`; returns how many got it.
-    pub fn publish(&self, ch: &[u8], msg: &[u8]) -> i64 {
+    /// Sends `msg` to the subscribers of `ch`; returns how many got it. It goes to all of them or, where there is no
+    /// memory for it, to none.
+    pub fn publish(&self, ch: &[u8], msg: &[u8]) -> Result<i64, Reply> {
+        crate::refuse::run(|| self.publish_in(ch, msg))
+    }
+
+    fn publish_in(&self, ch: &[u8], msg: &[u8]) -> i64 {
         let direct: Vec<Arc<Conn>> = self
             .channels
             .lock()
@@ -278,23 +287,30 @@ impl PubSub {
             let (mut two, mut three) = (Vec::new(), Vec::new());
             resp::write(&mut two, &Reply::Push(items.clone()), false);
             resp::write(&mut three, &Reply::Push(items), true);
-            [two, three]
+            [Arc::new(two), Arc::new(three)]
         };
         let m = enc(vec![
             Reply::str("message"),
             Reply::bulk(ch.to_vec()),
             Reply::bulk(msg.to_vec()),
         ]);
+        // (a message per pattern, however many have subscribed to it)
+        let mut of: HashMap<&Bytes, [Message; 2]> = HashMap::new();
+        for (p, _) in &pats {
+            of.entry(p).or_insert_with(|| {
+                enc(vec![
+                    Reply::str("pmessage"),
+                    Reply::Bulk(p.clone()),
+                    Reply::bulk(ch.to_vec()),
+                    Reply::bulk(msg.to_vec()),
+                ])
+            });
+        }
+        // (a message that was begun has to be ended)
+        crate::refuse::commit();
         send_all(&direct, &m);
-        // (patterns: a message per pattern, and patterns are few)
-        for (p, c) in pats {
-            let pm = enc(vec![
-                Reply::str("pmessage"),
-                Reply::Bulk(p),
-                Reply::bulk(ch.to_vec()),
-                Reply::bulk(msg.to_vec()),
-            ]);
-            c.post(&pm[c.v3() as usize]);
+        for (p, c) in &pats {
+            c.post(&of[p][c.v3() as usize]);
         }
         n
     }

@@ -443,7 +443,7 @@ impl Spool {
         let mut f = std::fs::File::create_new(&file.0)?;
         let (len, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
         let (kv, l, d) = (kv.clone(), len.clone(), done.clone());
-        let job = std::thread::Builder::new()
+        let job = cdb_common::thread::Builder::new()
             .name("kv-repl-spool".into())
             .spawn(move || {
                 let mut out = Vec::new();
@@ -558,7 +558,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
                 Ok(n)
             };
             // (a replica waits 10 s for a sign of life)
-            let len = std::thread::scope(|sc| {
+            let len = cdb_common::thread::scope(|sc| {
                 let job = sc.spawn(write);
                 let mut t = Instant::now();
                 while !job.is_finished() {
@@ -610,43 +610,45 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             return;
         };
         let _ = r.set_read_timeout(Some(Duration::from_millis(250)));
-        std::thread::Builder::new().name("kv-repl-acks".into()).spawn(move || {
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let mut heard = Instant::now();
-            while !gone.load(Relaxed) && !kv.stop.load(Relaxed) {
-                match r.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        heard = Instant::now();
-                        buf.extend_from_slice(&tmp[..n])
-                    }
-                    Err(x) if matches!(x.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                        // (it acknowledges every second; a slow disk may hold it up)
-                        if beat.load(Relaxed) && heard.elapsed() > 4 * SILENCE {
-                            break;
+        cdb_common::thread::Builder::new()
+            .name("kv-repl-acks".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut heard = Instant::now();
+                while !gone.load(Relaxed) && !kv.stop.load(Relaxed) {
+                    match r.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            heard = Instant::now();
+                            buf.extend_from_slice(&tmp[..n])
                         }
-                        continue;
+                        Err(x) if matches!(x.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                            // (it acknowledges every second; a slow disk may hold it up)
+                            if beat.load(Relaxed) && heard.elapsed() > 4 * SILENCE {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
+                    let mut at = 0;
+                    while let Parsed::Cmd(argv, n) = resp::parse(&buf[at..]) {
+                        at += n;
+                        if argv.len() >= 2 && argv[0].eq_ignore_ascii_case(b"ryntar.ack") {
+                            if let Some(o) = std::str::from_utf8(&argv[1]).ok().and_then(|s| s.parse().ok()) {
+                                kv.repl.ack(conn, o);
+                            }
+                            if argv.get(2).is_some_and(|x| x == b"BEAT") {
+                                beat.store(true, Relaxed);
+                            }
+                        }
+                    }
+                    buf.drain(..at);
                 }
-                let mut at = 0;
-                while let Parsed::Cmd(argv, n) = resp::parse(&buf[at..]) {
-                    at += n;
-                    if argv.len() >= 2 && argv[0].eq_ignore_ascii_case(b"ryntar.ack") {
-                        if let Some(o) = std::str::from_utf8(&argv[1]).ok().and_then(|s| s.parse().ok()) {
-                            kv.repl.ack(conn, o);
-                        }
-                        if argv.get(2).is_some_and(|x| x == b"BEAT") {
-                            beat.store(true, Relaxed);
-                        }
-                    }
-                }
-                buf.drain(..at);
-            }
-            gone.store(true, Relaxed);
-            let _ = r.shutdown(std::net::Shutdown::Both);
-        })
+                gone.store(true, Relaxed);
+                let _ = r.shutdown(std::net::Shutdown::Both);
+            })
     };
     let mut ok = true;
     if let Some(s) = spool.take() {

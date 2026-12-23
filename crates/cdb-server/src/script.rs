@@ -1900,7 +1900,7 @@ mod tests {
             assert_eq!(compile(&fine).unwrap().eval(&p, &none).unwrap(), Val::Num(6.0));
             assert_eq!(compile("--2").unwrap().eval(&p, &none).unwrap(), Val::Num(2.0));
         };
-        std::thread::Builder::new()
+        cdb_common::thread::Builder::new()
             .stack_size(512 * 1024)
             .spawn(run)
             .unwrap()

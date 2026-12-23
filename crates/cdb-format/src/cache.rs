@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn concurrent() {
         let cache = BlockCache::unbounded(1 << 20);
-        std::thread::scope(|s| {
+        cdb_common::thread::scope(|s| {
             for t in 0..8u32 {
                 let c = &cache;
                 s.spawn(move || {

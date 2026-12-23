@@ -65,7 +65,7 @@ impl crate::Kv {
             if let (Some(a), Some(b)) = (&old.primary, &new.primary) {
                 if a != b {
                     let msg = format!("{} {} {} {} {}", new.name, a.host, a.port, b.host, b.port);
-                    self.ps.publish(b"+switch-master", msg.as_bytes());
+                    let _ = self.ps.publish(b"+switch-master", msg.as_bytes());
                 }
             }
         }

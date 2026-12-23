@@ -1509,7 +1509,7 @@ mod tests {
             s.put(&format!("snap-{i}.json"), b"x").unwrap();
         }
         let stop = AtomicBool::new(false);
-        std::thread::scope(|sc| {
+        cdb_common::thread::scope(|sc| {
             sc.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
                     for _ in 0..3 {
@@ -1533,7 +1533,7 @@ mod tests {
     fn put_if_absent_creates_exactly_once() {
         let d = tmp("excl");
         let s = Arc::new(FsStore::new(&d).unwrap());
-        let wins: usize = std::thread::scope(|sc| {
+        let wins: usize = cdb_common::thread::scope(|sc| {
             let hs: Vec<_> = (0..8u8)
                 .map(|i| {
                     let s = s.clone();

@@ -420,19 +420,38 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
         "settings_update" => {
             let u = take(&mut c, "update");
             let replicas = replicas_of(&u);
-            // (`limited`: all masters check it, see `propose_settings`; one that did not would end up in another state)
-            if let (true, Some(r), Some(im)) = (c["limited"] == J::Bool(true), replicas, s.indices.get(&name)) {
-                if let Some(reason) = replica_limit_exceeded(s, im, r) {
+            // (`names`: several indices, all or none; of masters of form 2)
+            // (one index, from a node that does not know that all masters are of form 2: the limit is not looked at, as one
+            // of them might not)
+            let several = serde_json::from_value::<Vec<String>>(take(&mut c, "names")).ok();
+            if let Some(names) = &several {
+                let more = replicas.map_or(0, |r| more_copies(s, names, r));
+                if let Some(reason) = (more > 0).then(|| over_shard_limit(s, more)).flatten() {
+                    // (nothing has changed)
                     return json!({"error": "shard_limit", "reason": reason});
                 }
             }
-            if let Some(im) = index_mut(s, &name) {
-                if let Some(r) = replicas {
-                    im.replicas = r as u32;
+            for name in several.as_deref().unwrap_or(std::slice::from_ref(&name)) {
+                if let Some(im) = index_mut(s, name) {
+                    if let Some(r) = replicas {
+                        im.replicas = r as u32;
+                    }
+                    im.settings_updates.push(u.clone());
                 }
-                im.settings_updates.push(u);
             }
             J::Bool(true)
+        }
+        // (several changes that belong together; of masters of form 2)
+        "many" => {
+            // (one whose index is gone meanwhile does not hold back the others)
+            let mut first = J::Bool(true);
+            for c in take(&mut c, "cmds").as_array_mut().into_iter().flatten() {
+                let r = apply_cmd(s, c.take());
+                if r.get("error").is_some() && first == J::Bool(true) {
+                    first = r;
+                }
+            }
+            first
         }
         "analysis_files" => match (index_mut(s, &name), serde_json::from_value(take(&mut c, "files"))) {
             (Some(im), Ok(files)) if c["uuid"].as_str() == Some(im.uuid.as_str()) => {
@@ -625,7 +644,8 @@ fn flatten(v: &J) -> Map<String, J> {
 }
 
 /// The commands that make the state larger.
-const GROWING: [&str; 9] = [
+const GROWING: [&str; 10] = [
+    "many",
     "create_index",
     "mapping_merge",
     "settings_update",
@@ -692,14 +712,20 @@ impl StateMachine for Sm {
             op: std::borrow::Cow<'a, str>,
             #[serde(default, borrow)]
             section: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default)]
+            names: Vec<serde::de::IgnoredAny>,
         }
         let before = self.get();
         let (text, limit) = (cmd.get(), state_limit(&before));
-        let grows = |c: Op| GROWING.contains(&&*c.op) && !c.section.is_some_and(|s| OWN.contains(&&*s));
-        if limit == usize::MAX || !serde_json::from_str::<Op>(text).is_ok_and(grows) {
+        let grows = |c: &Op| GROWING.contains(&&*c.op) && !c.section.as_ref().is_some_and(|s| OWN.contains(&&**s));
+        let Some(op) = serde_json::from_str::<Op>(text).ok().filter(grows) else {
+            return Ok(());
+        };
+        if limit == usize::MAX {
             return Ok(());
         }
-        let own = util::tree_bytes(text.as_bytes()) + (4 << 10);
+        // (each of the indices named gets it)
+        let own = util::tree_bytes(text.as_bytes()).saturating_mul(op.names.len().max(1)) + (4 << 10);
         let last = || self.size.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((was, more, at)) = last().as_mut() {
             // (another master may have led meanwhile)
@@ -1181,7 +1207,7 @@ impl Node {
             ("kv-elect", Node::kv_elect_loop),
         ] {
             let n = node.clone();
-            std::thread::Builder::new()
+            cdb_common::thread::Builder::new()
                 .name(name.into())
                 .spawn(move || f(n))
                 .map_err(err500)?;
@@ -1535,7 +1561,7 @@ impl Node {
             // liveness: 3 consecutive misses (~3 s) — the node is unavailable
             // (all at once: nodes that are gone must not delay the word to the others)
             let me = &*self;
-            let oks: Vec<bool> = std::thread::scope(|sc| {
+            let oks: Vec<bool> = cdb_common::thread::scope(|sc| {
                 let hs: Vec<_> = s
                     .nodes
                     .iter()
@@ -1852,7 +1878,7 @@ impl Node {
         }
         for (name, uuid, shard, primary, alloc) in start_recovery {
             let n = self.clone();
-            std::thread::spawn(move || {
+            cdb_common::thread::spawn(move || {
                 let mut delay = 200;
                 let t_rec = Instant::now();
                 cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "shard recovery started"; index = name.as_str(), shard = shard as u64, primary = primary);
@@ -2420,7 +2446,7 @@ impl Node {
             })
             .map_err(err500)?;
             let reps: Vec<String> = r.replicas.clone();
-            std::thread::scope(|sc| {
+            cdb_common::thread::scope(|sc| {
                 for rep in &reps {
                     let Some(addr) = s.nodes.get(rep).map(|n| n.addr.clone()) else {
                         continue;
@@ -2575,7 +2601,7 @@ struct Remote<'a> {
 impl Remote<'_> {
     /// The term and phrase suggestions of every shard, each asked of a node that holds a started copy.
     fn collect_suggest(&self, sg: &J) -> EsResult<Vec<J>> {
-        std::thread::scope(|sc| {
+        cdb_common::thread::scope(|sc| {
             let hs: Vec<_> = (0..self.shards.len())
                 .map(|i| {
                     sc.spawn(crate::memgov::along(move || {
@@ -2614,7 +2640,7 @@ impl Remote<'_> {
     /// The DFS phase: each shard's term statistics for the query, summed (as Elasticsearch's
     /// `dfs_query_then_fetch` does before the query phase).
     fn collect_dfs(&self) -> EsResult<J> {
-        let results: Vec<EsResult<crate::query::DfsStats>> = std::thread::scope(|sc| {
+        let results: Vec<EsResult<crate::query::DfsStats>> = cdb_common::thread::scope(|sc| {
             let hs: Vec<_> = (0..self.shards.len())
                 .map(|i| {
                     sc.spawn(crate::memgov::along(move || {
@@ -2718,7 +2744,7 @@ fn release_later(r: ureq::Request, body: String) {
         cdb_common::sync::OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = sync_channel::<(ureq::Request, String)>(RELEASES_QUEUED);
-        std::thread::Builder::new()
+        cdb_common::thread::Builder::new()
             .name("free-ctx".into())
             .spawn(move || {
                 for (r, body) in rx {
@@ -3762,9 +3788,16 @@ fn shard_limit_exceeded(s: &CState, m: &IndexMeta) -> Option<String> {
 }
 
 /// [`shard_limit_exceeded`] for an index that is there and is to have `replicas`.
-fn replica_limit_exceeded(s: &CState, m: &IndexMeta, replicas: u64) -> Option<String> {
-    let more = replicas.checked_sub(m.replicas as u64).filter(|n| *n > 0)?;
-    over_shard_limit(s, more.saturating_mul(m.shards as u64))
+/// The shard copies that these indices get with `replicas` replicas and do not have.
+fn more_copies(s: &CState, names: &[String], replicas: u64) -> u64 {
+    let metas = names.iter().filter_map(|n| s.indices.get(n));
+    metas
+        .map(|m| {
+            replicas
+                .saturating_sub(m.replicas as u64)
+                .saturating_mul(m.shards as u64)
+        })
+        .fold(0, u64::saturating_add)
 }
 
 /// `number_of_replicas` of a settings change.
@@ -3945,7 +3978,7 @@ pub(crate) fn delete_this_index(n: &Node, i: &Index) -> EsResult<()> {
 /// Deletes the objects of a deleted index in the object store, in the background (snapshots keep their own copies).
 fn drop_objects(n: &Node, uuid: &str) {
     let (store, uuid) = (n.store.clone(), uuid.to_string());
-    std::thread::spawn(move || {
+    cdb_common::thread::spawn(move || {
         if let Ok(names) = store.list(&format!("idx/{uuid}/")) {
             for x in names {
                 let _ = store.delete(&x);
@@ -3972,6 +4005,29 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     // (every index takes it, and there is memory for all of them, before the first is changed)
     let made = Index::updated_mappings(&list, &b)?;
     let all = n.masters_know(2);
+    // (an entry of the log is one message to the other masters)
+    const TOGETHER: usize = 32 << 20;
+    let size = |m: &Mapping| serde_json::to_string(m).map_or(0, |t| t.len());
+    if all && list.len() > 1 && made.iter().map(|m| 2 * size(&m.1)).sum::<usize>() <= TOGETHER {
+        // (one change, which the masters take whole or not at all)
+        #[derive(Serialize)]
+        struct Many<'a> {
+            op: &'static str,
+            cmds: Vec<Merge<'a>>,
+        }
+        let cmds = list.iter().zip(&made).map(|(i, (_, copy))| Merge {
+            op: "mapping_merge",
+            name: &i.name,
+            mapping: copy,
+            replace: copy,
+            all,
+        });
+        n.propose_sync(Many {
+            op: "many",
+            cmds: cmds.collect(),
+        })?;
+        return ok(json!({"acknowledged": true}));
+    }
     let end = Instant::now() + Duration::from_secs(30);
     for (k, (i, (_, copy))) in list.iter().zip(made).enumerate() {
         loop {
@@ -4016,7 +4072,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     }
     crate::api::check_copies(&b, list.len())?;
     // (the nodes are waited for once, not for each index)
-    let done = list.iter().try_for_each(|i| propose_settings(n, &i.name, &b));
+    let done = propose_settings(n, list.iter().map(|i| i.name.clone()).collect(), &b);
     n.catch_up();
     done?;
     ok(json!({"acknowledged": true}))
@@ -4026,7 +4082,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 pub(crate) fn update_settings(n: &Node, i: &Index, update: &J) -> EsResult<()> {
     let mut s = i.settings.read().map_err(err500)?.clone();
     s.update(update)?;
-    propose_settings(n, &i.name, update)?;
+    propose_settings(n, vec![i.name.clone()], update)?;
     n.catch_up();
     Ok(())
 }
@@ -4034,22 +4090,43 @@ pub(crate) fn update_settings(n: &Node, i: &Index, update: &J) -> EsResult<()> {
 /// A settings change through the cluster state. More replicas count against the limit of shards, as in Elasticsearch:
 /// here, and once all masters know the check, where the change is applied (two changes at once cannot pass it then).
 /// The caller waits for the nodes ([`Node::catch_up`]).
-fn propose_settings(n: &Node, name: &str, update: &J) -> EsResult<()> {
+/// One change of the settings of these indices: all of them take it, or none.
+fn propose_settings(n: &Node, names: Vec<String>, update: &J) -> EsResult<()> {
+    #[derive(Serialize)]
+    struct Update<'a> {
+        op: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        names: Option<&'a [String]>,
+        update: &'a J,
+    }
     if let Some(r) = replicas_of(update) {
         let s = n.sm.get();
-        if let Some(reason) = s.indices.get(name).and_then(|m| replica_limit_exceeded(&s, m, r)) {
+        let more = more_copies(&s, &names, r);
+        if let Some(reason) = (more > 0).then(|| over_shard_limit(&s, more)).flatten() {
             return Err(shard_limit_error(&reason));
         }
     }
-    let mut c = json!({"op": "settings_update", "name": name, "update": update});
+    let send = |name: Option<&str>, names: Option<&[String]>| {
+        let r = n.propose(Update {
+            op: "settings_update",
+            name,
+            names,
+            update,
+        })?;
+        match r["error"].as_str() {
+            Some("shard_limit") => Err(shard_limit_error(r["reason"].as_str().unwrap_or("shard limit reached"))),
+            _ => Ok(()),
+        }
+    };
+    if names.is_empty() {
+        return Ok(());
+    }
     if n.masters_know(2) {
-        c["limited"] = J::Bool(true);
+        return send(None, Some(&names));
     }
-    let r = n.propose(c)?;
-    match r["error"].as_str() {
-        Some("shard_limit") => Err(shard_limit_error(r["reason"].as_str().unwrap_or("shard limit reached"))),
-        _ => Ok(()),
-    }
+    names.iter().try_for_each(|name| send(Some(name), None))
 }
 
 fn shard_limit_error(reason: &str) -> EsError {
@@ -4076,15 +4153,12 @@ fn set_block(n: &Node, expr: &str, block: &str, on: bool) -> EsResult<Response> 
     if block == "read" && on {
         return Err(EsError::unsupported("the index read block (index.blocks.read)"));
     }
-    let mut out = Vec::new();
     let update = json!({ format!("index.blocks.{block}"): if on { json!(true) } else { J::Null } });
-    let done: EsResult<()> = n.server.cat().resolve(expr, false)?.iter().try_for_each(|i| {
-        propose_settings(n, &i.name, &update)?;
-        out.push(json!({"name": i.name, (if on { "blocked" } else { "unblocked" }): true}));
-        Ok(())
-    });
+    let list = n.server.cat().resolve(expr, false)?;
+    let told = |i: &Arc<Index>| json!({"name": i.name, (if on { "blocked" } else { "unblocked" }): true});
+    let out: Vec<J> = list.iter().map(told).collect();
+    propose_settings(n, list.iter().map(|i| i.name.clone()).collect(), &update)?;
     n.catch_up();
-    done?;
     if on {
         ok(json!({"acknowledged": true, "shards_acknowledged": true, "indices": out}))
     } else {
@@ -4399,7 +4473,7 @@ pub(crate) fn publish_shards(n: &Node, i: &Index) -> HashMap<u32, String> {
         .flat_map(|im| im.routing.iter().enumerate())
         .filter_map(|(sh, r)| Some((sh as u32, s.nodes.get(r.primary.as_ref()?)?.addr.clone())))
         .collect();
-    std::thread::scope(|sc| {
+    cdb_common::thread::scope(|sc| {
         let hs: Vec<_> = jobs
             .iter()
             .map(|(sh, addr)| {
@@ -4441,7 +4515,7 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool, held: usize) -> EsResult<Vec
         bulk.ops.push(op);
     }
     crate::memgov::commit();
-    let results: Vec<EsResult<Vec<(usize, String, J)>>> = std::thread::scope(|sc| {
+    let results: Vec<EsResult<Vec<(usize, String, J)>>> = cdb_common::thread::scope(|sc| {
         let hs: Vec<_> = groups
             .into_iter()
             .map(|((name, sh), (at, body))| {
@@ -4570,6 +4644,7 @@ fn shard_bulk(n: &Node, b: &ShardBulk) -> EsResult<J> {
             items.push(crate::api::Server::item_err(&index.name, id, &e));
             continue;
         }
+        crate::memgov::granted(4 * src.len());
         let apply = || -> EsResult<(crate::index::OpOutcome, u16)> {
             match action {
                 "index" | "create" => {
@@ -4742,7 +4817,7 @@ impl<'a> Replicas<'a> {
         let to: Vec<&String> = r.replicas.iter().filter(|x| !self.gone.contains(*x)).collect();
         let head = json!({"uuid": uuid, "shard": sh, "term": r.term}).to_string();
         let head = format!("{},\"ops\":\"", &head[..head.len() - 1]);
-        let failed: Vec<(String, bool)> = std::thread::scope(|sc| {
+        let failed: Vec<(String, bool)> = cdb_common::thread::scope(|sc| {
             let hs: Vec<_> = to
                 .iter()
                 .map(|&rep| {
@@ -5407,7 +5482,7 @@ fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
     }
     let n_jobs = jobs.len();
     crate::memgov::commit();
-    let errs: Vec<EsError> = std::thread::scope(|sc| {
+    let errs: Vec<EsError> = cdb_common::thread::scope(|sc| {
         let hs: Vec<_> = jobs
             .into_iter()
             .map(|(a, b)| sc.spawn(move || n.post_timeout(&a, path, &b, Some(SHARD_OP_TIMEOUT))))
@@ -6506,17 +6581,35 @@ mod tests {
         let mut s = state_with_shard();
         let was = s.indices["x"].replicas;
         let update = json!({"index": {"number_of_replicas": 2_000_000_000}});
-        let limited = json!({"op": "settings_update", "name": "x", "update": update, "limited": true});
+        let limited = json!({"op": "settings_update", "names": ["x"], "update": update});
         assert_eq!(apply_cmd(&mut s, &limited)["error"], "shard_limit");
         assert_eq!(s.indices["x"].replicas, was);
         assert!(s.indices["x"].settings_updates.is_empty());
         let fewer =
-            json!({"op": "settings_update", "name": "x", "update": {"index.number_of_replicas": "0"}, "limited": true});
+            json!({"op": "settings_update", "names": ["x", "gone"], "update": {"index.number_of_replicas": "0"}});
+        let before = s.version;
         assert_eq!(apply_cmd(&mut s, &fewer), J::Bool(true));
+        assert!(s.version > before, "the nodes do not see it");
         assert_eq!(s.indices["x"].replicas, 0);
         let old = json!({"op": "settings_update", "name": "x", "update": update});
         assert_eq!(apply_cmd(&mut s, &old), J::Bool(true));
         assert_eq!(s.indices["x"].replicas, 2_000_000_000);
+    }
+
+    /// A change of several indices is one command: an index that is gone meanwhile does not hold back the others.
+    #[test]
+    fn many_changes_in_one_command() {
+        let mut s = state_with_shard();
+        let merge = |name: &str, field: &str| {
+            let m = json!({"properties": {field: {"type": "keyword"}}});
+            let m = serde_json::to_value(Mapping::from_json(&m).unwrap()).unwrap();
+            json!({"op": "mapping_merge", "name": name, "mapping": m})
+        };
+        let many = json!({"op": "many", "cmds": [merge("gone", "a"), merge("x", "b")]});
+        assert_eq!(apply_cmd(&mut s, &many)["error"], "no index");
+        assert!(serde_json::to_string(&s.indices["x"].mapping)
+            .unwrap()
+            .contains("\"b\""));
     }
 
     #[test]

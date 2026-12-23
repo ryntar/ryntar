@@ -29,6 +29,8 @@ struct Stats {
     batches: u64,
     version_conflicts: u64,
     failures: Vec<J>,
+    /// the answer to the last batch could not be read
+    unread: bool,
 }
 
 struct Options {
@@ -226,11 +228,18 @@ fn bulk(srv: &Server, lines: String, s: &mut Stats, o: &Options) -> EsResult<boo
         body: lines.into_bytes(),
     };
     // (the batches after it can be refused again: the request then ends with what was done, as with a failure)
-    let v = crate::memgov::apart(|| srv.dispatch_raw(&req));
-    // (also when only its answer could not be read)
+    let v = crate::memgov::apart(|| {
+        let resp = srv.route_own(&req)?;
+        // (done, whether its answer can be read or not)
+        if resp.status < 400 {
+            s.batches += 1;
+            s.unread = true;
+        }
+        srv.answer_of(resp)
+    });
     crate::memgov::note_change();
     let v = v?;
-    s.batches += 1;
+    s.unread = false;
     let mut go_on = true;
     for item in v["items"].as_array().into_iter().flatten() {
         let Some((_, it)) = item.as_object().and_then(|o| o.iter().next()) else {
@@ -279,9 +288,14 @@ fn bulk_of(srv: &Server, hits: &[J], lines: String, s: &mut Stats, o: &Options) 
 fn tell(ended: EsResult<()>, s: &mut Stats) -> EsResult<()> {
     match ended {
         Err(e) if e.status == 429 && s.batches > 0 => {
-            s.failures.push(crate::memgov::unstoppable(
-                || json!({"reason": {"type": e.typ, "reason": e.reason}, "status": e.status}),
-            ));
+            s.failures.push(crate::memgov::unstoppable(|| {
+                let unread = if s.unread {
+                    "; the last batch was written, but its documents are not counted here"
+                } else {
+                    ""
+                };
+                json!({"reason": {"type": e.typ, "reason": format!("{}{unread}", e.reason)}, "status": e.status})
+            }));
             Ok(())
         }
         r => r,

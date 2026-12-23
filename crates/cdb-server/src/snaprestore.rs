@@ -630,6 +630,8 @@ struct Plan {
     failed_shards: usize,
     /// what the rest of the restore takes when the indices are there and it is too late to refuse it
     room: usize,
+    /// the kv keys, read before anything is changed
+    keys: Vec<crate::snapshot::TempFile>,
 }
 
 /// `/_restore` takes only what Elasticsearch takes.
@@ -773,6 +775,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
         global,
         failed_shards,
         room: 0,
+        keys: Vec::new(),
     };
     check_conflicts(srv, &plan, &srv.cat())?;
     Ok(plan)
@@ -987,7 +990,7 @@ fn copy_files(
             return;
         }
     };
-    std::thread::scope(|s| {
+    cdb_common::thread::scope(|s| {
         for _ in 0..threads.min(jobs.len().max(1)) {
             s.spawn(work);
         }
@@ -1343,9 +1346,12 @@ fn kv_blobs(g: &J) -> Vec<(&str, Option<u64>, Option<u32>)> {
 }
 
 /// Reads the kv keys of a snapshot once: they are whole, before anything they would replace goes.
-fn check_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
-    if srv.node.get().is_none() && srv.kv.get().is_none() {
-        return Ok(());
+fn check_kv(srv: &Server, st: &Store, g: &J) -> EsResult<Vec<crate::snapshot::TempFile>> {
+    match (srv.node.get(), srv.kv.get()) {
+        (None, None) => return Ok(Vec::new()),
+        // (here they are loaded from what was read now; in a cluster every primary reads its own)
+        (None, Some(kv)) => return fetch_kv(st, kv, &kv_blobs(g)),
+        _ => {}
     }
     for (name, size, crc) in kv_blobs(g) {
         let Some((len, r)) = st.open(name)? else {
@@ -1362,18 +1368,28 @@ fn check_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
             return Err(restore_err(format!("blob [{name}] with the kv keys is damaged")));
         }
     }
-    Ok(())
+    Ok(Vec::new())
+}
+
+fn paths_of(files: &[crate::snapshot::TempFile]) -> Vec<std::path::PathBuf> {
+    files.iter().map(|t| t.0.clone()).collect()
+}
+
+fn keys_unread(e: std::io::Error) -> EsError {
+    restore_err(format!("restoring the kv keys failed: {e}"))
 }
 
 /// The keys of the kv module replace those there are, when the snapshot has them and the module is on.
-fn restore_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
+fn restore_kv(srv: &Server, st: &Store, g: &J, keys: &[crate::snapshot::TempFile]) -> EsResult<()> {
     let blobs: Vec<(&str, Option<u32>)> = kv_blobs(g).into_iter().map(|b| (b.0, b.2)).collect();
     if blobs.is_empty() {
         return Ok(());
     }
     match (srv.node.get(), srv.kv.get()) {
         (Some(n), _) => crate::memgov::step(|| crate::kvglue::restore_shards(n, st, &blobs)),
-        (None, Some(kv)) => load_kv(st, kv, &blobs),
+        (None, Some(kv)) => crate::memgov::apart(|| kv.restore(&paths_of(keys)))
+            .map(|_| ())
+            .map_err(keys_unread),
         (None, None) => Ok(()),
     }
 }
@@ -1385,12 +1401,22 @@ pub(crate) fn load_kv(
     kv: &cdb_common::sync::Arc<cdb_kv::Kv>,
     names: &[(&str, Option<u32>)],
 ) -> EsResult<()> {
-    let bad = |why: String| EsError::new(500, "snapshot_restore_exception", why);
-    let fail = |e: std::io::Error| bad(format!("restoring the kv keys failed: {e}"));
+    let names: Vec<(&str, Option<u64>, Option<u32>)> = names.iter().map(|(n, crc)| (*n, None, *crc)).collect();
+    let files = fetch_kv(st, kv, &names)?;
+    crate::memgov::apart(|| kv.restore(&paths_of(&files))).map_err(keys_unread)?;
+    Ok(())
+}
+
+/// Reads the objects with kv keys (each with its size and CRC-32, where they are known) into files of the module.
+fn fetch_kv(
+    st: &Store,
+    kv: &cdb_common::sync::Arc<cdb_kv::Kv>,
+    names: &[(&str, Option<u64>, Option<u32>)],
+) -> EsResult<Vec<crate::snapshot::TempFile>> {
     let mut files = Vec::new();
-    for (name, crc) in names {
-        let Some((_, r)) = st.open(name)? else {
-            return Err(bad(format!("the kv keys of the snapshot are missing: {name}")));
+    for (name, size, crc) in names {
+        let Some((len, r)) = st.open(name)? else {
+            return Err(restore_err(format!("missing blob [{name}] with the kv keys")));
         };
         let mut r = crate::objstore::CrcReader {
             inner: r,
@@ -1398,16 +1424,14 @@ pub(crate) fn load_kv(
             len: 0,
         };
         let tmp = crate::snapshot::TempFile::new(kv, "kv-restore");
-        let mut f = std::fs::File::create_new(&tmp.0).map_err(fail)?;
-        std::io::copy(&mut r, &mut f).map_err(fail)?;
-        if crc.is_some_and(|c| c != r.hasher.finalize()) {
-            return Err(bad(format!("the kv keys of the snapshot are damaged: {name}")));
+        let mut f = std::fs::File::create_new(&tmp.0).map_err(keys_unread)?;
+        std::io::copy(&mut r, &mut f).map_err(keys_unread)?;
+        if size.is_some_and(|s| s != len || s != r.len) || crc.is_some_and(|c| c != r.hasher.finalize()) {
+            return Err(restore_err(format!("blob [{name}] with the kv keys is damaged")));
         }
         files.push(tmp);
     }
-    let paths: Vec<std::path::PathBuf> = files.iter().map(|t| t.0.clone()).collect();
-    crate::memgov::apart(|| kv.restore(&paths)).map_err(fail)?;
-    Ok(())
+    Ok(files)
 }
 
 /// Applies the cluster-wide part of a snapshot as Elasticsearch does: the persistent settings and each kind of
@@ -1574,7 +1598,7 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
                  keys there are by those it has, or without [include_global_state]"
             )));
         }
-        check_kv(srv, &st, g)?;
+        plan.keys = check_kv(srv, &st, g)?;
     }
     if wait {
         run(srv, &st, &def, &mut plan, &jobs, note)?;
@@ -1605,7 +1629,11 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
 
 fn run(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job], note: Option<Claim>) -> EsResult<()> {
     let mut global = plan.global.take();
+    let keys = std::mem::take(&mut plan.keys);
     plan.room = global.as_ref().map_or(0, crate::util::json_heap);
+    if let (Some(kv), false) = (srv.kv.get(), keys.is_empty()) {
+        plan.room += kv.restore_needs(&paths_of(&keys)).map_err(keys_unread)?;
+    }
     let _note = match (srv.node.get(), note) {
         (Some(n), Some(note)) => Some(run_cluster(srv, n, st, def, plan, jobs, note)?),
         _ => {
@@ -1615,7 +1643,7 @@ fn run(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job], note: O
     };
     if let Some(g) = &mut global {
         crate::memgov::step(|| restore_global(srv, g))?;
-        restore_kv(srv, st, g)?;
+        restore_kv(srv, st, g, &keys)?;
     }
     cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "snapshot restored"; snapshot = plan.at.as_str(), indices = plan.indices.len() as u64);
     Ok(())

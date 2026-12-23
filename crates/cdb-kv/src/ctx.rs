@@ -148,6 +148,8 @@ pub struct Ctx<'a> {
     items: usize,
     /// From the change of a command until all of what follows from it is done, nothing is refused.
     pub(crate) firm: Option<cdb_common::sync::Firm>,
+    /// bytes of the records of the script or transaction so far, which are journaled and sent to the replicas at its end
+    owed: usize,
 }
 
 impl Drop for Ctx<'_> {
@@ -177,13 +179,22 @@ impl<'a> Ctx<'a> {
             growing: 0,
             items: 0,
             firm: None,
+            owed: 0,
         }
+    }
+
+    /// Counts the records from the `from`th on, those of the command that ran last.
+    pub(crate) fn owe(&mut self, from: usize) {
+        let new = self.fx.journal.get(from..).unwrap_or_default();
+        self.owed += new.iter().flatten().map(|x| x.len() + 32).sum::<usize>();
     }
 
     /// Before `spec` runs with `argv`: room for what it copies of them.
     pub(crate) fn begin(&mut self, writes: bool, argv: &[Bytes]) {
         self.items = argv.len().saturating_sub(2);
         if writes {
+            // (one copy of the records so far for the journal, one for the replicas, beside what this command takes)
+            crate::refuse::room(self.owed.saturating_mul(2));
             crate::refuse::copies(argv.len(), argv.iter().map(Vec::len).sum());
         }
     }

@@ -220,7 +220,7 @@ fn parallel_loading_from_several_threads() {
     let table = new_table(st, 4);
     let parts: Vec<Vec<Vec<Value>>> = (0..8).map(|i| gen_rows(700, 100 + i, &format!("p{i}-"))).collect();
     let txn = table.begin();
-    std::thread::scope(|s| {
+    cdb_common::thread::scope(|s| {
         for p in &parts {
             let txn = &txn;
             s.spawn(move || txn.stage(&batch(p)).unwrap());
@@ -340,7 +340,7 @@ fn merge_concurrent_with_deletes_and_writes() {
         .iter()
         .map(|e| e.id)
         .collect();
-    std::thread::scope(|s| {
+    cdb_common::thread::scope(|s| {
         let t = &table;
         let h = s.spawn(move || t.compact(0, &ids).unwrap());
         std::thread::sleep(std::time::Duration::from_millis(60));

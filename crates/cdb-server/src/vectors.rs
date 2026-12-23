@@ -1500,15 +1500,17 @@ type GraphJob = (
 static GRAPH_JOBS: cdb_common::sync::LazyLock<Mutex<cdb_common::sync::mpsc::Sender<GraphJob>>> =
     cdb_common::sync::LazyLock::new(|| {
         let (tx, rx) = cdb_common::sync::mpsc::channel::<GraphJob>();
-        let _ = std::thread::Builder::new().name("vector-graphs".into()).spawn(move || {
-            for (storage, base, fields) in rx {
-                // while kNN searches run, graphs of new segments are built behind them (the searches scan those
-                // segments meanwhile); otherwise (a load) at the thread's own class, keeping pace with the writes
-                hnsw::set_utility_qos(searched_lately());
-                build_later(&*storage, &base, &fields);
-                GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
+        let _ = cdb_common::thread::Builder::new()
+            .name("vector-graphs".into())
+            .spawn(move || {
+                for (storage, base, fields) in rx {
+                    // while kNN searches run, graphs of new segments are built behind them (the searches scan those
+                    // segments meanwhile); otherwise (a load) at the thread's own class, keeping pace with the writes
+                    hnsw::set_utility_qos(searched_lately());
+                    build_later(&*storage, &base, &fields);
+                    GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
         Mutex::new(tx)
     });
 

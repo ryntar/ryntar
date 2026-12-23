@@ -148,7 +148,7 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
             .filter(|s| *s < rows)
             .map(|s| (s, batch_rows.min(rows - s) as usize))
             .collect();
-        let errs: Vec<Result<()>> = std::thread::scope(|sc| {
+        let errs: Vec<Result<()>> = cdb_common::thread::scope(|sc| {
             let hs: Vec<_> = ranges
                 .iter()
                 .map(|(s, n)| {
@@ -591,7 +591,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
         // parallel clients
         let clients = cfg.threads.max(1);
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let conc: Vec<Result<Vec<f64>>> = std::thread::scope(|s| {
+        let conc: Vec<Result<Vec<f64>>> = cdb_common::thread::scope(|s| {
             let hs: Vec<_> = (0..clients)
                 .map(|c| {
                     let (stop, table) = (&stop, &table);

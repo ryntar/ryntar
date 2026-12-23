@@ -91,7 +91,7 @@ fn random_expressions_with_special_values_match_scalar() {
 fn very_deep_expression_does_not_overflow_the_stack() {
     let depth = 300_000u32;
     // run in a thread with a small stack: a recursive implementation would certainly fail here
-    std::thread::Builder::new()
+    cdb_common::thread::Builder::new()
         .stack_size(256 * 1024)
         .spawn(move || {
             let mut e = Expr::col(0);

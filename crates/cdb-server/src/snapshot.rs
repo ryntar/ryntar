@@ -334,7 +334,7 @@ pub(crate) fn in_background(srv: &Server, f: impl FnOnce(&Server) + Send + 'stat
             }
             s.snaps.threads.fetch_add(1, Ordering::SeqCst);
             let s = Counted(s);
-            std::thread::Builder::new()
+            cdb_common::thread::Builder::new()
                 .name("snapshot".into())
                 .spawn(move || {
                     let s = s;
@@ -1058,7 +1058,7 @@ impl Pins {
         let names: Arc<Mutex<Vec<(String, Arc<Manifest>)>>> = Arc::default();
         let stop: Arc<(Mutex<bool>, Condvar)> = Arc::default();
         let (st2, n2, s2) = (st.clone(), names.clone(), stop.clone());
-        let thread = std::thread::Builder::new()
+        let thread = cdb_common::thread::Builder::new()
             .name("snapshot-pins".into())
             .spawn(move || {
                 let mut g = locked(&s2.0);
@@ -1785,7 +1785,7 @@ fn upload(
             }
         }
     };
-    std::thread::scope(|s| {
+    cdb_common::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(work);
         }

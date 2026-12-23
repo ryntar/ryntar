@@ -190,7 +190,7 @@ impl Claim {
                     done: false,
                 };
                 claim.beat = Some(
-                    std::thread::Builder::new()
+                    cdb_common::thread::Builder::new()
                         .name("snapshot-beat".into())
                         .spawn(move || j.run())
                         .map_err(|e| EsError::new(500, "exception", format!("cannot start a thread: {e}")))?,
@@ -531,7 +531,7 @@ fn read_each<T: Send>(st: &dyn ObjectStore, f: impl Fn(Doc) -> Option<T> + Sync)
     if names.len() < 2 {
         read()?;
     } else {
-        std::thread::scope(|s| {
+        cdb_common::thread::scope(|s| {
             let hs: Vec<_> = (0..READERS.min(names.len()))
                 .map(|_| s.spawn(crate::memgov::along(|| crate::memgov::guarded(read))))
                 .collect();
@@ -831,7 +831,7 @@ mod tests {
     #[test]
     fn a_snapshot_name_is_claimed_exactly_once() {
         let (st, d) = store();
-        let wins: Vec<Claim> = std::thread::scope(|s| {
+        let wins: Vec<Claim> = cdb_common::thread::scope(|s| {
             let hs: Vec<_> = (0..8).map(|_| s.spawn(|| acquire(&st, "snap-x.json"))).collect();
             hs.into_iter().filter_map(|h| h.join().unwrap()).collect()
         });
@@ -875,7 +875,7 @@ mod tests {
                     .as_bytes(),
             )
             .unwrap();
-            let wins: Vec<Claim> = std::thread::scope(|s| {
+            let wins: Vec<Claim> = cdb_common::thread::scope(|s| {
                 let hs: Vec<_> = (0..6).map(|_| s.spawn(|| acquire(&st, "snap-x.json"))).collect();
                 hs.into_iter().filter_map(|h| h.join().unwrap()).collect()
             });

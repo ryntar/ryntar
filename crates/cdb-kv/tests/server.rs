@@ -222,9 +222,9 @@ fn transactions_and_watch() {
 fn blocked_pops_are_served_in_order() {
     let s = start(None);
     let addr = s.addr;
-    let first = std::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
+    let first = cdb_common::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
     std::thread::sleep(Duration::from_millis(100));
-    let second = std::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
+    let second = cdb_common::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
     std::thread::sleep(Duration::from_millis(100));
     let mut c = Cli::new(addr);
     c.cmd(&["RPUSH", "q", "one"]);
@@ -291,7 +291,8 @@ fn streams_with_consumer_groups() {
     assert_eq!(r, V::A(vec![b("0-0"), V::A(vec![]), V::A(vec![])]));
     // a blocked XREAD with $ gets what is added after it
     let addr = s.addr;
-    let waiter = std::thread::spawn(move || Cli::new(addr).cmd(&["XREAD", "BLOCK", "5000", "STREAMS", "st", "$"]));
+    let waiter =
+        cdb_common::thread::spawn(move || Cli::new(addr).cmd(&["XREAD", "BLOCK", "5000", "STREAMS", "st", "$"]));
     std::thread::sleep(Duration::from_millis(150));
     c.cmd(&["XADD", "st", "5-0", "k", "new"]);
     assert_eq!(
@@ -500,7 +501,7 @@ fn a_replica_follows_its_primary_and_takes_over() {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let follow = |stop: Arc<std::sync::atomic::AtomicBool>| {
         let (kv, addr) = (r.kv.clone(), p.addr.to_string());
-        std::thread::spawn(move || kv.replicate(addr, None, stop))
+        cdb_common::thread::spawn(move || kv.replicate(addr, None, stop))
     };
     let t = follow(stop.clone());
     until("the full sync", || cr.cmd(&["GET", "before"]) == b("1"));
@@ -864,7 +865,7 @@ fn shards_move_clients_and_a_proxy_routes_them() {
     assert_eq!(cp.cmd(&["EXEC"]), V::A(vec![V::S("OK".into()), V::I(2)]));
     // a blocked pop waits on the shard and is served by a push through the proxy
     let addr = p.addr;
-    let t = std::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
+    let t = cdb_common::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(cp.cmd(&["RPUSH", "q", "job"]), V::I(1));
     assert_eq!(t.join().unwrap(), arr(&["q", "job"]));
@@ -1214,7 +1215,7 @@ fn nothing_comes_between_the_commands_of_a_transaction() {
     let (addr, stop) = (s.addr, Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let mut c = Cli::new(addr);
     let st = stop.clone();
-    let other = std::thread::spawn(move || {
+    let other = cdb_common::thread::spawn(move || {
         let mut c = Cli::new(addr);
         while !st.load(std::sync::atomic::Ordering::Relaxed) {
             c.cmd(&["INCR", "n"]);
@@ -1535,7 +1536,7 @@ fn replicas_learn_the_history_that_begins_with_a_promotion() {
     let follow = || {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
-        (stop, std::thread::spawn(move || kv.replicate(addr, None, st)))
+        (stop, cdb_common::thread::spawn(move || kv.replicate(addr, None, st)))
     };
     let (stop, t) = follow();
     until("the first copy", || {
@@ -1574,7 +1575,7 @@ fn a_full_sync_ends_however_much_is_written_meanwhile() {
     }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
-    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    let t = cdb_common::thread::spawn(move || kv.replicate(addr, None, st));
     until("the sync to begin", || {
         p.kv.repl.on.load(std::sync::atomic::Ordering::Relaxed)
     });
@@ -1610,14 +1611,14 @@ fn a_snapshot_of_a_replica_has_a_record_or_its_journal_does() {
     let (p, r) = (start(Some(dp.clone())), start(Some(dr.clone())));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
-    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    let t = cdb_common::thread::spawn(move || kv.replicate(addr, None, st));
     until("the link", || {
         r.kv.repl.linked.load(std::sync::atomic::Ordering::Relaxed)
     });
     let writers: Vec<_> = (0..3)
         .map(|w| {
             let addr = p.addr;
-            std::thread::spawn(move || {
+            cdb_common::thread::spawn(move || {
                 let mut c = Cli::new(addr);
                 for _ in 0..600 {
                     c.cmd(&["INCR", &format!("n{w}")]);
@@ -1844,7 +1845,7 @@ fn a_write_larger_than_the_backlog_reaches_the_replica_without_a_new_copy() {
     let mut c = Cli::new(p.addr);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
-    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    let t = cdb_common::thread::spawn(move || kv.replicate(addr, None, st));
     until("the replica to follow", || p.kv.repl.ready() == 1);
     // (a key only the replica has goes with a new copy)
     c.cmd(&["SET", "a", "1"]);
@@ -2049,7 +2050,7 @@ fn a_group_may_have_the_name_of_an_option_and_a_quiet_wait_changes_nothing() {
     let mut c = Cli::new(s.addr);
     c.cmd(&["XGROUP", "CREATE", "s", "streams", "$", "MKSTREAM"]);
     let addr = s.addr;
-    let t = std::thread::spawn(move || {
+    let t = cdb_common::thread::spawn(move || {
         let mut c = Cli::new(addr);
         c.cmd(&[
             "XREADGROUP",
@@ -2187,7 +2188,7 @@ fn a_proxy_follows_the_shard_and_finds_the_script_to_kill() {
         .find(|k| cdb_kv::cluster::slot(k.as_bytes()) > 13000)
         .unwrap();
     let addr = p.addr;
-    let t = std::thread::spawn(move || Cli::new(addr).cmd(&["EVAL", "while true do end", "1", &key]));
+    let t = cdb_common::thread::spawn(move || Cli::new(addr).cmd(&["EVAL", "while true do end", "1", &key]));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(c.cmd(&["SCRIPT", "KILL"]), V::S("OK".into()));
     assert!(matches!(t.join().unwrap(), V::E(_)));
@@ -2314,7 +2315,7 @@ fn a_node_that_is_no_primary_gives_nobody_its_keys() {
     p.kv.repl.replica.store(true, Relaxed);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
-    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    let t = cdb_common::thread::spawn(move || kv.replicate(addr, None, st));
     std::thread::sleep(Duration::from_millis(700));
     assert_eq!(Cli::new(r.addr).cmd(&["GET", "a"]), b("1"));
     p.kv.promote();
@@ -2355,7 +2356,7 @@ fn blocking_reads_take_their_options_in_any_order() {
         ],
     ] {
         let addr = s.addr;
-        let t = std::thread::spawn(move || {
+        let t = cdb_common::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             Cli::new(addr).cmd(&["XADD", "s", "*", "f", "v"])
         });
@@ -2544,7 +2545,7 @@ fn a_path_of_nested_filters_ends_on_the_stack_there_is() {
     // (the thread of a replica that applies the command may have the usual stack of 2 MB only)
     let kv = s.kv.clone();
     let del = ["JSON.DEL", "deep", &path].map(|a| a.as_bytes().to_vec()).to_vec();
-    let small = std::thread::Builder::new().stack_size(2 << 20);
+    let small = cdb_common::thread::Builder::new().stack_size(2 << 20);
     let r = small.spawn(move || kv.call(del)).unwrap().join().unwrap();
     assert!(matches!(r, cdb_kv::resp::Reply::Err(_)));
     assert_eq!(c.cmd(&["PING"]), V::S("PONG".into()));

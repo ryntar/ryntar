@@ -111,7 +111,7 @@ mod tests {
     fn work_does_not_wait_for_what_came_after_it() {
         static P: Pools = Pools::new("test");
         let (begun, long) = (mpsc::channel(), mpsc::channel());
-        std::thread::scope(|s| {
+        cdb_common::thread::scope(|s| {
             // a long piece of work is under way, in the pool of its own
             s.spawn(move || {
                 P.install(move || {

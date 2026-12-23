@@ -2054,11 +2054,15 @@ fn off_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     if rayon::current_thread_index().is_none() {
         return f();
     }
-    let run = || match rayon::ThreadPoolBuilder::new().num_threads(build_threads()).build() {
+    let run = || match rayon::ThreadPoolBuilder::new()
+        .num_threads(build_threads())
+        .stack_size(cdb_common::thread::STACK)
+        .build()
+    {
         Ok(p) => p.install(f),
         Err(_) => f(),
     };
-    std::thread::scope(|s| match s.spawn(run).join() {
+    cdb_common::thread::scope(|s| match s.spawn(run).join() {
         Ok(r) => r,
         Err(panic) => std::panic::resume_unwind(panic),
     })
@@ -2102,6 +2106,7 @@ fn in_build_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
         None => match rayon::ThreadPoolBuilder::new()
             .num_threads(build_threads())
             .thread_name(|i| format!("build-{i}"))
+            .stack_size(cdb_common::thread::STACK)
             .build()
         {
             Ok(p) => p,
@@ -5066,7 +5071,7 @@ impl Index {
     fn refresh_now(&self) -> EsResult<()> {
         // the shards side by side: a shard's build is partly sequential (the term maps of a text field)
         let results: Vec<EsResult<()>> = if self.shards.len() > 1 {
-            std::thread::scope(|sc| {
+            cdb_common::thread::scope(|sc| {
                 let hs: Vec<_> = self
                     .shards
                     .iter()
@@ -5158,7 +5163,7 @@ impl Index {
         };
         let run = Arc::new(run);
         let r2 = run.clone();
-        if std::thread::Builder::new()
+        if cdb_common::thread::Builder::new()
             .name("flush".into())
             .spawn(move || r2())
             .is_err()
@@ -5457,6 +5462,14 @@ impl Index {
     /// The moment is one at which no batch is being written out. Under a steady bulk stream there is none, so
     /// the writers start no new batch meanwhile (`ShardWrite::holds`): they go on filling the buffer.
     pub fn capture_shard(&self, id: u32) -> EsResult<(Vec<SegState>, u64)> {
+        // (as a refresh: what it writes out on its way is missed by nobody)
+        crate::memgov::apart(|| {
+            crate::memgov::commit();
+            self.capture_shard_now(id)
+        })
+    }
+
+    fn capture_shard_now(&self, id: u32) -> EsResult<(Vec<SegState>, u64)> {
         let shard = &self.shards[id as usize];
         let poisoned = || EsError::new(500, "exception", "shard lock");
         struct Hold<'a>(&'a Shard);
@@ -6247,7 +6260,7 @@ impl Index {
                 while self.merge_some(shard.id, &|| true, width, true)? || self.merge_wanted(shard.id) {}
             }
         };
-        std::thread::scope(|sc| {
+        cdb_common::thread::scope(|sc| {
             let hs: Vec<_> = (1..threads).map(|_| sc.spawn(work)).collect();
             let mut r = work();
             for h in hs {
@@ -6592,7 +6605,7 @@ impl Index {
             })
             .collect();
         drop(snap);
-        let merged: Vec<EsResult<Option<Seg>>> = std::thread::scope(|sc| {
+        let merged: Vec<EsResult<Option<Seg>>> = cdb_common::thread::scope(|sc| {
             let hs: Vec<_> = jobs
                 .iter()
                 .skip(1)
@@ -7701,7 +7714,7 @@ mod tests {
         let writers: Vec<_> = (0..4)
             .map(|t| {
                 let (index, stop) = (index.clone(), stop.clone());
-                std::thread::spawn(move || {
+                cdb_common::thread::spawn(move || {
                     let mut n = 0u64;
                     while !stop.load(Ordering::Relaxed) {
                         let docs: Vec<NewDoc> = (0..200)
@@ -7740,7 +7753,7 @@ mod tests {
             put_k(&index, &id, "x");
             let (tx, rx) = cdb_common::sync::mpsc::channel();
             let i2 = index.clone();
-            std::thread::spawn(move || {
+            cdb_common::thread::spawn(move || {
                 let _ = tx.send(i2.refresh());
             });
             // (waiting for a pause of this stream took 15 s a refresh on average)

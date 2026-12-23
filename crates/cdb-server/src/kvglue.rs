@@ -832,7 +832,9 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
             }
             waits.remove(&s.name);
             let first = !started.contains(&s.name);
-            match sink_step(&kv, &c, &s, first) {
+            // (what was read and is not indexed stays pending, and comes first the next time)
+            let step = || sink_step(&kv, &c, &s, first).map_err(|e| EsError::new(500, "exception", e));
+            match crate::memgov::job(step).map_err(|e| e.reason) {
                 Ok(n) => {
                     moved += n;
                     if first && n == 0 {
@@ -1744,7 +1746,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
         // own: a copy may take long, and shards may lose their primaries meanwhile)
         if count > 1 && moving.as_ref().is_none_or(|t| t.is_finished()) {
             let (n, a) = (node.clone(), auth.clone());
-            moving = std::thread::Builder::new()
+            moving = cdb_common::thread::Builder::new()
                 .name("kv-reshard".into())
                 .stack_size(cdb_kv::STACK)
                 .spawn(move || {
@@ -1963,7 +1965,7 @@ fn cluster(
                 end(&mut follow);
                 let (k2, a2, au, flag) = (kv.clone(), addr.clone(), auth.clone(), Arc::new(AtomicBool::new(false)));
                 let f2 = flag.clone();
-                if let Ok(h) = std::thread::Builder::new()
+                if let Ok(h) = cdb_common::thread::Builder::new()
                     .name("kv-replica".into())
                     .stack_size(cdb_kv::STACK)
                     .spawn(move || k2.replicate(a2, au, f2))
@@ -2023,7 +2025,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     let mut threads = Vec::new();
     let (k2, w, st) = (kv.clone(), Arc::downgrade(core), stop.clone());
     threads.push(
-        std::thread::Builder::new()
+        cdb_common::thread::Builder::new()
             .name("kv-indexer".into())
             .stack_size(cdb_kv::STACK)
             .spawn(move || indexer(w, k2, pending, st))
@@ -2031,7 +2033,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     );
     let (k2, w, st) = (kv.clone(), Arc::downgrade(core), stop.clone());
     threads.push(
-        std::thread::Builder::new()
+        cdb_common::thread::Builder::new()
             .name("kv-sinks".into())
             .stack_size(cdb_kv::STACK)
             .spawn(move || sinks(k2, w, st))
@@ -2047,14 +2049,14 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
             .flatten();
         let (k3, w3, st3) = (kv.clone(), w.clone(), stop.clone());
         threads.push(
-            std::thread::Builder::new()
+            cdb_common::thread::Builder::new()
                 .name("kv-lease".into())
                 .stack_size(cdb_kv::STACK)
                 .spawn(move || lease(k3, w3, st3))
                 .map_err(|e| Error::Start(e.to_string()))?,
         );
         threads.push(
-            std::thread::Builder::new()
+            cdb_common::thread::Builder::new()
                 .name("kv-cluster".into())
                 .stack_size(cdb_kv::STACK)
                 .spawn(move || cluster(k2, w, port, auth, shards, sname, st))
@@ -2065,7 +2067,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     if full > 0 {
         let (k2, w, st) = (kv.clone(), Arc::downgrade(core), stop.clone());
         threads.push(
-            std::thread::Builder::new()
+            cdb_common::thread::Builder::new()
                 .name("kv-memory".into())
                 .stack_size(cdb_kv::STACK)
                 .spawn(move || balance(k2, w, full, st))

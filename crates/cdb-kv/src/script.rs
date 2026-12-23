@@ -409,6 +409,43 @@ struct JsonCfg {
     invalid_numbers: bool,
 }
 
+/// Room for `n` more bytes in `out`, which a script makes outside of the memory the interpreter counts.
+fn grow(out: &mut Vec<u8>, n: usize) -> mlua::Result<()> {
+    let need = out.len() + n;
+    if need <= out.capacity() {
+        return Ok(());
+    }
+    if need > cmd::max_reply().saturating_mul(2) {
+        return Err(lerr("the result is larger than 512MB"));
+    }
+    let mut cap = need.max(2 * out.capacity()).max(256);
+    if cap >= 128 << 10 {
+        let left = refuse::left();
+        if left < cap {
+            cap = need;
+        }
+        if left < cap {
+            return Err(lerr("not enough memory"));
+        }
+    }
+    out.reserve_exact(cap - out.len());
+    Ok(())
+}
+
+fn put(out: &mut Vec<u8>, b: &[u8]) -> mlua::Result<()> {
+    grow(out, b.len())?;
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+/// `out` as a string of the script.
+fn made(lua: &Lua, out: Vec<u8>) -> mlua::Result<mlua::String> {
+    if out.len() >= 128 << 10 && refuse::left() < out.len() {
+        return Err(lerr("not enough memory"));
+    }
+    lua.create_string(out)
+}
+
 /// `cjson.encode`: as lua-cjson writes it (numbers as `%.14g`, `/` escaped, an empty table is `{}`).
 fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg) -> mlua::Result<()> {
     let num = |out: &mut Vec<u8>, f: f64| -> mlua::Result<()> {
@@ -431,7 +468,18 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
         }
         Ok(())
     };
-    let string = |out: &mut Vec<u8>, b: &[u8]| {
+    let string = |out: &mut Vec<u8>, b: &[u8]| -> mlua::Result<()> {
+        // (a byte takes six at most; a long string is measured)
+        let size = |c: u8| match c {
+            b'"' | b'\\' | b'/' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+            c if c < 0x20 || c == 0x7f => 6,
+            _ => 1,
+        };
+        let n = match b.len() {
+            n if n < 1024 => 6 * n,
+            _ => b.iter().map(|c| size(*c)).sum(),
+        };
+        grow(out, n + 2)?;
         out.push(b'"');
         for &c in b {
             match c {
@@ -448,43 +496,44 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
             }
         }
         out.push(b'"');
+        Ok(())
     };
     if out.len() > cmd::max_reply() {
         return Err(lerr("the result is larger than 512MB"));
     }
     match v {
-        Value::Nil => out.extend_from_slice(b"null"),
-        Value::LightUserData(p) if p.0.is_null() => out.extend_from_slice(b"null"),
-        Value::Boolean(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-        Value::Integer(i) => out.extend_from_slice(i.to_string().as_bytes()),
+        Value::Nil => put(out, b"null")?,
+        Value::LightUserData(p) if p.0.is_null() => put(out, b"null")?,
+        Value::Boolean(b) => put(out, if *b { b"true" } else { b"false" })?,
+        Value::Integer(i) => put(out, i.to_string().as_bytes())?,
         Value::Number(f) => num(out, *f)?,
-        Value::String(x) => string(out, &x.as_bytes()),
+        Value::String(x) => string(out, &x.as_bytes())?,
         Value::Table(t) => {
             if depth >= cfg.enc_depth.min(MAX_JSON_DEPTH) {
                 return Err(lerr(format!("Cannot serialise, excessive nesting ({})", depth + 1)));
             }
             match array_len(t) {
                 Some(n) if n > 0 => {
-                    out.push(b'[');
+                    put(out, b"[")?;
                     for i in 1..=n {
                         if i > 1 {
-                            out.push(b',');
+                            put(out, b",")?;
                         }
                         json_enc(lua, out, &t.raw_get::<Value>(i)?, depth + 1, cfg)?;
                     }
-                    out.push(b']');
+                    put(out, b"]")?;
                 }
                 _ => {
-                    out.push(b'{');
+                    put(out, b"{")?;
                     let mut first = true;
                     for p in t.pairs::<Value, Value>() {
                         let (k, x) = p?;
                         if !first {
-                            out.push(b',');
+                            put(out, b",")?;
                         }
                         first = false;
                         match &k {
-                            Value::String(x) => string(out, &x.as_bytes()),
+                            Value::String(x) => string(out, &x.as_bytes())?,
                             Value::Integer(_) | Value::Number(_) => {
                                 let mut b = Vec::new();
                                 match k {
@@ -492,14 +541,14 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
                                     Value::Number(f) => num(&mut b, f)?,
                                     _ => {}
                                 }
-                                string(out, &b);
+                                string(out, &b)?;
                             }
                             _ => return Err(lerr("Cannot serialise table: table key must be a number or string")),
                         }
-                        out.push(b':');
+                        put(out, b":")?;
                         json_enc(lua, out, &x, depth + 1, cfg)?;
                     }
-                    out.push(b'}');
+                    put(out, b"}")?;
                 }
             }
         }
@@ -625,6 +674,8 @@ fn too_many_results() -> mlua::Error {
 }
 
 fn mp_pack(out: &mut Vec<u8>, v: &Value, depth: usize) -> mlua::Result<()> {
+    // (what is written of a number, or before a string or a table)
+    grow(out, 16)?;
     let int = |out: &mut Vec<u8>, i: i64| {
         if (0..128).contains(&i) {
             out.push(i as u8);
@@ -698,7 +749,7 @@ fn mp_pack(out: &mut Vec<u8>, v: &Value, depth: usize) -> mlua::Result<()> {
             } else {
                 len(out, b.len(), 0xa0, 0, 0xda, 0xdb);
             }
-            out.extend_from_slice(&b);
+            put(out, &b)?;
         }
         Value::Table(t) => match array_len(t) {
             Some(n) => {
@@ -1213,7 +1264,7 @@ impl Engine {
                 let cfg = *c.lock().unwrap_or_else(|p| p.into_inner());
                 let mut out = Vec::new();
                 json_enc(lua, &mut out, &v, 0, cfg)?;
-                lua.create_string(out)
+                made(lua, out)
             })?,
         )?;
         let c = jcfg.clone();
@@ -1286,7 +1337,7 @@ impl Engine {
                 for a in args.iter() {
                     mp_pack(&mut out, a, 0)?;
                 }
-                lua.create_string(out)
+                made(lua, out)
             })?,
         )?;
         mp.raw_set(
@@ -1371,6 +1422,7 @@ impl Engine {
                 // mlua has)
                 let mut args = Some(Vec::new());
                 let mut bytes = 0usize;
+                let mut look = 128 << 10;
                 for i in 1..=n {
                     let v = t.raw_get::<Value>(i)?;
                     // (one string may be given many times)
@@ -1378,7 +1430,12 @@ impl Engine {
                     if let Value::String(x) = &v {
                         bytes += x.as_bytes().len();
                     }
-                    if bytes > cmd::max_reply().saturating_mul(2) {
+                    // (there has to be room for what they take until the next look, and for as much again in the command)
+                    let short = bytes > look && refuse::left() < bytes.saturating_mul(3);
+                    if bytes > look {
+                        look = bytes * 2;
+                    }
+                    if short || bytes > cmd::max_reply().saturating_mul(2) {
                         return Ok((
                             false,
                             Value::String(lua.create_string("ERR the arguments of the command are too large")?),
@@ -1574,6 +1631,10 @@ impl Kv {
     /// Memory of the interpreter, of the cached scripts' code, and the counts of scripts, functions and libraries.
     pub(crate) fn lua_stats(&self) -> (usize, usize, usize, usize, usize) {
         // (not while a script runs: INFO is answered BUSY then, or waits for nothing)
+        refuse::whole(|| self.lua_stats_in())
+    }
+
+    fn lua_stats_in(&self) -> (usize, usize, usize, usize, usize) {
         let Ok(g) = self.lua.try_lock() else {
             return (0, 0, 0, 0, 0);
         };
@@ -1924,6 +1985,20 @@ impl Kv {
         if let Err(e) = refuse::fits(a.iter().map(Vec::len).sum::<usize>().saturating_mul(8)) {
             return (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
         }
+        // (as is the reply that tells the code of all of them)
+        let tells = a
+            .get(1)
+            .is_some_and(|x| x.eq_ignore_ascii_case(b"dump") || x.eq_ignore_ascii_case(b"list"));
+        if tells {
+            let code = refuse::whole(|| {
+                let g = self.engine();
+                g.as_ref()
+                    .map_or(0, |e| e.libs.values().map(|l| l.code.len()).sum::<usize>())
+            });
+            if let Err(e) = refuse::fits(code.saturating_mul(2)) {
+                return (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
+            }
+        }
         refuse::whole(|| self.function_cmd_in(a))
     }
 
@@ -2057,6 +2132,7 @@ impl Kv {
                 let g = self.engine();
                 let mut buf = b"RYNTARFN1".to_vec();
                 if let Some(e) = g.as_ref() {
+                    buf.reserve_exact(e.libs.values().map(|l| l.code.len() + 4).sum());
                     for l in e.libs.values() {
                         buf.extend_from_slice(&(l.code.len() as u32).to_be_bytes());
                         buf.extend_from_slice(l.code.as_bytes());
@@ -2374,8 +2450,10 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
                 let rr = &mut *r;
                 rr.c.v3 = rr.resp3;
                 rr.c.script = true;
-                let argv = crate::dbs::map(rr.c.db, spec, argv.clone());
+                let argv = crate::dbs::map(rr.c.db, spec, argv);
+                let from = rr.c.fx.journal.len();
                 let reply = crate::dbs::unmap(spec.name, apply(&mut rr.c, spec, &argv));
+                rr.c.owe(from);
                 // (keys read by a script are tracked for its client)
                 if spec.flags & cmd::WRITE == 0 && rr.kv.ctl.tracks() && !reply.is_err() {
                     let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
@@ -2394,7 +2472,7 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
             "publish" if argv.len() == 3 && r.o.read_only => {
                 Reply::err("NOPERM User has no permissions to run the 'publish' command")
             }
-            "publish" if argv.len() == 3 => Reply::Int(r.kv.publish(&argv[1], &argv[2])),
+            "publish" if argv.len() == 3 => r.kv.publish(&argv[1], &argv[2]).map_or_else(|e| e, Reply::Int),
             "ping" if argv.len() <= 2 => match argv.get(1) {
                 Some(m) => Reply::Bulk(m.clone()),
                 None => Reply::Simple("PONG".into()),

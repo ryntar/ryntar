@@ -198,7 +198,7 @@ impl Raft {
     ) -> EsResult<Arc<Raft>> {
         let r = Arc::new(Self::open(id, peers, dir, sm, stop)?);
         let rr = r.clone();
-        std::thread::Builder::new()
+        cdb_common::thread::Builder::new()
             .name("raft".into())
             .spawn(move || rr.run())
             .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
@@ -383,7 +383,7 @@ impl Raft {
             let me = self.clone();
             let req = req.clone();
             let tx = tx.clone();
-            std::thread::spawn(move || {
+            cdb_common::thread::spawn(move || {
                 let mut granted = false;
                 if let Some(r) = me.rpc(&addr, "vote", &req) {
                     let rt = r["term"].as_u64().unwrap_or(0);
@@ -453,7 +453,7 @@ impl Raft {
             let (pid, addr) = (pid.clone(), addr.clone());
             let me = self.clone();
             let tx = tx.clone();
-            std::thread::spawn(move || {
+            cdb_common::thread::spawn(move || {
                 struct Done(Arc<Raft>, String);
                 impl Drop for Done {
                     fn drop(&mut self) {
@@ -1203,7 +1203,7 @@ mod tests {
     fn voter() -> String {
         use std::io::{Read, Write};
         let (l, a) = frozen();
-        std::thread::spawn(move || {
+        cdb_common::thread::spawn(move || {
             for s in l.incoming() {
                 let Ok(mut s) = s else { return };
                 // (the whole request: what is left unread at the close resets the connection)

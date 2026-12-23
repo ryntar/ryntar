@@ -8,5 +8,6 @@ pub mod metrics;
 pub mod stage;
 pub mod sync;
 pub mod sysinfo;
+pub mod thread;
 
 pub use error::{Error, Result};

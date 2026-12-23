@@ -292,7 +292,7 @@ fn log_writer<W: std::io::Write + Send + 'static>(
     cap: usize,
 ) -> Option<cdb_common::sync::mpsc::SyncSender<LogMsg>> {
     let (tx, rx) = cdb_common::sync::mpsc::sync_channel::<LogMsg>(cap);
-    std::thread::Builder::new()
+    cdb_common::thread::Builder::new()
         .name("slowlog".into())
         .spawn(move || {
             for m in rx {
@@ -424,7 +424,7 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
     if !wanted || EXPORTER.set(Mutex::new(Vec::new())).is_err() {
         return;
     }
-    std::thread::Builder::new()
+    cdb_common::thread::Builder::new()
         .name("otlp-export".into())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));

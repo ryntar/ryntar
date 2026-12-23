@@ -550,10 +550,10 @@ fn write_bulk(w: &mut dyn std::io::Write, b: &[u8]) -> std::io::Result<()> {
     w.write_all(b"\r\n")
 }
 
-pub fn encode_cmd(out: &mut Vec<u8>, args: &[Vec<u8>]) {
+pub fn encode_cmd<A: AsRef<[u8]>>(out: &mut Vec<u8>, args: &[A]) {
     line(out, b'*', args.len().to_string().as_bytes());
     for a in args {
-        bulk(out, a);
+        bulk(out, a.as_ref());
     }
 }
 

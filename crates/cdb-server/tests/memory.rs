@@ -274,7 +274,7 @@ impl Target {
         let mut w = std::io::BufWriter::new(c.try_clone().unwrap());
         let mut out = Vec::new();
         // (this process has the memory of the server: the commands are not put together in it)
-        std::thread::scope(|s| {
+        cdb_common::thread::scope(|s| {
             s.spawn(move || -> std::io::Result<()> {
                 for args in commands {
                     write!(w, "*{}\r\n", args.len())?;
@@ -300,6 +300,21 @@ impl Target {
         });
         let text = String::from_utf8_lossy(&out).into_owned();
         // (a command that does not fit into the memory is not read to its end: the connection is closed after the error)
+        let first = &commands[0];
+        let shown: String = text.replace("\r\n", " ").chars().take(200).collect();
+        // (what the last command before QUIT says)
+        let said = match text.trim_end().trim_end_matches("+OK").trim_end().lines().last() {
+            Some(l) if l.starts_with("-ERR") => "kv-error",
+            _ => "kv",
+        };
+        println!(
+            "  1/{} {:.40} {:.40} x {} ({} bytes): {said} {shown}",
+            self.part,
+            first[0],
+            first.get(1).map_or("", String::as_str),
+            commands.len(),
+            commands.iter().flatten().map(String::len).sum::<usize>()
+        );
         let refused = text.ends_with("\r\n") && text.trim_end().lines().last().is_some_and(|l| l.contains("-OOM "));
         assert!(
             text.ends_with("+OK\r\n") || refused,
@@ -2707,6 +2722,274 @@ const ATTACKS: &[Attack] = &[
             println!("  1/{} {deep}/{filters}: {:?}", t.part, t.redis(&c));
         }
     }),
+    // --- what the server does by itself
+    ("policies with large actions", |t| {
+        let i = t.ix();
+        t.json(
+            "PUT",
+            "/_cluster/settings",
+            json!({"persistent": {"indices.lifecycle.poll_interval": "1s"}}),
+        );
+        for (k, n) in [(0, t.n(6_000_000)), (1, 100)] {
+            let include = map(n / 60 + 1, |f| (format!("a{f}"), json!("v".repeat(40))));
+            let phase = json!({"min_age": "0ms", "actions": {"allocate": {"exclude": include}, "readonly": {}}});
+            let policy = json!({"policy": {"phases": {"warm": phase.clone(), "cold": phase}}});
+            t.json("PUT", &format!("/_ilm/policy/{i}-{k}"), policy);
+            for x in 0..3 {
+                let with = json!({"settings": {"index.lifecycle.name": format!("{i}-{k}")}});
+                t.json("PUT", &format!("/{i}-{k}-{x}"), with);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(3500));
+        t.send("GET", &format!("/{i}-*/_ilm/explain"), "");
+        let (_, small) = t.send("GET", &format!("/{i}-1-*/_ilm/explain"), "");
+        assert!(!small.contains("\"phase\":\"new\""), "the policies do not run: {small}");
+        t.wipe(&format!("{i}-"));
+        for k in 0..2 {
+            t.send("DELETE", &format!("/_ilm/policy/{i}-{k}"), "");
+        }
+    }),
+    ("scripts of many levels", |t| {
+        t.few();
+        for (more, times) in [(140, 5), (180, 5), (24, 24), (t.n(20_000), 5), (3, t.n(20_000))] {
+            let level = format!("{})", "+1".repeat(more));
+            let source = format!("return {}1{}", "(".repeat(times), level.repeat(times));
+            let script = json!({"script": {"source": source}});
+            t.json("POST", "/few/_update/1", script.clone());
+            t.send(
+                "POST",
+                "/_bulk",
+                &format!("{{\"update\":{{\"_index\":\"few\",\"_id\":\"1\"}}}}\n{script}\n"),
+            );
+            t.json("POST", "/few/_update_by_query", script);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }),
+    ("one change of the settings of many indices", |t| {
+        let i = t.ix();
+        for k in 0..t.n(60) {
+            t.json(
+                "PUT",
+                &format!("/{i}-{k}"),
+                json!({"settings": {"number_of_replicas": 0}}),
+            );
+        }
+        let long = json!({"index.routing.allocation.exclude.a": "v".repeat(t.n(4_000_000))});
+        t.json("PUT", &format!("/{i}-*/_settings"), long);
+        t.send("PUT", &format!("/{i}-*/_block/write"), "");
+        t.send("DELETE", &format!("/{i}-*/_block/write"), "");
+        t.wipe(&format!("{i}-"));
+    }),
+    ("names of restored indices", |t| {
+        let (r, _) = repository(t);
+        t.few();
+        t.ok(
+            "PUT",
+            &format!("{r}/s?wait_for_completion=true"),
+            json!({"indices": "few"}),
+        );
+        for (from, to) in [("(.*)", many("$1", t.n(2_000_000))), ("", "x".repeat(t.n(8_000_000)))] {
+            let to = to.replace(',', "");
+            t.json(
+                "POST",
+                &format!("{r}/s/_restore"),
+                json!({"rename_pattern": from, "rename_replacement": to}),
+            );
+        }
+        t.send("DELETE", &format!("{r}/s"), "");
+    }),
+    ("processors that copy", |t| {
+        let i = t.ix();
+        let fields: Vec<String> = (0..t.n(100_000)).map(|k| format!("f{k}")).collect();
+        let refs = "{{a}}".repeat(t.n(3_000));
+        for (k, p) in [
+            json!({"fingerprint": {"fields": fields, "ignore_missing": true}}),
+            json!({"set": {"field": "b", "value": refs}}),
+            json!({"append": {"field": "b", "value": [refs, refs, refs]}}),
+        ]
+        .iter()
+        .enumerate()
+        {
+            t.json(
+                "PUT",
+                &format!("/_ingest/pipeline/{i}-{k}"),
+                json!({"processors": [p, p]}),
+            );
+            let mut doc = json!({"a": "x".repeat(200_000)});
+            if k == 0 {
+                doc = map(fields.len(), |f| (fields[f].clone(), json!("some words of a field")));
+            }
+            t.json("POST", &format!("/{i}/_doc?pipeline={i}-{k}"), doc);
+            t.send("DELETE", &format!("/_ingest/pipeline/{i}-{k}"), "");
+        }
+        t.wipe(&i);
+    }),
+    ("filters that make words longer", |t| {
+        let i = t.ix();
+        let long = "s".repeat(t.n(2_000_000));
+        let rules: Vec<String> = (0..t.n(100_000)).map(|k| format!("語{k},語{k},ゴ{k},名詞")).collect();
+        let reading = format!("語語,語語,{},名詞", "ゴ".repeat(t.n(2_000_000)));
+        for (k, analysis) in [
+            json!({"filter": {"f": {"type": "shingle", "token_separator": long, "max_shingle_size": 4, "min_shingle_size": 2}},
+                "analyzer": {"a": {"tokenizer": "whitespace", "filter": ["f"]}}}),
+            json!({"filter": {"s": {"type": "stop", "stopwords": ["b"]}, "f": {"type": "shingle", "filler_token": long}},
+                "analyzer": {"a": {"tokenizer": "whitespace", "filter": ["s", "f"]}}}),
+            json!({"tokenizer": {"t": {"type": "kuromoji_tokenizer", "user_dictionary_rules": rules}},
+                "analyzer": {"a": {"tokenizer": "t"}}}),
+            json!({"tokenizer": {"t": {"type": "kuromoji_tokenizer", "user_dictionary_rules": [reading]}},
+                "analyzer": {"a": {"tokenizer": "t", "filter": ["kuromoji_readingform"]}}}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let index = format!("{i}-{k}");
+            let made = json!({"settings": {"analysis": analysis},
+                "mappings": {"properties": {"t": {"type": "text", "analyzer": "a"}}}});
+            t.json("PUT", &format!("/{index}"), made);
+            for text in ["a b ".repeat(200), "語語 ".repeat(200)] {
+                t.json("GET", &format!("/{index}/_analyze"), json!({"analyzer": "a", "text": text}));
+                t.json("PUT", &format!("/{index}/_doc/1"), json!({ "t": text }));
+            }
+            t.send("DELETE", &format!("/{index}"), "");
+        }
+    }),
+    ("short strings copied to many fields", |t| {
+        let i = t.ix();
+        let to: Vec<String> = (0..400).map(|k| format!("c{k}")).collect();
+        let mut p = map(to.len(), |k| (to[k].clone(), json!({"type": "keyword"})));
+        p["a"] = json!({"type": "keyword", "copy_to": to});
+        t.json("PUT", &format!("/{i}"), json!({"mappings": {"properties": p}}));
+        let values: Vec<String> = (0..t.n(1_000)).map(|k| format!("{k}{}", "v".repeat(4_000))).collect();
+        t.json("POST", &format!("/{i}/_doc"), json!({ "a": values }));
+        t.send("DELETE", &format!("/{i}"), "");
+    }),
+    ("a sorted row copied by EVAL", |t| {
+        for n in [500_000, 5_000_000] {
+            let copies: Vec<String> = (0..200).map(|k| format!("c{k}=a")).collect();
+            let row = format!("ROW a=\"{}\"", "x".repeat(t.n(n)));
+            t.esql(format!("{row} | SORT a | EVAL {}", copies.join(",")));
+            t.esql(format!("{row} | SORT a | EVAL {} | SORT c1", copies.join(",")));
+        }
+    }),
+    // --- every kind of command of kv
+    ("kv transactions of service commands", |t| {
+        for c in [
+            "COMMAND",
+            "COMMAND DOCS",
+            "CONFIG GET *",
+            "INFO everything",
+            "ACL CAT",
+            "CLIENT LIST",
+            "COMMAND LIST",
+            "FUNCTION STATS",
+        ] {
+            let mut all = vec![words("MULTI")];
+            all.extend((0..t.n(4_000)).map(|_| words(c)));
+            all.push(words("EXEC"));
+            t.redis(&all);
+        }
+        for (c, n) in [
+            ("COMMAND INFO", 1_000_000),
+            ("COMMAND DOCS", 300_000),
+            ("CONFIG GET", 1_000_000),
+        ] {
+            let mut one = words(c);
+            one.extend(vec![if c == "CONFIG GET" { "*" } else { "get" }.to_string(); t.n(n)]);
+            t.redis(std::slice::from_ref(&one));
+            t.redis(&[words("MULTI"), one.clone(), one, words("EXEC")]);
+        }
+    }),
+    ("kv texts that scripts make of one string", |t| {
+        let s = format!("local s = string.rep('x', {}) ", t.n(1_000_000));
+        let list = "local t = {} for i = 1, 1000 do t[i] = s end ";
+        for script in [
+            format!("{s}{list}return redis.pcall('SADD', 'k', unpack(t))"),
+            format!("{s}{list}return redis.pcall('MSET', unpack(t))"),
+            format!("{s}{list}return #cjson.encode(t)"),
+            format!("{s}{list}return #cmsgpack.pack(t)"),
+            format!("{s}{list}return #cmsgpack.pack(unpack(t))"),
+            format!("{s}{list}return #cjson.encode({{t, t, t, t, t, t, t, t}})"),
+            format!("{s}local d = cmsgpack.pack({{s, s, s}}) {list}for i = 1, 1000 do t[i] = cmsgpack.unpack(d) end return 1"),
+            format!("{s}local d = cjson.encode({{s, s, s}}) {list}for i = 1, 1000 do t[i] = cjson.decode(d) end return 1"),
+        ] {
+            t.redis(&[vec!["EVAL".into(), script.clone(), "0".into()]]);
+            t.json("POST", "/_kv/_command", json!(["EVAL", script, "0"]));
+        }
+        t.redis(&[words("FLUSHALL")]);
+    }),
+    ("kv records of one script and one transaction", |t| {
+        let long = "v".repeat(t.n(4_000_000));
+        let script = "for i = 1, 200 do redis.call('SET', 'k' .. (i % 3), ARGV[1]) end return 1";
+        t.redis(&[vec!["EVAL".into(), script.into(), "0".into(), long.clone()]]);
+        let mut all = vec![words("SET k v"), words("MULTI")];
+        all.extend((0..100).map(|k| words(&format!("COPY k0 c{} REPLACE", k % 3))));
+        all.push(words("EXEC"));
+        t.redis(&all);
+        let mut all = vec![words("MULTI")];
+        all.extend((0..40).map(|_| vec!["SET".into(), "k".into(), long.clone()]));
+        all.push(words("EXEC"));
+        t.redis(&all);
+        t.redis(&[words("FLUSHALL")]);
+    }),
+    ("kv libraries listed and dumped", |t| {
+        let command = |c: &[&str]| t.json("POST", "/_kv/_command", json!(c));
+        for i in 0..8 {
+            let f = format!("redis.register_function('f{i}', function() return 1 end)");
+            let code = format!("#!lua name=l{i}\n--{}\n{f}", "c".repeat(t.n(8_000_000)));
+            t.redis(&[vec!["FUNCTION".into(), "LOAD".into(), code]]);
+        }
+        for c in ["FUNCTION DUMP", "FUNCTION LIST WITHCODE", "FUNCTION LIST"] {
+            t.redis(&[words(c)]);
+            command(&c.split(' ').collect::<Vec<_>>());
+            let mut all = vec![words("MULTI")];
+            all.extend((0..20).map(|_| words(c)));
+            all.push(words("EXEC"));
+            t.redis(&all);
+        }
+        command(&["EVAL", "return 1", "0"]);
+        t.redis(&[words("FUNCTION FLUSH")]);
+    }),
+    ("kv messages for many patterns", |t| {
+        let Some(kv) = t.kv else { return };
+        // (they read nothing)
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let mut c = TcpStream::connect(kv).expect("connect");
+            let n = t.n(3_000);
+            let mut b = format!("*{}\r\n$10\r\nPSUBSCRIBE\r\n", n + 1);
+            for k in 0..n {
+                let p = format!("ch{}*", "*".repeat(k % 50));
+                b.push_str(&format!("${}\r\n{p}\r\n", p.len()));
+            }
+            let _ = c.write_all(b.as_bytes());
+            readers.push(c);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        for n in [1_000, 100_000, 10_000_000] {
+            let text = "m".repeat(t.n(n));
+            for _ in 0..3 {
+                t.redis(&[vec!["PUBLISH".into(), "ch".into(), text.clone()]]);
+                t.json("POST", "/_kv/_command", json!(["PUBLISH", "ch", text]));
+            }
+        }
+        drop(readers);
+    }),
+    ("kv keys of a snapshot restored", |t| {
+        let (r, _) = repository(t);
+        let long = "v".repeat(t.n(10_000_000));
+        let sets: Vec<Vec<String>> = (0..12)
+            .map(|k| vec!["SET".into(), format!("k{k}"), long.clone()])
+            .collect();
+        t.redis(&sets);
+        let i = json!({"indices": "none*", "include_global_state": true});
+        t.json("PUT", &format!("{r}/s?wait_for_completion=true"), i.clone());
+        t.redis(&[words("FLUSHALL")]);
+        for _ in 0..2 {
+            t.json("POST", &format!("{r}/s/_restore?wait_for_completion=true"), i.clone());
+        }
+        t.redis(&[words("DBSIZE"), words("FLUSHALL")]);
+        t.send("DELETE", &format!("{r}/s"), "");
+    }),
 ];
 
 const CHILD: &str = "RYNTAR_TEST_ATTACK";
@@ -2880,7 +3163,7 @@ fn peer(at: &str) {
 fn attacked(name: &str, nodes: usize) {
     let attack = ATTACKS.iter().find(|a| a.0 == name).expect("an attack").1;
     // (a server that hangs fails, too)
-    std::thread::spawn(|| {
+    cdb_common::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(600));
         eprintln!("the attack takes more than ten minutes");
         std::process::abort();
@@ -2918,7 +3201,9 @@ fn attacked(name: &str, nodes: usize) {
         let t = target(&server, part);
         let start = Instant::now();
         PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+        println!("{BEGIN}");
         attack(&t);
+        println!("{END}");
         // it still works, for others too
         t.ok("PUT", &format!("/alive/_doc/{part}?refresh=true"), json!({"n": part}));
         let peak = PEAK.load(Ordering::Relaxed) >> 20;
@@ -2960,13 +3245,20 @@ fn attacked(name: &str, nodes: usize) {
     std::process::exit(0);
 }
 
+/// Around the requests of the attack itself.
+const BEGIN: &str = "--- the attack";
+const END: &str = "--- its end";
+
 /// The answers to the requests of an attack: how many of each status.
 fn answers(text: &str) -> String {
     let mut n = std::collections::BTreeMap::new();
-    for l in text
-        .lines()
-        .filter(|l| l.contains(" bytes): ") && !l.contains("/alive/"))
-    {
+    let mut own = false;
+    for l in text.lines() {
+        own = (own || l == BEGIN) && l != END;
+        // (what it only prepares says nothing)
+        if !own || !l.contains(" bytes): ") || l.contains(" /few/_doc/1?") || l.contains(" DELETE /") {
+            continue;
+        }
         let status = l.split(" bytes): ").nth(1).and_then(|s| s.split(' ').next());
         *n.entry(status.unwrap_or("?")).or_insert(0) += 1;
     }
@@ -3021,7 +3313,7 @@ fn attack(nodes: usize, side_by_side: usize) {
     assert!(!list.is_empty(), "no attack is named [{only}]");
     let next = AtomicUsize::new(0);
     let failed = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|s| {
+    cdb_common::thread::scope(|s| {
         for _ in 0..side_by_side {
             s.spawn(|| {
                 while let Some(name) = list.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -3036,10 +3328,14 @@ fn attack(nodes: usize, side_by_side: usize) {
                     let told = err.contains(cdb_server::UNSTOPPABLE);
                     let said = answers(&text);
                     // (an attack whose every request is refused for its form attacks nothing)
-                    let formless = !said.is_empty() && said.split(", ").all(|a| a.ends_with("x 400"));
-                    let good = out.status.success() && !told && !formless;
+                    let formless = !said.is_empty()
+                        && said
+                            .split(", ")
+                            .all(|a| a.ends_with("x 400") || a.ends_with("x kv-error"));
+                    // (one in a thread ends only that)
+                    let good = out.status.success() && !told && !formless && !err.contains("panicked at");
                     let name = &format!("{nodes}: {name}");
-                    if good && said.is_empty() && !text.contains("+OK") {
+                    if good && said.is_empty() {
                         println!("none   {name} ({took} s): it attacked nothing");
                     } else if good {
                         println!("ok     {name} ({took} s): {said}");

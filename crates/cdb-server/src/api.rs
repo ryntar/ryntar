@@ -716,7 +716,11 @@ impl Server {
     }
 
     pub(crate) fn dispatch_raw(&self, req: &Request) -> EsResult<J> {
-        let resp = self.route_own(req)?;
+        self.answer_of(self.route_own(req)?)
+    }
+
+    /// The answer to a request of the server to itself.
+    pub(crate) fn answer_of(&self, resp: Response) -> EsResult<J> {
         let v: J = guarded_reading(|| Ok(serde_json::from_slice(&resp.body).unwrap_or(J::Null)))?;
         if resp.status >= 400 {
             let e = &v["error"];
@@ -731,7 +735,7 @@ impl Server {
 
     /// A request of the server to itself: one that only reads may end alone, whatever the request it belongs to has
     /// changed already.
-    fn route_own(&self, req: &Request) -> EsResult<Response> {
+    pub(crate) fn route_own(&self, req: &Request) -> EsResult<Response> {
         let segments = req.segments();
         let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
         match crate::auth::required_role(&req.method, &parts) {
@@ -2288,7 +2292,7 @@ impl Server {
             let next = std::sync::atomic::AtomicUsize::new(0);
             let out: Vec<cdb_common::sync::Mutex<Option<EsResult<()>>>> =
                 list.iter().map(|_| cdb_common::sync::Mutex::new(None)).collect();
-            std::thread::scope(|sc| {
+            cdb_common::thread::scope(|sc| {
                 for _ in 0..threads {
                     sc.spawn(|| loop {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4886,7 +4890,7 @@ mod server_tests {
         let query = json!({"knn": {"field": "v", "query_vector": q, "k": 10, "num_candidates": 500}}).to_string();
         for t in 0..4 {
             let (s, done, query) = (s.clone(), done.clone(), query.clone());
-            std::thread::spawn(move || {
+            cdb_common::thread::spawn(move || {
                 for round in 0..12 {
                     if t < 2 {
                         for _ in 0..8 {
@@ -6167,7 +6171,7 @@ mod server_tests {
             }
             let bg = {
                 let index = index.clone();
-                std::thread::spawn(move || while index.merge_once(0, &|| true).unwrap() {})
+                cdb_common::thread::spawn(move || while index.merge_once(0, &|| true).unwrap() {})
             };
             assert_eq!(call(&s, "POST", "/bm/_forcemerge", "").0, 200);
             assert!(!index.merge_wanted(0));
@@ -6561,7 +6565,7 @@ mod server_tests {
         let s = Arc::new(s);
         let threads = 8;
         let per = 25;
-        std::thread::scope(|sc| {
+        cdb_common::thread::scope(|sc| {
             for t in 0..threads {
                 let s = s.clone();
                 sc.spawn(move || {

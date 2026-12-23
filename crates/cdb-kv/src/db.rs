@@ -216,7 +216,7 @@ impl Shard {
             }
         }
         if old.len() > 10_000 {
-            let _ = std::thread::Builder::new()
+            let _ = cdb_common::thread::Builder::new()
                 .name("kv-free".into())
                 .spawn(move || drop(old));
         }

@@ -517,7 +517,7 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
     if threads <= 1 || n < 20_000 {
         work();
     } else {
-        std::thread::scope(|s| {
+        cdb_common::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(work);
             }

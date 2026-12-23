@@ -57,7 +57,7 @@ pub fn spawn(
     let run = move || {
         let _scope = crate::scope::enter(caller);
         // a panic of the operation must not leave the task running forever
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::memgov::guarded(work)))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::memgov::job(work)))
             .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the operation panicked")))
             .map_err(|e| json!({"type": e.typ, "reason": e.reason}));
         if let Ok(mut tasks) = TASKS.lock() {
@@ -74,7 +74,7 @@ pub fn spawn(
             }
         }
     };
-    if let Err(e) = std::thread::Builder::new().name(format!("task-{id}")).spawn(run) {
+    if let Err(e) = cdb_common::thread::Builder::new().name(format!("task-{id}")).spawn(run) {
         lock()?.remove(&id);
         return Err(EsError::new(
             500,

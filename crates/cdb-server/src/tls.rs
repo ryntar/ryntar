@@ -495,7 +495,7 @@ mod tests {
         let handler: Handler = Arc::new(|r: &Request| Response::text(200, format!("{} {}", r.path, r.body.len())));
         let (gate, stop) = (Gate::new(limits), Arc::new(AtomicBool::new(false)));
         let (g, s) = (gate.clone(), stop.clone());
-        std::thread::spawn(move || http::serve(l, Some(tls), handler, g, s));
+        cdb_common::thread::spawn(move || http::serve(l, Some(tls), handler, g, s));
         Srv { addr, stop, gate }
     }
 
@@ -591,8 +591,17 @@ mod tests {
         let t = Instant::now();
         assert!(ask(&mut connect(s.addr, &ca, BOTH, None), 1).is_ok());
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
-        idle.push(TcpStream::connect(s.addr).unwrap());
-        std::thread::sleep(Duration::from_millis(50));
+        // (the slot of the one answered is free a moment after its answer: one that comes before that is closed at once)
+        let held = |mut c: TcpStream| {
+            c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            matches!(c.read(&mut [0]), Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+                .then_some(c)
+        };
+        idle.push(
+            (0..5)
+                .find_map(|_| held(TcpStream::connect(s.addr).unwrap()))
+                .expect("a slot"),
+        );
         assert!(
             ask(&mut connect(s.addr, &ca, BOTH, None), 1).is_err(),
             "all slots are taken"

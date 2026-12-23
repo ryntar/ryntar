@@ -30,7 +30,7 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
                 }
                 open.fetch_add(1, Ordering::Relaxed);
                 let (k, o) = (kv.clone(), open.clone());
-                let spawned = std::thread::Builder::new()
+                let spawned = cdb_common::thread::Builder::new()
                     .name("kv-conn".into())
                     .stack_size(crate::STACK)
                     .spawn(move || {
@@ -984,8 +984,8 @@ impl Session {
                 return Flow::Go;
             }
             "ryntar.publish" if argv.len() == 3 => {
-                let n = self.kv.ps.publish(&argv[1], &argv[2]);
-                self.reply(out, &Reply::Int(n));
+                let r = self.kv.ps.publish(&argv[1], &argv[2]);
+                self.reply(out, &r.map_or_else(|e| e, Reply::Int));
                 return Flow::Go;
             }
             // (a node that restarted, or was chosen and has not taken over yet, may have less than its replicas: with
@@ -1042,7 +1042,9 @@ impl Session {
         if self.kv.proxy.load(Ordering::Relaxed) && self.proxy_session(&name, &argv, out) {
             return Flow::Go;
         }
-        if let Some(r) = self.session_cmd(&name, &argv, out) {
+        // (a data command is looked up first: it runs as a request of its own)
+        let data = cmd::lookup(&argv[0]).is_some_and(|s| s.flags & cmd::INTERNAL == 0);
+        if let Some(r) = (!data).then(|| self.session_cmd(&name, &argv, out)).flatten() {
             self.reply(out, &r);
             return Flow::Go;
         }
@@ -1053,7 +1055,7 @@ impl Session {
         } else {
             argv
         };
-        if let Some(r) = admin(&self.kv, &argv, true) {
+        if let Some(r) = (!data).then(|| admin(&self.kv, &argv, true)).flatten() {
             self.reply(out, &r);
             return Flow::Go;
         }
@@ -1352,6 +1354,8 @@ impl Session {
             .collect();
         let kv = self.kv.clone();
         let mut replies = Vec::with_capacity(q.len());
+        // (the replies are held together: past the limit of one, the commands run and their replies are errors)
+        let mut room = cmd::Room::new();
         let mut i = 0;
         let mut first = true;
         while i < q.len() || first {
@@ -1385,7 +1389,7 @@ impl Session {
                         })
                     }
                 };
-                let (r, seq) = kv.run_multi(j - i, &mut step, (grows, writes), watch, &o);
+                let (r, seq) = kv.run_multi(j - i, &mut step, (grows, writes), watch, &mut room, &o);
                 self.seq = self.seq.max(seq);
                 let Some(r) = r else { return Reply::NilArray };
                 replies.extend(r.into_iter().zip(&names[i..j]).map(|(r, n)| crate::dbs::unmap(n, r)));
@@ -1402,10 +1406,11 @@ impl Session {
                     n => matches!(n, "info" | "memory" | "lastsave" | "object" | "debug"),
                 };
                 first &= looks;
-                replies.push(match self.session_cmd(&names[j], &q[j], out) {
+                let r = match self.session_cmd(&names[j], &q[j], out) {
                     Some(r) => r,
                     None => admin(&self.kv, &q[j], true).unwrap_or_else(|| unknown_command(&q[j])),
-                });
+                };
+                replies.push(room.fit(r).unwrap_or_else(|e| e));
             }
             i = j + 1;
         }
@@ -1499,8 +1504,25 @@ impl Session {
         }
     }
 
-    /// Commands about this connection; None when `name` is not one of them.
+    /// Commands about this connection, run as [`served`] does; None when `name` is not one of them.
     fn session_cmd(&mut self, name: &str, a: &[Bytes], out: &mut Vec<u8>) -> Option<Reply> {
+        match name {
+            // (these are made of commands, or go through the interpreter, and see to it themselves)
+            "exec" | "script" | "function" => return self.session_cmd_in(name, a, out),
+            n if is_script(n) => return self.session_cmd_in(name, a, out),
+            _ => {}
+        }
+        let changes = match name {
+            "client" => !a.get(1).is_some_and(|x| eq(x, "list") || eq(x, "info")),
+            n => matches!(
+                n,
+                "auth" | "hello" | "select" | "reset" | "multi" | "discard" | "unwatch"
+            ),
+        };
+        served(a, changes, || self.session_cmd_in(name, a, out))
+    }
+
+    fn session_cmd_in(&mut self, name: &str, a: &[Bytes], out: &mut Vec<u8>) -> Option<Reply> {
         let s = |x: &[u8]| String::from_utf8_lossy(x).to_string();
         Some(match name {
             "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" => {
@@ -2744,7 +2766,30 @@ fn command_entry(s: &cmd::Spec) -> Reply {
 }
 
 /// Commands about the server; None when `argv` is not one of them.
-pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
+pub fn admin(kv: &Arc<Kv>, a: &[Bytes], client: bool) -> Option<Reply> {
+    let name = String::from_utf8_lossy(&a[0]).to_ascii_lowercase();
+    // (`PUBLISH` says itself when it begins to send)
+    let changes = match name.as_str() {
+        "config" => !a.get(1).is_some_and(|x| eq(x, "get")),
+        n => matches!(n, "bgrewriteaof" | "bgsave" | "save"),
+    };
+    served(a, changes, || admin_in(kv, a, client))
+}
+
+/// Runs a command that is none of the data commands: as those it may be ended for want of memory, whatever its reply
+/// takes. One that `changes` something is not from its start on; what it copies of its arguments has to fit then.
+fn served(a: &[Bytes], changes: bool, f: impl FnOnce() -> Option<Reply>) -> Option<Reply> {
+    crate::refuse::run(|| {
+        if changes {
+            crate::refuse::copies(a.len(), a.iter().map(Vec::len).sum());
+            crate::refuse::commit();
+        }
+        f()
+    })
+    .unwrap_or_else(Some)
+}
+
+fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
     let name = String::from_utf8_lossy(&a[0]).to_ascii_lowercase();
     let s = |x: &[u8]| String::from_utf8_lossy(x).to_string();
     Some(match name.as_str() {
@@ -2775,7 +2820,7 @@ pub fn admin(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             Reply::Verbatim(info(kv, &want))
         }
         "publish" => match a.len() {
-            3 => Reply::Int(kv.publish(&a[1], &a[2])),
+            3 => kv.publish(&a[1], &a[2]).map_or_else(|e| e, Reply::Int),
             _ => cmd::wrong_args("publish"),
         },
         "pubsub" => {

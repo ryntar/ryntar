@@ -1334,7 +1334,7 @@ mod tests {
         let e = G.write_error(10);
         assert_eq!((e.status, e.typ.as_str()), (429, "es_rejected_execution_exception"));
         assert_eq!(G.refused_writes.load(Ordering::Relaxed), 1);
-        std::thread::scope(|s| {
+        cdb_common::thread::scope(|s| {
             let h = s.spawn(|| G.wait(Duration::from_secs(20)));
             std::thread::sleep(Duration::from_millis(20));
             assert!(!h.is_finished());
@@ -1354,7 +1354,7 @@ mod tests {
         let a = G.body(6 * MB, 10 * MB, soon).unwrap();
         let _b = G.body(4 * MB, 10 * MB, soon).unwrap();
         assert!(G.body(MB, 10 * MB, soon).is_none());
-        std::thread::scope(|s| {
+        cdb_common::thread::scope(|s| {
             let h = s.spawn(|| G.body(5 * MB, 10 * MB, Duration::from_secs(20)).is_some());
             std::thread::sleep(Duration::from_millis(20));
             drop(a);
