@@ -1999,7 +1999,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     // the keys of the kv module belong to the global state; taken at the same moment as the shards
     // (in a cluster each shard writes its own, right before the snapshot is finished)
     let kv = match srv.kv.get() {
-        Some(k) if global && srv.node.get().is_none() => Some(k.dump()),
+        Some(k) if global && srv.node.get().is_none() => Some(k.dump().map_err(crate::kvglue::no_capture)?),
         _ => None,
     };
     if !streams.is_empty() {

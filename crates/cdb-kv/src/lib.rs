@@ -1257,24 +1257,18 @@ impl Kv {
 
     /// The whole store at this moment, to be written out afterwards (the snapshots of ryntar take it): only
     /// the capture holds the locks, the values are shared, not copied.
-    pub fn dump(&self) -> Dump {
-        let mut entries = Vec::new();
-        {
-            let mut lk = self.db.lock_all();
-            for g in lk.shards() {
-                entries.extend(g.snapshot());
-            }
-        }
+    pub fn dump(&self) -> Result<Dump, String> {
+        let mut entries = capture(&mut self.db.lock_all())?;
         // (what an unfinished move left of the slots of other shards is not this shard's)
         if let Some(v) = self.cluster() {
             if let Some(mine) = v.mine() {
                 entries.retain(|e| mine.owns(cluster::slot(&e.key)));
             }
         }
-        Dump {
+        Ok(Dump {
             entries,
             meta: self.meta_records(),
-        }
+        })
     }
 
     /// Replaces the whole store with the records of dumps (`restore` of a snapshot with its global state): keys,
@@ -1353,11 +1347,8 @@ impl Kv {
         let failed = |e: std::io::Error| format!("ERR journal rotation failed: {e}");
         let (old, entries, repl_rec) = {
             let mut lk = self.db.lock_all();
+            let v = capture(&mut lk).map_err(|e| format!("ERR there is no memory for a snapshot now: {e}"))?;
             let old = aof.rotate().map_err(failed)?;
-            let mut v = Vec::new();
-            for g in lk.shards() {
-                v.extend(g.snapshot());
-            }
             let r = vec![
                 b"RYNTAR.REPL".to_vec(),
                 self.repl.id().into_bytes(),
@@ -1652,28 +1643,28 @@ impl Dump {
     /// Writes the dump as RESP records, those a snapshot of the journal holds; returns the bytes written.
     /// Keys that expired since the capture are written with their expiry and go when they are read back.
     pub fn write_to(&self, w: &mut dyn Write) -> io::Result<u64> {
-        let mut n = 0u64;
-        let mut buf = Vec::new();
+        struct Counted<'a>(&'a mut dyn Write, u64);
+        impl Write for Counted<'_> {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                let n = self.0.write(b)?;
+                self.1 += n as u64;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+        let mut n = Counted(w, 0);
+        let mut out = io::BufWriter::with_capacity(1 << 16, &mut n);
         for r in &self.meta {
-            resp::encode_cmd(&mut buf, r);
+            resp::write_cmd(&mut out, r)?;
         }
         for e in &self.entries {
-            log::read_failed();
-            for r in aof::records_of(e) {
-                resp::encode_cmd(&mut buf, &r);
-            }
-            if log::read_failed() {
-                return Err(io::Error::other("an entry of a stream cannot be read"));
-            }
-            if buf.len() >= 1 << 16 {
-                w.write_all(&buf)?;
-                n += buf.len() as u64;
-                buf.clear();
-            }
+            aof::write_entry(&mut out, e)?;
         }
-        w.write_all(&buf)?;
-        n += buf.len() as u64;
-        Ok(n)
+        out.flush()?;
+        drop(out);
+        Ok(n.1)
     }
 }
 
@@ -1683,6 +1674,22 @@ pub fn oom() -> Reply {
 
 fn cdb_log(s: &str) {
     eprintln!("{s}");
+}
+
+/// The entries of all keys: their values are shared, their names are not. There may be many, so the memory is looked
+/// for first, and where there is none this fails, as a `fork` of Redis does: the journal goes on without a snapshot.
+pub(crate) fn capture(lk: &mut db::Locked) -> Result<Vec<db::Entry>, String> {
+    let (mut n, mut bytes) = (0, 0);
+    for e in lk.shards().flat_map(|g| g.all()) {
+        n += 1;
+        bytes += e.key.len() + 16;
+    }
+    refuse::fits(bytes + n * std::mem::size_of::<db::Entry>())?;
+    let mut out = Vec::with_capacity(n);
+    for g in lk.shards() {
+        out.extend(g.all().cloned());
+    }
+    Ok(out)
 }
 
 /// Runs `spec` in a context that holds its keys, and leaves the journal records in `c.fx.journal`.
@@ -1786,6 +1793,8 @@ impl Server {
 /// Background work: expiry, automatic snapshots, memory accounting.
 fn cron(kv: Arc<Kv>) {
     let mut tick = 0u64;
+    // (after a snapshot that could not begin; each try looks at every key)
+    let mut later = 0u64;
     while !kv.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
         tick += 1;
@@ -1799,20 +1808,23 @@ fn cron(kv: Arc<Kv>) {
         }
         if let Some(a) = &kv.aof {
             // (what a failed sync lost of the journal is on disk again with a snapshot of all keys)
-            if a.lost() && tick.is_multiple_of(50) && !a.rewriting.load(Ordering::Relaxed) {
+            if a.lost() && tick >= later && tick.is_multiple_of(50) && !a.rewriting.load(Ordering::Relaxed) {
                 if let Err(e) = kv.rewrite(false) {
                     cdb_log(&format!("kv: snapshot after a failed sync: {e}"));
+                    later = tick + 100;
                 }
             }
             let size = a.journal_size();
             let min = kv.cfg.rewrite_min;
             if min > 0
+                && tick >= later
                 && size >= min
                 && size >= 2 * a.snapshot_size.load(Ordering::Relaxed)
                 && !a.rewriting.load(Ordering::Relaxed)
             {
                 if let Err(e) = kv.rewrite(false) {
                     cdb_log(&format!("kv: automatic snapshot: {e}"));
+                    later = tick + 100;
                 }
             }
         }

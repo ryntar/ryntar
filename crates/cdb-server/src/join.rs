@@ -578,3 +578,20 @@ pub fn parent_id(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         o,
     ))
 }
+
+#[cfg(test)]
+mod whole_tests {
+    use super::*;
+
+    #[test]
+    fn a_part_of_an_inner_search_is_no_answer() {
+        let of = |shards: J, late: bool| whole(json!({"_shards": shards, "timed_out": late, "hits": {"hits": [1]}}));
+        let failed =
+            |typ: &str| json!({"failures": [{"shard": 1, "index": "i", "reason": {"type": typ, "reason": "r"}}]});
+        assert!(of(json!({"failed": 0}), false).is_ok());
+        assert!(of(failed("query_shard_exception"), false).is_ok());
+        assert_eq!(of(failed("circuit_breaking_exception"), false).unwrap_err().status, 429);
+        assert_eq!(of(failed("i_o_exception"), false).unwrap_err().status, 503);
+        assert_eq!(of(json!({"failed": 0}), true).unwrap_err().status, 504);
+    }
+}

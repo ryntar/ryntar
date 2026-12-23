@@ -17,6 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// The keys of the kv module cannot be captured for a snapshot.
+pub(crate) fn no_capture(why: String) -> EsError {
+    EsError::new(429, "circuit_breaking_exception", format!("the keys of kv: {why}"))
+}
+
 /// Gives the kv module its memory. With `maxmemory` set, it comes off the server's limit and, in proportion, off
 /// the parts of it that were set. Without, the module and the search share the limit: see [`balance`].
 pub fn carve_memory(cfg: &mut Config) -> Result<(), Error> {
@@ -1418,7 +1423,8 @@ pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> 
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        let (keys, _, crc) = crate::snapshot::put_kv(&node.store, kv, name, &kv.dump())?;
+        let all = kv.dump().map_err(no_capture)?;
+        let (keys, _, crc) = crate::snapshot::put_kv(&node.store, kv, name, &all)?;
         return Ok(json!({"keys": keys, "crc32": crc}));
     }
     let crc = |i: usize| b["crc32"][i].as_u64().and_then(|c| u32::try_from(c).ok());

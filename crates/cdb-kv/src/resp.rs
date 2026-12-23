@@ -503,6 +503,53 @@ pub fn split_args(l: &[u8]) -> Option<Vec<Vec<u8>>> {
 }
 
 /// A command as RESP multibulk (the journal stores commands so).
+/// An argument of a record that is written straight from the value it is of.
+pub enum Part<'a> {
+    Bytes(&'a [u8]),
+    Own(Vec<u8>),
+    /// (its text)
+    Json(&'a crate::json::J),
+}
+
+impl Part<'_> {
+    pub fn to_vec(&self) -> Vec<u8> {
+        match self {
+            Part::Bytes(b) => b.to_vec(),
+            Part::Own(b) => b.clone(),
+            Part::Json(j) => j.to_text().into_bytes(),
+        }
+    }
+}
+
+/// Writes a record as [`encode_cmd`] encodes it.
+pub fn write_parts(w: &mut dyn std::io::Write, parts: &[Part]) -> std::io::Result<()> {
+    write!(w, "*{}\r\n", parts.len())?;
+    for p in parts {
+        match p {
+            Part::Bytes(b) => write_bulk(w, b)?,
+            Part::Own(b) => write_bulk(w, b)?,
+            Part::Json(j) => {
+                write!(w, "${}\r\n", j.text_len())?;
+                j.text_to(w)?;
+                w.write_all(b"\r\n")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`encode_cmd`] to a file, or a queue.
+pub fn write_cmd(w: &mut dyn std::io::Write, args: &[Vec<u8>]) -> std::io::Result<()> {
+    write!(w, "*{}\r\n", args.len())?;
+    args.iter().try_for_each(|a| write_bulk(w, a))
+}
+
+fn write_bulk(w: &mut dyn std::io::Write, b: &[u8]) -> std::io::Result<()> {
+    write!(w, "${}\r\n", b.len())?;
+    w.write_all(b)?;
+    w.write_all(b"\r\n")
+}
+
 pub fn encode_cmd(out: &mut Vec<u8>, args: &[Vec<u8>]) {
     line(out, b'*', args.len().to_string().as_bytes());
     for a in args {

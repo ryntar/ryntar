@@ -108,11 +108,17 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
         w.write_all(&zeros[..pad as usize])?;
         at += pad;
         // (piece by piece: a member may be larger than the memory there is)
+        // (opened for this alone: a storage keeps the files open it is asked to read from, and there may be thousands)
         let p = format!("{base}.{s}");
+        let own = st.open_read(&p)?;
         let mut off = 0;
         while off < *len {
             let n = (len - off).min(PIECE);
-            w.write_all(&st.read_at(&p, off, n as usize)?)?;
+            let piece = match &own {
+                Some(f) => f.read_at(off, n as usize)?,
+                None => st.read_at(&p, off, n as usize)?,
+            };
+            w.write_all(&piece)?;
             off += n;
         }
         dir.extend_from_slice(&(s.len() as u16).to_le_bytes());

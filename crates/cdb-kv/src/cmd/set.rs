@@ -124,6 +124,7 @@ pub fn spop(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
     }
     c.custom_journal = true;
+    c.prepare(&a[1]);
     c.journals(recs);
     if let Ok(Some(s)) = c.set_mut(&a[1], false) {
         for m in &out {

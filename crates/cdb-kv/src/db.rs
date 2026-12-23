@@ -221,10 +221,6 @@ impl Shard {
                 .spawn(move || drop(old));
         }
     }
-    /// A copy whose values are shared, for a snapshot.
-    pub fn snapshot(&self) -> Vec<Entry> {
-        self.all().cloned().collect()
-    }
     /// The first entry at or after `h`, wrapping around: a random pick when `h` is random.
     pub fn at_or_after(&self, h: u64) -> Option<&Entry> {
         self.from(h).next().or_else(|| self.from(0).next()).map(|(_, e)| e)

@@ -244,13 +244,7 @@ fn metered(n: isize) {
     }
     // (accepted data, and segments built of it: what a document may become is limited where it comes in; what the
     // masters have decided: a command is refused before it is proposed; and the client of the tests)
-    if must()
-        || std::thread::current().name().is_some_and(|n| {
-            ["build-", "raft", "state-sync", "no_request"]
-                .iter()
-                .any(|p| n.starts_with(p))
-        })
-    {
+    if must() {
         return;
     }
     // (less than zero: what there is room for already, see `granted`)
@@ -260,6 +254,15 @@ fn metered(n: isize) {
     if sum > WATCH.load(Ordering::Relaxed) as isize {
         // (once for each place it is passed at; the report allocates too)
         TAKEN.set(isize::MIN / 2);
+        let known = std::thread::current().name().is_some_and(|n| {
+            ["build-", "raft", "state-sync", "no_request"]
+                .iter()
+                .any(|p| n.starts_with(p))
+        });
+        if known {
+            TAKEN.set(0);
+            return;
+        }
         with_stop(false, || {
             eprintln!(
                 "{UNSTOPPABLE} {} bytes on `{}`{}{}\n{}",

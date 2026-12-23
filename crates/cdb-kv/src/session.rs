@@ -1314,7 +1314,7 @@ impl Session {
     }
 
     fn exec(&mut self, out: &mut Vec<u8>) -> Reply {
-        let Some(q) = self.multi.take() else {
+        let Some(mut q) = self.multi.take() else {
             return Reply::err("ERR EXEC without MULTI");
         };
         let watch = std::mem::take(&mut self.watch);
@@ -1345,14 +1345,17 @@ impl Session {
             .iter()
             .map(|c| String::from_utf8_lossy(&c[0]).to_ascii_lowercase())
             .collect();
-        let together =
-            |j: usize| cmd::lookup(&q[j][0]).is_some() || is_script(&names[j]) || TOGETHER.contains(&names[j].as_str());
+        let together: Vec<bool> = q
+            .iter()
+            .zip(&names)
+            .map(|(c, n)| cmd::lookup(&c[0]).is_some() || is_script(n) || TOGETHER.contains(&n.as_str()))
+            .collect();
         let kv = self.kv.clone();
         let mut replies = Vec::with_capacity(q.len());
         let mut i = 0;
         let mut first = true;
         while i < q.len() || first {
-            let j = (i..q.len()).find(|&j| !together(j)).unwrap_or(q.len());
+            let j = (i..q.len()).find(|&j| !together[j]).unwrap_or(q.len());
             if j > i || first {
                 let watch: &[(Bytes, u64)] = if first { &watch } else { &[] };
                 let grows = q[i..j]
@@ -1360,24 +1363,25 @@ impl Session {
                     .any(|a| cmd::lookup(&a[0]).is_some_and(|s| s.flags & cmd::DENYOOM != 0) || is_script_cmd(a));
                 let o = self.opts(false);
                 let mut step = |n: usize| {
-                    let a = &q[i + n];
+                    // (each runs once; the queue goes as it does)
+                    let a = std::mem::take(&mut q[i + n]);
                     let name = names[i + n].as_str();
                     if let Some(s) = cmd::lookup(&a[0]) {
                         let a = if arity_ok(s, a.len()) {
-                            crate::dbs::map(self.db, s, a.clone())
+                            crate::dbs::map(self.db, s, a)
                         } else {
-                            a.clone()
+                            a
                         };
                         crate::Step::Data(a, self.db)
                     } else if is_script(name) {
-                        crate::Step::Script(a.clone(), self.db)
+                        crate::Step::Script(a, self.db)
                     } else if name == "wait" {
                         // (in a transaction it says how many there are and does not wait)
-                        crate::Step::Done(wait(&self.kv, a, Some(Duration::ZERO), &|| false))
+                        crate::Step::Done(wait(&self.kv, &a, Some(Duration::ZERO), &|| false))
                     } else {
-                        crate::Step::Done(match self.session_cmd(name, a, out) {
+                        crate::Step::Done(match self.session_cmd(name, &a, out) {
                             Some(r) => r,
-                            None => admin(&self.kv, a, true).unwrap_or_else(|| unknown_command(a)),
+                            None => admin(&self.kv, &a, true).unwrap_or_else(|| unknown_command(&a)),
                         })
                     }
                 };

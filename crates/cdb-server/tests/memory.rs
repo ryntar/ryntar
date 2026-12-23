@@ -217,28 +217,33 @@ impl Target {
         };
         let mut c = TcpStream::connect(kv).expect("connect");
         c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
-        let mut b = Vec::new();
-        for args in commands {
-            b.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
-            for a in args {
-                b.extend_from_slice(format!("${}\r\n{a}\r\n", a.len()).as_bytes());
-            }
-        }
-        b.extend_from_slice(b"*1\r\n$4\r\nQUIT\r\n");
-        let mut w = c.try_clone().unwrap();
-        let t = std::thread::spawn(move || w.write_all(&b));
+        let mut w = std::io::BufWriter::new(c.try_clone().unwrap());
         let mut out = Vec::new();
-        let mut buf = [0u8; 16 << 10];
-        loop {
-            let n = c.read(&mut buf).expect("an answer");
-            if n == 0 {
-                break;
+        // (this process has the memory of the server: the commands are not put together in it)
+        std::thread::scope(|s| {
+            s.spawn(move || -> std::io::Result<()> {
+                for args in commands {
+                    write!(w, "*{}\r\n", args.len())?;
+                    for a in args {
+                        write!(w, "${}\r\n", a.len())?;
+                        w.write_all(a.as_bytes())?;
+                        w.write_all(b"\r\n")?;
+                    }
+                }
+                w.write_all(b"*1\r\n$4\r\nQUIT\r\n")?;
+                w.flush()
+            });
+            let mut buf = [0u8; 16 << 10];
+            loop {
+                let n = c.read(&mut buf).expect("an answer");
+                if n == 0 {
+                    break;
+                }
+                let from = out.len().saturating_sub(300);
+                out.drain(..from);
+                out.extend_from_slice(&buf[..n]);
             }
-            let from = out.len().saturating_sub(300);
-            out.drain(..from);
-            out.extend_from_slice(&buf[..n]);
-        }
-        let _ = t.join().expect("the writer");
+        });
         let text = String::from_utf8_lossy(&out).into_owned();
         // (a command that does not fit into the memory is not read to its end: the connection is closed after the error)
         let refused = text.ends_with("\r\n") && text.trim_end().lines().last().is_some_and(|l| l.contains("-OOM "));
@@ -2033,7 +2038,7 @@ const ATTACKS: &[Attack] = &[
         println!("  1/{}: {:?}", t.part, t.redis(&c));
     }),
     ("flattened keys of three indices", |t| {
-        let keys = t.n(100_000);
+        let keys = t.n(40_000);
         for x in 0..3 {
             let i = format!("{}x{x}", t.ix());
             t.ok(

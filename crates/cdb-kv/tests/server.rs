@@ -2428,7 +2428,7 @@ fn a_restore_goes_on_past_the_memory_limit() {
     std::fs::create_dir_all(&d).unwrap();
     let f = d.join("dump");
     let mut w = std::fs::File::create(&f).unwrap();
-    from.kv.dump().write_to(&mut w).unwrap();
+    from.kv.dump().unwrap().write_to(&mut w).unwrap();
     drop(w);
     let mut c = Cli::new(to.addr);
     c.cmd(&["SET", "old", "1"]);

@@ -7,7 +7,7 @@
 //! `always` (one `fsync` serves every command waiting, the group commit), with an `fsync` each second for
 //! `everysec`, and leaving it to the system for `no`.
 use crate::db::Entry;
-use crate::resp::{self, Parsed, Reply};
+use crate::resp::{self, Parsed, Part, Reply};
 use crate::types::{Bytes, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -309,6 +309,12 @@ impl Aof {
         if recs.is_empty() {
             return 0;
         }
+        // (what is long goes to the file from here: beside the values there may be no room for it once more)
+        const LONG: u64 = 4 << 20;
+        let long: u64 = recs.iter().map(|r| crate::repl::encoded_len(r)).sum();
+        if long > LONG {
+            return self.append_long(recs, long);
+        }
         let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
         let before = st.buf.len();
         for r in recs {
@@ -318,6 +324,38 @@ impl Aof {
         st.seq += 1;
         let s = st.seq;
         drop(st);
+        self.more.notify_one();
+        s
+    }
+
+    /// [`Aof::append`] of `len` bytes, straight to the file. If that fails they wait in the buffer, as others do.
+    fn append_long(&self, recs: &[Vec<Bytes>], len: u64) -> u64 {
+        let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
+        let r = Aof::put(&mut st.file, &mut w, &st.buf).and_then(|()| {
+            st.buf = Vec::new();
+            w.torn = true;
+            let mut out = io::BufWriter::with_capacity(64 << 10, &st.file);
+            for r in recs {
+                resp::write_cmd(&mut out, r)?;
+            }
+            out.flush()?;
+            drop(out);
+            w.torn = false;
+            w.len += len;
+            w.unsynced = true;
+            Ok(())
+        });
+        if r.is_err() {
+            // (the writer tries again, says why it fails, and nothing is acknowledged until it does not)
+            for r in recs {
+                resp::encode_cmd(&mut st.buf, r);
+            }
+        }
+        st.size += len;
+        st.seq += 1;
+        let s = st.seq;
         self.more.notify_one();
         s
     }
@@ -487,15 +525,7 @@ impl Aof {
         }
         f.write_all(&buf)?;
         for e in entries {
-            buf.clear();
-            crate::log::read_failed();
-            for r in records_of(&e) {
-                resp::encode_cmd(&mut buf, &r);
-            }
-            if crate::log::read_failed() {
-                return Err(io::Error::other("an entry of a stream cannot be read"));
-            }
-            f.write_all(&buf)?;
+            write_entry(&mut f, &e)?;
         }
         let f = f.into_inner().map_err(|e| e.into_error())?;
         f.sync_all()?;
@@ -526,100 +556,121 @@ fn n(x: impl ToString) -> Bytes {
 
 /// The commands that make an entry again.
 pub fn records_of(e: &Entry) -> Vec<Vec<Bytes>> {
-    let k = &e.key;
     let mut out = Vec::new();
-    const CHUNK: usize = 64;
+    let _ = each_record_of(e, &mut |r| {
+        out.push(r.iter().map(Part::to_vec).collect());
+        Ok(())
+    });
+    out
+}
+
+/// Gives the commands that make an entry again to `f` one by one. They point into the value: a snapshot writes values
+/// that a command had room for once, and there may be none for a copy.
+pub fn each_record_of(e: &Entry, f: &mut dyn FnMut(&[Part]) -> io::Result<()>) -> io::Result<()> {
+    use Part::{Bytes as B, Own};
+    let k = e.key.as_slice();
     match &*e.val {
-        Value::Str(s) => out.push(vec![b"SET".to_vec(), k.clone(), s.clone()]),
-        Value::List(l) => {
-            let v: Vec<&Bytes> = l.iter().collect();
-            for c in v.chunks(CHUNK) {
-                let mut r = vec![b"RPUSH".to_vec(), k.clone()];
-                r.extend(c.iter().map(|x| (*x).clone()));
-                out.push(r);
-            }
-        }
-        Value::Hash(h) => {
-            let v: Vec<(&Bytes, &Bytes)> = h.map().iter().collect();
-            for c in v.chunks(CHUNK) {
-                let mut r = vec![b"HSET".to_vec(), k.clone()];
-                for (f, x) in c {
-                    r.push((*f).clone());
-                    r.push((*x).clone());
-                }
-                out.push(r);
-            }
-        }
-        Value::Set(s) => {
-            let v = s.members();
-            for c in v.chunks(CHUNK) {
-                let mut r = vec![b"SADD".to_vec(), k.clone()];
-                r.extend(c.iter().cloned());
-                out.push(r);
-            }
-        }
+        Value::Str(s) => f(&[B(b"SET"), B(k), B(s)])?,
+        Value::List(l) => in_parts(b"RPUSH", k, l.iter().map(|x| (B(x), None)), f)?,
+        Value::Hash(h) => in_parts(b"HSET", k, h.map().iter().map(|(n, x)| (B(n), Some(B(x)))), f)?,
+        // (integers are put in order by who reads them)
+        Value::Set(s) => in_parts(b"SADD", k, s.all().iter().map(|x| (B(x), None)), f)?,
         Value::ZSet(z) => {
-            let v: Vec<(&Bytes, f64)> = z.iter().collect();
-            for c in v.chunks(CHUNK) {
-                let mut r = vec![b"ZADD".to_vec(), k.clone()];
-                for (m, s) in c {
-                    r.push(crate::num::fmt_f64(*s).into_bytes());
-                    r.push((*m).clone());
-                }
-                out.push(r);
-            }
+            let score = |s: f64| Own(crate::num::fmt_f64(s).into_bytes());
+            in_parts(b"ZADD", k, z.iter().map(|(m, s)| (score(s), Some(B(m)))), f)?
         }
-        Value::Json(j) => out.push(vec![
-            b"JSON.SET".to_vec(),
-            k.clone(),
-            b"$".to_vec(),
-            j.to_text().into_bytes(),
-        ]),
+        Value::Json(j) => f(&[B(b"JSON.SET"), B(k), B(b"$"), Part::Json(j)])?,
         Value::Stream(st) => {
-            out.push(vec![b"RYNTAR.XNEW".to_vec(), k.clone()]);
-            for (id, f) in st.entries.range(..) {
-                let mut r = vec![b"XADD".to_vec(), k.clone(), id.fmt()];
-                r.extend(crate::stream::items(&f).map(|x| x.to_vec()));
-                out.push(r);
+            f(&[B(b"RYNTAR.XNEW"), B(k)])?;
+            for (id, x) in st.entries.range(..) {
+                let mut r = vec![B(b"XADD"), B(k), Own(id.fmt())];
+                r.extend(crate::stream::items(&x).map(B));
+                f(&r)?;
             }
-            out.push(vec![
-                b"XSETID".to_vec(),
-                k.clone(),
-                st.last.fmt(),
-                b"ENTRIESADDED".to_vec(),
-                n(st.added),
-                b"MAXDELETEDID".to_vec(),
-                st.max_deleted.fmt(),
-            ]);
+            f(&[
+                B(b"XSETID"),
+                B(k),
+                Own(st.last.fmt()),
+                B(b"ENTRIESADDED"),
+                Own(n(st.added)),
+                B(b"MAXDELETEDID"),
+                Own(st.max_deleted.fmt()),
+            ])?;
             for (g, grp) in &st.groups {
-                out.push(vec![
-                    b"XGROUP".to_vec(),
-                    b"CREATE".to_vec(),
-                    k.clone(),
-                    g.clone(),
-                    grp.last.fmt(),
-                    b"ENTRIESREAD".to_vec(),
-                    n(grp.read),
-                ]);
+                f(&[
+                    B(b"XGROUP"),
+                    B(b"CREATE"),
+                    B(k),
+                    B(g),
+                    Own(grp.last.fmt()),
+                    B(b"ENTRIESREAD"),
+                    Own(n(grp.read)),
+                ])?;
                 for c in grp.consumers.keys() {
-                    out.push(vec![
-                        b"XGROUP".to_vec(),
-                        b"CREATECONSUMER".to_vec(),
-                        k.clone(),
-                        g.clone(),
-                        c.clone(),
-                    ]);
+                    f(&[B(b"XGROUP"), B(b"CREATECONSUMER"), B(k), B(g), B(c)])?;
                 }
+                // (packed as `pending_record` does it)
+                let mut r: Vec<Part> = Vec::new();
+                let mut of: &[u8] = b"";
                 for (id, p) in &grp.pel {
-                    crate::stream::pending_record(&mut out, [k, g, &p.consumer], *id, p.time, p.count);
+                    let c = &p.consumer[..];
+                    let long = k.len() + g.len() + c.len() > 256;
+                    if !r.is_empty() && !(long && r.len() < 3000 && of == c) {
+                        f(&r)?;
+                        r.clear();
+                    }
+                    if r.is_empty() {
+                        of = c;
+                        r.extend([B(b"RYNTAR.XPEL"), B(k), B(g), B(c)]);
+                    }
+                    r.extend([Own(id.fmt()), Own(n(p.time)), Own(n(p.count))]);
+                }
+                if !r.is_empty() {
+                    f(&r)?;
                 }
             }
         }
     }
     if e.exp != 0 {
-        out.push(vec![b"PEXPIREAT".to_vec(), k.clone(), n(e.exp)]);
+        f(&[B(b"PEXPIREAT"), B(k), Own(n(e.exp))])?;
     }
-    out
+    Ok(())
+}
+
+/// Records of `cmd` with some of the items each.
+fn in_parts<'a>(
+    cmd: &'static [u8],
+    k: &'a [u8],
+    items: impl Iterator<Item = (Part<'a>, Option<Part<'a>>)>,
+    f: &mut dyn FnMut(&[Part]) -> io::Result<()>,
+) -> io::Result<()> {
+    const CHUNK: usize = 64;
+    let mut r = vec![Part::Bytes(cmd), Part::Bytes(k)];
+    let mut had = 0;
+    for (a, b) in items {
+        r.push(a);
+        r.extend(b);
+        had += 1;
+        if had == CHUNK {
+            f(&r)?;
+            r.truncate(2);
+            had = 0;
+        }
+    }
+    if had > 0 {
+        f(&r)?;
+    }
+    Ok(())
+}
+
+/// Writes entries as records; an entry of a stream that cannot be read is an error.
+pub(crate) fn write_entry(w: &mut dyn Write, e: &Entry) -> io::Result<()> {
+    crate::log::read_failed();
+    each_record_of(e, &mut |r| resp::write_parts(w, r))?;
+    if crate::log::read_failed() {
+        return Err(io::Error::other("an entry of a stream cannot be read"));
+    }
+    Ok(())
 }
 
 /// Makes the entries of a directory durable (after a rename into it). Filesystems that cannot sync a directory
@@ -781,6 +832,31 @@ mod tests {
         a.whole_again(gen);
         a.flush(true).unwrap();
         assert!(a.wait(seq) && a.refusal().is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// What goes to the file at once stands behind what was in the buffer, and after an error it waits there.
+    #[test]
+    fn long_records_keep_their_place() {
+        let d = temp("order");
+        let (a, _) = Aof::open(&d, Fsync::Always).unwrap();
+        let long = |k: &str| vec![b"SET".to_vec(), k.as_bytes().to_vec(), vec![b'x'; 5 << 20]];
+        a.append(&[rec("SET a 1")]);
+        let seq = a.append(&[long("b")]);
+        a.flush(true).unwrap();
+        assert!(a.wait(seq));
+        let good = a.st.lock().unwrap().file.try_clone().unwrap();
+        a.st.lock().unwrap().file = File::open(journal_path(&d, 1)).unwrap();
+        a.append(&[rec("SET c 1")]);
+        a.append(&[long("d")]);
+        assert!(a.flush(true).is_err());
+        a.st.lock().unwrap().file = good;
+        a.append(&[rec("SET e 1")]);
+        a.flush(true).unwrap();
+        let size = fs::metadata(journal_path(&d, 1)).unwrap().len();
+        assert_eq!(a.journal_size(), size);
+        let keys: String = all(&d).iter().map(|r| r.as_bytes()[4] as char).collect();
+        assert_eq!(keys, "abcde");
         let _ = fs::remove_dir_all(&d);
     }
 

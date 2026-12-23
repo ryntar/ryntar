@@ -133,13 +133,14 @@ impl Repl {
                 return;
             }
         }
-        let mut b = Vec::new();
-        for r in recs {
-            resp::encode_cmd(&mut b, r);
-        }
+        let n = recs.iter().map(|r| encoded_len(r)).sum::<u64>() as usize;
         let mut st = lock(&self.st);
-        let (from, n) = (st.end(), b.len());
-        st.buf.extend(b);
+        let from = st.end();
+        st.buf.reserve(n);
+        for r in recs {
+            // (a queue in memory has no errors)
+            let _ = resp::write_cmd(&mut st.buf, r);
+        }
         if n > BACKLOG / 4 && st.large.is_none() && !st.replicas.is_empty() {
             st.large = Some((from, st.end(), Instant::now()));
         }

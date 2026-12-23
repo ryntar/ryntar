@@ -83,24 +83,21 @@ impl Kv {
     }
 
     /// The keys and the offset they are at, taken together; records after it are kept for the replica.
-    pub fn begin_sync(&self) -> (Dump, u64, String) {
-        let mut entries = Vec::new();
-        let off;
+    pub fn begin_sync(&self) -> Result<(Dump, u64, String), String> {
+        let (entries, off);
         {
             let mut lk = self.db.lock_all();
-            for g in lk.shards() {
-                entries.extend(g.snapshot());
-            }
+            entries = crate::capture(&mut lk)?;
             off = self.repl.begin();
         }
-        (
+        Ok((
             Dump {
                 entries,
                 meta: self.meta_records(),
             },
             off,
             self.repl.id(),
-        )
+        ))
     }
 
     /// Applies a record that is no command (`MULTI` and `EXEC` around a transaction, what the store knows besides the
@@ -529,7 +526,13 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             o
         }
         None => {
-            let (dump, o, id) = kv.begin_sync();
+            let (dump, o, id) = match kv.begin_sync() {
+                Ok(s) => s,
+                Err(e) => {
+                    crate::cdb_log(&format!("kv: a new replica gets no copy of the keys now: {e}"));
+                    return;
+                }
+            };
             spool = match Spool::start(kv, o) {
                 Ok(s) => Some(s),
                 Err(e) => {

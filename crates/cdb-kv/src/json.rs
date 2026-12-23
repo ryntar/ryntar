@@ -119,7 +119,7 @@ impl J {
         o
     }
 
-    pub fn write(&self, o: &mut String, f: &Fmt, depth: usize) {
+    pub fn write(&self, o: &mut impl Out, f: &Fmt, depth: usize) {
         match self {
             J::Null => o.push_str("null"),
             J::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
@@ -162,6 +162,63 @@ impl J {
     }
 }
 
+/// Where a text of JSON goes.
+pub trait Out {
+    fn push(&mut self, c: char);
+    fn push_str(&mut self, s: &str);
+}
+
+impl Out for String {
+    fn push(&mut self, c: char) {
+        String::push(self, c);
+    }
+    fn push_str(&mut self, s: &str) {
+        String::push_str(self, s);
+    }
+}
+
+/// The length of a text.
+struct Count(usize);
+
+impl Out for Count {
+    fn push(&mut self, c: char) {
+        self.0 += c.len_utf8();
+    }
+    fn push_str(&mut self, s: &str) {
+        self.0 += s.len();
+    }
+}
+
+/// A text that is written as it is made; the first error ends it.
+struct Through<'a>(&'a mut dyn std::io::Write, std::io::Result<()>);
+
+impl Out for Through<'_> {
+    fn push(&mut self, c: char) {
+        self.push_str(c.encode_utf8(&mut [0; 4]));
+    }
+    fn push_str(&mut self, s: &str) {
+        if self.1.is_ok() {
+            self.1 = self.0.write_all(s.as_bytes());
+        }
+    }
+}
+
+impl J {
+    /// The length of [`J::to_text`].
+    pub fn text_len(&self) -> usize {
+        let mut n = Count(0);
+        self.write(&mut n, &Fmt::default(), 0);
+        n.0
+    }
+
+    /// Writes [`J::to_text`] without holding it.
+    pub fn text_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let mut t = Through(w, Ok(()));
+        self.write(&mut t, &Fmt::default(), 0);
+        t.1
+    }
+}
+
 /// `JSON.GET` formatting: INDENT, NEWLINE, SPACE.
 #[derive(Default)]
 pub struct Fmt {
@@ -194,7 +251,7 @@ impl Fmt {
         }
     }
 
-    fn line(&self, o: &mut String, depth: usize) {
+    fn line(&self, o: &mut impl Out, depth: usize) {
         o.push_str(&self.newline);
         for _ in 0..depth {
             o.push_str(&self.indent);
@@ -212,7 +269,7 @@ pub fn fmt_float(x: f64) -> String {
     s
 }
 
-fn quote(o: &mut String, s: &str) {
+fn quote(o: &mut impl Out, s: &str) {
     o.push('"');
     for c in s.chars() {
         match c {

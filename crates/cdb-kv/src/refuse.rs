@@ -72,6 +72,15 @@ pub(crate) fn records(recs: &[Vec<Vec<u8>>]) {
     copies(n, recs.iter().flatten().map(Vec::len).sum());
 }
 
+/// Whether there is room for `bytes`, for work that is no command and has another way out.
+pub(crate) fn fits(bytes: usize) -> Result<(), String> {
+    match run(|| room(bytes)) {
+        Ok(()) => Ok(()),
+        Err(Reply::Err(e)) => Err(e),
+        Err(_) => Err("OOM".into()),
+    }
+}
+
 /// The command begins to change what others see.
 #[inline]
 pub(crate) fn commit() {
