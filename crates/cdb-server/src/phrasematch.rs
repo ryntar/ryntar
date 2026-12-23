@@ -2,7 +2,7 @@
 //! (Apache License 2.0). Two slots of the phrase with the same word must not stand on the same token of the text.
 
 /// The slots of a phrase that share words, as groups of at least two, each in the order of the slots.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Repeats {
     groups: Vec<Vec<usize>>,
     /// a slot of a group has several words: the group is more than one word at several offsets

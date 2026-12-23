@@ -32,8 +32,9 @@ are recomputed.
   more for all text fields.
 * A merge under an index sort, or with a source whose file is missing or in the older format, rebuilds the field
   from `_source`. A missing or older file is also still built on the first query (`Seg::text_field`).
-* `match_phrase_prefix`, spans, intervals, highlighting and suggesters work on whole decoded postings lists
-  (`materialize`); those lists are kept per index object and counted in the structure cache.
+* Spans, intervals, highlighting and suggesters work on whole decoded postings lists (`materialize`); those lists
+  are kept per index object and counted in the structure cache. `match_phrase_prefix` did too at first; it now reads
+  the postings through cursors, as `match_phrase` does (`exec/leaf_phrase.rs`).
 * Plan task 6.7 was not done in this stage; `_terms_enum` was later answered from the sorted keyword dictionaries
   of the segments.
 

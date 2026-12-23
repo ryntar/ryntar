@@ -2141,7 +2141,7 @@ pub(crate) struct Expansion {
     /// largest document frequency among the terms (blended-frequency scoring)
     df: u64,
     /// sum of the terms' idf (phrase scoring)
-    sum_idf: f64,
+    pub(crate) sum_idf: f64,
     /// documents that have the field (for keyword fields; text fields take it from the field statistics)
     doc_count: u64,
     /// for a fuzzy term of a text field: by segment file, the numbers in `terms` (ascending) of the terms its
@@ -4136,7 +4136,11 @@ impl<'a> ShardCtx<'a> {
             let mut sum_idf = 0f64;
             if need {
                 for t in &terms {
-                    let df: u64 = tfs.iter().map(|x| x.term(t).map_or(0, |p| p.docs.len() as u64)).sum();
+                    // (from the dictionaries: the postings are not read)
+                    let mut df = 0u64;
+                    for x in &tfs {
+                        df += x.term_info(t)?.map_or(0, |i| i.df as u64);
+                    }
                     sum_idf += idf(df, dc) as f64;
                 }
             }

@@ -398,8 +398,10 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             }
             Box::new(TextTermLeaf::new(tf, term, rows)?)
         }
-        // `match_phrase` over a text field, nothing scored: the phrase scorer's rows
-        Q::MatchPhrase { field, .. } if !need && ctx.mapping.get(field).is_some_and(|f| f.ty.is_text()) => {
+        // `match_phrase` and `match_phrase_prefix` over a text field, nothing scored: the phrase scorer's rows
+        Q::MatchPhrase { field, .. } | Q::MatchPhrasePrefix { field, .. }
+            if !need && ctx.mapping.get(field).is_some_and(|f| f.ty.is_text()) =>
+        {
             match super::wand::text_clause(ctx, q, st)? {
                 Some(c) => c,
                 None => return legacy(),

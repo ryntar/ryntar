@@ -632,6 +632,16 @@ impl Gen {
         w.join(" ")
     }
 
+    /// A `match_phrase_prefix` of the phrase with its last word cut.
+    fn phrase_prefix(&mut self, field: &str, phrase: &str) -> J {
+        let last = phrase.rsplit(' ').next().map_or(0, |w| w.chars().count());
+        let cut = self.r.below(last.max(1) as u64) as usize;
+        let text: String = phrase.chars().take(phrase.chars().count() - cut).collect();
+        let slop = *self.r.pick(&[0, 0, 0, 1, 2]);
+        let max = *self.r.pick(&[50, 50, 1, 2, 5]);
+        json!({"match_phrase_prefix": {field: {"query": text, "slop": slop, "max_expansions": max}}})
+    }
+
     /// Two or three consecutive words of an indexed text (or random words when none were sampled).
     fn phrase(&mut self) -> String {
         if !self.texts.is_empty() && self.r.chance(0.8) {
@@ -835,6 +845,9 @@ impl Gen {
                         continue;
                     };
                     let p = self.phrase();
+                    if self.r.chance(0.4) {
+                        return self.phrase_prefix(&f.name, &p);
+                    }
                     return if self.r.chance(0.3) {
                         json!({"match_phrase": {f.name: {"query": p, "slop": self.r.range(1, 2)}}})
                     } else {
@@ -2048,7 +2061,11 @@ impl Gen {
             5..=7 => {
                 let p = self.phrase();
                 let slop = *self.r.pick(&[0, 0, 0, 1, 2, 3]);
-                json!({"match_phrase": {name.clone(): {"query": p, "slop": slop}}})
+                if self.r.chance(0.4) {
+                    self.phrase_prefix(&name, &p)
+                } else {
+                    json!({"match_phrase": {name.clone(): {"query": p, "slop": slop}}})
+                }
             }
             8 => {
                 // the legacy path: fuzziness, synonyms of other shapes, multi_match
