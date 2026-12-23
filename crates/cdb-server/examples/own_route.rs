@@ -9,6 +9,10 @@
 use cdb_server::{Config, Request, Response, Role, Server};
 use serde_json::{json, Value};
 
+// (a request that takes more memory than there is ends with an error, not the program: see the crate documentation)
+#[global_allocator]
+static GLOBAL: cdb_server::Allocator<std::alloc::System> = cdb_server::Allocator(std::alloc::System);
+
 fn search(req: &Request<'_>) -> Response {
     let Some(q) = req.query_param("q") else {
         return Response::error(400, "illegal_argument_exception", "the parameter [q] is missing");

@@ -140,7 +140,7 @@ pub(crate) fn leave(kv: &cdb_kv::Kv, node: &crate::cluster::Node) {
     let (count, members) = layout(&s);
     let shard = members.get(&node.conf.id).copied().unwrap_or(0);
     let key = primary_key(count, shard);
-    let entry = s.meta.get("kv").and_then(|m| m.get(&key)).cloned();
+    let entry = s.meta.get("kv").and_then(|m| m.get(&key)).map(|e| (**e).clone());
     if let Some(mut e) = entry.filter(|e| e["node"] == json!(node.conf.id)) {
         e["left"] = json!(true);
         let _ = node.server.meta_put("kv", &key, e);
@@ -1536,8 +1536,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     .meta
                     .get("kv")
                     .and_then(|m| m.get("shards"))
-                    .cloned()
-                    .unwrap_or(json!({}));
+                    .map_or_else(|| json!({}), |l| (**l).clone());
                 l["count"] = json!(count);
                 l["members"] = json!(members);
                 let _ = node.server.meta_put("kv", "shards", l);

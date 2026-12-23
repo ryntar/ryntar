@@ -606,7 +606,7 @@ struct Plan {
     snap: String,
     indices: Vec<RestoreIndex>,
     /// data streams to register, with their new names
-    streams: Vec<(String, J)>,
+    streams: Vec<(String, cdb_common::sync::Arc<J>)>,
     global: Option<J>,
     failed_shards: usize,
 }
@@ -691,7 +691,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
                 "cannot restore data stream [{name}] because a data stream with the same name already exists"
             )));
         }
-        streams.push((name, new));
+        streams.push((name, new.into()));
     }
     if !streams.is_empty() && srv.node.get().is_some() {
         return Err(EsError::unsupported("restoring data streams in cluster mode"));

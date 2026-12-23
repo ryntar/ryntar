@@ -10,6 +10,8 @@
 //! * legacy templates apply only when no composable template matches: all matching ones, merged by
 //!   ascending `order`.
 use crate::error::{EsError, EsResult};
+use crate::index::Docs;
+use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 use std::collections::BTreeMap;
 
@@ -23,12 +25,13 @@ pub enum Kind {
 /// All templates of the cluster. Stored in the catalog (single node) or in the cluster state.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Templates {
+    // (shared bodies: a copy is made to read them without the lock)
     #[serde(default)]
-    pub index: BTreeMap<String, J>,
+    pub index: Docs,
     #[serde(default)]
-    pub component: BTreeMap<String, J>,
+    pub component: Docs,
     #[serde(default)]
-    pub legacy: BTreeMap<String, J>,
+    pub legacy: Docs,
 }
 
 fn patterns(body: &J) -> Vec<String> {
@@ -192,7 +195,7 @@ pub fn flat(kind: Kind, mut answer: J) -> J {
 }
 
 impl Templates {
-    fn map(&self, kind: Kind) -> &BTreeMap<String, J> {
+    fn map(&self, kind: Kind) -> &Docs {
         match kind {
             Kind::Index => &self.index,
             Kind::Component => &self.component,
@@ -200,12 +203,30 @@ impl Templates {
         }
     }
 
-    fn map_mut(&mut self, kind: Kind) -> &mut BTreeMap<String, J> {
+    fn map_mut(&mut self, kind: Kind) -> &mut Docs {
         match kind {
             Kind::Index => &mut self.index,
             Kind::Component => &mut self.component,
             Kind::Legacy => &mut self.legacy,
         }
+    }
+
+    /// The templates that are kept under the name `field`.
+    pub(crate) fn of(&mut self, field: &str) -> Option<&mut Docs> {
+        match field {
+            "index" => Some(&mut self.index),
+            "component" => Some(&mut self.component),
+            "legacy" => Some(&mut self.legacy),
+            _ => None,
+        }
+    }
+
+    /// Whether these are the very same templates: nothing was put or deleted since the copy was made.
+    pub(crate) fn same(&self, copy: &Templates) -> bool {
+        [Kind::Index, Kind::Component, Kind::Legacy].into_iter().all(|k| {
+            let (a, b) = (self.map(k), copy.map(k));
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(a.1, b.1))
+        })
     }
 
     /// Names matching a comma-separated expression with wildcards.
@@ -217,7 +238,8 @@ impl Templates {
             .collect()
     }
 
-    pub fn put(&mut self, kind: Kind, name: &str, body: J, create: bool) -> EsResult<()> {
+    pub fn put(&mut self, kind: Kind, name: &str, body: impl Into<Arc<J>>, create: bool) -> EsResult<()> {
+        let body: Arc<J> = body.into();
         let invalid = |what: String| EsError::new(400, "invalid_index_template_exception", what);
         if name.is_empty() || name.contains([' ', ',', '#', '*']) || name.starts_with('_') {
             return Err(invalid(format!("index_template [{name}] invalid, cause [name must not contain a space, a comma, '#', '*' or start with '_']")));
@@ -378,7 +400,7 @@ impl Templates {
                 ),
             });
         }
-        let get = |n: &String| self.map(kind).get(n).cloned().unwrap_or(J::Null);
+        let get = |n: &String| self.map(kind).get(n).map_or(J::Null, |t| (**t).clone());
         Ok(match kind {
             Kind::Index => json!({
                 "index_templates": names.iter().map(|n| json!({"name": n, "index_template": get(n)})).collect::<Vec<_>>()
@@ -391,7 +413,7 @@ impl Templates {
     }
 
     /// The composable template that applies to an index name: the matching one of the highest priority.
-    fn winner(&self, index: &str) -> Option<(&String, &J)> {
+    fn winner(&self, index: &str) -> Option<(&String, &Arc<J>)> {
         self.index
             .iter()
             .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
@@ -425,7 +447,7 @@ impl Templates {
             }
             return (settings, mappings, aliases, Some(name.clone()));
         }
-        let mut legacy: Vec<(&String, &J)> = self
+        let mut legacy: Vec<(&String, &Arc<J>)> = self
             .legacy
             .iter()
             .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
@@ -452,7 +474,7 @@ impl Templates {
             .values()
             .chain(self.component.values())
             .chain(self.legacy.values())
-            .any(has)
+            .any(|t| has(t))
     }
 
     /// The body an index of this name is created with: the templates, then the request on top.
@@ -528,7 +550,7 @@ mod tests {
     fn mentions_pipeline_finds_every_spelling() {
         let with = |b: J| {
             Templates {
-                index: [("t".to_string(), b)].into(),
+                index: [("t".to_string(), Arc::new(b))].into(),
                 ..Default::default()
             }
             .mentions_pipeline()

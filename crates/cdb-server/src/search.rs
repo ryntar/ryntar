@@ -4002,10 +4002,7 @@ pub fn search_with(
     let timed_shard = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
         let t0 = Instant::now();
         // the trace is visible in the pool thread (the remote executor passes traceparent to the shard's node)
-        let prev = crate::obs::current();
-        crate::obs::set_current(trace.clone());
-        let r = exec.query(i, req, specs, k, after);
-        crate::obs::set_current(prev);
+        let r = crate::obs::with_current(&trace, || exec.query(i, req, specs, k, after));
         let (index, shard, node) = exec.describe(i);
         let sh = shard.to_string();
         crate::obs::observe(

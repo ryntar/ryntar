@@ -575,10 +575,21 @@ fn run_processors(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             "processors are nested deeper than the limit of [{MAX_NESTED_LISTS}]"
         )));
     }
+    struct Back<'a>(&'a std::cell::Cell<usize>, usize);
+    impl Drop for Back<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _back = Back(cx.nested, n);
     cx.nested.set(n + 1);
-    let r = run_list(list, doc, cx);
-    cx.nested.set(n);
-    r
+    run_list(list, doc, cx)
+}
+
+/// The document took more memory than there is: that is no failure of a processor, and no handler of one goes on with
+/// the document, half changed as it is.
+fn out_of_memory(e: &EsError) -> bool {
+    e.typ == "circuit_breaking_exception"
 }
 
 fn run_list(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
@@ -605,6 +616,7 @@ fn run_list(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             Ok(Step::Terminate) => return Ok(Step::Terminate),
             Ok(Step::Reroute) => return Ok(Step::Reroute),
             Ok(Step::Next) => {}
+            Err(e) if out_of_memory(&e) => return Err(e),
             Err(e) => {
                 if flag(cfg, "ignore_failure", false) {
                     continue;
@@ -962,7 +974,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     "Max pipeline depth [{MAX_PIPELINE_DEPTH}] exceeded when calling pipeline [{name}]"
                 )));
             }
-            match cx.srv.meta("pipelines").get(&name) {
+            match cx.srv.meta_doc("pipelines", &name) {
                 Some(p) => {
                     let inner = Cx {
                         nested: cx.nested,
@@ -971,7 +983,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                         depth: cx.depth + 1,
                     };
                     // a `terminate` ends the called pipeline only
-                    return match run_pipeline(p, doc, &inner)? {
+                    return match run_pipeline(&p, doc, &inner)? {
                         Step::Terminate => Ok(Step::Next),
                         step => Ok(step),
                     };
@@ -1945,6 +1957,7 @@ fn run_pipeline(pipeline: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     let processors = pipeline.get("processors").and_then(|x| x.as_array()).unwrap_or(&empty);
     match run_processors(processors, doc, cx) {
         Ok(step) => Ok(step),
+        Err(e) if out_of_memory(&e) => Err(e),
         Err(e) => match pipeline.get("on_failure").and_then(|x| x.as_array()) {
             Some(handlers) => {
                 let _ = set(doc, "_ingest.on_failure_message", J::String(e.reason.clone()));
@@ -2424,6 +2437,11 @@ pub fn apply(
     id: Option<&str>,
     source: &[u8],
 ) -> EsResult<Ingested> {
+    // (it changes nothing but the document)
+    crate::api::guarded_reading(|| run(srv, requested, index, id, source))
+}
+
+fn run(srv: &Server, requested: Option<&str>, index: &str, id: Option<&str>, source: &[u8]) -> EsResult<Ingested> {
     let names = pipelines_for(srv, requested, index);
     if names.is_empty() {
         return Ok(Ingested::Unchanged);
@@ -2431,7 +2449,6 @@ pub fn apply(
     let src: J = serde_json::from_slice(source)
         .map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
     let mut doc = new_doc(index, id, src);
-    let stored = srv.meta("pipelines");
     let (nested, ran) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
     let cx = Cx {
         srv,
@@ -2442,10 +2459,10 @@ pub fn apply(
     let mut seen = vec![index.to_string()];
     let mut queue: std::collections::VecDeque<String> = names.into();
     while let Some(name) = queue.pop_front() {
-        let p = stored
-            .get(&name)
+        let p = srv
+            .meta_doc("pipelines", &name)
             .ok_or_else(|| EsError::illegal(format!("pipeline with id [{name}] does not exist")))?;
-        match run_pipeline(p, &mut doc, &cx)? {
+        match run_pipeline(&p, &mut doc, &cx)? {
             Step::Drop => return Ok(Ingested::Dropped),
             Step::Reroute => {
                 // the target's own pipelines run next; the rest of this index's pipelines do not
@@ -2502,7 +2519,7 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
             let body = body_json(req)?;
             validate(&body)?;
             if let Some(v) = req.param("if_version").and_then(|x| x.parse::<i64>().ok()) {
-                let current = srv.meta("pipelines").get(*id).and_then(|p| p["version"].as_i64());
+                let current = srv.meta_doc("pipelines", id).and_then(|p| p["version"].as_i64());
                 if current != Some(v) {
                     return Err(EsError::illegal(format!(
                         "version conflict, required version [{v}] for pipeline [{id}] but current version is [{}]",
@@ -2513,9 +2530,9 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
             // the times it was first stored and last changed are kept with it
             let mut body = body;
             let now = crate::util::now_ms() as u64;
-            let stored = srv.meta("pipelines").get(*id).cloned();
+            let stored = srv.meta_doc("pipelines", id);
             // storing the same definition again changes nothing
-            if let Some(mut same) = stored.clone() {
+            if let Some(mut same) = stored.as_ref().map(|p| (**p).clone()) {
                 if let Some(o) = same.as_object_mut() {
                     o.remove("created_date_millis");
                     o.remove("modified_date_millis");
@@ -2533,9 +2550,9 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
             srv.meta_put("pipelines", id, body)?;
             ok(json!({"acknowledged": true}))
         }
-        ("GET", []) => ok(J::Object(srv.meta("pipelines").into_iter().collect())),
+        ("GET", []) => ok(json!(srv.meta("pipelines"))),
         ("GET", [pattern]) => {
-            let found: Map<String, J> = srv
+            let found: crate::index::Docs = srv
                 .meta("pipelines")
                 .into_iter()
                 .filter(|(name, _)| pattern.split(',').any(|p| p == name || crate::util::wildcard(p, name)))
@@ -2543,7 +2560,7 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
             if found.is_empty() && !pattern.contains('*') {
                 return Ok(Response::json(404, b"{}".to_vec()));
             }
-            ok(J::Object(found))
+            ok(json!(found))
         }
         ("DELETE", [pattern]) => {
             let names: Vec<String> = srv
@@ -2596,7 +2613,7 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
 fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response> {
     let body = body_json(req)?;
     let pipeline = match (id, body.get("pipeline")) {
-        (Some(id), _) => srv.meta("pipelines").get(id).cloned().ok_or_else(|| {
+        (Some(id), _) => srv.meta_doc("pipelines", id).ok_or_else(|| {
             EsError::new(
                 404,
                 "resource_not_found_exception",
@@ -2605,7 +2622,7 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
         })?,
         (None, Some(p)) => {
             validate(p)?;
-            p.clone()
+            cdb_common::sync::Arc::new(p.clone())
         }
         (None, None) => return Err(bad("required property [pipeline] is missing")),
     };

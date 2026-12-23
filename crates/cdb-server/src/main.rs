@@ -111,7 +111,6 @@ fn fail(e: Error) -> ! {
 fn main() {
     tune_huge_pages();
     tune_allocator();
-    cdb_server::end_requests();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{}", cdb_server::help());

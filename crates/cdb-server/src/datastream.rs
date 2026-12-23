@@ -7,7 +7,6 @@
 //! `{"template", "generation", "indices": [...]}`.
 
 use cdb_common::sync::Arc;
-use std::collections::BTreeMap;
 
 use serde_json::{json, Value as J};
 
@@ -41,8 +40,8 @@ fn backing_name(name: &str, generation: u64) -> String {
 }
 
 /// The stream of this name, if there is one.
-pub fn get(srv: &Server, name: &str) -> Option<J> {
-    srv.meta(SECTION).get(name).cloned()
+pub fn get(srv: &Server, name: &str) -> Option<Arc<J>> {
+    srv.meta_doc(SECTION, name)
 }
 
 /// Whether `meta` has a stream of this name.
@@ -51,7 +50,7 @@ pub(crate) fn is_in(meta: &crate::index::MetaDocs, name: &str) -> bool {
 }
 
 /// Every stream: name → state.
-pub fn all(srv: &Server) -> std::collections::BTreeMap<String, J> {
+pub fn all(srv: &Server) -> crate::index::Docs {
     srv.meta(SECTION)
 }
 
@@ -160,8 +159,8 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
     let ds = match existing {
         Some(ds) => ds,
         None => match create(srv, name) {
-            Ok(_) => get(srv, name).unwrap_or(J::Null),
-            Err(e) if e.typ == "resource_already_exists_exception" => get(srv, name).unwrap_or(J::Null),
+            Ok(_) => get(srv, name).unwrap_or_default(),
+            Err(e) if e.typ == "resource_already_exists_exception" => get(srv, name).unwrap_or_default(),
             Err(e) => return Err(e),
         },
     };
@@ -512,7 +511,9 @@ pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_w
 
 /// [`record_rollover`] by itself, where it did not come with the rollover.
 fn note_rollover(srv: &Server, index: &str, target: &str, at: u64) -> EsResult<()> {
-    let mut of = srv.meta(ROLLOVERS).get(index).cloned().unwrap_or_else(|| json!({}));
+    let mut of = srv
+        .meta_doc(ROLLOVERS, index)
+        .map_or_else(|| json!({}), |d| (*d).clone());
     of[target] = json!(at);
     srv.meta_put(ROLLOVERS, index, of)
 }
@@ -538,9 +539,11 @@ pub fn move_alias(srv: &Server, alias: &str, old: &str, new: &str, explicit_writ
 }
 
 /// Takes a deleted index out of the list of its data stream.
-pub(crate) fn forget(meta: &mut BTreeMap<String, BTreeMap<String, J>>, index: &str) {
+pub(crate) fn forget(meta: &mut crate::index::MetaDocs, index: &str) {
     for ds in meta.get_mut(SECTION).into_iter().flat_map(|m| m.values_mut()) {
-        if let Some(l) = ds["indices"].as_array_mut() {
+        // (only the stream that has it: the body may be shared)
+        let has = ds["indices"].as_array().is_some_and(|l| l.iter().any(|i| i == index));
+        if let Some(l) = has.then(|| Arc::make_mut(ds)["indices"].as_array_mut()).flatten() {
             l.retain(|i| i != index);
         }
     }
@@ -550,9 +553,10 @@ pub(crate) fn forget(meta: &mut BTreeMap<String, BTreeMap<String, J>>, index: &s
 }
 
 /// Notes that `index` was rolled over as the write index of `target` (a stream or an alias) at `at`.
-pub(crate) fn record_rollover(meta: &mut BTreeMap<String, BTreeMap<String, J>>, index: &str, target: &str, at: u64) {
+pub(crate) fn record_rollover(meta: &mut crate::index::MetaDocs, index: &str, target: &str, at: u64) {
     let of = meta.entry(ROLLOVERS.to_string()).or_default();
-    of.entry(index.to_string()).or_insert_with(|| json!({}))[target] = json!(at);
+    let doc = of.entry(index.to_string()).or_insert_with(|| Arc::new(json!({})));
+    Arc::make_mut(doc)[target] = json!(at);
 }
 
 /// When `index` was rolled over as the write index of `target`.
@@ -561,7 +565,7 @@ pub(crate) fn rolled_over_at(srv: &Server, index: &str, target: &str) -> Option<
 }
 
 /// The data stream whose write index is `index`.
-fn stream_writing_to(meta: &BTreeMap<String, BTreeMap<String, J>>, index: &str) -> Option<String> {
+fn stream_writing_to(meta: &crate::index::MetaDocs, index: &str) -> Option<String> {
     let streams = meta.get(SECTION)?;
     let found = streams.iter().find(|(_, ds)| {
         ds["indices"]
@@ -700,7 +704,7 @@ pub fn rollover_with(
     let (go, results) = conditions_met_with(numbers, conditions);
     if !dry_run && go {
         indices.push(new.clone());
-        let mut next = ds;
+        let mut next = (*ds).clone();
         next["generation"] = json!(generation);
         next["indices"] = json!(indices);
         add_backing(srv, name, &new, next, write.is_some().then_some(old.as_str()))?;
@@ -762,13 +766,13 @@ pub(crate) fn delete_with(srv: &Server, name: &str, only: &crate::index::Index) 
     srv.delete_this_index(only)?;
     let now = all(srv).get(name).cloned();
     if now.as_ref().is_some_and(|ds| indices_of(ds).is_empty()) {
-        srv.meta_replace(SECTION, name, now.as_ref(), None)?;
+        srv.meta_replace(SECTION, name, now.as_deref(), None)?;
     }
     Ok(())
 }
 
 pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
-    let names: Vec<(String, J)> = all(srv)
+    let names: Vec<(String, Arc<J>)> = all(srv)
         .into_iter()
         .filter(|(n, _)| expr.split(',').any(|p| crate::util::wildcard(p, n)))
         .collect();

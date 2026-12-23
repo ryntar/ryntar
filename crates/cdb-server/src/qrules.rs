@@ -147,10 +147,10 @@ fn too_many(srv: &Server, n: usize) -> EsResult<()> {
 
 pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
     let body = || body_json(req);
-    let get = |id: &str| srv.meta(SECTION).get(id).cloned().ok_or_else(|| not_found(id));
+    let get = |id: &str| srv.meta_doc(SECTION, id).ok_or_else(|| not_found(id));
     let out = match (req.method.as_str(), rest) {
         ("GET", []) => list(srv, req)?,
-        ("GET", [id]) => json!({"ruleset_id": id, "rules": rules_of(&get(id)?)}),
+        ("GET", [id]) => json!({"ruleset_id": id, "rules": rules_of(&*get(id)?)}),
         ("PUT", [id]) => {
             let body = body()?;
             let given = match body.get("rules") {
@@ -181,14 +181,14 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
                 .get("match_criteria")
                 .and_then(|c| c.as_object())
                 .ok_or_else(|| EsError::illegal("Required [match_criteria]"))?;
-            let matched: Vec<J> = rules_of(&get(id)?)
+            let matched: Vec<J> = rules_of(&*get(id)?)
                 .iter()
                 .filter(|r| matches(r, criteria))
                 .map(|r| json!({"ruleset_id": id, "rule_id": r["rule_id"]}))
                 .collect();
             json!({"total_matched_rules": matched.len(), "matched_rules": matched})
         }
-        ("GET", [id, "_rule", rid]) => rules_of(&get(id)?)
+        ("GET", [id, "_rule", rid]) => rules_of(&*get(id)?)
             .into_iter()
             .find(|r| r["rule_id"] == **rid)
             .ok_or_else(|| not_found(rid))?,
@@ -234,10 +234,10 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
 /// meanwhile. A ruleset does not stay without rules.
 fn change<T>(srv: &Server, id: &str, f: impl Fn(Option<&J>) -> EsResult<(T, Vec<J>)>) -> EsResult<T> {
     for _ in 0..50 {
-        let old = srv.meta(SECTION).get(id).cloned();
-        let (out, rules) = f(old.as_ref())?;
+        let old = srv.meta_doc(SECTION, id);
+        let (out, rules) = f(old.as_deref())?;
         let new = (!rules.is_empty()).then(|| json!({ "rules": sorted(rules) }));
-        if srv.meta_replace(SECTION, id, old.as_ref(), new)? {
+        if srv.meta_replace(SECTION, id, old.as_deref(), new)? {
             return Ok(out);
         }
     }
@@ -393,7 +393,7 @@ pub fn rewrite(srv: &Server, body: &J) -> EsResult<J> {
     }
     let (mut pinned, mut excluded): (Vec<J>, Vec<J>) = (vec![], vec![]);
     // (copies: the rules are matched without the lock of the catalog)
-    let sets: Vec<J> = srv.with_meta(SECTION, |sets| {
+    let sets: Vec<cdb_common::sync::Arc<J>> = srv.with_meta(SECTION, |sets| {
         ids.iter()
             .map(|id| sets.and_then(|s| s.get(*id)).cloned().ok_or_else(|| not_found(id)))
             .collect::<EsResult<_>>()

@@ -424,7 +424,7 @@ fn remove_own_dead(srv: &Server, stop: &AtomicBool) -> EsResult<()> {
 fn repos(srv: &Server) -> BTreeMap<String, J> {
     match srv.node.get() {
         Some(n) => n.sm.get().repos.clone(),
-        None => srv.meta(REPOS),
+        None => (srv.meta(REPOS).into_iter()).map(|(n, d)| (n, (*d).clone())).collect(),
     }
 }
 
@@ -1575,7 +1575,7 @@ fn global_state(srv: &Server) -> J {
         g.insert(s.into(), json!(srv.meta(s)));
     }
     if let Some(p) = srv.meta("cluster_settings").remove("persistent") {
-        g.insert("persistent_settings".into(), p);
+        g.insert("persistent_settings".into(), (*p).clone());
     }
     J::Object(g)
 }
@@ -1804,7 +1804,7 @@ fn running_elsewhere(srv: &Server) -> Vec<J> {
             // (a node that died or was started again does not make it any more)
             r["run"] != mine && s.nodes.values().any(|x| x.alive && r["run"] == x.incarnation.as_str())
         })
-        .cloned()
+        .map(|r| (**r).clone())
         .collect()
 }
 
@@ -2001,7 +2001,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
         let all = srv.meta("data_streams");
         let defs: Map<String, J> = streams
             .iter()
-            .filter_map(|s| Some((s.clone(), all.get(s)?.clone())))
+            .filter_map(|s| Some((s.clone(), (**all.get(s)?).clone())))
             .collect();
         doc["streams"] = J::Object(defs);
     }

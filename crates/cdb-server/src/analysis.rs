@@ -1430,7 +1430,8 @@ impl Analyzer {
     }
     /// The tokens before the token filters, their offsets in the source text.
     pub fn tokens(&self, text: &str) -> Vec<Token> {
-        (UNSEEN.set(0), SO_FAR.set(0));
+        UNSEEN.set(0);
+        SO_FAR.set(0);
         // (the units of the text, and where each is in it)
         charge(text.len().saturating_mul(16));
         let mut toks = Vec::new();
@@ -3530,7 +3531,8 @@ impl Registry {
     pub fn new(analysis: &J, version: u32, files: &Files) -> EsResult<Registry> {
         /// What reading the rules may make in all: large dictionaries fit, and filters that multiply end.
         const MADE: usize = 4 << 30;
-        (UNSEEN.set(0), SO_FAR.set(0));
+        UNSEEN.set(0);
+        SO_FAR.set(0);
         // (the limit of a caller goes first)
         if LEFT.with(|l| l.get()) != usize::MAX {
             return Registry::read(analysis, version, files);

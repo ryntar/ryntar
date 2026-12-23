@@ -249,59 +249,68 @@ impl std::io::Read for StoredFile<'_> {
 
 type RawJson = Box<serde_json::value::RawValue>;
 
-/// Reads a catalog as [`Server::write_catalog`] writes it: `index` gets the name and the text of every index, one after
-/// another; the other entries are returned.
+/// Reads a catalog as [`Server::write_catalog`] writes it: `each` gets the names that lead to an entry (an index, an
+/// alias, a template, a document) and its text, one after another. A tree or a text of everything beside the catalog may
+/// be more than the memory has, and then the server would never start again.
 fn read_catalog(
     file: impl std::io::Read,
-    index: impl FnMut(String, &str) -> serde_json::Result<()>,
-) -> serde_json::Result<Vec<(String, RawJson)>> {
+    each: &mut dyn FnMut(&[String], &str) -> serde_json::Result<()>,
+) -> serde_json::Result<()> {
     use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, Visitor};
-    struct Top<F>(F);
-    struct Indices<'f, F>(&'f mut F);
-    impl<'de, F: FnMut(String, &str) -> serde_json::Result<()>> Visitor<'de> for Top<F> {
-        type Value = Vec<(String, RawJson)>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a catalog")
-        }
-        fn visit_map<A: MapAccess<'de>>(mut self, mut m: A) -> Result<Self::Value, A::Error> {
-            let mut rest = Vec::new();
-            while let Some(k) = m.next_key::<String>()? {
-                if k == "indices" {
-                    m.next_value_seed(Indices(&mut self.0))?;
-                } else {
-                    rest.push((k, m.next_value()?));
-                }
-            }
-            Ok(rest)
-        }
+    /// Maps in one another; the entries are those of the `below`th map from here.
+    struct Level<'f> {
+        path: &'f mut Vec<String>,
+        below: Option<usize>,
+        each: &'f mut dyn FnMut(&[String], &str) -> serde_json::Result<()>,
     }
-    impl<'de, F: FnMut(String, &str) -> serde_json::Result<()>> DeserializeSeed<'de> for Indices<'_, F> {
+    impl<'de> DeserializeSeed<'de> for Level<'_> {
         type Value = ();
         fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            if self.below == Some(0) {
+                let text: RawJson = serde::Deserialize::deserialize(d)?;
+                return (self.each)(self.path, text.get()).map_err(D::Error::custom);
+            }
             d.deserialize_map(self)
         }
     }
-    impl<'de, F: FnMut(String, &str) -> serde_json::Result<()>> Visitor<'de> for Indices<'_, F> {
+    impl<'de> Visitor<'de> for Level<'_> {
         type Value = ();
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("the indices of a catalog")
+            f.write_str("a catalog")
         }
         fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
             while let Some(k) = m.next_key::<String>()? {
-                let text: RawJson = m.next_value()?;
-                (self.0)(k, text.get()).map_err(A::Error::custom)?;
+                let below = match (self.below, k.as_str()) {
+                    (Some(n), _) => n - 1,
+                    (None, "indices" | "aliases") => 1,
+                    (None, "templates" | "meta") => 2,
+                    (None, _) => 0,
+                };
+                self.path.push(k);
+                m.next_value_seed(Level {
+                    path: self.path,
+                    below: Some(below),
+                    each: self.each,
+                })?;
+                self.path.pop();
             }
             Ok(())
         }
     }
     let mut d = serde_json::Deserializer::from_reader(file);
-    let rest = d.deserialize_map(Top(index))?;
-    d.end()?;
-    Ok(rest)
+    let top = Level {
+        path: &mut Vec::new(),
+        below: None,
+        each,
+    };
+    top.deserialize(&mut d)?;
+    d.end()
 }
 
-/// Whether a request changes nothing that others see: it may be ended at any allocation.
-fn reads_only(req: &Request) -> bool {
+/// Whether a request may be ended at any allocation until it changes something (see `memgov::request`): all but those of
+/// the other nodes that change something, which are parts of a write that has begun, and those of snapshots, which leave
+/// files in a repository on their way.
+fn may_end(req: &Request) -> bool {
     let segments = req.segments();
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     match parts.as_slice() {
@@ -310,8 +319,34 @@ fn reads_only(req: &Request) -> bool {
             "query" | "dfs" | "fetch" | "suggest" | "numbers" | "segments" | "textstats" | "get"
         ),
         ["_internal", ..] => false,
-        _ => crate::auth::required_role(&req.method, &parts) == crate::auth::Role::Read,
+        ["_snapshot" | "_slm", ..] => crate::auth::required_role(&req.method, &parts) == crate::auth::Role::Read,
+        _ => true,
     }
+}
+
+/// Before each of `names` is an alias of each of `targets` as `meta` says: a place in the aliases for every pair, with
+/// the name of the index and a filter of its own (what is shared here is not after a restart).
+fn check_pairs<'a>(names: &[String], targets: impl Iterator<Item = &'a String>, meta: &AliasMeta) -> EsResult<()> {
+    let routing = |r: &Option<Arc<str>>| r.as_ref().map_or(0, |r| r.len());
+    let own = meta.filter.as_ref().map_or(0, |f| util::json_heap(f))
+        + routing(&meta.index_routing)
+        + routing(&meta.search_routing);
+    let one: usize = targets.map(|t| 256 + 2 * t.len() + own).sum();
+    let bytes = one.saturating_mul(names.len());
+    if bytes < 1 << 20 {
+        return Ok(());
+    }
+    crate::memgov::check_room(bytes, "<aliases>")
+}
+
+/// Before the first of `n` indices is given a copy of `v` to keep: all of them get it, or none.
+pub(crate) fn check_copies(v: &J, n: usize) -> EsResult<()> {
+    // (twice: in the index, and beside what it replaces)
+    let bytes = util::json_heap(v).saturating_mul(2 * n);
+    if bytes < 1 << 20 {
+        return Ok(());
+    }
+    crate::memgov::check_room(bytes, "<metadata>")
 }
 
 /// Runs a part of a request that changes nothing: it may end at any allocation, with an error.
@@ -505,13 +540,14 @@ impl Server {
         self.cat().indices.values().cloned().collect()
     }
     pub(crate) fn cat_mut(&self) -> crate::index::CatalogWrite<'_> {
+        crate::memgov::commit();
         crate::index::CatalogWrite(self.catalog.write().unwrap_or_else(|p| p.into_inner()))
     }
 
     pub fn handle(&self, req: &Request) -> Response {
         let t = Instant::now();
-        let r = crate::memgov::guarded(|| match reads_only(req) {
-            true => crate::memgov::stoppable(|| self.route(req)),
+        let r = crate::memgov::guarded(|| match may_end(req) {
+            true => crate::memgov::request(|| self.route(req)),
             false => self.route(req),
         });
         let mut resp = match r {
@@ -674,8 +710,8 @@ impl Server {
     }
 
     pub(crate) fn dispatch_raw(&self, req: &Request) -> EsResult<J> {
-        let resp = self.route(req)?;
-        let v: J = serde_json::from_slice(&resp.body).unwrap_or(J::Null);
+        let resp = self.route_own(req)?;
+        let v: J = guarded_reading(|| Ok(serde_json::from_slice(&resp.body).unwrap_or(J::Null)))?;
         if resp.status >= 400 {
             let e = &v["error"];
             return Err(EsError::new(
@@ -685,6 +721,17 @@ impl Server {
             ));
         }
         Ok(v)
+    }
+
+    /// A request of the server to itself: one that only reads may end alone, whatever the request it belongs to has
+    /// changed already.
+    fn route_own(&self, req: &Request) -> EsResult<Response> {
+        let segments = req.segments();
+        let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+        match crate::auth::required_role(&req.method, &parts) {
+            crate::auth::Role::Read => guarded_reading(|| self.route(req)),
+            _ => crate::memgov::guarded(|| self.route(req)),
+        }
     }
 
     pub(crate) fn route(&self, req: &Request) -> EsResult<Response> {
@@ -724,7 +771,8 @@ impl Server {
         Ok(r)
     }
 
-    /// Refuses a deep body of a request that changes what the catalog or the masters keep.
+    /// Refuses a deep body of a request that changes what the catalog or the masters keep, and one whose dotted names
+    /// (`a.b.c`, as settings are kept and as fields are found) would be many times the body.
     fn refuse_deep(&self, req: &Request) -> EsResult<()> {
         if req.body.len() < 2 * util::MAX_KEPT_DEPTH || matches!(req.method.as_str(), "GET" | "HEAD") {
             return Ok(());
@@ -733,12 +781,19 @@ impl Server {
         let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
         if parts.first() != Some(&"_internal")
             && crate::auth::required_role(&req.method, &parts) >= crate::auth::Role::Admin
-            && util::deeper_than(&req.body, util::MAX_KEPT_DEPTH)
         {
-            return Err(EsError::x_content(format!(
-                "[1:1] the request body is nested deeper than [{}] levels",
-                util::MAX_KEPT_DEPTH
-            )));
+            if util::deeper_than(&req.body, util::MAX_KEPT_DEPTH) {
+                return Err(EsError::x_content(format!(
+                    "[1:1] the request body is nested deeper than [{}] levels",
+                    util::MAX_KEPT_DEPTH
+                )));
+            }
+            let most = crate::mapping::most_path_bytes() + 2 * req.body.len();
+            if util::names_bytes(&req.body) > most {
+                return Err(EsError::x_content(format!(
+                    "[1:1] the full names of the fields of the request body take more than [{most}] bytes"
+                )));
+            }
         }
         Ok(())
     }
@@ -765,16 +820,11 @@ impl Server {
             mapping: &'a Mapping,
             generation: u64,
         }
-        // (the lock is not held while the disk is written)
-        let (indices, rest) = {
+        // (the lock is not held while the disk is written; the copies share the bodies)
+        let (indices, aliases, templates, meta) = {
             let cat = self.cat();
             let indices: Vec<(String, Arc<Index>)> = cat.indices.iter().map(|(n, i)| (n.clone(), i.clone())).collect();
-            let rest = [
-                ("aliases", serde_json::to_vec(&cat.aliases)?),
-                ("templates", serde_json::to_vec(&cat.templates)?),
-                ("meta", serde_json::to_vec(&cat.meta)?),
-            ];
-            (indices, rest)
+            (indices, cat.aliases.clone(), cat.templates.clone(), cat.meta.clone())
         };
         w.write_all(b"{\"indices\":{")?;
         for (i, (name, index)) in indices.iter().enumerate() {
@@ -794,11 +844,12 @@ impl Server {
                 },
             )?;
         }
-        w.write_all(b"}")?;
-        for (name, text) in rest {
-            write!(w, ",\"{name}\":")?;
-            w.write_all(&text)?;
-        }
+        w.write_all(b"},\"aliases\":")?;
+        serde_json::to_writer(&mut *w, &aliases)?;
+        w.write_all(b",\"templates\":")?;
+        serde_json::to_writer(&mut *w, &templates)?;
+        w.write_all(b",\"meta\":")?;
+        serde_json::to_writer(&mut *w, &meta)?;
         w.write_all(b"}")
     }
 
@@ -862,28 +913,39 @@ impl Server {
         );
         let mut cat = self.cat_mut();
         let mut failed = None;
-        // (one index at a time: a tree of all mappings beside the mappings may be more than the memory has, and then the
-        // server would never start again)
-        let rest = read_catalog(file, |n, text| {
-            let d: J = util::read_deep(text.as_bytes())?;
-            if let Err(e) = self.load_index(&mut cat, n, d) {
-                failed = Some(e);
-                return Err(serde::de::Error::custom("an index cannot be opened"));
+        let read = read_catalog(file, &mut |path, text| {
+            let part = match path {
+                [what, n] if what == "indices" => {
+                    let d: J = util::read_deep(text.as_bytes())?;
+                    if let Err(e) = self.load_index(&mut cat, n.clone(), d) {
+                        failed = Some(e);
+                        return Err(serde::de::Error::custom("an index cannot be opened"));
+                    }
+                    return Ok(());
+                }
+                [what, a] if what == "aliases" => {
+                    util::read_deep(text.as_bytes()).map(|m| cat.aliases.insert(a.clone(), m).is_some())
+                }
+                [what, kind, n] if what == "templates" => match cat.templates.of(kind) {
+                    Some(of) => util::read_deep(text.as_bytes()).map(|t| of.insert(n.clone(), t).is_some()),
+                    None => Ok(false),
+                },
+                [what, section, n] if what == "meta" => util::read_deep(text.as_bytes()).map(|d| {
+                    let of = cat.meta.entry(section.clone()).or_default();
+                    of.insert(n.clone(), d).is_some()
+                }),
+                _ => Ok(false),
+            };
+            if let Err(e) = part {
+                let (what, error) = (path.join("/"), e.to_string());
+                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Error, "an entry of the catalog cannot be read and is left out"; entry = what.as_str(), error = error.as_str());
             }
             Ok(())
         });
         if let Some(e) = failed {
             return Err(e);
         }
-        for (what, text) in rest.map_err(bad)? {
-            let v: J = util::read_deep(text.get().as_bytes()).map_err(bad)?;
-            match what.as_str() {
-                "aliases" => cat.aliases = serde_json::from_value(v).unwrap_or_default(),
-                "templates" => cat.templates = serde_json::from_value(v).unwrap_or_default(),
-                "meta" => cat.meta = serde_json::from_value(v).unwrap_or_default(),
-                _ => {}
-            }
-        }
+        read.map_err(bad)?;
         Ok(cat.indices.len())
     }
 
@@ -1327,8 +1389,8 @@ impl Server {
                     a.clone(),
                     i.clone(),
                     if meta.filter.is_some() { "*".into() } else { "-".into() },
-                    meta.index_routing.clone().unwrap_or_else(|| "-".into()),
-                    meta.search_routing.clone().unwrap_or_else(|| "-".into()),
+                    meta.index_routing.as_deref().unwrap_or("-").to_string(),
+                    meta.search_routing.as_deref().unwrap_or("-").to_string(),
                     meta.is_write.map_or("-".into(), |w| w.to_string()),
                 ]);
             }
@@ -1368,13 +1430,13 @@ impl Server {
                         o.insert("is_write_index".into(), J::Bool(w));
                     }
                     if let Some(f) = &meta.filter {
-                        o.insert("filter".into(), f.clone());
+                        o.insert("filter".into(), (**f).clone());
                     }
                     if let Some(r) = &meta.index_routing {
-                        o.insert("index_routing".into(), J::String(r.clone()));
+                        o.insert("index_routing".into(), J::String(r.to_string()));
                     }
                     if let Some(r) = &meta.search_routing {
-                        o.insert("search_routing".into(), J::String(r.clone()));
+                        o.insert("search_routing".into(), J::String(r.to_string()));
                     }
                     am.insert(a.clone(), J::Object(o));
                     found = true;
@@ -1409,20 +1471,21 @@ impl Server {
     }
 
     /// Cluster-wide named documents of one section (cluster settings, stored scripts, ...).
-    pub(crate) fn meta(&self, section: &str) -> std::collections::BTreeMap<String, J> {
+    pub(crate) fn meta(&self, section: &str) -> crate::index::Docs {
         match self.node.get() {
             Some(n) => n.sm.get().meta.get(section).cloned().unwrap_or_default(),
             None => self.cat().meta.get(section).cloned().unwrap_or_default(),
         }
     }
 
+    /// One cluster-wide document.
+    pub(crate) fn meta_doc(&self, section: &str, name: &str) -> Option<Arc<J>> {
+        self.with_meta(section, |m| m?.get(name).cloned())
+    }
+
     /// Reads one section in place, without the copy [`Server::meta`] makes. On a single node the catalog is locked
     /// meanwhile: `f` must not go back to the server.
-    pub(crate) fn with_meta<T>(
-        &self,
-        section: &str,
-        f: impl FnOnce(Option<&std::collections::BTreeMap<String, J>>) -> T,
-    ) -> T {
+    pub(crate) fn with_meta<T>(&self, section: &str, f: impl FnOnce(Option<&crate::index::Docs>) -> T) -> T {
         match self.node.get() {
             Some(n) => f(n.sm.get().meta.get(section)),
             None => f(self.cat().meta.get(section)),
@@ -1440,7 +1503,7 @@ impl Server {
                     .meta
                     .entry(section.to_string())
                     .or_default()
-                    .insert(name.to_string(), body);
+                    .insert(name.to_string(), Arc::new(body));
             }
         }
         Ok(())
@@ -1457,15 +1520,15 @@ impl Server {
             }
             let r = n.propose_sync(change)?;
             // (or this very change was there already: its answer was lost, and it was sent again)
-            return Ok(r == true || self.meta(section).get(name) == body.as_ref());
+            return Ok(r == true || self.meta_doc(section, name).as_deref() == body.as_ref());
         }
         let mut cat = self.cat_mut();
         let of = cat.meta.entry(section.to_string()).or_default();
-        if of.get(name) != seen {
+        if of.get(name).map(|d| &**d) != seen {
             return Ok(false);
         }
         match body {
-            Some(b) => of.insert(name.to_string(), b),
+            Some(b) => of.insert(name.to_string(), Arc::new(b)),
             None => of.remove(name),
         };
         Ok(true)
@@ -1497,11 +1560,11 @@ impl Server {
                 serde_json::to_vec(body).unwrap_or_default()
             },
         };
-        match self.route(&req) {
-            Ok(r) => {
-                let v = serde_json::from_slice(&r.body).unwrap_or(J::Null);
-                (r.status, r.body, v)
-            }
+        match self.route_own(&req) {
+            Ok(r) => match guarded_reading(|| Ok(serde_json::from_slice(&r.body).unwrap_or(J::Null))) {
+                Ok(v) => (r.status, r.body, v),
+                Err(e) => (e.status, Vec::new(), e.to_json()),
+            },
             Err(e) => (e.status, Vec::new(), e.to_json()),
         }
     }
@@ -1509,7 +1572,7 @@ impl Server {
     /// Changes the templates; in a cluster the new set goes through the cluster state.
     fn templates_update(
         &self,
-        change: impl FnOnce(&mut crate::templates::Templates) -> EsResult<()>,
+        change: impl Fn(&mut crate::templates::Templates) -> EsResult<()>,
     ) -> EsResult<Response> {
         match self.node.get() {
             Some(n) => {
@@ -1517,7 +1580,17 @@ impl Server {
                 change(&mut t)?;
                 n.propose_sync(json!({"op": "templates_set", "name": "", "body": t}))?;
             }
-            None => change(&mut self.cat_mut().templates)?,
+            // (checked without the lock of the catalog, and again if another request changed them meanwhile)
+            None => loop {
+                let seen = self.templates();
+                let mut t = seen.clone();
+                guarded_reading(|| change(&mut t))?;
+                let mut cat = self.cat_mut();
+                if cat.templates.same(&seen) {
+                    cat.templates = t;
+                    break;
+                }
+            },
         }
         ok(json!({"acknowledged": true}))
     }
@@ -1541,9 +1614,9 @@ impl Server {
             }
             "PUT" | "POST" => {
                 let name = name.ok_or_else(missing_name)?;
-                let body = body_json(req)?;
+                let body = Arc::new(body_json(req)?);
                 let create = req.flag("create");
-                self.templates_update(|t| t.put(kind, name, body, create))
+                self.templates_update(|t| t.put(kind, name, body.clone(), create))
             }
             "DELETE" => {
                 let name = name.ok_or_else(missing_name)?;
@@ -1587,13 +1660,28 @@ impl Server {
         if actions.is_empty() {
             return Err(EsError::illegal("No action specified"));
         }
+        // (made and checked before the catalog is locked; the indices and aliases of an action share it)
+        let mut added = Vec::with_capacity(actions.len());
+        for a in actions {
+            let Some(p) = a.get("add") else {
+                added.push(AliasMeta::default());
+                continue;
+            };
+            let meta = AliasMeta::from_def(p);
+            if let Some(f) = &meta.filter {
+                let name = [p.get("alias"), p.pointer("/aliases/0"), p.get("aliases")];
+                let name = name.into_iter().flatten().find_map(|n| n.as_str()).unwrap_or_default();
+                check_alias_filter(name, f)?;
+            }
+            added.push(meta);
+        }
         // atomic: checked and applied to a copy, then swapped in
-        self.change_aliases(|cat| Self::apply_actions(cat, actions))?;
+        self.change_aliases(|cat| Self::apply_actions(cat, actions, &added))?;
         ok(json!({"acknowledged": true, "errors": false}))
     }
 
-    /// The aliases after `actions`, and the indices these remove.
-    fn apply_actions(cat: &Catalog, actions: &[J]) -> EsResult<(Aliases, Vec<Arc<Index>>)> {
+    /// The aliases after `actions`, and the indices these remove; `added`: what each action that adds gives its aliases.
+    fn apply_actions(cat: &Catalog, actions: &[J], added: &[AliasMeta]) -> EsResult<(Aliases, Vec<Arc<Index>>)> {
         let mut aliases = cat.aliases.clone();
         let mut removed_indices: Vec<String> = Vec::new();
         // (the indices go first, whatever the order: an alias may take the name of one)
@@ -1610,7 +1698,7 @@ impl Server {
                 }
             }
         }
-        for a in actions {
+        for (a, meta) in actions.iter().zip(added) {
             let o = a
                 .as_object()
                 .ok_or_else(|| EsError::parsing("[aliases] action malformed"))?;
@@ -1642,19 +1730,13 @@ impl Server {
             let names = list("alias", "aliases");
             match kind.as_str() {
                 "add" => {
-                    // (each index of each alias has its own copy of the filter)
-                    let filter = p.get("filter").map_or(0, |f| f.to_string().len());
-                    let pairs = names.len().saturating_mul(targets.len());
-                    crate::memgov::check_room(pairs.saturating_mul(256 + filter.saturating_mul(8)), "<aliases>")?;
+                    check_pairs(&names, targets.iter(), meta)?;
                     for n in &names {
                         if !going.contains(n) {
                             check_alias_name(cat, n)?;
                         }
                         for t in &targets {
-                            aliases
-                                .entry(n.clone())
-                                .or_default()
-                                .insert(t.clone(), AliasMeta::from_def(p));
+                            aliases.entry(n.clone()).or_default().insert(t.clone(), meta.own());
                         }
                     }
                 }
@@ -1691,11 +1773,6 @@ impl Server {
                     removed_indices.extend(targets)
                 }
                 other => return Err(EsError::parsing(format!("[aliases] unknown action [{other}]"))),
-            }
-        }
-        for (a, m) in &aliases {
-            for f in m.values().filter_map(|m| m.filter.as_ref()) {
-                check_alias_filter(a, f)?;
             }
         }
         for m in aliases.values_mut() {
@@ -1740,18 +1817,20 @@ impl Server {
 
     fn put_alias(&self, idx: &str, name: &str, req: &Request) -> EsResult<Response> {
         let body = body_json(req)?;
-        if let Some(f) = body.get("filter") {
+        let meta = AliasMeta::from_def(&body);
+        if let Some(f) = &meta.filter {
             check_alias_filter(name, f)?;
         }
         self.change_aliases(|cat| {
             let mut aliases = cat.aliases.clone();
             let members = cat.resolve(idx, false)?;
             check_alias_name(cat, name)?;
+            check_pairs(&[name.to_string()], members.iter().map(|i| &i.name), &meta)?;
             for i in members {
                 aliases
                     .entry(name.to_string())
                     .or_default()
-                    .insert(i.name.clone(), AliasMeta::from_def(&body));
+                    .insert(i.name.clone(), meta.own());
             }
             Ok((aliases, Vec::new()))
         })?;
@@ -1810,7 +1889,7 @@ impl Server {
     ) -> EsResult<Arc<Index>> {
         valid_index_name(name)?;
         // index templates contribute settings, mappings and aliases; the request goes on top
-        let body = &self.templates().apply(name, body);
+        let body = &guarded_reading(|| Ok(self.templates().apply(name, body)))?;
         let aliases = body.get("aliases").and_then(|x| x.as_object());
         let settings_probe = body.get("settings").and_then(|s| {
             s.get("number_of_shards")
@@ -1847,7 +1926,7 @@ impl Server {
         };
         free(&self.cat())?;
         // (made without the lock of the catalog: it may take long, and much memory)
-        let idx = guarded_reading(|| {
+        let (idx, metas) = guarded_reading(|| {
             let mut settings = Settings::parse(body.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
             match analysis_of {
                 Some(other) => (settings.analysis_version, settings.analysis_files) = other,
@@ -1874,16 +1953,22 @@ impl Server {
             {
                 check_alias_filter(an, f)?;
             }
-            Ok(idx)
+            let metas: Vec<AliasMeta> = aliases
+                .into_iter()
+                .flatten()
+                .map(|(_, ad)| AliasMeta::from_def(ad))
+                .collect();
+            Ok((idx, metas))
         })?;
+        let mut made = metas.into_iter();
         let mut cat = self.cat_mut();
         // (another request may have been faster)
         free(&cat)?;
-        for (an, ad) in aliases.into_iter().flatten() {
+        for (an, _) in aliases.into_iter().flatten() {
             cat.aliases
                 .entry(an.clone())
                 .or_default()
-                .insert(name.to_string(), AliasMeta::from_def(ad));
+                .insert(name.to_string(), made.next().unwrap_or_default());
         }
         cat.indices.insert(name.to_string(), idx.clone());
         Ok(idx)
@@ -1956,11 +2041,13 @@ impl Server {
     pub(crate) fn update_settings_shared(&self, i: &Index, v: &J) -> EsResult<()> {
         match self.node.get() {
             Some(n) => crate::cluster::update_settings(n, i, v),
-            None => i
-                .settings
-                .write()
-                .map_err(|_| EsError::new(500, "exception", "settings lock"))?
-                .update(v),
+            None => {
+                crate::memgov::commit();
+                i.settings
+                    .write()
+                    .map_err(|_| EsError::new(500, "exception", "settings lock"))?
+                    .update(v)
+            }
         }
     }
 
@@ -2066,20 +2153,9 @@ impl Server {
         for i in &list {
             i.check_metadata_block()?;
         }
+        check_copies(&body, list.len())?;
         for i in list {
-            let mut m = i
-                .mapping
-                .write()
-                .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
-            let mut copy = m.clone();
-            copy.update(&body)?;
-            let analysis = i.settings.read().map(|s| s.analysis.clone()).unwrap_or(J::Null);
-            copy.resolve(&analysis)?;
-            crate::index::check_analyzers(&copy, &i.analyzers)?;
-            if let Ok(settings) = i.settings.read() {
-                crate::nested::check_fields_limit(&copy, &settings)?;
-            }
-            *m = copy;
+            i.put_mapping(&body)?;
         }
         ok(json!({"acknowledged": true}))
     }
@@ -2113,6 +2189,8 @@ impl Server {
         let s = settings_to_update(&body)?;
         let list = self.cat().resolve(expr, false)?;
         check_settings_change(&list, s)?;
+        check_copies(s, list.len())?;
+        crate::memgov::commit();
         for i in list {
             i.settings
                 .write()
@@ -2135,6 +2213,7 @@ impl Server {
         }
         let list = self.cat().resolve(expr, false)?;
         let mut out = Vec::new();
+        crate::memgov::commit();
         for i in list {
             let v = if on { json!(true) } else { J::Null };
             i.settings
@@ -2301,8 +2380,7 @@ impl Server {
         let Some(members) = cat.aliases.get(name) else {
             return Ok(given.map(String::from));
         };
-        let routed: Vec<&String> = members.values().filter_map(|m| m.index_routing.as_ref()).collect();
-        let Some(r) = routed.first() else {
+        let Some(r) = members.values().find_map(|m| m.index_routing.as_deref()) else {
             return Ok(given.map(String::from));
         };
         if r.contains(',') {
@@ -2311,10 +2389,10 @@ impl Server {
             )));
         }
         match given {
-            Some(g) if g != r.as_str() => Err(EsError::illegal(format!(
+            Some(g) if g != r => Err(EsError::illegal(format!(
                 "Alias [{name}] has index routing associated with it [{r}], and was provided with routing value [{g}], rejecting operation"
             ))),
-            _ => Ok(Some((*r).clone())),
+            _ => Ok(Some(r.to_string())),
         }
     }
 
@@ -2442,26 +2520,34 @@ impl Server {
         if_seq: Option<(u64, u64)>,
         routing: Option<&str>,
     ) -> EsResult<(String, crate::index::OpOutcome)> {
-        let parsed: J = serde_json::from_slice(src)
-            .map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
-        if !parsed.is_object() {
-            return Err(EsError::document_parsing(
-                "[1:1] failed to parse: root must be an object",
-            ));
-        }
-        let id = id.unwrap_or_else(util::new_id);
-        let mut doc = index.parse_doc(&parsed).map_err(|mut e| {
-            e.fill_doc(Some(src), &id);
-            e
+        // (up to the change of the index the document may turn out to be too much)
+        let (id, src, doc) = guarded_reading(|| {
+            let parsed: J = serde_json::from_slice(src)
+                .map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
+            if !parsed.is_object() {
+                return Err(EsError::document_parsing(
+                    "[1:1] failed to parse: root must be an object",
+                ));
+            }
+            crate::join::routing_check(index, &parsed, routing.is_some()).map_err(|mut e| {
+                e.fill_doc(Some(src), id.as_deref().unwrap_or(""));
+                e
+            })?;
+            let id = id.unwrap_or_else(util::new_id);
+            let mut doc = index.parse_doc(&parsed).map_err(|mut e| {
+                e.fill_doc(Some(src), &id);
+                e
+            })?;
+            doc.routing = routing.map(String::from);
+            if id.len() > 512 {
+                return Err(EsError::illegal(format!(
+                    "id [{id}] is too long, must be no longer than 512 bytes but was: {}",
+                    id.len()
+                )));
+            }
+            Ok((id, Arc::from(src), doc))
         })?;
-        doc.routing = routing.map(String::from);
-        if id.len() > 512 {
-            return Err(EsError::illegal(format!(
-                "id [{id}] is too long, must be no longer than 512 bytes but was: {}",
-                id.len()
-            )));
-        }
-        let o = index.index_doc(id.clone(), Arc::from(src), doc, create, if_seq)?;
+        let o = index.index_doc(id.clone(), src, doc, create, if_seq)?;
         Ok((id, o))
     }
 
@@ -2470,14 +2556,14 @@ impl Server {
         let Some(id) = def.get("id").and_then(|x| x.as_str()) else {
             return Ok(def.clone());
         };
-        let stored = self.meta("scripts").get(id).cloned().ok_or_else(|| {
+        let stored = self.meta_doc("scripts", id).ok_or_else(|| {
             EsError::new(
                 404,
                 "resource_not_found_exception",
                 format!("unable to find script [{id}] in cluster state"),
             )
         })?;
-        let mut out = stored;
+        let mut out = (*stored).clone();
         if let Some(p) = def.get("params") {
             out["params"] = p.clone();
         }
@@ -2493,7 +2579,7 @@ impl Server {
         routing: Option<&str>,
         body: &J,
         script: &J,
-    ) -> EsResult<crate::index::OpOutcome> {
+    ) -> EsResult<Update> {
         let def = self.script_def(script)?;
         let current = index.get_doc(id, routing, true)?;
         let shard = index.shard_of(id, routing);
@@ -2513,7 +2599,12 @@ impl Server {
                     let bytes = serde_json::to_vec(up).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                     let mut parsed = index.parse_doc(up)?;
                     parsed.routing = routing.map(String::from);
-                    return index.index_doc(id.to_string(), Arc::from(bytes), parsed, true, None);
+                    return Ok(Update::Write {
+                        source: bytes.into(),
+                        doc: parsed,
+                        based_on: None,
+                        first: true,
+                    });
                 }
                 None => {
                     let mut e = EsError::new(404, "document_missing_exception", format!("[{id}]: document missing"));
@@ -2541,25 +2632,26 @@ impl Server {
                     .get_routing(id, routing)
                     .map(|r| r.to_string())
                     .or(routing.map(String::from));
-                let mut o = index.index_doc(id.to_string(), Arc::from(bytes), parsed, based_on.is_none(), based_on)?;
-                if o.version > 1 {
-                    o.result = OpResult::Updated;
-                }
-                Ok(o)
+                Ok(Update::Write {
+                    source: bytes.into(),
+                    doc: parsed,
+                    based_on,
+                    first: false,
+                })
             }
-            crate::painless::Outcome::Delete => match based_on {
-                Some(cas) => index.delete_doc_cas(id, routing, Some(cas)),
-                None => Ok(crate::index::OpOutcome {
+            crate::painless::Outcome::Delete => Ok(match based_on {
+                Some(cas) => Update::Delete(cas),
+                None => Update::Done(crate::index::OpOutcome {
                     result: OpResult::Noop,
                     version: 0,
                     seq_no: 0,
                 }),
-            },
-            crate::painless::Outcome::Noop => Ok(crate::index::OpOutcome {
+            }),
+            crate::painless::Outcome::Noop => Ok(Update::Done(crate::index::OpOutcome {
                 result: OpResult::Noop,
                 version,
                 seq_no: current.as_ref().map_or(0, |c| c.1),
-            }),
+            })),
         }
     }
 
@@ -2598,7 +2690,7 @@ impl Server {
                 self.meta_put("scripts", id, stored)?;
                 ok(json!({"acknowledged": true}))
             }
-            "GET" => match self.meta("scripts").get(id) {
+            "GET" => match self.meta_doc("scripts", id) {
                 Some(s) => ok(json!({"_id": id, "found": true, "script": s})),
                 None => Ok(Response::json(
                     404,
@@ -2658,7 +2750,9 @@ impl Server {
     ) -> EsResult<crate::index::OpOutcome> {
         let mut attempt = 0;
         loop {
-            match self.update_once(index, id, routing, body) {
+            // (until the write it changes nothing, and it holds the document several times)
+            let planned = guarded_reading(|| self.plan_update(index, id, routing, body))?;
+            match planned.run(index, id, routing) {
                 Err(e) if e.status == 409 && attempt < retry_on_conflict => attempt += 1,
                 r => return r,
             }
@@ -2696,13 +2790,8 @@ impl Server {
         }
     }
 
-    fn update_once(
-        &self,
-        index: &Index,
-        id: &str,
-        routing: Option<&str>,
-        body: &J,
-    ) -> EsResult<crate::index::OpOutcome> {
+    /// What an update is to write, by what the index has now.
+    fn plan_update(&self, index: &Index, id: &str, routing: Option<&str>, body: &J) -> EsResult<Update> {
         if let Some(script) = body.get("script") {
             return self.scripted_update(index, id, routing, body, script);
         }
@@ -2716,14 +2805,13 @@ impl Server {
             (Some((src, seq, ver)), Some(d)) => {
                 let mut cur: J =
                     serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-                let before = cur.clone();
-                merge_json(&mut cur, d);
-                if cur == before && body.get("detect_noop").and_then(|x| x.as_bool()).unwrap_or(true) {
-                    return Ok(crate::index::OpOutcome {
+                let changed = merge_json(&mut cur, d);
+                if !changed && body.get("detect_noop").and_then(|x| x.as_bool()).unwrap_or(true) {
+                    return Ok(Update::Done(crate::index::OpOutcome {
                         result: OpResult::Noop,
                         version: ver,
                         seq_no: seq,
-                    });
+                    }));
                 }
                 cur
             }
@@ -2754,11 +2842,12 @@ impl Server {
             .get_routing(id, routing)
             .map(|r| r.to_string())
             .or(routing.map(String::from));
-        let mut o = index.index_doc(id.to_string(), Arc::from(bytes), parsed, based_on.is_none(), based_on)?;
-        if o.version > 1 {
-            o.result = OpResult::Updated;
-        }
-        Ok(o)
+        Ok(Update::Write {
+            source: bytes.into(),
+            doc: parsed,
+            based_on,
+            first: false,
+        })
     }
 
     fn after_write(&self, req: &Request, touched: &[Arc<Index>]) -> EsResult<()> {
@@ -2971,13 +3060,18 @@ impl Server {
         type Prepared = EsResult<(Arc<Index>, Option<crate::index::ParsedDoc>)>;
         let only_index = ops.iter().all(|(a, ..)| a == "index" || a == "create");
         let windows = bulk_windows(
-            ops.iter().map(|op| op.3.map_or(0, |s| s.len())),
+            // (an operation without a document takes memory, too)
+            ops.iter().map(|op| 256 + op.3.map_or(0, |s| s.len())),
             crate::memgov::sizes().bulk_window,
         );
         for window in windows {
             if window.start > 0 {
                 crate::memgov::settle();
             }
+            // (the answer has to have its place before the operations are done: none of them is refused after that)
+            let answer = window.len() * 256;
+            crate::memgov::check_growth(&items, 4 * answer, "<http_response>")?;
+            items.reserve(answer);
             let prepared: Vec<Prepared> = self.pool.install(|| {
                 use rayon::prelude::*;
                 ops[window.clone()]
@@ -3138,8 +3232,10 @@ impl Server {
                                     "Validation Failed: 1: id is missing;",
                                 )
                             })?;
-                            let body: J = serde_json::from_slice(src.unwrap_or(b"{}"))
-                                .map_err(|e| EsError::x_content(e.to_string()))?;
+                            let body: J = guarded_reading(|| {
+                                serde_json::from_slice(src.unwrap_or(b"{}"))
+                                    .map_err(|e| EsError::x_content(e.to_string()))
+                            })?;
                             let o = self.do_update(&index, &id, routings[i].as_deref(), &body, *retry)?;
                             let st = if matches!(o.result, OpResult::Created) {
                                 201
@@ -3214,15 +3310,6 @@ impl Server {
             create || target.1.is_none(),
             Some(rewritten.as_deref().unwrap_or(&req.body)),
         )?;
-        if let Ok(doc) = serde_json::from_slice::<J>(rewritten.as_deref().unwrap_or(&req.body)) {
-            crate::join::routing_check(&index, &doc, routing.is_some()).map_err(|mut e| {
-                e.fill_doc(
-                    Some(rewritten.as_deref().unwrap_or(&req.body)),
-                    target.1.as_deref().unwrap_or(""),
-                );
-                e
-            })?;
-        }
         let (id, o) = self.do_index(
             &index,
             target.1,
@@ -3703,27 +3790,9 @@ impl Server {
             out["suggest"] =
                 crate::suggest::run(self, idx.copied().unwrap_or("_all"), sg, body.get("_source"), &targets)?;
         }
-        if let Some(ka) = scroll {
-            let id = util::new_id();
-            let mut scrolls = self
-                .scrolls
-                .lock()
-                .map_err(|_| EsError::new(500, "exception", "scroll lock"))?;
-            self.expire(&mut scrolls);
-            if scrolls.len() >= util::MAX_OPEN_SCROLLS {
-                return Err(util::too_many_contexts("scroll", util::MAX_OPEN_SCROLLS));
-            }
-            scrolls.insert(
-                id.clone(),
-                Scroll {
-                    targets: targets.clone(),
-                    owner: crate::scope::caller(),
-                    req: sreq,
-                    cursor: page.last().map(search::Cursor::of),
-                    expires: Instant::now() + ka,
-                },
-            );
-            out["_scroll_id"] = J::String(scroll_id_encode(&id));
+        let scroll_id = scroll.map(|_| util::new_id());
+        if let Some(id) = &scroll_id {
+            out["_scroll_id"] = J::String(scroll_id_encode(id));
         }
         if let Some(p) = pit {
             out["pit_id"] = p.get("id").cloned().unwrap_or(J::Null);
@@ -3742,7 +3811,29 @@ impl Server {
             }
         }
         crate::obs::stage(&trace, 0, "post", c, || J::Null);
-        ok(with_took_first(out, t0))
+        let answer = ok(with_took_first(out, t0))?;
+        // (last: nobody would give back the context of an answer that was not made)
+        if let (Some(ka), Some(id)) = (scroll, scroll_id) {
+            let mut scrolls = self
+                .scrolls
+                .lock()
+                .map_err(|_| EsError::new(500, "exception", "scroll lock"))?;
+            self.expire(&mut scrolls);
+            if scrolls.len() >= util::MAX_OPEN_SCROLLS {
+                return Err(util::too_many_contexts("scroll", util::MAX_OPEN_SCROLLS));
+            }
+            scrolls.insert(
+                id,
+                Scroll {
+                    targets: targets.clone(),
+                    owner: crate::scope::caller(),
+                    req: sreq,
+                    cursor: page.last().map(search::Cursor::of),
+                    expires: Instant::now() + ka,
+                },
+            );
+        }
+        Ok(answer)
     }
 
     /// Drops expired scroll and point-in-time contexts, releasing the segments they pin. Called periodically,
@@ -3876,6 +3967,7 @@ impl Server {
         let id = util::new_id();
         let pit_id = scroll_id_encode(&id);
         let n = targets.len();
+        let answer = ok(json!({"id": pit_id, "_shards": {"total": n, "successful": n, "skipped": 0, "failed": 0}}))?;
         let mut pits = self
             .pits
             .lock()
@@ -3894,7 +3986,7 @@ impl Server {
             },
         );
         drop(pits);
-        ok(json!({"id": pit_id, "_shards": {"total": n, "successful": n, "skipped": 0, "failed": 0}}))
+        Ok(answer)
     }
 
     fn close_pit(&self, req: &Request) -> EsResult<Response> {
@@ -4401,19 +4493,62 @@ fn scroll_id_decode(s: &str) -> String {
     s.strip_prefix(SCROLL_PREFIX).unwrap_or(s).to_string()
 }
 
-fn merge_json(a: &mut J, b: &J) {
+/// Puts `b` over `a`; whether that changed anything.
+fn merge_json(a: &mut J, b: &J) -> bool {
     match (a, b) {
         (J::Object(x), J::Object(y)) => {
+            let mut changed = false;
             for (k, v) in y {
                 match x.get_mut(k) {
-                    Some(cur) if cur.is_object() && v.is_object() => merge_json(cur, v),
-                    _ => {
+                    Some(cur) => changed |= merge_json(cur, v),
+                    None => {
                         x.insert(k.clone(), v.clone());
+                        changed = true;
                     }
                 }
             }
+            changed
         }
-        (a, b) => *a = b.clone(),
+        (a, b) if a == b => false,
+        (a, b) => {
+            *a = b.clone();
+            true
+        }
+    }
+}
+
+/// What an update does to its document (see `Server::plan_update`).
+enum Update {
+    Write {
+        source: Arc<[u8]>,
+        doc: crate::index::ParsedDoc,
+        /// the version it was made from
+        based_on: Option<(u64, u64)>,
+        /// the `upsert` document as it is
+        first: bool,
+    },
+    Delete((u64, u64)),
+    Done(crate::index::OpOutcome),
+}
+
+impl Update {
+    fn run(self, index: &Index, id: &str, routing: Option<&str>) -> EsResult<crate::index::OpOutcome> {
+        match self {
+            Update::Write {
+                source,
+                doc,
+                based_on,
+                first,
+            } => {
+                let mut o = index.index_doc(id.to_string(), source, doc, based_on.is_none(), based_on)?;
+                if o.version > 1 && !first {
+                    o.result = OpResult::Updated;
+                }
+                Ok(o)
+            }
+            Update::Delete(cas) => index.delete_doc_cas(id, routing, Some(cas)),
+            Update::Done(o) => Ok(o),
+        }
     }
 }
 

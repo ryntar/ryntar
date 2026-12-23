@@ -352,10 +352,14 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
             let n = take(hits, &o, seen);
             seen += n as u64;
             s.total += n as u64;
-            let mut lines = String::with_capacity(n * 96);
-            for h in &hits[..n] {
-                lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
-            }
+            // (what is made of a page changes nothing yet)
+            let lines = crate::api::guarded_reading(|| {
+                let mut lines = String::with_capacity(n * 96);
+                for h in &hits[..n] {
+                    lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
+                }
+                Ok(lines)
+            })?;
             let go_on = n == 0 || bulk_of(srv, &hits[..n], &lines, &mut s, &o)?;
             Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
         },
@@ -379,35 +383,38 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;
-        let mut lines = String::new();
-        for h in &hits[..n] {
-            let source = match &script {
-                None => Some(h["_source"].clone()),
-                Some(def) => {
-                    let meta = [
-                        ("_index", h["_index"].clone()),
-                        ("_id", h["_id"].clone()),
-                        ("_version", h["_version"].clone()),
-                    ];
-                    match crate::painless::run_update(def, h["_source"].clone(), &meta, "index")?.0 {
-                        crate::painless::Outcome::Index(src) => Some(src),
-                        crate::painless::Outcome::Delete => {
-                            lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
-                            None
-                        }
-                        crate::painless::Outcome::Noop => {
-                            s.noops += 1;
-                            None
+        let lines = crate::api::guarded_reading(|| {
+            let mut lines = String::new();
+            for h in &hits[..n] {
+                let source = match &script {
+                    None => Some(h["_source"].clone()),
+                    Some(def) => {
+                        let meta = [
+                            ("_index", h["_index"].clone()),
+                            ("_id", h["_id"].clone()),
+                            ("_version", h["_version"].clone()),
+                        ];
+                        match crate::painless::run_update(def, h["_source"].clone(), &meta, "index")?.0 {
+                            crate::painless::Outcome::Index(src) => Some(src),
+                            crate::painless::Outcome::Delete => {
+                                lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
+                                None
+                            }
+                            crate::painless::Outcome::Noop => {
+                                s.noops += 1;
+                                None
+                            }
                         }
                     }
+                };
+                if let Some(source) = source {
+                    lines.push_str(&meta_line("index", &h["_index"], &h["_id"], &condition(h)));
+                    lines.push_str(&source.to_string());
+                    lines.push('\n');
                 }
-            };
-            if let Some(source) = source {
-                lines.push_str(&meta_line("index", &h["_index"], &h["_id"], &condition(h)));
-                lines.push_str(&source.to_string());
-                lines.push('\n');
             }
-        }
+            Ok(lines)
+        })?;
         if lines.is_empty() {
             return Ok(o.max_docs.is_none_or(|m| seen < m));
         }
@@ -501,44 +508,47 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;
-        let mut lines = String::new();
-        for h in &hits[..n] {
-            let Some(def) = &script else {
-                lines.push_str(&meta_line(action, &to_json, &h["_id"], &extra(&to_routing(h))));
-                lines.push_str(&h["_source"].to_string());
-                lines.push('\n');
-                continue;
-            };
-            // the script sees the document as it will be written: it may change the destination and the id
-            let meta = [
-                ("_index", to_json.clone()),
-                ("_id", h["_id"].clone()),
-                ("_routing", to_routing(h)),
-                ("_version", h["_version"].clone()),
-            ];
-            let (outcome, ctx) = crate::painless::run_update(def, h["_source"].clone(), &meta, action)?;
-            let (dest, id, routing) = (&ctx["_index"], &ctx["_id"], extra(&ctx["_routing"]));
-            if !dest.is_string() || !(id.is_string() || id.is_null()) {
-                return Err(EsError::illegal(
-                    "ctx._index must be a string and ctx._id a string or null",
-                ));
-            }
-            match outcome {
-                crate::painless::Outcome::Index(src) => {
-                    if id.is_null() {
-                        // no id: the destination assigns one
-                        let sep = if routing.is_empty() { "" } else { "," };
-                        lines.push_str(&format!("{{\"{action}\":{{\"_index\":{dest}{sep}{routing}}}}}\n"));
-                    } else {
-                        lines.push_str(&meta_line(action, dest, id, &routing));
-                    }
-                    lines.push_str(&src.to_string());
+        let lines = crate::api::guarded_reading(|| {
+            let mut lines = String::new();
+            for h in &hits[..n] {
+                let Some(def) = &script else {
+                    lines.push_str(&meta_line(action, &to_json, &h["_id"], &extra(&to_routing(h))));
+                    lines.push_str(&h["_source"].to_string());
                     lines.push('\n');
+                    continue;
+                };
+                // the script sees the document as it will be written: it may change the destination and the id
+                let meta = [
+                    ("_index", to_json.clone()),
+                    ("_id", h["_id"].clone()),
+                    ("_routing", to_routing(h)),
+                    ("_version", h["_version"].clone()),
+                ];
+                let (outcome, ctx) = crate::painless::run_update(def, h["_source"].clone(), &meta, action)?;
+                let (dest, id, routing) = (&ctx["_index"], &ctx["_id"], extra(&ctx["_routing"]));
+                if !dest.is_string() || !(id.is_string() || id.is_null()) {
+                    return Err(EsError::illegal(
+                        "ctx._index must be a string and ctx._id a string or null",
+                    ));
                 }
-                crate::painless::Outcome::Delete => lines.push_str(&meta_line("delete", dest, id, &routing)),
-                crate::painless::Outcome::Noop => s.noops += 1,
+                match outcome {
+                    crate::painless::Outcome::Index(src) => {
+                        if id.is_null() {
+                            // no id: the destination assigns one
+                            let sep = if routing.is_empty() { "" } else { "," };
+                            lines.push_str(&format!("{{\"{action}\":{{\"_index\":{dest}{sep}{routing}}}}}\n"));
+                        } else {
+                            lines.push_str(&meta_line(action, dest, id, &routing));
+                        }
+                        lines.push_str(&src.to_string());
+                        lines.push('\n');
+                    }
+                    crate::painless::Outcome::Delete => lines.push_str(&meta_line("delete", dest, id, &routing)),
+                    crate::painless::Outcome::Noop => s.noops += 1,
+                }
             }
-        }
+            Ok(lines)
+        })?;
         let go_on = lines.is_empty() || bulk(srv, &lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;

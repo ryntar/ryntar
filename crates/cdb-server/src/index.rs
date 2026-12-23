@@ -2270,6 +2270,15 @@ impl std::ops::Deref for MappingWrite<'_> {
     }
 }
 
+impl MappingWrite<'_> {
+    /// Puts `m` in place of the mapping, of which no copy is made.
+    pub fn replace(&mut self, mut m: Mapping) {
+        m.set_weight();
+        self.1.fetch_add(1, Ordering::AcqRel);
+        *self.0 = Arc::new(m);
+    }
+}
+
 impl std::ops::DerefMut for MappingWrite<'_> {
     fn deref_mut(&mut self) -> &mut Mapping {
         self.1.fetch_add(1, Ordering::AcqRel);
@@ -2633,6 +2642,46 @@ impl Index {
         Ok((names, files))
     }
 
+    /// Merges the `body` of a mapping request into the mapping. The new one is built beside the old one, outside of the
+    /// lock and as work that may end; `keep` puts it in place, or says that the mapping has changed meanwhile.
+    pub fn update_mapping(&self, body: &J, keep: impl Fn(u64, Mapping) -> EsResult<bool>) -> EsResult<()> {
+        loop {
+            let (generation, copy) = crate::api::guarded_reading(|| {
+                let (generation, now) = self.mapping.stamped();
+                let settings = self
+                    .settings
+                    .read()
+                    .map_err(|_| EsError::new(500, "exception", "settings lock"))?
+                    .clone();
+                let mut copy = (*now).clone();
+                copy.update(body)?;
+                copy.resolve(&settings.analysis)?;
+                check_analyzers(&copy, &self.analyzers)?;
+                crate::nested::check_fields_limit(&copy, &settings)?;
+                Ok((generation, copy))
+            })?;
+            if keep(generation, copy)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// [`Index::update_mapping`] of this process alone.
+    pub fn put_mapping(&self, body: &J) -> EsResult<()> {
+        self.update_mapping(body, |generation, copy| {
+            crate::memgov::commit();
+            let mut m = self
+                .mapping
+                .write()
+                .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
+            if self.mapping.generation() != generation {
+                return Ok(false);
+            }
+            m.replace(copy);
+            Ok(true)
+        })
+    }
+
     /// Builds the analyzers from `files` and keeps them.
     pub fn set_analysis_files(&self, files: crate::analysis_files::Files) -> EsResult<()> {
         let failed = |_| EsError::new(500, "exception", "settings lock");
@@ -2643,6 +2692,7 @@ impl Index {
                 (s.analysis.clone(), s.analysis_version)
             };
             let analyzers = Registry::new(&analysis, version, &files)?;
+            crate::memgov::commit();
             let mut settings = self.settings.write().map_err(|_| failed(()))?;
             // (changed by another request meanwhile: once more)
             if settings.analysis == analysis && settings.analysis_version == version {
@@ -3226,6 +3276,7 @@ impl Index {
             crate::mapping::check_levels(path, levels)?;
         }
         m.check_paths(path.len(), 0)?;
+        m.check_copy()?;
         if crate::mapping::is_fixed() {
             let before = (**m).clone();
             let r = m.dynamic_field(path, probe);
@@ -3618,6 +3669,7 @@ impl Index {
         if crate::mapping::is_fixed() {
             return Err(crate::mapping::not_agreed(key));
         }
+        m.check_copy()?;
         m.flattened_key(key, root)
     }
 
@@ -4203,6 +4255,7 @@ impl Index {
         create: bool,
         if_seq: Option<(u64, u64)>,
     ) -> EsResult<OpOutcome> {
+        crate::memgov::commit();
         let sh = self.shard_of(&id, doc.routing.as_deref());
         let shard = &self.shards[sh as usize];
         let w = shard
@@ -4218,6 +4271,7 @@ impl Index {
     /// Index documents in order, taking the lock of each shard once for all of its documents (a bulk request).
     /// The outcomes are in the order of `docs`.
     pub fn index_docs(&self, docs: Vec<NewDoc>) -> Vec<EsResult<OpOutcome>> {
+        crate::memgov::commit();
         let n = self.shard_count();
         let mut by_shard: Vec<Vec<(usize, NewDoc)>> = (0..n).map(|_| Vec::new()).collect();
         for (i, d) in docs.into_iter().enumerate() {
@@ -4386,6 +4440,7 @@ impl Index {
 
     /// Delete a document; with `if_seq` — only if it is still the version with that sequence number.
     pub fn delete_doc_cas(&self, id: &str, routing: Option<&str>, if_seq: Option<(u64, u64)>) -> EsResult<OpOutcome> {
+        crate::memgov::commit();
         let sh = self.shard_of(id, routing);
         let shard = &self.shards[sh as usize];
         let mut w = shard
@@ -4557,6 +4612,7 @@ impl Index {
 
     /// Publish buffered changes of all shards (refresh).
     pub fn refresh(&self) -> EsResult<()> {
+        crate::memgov::commit();
         // the shards side by side: a shard's build is partly sequential (the term maps of a text field)
         let results: Vec<EsResult<()>> = if self.shards.len() > 1 {
             std::thread::scope(|sc| {
@@ -5715,6 +5771,7 @@ impl Index {
 
     /// Merge the segments of each shard into at most `max` (documents are rebuilt from `_source`).
     pub fn force_merge(&self, max: usize) -> EsResult<()> {
+        crate::memgov::commit();
         self.force_merge_shards(max, &|_| true)
     }
 
@@ -6273,17 +6330,20 @@ pub struct Catalog {
     pub meta: MetaDocs,
 }
 
-/// Cluster-wide named documents: section → name → body.
-pub type MetaDocs = BTreeMap<String, BTreeMap<String, J>>;
+/// Cluster-wide named documents: section → name → body. The bodies are shared: a copy of a section, made to be read
+/// without the lock, is a copy of its names.
+pub type MetaDocs = BTreeMap<String, Docs>;
+pub type Docs = BTreeMap<String, Arc<J>>;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct AliasMeta {
     pub is_write: Option<bool>,
-    pub filter: Option<J>,
+    /// (shared by all indices the alias was given to, and by the copies of the aliases a change works on)
+    pub filter: Option<Arc<J>>,
     #[serde(default)]
-    pub index_routing: Option<String>,
+    pub index_routing: Option<Arc<str>>,
     #[serde(default)]
-    pub search_routing: Option<String>,
+    pub search_routing: Option<Arc<str>>,
 }
 
 /// The longest term of Lucene, in bytes.
@@ -6301,18 +6361,26 @@ fn immense_term(field: &str, s: &str) -> EsError {
 }
 
 impl AliasMeta {
+    /// A copy with a filter of its own.
+    pub fn own(&self) -> AliasMeta {
+        AliasMeta {
+            filter: self.filter.as_ref().map(|f| Arc::new((**f).clone())),
+            ..self.clone()
+        }
+    }
+
     /// An alias as its definition gives it (`routing` sets both routings).
     pub fn from_def(d: &J) -> AliasMeta {
         let text = |k: &str| {
             d.get(k).filter(|v| !v.is_null()).map(|v| match v {
-                J::String(s) => s.clone(),
-                other => other.to_string(),
+                J::String(s) => Arc::from(s.as_str()),
+                other => Arc::from(other.to_string()),
             })
         };
-        let both = text("routing");
+        let both: Option<Arc<str>> = text("routing");
         AliasMeta {
             is_write: d.get("is_write_index").and_then(|x| x.as_bool()),
-            filter: d.get("filter").cloned(),
+            filter: d.get("filter").cloned().map(Arc::new),
             index_routing: text("index_routing").or(both.clone()),
             search_routing: text("search_routing").or(both),
         }
@@ -6438,7 +6506,7 @@ impl Catalog {
             for (a, members) in &self.aliases {
                 if a == part || util::wildcard(part, a) {
                     for (m, meta) in members {
-                        reach(m, meta.filter.as_ref(), &mut out);
+                        reach(m, meta.filter.as_deref(), &mut out);
                     }
                 }
             }

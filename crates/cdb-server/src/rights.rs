@@ -611,7 +611,7 @@ fn put_user(srv: &Server, name: &str, body: &J) -> EsResult<J> {
 
 /// The user record `name`, changed by `f`.
 fn change(srv: &Server, name: &str, f: impl FnOnce(&mut J) -> EsResult<()>) -> EsResult<J> {
-    let old = srv.with_meta(USERS, |m| m.and_then(|m| m.get(name)).cloned());
+    let old = srv.meta_doc(USERS, name).map(|u| (*u).clone());
     let mut user = old.ok_or_else(|| validation("user must exist in order to change password"))?;
     f(&mut user)?;
     user["stamp"] = crate::util::uuid().into();
@@ -673,7 +673,7 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResult<Resp
         }),
         ("GET", ["role", names @ ..]) if names.len() < 2 => {
             let mut all = srv.meta(ROLES);
-            all.insert(SUPERUSER.into(), json!({ "role": superuser() }));
+            all.insert(SUPERUSER.into(), json!({ "role": superuser() }).into());
             picked(all.into_iter().map(|(n, r)| (n, r["role"].clone())), names.first())
         }
         ("GET", ["user", names @ ..]) if names.len() < 2 => picked(

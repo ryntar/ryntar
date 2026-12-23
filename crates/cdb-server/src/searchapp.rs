@@ -25,10 +25,10 @@ fn not_found(name: &str) -> EsError {
 }
 
 pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
-    let get = |name: &str| srv.meta(SECTION).get(name).cloned().ok_or_else(|| not_found(name));
+    let get = |name: &str| srv.meta_doc(SECTION, name).ok_or_else(|| not_found(name));
     let out = match (req.method.as_str(), rest) {
         ("GET", []) => list(srv, req)?,
-        ("GET", [name]) => get(name)?,
+        ("GET", [name]) => (*get(name)?).clone(),
         ("PUT", [name]) => put(srv, req, name)?,
         ("DELETE", [name]) => {
             if !srv.meta_delete(SECTION, name)? {
@@ -36,8 +36,8 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
             }
             json!({"acknowledged": true})
         }
-        ("GET" | "POST", [name, "_search"]) => return search(srv, req, &get(name)?),
-        ("POST", [name, "_render_query"]) => render(&get(name)?, &body_json(req)?)?,
+        ("GET" | "POST", [name, "_search"]) => return search(srv, req, &*get(name)?),
+        ("POST", [name, "_render_query"]) => render(&*get(name)?, &body_json(req)?)?,
         (m, _) => {
             return Err(EsError::new(
                 405,

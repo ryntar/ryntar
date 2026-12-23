@@ -366,6 +366,7 @@ impl Builder {
         }
         // (a panic below leaves the slot taken)
         let mut reached = Slot::Free;
+        crate::memgov::end_requests();
         let r = start(self.config, routes, &mut reached);
         if r.is_err() {
             *slot() = reached;

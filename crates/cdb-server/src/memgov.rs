@@ -22,9 +22,12 @@
 //! These looks stand where much memory is expected. What a request makes of its own text (lists of copies, trees of
 //! JSON, strings that double) comes from anywhere, so the last word is with the [`Allocator`]: within [`stoppable`]
 //! work an allocation that does not fit is refused, and that ends the request with the same error, as an exception of
-//! ClickHouse's `operator new` or an error of PostgreSQL's `palloc` does. Not stoppable are writes from the moment they
-//! are applied, critical sections ([`cdb_common::sync`]) and [`acknowledged`] work. Code within stoppable work may be
-//! left at any allocation: what it has to put back it puts back in a `Drop`.
+//! ClickHouse's `operator new` or an error of PostgreSQL's `palloc` does. Every request of a client is such work
+//! ([`request`]) until it begins to change what others see ([`commit`], called where indices, the catalog and the state
+//! of the cluster are changed), as a transaction of PostgreSQL is until its critical section. Parts of it that change
+//! nothing may be stoppable after that too (the next document of a bulk). Critical sections ([`cdb_common::sync`]) and
+//! [`acknowledged`] work never are. Code within stoppable work may be left at any allocation: what it has to put back
+//! it puts back in a `Drop`.
 //!
 //! On systems without `/proc` nothing is measured, only the sizes apply.
 use crate::error::{EsError, EsResult};
@@ -188,6 +191,8 @@ fn admitted(n: usize, more: isize) -> bool {
 thread_local! {
     /// See [`stoppable`].
     static STOPPABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`request`].
+    static PHASE: std::cell::Cell<Phase> = const { std::cell::Cell::new(Phase::None) };
     /// An allocation of the thread was refused just now.
     static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -195,8 +200,8 @@ thread_local! {
 /// Whether an allocation that fails ends only the request (see [`end_requests`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
-/// From now on a refused allocation ends the request that asked for it. To be called at the start of a program whose
-/// allocator is an [`Allocator`].
+/// From now on a refused allocation ends the request that asked for it, where the program has an [`Allocator`] and is
+/// built with the permission `cdb-alloc` needs; otherwise the log says that a request may end the server.
 pub fn end_requests() {
     let hooked = cdb_alloc::on_failure(|| {
         // (what the error itself takes is not refused: that would end in here again)
@@ -219,9 +224,18 @@ pub fn end_requests() {
             raise(e);
         }
     });
-    if !hooked {
+    // (an allocation this large is counted at once)
+    let probe = std::hint::black_box(vec![1u8; 2 * DELTA_MAX as usize]);
+    let ours = LIVE.load(Ordering::Relaxed) != 0;
+    drop(probe);
+    let missing = match (ours, hooked) {
+        (true, true) => None,
+        (false, _) => Some("the global allocator of the program is not a cdb_server::Allocator"),
+        (_, false) => Some("built without RUSTC_BOOTSTRAP=cdb_alloc (see .cargo/config.toml)"),
+    };
+    if let Some(why) = missing {
         cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn,
-            "built without the permission of .cargo/config.toml: a request that takes more memory than there is may end the server");
+            "a request that takes more memory than there is may end the server"; reason = why);
     }
     HOOKED.store(hooked, Ordering::Relaxed);
 }
@@ -257,11 +271,58 @@ pub fn unstoppable<T>(f: impl FnOnce() -> T) -> T {
     with_stop(false, f)
 }
 
+/// Whether the thread works on a request, and how far that is.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    None,
+    /// a thread of a pool that runs nothing but reading work (see [`always_stoppable`])
+    Reads,
+    /// it has changed nothing yet
+    Open,
+    Changed,
+}
+
+/// Runs a request: it may be ended at any allocation until it calls [`commit`]. The error arrives at [`guarded`].
+pub fn request<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Phase);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            PHASE.set(self.0);
+        }
+    }
+    let _back = Back(PHASE.replace(Phase::Open));
+    // (within `_back`: what was stoppable before is so again after it)
+    let before = STOPPABLE.replace(true);
+    struct Stop(bool);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            STOPPABLE.set(self.0);
+        }
+    }
+    let _stop = Stop(before);
+    f()
+}
+
+/// The [`request`] of this thread begins to change what others see: from here on it is not ended half way, but for parts
+/// that are [`stoppable`] on their own. Everything that changes an index, the catalog or the state of the cluster calls
+/// it first.
+#[inline]
+pub fn commit() {
+    match PHASE.get() {
+        Phase::Reads => return,
+        Phase::None => {}
+        Phase::Open | Phase::Changed => PHASE.set(Phase::Changed),
+    }
+    // (outside of a request: until the end of the [`stoppable`] part this is in)
+    STOPPABLE.set(false);
+}
+
 fn with_stop<T>(on: bool, f: impl FnOnce() -> T) -> T {
     struct Back(bool);
     impl Drop for Back {
         fn drop(&mut self) {
-            STOPPABLE.set(self.0);
+            // (a part that has begun to change things leaves a request that must not be ended)
+            STOPPABLE.set(self.0 && PHASE.get() != Phase::Changed);
         }
     }
     let _back = Back(STOPPABLE.replace(on));
@@ -270,6 +331,7 @@ fn with_stop<T>(on: bool, f: impl FnOnce() -> T) -> T {
 
 /// For the threads of a pool that runs nothing but stoppable work.
 pub fn always_stoppable() {
+    PHASE.set(Phase::Reads);
     STOPPABLE.set(true);
 }
 

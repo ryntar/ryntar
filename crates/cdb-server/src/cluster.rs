@@ -212,7 +212,7 @@ fn remove_index(s: &mut CState, name: &str) {
 
 fn meta_body<'a>(s: &'a CState, c: &J, name: &str) -> &'a J {
     let section = c["section"].as_str().unwrap_or("");
-    s.meta.get(section).and_then(|m| m.get(name)).unwrap_or(&J::Null)
+    s.meta.get(section).and_then(|m| m.get(name)).map_or(&J::Null, |d| &**d)
 }
 
 fn apply_cmd(s: &mut CState, c: &J) -> J {
@@ -438,7 +438,10 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
         "meta_put" | "meta_delete" if c.get("expect").is_some_and(|e| *e != *meta_body(s, c, &name)) => J::Bool(false),
         "meta_put" => {
             let section = c["section"].as_str().unwrap_or("").to_string();
-            s.meta.entry(section).or_default().insert(name, c["body"].clone());
+            s.meta
+                .entry(section)
+                .or_default()
+                .insert(name, Arc::new(c["body"].clone()));
             J::Bool(true)
         }
         "meta_delete" => {
@@ -972,6 +975,11 @@ impl Node {
         self.post_timeout(addr, path, body, None)
     }
 
+    /// [`Node::post`] of a body that is a text already.
+    fn post_text(&self, addr: &str, path: &str, body: &str) -> EsResult<J> {
+        answer_of(addr, self.req(addr, path).send_string(body))
+    }
+
     /// `post` with its own overall timeout in place of the agent's 60 s (shard refresh and force merge of a
     /// large shard take longer; Elasticsearch waits for them without a limit).
     fn post_timeout(&self, addr: &str, path: &str, body: &J, timeout: Option<Duration>) -> EsResult<J> {
@@ -979,30 +987,7 @@ impl Node {
         if let Some(t) = timeout {
             q = q.timeout(t);
         }
-        let r = q.send_string(&body.to_string());
-        match r {
-            Ok(resp) => crate::util::read_deep(&bytes_of(resp)?).map_err(err500),
-            Err(ureq::Error::Status(code, resp)) => {
-                let v: J = serde_json::from_str(&resp.into_string().unwrap_or_default()).unwrap_or(J::Null);
-                let mut e = EsError::new(
-                    code,
-                    v["error"]["type"].as_str().unwrap_or("node_exception"),
-                    v["error"]["reason"].as_str().unwrap_or("remote error").to_string(),
-                );
-                if code >= 500 {
-                    e.typ = v["error"]["type"]
-                        .as_str()
-                        .unwrap_or("node_not_connected_exception")
-                        .into();
-                }
-                Err(e)
-            }
-            Err(e) => Err(EsError::new(
-                503,
-                "node_not_connected_exception",
-                format!("[{addr}] {e}"),
-            )),
-        }
+        answer_of(addr, q.send_string(&body.to_string()))
     }
 
     fn post_bin(&self, addr: &str, path: &str, body: &J) -> EsResult<Vec<u8>> {
@@ -1032,6 +1017,7 @@ impl Node {
     }
 
     pub fn propose(&self, cmd: J) -> EsResult<J> {
+        crate::memgov::commit();
         let r = match &self.raft {
             Some(r) => r.propose(cmd)?,
             None => {
@@ -1414,7 +1400,7 @@ impl Node {
                             let mut new = im.mapping.clone();
                             new.take_dims(&i.mapping());
                             if let Ok(mut m) = i.mapping.write() {
-                                *m = new;
+                                { m.replace(new) };
                             }
                         }
                         let want = match settings_for(im) {
@@ -2480,10 +2466,10 @@ impl ShardExec for Remote<'_> {
             };
             match res {
                 Ok((mut r, tok)) => {
+                    self.used.lock().map_err(err500)?.insert(i, (n, tok));
                     if let (Some(a), Some(spec)) = (r.aggs.as_mut(), req.aggs.as_ref()) {
                         a.attach_defs(spec)?;
                     }
-                    self.used.lock().map_err(err500)?.insert(i, (n, tok));
                     return Ok(r);
                 }
                 Err(e) if e.status == 400 => return Err(e),
@@ -2651,6 +2637,33 @@ impl BulkDedupe {
     }
 }
 
+/// What the node at `addr` answered.
+fn answer_of(addr: &str, r: Result<ureq::Response, ureq::Error>) -> EsResult<J> {
+    match r {
+        Ok(resp) => crate::util::read_deep(&bytes_of(resp)?).map_err(err500),
+        Err(ureq::Error::Status(code, resp)) => {
+            let v: J = serde_json::from_str(&resp.into_string().unwrap_or_default()).unwrap_or(J::Null);
+            let mut e = EsError::new(
+                code,
+                v["error"]["type"].as_str().unwrap_or("node_exception"),
+                v["error"]["reason"].as_str().unwrap_or("remote error").to_string(),
+            );
+            if code >= 500 {
+                e.typ = v["error"]["type"]
+                    .as_str()
+                    .unwrap_or("node_not_connected_exception")
+                    .into();
+            }
+            Err(e)
+        }
+        Err(e) => Err(EsError::new(
+            503,
+            "node_not_connected_exception",
+            format!("[{addr}] {e}"),
+        )),
+    }
+}
+
 /// Finishes a slot on every exit path, including a panic in the bulk: waiters are never left hanging.
 struct BulkSlotGuard<'a> {
     table: &'a Mutex<BulkDedupe>,
@@ -2683,8 +2696,8 @@ impl Drop for BulkSlotGuard<'_> {
 }
 
 /// [`shard_bulk`] executed at most once per request id (see [`BulkDedupe`]).
-fn shard_bulk_once(n: &Node, b: &J) -> EsResult<J> {
-    let Some(id) = b["req"].as_str() else {
+fn shard_bulk_once(n: &Node, b: &ShardBulk) -> EsResult<J> {
+    let Some(id) = b.req.as_deref() else {
         return shard_bulk(n, b);
     };
     let retry_later = || {
@@ -3062,7 +3075,13 @@ fn ok(v: J) -> EsResult<Response> {
     Ok(Response::json(200, util::to_json_bytes(&v)))
 }
 
+/// The body as a tree. Reading it changes nothing: it may end, whatever the request does with it then.
 fn body(req: &Request) -> J {
+    crate::memgov::stoppable(|| body_whole(req))
+}
+
+/// [`body`] of a request that must not be refused for the memory it takes.
+fn body_whole(req: &Request) -> J {
     crate::util::read_deep(&req.body).unwrap_or(J::Null)
 }
 
@@ -3147,8 +3166,13 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             ok(json!({"acknowledged": true}))
         }
         ("POST", ["_internal", "shard", "fetch"]) => n.shard_fetch(&body(req)).and_then(|h| ok(J::Array(h))),
-        ("POST", ["_internal", "shard", "bulk"]) => shard_bulk_once(n, &body(req)).and_then(ok),
-        ("POST", ["_internal", "shard", "replicate"]) => replica_ops(n, &body(req)).and_then(ok),
+        ("POST", ["_internal", "shard", "bulk"]) => crate::api::guarded_reading(|| {
+            crate::util::read_deep(&req.body).map_err(|e| EsError::x_content(e.to_string()))
+        })
+        .and_then(|b| shard_bulk_once(n, &b))
+        .and_then(ok),
+        // (the primary has done these operations: a replica that refuses them is no replica any more)
+        ("POST", ["_internal", "shard", "replicate"]) => replica_ops(n, &body_whole(req)).and_then(ok),
         ("POST", ["_internal", "shard", "publish"]) => {
             let b = body(req);
             // a recovering replica passes the state version in which it was assigned: the primary copy
@@ -3547,16 +3571,16 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     for i in &list {
         i.check_metadata_block()?;
     }
+    crate::api::check_copies(&b, list.len())?;
     for i in list {
-        let mut copy = (*i.mapping()).clone();
-        copy.update(&b)?;
-        let analysis = i.settings.read().map(|s| s.analysis.clone()).unwrap_or(J::Null);
-        copy.resolve(&analysis)?;
-        crate::index::check_analyzers(&copy, &i.analyzers)?;
-        if let Ok(settings) = i.settings.read() {
-            crate::nested::check_fields_limit(&copy, &settings)?;
-        }
-        n.propose_sync(json!({"op": "mapping_merge", "name": i.name, "mapping": copy, "replace": copy}))?;
+        i.update_mapping(&b, |_, copy| {
+            // (the masters merge it into what they have by then)
+            let cmd = crate::api::guarded_reading(|| {
+                let copy = serde_json::to_value(copy).map_err(err500)?;
+                Ok(json!({"op": "mapping_merge", "name": i.name, "mapping": copy, "replace": copy}))
+            })?;
+            n.propose_sync(cmd).map(|_| true)
+        })?;
     }
     ok(json!({"acknowledged": true}))
 }
@@ -3579,6 +3603,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
             return Err(shard_limit_error(&reason));
         }
     }
+    crate::api::check_copies(&b, list.len())?;
     for i in list {
         propose_settings(n, &i.name, &b)?;
     }
@@ -3853,16 +3878,50 @@ fn cat_shards(n: &Node, req: &Request, only: Option<&&str>) -> EsResult<Response
 // ---- write
 
 struct WOp {
+    /// its place in the request
     pos: usize,
-    action: String,
     index: Arc<Index>,
+    op: ShardOp,
+}
+
+/// An operation as the node of the primary gets it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShardOp {
+    action: String,
     id: String,
-    src: Vec<u8>,
+    #[serde(default)]
+    src: String,
     /// `retry_on_conflict` of an update
+    #[serde(default)]
     retry: u32,
     /// `if_seq_no` + `if_primary_term`
+    #[serde(default)]
     cas: Option<(u64, u64)>,
+    #[serde(default)]
     routing: Option<String>,
+}
+
+/// The operations of one shard (`_internal/shard/bulk`).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShardBulk {
+    uuid: String,
+    #[serde(default)]
+    name: String,
+    shard: u32,
+    ops: Vec<ShardOp>,
+    #[serde(default)]
+    refresh: bool,
+    /// the same in all attempts: the primary does the operations once
+    #[serde(default)]
+    req: Option<String>,
+}
+
+/// What the answer of one operation takes, in the trees of the shard and of the request.
+const ANSWER: usize = 3 << 10;
+
+/// The text of a document (one that is no UTF-8 is refused by the shard, as no JSON).
+fn text_of(src: Vec<u8>) -> String {
+    String::from_utf8(src).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn write_index(n: &Node, name: &str, create: bool, source: Option<&[u8]>) -> EsResult<Arc<Index>> {
@@ -3900,8 +3959,20 @@ fn shard_query_wire(n: &Node, b: &J) -> EsResult<Vec<u8>> {
     if b["wire"] != json!(WIRE) {
         return Err(other_wire(&n.conf.id));
     }
+    /// The snapshot of an answer that is not sent.
+    struct Unsent<'a>(&'a Node, Option<String>);
+    impl Drop for Unsent<'_> {
+        fn drop(&mut self) {
+            if let Some(token) = self.1.take().filter(|t| !t.is_empty()) {
+                self.0.free_ctxs(&[token]);
+            }
+        }
+    }
+    let (result, token) = n.shard_query(b)?;
+    let mut unsent = Unsent(n, Some(token));
     let mut out = WIRE.to_le_bytes().to_vec();
-    bincode::serialize_into(&mut out, &n.shard_query(b)?).map_err(err500)?;
+    bincode::serialize_into(&mut out, &(&result, unsent.1.as_deref().unwrap_or(""))).map_err(err500)?;
+    unsent.1 = None;
     Ok(out)
 }
 
@@ -3934,23 +4005,32 @@ pub(crate) fn publish_shards(n: &Node, i: &Index) -> HashMap<u32, String> {
 
 /// Send operations to primary copies (in parallel by shard), retrying on primary change.
 fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, String, J)>> {
-    let mut groups: BTreeMap<(String, u32), Vec<WOp>> = BTreeMap::new();
-    for op in ops {
-        let sh = op.index.shard_of(&op.id, op.routing.as_deref());
-        groups.entry((op.index.name.clone(), sh)).or_default().push(op);
+    // (from the first shard on nothing is refused: the texts sent to the nodes and the answers have to have their place)
+    let text: usize = ops.iter().map(|o| o.op.src.len() + o.op.id.len()).sum();
+    crate::memgov::check_room(ops.len() * ANSWER + 2 * text, "<bulk>")?;
+    let mut groups: BTreeMap<(String, u32), (Vec<usize>, ShardBulk)> = BTreeMap::new();
+    for WOp { pos, index, op } in ops {
+        let sh = index.shard_of(&op.id, op.routing.as_deref());
+        let (at, bulk) = groups.entry((index.name.clone(), sh)).or_insert_with(|| {
+            let bulk = ShardBulk {
+                uuid: index.uuid.clone(),
+                name: index.name.clone(),
+                shard: sh,
+                ops: Vec::new(),
+                refresh,
+                req: Some(util::new_id()),
+            };
+            (Vec::new(), bulk)
+        });
+        at.push(pos);
+        bulk.ops.push(op);
     }
+    crate::memgov::commit();
     let results: Vec<EsResult<Vec<(usize, String, J)>>> = std::thread::scope(|sc| {
         let hs: Vec<_> = groups
             .into_iter()
-            .map(|((name, sh), ops)| {
+            .map(|((name, sh), (at, body))| {
                 sc.spawn(move || {
-                    let uuid = ops[0].index.uuid.clone();
-                    let payload: Vec<J> = ops
-                        .iter()
-                        .map(|o| json!({"action": o.action, "id": o.id, "src": String::from_utf8_lossy(&o.src), "retry": o.retry, "cas": o.cas, "routing": o.routing}))
-                        .collect();
-                    // `req` identifies this shard bulk across the retries below: the primary applies it once
-                    let body = json!({"uuid": uuid, "name": name, "shard": sh, "ops": payload, "refresh": refresh, "req": util::new_id()});
                     let mut last = EsError::new(
                         503,
                         "unavailable_shards_exception",
@@ -3958,8 +4038,9 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, Stri
                     );
                     // (the other shards have done their part: only the operations of this one fail)
                     let failed = |e: &EsError| -> Vec<(usize, String, J)> {
-                        ops.iter()
-                            .map(|o| (o.pos, o.action.clone(), crate::api::Server::item_err(&name, &o.id, e)))
+                        at.iter()
+                            .zip(&body.ops)
+                            .map(|(pos, o)| (*pos, o.action.clone(), crate::api::Server::item_err(&name, &o.id, e)))
                             .collect()
                     };
                     for attempt in 0..40 {
@@ -3974,19 +4055,28 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, Stri
                             let res = if p == n.conf.id {
                                 shard_bulk_once(n, &body)
                             } else {
-                                n.node_addr(&p)
-                                    .map_or(Err(last.clone()), |a| n.post(&a, "/_internal/shard/bulk", &body))
+                                n.node_addr(&p).map_or(Err(last.clone()), |a| {
+                                    let text = serde_json::to_string(&body).map_err(err500)?;
+                                    n.post_text(&a, "/_internal/shard/bulk", &text)
+                                })
                             };
                             match res {
-                                Ok(v) => {
-                                    let items: Vec<J> = v["items"].as_array().cloned().unwrap_or_default();
-                                    return ops
+                                Ok(mut v) => {
+                                    let items = match v["items"].take() {
+                                        J::Array(items) => items,
+                                        _ => vec![],
+                                    };
+                                    return at
                                         .iter()
+                                        .zip(&body.ops)
                                         .zip(items)
-                                        .map(|(o, it)| (o.pos, o.action.clone(), it))
+                                        .map(|((pos, o), it)| (*pos, o.action.clone(), it))
                                         .collect();
                                 }
-                                Err(e) if e.status == 400 => return failed(&e),
+                                // (the primary has no memory for them: they were refused before the first of them)
+                                Err(e) if e.status == 400 || e.typ == "circuit_breaking_exception" => {
+                                    return failed(&e)
+                                }
                                 Err(e) => last = e,
                             }
                         }
@@ -4009,9 +4099,8 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, Stri
 }
 
 /// Primary copy: apply operations, send the journal to replicas, on new fields — agree the mapping.
-fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
-    let uuid = b["uuid"].as_str().unwrap_or("").to_string();
-    let sh = b["shard"].as_u64().unwrap_or(0) as u32;
+fn shard_bulk(n: &Node, b: &ShardBulk) -> EsResult<J> {
+    let (uuid, sh) = (b.uuid.clone(), b.shard);
     let not_primary = || {
         EsError::new(
             503,
@@ -4023,22 +4112,28 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
         return Err(not_primary());
     }
     let index = n.index_by_uuid(&uuid)?;
-    let ops = b["ops"].as_array().cloned().unwrap_or_default();
+    crate::memgov::check_room(b.ops.len() * ANSWER, "<bulk>")?;
     // dynamic fields: agreed through the masters before anything is written (under the shard lock only what the
     // operations do not show, the fields a script adds)
-    let mut docs: Vec<J> = Vec::new();
-    for o in &ops {
-        let Ok(v) = serde_json::from_str::<J>(o["src"].as_str().unwrap_or("")) else {
-            continue;
-        };
-        match o["action"].as_str() {
-            Some("index" | "create") => docs.push(v),
-            Some("update") => docs.extend(crate::api::Server::update_docs(&v).cloned()),
-            _ => {}
+    let mut fields = None;
+    for o in b.ops.iter().filter(|o| o.action != "delete") {
+        if fields.is_none() {
+            fields = Some(NewFields::new(n, &index)?);
         }
+        // (one that takes too much fails when it is written)
+        let _ = crate::api::guarded_reading(|| {
+            if let (Some(f), Ok(v)) = (&fields, serde_json::from_str::<J>(&o.src)) {
+                match o.action.as_str() {
+                    "update" => crate::api::Server::update_docs(&v).for_each(|d| f.look(d)),
+                    _ => f.look(&v),
+                }
+            }
+            Ok(())
+        });
     }
-    agree_fields(n, &index, &docs)?;
-    drop(docs);
+    if let Some(f) = fields {
+        f.agree(n, &index)?;
+    }
     let lock = n.shard_lock(&uuid, sh);
     // (it orders the operations and guards no data of its own: one that ended in a panic leaves nothing half done)
     let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -4055,22 +4150,24 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
     let mut items = Vec::new();
     let mut rops = Vec::new();
     let srv = &n.server;
-    for o in &ops {
-        let action = o["action"].as_str().unwrap_or("index");
-        let id = o["id"].as_str().unwrap_or("").to_string();
-        let src = o["src"].as_str().unwrap_or("").as_bytes().to_vec();
-        let cas: Option<(u64, u64)> = serde_json::from_value(o["cas"].clone()).unwrap_or(None);
+    // the bytes of the documents for the replicas, and why the rest of the operations is refused
+    let mut journal = 0;
+    let mut full: Option<EsError> = None;
+    for o in &b.ops {
+        let (action, id, src, cas) = (o.action.as_str(), &o.id, o.src.as_bytes(), o.cas);
+        let routing = o.routing.as_deref();
+        // (the journal goes to the replicas whatever it takes: as a text of twice its size, made of a copy)
+        if full.is_none() {
+            full = crate::memgov::check_room(4 * (journal + src.len()), "<bulk>").err();
+        }
+        if let Some(e) = &full {
+            items.push(crate::api::Server::item_err(&index.name, id, e));
+            continue;
+        }
         let apply = || -> EsResult<(crate::index::OpOutcome, u16)> {
             match action {
                 "index" | "create" => {
-                    let (_, out) = srv.do_index(
-                        &index,
-                        Some(id.clone()),
-                        &src,
-                        action == "create",
-                        cas,
-                        o["routing"].as_str(),
-                    )?;
+                    let (_, out) = srv.do_index(&index, Some(id.clone()), src, action == "create", cas, routing)?;
                     let st = if matches!(out.result, crate::index::OpResult::Created) {
                         201
                     } else {
@@ -4079,7 +4176,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                     Ok((out, st))
                 }
                 "delete" => {
-                    let out = index.delete_doc_cas(&id, o["routing"].as_str(), cas)?;
+                    let out = index.delete_doc_cas(id, routing, cas)?;
                     let st = if matches!(out.result, crate::index::OpResult::NotFound) {
                         404
                     } else {
@@ -4088,9 +4185,10 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                     Ok((out, st))
                 }
                 _ => {
-                    let body: J = serde_json::from_slice(&src).map_err(|e| EsError::x_content(e.to_string()))?;
-                    let retry = o["retry"].as_u64().unwrap_or(0) as u32;
-                    let out = srv.do_update(&index, &id, o["routing"].as_str(), &body, retry)?;
+                    let body: J = crate::api::guarded_reading(|| {
+                        serde_json::from_slice(src).map_err(|e| EsError::x_content(e.to_string()))
+                    })?;
+                    let out = srv.do_update(&index, id, routing, &body, o.retry)?;
                     let st = if matches!(out.result, crate::index::OpResult::Created) {
                         201
                     } else {
@@ -4109,16 +4207,18 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
             if !res.as_ref().is_err_and(crate::mapping::is_not_agreed) {
                 break;
             }
-            let agreed = crate::memgov::guarded(|| {
-                let v = serde_json::from_slice::<J>(&src).map_err(err500)?;
+            let new = crate::api::guarded_reading(|| {
+                let v = serde_json::from_slice::<J>(src).map_err(err500)?;
                 let made = match action {
                     "index" | "create" => Some(v),
-                    _ if v.get("script").is_some() => srv.scripted_doc(&index, &id, o["routing"].as_str(), &v)?,
+                    _ if v.get("script").is_some() => srv.scripted_doc(&index, id, routing, &v)?,
                     _ => Some(v["doc"].clone()),
                 };
-                agree_fields(n, &index, made.as_slice())
+                let new = NewFields::new(n, &index)?;
+                made.iter().for_each(|d| new.look(d));
+                Ok(new)
             });
-            res = agreed.and_then(|_| apply());
+            res = new.and_then(|new| new.agree(n, &index)).and_then(|_| apply());
         }
         drop(fixed);
         match res {
@@ -4132,10 +4232,11 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                     crate::index::OpResult::NotFound | crate::index::OpResult::Noop => {}
                     _ => {
                         let source = index
-                            .get_doc(&id, o["routing"].as_str(), true)?
+                            .get_doc(id, routing, true)?
                             .map(|x| x.0.to_vec())
                             .unwrap_or_default();
-                        rops.push(match index.get_routing(&id, o["routing"].as_str()) {
+                        journal += source.len() + id.len();
+                        rops.push(match index.get_routing(id, routing) {
                             Some(r) => ReplicaOp::IndexRouted {
                                 id: id.clone(),
                                 source,
@@ -4152,15 +4253,9 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                         });
                     }
                 }
-                items.push(crate::api::Server::item_ok(
-                    &index,
-                    &id,
-                    &out,
-                    st,
-                    b["refresh"].as_bool() == Some(true),
-                ));
+                items.push(crate::api::Server::item_ok(&index, id, &out, st, b.refresh));
             }
-            Err(e) => items.push(crate::api::Server::item_err(&index.name, &id, &e)),
+            Err(e) => items.push(crate::api::Server::item_err(&index.name, id, &e)),
         }
     }
     // journal to replicas (synchronously, under the shard lock — order is preserved)
@@ -4174,7 +4269,11 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
             if r.primary.as_deref() != Some(n.conf.id.as_str()) || r.term != my_term {
                 return Err(not_primary());
             }
-            let payload = json!({"uuid": uuid, "shard": sh, "term": r.term, "ops": hex(&bincode::serialize(&rops).map_err(err500)?)});
+            // (one text for all replicas)
+            let head = json!({"uuid": uuid, "shard": sh, "term": r.term}).to_string();
+            let ops = hex(&bincode::serialize(&rops).map_err(err500)?);
+            let payload = format!("{},\"ops\":\"{ops}\"}}", &head[..head.len() - 1]);
+            drop(ops);
             let failed: Vec<(String, bool)> = std::thread::scope(|sc| {
                 let hs: Vec<_> = r
                     .replicas
@@ -4184,7 +4283,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                         let payload = &payload;
                         let iname = index.name.as_str();
                         sc.spawn(move || match addr {
-                            Some(a) => match n.post(&a, "/_internal/shard/replicate", payload) {
+                            Some(a) => match n.post_text(&a, "/_internal/shard/replicate", payload) {
                                 Ok(_) => None,
                                 Err(e) if e.typ == "stale_primary_term_exception" => Some((rep.clone(), true)),
                                 Err(e) => {
@@ -4269,36 +4368,45 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
         }
     }
     drop(_g);
-    if b["refresh"].as_bool() == Some(true) {
+    if b.refresh {
         n.publish(&index, sh)?;
     }
     Ok(util::object([("items", items.into())]))
 }
 
-/// Gives the fields `docs` add to the mapping of the index their columns through the masters. The documents are parsed
-/// on a copy; one that cannot be parsed fails when it is written.
-fn agree_fields(n: &Node, index: &Index, docs: &[J]) -> EsResult<()> {
-    if docs.is_empty() {
-        return Ok(());
+/// The fields that documents add to the mapping of an index, found on a copy of it.
+struct NewFields {
+    known: Arc<crate::mapping::Mapping>,
+    probe: Index,
+}
+
+impl NewFields {
+    fn new(n: &Node, index: &Index) -> EsResult<NewFields> {
+        let known = index.mapping();
+        let probe = Index::new(
+            &index.name,
+            index.settings.read().map_err(err500)?.clone(),
+            (*known).clone(),
+            index.storage().clone(),
+            n.server.cache.clone(),
+        )?;
+        Ok(NewFields { known, probe })
     }
-    let known = index.mapping();
-    let probe = Index::new(
-        &index.name,
-        index.settings.read().map_err(err500)?.clone(),
-        (*known).clone(),
-        index.storage().clone(),
-        n.server.cache.clone(),
-    )?;
-    let copy = crate::mapping::unfix();
-    for d in docs {
-        let _ = probe.parse_doc(d);
+
+    /// (a document that cannot be parsed fails when it is written)
+    fn look(&self, doc: &J) {
+        let _copy = crate::mapping::unfix();
+        let _ = self.probe.parse_doc(doc);
     }
-    drop(copy);
-    let learned = probe.mapping();
-    if learned.learned_over(&known) {
-        n.propose_sync(json!({"op": "mapping_merge", "name": index.name, "mapping": &*learned}))?;
+
+    /// Gives them their columns through the masters.
+    fn agree(self, n: &Node, index: &Index) -> EsResult<()> {
+        let learned = self.probe.mapping();
+        if learned.learned_over(&self.known) {
+            n.propose_sync(json!({"op": "mapping_merge", "name": index.name, "mapping": &*learned}))?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn replica_ops(n: &Node, b: &J) -> EsResult<J> {
@@ -4340,6 +4448,10 @@ fn replica_ops(n: &Node, b: &J) -> EsResult<J> {
 
 fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<(Vec<WOp>, Vec<(usize, String, J)>)> {
     crate::api::check_bulk_body(req)?;
+    // (an index made on the way ends the time in which the request can be refused: the operations have to have their
+    // place before that)
+    let count = req.body.iter().filter(|b| **b == b'\n').count();
+    crate::memgov::check_room(count * 1024 + req.body.len(), "<bulk>")?;
     let mut lines = req
         .body
         .split(|b| *b == b'\n')
@@ -4352,8 +4464,10 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
     let mut failed = crate::datastream::Failed::default();
     let ingest_any = req.param("pipeline").is_some() || crate::ingest::any_index_pipeline(&n.server);
     while let Some(line) = lines.next() {
-        let meta: J = serde_json::from_slice(line)
-            .map_err(|e| EsError::illegal(format!("Malformed action/metadata line [{}]: {e}", pos + 1)))?;
+        let meta: J = crate::api::guarded_reading(|| {
+            serde_json::from_slice(line)
+                .map_err(|e| EsError::illegal(format!("Malformed action/metadata line [{}]: {e}", pos + 1)))
+        })?;
         let (action, m) = meta
             .as_object()
             .and_then(|o| o.iter().next())
@@ -4459,12 +4573,10 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
                         continue;
                     }
                 };
-                ops.push(WOp {
-                    pos,
+                let op = ShardOp {
                     action: action.clone(),
-                    index,
                     id,
-                    src,
+                    src: text_of(src),
                     retry: util::retries(m.get("retry_on_conflict"))?,
                     cas: crate::api::Server::cas_meta(m)?,
                     routing: n.server.write_routing(
@@ -4475,7 +4587,8 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
                             .or_else(|| req.param("routing").map(String::from))
                             .as_deref(),
                     )?,
-                });
+                };
+                ops.push(WOp { pos, index, op });
             }
             Err(e) => errs.push((
                 pos,
@@ -4532,19 +4645,17 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
     let create = create || req.param("op_type") == Some("create");
     let index = write_index(n, &target.0, create, Some(&src))?;
     let id = target.1.unwrap_or_else(util::new_id);
-    let op = WOp {
-        pos: 0,
+    let op = ShardOp {
         action: if create { "create" } else { "index" }.into(),
-        index,
         id,
-        src,
+        src: text_of(src),
         retry: 0,
         cas: crate::api::Server::cas_param(req)?,
         routing: n.server.write_routing(idx, req.param("routing"))?,
     };
     single_result(send_ops(
         n,
-        vec![op],
+        vec![WOp { pos: 0, index, op }],
         matches!(req.param("refresh"), Some("" | "true" | "wait_for")),
     )?)
 }
@@ -4556,38 +4667,34 @@ fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
         .write_index(idx)?
         .ok_or_else(|| EsError::index_not_found(idx))?;
     index.check_write_block()?;
-    let op = WOp {
-        pos: 0,
+    let op = ShardOp {
         action: "delete".into(),
-        index,
         id: id.to_string(),
-        src: vec![],
+        src: String::new(),
         retry: 0,
         cas: crate::api::Server::cas_param(req)?,
         routing: n.server.write_routing(idx, req.param("routing"))?,
     };
     single_result(send_ops(
         n,
-        vec![op],
+        vec![WOp { pos: 0, index, op }],
         matches!(req.param("refresh"), Some("" | "true" | "wait_for")),
     )?)
 }
 
 fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
     let index = write_index(n, idx, false, None)?;
-    let op = WOp {
-        pos: 0,
+    let op = ShardOp {
         action: "update".into(),
-        index,
         id: id.to_string(),
-        src: req.body.clone(),
+        src: text_of(req.body.clone()),
         retry: util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?,
         cas: None,
         routing: n.server.write_routing(idx, req.param("routing"))?,
     };
     single_result(send_ops(
         n,
-        vec![op],
+        vec![WOp { pos: 0, index, op }],
         matches!(req.param("refresh"), Some("" | "true" | "wait_for")),
     )?)
 }
@@ -4731,6 +4838,7 @@ fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
         }
     }
     let n_jobs = jobs.len();
+    crate::memgov::commit();
     let errs: Vec<EsError> = std::thread::scope(|sc| {
         let hs: Vec<_> = jobs
             .into_iter()
@@ -4831,10 +4939,12 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     }
     let allow_partial = req.param("allow_partial_search_results") != Some("false")
         && b.get("allow_partial_search_results") != Some(&J::Bool(false));
+    // (closed again if the client never gets the id)
+    let mut opened = None;
     let mut out = if let Some(ka) = scroll {
         // scroll: pin shard snapshots and return the first page
         let ms = ka.as_millis() as u64;
-        let pinned = pin(n, shards, ms)?;
+        let pinned = &opened.insert(pin(n, shards, ms)?).shards;
         let mut exec = Remote {
             node: n,
             shards: pinned.iter().map(|x| x.clone_rs()).collect(),
@@ -4847,7 +4957,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
             exec.dfs = Some(exec.collect_dfs()?);
         }
         let (mut o, page) = search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?;
-        let st = json!({"ctx": encode_rs(&pinned), "body": b, "params": params, "cursor": encode_cursor(page.last()), "ms": ms, "dfs": exec.dfs});
+        let st = json!({"ctx": encode_rs(pinned), "body": b, "params": params, "cursor": encode_cursor(page.last()), "ms": ms, "dfs": exec.dfs});
         o["_scroll_id"] = J::String(crate::scope::seal(format!("cdbS{}", hex(st.to_string().as_bytes()))));
         o
     } else {
@@ -4873,7 +4983,11 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     }
     crate::percolate::fill_hits(&mut out, &rewritten.slots);
     crate::join::fill_inner_hits(&n.server, idx.copied().unwrap_or("_all"), &mut out, &inner)?;
-    ok(crate::api::with_took_first(out, t0))
+    let answer = ok(crate::api::with_took_first(out, t0))?;
+    if let Some(p) = opened {
+        p.keep();
+    }
+    Ok(answer)
 }
 
 /// The numbers of every shard of an index, each from the node of its primary.
@@ -5216,9 +5330,37 @@ fn decode_pit(id: &str) -> EsResult<(Vec<RShard>, Option<J>)> {
     })
 }
 
+/// Contexts opened on the nodes for a request: they are closed when it ends before their id is on its way.
+struct Pinned<'a> {
+    node: &'a Node,
+    shards: Vec<RShard>,
+}
+
+impl Pinned<'_> {
+    /// The client has their id now.
+    fn keep(mut self) {
+        self.shards = Vec::new();
+    }
+}
+
+impl Drop for Pinned<'_> {
+    fn drop(&mut self) {
+        let _firm = cdb_common::sync::Firm::new();
+        for (node, id) in self.shards.iter().filter_map(|rs| rs.ctx.as_ref()) {
+            if let Some(addr) = self.node.node_addr(node) {
+                let r = self.node.req(&addr, "/_internal/ctx/close");
+                release_later(r, json!({ "id": id }).to_string());
+            }
+        }
+    }
+}
+
 /// Open a context on a single copy of each shard.
-fn pin(n: &Node, shards: Vec<RShard>, ms: u64) -> EsResult<Vec<RShard>> {
-    let mut out = Vec::new();
+fn pin(n: &Node, shards: Vec<RShard>, ms: u64) -> EsResult<Pinned<'_>> {
+    let mut out = Pinned {
+        node: n,
+        shards: Vec::with_capacity(shards.len()),
+    };
     for mut rs in shards {
         let mut done = false;
         for c in rs.copies.clone() {
@@ -5240,7 +5382,7 @@ fn pin(n: &Node, shards: Vec<RShard>, ms: u64) -> EsResult<Vec<RShard>> {
                 format!("[{}][{}] no copy to open a context", rs.index, rs.shard),
             ));
         }
-        out.push(rs);
+        out.shards.push(rs);
     }
     Ok(out)
 }
@@ -5361,14 +5503,17 @@ fn open_pit(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
         )
     })?;
     let ms = util::parse_keep_alive(ka)?.as_millis() as u64;
-    let shards = pin(n, n.rshards(idx, req)?, ms)?;
+    let pinned = pin(n, n.rshards(idx, req)?, ms)?;
+    let shards = &pinned.shards;
     let k = shards.len();
     let context = match n.server.cat().alias_filter(idx) {
-        Some(f) => json!({"shards": encode_rs(&shards), "filter": f}),
-        None => encode_rs(&shards),
+        Some(f) => json!({"shards": encode_rs(shards), "filter": f}),
+        None => encode_rs(shards),
     };
     let id = crate::scope::seal(format!("cdbP{}", hex(context.to_string().as_bytes())));
-    ok(json!({"id": id, "_shards": {"total": k, "successful": k, "skipped": 0, "failed": 0}}))
+    let answer = ok(json!({"id": id, "_shards": {"total": k, "successful": k, "skipped": 0, "failed": 0}}))?;
+    pinned.keep();
+    Ok(answer)
 }
 
 fn close_ctxs(n: &Node, shards: &[RShard]) -> usize {
@@ -5527,7 +5672,7 @@ fn change_aliases_in(s: &mut CState, c: &J) {
     for x in list("meta") {
         if let (Some(section), Some(name)) = (x[0].as_str(), x[1].as_str()) {
             let of = s.meta.entry(section.to_string()).or_default();
-            of.insert(name.to_string(), x[2].clone());
+            of.insert(name.to_string(), Arc::new(x[2].clone()));
         }
     }
     for x in list("rolled") {

@@ -535,7 +535,7 @@ pub fn resolve_index(srv: &Server, expr: &str) -> EsResult<Response> {
 pub fn cluster_settings_get(srv: &Server, req: &Request) -> EsResult<Response> {
     let m = srv.meta("cluster_settings");
     let section = |name: &str| -> J {
-        let flat = m.get(name).cloned().unwrap_or_else(|| json!({}));
+        let flat = m.get(name).map_or_else(|| json!({}), |s| (**s).clone());
         if req.flag("flat_settings") {
             flat
         } else {

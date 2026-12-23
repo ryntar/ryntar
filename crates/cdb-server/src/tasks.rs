@@ -41,6 +41,7 @@ pub fn spawn(
     work: impl FnOnce() -> EsResult<J> + Send + 'static,
 ) -> EsResult<String> {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    crate::memgov::commit();
     lock()?.insert(
         id,
         Task {

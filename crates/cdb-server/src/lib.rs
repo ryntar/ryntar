@@ -41,7 +41,11 @@
 //! It installs no global allocator, no signal handlers and no panic hook, and does not change the limit of open
 //! files; the `ryntar-server` binary does these in its `main.rs`. In a small container it also turns transparent huge
 //! pages off and gives [`Config::release_memory`], without which memory the program's allocator keeps after it was
-//! freed counts as used. It writes its log to stderr (level `info`);
+//! freed counts as used. So that a request which takes more memory than there is ends with an error, and not the whole
+//! program, two things are needed: the global allocator is an [`Allocator`] around the one of your choice, and the
+//! program is built with `RUSTC_BOOTSTRAP=cdb_alloc` in the environment (`[env]` of its `.cargo/config.toml`), which
+//! lets one small crate, `cdb-alloc`, use an interface that is not stable yet. Without them the log warns at the start.
+//! The library writes its log to stderr (level `info`);
 //! [`init_logging`] changes the level and format and is never called by the library. Its threads for vector graph
 //! builds, segment builds, the slow log and trace export, once started, stay for the life of the process, and
 //! it uses rayon's global thread pool. Some rarely used settings are read from the environment only
@@ -194,7 +198,7 @@ pub use embed::{Builder, Server, StopHandle};
 pub use http::Limits as HttpLimits;
 #[doc(hidden)]
 pub use memgov::pretend;
-pub use memgov::{allocated, end_requests, Allocator};
+pub use memgov::{allocated, Allocator};
 pub use routes::{encode_segment, Database, Request, Response};
 pub use settings::{help, init_logging, ClusterConfig, Config, Error, KvConfig, McpConfig, TlsConfig};
 

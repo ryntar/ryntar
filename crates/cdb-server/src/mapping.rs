@@ -291,6 +291,73 @@ pub struct Mapping {
     /// root `dynamic_date_formats`
     #[serde(default)]
     pub dynamic_date_formats: Option<Vec<String>>,
+    /// about how many bytes all this takes (see [`Mapping::weigh`])
+    #[serde(skip)]
+    weight: usize,
+}
+
+/// Checks the `meta` of a field as Elasticsearch does.
+fn check_meta(path: &str, v: &J) -> EsResult<()> {
+    let bad = |what: String| Err(EsError::mapper_parsing(format!("Failed to parse mapping: {what}")));
+    let kind = |v: &J| match v {
+        J::Bool(_) => "Boolean",
+        J::Number(n) if n.is_f64() => "Double",
+        J::Number(n) if n.as_i64().is_some_and(|n| i32::try_from(n).is_ok()) => "Integer",
+        J::Number(_) => "Long",
+        J::Array(_) => "ArrayList",
+        J::Object(_) => "LinkedHashMap",
+        _ => "String",
+    };
+    let J::Object(o) = v else {
+        return bad(format!(
+            "[meta] must be an object, got {}[{v}] for field [{path}]",
+            kind(v)
+        ));
+    };
+    if o.len() > 5 {
+        return bad(format!(
+            "[meta] can't have more than 5 entries, but got {} on field [{path}]",
+            o.len()
+        ));
+    }
+    for (k, x) in o {
+        if k.encode_utf16().count() > 20 {
+            return bad(format!(
+                "[meta] keys can't be longer than 20 chars, but got [{k}] for field [{path}]"
+            ));
+        }
+        match x {
+            J::String(s) if s.encode_utf16().count() <= 50 => {}
+            J::String(s) => {
+                return bad(format!(
+                    "[meta] values can't be longer than 50 chars, but got [{s}] for field [{path}]"
+                ))
+            }
+            J::Null => return bad(format!("[meta] values can't be null (field [{path}])")),
+            x => {
+                return bad(format!(
+                    "[meta] values can only be strings, but got {}[{x}] for field [{path}]",
+                    kind(x)
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What the definition of a field takes, its names in the maps included.
+fn def_bytes(f: &FieldDef) -> usize {
+    let list = |l: &[String]| l.iter().map(|s| 24 + s.len()).sum::<usize>();
+    let extra = f.extra.iter().map(|(k, v)| 128 + k.len() + crate::util::json_heap(v));
+    2 * f.path.len()
+        + std::mem::size_of::<FieldDef>()
+        + f.source_path.len()
+        + extra.sum::<usize>()
+        + f.null_value.as_ref().map_or(0, crate::util::json_heap)
+        + list(&f.copy_to)
+        + list(&f.copy_from)
+        + list(&f.also)
+        + f.nested.as_ref().map_or(0, |n| n.len())
 }
 
 /// ES's default `dynamic_date_formats`.
@@ -349,6 +416,12 @@ fn check_dynamic_template(name: &str, t: &J) -> EsResult<()> {
         )));
     }
     Ok(())
+}
+
+fn too_heavy(most: usize) -> EsError {
+    EsError::illegal(format!(
+        "Limit of [{most}] bytes of field definitions has been exceeded"
+    ))
 }
 
 /// Bytes the names of the fields of an index may take, and those of its flattened keys: a mapping stays in memory, a
@@ -1009,6 +1082,9 @@ impl Mapping {
     fn apply_options(&mut self, path: &str, v: &J) -> EsResult<()> {
         let Some(o) = v.as_object() else { return Ok(()) };
         let declared = o.get("type").and_then(|t| t.as_str()).unwrap_or("object");
+        if let Some(meta) = o.get("meta") {
+            check_meta(path, meta)?;
+        }
         let mut copy_to: Vec<String> = Vec::new();
         {
             let Some(def) = self.fields.get_mut(path) else {
@@ -1048,6 +1124,9 @@ impl Mapping {
                                 )))
                             }
                         };
+                        // (a target named twice still gets a value once)
+                        let mut seen = std::collections::HashSet::new();
+                        copy_to.retain(|t| seen.insert(t.clone()));
                         def.extra.insert(k.clone(), x.clone());
                     }
                     "ignore_malformed" => {
@@ -1144,10 +1223,9 @@ impl Mapping {
         // the targets learn where their values come from (text targets read them from `_source`)
         let source = self.fields.get(path).map(|d| d.source_path.clone()).unwrap_or_default();
         for target in copy_to {
+            // (one that was there already is taken out by `resolve`)
             if let Some(t) = self.fields.get_mut(&target) {
-                if !t.copy_from.contains(&source) {
-                    t.copy_from.push(source.clone());
-                }
+                t.copy_from.push(source.clone());
             }
         }
         Ok(())
@@ -1156,16 +1234,21 @@ impl Mapping {
     /// Links `copy_to` targets declared after their sources, and resolves normalizers against the analysis
     /// settings of the index. Called whenever the mapping or the settings change.
     pub fn resolve(&mut self, analysis: &J) -> EsResult<()> {
-        let links: Vec<(String, String)> = self
+        use std::collections::{HashMap, HashSet};
+        let sources: Vec<(String, Vec<String>)> = self
             .fields
             .values()
-            .flat_map(|f| f.copy_to.iter().map(|t| (f.source_path.clone(), t.clone())))
+            .filter(|f| !f.copy_to.is_empty())
+            .map(|f| (f.source_path.clone(), f.copy_to.clone()))
             .collect();
-        for (source, target) in links {
+        // (a source is written down at each of its targets: long names by many targets are more than the request)
+        let mut known: HashMap<&str, HashSet<String>> = HashMap::new();
+        let mut bytes = 0;
+        for (source, target) in sources.iter().flat_map(|(s, ts)| ts.iter().map(move |t| (s, t))) {
             // a value may be copied to the nested object it is in or to an enclosing level, nowhere else
             if !self.nested.is_empty() {
-                let to = self.fields.get(&target).and_then(|t| t.nested.as_deref());
-                let from = self.fields.get(&source).and_then(|s| s.nested.as_deref());
+                let to = self.fields.get(target).and_then(|t| t.nested.as_deref());
+                let from = self.fields.get(source).and_then(|s| s.nested.as_deref());
                 let inside = |inner: &str, outer: &str| {
                     inner == outer || inner.strip_prefix(outer).is_some_and(|r| r.starts_with('.'))
                 };
@@ -1179,12 +1262,26 @@ impl Mapping {
                 }
             }
             // (a target that is not mapped yet is mapped by the first value it receives)
-            if let Some(t) = self.fields.get_mut(&target) {
-                if !t.copy_from.contains(&source) {
-                    t.copy_from.push(source);
+            if let Some(t) = self.fields.get_mut(target) {
+                let seen = known.entry(target).or_insert_with(|| {
+                    let mut seen = HashSet::new();
+                    t.copy_from.retain(|s| seen.insert(s.clone()));
+                    bytes += t.copy_from.iter().map(|s| s.len()).sum::<usize>();
+                    seen
+                });
+                if seen.insert(source.clone()) {
+                    bytes += source.len();
+                    let most = most_path_bytes();
+                    if bytes > most {
+                        return Err(EsError::illegal(format!(
+                            "Limit of [{most}] bytes of field names in [copy_to] has been exceeded"
+                        )));
+                    }
+                    t.copy_from.push(source.clone());
                 }
             }
         }
+        self.set_weight();
         self.constants = self
             .fields
             .values()
@@ -1235,7 +1332,11 @@ impl Mapping {
             .fields
             .get(root)
             .filter(|r| r.declared.as_deref() == Some("rank_features"))
-            .map(|r| r.extra.clone());
+            .map(|r| {
+                // (the only option a feature is indexed and searched by)
+                let impact = r.extra.get_key_value("positive_score_impact");
+                impact.map(|(k, v)| (k.clone(), v.clone())).into_iter().collect()
+            });
         let ty = match features {
             Some(_) => FType::Float,
             None => FType::Keyword { ignore_above: None },
@@ -1247,6 +1348,7 @@ impl Mapping {
                 f.declared = Some("rank_feature".into());
                 f.extra = extra;
             }
+            self.weight += def_bytes(f);
         }
         Ok(())
     }
@@ -1337,12 +1439,61 @@ impl Mapping {
             self.meta = Some(meta.clone()).filter(|x| !x.is_null());
         }
         if let Some(p) = m.get("properties").and_then(|p| p.as_object()) {
-            let before = self.path_bytes();
+            let before = (self.path_bytes(), self.hidden_bytes());
             self.merge_properties("", p)?;
-            let more = self.path_bytes().saturating_sub(before);
+            // (the relations of a join field are hidden fields)
+            let hidden = self.hidden_bytes();
+            let more = (self.path_bytes() + hidden).saturating_sub(before.0 + before.1);
             self.check_paths(0, more)?;
+            if hidden > before.1 && hidden > most_path_bytes() {
+                return Err(too_heavy(most_path_bytes()));
+            }
         }
+        let weight = self.weigh();
+        if weight > self.weight {
+            self.check_weight(weight - self.weight)?;
+        }
+        self.weight = weight;
         Ok(())
+    }
+
+    /// About how many bytes the mapping takes.
+    fn weigh(&self) -> usize {
+        use crate::util::json_heap;
+        let named = |k: &String, v: &J| 128 + 2 * k.len() + json_heap(v);
+        self.fields.values().map(def_bytes).sum::<usize>()
+            + self.objects.iter().map(|o| 48 + o.len()).sum::<usize>()
+            + self.dynamic_templates.iter().map(|(k, v)| named(k, v)).sum::<usize>()
+            + self.declared.iter().map(|(k, v)| named(k, v)).sum::<usize>()
+            + self.meta.as_ref().map_or(0, json_heap)
+    }
+
+    /// Whether the definitions may take `more` bytes than now. A mapping is copied while it is changed, for every node
+    /// of a cluster and for the catalog, and most of that cannot be refused.
+    fn check_weight(&self, more: usize) -> EsResult<()> {
+        const SMALL: usize = 4 << 10;
+        let most = 4 * most_path_bytes();
+        if self.weight + more <= most
+            // (many plain fields are limited by their number, which the user has raised)
+            || self.weight + more <= self.fields.len() * SMALL
+            || crate::memgov::is_acknowledged()
+            || is_fixed()
+        {
+            return Ok(());
+        }
+        Err(too_heavy(most))
+    }
+
+    pub(crate) fn set_weight(&mut self) {
+        self.weight = self.weigh();
+    }
+
+    /// Before the mapping is copied where the work cannot be ended.
+    pub fn check_copy(&self) -> EsResult<()> {
+        if self.weight < 1 << 20 {
+            return Ok(());
+        }
+        crate::memgov::check_room(2 * self.weight, "mapping")
     }
 
     /// Type for a new field from a document value (dynamic: true), taking dynamic_templates into account.
@@ -1378,6 +1529,11 @@ impl Mapping {
     fn path_bytes(&self) -> usize {
         let fields = self.fields.values().filter(|f| !f.hidden).map(|f| f.path.len());
         fields.sum::<usize>() + self.objects.iter().map(|p| p.len()).sum::<usize>()
+    }
+
+    fn hidden_bytes(&self) -> usize {
+        let hidden = self.fields.values().filter(|f| f.hidden);
+        hidden.map(|f| f.path.len()).sum()
     }
 
     pub fn dynamic_field(&mut self, path: &str, v: &J) -> EsResult<Option<()>> {
@@ -1440,10 +1596,19 @@ impl Mapping {
             _ => return Ok(None),
         };
         let name = path.rsplit('.').next().unwrap_or(path);
-        for (_, t) in self.dynamic_templates.clone() {
-            if template_matches(&t, name, path, mtype) {
-                if let Some(m) = t.get("mapping") {
-                    let mut m = m.clone();
+        // (the field and what it may have beside its options)
+        let plain = 2 * std::mem::size_of::<FieldDef>() + 6 * path.len();
+        let found = self.dynamic_templates.iter().find_map(|(_, t)| {
+            let m = t.get("mapping")?;
+            template_matches(t, name, path, mtype).then_some(m)
+        });
+        let more = plain + found.map_or(0, crate::util::json_heap);
+        self.check_weight(more)?;
+        let found = found.cloned();
+        self.weight += more;
+        {
+            {
+                if let Some(mut m) = found {
                     if let Some(o) = m.as_object_mut() {
                         if o.get("type").is_none_or(|t| t.is_null()) {
                             // (the type the value has: without one it would be an object)

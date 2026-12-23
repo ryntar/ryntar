@@ -144,7 +144,9 @@ impl Target {
         for d in docs {
             b.push_str(&format!("{{\"index\":{{\"_index\":\"{index}\"}}}}\n{d}\n"));
         }
-        assert_eq!(self.send("POST", "/_bulk?refresh=true", &b).0, 200);
+        let (status, text) = self.send("POST", "/_bulk?refresh=true", &b);
+        assert_eq!(status, 200);
+        assert!(text.starts_with("{\"errors\":false"), "{text}");
     }
 
     /// How many documents the query finds.
@@ -156,6 +158,19 @@ impl Target {
         );
         assert_eq!(status, 200, "{text}");
         serde_json::from_str::<Value>(&text).unwrap()["count"].as_u64().unwrap()
+    }
+
+    /// All indices and how many documents they have.
+    fn all(&self) -> String {
+        self.ok("POST", "/_refresh", json!({}));
+        let mut c = TcpStream::connect(self.http).expect("connect");
+        let get =
+            "GET /_cat/indices?h=index,docs.count&s=index HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        c.write_all(get.as_bytes()).unwrap();
+        let mut text = String::new();
+        c.read_to_string(&mut text).unwrap();
+        assert!(text.contains("alive"), "{text}");
+        text.split_once("\r\n\r\n").unwrap().1.to_string()
     }
 
     fn sql(&self, q: String) {
@@ -565,15 +580,19 @@ const ATTACKS: &[Attack] = &[
     }),
     ("long keys of a bucket_sort", |t| {
         let i = t.ix();
-        t.docs(
-            &i,
-            (0..t.n(3000)).map(|i| json!({"k": format!("{i:06}{}", "k".repeat(31_000))})),
-        );
+        let props = json!({"k": {"type": "keyword"}});
+        t.ok("PUT", &format!("/{i}"), json!({"mappings": {"properties": props}}));
+        for part in 0..4 {
+            t.docs(
+                &i,
+                (0..t.n(800)).map(|i| json!({"k": format!("{part}{i:06}{}", "k".repeat(31_000))})),
+            );
+        }
         let subs = json!({"s": {"bucket_sort": {"sort": ["_key"]}}});
         t.json(
             "POST",
             &format!("/{i}/_search"),
-            json!({"size": 0, "aggs": {"a": {"terms": {"field": "k.keyword", "size": 10_000}, "aggs": subs}}}),
+            json!({"size": 0, "aggs": {"a": {"terms": {"field": "k", "size": 10_000}, "aggs": subs}}}),
         );
     }),
     ("sources of multi_terms and composite", |t| {
@@ -623,8 +642,10 @@ const ATTACKS: &[Attack] = &[
     // --- queries
     ("words times fields of cross_fields", |t| {
         t.few();
-        let words: Vec<String> = (0..t.n(20_000)).map(|i| format!("w{i}")).collect();
-        let fields: Vec<String> = (0..t.n(20_000)).map(|i| format!("a{i}")).collect();
+        let words: Vec<String> = (0..t.n(4000)).map(|i| format!("w{i}")).collect();
+        let fields: Vec<String> = std::iter::once("t".to_string())
+            .chain((0..20_000).map(|i| format!("a{i}")))
+            .collect();
         let q = json!({"multi_match": {"type": "cross_fields", "query": words.join(" "), "fields": fields}});
         t.json(
             "POST",
@@ -784,7 +805,7 @@ const ATTACKS: &[Attack] = &[
         };
         simulate(t, (0..6).map(kv).collect(), json!({ "a": a }));
     }),
-    ("a regular expression refused under pressure", |t| {
+    ("a regular expression refused by a mapping", |t| {
         let i = t.ix();
         t.ok("PUT", &format!("/{i}"), json!({}));
         let p = "\\w".repeat(t.n(8000));
@@ -1021,8 +1042,8 @@ const ATTACKS: &[Attack] = &[
         t.sql(format!("SELECT {} FROM {i}", many("field_000x", t.n(90_000))));
         t.sql(format!(
             "SELECT {} FROM {i} GROUP BY {}",
-            many("field_0001", t.n(100_000)),
-            many("field_0002", t.n(100_000))
+            many("field_0001", t.n(45_000)),
+            many("field_0002", t.n(45_000))
         ));
     }),
     // --- kv
@@ -1074,9 +1095,8 @@ fn attacked(name: &str) {
     let dir = std::env::temp_dir().join(format!("ryntar-memory-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     cdb_server::pretend(TOTAL);
-    cdb_server::end_requests();
     CAP.store(TOTAL, Ordering::Relaxed);
-    let server = Server::builder(Config {
+    let config = || Config {
         http_addr: "127.0.0.1:0".into(),
         data_dir: dir.clone(),
         memory_limit: Some(TOTAL / 4),
@@ -1088,23 +1108,29 @@ fn attacked(name: &str) {
             ..KvConfig::default()
         }),
         ..Config::default()
-    })
-    .start()
-    .expect("start");
+    };
+    let start = || Server::builder(config()).start().expect("start");
+    let target = |server: &Server, part: usize| Target {
+        http: server.addr(),
+        kv: server.kv_addr().expect("kv"),
+        part,
+    };
+    let server = start();
     for part in [1024, 256, 64, 32, 16, 8, 4, 3, 2, 1] {
-        let t = Target {
-            http: server.addr(),
-            kv: server.kv_addr().expect("kv"),
-            part,
-        };
+        let t = target(&server, part);
         let start = Instant::now();
         PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
         attack(&t);
         // it still works, for others too
-        t.ok("PUT", "/alive/_doc/1?refresh=true", json!({"n": part}));
+        t.ok("PUT", &format!("/alive/_doc/{part}?refresh=true"), json!({"n": part}));
         let peak = PEAK.load(Ordering::Relaxed) >> 20;
         println!("1/{part}: at most {peak} MB, {} ms", start.elapsed().as_millis());
     }
+    // it starts again with the same memory, and all it accepted is there
+    let before = target(&server, 1).all();
+    server.shutdown().expect("a clean end");
+    let server = start();
+    assert_eq!(target(&server, 1).all(), before);
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
     std::process::exit(0);

@@ -297,15 +297,40 @@ fn tree_of_regex(pattern: &str) -> usize {
 #[derive(Debug)]
 pub struct Groups {
     re: regex::Regex,
-    /// bytes it keeps at most: the program and the tables of one thread
+    /// bytes it keeps: the program and the tables
     pub bytes: usize,
-    /// the bytes of the tables
+    /// the bytes of the tables of one thread
     table: usize,
+    /// a copy that is not in use, with large tables
+    spare: cdb_common::sync::Mutex<Option<regex::Regex>>,
+}
+
+/// An expression with large tables of its own: one of those in use stays for the next search.
+pub struct Borrowed<'a> {
+    of: &'a Groups,
+    re: Option<regex::Regex>,
+}
+
+impl std::ops::Deref for Borrowed<'_> {
+    type Target = regex::Regex;
+    fn deref(&self) -> &regex::Regex {
+        self.re.as_ref().unwrap_or(&self.of.re)
+    }
+}
+
+impl Drop for Borrowed<'_> {
+    fn drop(&mut self) {
+        if let (Some(re), false, Ok(mut spare)) = (self.re.take(), std::thread::panicking(), self.of.spare.try_lock()) {
+            spare.get_or_insert(re);
+        }
+    }
 }
 
 impl Groups {
-    /// Tables of this size stay with the expression.
-    const KEPT: usize = 4 << 20;
+    /// Tables of this size stay with the expression for every thread that used it.
+    const KEPT: usize = 256 << 10;
+    /// Threads that are counted for them: more than that are seldom at one expression at once.
+    const THREADS: usize = 8;
 
     pub fn new(pattern: &str) -> Result<Groups, regex::Error> {
         const MOST: usize = 64 << 20;
@@ -322,23 +347,30 @@ impl Groups {
         if table > MOST {
             return Err(regex::Error::CompiledTooBig(MOST));
         }
-        let kept = if table > Groups::KEPT { 0 } else { table };
+        let kept = if table > Groups::KEPT {
+            table
+        } else {
+            table * Groups::THREADS
+        };
         Ok(Groups {
             re,
             bytes: bytes + kept,
             table,
+            spare: Default::default(),
         })
     }
 
-    /// The expression, to search with: large tables are not kept after it.
-    pub fn get(&self) -> std::borrow::Cow<'_, regex::Regex> {
-        crate::memgov::made(self.table, "regex");
-        if self.table > Groups::KEPT {
-            // (a clone has tables of its own)
-            std::borrow::Cow::Owned(self.re.clone())
-        } else {
-            std::borrow::Cow::Borrowed(&self.re)
-        }
+    /// The expression, to search with.
+    pub fn get(&self) -> Borrowed<'_> {
+        let re = (self.table > Groups::KEPT).then(|| {
+            let spare = self.spare.try_lock().ok().and_then(|mut s| s.take());
+            spare.unwrap_or_else(|| {
+                crate::memgov::made(self.table, "regex");
+                // (a clone has tables of its own)
+                self.re.clone()
+            })
+        });
+        Borrowed { of: self, re }
     }
 
     /// Whether the replacement may name the group.
@@ -711,6 +743,41 @@ pub fn read_deep<T: serde::de::DeserializeOwned>(b: &[u8]) -> serde_json::Result
     Ok(v)
 }
 
+/// How long all full names (`a.b.c`) of the JSON text `b` are together.
+pub fn names_bytes(b: &[u8]) -> usize {
+    // of every open object or array: the length of the name that leads to it, and whether it is an object
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    let (mut total, mut name, mut key, mut i) = (0usize, 0usize, false, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let start = i + 1;
+                i = start;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                if key {
+                    name = open.last().map_or(0, |o| o.0) + 1 + i.saturating_sub(start);
+                    total = total.saturating_add(name);
+                    key = false;
+                }
+            }
+            c @ (b'{' | b'[') => {
+                open.push((name, c == b'{'));
+                key = c == b'{';
+            }
+            b'}' | b']' => {
+                open.pop();
+                key = false;
+            }
+            b',' => key = open.last().is_some_and(|o| o.1),
+            _ => {}
+        }
+        i += 1;
+    }
+    total
+}
+
 /// Whether the JSON text `b` has more than `most` levels of objects and arrays.
 pub fn deeper_than(b: &[u8], most: usize) -> bool {
     let (mut at, mut i) = (0usize, 0);
@@ -761,6 +828,23 @@ pub fn json_heap(v: &serde_json::Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_names_of_a_text() {
+        // .a .a.bc .d .d.e .f
+        assert_eq!(
+            names_bytes(br#"{"a": {"bc": "x,{"}, "d": [1, {"e": "\"}"}], "f": 2}"#),
+            2 + 5 + 2 + 4 + 2
+        );
+        assert_eq!(names_bytes(b"[1, 2, \"abc\"]"), 0);
+        let deep = format!(
+            "{}1{}",
+            format!("{{\"{}\":", "k".repeat(1000)).repeat(100),
+            "}".repeat(100)
+        );
+        assert_eq!(names_bytes(deep.as_bytes()), (1..=100).map(|n| n * 1001).sum::<usize>());
+    }
+
     #[test]
     fn murmur_matches_reference() {
         // reference: Lucene StringHelper.murmurhash3_x86_32 for "hello" (seed 0) = 0x248bfa47
