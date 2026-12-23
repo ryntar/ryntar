@@ -672,6 +672,8 @@ const WORK: usize = 1 << 26;
 
 thread_local! {
     static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(WORK) };
+    /// how deep [`walk`] is in itself
+    static LEVELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOO_MANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -714,8 +716,25 @@ fn same(a: &J, b: &J) -> bool {
     }
 }
 
+/// The most levels of [`walk`] in one another. A filter in a path walks from the value it is at or from the root again,
+/// and has filters of its own: the levels of all of them are on the stack at once.
+const MAX_LEVELS: usize = 512;
+
 /// Stops at `max` paths.
 fn walk(root: &J, v: &J, segs: &[Seg], cur: &mut Vec<Step>, out: &mut Vec<Vec<Step>>, max: usize) {
+    struct Level;
+    impl Drop for Level {
+        fn drop(&mut self) {
+            LEVELS.set(LEVELS.get() - 1);
+        }
+    }
+    LEVELS.set(LEVELS.get() + 1);
+    let _level = Level;
+    if LEVELS.get() > MAX_LEVELS {
+        // (as after too much work: the path is refused)
+        LEFT.set(0);
+        return;
+    }
     let Some((seg, rest)) = segs.split_first() else {
         // (the names in it are copied too)
         let names: usize = cur.iter().map(key_len).sum();

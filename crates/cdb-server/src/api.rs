@@ -56,7 +56,8 @@ pub struct Server {
     /// the kv module, when it is on: snapshots with the global state include its keys
     pub kv: std::sync::OnceLock<Arc<cdb_kv::Kv>>,
     /// the catalog as it was last written to disk
-    saved: Mutex<String>,
+    /// of the catalog on the disk
+    saved: Mutex<Option<(u64, u64)>>,
 }
 
 /// Consecutive parts of a bulk request of about `max` bytes of documents each (one at least): the documents of a
@@ -76,6 +77,50 @@ fn bulk_windows(sizes: impl Iterator<Item = usize>, max: usize) -> Vec<std::ops:
         out.push(start..n);
     }
     out
+}
+
+/// Tells one text from another: its hash and length.
+#[derive(Default)]
+struct Digest {
+    hash: std::collections::hash_map::DefaultHasher,
+    len: u64,
+}
+
+impl Digest {
+    fn end(&self) -> (u64, u64) {
+        use std::hash::Hasher;
+        (self.hash.finish(), self.len)
+    }
+}
+
+impl std::io::Write for Digest {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        use std::hash::Hasher;
+        self.hash.write(b);
+        self.len += b.len() as u64;
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The catalog on its way to the disk.
+struct CatalogFile {
+    file: Box<dyn cdb_format::storage::StorageWrite>,
+    digest: Digest,
+}
+
+impl std::io::Write for CatalogFile {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.file.write_all(b).map_err(std::io::Error::other)?;
+        self.digest.write(b)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) fn ok(v: J) -> EsResult<Response> {
@@ -348,7 +393,7 @@ impl Server {
             kv: std::sync::OnceLock::new(),
             cluster_uuid: util::uuid(),
             snaps: Default::default(),
-            saved: Mutex::new(String::new()),
+            saved: Mutex::default(),
         }
         .started()
     }
@@ -400,8 +445,18 @@ impl Server {
         if let Some(fp) = req.param("filter_path").filter(|f| !f.is_empty()) {
             let trace = crate::obs::current();
             let _t = crate::obs::timer(&trace, 0, "filter_path", || J::Null);
-            if let Ok(v) = serde_json::from_slice::<J>(&resp.body) {
-                resp.body = util::to_json_bytes(&filter_path(v, fp));
+            let filtered = crate::memgov::guarded(|| {
+                // (the answer as a tree, with the text it is read from beside it)
+                crate::memgov::made(resp.body.len().saturating_mul(2), "<http_response>");
+                Ok(match serde_json::from_slice::<J>(&resp.body) {
+                    Ok(v) => Some(util::to_json_bytes(&filter_path(v, fp))),
+                    Err(_) => None,
+                })
+            });
+            match filtered {
+                Ok(Some(body)) => resp.body = body,
+                Ok(None) => {}
+                Err(e) => resp = Response::json(e.status, crate::util_fmt::to_vec(&e.to_json())),
             }
         }
         cdb_common::metrics::METRICS.queries_total.inc();
@@ -607,43 +662,76 @@ impl Server {
         self.route_local(req)
     }
 
-    /// Serialized catalog (indices: uuid, settings, mapping; aliases) for saving to disk.
-    pub fn catalog_json(&self) -> J {
-        let cat = self.cat();
-        let mut idx = Map::new();
-        for (n, i) in &cat.indices {
-            let st = i
-                .settings
-                .read()
-                .map(|s| serde_json::to_value(&*s).unwrap_or(J::Null))
-                .unwrap_or(J::Null);
-            let (generation, mapping) = i.mapping.stamped();
-            idx.insert(
-                n.clone(),
-                json!({"settings": st, "mapping": serde_json::to_value(&*mapping).unwrap_or(J::Null), "generation": generation}),
-            );
+    /// The catalog (indices: uuid, settings, mapping; aliases) as it is saved to disk, written as it is read: a tree or
+    /// a text of all mappings beside the mappings themselves may be more than the memory has left.
+    fn write_catalog(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        #[derive(serde::Serialize)]
+        struct One<'a> {
+            settings: &'a Settings,
+            mapping: &'a Mapping,
+            generation: u64,
         }
-        json!({
-            "indices": idx,
-            "aliases": serde_json::to_value(&cat.aliases).unwrap_or(J::Null),
-            "templates": serde_json::to_value(&cat.templates).unwrap_or(J::Null),
-            "meta": serde_json::to_value(&cat.meta).unwrap_or(J::Null),
-        })
+        // (the lock is not held while the disk is written)
+        let (indices, rest) = {
+            let cat = self.cat();
+            let indices: Vec<(String, Arc<Index>)> = cat.indices.iter().map(|(n, i)| (n.clone(), i.clone())).collect();
+            let rest = [
+                ("aliases", serde_json::to_vec(&cat.aliases)?),
+                ("templates", serde_json::to_vec(&cat.templates)?),
+                ("meta", serde_json::to_vec(&cat.meta)?),
+            ];
+            (indices, rest)
+        };
+        w.write_all(b"{\"indices\":{")?;
+        for (i, (name, index)) in indices.iter().enumerate() {
+            if i > 0 {
+                w.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut *w, name)?;
+            w.write_all(b":")?;
+            let settings = index.settings.read().unwrap_or_else(|p| p.into_inner()).clone();
+            let (generation, mapping) = index.mapping.stamped();
+            serde_json::to_writer(
+                &mut *w,
+                &One {
+                    settings: &settings,
+                    mapping: &mapping,
+                    generation,
+                },
+            )?;
+        }
+        w.write_all(b"}")?;
+        for (name, text) in rest {
+            write!(w, ",\"{name}\":")?;
+            w.write_all(&text)?;
+        }
+        w.write_all(b"}")
     }
 
     /// Write the catalog (atomically: temp file + rename) if it changed since the last write.
     pub fn save_catalog(&self) -> EsResult<()> {
         // (one writer at a time, from reading the state to the rename: an older state never replaces a newer one)
         let mut last = self.saved.lock().unwrap_or_else(|p| p.into_inner());
-        let s = self.catalog_json().to_string();
-        if s == *last {
+        let failed = |e: std::io::Error| EsError::new(500, "exception", format!("catalog.json: {e}"));
+        // (both through a buffer of one size, so that both hash the same pieces)
+        const PIECE: usize = 64 << 10;
+        let mut now = std::io::BufWriter::with_capacity(PIECE, Digest::default());
+        self.write_catalog(&mut now).map_err(failed)?;
+        let now = now.into_inner().map_err(|e| failed(e.into_error()))?.end();
+        if *last == Some(now) {
             return Ok(());
         }
-        let mut w = self.storage.create("catalog.json.tmp")?;
-        w.write_all(s.as_bytes())?;
-        w.finish()?;
+        let file = CatalogFile {
+            file: self.storage.create("catalog.json.tmp")?,
+            digest: Digest::default(),
+        };
+        let mut w = std::io::BufWriter::with_capacity(PIECE, file);
+        self.write_catalog(&mut w).map_err(failed)?;
+        let done = w.into_inner().map_err(|e| failed(e.into_error()))?;
+        done.file.finish()?;
         self.storage.rename("catalog.json.tmp", "catalog.json")?;
-        *last = s;
+        // (of what was written: it may have changed since it was looked at)
+        *last = Some(done.digest.end());
         Ok(())
     }
 
@@ -679,9 +767,12 @@ impl Server {
                 .map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
             let known = (d["generation"].as_u64().unwrap_or(0), mapping);
             let (generation, mapping) = Index::later_mapping(&*self.storage, &settings.uuid, known)?;
-            let idx = Index::new(n, settings, mapping, self.storage.clone(), self.cache.clone())?
-                .with_generation(generation)
-                .into_shared();
+            // (an index that is there: no shortage of memory may leave it out)
+            let idx = crate::memgov::acknowledged(|| {
+                Index::new(n, settings, mapping, self.storage.clone(), self.cache.clone())
+            })?
+            .with_generation(generation)
+            .into_shared();
             idx.load_local()?;
             cat.indices.insert(n.clone(), idx);
         }
@@ -3794,7 +3885,10 @@ impl Server {
                 }
             }
         }
-        ok(json!({"took": t0.elapsed().as_millis() as u64, "responses": responses}))
+        ok(util::object([
+            ("took", json!(t0.elapsed().as_millis() as u64)),
+            ("responses", responses.into()),
+        ]))
     }
 
     /// Debug: text field statistics per shard (doc_count, sum_ttf, term df).
@@ -4026,7 +4120,7 @@ impl Server {
             last_pos += 1 + end_pos;
             base_offset += n + 1;
         }
-        ok(json!({ "tokens": tokens }))
+        ok(util::object([("tokens", tokens.into())]))
     }
 }
 
@@ -8350,7 +8444,11 @@ mod server_tests {
         assert_eq!(call(&s, "PUT", "/_cluster/settings", "{}").0, 400);
         // the settings survive in the catalog
         assert_eq!(
-            s.catalog_json()["meta"]["cluster_settings"]["persistent"],
+            {
+                let mut b = Vec::new();
+                s.write_catalog(&mut b).unwrap();
+                serde_json::from_slice::<J>(&b).unwrap()
+            }["meta"]["cluster_settings"]["persistent"],
             json!({"cluster.routing.allocation.enable": "all"})
         );
         // cluster state, stats, nodes

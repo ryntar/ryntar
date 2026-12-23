@@ -149,7 +149,24 @@ fn type_name(v: &J) -> &'static str {
     }
 }
 
+/// Before a processor makes `more` bytes of a text or list that has `now`: values multiply (a separator for each
+/// element, a replacement for each match), so each part is counted before it is made.
+fn grows(now: usize, more: usize) {
+    if now.saturating_add(more) > MAX_RENDERED {
+        crate::memgov::raise(failed(format!(
+            "a processor makes a value of more than the limit of [{MAX_RENDERED}] bytes"
+        )));
+    }
+    crate::memgov::made(more.saturating_add(32), "<ingest>");
+    // (a text that grows is copied into one twice as large from time to time)
+    let new = now + more;
+    if new > 1 << 20 && new.next_power_of_two() != now.next_power_of_two() {
+        crate::memgov::take(2 * new, "<ingest>");
+    }
+}
+
 fn text(v: &J) -> String {
+    crate::memgov::made(crate::util::json_heap(v), "<ingest>");
     match v {
         J::String(s) => s.clone(),
         J::Null => String::new(),
@@ -157,7 +174,7 @@ fn text(v: &J) -> String {
     }
 }
 
-/// The longest text a template may make.
+/// The longest text a template or another processor may make: as long as a request may be.
 const MAX_RENDERED: usize = 100 << 20;
 
 /// A template: `{{field}}` and `{{{field}}}` are replaced by the field's value.
@@ -165,6 +182,7 @@ fn render(template: &str, doc: &J) -> String {
     if !template.contains("{{") {
         return template.to_string();
     }
+    crate::memgov::made(template.len(), "<ingest>");
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
@@ -175,12 +193,9 @@ fn render(template: &str, doc: &J) -> String {
             Some(end) => {
                 let name = rest[start + open..start + open + end].trim();
                 if let Some(v) = get(doc, name) {
-                    out.push_str(&text(v));
-                }
-                if out.len() > MAX_RENDERED {
-                    crate::memgov::raise(failed(format!(
-                        "a template makes more than the limit of [{MAX_RENDERED}] bytes"
-                    )));
+                    let v = text(v);
+                    grows(out.len(), v.len());
+                    out.push_str(&v);
                 }
                 rest = &rest[start + open + end + close.len()..];
             }
@@ -199,7 +214,14 @@ fn render_value(v: &J, doc: &J) -> J {
     match v {
         J::String(s) => J::String(render(s, doc)),
         J::Array(a) => J::Array(a.iter().map(|x| render_value(x, doc)).collect()),
-        J::Object(o) => J::Object(o.iter().map(|(k, x)| (k.clone(), render_value(x, doc))).collect()),
+        J::Object(o) => J::Object(
+            o.iter()
+                .map(|(k, x)| {
+                    crate::memgov::made(k.len() + 128, "<ingest>");
+                    (k.clone(), render_value(x, doc))
+                })
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -260,7 +282,11 @@ fn read<'a>(doc: &'a J, field: &str, ignore_missing: bool) -> EsResult<Option<&'
         Some(J::Null) | None if ignore_missing => Ok(None),
         Some(J::Null) => Err(failed(format!("field [{field}] is null, cannot process it."))),
         None => Err(missing_field(doc, field)),
-        Some(v) => Ok(Some(v)),
+        // (what a processor reads it copies, once at least)
+        Some(v) => {
+            crate::memgov::made(crate::util::json_heap(v), "<ingest>");
+            Ok(Some(v))
+        }
     }
 }
 
@@ -352,15 +378,15 @@ fn java_replacement(java: &str) -> String {
 }
 
 /// Compiles a processor regex once and reuses it across documents (bounded cache).
-fn cached_regex(pattern: &str) -> Result<std::sync::Arc<regex::Regex>, regex::Error> {
+pub(crate) fn cached_regex(pattern: &str) -> Result<std::sync::Arc<crate::util::Groups>, regex::Error> {
     use std::sync::{Arc, Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<crate::util::Compiled<Arc<regex::Regex>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<crate::util::Compiled<Arc<crate::util::Groups>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     if let Some(re) = cache.lock().ok().and_then(|c| c.get(pattern)) {
         return Ok(re);
     }
-    let (re, bytes) = crate::util::regex_and_size(pattern)?;
-    let re = Arc::new(re);
+    let re = Arc::new(crate::util::Groups::new(pattern)?);
+    let bytes = re.bytes;
     if let Ok(mut c) = cache.lock() {
         c.insert(pattern.to_string(), re.clone(), bytes);
     }
@@ -605,7 +631,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let value = match (cfg.get("value"), opt_str(cfg, "copy_from")) {
                 (Some(v), None) => render_value(v, doc),
                 (None, Some(from)) => match get(doc, from) {
-                    Some(v) => v.clone(),
+                    Some(v) => {
+                        crate::memgov::made(crate::util::json_heap(v), "<ingest>");
+                        v.clone()
+                    }
                     None if flag(cfg, "ignore_empty_value", false) => J::Null,
                     None => return Err(missing_field(doc, from)),
                 },
@@ -749,8 +778,35 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let re = cached_regex(need_str(kind, cfg, "pattern")?)
                 .map_err(|e| bad(format!("[pattern] Invalid regex pattern. {e}")))?;
             let replacement = java_replacement(need_str(kind, cfg, "replacement")?);
+            let re = re.get();
+            // (without a group in it the replacement is text, and the groups need not be found)
+            let plain = (!replacement.contains('$')).then_some(replacement.as_str());
             map_string(doc, cfg, kind, |s| {
-                Ok(J::String(re.replace_all(s, replacement.as_str()).into_owned()))
+                let mut out = String::new();
+                let mut at = 0;
+                let mut add = |from: usize, to: usize, with: &str| {
+                    grows(out.len(), from - at + with.len());
+                    out.push_str(&s[at..from]);
+                    out.push_str(with);
+                    at = to;
+                };
+                match plain {
+                    Some(with) => re.find_iter(s).for_each(|m| add(m.start(), m.end(), with)),
+                    None => {
+                        for c in re.captures_iter(s) {
+                            let Some(m) = c.get(0) else { continue };
+                            // (a group may be named in it any number of times)
+                            let widest = c.iter().flatten().map(|g| g.len()).max().unwrap_or(0);
+                            let groups = replacement.bytes().filter(|b| *b == b'$').count();
+                            grows(0, replacement.len() + widest.saturating_mul(groups));
+                            let mut with = String::new();
+                            c.expand(&replacement, &mut with);
+                            add(m.start(), m.end(), &with);
+                        }
+                    }
+                }
+                add(s.len(), s.len(), "");
+                Ok(J::String(out))
             })?
         }
         "split" => {
@@ -758,7 +814,12 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 .map_err(|e| bad(format!("[separator] Invalid regex pattern. {e}")))?;
             let keep_trailing = flag(cfg, "preserve_trailing", false);
             map_string(doc, cfg, kind, |s| {
-                let mut parts: Vec<&str> = re.split(s).collect();
+                let mut parts: Vec<&str> = Vec::new();
+                for p in re.split(s) {
+                    // (its place here, then a value of its own)
+                    crate::memgov::made(p.len() + 128, "<ingest>");
+                    parts.push(p);
+                }
                 if !keep_trailing {
                     while parts.last() == Some(&"") && parts.len() > 1 {
                         parts.pop();
@@ -777,7 +838,15 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     type_name(v)
                 ))
             })?;
-            let joined = a.iter().map(text).collect::<Vec<_>>().join(sep);
+            let mut joined = String::new();
+            for (i, x) in a.iter().enumerate() {
+                let x = text(x);
+                grows(joined.len(), sep.len() + x.len());
+                if i > 0 {
+                    joined.push_str(sep);
+                }
+                joined.push_str(&x);
+            }
             set(doc, opt_str(cfg, "target_field").unwrap_or(field), J::String(joined))?;
         }
         "append" => {
@@ -791,6 +860,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 J::Array(a) => a,
                 other => vec![other],
             };
+            let there = get(doc, &field).map_or(0, crate::util::json_heap);
+            crate::memgov::made(there, "<ingest>");
             let mut list = match get(doc, &field) {
                 None => {
                     // a path through a value that is not an object cannot be appended to
@@ -1321,10 +1392,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let fields = fingerprint_fields(cfg)?;
             let method = opt_str(cfg, "method").unwrap_or("SHA-1");
             let mut buf: Vec<u8> = opt_str(cfg, "salt").unwrap_or("").as_bytes().to_vec();
-            let mut stack: Vec<FpItem> = Vec::new();
+            let mut stack: Vec<FpItem<'_>> = Vec::new();
             for f in fields.iter().rev() {
                 match read(doc, f, true)? {
-                    Some(v) if !v.is_null() => stack.push(FpItem::Value(v.clone())),
+                    Some(v) if !v.is_null() => stack.push(FpItem::Value(v)),
                     _ if ignore_missing => {}
                     _ => return Err(failed(format!("missing field [{f}] when calculating fingerprint"))),
                 }
@@ -1332,19 +1403,21 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             while let Some(item) = stack.pop() {
                 match item {
                     FpItem::Entry(k, v) => {
+                        grows(buf.len(), k.len());
                         buf.push(0);
                         buf.extend_from_slice(k.as_bytes());
                         stack.push(FpItem::Value(v));
                     }
-                    FpItem::Value(J::Array(a)) => stack.extend(a.into_iter().rev().map(FpItem::Value)),
+                    FpItem::Value(J::Array(a)) => stack.extend(a.iter().rev().map(FpItem::Value)),
                     FpItem::Value(J::Object(o)) => {
-                        let mut e: Vec<(String, J)> = o.into_iter().collect();
-                        e.sort_by(|a, b| java_cmp(&a.0, &b.0));
+                        let mut e: Vec<(&String, &J)> = o.iter().collect();
+                        e.sort_by(|a, b| java_cmp(a.0, b.0));
                         stack.extend(e.into_iter().rev().map(|(k, v)| FpItem::Entry(k, v)));
                     }
                     FpItem::Value(v) => {
+                        grows(buf.len(), v.as_str().map_or(32, str::len));
                         buf.push(0);
-                        fp_bytes(&v, &mut buf);
+                        fp_bytes(v, &mut buf);
                     }
                 }
             }
@@ -1691,9 +1764,9 @@ fn community_flow(
     Ok(out)
 }
 
-enum FpItem {
-    Value(J),
-    Entry(String, J),
+enum FpItem<'a> {
+    Value(&'a J),
+    Entry(&'a str, &'a J),
 }
 
 /// Java's `String.compareTo`: by UTF-16 code units.
@@ -2553,11 +2626,11 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
         doc["_version"] = json!("-3");
         out.push(match run_pipeline(&pipeline, &mut doc, &cx) {
             Ok(Step::Drop) => J::Null,
-            Ok(Step::Next | Step::Terminate | Step::Reroute) => json!({ "doc": doc }),
+            Ok(Step::Next | Step::Terminate | Step::Reroute) => crate::util::object([("doc", doc)]),
             Err(e) => json!({ "error": e.to_json()["error"] }),
         });
     }
-    ok(json!({ "docs": out }))
+    ok(crate::util::object([("docs", out.into())]))
 }
 
 /// A date of the `date` / `date_index_name` processors: the first of `formats` that parses it.

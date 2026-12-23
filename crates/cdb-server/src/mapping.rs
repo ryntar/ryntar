@@ -326,7 +326,7 @@ fn check_dynamic_template(name: &str, t: &J) -> EsResult<()> {
                 Some("regex") => {
                     for key in ["match", "unmatch"] {
                         for p in template_patterns(o.get(key)).unwrap_or_default() {
-                            regex::Regex::new(&p).map_err(|e| {
+                            crate::util::regex_and_size(&p).map_err(|e| {
                                 bad(format!("Pattern [{p}] of type [regex] is invalid. Cannot create dynamic template [{name}]: {e}"))
                             })?;
                         }
@@ -356,7 +356,7 @@ fn template_matches(t: &J, name: &str, path: &str, mtype: &str) -> bool {
     let regex = t.get("match_pattern").and_then(|x| x.as_str()) == Some("regex");
     let name_like = |p: &str| {
         if regex {
-            regex::Regex::new(p).is_ok_and(|r| r.is_match(name))
+            crate::ingest::cached_regex(p).is_ok_and(|r| r.is_match(name))
         } else {
             crate::util::wildcard(p, name)
         }
@@ -865,6 +865,8 @@ impl Mapping {
                 format!("{prefix}.{name}")
             };
             check_levels(&path, MAX_LEVELS)?;
+            // (a long name of an object is copied for each field in it)
+            crate::memgov::try_made(6 * path.len() + 1024, "mapping")?;
             // (an empty list stands for an empty map, for clients that cannot write one, as in Elasticsearch)
             if v.as_array().is_some_and(|a| a.is_empty()) {
                 continue;
@@ -1326,6 +1328,7 @@ impl Mapping {
         }
         if let Some(p) = m.get("properties").and_then(|p| p.as_object()) {
             self.merge_properties("", p)?;
+            self.check_paths(0)?;
         }
         Ok(())
     }
@@ -1334,6 +1337,21 @@ impl Mapping {
     /// Whether new fields at `path` are left out (`dynamic: false`).
     pub fn adds_nothing(&self, path: &str) -> bool {
         self.dynamic_at(path).0 == Dynamic::False
+    }
+
+    /// Whether there is memory for the paths of the fields once `more` bytes are added. An index keeps a path some
+    /// twenty times: in the definition of its field, by name in the maps of the index and of the cluster state, in the
+    /// file of the catalog while that is written.
+    pub fn check_paths(&self, more: usize) -> EsResult<()> {
+        const COPIES: usize = 24;
+        if more != 0 && more < 256 {
+            return Ok(());
+        }
+        let all: usize = self.fields.keys().chain(&self.objects).map(|p| p.len()).sum();
+        if (all + more) * COPIES < 1 << 20 {
+            return Ok(());
+        }
+        crate::memgov::check_room((all + more) * COPIES, "mapping")
     }
 
     pub fn dynamic_field(&mut self, path: &str, v: &J) -> EsResult<Option<()>> {

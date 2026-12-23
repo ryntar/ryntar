@@ -273,7 +273,7 @@ impl V {
             }
             V::Str(s) => {
                 work(1 + s.len() / PIECE);
-                left.spend(s.len() + 2, s.len())
+                left.spend(printed(s), s.len())
             }
             V::List(l) => {
                 enter(Rc::as_ptr(l) as *const (), path)?;
@@ -291,7 +291,7 @@ impl V {
                 let m = m.borrow();
                 work(1);
                 for (k, v) in m.iter() {
-                    left.spend(k.len() + 4, 2 * NODE + k.len())?;
+                    left.spend(printed(k) + 2, 2 * NODE + k.len())?;
                     v.check_in(path, left)?;
                 }
                 path.pop();
@@ -371,8 +371,13 @@ impl V {
         Ok(())
     }
 
+    /// A new string. Whatever made it, it is counted and looked at here: a list in one statement may hold any number
+    /// of them. (The error goes up to [`Program::run`].)
     fn str(s: impl AsRef<str>) -> V {
-        made(s.as_ref().len());
+        made(s.as_ref().len() + 32);
+        if let Err(e) = check_made() {
+            crate::memgov::raise(e);
+        }
         V::Str(Rc::from(s.as_ref()))
     }
 
@@ -404,7 +409,11 @@ impl V {
             V::List(_) | V::Map(_) => {
                 let j = self.json_within(MAX_STRING_LEN)?;
                 work_checked(0)?;
-                j.to_string()
+                let s = j.to_string();
+                check_len(s.len())?;
+                made(s.len());
+                check_made()?;
+                s
             }
             other => other.to_json().to_string(),
         })
@@ -417,6 +426,16 @@ impl V {
             _ => 0,
         }
     }
+}
+
+/// The bytes of a string as JSON: a control character takes six, a quote two.
+fn printed(s: &str) -> usize {
+    let more = |b: u8| match b {
+        b'"' | b'\\' | 8 | 9 | 10 | 12 | 13 => 1,
+        0..=31 => 5,
+        _ => 0,
+    };
+    s.len() + 2 + s.bytes().map(more).sum::<usize>()
 }
 
 /// What a value may still take as JSON.
@@ -1380,6 +1399,14 @@ fn dropped(n: usize) {
     });
 }
 
+/// Bytes counted beforehand are counted anew where they are kept.
+fn dropped_bytes(bytes: usize) {
+    MADE.with(|m| {
+        let (large, all) = m.get();
+        m.set((large.saturating_sub(bytes), all));
+    });
+}
+
 /// An error once the script made too much, or the process is short of memory.
 fn check_made() -> EsResult<()> {
     let (large, all) = MADE.with(|m| m.get());
@@ -2107,8 +2134,19 @@ impl Run {
                 match name {
                     "length" => V::Int(s.chars().count() as i64),
                     "isEmpty" => V::Bool(s.is_empty()),
-                    "toLowerCase" => V::str(s.to_lowercase()),
-                    "toUpperCase" => V::str(s.to_uppercase()),
+                    // (a character may become three)
+                    "toLowerCase" | "toUpperCase" => {
+                        made(s.len().saturating_mul(3));
+                        check_made()?;
+                        let new = if name == "toLowerCase" {
+                            s.to_lowercase()
+                        } else {
+                            s.to_uppercase()
+                        };
+                        check_len(new.len())?;
+                        dropped_bytes(s.len().saturating_mul(3));
+                        V::str(new)
+                    }
                     "trim" | "strip" => V::str(s.trim()),
                     "contains" => V::Bool(s.contains(text(0)?.as_str())),
                     "startsWith" => V::Bool(s.starts_with(text(0)?.as_str())),
@@ -2300,6 +2338,11 @@ impl Program {
     /// Runs the script with the given variables (`ctx`, `params`, ...) and returns what it returned. The
     /// variables are shared with the caller: changes the script makes to `ctx` are seen in the map passed in.
     pub fn run(&self, vars: Vec<(&str, V)>) -> EsResult<V> {
+        // (an error where a value is made: see `V::str`)
+        crate::memgov::guarded(|| self.run_with(vars))
+    }
+
+    fn run_with(&self, vars: Vec<(&str, V)>) -> EsResult<V> {
         WORK.with(|w| w.set(0));
         MADE.with(|m| m.set((0, 0)));
         // (a script may put something else in the variable: what the caller holds is looked at all the same)

@@ -32,7 +32,7 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
                 let (k, o) = (kv.clone(), open.clone());
                 let spawned = std::thread::Builder::new()
                     .name("kv-conn".into())
-                    .stack_size(4 << 20)
+                    .stack_size(crate::STACK)
                     .spawn(move || {
                         // (a panic ends this connection only, and gives back its place)
                         if let Ok(mut sess) = Session::new(k, s, addr.to_string()) {

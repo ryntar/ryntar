@@ -225,7 +225,7 @@ fn java_mistake(p: &[char]) -> Option<(String, isize)> {
 }
 
 /// The pattern compiled; what Java takes and the `regex` crate does not is refused as not supported.
-fn compile(p: &str) -> EsResult<regex::Regex> {
+fn compile(p: &str) -> EsResult<crate::util::Groups> {
     let chars: Vec<char> = p.chars().collect();
     if let Some((what, at)) = java_mistake(&chars) {
         let mut text = what;
@@ -238,7 +238,7 @@ fn compile(p: &str) -> EsResult<regex::Regex> {
         }
         return Err(EsError::new(400, "pattern_syntax_exception", text));
     }
-    regex::Regex::new(p).map_err(|_| {
+    crate::util::Groups::new(p).map_err(|_| {
         EsError::unsupported(format!(
             "[rename_pattern] [{p}]: not a regular expression, or one with look-around, backreferences or possessive quantifiers"
         ))
@@ -247,7 +247,7 @@ fn compile(p: &str) -> EsResult<regex::Regex> {
 
 /// `rename_pattern` and `rename_replacement`, with the meaning of Java's `String.replaceAll`.
 struct Rename {
-    re: regex::Regex,
+    re: crate::util::Groups,
     repl: String,
 }
 
@@ -315,7 +315,7 @@ impl Rename {
     fn apply(&self, name: &str) -> EsResult<String> {
         let mut out = String::new();
         let mut at = 0;
-        for c in self.re.captures_iter(name) {
+        for c in self.re.get().captures_iter(name) {
             let Some(m) = c.get(0) else { continue };
             out.push_str(&name[at..m.start()]);
             out.push_str(&self.expand(&c)?);

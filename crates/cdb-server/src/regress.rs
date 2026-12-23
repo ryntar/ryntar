@@ -688,3 +688,69 @@ fn scripts_over_whole_segments_score_as_row_by_row() {
         "script_score": {"script": "doc['m'].value"}}}});
     assert_eq!(call("POST", "/s/_search", &q.to_string()).0, 400);
 }
+
+/// A list of no `knn` sections stood in for the query, and the filter of the alias went nowhere.
+#[test]
+fn an_empty_knn_section_keeps_the_filter_of_an_alias() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /i", r#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#);
+    for n in 0..3 {
+        good(
+            &s,
+            &format!("PUT /i/_doc/{n}?refresh=true"),
+            &json!({ "n": n }).to_string(),
+        );
+    }
+    let alias = r#"{"actions":[{"add":{"index":"i","alias":"a","filter":{"term":{"n":1}}}}]}"#;
+    good(&s, "POST /_aliases", alias);
+    for body in [
+        r#"{}"#,
+        r#"{"knn":[]}"#,
+        r#"{"knn":null}"#,
+        r#"{"knn":[],"query":{"match_all":{}}}"#,
+        r#"{"knn":[null]}"#,
+        r#"{"knn":{}}"#,
+        r#"{"knn":"x"}"#,
+        r#"{"retriever":{}}"#,
+        r#"{"retriever":null}"#,
+        r#"{"retriever":[]}"#,
+    ] {
+        let (status, v) = call(&s, "POST /a/_search", body);
+        let hits = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
+        assert!(status >= 400 || hits.iter().all(|h| h["_id"] == "1"), "{body}: {v}");
+        assert!(status >= 400 || v["hits"]["total"]["value"] == 1, "{body}: {v}");
+    }
+}
+
+/// `gsub`, `split` and `join` count what they make as they make it, with the results they had.
+#[test]
+fn processors_give_what_they_gave_piece_by_piece() {
+    let s = crate::oracle::server();
+    let run = |p: J, doc: J| {
+        let body = json!({"pipeline": {"processors": [p]}, "docs": [{"_source": doc}]});
+        good(&s, "POST /_ingest/pipeline/_simulate", &body.to_string())["docs"][0]["doc"]["_source"].clone()
+    };
+    let gsub = |p: &str, r: &str, s: &str| {
+        run(
+            json!({"gsub": {"field": "a", "pattern": p, "replacement": r}}),
+            json!({ "a": s }),
+        )["a"]
+            .clone()
+    };
+    assert_eq!(gsub("x", "yy", "axbxc"), "ayybyyc");
+    assert_eq!(gsub("x*", "-", "axb"), "-a-b-");
+    assert_eq!(gsub("(b)(c)?", "[$1$2]", "abcb"), "a[bc][b]");
+    assert_eq!(gsub("q", "$1", "abc"), "abc");
+    assert_eq!(gsub("é", "e", "éaé"), "eae");
+    let split = |k: bool| {
+        let p = json!({"split": {"field": "a", "separator": ",", "preserve_trailing": k}});
+        run(p, json!({"a": "1,,2,,"}))["a"].clone()
+    };
+    assert_eq!(split(true), json!(["1", "", "2", "", ""]));
+    assert_eq!(split(false), json!(["1", "", "2"]));
+    let join = run(
+        json!({"join": {"field": "a", "separator": "-"}}),
+        json!({"a": [1, "b", true]}),
+    );
+    assert_eq!(join["a"], "1-b-true");
+}

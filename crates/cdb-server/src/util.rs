@@ -233,7 +233,16 @@ impl<T: Clone> Compiled<T> {
 
 /// A regular expression and the bytes it takes at most: the smallest limit it compiles under (10 MB, the limit of the
 /// library, at last).
+///
+/// That limit is about the compiled program. The syntax tree before it has none, and holds some kilobytes for each
+/// class such as `\w`: a pattern whose tree would take too much is refused here, before it is read.
 pub fn regex_and_size(pattern: &str) -> Result<(regex::Regex, usize), regex::Error> {
+    const MOST: usize = 64 << 20;
+    let tree = tree_of_regex(pattern);
+    if tree > MOST {
+        return Err(regex::Error::CompiledTooBig(MOST));
+    }
+    crate::memgov::made(tree, "regex");
     for limit in [32 << 10, 256 << 10, 2 << 20] {
         match regex::RegexBuilder::new(pattern).size_limit(limit).build() {
             Ok(re) => return Ok((re, limit)),
@@ -242,6 +251,67 @@ pub fn regex_and_size(pattern: &str) -> Result<(regex::Regex, usize), regex::Err
         }
     }
     Ok((regex::Regex::new(pattern)?, 10 << 20))
+}
+
+/// What the syntax tree of a pattern may take: nodes for each character, a list of ranges for each class.
+fn tree_of_regex(pattern: &str) -> usize {
+    const NODE: usize = 256;
+    const CLASS: usize = 8 << 10;
+    let escapes = pattern.bytes().filter(|b| *b == b'\\').count();
+    // (without regard to case a single letter is a class, and a range of them has more parts)
+    let sets = pattern.bytes().filter(|b| *b == b'[').count();
+    pattern.len() * NODE + (escapes + sets) * CLASS
+}
+
+/// A regular expression a client wrote whose groups are read.
+///
+/// To find the groups the library may keep the place of every group for every state of its program: a table that has
+/// nothing to do with the limit on the program, and that stays with the expression, for each thread that used it.
+#[derive(Debug)]
+pub struct Groups {
+    re: regex::Regex,
+    /// bytes the program takes at most
+    pub bytes: usize,
+    /// the bytes of the table
+    table: usize,
+}
+
+impl Groups {
+    pub fn new(pattern: &str) -> Result<Groups, regex::Error> {
+        const MOST: usize = 64 << 20;
+        let (re, bytes) = regex_and_size(pattern)?;
+        let row = 2 * re.captures_len() * std::mem::size_of::<usize>();
+        // (a state takes 24 bytes and more; counted only where that estimate says much)
+        let mut table = bytes / 24 * row;
+        if table > 1 << 20 {
+            use regex_automata::nfa::thompson::NFA;
+            let states = NFA::compiler().build(pattern).map_or(bytes / 24, |n| n.states().len());
+            table = states * row;
+        }
+        if table > MOST {
+            return Err(regex::Error::CompiledTooBig(MOST));
+        }
+        Ok(Groups { re, bytes, table })
+    }
+
+    /// The expression, to find the groups with: a large table is not kept after it.
+    pub fn get(&self) -> std::borrow::Cow<'_, regex::Regex> {
+        const KEPT: usize = 4 << 20;
+        crate::memgov::made(self.table, "regex");
+        if self.table > KEPT {
+            // (a clone has tables of its own)
+            std::borrow::Cow::Owned(self.re.clone())
+        } else {
+            std::borrow::Cow::Borrowed(&self.re)
+        }
+    }
+}
+
+impl std::ops::Deref for Groups {
+    type Target = regex::Regex;
+    fn deref(&self) -> &regex::Regex {
+        &self.re
+    }
 }
 
 /// Parse an ES duration ("1s", "500ms", "1m"); "-1" and garbage → None.
@@ -386,48 +456,99 @@ pub fn utf8_json(s: &str) -> serde_json::Value {
     raw_json(&out)
 }
 
+/// An object of these values. (`json!` copies the values it is given, a whole answer with all that is in it.)
+pub fn object<const N: usize>(fields: [(&str, serde_json::Value); N]) -> serde_json::Value {
+    serde_json::Value::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+/// Bytes that are looked at in the memory of the process each time they need more room: an answer is written while
+/// all it is written from is still there.
+#[derive(Default)]
+pub struct Counted(Vec<u8>);
+
+impl Counted {
+    /// Room for `n` more bytes.
+    pub fn room(&mut self, n: usize) {
+        let need = self.0.len() + n;
+        if need <= self.0.capacity() {
+            return;
+        }
+        let new = need.max(self.0.capacity() * 2).max(256);
+        // (the old bytes stay until they are copied)
+        if new > 1 << 20 {
+            crate::memgov::take(new, "<http_response>");
+        }
+        self.0.reserve_exact(new - self.0.len());
+    }
+
+    fn byte(&mut self, b: u8) {
+        self.room(1);
+        self.0.push(b);
+    }
+
+    pub fn bytes(&mut self, b: &[u8]) {
+        self.room(b.len());
+        self.0.extend_from_slice(b);
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl std::io::Write for Counted {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.bytes(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Response serialization: like serde_json (with the doubles of `util_fmt::java_double`), but a string carrying the [`raw_mark`] marker under the `_source` key
 /// (a stored document) or the `text` key (a suggestion, [`utf8_json`]) or as an element of an array (a hit serialized by `search::fetch_serialized`) is
 /// inserted as the bytes after the marker.
 pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
-    fn walk(v: &serde_json::Value, mark: &str, out: &mut Vec<u8>) {
+    fn walk(v: &serde_json::Value, mark: &str, out: &mut Counted) {
         use serde_json::Value as J;
         match v {
             J::Object(m) => {
-                out.push(b'{');
+                out.byte(b'{');
                 for (i, (k, x)) in m.iter().enumerate() {
                     if i > 0 {
-                        out.push(b',');
+                        out.byte(b',');
                     }
                     let _ = crate::util_fmt::to_writer(&mut *out, k);
-                    out.push(b':');
+                    out.byte(b':');
                     match x {
                         J::String(s) if (k == "_source" || k == "text") && s.starts_with(mark) => {
-                            out.extend_from_slice(&s.as_bytes()[mark.len()..])
+                            out.bytes(&s.as_bytes()[mark.len()..])
                         }
                         other => walk(other, mark, out),
                     }
                 }
-                out.push(b'}');
+                out.byte(b'}');
             }
             J::Array(a) => {
                 // (an array of serialized hits: their bytes are known)
                 if a.first()
                     .is_some_and(|x| matches!(x, J::String(s) if s.starts_with(mark)))
                 {
-                    out.reserve(a.iter().map(|x| x.as_str().map_or(0, |s| s.len() + 1)).sum());
+                    out.room(a.iter().map(|x| x.as_str().map_or(0, |s| s.len() + 1)).sum());
                 }
-                out.push(b'[');
+                out.byte(b'[');
                 for (i, x) in a.iter().enumerate() {
                     if i > 0 {
-                        out.push(b',');
+                        out.byte(b',');
                     }
                     match x {
-                        J::String(s) if s.starts_with(mark) => out.extend_from_slice(&s.as_bytes()[mark.len()..]),
+                        J::String(s) if s.starts_with(mark) => out.bytes(&s.as_bytes()[mark.len()..]),
                         other => walk(other, mark, out),
                     }
                 }
-                out.push(b']');
+                out.byte(b']');
             }
             // (a double as Elasticsearch prints it: `1.0E7`, not `10000000.0`)
             other => {
@@ -435,9 +556,9 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
             }
         }
     }
-    let mut out = Vec::with_capacity(1024);
+    let mut out = Counted(Vec::with_capacity(1024));
     walk(v, raw_mark(), &mut out);
-    out
+    out.into_vec()
 }
 
 /// Memory limit for concurrent indexing (analogous to ES indexing pressure): bytes of `_bulk` requests
@@ -575,6 +696,16 @@ pub fn deeper_than(b: &[u8], most: usize) -> bool {
         i += 1;
     }
     false
+}
+
+/// `s` as an error message shows it: a name may be megabytes long, and a message is copied several times.
+pub fn shortened(s: &str) -> std::borrow::Cow<'_, str> {
+    const MOST: usize = 256;
+    if s.len() <= MOST {
+        return s.into();
+    }
+    let end = (0..=MOST).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    format!("{}... ({} bytes)", &s[..end], s.len()).into()
 }
 
 /// About what `v` holds in memory besides itself.

@@ -1888,6 +1888,7 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
 }
 
 pub(crate) fn make_keys(srcs: &[KeySrc], row: u32, score: f32, doc: i64, shard_doc: i64) -> Vec<SK> {
+    crate::memgov::made(srcs.len() * std::mem::size_of::<SK>() + 64, "<top_k>");
     srcs.iter().map(|k| make_key(k, row, score, doc, shard_doc)).collect()
 }
 
@@ -5176,11 +5177,17 @@ pub(crate) fn nested_page(
     };
     let hits = fetch_in(&[target], &page, req, &specs, Some(&level), cache)?;
     let show_max = req.size > 0 && (!req.explicit_sort || req.track_scores);
-    Ok(json!({"hits": {
-        "total": {"value": total, "relation": "eq"},
-        "max_score": if show_max && max_score.is_finite() { score_json(max_score) } else { J::Null },
-        "hits": hits,
-    }}))
+    let max_score = if show_max && max_score.is_finite() {
+        score_json(max_score)
+    } else {
+        J::Null
+    };
+    let hits = crate::util::object([
+        ("total", json!({"value": total, "relation": "eq"})),
+        ("max_score", max_score),
+        ("hits", hits.into()),
+    ]);
+    Ok(crate::util::object([("hits", hits)]))
 }
 
 fn highlight_field(
@@ -5280,6 +5287,11 @@ fn highlight_field(
     let post = highlight_tag(opts, "post_tags").unwrap_or(&hl.post);
     let mut out = Vec::new();
     for (ps, pe, ms) in passages {
+        // (the tags come from the request, and stand around every match)
+        crate::memgov::made(
+            (pe - ps) + ms.len().saturating_mul(pre.len() + post.len()),
+            "<highlight>",
+        );
         let mut sn = String::new();
         let mut pos = ps;
         for (a, b) in ms {

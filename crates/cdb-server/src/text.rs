@@ -5,6 +5,7 @@ use crate::error::EsResult;
 use crate::mapping::{FType, FieldDef};
 use crate::textfmt::{encode_positions, PostingsCursor, TermInfo, TextFile, TextWriter};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Term → postings while an index is built (FxHash: the terms are not chosen by an adversary that could
 /// flood one bucket, and SipHash was a tenth of the build).
@@ -240,26 +241,41 @@ fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mu
         });
         return;
     }
-    for t in shingle_for(shingle, an.analyze_all(text)) {
+    let Some(toks) = an.analyze_stored(text) else {
+        // (only a text that was there before the field: Elasticsearch does not index those at all)
+        cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a text is left out of the index: its analyzer makes too much of it"; analyzer = an.name.as_str(), text_bytes = text.len() as u64);
+        return;
+    };
+    for t in shingle_for(shingle, toks) {
         f(&t.term, t.pos);
     }
 }
 
 /// Analyses rows `a..b` (their values come from `get`). Each distinct term of the range gets a slot once; a
 /// row adds its positions to the slots of its terms.
+///
+/// Ends before `b` once the postings take more than `room` bytes, an analyzer may make far more than the text; the
+/// second value is the row it got to.
 fn analyze_range(
     an: &crate::analysis::Analyzer,
     shingle: u8,
     a: u32,
     b: u32,
-    get: &(dyn Fn(u32) -> EsResult<Option<Vec<String>>> + Sync),
-) -> EsResult<Part> {
+    room: usize,
+    get: &(dyn Fn(u32) -> EsResult<Option<Vec<Arc<str>>>> + Sync),
+) -> EsResult<(Part, u32)> {
+    let mut end = b;
+    let mut made = 0usize;
     let mut part = Part::new();
     let mut slots: TermMap<u32> = TermMap::default();
     let mut accs: Vec<Acc> = Vec::new();
     // the slots of the row's terms
     let mut touched: Vec<u32> = Vec::new();
     for row in a..b {
+        if made > room {
+            end = row;
+            break;
+        }
         let Some(values) = get(row)? else { continue };
         part.present.push(row);
         let mut base = 0u32;
@@ -279,6 +295,7 @@ fn analyze_range(
                     Some(&s) => s,
                     None => {
                         let s = accs.len() as u32;
+                        made += term.len() + 160;
                         slots.insert(term.to_string(), s);
                         accs.push(Acc::new());
                         s
@@ -288,9 +305,11 @@ fn analyze_range(
                 if acc.docs.last() != Some(&row) {
                     acc.docs.push(row);
                     acc.freqs.push(0);
+                    made += 12;
                     touched.push(slot);
                 }
                 acc.positions.push(base + pos);
+                made += 4;
                 if let Some(f) = acc.freqs.last_mut() {
                     *f += 1;
                 }
@@ -319,7 +338,7 @@ fn analyze_range(
         let acc = std::mem::replace(&mut accs[s as usize], Acc::empty());
         part.maps[part_of(&t)].push((t, acc));
     }
-    Ok(part)
+    Ok((part, end))
 }
 
 /// Rows analysed at a time (their text is in memory together).
@@ -454,7 +473,7 @@ impl TextField {
         f: &FieldDef,
         reg: &Registry,
         rows: u32,
-        get: &(dyn Fn(u32) -> EsResult<Option<Vec<String>>> + Sync),
+        get: &(dyn Fn(u32) -> EsResult<Option<Vec<Arc<str>>>> + Sync),
         storage: &std::sync::Arc<dyn cdb_format::storage::Storage>,
         path: &str,
     ) -> EsResult<()> {
@@ -475,7 +494,7 @@ impl TextField {
         f: &FieldDef,
         reg: &Registry,
         rows: u32,
-        get: &(dyn Fn(u32) -> EsResult<Option<Vec<String>>> + Sync),
+        get: &(dyn Fn(u32) -> EsResult<Option<Vec<Arc<str>>>> + Sync),
         storage: &std::sync::Arc<dyn cdb_format::storage::Storage>,
         path: &str,
         run_bytes: usize,
@@ -491,14 +510,24 @@ impl TextField {
         let threads = rayon::current_num_threads().max(1) as u32;
         let mut a = 0u32;
         let res = (|| -> EsResult<()> {
+            let mut window = window;
             while a < rows {
-                let b = rows.min(a + window);
+                let mut b = rows.min(a + window);
                 let step = (b - a).div_ceil(threads).max(1);
                 let ranges: Vec<(u32, u32)> = (a..b).step_by(step as usize).map(|x| (x, (x + step).min(b))).collect();
-                let parts: Vec<Part> = ranges
+                let room = run_bytes.saturating_mul(2) / threads as usize;
+                let mut parts: Vec<(Part, u32)> = ranges
                     .par_iter()
-                    .map(|&(x, y)| analyze_range(&an, f.shingle, x, y, get))
+                    .map(|&(x, y)| analyze_range(&an, f.shingle, x, y, room, get))
                     .collect::<EsResult<_>>()?;
+                // the postings of the rows after the first range that ended early have to wait: they go on in row
+                // order, with fewer rows at a time
+                if let Some(i) = (0..parts.len()).find(|&i| parts[i].1 < ranges[i].1) {
+                    parts.truncate(i + 1);
+                    b = parts[i].1;
+                    window = (b - a).max(1);
+                }
+                let parts: Vec<Part> = parts.into_iter().map(|p| p.0).collect();
                 // the partitions side by side, each taking the parts in row order
                 let mut by_part: Vec<Vec<Vec<(String, Acc)>>> =
                     (0..PARTS).map(|_| Vec::with_capacity(parts.len())).collect();
@@ -626,6 +655,8 @@ fn fields_in_scope(index: &crate::index::Index, scope: Option<&str>) -> Vec<Fiel
     v
 }
 
+/// (A text that goes to several fields is one string for all of them: `copy_to` and sub-fields may be hundreds.)
+///
 /// The values of the text fields of a build taken from `_source` without parsing all of it into a
 /// `serde_json::Value`: the keys on the way to a field's path are followed, everything else is skipped unparsed,
 /// and the value at a path is parsed and taken as `text_values_in` takes it. Equal to `text_values_in` for every
@@ -693,9 +724,9 @@ impl TextPicker {
     }
 
     /// The values of the fields in `src`, as `text_values_in` gives them for each; `None`: not answered here.
-    pub(crate) fn pick(&self, src: &[u8]) -> Option<Vec<Option<Vec<String>>>> {
+    pub(crate) fn pick(&self, src: &[u8]) -> Option<Vec<Option<Vec<Arc<str>>>>> {
         use serde::de::DeserializeSeed;
-        let mut vals: Vec<Vec<String>> = (0..self.paths).map(|_| Vec::new()).collect();
+        let mut vals: Vec<Vec<Arc<str>>> = (0..self.paths).map(|_| Vec::new()).collect();
         let mut de = serde_json::Deserializer::from_slice(src);
         let mut path = String::new();
         let seed = PickSeed {
@@ -706,7 +737,7 @@ impl TextPicker {
         };
         seed.deserialize(&mut de).ok()?;
         de.end().ok()?;
-        let mut taken: Vec<Option<Vec<String>>> = vals.into_iter().map(|v| (!v.is_empty()).then_some(v)).collect();
+        let mut taken: Vec<Option<Vec<Arc<str>>>> = vals.into_iter().map(|v| (!v.is_empty()).then_some(v)).collect();
         // a path several fields take from goes to the last of them as it is, cloned for the others
         let mut uses = vec![0usize; self.paths];
         for f in &self.fields {
@@ -716,7 +747,7 @@ impl TextPicker {
         }
         let mut out = Vec::with_capacity(self.fields.len());
         for f in &self.fields {
-            let mut values: Option<Vec<String>> = None;
+            let mut values: Option<Vec<Arc<str>>> = None;
             for (k, i) in f.iter().enumerate() {
                 let Some(i) = *i else { continue };
                 uses[i] -= 1;
@@ -740,17 +771,17 @@ impl TextPicker {
 
 /// The value at a path, taken as `collect_path` takes the value it reaches (strings and other scalars, arrays
 /// flattened; objects and nulls give nothing).
-fn take_values(v: serde_json::Value, out: &mut Vec<String>) {
+fn take_values(v: serde_json::Value, out: &mut Vec<Arc<str>>) {
     use serde_json::Value as J;
     match v {
         J::Null | J::Object(_) => {}
-        J::String(s) => out.push(s),
+        J::String(s) => out.push(s.into()),
         J::Array(a) => {
             for x in a {
                 take_values(x, out);
             }
         }
-        other => out.push(other.to_string()),
+        other => out.push(other.to_string().into()),
     }
 }
 
@@ -759,7 +790,7 @@ fn take_values(v: serde_json::Value, out: &mut Vec<String>) {
 struct PickSeed<'a> {
     p: &'a TextPicker,
     path: &'a mut String,
-    vals: &'a mut Vec<Vec<String>>,
+    vals: &'a mut Vec<Vec<Arc<str>>>,
     /// the document itself: only an object is answered here
     object_only: bool,
 }
@@ -910,21 +941,33 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
     // values of a field by row, in chunks of `CHUNK` rows behind a lock each; the build takes each value once (no
     // copy of the text), so it is released as the rows are analysed
     const CHUNK: usize = 64;
-    type Chunk = std::sync::Mutex<Vec<Option<Vec<String>>>>;
+    type Chunk = std::sync::Mutex<Vec<Option<Vec<Arc<str>>>>>;
     let picker = TextPicker::new(cx.child, &fields);
-    let rows: Vec<Vec<Option<Vec<String>>>> = (0..n)
+    let rows: Vec<Vec<Option<Vec<Arc<str>>>>> = (0..n)
         .into_par_iter()
         .with_min_len(256)
-        .map(|r| -> EsResult<Vec<Option<Vec<String>>>> {
+        .map(|r| -> EsResult<Vec<Option<Vec<Arc<str>>>>> {
             let src = &cx.docs[cx.order[r]].source;
             if let Some(vals) = picker.as_ref().and_then(|p| p.pick(src)) {
                 return Ok(vals);
             }
             let v: serde_json::Value =
                 serde_json::from_slice(src).map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
+            let mut one: HashMap<Arc<str>, ()> = HashMap::new();
             Ok(fields
                 .iter()
-                .map(|f| crate::index::text_values_in(cx.child, f, &v))
+                .map(|f| {
+                    let mut values = crate::index::text_values_in(cx.child, f, &v);
+                    for t in values.iter_mut().flatten() {
+                        match one.get_key_value(t) {
+                            Some((had, _)) => *t = had.clone(),
+                            None => {
+                                one.insert(t.clone(), ());
+                            }
+                        }
+                    }
+                    values
+                })
                 .collect())
         })
         .collect::<EsResult<_>>()?;
@@ -946,7 +989,7 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
         .map(|(k, f)| -> EsResult<()> {
             let path = cx.file(&format!("tx{}c", f.col));
             // (`build_to` asks for every row once)
-            let get = |r: u32| -> EsResult<Option<Vec<String>>> {
+            let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> {
                 let r = r as usize;
                 Ok(values[k][r / CHUNK]
                     .lock()
@@ -1596,7 +1639,7 @@ mod tests {
         let mut answered = 0;
         for d in docs {
             let v: serde_json::Value = serde_json::from_slice(d.as_bytes()).unwrap();
-            let want: Vec<Option<Vec<String>>> = fields
+            let want: Vec<Option<Vec<Arc<str>>>> = fields
                 .iter()
                 .map(|f| crate::index::text_values_in(None, f, &v))
                 .collect();
@@ -1616,7 +1659,7 @@ mod tests {
         let picker = TextPicker::new(Some(&child), &inner).unwrap();
         for d in [r#"{"t": "nested one"}"#, r#"{"t": ["a", 2]}"#, r#"{"u": "x"}"#] {
             let v: serde_json::Value = serde_json::from_slice(d.as_bytes()).unwrap();
-            let want: Vec<Option<Vec<String>>> = inner
+            let want: Vec<Option<Vec<Arc<str>>>> = inner
                 .iter()
                 .map(|f| crate::index::text_values_in(Some(&child), f, &v))
                 .collect();
@@ -1654,7 +1697,7 @@ mod tests {
         }
     }
 
-    fn sample_rows(n: u32) -> Vec<Option<Vec<String>>> {
+    fn sample_rows(n: u32) -> Vec<Option<Vec<Arc<str>>>> {
         let words = ["alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta"];
         (0..n)
             .map(|r| {
@@ -1670,7 +1713,7 @@ mod tests {
                     if r % 13 == 0 {
                         v.push(String::new());
                     }
-                    v
+                    v.into_iter().map(Arc::from).collect()
                 })
             })
             .collect()
@@ -1714,13 +1757,18 @@ mod tests {
             })
             .collect();
         let bytes: usize = rows.iter().map(String::len).sum();
-        let get = |r: u32| Ok(rows.get(r as usize).map(|v| vec![v.clone()]));
+        let get = |r: u32| Ok(rows.get(r as usize).map(|v| vec![v.as_str().into()]));
         for name in ["standard", "stemmed", "folded", "nori", "kuromoji"] {
             let an = reg.get(name).unwrap();
             let mut best = f64::MAX;
             for _ in 0..15 {
                 let t = std::time::Instant::now();
-                std::hint::black_box(analyze_range(&an, 0, 0, rows.len() as u32, &get).unwrap().sum_ttf);
+                std::hint::black_box(
+                    analyze_range(&an, 0, 0, rows.len() as u32, usize::MAX, &get)
+                        .unwrap()
+                        .0
+                        .sum_ttf,
+                );
                 best = best.min(t.elapsed().as_secs_f64());
             }
             println!("{name}: {:.1} MB/s", bytes as f64 / best / 1e6);
@@ -1770,7 +1818,7 @@ mod tests {
         }
         let st: std::sync::Arc<dyn cdb_format::storage::Storage> =
             std::sync::Arc::new(cdb_format::storage::MemStorage::new());
-        let get = |r: u32| -> EsResult<Option<Vec<String>>> { Ok(rows[r as usize].clone()) };
+        let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> { Ok(rows[r as usize].clone()) };
         let mut files = Vec::new();
         for (run, window, name) in [(usize::MAX, 4096, "a"), (2000, 100, "b"), (1, 7, "c"), (1, 4096, "d")] {
             TextField::build_to_with(&f, &reg, n, &get, &st, name, run, window).unwrap();

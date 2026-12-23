@@ -1921,21 +1921,11 @@ fn candidates(n: &Node, st: &Stats, cost: &Until) -> Result<Option<Vec<u64>>, Re
     cost.step(1)?;
     let found = match n {
         Node::Token { t, .. } => Some(st.post.get(t).cloned().unwrap_or_default()),
-        Node::Terms { list, .. } => {
-            let mut all: Vec<u64> = Vec::new();
-            for p in list.iter().filter_map(|t| st.post.get(&**t)) {
-                cost.step(p.len() / 16)?;
-                all.extend_from_slice(p);
-                // (documents have many of the terms)
-                if all.len() > 2 * st.n + 4096 {
-                    all.sort_unstable();
-                    all.dedup();
-                }
-            }
-            all.sort_unstable();
-            all.dedup();
-            Some(all)
-        }
+        Node::Terms { list, .. } => Some(union(
+            list.iter().filter_map(|t| st.post.get(&**t)).map(|p| &p[..]),
+            st.n,
+            cost,
+        )?),
         Node::Union(kids) => {
             let mut all: Vec<u64> = Vec::new();
             for k in kids {
@@ -1979,19 +1969,29 @@ fn candidates(n: &Node, st: &Stats, cost: &Until) -> Result<Option<Vec<u64>>, Re
             Some(all)
         }
         Node::Tag { field, vals } if vals.iter().all(|(_, prefix)| !prefix) => {
-            let mut all = Vec::new();
-            for (v, _) in vals {
-                if let Some(p) = st.tag_post.get(&(*field, v.clone())) {
-                    all.extend_from_slice(p);
-                }
-            }
-            all.sort_unstable();
-            all.dedup();
-            Some(all)
+            let lists = vals.iter().filter_map(|(v, _)| st.tag_post.get(&(*field, v.clone())));
+            Some(union(lists.map(|p| &p[..]), st.n, cost)?)
         }
         _ => None,
     };
     Ok(found)
+}
+
+/// The documents of any of the lists, in order, of `n` documents in all. A document may be in many of the lists: no more
+/// than a few times all documents are held.
+fn union<'a>(lists: impl Iterator<Item = &'a [u64]>, n: usize, cost: &Until) -> Result<Vec<u64>, Reply> {
+    let mut all: Vec<u64> = Vec::new();
+    for p in lists {
+        cost.step(1 + p.len() / 16)?;
+        all.extend_from_slice(p);
+        if all.len() > 2 * n + 4096 {
+            all.sort_unstable();
+            all.dedup();
+        }
+    }
+    all.sort_unstable();
+    all.dedup();
+    Ok(all)
 }
 
 /// A matching document and its score.

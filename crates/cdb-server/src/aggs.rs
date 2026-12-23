@@ -59,7 +59,7 @@ pub enum MetricKind {
     ValueCount,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum OrderKey {
     Count,
     Key,
@@ -1726,6 +1726,7 @@ pub(crate) fn add_number_strings(j: &mut J, f: &crate::decfmt::DecFmt, key_text_
                     continue;
                 }
                 if let Some(t) = b.get(k).and_then(|v| format_number(f, v, k == "key")) {
+                    crate::memgov::made(t.len() + 128, "<reduce_aggs>");
                     if k == "key" {
                         // where ES writes it: before the key in a histogram bucket, after it in a terms bucket
                         // (`InternalHistogram.Bucket`, `LongTerms.Bucket` / `DoubleTerms.Bucket`)
@@ -1752,6 +1753,7 @@ pub(crate) fn add_number_strings(j: &mut J, f: &crate::decfmt::DecFmt, key_text_
                     .iter()
                     .filter(|(k, _)| !k.ends_with("_as_string"))
                     .filter_map(|(k, v)| Some((format!("{k}_as_string"), format_number(f, v, false)?)))
+                    .inspect(|(k, t)| crate::memgov::made(k.len() + t.len() + 128, "<reduce_aggs>"))
                     .collect();
                 for (k, t) in add {
                     m.insert(k, J::String(t));
@@ -1760,6 +1762,7 @@ pub(crate) fn add_number_strings(j: &mut J, f: &crate::decfmt::DecFmt, key_text_
             J::Array(a) => {
                 for e in a.iter_mut().filter_map(|e| e.as_object_mut()) {
                     if let Some(t) = e.get("value").and_then(|v| format_number(f, v, false)) {
+                        crate::memgov::made(t.len() + 128, "<reduce_aggs>");
                         e.insert("value_as_string".into(), J::String(t));
                     }
                 }
@@ -1931,7 +1934,7 @@ fn parse_order(v: Option<&J>) -> EsResult<Vec<(OrderKey, bool)>> {
             })
             .collect()
     };
-    Ok(match v {
+    let order = match v {
         None => vec![(OrderKey::Count, true)],
         Some(J::Object(m)) => one(m)?,
         Some(J::Array(a)) => {
@@ -1944,7 +1947,15 @@ fn parse_order(v: Option<&J>) -> EsResult<Vec<(OrderKey, bool)>> {
             out
         }
         _ => return Err(EsError::parsing("[order] malformed")),
-    })
+    };
+    Ok(each_criterion(order, |(k, _)| k.clone()))
+}
+
+/// A list of sort criteria without those that decide nothing: two rows a criterion was asked about are equal by it
+/// when it comes again.
+fn each_criterion<T, K: std::hash::Hash + Eq>(list: Vec<T>, by: impl Fn(&T) -> K) -> Vec<T> {
+    let mut seen = std::collections::HashSet::new();
+    list.into_iter().filter(|c| seen.insert(by(c))).collect()
 }
 
 /// The `order` of every bucket aggregation names sub-aggregations that can order buckets; checked where the
@@ -2971,6 +2982,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                             .collect(),
                         Some(_) => return Err(EsError::parsing("[bucket_sort] sort malformed")),
                     };
+                    let sort = each_criterion(sort, |(path, _): &(String, bool)| path.clone());
                     // ES: `[from] must be a non-negative integer`, `[size] must be a positive integer`
                     let int = |name: &str| -> EsResult<Option<i64>> {
                         match v.get(name) {
@@ -4658,6 +4670,9 @@ fn collect_combos(
     ctx: &ShardCtx<'_>,
     st: &SegState,
 ) -> EsResult<()> {
+    // (the list of a source with its keys, then a key of all of them for each combination)
+    let of_key = sources.len() * std::mem::size_of::<Option<TKey>>() + 128;
+    crate::memgov::made(sources.len() * 80, "<agg>");
     let mut keys: Vec<Vec<Option<TKey>>> = Vec::with_capacity(sources.len());
     for (i, (s, dv)) in sources.iter().zip(&p.comp).enumerate() {
         let multi = p.mcomp.get(i).and_then(|m| m.as_deref());
@@ -4675,6 +4690,7 @@ fn collect_combos(
     // every combination, the last source varying fastest
     let mut at = vec![0usize; keys.len()];
     loop {
+        crate::memgov::made(of_key, "<agg>");
         let key: Vec<Option<TKey>> = at.iter().zip(&keys).map(|(i, k)| k[*i].clone()).collect();
         if size == usize::MAX && map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
             return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
@@ -5494,6 +5510,7 @@ fn collect_primary(
             }
         }
         (Kind::Composite { sources, size, after }, St::Comp(map, cut)) => {
+            crate::memgov::made(sources.len() * std::mem::size_of::<Option<TKey>>() + 128, "<agg>");
             let mut key: Vec<Option<TKey>> = Vec::with_capacity(sources.len());
             for (s, dv) in sources.iter().zip(&p.comp) {
                 match s.key(dv, r) {
@@ -6463,13 +6480,18 @@ fn sort_by_cached<T>(
     bucket: impl Fn(&T) -> &Bucket,
     cmp: impl Fn(&T, &[Option<f64>], &T, &[Option<f64>]) -> std::cmp::Ordering,
 ) {
+    let each = order.len() * std::mem::size_of::<Option<f64>>() + 32;
+    crate::memgov::take(list.len().saturating_mul(each), "<reduce_aggs>");
+    // (no list of values for each of them when there are no values: one for all)
     let keys: Vec<Vec<Option<f64>>> = if has_path(order) {
         list.iter().map(|t| path_keys(subs, bucket(t), order)).collect()
     } else {
-        vec![vec![None; order.len()]; list.len()]
+        Vec::new()
     };
+    let none = vec![None; order.len()];
+    let of = |i: usize| keys.get(i).unwrap_or(&none).as_slice();
     let mut perm: Vec<usize> = (0..list.len()).collect();
-    perm.sort_by(|&i, &j| cmp(&list[i], &keys[i], &list[j], &keys[j]));
+    perm.sort_by(|&i, &j| cmp(&list[i], of(i), &list[j], of(j)));
     // place element perm[k] at k, cycle by cycle
     for start in 0..perm.len() {
         if perm[start] == start {
@@ -7430,7 +7452,14 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
-            json!({"doc_count_error_upper_bound": if error == u64::MAX { -1i64 } else { error as i64 }, "sum_other_doc_count": other, "buckets": out})
+            crate::util::object([
+                (
+                    "doc_count_error_upper_bound",
+                    json!(if error == u64::MAX { -1i64 } else { error as i64 }),
+                ),
+                ("sum_other_doc_count", json!(other)),
+                ("buckets", out.into()),
+            ])
         }
         (
             Kind::Percentiles {
@@ -7539,7 +7568,14 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
-            json!({"doc_count_error_upper_bound": if error == u64::MAX { -1i64 } else { error as i64 }, "sum_other_doc_count": other, "buckets": out})
+            crate::util::object([
+                (
+                    "doc_count_error_upper_bound",
+                    json!(if error == u64::MAX { -1i64 } else { error as i64 }),
+                ),
+                ("sum_other_doc_count", json!(other)),
+                ("buckets", out.into()),
+            ])
         }
         (Kind::Missing { .. } | Kind::Filter(_) | Kind::Global(_) | Kind::Nested { .. }, St::One(b))
         | (Kind::ReverseNested { .. }, St::Rev(b, _)) => {
@@ -7721,7 +7757,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             }
             apply_pipelines(&d.subs, &mut out)?;
             if !*keyed {
-                return Ok(json!({ "buckets": out }));
+                return Ok(crate::util::object([("buckets", out.into())]));
             }
             let named: Map<String, J> = out
                 .into_iter()
@@ -7730,7 +7766,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     (key.unwrap_or_default(), J::Object(o))
                 })
                 .collect();
-            json!({ "buckets": named })
+            crate::util::object([("buckets", J::Object(named))])
         }
         (
             Kind::IpPrefix {
@@ -7944,9 +7980,9 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     };
                     map.insert(key, J::Object(o));
                 }
-                json!({ "buckets": map })
+                crate::util::object([("buckets", J::Object(map))])
             } else {
-                json!({"buckets": out})
+                crate::util::object([("buckets", out.into())])
             }
         }
         (
@@ -8025,7 +8061,14 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     J::Object(h)
                 })
                 .collect();
-            json!({"hits": {"total": {"value": total, "relation": "eq"}, "max_score": max_score, "hits": hits}})
+            crate::util::object([(
+                "hits",
+                crate::util::object([
+                    ("total", json!({"value": total, "relation": "eq"})),
+                    ("max_score", json!(max_score)),
+                    ("hits", J::Array(hits)),
+                ]),
+            )])
         }
         (Kind::X(x), St::X(s)) => ext::render(d, x, *s, cx)?,
         _ => J::Null,
@@ -8041,6 +8084,10 @@ fn fmt_num(v: f64) -> String {
 /// ([`suborder`]), then its sibling pipelines.
 fn render_subs(d: &AggDef, mut states: Vec<St>, cx: &RenderCx<'_>, o: &mut Map<String, J>) -> EsResult<()> {
     let subs = &d.subs;
+    // (the bucket: its keys and numbers, a name for each aggregation in it)
+    let own: usize = o.iter().map(|(_, v)| 96 + crate::util::json_heap(v)).sum();
+    let names: usize = subs.iter().map(|d| d.name.len() + 128).sum();
+    crate::memgov::made(own + names, "<reduce_aggs>");
     let (order, below) = suborder::order(subs, &mut states, suborder::of_kind(d), cx);
     let around = cx.passes.replace(below);
     match order {
@@ -8067,6 +8114,8 @@ fn sibling_pipelines(defs: &[AggDef], o: &mut Map<String, J>) -> EsResult<()> {
     let siblings = |d: &&AggDef| matches!(&d.kind, Kind::Pipe(p) if p.is_sibling());
     if let Some(p) = SAMPLED.get().filter(|_| defs.iter().any(|d| siblings(&d))) {
         // (they see the scaled counts; the response itself is scaled at the end, once: see `SAMPLED`)
+        let all: usize = o.iter().map(|(k, v)| k.len() + 128 + crate::util::json_heap(v)).sum();
+        crate::memgov::made(all, "<reduce_aggs>");
         let mut scaled = o.clone();
         rsampler::scale_rendered(defs, &mut scaled, p);
         unscaled(|| sibling_pipelines(defs, &mut scaled))?;
@@ -8084,7 +8133,7 @@ fn sibling_pipelines(defs: &[AggDef], o: &mut Map<String, J>) -> EsResult<()> {
                 if let Some(f) = pipeline_format(d)? {
                     add_number_strings(&mut v, &f, false);
                 }
-                o.insert(d.name.clone(), with_meta(d, v));
+                crate::pipeline::put(o, &d.name, with_meta(d, v));
             }
         }
     }
@@ -8125,6 +8174,12 @@ fn unscaled<T>(f: impl FnOnce() -> T) -> T {
 fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResult<()> {
     if let Some(p) = SAMPLED.get().filter(|_| subs.iter().any(|d| is_pipeline(&d.kind))) {
         const AT: &str = "\0at";
+        let all: usize = buckets
+            .iter()
+            .flat_map(|b| b.iter())
+            .map(|(k, v)| k.len() + 128 + crate::util::json_heap(v))
+            .sum();
+        crate::memgov::take(all, "<reduce_aggs>");
         let mut scaled = buckets.clone();
         for (i, b) in scaled.iter_mut().enumerate() {
             rsampler::scale_bucket(subs, b, p);
@@ -8216,7 +8271,7 @@ fn apply_pipeline(d: &AggDef, buckets: &mut Vec<Map<String, J>>) -> EsResult<()>
                             return Err(EsError::reduce_failure(EsError::new(400, "aggregation_execution_exception", "buckets_path must reference either a number value or a single value numeric metric aggregation, got: [Boolean]")));
                         }
                     };
-                    buckets[i].insert(d.name.clone(), json!({"value": num_json(x)}));
+                    crate::pipeline::put(&mut buckets[i], &d.name, json!({"value": num_json(x)}));
                 }
             }
             Kind::Pipe(p) if !p.is_sibling() => {
@@ -8230,6 +8285,8 @@ fn apply_pipeline(d: &AggDef, buckets: &mut Vec<Map<String, J>>) -> EsResult<()>
                         ("_key", k) => k.and_then(|k| k.as_f64()).map(SortVal::Num),
                         _ => gap.value(b, path).filter(|v| !gap.skips(Some(*v))).map(SortVal::Num),
                     };
+                    let each = sort.len() * std::mem::size_of::<Option<SortVal>>() + 128;
+                    crate::memgov::take(buckets.len().saturating_mul(each), "<reduce_aggs>");
                     let mut keyed: Vec<(Vec<Option<SortVal>>, Map<String, J>)> = std::mem::take(buckets)
                         .into_iter()
                         .map(|b| (sort.iter().map(|(p, _)| key(&b, p)).collect(), b))

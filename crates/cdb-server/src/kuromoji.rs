@@ -304,6 +304,12 @@ const USER_COST: i16 = i16::MIN;
 const USER_ID: u16 = 5;
 
 impl UserDict {
+    /// The bytes of the longest reading: one may be of any length.
+    pub fn longest_reading(&self) -> usize {
+        let of = |d: &(Vec<std::sync::Arc<str>>, std::sync::Arc<str>)| d.0.iter().map(|r| r.len()).max();
+        self.details.iter().filter_map(of).max().unwrap_or(0)
+    }
+
     /// Rules `surface,segmentation,readings,part of speech` (`#` starts a comment).
     /// `strict`: the segmentation must spell the word, not only be as long.
     pub fn parse(rules: &[String], strict: bool) -> Result<UserDict, String> {

@@ -1654,6 +1654,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
             let (n, a) = (node.clone(), auth.clone());
             moving = std::thread::Builder::new()
                 .name("kv-reshard".into())
+                .stack_size(cdb_kv::STACK)
                 .spawn(move || {
                     reshard_step(&n, a.as_ref());
                 })
@@ -1872,6 +1873,7 @@ fn cluster(
                 let f2 = flag.clone();
                 if let Ok(h) = std::thread::Builder::new()
                     .name("kv-replica".into())
+                    .stack_size(cdb_kv::STACK)
                     .spawn(move || k2.replicate(a2, au, f2))
                 {
                     follow = Some((addr, flag, h));
@@ -1918,6 +1920,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     threads.push(
         std::thread::Builder::new()
             .name("kv-indexer".into())
+            .stack_size(cdb_kv::STACK)
             .spawn(move || indexer(w, k2, pending, st))
             .map_err(|e| Error::Start(e.to_string()))?,
     );
@@ -1925,6 +1928,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     threads.push(
         std::thread::Builder::new()
             .name("kv-sinks".into())
+            .stack_size(cdb_kv::STACK)
             .spawn(move || sinks(k2, w, st))
             .map_err(|e| Error::Start(e.to_string()))?,
     );
@@ -1940,12 +1944,14 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         threads.push(
             std::thread::Builder::new()
                 .name("kv-lease".into())
+                .stack_size(cdb_kv::STACK)
                 .spawn(move || lease(k3, w3, st3))
                 .map_err(|e| Error::Start(e.to_string()))?,
         );
         threads.push(
             std::thread::Builder::new()
                 .name("kv-cluster".into())
+                .stack_size(cdb_kv::STACK)
                 .spawn(move || cluster(k2, w, port, auth, shards, sname, st))
                 .map_err(|e| Error::Start(e.to_string()))?,
         );
@@ -1956,6 +1962,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         threads.push(
             std::thread::Builder::new()
                 .name("kv-memory".into())
+                .stack_size(cdb_kv::STACK)
                 .spawn(move || balance(k2, w, full, st))
                 .map_err(|e| Error::Start(e.to_string()))?,
         );

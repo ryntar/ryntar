@@ -108,11 +108,11 @@ pub(crate) fn build_tables(
     }
     fn walk<'d>(list: &'d [NestedDoc], root: u32, parent: Option<(u32, u32)>, tabs: &mut Vec<Acc<'d>>) {
         for nd in list {
-            let ti = match tabs.iter().position(|t| t.path == nd.path) {
+            let ti = match tabs.iter().position(|t| *t.path == *nd.path) {
                 Some(i) => i,
                 None => {
                     tabs.push(Acc {
-                        path: nd.path.clone(),
+                        path: nd.path.to_string(),
                         rows: Vec::new(),
                         root: Vec::new(),
                         parent: parent.map(|(t, _)| (t, Vec::new())),

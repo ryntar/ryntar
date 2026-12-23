@@ -130,7 +130,7 @@ struct Capture {
 }
 
 pub struct Grok {
-    re: Regex,
+    re: crate::util::Groups,
     captures: Vec<Capture>,
 }
 
@@ -141,7 +141,7 @@ fn library() -> &'static HashMap<&'static str, &'static str> {
 
 /// Bounds on the expanded regex, so nested pattern definitions cannot grow exponentially.
 const MAX_EXPANDED_LEN: usize = 1 << 20;
-const MAX_CAPTURES: usize = 10_000;
+const MAX_CAPTURES: usize = 1_000;
 /// How deep patterns may stand inside one another.
 const MAX_DEPTH: usize = 100;
 
@@ -243,7 +243,13 @@ impl Grok {
             })
             .into_owned();
         captures.extend(extra);
-        let (re, bytes) = crate::util::regex_and_size(&text).map_err(|e| e.to_string())?;
+        if captures.len() > MAX_CAPTURES {
+            return Err(format!(
+                "grok pattern has more than the limit of [{MAX_CAPTURES}] captures"
+            ));
+        }
+        let re = crate::util::Groups::new(&text).map_err(|e| e.to_string())?;
+        let bytes = re.bytes;
         let g = Arc::new(Grok { re, captures });
         if let Ok(mut c) = cache.lock() {
             c.insert(key, g.clone(), bytes);
@@ -253,11 +259,14 @@ impl Grok {
 
     /// The fields a match of `text` sets, in capture order; `None` when it does not match.
     pub fn captures(&self, text: &str) -> Option<Vec<(String, J)>> {
-        let m = self.re.captures(text)?;
+        let re = self.re.get();
+        let m = re.captures(text)?;
         let mut out: Vec<(String, J)> = Vec::new();
         for c in &self.captures {
             let Some(v) = m.name(&c.group) else { continue };
             let v = v.as_str();
+            // (groups in groups: each has the text of those in it)
+            crate::memgov::made(v.len() + c.field.len() + 64, "<ingest>");
             let value = match c.typ.as_deref() {
                 Some("int" | "long") => v.parse::<i64>().map(J::from).unwrap_or(J::Null),
                 Some("float" | "double") => v.parse::<f64>().map(|f| json!(f)).unwrap_or(J::Null),

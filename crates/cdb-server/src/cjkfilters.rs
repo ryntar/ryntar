@@ -368,6 +368,8 @@ fn keystrokes(reading: &str) -> Vec<String> {
             full |= out.len() > most;
             out.truncate(most);
         } else {
+            let made = out.first().map_or(0, |w| w.len() + 4) + std::mem::size_of::<String>();
+            crate::analysis::charge(latin.len() * out.len() * made);
             out = latin
                 .iter()
                 .flat_map(|l| out.iter().map(move |before| format!("{before}{l}")))

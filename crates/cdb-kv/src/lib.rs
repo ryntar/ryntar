@@ -50,6 +50,9 @@ use std::time::{Duration, Instant};
 
 /// The version of Redis whose answers are matched (`redis_version` of `INFO`, `HELLO`).
 pub const REDIS_VERSION: &str = "7.4.0";
+/// The stack of every thread that runs commands. A replica and the replay of the journal run what a connection ran: with
+/// less stack than it had they would end the process on a command it could still do.
+pub const STACK: usize = 4 << 20;
 
 /// `min-replicas-to-write`: writes are refused with fewer replicas attached (0: never).
 pub(crate) static MIN_TO_WRITE: AtomicUsize = AtomicUsize::new(0);
@@ -1728,6 +1731,7 @@ impl Server {
         threads.push(
             std::thread::Builder::new()
                 .name("kv-cron".into())
+                .stack_size(STACK)
                 .spawn(move || cron(k))?,
         );
         let k = kv.clone();

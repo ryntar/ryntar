@@ -313,13 +313,16 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             _ => json!({"error": "no index"}),
         },
         "settings_update" => {
+            let u = c["update"].clone();
+            let replicas = replicas_of(&u);
+            // (`limited`: all masters check it, see `propose_settings`; one that did not would end up in another state)
+            if let (true, Some(r), Some(im)) = (c["limited"] == J::Bool(true), replicas, s.indices.get(&name)) {
+                if let Some(reason) = replica_limit_exceeded(s, im, r) {
+                    return json!({"error": "shard_limit", "reason": reason});
+                }
+            }
             if let Some(im) = s.indices.get_mut(&name) {
-                let u = c["update"].clone();
-                let flat = flatten(&u);
-                if let Some(r) = flat
-                    .get("index.number_of_replicas")
-                    .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|v| v.parse().ok())))
-                {
+                if let Some(r) = replicas {
                     im.replicas = r as u32;
                 }
                 im.settings_updates.push(u);
@@ -1427,7 +1430,9 @@ impl Node {
                         let files_changed = i.settings.read().is_ok_and(|s| s.analysis_files != want.analysis_files);
                         if files_changed {
                             // (checked by the node that read them; the analyzers stay as they are otherwise)
-                            if let Err(e) = i.set_analysis_files(want.analysis_files.clone()) {
+                            if let Err(e) =
+                                crate::memgov::acknowledged(|| i.set_analysis_files(want.analysis_files.clone()))
+                            {
                                 cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "analyzers not reloaded"; index = name.as_str(), error = e.reason.as_str());
                             }
                         }
@@ -1444,7 +1449,7 @@ impl Node {
                     None => {
                         let made = settings_for(im).and_then(|set| {
                             let (storage, cache) = (self.server.storage.clone(), self.server.cache.clone());
-                            Index::new(name, set, im.mapping.clone(), storage, cache)
+                            crate::memgov::acknowledged(|| Index::new(name, set, im.mapping.clone(), storage, cache))
                         });
                         match made {
                             Ok(i) => {
@@ -1984,7 +1989,8 @@ impl Node {
     /// Shard publication by the primary copy: refresh, upload of new segments, manifest, broadcast to replicas.
     pub fn publish(&self, index: &Arc<Index>, shard: u32) -> EsResult<u64> {
         let lock = self.shard_lock(&index.uuid, shard);
-        let _g = lock.lock().map_err(err500)?;
+        // (it orders publications and guards no data of its own)
+        let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
         // only a started primary copy publishes (a recovering one or a replica does not)
         if !self.is_local_primary(&index.uuid, shard) {
             return Err(EsError::new(
@@ -2233,7 +2239,7 @@ fn moved_away(name: &str, shard: u32) -> EsError {
 const WIRE: u64 = 2;
 
 /// Which commands of the cluster state this version knows; see [`Node::masters_know`].
-const STATE_FORM: u64 = 1;
+const STATE_FORM: u64 = 2;
 
 fn other_wire(node: &str) -> EsError {
     EsError::new(
@@ -3352,9 +3358,25 @@ const MAX_SHARDS_PER_NODE: u64 = 1000;
 /// `MAX_SHARDS_PER_NODE × data nodes` shard copies. It is what bounds index auto-creation by writes.
 /// Evaluated inside the state machine, so concurrent creations cannot overshoot it.
 fn shard_limit_exceeded(s: &CState, m: &IndexMeta) -> Option<String> {
+    over_shard_limit(s, m.shards as u64 * (1 + m.replicas as u64))
+}
+
+/// [`shard_limit_exceeded`] for an index that is there and is to have `replicas`.
+fn replica_limit_exceeded(s: &CState, m: &IndexMeta, replicas: u64) -> Option<String> {
+    let more = replicas.checked_sub(m.replicas as u64).filter(|n| *n > 0)?;
+    over_shard_limit(s, more.saturating_mul(m.shards as u64))
+}
+
+/// `number_of_replicas` of a settings change.
+fn replicas_of(update: &J) -> Option<u64> {
+    flatten(update)
+        .get("index.number_of_replicas")
+        .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|v| v.parse().ok())))
+}
+
+fn over_shard_limit(s: &CState, add: u64) -> Option<String> {
     let copies = |shards: u32, replicas: u32| shards as u64 * (1 + replicas as u64);
     let open: u64 = s.indices.values().map(|i| copies(i.shards, i.replicas)).sum();
-    let add = copies(m.shards, m.replicas);
     let max = MAX_SHARDS_PER_NODE * s.nodes.values().filter(|n| n.data).count().max(1) as u64;
     (open + add > max).then(|| {
         format!(
@@ -3369,14 +3391,7 @@ fn created(name: &str, r: &J) -> EsResult<bool> {
     match r["error"].as_str() {
         None => Ok(true),
         Some("exists") => Ok(false),
-        Some("shard_limit") => Err(EsError::new(
-            400,
-            "validation_exception",
-            format!(
-                "Validation Failed: 1: {};",
-                r["reason"].as_str().unwrap_or("shard limit reached")
-            ),
-        )),
+        Some("shard_limit") => Err(shard_limit_error(r["reason"].as_str().unwrap_or("shard limit reached"))),
         Some(other) => Err(EsError::illegal(format!("cannot create index [{name}]: {other}"))),
     }
 }
@@ -3553,7 +3568,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         // validation on the local copy
         let mut s = i.settings.read().map_err(err500)?.clone();
         s.update(b.get("settings").unwrap_or(&b))?;
-        n.propose_sync(json!({"op": "settings_update", "name": i.name, "update": b}))?;
+        propose_settings(n, &i.name, &b)?;
     }
     ok(json!({"acknowledged": true}))
 }
@@ -3562,8 +3577,31 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 pub(crate) fn update_settings(n: &Node, i: &Index, update: &J) -> EsResult<()> {
     let mut s = i.settings.read().map_err(err500)?.clone();
     s.update(update)?;
-    n.propose_sync(json!({"op": "settings_update", "name": i.name, "update": update}))?;
-    Ok(())
+    propose_settings(n, &i.name, update)
+}
+
+/// A settings change through the cluster state. More replicas count against the limit of shards, as in Elasticsearch:
+/// here, and once all masters know the check, where the change is applied (two changes at once cannot pass it then).
+fn propose_settings(n: &Node, name: &str, update: &J) -> EsResult<()> {
+    if let Some(r) = replicas_of(update) {
+        let s = n.sm.get();
+        if let Some(reason) = s.indices.get(name).and_then(|m| replica_limit_exceeded(&s, m, r)) {
+            return Err(shard_limit_error(&reason));
+        }
+    }
+    let mut c = json!({"op": "settings_update", "name": name, "update": update});
+    if n.masters_know() {
+        c["limited"] = J::Bool(true);
+    }
+    let r = n.propose_sync(c)?;
+    match r["error"].as_str() {
+        Some("shard_limit") => Err(shard_limit_error(r["reason"].as_str().unwrap_or("shard limit reached"))),
+        _ => Ok(()),
+    }
+}
+
+fn shard_limit_error(reason: &str) -> EsError {
+    EsError::new(400, "validation_exception", format!("Validation Failed: 1: {reason};"))
 }
 
 /// The document count and rollover numbers of an index, from the nodes of its primaries.
@@ -3783,7 +3821,8 @@ fn cat_shards(n: &Node, req: &Request, only: Option<&&str>) -> EsResult<Response
                 let st = if r.is_started(&c) { "STARTED" } else { "INITIALIZING" };
                 rows.push(vec![name.clone(), sh.to_string(), p.into(), st.into(), c]);
             }
-            for _ in r.replicas.len()..im.replicas as usize {
+            // (an index of an older version may ask for 2^31)
+            for _ in r.replicas.len()..im.replicas.min(crate::admin::MAX_LISTED_REPLICAS) as usize {
                 rows.push(vec![
                     name.clone(),
                     sh.to_string(),
@@ -3987,7 +4026,8 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
     agree_fields(n, &index, &docs)?;
     drop(docs);
     let lock = n.shard_lock(&uuid, sh);
-    let _g = lock.lock().map_err(err500)?;
+    // (it orders the operations and guards no data of its own: one that ended in a panic leaves nothing half done)
+    let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
     // re-check under the shard lock: the copy may have been removed (and its shard cleared) meanwhile
     if !n.is_local_primary(&uuid, sh) {
         return Err(not_primary());
@@ -4046,13 +4086,17 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                 }
             }
         };
+        // (an operation that takes too much ends here, as an item with an error: those before it were done, and their
+        // journal has to reach the replicas)
+        let apply = || crate::memgov::guarded(apply);
         let fixed = crate::mapping::fix();
         let mut res = apply();
         for _ in 0..3 {
             if !res.as_ref().is_err_and(crate::mapping::is_not_agreed) {
                 break;
             }
-            let agreed = serde_json::from_slice::<J>(&src).map_err(err500).and_then(|v| {
+            let agreed = crate::memgov::guarded(|| {
+                let v = serde_json::from_slice::<J>(&src).map_err(err500)?;
                 let made = match action {
                     "index" | "create" => Some(v),
                     _ if v.get("script").is_some() => srv.scripted_doc(&index, &id, o["routing"].as_str(), &v)?,
@@ -4106,6 +4150,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
         }
     }
     // journal to replicas (synchronously, under the shard lock — order is preserved)
+    // (the operations are done here: nothing but the network may keep them from the replicas)
     if !rops.is_empty() {
         let s = n.sm.get();
         if let Some(im) = s.indices.get(&index.name) {
@@ -4205,7 +4250,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                 drop(_g);
                 crate::obs::count("degraded_sync_publishes_total", &[("index", &index.name)], 1);
                 n.publish(&index, sh)?;
-                return Ok(json!({"items": items}));
+                return Ok(util::object([("items", items.into())]));
             }
         }
     }
@@ -4213,7 +4258,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
     if b["refresh"].as_bool() == Some(true) {
         n.publish(&index, sh)?;
     }
-    Ok(json!({"items": items}))
+    Ok(util::object([("items", items.into())]))
 }
 
 /// Gives the fields `docs` add to the mapping of the index their columns through the masters. The documents are parsed
@@ -4440,8 +4485,15 @@ fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Respo
     all.extend(errs);
     all.sort_by_key(|x| x.0);
     let errors = all.iter().any(|(_, _, it)| it.get("error").is_some());
-    let items: Vec<J> = all.into_iter().map(|(_, a, it)| json!({ a: it })).collect();
-    ok(json!({"errors": errors, "took": t0.elapsed().as_millis() as u64, "items": items}))
+    let items: Vec<J> = all
+        .into_iter()
+        .map(|(_, a, it)| util::object([(a.as_ref(), it)]))
+        .collect();
+    ok(util::object([
+        ("errors", J::Bool(errors)),
+        ("took", json!(t0.elapsed().as_millis() as u64)),
+        ("items", items.into()),
+    ]))
 }
 
 fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
@@ -5719,6 +5771,26 @@ mod tests {
         for im in s.indices.values() {
             assert_eq!(im.routing[0].copies().len(), 2);
         }
+    }
+
+    /// Replicas asked for later count against the limit of shards as those of a new index do; a command of a node that
+    /// does not know the check is applied by all masters as it always was.
+    #[test]
+    fn more_replicas_count_against_the_shard_limit() {
+        let mut s = state_with_shard();
+        let was = s.indices["x"].replicas;
+        let update = json!({"index": {"number_of_replicas": 2_000_000_000}});
+        let limited = json!({"op": "settings_update", "name": "x", "update": update, "limited": true});
+        assert_eq!(apply_cmd(&mut s, &limited)["error"], "shard_limit");
+        assert_eq!(s.indices["x"].replicas, was);
+        assert!(s.indices["x"].settings_updates.is_empty());
+        let fewer =
+            json!({"op": "settings_update", "name": "x", "update": {"index.number_of_replicas": "0"}, "limited": true});
+        assert_eq!(apply_cmd(&mut s, &fewer), J::Bool(true));
+        assert_eq!(s.indices["x"].replicas, 0);
+        let old = json!({"op": "settings_update", "name": "x", "update": update});
+        assert_eq!(apply_cmd(&mut s, &old), J::Bool(true));
+        assert_eq!(s.indices["x"].replicas, 2_000_000_000);
     }
 
     #[test]

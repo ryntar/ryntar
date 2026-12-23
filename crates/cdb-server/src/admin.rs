@@ -88,8 +88,10 @@ fn replicas(i: &Index) -> u32 {
 }
 
 /// The copies of a shard that are listed one by one: an index may ask for 2^31.
+pub(crate) const MAX_LISTED_REPLICAS: u32 = 1_000;
+
 fn listed_replicas(i: &Index) -> u32 {
-    replicas(i).min(1_000)
+    replicas(i).min(MAX_LISTED_REPLICAS)
 }
 
 /// Health of an index on a single node: replicas have nowhere to go, so an index that asks for them is yellow.

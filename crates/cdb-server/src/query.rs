@@ -244,7 +244,8 @@ pub enum Q {
         boost: f32,
     },
     MultiMatch {
-        fields: Vec<(String, f32)>,
+        /// (shared by the queries made of this one, a query for each word)
+        fields: Arc<Vec<(String, f32)>>,
         query: String,
         typ: String,
         and: bool,
@@ -1535,7 +1536,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             }
             let sums = matches!(typ.as_str(), "most_fields" | "bool_prefix");
             let q = Q::MultiMatch {
-                fields,
+                fields: Arc::new(fields),
                 query,
                 typ,
                 and: body
@@ -4400,7 +4401,7 @@ impl<'a> ShardCtx<'a> {
                 fields, query, more, ..
             } => {
                 let mut any = false;
-                for (pat, _) in fields {
+                for (pat, _) in fields.iter() {
                     for f in self.mapping.matching(pat) {
                         if f.ty.is_text() {
                             any = true;
@@ -6305,7 +6306,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             prefix_length,
             ..
         } => {
-            for (pat, _) in fields {
+            for (pat, _) in fields.iter() {
                 if crate::util::wildcard(pat, field) || pat == field {
                     let sub = if typ == "bool_prefix" {
                         Q::BoolPrefix {

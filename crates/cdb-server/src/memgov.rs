@@ -200,7 +200,7 @@ impl Gov {
     /// Whether a search has to end: over [`REFUSE`], also by a measurement made now.
     #[inline]
     fn short(&self) -> bool {
-        self.over(REFUSE) && self.looked()
+        self.over(REFUSE) && !is_acknowledged() && self.looked()
     }
 
     #[cold]
@@ -343,6 +343,29 @@ pub fn settle() {
     GOV.wait(Duration::from_secs(5));
 }
 
+thread_local! {
+    static ACKNOWLEDGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Work on writes that were acknowledged before, such as the replay of a journal: an error would lose them, so no
+/// check of this module ends it (on this thread), as in the critical sections of PostgreSQL. It takes no more than
+/// the request did that brought the write.
+pub fn acknowledged<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ACKNOWLEDGED.set(self.0);
+        }
+    }
+    let _back = Back(ACKNOWLEDGED.replace(true));
+    f()
+}
+
+/// Whether the thread is within [`acknowledged`].
+pub fn is_acknowledged() -> bool {
+    ACKNOWLEDGED.get()
+}
+
 /// At the steps of a search that take memory as they go (buckets, decoded columns): an error like the one of
 /// Elasticsearch's parent circuit breaker once the process is close to its ceiling.
 #[inline]
@@ -375,6 +398,57 @@ pub fn take(bytes: usize, what: &str) {
     }
 }
 
+thread_local! {
+    /// What the thread made in small pieces since the memory was looked at (see [`made`]).
+    static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`take`] for the many small things of a list that may get long: the memory is looked at once a megabyte of them
+/// was counted. It stands where the thing is made, with its size: a count of things says little when their size comes
+/// from the request.
+#[inline]
+pub fn made(bytes: usize, what: &str) {
+    if let Err(e) = try_made(bytes, what) {
+        raise(e);
+    }
+}
+
+/// [`made`] where the error is returned.
+#[inline]
+pub fn try_made(bytes: usize, what: &str) -> EsResult<()> {
+    const LOOK: usize = 1 << 20;
+    let n = MADE.get().saturating_add(bytes);
+    MADE.set(if n < LOOK { n } else { 0 });
+    if n < LOOK {
+        return Ok(());
+    }
+    check_room(bytes, what)
+}
+
+/// Before `n` more items go into a list. A full list is copied into one of twice its size and both are there
+/// meanwhile, so a list of 300 MB asks for 600 MB more at one item: too much for a look at each megabyte.
+pub fn check_growth<T>(list: &Vec<T>, n: usize, what: &str) -> EsResult<()> {
+    let need = list.len() + n;
+    if need <= list.capacity() {
+        return Ok(());
+    }
+    let bytes = need.max(2 * list.capacity()).saturating_mul(std::mem::size_of::<T>());
+    if bytes < 1 << 20 {
+        return Ok(());
+    }
+    check_room(bytes, what)
+}
+
+/// [`check_growth`] where no error can be returned.
+#[inline]
+pub fn grow<T>(list: &Vec<T>, n: usize, what: &str) {
+    if list.len() + n > list.capacity() {
+        if let Err(e) = check_growth(list, n, what) {
+            raise(e);
+        }
+    }
+}
+
 /// Ends the request with `e` from a function that returns no error.
 #[cold]
 pub fn raise(e: EsError) -> ! {
@@ -401,7 +475,7 @@ pub fn raised(p: Box<dyn std::any::Any + Send>) -> Result<EsError, Box<dyn std::
 /// the ceiling.
 pub fn check_room(bytes: usize, what: &str) -> EsResult<()> {
     let c = GOV.ceiling();
-    if c == 0 || GOV.used().saturating_add(bytes) <= c / 100 * REFUSE {
+    if c == 0 || GOV.used().saturating_add(bytes) <= c / 100 * REFUSE || is_acknowledged() {
         return Ok(());
     }
     // (caches give way first: ask for it and look again shortly)
@@ -475,8 +549,7 @@ impl Governor {
     pub fn run(&mut self, relief: &impl Relief, end: &AtomicBool) {
         let live = LIVE.load(Ordering::Relaxed);
         GOV.measured(self.probe.used(), live);
-        GOV.ceiling
-            .store(ceiling(cdb_common::sysinfo::total_memory() as usize), Ordering::Relaxed);
+        GOV.ceiling.store(ceiling(total_memory()), Ordering::Relaxed);
         let mut purged = Instant::now();
         let mut flushed = Instant::now();
         while !end.load(Ordering::Relaxed) {
@@ -514,6 +587,23 @@ impl Governor {
     }
 }
 
+/// The memory a test gives the server, 0: none (see [`pretend`]).
+static PRETENDED: AtomicUsize = AtomicUsize::new(0);
+
+/// For tests, before a server starts: it has `total` bytes of memory and uses what the allocator counts
+/// ([`allocated`]), whatever the machine has and whatever else runs in the same process.
+pub fn pretend(total: usize) {
+    PRETENDED.store(total, Ordering::Relaxed);
+}
+
+/// The memory of the container or machine.
+fn total_memory() -> usize {
+    match PRETENDED.load(Ordering::Relaxed) {
+        0 => cdb_common::sysinfo::total_memory() as usize,
+        n => n,
+    }
+}
+
 /// Reads what the process uses.
 struct Probe {
     page: usize,
@@ -533,11 +623,15 @@ impl Probe {
 
     #[cfg(not(target_os = "linux"))]
     fn new() -> Option<Probe> {
-        None
+        // (only a test measures there)
+        (PRETENDED.load(Ordering::Relaxed) != 0).then_some(Probe { page: 1, cgroup: false })
     }
 
     /// Anonymous memory of the process or what its cgroup is charged without the page cache, whichever is more.
     fn used(&mut self) -> usize {
+        if PRETENDED.load(Ordering::Relaxed) != 0 {
+            return LIVE.load(Ordering::Relaxed).max(0) as usize;
+        }
         let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
         let own = anon_of_statm(&read("/proc/self/statm")).unwrap_or(0) * self.page;
         if !self.cgroup {

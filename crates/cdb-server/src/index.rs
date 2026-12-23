@@ -48,7 +48,12 @@ pub struct ParsedDoc {
     pub vals: Vec<(u32, Val)>,
     /// the further values of multi-valued fields, ascending within a column
     pub extra: Vec<(u32, Val)>,
-    pub ignored: Vec<String>,
+    pub ignored: std::collections::BTreeSet<String>,
+    /// what the parsed values hold in memory, about: a value goes to every multi-field and `copy_to` target, so a
+    /// small document can become a large one
+    pub(crate) held: usize,
+    /// the part of `held` no look at the memory of the process has seen
+    unseen: usize,
     /// `_routing`: the routing the document was written with
     pub routing: Option<String>,
     /// the document has values of range fields, still as [`Val::Range`]
@@ -60,7 +65,7 @@ pub struct ParsedDoc {
     /// each is a row of the table of its path (see `nested`)
     pub nested: Vec<NestedDoc>,
     /// values a `copy_to` sends from this nested object to a field of an enclosing level: (target, values)
-    up_copies: Vec<(String, J)>,
+    up_copies: Vec<(String, Arc<J>)>,
     /// the document is receiving the fields of a nested object a second time (`include_in_parent`,
     /// `include_in_root`)
     copying: bool,
@@ -70,7 +75,8 @@ pub struct ParsedDoc {
 /// source (the object itself) are used.
 #[derive(Clone, Debug)]
 pub struct NestedDoc {
-    pub path: String,
+    /// (one string for all objects of the path in a document)
+    pub path: Arc<str>,
     pub row: PendingDoc,
 }
 
@@ -78,7 +84,7 @@ pub struct NestedDoc {
 const MAX_PATH: usize = 64 << 10;
 
 fn path_length(n: usize) -> EsResult<()> {
-    if n > MAX_PATH {
+    if n > MAX_PATH && !crate::memgov::is_acknowledged() {
         return Err(EsError::document_parsing(format!(
             "a field name of [{n}] bytes is longer than the limit of [{MAX_PATH}]"
         )));
@@ -91,10 +97,94 @@ struct NestState<'s> {
     /// nested objects created so far (`index.mapping.nested_objects.limit`)
     count: u64,
     /// objects of `include_in_root` levels below the first, parsed into the document at the end
-    root_copies: Vec<(String, &'s serde_json::Map<String, J>)>,
+    root_copies: Vec<(Arc<str>, &'s serde_json::Map<String, J>)>,
+    names: Names,
+}
+
+/// The paths of nested objects met in a document, one string each: there may be 10,000 objects of one path.
+type Names = HashMap<String, Arc<str>>;
+
+fn one_name(names: &mut Names, path: &str) -> Arc<str> {
+    if let Some(n) = names.get(path) {
+        return n.clone();
+    }
+    let n: Arc<str> = path.into();
+    names.insert(path.to_string(), n.clone());
+    n
+}
+
+/// An object still to be parsed: the one of `key` in the object of path `parent` (without a key: the object of
+/// that path itself). The path of its own is made when its turn comes. All siblings of a level wait at the same
+/// time, and with a path each a megabyte of `{"<64 KB>":{"a":{},"b":{},...}}` took gigabytes.
+struct Waiting<'s> {
+    parent: Arc<str>,
+    key: Option<&'s str>,
+    obj: &'s serde_json::Map<String, J>,
+}
+
+impl<'s> Waiting<'s> {
+    fn at(path: &Arc<str>, obj: &'s serde_json::Map<String, J>) -> Waiting<'s> {
+        Waiting {
+            parent: path.clone(),
+            key: None,
+            obj,
+        }
+    }
+
+    fn below(parent: &Arc<str>, key: &'s str, obj: &'s serde_json::Map<String, J>) -> Waiting<'s> {
+        Waiting {
+            parent: parent.clone(),
+            key: Some(key),
+            obj,
+        }
+    }
+
+    fn path(&self) -> Arc<str> {
+        match self.key {
+            None => self.parent.clone(),
+            Some(k) if self.parent.is_empty() => k.into(),
+            Some(k) => format!("{}.{k}", self.parent).into(),
+        }
+    }
 }
 
 impl ParsedDoc {
+    /// Before `bytes` are added to the document: an error when the memory of the process does not allow them.
+    /// The memory is looked at once a megabyte has come together, and once per document (`Index::parse_doc`).
+    pub(crate) fn hold(&mut self, bytes: usize) -> EsResult<()> {
+        const LOOK: usize = 1 << 20;
+        self.held += bytes;
+        self.unseen += bytes;
+        if self.unseen >= LOOK {
+            self.unseen = 0;
+            crate::memgov::check_room(bytes, "<bulk>")?;
+        }
+        Ok(())
+    }
+
+    /// Takes over what a nested object holds.
+    fn hold_child(&mut self, child: &mut ParsedDoc) -> EsResult<()> {
+        self.held += child.held;
+        let unseen = std::mem::take(&mut child.unseen);
+        self.held -= unseen;
+        self.hold(unseen)
+    }
+
+    fn ignore(&mut self, path: &str) -> EsResult<()> {
+        if !self.ignored.contains(path) {
+            self.hold(path.len() + 64)?;
+            self.ignored.insert(path.to_string());
+        }
+        Ok(())
+    }
+
+    /// What the document takes in the buffer beyond what its source and the number of its values say: copies of
+    /// long values in multi-fields and `copy_to` targets, ignored paths.
+    pub(crate) fn beyond(&self, source: usize) -> usize {
+        self.held
+            .saturating_sub(2 * source + (self.vals.len() + self.extra.len()) * 48)
+    }
+
     /// Restores "one value per column in `vals`, the further ones ascending in `extra`" after several objects
     /// of an array contributed values to the same columns.
     fn regroup(&mut self) -> EsResult<()> {
@@ -122,8 +212,6 @@ impl ParsedDoc {
             }
             prev = Some((col, v));
         }
-        self.ignored.sort();
-        self.ignored.dedup();
         Ok(())
     }
 }
@@ -408,6 +496,26 @@ fn unsigned_long(v: &str) -> EsResult<i64> {
 
 /// Cap on the distinct keys of `flattened` / `rank_features` fields an index keeps in its mapping.
 const MAX_FLATTENED_KEYS: usize = 100_000;
+/// ... and the bytes of their paths: a key of 64 KB in front of many short ones is in each of them.
+const MAX_FLATTENED_BYTES: usize = 32 << 20;
+
+fn too_many_flattened(key: &str) -> EsError {
+    EsError::illegal(format!(
+        "Limit of [{MAX_FLATTENED_KEYS}] distinct keys of flattened and rank_features fields has been exceeded while adding [{}]",
+        crate::util::shortened(key)
+    ))
+}
+
+/// A key of a flattened object is a term of the index together with its value: Lucene takes no longer ones.
+fn flattened_length(root: &str, n: usize) -> EsResult<()> {
+    if n > MAX_TERM && !crate::memgov::is_acknowledged() {
+        return Err(EsError::document_parsing(format!(
+            "Flattened field [{}] contains one immense field whose keyed encoding is longer than the allowed max length of {MAX_TERM} bytes",
+            crate::util::shortened(root)
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 pub struct PendingDoc {
@@ -1590,7 +1698,7 @@ impl Seg {
             return r;
         }
         // (with the values other fields copy into this one)
-        let get = |r: u32| -> EsResult<Option<Vec<String>>> {
+        let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> {
             let src = self.source(r)?;
             let v: J = serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
             Ok(text_values_in(self.child.as_deref(), f, &v))
@@ -2510,11 +2618,14 @@ impl Index {
 
     /// Builds the analyzers from `files` and keeps them.
     pub fn set_analysis_files(&self, files: crate::analysis_files::Files) -> EsResult<()> {
-        let mut settings = self
-            .settings
-            .write()
-            .map_err(|_| EsError::new(500, "exception", "settings lock"))?;
-        let analyzers = Registry::new(&settings.analysis, settings.analysis_version, &files)?;
+        let failed = |_| EsError::new(500, "exception", "settings lock");
+        // (read outside of the write lock: when it takes too much the request ends, and the lock would stay poisoned)
+        let (analysis, version) = {
+            let s = self.settings.read().map_err(|_| failed(()))?;
+            (s.analysis.clone(), s.analysis_version)
+        };
+        let analyzers = Registry::new(&analysis, version, &files)?;
+        let mut settings = self.settings.write().map_err(|_| failed(()))?;
         settings.analysis_files = files;
         self.analyzers.replace(analyzers);
         Ok(())
@@ -2683,10 +2794,19 @@ impl Index {
                 "[1:1] failed to parse: root must be an object",
             ));
         };
-        if let Some(out) = self.parse_known(root)? {
-            return Ok(out);
-        }
-        self.parse_slow(root)
+        crate::memgov::check_search("<bulk>")?;
+        // An error that is raised from below (an analyzer that makes too much) ends here: callers hold the lock of a
+        // shard, which would stay poisoned.
+        crate::memgov::guarded(|| match self.parse_known(root)? {
+            Some(out) => Ok(out),
+            None => self.parse_slow(root),
+        })
+    }
+
+    /// `parse_doc` for a document that was accepted before: it comes from a segment or from the journal, and a
+    /// limit that would refuse it as a new one, or memory that is short right now, must not lose it.
+    pub fn parse_stored(&self, src: &J) -> EsResult<ParsedDoc> {
+        crate::memgov::acknowledged(|| self.parse_doc(src))
     }
 
     /// `parse_doc` key by key (any mapping; may extend it).
@@ -2695,8 +2815,9 @@ impl Index {
         let mut state = NestState {
             count: 0,
             root_copies: Vec::new(),
+            names: Names::new(),
         };
-        self.parse_into(String::new(), root, &mut out, None, &mut state)?;
+        self.parse_into("".into(), root, &mut out, None, &mut state)?;
         // the fields of `include_in_root` objects from deeper levels
         for (path, obj) in std::mem::take(&mut state.root_copies) {
             out.copying = true;
@@ -2726,7 +2847,8 @@ impl Index {
                 crate::nested::objects_limit(&self.settings)
             };
             let mut count = 0u64;
-            if !self.known_into(&m, String::new(), root, &mut out, &mut count, limit)? {
+            let mut names = Names::new();
+            if !self.known_into(&m, "".into(), root, &mut out, &mut count, limit, &mut names)? {
                 return Ok(None);
             }
             // (under the same read of the mapping)
@@ -2741,20 +2863,22 @@ impl Index {
     fn known_into(
         &self,
         m: &Mapping,
-        prefix: String,
+        prefix: Arc<str>,
         obj: &serde_json::Map<String, J>,
         out: &mut ParsedDoc,
         count: &mut u64,
         limit: u64,
+        names: &mut Names,
     ) -> EsResult<bool> {
         let has_disabled = !m.disabled.is_empty();
         let has_nested = !m.nested.is_empty();
-        let mut stack: Vec<(String, &serde_json::Map<String, J>)> = vec![(prefix, obj)];
+        let mut stack = vec![Waiting::at(&prefix, obj)];
         let mut key = String::new();
         // the path of a key below the top: built in one buffer
         let mut deep = String::new();
-        while let Some((prefix, obj)) = stack.pop() {
-            for (k, v) in obj {
+        while let Some(next) = stack.pop() {
+            let prefix = next.path();
+            for (k, v) in next.obj {
                 let path: &str = if prefix.is_empty() {
                     k
                 } else {
@@ -2777,6 +2901,7 @@ impl Index {
                             J::Array(a) => a.iter().collect(),
                             x => vec![x],
                         };
+                        let name = one_name(names, path);
                         for item in items {
                             let o = match item {
                                 J::Null => continue,
@@ -2788,15 +2913,17 @@ impl Index {
                                 return Ok(false);
                             }
                             let mut child = ParsedDoc::default();
-                            if !self.known_into(m, path.to_string(), o, &mut child, count, limit)? {
+                            if !self.known_into(m, name.clone(), o, &mut child, count, limit, names)? {
                                 return Ok(false);
                             }
-                            self.finish_with(m, &mut child, Some(path))?;
+                            self.finish_with(m, &mut child, Some(&name))?;
+                            out.hold_child(&mut child)?;
                             out.ignored.append(&mut child.ignored);
                             let source =
                                 serde_json::to_vec(item).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                            out.hold(source.len() + std::mem::size_of::<NestedDoc>())?;
                             out.nested.push(NestedDoc {
-                                path: path.to_string(),
+                                path: name.clone(),
                                 row: PendingDoc {
                                     id: String::new(),
                                     source: Arc::from(source),
@@ -2813,7 +2940,7 @@ impl Index {
                     match v {
                         J::Null => continue,
                         J::Object(o) if m.objects.contains(path) => {
-                            stack.push((path.to_string(), o));
+                            stack.push(Waiting::below(&prefix, k, o));
                             continue;
                         }
                         _ => return Ok(false),
@@ -2829,7 +2956,7 @@ impl Index {
                     if !matches!(f.ty, FType::GeoPoint | FType::GeoShape | FType::Ip)
                         && f.declared.as_deref() != Some("completion")
                     {
-                        stack.push((path.to_string(), o));
+                        stack.push(Waiting::below(&prefix, k, o));
                         continue;
                     }
                 }
@@ -2866,20 +2993,21 @@ impl Index {
     /// have received values several times).
     fn parse_into<'s>(
         &self,
-        prefix: String,
+        prefix: Arc<str>,
         obj: &'s serde_json::Map<String, J>,
         out: &mut ParsedDoc,
         scope: Option<&str>,
         state: &mut NestState<'s>,
     ) -> EsResult<()> {
-        let mut stack: Vec<(Arc<str>, &serde_json::Map<String, J>)> = vec![(prefix.into(), obj)];
+        let mut stack = vec![Waiting::at(&prefix, obj)];
         // most mappings have none of these: the checks then cost nothing per key
         let (has_disabled, has_flattened, has_nested) = {
             let m = self.mapping_brief();
             (!m.disabled.is_empty(), !m.flattened.is_empty(), !m.nested.is_empty())
         };
-        while let Some((prefix, obj)) = stack.pop() {
-            for (k, v) in obj {
+        while let Some(next) = stack.pop() {
+            let prefix = next.path();
+            for (k, v) in next.obj {
                 path_length(prefix.len() + 1 + k.len())?;
                 let path = if prefix.is_empty() {
                     k.clone()
@@ -2928,7 +3056,7 @@ impl Index {
                         } else if as_field {
                             self.index_value(&path, v, out)?;
                         } else {
-                            stack.push((path.into(), o));
+                            stack.push(Waiting::below(&prefix, k, o));
                         }
                         continue;
                     }
@@ -2959,7 +3087,7 @@ impl Index {
                     let Some(probe) = probe else { continue };
                     if let J::Object(o) = probe {
                         let J::Array(items) = v else {
-                            stack.push((path.into(), o));
+                            stack.push(Waiting::below(&prefix, k, o));
                             continue;
                         };
                         // An array of objects (type `object`, not `nested`) is flattened, as in Elasticsearch:
@@ -2989,7 +3117,7 @@ impl Index {
                         let shared: Arc<str> = path.as_str().into();
                         for item in items {
                             match item {
-                                J::Object(o) => stack.push((shared.clone(), o)),
+                                J::Object(o) => stack.push(Waiting::at(&shared, o)),
                                 J::Null => {}
                                 _ => {
                                     return Err(EsError::document_parsing(format!(
@@ -3049,7 +3177,7 @@ impl Index {
                             )
                         )
                     {
-                        stack.push((path.into(), o));
+                        stack.push(Waiting::below(&prefix, k, o));
                         continue;
                     }
                 }
@@ -3075,6 +3203,7 @@ impl Index {
         } else {
             crate::mapping::check_levels(path, levels)?;
         }
+        m.check_paths(path.len())?;
         if crate::mapping::is_fixed() {
             let before = (**m).clone();
             let r = m.dynamic_field(path, probe);
@@ -3161,17 +3290,18 @@ impl Index {
         out: &mut ParsedDoc,
         scope: Option<&str>,
         state: &mut NestState<'s>,
-        stack: &mut Vec<(Arc<str>, &'s serde_json::Map<String, J>)>,
+        stack: &mut Vec<Waiting<'s>>,
     ) -> EsResult<()> {
         let items: Vec<&'s J> = match v {
             J::Array(a) => a.iter().collect(),
             x => vec![x],
         };
+        let name = one_name(&mut state.names, path);
         if out.copying {
             // the level above is taking the fields of this one: its objects are read as plain objects
             for item in items {
                 if let J::Object(o) = item {
-                    stack.push((path.to_string().into(), o));
+                    stack.push(Waiting::at(&name, o));
                 }
             }
             return Ok(());
@@ -3195,8 +3325,9 @@ impl Index {
                 )));
             }
             let mut child = ParsedDoc::default();
-            self.parse_into(path.to_string(), o, &mut child, Some(path), state)?;
+            self.parse_into(name.clone(), o, &mut child, Some(path), state)?;
             self.finish_doc(&mut child, Some(path))?;
+            out.hold_child(&mut child)?;
             // (`_ignored` is a field of the document)
             out.ignored.append(&mut child.ignored);
             for (target, values) in std::mem::take(&mut child.up_copies) {
@@ -3213,8 +3344,9 @@ impl Index {
                 }
             }
             let source = serde_json::to_vec(item).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+            out.hold(source.len() + std::mem::size_of::<NestedDoc>())?;
             out.nested.push(NestedDoc {
-                path: path.to_string(),
+                path: name.clone(),
                 row: PendingDoc {
                     id: String::new(),
                     source: Arc::from(source),
@@ -3225,7 +3357,7 @@ impl Index {
             });
             if def.include_in_parent {
                 out.copying = true;
-                let copied = self.parse_into(path.to_string(), o, out, scope, state);
+                let copied = self.parse_into(name.clone(), o, out, scope, state);
                 out.copying = false;
                 out.mixed = true;
                 copied?;
@@ -3233,12 +3365,12 @@ impl Index {
             if def.include_in_root && !(def.include_in_parent && scope.is_none()) {
                 if scope.is_none() {
                     out.copying = true;
-                    let copied = self.parse_into(path.to_string(), o, out, None, state);
+                    let copied = self.parse_into(name.clone(), o, out, None, state);
                     out.copying = false;
                     out.mixed = true;
                     copied?;
                 } else {
-                    state.root_copies.push((path.to_string(), o));
+                    state.root_copies.push((name.clone(), o));
                 }
             }
         }
@@ -3298,33 +3430,57 @@ impl Index {
         }
         // values per key (each key kept once), and all of them together for the field itself
         type ByKey = std::collections::BTreeMap<String, Vec<J>>;
-        fn leaves(prefix: &str, v: &J, by_key: &mut ByKey, all: &mut Vec<J>) -> EsResult<()> {
-            match v {
-                J::Object(o) => {
-                    for (k, x) in o {
-                        path_length(prefix.len() + 1 + k.len())?;
-                        leaves(&format!("{prefix}.{k}"), x, by_key, all)?;
+        struct Leaves {
+            /// the path of the object at hand, one buffer for all levels
+            path: String,
+            by_key: ByKey,
+            all: Vec<J>,
+        }
+        impl Leaves {
+            fn take(&mut self, root: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
+                match v {
+                    J::Object(o) => {
+                        let up = self.path.len();
+                        for (k, x) in o {
+                            flattened_length(root, up + 1 + k.len() - root.len().min(up))?;
+                            self.path.push('.');
+                            self.path.push_str(k);
+                            self.take(root, x, out)?;
+                            self.path.truncate(up);
+                        }
                     }
-                }
-                J::Array(a) => a.iter().try_for_each(|x| leaves(prefix, x, by_key, all))?,
-                J::Null => {}
-                other => {
-                    all.push(other.clone());
-                    match by_key.get_mut(prefix) {
-                        Some(values) => values.push(other.clone()),
-                        None => {
-                            by_key.insert(prefix.to_string(), vec![other.clone()]);
+                    J::Array(a) => a.iter().try_for_each(|x| self.take(root, x, out))?,
+                    J::Null => {}
+                    other => {
+                        const ONE: usize = std::mem::size_of::<J>();
+                        out.hold(2 * (ONE + crate::util::json_heap(other)))?;
+                        self.all.push(other.clone());
+                        match self.by_key.get_mut(&self.path) {
+                            Some(values) => values.push(other.clone()),
+                            None => {
+                                if self.by_key.len() > MAX_FLATTENED_KEYS {
+                                    return Err(too_many_flattened(&self.path));
+                                }
+                                out.hold(self.path.len() + 4 * ONE)?;
+                                self.by_key.insert(self.path.clone(), vec![other.clone()]);
+                            }
                         }
                     }
                 }
+                Ok(())
             }
-            Ok(())
         }
-        let (mut by_key, mut all) = (ByKey::new(), Vec::new());
-        leaves(root, v, &mut by_key, &mut all)?;
+        let mut found = Leaves {
+            path: root.to_string(),
+            by_key: ByKey::new(),
+            all: Vec::new(),
+        };
+        found.take(root, v, out)?;
+        let (by_key, all) = (found.by_key, found.all);
         if all.is_empty() {
             return Ok(());
         }
+        self.flattened_room(by_key.keys().filter(|k| *k != root).map(|k| k.as_str()))?;
         for (key, values) in by_key {
             if key != root {
                 if self.mapping_brief().get(&key).is_none() {
@@ -3335,6 +3491,27 @@ impl Index {
         }
         out.mixed = true;
         self.index_value(root, &J::Array(all), out)
+    }
+
+    /// Whether the mapping has room for those of `keys` (paths of flattened keys) it does not know: they stay in it.
+    fn flattened_room<'k>(&self, keys: impl Iterator<Item = &'k str>) -> EsResult<()> {
+        let m = self.mapping_brief();
+        let (mut new, mut last) = (0, "");
+        for k in keys.filter(|k| m.get(k).is_none()) {
+            new += k.len();
+            last = k;
+        }
+        if new == 0 || crate::memgov::is_acknowledged() {
+            return Ok(());
+        }
+        let known: usize = m.fields.iter().filter(|(_, f)| f.hidden).map(|(k, _)| k.len()).sum();
+        if known + new > MAX_FLATTENED_BYTES {
+            return Err(EsError::illegal(format!(
+                "Limit of [{MAX_FLATTENED_BYTES}] bytes for the distinct keys of flattened and rank_features fields has been exceeded while adding [{}]",
+                crate::util::shortened(last)
+            )));
+        }
+        Ok(())
     }
 
     /// A `rank_features` object: each key is a feature, a hidden `rank_feature` field (`field.key`); the
@@ -3363,7 +3540,12 @@ impl Index {
                 )));
             }
         };
-        for (k, x) in o {
+        let keys: Vec<String> = {
+            out.hold(o.iter().map(|(k, _)| root.len() + k.len() + 32).sum())?;
+            o.keys().map(|k| format!("{root}.{k}")).collect()
+        };
+        self.flattened_room(keys.iter().map(|k| k.as_str()))?;
+        for ((k, x), key) in o.iter().zip(keys) {
             if !x.is_number() && !x.is_string() {
                 return Err(fail(format!(
                     "[rank_features] fields take hashes that map a feature to a strictly positive float, but got unexpected token {}",
@@ -3379,7 +3561,6 @@ impl Index {
                     "featureValue must be a positive normal float, got: {value:?} for feature {k} on field {root} which is less than the minimum positive normal float: 1.1754944E-38"
                 ), &format!("{root}.{k}"), x));
             }
-            let key = format!("{root}.{k}");
             if self.mapping_brief().get(&key).is_none() {
                 self.add_flattened_key(&key, root)?;
             }
@@ -3406,9 +3587,7 @@ impl Index {
             .unwrap_or(1000)
             .saturating_add(MAX_FLATTENED_KEYS);
         if m.fields.len() >= limit {
-            return Err(EsError::illegal(format!(
-                "Limit of [{MAX_FLATTENED_KEYS}] distinct keys of flattened and rank_features fields has been exceeded while adding [{key}]"
-            )));
+            return Err(too_many_flattened(key));
         }
         if crate::mapping::is_fixed() {
             return Err(crate::mapping::not_agreed(key));
@@ -3468,6 +3647,9 @@ impl Index {
             .collect();
         let f = f.clone();
         drop(mapping);
+        if let J::Array(a) = v {
+            out.hold(a.len() * 4 * std::mem::size_of::<Val>())?;
+        }
         match &f.ty {
             FType::Range(kind) => return crate::ranges::index_value(&f, kind, v, !subs.is_empty(), out),
             FType::DenseVector(spec) => return crate::vectors::index_value(self, &f, spec, v, out),
@@ -3487,7 +3669,14 @@ impl Index {
             return Ok(());
         }
         if follow && !f.copy_to.is_empty() {
-            let copied = J::Array(values.iter().map(|x| (*x).clone()).collect());
+            out.hold(
+                values
+                    .iter()
+                    .map(|x| std::mem::size_of::<J>() + crate::util::json_heap(x))
+                    .sum(),
+            )?;
+            // (one copy for all targets)
+            let copied = Arc::new(J::Array(values.iter().map(|x| (*x).clone()).collect()));
             for target in &f.copy_to {
                 if self.mapping_brief().get(target).is_none() {
                     // an unmapped target is mapped by the first value it receives, like any new field
@@ -3506,6 +3695,7 @@ impl Index {
                 if f.nested.is_some() && self.mapping_brief().get(target).is_some_and(|t| t.nested != f.nested) {
                     // the target is at an enclosing level: delivered there once, by the object's own pass
                     if !out.copying {
+                        out.hold(target.len() + 64)?;
                         out.up_copies.push((target.clone(), copied.clone()));
                     }
                     continue;
@@ -3520,7 +3710,7 @@ impl Index {
     /// Refuses a text whose analyzer makes too much of it. Now, not when the segment is built: the document is
     /// acknowledged by then.
     fn check_analysis(&self, def: &FieldDef, values: &[&J]) -> EsResult<()> {
-        if !self.analyzers.grows() {
+        if !self.analyzers.grows() || crate::memgov::is_acknowledged() {
             return Ok(());
         }
         let FType::Text { analyzer, .. } = &def.ty else {
@@ -3547,12 +3737,24 @@ impl Index {
         values: &[&J],
         out: &mut ParsedDoc,
     ) -> EsResult<()> {
+        // (every field gets a copy of its own; strings only where strings are kept)
+        let slots = values.len() * std::mem::size_of::<(u32, Val)>();
+        let texts: usize = values
+            .iter()
+            .map(|v| match v {
+                J::String(s) => s.len(),
+                J::Object(_) | J::Array(_) => crate::util::json_heap(v),
+                _ => 0,
+            })
+            .sum();
         for def in defs {
             if def.ty.is_text() {
                 // text is indexed lazily from _source (see Seg::text_field)
                 self.check_analysis(def, values)?;
                 continue;
             }
+            let scalar = def.ty.is_integer() || def.ty.is_float() || def.token_count.is_some();
+            out.hold(slots + if scalar { 0 } else { texts })?;
             // doc-valued types take any number of values (see `MultiCol`; the further points of a `geo_point`
             // are in the multi-value structures of both its columns, in the same order: see `GeoPts`)
             // a histogram is kept in `_source` only; one value marks the document for `exists`
@@ -3597,6 +3799,7 @@ impl Index {
                 let mut keys = keys.into_iter();
                 if let Some(first) = keys.next() {
                     out.vals.push((def.col, first));
+                    crate::memgov::check_growth(&out.extra, keys.len(), "<bulk>")?;
                     out.extra.extend(keys.map(|v| (def.col, v)));
                 }
                 continue;
@@ -3702,13 +3905,7 @@ impl Index {
                     Ok(Some(match &def.ty {
                         FType::Keyword { ignore_above } => {
                             let s = match x {
-                                J::String(s) => {
-                                    // (every multi-field of the type has a copy)
-                                    if s.len() > 4096 {
-                                        crate::memgov::take(s.len(), "<bulk>");
-                                    }
-                                    s.clone()
-                                }
+                                J::String(s) => s.clone(),
                                 J::Bool(b) => b.to_string(),
                                 J::Number(n) => n.to_string(),
                                 _ => return Err(bad("keyword")),
@@ -3916,7 +4113,7 @@ impl Index {
                     }))
                 })();
                 if ignored_above {
-                    out.ignored.push(def.path.clone());
+                    out.ignore(&def.path)?;
                 }
                 match converted {
                     Ok(Some(Val::S(text))) if !def.norm_ops.is_empty() => {
@@ -3930,7 +4127,7 @@ impl Index {
                     Ok(Some(val)) => got.push(val),
                     Ok(None) => {}
                     // the malformed value is left out; the document is still indexed
-                    Err(_) if def.ignore_malformed => out.ignored.push(def.path.clone()),
+                    Err(_) if def.ignore_malformed => out.ignore(&def.path)?,
                     Err(e) => return Err(e),
                 }
             }
@@ -3945,6 +4142,7 @@ impl Index {
             // the smallest value is the row's value in the column; the rest go to the multi-value side structure
             if let Some(first) = got.next() {
                 out.vals.push((def.col, first));
+                crate::memgov::check_growth(&out.extra, got.len(), "<bulk>")?;
                 out.extra.extend(got.map(|v| (def.col, v)));
             }
         }
@@ -4132,9 +4330,7 @@ impl Index {
                 .chain(&doc.extra)
                 .map(|(_, v)| if let Val::S(x) = v { x.len() } else { 0 })
                 .sum::<usize>();
-        if !doc.nested.is_empty() {
-            w.pending_bytes += crate::nested::pending_bytes(&doc);
-        }
+        w.pending_bytes += doc.beyond(source.len()).max(crate::nested::pending_bytes(&doc));
         w.pending.push(PendingDoc {
             id: id.clone(),
             source,
@@ -5424,10 +5620,7 @@ impl Index {
                 routing.insert(row as u32, Arc::from(r.as_str()));
             }
             if !docs[i].doc.ignored.is_empty() {
-                let mut v = docs[i].doc.ignored.clone();
-                v.sort();
-                v.dedup();
-                ignored.insert(row as u32, v);
+                ignored.insert(row as u32, docs[i].doc.ignored.iter().cloned().collect::<Vec<String>>());
             }
         }
         let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
@@ -6446,19 +6639,24 @@ pub(crate) fn filter_search(body: &mut J, f: &J) {
         s.insert("filter".into(), J::Array(all));
     };
     // (sections that stand in for the query; a retriever of another kind is refused by the parser)
+    // (only one that is there and was narrowed stands in for it: a list of none leaves the query)
     let mut instead = false;
     if let Some(k) = o.get_mut("knn").filter(|k| !k.is_null()) {
-        instead = true;
         let sections = match k {
             J::Array(l) => l.iter_mut().collect(),
             one => vec![one],
         };
-        sections.into_iter().filter_map(|s| s.as_object_mut()).for_each(narrow);
+        for s in sections.into_iter().filter_map(|s| s.as_object_mut()) {
+            instead = true;
+            narrow(s);
+        }
     }
     if let Some(r) = o.get_mut("retriever") {
-        instead = true;
         let kinds = r.as_object_mut().into_iter().flat_map(|r| r.values_mut());
-        kinds.filter_map(|s| s.as_object_mut()).for_each(narrow);
+        for s in kinds.filter_map(|s| s.as_object_mut()) {
+            instead = true;
+            narrow(s);
+        }
     }
     for key in ["aggs", "aggregations"] {
         for a in o
@@ -6487,8 +6685,8 @@ pub(crate) fn filter_search(body: &mut J, f: &J) {
 /// The values a text field takes from a document whose `_source` is `v` (in the table of nested objects
 /// `child`): what `Seg::text_values` reads for its own path and for every field that copies into it, as the
 /// index build from `_source` (`Seg::build_text`) takes them.
-pub(crate) fn text_values_in(child: Option<&ChildOf>, f: &FieldDef, v: &J) -> Option<Vec<String>> {
-    let get = |path: &str| -> Option<Vec<String>> {
+pub(crate) fn text_values_in(child: Option<&ChildOf>, f: &FieldDef, v: &J) -> Option<Vec<Arc<str>>> {
+    let get = |path: &str| -> Option<Vec<Arc<str>>> {
         let path = match child {
             None => path,
             Some(c) => path.strip_prefix(c.path.as_str()).and_then(|p| p.strip_prefix('.'))?,
@@ -6496,7 +6694,7 @@ pub(crate) fn text_values_in(child: Option<&ChildOf>, f: &FieldDef, v: &J) -> Op
         let mut out = Vec::new();
         let parts: Vec<&str> = path.split('.').collect();
         collect_path(v, &parts, &mut out);
-        (!out.is_empty()).then_some(out)
+        (!out.is_empty()).then(|| out.into_iter().map(Arc::from).collect())
     };
     let mut values = get(&f.source_path);
     for source in &f.copy_from {
@@ -7444,11 +7642,6 @@ impl Index {
                 deletes: del.map(Arc::new),
             });
         }
-        // buffer operations newer than the manifest remain (the promoted copy will replay them)
-        let keep: Vec<PendingDoc> = std::mem::take(&mut w.pending)
-            .into_iter()
-            .filter(|p| p.seq_no > upto)
-            .collect();
         // same for operations already flushed into local segments (a replica flushes the buffer by size) and for
         // local snapshot segments that are not in the manifest: live rows newer than the manifest are returned to the buffer,
         // otherwise acknowledged writes would be lost on promotion of this copy (ADR-0032)
@@ -7461,7 +7654,12 @@ impl Index {
                 .filter(|s| !incoming.contains(&s.seg.id))
                 .map(|s| s.seg.clone()),
         );
-        let in_keep: std::collections::HashSet<String> = keep.iter().map(|p| p.id.clone()).collect();
+        let in_keep: std::collections::HashSet<String> = w
+            .pending
+            .iter()
+            .filter(|p| p.seq_no > upto)
+            .map(|p| p.id.clone())
+            .collect();
         let mut revived: Vec<PendingDoc> = Vec::new();
         for seg in &local {
             for (r, id) in seg.idt.all_ids()?.iter().enumerate() {
@@ -7472,7 +7670,7 @@ impl Index {
                 let (version, seq_no) = seg.idt.ver(r as u32);
                 let source = seg.source(r as u32)?;
                 let v: J = serde_json::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
-                let mut doc = self.parse_doc(&v)?;
+                let mut doc = self.parse_stored(&v)?;
                 doc.routing = seg.routing.get(&(r as u32)).map(|x| x.to_string());
                 revived.push(PendingDoc {
                     id: id.to_string(),
@@ -7489,6 +7687,12 @@ impl Index {
             .iter()
             .filter(|(_, e)| e.loc.is_none() && e.seq_no > upto)
             .map(|(k, e)| (k.clone(), *e))
+            .collect();
+        // (nothing fails between here and where what is kept is back in the buffer)
+        // buffer operations newer than the manifest remain (the promoted copy will replay them)
+        let keep: Vec<PendingDoc> = std::mem::take(&mut w.pending)
+            .into_iter()
+            .filter(|p| p.seq_no > upto)
             .collect();
         revived.sort_by_key(|p| p.seq_no);
         revived.extend(keep);
@@ -7575,7 +7779,7 @@ impl Index {
                 version,
             } => {
                 let v: J = serde_json::from_slice(source).map_err(|e| EsError::document_parsing(e.to_string()))?;
-                let mut doc = self.parse_doc(&v)?;
+                let mut doc = self.parse_stored(&v)?;
                 doc.routing = routing;
                 let mut w = sh.lock_settled()?;
                 let prev = sh.lookup(&w, id.as_str());
@@ -7591,7 +7795,7 @@ impl Index {
                     w.replaced_by.insert((s, r), *seq_no);
                 }
                 let pi = w.next_pending();
-                w.pending_bytes += source.len() + 96 + doc.vals.len() * 48;
+                w.pending_bytes += source.len() + 96 + doc.vals.len() * 48 + doc.beyond(source.len());
                 w.pending.push(PendingDoc {
                     id: id.clone(),
                     source: Arc::from(&source[..]),

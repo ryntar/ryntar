@@ -593,6 +593,7 @@ impl ShardCtx<'_> {
         let an = self.search_analyzer(f, more.analyzer.as_deref())?;
         let words = an.terms(query);
         let n = words.len();
+        crate::query::limits::check_clauses(n)?;
         // (a word must stay itself when analyzed again)
         if n < 2 || *boost != 1.0 || words.iter().any(|w| an.terms(w) != std::slice::from_ref(w)) {
             return Ok(None);

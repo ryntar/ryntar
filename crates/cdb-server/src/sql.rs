@@ -806,6 +806,8 @@ impl Schema {
                     .collect();
                 scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
                 let similar: Vec<&String> = scored.into_iter().map(|(_, k)| k).collect();
+                // (the names, as a list and in the texts made of it)
+                crate::memgov::made(4 * similar.iter().map(|k| k.len() + 2).sum::<usize>(), "<sql>");
                 let hint = match similar.as_slice() {
                     [] => String::new(),
                     [one] => format!(", did you mean [{one}]?"),
@@ -851,7 +853,11 @@ fn similarity(a: &str, b: &str) -> f64 {
     1.0 - prev[b.len()] as f64 / longer as f64
 }
 
+/// More problems of a statement than this are not looked for: each may name every field of the index.
+const MAX_PROBLEMS: usize = 1_000;
+
 pub(crate) fn verification(problems: Vec<((usize, usize), String)>) -> EsError {
+    crate::memgov::made(2 * problems.iter().map(|p| p.1.len() + 32).sum::<usize>(), "<sql>");
     let n = problems.len();
     let mut reason = format!("Found {n} problem{}", if n == 1 { "" } else { "s" });
     for ((l, c), p) in problems {
@@ -1102,6 +1108,12 @@ fn value_of(src: &J, path: &str) -> J {
     cur.clone()
 }
 
+/// A value of a row: a column may stand in the statement any number of times, each has a copy.
+fn counted(v: J) -> J {
+    crate::memgov::made(std::mem::size_of::<J>() + crate::util::json_heap(&v), "<sql>");
+    v
+}
+
 fn date_text(v: &J) -> J {
     match crate::index::parse_date(v) {
         Some(ms) => J::String(crate::util_fmt::date_string(ms)),
@@ -1259,6 +1271,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         }
     }
 
+    let not_grouped = |c: &str| {
+        crate::memgov::made(3 * groups.iter().map(|g| g.0.len() + 32).sum::<usize>(), "<sql>");
+        let names: Vec<&str> = groups.iter().map(|g| g.0.as_str()).collect();
+        format!("Cannot use non-grouped column [{c}], expected [{}]", names.join(", "))
+    };
+
     // typing of scalar expressions: aggregates inside them become hidden aggregations `x{j}`
     let hidden: std::cell::RefCell<Vec<(Expr, String, Option<String>, &'static str)>> = Default::default();
     let bad_at: std::cell::Cell<Option<(usize, usize)>> = Default::default();
@@ -1269,10 +1287,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         })?;
         if grouped && !groups.iter().any(|(g, _, _)| g == c) {
             bad_at.set(Some(at));
-            return Err(format!(
-                "Cannot use non-grouped column [{c}], expected [{}]",
-                groups.iter().map(|g| g.0.clone()).collect::<Vec<_>>().join(", ")
-            ));
+            return Err(not_grouped(c));
         }
         Ok(t)
     };
@@ -1302,10 +1317,17 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
     let mut columns = Vec::new();
     let mut problems = Vec::new();
     for item in &sel.items {
+        if problems.len() >= MAX_PROBLEMS {
+            break;
+        }
+        crate::memgov::made(std::mem::size_of::<Column>() + 2 * item.text.len() + 64, "<sql>");
+        crate::memgov::grow(&columns, 1, "<sql>");
         match &item.expr {
             Expr::Star if !grouped => {
                 for c in schema.star() {
+                    crate::memgov::made(std::mem::size_of::<Column>() + 3 * c.len() + 64, "<sql>");
                     let t = schema.fields[&c].0;
+                    crate::memgov::grow(&columns, 1, "<sql>");
                     columns.push(Column {
                         name: c.clone(),
                         typ: t,
@@ -1319,13 +1341,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                         match groups.iter().position(|(g, _, _)| g == c) {
                             Some(i) => Kind::Group(i),
                             None => {
-                                problems.push((
-                                    *at,
-                                    format!(
-                                        "Cannot use non-grouped column [{c}], expected [{}]",
-                                        groups.iter().map(|g| g.0.clone()).collect::<Vec<_>>().join(", ")
-                                    ),
-                                ));
+                                problems.push((*at, not_grouped(c)));
                                 continue;
                             }
                         }
@@ -1446,14 +1462,13 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             };
             for c in &columns {
                 match &c.kind {
-                    Kind::Field(f) => row.push(field(f, c.typ)?),
+                    Kind::Field(f) => row.push(counted(field(f, c.typ)?)),
                     Kind::Expr(e) => {
                         let get = |x: &Expr| match x {
                             Expr::Col(f, _) => field(f, types(x)).unwrap_or(J::Null),
                             _ => J::Null,
                         };
-                        crate::memgov::check_search("<sql>")?;
-                        row.push(eval_scalar(e, &get, &types)?);
+                        row.push(counted(eval_scalar(e, &get, &types)?));
                     }
                     _ => {}
                 }
@@ -1580,7 +1595,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
     for b in &buckets {
         let mut row = Vec::with_capacity(columns.len());
         for (i, c) in columns.iter().enumerate() {
-            row.push(match &c.kind {
+            row.push(counted(match &c.kind {
                 Kind::Group(g) => shape(b["key"][format!("g{g}")].clone(), c.typ, &c.name)?,
                 Kind::Expr(e) => {
                     let get = |x: &Expr| -> J {
@@ -1614,11 +1629,10 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                             }
                         }
                     };
-                    crate::memgov::check_search("<sql>")?;
                     eval_scalar(e, &get, &types)?
                 }
                 _ => agg_value(b, c, i),
-            });
+            }));
         }
         rows.push(row);
     }
@@ -1794,6 +1808,7 @@ fn csv(columns: &[Column], rows: &[Vec<J>]) -> String {
             .iter()
             .map(|v| esc(if v.is_null() { String::new() } else { cell_text(v) }))
             .collect();
+        crate::memgov::made(4 * line.iter().map(|c| c.len() + 32).sum::<usize>(), "<sql>");
         out.push_str(&line.join(","));
         out.push_str("\r\n");
     }
@@ -1811,8 +1826,12 @@ pub fn handle(srv: &Server, body: &J, format: Option<&str>) -> EsResult<crate::h
         "txt" => crate::http::Response::text(200, txt(&columns, &rows)),
         "csv" => crate::http::Response::text(200, csv(&columns, &rows)),
         _ => {
+            // (an object of two names and two texts)
+            crate::memgov::made(columns.iter().map(|c| c.name.len() + 512).sum(), "<sql>");
             let cols: Vec<J> = columns.iter().map(|c| json!({"name": c.name, "type": c.typ})).collect();
-            crate::http::Response::json(200, crate::util::to_json_bytes(&json!({"columns": cols, "rows": rows})))
+            let rows: Vec<J> = rows.into_iter().map(J::Array).collect();
+            let all = crate::util::object([("columns", cols.into()), ("rows", rows.into())]);
+            crate::http::Response::json(200, crate::util::to_json_bytes(&all))
         }
     })
 }

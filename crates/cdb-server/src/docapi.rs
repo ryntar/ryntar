@@ -119,8 +119,11 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
         ));
     }
     let mut docs = Vec::with_capacity(entries.len());
+    // the bytes of the documents so far, and of the largest: all of them are written once more as the answer, and one
+    // is there as an answer of its own, as a value and as its text while it is read
+    let (mut held, mut largest) = (0usize, 0usize);
     for (index, id, source) in entries {
-        crate::memgov::check_search("<mget>")?;
+        crate::memgov::check_room(held.saturating_add(largest.saturating_mul(3)), "<mget>")?;
         let Some(index) = index else {
             return Err(EsError::new(
                 400,
@@ -136,6 +139,8 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
         let params = source_params(source.as_ref(), req)?;
         let whole = !params.iter().any(|(k, _)| k.starts_with("_source"));
         let (status, body, v) = srv.call_text("GET", &path, params, &J::Null);
+        held = held.saturating_add(body.len());
+        largest = largest.max(body.len());
         docs.push(match (status, v) {
             (200 | 404, mut v) if v.get("found").is_some() => {
                 // (a whole `_source` goes out as the stored text, not as a response string)
@@ -161,7 +166,7 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
             }
         });
     }
-    ok(json!({ "docs": docs }))
+    ok(crate::util::object([("docs", docs.into())]))
 }
 
 /// `GET|POST /{index}/_explain/{id}`: how (and whether) one document matches a query.

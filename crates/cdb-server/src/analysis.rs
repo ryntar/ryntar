@@ -31,6 +31,19 @@ thread_local! {
     static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
     /// Steps (bytes compared or hashed, places looked at) it may still take.
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// Bytes made since the memory of the process was looked at.
+    static UNSEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Bytes the text at hand has made so far, as [`look`] saw them.
+    static SO_FAR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// See [`alone`].
+    static TURN: std::cell::RefCell<Turn> = const { std::cell::RefCell::new(Turn::Free) };
+}
+
+/// Analysis of texts that no error may end (see [`alone`]): how many looks at the memory it has had, or its turn.
+enum Turn {
+    Free,
+    Asked(usize),
+    Taken { _turn: std::sync::MutexGuard<'static, ()> },
 }
 
 /// What [`charge`] unwinds with.
@@ -57,7 +70,56 @@ fn take(of: &'static std::thread::LocalKey<std::cell::Cell<usize>>, n: usize) {
 /// there is.
 #[inline]
 pub(crate) fn charge(bytes: usize) {
+    const LOOK: usize = 1 << 20;
+    // (every analysis is counted, also one that is not expected to grow: that is only an estimate)
+    UNSEEN.with(|u| {
+        let n = u.get().saturating_add(bytes);
+        u.set(if n < LOOK { n } else { 0 });
+        if n >= LOOK {
+            look(bytes);
+        }
+    });
     take(&LEFT, bytes)
+}
+
+/// Another megabyte was made: the request ends when memory is short. Work that must not end waits for its turn
+/// instead once a single text has made much.
+#[cold]
+fn look(bytes: usize) {
+    const MANY: usize = 16;
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let so_far = SO_FAR.get().saturating_add(bytes.max(1 << 20));
+    SO_FAR.set(so_far);
+    // (lists of tokens and texts grow by being copied into one twice as large, and the next filter makes them anew:
+    // there has to be room for as much again as there is)
+    if !crate::memgov::is_acknowledged() {
+        crate::memgov::take(so_far, "analyzer");
+    }
+    TURN.with_borrow_mut(|t| match t {
+        Turn::Asked(n) if *n < MANY => *n += 1,
+        Turn::Asked(_) => {
+            *t = Turn::Taken {
+                _turn: ONE.lock().unwrap_or_else(|p| p.into_inner()),
+            }
+        }
+        Turn::Free | Turn::Taken { .. } => {}
+    });
+}
+
+/// Analyzes one text of a document that is stored already, for the index of its segment: no error may end that. Of
+/// the texts that make more than some megabytes only one is worked on at a time, in the whole process.
+pub(crate) fn alone<T>(f: impl FnOnce() -> T) -> T {
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            TURN.set(Turn::Free);
+        }
+    }
+    let _end = End;
+    TURN.set(Turn::Asked(0));
+    UNSEEN.set(0);
+    SO_FAR.set(0);
+    crate::memgov::acknowledged(f)
 }
 
 /// Counts steps of a loop that may be longer than the text and what is made of it.
@@ -425,28 +487,86 @@ fn too_much() -> EsError {
     EsError::illegal("the char filters, tokenizer and token filters of the analyzer make too much of the text")
 }
 
-/// See [`Analyzer::growth`]: filters after one another multiply.
+/// See [`Analyzer::growth`]: filters after one another multiply. Every kind says what it may do: one that was left
+/// out here had no limit at all.
 fn growth(a: &Analyzer) -> usize {
     let tokenizer = match &a.tokenizer {
         Tokenizer::EdgeNgram { min, max, .. } => max.saturating_sub(*min) + 1,
-        _ => 1,
+        Tokenizer::Kuromoji(o) => o.user.as_ref().map_or(3, |u| 3 + u.longest_reading()),
+        Tokenizer::Icu { nfkc: true } => NORMALIZED,
+        Tokenizer::Standard { .. }
+        | Tokenizer::StandardZwnj
+        | Tokenizer::Icu { nfkc: false }
+        | Tokenizer::SmartCn
+        | Tokenizer::Thai
+        | Tokenizer::Nori(_)
+        | Tokenizer::Keyword
+        | Tokenizer::Whitespace
+        | Tokenizer::Letter { .. } => 1,
     };
     let filters = a.filters.iter().map(|f| match f {
         Filter::EdgeNgram { min, max } => max.saturating_sub(*min) + 1,
-        Filter::Shingle(o) => (o.max.saturating_sub(o.min) + 2).saturating_mul(o.max.max(1)),
+        Filter::Shingle(o) => (o.max.saturating_sub(o.min) + 2)
+            .saturating_mul(o.max.max(1))
+            .saturating_mul(1 + o.sep.len().max(o.filler.len())),
         Filter::Synonyms(s) => {
             let words = |g: &Vec<Vec<String>>| g.iter().flatten().map(|w| 1 + w.len()).sum::<usize>();
             1 + s.groups.iter().map(words).max().unwrap_or(0)
         }
         Filter::SynonymFlat(m) | Filter::SynonymGraph(m) => 1 + m.widest,
-        Filter::WordDelimiter(_) | Filter::WordDelimiterGraph(_) | Filter::JapaneseCompletion(_) => 3,
+        Filter::WordDelimiter(_) | Filter::WordDelimiterGraph(_) => 3,
+        // (a word of 36 bytes has 4,096 spellings)
+        Filter::JapaneseCompletion(_) => 10_000,
         Filter::Decompound(_) => 10,
-        Filter::AsciiFoldingBoth => 2,
-        _ => 1,
+        Filter::AsciiFoldingBoth => 5,
+        Filter::AsciiFolding => 4,
+        Filter::StemOverride(stems) => 1 + stems.values().map(|s| s.len()).max().unwrap_or(0),
+        Filter::IcuNormalizer | Filter::IcuFolding => NORMALIZED,
+        Filter::JapaneseReading(_) | Filter::CjkWidth => 3,
+        Filter::Lowercase
+        | Filter::TurkishLowercase
+        | Filter::Stop(_)
+        | Filter::Porter
+        | Filter::Krovetz
+        | Filter::Snowball(_)
+        | Filter::GermanNormalization
+        | Filter::GermanLightStem
+        | Filter::SpanishLightStem
+        | Filter::FrenchLightStem
+        | Filter::ItalianLightStem
+        | Filter::PortugueseLightStem
+        | Filter::Stem(_)
+        | Filter::Elision(_)
+        | Filter::ArabicNormalization
+        | Filter::ArabicStem
+        | Filter::HindiNormalization
+        | Filter::HindiStem
+        | Filter::IndicNormalization
+        | Filter::DecimalDigit
+        | Filter::Apostrophe
+        | Filter::EnglishPossessive
+        | Filter::FlattenGraph
+        | Filter::KeywordMarker(_)
+        | Filter::Keep(_)
+        | Filter::StopSet(_)
+        | Filter::ElisionSet(_)
+        | Filter::Numbers(_)
+        | Filter::CjkBigram
+        | Filter::KatakanaStem(_)
+        | Filter::KanaUppercase(_)
+        | Filter::Dictionary(_) => 1,
     });
     let chars = a.char_filters.iter().map(|f| f.growth());
-    filters.chain(chars).fold(tokenizer, usize::saturating_mul)
+    // (each step is a pass over the text, with a copy of it)
+    let passes = 1 + (a.filters.len() + a.char_filters.len()) / 16;
+    filters
+        .chain(chars)
+        .fold(tokenizer, usize::saturating_mul)
+        .saturating_mul(passes)
 }
+
+/// A character may become this many times as long in a compatibility normalization.
+const NORMALIZED: usize = 12;
 
 /// Southeast Asian scripts (Line_Break = Complex_Context): written without spaces between words.
 fn is_sa(c: char) -> bool {
@@ -1200,9 +1320,21 @@ impl Analyzer {
         }
     }
 
-    /// [`Analyzer::analyze`] without a limit: of a stored document, whose texts were [checked](Analyzer::check) when
-    /// it came.
-    pub fn analyze_all(&self, text: &str) -> Vec<Token> {
+    /// The tokens of a text of a stored document, for the index of its segment. It was [checked](Analyzer::check) when
+    /// it came, unless the field was added to the mapping later: `None` when there is too much of it then.
+    pub fn analyze_stored(&self, text: &str) -> Option<Vec<Token>> {
+        alone(|| {
+            if self.may_grow(text) {
+                within(most_made(), || self.analyze_all(text))
+            } else {
+                Some(self.analyze_all(text))
+            }
+        })
+    }
+
+    /// [`Analyzer::analyze`] without a limit of its own.
+    fn analyze_all(&self, text: &str) -> Vec<Token> {
+        SO_FAR.set(0);
         self.filtered(self.tokens(text), text)
     }
 
@@ -1837,6 +1969,29 @@ fn string_list(d: &J, name: &str) -> Option<Vec<String>> {
 struct Cx<'a> {
     version: u32,
     files: &'a Files,
+    parts: &'a Parts,
+}
+
+/// The character filters and tokenizers the settings define by name, read once however many times analyzers name
+/// them: a name of a few bytes stands for rules of any size.
+#[derive(Default)]
+struct Parts {
+    char_filters: std::cell::RefCell<HashMap<String, CharFilter>>,
+    tokenizers: std::cell::RefCell<HashMap<String, Tokenizer>>,
+}
+
+/// What `read` makes of the definition called `name`: the one made before, if there is one.
+fn once<T: Clone>(
+    made: &std::cell::RefCell<HashMap<String, T>>,
+    name: &str,
+    read: impl FnOnce() -> EsResult<T>,
+) -> EsResult<T> {
+    if let Some(x) = made.borrow().get(name) {
+        return Ok(x.clone());
+    }
+    let x = read()?;
+    made.borrow_mut().insert(name.to_string(), x.clone());
+    Ok(x)
 }
 
 /// `Strings.hasText`.
@@ -2371,6 +2526,13 @@ fn korean_stop_tags(d: &J, cx: Cx) -> EsResult<u64> {
 
 /// A character filter, given as a token filter is.
 fn parse_char_filter(spec: &J, defs: &J, cx: Cx) -> EsResult<CharFilter> {
+    match spec {
+        J::String(name) => once(&cx.parts.char_filters, name, || read_char_filter(spec, defs, cx)),
+        _ => read_char_filter(spec, defs, cx),
+    }
+}
+
+fn read_char_filter(spec: &J, defs: &J, cx: Cx) -> EsResult<CharFilter> {
     let empty = J::Object(Default::default());
     let (t, d) = match spec {
         J::String(name) => match defs.get(name) {
@@ -2449,6 +2611,7 @@ fn assemble(name: &str, char_filters: Vec<CharFilter>, mut tokenizer: Tokenizer,
         search_only: Vec::new(),
     };
     a.graph = a.makes_graphs();
+    a.growth = growth(&a);
     a
 }
 
@@ -2820,6 +2983,13 @@ fn flag(d: &J, name: &str, default: bool) -> bool {
 /// A tokenizer given by name (one defined in the index settings, or a type used with its defaults) or as an
 /// inline definition.
 fn parse_tokenizer(spec: &J, defs: &J, cx: Cx) -> EsResult<Tokenizer> {
+    match spec {
+        J::String(name) => once(&cx.parts.tokenizers, name, || read_tokenizer(spec, defs, cx)),
+        _ => read_tokenizer(spec, defs, cx),
+    }
+}
+
+fn read_tokenizer(spec: &J, defs: &J, cx: Cx) -> EsResult<Tokenizer> {
     let empty = J::Object(Default::default());
     let (t, d) = match spec {
         J::String(name) => match defs.get(name) {
@@ -3280,7 +3450,10 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
     }
     let char_filters = listed("char_filter")
         .iter()
-        .map(|f| parse_char_filter(f, defs("char_filter"), cx))
+        .map(|f| {
+            crate::memgov::check_search("analyzer")?;
+            parse_char_filter(f, defs("char_filter"), cx)
+        })
         .collect::<EsResult<Vec<_>>>()?;
     let mut steps: Vec<Step> = Vec::new();
     for f in listed("filter") {
@@ -3298,7 +3471,6 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
     let filters = steps.into_iter().flat_map(|s| s.filters).collect();
     Ok(Analyzer {
         search_only,
-        growth: 1,
         ..assemble(name, char_filters, tokenizer, filters)
     })
 }
@@ -3316,11 +3488,31 @@ pub struct Registry {
 impl Registry {
     /// The analyzers of an index: `version` is the [`VERSION`] it was made with, `files` what its settings name.
     pub fn new(analysis: &J, version: u32, files: &Files) -> EsResult<Registry> {
+        /// What reading the rules may make in all: large dictionaries fit, and filters that multiply end.
+        const MADE: usize = 4 << 30;
+        // (the limit of a caller goes first)
+        if LEFT.with(|l| l.get()) != usize::MAX {
+            return Registry::read(analysis, version, files);
+        }
+        within(MADE, || Registry::read(analysis, version, files)).unwrap_or_else(|| {
+            Err(EsError::illegal(
+                "the rules of the char filters, tokenizers and token filters of the analyzers make too much",
+            ))
+        })
+    }
+
+    fn read(analysis: &J, version: u32, files: &Files) -> EsResult<Registry> {
         let mut analyzers = HashMap::new();
         let mut grows = false;
-        let cx = Cx { version, files };
+        let parts = Parts::default();
+        let cx = Cx {
+            version,
+            files,
+            parts: &parts,
+        };
         let all = analysis.get("analyzer").and_then(|x| x.as_object());
         for (name, d) in all.into_iter().flatten() {
+            crate::memgov::check_search("analyzer")?;
             let a = match d.get("type").and_then(|x| x.as_str()).unwrap_or("custom") {
                 "custom" => custom(name, d, analysis, cx)?,
                 t => configured(name, t, d, cx)?,
@@ -3463,9 +3655,11 @@ mod tests {
         }
         let defs = serde_json::json!({"t": {"type": "edge_ngram", "min_gram": 0, "max_gram": 3}});
         let files = Files::default();
+        let parts = Parts::default();
         let cx = Cx {
             version: VERSION,
             files: &files,
+            parts: &parts,
         };
         assert!(parse_tokenizer(&serde_json::json!("t"), &defs, cx).is_err());
     }
