@@ -1789,7 +1789,7 @@ impl Mapping {
         }
         self.fields
             .values()
-            .filter(|f| !f.hidden && crate::util::wildcard(pattern, &f.path))
+            .filter(|f| !f.hidden && crate::util::named(pattern, &f.path))
             .collect()
     }
 

@@ -137,7 +137,7 @@ pub fn get(id: &str) -> EsResult<Response> {
 /// Whether an action matches one of the patterns of `actions` (`*` stands for any characters).
 fn action_matches(patterns: &str, action: &str) -> bool {
     // linear greedy matcher: the pattern comes from the query string
-    patterns.split(',').any(|p| crate::util::wildcard(p.trim(), action))
+    patterns.split(',').any(|p| crate::util::named(p.trim(), action))
 }
 
 /// `GET /_tasks`: the running tasks (`actions`, `nodes`, `group_by` = `nodes` | `parents` | `none`).

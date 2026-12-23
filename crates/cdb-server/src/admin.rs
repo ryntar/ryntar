@@ -488,7 +488,7 @@ pub fn resolve_index(srv: &Server, expr: &str) -> EsResult<Response> {
     let cat = srv.cat();
     let matches = |name: &str| {
         expr.split(',')
-            .any(|p| p == name || ((crate::util::wildcard(p, name) || p == "_all") && !name.starts_with(".ds-")))
+            .any(|p| p == name || ((crate::util::named(p, name) || p == "_all") && !name.starts_with(".ds-")))
     };
     let mut indices = Vec::new();
     for (name, _) in cat.indices.iter().filter(|(n, _)| matches(n)) {
@@ -1471,7 +1471,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
         ["templates"] | ["templates", _] | ["component_templates"] | ["component_templates", _] => {
             let t = srv.templates();
             let pattern = parts.get(1).copied();
-            let keep = |n: &str| pattern.is_none_or(|p| p == n || crate::util::wildcard(p, n));
+            let keep = |n: &str| pattern.is_none_or(|p| p == n || crate::util::named(p, n));
             if parts[0] == "component_templates" {
                 let all = t.get(crate::templates::Kind::Component, None).unwrap_or(J::Null);
                 let rows = all["component_templates"]

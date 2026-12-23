@@ -44,17 +44,39 @@ fn enter_phase(srv: &Server, st: &mut Map<String, J>, policy: &str, stored: &J, 
         st.insert("phase_def".into(), def.clone());
         st.remove("phase_ref");
     } else {
-        let id: String = <sha1::Sha1 as sha1::Digest>::digest(text.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let id = def_id(&text);
         drop(text);
-        // (also if it is there: it may be about to go, because no index was in the phase)
-        srv.meta_put(DEFS, &id, def.clone())?;
+        // (one that no index is in may be about to go, so it is put again then: else it stays as it is, for a thousand
+        // indices that enter the phase at the same time)
+        let used = |st: &Map<String, J>| st.get("phase_ref").and_then(J::as_str) == Some(id.as_str());
+        let there = srv.meta_doc(DEFS, &id).is_some()
+            && (used(st) || srv.meta(STATE).values().filter_map(|s| s.as_object()).any(used));
+        if !there {
+            srv.meta_put(DEFS, &id, def.clone())?;
+        }
         st.insert("phase_ref".into(), json!(id));
         st.remove("phase_def");
     }
     st.insert("phase_execution".into(), run);
+    Ok(())
+}
+
+fn def_id(text: &str) -> String {
+    let hash = <sha1::Sha1 as sha1::Digest>::digest(text.as_bytes());
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Keeps the state of an index. The definition it names is there: if the last other index left the phase just before, it
+/// may have gone since [`enter_phase`] looked, and it goes no more now that the state names it.
+fn keep_state(srv: &Server, index: &str, st: Map<String, J>) -> EsResult<()> {
+    let of = st.get("phase_ref").and_then(J::as_str).map(String::from);
+    srv.meta_put(STATE, index, J::Object(st.clone()))?;
+    if let Some(id) = of.filter(|id| srv.meta_doc(DEFS, id).is_none()) {
+        let def = phase_def(srv, &st);
+        if def_id(&def.to_string()) == id {
+            srv.meta_put(DEFS, &id, (*def).clone())?;
+        }
+    }
     Ok(())
 }
 
@@ -533,10 +555,9 @@ pub(crate) fn advance(srv: &Server, i: &Arc<Index>) -> EsResult<()> {
 /// Keeps the state of an index after a step of it. One that changed the index is not to be done again because its state
 /// could not be kept for want of memory: that is waited for.
 fn keep(srv: &Server, i: &Index, st: Map<String, J>) -> EsResult<()> {
-    let st = J::Object(st);
     let end = Instant::now() + Duration::from_secs(30);
     loop {
-        match srv.meta_put(STATE, &i.name, st.clone()) {
+        match keep_state(srv, &i.name, st.clone()) {
             Err(e) if e.status == 429 && crate::memgov::has_changed() && Instant::now() < end => {
                 std::thread::sleep(Duration::from_millis(250))
             }
@@ -923,7 +944,7 @@ pub fn move_to(srv: &Server, index: &str, body: &J) -> EsResult<J> {
         .map(String::from)
         .unwrap_or_else(|| first_step(&action).to_string());
     set_step(&mut st, Some(&action), &step);
-    srv.meta_put(STATE, index, J::Object(st))?;
+    keep_state(srv, index, st)?;
     mark_due(index);
     Ok(json!({"acknowledged": true}))
 }

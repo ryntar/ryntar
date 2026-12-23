@@ -128,6 +128,62 @@ pub fn stack_left() -> usize {
     here.saturating_sub(lowest)
 }
 
+/// Waits until a connection can be accepted or `ms` pass. A sleeping poll loop made every new connection wait
+/// up to a few milliseconds, and where many came at once the system had no place for them and they tried again after a
+/// second; the waiting stays bounded so that `stop` is still seen.
+pub fn wait_to_accept(listener: &std::net::TcpListener, ms: i32) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut p = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for the duration of the call
+        unsafe {
+            libc::poll(&mut p, 1, ms);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = listener;
+        std::thread::sleep(std::time::Duration::from_millis(ms.min(2) as u64));
+    }
+}
+
+/// Gives back the pages of the stack of this thread but for `keep` bytes below here. What was used once stays with a
+/// thread until it ends, however long it only waits, and no allocator knows of it.
+#[inline(never)]
+pub fn shed_stack(keep: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        let here = 0u8;
+        let here = std::ptr::from_ref(std::hint::black_box(&here)) as usize;
+        let lowest = match LOWEST.get() {
+            0 => lowest(),
+            n => n,
+        };
+        // (not known; the main thread has a stack that grows)
+        if lowest <= 1 || here < lowest || here - lowest > 64 << 20 {
+            return;
+        }
+        // SAFETY: a constant of the system is read
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        // (the pages of a guard may be the lowest ones: they have no memory, and the call leaves them as they are)
+        let from = lowest.next_multiple_of(page);
+        let to = here.saturating_sub(keep.max(16 << 10)) / page * page;
+        if to > from {
+            // SAFETY: the pages are of the stack of this thread, below all its frames and the red zone: nothing is there
+            unsafe {
+                libc::madvise(from as *mut libc::c_void, to - from, libc::MADV_DONTNEED);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = keep;
+}
+
 #[cold]
 fn lowest() -> usize {
     #[cfg(target_os = "macos")]
@@ -173,6 +229,39 @@ mod tests {
             "{top}"
         );
         assert!((4096 * 1000..8 << 20).contains(&(top - below)), "{top} {below}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_stack_is_given_back() {
+        let resident = || {
+            let s = std::fs::read_to_string("/proc/thread-self/smaps").unwrap();
+            let here = 0u8;
+            let here = std::ptr::from_ref(std::hint::black_box(&here)) as usize;
+            let mut mine = false;
+            for l in s.lines() {
+                if let Some((a, b)) = l.split(' ').next().and_then(|r| r.split_once('-')) {
+                    if let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) {
+                        mine = (a..b).contains(&here);
+                    }
+                }
+                if let (true, Some(n)) = (mine, l.strip_prefix("Rss:")) {
+                    return n.trim().trim_end_matches(" kB").parse::<usize>().unwrap() << 10;
+                }
+            }
+            0
+        };
+        let (deep, shed, again) = super::spawn(move || {
+            deep(1000);
+            let a = resident();
+            super::shed_stack(16 << 10);
+            let b = resident();
+            (a, b, deep(1000))
+        })
+        .join()
+        .unwrap();
+        assert!(deep > 4000 << 10 && shed < 512 << 10, "{deep} {shed}");
+        assert_eq!(again, 1000);
     }
 
     /// Takes more than the 2 MB of a thread of the standard library.

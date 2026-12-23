@@ -1199,11 +1199,11 @@ pub(crate) fn ahead<'a>(kv: &'a crate::Kv, a: &[Bytes]) -> Result<Built<'a>, Rep
         let mine = built.as_ref().is_some_and(|t| t.mine);
         let mut old = Vec::new();
         let mut c = Ctx::new(kv, kv.db.lock_all(), crate::now_ms());
-        crate::refuse::run(|| {
+        let done = crate::refuse::run(|| {
             let mut ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
             // (as it is now that nothing changes: it may have been made anew since the last part)
             let Some(ix) = ft.idx.get(&name).cloned() else {
-                return Ok(());
+                return Ok(true);
             };
             let t0 = Instant::now();
             let done = update(&mut c, &ix, &mut ft, &Until::after(PART))?;
@@ -1217,10 +1217,14 @@ pub(crate) fn ahead<'a>(kv: &'a crate::Kv, a: &[Bytes]) -> Result<Built<'a>, Rep
                     return Err(crate::oom());
                 }
             }
-            Ok(())
+            Ok(done)
         })??;
         drop(c);
         drop(old);
+        if done {
+            // (what changed since is little, and the command does it: while others write without a pause something always has)
+            return Ok(built.filter(|t| t.mine));
+        }
         // (those that wait for a lock get it)
         std::thread::sleep(PART / 10);
     }

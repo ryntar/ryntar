@@ -54,6 +54,8 @@ struct Lib {
 /// The interpreter and what it has loaded.
 pub(crate) struct Engine {
     lua: Lua,
+    /// What it uses without the garbage of scripts, as far as it is known.
+    live: usize,
     /// The generation of the libraries in the metadata that `funcs` was loaded from.
     gen: u64,
     /// Cached scripts: their flags and code; the compiled ones are in `script_fns` by their SHA1 (mlua has
@@ -1495,6 +1497,7 @@ impl Engine {
         let (script_fns, fn_tab) = (lua.create_table()?, lua.create_table()?);
         Ok(Engine {
             lua,
+            live: 0,
             gen: u64::MAX,
             scripts: HashMap::new(),
             script_bytes: 0,
@@ -1676,6 +1679,13 @@ impl Kv {
             }
         }
         if let Some(e) = g.as_mut() {
+            // (what the scripts before left behind counts as used for the limit, and is room for this one once it is
+            // collected: with little memory left it goes first)
+            e.live = e.live.min(e.lua.used_memory());
+            if e.lua.used_memory() > e.live.saturating_add(refuse::left() / 4).saturating_add(1 << 20) {
+                let _ = e.lua.gc_collect();
+                e.live = e.lua.used_memory();
+            }
             self.limit_lua(&e.lua);
             e.sync(self);
         }
@@ -1724,6 +1734,7 @@ impl Kv {
         let (reply, c) = self.script_in(None, argv, o);
         let mut seq = 0;
         if let Some(mut c) = c {
+            let _firm = cdb_common::sync::Firm::new();
             let recs = std::mem::take(&mut c.fx.journal);
             seq = if recs.len() > 1 {
                 let mut all = vec![vec![b"MULTI".to_vec()]];
@@ -1734,7 +1745,6 @@ impl Kv {
                 self.journal(&recs)
             };
             let fx = std::mem::take(&mut c.fx);
-            let _firm = c.firm.take();
             drop(c);
             self.post(fx);
         }
@@ -2469,8 +2479,7 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
                 rr.c.owe(from);
                 // (keys read by a script are tracked for its client)
                 if spec.flags & cmd::WRITE == 0 && rr.kv.ctl.tracks() && !reply.is_err() {
-                    let keys = spec.keys(&argv);
-                    rr.kv.ctl.read(rr.o.client, keys.iter().map(|i| &argv[*i]), true);
+                    rr.kv.ctl.read(rr.o.client, spec.keys(&argv).map(|i| &argv[i]), true);
                 }
                 if spec.write() && !rr.c.fx.journal.is_empty() {
                     rr.kv.script_wrote.store(true, Ordering::Relaxed);

@@ -234,8 +234,10 @@ fn by_tasks<T: Send>(
         .collect();
     // (a few tasks per thread at a time, so that the results waiting for the fold stay small)
     let wave = rayon::current_num_threads().max(1) * 2;
+    let mode = crate::exec::Mode::current();
     for group in tasks.chunks(wave) {
-        let done: Vec<EsResult<T>> = group.par_iter().map(|r| work(r.clone())).collect();
+        let one = |r: &std::ops::Range<u32>| mode.run(|| work(r.clone()));
+        let done: Vec<EsResult<T>> = group.par_iter().map(one).collect();
         for t in done {
             fold(t?);
         }

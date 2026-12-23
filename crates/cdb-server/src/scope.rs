@@ -454,7 +454,7 @@ fn expand(
             if !gone.insert(not) {
                 continue;
             }
-            out.retain(|n| n != not && !util::wildcard(not, n));
+            out.retain(|n| n != not && !util::named(not, n));
             *there.borrow_mut() = out.iter().cloned().collect();
             seen.clear();
             continue;
@@ -474,21 +474,21 @@ fn expand(
         }
         if matches!(names, Names::Any | Names::Listed | Names::Indices) {
             for n in cat.indices.keys() {
-                if !n.starts_with('.') && util::wildcard(part, n) && ok(n) {
+                if !n.starts_with('.') && util::named(part, n) && ok(n) {
                     add(n, &mut out);
                 }
             }
         }
         if matches!(names, Names::Any | Names::Listed | Names::Aliases) {
             for n in cat.aliases.keys() {
-                if util::wildcard(part, n) && ok(n) {
+                if util::named(part, n) && ok(n) {
                     add(n, &mut out);
                 }
             }
         }
         if matches!(names, Names::Any | Names::Listed | Names::Streams) {
             for n in cat.meta.get("data_streams").into_iter().flat_map(|d| d.keys()) {
-                if util::wildcard(part, n) && ok(n) {
+                if util::named(part, n) && ok(n) {
                     add(n, &mut out);
                 }
             }

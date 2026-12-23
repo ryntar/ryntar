@@ -148,8 +148,6 @@ pub struct Ctx<'a> {
     growing: usize,
     /// The most items the command adds to a value.
     items: usize,
-    /// From the change of a command until all of what follows from it is done, nothing is refused.
-    pub(crate) firm: Option<cdb_common::sync::Firm>,
     /// bytes of the records of the script or transaction so far, which are journaled and sent to the replicas at its end
     owed: usize,
     /// What is left of the time to build search indexes with all keys locked.
@@ -183,7 +181,6 @@ impl<'a> Ctx<'a> {
             touched_set: Default::default(),
             growing: 0,
             items: 0,
-            firm: None,
             owed: 0,
             ft_left: crate::cmd::search::QUERY_TIME,
         }

@@ -767,7 +767,7 @@ pub fn describe(srv: &Server, expr: Option<&str>) -> EsResult<J> {
     let mut out = Vec::new();
     for (name, ds) in all(srv) {
         if let Some(e) = expr {
-            if !e.split(',').any(|p| crate::util::wildcard(p, &name)) {
+            if !e.split(',').any(|p| crate::util::named(p, &name)) {
                 continue;
             }
         }
@@ -820,7 +820,7 @@ pub(crate) fn delete_with(srv: &Server, name: &str, only: &crate::index::Index) 
 pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
     let names: Vec<(String, Arc<J>)> = all(srv)
         .into_iter()
-        .filter(|(n, _)| expr.split(',').any(|p| crate::util::wildcard(p, n)))
+        .filter(|(n, _)| expr.split(',').any(|p| crate::util::named(p, n)))
         .collect();
     if names.is_empty() && !expr.contains('*') {
         return Err(EsError::index_not_found(expr));

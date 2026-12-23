@@ -281,10 +281,19 @@ impl Db {
         self.shards[i].lock().unwrap_or_else(|p| p.into_inner())
     }
     /// Locks the shards of `keys` in index order (so two commands never wait on each other in a circle).
-    pub fn lock(&self, keys: &[&[u8]]) -> Locked<'_> {
-        let mut idx: Vec<usize> = keys.iter().map(|k| Db::shard_of(self.hash(k))).collect();
-        idx.sort_unstable();
-        idx.dedup();
+    pub fn lock<'k>(&self, keys: impl Iterator<Item = &'k [u8]>) -> Locked<'_> {
+        let mut with = [0u64; SHARDS.div_ceil(64)];
+        for k in keys {
+            let i = Db::shard_of(self.hash(k));
+            with[i / 64] |= 1 << (i % 64);
+        }
+        let mut idx = Vec::with_capacity(with.iter().map(|w| w.count_ones() as usize).sum());
+        for (n, mut w) in with.into_iter().enumerate() {
+            while w != 0 {
+                idx.push(n * 64 + w.trailing_zeros() as usize);
+                w &= w - 1;
+            }
+        }
         let guards: Vec<_> = idx.iter().map(|&i| self.shard(i)).collect();
         let start = guards.iter().map(|g| g.mem).sum();
         Locked { idx, guards, start }

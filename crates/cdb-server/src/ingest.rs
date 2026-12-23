@@ -2557,7 +2557,7 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
             let found: crate::index::Docs = srv
                 .meta("pipelines")
                 .into_iter()
-                .filter(|(name, _)| pattern.split(',').any(|p| p == name || crate::util::wildcard(p, name)))
+                .filter(|(name, _)| pattern.split(',').any(|p| p == name || crate::util::named(p, name)))
                 .collect();
             if found.is_empty() && !pattern.contains('*') {
                 return Ok(Response::json(404, b"{}".to_vec()));
@@ -2568,7 +2568,7 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
             let names: Vec<String> = srv
                 .meta("pipelines")
                 .into_keys()
-                .filter(|name| *pattern == name || crate::util::wildcard(pattern, name))
+                .filter(|name| *pattern == name || crate::util::named(pattern, name))
                 .collect();
             if names.is_empty() && !pattern.contains('*') {
                 return Err(EsError::new(

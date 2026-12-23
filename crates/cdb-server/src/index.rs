@@ -7028,7 +7028,7 @@ impl Index {
 
     /// Whether `expr` (a name or a pattern) means this index: by its name, an alias or a data stream.
     pub fn goes_by(&self, expr: &str) -> bool {
-        util::wildcard(expr, &self.name) || self.names().iter().any(|n| util::wildcard(expr, n))
+        util::named(expr, &self.name) || self.names().iter().any(|n| util::named(expr, n))
     }
 }
 
@@ -7110,13 +7110,13 @@ impl Catalog {
             .filter(|p| !p.is_empty() && !p.starts_with('-'))
         {
             for n in self.indices.keys() {
-                if n == part || (!n.starts_with('.') && util::wildcard(part, n)) {
+                if n == part || (!n.starts_with('.') && util::named(part, n)) {
                     reach(n, None, &mut out);
                 }
             }
             // (a data stream reads from its backing indices)
             for (n, ds) in self.meta.get("data_streams").into_iter().flatten() {
-                if n == part || util::wildcard(part, n) {
+                if n == part || util::named(part, n) {
                     for b in ds["indices"]
                         .as_array()
                         .into_iter()
@@ -7128,7 +7128,8 @@ impl Catalog {
                 }
             }
             for (a, members) in &self.aliases {
-                if a == part || util::wildcard(part, a) {
+                if a == part || util::named(part, a) {
+                    util::name_steps(members.len());
                     for (m, meta) in members {
                         reach(m, meta.filter.as_deref(), &mut out);
                     }
@@ -7184,18 +7185,20 @@ impl Catalog {
         let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
         let mut excluded: Vec<String> = Vec::new();
         for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            util::name_steps(4);
             if let Some(ex) = part.strip_prefix('-') {
                 excluded.push(ex.to_string());
                 continue;
             }
             if part.contains('*') || part.contains('?') {
                 for (n, i) in &self.indices {
-                    if !n.starts_with('.') && util::wildcard(part, n) {
+                    if !n.starts_with('.') && util::named(part, n) {
                         push(i, &mut out);
                     }
                 }
                 for (a, members) in &self.aliases {
-                    if util::wildcard(part, a) {
+                    if util::named(part, a) {
+                        util::name_steps(4 * members.len());
                         for m in members.keys() {
                             if let Some(i) = self.indices.get(m) {
                                 push(i, &mut out);
@@ -7204,7 +7207,7 @@ impl Catalog {
                     }
                 }
                 for (n, ds) in self.meta.get("data_streams").into_iter().flatten() {
-                    if util::wildcard(part, n) {
+                    if util::named(part, n) {
                         for b in ds["indices"]
                             .as_array()
                             .into_iter()
@@ -7234,6 +7237,7 @@ impl Catalog {
                     }
                 }
             } else if let Some(members) = self.aliases.get(part) {
+                util::name_steps(4 * members.len());
                 for m in members.keys() {
                     if let Some(i) = self.indices.get(m) {
                         push(i, &mut out);
@@ -7243,7 +7247,7 @@ impl Catalog {
                 return Err(EsError::index_not_found(part));
             }
         }
-        out.retain(|i| !excluded.iter().any(|e| util::wildcard(e, &i.name)));
+        out.retain(|i| !excluded.iter().any(|e| util::named(e, &i.name)));
         if out.is_empty() && !allow_no_indices && !expr.contains('*') {
             return Err(EsError::index_not_found(expr));
         }
@@ -7307,7 +7311,7 @@ impl Catalog {
         Ok(list
             .into_iter()
             .filter(|i| {
-                let of = |n: &str| names.contains(&n) || wild.iter().any(|w| util::wildcard(w, n));
+                let of = |n: &str| names.contains(&n) || wild.iter().any(|w| util::named(w, n));
                 of(&i.name) || stream_of(&i.name).into_iter().any(|n| of(n))
             })
             .collect())

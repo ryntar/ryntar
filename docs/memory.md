@@ -100,16 +100,25 @@ The rules, for whoever changes the code. The module `memgov` has the details.
   one client that does not read may be a thousand. With every message all that waits is held against the memory there
   is, and where that is short the client goes for whom most waits (`refuse::clogged`). A connection gives back the
   buffers of a long pipeline as soon as it waits for its client.
-* **No thread of a kv connection waits before it has said what it holds** (`refuse::Held`): the arguments of a command
-  that has not come whole, those of a `BLPOP` or of a command in a pause, a reply that is being sent, the buffers of a
-  link to a replica. One of them is little, ten thousand are not. Where memory is short the one whose part grows ends
-  instead of waiting. No more than four replicas take all the keys at a time.
+* **What connections hold is counted where it is taken** (`cdb_common::holders`), not declared where they wait: there are
+  too many such places, and one was missing in each review. The allocator adds what the thread of a connection takes to
+  the connection, of HTTP and of kv alike. A connection is looked at where it takes something in from its client: while
+  memory is short and others hold much, one that would hold more than its share is refused. Those that hold the most are
+  ended then, like `maxmemory-clients` of Redis does it, except while they work or serve another node. A new client
+  takes the place of the one that came first since memory is short, so an operator always comes in. No more than four
+  replicas take all the keys at a time.
+* **A thread keeps the pages of its stack.** What went deep once (a script, a nested query) would stay with an idle
+  connection until it ends, counted nowhere: before it waits for its client it gives them back
+  (`cdb_common::thread::shed_stack`).
 * **What the threads have not counted yet** is some 32 MB for all of them, whatever their number
   (`cdb_common::thread::share`), and a thread that ends counts its rest.
 * **A search index that is built for a query** is memory of that command, not of a cache: it is not counted against
   `maxmemory` until it is kept, and is kept only where there is room.
 * **Work that grows with two lists at once** (index patterns against those of other templates, words against the
-  values of query rules) takes no memory and has a budget of steps instead.
+  values of query rules) takes no memory and has a budget of steps instead. Patterns of a request are compared with the
+  names there are (indices, aliases, fields) by `util::named` only, which counts all of a request together.
+* **A part of work on another thread ends with it.** `exec::Mode` carries the end of the time a request has to the
+  threads of the pool; whoever starts parallel work runs its parts in it.
 * **The state of the cluster has a limit,** of which the server's own documents may take all and those of clients seven
   eighths. A long phase of a lifecycle policy is there once for all indices that are in it, not in each of them.
 * **Ordered maps** are those of `cdb_common::btree`. One of the standard library that is left in the middle of an

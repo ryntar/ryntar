@@ -297,7 +297,15 @@ impl Gate {
                 s.1 -= 1;
                 return Admit::Rejected;
             }
-            match self.cv.wait_timeout(s, deadline - now) {
+            // (one that is ended for what it holds does not wait for its turn)
+            if cdb_common::holders::is_ended() {
+                s.1 -= 1;
+                return Admit::Rejected;
+            }
+            match self
+                .cv
+                .wait_timeout(s, (deadline - now).min(Duration::from_millis(250)))
+            {
                 Ok((g, _)) => s = g,
                 Err(_) => return Admit::Rejected,
             }
@@ -401,6 +409,36 @@ struct Timed<S> {
     deadline: Option<Instant>,
     /// The request deadline passed (as opposed to the connection being idle or broken).
     expired: bool,
+    /// Bytes that came for the request, as long as nothing else has counted them.
+    taken: Option<usize>,
+    /// They were more than one of many connections may hold while memory is short ([`cdb_common::holders`]).
+    refused: bool,
+}
+
+/// The socket of a client, which another thread may close.
+#[derive(Clone)]
+pub struct Sock(Arc<TcpStream>);
+
+impl std::ops::Deref for Sock {
+    type Target = TcpStream;
+    fn deref(&self) -> &TcpStream {
+        &self.0
+    }
+}
+
+impl Read for Sock {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for Sock {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl<S: Read> Read for Timed<S> {
@@ -412,6 +450,15 @@ impl<S: Read> Read for Timed<S> {
                         if n > 0 && Instant::now() > d {
                             self.expired = true;
                             return Err(std::io::ErrorKind::TimedOut.into());
+                        }
+                    }
+                    // (the one place where a connection takes something in: whatever it waits for later, the rest of the
+                    // request or its turn, it has that much meanwhile)
+                    if let Some(t) = &mut self.taken {
+                        *t += n;
+                        if !cdb_common::holders::fits(*t, crate::memgov::is_short) {
+                            (self.refused, self.taken) = (true, None);
+                            return Err(std::io::ErrorKind::OutOfMemory.into());
                         }
                     }
                     return Ok(n);
@@ -433,7 +480,9 @@ impl<S: Read> Read for Timed<S> {
 type Reader<S> = BufReader<Timed<S>>;
 
 fn io_err<S: Read>(r: &Reader<S>) -> ReadErr {
-    if r.get_ref().expired {
+    if r.get_ref().refused {
+        ReadErr::Busy(Box::new(crate::memgov::too_much_held(0)))
+    } else if r.get_ref().expired {
         ReadErr::Timeout
     } else {
         ReadErr::Closed
@@ -548,6 +597,7 @@ fn receive<S: Read>(
     limits: &Limits,
 ) -> Result<(), ReadErr> {
     let end = body.len() + n;
+    let mut counted = false;
     while body.len() < end {
         let piece = (end - body.len()).min(BODY_PIECE);
         if let Some(room) = room.as_deref_mut() {
@@ -555,6 +605,12 @@ fn receive<S: Read>(
             let r = room.grow(body.len() + piece, limits.max_body);
             clock.wait(t.elapsed());
             r?;
+            if room.held.is_some() {
+                counted = true;
+            }
+        }
+        if counted {
+            r.get_mut().taken = None;
         }
         r.get_mut().deadline = Some(clock.deadline(body.len(), limits));
         read_body(r, body, piece)?;
@@ -619,6 +675,12 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         t.deadline = None;
         t.expired = false;
         t.idle_until = Instant::now() + limits.idle_timeout;
+        t.refused = false;
+        t.taken = Some(0);
+        cdb_common::holders::is(0);
+        // (a thread keeps the pages its stack once had, and thousands of them wait here)
+        let keep = if crate::memgov::is_short() { 32 << 10 } else { 256 << 10 };
+        cdb_common::thread::shed_stack(keep);
     }
     match r.fill_buf() {
         Ok([]) | Err(_) => return Err(ReadErr::Closed),
@@ -686,6 +748,16 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             .filter(move |(k, _)| k.eq_ignore_ascii_case(n))
             .map(|(_, v)| v.as_str())
     };
+    // (a write of another node was admitted there: refused here, the primary would give the replica up. And a state that is
+    // too long for the masters that follow would leave the cluster without one)
+    let node = target.starts_with("/_internal/")
+        && all(crate::auth::CLUSTER_HEADER)
+            .next()
+            .is_some_and(crate::auth::is_cluster_secret);
+    if node {
+        cdb_common::holders::keep();
+        r.get_mut().taken = None;
+    }
     let chunked = match all("transfer-encoding").collect::<Vec<_>>().as_slice() {
         [] => false,
         [v] if v.eq_ignore_ascii_case("chunked") => true,
@@ -783,12 +855,6 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             }
         }
     } else if let Some(n) = content_length {
-        // (a write of another node was admitted there: refused here, the primary would give the replica up. And a state
-        // that is too long for the masters that follow would leave the cluster without one)
-        let node = target.starts_with("/_internal/")
-            && all(crate::auth::CLUSTER_HEADER)
-                .next()
-                .is_some_and(crate::auth::is_cluster_secret);
         if n > limits.max_body && !node {
             // the body would have to be read to the end to keep the connection; it is closed instead
             return Err(too_large(limits));
@@ -843,6 +909,12 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
                 return Err(too_large(limits));
             }
             room.grow(body.len() + out.len(), 2 * limits.max_body)?;
+            if room.held.is_none()
+                && !node
+                && !cdb_common::holders::fits(body.len() + out.len(), crate::memgov::is_short)
+            {
+                return Err(ReadErr::Busy(Box::new(crate::memgov::too_much_held(out.len()))));
+            }
         }
         body = out;
     }
@@ -866,6 +938,8 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
 struct Room {
     held: Option<crate::memgov::BodyRoom>,
     bytes: usize,
+    /// (bodies have a limit of their own together: those let in are not ended)
+    _busy: Option<cdb_common::holders::Busy>,
 }
 
 impl Room {
@@ -878,6 +952,7 @@ impl Room {
         self.held = None;
         self.held = crate::memgov::admit_body(want).map_err(|e| ReadErr::Busy(Box::new(e)))?;
         crate::memgov::granted(want);
+        self._busy.get_or_insert_with(cdb_common::holders::busy);
         self.bytes = want;
         Ok(())
     }
@@ -1296,7 +1371,7 @@ fn connection_has(req: &Request, option: &str) -> bool {
 /// How long a connection sleeps in a read at most before it looks at the clock and at [`Gate::close`].
 const TICK: Duration = Duration::from_secs(5);
 
-fn handle_conn(stream: TcpStream, tls: Option<&Tls>, handler: Handler, gate: Arc<Gate>, limits: Limits) {
+fn handle_conn(stream: Sock, tls: Option<&Tls>, handler: Handler, gate: Arc<Gate>, limits: Limits) {
     let _ = stream.set_nodelay(true);
     // deadlines are enforced by `Timed` on every wake-up; the socket timeout is only its clock granularity
     let tick = limits
@@ -1319,6 +1394,15 @@ fn handle_conn(stream: TcpStream, tls: Option<&Tls>, handler: Handler, gate: Arc
     }
 }
 
+/// After an answer that ends the connection: closed while the client is still sending, it would be reset, and the answer
+/// lost.
+fn linger<S: Read>(r: &mut Reader<S>) {
+    let t = r.get_mut();
+    t.deadline = Some(Instant::now() + LINGER);
+    t.taken = None;
+    let _ = std::io::copy(&mut r.by_ref().take(LINGER_BYTES), &mut std::io::sink());
+}
+
 /// Serves the requests of a connection until it ends.
 fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: Limits) {
     let mut r = BufReader::with_capacity(
@@ -1329,6 +1413,8 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
             idle_until: Instant::now() + limits.idle_timeout,
             deadline: None,
             expired: false,
+            taken: None,
+            refused: false,
         },
     );
     loop {
@@ -1350,6 +1436,7 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
                     Response::json(e.status, body),
                     false,
                 );
+                linger(&mut r);
                 return;
             }
             Err(e) => {
@@ -1371,9 +1458,7 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
                     Response::json(code, error_body(code, typ, &msg)),
                     false,
                 );
-                // (closed while the client is still sending, the connection would be reset, and the answer lost)
-                r.get_mut().deadline = Some(Instant::now() + LINGER);
-                let _ = std::io::copy(&mut r.by_ref().take(LINGER_BYTES), &mut std::io::sink());
+                linger(&mut r);
                 return;
             }
         };
@@ -1413,6 +1498,7 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
             }
             Admit::Ok => {
                 let h = handler.clone();
+                let _busy = counted.then(cdb_common::holders::busy);
                 let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req))).unwrap_or_else(panicked);
                 if counted {
                     gate.leave();
@@ -1420,8 +1506,12 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
                 resp
             }
         };
+        // (the client may take the answer as slowly as it likes: only that is held meanwhile)
+        let method = req.method;
+        drop((req.path, req.query, req.headers, req.body, _room));
+        cdb_common::holders::is(resp.body.len());
         let w = &mut r.get_mut().s;
-        if write_response(w, &req.method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive {
+        if write_response(w, &method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive {
             return;
         }
     }
@@ -1443,40 +1533,24 @@ impl Drop for ConnSlot {
     }
 }
 
-/// Waits until a connection can be accepted or `ms` pass. A sleeping poll loop made every new connection wait
-/// up to a few milliseconds; the waiting stays bounded so that `stop` is still seen.
-fn wait_readable(listener: &TcpListener, ms: i32) {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let mut p = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd for the duration of the call
-        unsafe {
-            libc::poll(&mut p, 1, ms);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = listener;
-        std::thread::sleep(Duration::from_millis(ms.min(2) as u64));
-    }
-}
-
 /// Accepts and serves connections on `listener` (a non-blocking one); returns when `stop` becomes true. The
 /// connections open then are served on until `gate` is closed. With `tls` they speak TLS; the handshake is made on the
 /// thread of the connection, which holds its slot from the accept on.
 pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gate: Arc<Gate>, stop: Arc<AtomicBool>) {
     let limits = gate.limits.clone();
     let conns = Arc::new(AtomicUsize::new(0));
+    let mut new = cdb_common::holders::Newcomers::default();
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                if conns.load(Ordering::Relaxed) >= limits.max_connections {
+                let stream = Sock(Arc::new(stream));
+                let s = stream.clone();
+                let holder = cdb_common::holders::Holder::new(move || {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                });
+                let open = conns.load(Ordering::Relaxed);
+                if open >= limits.max_connections || !new.let_in(&holder, open, crate::memgov::is_short) {
                     if tls.is_some() {
                         // (an answer would need a handshake, which is what there is no room for)
                         continue;
@@ -1504,10 +1578,11 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
                     .stack_size(8 << 20)
                     .spawn(move || {
                         let _slot = slot;
+                        let _holds = holder.serve();
                         handle_conn(stream, t.as_deref(), h, g, l);
                     });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_readable(&listener, 100),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => cdb_common::thread::wait_to_accept(&listener, 100),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -1542,7 +1617,7 @@ mod tests {
         let gate = Gate::new(limits.clone());
         cdb_common::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            handle_conn(s, None, handler, gate, limits);
+            handle_conn(Sock(Arc::new(s)), None, handler, gate, limits);
         });
         let c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1592,7 +1667,7 @@ mod tests {
         let gate = Gate::new(limits.clone());
         cdb_common::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            handle_conn(s, None, handler, gate, limits);
+            handle_conn(Sock(Arc::new(s)), None, handler, gate, limits);
         });
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

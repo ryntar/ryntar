@@ -1880,7 +1880,9 @@ pub fn handle(srv: &Server, body: &J, format: Option<&str>) -> EsResult<crate::h
         .unwrap_or(std::time::Duration::from_secs(90));
     let end = std::time::Instant::now().checked_add(time);
     let done = match end {
-        Some(end) => crate::util::finished_by(end, || run(srv, body)),
+        // (its searches end by then, too: with what they have, which is not all)
+        Some(end) => crate::util::finished_by(end, || crate::search::until(end, || run(srv, body)))
+            .filter(|_| std::time::Instant::now() < end),
         None => Some(run(srv, body)),
     };
     let (columns, rows) = done.unwrap_or_else(|| {

@@ -1415,7 +1415,7 @@ impl Server {
         let cat = self.cat();
         let mut rows = Vec::new();
         for (a, m) in &cat.aliases {
-            if name.is_some_and(|n| !n.split(',').any(|p| util::wildcard(p, a))) || !crate::scope::visible(&cat, a) {
+            if name.is_some_and(|n| !n.split(',').any(|p| util::named(p, a))) || !crate::scope::visible(&cat, a) {
                 continue;
             }
             for (i, meta) in m {
@@ -1454,8 +1454,7 @@ impl Server {
         for i in &indices {
             let mut am = Map::new();
             for (a, members) in &cat.aliases {
-                if name.is_some_and(|n| !n.split(',').any(|p| util::wildcard(p, a))) || !crate::scope::visible(&cat, a)
-                {
+                if name.is_some_and(|n| !n.split(',').any(|p| util::named(p, a))) || !crate::scope::visible(&cat, a) {
                     continue;
                 }
                 if let Some(meta) = members.get(i) {
@@ -1676,7 +1675,7 @@ impl Server {
         let exists = cat
             .aliases
             .keys()
-            .any(|a| util::wildcard(name, a) && crate::scope::visible(&cat, a));
+            .any(|a| util::named(name, a) && crate::scope::visible(&cat, a));
         Ok(Response::json(if exists { 200 } else { 404 }, b"{}".to_vec()))
     }
 
@@ -1735,11 +1734,11 @@ impl Server {
                     _ => vec![],
                 };
                 for e in names {
+                    util::try_name_steps(8)?;
                     going.extend(cat.resolve_own(e, false)?.iter().map(|i| i.name.clone()));
                 }
             }
         }
-        let steps = util::Steps::default();
         for (a, meta) in actions.iter().zip(added) {
             let o = a
                 .as_object()
@@ -1760,15 +1759,24 @@ impl Server {
             };
             let idx_exprs = list("index", "indices");
             let mut targets = Vec::new();
+            if kind == "remove_index" {
+                // same guards as DELETE /<index>: destructive wildcards and delete blocks
+                for e in &idx_exprs {
+                    util::check_destructive(e)?;
+                }
+            }
             for e in &idx_exprs {
                 let list = match kind.as_str() {
                     "remove_index" => cat.resolve_own(e, false)?,
                     _ => cat.resolve(e, false)?,
                 };
+                util::try_name_steps(8 + list.len())?;
                 for i in list {
                     targets.push(i.name.clone());
                 }
             }
+            targets.sort_unstable();
+            targets.dedup();
             let names = list("alias", "aliases");
             match kind.as_str() {
                 "add" => {
@@ -1776,6 +1784,7 @@ impl Server {
                         if !going.contains(n) {
                             check_alias_name(cat, n)?;
                         }
+                        util::try_name_steps(8 * (1 + targets.len()))?;
                         for t in &targets {
                             aliases.entry(n.clone()).or_default().insert(t.clone(), meta.clone());
                         }
@@ -1785,15 +1794,22 @@ impl Server {
                     for n in &names {
                         let mut any = false;
                         let mut take = |m: &mut crate::btree::BTreeMap<String, AliasMeta>| -> EsResult<()> {
-                            steps.take(targets.len())?;
-                            for t in &targets {
-                                any |= m.remove(t).is_some();
+                            // (by the shorter of the two)
+                            util::try_name_steps(1 + 8 * targets.len().min(m.len()))?;
+                            let before = m.len();
+                            if targets.len() <= m.len() {
+                                for t in &targets {
+                                    m.remove(t);
+                                }
+                            } else {
+                                m.retain(|i, _| targets.binary_search(i).is_err());
                             }
+                            any |= m.len() < before;
                             Ok(())
                         };
                         if n.contains(['*', '?']) {
                             for (a, m) in aliases.iter_mut() {
-                                if steps.wildcard(n, a)? {
+                                if util::named(n, a) {
                                     take(m)?;
                                 }
                             }
@@ -1811,10 +1827,6 @@ impl Server {
                     aliases.retain(|_, m| !m.is_empty());
                 }
                 "remove_index" => {
-                    // same guards as DELETE /<index>: destructive wildcards and delete blocks
-                    for e in &idx_exprs {
-                        util::check_destructive(e)?;
-                    }
                     for t in &targets {
                         if let Some(i) = cat.indices.get(t) {
                             i.check_delete_block()?;
@@ -1825,8 +1837,9 @@ impl Server {
                 other => return Err(EsError::parsing(format!("[aliases] unknown action [{other}]"))),
             }
         }
-        for m in aliases.values_mut() {
-            m.retain(|i, _| !removed_indices.contains(i));
+        let gone: std::collections::HashSet<&String> = removed_indices.iter().collect();
+        for m in aliases.values_mut().filter(|_| !gone.is_empty()) {
+            m.retain(|i, _| !gone.contains(i));
         }
         aliases.retain(|_, m| !m.is_empty());
         let gone = removed_indices
@@ -1895,7 +1908,7 @@ impl Server {
             let mut aliases = cat.aliases.clone();
             let mut any = false;
             for (a, m) in aliases.iter_mut() {
-                if name.split(',').any(|n| util::wildcard(n, a)) {
+                if name.split(',').any(|n| util::named(n, a)) {
                     for t in &targets {
                         any |= m.remove(&t.name).is_some();
                     }
@@ -2379,7 +2392,7 @@ impl Server {
                 let cat = self.cat();
                 let mut v = Vec::new();
                 for part in expr.split(',') {
-                    for (_, m) in cat.aliases.iter().filter(|(a, _)| util::wildcard(part.trim(), a)) {
+                    for (_, m) in cat.aliases.iter().filter(|(a, _)| util::named(part.trim(), a)) {
                         if let Some(r) = m.get(&index.name).and_then(|meta| meta.search_routing.as_ref()) {
                             v.extend(r.split(',').map(|x| x.trim().to_string()));
                         }

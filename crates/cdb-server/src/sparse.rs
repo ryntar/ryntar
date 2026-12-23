@@ -483,8 +483,9 @@ impl SparseCol {
         let mut col = SparseCol::default();
         let mut total = 0usize;
         // (a few parts at a time: each is a map of its own)
+        let mode = crate::exec::Mode::current();
         for wave in starts.chunks(16) {
-            for p in wave.par_iter().map(|&a| part(a)).collect::<Vec<_>>() {
+            for p in wave.par_iter().map(|&a| mode.run(|| part(a))).collect::<Vec<_>>() {
                 let (map, docs) = p?;
                 col.docs += docs;
                 for (k, mut l) in map {

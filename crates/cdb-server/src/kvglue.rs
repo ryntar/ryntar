@@ -125,6 +125,16 @@ impl Running {
     }
 }
 
+/// Changes the entry `key` of the kv module, which is made from the state `s`, if it is still what it is there; whether
+/// it was changed. The leader that read `s` may have stood still since, and another one has chosen another primary:
+/// written over that, the old one would be the primary again, and what the new one had accepted would be lost.
+fn change(node: &crate::cluster::Node, s: &crate::cluster::CState, key: &str, to: Option<J>) -> bool {
+    let seen = s.meta.get("kv").and_then(|m| m.get(key));
+    node.server
+        .meta_replace("kv", key, seen.map(|e| &**e), to)
+        .unwrap_or(false)
+}
+
 /// Before this node leaves the cluster: it takes no more writes, and waits until a replica has the last of them. The
 /// state then says that its shard may go to another node at once. A node that just left could still take writes for
 /// the rest of its lease, while the next primary took others.
@@ -149,7 +159,7 @@ pub(crate) fn leave(kv: &cdb_kv::Kv, node: &crate::cluster::Node) {
     let entry = s.meta.get("kv").and_then(|m| m.get(&key)).map(|e| (**e).clone());
     if let Some(mut e) = entry.filter(|e| e["node"] == json!(node.conf.id)) {
         e["left"] = json!(true);
-        let _ = node.server.meta_put("kv", &key, e);
+        change(node, &s, &key, Some(e));
     }
 }
 
@@ -1097,11 +1107,11 @@ fn apply_wanted(node: &crate::cluster::Node) -> bool {
         } else {
             json!({"count": want, "members": members, "slots": slots})
         };
-        if node.server.meta_put("kv", "shards", l).is_err() {
+        if !change(node, &s, "shards", Some(l)) {
             return true;
         }
     }
-    let _ = node.server.meta_delete("kv", "want_shards");
+    change(node, &s, "want_shards", None);
     true
 }
 
@@ -1131,14 +1141,8 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
                 return false;
             }
             let slots: Vec<J> = table.iter().map(|&(a, b, i)| json!([a, b, i])).collect();
-            let done = node
-                .server
-                .meta_put(
-                    "kv",
-                    "shards",
-                    json!({"count": target, "members": members, "slots": slots}),
-                )
-                .is_ok();
+            let l = json!({"count": target, "members": members, "slots": slots});
+            let done = change(node, &s, "shards", Some(l));
             if done {
                 cdb_common::log!(Module::Core, Level::Info, "kv shards removed"; count = target as u64, previous = count as u64);
             }
@@ -1188,7 +1192,7 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
         if target_of(&s, now) < now {
             l["target"] = json!(target_of(&s, now));
         }
-        if node.server.meta_put("kv", "shards", l).is_err() {
+        if !change(node, &s, "shards", Some(l)) {
             // (it may still come true: the source ends the block itself when it sees who has the slots,
             // `Kv::settle_moves`)
             return false;
@@ -1650,7 +1654,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     .map_or_else(|| json!({}), |l| (**l).clone());
                 l["count"] = json!(count);
                 l["members"] = json!(members);
-                let _ = node.server.meta_put("kv", "shards", l);
+                change(&node, &s, "shards", Some(l));
                 continue;
             }
         }
@@ -1689,7 +1693,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                             && r.before.as_ref().is_some_and(|b| *b != history)
                             && others_off(&s, Some(shard), p, &history, auth.as_ref()).is_some();
                         if !lost {
-                            let _ = node.server.meta_put("kv", &key, json!({"node": p, "history": r.id}));
+                            change(&node, &s, &key, Some(json!({"node": p, "history": r.id})));
                         }
                     }
                 }
@@ -1754,8 +1758,9 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 if !same && !history.is_empty() {
                     cdb_common::log!(Module::Core, Level::Warn, "kv: no node has the records of the former primary"; shard = shard as u64);
                 }
-                cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), shard = shard as u64, offset = off, previous = primary.as_deref().unwrap_or(""));
-                let _ = node.server.meta_put("kv", &key, json!({"node": name}));
+                if change(&node, &s, &key, Some(json!({"node": name}))) {
+                    cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), shard = shard as u64, offset = off, previous = primary.as_deref().unwrap_or(""));
+                }
             }
         }
         // (one range at a time; a resharding goes on until the even split of `count` is reached. In a thread of its

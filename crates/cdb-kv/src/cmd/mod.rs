@@ -64,54 +64,42 @@ impl Spec {
     pub fn write(&self) -> bool {
         self.flags & WRITE != 0
     }
-    /// The positions of the keys in `argv`.
-    pub fn keys(&self, argv: &[Bytes]) -> Vec<usize> {
+    /// The positions of the keys in `argv`. (No list of them: a command may have as many as fit into it, and this is
+    /// asked for before it runs, where it cannot be refused the memory.)
+    pub fn keys(&self, argv: &[Bytes]) -> impl Iterator<Item = usize> + use<> {
+        let n = argv.len();
+        let (mut head, mut rest, mut step, mut stores) = (None, 0..0, 1, Vec::new());
         if self.flags & NUMKEYS != 0 {
             let at = self.first as usize;
-            let n = argv.get(at).and_then(|b| crate::num::parse_i64(b)).unwrap_or(0).max(0) as usize;
-            let mut v: Vec<usize> = if self.last > 0 {
-                vec![self.last as usize]
+            let many = argv.get(at).and_then(|b| crate::num::parse_i64(b)).unwrap_or(0).max(0) as usize;
+            head = (self.last > 0).then_some(self.last as usize);
+            rest = at + 1..n.min((at + 1).saturating_add(many));
+        } else if self.flags & STREAMS_KEYS != 0 {
+            if let Some(p) = streams_at(argv) {
+                rest = p + 1..p + 1 + (n - p - 1) / 2;
+            }
+        } else if self.first != 0 {
+            let end = if self.last < 0 {
+                (n + 1).saturating_sub(self.last.unsigned_abs() as usize)
             } else {
-                vec![]
+                n.min(self.last as usize + 1)
             };
-            v.extend((at + 1..argv.len()).take(n));
-            return v;
-        }
-        if self.flags & STREAMS_KEYS != 0 {
-            let Some(p) = streams_at(argv) else {
-                return vec![];
+            rest = self.first as usize..end;
+            step = self.step.max(1) as usize;
+            // (the key a command may be told to store its result under)
+            let from = match self.name {
+                "sort" => 2,
+                "georadius" => 6,
+                "georadiusbymember" => 5,
+                _ => n,
             };
-            let n = (argv.len() - p - 1) / 2;
-            return (p + 1..p + 1 + n).collect();
-        }
-        if self.first == 0 {
-            return vec![];
-        }
-        let n = argv.len() as i32;
-        let last = if self.last < 0 {
-            n + self.last
-        } else {
-            self.last.min(n - 1)
-        };
-        let mut v = Vec::new();
-        let mut i = self.first;
-        while i <= last && i < n {
-            v.push(i as usize);
-            i += self.step.max(1);
-        }
-        // (the key a command may be told to store its result under)
-        let stores = match self.name {
-            "sort" => 2,
-            "georadius" => 6,
-            "georadiusbymember" => 5,
-            _ => return v,
-        };
-        for i in stores..argv.len().saturating_sub(1) {
-            if eq(&argv[i], "store") || self.name != "sort" && eq(&argv[i], "storedist") {
-                v.push(i + 1);
+            for i in from..n.saturating_sub(1) {
+                if eq(&argv[i], "store") || self.name != "sort" && eq(&argv[i], "storedist") {
+                    stores.push(i + 1);
+                }
             }
         }
-        v
+        head.into_iter().chain(rest.step_by(step)).chain(stores)
     }
 }
 
@@ -158,20 +146,30 @@ pub(crate) fn too_large() -> Reply {
 }
 
 /// What the reply being made, or the copies a write makes of its values, may still take.
-pub(crate) struct Room(usize);
+pub(crate) struct Room {
+    left: usize,
+    /// what was kept since the memory was looked at
+    kept: usize,
+}
 
 impl Room {
     pub(crate) fn new() -> Room {
-        Room(max_reply())
+        Room {
+            left: max_reply(),
+            kept: 0,
+        }
     }
 
     /// For a write: the journal is read back whatever the limit is by then.
     pub(crate) fn of_write(c: &Ctx) -> Room {
-        Room(if c.loading { usize::MAX } else { max_reply() })
+        Room {
+            left: if c.loading { usize::MAX } else { max_reply() },
+            kept: 0,
+        }
     }
 
     pub(crate) fn take(&mut self, bytes: usize) -> Result<(), Reply> {
-        self.0 = self.0.checked_sub(bytes).ok_or_else(too_large)?;
+        self.left = self.left.checked_sub(bytes).ok_or_else(too_large)?;
         Ok(())
     }
 
@@ -185,6 +183,25 @@ impl Room {
     pub(crate) fn fit(&mut self, r: Reply) -> Result<Reply, Reply> {
         self.take(r.mem())?;
         Ok(r)
+    }
+
+    /// [`Room::fit`] of the reply of a command that others follow before any of them is sent. Each may be too little to
+    /// be refused, so those before it are held against the memory there is. An error takes its place.
+    pub(crate) fn keep(&mut self, r: Reply) -> Reply {
+        /// (as much as one command has without a look)
+        const LOOK: usize = 128 << 10;
+        let bytes = r.mem();
+        self.fit(r)
+            .and_then(|r| {
+                if self.kept + bytes >= LOOK {
+                    crate::refuse::run(|| crate::refuse::room(self.kept + bytes))?;
+                    self.kept = 0;
+                } else {
+                    self.kept += bytes;
+                }
+                Ok(r)
+            })
+            .unwrap_or_else(|e| e)
     }
 }
 
@@ -623,4 +640,40 @@ pub fn cursor(b: &[u8]) -> Result<u64, Reply> {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| Reply::err("ERR invalid cursor"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_of_the_keys() {
+        for (command, want) in [
+            ("GET a", &[1][..]),
+            ("PING", &[]),
+            ("MGET a b c", &[1, 2, 3]),
+            ("MSET a 1 b 2", &[1, 3]),
+            ("MSET", &[]),
+            ("BLPOP a b 0", &[1, 2]),
+            ("BLPOP", &[]),
+            ("ZUNIONSTORE to 2 a b WEIGHTS 1 2", &[1, 3, 4]),
+            ("ZUNIONSTORE to 9 a b", &[1, 3, 4]),
+            ("ZUNIONSTORE to -1 a b", &[1]),
+            ("ZUNION 1 a", &[2]),
+            ("ZUNION", &[]),
+            ("LMPOP 2 a b LEFT", &[2, 3]),
+            ("XREAD COUNT 2 STREAMS a b 0 0", &[4, 5]),
+            ("XREAD COUNT 2", &[]),
+            ("SORT a BY w_* STORE to", &[1, 5]),
+            ("SORT a STORE", &[1]),
+            ("GEORADIUS a 1 2 3 km STOREDIST to", &[1, 7]),
+        ] {
+            let argv: Vec<Bytes> = command.split(' ').map(|w| w.as_bytes().to_vec()).collect();
+            let Some(spec) = lookup(&argv[0]) else {
+                assert!(want.is_empty(), "{command}");
+                continue;
+            };
+            assert_eq!(spec.keys(&argv).collect::<Vec<_>>(), want, "{command}");
+        }
+    }
 }

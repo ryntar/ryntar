@@ -1238,7 +1238,7 @@ pub fn source_wants_vectors(index: &Index, filter: &SourceFilter, exclude: Optio
         (matches!(f.ty, FType::DenseVector(_)) || crate::sparse::is_sparse(f))
             && includes
                 .iter()
-                .any(|p| crate::util::wildcard(p, &f.path) || f.path.starts_with(&format!("{p}.")))
+                .any(|p| crate::util::named(p, &f.path) || f.path.starts_with(&format!("{p}.")))
     })
 }
 

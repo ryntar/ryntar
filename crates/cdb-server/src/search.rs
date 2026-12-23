@@ -2188,7 +2188,8 @@ pub(crate) fn seg_map_for<T: Send>(
     };
     if rest.len() > 1 && large.is_some_and(worth) {
         use rayon::prelude::*;
-        let done: Vec<(usize, T)> = rest.par_iter().map(|&i| (i, f(i, &segs[i]))).collect();
+        let mode = crate::exec::Mode::current();
+        let done: Vec<(usize, T)> = rest.par_iter().map(|&i| (i, mode.run(|| f(i, &segs[i])))).collect();
         for (i, r) in done {
             out[i] = Some(r);
         }
@@ -2567,44 +2568,44 @@ fn search_shard(
                     .iter_mut()
                     .map(|c| cdb_common::sync::Mutex::new(c.take()))
                     .collect();
-                let counts: Vec<EsResult<u64>> = (si..segs.len())
-                    .into_par_iter()
-                    .map(|i| -> EsResult<u64> {
-                        let st = &segs[i];
-                        let seen = exec::window::seen(shared.as_ref(), base + own.load(Relaxed));
-                        let count = exec::window::count_for(req.track_total, seen);
-                        // (the first segment is always compiled: it reports the errors every segment would give)
-                        if count == Count::Skip && i > 0 {
-                            #[cfg(test)]
-                            WINDOW_STOPS.fetch_add(1, Relaxed);
-                            return Ok(0);
-                        }
-                        let _t = crate::obs::timer(&trace, 2, "seg.window", || seg_attrs(st));
-                        let pre = slots[i - si].lock().unwrap_or_else(|p| p.into_inner()).take();
-                        let c = match pre {
-                            Some(c) => c?,
-                            None => compile_seg(st).unwrap_or_else(|| exec::compile(&ctx, &req.query, st, true))?,
-                        };
-                        let pf = match &req.post_filter {
-                            Some(q) => Some(exec::compile(&ctx, q, st, false)?),
-                            None => None,
-                        };
-                        if k > 0 {
-                            key_errors(&key_sources(specs, &ctx, st)?)?;
-                        }
-                        if count == Count::Skip {
-                            return Ok(0);
-                        }
-                        let mut cs: Vec<&dyn exec::Clause> = vec![&*c];
-                        if let Some(p) = &pf {
-                            cs.push(&**p);
-                        }
-                        let n = exec::window::Matches::new(cs, st)?.scan(0, 0, count)?.counted;
-                        own.fetch_add(n, Relaxed);
-                        exec::window::add_seen(shared.as_ref(), n);
-                        Ok(n)
-                    })
-                    .collect();
+                let mode = crate::exec::Mode::current();
+                let one = |i: usize| -> EsResult<u64> {
+                    let st = &segs[i];
+                    let seen = exec::window::seen(shared.as_ref(), base + own.load(Relaxed));
+                    let count = exec::window::count_for(req.track_total, seen);
+                    // (the first segment is always compiled: it reports the errors every segment would give)
+                    if count == Count::Skip && i > 0 {
+                        #[cfg(test)]
+                        WINDOW_STOPS.fetch_add(1, Relaxed);
+                        return Ok(0);
+                    }
+                    let _t = crate::obs::timer(&trace, 2, "seg.window", || seg_attrs(st));
+                    let pre = slots[i - si].lock().unwrap_or_else(|p| p.into_inner()).take();
+                    let c = match pre {
+                        Some(c) => c?,
+                        None => compile_seg(st).unwrap_or_else(|| exec::compile(&ctx, &req.query, st, true))?,
+                    };
+                    let pf = match &req.post_filter {
+                        Some(q) => Some(exec::compile(&ctx, q, st, false)?),
+                        None => None,
+                    };
+                    if k > 0 {
+                        key_errors(&key_sources(specs, &ctx, st)?)?;
+                    }
+                    if count == Count::Skip {
+                        return Ok(0);
+                    }
+                    let mut cs: Vec<&dyn exec::Clause> = vec![&*c];
+                    if let Some(p) = &pf {
+                        cs.push(&**p);
+                    }
+                    let n = exec::window::Matches::new(cs, st)?.scan(0, 0, count)?.counted;
+                    own.fetch_add(n, Relaxed);
+                    exec::window::add_seen(shared.as_ref(), n);
+                    Ok(n)
+                };
+                let counts: Vec<EsResult<u64>> =
+                    (si..segs.len()).into_par_iter().map(|i| mode.run(|| one(i))).collect();
                 for n in counts {
                     total += n?;
                 }
@@ -2620,7 +2621,9 @@ fn search_shard(
                 } else {
                     (si + rayon::current_num_threads().max(1)).min(segs.len())
                 };
-                let done: Vec<_> = (si..hi).into_par_iter().map(|i| (i, compile_seg(&segs[i]))).collect();
+                let mode = crate::exec::Mode::current();
+                let one = |i: usize| (i, mode.run(|| compile_seg(&segs[i])));
+                let done: Vec<_> = (si..hi).into_par_iter().map(one).collect();
                 for (i, c) in done {
                     clauses[i] = c;
                 }
@@ -2850,9 +2853,10 @@ fn search_shard(
                         use rayon::prelude::*;
                         adapt = false;
                         pre = (0..segs.len()).map(|_| None).collect();
+                        let mode = crate::exec::Mode::current();
                         let done: Vec<(usize, EsResult<query::Res>)> = (si + 1..segs.len())
                             .into_par_iter()
-                            .map(|i| (i, match_seg(None, &segs[i])))
+                            .map(|i| (i, mode.run(|| match_seg(None, &segs[i]))))
                             .collect();
                         for (i, r) in done {
                             pre[i] = Some(r);
@@ -3640,6 +3644,10 @@ fn sort_value_json(k: &SK) -> J {
 pub fn score_json(s: f32) -> J {
     if s.is_nan() {
         return J::Null;
+    }
+    // (a sum of many large ones)
+    if s.is_infinite() {
+        return J::String(if s > 0.0 { "Infinity" } else { "-Infinity" }.into());
     }
     // a float prints with its fraction, as Java does: `1.0`, not `1`
     if s.fract() == 0.0 && s.abs() < 1e15 {
@@ -4991,13 +4999,16 @@ pub(crate) fn fetch_serialized(
     use rayon::prelude::*;
     let parts = rayon::current_num_threads().max(1);
     let size = page.len().div_ceil(parts).max(PAR_FETCH / 2);
+    let mode = crate::exec::Mode::current();
     let trace = crate::obs::current();
     let done: Vec<EsResult<Vec<J>>> = page
         .par_chunks(size)
         .enumerate()
         .map(|(i, part)| {
             let reads = reads.slice(i * size, part.len());
-            crate::obs::with_current(&trace, || serialized_part(targets, part, req, specs, reads))
+            crate::obs::with_current(&trace, || {
+                mode.run(|| serialized_part(targets, part, req, specs, reads))
+            })
         })
         .collect();
     let mut hits = Vec::with_capacity(page.len());

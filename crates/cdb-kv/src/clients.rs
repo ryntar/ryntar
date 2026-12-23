@@ -33,9 +33,26 @@ pub struct Track {
 
 /// What a client is still to be told. (A copy of how it tracks has none of it.)
 #[derive(Default)]
-struct Later {
+pub struct Later {
     notes: Vec<Note>,
     bytes: crate::refuse::Waiting,
+}
+
+/// What a note takes while it waits.
+fn size(m: &Message) -> usize {
+    m.len() + 200
+}
+
+impl Later {
+    /// The next one to write, the one before it is written.
+    pub fn take(&mut self) -> Option<Note> {
+        let n = self.notes.pop()?;
+        self.bytes.sub(size(&n[1]));
+        Some(n)
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes.bytes()
+    }
 }
 
 impl Clone for Later {
@@ -337,13 +354,16 @@ impl Ctl {
     }
 
     /// What the client was to be told meanwhile; `over`: its replies are sent, and it is told at once again.
-    pub fn told(&self, id: u64, over: bool) -> Vec<Note> {
+    pub fn told(&self, id: u64, over: bool) -> Later {
         let mut g = self.t.lock().unwrap_or_else(|p| p.into_inner());
         let Some(t) = g.clients.get_mut(&id) else {
-            return Vec::new();
+            return Later::default();
         };
         t.busy = !over;
-        std::mem::take(&mut t.later).notes
+        let mut later = std::mem::take(&mut t.later);
+        // (taken from its end)
+        later.notes.reverse();
+        later
     }
 
     pub fn set_caching(&self, id: u64, v: Option<bool>) {
@@ -545,7 +565,7 @@ impl Ctl {
             return;
         }
         // (it waits, as what a client does not read does: see `Conn::post`)
-        let more = m.len() + 200;
+        let more = size(m);
         let waits = t.later.bytes.bytes() + more;
         if waits > crate::pubsub::MAX_QUEUE || crate::refuse::clogged(more) && !crate::pubsub::end_longest(waits) {
             t.later = Later::default();

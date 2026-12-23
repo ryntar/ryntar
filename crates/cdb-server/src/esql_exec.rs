@@ -854,13 +854,14 @@ fn per_segment<T: Send>(
     // (the biggest segments first, so that the small ones fill the gaps at the end)
     let mut order: Vec<usize> = (0..jobs.len()).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(src.shards[jobs[k].0].snap.segs[jobs[k].1].seg.rows));
+    let mode = crate::exec::Mode::current();
     let done: Vec<(usize, EsResult<T>)> = src.pool.install(|| {
         order
             .par_iter()
             .map(|&k| {
                 let (i, j) = jobs[k];
                 let sh = &src.shards[i];
-                (k, f(sh, j, &sh.snap.segs[j]))
+                (k, mode.run(|| f(sh, j, &sh.snap.segs[j])))
             })
             .collect()
     });
@@ -931,7 +932,9 @@ fn sums(st: &SegState, col: u32, docs: &RoaringBitmap) -> EsResult<Sums> {
         .step_by(per as usize)
         .map(|a| a.max(first)..a.saturating_add(per).min(last + 1))
         .collect();
-    let done: Vec<EsResult<Sums>> = parts.par_iter().map(|r| sums_in(&pts, docs, r.clone())).collect();
+    let mode = crate::exec::Mode::current();
+    let one = |r: &std::ops::Range<u32>| mode.run(|| sums_in(&pts, docs, r.clone()));
+    let done: Vec<EsResult<Sums>> = parts.par_iter().map(one).collect();
     let mut t = Sums::default();
     for s in done {
         let s = s?;

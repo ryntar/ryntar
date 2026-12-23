@@ -393,8 +393,6 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     }
     // (every index has much the same names, and an object asks for all below it)
     let asked: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
-    let steps = crate::util::Steps::default();
-    let too_much: std::cell::RefCell<Option<EsError>> = Default::default();
     let wanted = |name: &str| {
         if exact.contains(name) {
             return true;
@@ -402,20 +400,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         if let Some(w) = asked.borrow().get(name) {
             return *w;
         }
-        let mut w = false;
-        for p in &wild {
-            match steps.wildcard(p, name) {
-                Ok(false) => {}
-                Ok(true) => {
-                    w = true;
-                    break;
-                }
-                Err(e) => {
-                    too_much.borrow_mut().get_or_insert(e);
-                    break;
-                }
-            }
-        }
+        let w = wild.iter().any(|p| crate::util::named(p, name));
         asked.borrow_mut().insert(name.to_string(), w);
         w
     };
@@ -553,9 +538,6 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
             }
         }
     }
-    if let Some(e) = too_much.take() {
-        return Err(e);
-    }
     let mut out = Map::new();
     for (field, by_type) in fields {
         let mapped: usize = by_type.values().map(|v| v.3.len()).sum();
@@ -605,7 +587,7 @@ pub fn field_mapping(srv: &Server, req: &Request, expr: &str, fields: &str) -> E
         ));
     }
     let patterns: Vec<&str> = fields.split(',').collect();
-    let wanted = |name: &str| patterns.iter().any(|p| *p == name || crate::util::wildcard(p, name));
+    let wanted = |name: &str| patterns.iter().any(|p| *p == name || crate::util::named(p, name));
     // (full path, last name, definition) in the order of the mapping
     fn walk(prefix: &str, props: &Map<String, J>, out: &mut Vec<(String, String, J)>) {
         for (name, def) in props {
@@ -928,7 +910,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
             continue;
         }
         match &wanted {
-            Some(w) if !w.iter().any(|p| *p == f.path || crate::util::wildcard(p, &f.path)) => continue,
+            Some(w) if !w.iter().any(|p| *p == f.path || crate::util::named(p, &f.path)) => continue,
             _ => {}
         }
         let analyzer = match &f.ty {

@@ -253,7 +253,7 @@ impl Templates {
     fn matching(&self, kind: Kind, expr: &str) -> Vec<String> {
         self.map(kind)
             .keys()
-            .filter(|n| expr.split(',').any(|p| crate::util::wildcard(p, n)))
+            .filter(|n| expr.split(',').any(|p| crate::util::named(p, n)))
             .cloned()
             .collect()
     }

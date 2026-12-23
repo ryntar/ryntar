@@ -190,6 +190,7 @@ pub fn allocated(n: isize) {
                 meter(sum);
             }
             LIVE.fetch_add(sum, Ordering::Relaxed);
+            cdb_common::holders::took(sum);
         }
     });
 }
@@ -223,7 +224,9 @@ fn admitted(n: usize, more: isize) -> bool {
         // (it is only put off: the first allocation after the critical section is looked at)
         let _ = DELTA.try_with(|d| {
             let most = share() - 1;
-            LIVE.fetch_add(uncounted(d.get()) + more - most, Ordering::Relaxed);
+            let sum = uncounted(d.get()) + more - most;
+            LIVE.fetch_add(sum, Ordering::Relaxed);
+            cdb_common::holders::took(sum);
             d.set(most);
         });
         meter(more);
@@ -423,7 +426,7 @@ fn must_stop(n: usize) -> bool {
 
 /// Whether an error may be sent up from here ([`raise`]).
 #[inline]
-fn may_raise() -> bool {
+pub(crate) fn may_raise() -> bool {
     STOPPABLE.get() && may_end()
 }
 
@@ -494,6 +497,16 @@ pub fn left() -> usize {
         0 => usize::MAX,
         c => (c / 100 * REFUSE).saturating_sub(GOV.used()),
     }
+}
+
+/// Whether memory is so short that a connection may hold no more than it needs to go on.
+pub fn is_short() -> bool {
+    left() < 1 << 20
+}
+
+/// What a client is told that would hold too much beside the others.
+pub fn too_much_held(bytes: usize) -> EsError {
+    GOV.write_error(bytes)
 }
 
 /// Whether `bytes` more fit, for work that has a cheaper way.
@@ -1192,12 +1205,26 @@ impl Governor {
         GOV.ceiling.store(ceiling(total_memory()), Ordering::Relaxed);
         let mut purged = Instant::now();
         let mut flushed = Instant::now();
+        // (since when what gives way first has not been enough)
+        let mut short: Option<Instant> = None;
         while !end.load(Ordering::Relaxed) {
             let live = LIVE.load(Ordering::Relaxed);
             let used = self.probe.used();
             GOV.measured(used, live);
             let wanted = WANTED.swap(0, Ordering::Relaxed);
             let c = GOV.ceiling();
+            if c == 0 || !GOV.over(REFUSE) {
+                short = None;
+            } else if short.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(100) {
+                // (what they had has to be given back before the next look)
+                short = Some(Instant::now() + Duration::from_millis(100));
+                let n = cdb_common::holders::end_largest(used.saturating_sub(c / 100 * (REFUSE - 4)));
+                if n > 0 {
+                    crate::obs::count("connections_ended_for_memory_total", &[], n as u64);
+                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn,
+                        "memory is short: connections that held the most were closed"; connections = n);
+                }
+            }
             if wanted == 0 && !GOV.over(PURGE) {
                 // far from the ceiling a process cannot grow past it between two looks
                 let far = used < c / 2;

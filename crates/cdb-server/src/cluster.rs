@@ -4328,7 +4328,7 @@ fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let s = n.sm.get();
         let (status, ap, a, init, un) = s.health(only.as_deref());
         let timed_out = wait.is_some_and(|w| rank(w) < rank(status));
-        if !timed_out || Instant::now() >= end {
+        if !timed_out || Instant::now() >= end || cdb_common::holders::is_ended() {
             let nodes = s.nodes.values().filter(|x| x.alive).count();
             let data = s.nodes.values().filter(|x| x.alive && x.data).count();
             let total = a + init + un;

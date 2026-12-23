@@ -342,6 +342,7 @@ impl Work {
 
 /// Whether the criterion `c` holds.
 fn criterion(c: &J, given: &Map<String, J>, work: &mut Work) -> EsResult<bool> {
+    work.step(16)?;
     let kind = c["type"].as_str().unwrap_or("");
     if kind == "always" {
         return Ok(true);
@@ -365,7 +366,7 @@ fn criterion(c: &J, given: &Map<String, J>, work: &mut Work) -> EsResult<bool> {
                 }
             }
             _ => {
-                work.step(word.len() + 64)?;
+                work.step(word.len() + v.as_str().map_or(0, str::len) + 64)?;
                 match (number(input), number(v)) {
                     (Some(x), Some(y)) => match kind {
                         "lt" => x < y,
@@ -451,6 +452,7 @@ pub fn rewrite(srv: &Server, body: &J, work: &mut Work) -> EsResult<J> {
     {
         for set in &sets {
             for r in set["rules"].as_array().into_iter().flatten() {
+                work.step(16)?;
                 if !matches(r, given, work)? {
                     continue;
                 }
@@ -460,7 +462,9 @@ pub fn rewrite(srv: &Server, body: &J, work: &mut Work) -> EsResult<J> {
                 let ids = actions["ids"].as_array().into_iter().flatten().cloned();
                 let docs = actions["docs"].as_array().into_iter().flatten();
                 for d in ids.map(|i| json!({"_id": text(&i)})).chain(docs.cloned()) {
-                    if seen.insert((exclude, d.to_string())) {
+                    let text = d.to_string();
+                    work.step(64 + text.len())?;
+                    if seen.insert((exclude, text)) {
                         to.push(d);
                     }
                 }
@@ -523,7 +527,9 @@ mod tests {
             let c = json!({"type": kind, "metadata": key, "values": values});
             assert_eq!(criterion(&c, given, &mut Work::default()).unwrap(), want, "{c}");
         }
-        assert!(criterion(&json!({"type": "always"}), given, &mut Work(0)).unwrap());
+        // (each criterion counts: there may be a million of them)
+        assert!(criterion(&json!({"type": "always"}), given, &mut Work(16)).unwrap());
+        assert!(criterion(&json!({"type": "always"}), given, &mut Work(15)).is_err());
         let c = json!({"type": "fuzzy", "metadata": "q", "values": ["x".repeat(900)]});
         let long = json!({"q": "y".repeat(900)});
         let long = long.as_object().unwrap();

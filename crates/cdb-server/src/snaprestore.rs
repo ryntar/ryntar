@@ -435,7 +435,7 @@ impl Changes {
                 }
             }
             flat.retain(|k, _| {
-                !util::wildcard(p, k)
+                !util::named(p, k)
                     || FINAL.contains(&k.as_str())
                     || k == "index.number_of_replicas"
                     || k == "index.auto_expand_replicas"
@@ -481,11 +481,11 @@ fn select(have: &[&str], pats: Option<&[String]>, ignore: bool) -> EsResult<Hash
                 if at == 0 {
                     out.extend(have.iter().map(|s| s.to_string()));
                 }
-                out.retain(|n| !util::wildcard(x, n));
+                out.retain(|n| !util::named(x, n));
             }
             None if p.contains('*') || p == "_all" => out.extend(
                 have.iter()
-                    .filter(|n| p == "_all" || util::wildcard(p, n))
+                    .filter(|n| p == "_all" || util::named(p, n))
                     .map(|s| s.to_string()),
             ),
             None if have.contains(&p.as_str()) => {

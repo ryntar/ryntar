@@ -55,7 +55,7 @@ fn list(srv: &Server, req: &Request) -> EsResult<J> {
     let all = srv.meta(SECTION);
     let found: Vec<J> = all
         .values()
-        .filter(|a| crate::util::wildcard(&pattern, a["name"].as_str().unwrap_or("")))
+        .filter(|a| crate::util::named(&pattern, a["name"].as_str().unwrap_or("")))
         .map(|a| json!({"name": a["name"], "updated_at_millis": a["updated_at_millis"]}))
         .collect();
     let page: Vec<&J> = found.iter().skip(num("from", 0)).take(num("size", 10)).collect();

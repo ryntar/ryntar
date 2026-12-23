@@ -27,8 +27,11 @@ impl Capped {
     /// Counts `n` more bytes; false: there are none left.
     fn take(&self, n: usize) -> bool {
         let now = LIVE.fetch_add(n, Ordering::Relaxed) + n;
-        if now > CAP.load(Ordering::Relaxed) {
+        let cap = CAP.load(Ordering::Relaxed);
+        if now > cap {
             LIVE.fetch_sub(n, Ordering::Relaxed);
+            // (the process ends with this; what says where it was takes some memory, too)
+            let _ = CAP.compare_exchange(TOTAL, TOTAL + (128 << 20), Ordering::Relaxed, Ordering::Relaxed);
             return false;
         }
         PEAK.fetch_max(now, Ordering::Relaxed);
@@ -207,6 +210,33 @@ impl Target {
         assert!(status < 300, "{method} {path}: {status} {text}");
     }
 
+    /// Tells that `n` bytes of `of` were sent on connections that are open: an attack without an answer says so itself.
+    #[track_caller]
+    fn held(&self, what: &str, n: usize, of: usize) {
+        let said = if n > of / 4 { "kv" } else { "kv-error" };
+        println!(
+            "  1/{} {} {what} ({n} of {of} bytes): {said} held",
+            self.part,
+            sent_from('@')
+        );
+    }
+
+    /// Somebody who has something to say comes in however short memory is, if not at once.
+    fn comes_in(&self, to: SocketAddr, say: &str, answer: &str) {
+        let start = Instant::now();
+        loop {
+            let mut c = TcpStream::connect(to).expect("connect");
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let _ = c.write_all(say.as_bytes());
+            let mut said = vec![0; answer.len()];
+            if c.read_exact(&mut said).is_ok() && said == answer.as_bytes() {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "nobody comes in");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     fn docs(&self, index: &str, docs: impl Iterator<Item = Value>) {
         let mut b = String::new();
         for d in docs {
@@ -273,10 +303,12 @@ impl Target {
     }
 
     /// The documents in requests of some megabytes. One without memory for them may refuse them, and nothing else.
+    #[track_caller]
     fn many_docs(&self, index: &str, docs: impl Iterator<Item = (String, Value)>) {
         let mut b = String::new();
+        let from = sent_from('@');
         let send = |b: &str| {
-            let (status, text) = self.send("POST", "/_bulk", b);
+            let (status, text) = self.send_from(&from, "POST", "/_bulk", b);
             assert!(status == 200 || status == 429, "{text}");
         };
         for (routing, d) in docs {
@@ -310,6 +342,7 @@ impl Target {
         let from = sent_from('@');
         // (the first error that no limit gives)
         let mut wrong: Option<String> = None;
+        let mut closed = false;
         let command = &command;
         let sent = AtomicUsize::new(0);
         let sent = &sent;
@@ -330,7 +363,15 @@ impl Target {
             });
             let mut buf = [0u8; 16 << 10];
             loop {
-                let n = c.read(&mut buf).unwrap_or_else(|e| {
+                let got = c.read(&mut buf);
+                if got
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+                {
+                    closed = true;
+                    break;
+                }
+                let n = got.unwrap_or_else(|e| {
                     let c: String = command(n - 1).iter().flat_map(|a| a.chars().take(300)).collect();
                     panic!("no answer after {:?} ({e}): {c}", start.elapsed())
                 });
@@ -373,6 +414,11 @@ impl Target {
         );
         if start.elapsed() > Duration::from_secs(1) {
             println!("  slow: {} ms", start.elapsed().as_millis());
+        }
+        if closed {
+            // (the server has to say that it was for want of memory)
+            println!("{CLOSED}");
+            return text;
         }
         let refused = text.ends_with("\r\n") && text.trim_end().lines().last().is_some_and(|l| l.contains("-OOM "));
         assert!(
@@ -681,6 +727,7 @@ fn repository(t: &Target) -> (String, std::path::PathBuf) {
 }
 
 /// Snapshots of `index`, and all that is asked of them.
+#[track_caller]
 fn snapshots(t: &Target, index: &str) {
     let (r, _) = repository(t);
     let what = json!({"indices": index, "include_global_state": true});
@@ -729,6 +776,7 @@ fn one(name: &str, v: Value) -> Value {
 }
 
 /// 65,001 buckets.
+#[track_caller]
 fn histogram(t: &Target, with: Value, aggs: Value) {
     t.few();
     let mut h = json!({"field": "n", "interval": 1, "min_doc_count": 0, "extended_bounds": {"min": 0, "max": 65000}});
@@ -742,6 +790,7 @@ fn histogram(t: &Target, with: Value, aggs: Value) {
     );
 }
 
+#[track_caller]
 fn script(t: &Target, source: String) {
     t.few();
     let aggs = json!({"m": {"scripted_metric": {
@@ -759,6 +808,7 @@ fn doublings(t: &Target, full: usize) -> usize {
     full - t.part.ilog2() as usize
 }
 
+#[track_caller]
 fn simulate(t: &Target, processors: Vec<Value>, doc: Value) {
     t.json(
         "POST",
@@ -768,6 +818,7 @@ fn simulate(t: &Target, processors: Vec<Value>, doc: Value) {
 }
 
 /// Pipelines that fail each document with a message of some length.
+#[track_caller]
 fn failing(t: &Target, name: &str, message: usize) {
     let fail = json!({"fail": {"message": "m".repeat(message)}});
     t.json(
@@ -904,14 +955,16 @@ const ATTACKS: &[Attack] = &[
         let i = t.ix();
         let templates = json!([{"d": {"match": "*", "mapping": {"type": "alias", "path": "big"}}}]);
         let big = json!({"type": "keyword", "meta": {"k": "v"}, "null_value": "y".repeat(t.n(900_000))});
+        // (a document makes such an alias, too, but may not write to it)
         t.json(
             "PUT",
             &format!("/{i}"),
             json!({"mappings": {"dynamic_templates": templates, "properties": {"big": big}}}),
         );
         for n in 0..40 {
-            let doc = map(20, |k| (format!("f{n}_{k}"), json!("a")));
-            t.json("PUT", &format!("/{i}/_doc/{n}"), doc);
+            let aliases = map(20, |k| (format!("f{n}_{k}"), json!({"type": "alias", "path": "big"})));
+            t.json("PUT", &format!("/{i}/_mapping"), json!({ "properties": aliases }));
+            t.json("PUT", &format!("/{i}/_doc/{n}"), json!({"big": "a"}));
         }
         t.send("DELETE", &format!("/{i}"), "");
     }),
@@ -1122,7 +1175,7 @@ const ATTACKS: &[Attack] = &[
             "POST",
             &format!("/{i}/_search"),
             json!({"query": {"percolate": {"field": "q", "documents": docs}}, "size": 50,
-                "highlight": {"pre_tags": ["<".repeat(100)], "fields": {"t": {"number_of_fragments": 0}}}}),
+                "highlight": {"pre_tags": ["<".repeat(100)], "post_tags": [">"], "fields": {"t": {"number_of_fragments": 0}}}}),
         );
         t.send("DELETE", &format!("/{i}"), "");
     }),
@@ -1234,6 +1287,8 @@ const ATTACKS: &[Attack] = &[
             &i,
             (0..20).map(|_| one(&name, Value::Array(vec![json!({}); t.n(10_000)]))),
         );
+        let all = json!({"nested": {"path": name, "query": {"match_all": {}}}});
+        t.json("POST", &format!("/{i}/_search"), json!({ "query": all }));
     }),
     ("copies out of nested objects", |t| {
         let i = t.ix();
@@ -1717,6 +1772,12 @@ const ATTACKS: &[Attack] = &[
         for d in [0, n / 2, n - 1] {
             assert!(t.count(&i, json!({"term": {"t": format!("last{d}")}})) >= 1, "{d}");
         }
+        let marked = json!({"fields": {"t": {}}});
+        t.json(
+            "POST",
+            &format!("/{i}/_search"),
+            json!({"query": {"match": {"t": "w1"}}, "highlight": marked, "size": 100}),
+        );
     }),
     ("an array of texts", |t| {
         let i = t.ix();
@@ -1778,6 +1839,8 @@ const ATTACKS: &[Attack] = &[
             json!({"t": words.join(" ")}),
         );
         assert_eq!(t.count(&i, json!({"match": {"t": "w0001"}})), (words.len() > 1) as u64);
+        let ask = json!({"query": {"match": {"t": "w0000"}}, "highlight": {"fields": {"t": {}}}});
+        t.json("POST", &format!("/{i}/_search"), ask);
     }),
     // --- aggregations
     ("percentiles in every bucket", |t| {
@@ -2477,7 +2540,9 @@ const ATTACKS: &[Attack] = &[
         for _ in 0..4 {
             t.send("POST", &format!("/_queue/{i}/_pop"), "");
         }
-        t.send("GET", "/_kv/_shards", "");
+        if std::env::var(NODES).is_ok_and(|n| n != "0") {
+            t.send("GET", "/_kv/_shards", "");
+        }
         let c: Vec<_> = (0..t.n(100_000))
             .map(|k| words(&format!("HSET {i}:{k} f v{k}")))
             .collect();
@@ -3620,9 +3685,18 @@ const ATTACKS: &[Attack] = &[
         // (channels with long names, which each of these copies)
         let mut c = TcpStream::connect(kv).expect("connect");
         c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut confirmed = c.try_clone().expect("the same connection");
+        cdb_common::thread::spawn(move || std::io::copy(&mut confirmed, &mut std::io::sink()));
+        let channel = |i: usize| format!("{i:06}{}", "c".repeat(10_000));
         for i in 0..t.n(1_000) {
-            let name = format!("{i:06}{}", "c".repeat(10_000));
+            let name = channel(i);
             let _ = write!(c, "*2\r\n$9\r\nSUBSCRIBE\r\n${}\r\n{name}\r\n", name.len());
+        }
+        let last = vec!["PUBSUB".to_string(), "NUMSUB".into(), channel(t.n(1_000) - 1)];
+        let start = Instant::now();
+        while !t.redis(std::slice::from_ref(&last)).contains(":1\r\n") {
+            assert!(start.elapsed() < Duration::from_secs(30), "the channels are not there");
+            std::thread::sleep(Duration::from_millis(50));
         }
         for (service, times) in [("COMMAND", 5_000), ("PUBSUB CHANNELS", 100), ("CLIENT LIST", 5_000)] {
             let many = format!("{service}\r\n").repeat(t.n(times));
@@ -3712,47 +3786,70 @@ const ATTACKS: &[Attack] = &[
     ("kv commands that wait", |t| {
         let Some(kv) = t.kv else { return };
         let long = "k".repeat(60_000);
-        for kind in 0..4 {
-            let mut open: Vec<TcpStream> = (0..t.n(2_000))
+        let small: String = format!("*2301\r\n$4\r\nMGET\r\n{}", "$1\r\na\r\n".repeat(2_300));
+        t.redis(&[
+            words(&format!("SET v {long}")),
+            words("FT.CREATE waits SCHEMA t TAG"),
+            words("CLIENT PAUSE 0"),
+        ]);
+        for kind in 0..8 {
+            let start = Instant::now();
+            let mut open: Vec<TcpStream> = (0..t.n(2_500))
                 .filter_map(|_| {
                     let c = TcpStream::connect(kv).ok()?;
                     c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
                     Some(c)
                 })
                 .collect();
-            println!("  1/{}: {} connections", t.part, open.len());
-            // (all of them first, while there is memory for as many)
-            for (i, c) in open.iter_mut().enumerate() {
-                let _ = match kind {
-                    // arguments that are here, of a command that is not
-                    0 => write!(c, "*9\r\n$4\r\nMSET\r\n{}", format!("$60000\r\n{long}\r\n").repeat(5)),
-                    // keys that do not come
-                    1 => write!(c, "*3\r\n$5\r\nBLPOP\r\n$60006\r\n{i:06}{long}\r\n$1\r\n0\r\n"),
-                    // replies that are not read
-                    2 if i == 0 => write!(c, "*3\r\n$3\r\nSET\r\n$1\r\nv\r\n$60000\r\n{long}\r\n"),
-                    2 => c.write_all("GET v\r\n".repeat(200).as_bytes()),
-                    // what a replica does not say
-                    _ => write!(
-                        c,
-                        "RYNTAR.SYNC x 0\r\n*2\r\n$10\r\nRYNTAR.ACK\r\n$536870912\r\n{long}{long}"
-                    ),
-                };
-            }
-            // (one that has something to say comes in however short memory is, if not at once)
-            let start = Instant::now();
-            loop {
-                let mut c = TcpStream::connect(kv).expect("connect");
-                c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let _ = c.write_all(b"PING\r\n");
-                let mut said = [0; 5];
-                if c.read_exact(&mut said).is_ok() && &said == b"+PONG" {
-                    break;
+            // (what the others wait for; it ends by itself)
+            let mut first = TcpStream::connect(kv).expect("connect");
+            let _ = match kind {
+                6 => first.write_all(b"CLIENT PAUSE 4000\r\n"),
+                7 => {
+                    let script = "local t = redis.call('TIME')[1] while redis.call('TIME')[1] - t < 4 do end return 1";
+                    write!(
+                        first,
+                        "*3\r\n$4\r\nEVAL\r\n${}\r\n{script}\r\n$1\r\n0\r\n",
+                        script.len()
+                    )
                 }
-                assert!(start.elapsed() < Duration::from_secs(30), "nobody comes in");
-                std::thread::sleep(Duration::from_millis(200));
+                _ => Ok(()),
+            };
+            std::thread::sleep(Duration::from_millis(100));
+            // (all of them first, while there is memory for as many)
+            if kind == 4 {
+                for c in open.iter_mut() {
+                    let _ = c.write_all("PING\r\n".repeat(2_731).as_bytes());
+                }
+                std::thread::sleep(Duration::from_millis(500));
             }
-            drop(open);
-            std::thread::sleep(Duration::from_secs(1));
+            let (mut held, mut all) = (0, 0);
+            for (i, c) in open.iter_mut().enumerate() {
+                let text = match kind {
+                    // arguments that are here, of a command that is not
+                    0 => format!("*9\r\n$4\r\nMSET\r\n{}", format!("$60000\r\n{long}\r\n").repeat(5)),
+                    // keys that do not come
+                    1 => format!("*3\r\n$5\r\nBLPOP\r\n$60006\r\n{i:06}{long}\r\n$1\r\n0\r\n"),
+                    // replies that are not read
+                    2 => "GET v\r\n".repeat(200),
+                    // what a replica does not say
+                    3 => format!("RYNTAR.SYNC x 0\r\n*2\r\n$10\r\nRYNTAR.ACK\r\n$536870912\r\n{long}{long}"),
+                    // replicas that do not come, and what stands behind that
+                    4 => format!("WAIT 1 0\r\n*2\r\n$4\r\nECHO\r\n$66000\r\n{long}"),
+                    // a key, after replies that take a buffer
+                    5 => "GET v\r\nGET v\r\nBLPOP nokey 0\r\n".to_string(),
+                    // the end of a pause, of a script
+                    _ => format!("{small}{small}"),
+                };
+                all += text.len();
+                held += c.write_all(text.as_bytes()).map_or(0, |()| text.len());
+            }
+            t.held(&format!("WAITS{kind}"), held, all);
+            println!("  sent after {} ms", start.elapsed().as_millis());
+            t.comes_in(kv, "PING\r\n", "+PONG");
+            println!("  in after {} ms", start.elapsed().as_millis());
+            drop((open, first));
+            std::thread::sleep(Duration::from_secs(if kind > 5 { 5 } else { 1 }));
             assert!(
                 t.redis(&[words("SET small 1")]).starts_with("+OK"),
                 "their memory is not given back"
@@ -3768,6 +3865,178 @@ const ATTACKS: &[Attack] = &[
             }
         }
         t.redis(&[words("PING")]);
+    }),
+    ("requests that wait", |t| {
+        let i = t.ix();
+        t.ok("PUT", &format!("/{i}"), json!({"settings": {"number_of_replicas": 2}}));
+        t.ok(
+            "PUT",
+            &format!("/{i}/_doc/1?refresh=true"),
+            json!({"t": "x".repeat(1_000_000)}),
+        );
+        let auth = if signs_in() { BASIC } else { "" };
+        let (body, line) = ("b".repeat(262_142), format!("X-a: {}\r\n", "h".repeat(15_000)));
+        for kind in 0..4 {
+            let mut open: Vec<TcpStream> = (0..t.n(2_500))
+                .filter_map(|_| {
+                    let c = TcpStream::connect(t.http).ok()?;
+                    c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                    Some(c)
+                })
+                .collect();
+            let (mut held, mut all) = (0, 0);
+            for c in open.iter_mut() {
+                let head = "Host: x\r\nContent-Type: application/json\r\n";
+                let text = match kind {
+                    // the last byte of a body, of the headers
+                    0 => format!("POST /_bulk HTTP/1.1\r\n{head}{auth}Content-Length: 262143\r\n\r\n{body}"),
+                    1 => format!("GET / HTTP/1.1\r\n{head}{}", line.repeat(4)),
+                    // a cluster that gets no better
+                    2 => format!("GET /_cluster/health?wait_for_status=green&timeout=60s HTTP/1.1\r\n{head}{auth}Content-Length: 262142\r\n\r\n{body}"),
+                    // an answer that is not read
+                    _ => format!("GET /{i}/_doc/1 HTTP/1.1\r\n{head}{auth}\r\n").repeat(20),
+                };
+                all += text.len();
+                held += c.write_all(text.as_bytes()).map_or(0, |()| text.len());
+            }
+            t.held(&format!("REQUESTS{kind}"), held, all);
+            let live = format!("GET /_health/live HTTP/1.1\r\n{auth}\r\n");
+            t.comes_in(t.http, &live, "HTTP/1.1 200");
+            drop(open);
+            std::thread::sleep(Duration::from_secs(1));
+            t.ok("PUT", &format!("/{i}/_doc/2"), json!({"a": 1}));
+        }
+        t.wipe(&i);
+    }),
+    ("names of many patterns", |t| {
+        let i = t.ix();
+        for k in 0..20 {
+            t.ok(
+                "PUT",
+                &format!("/{i}-{k}"),
+                json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0}}),
+            );
+        }
+        let add = |k: usize| json!({"add": {"index": format!("{i}-1"), "alias": format!("{}{k}", "a".repeat(100))}});
+        t.json(
+            "POST",
+            "/_aliases",
+            json!({"actions": (0..t.n(20_000)).map(add).collect::<Vec<_>>()}),
+        );
+        let start = Instant::now();
+        let hard = format!("*{}b", "a".repeat(50));
+        let names = |n: usize, p: &str| vec![p.to_string(); t.n(n)];
+        // (the same names again and again, each for all indices)
+        let all = json!({"add": {"indices": names(100_000, &format!("{i}*")), "aliases": names(100_000, "one")}});
+        t.json("POST", "/_aliases", json!({ "actions": [all] }));
+        let gone = json!({"remove": {"indices": names(100_000, &format!("{i}*")), "aliases": names(100_000, "*x"), "must_exist": false}});
+        t.json("POST", "/_aliases", json!({ "actions": [gone] }));
+        let line = json!({"index": names(9_000, &hard), "ignore_unavailable": true});
+        t.send("POST", "/_msearch", &format!("{line}\n{{\"size\":0}}\n").repeat(5));
+        t.json("POST", "/_field_caps", json!({"fields": names(1_000, &hard)}));
+        let many = many(&hard, t.n(280));
+        t.send("GET", &format!("/{many}/_mapping/field/{}", "*a,".repeat(300)), "");
+        t.send("GET", &format!("/_alias/{many}"), "");
+        t.send("GET", &format!("/{many}/_count"), "");
+        assert!(start.elapsed() < Duration::from_secs(120), "{:?}", start.elapsed());
+        t.wipe(&format!("{i}-"));
+    }),
+    ("kv replies of what a client has set", |t| {
+        let Some(kv) = t.kv else { return };
+        let long = "p".repeat(t.n(2_000_000));
+        let mut open: Vec<TcpStream> = (0..4).map(|_| TcpStream::connect(kv).expect("connect")).collect();
+        let (mut held, mut all) = (0, 0);
+        for c in &mut open {
+            c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let _ = c.write_all(b"HELLO 3\r\n");
+            for i in 0..64 {
+                let p = format!("{i:02}{long}");
+                all += p.len();
+                let r = write!(
+                    c,
+                    "*6\r\n$6\r\nCLIENT\r\n$8\r\nTRACKING\r\n$2\r\nON\r\n$5\r\nBCAST\r\n$6\r\nPREFIX\r\n${}\r\n{p}\r\n",
+                    p.len()
+                );
+                held += r.map_or(0, |()| p.len());
+            }
+        }
+        for c in &mut open {
+            let _ = c.write_all(b"CLIENT TRACKINGINFO\r\nCLIENT GETNAME\r\nCLIENT TRACKINGINFO\r\n");
+        }
+        t.held("TRACKINGINFO", held, all);
+        std::thread::sleep(Duration::from_secs(2));
+        t.comes_in(kv, "PING\r\n", "+PONG");
+        drop(open);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(t.redis(&[words("SET small 1")]).starts_with("+OK"));
+    }),
+    ("kv a search while others write", |t| {
+        let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        t.redis(&[s(&["FT.CREATE", "w", "SCHEMA", "t", "TAG"])]);
+        let over = std::sync::atomic::AtomicBool::new(false);
+        cdb_common::thread::scope(|sc| {
+            for k in 0..2 {
+                let over = &over;
+                sc.spawn(move || {
+                    while !over.load(Ordering::Relaxed) {
+                        let many = (0..500).map(|i| words(&format!("HSET w{k}-{i} t a,b n {i}")));
+                        t.redis(&many.collect::<Vec<_>>());
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            let start = Instant::now();
+            for _ in 0..20 {
+                t.redis(&[s(&["FT.SEARCH", "w", "@t:{a}", "LIMIT", "0", "1"])]);
+            }
+            over.store(true, Ordering::Relaxed);
+            assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
+        });
+        t.redis(&[s(&["FT.DROPINDEX", "w", "DD"])]);
+    }),
+    ("kv messages of a script", |t| {
+        let Some(kv) = t.kv else { return };
+        let mut c = TcpStream::connect(kv).expect("connect");
+        c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let patterns: String = (0..60).map(|i| format!(" {}*", "*".repeat(i))).collect();
+        let _ = c.write_all(format!("PSUBSCRIBE{patterns}\r\n").as_bytes());
+        t.redis(&[vec!["SET".into(), "big".into(), "b".repeat(t.n(8_000_000))]]);
+        let script =
+            "local v = redis.call('GET', KEYS[1]) redis.call('SET', KEYS[1], v) return redis.call('PUBLISH', 'c', v)";
+        let eval: Vec<String> = ["EVAL", script, "1", "big"].map(String::from).into();
+        t.redis(std::slice::from_ref(&eval));
+        t.redis(&[words("MULTI"), words("SET a 1"), eval.clone(), eval, words("EXEC")]);
+        drop(c);
+        t.redis(&[words("DEL big")]);
+    }),
+    ("rules without values", |t| {
+        t.few();
+        let id = t.ix();
+        // (as text: the trees of it would take the memory of the server, which is in this process)
+        let of = many("{\"type\":\"lt\",\"metadata\":\"q\",\"values\":[0]}", t.n(5_000));
+        let rule = |r: usize| {
+            format!("{{\"rule_id\":\"{r}\",\"type\":\"pinned\",\"criteria\":[{of}],\"actions\":{{\"ids\":[\"1\"]}}}}")
+        };
+        let rules: Vec<String> = (0..100).map(rule).collect();
+        t.send(
+            "PUT",
+            &format!("/_query_rules/{id}"),
+            &format!("{{\"rules\":[{}]}}", rules.join(",")),
+        );
+        t.json(
+            "PUT",
+            &format!("/_query_rules/{id}"),
+            json!({"rules": (0..100).map(|r| json!({"rule_id": format!("{r}"), "type": "pinned",
+                "criteria": [{"type": "always"}], "actions": {"ids": (0..t.n(100)).map(|d| d.to_string()).collect::<Vec<_>>()}})).collect::<Vec<_>>()}),
+        );
+        let ask =
+            json!({"rule": {"organic": {"match_all": {}}, "ruleset_ids": [id.clone()], "match_criteria": {"q": 1}}});
+        t.json(
+            "POST",
+            "/few/_search",
+            json!({"query": {"bool": {"should": vec![ask; t.n(1_000)]}}}),
+        );
+        t.send("DELETE", &format!("/_query_rules/{id}"), "");
     }),
     ("templates of many index patterns", |t| {
         let i = t.ix();
@@ -3818,12 +4087,14 @@ const ATTACKS: &[Attack] = &[
             "*3\r\n$3\r\nSET\r\n$2\r\nkk\r\n$90000000\r\n{}",
             "v".repeat(t.n(8_000_000))
         );
+        let mut held = 0;
         for _ in 0..80 {
             let mut c = TcpStream::connect(kv).expect("connect");
             c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-            let _ = c.write_all(part.as_bytes());
+            held += c.write_all(part.as_bytes()).map_or(0, |()| part.len());
             open.push(c);
         }
+        t.held("SETS", held, if t.part > 8 { 80 * part.len() } else { 1 });
         t.redis(&[words("PING")]);
         drop(open);
         std::thread::sleep(Duration::from_millis(300));
@@ -3981,6 +4252,12 @@ fn node(dir: &std::path::Path, ports: [u16; 2], i: usize) -> Config {
 
 /// From here on the process has [`TOTAL`] bytes, and tells of work that takes much and cannot be refused.
 fn little_memory() {
+    // (as the program does it in a small container: a huge page would be charged whole for each part of it)
+    #[cfg(target_os = "linux")]
+    // SAFETY: sets an attribute of the process, no pointers involved
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0)
+    };
     cdb_server::pretend(TOTAL);
     CAP.store(TOTAL, Ordering::Relaxed);
     cdb_server::watch_unstoppable(TOTAL / 10);
@@ -4065,7 +4342,8 @@ fn again(at: &str, nodes: usize) {
     ready(&server, nodes, &mut None, nodes == 1);
     let before = std::fs::read_to_string(dir.join("before")).expect("the answer before");
     // (a node that starts again says that it is ready some time before its shards are)
-    let end = Instant::now() + Duration::from_secs(30);
+    // (one shard after the other is given to it, each with all the aliases there are)
+    let end = Instant::now() + Duration::from_secs(120);
     loop {
         let now = target(&server, 1).all();
         if has_all(&now, &before) {
@@ -4188,6 +4466,8 @@ const BEGIN: &str = "--- the attack";
 const END: &str = "--- its end";
 /// The node has ended without a shutdown; where it was, as for [`AGAIN`].
 const KILLED: &str = "--- killed ";
+/// The server has closed a connection it had answers for.
+const CLOSED: &str = "--- closed";
 
 /// The answers to the requests of an attack: how many of each status.
 fn answers(text: &str) -> String {
@@ -4216,8 +4496,10 @@ fn attacks(text: &str) -> impl Iterator<Item = (&str, &str, &str, &str)> {
         let (request, said) = l.split_once(" bytes): ").filter(|_| own)?;
         let mut words = request.split_whitespace();
         let (size, from) = (words.next()?, words.next()?);
-        from.starts_with('@')
-            .then(|| (size, from, words.next().unwrap_or(""), said))
+        let first = words.next().unwrap_or("");
+        // (whether it still works is no attack)
+        let service = matches!(first, "PING" | "DEL" | "FLUSHALL") || first == "SET" && words.next() == Some("small");
+        (from.starts_with('@') && !service).then_some((size, from, first, said))
     })
 }
 
@@ -4235,7 +4517,12 @@ fn did_some(text: &str) -> bool {
 
 /// Whether the server did what it was asked for. (Some answers have the errors in them.)
 fn done(said: &str) -> bool {
+    // (one that failed on a shard, or is not valid, was not done; for want of memory it was)
+    let failed =
+        said.contains("\"failures\":[{") && !said.contains("\"status\":429") && !said.contains("circuit_breaking")
+            || said.contains("\"valid\":false");
     said.starts_with('2')
+        && !failed
         && !(said.contains("\"error\":{") && !said.contains("\"status\":2") && !said.contains("\"_shards\":"))
 }
 
@@ -4395,7 +4682,12 @@ fn attack(nodes: usize, side_by_side: usize) {
                     if idle {
                         println!("       nothing was done in the smallest size");
                     }
+                    let silent = text.contains(CLOSED) && !err.contains("memory is short: connections");
+                    if silent {
+                        println!("       a connection was closed, and nothing says why");
+                    }
                     let good = out.status.success()
+                        && !silent
                         && kinds.is_empty()
                         && started_again
                         && !told

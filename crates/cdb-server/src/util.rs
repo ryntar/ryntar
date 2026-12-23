@@ -3,9 +3,16 @@ use crate::error::{EsError, EsResult};
 
 /// Pattern with `*` (and `?`), as in ES index and field names.
 pub fn wildcard(pattern: &str, s: &str) -> bool {
-    let (p, t) = (pattern.as_bytes(), s.as_bytes());
+    compare(pattern.as_bytes(), s.as_bytes()).0
+}
+
+/// Whether the pattern `p` matches `t`, and the steps it took.
+#[inline]
+fn compare(p: &[u8], t: &[u8]) -> (bool, usize) {
+    let mut steps = 0;
     let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
     while ti < t.len() {
+        steps += 1;
         if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
@@ -18,49 +25,81 @@ pub fn wildcard(pattern: &str, s: &str) -> bool {
             mark += 1;
             ti = mark;
         } else {
-            return false;
+            return (false, steps);
         }
     }
     while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
-    pi == p.len()
+    (pi == p.len(), steps)
 }
 
-/// The steps that the patterns of one request may take together, each compared with many names: less than a second. (A
-/// pattern that goes back and forth takes as many as its length times that of the name.)
-pub struct Steps(std::cell::Cell<usize>);
+/// The steps that the patterns of one request may take together, each compared with many names: less than a second.
+const NAME_STEPS: usize = 200_000_000;
 
-impl Default for Steps {
-    fn default() -> Steps {
-        Steps(std::cell::Cell::new(200_000_000))
+thread_local! {
+    /// What is left of [`NAME_STEPS`] for the request on this thread; `None`: it is none.
+    static STEPS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// A request begins (ends) on this thread, see [`named`].
+pub fn count_names(on: bool) {
+    STEPS.set(on.then_some(NAME_STEPS));
+}
+
+/// `n` steps are taken for a pattern of the request or for what it names; the request ends here where all of them together
+/// are too many.
+pub fn name_steps(n: usize) {
+    let Some(left) = STEPS.get() else { return };
+    STEPS.set(Some(left.saturating_sub(n)));
+    if left < n && crate::memgov::may_raise() {
+        crate::memgov::raise(EsError::illegal(
+            "the request has too many or too long patterns to compare with all names",
+        ));
     }
 }
 
-impl Steps {
-    pub fn take(&self, n: usize) -> EsResult<()> {
-        let left = self.0.get().checked_sub(n);
-        self.0.set(left.ok_or_else(|| {
-            EsError::illegal("the request has too many or too long patterns to compare with all names")
-        })?);
-        Ok(())
+/// [`name_steps`] where the error is returned: also where a request must not be ended from within.
+pub fn try_name_steps(n: usize) -> EsResult<()> {
+    let Some(left) = STEPS.get() else { return Ok(()) };
+    STEPS.set(Some(left.saturating_sub(n)));
+    if left <= n {
+        return Err(EsError::illegal(
+            "the request has too many or too long patterns to compare with all names",
+        ));
     }
-
-    /// [`wildcard`]
-    pub fn wildcard(&self, pattern: &str, s: &str) -> EsResult<bool> {
-        // (it differs before the first `*`: most do)
-        let fixed = pattern.bytes().take_while(|b| !matches!(b, b'*' | b'?')).count();
-        self.take(8 + fixed / 8)?;
-        if !s.as_bytes().starts_with(&pattern.as_bytes()[..fixed]) {
-            return Ok(false);
-        }
-        // (one star goes forth only)
-        let back = pattern.bytes().filter(|b| *b == b'*').count().min(1);
-        self.take(pattern.len() + s.len() + back * pattern.trim_matches('*').len() * s.len())?;
-        Ok(wildcard(pattern, s))
-    }
+    Ok(())
 }
 
+/// [`wildcard`] of a pattern of the request with a name that is there: an index, an alias, a field. There may be a hundred
+/// thousand of both, and each comparison may take the product of their lengths, so all of a request are counted together,
+/// here, where they are made. (What is compared for each document or each value has a limit of its own.)
+pub fn named(pattern: &str, s: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), s.as_bytes());
+    if p == b"*" {
+        name_steps(1);
+        return true;
+    }
+    // (it differs before the first `*`: most do)
+    let fixed = p.iter().take_while(|b| !matches!(b, b'*' | b'?')).count();
+    if !t.starts_with(&p[..fixed]) {
+        name_steps(2 + fixed / 16);
+        return false;
+    }
+    if fixed == p.len() {
+        name_steps(2 + fixed / 16);
+        return fixed == t.len();
+    }
+    // (more letters than the name has never match, however they are looked at)
+    let letters = p.iter().filter(|b| **b != b'*').count();
+    if letters > t.len() {
+        name_steps(2 + p.len() / 4);
+        return false;
+    }
+    let (found, steps) = compare(p, t);
+    name_steps(2 + p.len() / 4 + steps);
+    found
+}
 /// MurmurHash3 x86 32-bit (seed 0), like `StringHelper.murmurhash3_x86_32` in Lucene.
 pub fn murmur3_x86_32(data: &[u8], seed: u32) -> i32 {
     let (c1, c2) = (0xcc9e2d51u32, 0x1b873593u32);
@@ -210,16 +249,31 @@ thread_local! {
 
 struct Expired;
 
+/// When the work of a thread has to be over ([`finished_by`]), for the threads that do a part of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Clock(Option<std::time::Instant>);
+
+impl Clock {
+    pub fn current() -> Clock {
+        Clock(BY.with(std::cell::Cell::get))
+    }
+
+    /// Runs `f`, which is a part of that work.
+    pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        struct Back(Option<std::time::Instant>);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                BY.with(|u| u.set(self.0));
+            }
+        }
+        let _back = Back(BY.with(|u| u.replace(self.0)));
+        f()
+    }
+}
+
 /// Runs `f`, whose long loops look at the clock ([`in_time`]); `None`: `end` came.
 pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<T> {
-    struct Back(Option<std::time::Instant>);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            BY.with(|u| u.set(self.0));
-        }
-    }
-    let _back = Back(BY.with(|u| u.replace(Some(end))));
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Clock(Some(end)).run(f))) {
         Ok(v) => Some(v),
         Err(p) if p.is::<Expired>() => None,
         Err(p) => std::panic::resume_unwind(p),
@@ -228,14 +282,7 @@ pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<
 
 /// Runs `f`, which has no end of its own, whatever the thread was doing.
 pub fn without_end<T>(f: impl FnOnce() -> T) -> T {
-    struct Back(Option<std::time::Instant>);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            BY.with(|u| u.set(self.0));
-        }
-    }
-    let _back = Back(BY.with(|u| u.take()));
-    f()
+    Clock(None).run(f)
 }
 
 /// Ends the work of [`finished_by`] on this thread when its time is over.
@@ -1037,6 +1084,62 @@ pub fn json_heap(v: &serde_json::Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_compared_as_patterns_are() {
+        let names = ["", "a", "ab", "aab", "abab", "ba", "a*b", "xaybz"];
+        let patterns = [
+            "",
+            "*",
+            "**",
+            "a",
+            "a*",
+            "*b",
+            "a?b",
+            "*a*b*",
+            "?",
+            "a**b",
+            "*ab",
+            "abababab*",
+        ];
+        for p in patterns {
+            for n in names {
+                assert_eq!(named(p, n), wildcard(p, n), "{p} {n}");
+            }
+        }
+        // (outside of a request nothing is counted, and in it only this much)
+        assert!(try_name_steps(usize::MAX).is_ok());
+        count_names(true);
+        let (p, n) = (format!("*{}b", "a".repeat(100)), "a".repeat(250));
+        let mut times = 0;
+        while try_name_steps(0).is_ok() {
+            assert!(!named(&p, &n));
+            times += 1;
+        }
+        assert!((5_000..50_000).contains(&times), "{times}");
+        count_names(false);
+        assert!(try_name_steps(1).is_ok());
+    }
+
+    #[test]
+    fn the_parts_of_work_end_with_it() {
+        use rayon::prelude::*;
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let done = finished_by(end, || {
+            let mode = crate::exec::Mode::current();
+            (0..64).into_par_iter().for_each(|_| {
+                mode.run(|| {
+                    for _ in 0..500 {
+                        in_time();
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                })
+            })
+        });
+        assert!(done.is_none() && end.elapsed() < std::time::Duration::from_secs(3));
+        // (the threads have nothing of it left)
+        (0..64).into_par_iter().for_each(|_| in_time());
+    }
 
     #[test]
     fn full_names_of_a_text() {

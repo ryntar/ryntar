@@ -14,26 +14,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// So many clients are let in however short memory is, and as many more that have something to say soon: it may be the
-/// one who comes to free memory, a replica, or a check whether the server lives.
-const SOME: usize = 100;
-/// How long one of those may be silent while memory stays short.
-const SILENT: Duration = Duration::from_secs(5);
-
-/// The place of a client that was let in while memory was short.
-struct Late(Arc<AtomicUsize>);
-
-impl Drop for Late {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 pub fn accept(kv: Arc<Kv>, l: TcpListener) {
     crate::cpufit::start(kv.clone());
     let mut gen = 0;
     let open = Arc::new(AtomicUsize::new(0));
-    let late = Arc::new(AtomicUsize::new(0));
+    let mut new = cdb_common::holders::Newcomers::default();
     while !kv.stop.load(Ordering::Relaxed) {
         match l.accept() {
             Ok((s, addr)) => {
@@ -41,32 +26,34 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
                 let _ = s.set_nodelay(true);
                 kv.stats.connections.fetch_add(1, Ordering::Relaxed);
                 let n = open.load(Ordering::Relaxed);
-                let short = n >= SOME && crate::refuse::short(0);
-                let full = short && late.load(Ordering::Relaxed) >= SOME;
-                if n >= kv.cfg.maxclients || full {
-                    let why: &[u8] = match full {
-                        true => b"-OOM no memory for another client\r\n",
-                        false => b"-ERR max number of clients reached\r\n",
-                    };
+                let refuse = |why: &[u8]| {
                     let _ = std::io::Write::write_all(&mut &s, why);
+                };
+                if n >= kv.cfg.maxclients {
+                    refuse(b"-ERR max number of clients reached\r\n");
+                    continue;
+                }
+                let Ok(conn) = Conn::to(kv.next_client_id(), &s) else {
+                    continue;
+                };
+                let conn = Arc::new(conn);
+                let c = conn.clone();
+                let holder = cdb_common::holders::Holder::new(move || c.end());
+                if !new.let_in(&holder, n, || crate::refuse::short(0)) {
+                    refuse(b"-OOM no memory for another client\r\n");
                     continue;
                 }
                 open.fetch_add(1, Ordering::Relaxed);
-                let place = short.then(|| {
-                    late.fetch_add(1, Ordering::Relaxed);
-                    Late(late.clone())
-                });
                 let (k, o) = (kv.clone(), open.clone());
                 let spawned = cdb_common::thread::Builder::new()
                     .name("kv-conn".into())
                     .stack_size(crate::STACK)
                     .spawn(move || {
                         // (a panic ends this connection only, and gives back its place)
-                        if let Ok(mut sess) = Session::new(k, s, addr.to_string()) {
-                            sess.late = place;
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sess.run()));
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sess.close()));
-                        }
+                        let _holds = holder.serve();
+                        let mut sess = Session::new(k, s, conn, addr.to_string());
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sess.run()));
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sess.close()));
                         o.fetch_sub(1, Ordering::Relaxed);
                     });
                 if spawned.is_err() {
@@ -76,7 +63,7 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 // (new connection threads inherit the CPUs of this one)
                 crate::cpufit::follow(&mut gen);
-                std::thread::sleep(Duration::from_millis(5))
+                cdb_common::thread::wait_to_accept(&l, 20)
             }
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -144,12 +131,10 @@ struct Session {
     close_after: bool,
     /// `CLIENT TRACKING` is on.
     tracks: bool,
-    /// What the thread holds while it waits.
-    held: crate::refuse::Held,
-    /// Of that, its buffers.
+    /// What its buffers have beyond what every connection has.
     buffers: usize,
-    /// It came while memory was short.
-    late: Option<Late>,
+    /// Its commands may have used much of the stack of the thread.
+    deep: bool,
 }
 
 /// What a connection has to read into and to write from while it waits for its client. There may be ten thousand of
@@ -157,6 +142,11 @@ struct Session {
 const BUFFER: usize = 16 << 10;
 /// As much is read and written at once where many commands come together.
 const MANY: usize = 64 << 10;
+
+/// About the memory `argv` takes.
+fn heap(argv: &[Bytes]) -> usize {
+    argv.iter().map(|a| a.capacity() + 40).sum()
+}
 
 /// Before the client is waited for: gives back what `v` took beyond a [`BUFFER`], if it may be a while or memory is short.
 fn slim(v: &mut Vec<u8>, idle: bool) {
@@ -167,11 +157,8 @@ fn slim(v: &mut Vec<u8>, idle: bool) {
 }
 
 impl Session {
-    fn new(kv: Arc<Kv>, sock: TcpStream, addr: String) -> std::io::Result<Session> {
-        let id = kv.next_client_id();
-        let w = sock.try_clone()?;
-        let _ = w.set_write_timeout(Some(Duration::from_secs(10)));
-        let conn = Arc::new(Conn::new(id, Some(w)));
+    fn new(kv: Arc<Kv>, sock: TcpStream, conn: Arc<Conn>, addr: String) -> Session {
+        let id = conn.id;
         let last_cmd: Arc<std::sync::Mutex<String>> = Default::default();
         kv.clients.lock().unwrap_or_else(|p| p.into_inner()).insert(
             id,
@@ -187,7 +174,7 @@ impl Session {
         );
         let authed = kv.cfg.auth.is_none();
         kv.ctl.add_conn(conn.clone());
-        Ok(Session {
+        Session {
             cluster_peer: false,
             importing: false,
             ups: Default::default(),
@@ -217,32 +204,18 @@ impl Session {
             db: 0,
             close_after: false,
             tracks: false,
-            held: Default::default(),
             buffers: 0,
-            late: None,
-        })
-    }
-
-    /// Before the thread waits: `n` bytes are held meanwhile beside the buffers; false: that is too much.
-    fn holds(&mut self, n: usize) -> bool {
-        self.held.set(self.buffers + n)
-    }
-
-    /// [`Session::holds`] of a command that waits.
-    fn holds_command(&mut self, argv: &[Bytes], times: usize) -> Result<(), Reply> {
-        let bytes: usize = argv.iter().map(|a| a.len() + 100).sum();
-        match self.holds(times * bytes) {
-            true => Ok(()),
-            false => {
-                let _ = self.holds(0);
-                Err(Reply::err("OOM too much is held for clients that wait"))
-            }
+            deep: false,
         }
     }
 
+    /// Whether the client may hold `n` bytes beside its buffers, however long.
+    fn may_hold(&self, n: usize) -> bool {
+        cdb_common::holders::is(self.buffers + n);
+        crate::refuse::may_hold(self.buffers + n)
+    }
+
     fn close(&mut self) {
-        self.held = Default::default();
-        self.late = None;
         self.kv.ctl.remove_conn(self.id);
         for c in std::mem::take(&mut self.subs) {
             self.kv.ps.unsubscribe(&c, self.id);
@@ -295,10 +268,8 @@ impl Session {
         let _ = self.sock.set_read_timeout(Some(Duration::from_millis(250)));
         let mut out = Vec::new();
         let mut reader = resp::Reader::default();
-        let mut heard = Instant::now();
         loop {
             let mut at = 0;
-            self.buffers = (buf.capacity() + tmp.len()).saturating_sub(2 * BUFFER);
             loop {
                 // (a command that does not fit in the memory there is, or a client that broke the protocol)
                 let read = match reader.is_long() || buf.len() - at > LONG {
@@ -317,7 +288,16 @@ impl Session {
                 at += used;
                 match parsed {
                     Parsed::Cmd(argv, _) => {
-                        let flow = self.handle(argv, &mut out);
+                        // (whatever it waits for, it has all of this meanwhile. A short one is not worth the look: what
+                        // came in is looked at when it is read)
+                        let bytes = heap(&argv);
+                        let flow = if bytes > 4 << 10 && !self.may_hold(bytes) {
+                            self.multi_err |= self.multi.is_some();
+                            self.reply(&mut out, &Reply::err("OOM too much is held for clients that wait"));
+                            Flow::Go
+                        } else {
+                            self.handle(argv, &mut out)
+                        };
                         if self.tracks && !self.tell(false, &mut out) {
                             return;
                         }
@@ -357,25 +337,12 @@ impl Session {
                 tmp = vec![0; BUFFER];
             }
             self.buffers = (buf.capacity() + out.capacity() + tmp.len()).saturating_sub(3 * BUFFER);
-            if !self.holds(reader.held()) {
-                resp::write(
-                    &mut out,
-                    &Reply::err("OOM too many commands are not sent whole"),
-                    self.v3,
-                );
-                self.flush(&mut out);
-                return;
-            }
-            if self.late.is_some() {
-                if !crate::refuse::short(0) {
-                    self.late = None;
-                } else if !idle {
-                    heard = Instant::now();
-                } else if heard.elapsed() > SILENT {
-                    resp::write(&mut out, &Reply::err("OOM no memory for another client"), self.v3);
-                    self.flush(&mut out);
-                    return;
-                }
+            cdb_common::holders::is(self.buffers + reader.held());
+            // (the pages of a stack stay with the thread, counted nowhere. While memory is short none keeps what is beyond
+            // the usual, else those that ran something deep)
+            let short = crate::refuse::short(0);
+            if short || std::mem::take(&mut self.deep) {
+                cdb_common::thread::shed_stack(if short { 16 << 10 } else { 64 << 10 });
             }
             let got = self.sock.read(&mut tmp);
             idle = got.is_err();
@@ -407,6 +374,15 @@ impl Session {
                 }
                 Err(_) => return,
             }
+            if !idle {
+                self.buffers = (buf.capacity() + out.capacity() + tmp.len()).saturating_sub(3 * BUFFER);
+                if !self.may_hold(reader.held()) {
+                    let e = Reply::err("OOM too many commands are not sent whole");
+                    resp::write(&mut out, &e, self.v3);
+                    self.flush(&mut out);
+                    return;
+                }
+            }
         }
     }
 
@@ -429,7 +405,7 @@ impl Session {
         // (what it says has been done, so it cannot be refused any more: it goes out as it is written)
         if self.flush(out) {
             let v3 = self.v3;
-            self.conn.send_pieces(r.mem(), |put| resp::write_long(r, v3, put));
+            self.conn.send_pieces(|put| resp::write_long(r, v3, put));
         }
     }
 
@@ -449,7 +425,11 @@ impl Session {
     /// After a command: what the client is to be told of the keys it read and wrote comes after its reply.
     /// `over`: all replies are sent. False: the client is gone.
     fn tell(&mut self, over: bool, out: &mut Vec<u8>) -> bool {
-        for note in self.kv.ctl.told(self.id, over) {
+        let mut later = self.kv.ctl.told(self.id, over);
+        if later.bytes() > LONG {
+            cdb_common::holders::is(self.buffers + later.bytes());
+        }
+        while let Some(note) = later.take() {
             out.extend_from_slice(&note[usize::from(self.v3)]);
             // (the replies in it may wait for the disk or a replica)
             if out.len() > MANY && !self.flush(out) {
@@ -535,8 +515,7 @@ impl Session {
             return Some(true);
         }
         // (not once more beside itself)
-        let bytes = raw.iter().map(|r| r.len()).sum();
-        let sent = self.flush(out) && self.conn.send_pieces(bytes, |put| raw.iter().all(|r| put(r)));
+        let sent = self.flush(out) && self.conn.send_pieces(|put| raw.iter().all(|r| put(r)));
         sent.then_some(true)
     }
 
@@ -551,13 +530,9 @@ impl Session {
             )));
             return true;
         }
-        let keys = spec.keys(argv);
-        let raw = if !keys.is_empty() {
-            let slots: Vec<u16> = keys
-                .iter()
-                .filter_map(|&i| argv.get(i))
-                .map(|k| crate::cluster::slot(k))
-                .collect();
+        let slots = spec.keys(argv).filter_map(|i| argv.get(i));
+        let slots: Vec<u16> = slots.map(|k| crate::cluster::slot(k)).collect();
+        let raw = if !slots.is_empty() {
             match v.route(&slots, spec.write(), false) {
                 Route::Here => return false,
                 Route::Moved(_, a) => self.forward(&a, argv),
@@ -753,7 +728,7 @@ impl Session {
             if let Some(v) = self.kv.cluster() {
                 let name = cmd::word(&argv[0]);
                 let keys = script_keys(&name, argv)
-                    .or_else(|| cmd::lookup(&argv[0]).map(|sp| sp.keys(argv)))
+                    .or_else(|| cmd::lookup(&argv[0]).map(|sp| sp.keys(argv).collect()))
                     .unwrap_or_default();
                 if let Some(p) = keys
                     .first()
@@ -964,21 +939,17 @@ impl Session {
     /// The answer of a cluster node to a command whose keys are not its own (MOVED, CROSSSLOT); None: here.
     fn cluster_route(&mut self, v: &crate::cluster::View, name: &str, argv: &[Bytes]) -> Option<Reply> {
         use crate::cluster::Route;
-        let (keys, write) = match script_keys(name, argv) {
-            Some(k) => (k, !name.ends_with("_ro")),
+        let slot = |i: usize| argv.get(i).map(|k| crate::cluster::slot(k));
+        let (mut slots, write): (Vec<u16>, bool) = match script_keys(name, argv) {
+            Some(k) => (k.into_iter().filter_map(slot).collect(), !name.ends_with("_ro")),
             None => {
                 let spec = cmd::lookup(&argv[0])?;
-                (spec.keys(argv), spec.write())
+                (spec.keys(argv).filter_map(slot).collect(), spec.write())
             }
         };
-        if self.importing || keys.is_empty() || matches!(name, "exec" | "discard" | "multi") {
+        if self.importing || slots.is_empty() || matches!(name, "exec" | "discard" | "multi") {
             return None;
         }
-        let mut slots: Vec<u16> = keys
-            .iter()
-            .filter_map(|&i| argv.get(i))
-            .map(|k| crate::cluster::slot(k))
-            .collect();
         if let Some(o) = slots.first().and_then(|&s| sort_elsewhere(name, argv, s)) {
             return Some(Reply::err(format!(
                 "ERR {o} option of SORT denied in cluster mode when keys formed by the pattern may be in different slots."
@@ -1091,15 +1062,9 @@ impl Session {
                 return Flow::Go;
             }
         }
-        if self.kv.ctl.pause_on() && self.kv.ctl.paused_for(self.may_write(&name, &argv)) {
-            if let Err(e) = self.holds_command(&argv, 1) {
-                self.reply(out, &e);
-                return Flow::Go;
-            }
-            if !self.wait_pause(&name, &argv) {
-                return Flow::Close;
-            }
-            let _ = self.holds(0);
+        let paused = self.kv.ctl.pause_on() && self.kv.ctl.paused_for(self.may_write(&name, &argv));
+        if paused && !(self.flush(out) && self.wait_pause(&name, &argv)) {
+            return Flow::Close;
         }
         if self.multi.is_some() && !matches!(name.as_str(), "exec" | "discard" | "multi" | "watch" | "quit" | "reset") {
             return self.queue(argv, out);
@@ -1269,7 +1234,6 @@ impl Session {
                 }
                 let t0 = Instant::now();
                 let r = self.block(spec, argv, t, &name);
-                let _ = self.holds(0);
                 return match r.map(|r| crate::dbs::unmap(&name, r)) {
                     Some(r) => {
                         count_spec(spec, &r, t0.elapsed().as_micros() as u64);
@@ -1290,14 +1254,17 @@ impl Session {
         // (before it runs: a change that comes between the two would never be told)
         if self.tracks {
             if spec.flags & cmd::WRITE == 0 && arity_ok(spec, argv.len()) {
-                let keys = spec.keys(&argv);
-                self.kv.ctl.read(self.id, keys.iter().map(|i| &argv[*i]), false);
+                self.kv.ctl.read(self.id, spec.keys(&argv).map(|i| &argv[i]), false);
             } else {
                 self.kv.ctl.command_done(self.id);
             }
         }
         let t0 = Instant::now();
-        let o = self.kv.run(&argv, &self.opts(false));
+        self.deep |= spec.name.contains('.');
+        let o = {
+            let _busy = cdb_common::holders::busy();
+            self.kv.run(&argv, &self.opts(false))
+        };
         count_spec(spec, &o.reply, t0.elapsed().as_micros() as u64);
         self.seq = self.seq.max(o.seq);
         if spec.flags & cmd::WRITE != 0 {
@@ -1324,7 +1291,12 @@ impl Session {
             }
         }
         let deadline = (t > 0).then(|| Instant::now() + Duration::from_millis(t));
-        let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
+        // (the command, its keys, and those in the queues)
+        let bytes = 5 * heap(&argv);
+        if bytes > 4 << 10 && !self.may_hold(bytes) {
+            return Some(Reply::err("OOM too much is held for clients that wait"));
+        }
+        let keys: Vec<Bytes> = spec.keys(&argv).map(|i| argv[i].clone()).collect();
         let timeout_reply = Reply::NilArray;
         let kv = self.kv.clone();
         let mut waiting: Option<Waiting> = None;
@@ -1360,10 +1332,6 @@ impl Session {
             }
             kv.blk.tried(self.id, seen);
             if waiting.is_none() {
-                // (the command, its keys, and those in the queues)
-                if let Err(e) = self.holds_command(&argv, 5) {
-                    return Some(e);
-                }
                 let nokey = name == "xreadgroup";
                 kv.blk.register(&keys, self.id, nokey);
                 waiting = Some(Waiting {
@@ -1421,7 +1389,7 @@ impl Session {
 
     /// The client closed the connection (checked while it waits).
     fn gone(&self) -> bool {
-        if self.conn.is_dead() {
+        if self.conn.is_dead() || cdb_common::holders::is_ended() {
             return true;
         }
         if self.sock.set_nonblocking(true).is_err() {
@@ -1621,7 +1589,7 @@ impl Session {
                     Some(r) => r,
                     None => admin(&self.kv, &q[j], true).unwrap_or_else(|| unknown_command(&q[j])),
                 };
-                replies.push(room.fit(r).unwrap_or_else(|e| e));
+                replies.push(room.keep(r));
             }
             i = j + 1;
         }
@@ -1746,7 +1714,14 @@ impl Session {
             _ => {}
         }
         let changes = match name {
-            "client" => !a.get(1).is_some_and(|x| eq(x, "list") || eq(x, "info")),
+            "client" => a.get(1).is_some_and(|x| {
+                [
+                    "setname", "setinfo", "kill", "pause", "unpause", "unblock", "tracking", "caching", "reply",
+                    "no-evict", "no-touch",
+                ]
+                .iter()
+                .any(|w| eq(x, w))
+            }),
             n => matches!(
                 n,
                 "auth" | "hello" | "select" | "reset" | "multi" | "discard" | "unwatch"
@@ -1773,6 +1748,8 @@ impl Session {
         let s = |x: &[u8]| String::from_utf8_lossy(x).to_string();
         Some(match name {
             "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" => {
+                self.deep = true;
+                let _busy = cdb_common::holders::busy();
                 let r = self.kv.script(a, &self.opts(false));
                 self.seq = self.seq.max(r.seq);
                 match r.reply {
@@ -1904,6 +1881,8 @@ impl Session {
                 }
             }
             "exec" => {
+                self.deep = true;
+                let _busy = cdb_common::holders::busy();
                 let r = self.exec(out);
                 self.kv.blk.settle();
                 r
@@ -3164,11 +3143,7 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                 "docs" => Reply::Map(vec![]),
                 "getkeys" if a.len() >= 3 => match cmd::lookup(&a[2]) {
                     Some(sp) => {
-                        let mut ks: Vec<Reply> = sp
-                            .keys(&a[2..])
-                            .into_iter()
-                            .map(|i| Reply::Bulk(a[2 + i].clone()))
-                            .collect();
+                        let mut ks: Vec<Reply> = sp.keys(&a[2..]).map(|i| Reply::Bulk(a[2 + i].clone())).collect();
                         // (the STORE key of SORT is an option)
                         if sp.name == "sort" {
                             if let Some(i) = (4..a.len().saturating_sub(1)).rev().find(|&i| cmd::eq(&a[i], "store")) {

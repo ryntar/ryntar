@@ -222,6 +222,12 @@ pub fn check_size(cmd: &RawValue) -> EsResult<()> {
     ))
 }
 
+/// The follower answered what was asked at `at`: answers to what was asked earlier may come later.
+fn heard(all: &mut HashMap<String, Instant>, pid: &str, at: Instant) {
+    let last = all.entry(pid.to_string()).or_insert(at);
+    *last = at.max(*last);
+}
+
 fn election_timeout() -> Duration {
     // 1.0–2.0 s: with headroom for scheduler delays in containers
     // (random for each process: taken from the clock, nodes that start together would stand for election together, time
@@ -629,7 +635,7 @@ impl Raft {
         if i.role != Role::Leader || i.p.term != term {
             return;
         }
-        i.heard.insert(pid.to_string(), asked);
+        heard(&mut i.heard, pid, asked);
         let m = r["match"].as_u64().unwrap_or(0).min(i.last_index());
         if r["ok"].as_bool() == Some(true) {
             // replies may arrive out of order: the match index only grows
@@ -654,6 +660,11 @@ impl Raft {
             entries: Vec::new(),
             snapshot: None,
         };
+        // (it may be long that the message beside this was begun)
+        let leads = |i: &Inner| i.role == Role::Leader && i.p.term == term;
+        if !leads(&self.lock()) {
+            return;
+        }
         let asked = Instant::now();
         let Some(r) = self.rpc(addr, "append", &req) else {
             return;
@@ -663,7 +674,7 @@ impl Raft {
         if rt > i.p.term {
             self.step_down(&mut i, rt);
         } else if i.role == Role::Leader && i.p.term == term {
-            i.heard.insert(pid.to_string(), asked);
+            heard(&mut i.heard, pid, asked);
         }
     }
 

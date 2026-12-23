@@ -556,8 +556,8 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
     const PATIENCE: Duration = Duration::from_secs(30);
     // (what a link holds as long as it lasts)
     let mut out = Vec::with_capacity(crate::repl::PART);
-    let mut held = crate::refuse::Held::default();
-    if !held.set(out.capacity()) {
+    // (a replica is not ended like a client for want of memory: here it can be told)
+    if !crate::refuse::may_hold(out.capacity()) {
         let _ = send(
             kv,
             &mut w,
@@ -566,6 +566,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
         );
         return;
     }
+    cdb_common::holders::keep();
     let mut spool = None;
     // (the replica is told the history once: when it gets another name, as after a promotion here, the replica has to
     // come again. With the old name it would not be taken for one that has the records of this node)

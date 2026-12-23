@@ -763,9 +763,7 @@ impl Kv {
             let lk = if spec.flags & cmd::ALL != 0 {
                 self.db.lock_all()
             } else {
-                let pos = spec.keys(argv);
-                let keys: Vec<&[u8]> = pos.iter().map(|&i| argv[i].as_slice()).collect();
-                self.db.lock(&keys)
+                self.db.lock(spec.keys(argv).map(|i| argv[i].as_slice()))
             };
             // (it may be gone again: to build it here would stop everyone else)
             if !searches || cmd::search::is_built(self, argv) {
@@ -792,13 +790,13 @@ impl Kv {
         c.v3 = o.v3;
         c.db = o.db;
         let reply = apply(&mut c, spec, argv);
+        let _firm = cdb_common::sync::Firm::new();
         let seq = match rec {
             Some(r) => self.journal_fed(r, true),
             None if o.loading => 0,
             None => self.journal(&c.fx.journal),
         };
         let fx = std::mem::take(&mut c.fx);
-        let _firm = c.firm.take();
         let (would_block, retry_as) = (c.would_block, c.retry_as.take());
         drop(c);
         self.post(fx);
@@ -833,6 +831,7 @@ impl Kv {
             }
         }
         let mut c = Ctx::new(self, self.db.lock_all(), now_ms());
+        let _firm = cdb_common::sync::Firm::new();
         c.loading = true;
         c.no_block = true;
         for r in recs {
@@ -900,24 +899,25 @@ impl Kv {
             }
         }
         let mut recs: Vec<Vec<Bytes>> = Vec::new();
+        let mut firm = None;
         for i in 0..n {
             // (what follows from the last command is done, and this one may need more memory than there is; what is
             // between two commands is not refused)
-            let firm = c.firm.take();
+            drop(firm.take());
             let next = step(i);
-            c.firm = firm;
             let argv = match next {
                 Step::Done(r) => {
-                    replies.push(room.fit(r).unwrap_or_else(|e| e));
+                    replies.push(room.keep(r));
                     continue;
                 }
                 Step::Script(argv, db) => {
                     c.db = db;
                     let (r, back) = self.script_in(Some(c), &argv, &Opts { db, ..*o });
+                    firm = Some(cdb_common::sync::Firm::new());
                     c = back.unwrap_or_else(|| unreachable!("a script gives its locks back"));
                     c.v3 = o.v3;
                     recs.append(&mut c.fx.journal);
-                    replies.push(room.fit(r).unwrap_or_else(|e| e));
+                    replies.push(room.keep(r));
                     continue;
                 }
                 Step::Data(argv, db) => {
@@ -949,15 +949,17 @@ impl Kv {
                 continue;
             }
             let r = apply(&mut c, spec, &argv);
+            firm = Some(cdb_common::sync::Firm::new());
             if spec.flags & cmd::WRITE == 0 && self.ctl.tracks() && !r.is_err() {
-                let keys = spec.keys(&argv);
-                self.ctl.read(o.client, keys.iter().map(|i| &argv[*i]), false);
+                self.ctl.read(o.client, spec.keys(&argv).map(|i| &argv[i]), false);
             }
             c.owe(0);
             recs.append(&mut c.fx.journal);
-            replies.push(room.fit(r).unwrap_or_else(|e| e));
+            replies.push(room.keep(r));
             self.stats.commands.fetch_add(1, Ordering::Relaxed);
         }
+        let _firm = cdb_common::sync::Firm::new();
+        drop(firm);
         let seq = if recs.len() > 1 {
             let mut all = vec![vec![b"MULTI".to_vec()]];
             all.extend(recs);
@@ -967,7 +969,6 @@ impl Kv {
             self.journal(&recs)
         };
         let fx = std::mem::take(&mut c.fx);
-        let _firm = c.firm.take();
         drop(c);
         self.post(fx);
         (true, seq)
@@ -1142,7 +1143,7 @@ impl Kv {
             let Some(key) = self.victim(p) else {
                 return full();
             };
-            let lk = self.db.lock(&[&key]);
+            let lk = self.db.lock(std::iter::once(key.as_slice()));
             let mut c = Ctx::new(self, lk, now_ms());
             if c.del(&key) {
                 c.fx.journal.push(vec![b"DEL".to_vec(), key.clone()]);
@@ -1244,8 +1245,7 @@ impl Kv {
             if keys.is_empty() {
                 continue;
             }
-            let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-            let lk = self.db.lock(&refs);
+            let lk = self.db.lock(keys.iter().map(|k| k.as_slice()));
             let mut c = Ctx::new(self, lk, now);
             for k in &keys {
                 // (`exists` removes it, and records the removal, when it expired)
@@ -1330,9 +1330,8 @@ impl Kv {
             let (Some(v), Some(spec)) = (&view, cmd::lookup(&r[0])) else {
                 return false;
             };
-            let slots = spec.keys(r).into_iter().map(|i| cluster::slot(&r[i]));
-            slots
-                .into_iter()
+            spec.keys(r)
+                .map(|i| cluster::slot(&r[i]))
                 .any(|s| !matches!(v.route(&[s], true, false), cluster::Route::Here))
         };
         if let Reply::Err(e) = self.run(&[b"FLUSHALL".to_vec()], o).reply {
@@ -1558,7 +1557,7 @@ impl Kv {
             }
             let (keys, write) = match (session::script_keys(&name, &argv), cmd::lookup(first)) {
                 (Some(k), _) => (k, !name.ends_with("_ro")),
-                (None, Some(spec)) => (spec.keys(&argv), spec.write()),
+                (None, Some(spec)) => (spec.keys(&argv).collect(), spec.write()),
                 (None, None) => (Vec::new(), false),
             };
             let slots: Vec<u16> = keys
@@ -1789,7 +1788,6 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
         // (it was accepted)
         (spec.f)(c, argv)
     } else {
-        c.firm = None;
         let r = refuse::run(|| {
             c.begin(spec.write(), argv);
             (spec.f)(c, argv)
@@ -1800,7 +1798,8 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
         })
     };
     // (what it changed is told to everyone who has to know: the journal, the replicas, the indexes)
-    c.firm = Some(cdb_common::sync::Firm::new());
+    // Who calls this goes on so until the locks are given back; what another command does in between is its own.
+    let _firm = cdb_common::sync::Firm::new();
     // (one that writes looks at it before it changes anything, see `cmd::json::places`: what was changed is no error)
     if spec.name.starts_with("json.") && json::too_many() && !spec.write() {
         r = json::too_many_error();

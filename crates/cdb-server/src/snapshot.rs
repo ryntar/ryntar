@@ -711,8 +711,8 @@ fn match_repos(srv: &Server, expr: &str) -> EsResult<Vec<String>> {
     }
     let mut out: Vec<String> = Vec::new();
     for p in want {
-        for n in all.iter().filter(|n| util::wildcard(p, n)) {
-            if !out.contains(n) && !not.iter().any(|x| util::wildcard(x, n)) {
+        for n in all.iter().filter(|n| util::named(p, n)) {
+            if !out.contains(n) && !not.iter().any(|x| util::named(x, n)) {
                 out.push(n.clone());
             }
         }
@@ -747,7 +747,7 @@ fn get_repos(srv: &Server, req: &Request, expr: &str) -> EsResult<Response> {
 
 fn delete_repos(srv: &Server, expr: &str) -> EsResult<Response> {
     // (one pattern, not a list)
-    let names: Vec<String> = repos(srv).into_keys().filter(|n| util::wildcard(expr, n)).collect();
+    let names: Vec<String> = repos(srv).into_keys().filter(|n| util::named(expr, n)).collect();
     if names.is_empty() && expr != "*" {
         return Err(repo_missing(expr));
     }
@@ -1182,8 +1182,8 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
     };
     for (at, p) in pats.iter().enumerate() {
         if let Some(x) = p.strip_prefix('-').filter(|_| at > 0) {
-            picked.retain(|n, _| !util::wildcard(x, n));
-            for d in ds.iter().filter(|d| util::wildcard(x, d)).cloned().collect::<Vec<_>>() {
+            picked.retain(|n, _| !util::named(x, n));
+            for d in ds.iter().filter(|d| util::named(x, d)).cloned().collect::<Vec<_>>() {
                 ds.remove(&d);
                 for i in backing(&d) {
                     picked.remove(&i.name);
@@ -1197,18 +1197,18 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
                 continue;
             }
             for (n, i) in &cat.indices {
-                if util::wildcard(p, n) && (hidden || !is_hidden(i)) {
+                if util::named(p, n) && (hidden || !is_hidden(i)) {
                     picked.insert(n.clone(), i.clone());
                 }
             }
             for (a, m) in &cat.aliases {
-                if util::wildcard(p, a) {
+                if util::named(p, a) {
                     for i in m.keys().filter_map(|n| cat.indices.get(n)) {
                         picked.insert(i.name.clone(), i.clone());
                     }
                 }
             }
-            for d in streams.keys().filter(|d| util::wildcard(p, d)) {
+            for d in streams.keys().filter(|d| util::named(p, d)) {
                 ds.insert(d.clone());
                 picked.extend(backing(d).into_iter().map(|i| (i.name.clone(), i)));
             }
@@ -2409,8 +2409,8 @@ fn name_matches(pats: &[&str], name: &str) -> bool {
     let mut hit = false;
     for (i, p) in pats.iter().enumerate() {
         match p.strip_prefix('-') {
-            Some(x) if i > 0 => hit = hit && !util::wildcard(x, name),
-            _ => hit = hit || *p == "_all" || util::wildcard(p, name),
+            Some(x) if i > 0 => hit = hit && !util::named(x, name),
+            _ => hit = hit || *p == "_all" || util::named(p, name),
         }
     }
     hit
@@ -2915,7 +2915,7 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
         .collect();
     let mut names: Vec<String> = Vec::new();
     for p in &pats {
-        let hits: Vec<&String> = have.iter().filter(|n| util::wildcard(p, n)).collect();
+        let hits: Vec<&String> = have.iter().filter(|n| util::named(p, n)).collect();
         if hits.is_empty() && !p.contains('*') {
             return Err(snap_missing(rname, p));
         }

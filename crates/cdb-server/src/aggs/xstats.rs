@@ -81,6 +81,8 @@ type Script = std::rc::Rc<(crate::painless::Program, J)>;
 
 /// The compiled script and its parameters.
 fn script_of(def: &J, agg_params: &J) -> EsResult<(Script, J)> {
+    // (once for each bucket, with the parameters copied)
+    crate::util::in_time();
     let key = def.to_string();
     let compiled = SCRIPTS.with(|c| c.borrow().get(&key).cloned());
     let compiled = match compiled {

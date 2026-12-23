@@ -1,5 +1,6 @@
 //! TLS on the client port and between the nodes of a cluster: rustls with the `ring` provider (both are in the tree
 //! for the object stores), TLS 1.2 and 1.3, certificates from PEM files that are read again when they change.
+use crate::http::Sock;
 use crate::settings::{Error, TlsConfig};
 use cdb_common::log::{Level, Module};
 use cdb_common::sync::{Arc, RwLock};
@@ -8,7 +9,6 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -318,13 +318,13 @@ pub fn peer_agent(b: ureq::AgentBuilder) -> ureq::AgentBuilder {
 /// A connection of a client. Reads take one read of the socket at most, so that the caller sees the clock between
 /// them whatever the client sends; a timeout of the socket surfaces as it is, and the read can be repeated.
 pub struct Conn {
-    sock: BufReader<TcpStream>,
+    sock: BufReader<Sock>,
     tls: ServerConnection,
 }
 
 impl Conn {
     /// Completes the handshake until `deadline`, unless `closing` says that the server goes down.
-    pub fn accept(sock: TcpStream, tls: &Tls, deadline: Instant, closing: &dyn Fn() -> bool) -> std::io::Result<Conn> {
+    pub fn accept(sock: Sock, tls: &Tls, deadline: Instant, closing: &dyn Fn() -> bool) -> std::io::Result<Conn> {
         let mut c = Conn {
             sock: BufReader::with_capacity(32 << 10, sock),
             tls: ServerConnection::new(tls.server()).map_err(std::io::Error::other)?,
@@ -425,7 +425,7 @@ mod tests {
     use super::*;
     use crate::http::{self, Gate, Handler, Limits, Request, Response};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::PathBuf;
 
     struct Ca(rcgen::Certificate, KeyPair);

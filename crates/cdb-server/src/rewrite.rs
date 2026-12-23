@@ -263,6 +263,9 @@ thread_local! {
 impl OneRequest {
     #[allow(clippy::new_without_default)]
     pub fn new() -> OneRequest {
+        if REQUESTS.get() == 0 {
+            crate::util::count_names(true);
+        }
         REQUESTS.set(REQUESTS.get() + 1);
         OneRequest(std::marker::PhantomData)
     }
@@ -273,6 +276,7 @@ impl Drop for OneRequest {
         REQUESTS.set(REQUESTS.get() - 1);
         if REQUESTS.get() == 0 {
             RULES.with(|w| *w.borrow_mut() = Default::default());
+            crate::util::count_names(false);
         }
     }
 }

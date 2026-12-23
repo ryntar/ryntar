@@ -6893,6 +6893,7 @@ fn card_estimate_parts(parts: &[Card], precision: u32, ip: bool) -> u64 {
     let n: usize = parts.iter().map(|p| p.keys.len()).sum();
     let hashes: Vec<u64> = if n >= 1 << 16 {
         use rayon::prelude::*;
+        let mode = crate::exec::Mode::current();
         let lists: Vec<Vec<u64>> = crate::pools::reading(|| {
             parts
                 .par_iter()
@@ -6900,7 +6901,7 @@ fn card_estimate_parts(parts: &[Card], precision: u32, ip: bool) -> u64 {
                     let keys: Vec<&TKey> = p.keys.iter().collect();
                     keys.chunks(1 << 15).map(|c| c.to_vec()).collect::<Vec<_>>()
                 })
-                .map(|c| c.into_iter().map(hash).collect())
+                .map(|c| mode.run(|| c.into_iter().map(hash).collect()))
                 .collect()
         });
         lists.concat()
