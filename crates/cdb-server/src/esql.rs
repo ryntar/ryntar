@@ -2992,14 +2992,16 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                 // (a column stands where the last name that matches it puts it)
                 let mut place: Vec<Option<usize>> = vec![None; cols.len()];
                 let by_name = Names::of(&cols);
+                // (the first one that is not there is told of)
+                if let Some((n, at)) = names.iter().find(|(n, _)| !n.contains('*') && !by_name.has(n)) {
+                    return Err(verification(src, *at, format!("Unknown column [{n}]")));
+                }
                 let last: HashMap<&str, usize> = names.iter().enumerate().map(|(k, (n, _))| (n.as_str(), k)).collect();
-                for (k, (n, at)) in names.iter().enumerate() {
+                for (k, (n, _)) in names.iter().enumerate() {
                     if last.get(n.as_str()) != Some(&k) {
                         continue;
                     }
-                    if !by_name.each(n, &cols, |i| place[i] = Some(k))? && !n.contains('*') {
-                        return Err(verification(src, *at, format!("Unknown column [{n}]")));
-                    }
+                    by_name.each(n, |i| place[i] = Some(k))?;
                 }
                 let mut keep: Vec<usize> = (0..cols.len()).filter(|&i| place[i].is_some()).collect();
                 keep.sort_by_key(|&i| place[i]);
@@ -3017,7 +3019,7 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                     if !had.insert(n.as_str()) {
                         continue;
                     }
-                    if !by_name.each(n, &cols, |i| dropped[i] = true)? && !n.contains('*') {
+                    if !by_name.each(n, |i| dropped[i] = true)? && !n.contains('*') {
                         return Err(verification(src, *at, format!("Unknown column [{n}]")));
                     }
                 }
@@ -3038,29 +3040,52 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
 }
 
 /// The columns by name, for `KEEP` and `DROP` with many names.
-struct Names(HashMap<String, Vec<usize>>);
+struct Names {
+    by: std::collections::BTreeMap<String, Vec<usize>>,
+    /// The bytes of names that were compared with patterns.
+    seen: std::cell::Cell<usize>,
+}
 
 impl Names {
     fn of(cols: &[Col]) -> Names {
-        let mut by: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
         for (i, c) in cols.iter().enumerate() {
             by.entry(c.name.clone()).or_default().push(i);
         }
-        Names(by)
+        Names {
+            by,
+            seen: Default::default(),
+        }
     }
 
-    /// Gives `f` the columns that `pattern` matches, in their order; whether there are any.
-    fn each(&self, pattern: &str, cols: &[Col], mut f: impl FnMut(usize)) -> EsResult<bool> {
-        if !pattern.contains('*') {
-            let found = self.0.get(pattern);
+    fn has(&self, name: &str) -> bool {
+        self.by.contains_key(name)
+    }
+
+    /// Gives `f` the columns that `pattern` matches; whether there are any.
+    fn each(&self, pattern: &str, mut f: impl FnMut(usize)) -> EsResult<bool> {
+        /// About a second of comparing.
+        const MOST: usize = 1 << 30;
+        let Some(star) = pattern.find('*') else {
+            let found = self.by.get(pattern);
             found.into_iter().flatten().for_each(|&i| f(i));
             return Ok(found.is_some());
-        }
-        crate::util::in_time();
+        };
+        let start = &pattern[..star];
+        let from = (std::ops::Bound::Included(start), std::ops::Bound::Unbounded);
         let mut any = false;
-        for (i, _) in cols.iter().enumerate().filter(|(_, c)| wildcard(pattern, &c.name)) {
-            f(i);
-            any = true;
+        for (name, at) in self.by.range::<str, _>(from).take_while(|(n, _)| n.starts_with(start)) {
+            let seen = self.seen.get() + name.len() + pattern.len() + 32;
+            self.seen.set(seen);
+            if seen > MOST {
+                return Err(EsError::illegal(
+                    "too many patterns of column names for this many columns",
+                ));
+            }
+            if wildcard(pattern, name) {
+                at.iter().for_each(|&i| f(i));
+                any = true;
+            }
         }
         Ok(any)
     }

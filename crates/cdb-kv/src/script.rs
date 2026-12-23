@@ -8,7 +8,7 @@ use crate::cmd::{self, Spec};
 use crate::ctx::Ctx;
 use crate::resp::Reply;
 use crate::types::Bytes;
-use crate::{apply, arity_ok, now_ms, oom, Kv, Opts, Out, Policy};
+use crate::{apply, arity_ok, now_ms, oom, refuse, Kv, Opts, Out, Policy};
 use mlua::{Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value, Variadic};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -291,7 +291,8 @@ fn seq(lua: &Lua, a: Vec<Reply>, v3: bool) -> mlua::Result<Value> {
 
 /// What a script returned, as a reply.
 fn from_lua(v: &Value, v3: bool) -> Reply {
-    LEFT.set(cmd::max_reply());
+    // (the interpreter still has it all)
+    LEFT.set(cmd::max_reply().min(refuse::left().max(1 << 20)));
     let r = from_lua_at(v, v3, 0);
     if LEFT.get() == 0 {
         return cmd::too_large();
@@ -1596,22 +1597,28 @@ impl Kv {
         let mut g = self.lua.lock().unwrap_or_else(|p| p.into_inner());
         if g.is_none() {
             match Engine::new() {
-                Ok(e) => {
-                    // (scripts have a limit of their own: half of maxmemory, 1GB at most)
-                    let max = match self.maxmemory() {
-                        0 => 1 << 30,
-                        m => (m / 2).clamp(64 << 20, 1 << 30),
-                    };
-                    let _ = e.lua.set_memory_limit(max);
-                    *g = Some(e)
-                }
+                Ok(e) => *g = Some(e),
                 Err(e) => crate::cdb_log(&format!("kv: the Lua interpreter cannot start: {e}")),
             }
         }
         if let Some(e) = g.as_mut() {
+            self.limit_lua(&e.lua);
             e.sync(self);
         }
         g
+    }
+
+    /// The memory scripts may have: half of maxmemory, 1GB at most, and what there is room for now. (The interpreter
+    /// says itself that it has no more: nothing can be thrown through it, as other commands are ended. A little is left
+    /// to a script however short memory is, as to them.)
+    fn limit_lua(&self, lua: &Lua) {
+        const LITTLE: usize = 1 << 20;
+        let max = match self.maxmemory() {
+            0 => 1 << 30,
+            m => (m / 2).clamp(64 << 20, 1 << 30),
+        };
+        let now = lua.used_memory().saturating_add(refuse::left().max(LITTLE));
+        let _ = lua.set_memory_limit(max.min(now));
     }
 
     /// `EVAL`, `EVALSHA`, `FCALL` and their `_RO` forms.
@@ -2407,6 +2414,8 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
         },
     };
     let v3 = r.resp3;
+    // (what the command wrote is no room for the script any more)
+    r.kv.limit_lua(lua);
     drop(r);
     match reply {
         Reply::Err(m) => {

@@ -238,6 +238,11 @@ pub fn fix_columns() -> Fixed {
     Fixed(FIXED.with(|f| f.replace(Fix::Columns)))
 }
 
+/// Within [`fix`]: what a document would add is looked at, with the limits of new fields.
+pub fn unfixed() -> Fixed {
+    Fixed(FIXED.with(|f| f.replace(Fix::Nothing)))
+}
+
 pub fn is_fixed() -> bool {
     FIXED.with(|f| f.get()) != Fix::Nothing
 }
@@ -541,11 +546,13 @@ impl Mapping {
 
     /// Add fields that are missing (order — by columns of `other`), allocating columns here. Deterministic:
     /// this is how the master merges dynamic fields from different primary copies into a single cluster mapping.
-    pub fn merge_new_fields(&mut self, other: &Mapping) -> bool {
+    /// `all`: every master runs a version that does what those before 1.4 did not: a field that is only kept stays so
+    /// whatever another copy made of its path, and the dimensions of vectors are taken.
+    pub fn merge_new_fields(&mut self, other: &Mapping, all: bool) -> bool {
         let mut add: Vec<&FieldDef> = other
             .fields
             .values()
-            .filter(|f| !self.fields.contains_key(&f.path))
+            .filter(|f| !self.fields.contains_key(&f.path) && !(all && self.disabled.contains(&f.path)))
             .collect();
         add.sort_by_key(|f| f.col);
         let changed = !add.is_empty()
@@ -556,7 +563,9 @@ impl Mapping {
             d.col = self.alloc(Self::cols_for(&d.ty));
             self.fields.insert(d.path.clone(), d);
         }
-        self.take_dims(other);
+        if all {
+            self.take_dims(other);
+        }
         for o in &other.objects {
             self.objects.insert(o.clone());
         }
@@ -655,22 +664,33 @@ impl Mapping {
         }
     }
 
-    /// What has no column of a mapping made from this one: fields that are only kept (`binary`, `enabled: false`).
+    /// What has no column of a mapping made from this one, after [`Mapping::merge_new_fields`]: fields that are only
+    /// kept (`binary`, `enabled: false`), and which fields are `flattened`.
     pub fn merge_quiet(&mut self, other: &Mapping) {
-        for path in other
-            .disabled
+        // (two copies may have made different things of one path: the first one that came has it)
+        let ours = |path: &String| match (self.fields.get(path), other.fields.get(path)) {
+            (None, _) => true,
+            (Some(a), Some(b)) => a.declared == b.declared && a.ty.name() == b.ty.name(),
+            (Some(_), None) => false,
+        };
+        let new = |theirs: &crate::btree::BTreeSet<String>, own: &crate::btree::BTreeSet<String>| {
+            let new = theirs.iter().filter(|p| !own.contains(*p) && ours(p));
+            new.cloned().collect::<Vec<_>>()
+        };
+        let disabled = new(&other.disabled, &self.disabled);
+        let flattened = new(&other.flattened, &self.flattened);
+        let declared = other
+            .declared
             .iter()
-            .filter(|p| !self.disabled.contains(*p))
-            .cloned()
-            .collect::<Vec<_>>()
-        {
+            .filter(|(p, _)| !self.declared.contains_key(*p) && ours(p));
+        let declared: Vec<_> = declared.map(|(p, d)| (p.clone(), d.clone())).collect();
+        for path in disabled {
             self.disabled.insert(path);
         }
-        for (path, d) in &other.declared {
-            if !self.declared.contains_key(path) {
-                self.declared.insert(path.clone(), d.clone());
-            }
+        for path in flattened {
+            self.flattened.insert(path);
         }
+        self.declared.extend(declared);
     }
 
     /// Whether the field that a value at `path` would get is one that is only kept ([`Mapping::merge_quiet`]).
@@ -706,6 +726,7 @@ impl Mapping {
     /// [`Mapping::learned_over`] of what [`Mapping::merge_quiet`] takes over.
     pub fn quiet_over(&self, base: &Mapping) -> bool {
         self.disabled.iter().any(|n| !base.disabled.contains(n))
+            || self.flattened.iter().any(|n| !base.flattened.contains(n))
             || self.declared.keys().any(|n| !base.declared.contains_key(n))
     }
 

@@ -1311,8 +1311,6 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             }
         })
     };
-    let types = |x: &Expr| expr_type(x, &col_ty, &agg_ty, "").unwrap_or("null");
-
     // columns
     let mut columns = Vec::new();
     let mut problems = Vec::new();
@@ -1376,7 +1374,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             Expr::Star => return Err(EsError::unsupported("* in an aggregate query")),
             e => {
                 bad_at.set(None);
-                match expr_type(e, &col_ty, &agg_ty, &item.text) {
+                match expr_type(e, &col_ty, &agg_ty, &item.text, None) {
                     Ok(typ) => {
                         let name = match (&item.alias, e) {
                             (Some(a), _) => a.clone(),
@@ -1444,7 +1442,11 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         if hits.len() > fetch && sel.limit.is_none_or(|l| l > fetch) {
             return Err(EsError::unsupported("SQL results larger than [fetch_size] (cursors)"));
         }
+        // (nothing of the expressions moves from here on)
+        let seen = Types::default();
+        let types = |x: &Expr| expr_type(x, &col_ty, &agg_ty, "", Some(&seen)).unwrap_or("null");
         for h in hits.iter().take(sel.limit.unwrap_or(usize::MAX)) {
+            crate::util::in_time();
             let src = match &h["_source"] {
                 J::String(s) if s.starts_with(crate::util::raw_mark()) => {
                     serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
@@ -1592,7 +1594,11 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             }
         }
     }
+    // (nothing of the expressions moves from here on)
+    let seen = Types::default();
+    let types = |x: &Expr| expr_type(x, &col_ty, &agg_ty, "", Some(&seen)).unwrap_or("null");
     for b in &buckets {
+        crate::util::in_time();
         let mut row = Vec::with_capacity(columns.len());
         for (i, c) in columns.iter().enumerate() {
             row.push(counted(match &c.kind {
@@ -1642,7 +1648,17 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
     };
     if let (Some(h), false) = (&sel.having, rows.is_empty()) {
         let h = Having::new(h, &|e| column_index(e, &columns, &written))?;
-        rows.retain(|r| h.holds(r));
+        let mut missing = None;
+        rows.retain(|r| {
+            missing.is_none()
+                && h.holds(r).unwrap_or_else(|e| {
+                    missing = Some(e);
+                    false
+                })
+        });
+        if let Some(e) = missing {
+            return Err(e);
+        }
     }
     // ordering: by output column (name, alias or the aggregate as written)
     if !sel.order.is_empty() {
@@ -1709,13 +1725,18 @@ enum Having<'a> {
 enum Side {
     Is(J),
     At(usize),
+    /// Not a column of the result: an error only where the condition comes to it.
+    Missing,
 }
 
 impl Side {
-    fn of<'r>(&'r self, row: &'r [J]) -> &'r J {
+    fn of<'r>(&'r self, row: &'r [J]) -> EsResult<&'r J> {
         match self {
-            Side::Is(v) => v,
-            Side::At(i) => &row[*i],
+            Side::Is(v) => Ok(v),
+            Side::At(i) => Ok(&row[*i]),
+            Side::Missing => Err(EsError::unsupported(
+                "HAVING on a value that is not a column of the result",
+            )),
         }
     }
 }
@@ -1729,26 +1750,24 @@ impl<'a> Having<'a> {
             Expr::Not(a) => Having::Not(of(a)?),
             Expr::Cmp(op, l, r) => {
                 let side = |x: &Expr| match literal(x) {
-                    Some(v) => Ok(Side::Is(v)),
-                    None => column(x)
-                        .map(Side::At)
-                        .ok_or_else(|| EsError::unsupported("HAVING on a value that is not a column of the result")),
+                    Some(v) => Side::Is(v),
+                    None => column(x).map_or(Side::Missing, Side::At),
                 };
-                Having::Cmp(op, side(l)?, side(r)?)
+                Having::Cmp(op, side(l), side(r))
             }
             _ => return Err(EsError::unsupported("this HAVING condition")),
         })
     }
 
-    fn holds(&self, row: &[J]) -> bool {
-        match self {
-            Having::And(a, b) => a.holds(row) && b.holds(row),
-            Having::Or(a, b) => a.holds(row) || b.holds(row),
-            Having::Not(a) => !a.holds(row),
+    fn holds(&self, row: &[J]) -> EsResult<bool> {
+        Ok(match self {
+            Having::And(a, b) => a.holds(row)? && b.holds(row)?,
+            Having::Or(a, b) => a.holds(row)? || b.holds(row)?,
+            Having::Not(a) => !a.holds(row)?,
             Having::Cmp(op, l, r) => {
-                let (a, b) = (l.of(row), r.of(row));
+                let (a, b) = (l.of(row)?, r.of(row)?);
                 if a.is_null() || b.is_null() {
-                    return false;
+                    return Ok(false);
                 }
                 let o = cmp_values(a, b);
                 match *op {
@@ -1760,7 +1779,7 @@ impl<'a> Having<'a> {
                     _ => o != Ordering::Less,
                 }
             }
-        }
+        })
     }
 }
 
@@ -1851,7 +1870,20 @@ pub fn handle(srv: &Server, body: &J, format: Option<&str>) -> EsResult<crate::h
     if !matches!(format, "json" | "txt" | "csv") {
         return Err(EsError::unsupported(format!("_sql format [{format}]")));
     }
-    let (columns, rows) = run(srv, body)?;
+    // (the default is that of Elasticsearch)
+    let given = body.get("request_timeout").and_then(J::as_str);
+    let time = given
+        .and_then(crate::util::parse_duration)
+        .unwrap_or(std::time::Duration::from_secs(90));
+    let end = std::time::Instant::now().checked_add(time);
+    let done = match end {
+        Some(end) => crate::util::finished_by(end, || run(srv, body)),
+        None => Some(run(srv, body)),
+    };
+    let (columns, rows) = done.unwrap_or_else(|| {
+        let reason = format!("the query took longer than [request_timeout] [{}ms]", time.as_millis());
+        Err(EsError::new(429, "timeout_exception", reason))
+    })?;
     Ok(match format {
         "txt" => crate::http::Response::text(200, txt(&columns, &rows)),
         "csv" => crate::http::Response::text(200, csv(&columns, &rows)),
@@ -1969,6 +2001,9 @@ fn written(e: &Expr) -> String {
     }
 }
 
+/// The types of expressions that stay where they are, by their places: found once, not for each row.
+type Types = std::cell::RefCell<std::collections::HashMap<*const Expr, &'static str>>;
+
 /// The type of a scalar expression; `col` gives the type of a column (or a problem), `agg` that of an
 /// aggregate call (grouped queries).
 fn expr_type(
@@ -1976,8 +2011,26 @@ fn expr_type(
     col: &dyn Fn(&str, (usize, usize)) -> Result<&'static str, String>,
     agg: &dyn Fn(&Expr) -> Option<Result<&'static str, String>>,
     whole: &str,
+    seen: Option<&Types>,
 ) -> Result<&'static str, String> {
-    let ty = |x: &Expr| expr_type(x, col, agg, whole);
+    if let Some(t) = seen.and_then(|s| s.borrow().get(&(e as *const Expr)).copied()) {
+        return Ok(t);
+    }
+    let t = type_of(e, col, agg, whole, seen)?;
+    if let Some(s) = seen {
+        s.borrow_mut().insert(e, t);
+    }
+    Ok(t)
+}
+
+fn type_of(
+    e: &Expr,
+    col: &dyn Fn(&str, (usize, usize)) -> Result<&'static str, String>,
+    agg: &dyn Fn(&Expr) -> Option<Result<&'static str, String>>,
+    whole: &str,
+    seen: Option<&Types>,
+) -> Result<&'static str, String> {
+    let ty = |x: &Expr| expr_type(x, col, agg, whole, seen);
     Ok(match e {
         Expr::Col(c, at) => col(c, *at)?,
         Expr::Num(_, true) => "integer",

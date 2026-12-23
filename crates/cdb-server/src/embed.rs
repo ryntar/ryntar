@@ -133,6 +133,16 @@ impl Core {
             }
             _ => {}
         }
+        // (a message of another node may be a part of a write that has begun: its handler says itself what may end)
+        if req.path.starts_with("/_internal") {
+            return self.answer(req);
+        }
+        // whatever a client asks for may end at any allocation, until it changes something: also what is done around
+        // the handler, and endpoints that have never heard of it
+        crate::memgov::guarded(|| Ok(crate::memgov::request(|| self.answer(req)))).unwrap_or_else(|e| http::refusal(&e))
+    }
+
+    fn answer(self: &Arc<Self>, req: &http::Request) -> http::Response {
         let own = if self.routes.is_empty() {
             Found::Nothing
         } else {
@@ -209,18 +219,26 @@ impl Core {
         if let (Some(t), Some(r)) = (&trace, read_start) {
             t.span_at(0, "http.read", r, t0, serde_json::json!({"bytes": req.body.len()}));
         }
+        struct Untraced;
+        impl Drop for Untraced {
+            fn drop(&mut self) {
+                obs::set_current(None);
+            }
+        }
         obs::set_current(trace.clone());
+        let traced = Untraced;
         let _scope = crate::scope::enter(caller);
         let mut resp = match own {
             Found::Nothing => self.api.handle(req),
             Found::Route(route, path) => {
                 // without authentication every client may do everything, as over HTTP
                 let role = caller.map_or(Role::Admin, |c: &'static Credential| c.role);
-                route.call(req, &path, Database::new(self.clone(), caller, role))
+                // (code of the program: nothing is thrown through it. Its requests to the server may end)
+                crate::memgov::unstoppable(|| route.call(req, &path, Database::new(self.clone(), caller, role)))
             }
             Found::OtherMethods(allowed) => routes::wrong_method(req, &allowed),
         };
-        obs::set_current(None);
+        drop(traced);
         let took = t0.elapsed();
         obs::count(
             "http_requests_total",

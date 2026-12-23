@@ -599,6 +599,7 @@ impl Kv {
     }
 
     pub fn set_meta(&self, k: &str, v: &str) {
+        refuse::commit();
         let _lk = self.db.lock_all();
         self.meta_local(k, Some(v.to_string()));
         self.journal(&[vec![
@@ -609,6 +610,7 @@ impl Kv {
     }
 
     pub fn del_meta(&self, k: &str) {
+        refuse::commit();
         let _lk = self.db.lock_all();
         self.meta_local(k, None);
         self.journal(&[vec![b"RYNTAR.UNMETA".to_vec(), k.as_bytes().to_vec()]]);
@@ -631,51 +633,38 @@ impl Kv {
         self.has_indices.store(!ix.is_empty(), Ordering::Relaxed);
     }
 
-    /// Declares that hashes under `prefix` are documents of index `name`; returns the hashes there now.
-    pub fn declare_index(&self, name: &str, prefix: &[u8]) -> Vec<HashChange> {
-        {
-            // (under every lock: no write to a hash falls between the declaration and the copy)
-            let mut lk = self.db.lock_all();
-            self.declare_index_local(name, prefix);
-            self.journal(&[vec![
-                b"RYNTAR.INDEX".to_vec(),
-                name.as_bytes().to_vec(),
-                prefix.to_vec(),
-            ]]);
-            let now = now_ms();
-            let mut out = Vec::new();
-            for g in lk.shards() {
-                for e in g.all() {
-                    if e.key.starts_with(prefix) && !e.expired(now) {
-                        if let types::Value::Hash(_) = &*e.val {
-                            out.push(HashChange {
-                                index: name.to_string(),
-                                key: e.key.clone(),
-                                ver: e.ver,
-                                gone: false,
-                            });
-                        }
-                    }
-                }
-            }
-            out
-        }
+    /// Declares that hashes under `prefix` are documents of index `name`. Every write to a hash from then on is told to
+    /// the hooks; those there now: [`Kv::hashes`].
+    pub fn declare_index(&self, name: &str, prefix: &[u8]) {
+        refuse::commit();
+        // (under every lock: a write to a hash is before the declaration or after it)
+        let _lk = self.db.lock_all();
+        self.declare_index_local(name, prefix);
+        self.journal(&[vec![
+            b"RYNTAR.INDEX".to_vec(),
+            name.as_bytes().to_vec(),
+            prefix.to_vec(),
+        ]]);
     }
 
-    /// The hashes of the declared indices whose version is `since` or later (versions are times in microseconds):
-    /// what an index may lack after a crash or a change of the primary.
-    pub fn hashes_since(&self, since: u64) -> Vec<HashChange> {
+    /// The hashes of the declared indices (of `only` one, if named) whose version is `since` or later (versions are
+    /// times in microseconds): what an index may lack. A few at a time, for the keys of all may be most of the memory:
+    /// those of the shards from `at` on, until there are a thousand; and where to go on, if that was not all.
+    pub fn hashes(&self, only: Option<&str>, since: u64, mut at: usize) -> (Vec<HashChange>, Option<usize>) {
+        const ENOUGH: usize = 1000;
         let mut out = Vec::new();
-        if !self.has_indices() {
-            return out;
-        }
-        for i in 0..db::SHARDS {
-            let sh = self.db.shard(i);
-            for e in sh.all() {
-                if e.ver >= since && matches!(&*e.val, types::Value::Hash(_)) {
-                    if let Some(index) = self.index_of(&e.key) {
+        let indices = self.indices();
+        let index = |key: &[u8]| match only {
+            Some(one) => indices.iter().find(|(n, p)| n == one && key.starts_with(p)),
+            None => indices.iter().find(|(_, p)| key.starts_with(p)),
+        };
+        let now = now_ms();
+        while at < db::SHARDS && out.len() < ENOUGH && !indices.is_empty() {
+            for e in self.db.shard(at).all() {
+                if e.ver >= since && !e.expired(now) && matches!(&*e.val, types::Value::Hash(_)) {
+                    if let Some((name, _)) = index(&e.key) {
                         out.push(HashChange {
-                            index,
+                            index: name.clone(),
                             key: e.key.clone(),
                             ver: e.ver,
                             gone: false,
@@ -683,8 +672,10 @@ impl Kv {
                     }
                 }
             }
+            at += 1;
         }
-        out
+        let more = at < db::SHARDS && !indices.is_empty();
+        (out, more.then_some(at))
     }
 
     /// The hash under `key` now, and its version.
@@ -699,6 +690,7 @@ impl Kv {
     }
 
     pub fn drop_index(&self, name: &str) {
+        refuse::commit();
         let _lk = self.db.lock_all();
         self.drop_index_local(name);
         self.journal(&[vec![b"RYNTAR.UNINDEX".to_vec(), name.as_bytes().to_vec()]]);
@@ -1281,9 +1273,23 @@ impl Kv {
     /// `restore` with the options of its commands (a replica loads its primary's keys as a journal is read).
     pub(crate) fn restore_as(self: &Arc<Self>, paths: &[std::path::PathBuf], o: &Opts) -> io::Result<usize> {
         // (whole and readable, before anything is thrown away)
+        let mut need = 0usize;
         for path in paths {
-            aof::records(path, &mut |_| Ok(()))?;
+            aof::records(path, &mut |r| {
+                need += heap_of(&r);
+                Ok(())
+            })?;
         }
+        if !o.loading {
+            // (the keys there are now go first)
+            refuse::fits(need.saturating_sub(self.used_memory() as usize))
+                .map_err(|e| io::Error::other(format!("there is no memory for these keys: {e}")))?;
+        }
+        refuse::accepted(|| self.replace_all(paths, o))
+    }
+
+    /// The part of [`Kv::restore_as`] that cannot be left half way.
+    fn replace_all(self: &Arc<Self>, paths: &[std::path::PathBuf], o: &Opts) -> io::Result<usize> {
         let view = self.cluster().filter(|_| !o.loading);
         // (the old keys are gone: half of the new ones, because they do not fit, would be the worst of all. As in Redis
         // the limit holds for what comes after)
@@ -1311,7 +1317,7 @@ impl Kv {
                 Some(b"RYNTAR.SNAPSHOT") | None => {}
                 Some(_) if foreign(&r) => {}
                 Some(b"RYNTAR.INDEX") if r.len() == 3 => {
-                    let _ = self.declare_index(&String::from_utf8_lossy(&r[1]), &r[2]);
+                    self.declare_index(&String::from_utf8_lossy(&r[1]), &r[2]);
                 }
                 Some(b"RYNTAR.META") if r.len() == 3 => {
                     self.set_meta(&String::from_utf8_lossy(&r[1]), &String::from_utf8_lossy(&r[2]));
@@ -1690,6 +1696,19 @@ pub(crate) fn capture(lk: &mut db::Locked) -> Result<Vec<db::Entry>, String> {
         out.extend(g.all().cloned());
     }
     Ok(out)
+}
+
+/// About what the record of a dump takes as a value. (Of JSON each value has a place of its own, however short its text
+/// is.)
+fn heap_of(r: &[Bytes]) -> usize {
+    let bytes: usize = r.iter().map(|x| x.len() + 64).sum();
+    let values = match r {
+        [c, _, _, v] if c.eq_ignore_ascii_case(b"JSON.SET") => {
+            v.iter().filter(|b| matches!(b, b',' | b'[' | b'{' | b':')).count()
+        }
+        _ => 0,
+    };
+    bytes + 128 + values * 80
 }
 
 /// Runs `spec` in a context that holds its keys, and leaves the journal records in `c.fx.journal`.

@@ -27,6 +27,10 @@ pub struct Refuser {
     /// The work will take this many bytes after it began to change something: it ends here if there is no room for
     /// them.
     pub room: fn(usize),
+    /// How many bytes there is room for now, for work that has a limit of its own.
+    pub left: fn() -> usize,
+    /// Runs work of which nothing is refused: what it brings was accepted before.
+    pub accepted: fn(&mut dyn FnMut()),
 }
 
 static REFUSER: OnceLock<Refuser> = OnceLock::new();
@@ -78,6 +82,22 @@ pub(crate) fn fits(bytes: usize) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(Reply::Err(e)) => Err(e),
         Err(_) => Err("OOM".into()),
+    }
+}
+
+/// How many bytes there is room for now.
+pub(crate) fn left() -> usize {
+    REFUSER.get().map_or(usize::MAX, |r| (r.left)())
+}
+
+/// Runs work of which nothing is refused, however short memory is.
+pub(crate) fn accepted<T>(f: impl FnOnce() -> T) -> T {
+    let Some(r) = REFUSER.get() else { return f() };
+    let (mut f, mut out) = (Some(f), None);
+    (r.accepted)(&mut || out = f.take().map(|f| f()));
+    match out {
+        Some(x) => x,
+        None => unreachable!("the work was run"),
     }
 }
 

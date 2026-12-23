@@ -34,6 +34,8 @@ const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LOG_LINES: usize = 100;
 const MAX_RESULT: usize = 4 << 20;
 const MAX_BATCH: usize = 100;
+/// Bytes of the id of a message: each answer has a copy of it.
+const MAX_ID: usize = 1024;
 /// The bytes of all log lines together; what is past them is cut.
 const MAX_LOG: usize = 64 << 10;
 /// Calls of `run` at once: each may hold its interpreter's memory limit.
@@ -91,9 +93,9 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
             let mut answers: Vec<J> = Vec::new();
             for m in &batch {
                 let answer = match left {
-                    0 => m.get("id").map(|id| {
+                    0 => m.get("id").map(|_| {
                         rpc_error(
-                            id,
+                            &J::Null,
                             -32000,
                             format!("the results of the batch are more than {MAX_RESULT} bytes: return less"),
                         )
@@ -121,7 +123,14 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
 
 /// The answer to one message; None for a notification or a response.
 fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits: &Arc<Limits>, m: &J) -> Option<J> {
-    let id = m.get("id")?.clone();
+    let id = match m.get("id")? {
+        J::String(s) if s.len() <= MAX_ID => J::String(s.clone()),
+        id @ (J::Number(_) | J::Null) => id.clone(),
+        _ => {
+            let why = format!("[id] must be a number or a string of at most {MAX_ID} bytes");
+            return Some(rpc_error(&J::Null, -32600, why));
+        }
+    };
     let Some(method) = m["method"].as_str() else {
         // (a response of the client: nothing to answer)
         return None;
@@ -143,7 +152,9 @@ fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits:
         "tools/call" => match p["name"].as_str() {
             Some("run") => {
                 let code = p["arguments"]["code"].as_str().unwrap_or("");
-                let (ok, text) = match run(core, cfg, db, role, limits, code) {
+                // (nothing is thrown through the interpreter; what the program asks for may end)
+                let run = crate::memgov::unstoppable(|| run(core, cfg, db, role, limits, code));
+                let (ok, text) = match run {
                     Ok(r) => (true, r),
                     Err(e) => (false, e),
                 };

@@ -101,6 +101,55 @@ pub struct IndexMeta {
     pub analysis_files: crate::analysis_files::Files,
 }
 
+impl IndexMeta {
+    /// As [`Serialize`] writes it, with another mapping in the place of its own.
+    pub fn serialize_with<S: serde::Serializer>(&self, mapping: &Mapping, s: S) -> Result<S::Ok, S::Error> {
+        // (a new field is an error here, until it is below as well)
+        let IndexMeta {
+            uuid,
+            created,
+            body,
+            settings_updates,
+            mapping: _,
+            shards,
+            replicas,
+            routing,
+            routed,
+            analysis_version,
+            analysis_files,
+        } = self;
+        #[derive(Serialize)]
+        struct With<'a> {
+            uuid: &'a str,
+            created: u64,
+            body: &'a J,
+            settings_updates: &'a [J],
+            mapping: &'a Mapping,
+            shards: u32,
+            replicas: u32,
+            routing: &'a [Routing],
+            routed: bool,
+            analysis_version: u32,
+            #[serde(skip_serializing_if = "crate::analysis_files::Files::is_empty")]
+            analysis_files: &'a crate::analysis_files::Files,
+        }
+        With {
+            uuid,
+            created: *created,
+            body,
+            settings_updates,
+            mapping,
+            shards: *shards,
+            replicas: *replicas,
+            routing,
+            routed: *routed,
+            analysis_version: *analysis_version,
+            analysis_files,
+        }
+        .serialize(s)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CState {
     pub version: u64,
@@ -330,9 +379,9 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
             serde_json::from_value::<Mapping>(take(&mut c, "mapping")),
         ) {
             (Some(im), Ok(m)) => {
-                im.mapping.merge_new_fields(&m);
                 // (`all`: every master does it, see `MappingMerge`)
                 let all = c["all"] == J::Bool(true);
+                im.mapping.merge_new_fields(&m, all);
                 if all {
                     im.mapping.merge_quiet(&m);
                 }
@@ -341,7 +390,7 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
                     if let Ok(full) = serde_json::from_value::<Mapping>(take(&mut c, "replace")) {
                         // explicit mapping update (PUT _mapping): field parameters; columns already match
                         let mut merged = full;
-                        merged.merge_new_fields(&im.mapping);
+                        merged.merge_new_fields(&im.mapping, all);
                         if all {
                             merged.merge_quiet(&im.mapping);
                         }
@@ -1325,8 +1374,8 @@ impl Node {
         const AGAIN: Duration = Duration::from_secs(10);
         let mut asked = self.asked_know.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((t, least)) = *asked {
-            if least >= form && t.elapsed() < AGAIN {
-                return true;
+            if t.elapsed() < AGAIN {
+                return least >= form;
             }
         }
         let (mut away, mut least) = (false, STATE_FORM);
@@ -1345,14 +1394,6 @@ impl Node {
         *asked = Some((Instant::now(), least));
         self.all_know.store(!away && least >= STATE_FORM, Ordering::Relaxed);
         least >= form
-    }
-
-    /// A primary copy takes no fields but those the masters have.
-    fn fixed(&self) -> crate::mapping::Fixed {
-        match self.masters_know(2) {
-            true => crate::mapping::fix(),
-            false => crate::mapping::fix_columns(),
-        }
     }
 
     /// Highest state version among masters (the leader knows the last committed one).
@@ -4479,6 +4520,8 @@ fn shard_bulk(n: &Node, b: &ShardBulk) -> EsResult<J> {
     if let Some(f) = fields {
         f.agree(n, &index)?;
     }
+    // (the masters may have to be asked: not for each operation, and not while others wait for the shard)
+    let all_know = n.masters_know(2);
     let lock = n.shard_lock(&uuid, sh);
     let _g = lock.wait();
     // re-check under the shard lock: the copy may have been removed (and its shard cleared) meanwhile
@@ -4543,7 +4586,11 @@ fn shard_bulk(n: &Node, b: &ShardBulk) -> EsResult<J> {
         // (an operation that takes too much ends here, as an item with an error: those before it were done, and their
         // journal has to reach the replicas)
         let apply = || crate::memgov::guarded(apply);
-        let fixed = n.fixed();
+        // a primary copy takes no fields but those the masters have
+        let fixed = match all_know {
+            true => crate::mapping::fix(),
+            false => crate::mapping::fix_columns(),
+        };
         let mut res = apply();
         for _ in 0..3 {
             if !res.as_ref().is_err_and(crate::mapping::is_not_agreed) {
@@ -4806,6 +4853,8 @@ impl NewFields {
 
     /// The error is that of the document: the masters are not asked for the fields of one that is refused.
     fn look(&self, doc: &J) -> EsResult<()> {
+        // (its own limits hold for what it learns, also for a document whose write waits for the fields)
+        let _own = crate::mapping::unfixed();
         let before = self.probe.mapping();
         let r = self
             .probe
@@ -4823,7 +4872,7 @@ impl NewFields {
         if learned.learned_over(&self.known) {
             let name = &index.name;
             let all = n.masters_know(2);
-            // (see `Node::fixed` for those without columns)
+            // (see `mapping::fix_columns` for those without columns)
             if all || learned.columns_over(&self.known) {
                 drop(self);
                 n.propose_sync(MappingMerge::new(name, &learned, all))?;

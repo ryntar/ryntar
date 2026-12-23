@@ -77,7 +77,6 @@ static GLOBAL: cdb_server::Allocator<Capped> = cdb_server::Allocator(Capped(mima
 
 struct Target {
     http: SocketAddr,
-    /// (a node of a cluster has none here)
     kv: Option<SocketAddr>,
     /// the part of its full size the attack has now: one of `1 / part`
     part: usize,
@@ -96,15 +95,57 @@ impl Target {
 
     /// A request, its status and the beginning of the answer (all of it is read).
     fn send(&self, method: &str, path: &str, body: &str) -> (u16, String) {
+        let length = format!("Content-Length: {}", body.len());
+        self.answer(method, path, body, &length, |w| w.write_all(body.as_bytes()))
+    }
+
+    /// [`Target::send`], with the body (`times` times `body`) and the answer compressed, and the body in chunks.
+    fn sendz(&self, method: &str, path: &str, body: &str, times: usize) -> (u16, String) {
+        struct Chunks<'a>(&'a mut TcpStream);
+        impl Write for Chunks<'_> {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                write!(self.0, "{:x}\r\n", b.len())?;
+                self.0.write_all(b)?;
+                self.0.write_all(b"\r\n")?;
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let head = match body.is_empty() {
+            true => "Accept-Encoding: gzip\r\nContent-Length: 0",
+            false => "Accept-Encoding: gzip\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked",
+        };
+        self.answer(method, path, body, head, |w| {
+            if body.is_empty() {
+                return Ok(());
+            }
+            let mut z = flate2::write::GzEncoder::new(Chunks(w), flate2::Compression::fast());
+            for _ in 0..times {
+                z.write_all(body.as_bytes())?;
+            }
+            z.finish()?;
+            w.write_all(b"0\r\n\r\n")
+        })
+    }
+
+    fn answer(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        head: &str,
+        write: impl FnOnce(&mut TcpStream) -> std::io::Result<()>,
+    ) -> (u16, String) {
         let start = Instant::now();
         let mut c = TcpStream::connect(self.http).expect("connect");
         c.set_read_timeout(Some(Duration::from_secs(90))).unwrap();
         let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            body.len()
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{head}\r\n\r\n",
         );
         let _ = c.write_all(head.as_bytes());
-        let _ = c.write_all(body.as_bytes());
+        let _ = write(&mut c);
         let mut first = Vec::new();
         let mut buf = [0u8; 16 << 10];
         loop {
@@ -180,6 +221,19 @@ impl Target {
         text.split_once("\r\n\r\n").unwrap().1.to_string()
     }
 
+    /// Deletes the indices whose names begin with `start`.
+    fn wipe(&self, start: &str) {
+        let all = self.all();
+        let names = all
+            .lines()
+            .filter_map(|l| l.split(' ').next())
+            .filter(|n| n.starts_with(start));
+        let names: Vec<&str> = names.collect();
+        for some in names.chunks(20) {
+            self.send("DELETE", &format!("/{}", some.join(",")), "");
+        }
+    }
+
     fn sql(&self, q: String) {
         self.json("POST", "/_sql", json!({ "query": q }));
     }
@@ -213,7 +267,7 @@ impl Target {
 
     fn redis(&self, commands: &[Vec<String>]) -> String {
         let Some(kv) = self.kv else {
-            return "not in a cluster".into();
+            return "no kv".into();
         };
         let mut c = TcpStream::connect(kv).expect("connect");
         c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
@@ -261,16 +315,22 @@ fn kv_writes(t: &Target, kind: &str) {
     if t.kv.is_none() {
         return;
     }
-    let args = |x: &str| x.split(' ').map(String::from).collect::<Vec<String>>();
+    let args = words;
+    let fill = "f".repeat(100);
     let long = |x: &str, n: usize| -> Vec<String> {
         let v = t.n(n);
         args(x)
             .into_iter()
-            .map(|a| if a == "LONG" { "v".repeat(v) } else { a })
+            .map(|a| {
+                if a == "LONG" {
+                    "v".repeat(v)
+                } else {
+                    a.replace("FILL", &fill)
+                }
+            })
             .collect()
     };
     let n = t.n(600_000);
-    let fill = "f".repeat(100);
     // (the value `a`, and `o` with half of it)
     let one = |i: usize| -> Vec<String> {
         match kind {
@@ -340,9 +400,11 @@ fn kv_writes(t: &Target, kind: &str) {
             "LPOP c 9999999",
             "LSET c 5 y",
             "LSET c 5 LONG",
+            "LREM c 0 0FILL",
             "LREM c 0 x",
             "LTRIM c 1 -2",
-            "LINSERT c BEFORE x y",
+            "LINSERT c BEFORE 9FILL y",
+            "LINSERT c AFTER 9FILL LONG",
             "LMOVE c d LEFT RIGHT",
             "LMOVE c c LEFT RIGHT",
             "LMOVE d c LEFT RIGHT",
@@ -359,12 +421,12 @@ fn kv_writes(t: &Target, kind: &str) {
         "set" => &[
             "SADD c x",
             "SADD c LONG",
-            "SREM c x",
+            "SREM c 0FILL",
             "SPOP c",
             "SPOP c 9999999",
             "SPOP c 1000",
-            "SMOVE c d x",
-            "SMOVE d c x",
+            "SMOVE c d 0FILL",
+            "SMOVE a c 0FILL",
             "SINTERSTORE d c a",
             "SUNIONSTORE d c o",
             "SDIFFSTORE d c o",
@@ -374,8 +436,8 @@ fn kv_writes(t: &Target, kind: &str) {
         "zset" => &[
             "ZADD c 1 x",
             "ZADD c 1 LONG",
-            "ZINCRBY c 1 x",
-            "ZREM c x",
+            "ZINCRBY c 1 0FILL",
+            "ZREM c 0FILL",
             "ZREMRANGEBYSCORE c 0 9999999",
             "ZREMRANGEBYRANK c 1 -2",
             "ZREMRANGEBYLEX c - +",
@@ -405,7 +467,7 @@ fn kv_writes(t: &Target, kind: &str) {
         "geo" => &[
             "GEOADD c 1 1 x",
             "GEORADIUS c 0 0 30000 km STORE d",
-            "GEORADIUSBYMEMBER c x 30000 km STORE d",
+            "GEORADIUSBYMEMBER c 0FILL 30000 km STORE d",
             "GEOSEARCHSTORE d c FROMLONLAT 0 0 BYRADIUS 30000 km",
         ],
         "string" => &[
@@ -512,6 +574,8 @@ fn kv_writes(t: &Target, kind: &str) {
         // (all of it is pending, and another consumer gets it)
         let copy = args("COPY a c REPLACE");
         run(&[copy, args("XREADGROUP GROUP g one STREAMS c >")]);
+        run(&[args("XCLAIM c g two 0 1-1 2-1 3-1")]);
+        run(&[args("XACK c g 1-1 2-1")]);
         run(&[args("XAUTOCLAIM c g two 0 0 COUNT 9999999")]);
         run(&[args("XTRIM c MAXLEN 0")]);
     }
@@ -523,6 +587,32 @@ fn kv_writes(t: &Target, kind: &str) {
     println!("  1/{}:\n    {}", t.part, answers.join("\n    "));
     let refused = answers.iter().filter(|a| a.contains("OOM")).count();
     println!("  1/{}: {refused} of {} refused", t.part, answers.len());
+}
+
+fn words(x: &str) -> Vec<String> {
+    x.split(' ').map(String::from).collect()
+}
+
+/// Snapshots of `index`, and all that is asked of them.
+fn snapshots(t: &Target, index: &str) {
+    let r = format!("/_snapshot/r{}", t.part);
+    let place = std::env::temp_dir().join(format!("ryntar-memory-{}", std::process::id()));
+    let settings = json!({"location": place.join("repo").join(t.ix())});
+    t.ok("PUT", &r, json!({"type": "fs", "settings": settings}));
+    let what = json!({"indices": index, "include_global_state": true});
+    for s in ["one", "two", "three"] {
+        t.json("PUT", &format!("{r}/{s}?wait_for_completion=true"), what.clone());
+    }
+    t.send("GET", &format!("{r}/_all"), "");
+    t.send("GET", &format!("{r}/_all?index_details=true"), "");
+    t.send("GET", &format!("{r}/one,two,three/_status"), "");
+    t.send("GET", &format!("/_cat/snapshots/r{}", t.part), "");
+    let to = json!({"indices": index, "rename_pattern": "^", "rename_replacement": "back-"});
+    t.json("POST", &format!("{r}/two/_restore?wait_for_completion=true"), to);
+    t.wipe("back-");
+    t.send("DELETE", &format!("{r}/one"), "");
+    t.send("POST", &format!("{r}/_cleanup"), "");
+    t.send("DELETE", &format!("{r}/two,three"), "");
 }
 
 fn many(what: &str, n: usize) -> String {
@@ -2056,6 +2146,283 @@ const ATTACKS: &[Attack] = &[
             t.send("GET", &format!("/{i}/_mapping"), "");
         }
     }),
+    // --- snapshots
+    ("snapshots of flattened keys", |t| {
+        let i = t.ix();
+        let props = json!({"f": {"type": "flattened"}});
+        t.ok("PUT", &format!("/{i}"), json!({"mappings": {"properties": props}}));
+        for from in (0..t.n(40_000)).step_by(5_000) {
+            let f = map(5_000.min(t.n(40_000) - from), |k| {
+                (format!("key{}", from + k), json!("v"))
+            });
+            t.json("POST", &format!("/{i}/_doc"), json!({ "f": f }));
+        }
+        snapshots(t, &i);
+    }),
+    ("snapshots of deleted rows", |t| {
+        let i = t.ix();
+        for _ in 0..4 {
+            let docs: String = (0..t.n(100_000))
+                .map(|k| format!("{{\"index\":{{}}}}\n{{\"n\":{}}}\n", k % 7))
+                .collect();
+            t.send("POST", &format!("/{i}/_bulk?refresh=true"), &docs);
+        }
+        let gone = json!({"query": {"terms": {"n": [0, 2, 4]}}});
+        t.json("POST", &format!("/{i}/_delete_by_query?refresh=true"), gone);
+        snapshots(t, &i);
+    }),
+    ("snapshots of many indices", |t| {
+        let i = t.ix();
+        for k in 0..t.n(60) {
+            let props = map(900, |f| (format!("a field of the index {f}"), json!({"type": "long"})));
+            let settings = json!({"number_of_shards": 1});
+            let body = json!({"settings": settings, "mappings": {"properties": props}});
+            t.json("PUT", &format!("/{i}-{k}"), body);
+        }
+        snapshots(t, &format!("{i}-*"));
+        t.wipe(&format!("{i}-"));
+    }),
+    // --- compressed and in pieces
+    ("bodies and answers that are compressed", |t| {
+        let i = t.ix();
+        let text = "a b c d ".repeat(1000);
+        let docs = format!("{{\"index\":{{}}}}\n{{\"t\":\"{text}\"}}\n");
+        t.sendz("POST", &format!("/{i}/_bulk?refresh=true"), &docs, t.n(12_000));
+        t.sendz("GET", &format!("/{i}/_search?size=10000"), "", 1);
+        t.sendz("GET", &format!("/{i}/_search?size=2000"), "", 1);
+        // (what is small only while it is compressed)
+        t.sendz("POST", &format!("/{i}/_search"), &" ".repeat(1 << 10), t.n(600 << 10));
+        t.send("DELETE", &format!("/{i}"), "");
+    }),
+    // --- many documents at a time
+    ("updates by script in one bulk", |t| {
+        let i = t.ix();
+        t.docs(&i, (0..10).map(|k| json!({"k": k, "t": "0123456789"})));
+        t.json("PUT", &format!("/{i}/_doc/1?refresh=true"), json!({"t": "0123456789"}));
+        let source = "for (int j = 0; j < params.n; j++) { ctx._source.t += ctx._source.t }";
+        let script = json!({"source": source, "params": {"n": doublings(t, 20)}});
+        let op = format!(
+            "{{\"update\":{{\"_id\":\"1\"}}}}\n{}\n",
+            json!({"script": script, "scripted_upsert": true, "upsert": {"t": "0123456789"}})
+        );
+        t.send("POST", &format!("/{i}/_bulk"), &op.repeat(20));
+        let many: String = (0..200)
+            .map(|k| {
+                let s = json!({"script": {"source": "ctx._source.l = params.l", "params": {"l": vec![1; t.n(20_000)]}},
+                    "upsert": {"n": 1}});
+                format!("{{\"update\":{{\"_id\":\"{}\"}}}}\n{s}\n", k % 50)
+            })
+            .collect();
+        t.send("POST", &format!("/{i}/_bulk"), &many);
+        t.send("POST", &format!("/{i}/_bulk"), &many);
+        t.send("DELETE", &format!("/{i}"), "");
+    }),
+    ("documents copied by a script", |t| {
+        let i = t.ix();
+        t.docs(&i, (0..t.n(2000)).map(|k| json!({"k": k, "t": "0123456789"})));
+        let source = "for (int j = 0; j < params.n; j++) { ctx._source.t += ctx._source.t }";
+        t.json(
+            "POST",
+            "/_reindex?refresh=true",
+            json!({"source": {"index": i}, "dest": {"index": format!("{i}-to")},
+                "script": {"source": source, "params": {"n": 14}}}),
+        );
+        t.send("DELETE", &format!("/{i}-to"), "");
+    }),
+    ("pages, suggestions and groups of long documents", |t| {
+        let i = t.ix();
+        let props = json!({"g": {"type": "keyword"}, "t": {"type": "text"}, "c": {"type": "completion"}});
+        t.ok("PUT", &format!("/{i}"), json!({"mappings": {"properties": props}}));
+        let long = "word ".repeat(t.n(20_000));
+        let docs = (0..200).map(|k| {
+            (
+                String::from("r"),
+                json!({"g": format!("g{}", k % 100), "t": long, "c": format!("c{k}")}),
+            )
+        });
+        t.many_docs(&i, docs);
+        t.send("POST", &format!("/{i}/_refresh"), "");
+        let (_, text) = t.send("POST", &format!("/{i}/_search?scroll=1m"), "{\"size\":100}");
+        if let Some(id) = text.split("\"_scroll_id\":\"").nth(1).and_then(|s| s.split('"').next()) {
+            for _ in 0..3 {
+                t.json("POST", "/_search/scroll", json!({"scroll": "1m", "scroll_id": id}));
+            }
+        }
+        let (_, text) = t.send("POST", &format!("/{i}/_pit?keep_alive=1m"), "");
+        if let Some(id) = text.split("\"id\":\"").nth(1).and_then(|s| s.split('"').next()) {
+            let pit = json!({"id": id, "keep_alive": "1m"});
+            t.json(
+                "POST",
+                "/_search",
+                json!({"size": 200, "pit": pit, "sort": [{"g": "asc"}]}),
+            );
+        }
+        let inner: Vec<Value> = (0..20).map(|n| json!({"name": format!("n{n}"), "size": 100})).collect();
+        let groups = json!({"size": 100, "collapse": {"field": "g", "inner_hits": inner}});
+        t.json("POST", &format!("/{i}/_search"), groups);
+        let one = json!({"text": "wrod ".repeat(t.n(2000)), "term": {"field": "t"}});
+        t.json("POST", &format!("/{i}/_search"), json!({"suggest": {"s": one}}));
+        let c = json!({"prefix": "c", "completion": {"field": "c", "size": 200}});
+        let many = map(t.n(200), |n| (format!("s{n}"), c.clone()));
+        t.json("POST", &format!("/{i}/_search"), json!({ "suggest": many }));
+        t.send("DELETE", &format!("/{i}"), "");
+    }),
+    // --- the program interface
+    ("programs and batches of calls", |t| {
+        let id = "i".repeat(t.n(8_000_000));
+        t.json("POST", "/_mcp", json!({"jsonrpc": "2.0", "id": id, "method": "ping"}));
+        let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+        t.send("POST", "/_mcp", &format!("[{}]", many(&ping, t.n(100_000))));
+        t.ok(
+            "PUT",
+            "/few/_doc/2?refresh=true",
+            json!({"t": "x".repeat(t.n(4_000_000))}),
+        );
+        let run = |code: &str| {
+            let p = json!({"name": "run", "arguments": {"code": code}});
+            t.json(
+                "POST",
+                "/_mcp",
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": p}),
+            );
+        };
+        run("let s = 'x'; for (;;) s += s;");
+        run("let a = []; for (;;) a.push([1, 2, 3]);");
+        run("let a = []; for (let i = 0; i < 50; i++) a.push(es('GET', '/few/_search')); return a;");
+        run("return search('few', {}).hits.hits.map(h => JSON.stringify(h).repeat(5));");
+    }),
+    // --- kv over HTTP
+    ("values and indices of kv over http", |t| {
+        if t.kv.is_none() {
+            return;
+        }
+        let i = t.ix();
+        let long = "v".repeat(t.n(30 << 20));
+        for k in 0..3 {
+            t.send("PUT", &format!("/_kv/{i}-{k}"), &long);
+            t.send("GET", &format!("/_kv/{i}-{k}"), "");
+            t.send("DELETE", &format!("/_kv/{i}-{k}"), "");
+            t.send("POST", &format!("/_queue/{i}"), &long);
+        }
+        for _ in 0..4 {
+            t.send("POST", &format!("/_queue/{i}/_pop"), "");
+        }
+        t.send("GET", "/_kv/_shards", "");
+        let c: Vec<_> = (0..t.n(100_000))
+            .map(|k| words(&format!("HSET {i}:{k} f v{k}")))
+            .collect();
+        t.redis(&c);
+        // (the hashes are there before the index)
+        t.json("PUT", &format!("/_kv/_index/{i}"), json!({"prefix": format!("{i}:")}));
+        std::thread::sleep(Duration::from_secs(1));
+        t.send("DELETE", &format!("/_kv/_index/{i}"), "");
+        let sink = json!({"stream": format!("{i}s"), "index": format!("{i}-sink")});
+        t.json("PUT", &format!("/_kv/_sink/{i}"), sink);
+        let c: Vec<_> = (0..20)
+            .map(|_| {
+                vec![
+                    "XADD".into(),
+                    format!("{i}s"),
+                    "*".into(),
+                    "f".into(),
+                    "w ".repeat(t.n(500_000)),
+                ]
+            })
+            .collect();
+        t.redis(&c);
+        std::thread::sleep(Duration::from_secs(1));
+        t.send("DELETE", &format!("/_kv/_sink/{i}"), "");
+        t.redis(&[words(&format!("DEL {i}s"))]);
+        for from in (0..t.n(100_000)).step_by(10_000) {
+            let mut del = vec!["DEL".to_string()];
+            del.extend((from..from + 10_000).map(|k| format!("{i}:{k}")));
+            t.redis(&[del]);
+        }
+    }),
+    // --- kv commands that change something more than once
+    ("kv scripts that take all", |t| {
+        let n = t.n(400 << 20);
+        for script in [
+            "local s = string.rep('x', tonumber(ARGV[1])) return #s",
+            "local t = {} for i = 1, tonumber(ARGV[1]) / 100 do t[i] = {i} end return #t",
+            "for i = 1, tonumber(ARGV[1]) / 200 do redis.call('SADD', 'k', i .. string.rep('y', 90)) end return 1",
+            "local t = {} for i = 1, 20 do t[i] = redis.call('SMEMBERS', 'k') end return #t",
+            "local s = string.rep('x', tonumber(ARGV[1]) / 10) local t = {} for i = 1, 10 do t[i] = s end return t",
+            "local s = string.rep('x', tonumber(ARGV[1]) / 10) for i = 1, 10 do redis.call('SET', 's' .. i, s) end return 1",
+        ] {
+            let a = t.redis(&[vec!["EVAL".into(), script.into(), "0".into(), n.to_string()]]);
+            println!("  1/{}: {script:.40}: {:.100}", t.part, a.replace("\r\n", " "));
+        }
+        t.redis(&[words("FLUSHDB")]);
+    }),
+    ("kv documents set and merged", |t| {
+        let say = |what: &str, a: String| println!("  1/{}: {what}: {:.200}", t.part, a.replace("\r\n", " "));
+        let s = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let list = format!("[{}]", many("{}", t.n(1_500_000)));
+        say("set", t.redis(&[s(&["JSON.SET", "a", "$", &list])]));
+        for v in ["{\"m\":1}", "[1,2,3]", "\"a longer text than there was\""] {
+            let copies = [s(&["COPY", "a", "c", "REPLACE"]), s(&["COPY", "a", "d", "REPLACE"])];
+            t.redis(&copies);
+            say("mset", t.redis(&[s(&["JSON.MSET", "c", "$[*]", v, "d", "$[*]", v])]));
+            t.redis(&copies);
+            say(
+                "mset, one",
+                t.redis(&[s(&["JSON.MSET", "c", "$[*]", v, "c", "$[*].x", v])]),
+            );
+            t.redis(&[s(&["DEL", "c", "d"])]);
+        }
+        t.redis(&[words("DEL a")]);
+        // (objects in objects, each of which gets a key)
+        let deep = |n: usize| map(n, |k| (format!("k{k}"), json!({"a": 1})));
+        let doc = deep(t.n(400_000)).to_string();
+        let patch = map(t.n(400_000), |k| (format!("k{k}"), json!({"b": 2}))).to_string();
+        say("set", t.redis(&[s(&["JSON.SET", "o", "$", &doc])]));
+        say("merge", t.redis(&[s(&["JSON.MERGE", "o", "$", &patch])]));
+        t.redis(&[words("DEL o")]);
+        // (a large part of a document is taken out)
+        let parts = format!("[[{list}],[{list}]]");
+        say("set", t.redis(&[s(&["JSON.SET", "p", "$", &parts])]));
+        say("pop", t.redis(&[s(&["JSON.ARRPOP", "p", "$[*]"])]));
+        t.redis(&[words("DEL p")]);
+    }),
+    ("kv values restored over others", |t| {
+        // (short as a record, long as a document)
+        let list = format!("[{}]", many("0", t.n(6_000_000)));
+        let set = |k: &str| vec!["JSON.SET".to_string(), k.into(), "$".into(), list.clone()];
+        println!("  1/{}: {:.100}", t.part, t.redis(&[set("a")]));
+        // (the dump is made and given back by a script: it is no text)
+        for script in [
+            "local d = redis.call('DUMP', 'a') redis.call('SET', 'b', 'old') return redis.pcall('RESTORE', 'b', 0, d, 'REPLACE')",
+            "local d = redis.call('DUMP', 'a') return redis.pcall('RESTORE', 'a', 0, d, 'REPLACE')",
+        ] {
+            let a = t.redis(&[vec!["EVAL".into(), script.into(), "0".into()]]);
+            println!("  1/{}: {:.200}", t.part, a.replace("\r\n", " "));
+        }
+        let left = t.redis(&[words("EXISTS a b")]);
+        println!("  1/{}: {left:?}", t.part);
+        t.redis(&[words("FLUSHDB")]);
+    }),
+    ("kv streams read by a group", |t| {
+        for key in ["a", "b", "c"] {
+            let all: Vec<_> = (0..t.n(700_000))
+                .map(|i| words(&format!("XADD {key} {}-1 f v", i + 1)))
+                .collect();
+            all.chunks(50_000).for_each(|c| drop(t.redis(c)));
+            t.redis(&[words(&format!("XGROUP CREATE {key} g 0"))]);
+        }
+        for c in [
+            "XREADGROUP GROUP g one STREAMS a b c > > >",
+            "XREADGROUP GROUP g one STREAMS a a b > > >",
+            "XREADGROUP GROUP g one STREAMS a b c 0 0 0",
+            "XCLAIM a g two 0 1-1 2-1 3-1",
+            "XAUTOCLAIM a g two 0 0 COUNT 9999999",
+            "XACK a g 1-1 2-1",
+        ] {
+            let a = t.redis(&[words(c)]);
+            println!("  1/{}: {c}: {a:.100?}", t.part);
+        }
+        t.redis(&[words("FLUSHDB")]);
+    }),
     ("kv writes to a list", |t| kv_writes(t, "list")),
     ("kv writes to a set", |t| kv_writes(t, "set")),
     ("kv writes to a zset", |t| kv_writes(t, "zset")),
@@ -2115,11 +2482,28 @@ const AGAIN: &str = "RYNTAR_TEST_AGAIN";
 /// The second node: its port and that of the first.
 const PEER: &str = "RYNTAR_TEST_PEER";
 
+/// Whether the attack is one on the key-value store, which has most of the memory then. (The processes of an attack
+/// have its name.)
+fn of_kv() -> bool {
+    std::env::var(CHILD).is_ok_and(|n| n.starts_with("kv "))
+}
+
+fn kv_config() -> KvConfig {
+    KvConfig {
+        addr: "127.0.0.1:0".into(),
+        // (a node of a cluster keeps a journal in any case)
+        persist: of_kv() || std::env::var(NODES).is_ok_and(|n| n != "0"),
+        maxmemory: Some(if of_kv() { TOTAL / 8 * 5 } else { 64 << 20 }),
+        ..KvConfig::default()
+    }
+}
+
 fn config(dir: &std::path::Path) -> Config {
     Config {
         http_addr: "127.0.0.1:0".into(),
         data_dir: dir.join("data"),
-        memory_limit: Some(TOTAL / 4),
+        path_repo: vec![std::env::temp_dir().display().to_string()],
+        memory_limit: Some(if of_kv() { TOTAL / 4 * 3 } else { TOTAL / 4 }),
         threads: 2,
         mcp: Some(McpConfig::default()),
         ..Config::default()
@@ -2146,6 +2530,7 @@ fn node(dir: &std::path::Path, ports: [u16; 2], i: usize) -> Config {
             store: Some(format!("file://{}", dir.join("store").display())),
             ..ClusterConfig::default()
         }),
+        kv: Some(kv_config()),
         // (what waits for the shards to move away waits for nothing here)
         drain_timeout: Duration::from_secs(1),
         ..config(dir)
@@ -2203,7 +2588,13 @@ fn ready(server: &Server, nodes: usize, other: &mut Option<std::process::Child>)
         let path = "/_cluster/health?wait_for_status=yellow&timeout=5s";
         let (status, text) = target(server, 1).send("GET", path, "");
         if status == 200 && text.contains(&all) && !text.contains("\"status\":\"red\"") {
-            break;
+            // (and one of its nodes takes writes of keys: this one, if it is alone)
+            let kv = server
+                .kv_addr()
+                .map(|_| target(server, 1).redis(&[words("SET ready 1")]));
+            if nodes > 1 || kv.is_none_or(|a| a.starts_with("+OK")) {
+                break;
+            }
         }
         let ended = other.as_mut().and_then(|o| o.try_wait().expect("the second node"));
         assert!(ended.is_none(), "the second node ended: {ended:?}");
@@ -2267,22 +2658,8 @@ fn attacked(name: &str, nodes: usize) {
     little_memory();
     let start = || {
         let config = match nodes {
-            0 if name.starts_with("kv ") => Config {
-                memory_limit: Some(TOTAL / 4 * 3),
-                kv: Some(KvConfig {
-                    addr: "127.0.0.1:0".into(),
-                    maxmemory: Some(TOTAL / 8 * 5),
-                    ..KvConfig::default()
-                }),
-                ..config(&dir)
-            },
             0 => Config {
-                kv: Some(KvConfig {
-                    addr: "127.0.0.1:0".into(),
-                    persist: false,
-                    maxmemory: Some(64 << 20),
-                    ..KvConfig::default()
-                }),
+                kv: Some(kv_config()),
                 ..config(&dir)
             },
             _ => node(&dir, ports, 0),
@@ -2427,8 +2804,8 @@ fn attack(nodes: usize, side_by_side: usize) {
                     let formless = !said.is_empty() && said.split(", ").all(|a| a.ends_with("x 400"));
                     let good = out.status.success() && !told && !formless;
                     let name = &format!("{nodes}: {name}");
-                    if good && said.is_empty() && nodes > 0 && !text.contains("+OK") {
-                        println!("ok     {name} ({took} s): nothing to attack in a cluster");
+                    if good && said.is_empty() && !text.contains("+OK") {
+                        println!("none   {name} ({took} s): it attacked nothing");
                     } else if good {
                         println!("ok     {name} ({took} s): {said}");
                     } else {

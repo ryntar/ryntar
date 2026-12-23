@@ -1545,6 +1545,35 @@ fn a_dynamic_template_may_make_a_field_that_is_only_kept() {
     }
 }
 
+/// The keys of a `flattened` field that a template made are found on every node, as if the mapping had it.
+#[test]
+fn a_dynamic_template_may_make_a_flattened_field() {
+    let c = Cluster::start("flat");
+    let t = r#"{"settings":{"number_of_replicas":2},"mappings":{"dynamic_templates":[{"f":{"match":"f_*","mapping":{"type":"flattened"}}}]}}"#;
+    c.call(0, "PUT", "/f", t);
+    for n in 0..3 {
+        let doc = format!(r#"{{"f_{n}":{{"a":"x","b":{{"c":"y{n}"}}}}}}"#);
+        c.call(n, "PUT", &format!("/f/_doc/{n}"), &doc);
+    }
+    c.call(0, "POST", "/f/_refresh", "");
+    for n in 0..3 {
+        for k in 0..3 {
+            let q = format!(r#"{{"query":{{"term":{{"f_{k}.b.c":"y{k}"}}}}}}"#);
+            assert_eq!(
+                c.call(n, "POST", "/f/_count", &q)["count"],
+                json!(1),
+                "node {n}, field {k}"
+            );
+        }
+        let m = c.call(n, "GET", "/f/_mapping", "");
+        assert_eq!(
+            m["f"]["mappings"]["properties"]["f_1"],
+            json!({"type": "flattened"}),
+            "node {n}: {m}"
+        );
+    }
+}
+
 /// A primary that is stopped in order hands its shard over: it took writes for the rest of its lease after another
 /// node had become the primary.
 #[cfg(unix)]

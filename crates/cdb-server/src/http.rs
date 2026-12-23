@@ -792,7 +792,8 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             && all(crate::auth::CLUSTER_HEADER)
                 .next()
                 .is_some_and(crate::auth::is_cluster_secret);
-        if node && n >= crate::memgov::BODY_COUNTED {
+        // (a message of the masters is the heartbeat, too: without it the follower would stand for election)
+        if node && n >= crate::memgov::BODY_COUNTED && !target.starts_with("/_internal/raft/") {
             // (it does not wait for the room of bodies, only for memory there is none of)
             if let Err(e) = crate::memgov::check_room(n, "<http_request>") {
                 std::io::copy(&mut r.by_ref().take(n as u64), &mut std::io::sink()).map_err(|_| ReadErr::Closed)?;
@@ -947,7 +948,7 @@ const GZIP_PART_MIN: usize = 32 << 10;
 /// a raw deflate stream ended by a sync flush (byte-aligned, not final) except the last, so that their
 /// concatenation is one deflate stream; the CRC of the parts is combined. The decompressed bytes are `body`.
 /// `None`: a part failed (the caller compresses the usual way).
-fn gzip_parallel(body: &[u8]) -> Option<Vec<u8>> {
+fn gzip_parallel(body: &[u8]) -> Option<Vec<Vec<u8>>> {
     let pool = GZIP_POOL.read().unwrap_or_else(|p| p.into_inner()).clone();
     gzip_parts(body, pool.as_deref())
 }
@@ -1032,12 +1033,12 @@ fn deflate_part(data: &[u8], last: bool) -> Option<(Vec<u8>, flate2::Crc)> {
 }
 
 /// `body` as one gzip member, compressed on this thread.
-fn gzip_one(body: &[u8]) -> Option<Vec<u8>> {
+fn gzip_one(body: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(gzip_member(vec![deflate_part(body, true)?], body.len()))
 }
 
 /// [`gzip_parallel`] on `pool`, or on scoped threads.
-fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> {
+fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<Vec<u8>>> {
     use flate2::Crc;
     let part = deflate_part;
     if let Some(pool) = pool {
@@ -1104,17 +1105,19 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> 
     Some(gzip_member(all, body.len()))
 }
 
-/// A gzip member of compressed parts (see [`gzip_parallel`]) of a body of `len` bytes.
-fn gzip_member(parts: Vec<(Vec<u8>, flate2::Crc)>, len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum::<usize>() + 18);
-    out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
+/// A gzip member of compressed parts (see [`gzip_parallel`]) of a body of `len` bytes, in pieces: together they would be
+/// a second copy.
+fn gzip_member(parts: Vec<(Vec<u8>, flate2::Crc)>, len: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(parts.len() + 2);
+    out.push(vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
     let mut crc = flate2::Crc::new();
-    for (bytes, c) in &parts {
-        out.extend_from_slice(bytes);
-        crc.combine(c);
+    for (bytes, c) in parts {
+        crc.combine(&c);
+        out.push(bytes);
     }
-    out.extend_from_slice(&crc.sum().to_le_bytes());
-    out.extend_from_slice(&(len as u32).to_le_bytes());
+    let mut end = crc.sum().to_le_bytes().to_vec();
+    end.extend_from_slice(&(len as u32).to_le_bytes());
+    out.push(end);
     out
 }
 
@@ -1137,20 +1140,24 @@ const WRITE_WHOLE: usize = 64 << 10;
 /// What a client has to read of a large answer in a second, after the first minute: the answer is in memory until then.
 const MIN_READ_RATE: usize = 16 << 10;
 
-/// Writes the body of a large answer to a client that keeps reading.
-fn write_paced(w: &mut impl Write, body: &[u8]) -> std::io::Result<()> {
+/// Writes the body of a large answer to a client that keeps reading; a piece is freed once it is written.
+fn write_paced(w: &mut impl Write, body: Vec<Vec<u8>>) -> std::io::Result<()> {
     let start = Instant::now();
-    let mut at = 0;
-    while at < body.len() {
-        match w.write(&body[at..body.len().min(at + (1 << 20))]) {
-            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-            Ok(n) => at += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+    let mut before = 0;
+    for body in body {
+        let mut at = 0;
+        while at < body.len() {
+            match w.write(&body[at..body.len().min(at + (1 << 20))]) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => at += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+            if start.elapsed() > Duration::from_secs(60 + ((before + at) / MIN_READ_RATE) as u64) {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
         }
-        if start.elapsed() > Duration::from_secs(60 + (at / MIN_READ_RATE) as u64) {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
+        before += at;
     }
     Ok(())
 }
@@ -1164,7 +1171,9 @@ fn write_framed(
     mut resp: Response,
     keep_alive: bool,
 ) -> std::io::Result<()> {
-    let mut body = std::mem::take(&mut resp.body);
+    let whole = std::mem::take(&mut resp.body);
+    let len = whole.len();
+    let mut body = vec![whole];
     // (traced requests only: an untraced response takes no clock reads)
     let mut sent = resp.on_sent.take().map(|f| SentGuard {
         f: Some(f),
@@ -1175,15 +1184,18 @@ fn write_framed(
         ok: false,
     });
     let mut gz = false;
-    if accept_gzip && body.len() > 256 {
-        if body.len() >= GZIP_PAR_MIN {
-            if let Some(c) = gzip_parallel(&body) {
+    // (the answer is there already, and may have filled the memory: without room for what a text that does not compress
+    // takes, it goes out as it is)
+    let room = len < GZIP_PAR_MIN || crate::memgov::fits(len / 2 * 3);
+    if accept_gzip && len > 256 && room {
+        if len >= GZIP_PAR_MIN {
+            if let Some(c) = gzip_parallel(&body[0]) {
                 body = c;
                 gz = true;
             }
         }
         if !gz {
-            if let Some(c) = gzip_one(&body) {
+            if let Some(c) = gzip_one(&body[0]) {
                 body = c;
                 gz = true;
             }
@@ -1199,7 +1211,7 @@ fn write_framed(
         resp.status,
         status_text(resp.status),
         ctype,
-        body.len()
+        body.iter().map(Vec::len).sum::<usize>()
     );
     if gz {
         head.push_str("content-encoding: gzip\r\n");
@@ -1218,16 +1230,20 @@ fn write_framed(
         body = Vec::new();
     }
     // (one write for a small answer; a large one is not copied)
-    if body.len() <= WRITE_WHOLE {
-        out.extend_from_slice(&std::mem::take(&mut body));
+    let small = body
+        .iter()
+        .take_while(|b| out.len() + b.len() <= 2 * WRITE_WHOLE)
+        .count();
+    for b in body.drain(..small) {
+        out.extend_from_slice(&b);
     }
     if let Some(g) = &mut sent {
         g.encoded = Some(Instant::now());
         g.gzip = gz;
-        g.bytes = out.len() + body.len();
+        g.bytes = out.len() + body.iter().map(Vec::len).sum::<usize>();
     }
     w.write_all(&out)?;
-    write_paced(w, &body)?;
+    write_paced(w, body)?;
     w.flush()?;
     if let Some(g) = &mut sent {
         g.ok = true;
@@ -1826,7 +1842,7 @@ mod gzip_tests {
         ] {
             let body: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8 ^ (i / 997) as u8).collect();
             for p in [None, Some(&pool), Some(&wide)] {
-                let gz = gzip_parts(&body, p).expect("compressed");
+                let gz = gzip_parts(&body, p).expect("compressed").concat();
                 let mut d = flate2::read::GzDecoder::new(&gz[..]);
                 let mut back = Vec::new();
                 d.read_to_end(&mut back).expect("valid gzip");
@@ -1843,8 +1859,8 @@ mod gzip_tests {
         for round in 0..20usize {
             let len = [300usize, 5000, 70_000, 250_000][round % 4] + round;
             let body: Vec<u8> = (0..len).map(|i| (i * 13 % 241) as u8 ^ (round as u8)).collect();
-            let one = super::gzip_one(&body).expect("compressed");
-            let par = gzip_parts(&body, Some(&pool)).expect("compressed");
+            let one = super::gzip_one(&body).expect("compressed").concat();
+            let par = gzip_parts(&body, Some(&pool)).expect("compressed").concat();
             for gz in [one, par] {
                 let mut back = Vec::new();
                 flate2::read::GzDecoder::new(&gz[..])
@@ -1871,10 +1887,10 @@ mod gzip_tests {
                     .expect("deflate");
                 out
             };
-            let one = super::gzip_one(&body).expect("compressed");
+            let one = super::gzip_one(&body).expect("compressed").concat();
             // (the deflate stream of one part: between the 10-byte header and the 8-byte trailer)
             assert_eq!(&one[10..one.len() - 8], &fresh[..], "round {round}");
-            let par = gzip_parts(&body, Some(&pool)).expect("compressed");
+            let par = gzip_parts(&body, Some(&pool)).expect("compressed").concat();
             for gz in [one, par] {
                 let mut back = Vec::new();
                 flate2::read::GzDecoder::new(&gz[..])
@@ -1900,12 +1916,12 @@ mod gzip_tests {
             let t = Instant::now();
             let mut sz = 0;
             for _ in 0..n {
-                sz = super::gzip_one(&body).unwrap().len();
+                sz = super::gzip_one(&body).unwrap().concat().len();
             }
             eprintln!("{name} one: {:?}/iter, {} -> {sz}", t.elapsed() / n as u32, body.len());
             let t = Instant::now();
             for _ in 0..n {
-                sz = gzip_parts(&body, Some(&pool)).unwrap().len();
+                sz = gzip_parts(&body, Some(&pool)).unwrap().concat().len();
             }
             eprintln!("{name} par2: {:?}/iter -> {sz}", t.elapsed() / n as u32);
             let t = Instant::now();

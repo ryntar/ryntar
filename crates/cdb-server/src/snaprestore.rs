@@ -512,49 +512,66 @@ struct RestoreIndex {
     aliases: Vec<(String, AliasMeta)>,
     /// restored segment base (under the new index uuid) -> segment base recorded in the snapshot
     sources: HashMap<String, String>,
+    /// shards the snapshot does not have
+    failed: usize,
 }
 
 /// Parses and validates one index of a snapshot payload. The payload is repository content — external,
 /// possibly corrupt or forged — so every count is bounded and every name is checked here.
-fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
+fn plan_index(target: &str, text: &[u8]) -> EsResult<RestoreIndex> {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        meta: IndexMeta,
+        shards: Vec<StoredShard>,
+        #[serde(default)]
+        aliases: Map<String, J>,
+    }
+    #[derive(serde::Deserialize)]
+    struct StoredShard {
+        seq: u64,
+        #[serde(default)]
+        failed: bool,
+        segs: Vec<SegFile>,
+    }
     let bad = |why: String| restore_err(format!("[{target}] invalid snapshot metadata: {why}"));
-    // bounds are checked on the raw JSON first: nothing is allocated from untrusted counts
-    let n_shards = v["meta"]["shards"].as_u64().unwrap_or(0);
-    if n_shards == 0 || n_shards > MAX_SHARDS as u64 {
+    // (not as a tree of values: the mapping and the deleted rows would take many times their size)
+    let Stored {
+        mut meta,
+        shards: stored,
+        aliases: named,
+    } = util::read_deep(text).map_err(|e| bad(e.to_string()))?;
+    // nothing is allocated from these counts before they are checked
+    if meta.shards == 0 || meta.shards as u64 > MAX_SHARDS as u64 {
         return Err(bad(format!(
             "number of shards [{}] must be in 1..={MAX_SHARDS}",
-            v["meta"]["shards"]
+            meta.shards
         )));
     }
-    if v["meta"]["replicas"].as_u64().is_some_and(|r| r > MAX_REPLICAS as u64) {
+    if meta.replicas as u64 > MAX_REPLICAS as u64 {
         return Err(bad(format!(
             "number of replicas [{}] exceeds {MAX_REPLICAS}",
-            v["meta"]["replicas"]
+            meta.replicas
         )));
     }
-    let raw_shards = v["shards"]
-        .as_array()
-        .ok_or_else(|| bad("shards is not an array".into()))?;
-    if raw_shards.len() as u64 != n_shards {
-        return Err(bad(format!("{} shard entries for {n_shards} shards", raw_shards.len())));
+    if stored.len() != meta.shards as usize {
+        return Err(bad(format!(
+            "{} shard entries for {} shards",
+            stored.len(),
+            meta.shards
+        )));
     }
-    let mut meta: IndexMeta = serde_json::from_value(v["meta"].clone()).map_err(|e| bad(e.to_string()))?;
     meta.uuid = util::uuid();
     meta.routing = vec![Routing::default(); meta.shards as usize];
     if let Some(o) = meta.body.as_object_mut() {
         o.remove("aliases");
     }
-    let mut shards = Vec::with_capacity(raw_shards.len());
+    let failed = stored.iter().filter(|s| s.failed).count();
+    let mut shards = Vec::with_capacity(stored.len());
     let mut sources = HashMap::new();
-    for (sh, man) in raw_shards.iter().enumerate() {
-        let seq = man["seq"]
-            .as_u64()
-            .ok_or_else(|| bad(format!("shard {sh}: seq is not a number")))?;
-        if man["segs"].as_array().is_none_or(|a| a.len() > MAX_SEGS_PER_SHARD) {
-            return Err(bad(format!("shard {sh}: segs is missing or too long")));
+    for (sh, StoredShard { seq, mut segs, .. }) in stored.into_iter().enumerate() {
+        if segs.len() > MAX_SEGS_PER_SHARD {
+            return Err(bad(format!("shard {sh}: too many segments")));
         }
-        let mut segs: Vec<SegFile> = serde::Deserialize::deserialize(&man["segs"])
-            .map_err(|e: serde_json::Error| bad(format!("shard {sh}: {e}")))?;
         for f in &mut segs {
             if f.files.is_empty() || f.files.len() > MAX_FILES_PER_SEG {
                 return Err(bad(format!(
@@ -585,10 +602,10 @@ fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
         shards.push((seq, segs));
     }
     let mut aliases = Vec::new();
-    for (a, m) in v["aliases"].as_object().into_iter().flatten() {
-        crate::api::valid_index_name(a).map_err(|_| bad(format!("invalid alias name [{}]", a.escape_debug())))?;
-        let m = serde_json::from_value(m.clone()).map_err(|e| bad(format!("alias [{a}]: {e}")))?;
-        aliases.push((a.clone(), m));
+    for (a, m) in named {
+        crate::api::valid_index_name(&a).map_err(|_| bad(format!("invalid alias name [{}]", a.escape_debug())))?;
+        let m = serde_json::from_value(m).map_err(|e| bad(format!("alias [{a}]: {e}")))?;
+        aliases.push((a, m));
     }
     Ok(RestoreIndex {
         target: target.to_string(),
@@ -596,6 +613,7 @@ fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
         shards,
         aliases,
         sources,
+        failed,
     })
 }
 
@@ -630,7 +648,8 @@ const KEYS: [&str; 14] = [
     "quiet",
 ];
 
-fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult<Plan> {
+fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> EsResult<Plan> {
+    let info = &doc.head;
     let at = format!("[default:{rname}:{snap}/{}]", info["uuid"].as_str().unwrap_or("_na_"));
     let err = |why: String| restore_err(format!("{at} {why}"));
     let state = info["state"].as_str().unwrap_or("SUCCESS");
@@ -650,8 +669,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
     let changes = Changes::parse(b)?;
     let pats = body_indices(b)?;
 
-    let empty = Map::new();
-    let payload = info["payload"].as_object().unwrap_or(&empty);
+    let payload: HashMap<&str, &[u8]> = doc.indices().collect();
     let in_streams: HashSet<String> = info["streams"]
         .as_object()
         .into_iter()
@@ -664,11 +682,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
         .into_iter()
         .flat_map(|o| o.keys().map(String::as_str))
         .collect();
-    let have: Vec<&str> = payload
-        .keys()
-        .map(String::as_str)
-        .chain(stream_names.iter().copied())
-        .collect();
+    let have: Vec<&str> = doc.indices().map(|x| x.0).chain(stream_names.iter().copied()).collect();
     let mut picked = select(&have, pats.as_deref(), ignore)?;
     let rename = Rename::parse(b)?;
     let renamed = |n: &str| rename.as_ref().map_or_else(|| Ok(n.to_string()), |r| r.apply(n));
@@ -679,12 +693,12 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
         }
         let def = &info["streams"][*s];
         let backing = crate::datastream::indices_of(def);
-        picked.extend(backing.iter().filter(|i| payload.contains_key(*i)).cloned());
+        picked.extend(backing.iter().filter(|i| payload.contains_key(i.as_str())).cloned());
         let name = renamed(s)?;
         let mut new = def.clone();
         new["indices"] = json!(backing
             .iter()
-            .filter(|i| payload.contains_key(*i))
+            .filter(|i| payload.contains_key(i.as_str()))
             .map(|i| renamed(i))
             .collect::<EsResult<Vec<_>>>()?);
         if srv.meta("data_streams").contains_key(&name) {
@@ -699,10 +713,10 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
     }
 
     let mut indices = Vec::new();
-    let mut from: HashMap<String, &String> = HashMap::new();
+    let mut from: HashMap<String, &str> = HashMap::new();
     let mut failed_shards = 0;
     let mut order = crate::jmap::JavaMap::default();
-    for name in payload.keys().filter(|n| picked.contains(*n)) {
+    for name in doc.indices().map(|x| x.0).filter(|n| picked.contains(*n)) {
         let target = renamed(name)?;
         order.put(&target);
         if let Some(prev) = from.insert(target.clone(), name) {
@@ -714,18 +728,11 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
     // (the order Elasticsearch restores, refuses and names them in)
     for target in order.keys() {
         let name = from[&target];
-        let v = &payload[name];
-        let failed = v["shards"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|s| s["failed"] == true)
-            .count();
-        if failed > 0 && !partial {
+        let mut p = plan_index(&target, payload[name])?;
+        if p.failed > 0 && !partial {
             return Err(err(format!("index [{name}] wasn't fully snapshotted - cannot restore")));
         }
-        failed_shards += failed;
-        let mut p = plan_index(&target, v)?;
+        failed_shards += p.failed;
         if !include_aliases || in_streams.contains(name) && !streams.is_empty() {
             p.aliases.clear();
         }
@@ -1507,7 +1514,7 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
     let missing = || restore_err(format!("[{rname}:{snap}] snapshot does not exist"));
     valid_snapshot_name(rname, snap).map_err(|_| missing())?;
     let info = match repo::read_doc(&*st, snap)? {
-        Some(Ok(v)) if repo::in_progress(&v) => return Err(missing()),
+        Some(Ok(v)) if repo::in_progress(&v.head) => return Err(missing()),
         Some(Ok(v)) => v,
         Some(Err(e)) => {
             return Err(EsError::new(
@@ -1518,8 +1525,9 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
         }
         None => return Err(missing()),
     };
-    let plan = make_plan(srv, rname, snap, &info, &b)?;
+    let plan = crate::api::guarded_reading(|| make_plan(srv, rname, snap, &info, &b))?;
     drop(info);
+    crate::memgov::commit();
     // (from here on the snapshot cannot be deleted)
     let mut reserved = Reserved::new(srv, rname, snap, &plan)?;
     let note = note(srv, &plan)?;
@@ -1604,6 +1612,10 @@ mod tests {
         let p: Vec<char> = "[".repeat(1_000_000).chars().collect();
         assert!(java_mistake(&p).is_some());
         assert!(java_mistake(&"[a[b[c]]]+".chars().collect::<Vec<_>>()).is_none());
+    }
+
+    fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
+        super::plan_index(target, v.to_string().as_bytes())
     }
 
     fn index_payload(shards: u64, shard_entries: usize, base: &str, ext: &str) -> J {

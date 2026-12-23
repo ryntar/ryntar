@@ -70,6 +70,16 @@ fn grown(root: &J, places: &[Vec<Step>]) -> usize {
     places.iter().filter_map(|q| at(root, q)).map(one).sum()
 }
 
+/// About what the objects of `target` take that get a new key from `patch`, at any depth ([`json::merge`]).
+fn merge_grown(target: &J, patch: &J) -> usize {
+    let (J::Obj(t), J::Obj(p)) = (target, patch) else {
+        return 0;
+    };
+    let below: usize = p.iter().filter_map(|(k, v)| Some(merge_grown(t.get(k)?, v))).sum();
+    let new = p.iter().any(|(k, v)| *v != J::Null && !t.contains_key(k));
+    below + if new { grown(target, &[Vec::new()]) } else { 0 }
+}
+
 fn text(v: &J) -> Reply {
     Reply::Bulk(v.to_text().into_bytes())
 }
@@ -99,7 +109,19 @@ fn write_each_or(
     bad: Bad,
     f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
-    let r = write_each(c, key, p, f);
+    write_each_told(c, key, p, bad, |_| 0, f)
+}
+
+/// [`write_each_or`]; `told`: the bytes of what the reply says of a value.
+fn write_each_told(
+    c: &mut Ctx,
+    key: &[u8],
+    p: &Path,
+    bad: Bad,
+    told: impl Fn(&J) -> usize,
+    f: impl FnMut(&mut J) -> Result<Reply, String>,
+) -> Result<Vec<Result<Reply, String>>, Reply> {
+    let r = write_all(c, key, p, told, f);
     let Some(b) = bad else { return r };
     match r {
         Err(Reply::Err(e)) if e.contains("does not exist") => Err(Reply::Err(bad_path(p, b))),
@@ -153,6 +175,16 @@ fn write_each(
     c: &mut Ctx,
     key: &[u8],
     p: &Path,
+    f: impl FnMut(&mut J) -> Result<Reply, String>,
+) -> Result<Vec<Result<Reply, String>>, Reply> {
+    write_all(c, key, p, |_| 0, f)
+}
+
+fn write_all(
+    c: &mut Ctx,
+    key: &[u8],
+    p: &Path,
+    told: impl Fn(&J) -> usize,
     mut f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
     let root = match doc(c, key)? {
@@ -164,7 +196,8 @@ fn write_each(
         return Err(missing(p));
     }
     let mut out = Vec::with_capacity(found.len());
-    crate::refuse::room(found.len() * 100 + grown(root, &found));
+    let told: usize = found.iter().filter_map(|q| at(root, q)).map(told).sum();
+    crate::refuse::room(found.len() * 100 + grown(root, &found) + told);
     let Some(root) = doc_mut(c, key)? else {
         return Err(no_key());
     };
@@ -348,8 +381,13 @@ pub fn mset(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         todo.push((t[0].clone(), p, v));
     }
+    // (their own copies of documents that a copy or a snapshot has too: all of them, or nothing is changed)
+    for (k, ..) in &todo {
+        c.prepare(k);
+    }
     for (i, (k, p, v)) in todo.into_iter().enumerate() {
-        let r = set_at(c, &k, &p, v, false, false);
+        // (what a path selects depends on what was set before it)
+        let r = c.step(|c| set_at(c, &k, &p, v, false, false)).unwrap_or_else(Err);
         let e = match r {
             Err(e) => e,
             Ok(_) if json::too_many() => json::too_many_error(),
@@ -796,13 +834,18 @@ pub fn arrpop(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Some(Ok(i)) => i,
         Some(Err(e)) => return e,
     };
-    match write_each_or(c, &a[1], &p, Some((false, "an array")), |v| match v {
+    let place = |len: usize| {
+        let len = len as i64;
+        (if idx < 0 { (len + idx).max(0) } else { idx.min(len - 1) }) as usize
+    };
+    // (a text that grows is in memory up to three times)
+    let told = |v: &J| match v {
+        J::Arr(x) if !x.is_empty() => 3 * x[place(x.len())].text_len(),
+        _ => 0,
+    };
+    match write_each_told(c, &a[1], &p, Some((false, "an array")), told, |v| match v {
         J::Arr(x) if x.is_empty() => Ok(Reply::Nil),
-        J::Arr(x) => {
-            let len = x.len() as i64;
-            let i = if idx < 0 { (len + idx).max(0) } else { idx.min(len - 1) };
-            Ok(text(&x.remove(i as usize)))
-        }
+        J::Arr(x) => Ok(text(&x.remove(place(x.len())))),
         _ => Err(String::new()),
     }) {
         Ok(items) => shaped(&p, items),
@@ -926,7 +969,11 @@ pub fn merge(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return e;
     }
     let more = match doc(c, &a[1]) {
-        Ok(Some(r)) => grown(r, &found),
+        Ok(Some(r)) => found
+            .iter()
+            .filter_map(|q| at(r, q))
+            .map(|x| merge_grown(x, &patch))
+            .sum(),
         _ => 0,
     };
     crate::refuse::room(more);

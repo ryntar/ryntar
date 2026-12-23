@@ -56,6 +56,8 @@ struct State {
     seq: u64,
     /// Bytes of the current journal file, written or buffered.
     size: u64,
+    /// A record went past the buffer ([`Aof::append_long`]): it still has to reach the disk.
+    long: bool,
 }
 
 /// What of the current file is good.
@@ -273,6 +275,7 @@ impl Aof {
                 buf: Vec::new(),
                 seq: 0,
                 size,
+                long: false,
             }),
             more: Condvar::new(),
             wlock: Mutex::new(Written {
@@ -355,6 +358,7 @@ impl Aof {
         }
         st.size += len;
         st.seq += 1;
+        st.long = true;
         let s = st.seq;
         self.more.notify_one();
         s
@@ -386,8 +390,8 @@ impl Aof {
         loop {
             let stopping = stop.load(Ordering::Relaxed);
             {
-                let st = self.st.lock().unwrap_or_else(|p| p.into_inner());
-                if st.buf.is_empty() && !stopping {
+                let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+                if !std::mem::take(&mut st.long) && st.buf.is_empty() && !stopping {
                     let wait = if self.fsync() == Fsync::Always {
                         Duration::from_millis(100)
                     } else {

@@ -222,6 +222,10 @@ impl Pending {
         self.more.notify_one();
     }
 
+    fn is_empty(&self) -> bool {
+        self.q.lock().unwrap_or_else(|p| p.into_inner()).order.is_empty()
+    }
+
     /// Up to `n` changes, the oldest first; waits a little for one.
     fn take(&self, n: usize) -> Vec<HashChange> {
         let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
@@ -488,9 +492,16 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
     // (after a crash nobody knows what was still to be indexed: every hash goes again, those that are in are refused
     // by their version)
     let clean = mark.as_ref().is_none_or(|m| std::fs::remove_file(m).is_ok());
+    // (the hashes to send again, from which version on, and the place that is reached: a part each time nothing else
+    // waits)
+    let mut walk: Option<(u64, usize)> = None;
     if !clean && !kv.repl.replica.load(Ordering::Relaxed) {
-        p.add(kv.hashes_since(0), true);
+        walk = Some((0, 0));
     }
+    let since = |walk: Option<(u64, usize)>| {
+        let t = (crate::util::now_ms() as u64).saturating_sub(600_000) * 1000;
+        Some((walk.map_or(t, |w| w.0.min(t)), 0))
+    };
     // (when to look for documents without a hash; after a change of the primary once more a little later: what the
     // former one had sent may still arrive)
     let mut look: Vec<std::time::Instant> = Vec::new();
@@ -512,8 +523,7 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
         // (a new primary: the last changes of the former one may not have reached the index. Versions are times)
         let was = std::mem::replace(&mut replica, kv.repl.replica.load(Ordering::Relaxed));
         if was && !replica {
-            let since = (crate::util::now_ms() as u64).saturating_sub(600_000) * 1000;
-            p.add(kv.hashes_since(since), true);
+            walk = since(walk);
             let now = std::time::Instant::now();
             look = vec![now, now + Duration::from_secs(30)];
         }
@@ -521,14 +531,21 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
             let Some(core) = core.upgrade() else { return };
             look.remove(0);
             let over = || stop.load(Ordering::Relaxed) || kv.repl.replica.load(Ordering::Relaxed);
-            let since = (crate::util::now_ms() as u64).saturating_sub(600_000) * 1000;
-            p.add(kv.hashes_since(since), true);
+            walk = since(walk);
             if !stale_docs(&core, &kv, &over, &mut |gone| p.add(gone, true)) && !over() {
                 look.push(std::time::Instant::now() + Duration::from_secs(10));
             }
         }
+        if let Some((from, at)) = walk.filter(|_| p.is_empty()) {
+            let (part, next) = kv.hashes(None, from, at);
+            walk = next.map(|at| (from, at));
+            p.add(part, true);
+        }
         let batch = p.take(1000);
         if batch.is_empty() {
+            if walk.is_some() {
+                continue;
+            }
             if stop.load(Ordering::Relaxed) {
                 if let Some(m) = mark.filter(|_| !replica && look.is_empty()) {
                     let _ = std::fs::write(m, b"");
@@ -1982,6 +1999,8 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         run: crate::memgov::command,
         commit: crate::memgov::commit,
         room: crate::memgov::reserve,
+        left: crate::memgov::left,
+        accepted: |f| crate::memgov::acknowledged(f),
     });
     cdb_kv::cmd::limit_replies(match SHARED.load(Ordering::Relaxed) {
         0 => Memory::of(cfg)?.limit + k.maxmemory.unwrap_or(0),
@@ -2223,11 +2242,15 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     crate::http::error_body(e.status, &e.typ, &e.reason),
                 ));
             }
-            let now = kv.declare_index(name, prefix.as_bytes());
-            let mut n = now.len();
-            let mut errors = Vec::new();
-            for chunk in now.chunks(1000) {
-                let (mut left, mut refused) = index_hashes(core, &kv, chunk.to_vec());
+            kv.declare_index(name, prefix.as_bytes());
+            let mut n = 0;
+            let (mut errors, mut lost) = (Vec::new(), 0);
+            let mut at = Some(0);
+            while let Some(from) = at {
+                let (now, next) = kv.hashes(Some(name), 0, from);
+                at = next;
+                n += now.len();
+                let (mut left, mut refused) = index_hashes(core, &kv, now);
                 for _ in 0..20 {
                     if left.is_empty() {
                         break;
@@ -2245,12 +2268,13 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     ));
                 }
                 n -= refused.len();
+                lost += refused.len();
                 errors.append(&mut refused);
+                errors.truncate(10);
             }
             let mut r = json!({"acknowledged": true, "indexed": n});
             if !errors.is_empty() {
-                r["refused"] = json!(errors.len());
-                errors.truncate(10);
+                r["refused"] = json!(lost);
                 r["errors"] = json!(errors);
             }
             out(200, r)

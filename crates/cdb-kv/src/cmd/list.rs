@@ -204,7 +204,7 @@ pub fn linsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let Some(p) = pos else { return Reply::Int(-1) };
-    let Ok(Some(l)) = c.list_mut(&a[1], false) else {
+    let Ok(Some(l)) = c.list_mut(&a[1], true) else {
         return Reply::Int(0);
     };
     l.insert(if before { p } else { p + 1 }, a[4].clone());

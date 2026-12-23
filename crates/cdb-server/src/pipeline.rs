@@ -499,6 +499,7 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
             let at = |i: i64| i.clamp(0, all.len() as i64) as usize;
             let with_value = (0..values.len()).filter(|i| present(&values[*i]).is_some());
             for (n, i) in with_value.enumerate() {
+                crate::util::in_time();
                 // it ends just before the bucket, moved right by `shift`
                 let end = (n as i64).saturating_add(*shift);
                 let start = end.saturating_sub((*window).try_into().unwrap_or(i64::MAX));

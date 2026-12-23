@@ -322,6 +322,8 @@ thread_local! {
     static STOPPABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`request`].
     static PHASE: std::cell::Cell<Phase> = const { std::cell::Cell::new(Phase::None) };
+    /// how often a [`request`] of the thread came to a [`commit`]
+    static COMMITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// See [`note_change`].
     static NOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// An allocation of the thread was refused just now.
@@ -424,28 +426,44 @@ enum Phase {
 
 /// Runs a request: it may be ended at any allocation until it calls [`commit`]. The error arrives at [`guarded`].
 pub fn request<T>(f: impl FnOnce() -> T) -> T {
-    struct Back(Phase);
+    struct Back {
+        phase: Phase,
+        stoppable: bool,
+    }
     impl Drop for Back {
         fn drop(&mut self) {
-            PHASE.set(self.0);
+            let changed = has_changed();
+            PHASE.set(self.phase);
             TAKEN.set(0);
+            STOPPABLE.set(self.stoppable);
+            // (a request within another one: what it changed, that one has changed)
+            if changed && matches!(self.phase, Phase::Open | Phase::Changed) {
+                commit();
+            }
         }
     }
-    let _back = Back(PHASE.replace(Phase::Open));
+    let _back = Back {
+        phase: PHASE.replace(Phase::Open),
+        stoppable: STOPPABLE.replace(true),
+    };
     TAKEN.set(0);
     // (those of the request before)
     WAITS.set(None);
     NOTED.set(false);
-    // (within `_back`: what was stoppable before is so again after it)
-    let before = STOPPABLE.replace(true);
-    struct Stop(bool);
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            STOPPABLE.set(self.0);
-        }
-    }
-    let _stop = Stop(before);
     f()
+}
+
+/// How many bytes more fit now. (No limit is known before the governor is set.)
+pub fn left() -> usize {
+    match GOV.ceiling() {
+        0 => usize::MAX,
+        c => (c / 100 * REFUSE).saturating_sub(GOV.used()),
+    }
+}
+
+/// Whether `bytes` more fit, for work that has a cheaper way.
+pub fn fits(bytes: usize) -> bool {
+    with_stop(false, || has_room(bytes))
 }
 
 /// Before the [`commit`] of a [`request`]: what follows it will take about `bytes`, and could not be refused then. The
@@ -468,7 +486,10 @@ pub fn commit() {
     match PHASE.get() {
         Phase::Reads => return,
         Phase::None => {}
-        Phase::Open | Phase::Changed => PHASE.set(Phase::Changed),
+        Phase::Open | Phase::Changed => {
+            PHASE.set(Phase::Changed);
+            COMMITS.set(COMMITS.get().wrapping_add(1));
+        }
     }
     // (outside of a request: until the end of the [`stoppable`] part this is in)
     STOPPABLE.set(false);
@@ -477,14 +498,15 @@ pub fn commit() {
 /// Runs a step that changes something within a larger piece of work, which goes on as it was before: what follows may
 /// be ended again. Who calls it takes care that the change is told, whatever becomes of the rest.
 pub fn apart<T>(f: impl FnOnce() -> T) -> T {
-    struct Back(Phase, bool);
+    struct Back(Phase, bool, u32);
     impl Drop for Back {
         fn drop(&mut self) {
             PHASE.set(self.0);
             STOPPABLE.set(self.1);
+            COMMITS.set(self.2);
         }
     }
-    let _back = Back(PHASE.replace(Phase::None), STOPPABLE.get());
+    let _back = Back(PHASE.replace(Phase::None), STOPPABLE.get(), COMMITS.get());
     f()
 }
 
@@ -521,14 +543,15 @@ pub fn command(f: &mut dyn FnMut()) -> Option<String> {
 }
 
 fn with_stop<T>(on: bool, f: impl FnOnce() -> T) -> T {
-    struct Back(bool);
+    struct Back(bool, u32);
     impl Drop for Back {
         fn drop(&mut self) {
-            // (a part that has begun to change things leaves a request that must not be ended)
-            STOPPABLE.set(self.0 && PHASE.get() != Phase::Changed);
+            // (a part that has begun to change things leaves a request that must not be ended; one that has changed
+            // nothing itself leaves what is around it as it was, also after a change before that)
+            STOPPABLE.set(self.0 && COMMITS.get() == self.1);
         }
     }
-    let _back = Back(STOPPABLE.replace(on));
+    let _back = Back(STOPPABLE.replace(on), COMMITS.get());
     f()
 }
 
@@ -1218,6 +1241,38 @@ mod tests {
         );
         // a limit far below the container is followed too
         assert_eq!(Sizes::of(64 * MB, 4096 * MB).builds, 1);
+    }
+
+    #[test]
+    fn parts_and_requests_within_each_other() {
+        request(|| {
+            stoppable(|| unstoppable(|| assert!(!STOPPABLE.get())));
+            assert!(STOPPABLE.get());
+            commit();
+            assert!(!STOPPABLE.get());
+            stoppable(|| {
+                // (a part that changes nothing leaves the one around it as it was, though something changed before)
+                stoppable(|| ());
+                unstoppable(|| ());
+                assert!(STOPPABLE.get());
+                stoppable(commit);
+                assert!(!STOPPABLE.get());
+            });
+            assert!(!STOPPABLE.get());
+        });
+        assert!(!STOPPABLE.get());
+        request(|| {
+            request(|| ());
+            assert!(STOPPABLE.get() && !has_changed());
+            apart(|| request(commit));
+            assert!(STOPPABLE.get() && !has_changed());
+            stoppable(|| {
+                request(commit);
+                assert!(!STOPPABLE.get());
+            });
+            assert!(!STOPPABLE.get() && has_changed());
+        });
+        assert!(!STOPPABLE.get() && PHASE.get() == Phase::None);
     }
 
     #[test]

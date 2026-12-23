@@ -234,7 +234,7 @@ fn age(st: &dyn ObjectStore) {
 fn no_garbage(st: &dyn ObjectStore) {
     let mut used = HashSet::new();
     for n in st.list("snap-").unwrap() {
-        let v: J = serde_json::from_slice(&st.get(&n).unwrap().unwrap()).unwrap();
+        let v = snaprepo::Doc::new(st.get(&n).unwrap().unwrap()).unwrap();
         snaprepo::referenced(&v, &mut used).expect("a finished snapshot");
     }
     let mut have: HashSet<String> = st.list("blobs/").unwrap().into_iter().collect();

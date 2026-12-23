@@ -3430,13 +3430,18 @@ impl Index {
     ) -> EsResult<()> {
         let mut stack = vec![Waiting::at(&prefix, obj)];
         // most mappings have none of these: the checks then cost nothing per key
-        let (has_disabled, has_flattened, has_nested) = {
+        let has = || {
             let m = self.mapping_brief();
             (!m.disabled.is_empty(), !m.flattened.is_empty(), !m.nested.is_empty())
         };
+        let (mut has_disabled, mut has_flattened, mut has_nested) = has();
+        let mut learned = false;
         while let Some(next) = stack.pop() {
             let prefix = next.path();
             for (k, v) in next.obj {
+                if std::mem::take(&mut learned) {
+                    (has_disabled, has_flattened, has_nested) = has();
+                }
                 path_length(prefix.len() + 1 + k.len())?;
                 let path = if prefix.is_empty() {
                     k.clone()
@@ -3469,6 +3474,7 @@ impl Index {
                         let (mut as_field, mut as_nested) = (false, false);
                         if self.new_object(&path) {
                             self.add_dynamic(&path, v)?;
+                            learned = true;
                             let m = self.mapping_brief();
                             // a dynamic template may map the object as a field that is written as one
                             as_field = m.get(&path).is_some();
@@ -3477,7 +3483,7 @@ impl Index {
                         if as_nested {
                             self.index_nested(&path, v, out, scope, state, &mut stack)?;
                         } else if as_field {
-                            self.index_value(&path, v, out)?;
+                            self.index_new(&path, v, out)?;
                         } else {
                             stack.push(Waiting::below(&prefix, k, o));
                         }
@@ -3517,13 +3523,14 @@ impl Index {
                         // every leaf field collects its values from all the objects.
                         if self.new_object(&path) {
                             self.add_dynamic(&path, probe)?;
+                            learned = true;
                             let (as_field, as_nested) = {
                                 let m = self.mapping_brief();
                                 (m.get(&path).is_some(), m.nested.contains_key(&path))
                             };
                             if as_field {
                                 // mapped by a dynamic template as a field that is written as an object
-                                self.index_value(&path, v, out)?;
+                                self.index_new(&path, v, out)?;
                                 continue;
                             }
                             if as_nested {
@@ -3549,6 +3556,11 @@ impl Index {
                     }
                     if !self.add_dynamic(&path, probe)? {
                         continue; // dynamic: false
+                    }
+                    learned = true;
+                    if self.mapping_brief().flattened.contains(&path) {
+                        self.index_flattened(&path, v, out)?;
+                        continue;
                     }
                 }
                 if let J::Object(o) = v {
@@ -3615,7 +3627,8 @@ impl Index {
         if known.as_ref().is_none_or(|s| s.dims != 0) {
             return Ok(known);
         }
-        if !self.learns {
+        // (a replica takes what its primary took, and masters before 1.4 do not keep them: then each copy for itself)
+        if !self.learns && !crate::mapping::is_fixed_but_quiet() {
             return Err(crate::mapping::not_agreed(path));
         }
         self.mapping.change_own(|m| {
@@ -3810,6 +3823,14 @@ impl Index {
             }
         }
         Ok(())
+    }
+
+    /// Indexes the value a dynamic template has just made the field `path` for.
+    fn index_new(&self, path: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
+        if self.mapping_brief().flattened.contains(path) {
+            return self.index_flattened(path, v, out);
+        }
+        self.index_value(path, v, out)
     }
 
     /// A `flattened` object: every leaf is a keyword value of the field itself and of the hidden field of
@@ -8102,20 +8123,7 @@ pub struct SegFile {
     pub deletes: Option<Vec<u8>>,
 }
 
-impl SegFile {
-    /// As a tree of values, where one is needed: the deleted rows as base64. As a list each of their bytes would be a
-    /// value of its own, seventy bytes long.
-    pub fn tree(&self) -> J {
-        use base64::Engine;
-        let text = self
-            .deletes
-            .as_ref()
-            .map(|d| base64::engine::general_purpose::STANDARD.encode(d));
-        serde_json::json!({"id": self.id, "base": self.base, "files": self.files, "deletes": text})
-    }
-}
-
-/// Bytes as a list of numbers, as manifests have them, or as base64 ([`SegFile::tree`]).
+/// Bytes as a list of numbers, as manifests have them, or as base64 (the descriptions of snapshots of some versions).
 fn bytes_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
     struct Bytes;
     impl<'de> serde::de::Visitor<'de> for Bytes {

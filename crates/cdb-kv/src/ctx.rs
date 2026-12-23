@@ -318,6 +318,15 @@ impl<'a> Ctx<'a> {
         Some(e)
     }
 
+    /// Runs a step of a command that has changed something already, or takes care of what it had: the step may be refused
+    /// until it changes something itself. What was accepted before is not refused.
+    pub fn step<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> Result<T, Reply> {
+        if self.loading {
+            return Ok(f(self));
+        }
+        crate::refuse::run(|| f(self))
+    }
+
     /// Before a command changes another key and then this one: what [`Ctx::change`] does to it before the change.
     pub fn prepare(&mut self, key: &[u8]) {
         let h = self.kv.db.hash(key);

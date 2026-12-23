@@ -4217,6 +4217,7 @@ pub fn search_with(
     );
     hits_obj.insert("hits".into(), J::Array(hits));
     let mut out = Map::new();
+    // (its place: the time may end while the aggregations are put together)
     out.insert("timed_out".into(), J::Bool(timed_out));
     if req.terminate_after > 0 {
         out.insert("terminated_early".into(), J::Bool(terminated));
@@ -4236,7 +4237,18 @@ pub fn search_with(
     crate::obs::stage(&trace, 0, "response", t_resp, || J::Null);
     if let Some(a) = &req.aggs {
         let t_red = Instant::now();
-        out.insert("aggregations".into(), aggs::reduce(a, shard_aggs)?);
+        let reduced = match req.deadline {
+            None => aggs::reduce(a, shard_aggs)?,
+            Some(end) => match crate::util::finished_by(end, || aggs::reduce(a, shard_aggs)) {
+                Some(r) => r?,
+                // (as of shards whose time ended: nothing was found)
+                None => {
+                    out.insert("timed_out".into(), J::Bool(true));
+                    aggs::reduce(a, Vec::new())?
+                }
+            },
+        };
+        out.insert("aggregations".into(), reduced);
         crate::obs::observe("search_stage_seconds", &[("stage", "reduce")], t_red.elapsed());
         if let Some(t) = &trace {
             t.span("aggs.reduce", t_red, json!({}));

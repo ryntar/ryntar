@@ -290,8 +290,7 @@ fn read_catalog(
 }
 
 /// Whether a request may be ended at any allocation until it changes something (see `memgov::request`): all but those of
-/// the other nodes that change something, which are parts of a write that has begun, and those of snapshots, which leave
-/// files in a repository on their way.
+/// the other nodes that change something, which are parts of a write that has begun.
 pub(crate) fn may_end(req: &Request) -> bool {
     let segments = req.segments();
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
@@ -301,7 +300,6 @@ pub(crate) fn may_end(req: &Request) -> bool {
             "query" | "dfs" | "fetch" | "suggest" | "numbers" | "segments" | "textstats" | "get"
         ),
         ["_internal", ..] => false,
-        ["_snapshot" | "_slm", ..] => crate::auth::required_role(&req.method, &parts) == crate::auth::Role::Read,
         _ => true,
     }
 }
