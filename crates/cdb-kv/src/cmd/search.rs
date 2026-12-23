@@ -8,6 +8,7 @@ use crate::ctx::Ctx;
 use crate::json::{self, Path, J};
 use crate::resp::Reply;
 use crate::types::{Bytes, Value};
+use cdb_common::sync::firm;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -119,6 +120,8 @@ struct Cache {
     volatile: BTreeSet<(i64, Bytes)>,
     /// About how many bytes all this takes.
     mem: usize,
+    /// Every key of the index was looked at once.
+    built: bool,
 }
 
 struct Cached {
@@ -128,7 +131,8 @@ struct Cached {
     doc: Option<Arc<Doc>>,
 }
 
-/// About how many bytes a key takes in a [`Cache`]: its document, and its places in the lists of terms and values.
+/// About how many bytes a key takes in a [`Cache`]: its document, and its places in the lists of terms and values. What
+/// those lists take for a term or value of their own is counted where it comes in and goes ([`Cache::add`]).
 fn entry_mem(key: &[u8], d: Option<&Doc>) -> usize {
     let mut n = 200 + 2 * key.len();
     if let Some(d) = d {
@@ -149,6 +153,9 @@ fn entry_mem(key: &[u8], d: Option<&Doc>) -> usize {
     n
 }
 
+/// About what the lists of a [`Cache`] take for one term or value, beside its text.
+const VALUE_MEM: usize = 160;
+
 impl Cache {
     /// Puts what the key holds now (None: no key) in place of what was built for it.
     /// `force`: the key changed in this command, before its version did.
@@ -162,7 +169,7 @@ impl Cache {
             if o.exp != 0 {
                 self.volatile.remove(&(o.exp, key.to_vec()));
             }
-            self.mem -= entry_mem(key, o.doc.as_deref());
+            self.mem = self.mem.saturating_sub(entry_mem(key, o.doc.as_deref()));
             if let Some(d) = o.doc {
                 self.sub(ix, &d);
                 self.by_id.remove(&d.id);
@@ -172,10 +179,11 @@ impl Cache {
         let doc = build_doc(ix, key, &e.val, id()).map(Arc::new);
         if let Some(d) = &doc {
             self.add(ix, d);
-            self.by_id.insert(d.id, d.clone());
+            firm(|| self.by_id.insert(d.id, d.clone()));
         }
         if e.exp != 0 {
-            self.volatile.insert((e.exp, key.to_vec()));
+            let k = (e.exp, key.to_vec());
+            firm(|| self.volatile.insert(k));
         }
         self.mem += entry_mem(key, doc.as_deref());
         self.keys.insert(
@@ -194,17 +202,24 @@ impl Cache {
             if matches!(f.kind, Kind::Numeric) {
                 for x in &d.nums[fi] {
                     let m = self.st.num_post.entry(fi).or_default();
-                    post_add(m.entry(num_key(*x)).or_default(), d.id);
+                    let ids = firm(|| m.entry(num_key(*x)).or_default());
+                    self.mem += if ids.is_empty() { VALUE_MEM } else { 0 };
+                    post_add(ids, d.id);
                 }
             }
         }
         for t in d.terms.keys() {
-            *self.st.df.entry(t.clone()).or_default() += 1;
+            let k = t.clone();
+            let n = firm(|| self.st.df.entry(k).or_default());
+            self.mem += if *n == 0 { VALUE_MEM + 2 * t.len() } else { 0 };
+            *n += 1;
             post_add(self.st.post.entry(t.clone()).or_default(), d.id);
         }
         for (fi, ts) in d.tags.iter().enumerate() {
             for t in ts {
-                *self.st.tag_df.entry((fi, t.clone())).or_default() += 1;
+                let n = self.st.tag_df.entry((fi, t.clone())).or_default();
+                self.mem += if *n == 0 { VALUE_MEM + 2 * t.len() } else { 0 };
+                *n += 1;
                 post_add(self.st.tag_post.entry((fi, t.clone())).or_default(), d.id);
             }
         }
@@ -218,6 +233,7 @@ impl Cache {
                         let k = num_key(*x);
                         if m.get_mut(&k).is_some_and(|v| post_sub(v, d.id)) {
                             m.remove(&k);
+                            self.mem = self.mem.saturating_sub(VALUE_MEM);
                         }
                     }
                 }
@@ -228,6 +244,7 @@ impl Cache {
                 *n -= 1;
                 if *n == 0 {
                     self.st.df.remove(t);
+                    self.mem = self.mem.saturating_sub(VALUE_MEM + 2 * t.len());
                 }
             }
             if self.st.post.get_mut(t).is_some_and(|v| post_sub(v, d.id)) {
@@ -241,6 +258,7 @@ impl Cache {
                     *n -= 1;
                     if *n == 0 {
                         self.st.tag_df.remove(&k);
+                        self.mem = self.mem.saturating_sub(VALUE_MEM + 2 * t.len());
                     }
                 }
                 if self.st.tag_post.get_mut(&k).is_some_and(|v| post_sub(v, d.id)) {
@@ -786,69 +804,85 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
 }
 
 /// The documents of the index now, in the order of their ids, and the counts to score with: the cache of
-/// the index brought up to date with the keys as they are (the keys are locked by the command). An error when they take
-/// more than the server has for them.
+/// the index brought up to date with the keys as they are (the keys are locked by the command). An error when what is
+/// built for all indexes takes more than the server has for it.
 fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>, &Stats) -> T) -> Result<T, Reply> {
+    use std::sync::atomic::Ordering::Relaxed;
     let most = if c.loading { usize::MAX } else { super::max_index() };
     let now = c.now;
     let kv = c.kv;
     let mut g = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
     let ft = &mut *g;
-    let (ids, next) = (&mut ft.ids, &mut ft.next);
+    // (out of its place while it changes: a command that is ended here leaves no cache that is half up to date, but none)
+    let had = ft.cache.remove(&ix.name);
+    let mut others: usize = ft.cache.values().map(|c| c.mem).sum();
+    kv.ft_mem.store(others, Relaxed);
+    let (ids, next, caches) = (&mut ft.ids, &mut ft.next, &mut ft.cache);
     let mine = |k: &[u8]| ix.prefixes.iter().any(|p| k.starts_with(p)) && crate::dbs::is_of(0, k);
-    let cache = match ft.cache.entry(ix.name.clone()) {
-        std::collections::hash_map::Entry::Occupied(o) => {
-            let cache = o.into_mut();
-            // (keys whose time passed, then keys written since the last query)
-            while let Some((exp, k)) = cache.volatile.first().cloned() {
-                if exp > now {
-                    break;
-                }
-                cache.set(ix, &k, None, false, || 0);
-            }
-            let pending: Vec<Bytes> = c.pending().iter().filter(|k| mine(k)).cloned().collect();
-            let dirty = std::mem::take(&mut cache.dirty);
-            for (k, force) in dirty
-                .into_iter()
-                .map(|k| (k, false))
-                .chain(pending.into_iter().map(|k| (k, true)))
-            {
-                let h = kv.db.hash(&k);
-                let sh = c.lk.shard(h);
-                let e = sh.get(h, &k).filter(|e| !e.expired(now) && mine(&e.key));
-                if cache.mem <= most {
-                    cache.set(ix, &k, e, force, || doc_id(ids, next, &k));
-                }
-            }
-            cache
+    let mut fits = |cache: &Cache| {
+        if cache.mem.saturating_add(others) > most && others > 0 {
+            // (what was built for the other indexes can be built again)
+            caches.clear();
+            others = 0;
         }
-        std::collections::hash_map::Entry::Vacant(v) => {
-            let cache = v.insert(Cache::default());
-            for sh in c.lk.shards() {
-                for e in sh.all() {
-                    if cache.mem <= most && !e.expired(now) && mine(&e.key) {
-                        cache.set(ix, &e.key, Some(e), false, || doc_id(ids, next, &e.key));
-                    }
-                }
-            }
-            cache
-        }
+        cache.mem <= most
     };
-    if cache.mem > most {
+    let mut cache = had.unwrap_or_default();
+    let mut whole = true;
+    if cache.built {
+        // (keys whose time passed, then keys written since the last query)
+        while let Some((exp, k)) = cache.volatile.first().cloned() {
+            if exp > now {
+                break;
+            }
+            cache.set(ix, &k, None, false, || 0);
+        }
+        let pending: Vec<Bytes> = c.pending().iter().filter(|k| mine(k)).cloned().collect();
+        let dirty = std::mem::take(&mut cache.dirty);
+        for (k, force) in dirty
+            .into_iter()
+            .map(|k| (k, false))
+            .chain(pending.into_iter().map(|k| (k, true)))
+        {
+            let h = kv.db.hash(&k);
+            let sh = c.lk.shard(h);
+            let e = sh.get(h, &k).filter(|e| !e.expired(now) && mine(&e.key));
+            whole = whole && fits(&cache);
+            if !whole {
+                break;
+            }
+            cache.set(ix, &k, e, force, || doc_id(ids, next, &k));
+        }
+    } else {
+        'keys: for sh in c.lk.shards() {
+            for e in sh.all() {
+                if !e.expired(now) && mine(&e.key) {
+                    whole = whole && fits(&cache);
+                    if !whole {
+                        break 'keys;
+                    }
+                    cache.set(ix, &e.key, Some(e), false, || doc_id(ids, next, &e.key));
+                }
+            }
+        }
+        cache.built = true;
+    }
+    if !(whole && fits(&cache)) {
         // (some of its documents are missing now)
-        ft.cache.remove(&ix.name);
-        kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+        drop(cache);
+        kv.ft_mem.store(ft.mem(), Relaxed);
         return Err(Reply::err(format!(
             "OOM the documents of the index take more than {}MB",
             most >> 20
         )));
     }
+    let cache = &*ft.cache.entry(ix.name.clone()).or_insert(cache);
     let r = f(&cache.by_id, &cache.st);
-    kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+    kv.ft_mem.store(ft.mem(), Relaxed);
     // (there is no room to keep it: a query must not make writes fail, or push keys out)
     if kv.over_limit() {
         ft.cache.clear();
-        kv.ft_mem.store(0, std::sync::atomic::Ordering::Relaxed);
+        kv.ft_mem.store(0, Relaxed);
     }
     Ok(r)
 }
@@ -2537,6 +2571,7 @@ fn save(c: &mut Ctx, ix: &Index) {
     )
     .to_text();
     let k = format!("{META_PREFIX}{}", ix.name);
+    crate::refuse::commit();
     c.kv.meta_local(&k, Some(v.clone()));
     c.journal(vec![b"RYNTAR.META".to_vec(), k.into_bytes(), v.into_bytes()]);
 }
@@ -2596,6 +2631,7 @@ pub fn dropindex(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
     }
     let k = format!("{META_PREFIX}{}", ix.name);
+    crate::refuse::commit();
     c.kv.meta_local(&k, None);
     c.journal(vec![b"RYNTAR.UNMETA".to_vec(), k.into_bytes()]);
     Reply::Ok
@@ -2665,14 +2701,21 @@ pub fn tagvals(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if !matches!(ix.fields[fi].kind, Kind::Tag { .. }) {
         return Reply::err(format!("Field `{f}` is not a tag field"));
     }
-    let mut vals = BTreeSet::new();
-    let ds = match docs(c, &ix) {
-        Ok(ds) => ds,
+    // (the keys of `tag_df` are the values, each once)
+    let vals = with_docs(c, &ix, |_, st| {
+        let mut vals: Vec<String> = Vec::new();
+        for (f, t) in st.tag_df.keys() {
+            if *f == fi {
+                vals.push(t.clone());
+            }
+        }
+        vals.sort_unstable();
+        vals
+    });
+    let vals = match vals {
+        Ok(v) => v,
         Err(e) => return e,
     };
-    for d in ds {
-        vals.extend(d.tags[fi].iter().cloned());
-    }
     Reply::Set(vals.into_iter().map(|v| Reply::Bulk(v.into_bytes())).collect())
 }
 
@@ -2877,7 +2920,7 @@ fn reduce(f: &str, args: &[String], rows: &[Row]) -> Result<AV, Reply> {
     Ok(match f.to_lowercase().as_str() {
         "count" => AV::N(rows.len() as f64),
         "count_distinct" | "count_distinctish" => {
-            let s: BTreeSet<String> = vals().filter(|v| *v != AV::Nil).map(|v| v.key()).collect();
+            let s: HashSet<String> = vals().filter(|v| *v != AV::Nil).map(|v| v.key()).collect();
             AV::N(s.len() as f64)
         }
         "sum" => AV::N(nums().iter().sum()),

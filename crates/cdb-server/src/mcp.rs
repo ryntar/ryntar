@@ -300,7 +300,9 @@ fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String, max: usize)
         body: args.into_bytes(),
     };
     // (a script or a WAIT ends with the call)
-    let done = cdb_kv::until(call.limits.deadline, || crate::kvglue::http(core, &req, role));
+    // (the module says itself what of a command may be refused)
+    let done =
+        crate::memgov::unstoppable(|| cdb_kv::until(call.limits.deadline, || crate::kvglue::http(core, &req, role)));
     let Some(r) = done else {
         return fail("the kv module is off");
     };

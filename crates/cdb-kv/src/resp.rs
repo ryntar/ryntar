@@ -202,6 +202,11 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// Whether the command being read is one that takes memory to speak of.
+    pub fn is_long(&self) -> bool {
+        self.bytes > 64 << 10
+    }
+
     /// The next command of `b`, and how many bytes of `b` were used (also when more are needed). A client that has
     /// not signed in may send 10 arguments of 16 KB, as with Redis.
     pub fn next(&mut self, b: &[u8], authed: bool) -> (Parsed, usize) {

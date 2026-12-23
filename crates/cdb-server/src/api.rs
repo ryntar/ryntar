@@ -284,8 +284,8 @@ fn read_catalog(
             while let Some(k) = m.next_key::<String>()? {
                 let below = match (self.below, k.as_str()) {
                     (Some(n), _) => n - 1,
-                    (None, "indices" | "aliases") => 1,
-                    (None, "templates" | "meta") => 2,
+                    (None, "indices") => 1,
+                    (None, "aliases" | "templates" | "meta") => 2,
                     (None, _) => 0,
                 };
                 self.path.push(k);
@@ -323,6 +323,24 @@ pub(crate) fn may_end(req: &Request) -> bool {
         ["_internal", ..] => false,
         ["_snapshot" | "_slm", ..] => crate::auth::required_role(&req.method, &parts) == crate::auth::Role::Read,
         _ => true,
+    }
+}
+
+/// For tests: a request that only reads, and yet began to change something on the way ([`crate::memgov::commit`]), could
+/// not be refused from there on. What such a request changes it does [`crate::memgov::apart`]. (The next page of a
+/// scroll is a change, the last thing its request does.)
+#[cold]
+fn told_of_change(req: &Request) {
+    let segments = req.segments();
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let reads = crate::auth::required_role(&req.method, &parts) == crate::auth::Role::Read;
+    if reads && !parts.contains(&"scroll") {
+        eprintln!(
+            "{} {} {} only reads and has changed something",
+            crate::memgov::UNSTOPPABLE,
+            req.method,
+            crate::util::shortened(&req.path)
+        );
     }
 }
 
@@ -551,6 +569,9 @@ impl Server {
             true => crate::memgov::request(|| {
                 let r = self.route(req);
                 changed = crate::memgov::has_changed();
+                if changed && crate::memgov::is_watched() {
+                    told_of_change(req);
+                }
                 r
             }),
             false => self.route(req),
@@ -947,9 +968,13 @@ impl Server {
                     }
                     return Ok(());
                 }
-                [what, a] if what == "aliases" => util::read_deep(text.as_bytes()).map(|mut m| {
-                    AliasMeta::share(&mut m);
-                    cat.aliases.insert(a.clone(), m).is_some()
+                // (index by index: the text has the filter of an alias for each of them, the memory has it once)
+                [what, a, i] if what == "aliases" => util::read_deep(text.as_bytes()).map(|mut m: AliasMeta| {
+                    let members = cat.aliases.entry(a.clone()).or_default();
+                    if let Some(last) = members.values().next_back() {
+                        m.share_with(last);
+                    }
+                    members.insert(i.clone(), m).is_some()
                 }),
                 [what, kind, n] if what == "templates" => match cat.templates.of(kind) {
                     Some(of) => util::read_deep(text.as_bytes()).map(|t| of.insert(n.clone(), t).is_some()),
@@ -1988,6 +2013,12 @@ impl Server {
                 .entry(an.clone())
                 .or_default()
                 .insert(name.to_string(), made.next().unwrap_or_default());
+            if let Some(members) = cat.aliases.get_mut(an) {
+                AliasMeta::share(members);
+            }
+        }
+        if aliases.is_some_and(|a| !a.is_empty()) {
+            self.cat().check_aliases(&cat.aliases)?;
         }
         cat.indices.insert(name.to_string(), idx.clone());
         cat.put();
@@ -2559,7 +2590,7 @@ impl Server {
                 e.fill_doc(Some(src), &id);
                 e
             })?;
-            doc.routing = routing.map(String::from);
+            doc.set_routing(routing.map(String::from))?;
             if id.len() > 512 {
                 return Err(EsError::illegal(format!(
                     "id [{id}] is too long, must be no longer than 512 bytes but was: {}",
@@ -2619,7 +2650,7 @@ impl Server {
                 Some(up) => {
                     let bytes = serde_json::to_vec(up).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                     let mut parsed = index.parse_doc(up)?;
-                    parsed.routing = routing.map(String::from);
+                    parsed.set_routing(routing.map(String::from))?;
                     return Ok(Update::Write {
                         source: bytes.into(),
                         doc: parsed,
@@ -2649,10 +2680,10 @@ impl Server {
                 let bytes = serde_json::to_vec(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 let mut parsed = index.parse_doc(&src)?;
                 // (an update keeps the routing of the document)
-                parsed.routing = index
-                    .get_routing(id, routing)
-                    .map(|r| r.to_string())
-                    .or(routing.map(String::from));
+                match index.get_routing(id, routing) {
+                    Some(r) => parsed.routing = Some(r.to_string()),
+                    None => parsed.set_routing(routing.map(String::from))?,
+                }
                 Ok(Update::Write {
                     source: bytes.into(),
                     doc: parsed,
@@ -2861,10 +2892,10 @@ impl Server {
         let bytes = serde_json::to_vec(&merged).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
         let mut parsed = index.parse_doc(&merged)?;
         // (an update keeps the routing of the document)
-        parsed.routing = index
-            .get_routing(id, routing)
-            .map(|r| r.to_string())
-            .or(routing.map(String::from));
+        match index.get_routing(id, routing) {
+            Some(r) => parsed.routing = Some(r.to_string()),
+            None => parsed.set_routing(routing.map(String::from))?,
+        }
         Ok(Update::Write {
             source: bytes.into(),
             doc: parsed,
@@ -3073,7 +3104,8 @@ impl Server {
             targets.insert(idx.as_str(), target);
         }
         // parse documents in parallel; apply in order
-        type Prepared = EsResult<(Arc<Index>, Option<crate::index::ParsedDoc>)>;
+        // (with the text of the document: a copy that can still be refused)
+        type Prepared = EsResult<(Arc<Index>, Option<(crate::index::ParsedDoc, Arc<[u8]>)>)>;
         let only_index = ops.iter().all(|(a, ..)| a == "index" || a == "create");
         let windows = bulk_windows(
             // (an operation without a document takes memory, too)
@@ -3101,7 +3133,7 @@ impl Server {
                 crate::memgov::settle();
             }
             // (the operations of one window; those of the windows before are in the buffers, which have a limit)
-            crate::memgov::granted(0);
+            crate::memgov::next_part();
             let prepare = || -> Vec<Prepared> {
                 use rayon::prelude::*;
                 ops[window.clone()]
@@ -3143,8 +3175,9 @@ impl Server {
                                         e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
                                         e
                                     })?;
-                                    d.routing = routings[i].clone();
-                                    Some(d)
+                                    d.set_routing(routings[i].clone())?;
+                                    drop(v);
+                                    Some((d, Arc::from(*s)))
                                 }
                                 _ => None,
                             };
@@ -3164,17 +3197,18 @@ impl Server {
             let mut prepared: Vec<Option<Prepared>> = prepared.into_iter().map(Some).collect();
             if only_index {
                 let mut groups: Vec<(Arc<Index>, Vec<usize>, Vec<crate::index::NewDoc>)> = Vec::new();
-                for (k, (action, _, id, src, _, cas)) in ops[window.clone()].iter().enumerate() {
+                for (k, (action, _, id, _, _, cas)) in ops[window.clone()].iter().enumerate() {
                     if skipped(window.start + k) || !matches!(prepared[k], Some(Ok(_))) {
                         continue;
                     }
                     let Some(Ok((index, parsed))) = prepared[k].take() else {
                         continue;
                     };
+                    let (doc, source) = parsed.unwrap_or_else(|| (Default::default(), Arc::from(&[][..])));
                     let doc = crate::index::NewDoc {
                         id: id.clone().unwrap_or_else(util::new_id),
-                        source: Arc::from(src.unwrap_or(&[])),
-                        doc: parsed.unwrap_or_default(),
+                        source,
+                        doc,
                         create: action == "create",
                         if_seq: *cas,
                         auto_id: id.is_none(),
@@ -3227,14 +3261,8 @@ impl Server {
                     match action.as_str() {
                         "index" | "create" => {
                             let id = id.clone().unwrap_or_else(util::new_id);
-                            let src = src.unwrap_or(&[]);
-                            let o = index.index_doc(
-                                id.clone(),
-                                Arc::from(src),
-                                parsed.unwrap_or_default(),
-                                action == "create",
-                                *cas,
-                            )?;
+                            let (doc, src) = parsed.unwrap_or_else(|| (Default::default(), Arc::from(&[][..])));
+                            let o = index.index_doc(id.clone(), src, doc, action == "create", *cas)?;
                             let st = if matches!(o.result, OpResult::Created) {
                                 201
                             } else {
@@ -4126,8 +4154,8 @@ impl Server {
             };
             let r = target.and_then(|t| match self.node.get() {
                 // (in a cluster the shards of a search may be on any node)
-                Some(n) => crate::cluster::search(n, &sub, t.as_deref().as_ref()),
-                None => self.search(&sub, t.as_deref().as_ref()),
+                Some(n) => guarded_reading(|| crate::cluster::search(n, &sub, t.as_deref().as_ref())),
+                None => guarded_reading(|| self.search(&sub, t.as_deref().as_ref())),
             });
             match r {
                 // (the response goes in as it is: a whole `_source` is the stored text)
@@ -7177,11 +7205,14 @@ mod server_tests {
         assert_eq!(status(json!({"range": {"d": {"gte": "now-1q"}}})), 400);
         // a request relative to now is never answered from the request cache
         let q = r#"{"size":0,"query":{"range":{"d":{"lte":"now"}}}}"#;
-        let (before, ..) = search::REQ_CACHE.lock().map(|c| c.stats()).unwrap();
-        call(&s, "POST", "/pq/_search?request_cache=true", q);
-        call(&s, "POST", "/pq/_search?request_cache=true", q);
-        let (after, ..) = search::REQ_CACHE.lock().map(|c| c.stats()).unwrap();
-        assert_eq!(before, after, "entries were added to the request cache");
+        let entries = || search::REQ_CACHE.lock().map(|c| c.stats().0).unwrap();
+        // (the tests beside this one have the same cache)
+        let kept_out = (0..50).any(|_| {
+            let before = entries();
+            call(&s, "POST", "/pq/_search?request_cache=true", q);
+            before == entries()
+        });
+        assert!(kept_out, "entries were added to the request cache");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -63,6 +63,32 @@ Below 256 MB the server logs a warning at start and makes no promise. A 128 MB c
 * Page cache did not matter: the kernel reclaimed it. A volume or the container's own layer as data directory made
   no difference.
 
+## How a request that needs too much ends
+
+The rules, for whoever changes the code. The module `memgov` has the details.
+
+* **The allocator has the last word.** While a client's request runs, an allocation that does not fit under 92 % of
+  the ceiling is refused, wherever it is made: the request unwinds and is answered with 429
+  `circuit_breaking_exception`. This is what an exception of ClickHouse's `operator new` or an error of PostgreSQL's
+  `palloc` does. It needs the alloc-error hook of the standard library, which is not stable: the small crate
+  `cdb-alloc` uses it, and `.cargo/config.toml` sets `RUSTC_BOOTSTRAP` for that crate alone.
+* **A request can be ended until it commits.** `memgov::request` begins it. What changes something others see
+  (indices, the catalog, the state of the cluster, a key of kv) calls `memgov::commit` first. From there on nothing
+  is refused, so all that may take much has to come before it. A request that only reads never commits.
+* **Parts after a commit** that change nothing are `guarded` again (the next document of a bulk, the writing of an
+  answer). A step that changes something within a larger reading piece of work stands in `memgov::apart`.
+* **Critical sections** (`cdb_common::sync::firm`, the locks of data) are never left half way. What only orders
+  requests is a `Turn`, not a lock of data: one may be ended while it is held.
+* **What is accepted has to be readable.** Files are read back at a start entry by entry, never with their text
+  beside them. A new kind of metadata must not take more to read than it takes to keep.
+* **Shared pools** do not mix pieces of work: a thread that waits for a part takes up whatever its pool has. Each
+  merge and each request of another node has a pool of its own (`pools`).
+* **kv commands** are requests too (`cdb_kv::refuse`): one is refused before its first change of a key, or not at
+  all. Commands that take less than 128 KB never are, so those that free memory work when it is short.
+
+`crates/cdb-server/tests/memory.rs` attacks a server, a node and a cluster of two in 640 MB with requests of growing
+size, and starts each again over its files. Whatever is added to the API and can be made long gets an attack there.
+
 ## At normal memory
 
 A 2.5 GB container with `--memory-limit 1500MB` uses the full sizes, as before. A geonames load (11.4 million docs,

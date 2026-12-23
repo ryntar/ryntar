@@ -200,7 +200,9 @@ pub fn in_time() {
 
 /// Compiled patterns by their text, up to [`Compiled::MOST`] bytes of them.
 pub struct Compiled<T> {
-    map: std::collections::HashMap<String, T>,
+    map: std::collections::HashMap<std::sync::Arc<str>, (T, usize)>,
+    /// the oldest first
+    order: std::collections::VecDeque<std::sync::Arc<str>>,
     bytes: usize,
 }
 
@@ -208,6 +210,7 @@ impl<T> Default for Compiled<T> {
     fn default() -> Self {
         Compiled {
             map: Default::default(),
+            order: Default::default(),
             bytes: 0,
         }
     }
@@ -217,17 +220,23 @@ impl<T: Clone> Compiled<T> {
     const MOST: usize = 32 << 20;
 
     pub fn get(&self, key: &str) -> Option<T> {
-        self.map.get(key).cloned()
+        self.map.get(key).map(|v| v.0.clone())
     }
 
+    /// `bytes`: what `v` keeps. The oldest patterns go for it.
     pub fn insert(&mut self, key: String, v: T, bytes: usize) {
+        let key: std::sync::Arc<str> = key.into();
         let bytes = bytes + key.len();
-        if self.bytes + bytes > Self::MOST {
-            self.map.clear();
-            self.bytes = 0;
+        while self.bytes + bytes > Self::MOST {
+            let Some(old) = self.order.pop_front() else { break };
+            self.bytes -= self.map.remove(&old).map_or(0, |v| v.1);
+        }
+        match self.map.insert(key.clone(), (v, bytes)) {
+            // (another thread was as fast)
+            Some(old) => self.bytes -= old.1,
+            None => self.order.push_back(key),
         }
         self.bytes += bytes;
-        self.map.insert(key, v);
     }
 }
 
@@ -297,15 +306,16 @@ fn tree_of_regex(pattern: &str) -> usize {
 #[derive(Debug)]
 pub struct Groups {
     re: regex::Regex,
-    /// bytes it keeps: the program and the tables
+    /// bytes it keeps: the program and the tables, of which those in [`SPARE`] are counted there
     pub bytes: usize,
     /// the bytes of the tables of one thread
     table: usize,
     /// copies that are not in use, with large tables
     spare: cdb_common::sync::Mutex<Vec<regex::Regex>>,
-    /// so many of them stay
-    spares: usize,
 }
+
+/// Bytes of all the copies that are kept for the next search.
+static SPARE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// An expression with large tables of its own: some of those in use stay for the next search.
 pub struct Borrowed<'a> {
@@ -384,17 +394,32 @@ impl Borrowed<'_> {
 
 impl Drop for Borrowed<'_> {
     fn drop(&mut self) {
-        if let (Some(re), false, Ok(mut spare)) = (self.re.take(), std::thread::panicking(), self.of.spare.try_lock()) {
-            if spare.len() < self.of.spares {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(re) = self.re.take().filter(|_| !std::thread::panicking()) else {
+            return;
+        };
+        if SPARE.fetch_add(self.of.table, Relaxed) + self.of.table <= Groups::SPARES {
+            if let Ok(mut spare) = self.of.spare.lock() {
                 spare.push(re);
+                return;
             }
         }
+        SPARE.fetch_sub(self.of.table, Relaxed);
+    }
+}
+
+impl Drop for Groups {
+    fn drop(&mut self) {
+        let n = self.spare.get_mut().map_or(0, |s| s.len());
+        SPARE.fetch_sub(n * self.table, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 impl Groups {
     /// Tables of this size stay with the expression for every thread that used it.
-    const KEPT: usize = 256 << 10;
+    const KEPT: usize = 32 << 10;
+    /// Larger ones are copies, as many as are in use at once. This much of them stays, of all expressions.
+    const SPARES: usize = 64 << 20;
     /// Threads that are counted for them: more than that are seldom at one expression at once.
     const THREADS: usize = 8;
 
@@ -413,24 +438,25 @@ impl Groups {
         if table > MOST {
             return Err(regex::Error::CompiledTooBig(MOST));
         }
-        let spares = match table > Groups::KEPT {
-            true => ((8 << 20) / table).clamp(1, Groups::THREADS),
-            false => Groups::THREADS,
+        let kept = match table > Groups::KEPT {
+            true => 0,
+            false => table * Groups::THREADS,
         };
-        let kept = table * spares;
         Ok(Groups {
             re,
             bytes: bytes + kept,
             table,
             spare: Default::default(),
-            spares,
         })
     }
 
     /// The expression, to search with.
     pub fn get(&self) -> Borrowed<'_> {
         let re = (self.table > Groups::KEPT).then(|| {
-            let spare = self.spare.try_lock().ok().and_then(|mut s| s.pop());
+            let spare = self.spare.lock().ok().and_then(|mut s| s.pop());
+            if spare.is_some() {
+                SPARE.fetch_sub(self.table, std::sync::atomic::Ordering::Relaxed);
+            }
             spare.unwrap_or_else(|| {
                 crate::memgov::made(self.table, "regex");
                 // (a clone has tables of its own)
@@ -812,24 +838,50 @@ pub fn read_deep<T: serde::de::DeserializeOwned>(b: &[u8]) -> serde_json::Result
 
 /// About how many bytes the tree of the JSON text `b` takes.
 pub fn tree_bytes(b: &[u8]) -> usize {
-    const ONE: usize = std::mem::size_of::<serde_json::Value>();
-    let (mut n, mut i) = (0usize, 0);
-    while i < b.len() {
-        match b[i] {
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
+    let mut t = TreeBytes::default();
+    t.add(b);
+    t.total()
+}
+
+/// [`tree_bytes`] of a text that comes in parts.
+#[derive(Default)]
+pub struct TreeBytes {
+    n: usize,
+    /// within a string, and behind a backslash there
+    text: bool,
+    escaped: bool,
+}
+
+impl TreeBytes {
+    pub fn add(&mut self, b: &[u8]) {
+        const ONE: usize = std::mem::size_of::<serde_json::Value>();
+        self.n += b.len();
+        let mut i = 0;
+        while i < b.len() {
+            if self.escaped {
+                self.escaped = false;
+            } else if self.text {
+                match b[i] {
+                    b'"' => self.text = false,
+                    b'\\' => self.escaped = true,
+                    _ => {}
+                }
+            } else {
+                match b[i] {
+                    b'"' => self.text = true,
+                    // (a value of an object has a name and its place in the table)
+                    b':' => self.n += ONE + 32,
+                    b',' | b'{' | b'[' => self.n += ONE,
+                    _ => {}
                 }
             }
-            // (a value of an object has a name and its place in the table)
-            b':' => n += ONE + 32,
-            b',' | b'{' | b'[' => n += ONE,
-            _ => {}
+            i += 1;
         }
-        i += 1;
     }
-    n + b.len()
+
+    pub fn total(&self) -> usize {
+        self.n
+    }
 }
 
 /// How long all full names (`a.b.c`) of the JSON text `b` are together.

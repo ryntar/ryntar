@@ -7,6 +7,7 @@ use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use crate::settings::{Config, Error, KvConfig, Memory};
 use crate::snaprepo::Store;
+use crate::util::object;
 use cdb_common::log::{Level, Module};
 use cdb_common::sync::{Arc, Mutex, Weak};
 use cdb_kv::ctx::HashChange;
@@ -270,34 +271,49 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// [`text`] of bytes nobody else needs.
+fn own(b: Vec<u8>) -> String {
+    String::from_utf8(b).unwrap_or_else(|e| text(e.as_bytes()))
+}
+
 /// About the bytes one `_bulk` request of this module may have.
 const BATCH: usize = 8 << 20;
 
-/// The bulk lines of the first hash changes, and how many those are: each key as it is now, whatever the change was.
-fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> (Vec<u8>, usize) {
-    let mut out = Vec::new();
-    for (i, c) in changes.iter().enumerate() {
-        if out.len() >= BATCH {
-            return (out, i);
-        }
-        let now = kv.hash_doc(&c.key);
-        let meta = json!({"_index": c.index, "_id": text(&c.key)});
-        let action = if now.is_some() { "index" } else { "delete" };
-        out.extend(serde_json::to_vec(&json!({ action: meta })).unwrap_or_default());
-        out.push(b'\n');
-        if let Some((f, _)) = now {
-            let doc: serde_json::Map<String, J> = f.iter().map(|(k, v)| (text(k), J::String(text(v)))).collect();
-            out.extend(serde_json::to_vec(&J::Object(doc)).unwrap_or_default());
+/// The bulk lines of the first hash changes, and how many those are: each key as it is now, whatever the change was. An
+/// error when there is no memory for them: a hash is held some times over while its line is made.
+fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> EsResult<(Vec<u8>, usize)> {
+    crate::api::guarded_reading(|| {
+        let mut out = Vec::new();
+        let line = |out: &mut Vec<u8>, v: &J| {
+            let _ = serde_json::to_writer(&mut *out, v);
             out.push(b'\n');
+        };
+        for (i, c) in changes.iter().enumerate() {
+            if out.len() >= BATCH {
+                return Ok((out, i));
+            }
+            let now = kv.hash_doc(&c.key);
+            let meta = json!({"_index": c.index, "_id": text(&c.key)});
+            let action = if now.is_some() { "index" } else { "delete" };
+            line(&mut out, &object([(action, meta)]));
+            if let Some((f, _)) = now {
+                line(
+                    &mut out,
+                    &J::Object(f.into_iter().map(|(k, v)| (own(k), J::String(own(v)))).collect()),
+                );
+            }
         }
-    }
-    (out, changes.len())
+        Ok((out, changes.len()))
+    })
 }
 
 /// The body of a request as a tree; `null`: it is none.
 fn body_tree(req: &Request) -> EsResult<J> {
     crate::api::guarded_reading(|| Ok(serde_json::from_slice(&req.body).unwrap_or(J::Null)))
 }
+
+/// The type of the error of a request that takes more memory than there is, unlike one that found the server short of it.
+const TOO_MUCH: &str = "circuit_breaking_exception";
 
 /// Held from reading hashes until they are indexed: `_bulk` knows no order of its own, and one that read a hash
 /// earlier must not write it later.
@@ -328,7 +344,21 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
         if part.is_empty() {
             continue;
         }
-        let (lines, n) = hash_lines(kv, &part);
+        let (lines, n) = match hash_lines(kv, &part) {
+            Ok(x) => x,
+            Err(_) if part.len() > 1 && halves > 0 => {
+                halves -= 1;
+                let rest = part.split_off(part.len() / 2);
+                parts.push(rest);
+                parts.push(part);
+                continue;
+            }
+            Err(e) => {
+                cdb_common::log!(Module::Ingest, Level::Warn, "kv: indexing hashes failed, it is tried again"; error = e.reason.as_str(), first = text(&part[0].key).as_str());
+                again.append(&mut part);
+                continue;
+            }
+        };
         // (large hashes go in more than one request)
         if n < part.len() {
             parts.push(part.split_off(n));
@@ -347,7 +377,7 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
                 continue;
             }
             // (too much at once: the halves may fit)
-            Err((429, _)) if part.len() > 1 && halves > 0 => {
+            Err((429, e)) if part.len() > 1 && halves > 0 && e.contains(TOO_MUCH) => {
                 halves -= 1;
                 let rest = part.split_off(part.len() / 2);
                 parts.push(rest);
@@ -357,6 +387,8 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
             Err((_, e)) => {
                 cdb_common::log!(Module::Ingest, Level::Warn, "kv: indexing hashes failed, it is tried again"; error = e.as_str());
                 again.append(&mut part);
+                // (memory is short whatever is asked for, and that took half a minute to find out: the rest waits, too)
+                again.extend(parts.drain(..).flatten());
                 continue;
             }
         };
@@ -642,27 +674,35 @@ fn sink_part(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
     if entries.is_empty() {
         return Ok(0);
     }
-    let mut body = Vec::new();
-    let mut ids = Vec::new();
-    // (the entries of `body`, in its order)
-    let mut sent = Vec::new();
-    for e in entries {
-        let Reply::Array(p) = e else { continue };
-        let (Some(Reply::Bulk(id)), Some(f)) = (p.first(), p.get(1)) else {
-            continue;
-        };
-        ids.push(id.clone());
-        // (an entry deleted from the stream while pending has no fields: nothing to index)
-        if let Reply::Array(fields) = f {
-            sent.push((id, fields));
-            body.extend(
-                serde_json::to_vec(&json!({"index": {"_index": s.index, "_id": text(id)}})).unwrap_or_default(),
-            );
-            body.push(b'\n');
-            body.extend(serde_json::to_vec(&entry_doc(fields)).unwrap_or_default());
-            body.push(b'\n');
+    let (mut ids, mut sent) = (Vec::new(), Vec::new());
+    let made = crate::api::guarded_reading(|| {
+        let mut body = Vec::new();
+        for e in entries {
+            let Reply::Array(p) = e else { continue };
+            let (Some(Reply::Bulk(id)), Some(f)) = (p.first(), p.get(1)) else {
+                continue;
+            };
+            ids.push(id.clone());
+            // (an entry deleted from the stream while pending has no fields: nothing to index)
+            if let Reply::Array(fields) = f {
+                // (the entries of `body`, in its order)
+                sent.push((id, fields));
+                let _ = serde_json::to_writer(&mut body, &json!({"index": {"_index": s.index, "_id": text(id)}}));
+                body.push(b'\n');
+                let _ = serde_json::to_writer(&mut body, &entry_doc(fields));
+                body.push(b'\n');
+            }
         }
-    }
+        Ok(body)
+    });
+    let body = match made {
+        Ok(b) => b,
+        Err(_) if entries.len() > 1 => {
+            let (a, b) = entries.split_at(entries.len() / 2);
+            return Ok(sink_part(kv, core, s, g, a)? + sink_part(kv, core, s, g, b)?);
+        }
+        Err(e) => return Err(e.reason),
+    };
     if !body.is_empty() {
         let r = match bulk(core, body) {
             Ok(r) => r,
@@ -1931,6 +1971,10 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         ..Default::default()
     };
     // (the memory of the process, as `carve_memory` divided it)
+    cdb_kv::refuse::set(cdb_kv::refuse::Refuser {
+        run: crate::memgov::command,
+        commit: crate::memgov::commit,
+    });
     cdb_kv::cmd::limit_replies(match SHARED.load(Ordering::Relaxed) {
         0 => Memory::of(cfg)?.limit + k.maxmemory.unwrap_or(0),
         full => full,
@@ -2007,20 +2051,20 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
 // --- HTTP ---
 
 /// A reply as JSON: strings for bulk strings (lossy UTF-8), numbers, arrays, objects for maps, null.
-pub fn reply_json(r: &Reply) -> J {
+pub fn reply_json(r: Reply) -> J {
     match r {
         Reply::Ok => json!("OK"),
-        Reply::Simple(s) | Reply::Verbatim(s) => json!(s),
-        Reply::Err(e) => json!({ "error": e }),
+        Reply::Simple(s) | Reply::Verbatim(s) => J::String(s),
+        Reply::Err(e) => object([("error", J::String(e))]),
         Reply::Int(i) => json!(i),
-        Reply::Bulk(b) => json!(text(b)),
+        Reply::Bulk(b) => J::String(own(b)),
         Reply::Nil | Reply::NilArray => J::Null,
-        Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => J::Array(a.iter().map(reply_json).collect()),
+        Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => J::Array(a.into_iter().map(reply_json).collect()),
         Reply::Map(m) => J::Object(
-            m.iter()
+            m.into_iter()
                 .map(|(k, v)| {
                     let k = match k {
-                        Reply::Bulk(b) => text(b),
+                        Reply::Bulk(b) => own(b),
                         o => reply_json(o).to_string(),
                     };
                     (k, reply_json(v))
@@ -2028,7 +2072,10 @@ pub fn reply_json(r: &Reply) -> J {
                 .collect(),
         ),
         Reply::Double(d) => json!(d),
-        Reply::DoubleText(t) => t.parse::<f64>().map_or_else(|_| json!(t), |d| json!(d)),
+        Reply::DoubleText(t) => match t.parse::<f64>() {
+            Ok(d) => json!(d),
+            Err(_) => J::String(t),
+        },
     }
 }
 
@@ -2043,7 +2090,20 @@ fn err(status: u16, typ: &str, reason: impl Into<String>) -> Response {
 fn kv_reply(r: Reply) -> Response {
     match r {
         Reply::Err(e) => err(400, "kv_exception", e),
-        r => out(200, json!({ "result": reply_json(&r) })),
+        r => {
+            // (the text may be six times the reply, for which there was room)
+            let done = crate::api::guarded_reading(|| {
+                let v = object([("result", reply_json(r))]);
+                Ok(Response::json(200, crate::util::to_json_bytes(&v)))
+            });
+            done.unwrap_or_else(|e| {
+                err(
+                    e.status,
+                    &e.typ,
+                    format!("the command was run, its reply is too large: {}", e.reason),
+                )
+            })
+        }
     }
 }
 

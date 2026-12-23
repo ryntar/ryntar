@@ -17,7 +17,7 @@ use crate::index::Index;
 const SECTION: &str = "data_streams";
 /// By index: when it was rolled over, by the stream or alias it was the write index of. The age of an index in its
 /// lifecycle counts from there.
-const ROLLOVERS: &str = "rollovers";
+pub(crate) const ROLLOVERS: &str = "rollovers";
 
 /// `yyyy.MM.dd` of the current day (UTC).
 fn today() -> String {

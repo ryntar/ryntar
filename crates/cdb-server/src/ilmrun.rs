@@ -20,8 +20,8 @@ use crate::api::Server;
 use crate::error::{EsError, EsResult};
 use crate::index::Index;
 
-const STATE: &str = "ilm_state";
-const STATUS: &str = "ilm_status";
+pub(crate) const STATE: &str = "ilm_state";
+pub(crate) const STATUS: &str = "ilm_status";
 const PHASES: [&str; 5] = ["hot", "warm", "cold", "frozen", "delete"];
 
 /// Whether the loop runs in this process (an index can be put under a policy only then).

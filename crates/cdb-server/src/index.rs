@@ -198,7 +198,16 @@ impl ParsedDoc {
             .iter()
             .map(|n| n.row.source.len() + 96 + n.row.doc.bytes())
             .sum();
-        vals + ignored + nested
+        vals + ignored + nested + self.routing.as_ref().map_or(0, |r| 2 * r.len())
+    }
+
+    /// The routing the document is written with: a term of the index, so no longer than one.
+    pub(crate) fn set_routing(&mut self, routing: Option<String>) -> EsResult<()> {
+        if let Some(r) = routing.as_ref().filter(|r| r.len() > MAX_TERM) {
+            return Err(immense_term("_routing", r));
+        }
+        self.routing = routing;
+        Ok(())
     }
 
     /// Restores "one value per column in `vals`, the further ones ascending in `extra`" after several objects
@@ -399,7 +408,68 @@ fn write_meta(
 
 #[cfg(test)]
 fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MetaMulti, Vec<VecDir>, Vec<NestedDir>)> {
-    decode_meta_r(raw, base).map(|(a, b, c, d, _)| (a, b, c, d))
+    decode_meta_r(raw, raw.len() as u64, base).map(|(a, b, c, d, _)| (a, b, c, d))
+}
+
+/// A file of the storage, read from its beginning in large pieces, and how much of it is left.
+struct MetaFile<'a> {
+    storage: &'a dyn Storage,
+    path: String,
+    at: u64,
+    size: u64,
+}
+
+impl std::io::Read for MetaFile<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (self.size - self.at).min(buf.len() as u64) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        let piece = self
+            .storage
+            .read_at(&self.path, self.at, n)
+            .map_err(std::io::Error::other)?;
+        buf[..piece.len()].copy_from_slice(&piece);
+        self.at += piece.len() as u64;
+        Ok(piece.len())
+    }
+}
+
+/// Reads the meta file of a segment entry by entry. What stays of it is in memory once; the text of the file may be
+/// many times that (each row has the names of its ignored fields in full), and a server that must have both at once
+/// may not start again with what it has accepted.
+fn read_meta(storage: &dyn Storage, path: String, base: &str) -> EsResult<Decoded> {
+    let size = storage.size(&path)?;
+    let file = MetaFile {
+        storage,
+        path,
+        at: 0,
+        size,
+    };
+    decode_meta_r(std::io::BufReader::with_capacity(256 << 10, file), size, base)
+}
+
+/// `_routing` by row, each value made one string as it is read.
+struct Routings(HashMap<u32, Arc<str>>);
+
+impl<'de> serde::Deserialize<'de> for Routings {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Routings, D::Error> {
+        struct Rows;
+        impl<'de> serde::de::Visitor<'de> for Rows {
+            type Value = Routings;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("the routing by row")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut s: A) -> Result<Routings, A::Error> {
+                let mut out = HashMap::new();
+                while let Some((row, v)) = s.next_element::<(u32, String)>()? {
+                    out.insert(row, Arc::from(v));
+                }
+                Ok(Routings(out))
+            }
+        }
+        d.deserialize_seq(Rows)
+    }
 }
 
 /// The multi-value section of a meta file: per column a marker or (old segments) the data.
@@ -407,12 +477,21 @@ type MetaMulti = Vec<(u32, LegacyMultiCol)>;
 
 type Decoded = (SegMeta, MetaMulti, Vec<VecDir>, Vec<NestedDir>, HashMap<u32, Arc<str>>);
 
-fn decode_meta_r(raw: &[u8], base: &str) -> EsResult<Decoded> {
+/// `size`: the bytes `raw` has.
+fn decode_meta_r(raw: impl std::io::Read, size: u64, base: &str) -> EsResult<Decoded> {
+    struct Counted<R>(R, u64);
+    impl<R: std::io::Read> std::io::Read for Counted<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1 += n as u64;
+            Ok(n)
+        }
+    }
     let bad = |e: bincode::Error| EsError::new(500, "corrupt_index_exception", format!("segment meta [{base}]: {e}"));
-    let mut cur = std::io::Cursor::new(raw);
+    let mut cur = Counted(raw, 0);
     let meta: SegMeta = bincode::deserialize_from(&mut cur).map_err(bad)?;
     let mut multi = MetaMulti::new();
-    if (cur.position() as usize) < raw.len() {
+    if cur.1 < size {
         multi = bincode::deserialize_from(&mut cur).map_err(bad)?;
         for (c, m) in &multi {
             if !m.is_marker() && m.offs.len() != m.rows.len() + 1 {
@@ -425,17 +504,16 @@ fn decode_meta_r(raw: &[u8], base: &str) -> EsResult<Decoded> {
         }
     }
     let mut vectors = Vec::new();
-    if (cur.position() as usize) < raw.len() {
+    if cur.1 < size {
         vectors = bincode::deserialize_from(&mut cur).map_err(bad)?;
     }
     let mut nested: Vec<NestedDir> = Vec::new();
-    if (cur.position() as usize) < raw.len() {
+    if cur.1 < size {
         nested = bincode::deserialize_from(&mut cur).map_err(bad)?;
     }
     let mut routing = HashMap::new();
-    if (cur.position() as usize) < raw.len() {
-        let rs: Vec<(u32, String)> = bincode::deserialize_from(&mut cur).map_err(bad)?;
-        routing = rs.into_iter().map(|(r, v)| (r, Arc::from(v))).collect();
+    if cur.1 < size {
+        routing = bincode::deserialize_from::<_, Routings>(&mut cur).map_err(bad)?.0;
     }
     Ok((meta, multi, vectors, nested, routing))
 }
@@ -827,8 +905,9 @@ impl SrcFile {
 }
 
 /// A stored `_source` block: the count, the end offsets and the documents, compressed.
-fn src_block(lens: impl ExactSizeIterator<Item = u32>, docs: &[u8], legacy: bool) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(docs.len() + lens.len() * 4 + 8);
+/// (`docs`: the bytes of all, in as many pieces as they are in)
+fn src_block(lens: impl ExactSizeIterator<Item = u32>, docs: &[&[u8]], legacy: bool) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(docs.iter().map(|d| d.len()).sum::<usize>() + lens.len() * 4 + 8);
     raw.extend_from_slice(&(lens.len() as u32).to_le_bytes());
     let mut off = 0u32;
     raw.extend_from_slice(&off.to_le_bytes());
@@ -836,7 +915,7 @@ fn src_block(lens: impl ExactSizeIterator<Item = u32>, docs: &[u8], legacy: bool
         off += l;
         raw.extend_from_slice(&off.to_le_bytes());
     }
-    raw.extend_from_slice(docs);
+    docs.iter().for_each(|d| raw.extend_from_slice(d));
     let mut stored = Vec::with_capacity(raw.len() / 3);
     compress::wrap_level(
         if legacy { Compression::Lz4 } else { SRC_CODEC },
@@ -908,7 +987,7 @@ impl SrcWriter {
         if self.lens.is_empty() {
             return Ok(());
         }
-        let stored = src_block(self.lens.iter().copied(), &self.docs, self.legacy);
+        let stored = src_block(self.lens.iter().copied(), &[&self.docs], self.legacy);
         self.put(&stored, self.first)?;
         self.lens.clear();
         self.docs.clear();
@@ -944,7 +1023,7 @@ impl SrcWriter {
                 .par_iter()
                 .map(|w| {
                     let part = &docs[w[0]..w[1]];
-                    src_block(part.iter().map(|d| d.len() as u32), &part.concat(), false)
+                    src_block(part.iter().map(|d| d.len() as u32), part, false)
                 })
                 .collect();
             for (w, b) in group.iter().zip(stored) {
@@ -4626,6 +4705,18 @@ impl Index {
         if let Err(e) = w.check_writable() {
             return (w, Err(e));
         }
+        let longest = crate::memgov::longest_doc();
+        if source.len() > longest && !crate::memgov::is_acknowledged() {
+            let e = EsError::new(
+                413,
+                "content_too_long_exception",
+                format!(
+                    "document [{id}] has [{}] bytes, with the memory of this node it can have [{longest}]",
+                    source.len()
+                ),
+            );
+            return (w, Err(e));
+        }
         let prev = if auto_id {
             None
         } else {
@@ -6052,7 +6143,7 @@ impl Index {
                 };
                 // a merge that lost its sources to a background merge returns false too: done only once the
                 // policy asks for nothing more
-                while self.merge_some(shard.id, &|| true, width)? || self.merge_wanted(shard.id) {}
+                while self.merge_some(shard.id, &|| true, width, true)? || self.merge_wanted(shard.id) {}
             }
         };
         std::thread::scope(|sc| {
@@ -6360,7 +6451,7 @@ impl Index {
     /// writes; only its publication takes the write lock of the shard. `allowed` is asked before publishing (the
     /// index still exists; in a cluster: the copy is still the primary). Returns whether segments were merged.
     pub fn merge_once(&self, shard_id: u32, allowed: &dyn Fn() -> bool) -> EsResult<bool> {
-        self.merge_some(shard_id, allowed, MERGES_AT_ONCE)
+        self.merge_some(shard_id, allowed, MERGES_AT_ONCE, false)
     }
 
     /// `merge_once` for the merge thread: `alone` — no other shard is merged at the same time, so this one
@@ -6370,17 +6461,19 @@ impl Index {
             shard_id,
             allowed,
             if alone { MAX_MERGES_AT_ONCE } else { MERGES_AT_ONCE },
+            false,
         )
     }
 
-    /// `merge_once` with up to `width` merges side by side.
-    fn merge_some(&self, shard_id: u32, allowed: &dyn Fn() -> bool, width: usize) -> EsResult<bool> {
+    /// `merge_once` with up to `width` merges side by side. `asked`: by a request, which gets the error itself when there
+    /// is no memory; the pause after such an error is for the merges nobody waits for.
+    fn merge_some(&self, shard_id: u32, allowed: &dyn Fn() -> bool, width: usize, asked: bool) -> EsResult<bool> {
         let width = width.min(crate::memgov::sizes().merges);
         let Some(shard) = self.shards.get(shard_id as usize) else {
             return Ok(false);
         };
         let mut merging = shard.merging.lock().unwrap_or_else(|p| p.into_inner());
-        if merging.is_some_and(|t| std::time::Instant::now() < t) {
+        if !asked && merging.is_some_and(|t| std::time::Instant::now() < t) {
             return Ok(false);
         }
         *merging = None;
@@ -6656,18 +6749,23 @@ fn immense_term(field: &str, s: &str) -> EsError {
 impl AliasMeta {
     /// Lets the indices of an alias share again what they shared before it was written.
     pub fn share(members: &mut BTreeMap<String, AliasMeta>) {
+        let mut last = AliasMeta::default();
+        for m in members.values_mut() {
+            m.share_with(&last);
+            last = m.clone();
+        }
+    }
+
+    /// What is equal in `other` is there once from now on.
+    pub fn share_with(&mut self, other: &AliasMeta) {
         fn same<T: PartialEq + ?Sized>(a: &mut Option<Arc<T>>, b: &Option<Arc<T>>) {
             if *a == *b {
                 a.clone_from(b);
             }
         }
-        let mut last = AliasMeta::default();
-        for m in members.values_mut() {
-            same(&mut m.filter, &last.filter);
-            same(&mut m.index_routing, &last.index_routing);
-            same(&mut m.search_routing, &last.search_routing);
-            last = m.clone();
-        }
+        same(&mut self.filter, &other.filter);
+        same(&mut self.index_routing, &other.index_routing);
+        same(&mut self.search_routing, &other.search_routing);
     }
 
     /// An alias as its definition gives it (`routing` sets both routings).
@@ -7980,10 +8078,7 @@ impl Index {
     /// Opens a segment, or (`child`) a table of nested objects of one, with the tables of its own.
     fn open_rows(&self, id: u64, base: &str, child: Option<ChildOf>) -> EsResult<Seg> {
         let file = |ext: &str| seg_file(base, child.as_ref(), ext);
-        let raw = self
-            .storage
-            .read_at(&file("meta"), 0, self.storage.size(&file("meta"))? as usize)?;
-        let (m, multi, vectors, dirs, routing) = decode_meta_r(&raw, base)?;
+        let (m, multi, vectors, dirs, routing) = read_meta(&*self.storage, file("meta"), base)?;
         let multi = open_multi(&*self.storage, &file, multi)?;
         if !vectors.is_empty() {
             self.has_vectors.store(true, Ordering::Relaxed);
@@ -8597,8 +8692,7 @@ mod multi_tests {
 #[cfg(test)]
 pub(crate) fn make_meta_legacy(seg: &Seg) -> EsResult<()> {
     let file = |ext: &str| seg_file(&seg.base, seg.child.as_deref(), ext);
-    let raw = seg.storage.read_all(&file("meta"))?;
-    let (meta, list, vectors, dirs, routing) = decode_meta_r(&raw, &seg.base)?;
+    let (meta, list, vectors, dirs, routing) = read_meta(&*seg.storage, file("meta"), &seg.base)?;
     let mut legacy = Vec::new();
     for (c, m) in list {
         let path = file(&format!("mv{c}"));
@@ -8773,7 +8867,7 @@ mod layout_size_tests {
             })
             .collect();
         let refs: Vec<&[u8]> = docs.iter().map(|d| d.as_slice()).collect();
-        let new = src_block(refs[..128].iter().map(|d| d.len() as u32), &refs[..128].concat(), false);
+        let new = src_block(refs[..128].iter().map(|d| d.len() as u32), &refs[..128], false);
         let mut lvl3 = Vec::new();
         let mut raw = Vec::new();
         raw.extend_from_slice(&128u32.to_le_bytes());
@@ -8829,7 +8923,7 @@ mod layout_size_tests {
             let st: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(dir).expect("dir"));
             let f = |ext: &str| format!("{name}.{ext}");
             let raw = st.read_all(&f("meta")).expect("meta");
-            let (m, ..) = decode_meta_r(&raw, name).expect("meta");
+            let (m, ..) = decode_meta_r(&raw[..], raw.len() as u64, name).expect("meta");
             let rows = m.rows;
             // ids
             let idt = crate::idtable::IdTable::open(st.clone(), &f("ids")).expect("ids");

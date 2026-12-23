@@ -754,3 +754,41 @@ fn processors_give_what_they_gave_piece_by_piece() {
     );
     assert_eq!(join["a"], "1-b-true");
 }
+
+/// The fifth audit: what one document brings to the mapping, and how long its routing and its text may be.
+#[test]
+fn documents_that_are_large_in_one_place() {
+    let srv = crate::oracle::server();
+    let call = |m: &str, p: &str, b: &str| call(&srv, &format!("{m} {p}"), b);
+
+    // a field that a dynamic template makes `binary` is no column, and is in the mapping all the same
+    let index = json!({"mappings": {"dynamic_templates": [{"b": {"match": "b_*", "mapping": {"type": "binary"}}}]}});
+    assert_eq!(call("PUT", "/d", &index.to_string()).0, 200);
+    assert_eq!(call("PUT", "/d/_doc/1?refresh=true", r#"{"b_x": "aGVsbG8="}"#).0, 201);
+    let r = call("GET", "/d/_mapping", "").1;
+    assert_eq!(r["d"]["mappings"]["properties"]["b_x"]["type"], "binary", "{r}");
+
+    // a routing is a term
+    let long = "r".repeat(32_767);
+    let (status, r) = call("PUT", &format!("/d/_doc/2?routing={long}"), "{}");
+    assert_eq!(status, 400, "{r}");
+    let why = r["error"]["reason"].as_str().unwrap_or_default();
+    assert!(
+        why.starts_with("Document contains at least one immense term in field=\"_routing\""),
+        "{r}"
+    );
+    assert_eq!(call("PUT", &format!("/d/_doc/2?routing={}", &long[1..]), "{}").0, 201);
+    assert_eq!(call("POST", "/d/_forcemerge", "").0, 200);
+    assert_eq!(call("GET", &format!("/d/_doc/2?routing={}", &long[1..]), "").0, 200);
+
+    // some megabytes of words are indexed whole by a filter that could make a character longer
+    let index = json!({"settings": {"analysis": {"analyzer": {
+            "a": {"tokenizer": "standard", "filter": ["lowercase", "asciifolding"]}}}},
+        "mappings": {"properties": {"t": {"type": "text", "analyzer": "a"}}}});
+    assert_eq!(call("PUT", "/a", &index.to_string()).0, 200);
+    let text = format!("{}last", "caf\u{e9} noir ".repeat(500_000));
+    let (status, r) = call("PUT", "/a/_doc/1?refresh=true", &json!({ "t": text }).to_string());
+    assert_eq!(status, 201, "{r}");
+    let r = call("GET", "/a/_count?q=t:last", "").1;
+    assert_eq!(r["count"], 1, "{r}");
+}

@@ -287,6 +287,23 @@ mod tests {
     use super::Grok;
 
     #[test]
+    fn patterns_with_large_tables_stay_compiled() {
+        let none = Default::default();
+        let list: Vec<String> = (0..12)
+            .map(|i| format!("{i} %{{IP:a}} %{{URI:b}} %{{TIMESTAMP_ISO8601:c}} %{{IPORHOST:d}}"))
+            .collect();
+        let make = || {
+            list.iter()
+                .map(|p| Grok::compile(p, &none).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let (first, second) = (make(), make());
+        for (a, b) in first.iter().zip(&second) {
+            assert!(cdb_common::sync::Arc::ptr_eq(a, b));
+        }
+    }
+
+    #[test]
     fn exponential_definitions_rejected() {
         let mut custom = std::collections::HashMap::new();
         for i in 0..40 {

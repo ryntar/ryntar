@@ -640,6 +640,8 @@ impl Mapping {
             Some(b) => vector_dims(b) == Some(0) && vector_dims(f) != Some(0),
         }) || self.objects.iter().any(|o| !base.objects.contains(o))
             || self.nested.keys().any(|n| !base.nested.contains_key(n))
+            || self.disabled.iter().any(|n| !base.disabled.contains(n))
+            || self.declared.keys().any(|n| !base.declared.contains_key(n))
     }
 
     /// Add a field (or check an existing one). Redeclaring with a different type is an error, as in ES.

@@ -21,6 +21,7 @@ pub mod num;
 pub mod proxy;
 pub mod pubsub;
 pub mod ranked;
+pub mod refuse;
 pub mod repl;
 pub mod replica;
 pub mod resp;
@@ -1690,7 +1691,15 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     // (what a command before left behind says nothing about this one)
     json::too_many();
     json::limit_paths(if c.loading { usize::MAX } else { cmd::max_reply() });
-    let mut r = (spec.f)(c, argv);
+    let mut r = if c.loading {
+        // (it was accepted)
+        (spec.f)(c, argv)
+    } else {
+        refuse::run(|| (spec.f)(c, argv)).unwrap_or_else(|e| {
+            (c.would_block, c.retry_as) = (false, None);
+            e
+        })
+    };
     if spec.name.starts_with("json.") && json::too_many() {
         r = json::too_many_error();
     }

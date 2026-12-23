@@ -172,6 +172,11 @@ pub fn allocated(n: isize) {
 /// are refused and not counted.
 #[inline]
 fn admitted(n: usize, more: isize) -> bool {
+    if n == 0 {
+        // (it gets smaller)
+        allocated(more);
+        return true;
+    }
     let near = DELTA.try_with(|d| {
         let sum = d.get() + more;
         let near = n < DELTA_MAX as usize && sum.unsigned_abs() < DELTA_MAX as usize;
@@ -213,6 +218,11 @@ thread_local! {
 /// where it is ([`UNSTOPPABLE`]). A request that is refused nowhere is one that may end the server.
 pub fn watch_unstoppable(most: usize) {
     WATCH.store(most, Ordering::Relaxed);
+}
+
+/// Whether [`watch_unstoppable`] is on.
+pub fn is_watched() -> bool {
+    WATCH.load(Ordering::Relaxed) != 0
 }
 
 /// What the report of [`watch_unstoppable`] begins with.
@@ -264,10 +274,43 @@ fn metered(n: isize) {
     }
 }
 
+/// There is no memory at all, or none for work that must not be ended: the process ends, and says where. That takes
+/// memory, too, and locks: if there is none for it either it ends without, instead of waiting for itself.
+#[cold]
+fn last_words() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static SAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if SAYS.get() {
+        std::process::abort();
+    }
+    if SAID.swap(true, Ordering::Relaxed) {
+        // (another thread has begun)
+        std::thread::sleep(Duration::from_secs(5));
+        std::process::abort();
+    }
+    SAYS.set(true);
+}
+
+/// The next of the parts of a request that each have a limit: what the ones before it made is counted elsewhere.
+pub fn next_part() {
+    TAKEN.set(TAKEN.get().min(0));
+}
+
+/// The longest document that can be written out again once it is accepted, in bytes: it is there as it came, in a block
+/// and compressed, and beside it what its fields are.
+pub fn longest_doc() -> usize {
+    match GOV.ceiling() {
+        0 => usize::MAX,
+        c => c / 100 * REFUSE / 5,
+    }
+}
+
 /// Room for `bytes` was found: they are not told of when they are taken.
 pub fn granted(bytes: usize) {
     if WATCH.load(Ordering::Relaxed) != 0 {
-        TAKEN.set(TAKEN.get().min(0) - bytes as isize);
+        TAKEN.set(TAKEN.get() - bytes as isize);
     }
 }
 
@@ -287,6 +330,9 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 /// built with the permission `cdb-alloc` needs; otherwise the log says that a request may end the server.
 pub fn end_requests() {
     let hooked = cdb_alloc::on_failure(|| {
+        if !REFUSED.get() {
+            last_words();
+        }
         // (what the error itself takes is not refused: that would end in here again)
         let e = with_stop(false, || {
             let refused = REFUSED.replace(false);
@@ -382,6 +428,8 @@ pub fn request<T>(f: impl FnOnce() -> T) -> T {
     }
     let _back = Back(PHASE.replace(Phase::Open));
     TAKEN.set(0);
+    // (those of the request before)
+    WAITS.set(None);
     // (within `_back`: what was stoppable before is so again after it)
     let before = STOPPABLE.replace(true);
     struct Stop(bool);
@@ -425,6 +473,22 @@ pub fn apart<T>(f: impl FnOnce() -> T) -> T {
 /// Whether the request of this thread has begun to change something ([`commit`]).
 pub fn has_changed() -> bool {
     PHASE.get() == Phase::Changed
+}
+
+/// Runs a command of the kv module as a [`request`]; why it was ended, if it was. One that takes little never is, however
+/// short memory is: the keys can be read, and removed.
+pub fn command(f: &mut dyn FnMut()) -> Option<String> {
+    let _ = DELTA.try_with(|d| {
+        // (what the thread took before this one is counted before it)
+        if d.get() > DELTA_MAX / 2 {
+            LIVE.fetch_add(d.replace(0), Ordering::Relaxed);
+        }
+    });
+    let done = guarded(|| {
+        request(f);
+        Ok(())
+    });
+    done.err().map(|e| e.reason)
 }
 
 fn with_stop<T>(on: bool, f: impl FnOnce() -> T) -> T {
@@ -732,8 +796,11 @@ pub fn take(bytes: usize, what: &str) {
         if let Err(e) = check_room(bytes, what) {
             raise(e);
         }
+        // (only what was asked for: work that cannot be refused takes what it takes)
     }
-    granted(bytes);
+    if may_raise() {
+        granted(bytes);
+    }
 }
 
 thread_local! {
@@ -830,6 +897,11 @@ pub fn check_room(bytes: usize, what: &str) -> EsResult<()> {
         GOV.used().saturating_add(bytes),
         GOV.ceiling() / 100 * REFUSE,
     ))
+}
+
+/// The thread begins with other work: the waits of what it did before are not counted against that.
+pub fn begin() {
+    WAITS.set(None);
 }
 
 /// The waits of a thread in [`has_room`] that follow each other closely.

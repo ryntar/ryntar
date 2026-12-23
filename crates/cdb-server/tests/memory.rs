@@ -193,6 +193,24 @@ impl Target {
         self.ok("PUT", "/few/_doc/1?refresh=true", json!({"n": 1, "t": "a b"}));
     }
 
+    /// The documents in requests of some megabytes. One without memory for them may refuse them, and nothing else.
+    fn many_docs(&self, index: &str, docs: impl Iterator<Item = (String, Value)>) {
+        let mut b = String::new();
+        let send = |b: &str| {
+            let (status, text) = self.send("POST", "/_bulk", b);
+            assert!(status == 200 || status == 429, "{text}");
+        };
+        for (routing, d) in docs {
+            b.push_str(&json!({"index": {"_index": index, "routing": routing}}).to_string());
+            b.push_str(&format!("\n{d}\n"));
+            if b.len() > 8 << 20 {
+                send(&b);
+                b.clear();
+            }
+        }
+        send(&b);
+    }
+
     fn redis(&self, commands: &[Vec<String>]) -> String {
         let Some(kv) = self.kv else {
             return "not in a cluster".into();
@@ -222,7 +240,12 @@ impl Target {
         }
         let _ = t.join().expect("the writer");
         let text = String::from_utf8_lossy(&out).into_owned();
-        assert!(text.ends_with("+OK\r\n"), "the connection was closed: {text}");
+        // (a command that does not fit into the memory is not read to its end: the connection is closed after the error)
+        let refused = text.ends_with("\r\n") && text.trim_end().lines().last().is_some_and(|l| l.contains("-OOM "));
+        assert!(
+            text.ends_with("+OK\r\n") || refused,
+            "the connection was closed: {text}"
+        );
         text
     }
 }
@@ -293,6 +316,50 @@ type Attack = (&'static str, fn(&Target));
 
 /// The full sizes are those a request may have: some megabytes at most.
 const ATTACKS: &[Attack] = &[
+    // --- what was accepted is read again
+    ("names of ignored fields", |t| {
+        let i = t.ix();
+        // (a name in each row is a small part of the text of the document only once)
+        let name = |k: usize| format!("{k:02}{}", "n".repeat(60_000));
+        let fields = map(60, |k| (name(k), json!({"type": "keyword", "ignore_above": 1})));
+        t.json("PUT", &format!("/{i}"), json!({"mappings": {"properties": fields}}));
+        for d in 0..t.n(300) {
+            let doc = map(60, |k| (name(k), json!("ab")));
+            t.json("PUT", &format!("/{i}/_doc/{d}"), doc);
+        }
+        t.send("POST", &format!("/{i}/_forcemerge?max_num_segments=1"), "");
+        t.json(
+            "POST",
+            &format!("/{i}/_search"),
+            json!({"query": {"exists": {"field": "_ignored"}}, "size": 1, "_source": false}),
+        );
+    }),
+    ("long routings", |t| {
+        let i = t.ix();
+        t.ok("PUT", &format!("/{i}"), json!({}));
+        let docs = (0..t.n(9000)).map(|k| (format!("{k:08}{}", "r".repeat(32_000)), json!({"n": k})));
+        t.many_docs(&i, docs);
+        t.send("POST", &format!("/{i}/_forcemerge?max_num_segments=1"), "");
+        t.send("GET", &format!("/{i}/_search?size=10"), "");
+    }),
+    ("aliases of a new index", |t| {
+        let i = t.ix();
+        // (as text: the trees of it would take the memory of the server, which is in this process)
+        let aliases = |name: &str, n: usize| {
+            let filter = format!("{{\"filter\":{{\"terms\":{{\"n\":[{}]}}}}}}", many("1", t.n(200_000)));
+            let list: Vec<String> = (0..n).map(|a| format!("\"{i}{name}{a}\":{filter}")).collect();
+            format!("{{\"aliases\":{{{}}}}}", list.join(","))
+        };
+        t.send("PUT", &format!("/{i}"), &aliases("a", 100));
+        t.send(
+            "PUT",
+            &format!("/_index_template/{i}"),
+            &format!("{{\"index_patterns\":[\"{i}-*\"],\"template\":{}}}", aliases("t", 20)),
+        );
+        for k in 0..20 {
+            t.json("PUT", &format!("/{i}-{k}"), json!({}));
+        }
+    }),
     // --- metadata, shared by all nodes
     ("many small aliases", |t| {
         let i = t.ix();
@@ -506,7 +573,118 @@ const ATTACKS: &[Attack] = &[
             &format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"run\",\"arguments\":{list}}}}}"),
         );
     }),
+    ("one hash of many bytes in an index", |t| {
+        let i = t.ix();
+        t.json("PUT", &format!("/_kv/_index/{i}"), json!({"prefix": format!("{i}:")}));
+        let s = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let mut hset = s(&["HSET", &format!("{i}:1")]);
+        for f in 0..40 {
+            hset.push(format!("f{f}"));
+            hset.push("\u{1}".repeat(t.n(1 << 20)));
+        }
+        println!("  1/{}: {:?}", t.part, t.redis(&[hset]));
+        std::thread::sleep(Duration::from_millis(1000));
+        t.send("DELETE", &format!("/_kv/_index/{i}"), "");
+        println!("  {:?}", t.redis(&[s(&["DEL", &format!("{i}:1")])]));
+    }),
+    ("one hash in many fields of a search index", |t| {
+        let s = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        for kind in ["TAG", "TEXT"] {
+            let mut create = s(&["FT.CREATE", "one", "ON", "HASH", "PREFIX", "1", "one:", "SCHEMA"]);
+            for f in 0..1000 {
+                create.extend(s(&["v", "AS", &format!("v{f}"), kind]));
+            }
+            let words: Vec<String> = (0..t.n(200_000)).map(|w| format!("w{w}")).collect();
+            let c = [
+                create,
+                s(&["HSET", "one:1", "v", &words.join(if kind == "TAG" { "," } else { " " })]),
+                s(&["FT.SEARCH", "one", "w1"]),
+                s(&["FT.SEARCH", "one", "@v1:{w1}"]),
+                s(&["FT.DROPINDEX", "one"]),
+                s(&["DEL", "one:1"]),
+            ];
+            println!("  1/{}: {:?}", t.part, t.redis(&c));
+        }
+    }),
+    ("many search indexes of the same hashes", |t| {
+        let s = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let words: Vec<String> = (0..t.n(100_000)).map(|w| format!("w{w}")).collect();
+        let mut c: Vec<_> = (0..20)
+            .map(|k| s(&["HSET", &format!("same:{k}"), "v", &words.join(" ")]))
+            .collect();
+        for x in 0..20 {
+            let name = format!("x{x}");
+            c.push(s(&["FT.CREATE", &name, "PREFIX", "1", "same:", "SCHEMA", "v", "TEXT"]));
+        }
+        c.extend((0..20).map(|x| s(&["FT.SEARCH", &format!("x{x}"), "w1", "LIMIT", "0", "1"])));
+        c.extend((0..20).map(|x| s(&["FT.DROPINDEX", &format!("x{x}")])));
+        c.extend((0..20).map(|k| s(&["DEL", &format!("same:{k}")])));
+        println!("  1/{}: {:?}", t.part, t.redis(&c));
+    }),
+    ("answers of commands that grow when written", |t| {
+        let s = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let text = "\u{1}".repeat(t.n(12_000_000));
+        let doc = serde_json::to_string(&text).unwrap();
+        let mut get = vec!["JSON.MGET"];
+        get.extend(vec!["j"; 100]);
+        get.push("$");
+        println!(
+            "  1/{}: {:?}",
+            t.part,
+            t.redis(&[s(&["JSON.SET", "j", "$", &doc]), s(&get), s(&["DEL", "j"])])
+        );
+        println!("  1/{}: {:?}", t.part, t.redis(&[s(&["SET", "c", &text])]));
+        if t.kv.is_some() {
+            let mut get = vec!["MGET"];
+            get.extend(vec!["c"; 100]);
+            t.json("POST", "/_kv/_command", json!(get));
+            t.json("POST", "/_kv/_command", json!(["GET", "c"]));
+        }
+        println!("  {:?}", t.redis(&[s(&["DEL", "c"])]));
+    }),
     // --- answers
+    ("percolated documents", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {"q": {"type": "percolator"}, "t": {"type": "text"}}}}),
+        );
+        t.docs(&i, (0..50).map(|_| json!({"q": {"match": {"t": "a"}}})));
+        let text = "a ".repeat(t.n(400_000));
+        let docs = vec![json!({ "t": text }); 20];
+        t.json(
+            "POST",
+            &format!("/{i}/_search"),
+            json!({"query": {"percolate": {"field": "q", "documents": docs}}, "size": 50,
+                "highlight": {"pre_tags": ["<".repeat(100)], "fields": {"t": {"number_of_fragments": 0}}}}),
+        );
+        t.send("DELETE", &format!("/{i}"), "");
+    }),
+    ("a search of many that takes all", |t| {
+        t.few();
+        let subs = one(&"a".repeat(5000), json!({"max": {"field": "n"}}));
+        let h =
+            json!({"field": "n", "interval": 1, "min_doc_count": 0, "extended_bounds": {"min": 0, "max": t.n(65_000)}});
+        let large = json!({"size": 0, "aggs": {"h": {"histogram": h, "aggs": subs}}});
+        let small = json!({"query": {"match_all": {}}});
+        let (status, text) = t.send("POST", "/few/_msearch", &format!("{{}}\n{small}\n{{}}\n{large}\n"));
+        // (the small one has its answer whatever becomes of the other, if there is room to write both)
+        assert!(status == 429 || text.contains("\"_id\":\"1\""), "{text}");
+    }),
+    ("scripts that make documents long", |t| {
+        let i = t.ix();
+        t.docs(&i, (0..2500).map(|k| json!({"k": k, "t": "0123456789"})));
+        let source =
+            "if (ctx._source.k >= 1000) { for (int j = 0; j < params.n; j++) { ctx._source.t += ctx._source.t } }";
+        let n = doublings(t, 14);
+        t.json(
+            "POST",
+            &format!("/{i}/_update_by_query?refresh=true"),
+            json!({"script": {"source": source, "params": {"n": n}}}),
+        );
+        t.send("DELETE", &format!("/{i}"), "");
+    }),
     ("a long name in every bucket", |t| {
         for path in ["/few/_search", "/few/_search?request_cache=true"] {
             t.few();
@@ -785,6 +963,7 @@ const ATTACKS: &[Attack] = &[
     }),
     ("names of settings", |t| {
         let i = t.ix();
+        t.few();
         let leaves = map(t.n(20_000), |i| (format!("a{i}"), json!(1)));
         let mut deep = leaves;
         for _ in 0..20 {
@@ -1672,6 +1851,23 @@ fn once_more(var: &str, value: &str) -> std::process::Command {
     c
 }
 
+/// Whether each index of `before` is there with all its documents (hashes of kv may still have been on their way).
+fn has_all(now: &str, before: &str) -> bool {
+    let counts = |s: &str| -> Vec<(String, u64)> {
+        s.lines()
+            .filter_map(|l| {
+                let (name, n) = l.split_once(' ')?;
+                Some((name.to_string(), n.trim().parse().ok()?))
+            })
+            .collect()
+    };
+    let now = counts(now);
+    now.len() == before.lines().count()
+        && counts(before)
+            .iter()
+            .all(|(name, n)| now.iter().any(|(o, m)| o == name && m >= n))
+}
+
 /// Waits until the server is a cluster of `nodes`; 0: it is none.
 fn ready(server: &Server, nodes: usize, other: &mut Option<std::process::Child>) {
     let end = Instant::now() + Duration::from_secs(60);
@@ -1712,7 +1908,7 @@ fn again(at: &str, nodes: usize) {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
         let now = target(&server, 1).all();
-        if now == before {
+        if has_all(&now, &before) {
             break;
         }
         assert!(Instant::now() < end, "it had {before} and has {now}");
@@ -1733,6 +1929,12 @@ fn peer(at: &str) {
 /// The process of one attack.
 fn attacked(name: &str, nodes: usize) {
     let attack = ATTACKS.iter().find(|a| a.0 == name).expect("an attack").1;
+    // (a server that hangs fails, too)
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(600));
+        eprintln!("the attack takes more than ten minutes");
+        std::process::abort();
+    });
     let dir = std::env::temp_dir().join(format!("ryntar-memory-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("store")).expect("a directory");
@@ -1796,7 +1998,8 @@ fn attacked(name: &str, nodes: usize) {
     // (nothing may refuse what was accepted)
     cdb_server::watch_unstoppable(0);
     if nodes == 0 {
-        assert_eq!(target(&start(), 1).all(), before);
+        let now = target(&start(), 1).all();
+        assert!(has_all(&now, &before), "it had {before} and has {now}");
     } else {
         // (a process is a node only once)
         std::fs::write(dir.join("before"), before).expect("a file");
@@ -1864,7 +2067,12 @@ fn attack(nodes: usize, side_by_side: usize) {
         return;
     }
     let only = std::env::var("ATTACK").unwrap_or_default();
-    let list: Vec<&str> = ATTACKS.iter().map(|a| a.0).filter(|n| n.contains(&only)).collect();
+    // (parts of names, with `|` between them)
+    let list: Vec<&str> = ATTACKS
+        .iter()
+        .map(|a| a.0)
+        .filter(|n| only.split('|').any(|o| n.contains(o)))
+        .collect();
     assert!(!list.is_empty(), "no attack is named [{only}]");
     let next = AtomicUsize::new(0);
     let failed = std::sync::Mutex::new(Vec::new());

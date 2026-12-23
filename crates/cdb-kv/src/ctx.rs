@@ -223,6 +223,8 @@ impl<'a> Ctx<'a> {
                 false
             }
             Some(e) if !loading && e.expired(now) => {
+                // (a command that only reads may still be ended after this)
+                let _firm = cdb_common::sync::Firm::new();
                 sh.remove(h, key);
                 self.expired(key);
                 false
@@ -351,6 +353,7 @@ impl<'a> Ctx<'a> {
         if !self.live(h, key) {
             return None;
         }
+        crate::refuse::commit();
         self.touch(key);
         let clock = self.clock();
         let lfu = self.kv.lfu();
@@ -365,6 +368,7 @@ impl<'a> Ctx<'a> {
         if !self.live(h, key) {
             return None;
         }
+        crate::refuse::commit();
         self.lk.shard(h).get_mut(h, key).map(|e| Arc::make_mut(&mut e.val))
     }
 
@@ -374,6 +378,7 @@ impl<'a> Ctx<'a> {
 
     /// Puts `v` under `key` in place of what was there, with expiry `exp` (0: none).
     pub fn put(&mut self, key: &[u8], mut v: Value, exp: i64) {
+        crate::refuse::commit();
         // (a new string has no room to spare: int or embstr, as in Redis; see Value::encoding)
         if let Value::Str(b) = &mut v {
             b.shrink_to_fit();
@@ -399,6 +404,7 @@ impl<'a> Ctx<'a> {
         if !self.live(h, key) {
             return false;
         }
+        crate::refuse::commit();
         let gone = self.lk.shard(h).remove(h, key).is_some();
         if gone {
             self.touch(key);
@@ -413,6 +419,7 @@ impl<'a> Ctx<'a> {
         if !self.live(h, key) {
             return None;
         }
+        crate::refuse::commit();
         let e = self.lk.shard(h).remove(h, key);
         if e.is_some() {
             self.touch(key);
@@ -423,6 +430,7 @@ impl<'a> Ctx<'a> {
 
     /// Puts a whole entry back under `key` (a new version).
     pub fn put_entry(&mut self, key: &[u8], mut e: Entry) {
+        crate::refuse::commit();
         let h = self.kv.db.hash(key);
         e.key = key.to_vec();
         e.ver = self.kv.db.next_ver();
@@ -437,6 +445,7 @@ impl<'a> Ctx<'a> {
         if !self.live(h, key) {
             return false;
         }
+        crate::refuse::commit();
         let sh = self.lk.shard(h);
         let Some(e) = sh.get_mut(h, key) else { return false };
         let old = e.exp;
@@ -506,6 +515,7 @@ impl<'a> Ctx<'a> {
 
     /// The journal record of this command, written in place of the command itself.
     pub fn journal(&mut self, rec: Vec<Bytes>) {
+        crate::refuse::commit();
         self.custom_journal = true;
         self.fx.journal.push(rec);
     }

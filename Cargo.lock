@@ -295,6 +295,7 @@ dependencies = [
 name = "cdb-kv"
 version = "1.3.0"
 dependencies = [
+ "cdb-common",
  "indexmap",
  "libc",
  "mimalloc",

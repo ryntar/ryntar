@@ -217,15 +217,16 @@ pub(crate) fn scan(
 
 /// Sends one bulk request and folds its items into the statistics. Returns `false` when the request must
 /// stop: a failure, or a version conflict without `conflicts=proceed`.
-fn bulk(srv: &Server, lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool> {
+fn bulk(srv: &Server, lines: String, s: &mut Stats, o: &Options) -> EsResult<bool> {
     let req = Request {
         method: "POST".into(),
         path: "/_bulk".into(),
         query: o.pipeline.iter().map(|p| ("pipeline".to_string(), p.clone())).collect(),
         headers: vec![],
-        body: lines.as_bytes().to_vec(),
+        body: lines.into_bytes(),
     };
-    let v = srv.dispatch_raw(&req)?;
+    // (the batches after it can be refused again: the request then ends with what was done, as with a failure)
+    let v = crate::memgov::apart(|| srv.dispatch_raw(&req))?;
     s.batches += 1;
     let mut go_on = true;
     for item in v["items"].as_array().into_iter().flatten() {
@@ -260,7 +261,7 @@ fn bulk(srv: &Server, lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool>
 
 /// [`bulk`] of changes to `hits`: they are addressed by the index they are in, where the request may have named an
 /// alias.
-fn bulk_of(srv: &Server, hits: &[J], lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool> {
+fn bulk_of(srv: &Server, hits: &[J], lines: String, s: &mut Stats, o: &Options) -> EsResult<bool> {
     if !crate::scope::is_limited() {
         return bulk(srv, lines, s, o);
     }
@@ -364,7 +365,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
                 }
                 Ok(lines)
             })?;
-            let go_on = n == 0 || bulk_of(srv, &hits[..n], &lines, &mut s, &o)?;
+            let go_on = n == 0 || bulk_of(srv, &hits[..n], lines, &mut s, &o)?;
             Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
         },
     )?;
@@ -422,7 +423,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         if lines.is_empty() {
             return Ok(o.max_docs.is_none_or(|m| seen < m));
         }
-        let go_on = n == 0 || bulk_of(srv, &hits[..n], &lines, &mut s, &o)?;
+        let go_on = n == 0 || bulk_of(srv, &hits[..n], lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;
     refresh(srv, index, &o);
@@ -553,7 +554,7 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
             }
             Ok(lines)
         })?;
-        let go_on = lines.is_empty() || bulk(srv, &lines, &mut s, &o)?;
+        let go_on = lines.is_empty() || bulk(srv, lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;
     refresh(srv, to, &o);

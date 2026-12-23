@@ -141,6 +141,8 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
         2 if eq(&a[1], "async") || eq(&a[1], "sync") => {}
         _ => return syntax(),
     }
+    // (it makes room: it is not refused for want of it)
+    crate::refuse::commit();
     if dbs::used() && eq(&a[0], "flushdb") {
         // one database: its keys go one by one, journaled as DEL
         let db = c.db;

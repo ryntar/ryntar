@@ -30,7 +30,7 @@ struct TempIndex<'a> {
 impl Drop for TempIndex<'_> {
     fn drop(&mut self) {
         let _firm = cdb_common::sync::Firm::new();
-        let _ = self.srv.delete_index(&self.name);
+        let _ = crate::memgov::apart(|| self.srv.delete_index(&self.name));
         live().remove(&self.name);
     }
 }
@@ -318,15 +318,19 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         srv,
         name: temp.clone(),
     };
-    srv.create_index_like(&temp, &create, analysis_of)?;
+    // (the index is part of this search alone, which may be ended at any allocation after each of these steps: `guard`
+    // deletes it)
+    crate::memgov::apart(|| srv.create_index_like(&temp, &create, analysis_of))?;
     let result = crate::scope::with_names([temp.clone()], || -> EsResult<J> {
         for (slot, d) in docs.iter().enumerate() {
-            let (status, v) = srv.call("PUT", &format!("/{temp}/_doc/{slot}"), vec![], d);
+            let path = format!("/{temp}/_doc/{slot}");
+            let (status, v) = crate::memgov::apart(|| srv.call("PUT", &path, vec![], d));
             if status >= 400 {
                 return Err(crate::docapi::error_of(status, &v));
             }
         }
-        srv.call("POST", &format!("/{temp}/_refresh"), vec![], &J::Null);
+        let path = format!("/{temp}/_refresh");
+        crate::memgov::apart(|| srv.call("POST", &path, vec![], &J::Null));
         // every stored query
         let stored = crate::join::in_time(srv.dispatch(
             "POST",

@@ -224,7 +224,20 @@ impl Session {
         loop {
             let mut at = 0;
             loop {
-                let (parsed, used) = reader.next(&buf[at..], self.authed);
+                // (a command that does not fit in the memory there is, or a client that broke the protocol)
+                let read = match reader.is_long() || buf.len() - at > LONG {
+                    false => Ok(reader.next(&buf[at..], self.authed)),
+                    true => crate::refuse::run(|| reader.next(&buf[at..], self.authed)),
+                };
+                let (parsed, used) = match read {
+                    Ok(r) => r,
+                    Err(e) => {
+                        drop(std::mem::take(&mut reader));
+                        resp::write(&mut out, &e, self.v3);
+                        self.flush(&mut out);
+                        return;
+                    }
+                };
                 at += used;
                 match parsed {
                     Parsed::Cmd(argv, _) => {
@@ -258,7 +271,15 @@ impl Session {
             crate::cpufit::follow(&mut self.cpus);
             match self.sock.read(&mut tmp) {
                 Ok(0) => return,
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Ok(n) if buf.len() <= LONG => buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    if let Err(e) = crate::refuse::run(|| buf.extend_from_slice(&tmp[..n])) {
+                        drop(std::mem::take(&mut buf));
+                        resp::write(&mut out, &e, self.v3);
+                        self.flush(&mut out);
+                        return;
+                    }
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -285,7 +306,23 @@ impl Session {
         if self.reply_off.get() {
             return;
         }
-        resp::write(out, r, self.v3);
+        // (a long one is written while the reply it is made of is there)
+        let short = match r {
+            Reply::Bulk(b) => b.len() < LONG,
+            Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => a.is_empty(),
+            Reply::Map(m) => m.is_empty(),
+            _ => true,
+        };
+        if short {
+            resp::write(out, r, self.v3);
+            return;
+        }
+        let was = out.len();
+        if let Err(e) = crate::refuse::run(|| resp::write(out, r, self.v3)) {
+            out.truncate(was);
+            count_error("OOM");
+            resp::write(out, &e, self.v3);
+        }
     }
 
     fn opts(&self, may_block: bool) -> Opts {
@@ -2280,6 +2317,9 @@ fn count_spec(spec: &cmd::Spec, r: &Reply, us: u64) {
         c.failed.fetch_add(1, Ordering::Relaxed);
     }
 }
+
+/// A command or a reply above this many bytes may be refused for want of memory.
+const LONG: usize = 64 << 10;
 
 fn count_error(e: &str) {
     let code = e.split(' ').next().unwrap_or("ERR");

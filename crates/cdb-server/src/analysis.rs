@@ -510,6 +510,32 @@ fn too_much() -> EsError {
 /// See [`Analyzer::growth`]: filters after one another multiply. Every kind says what it may do: one that was left
 /// out here had no limit at all.
 fn growth(a: &Analyzer) -> usize {
+    grown(a, |_| false, false)
+}
+
+/// Whether the analyzer makes more tokens of a text than it has words. The others that may grow write a character with
+/// several: few characters are of that kind.
+fn multiplies(a: &Analyzer) -> bool {
+    let widens = |f: &Filter| {
+        matches!(
+            f,
+            Filter::AsciiFolding
+                | Filter::IcuNormalizer
+                | Filter::IcuFolding
+                | Filter::CjkWidth
+                | Filter::JapaneseReading(_)
+        )
+    };
+    let widening = match &a.tokenizer {
+        Tokenizer::Icu { .. } => true,
+        Tokenizer::Kuromoji(o) => o.user.is_none(),
+        _ => false,
+    };
+    grown(a, widens, widening) > 1
+}
+
+/// [`growth`] without the filters `but`, and the tokenizer if `no_tokenizer`.
+fn grown(a: &Analyzer, but: impl Fn(&Filter) -> bool, no_tokenizer: bool) -> usize {
     let tokenizer = match &a.tokenizer {
         Tokenizer::EdgeNgram { min, max, .. } => max.saturating_sub(*min) + 1,
         Tokenizer::Kuromoji(o) => o.user.as_ref().map_or(3, |u| 3 + u.longest_reading()),
@@ -524,7 +550,8 @@ fn growth(a: &Analyzer) -> usize {
         | Tokenizer::Whitespace
         | Tokenizer::Letter { .. } => 1,
     };
-    let filters = a.filters.iter().map(|f| match f {
+    let tokenizer = if no_tokenizer { 1 } else { tokenizer };
+    let filters = a.filters.iter().filter(|f| !but(f)).map(|f| match f {
         Filter::EdgeNgram { min, max } => max.saturating_sub(*min) + 1,
         Filter::Shingle(o) => (o.max.saturating_sub(o.min) + 2)
             .saturating_mul(o.max.max(1))
@@ -1415,7 +1442,12 @@ impl Analyzer {
                 PASS.set(self.0);
             }
         }
-        let most = most_made();
+        let most = match multiplies(self) {
+            true => most_made(),
+            // (as many tokens as a chain that does not grow at all, each a little longer: what fits into the memory of
+            // the process may come in, as with that)
+            false => most_made().max(text.len().saturating_mul(160)),
+        };
         let _back = Back(PASS.replace(most));
         within(most, || self.analyze_all(text))
     }
@@ -1485,7 +1517,16 @@ impl Analyzer {
         UNSEEN.set(0);
         SO_FAR.set(0);
         // (the units of the text, and where each is in it)
-        charge(text.len().saturating_mul(16));
+        let units = !self.char_filters.is_empty()
+            || matches!(
+                self.tokenizer,
+                Tokenizer::Icu { .. }
+                    | Tokenizer::Kuromoji(_)
+                    | Tokenizer::Nori(_)
+                    | Tokenizer::SmartCn
+                    | Tokenizer::Thai
+            );
+        charge(if units { text.len().saturating_mul(16) } else { 0 });
         let mut toks = Vec::new();
         if self.char_filters.is_empty() {
             self.tokenizer.tokenize(text, &mut toks);
