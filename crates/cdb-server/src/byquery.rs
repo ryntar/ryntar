@@ -28,7 +28,10 @@ struct Stats {
     noops: u64,
     batches: u64,
     version_conflicts: u64,
+    retries: u64,
     failures: Vec<J>,
+    /// a batch was done
+    written: bool,
     /// the answer to the last batch could not be read
     unread: bool,
 }
@@ -104,7 +107,7 @@ fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
         "batches": s.batches,
         "version_conflicts": s.version_conflicts,
         "noops": s.noops,
-        "retries": {"bulk": 0, "search": 0},
+        "retries": {"bulk": s.retries, "search": 0},
         "throttled_millis": 0,
         "requests_per_second": -1.0,
         "throttled_until_millis": 0,
@@ -218,21 +221,70 @@ pub(crate) fn scan(
 }
 
 /// Sends one bulk request and folds its items into the statistics. Returns `false` when the request must
-/// stop: a failure, or a version conflict without `conflicts=proceed`.
+/// stop: a failure, or a version conflict without `conflicts=proceed`. The operations that found no memory are sent
+/// again for a while, as Elasticsearch does.
 fn bulk(srv: &Server, lines: String, s: &mut Stats, o: &Options) -> EsResult<bool> {
+    let mut lines = lines.into_bytes();
+    s.batches += 1;
+    for wait in [500, 1000, 2000, 4000, 8000, 8000, 8000, 8000] {
+        let (go_on, full, sent) = bulk_once(srv, lines, s, o)?;
+        if full.is_empty() {
+            return Ok(go_on);
+        }
+        if !go_on {
+            s.failures.extend(full.into_iter().map(|(_, f)| f));
+            return Ok(false);
+        }
+        lines = operations(&sent, full.iter().map(|(i, _)| *i));
+        drop((sent, full));
+        s.retries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        crate::memgov::check_search("<by_query>")?;
+    }
+    let (go_on, full, _) = bulk_once(srv, lines, s, o)?;
+    let whole = full.is_empty();
+    s.failures.extend(full.into_iter().map(|(_, f)| f));
+    Ok(go_on && whole)
+}
+
+/// Those operations of a bulk, which are in their order.
+fn operations(body: &[u8], which: impl Iterator<Item = usize>) -> Vec<u8> {
+    let mut lines = body.split_inclusive(|b| *b == b'\n');
+    let (mut at, mut out) = (0, Vec::new());
+    for i in which {
+        while let Some(action) = lines.next() {
+            let source = match action.starts_with(b"{\"delete\"") {
+                true => &[][..],
+                false => lines.next().unwrap_or_default(),
+            };
+            at += 1;
+            if at > i {
+                out.extend_from_slice(action);
+                out.extend_from_slice(source);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The operations of a bulk that found no memory, by their places in it, with what is said of them.
+type Full = Vec<(usize, J)>;
+
+fn bulk_once(srv: &Server, lines: Vec<u8>, s: &mut Stats, o: &Options) -> EsResult<(bool, Full, Vec<u8>)> {
     let req = Request {
         method: "POST".into(),
         path: "/_bulk".into(),
         query: o.pipeline.iter().map(|p| ("pipeline".to_string(), p.clone())).collect(),
         headers: vec![],
-        body: lines.into_bytes(),
+        body: lines,
     };
     // (the batches after it can be refused again: the request then ends with what was done, as with a failure)
     let v = crate::memgov::apart(|| {
         let resp = crate::util::names_anew(|| srv.route_own(&req))?;
         // (done, whether its answer can be read or not)
         if resp.status < 400 {
-            s.batches += 1;
+            s.written = true;
             s.unread = true;
         }
         srv.answer_of(resp)
@@ -240,8 +292,8 @@ fn bulk(srv: &Server, lines: String, s: &mut Stats, o: &Options) -> EsResult<boo
     crate::memgov::note_change();
     let v = v?;
     s.unread = false;
-    let mut go_on = true;
-    for item in v["items"].as_array().into_iter().flatten() {
+    let (mut go_on, mut full) = (true, Vec::new());
+    for (i, item) in v["items"].as_array().into_iter().flatten().enumerate() {
         let Some((_, it)) = item.as_object().and_then(|o| o.iter().next()) else {
             continue;
         };
@@ -262,13 +314,14 @@ fn bulk(srv: &Server, lines: String, s: &mut Stats, o: &Options) -> EsResult<boo
                     go_on = false;
                 }
             }
+            (429, _) => full.push((i, failure(it, 429))),
             (status, _) => {
                 s.failures.push(failure(it, status));
                 go_on = false;
             }
         }
     }
-    Ok(go_on)
+    Ok((go_on, full, req.body))
 }
 
 /// [`bulk`] of changes to `hits`: they are addressed by the index they are in, where the request may have named an
@@ -287,7 +340,7 @@ fn bulk_of(srv: &Server, hits: &[J], lines: String, s: &mut Stats, o: &Options) 
 /// A request that ends for want of memory after its first batches is answered with what they did, and why it ended.
 fn tell(ended: EsResult<()>, s: &mut Stats) -> EsResult<()> {
     match ended {
-        Err(e) if e.status == 429 && s.batches > 0 => {
+        Err(e) if e.status == 429 && s.written => {
             s.failures.push(crate::memgov::unstoppable(|| {
                 let unread = if s.unread {
                     "; the last batch was written, but its documents are not counted here"
@@ -592,4 +645,24 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     tell(ended, &mut s)?;
     refresh(srv, to, &o);
     crate::memgov::unstoppable(|| response(t0, s, "reindex"))
+}
+
+#[cfg(test)]
+mod again_tests {
+    use super::operations;
+
+    #[test]
+    fn the_operations_that_found_no_memory_are_sent_again() {
+        let (a, b) = (
+            "{\"delete\":{\"_id\":\"1\"}}\n",
+            "{\"index\":{\"_id\":\"2\"}}\n{\"delete\":1}\n",
+        );
+        let (c, d) = ("{\"create\":{}}\n{}\n", "{\"delete\":{\"_id\":\"4\"}}\n");
+        let all = [a, b, c, d].concat();
+        let some = |which: &[usize]| String::from_utf8(operations(all.as_bytes(), which.iter().copied())).unwrap();
+        assert_eq!(some(&[0, 1, 2, 3]), all);
+        assert_eq!(some(&[1, 3]), [b, d].concat());
+        assert_eq!(some(&[2]), c);
+        assert_eq!(some(&[]), "");
+    }
 }

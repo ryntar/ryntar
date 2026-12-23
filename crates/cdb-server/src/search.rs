@@ -236,6 +236,8 @@ pub struct SearchReq {
     pub has_nested: bool,
     /// long `terms` lists of the query converted once for all shards (`exec::clause::terms_pred_cached`)
     pub term_lists: Arc<crate::query::TermLists>,
+    /// what the patterns of names of the request mean in each index
+    pub names: Arc<crate::query::Names>,
 }
 
 /// The segments of all shards of a request, by index uuid.
@@ -516,7 +518,24 @@ fn check_tags(opts: &J, path: &[&str]) -> EsResult<()> {
     Err(EsError::parsing(what).at_end(path))
 }
 
+/// The most wildcards of a `_source`: each is compared with every member of every document of the answer. (Elasticsearch
+/// makes an automaton of them, and refuses one that is too complex.)
+const MAX_MASKS: usize = 4_096;
+
 fn parse_source(v: Option<&J>) -> EsResult<SourceFilter> {
+    let filter = parse_masks(v)?;
+    if let SourceFilter::Filter { includes, excludes } = &filter {
+        let n = includes.iter().chain(excludes).filter(|p| p.contains('*')).count();
+        if n > MAX_MASKS {
+            return Err(EsError::illegal(format!(
+                "[_source] has [{n}] patterns, the most is [{MAX_MASKS}]"
+            )));
+        }
+    }
+    Ok(filter)
+}
+
+fn parse_masks(v: Option<&J>) -> EsResult<SourceFilter> {
     let list = |x: Option<&J>| -> Vec<String> {
         match x {
             Some(J::String(s)) => vec![s.clone()],
@@ -929,6 +948,7 @@ impl SearchReq {
             inner,
             has_nested,
             term_lists: Arc::default(),
+            names: Arc::default(),
             query,
             from,
             size,
@@ -2264,7 +2284,8 @@ fn search_shard(
     let seg_attrs = |st: &SegState| json!({"shard": t.shard, "seg": st.seg.id, "rows": st.seg.rows});
     let mapping = t.index.mapping();
     let need_scores = req.needs_scores();
-    let mut ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores);
+    let names = req.names.of(&t.index, &mapping);
+    let mut ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores).with_names(&names);
     ctx.knn.k = req.size;
     ctx.runtime = req.runtime.clone();
     ctx.term_lists = req.term_lists.clone();
@@ -3394,6 +3415,10 @@ fn filter_obj(v: &J, path: &mut String, inc: &[String], exc: &[String]) -> J {
 
 /// One member at `path`: its value as filtered, or `None` when the masks drop it.
 fn filter_member(x: &J, path: &mut String, inc: &[String], exc: &[String]) -> Option<J> {
+    // (a few take less time than to look at the clock)
+    if inc.len() + exc.len() > 32 {
+        crate::util::in_time();
+    }
     if exc.iter().any(|e| crate::util::wildcard(e, path)) {
         return None;
     }
@@ -4432,6 +4457,7 @@ fn collapse_inner_hits(
         msm: None,
         boost: 1.0,
     };
+    inner.names = req.names.clone();
     inner.min_score = req.min_score;
     inner.indices_boost = req.indices_boost.clone();
     let (out, _) = search_with(exec, &inner, pool, true)?;
@@ -4639,8 +4665,13 @@ fn fetch_part(
         .into_iter()
         .chain(req.post_filter.iter().flat_map(|q| q.named()))
         .collect();
-    // (each hit has a context of its own; what names mean is found once for a shard)
-    let found: Vec<Arc<crate::query::Named>> = targets.iter().map(|_| Default::default()).collect();
+    // (each hit has a context of its own; what names mean is found once for an index, what queries stand for once for a
+    // shard)
+    let found: Vec<Arc<crate::query::Named>> = targets
+        .iter()
+        .map(|t| req.names.of(t.index, &t.index.mapping()))
+        .collect();
+    let likes: Vec<crate::query::Expanded> = targets.iter().map(|_| Default::default()).collect();
     let mut named_rows: std::collections::HashMap<(usize, usize, usize), RoaringBitmap> =
         std::collections::HashMap::new();
     // per target: which sort positions hold `ip` keys (resolved on the first hit of the target; only sorts
@@ -4853,7 +4884,9 @@ fn fetch_part(
             };
             match nest {
                 Some(level) => at(level.ctx)?,
-                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false).with_names(&found[c.shard_idx]))?,
+                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false)
+                    .with_names(&found[c.shard_idx])
+                    .with_expanded(&likes[c.shard_idx]))?,
             }
             if !matched.is_empty() {
                 h.insert("matched_queries".into(), J::Array(matched));
@@ -4875,7 +4908,9 @@ fn fetch_part(
             };
             match nest {
                 Some(level) => at(level.ctx)?,
-                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false).with_names(&found[c.shard_idx]))?,
+                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false)
+                    .with_names(&found[c.shard_idx])
+                    .with_expanded(&likes[c.shard_idx]))?,
             }
             if !hm.is_empty() {
                 let order = hm.keys().collect();

@@ -3233,16 +3233,30 @@ impl Server {
             items.extend_from_slice(&util::to_json_bytes(v));
         };
         crate::memgov::commit();
-        let mut full: Option<EsError> = None;
+        // (a `drop` processor: the item is acknowledged and nothing is written)
+        let noop = |(action, idx, id, ..): &Op| {
+            json!({ action.as_str(): {
+                "_index": idx, "_id": id.as_deref().unwrap_or("auto-generated"), "_version": -3, "result": "noop",
+                "_shards": {"total": 0, "successful": 0, "failed": 0}, "status": 200
+            }})
+        };
+        let mut patience = std::time::Duration::from_secs(5);
         for window in windows {
-            if window.start > 0 && full.is_none() {
-                full = crate::memgov::settled(req.body.len()).err();
-            }
-            if let Some(e) = &full {
-                errors = true;
-                for (action, idx, id, ..) in &ops[window] {
-                    let it = Self::item_err(idx, id.as_deref().unwrap_or(""), e);
-                    push_item(&mut items, &json!({ action.as_str(): it }));
+            let room = match window.start {
+                0 => Ok(()),
+                _ => crate::memgov::settled(req.body.len(), patience),
+            };
+            if let Err(full) = room {
+                patience = std::time::Duration::ZERO;
+                for (i, op) in window.clone().zip(&ops[window]) {
+                    if dropped.get(i) == Some(&true) {
+                        push_item(&mut items, &noop(op));
+                        continue;
+                    }
+                    errors = true;
+                    let own = ingest_errors.get(i).and_then(Option::as_ref);
+                    let it = Self::item_err(&op.1, op.2.as_deref().unwrap_or(""), own.unwrap_or(&full));
+                    push_item(&mut items, &json!({ op.0.as_str(): it }));
                 }
                 continue;
             }
@@ -3349,20 +3363,13 @@ impl Server {
                     }
                 }
             }
-            for (k, ((action, idx, id, src, retry, cas), prep)) in ops[window.clone()].iter().zip(prepared).enumerate()
-            {
+            for (k, (op, prep)) in ops[window.clone()].iter().zip(prepared).enumerate() {
                 let i = window.start + k;
                 if dropped.get(i) == Some(&true) {
-                    // a `drop` processor: the item is acknowledged and nothing is written
-                    push_item(
-                        &mut items,
-                        &json!({ action.as_str(): {
-                            "_index": idx, "_id": id.as_deref().unwrap_or("auto-generated"), "_version": -3, "result": "noop",
-                            "_shards": {"total": 0, "successful": 0, "failed": 0}, "status": 200
-                        }}),
-                    );
+                    push_item(&mut items, &noop(op));
                     continue;
                 }
+                let (action, idx, id, src, retry, cas) = op;
                 let res: Applied = (|| {
                     if let Some(r) = applied[k].take() {
                         return r;
@@ -4267,11 +4274,15 @@ impl Server {
                 // (what is refused of one search does not take the answers of the others)
                 guarded_reading(|| crate::scope::narrow(self, "POST", "_search", target.as_deref()))
             };
-            let r = target.and_then(|t| match self.node.get() {
-                // (in a cluster the shards of a search may be on any node)
-                Some(n) => guarded_reading(|| crate::cluster::search(n, &sub, t.as_deref().as_ref())),
-                None => guarded_reading(|| self.search(&sub, t.as_deref().as_ref())),
-            });
+            let r = || {
+                target.and_then(|t| match self.node.get() {
+                    // (in a cluster the shards of a search may be on any node)
+                    Some(n) => guarded_reading(|| crate::cluster::search(n, &sub, t.as_deref().as_ref())),
+                    None => guarded_reading(|| self.search(&sub, t.as_deref().as_ref())),
+                })
+            };
+            // (each search is as much as a request)
+            let r = crate::util::names_anew(r);
             match r {
                 // (the response goes in as it is: a whole `_source` is the stored text)
                 Ok(resp) => {

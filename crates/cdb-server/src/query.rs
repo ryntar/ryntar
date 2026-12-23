@@ -1048,8 +1048,6 @@ enum Asked {
     Any,
     /// those that are searched for this text
     For(String),
-    /// whether this field is one of them
-    Field(String),
 }
 
 /// See [`ShardCtx::index_named`], [`ShardCtx::multi_match_resolve`] and [`ShardCtx::query_string`]. One for all contexts of
@@ -1059,9 +1057,41 @@ enum Asked {
 pub struct Named {
     index: Once<(usize, usize), (Arc<IndexNames>, IndexPattern), bool>,
     fields: Once<(usize, Asked), Fields, Option<Fields>>,
+    /// The fields of the mapping that a `multi_match` names, a bit for each: there may be thousands of both.
+    named: Once<usize, Fields, Arc<Vec<u64>>>,
+    /// The bit of each field.
+    bits: std::sync::OnceLock<HashMap<String, usize>>,
     /// Query strings expanded against this index's mapping, by the address of the parsed syntax tree.
     expanded: Once<usize, Option<Arc<crate::querystring::Node>>, Arc<Q>>,
 }
+
+/// The [`Named`] of each index a request searches, for all its shards and the searches it makes itself (the groups of
+/// `collapse`): what a pattern means there is the same for each of them.
+#[derive(Default)]
+pub struct Names(cdb_common::sync::Mutex<HashMap<usize, (Arc<Mapping>, String, Arc<Named>)>>);
+
+impl Names {
+    pub(crate) fn of(&self, index: &Index, mapping: &Arc<Mapping>) -> Arc<Named> {
+        let key = Arc::as_ptr(mapping) as usize;
+        let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let new = || (mapping.clone(), index.uuid.clone(), Arc::default());
+        let (_, uuid, named) = m.entry(key).or_insert_with(new);
+        match *uuid == index.uuid {
+            true => named.clone(),
+            // (two indices of one mapping have two names)
+            false => Arc::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Names {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Names")
+    }
+}
+
+/// Queries that stand for others on a shard (`ShardCtx::expand_once`), by the address of their definitions.
+pub(crate) type Expanded = Arc<cdb_common::sync::Mutex<HashMap<usize, Arc<Q>>>>;
 
 impl ShardCtx<'_> {
     /// Whether a query on `_index` takes the documents of the index of this shard: the same for each segment, so found
@@ -1122,11 +1152,40 @@ impl ShardCtx<'_> {
 
     /// Whether the fields a `multi_match` names, by themselves or by a pattern, have `field` among them.
     pub(crate) fn multi_match_names(&self, fields: &Fields, field: &str) -> bool {
-        let named = || {
-            let is = fields.iter().any(|(pat, _)| crate::util::named(pat, field));
-            is.then(Vec::new)
+        crate::util::in_time();
+        let mut patterns = false;
+        for (p, _) in fields.iter() {
+            if p == field {
+                return true;
+            }
+            patterns |= p.contains(['*', '?']);
+        }
+        if !patterns {
+            return false;
+        }
+        let matches = |field: &str| fields.iter().any(|(p, _)| crate::util::named(p, field));
+        // (the mapping may grow while the request runs: a field that has no bit is compared)
+        let names = || self.mapping.fields.keys().cloned().zip(0..).collect();
+        let bits = self.named.bits.get_or_init(names);
+        let Some(&bit) = bits.get(field) else {
+            return crate::util::names_of_all(|| matches(field));
         };
-        self.fields_once(fields, Asked::Field(field.into()), named).is_some()
+        let key = Arc::as_ptr(fields) as usize;
+        let has = |set: &[u64]| set[bit / 64] >> (bit % 64) & 1 == 1;
+        if let Some((_, set)) = self.named.named.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return has(set);
+        }
+        let set = crate::util::names_of_all(|| {
+            let mut set = vec![0u64; bits.len().div_ceil(64)];
+            for (_, i) in bits.iter().filter(|(f, _)| matches(f)) {
+                set[i / 64] |= 1 << (i % 64);
+            }
+            Arc::new(set)
+        });
+        let is = has(&set);
+        let mut m = self.named.named.lock().unwrap_or_else(|p| p.into_inner());
+        m.insert(key, (fields.clone(), set));
+        is
     }
 }
 
@@ -2212,7 +2271,7 @@ pub struct ShardCtx<'a> {
     /// shard reuses it.
     expansions: cdb_common::sync::Mutex<HashMap<String, Arc<Expansion>>>,
     /// The queries this one stands for ([`ShardCtx::stands_for`]), by the address of its definition.
-    expanded: cdb_common::sync::Mutex<HashMap<usize, Arc<Q>>>,
+    expanded: Expanded,
     named: Arc<Named>,
     /// When the work this search is a part of ends (see [`crate::search::until`]): what it found then is of no use, so it
     /// is left at the next segment.
@@ -2557,7 +2616,7 @@ impl<'a> ShardCtx<'a> {
             kw_stats: cdb_common::sync::Mutex::new(HashMap::new()),
             text_fields: cdb_common::sync::Mutex::new(HashMap::new()),
             expansions: cdb_common::sync::Mutex::new(HashMap::new()),
-            expanded: cdb_common::sync::Mutex::new(HashMap::new()),
+            expanded: Default::default(),
             named: Default::default(),
             until: None,
             sparse_kept: Default::default(),
@@ -2583,6 +2642,12 @@ impl<'a> ShardCtx<'a> {
     /// With what was found of names by another context of this shard for the same request.
     pub(crate) fn with_names(mut self, named: &Arc<Named>) -> Self {
         self.named = named.clone();
+        self
+    }
+
+    /// With what queries were found to stand for by another context of this shard.
+    pub(crate) fn with_expanded(mut self, e: &Expanded) -> Self {
+        self.expanded = e.clone();
         self
     }
 

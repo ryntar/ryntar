@@ -374,13 +374,17 @@ impl<'a> Ctx<'a> {
             Some(_) => return Err(wrongtype()),
         };
         let (old, room) = had.unwrap_or_default();
+        // (a snapshot or a copy of the key has it too: the copy this one gets has no room to spare by itself)
+        let shared = self.peek(key).is_some_and(|e| Arc::strong_count(&e.val) > 1);
         let len = len.max(old);
         self.grow(len - old)?;
+        // (that room is taken here, before the change)
+        crate::refuse::taken(len - old);
         // (raw, as Redis leaves a string it changed in place, see Value::encoding: there is always a byte to spare)
         if had.is_none() {
             let s = Vec::with_capacity(len + 1);
             self.insert(key, Value::Str(s), 0);
-        } else if room <= len {
+        } else if room <= len || shared {
             // (twice as long, so that many short appends copy it a few times only; a long one by an eighth)
             let more = if old < 1 << 20 { old } else { old / 8 };
             let want = (len + 1).max(old + more);

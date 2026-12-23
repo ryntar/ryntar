@@ -1070,7 +1070,11 @@ impl Room {
         }
         let want = total.max(self.bytes * 2).min(max.max(total));
         self.held = None;
-        self.held = crate::memgov::admit_body(want).map_err(|e| ReadErr::Busy(Box::new(e)))?;
+        // (what is here already is held while it waits for more, in no room any more: it may be ended for that)
+        let waits = cdb_common::holders::waits(self.bytes.min(total));
+        let held = crate::memgov::admit_body(want).map_err(|e| ReadErr::Busy(Box::new(e)));
+        drop(waits);
+        self.held = held?;
         crate::memgov::granted(want);
         self._busy.get_or_insert_with(cdb_common::holders::busy);
         self.bytes = want;

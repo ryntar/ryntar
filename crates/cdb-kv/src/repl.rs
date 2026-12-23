@@ -284,10 +284,15 @@ impl Repl {
         self.applied.store(off, Relaxed);
     }
 
-    /// A replica continues with the records of history `id` (its primary's, after a promotion there).
+    /// A replica continues with the records of history `id` (its primary's, after a promotion there). It keeps the one it
+    /// had them of, as after a promotion of its own: who looks for the records of that finds them here.
     pub fn continue_as(&self, id: &str) {
-        let old = std::mem::replace(&mut *lock(&self.id), id.to_string());
+        let end = self.end();
+        let old = self.id();
         if old != id {
+            // (first, as in `promote`)
+            *lock(&self.prev) = (old, end);
+            *lock(&self.id) = id.to_string();
             self.renamed.fetch_add(1, SeqCst);
         }
         self.on.store(true, Relaxed);
@@ -299,6 +304,8 @@ impl Repl {
         let mut st = lock(&self.st);
         st.buf = Pieces::default();
         st.start = off;
+        // (nothing here is of the history it had)
+        *lock(&self.prev) = Default::default();
         *lock(&self.id) = id.to_string();
         self.renamed.fetch_add(1, SeqCst);
         self.on.store(true, Relaxed);
@@ -445,6 +452,21 @@ mod tests {
                 assert!(out == all[gone + from..gone + from + got], "{at} {from}");
             }
         }
+    }
+
+    /// The records of a history are found where another followed it, until all of them are thrown away.
+    #[test]
+    fn a_replica_remembers_the_history_before() {
+        let r = Repl::default();
+        r.reset("h", 100);
+        assert_eq!(r.id2(), "");
+        r.continue_as("h");
+        assert_eq!((r.id(), r.id2()), ("h".into(), "".into()));
+        r.continue_as("n");
+        assert_eq!((r.id(), r.id2()), ("n".into(), "h".into()));
+        assert!(r.can_continue("h", 100) && !r.can_continue("h", 101) && !r.can_continue("x", 100));
+        r.reset("n", 100);
+        assert!(r.id2().is_empty() && !r.can_continue("h", 100));
     }
 
     /// A replica counts once it has the records that came while it took its keys.

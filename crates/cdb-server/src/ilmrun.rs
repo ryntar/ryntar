@@ -350,16 +350,21 @@ fn run_action(
             Ok(Outcome::Done)
         }
         "allocate" => {
+            // (one change, as in Elasticsearch: each is written by every master, and there may be thousands of attributes)
+            let mut all = Map::new();
             if let Some(n) = p.get("number_of_replicas").filter(|n| !n.is_null()) {
-                update(srv, i, json!({"index.number_of_replicas": n}))?;
+                all.insert("index.number_of_replicas".into(), n.clone());
             }
             if let Some(n) = p.get("total_shards_per_node").filter(|n| !n.is_null()) {
-                update(srv, i, json!({"index.routing.allocation.total_shards_per_node": n}))?;
+                all.insert("index.routing.allocation.total_shards_per_node".into(), n.clone());
             }
             for kind in ["include", "exclude", "require"] {
                 for (k, v) in p.get(kind).and_then(|x| x.as_object()).into_iter().flatten() {
-                    update(srv, i, json!({ format!("index.routing.allocation.{kind}.{k}"): v }))?;
+                    all.insert(format!("index.routing.allocation.{kind}.{k}"), v.clone());
                 }
+            }
+            if !all.is_empty() {
+                update(srv, i, J::Object(all))?;
             }
             Ok(Outcome::Done)
         }

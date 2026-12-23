@@ -418,7 +418,9 @@ fn must_stop(n: usize) -> bool {
     }
     // (looking takes a little memory, too)
     STOPPABLE.set(false);
-    let fits = has_room(n);
+    // (what follows the commit has its room: a copy made before it must not use that up)
+    let kept = if PHASE.get() == Phase::Open { ASKED.get() } else { 0 };
+    let fits = has_room(n.saturating_add(kept));
     STOPPABLE.set(true);
     REFUSED.set(!fits);
     !fits
@@ -527,6 +529,11 @@ pub fn reserve(bytes: usize) {
     }
     ASKED.set(all);
     granted(bytes);
+}
+
+/// `bytes` of what was [`reserve`]d are taken now, before the [`commit`].
+pub fn unreserve(bytes: usize) {
+    ASKED.set(ASKED.get().saturating_sub(bytes));
 }
 
 /// The [`request`] of this thread begins to change what others see: from here on it is not ended half way, but for parts
@@ -819,8 +826,8 @@ impl Gov {
         let mut g = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
         while self.over(WAIT) || (*g > 0 && g.saturating_add(bytes) > room) {
             let now = Instant::now();
-            // (one that was ended for the memory it holds gives it back now)
-            if now >= end || cdb_common::holders::is_ended() {
+            // (one that was ended for the memory it holds gives it back now, and one whose client is gone)
+            if now >= end || cdb_common::holders::is_over() {
                 return None;
             }
             if !waits {
@@ -887,9 +894,10 @@ pub fn settle() {
 }
 
 /// [`settle`] between the parts of a request, which has memory itself: where none comes free its other parts are refused.
-/// (To go on, waiting before each, would keep what it has for minutes, and all others from theirs.)
-pub fn settled(bytes: usize) -> EsResult<()> {
-    if must() || GOV.wait(Duration::from_secs(5)) {
+/// (To go on, waiting before each, would keep what it has for minutes, and all others from theirs: one that has waited
+/// in vain asks with no `patience`.)
+pub fn settled(bytes: usize, patience: Duration) -> EsResult<()> {
+    if must() || GOV.wait(patience) {
         Ok(())
     } else {
         Err(GOV.write_error(bytes))

@@ -2707,7 +2707,7 @@ fn info(kv: &Kv, want: &[String]) -> String {
     let used = kv.used_memory();
     let st = &kv.stats;
     let ld = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
-    let clients = kv.clients.lock().map(|c| c.len()).unwrap_or(0);
+    let clients = kv.clients.lock().unwrap_or_else(|p| p.into_inner()).len();
     let (keys, expires) = (kv.db.len(), kv.db.volatile());
     let aof = kv.aof.as_ref();
     // (copied first: a guard taken inside the vec! below would live to its end)

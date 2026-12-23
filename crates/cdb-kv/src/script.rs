@@ -38,7 +38,7 @@ const FLAG_NAMES: [(&str, u32); 5] = [
 struct Func {
     name: String,
     flags: u32,
-    lib: String,
+    lib: Arc<str>,
     desc: Option<String>,
 }
 
@@ -910,10 +910,33 @@ fn valid_name(n: &str) -> bool {
 }
 
 thread_local! {
-    /// The library loading on this thread and the functions it registered so far.
-    static REG: RefCell<Option<(String, Found)>> = const { RefCell::new(None) };
+    /// The library loading on this thread, the functions it registered so far, and how many bytes of names and
+    /// descriptions it may still give ([`taken`]).
+    static REG: RefCell<Option<(Arc<str>, Found, usize)>> = const { RefCell::new(None) };
     /// When the library loading on this thread runs out of time.
     static LOAD_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most bytes of names and descriptions that the functions of a library with this code have.
+fn most_told(code: usize) -> usize {
+    code.saturating_mul(4).saturating_add(1 << 20)
+}
+
+/// A text that a loading library gives, to be kept: the only way one gets out of the interpreter whole. One string of Lua
+/// may be given for a thousand functions, and nothing is refused here, so all of a library have a limit together. (The
+/// same everywhere and always: what a primary took a replica has to take.)
+fn taken(x: &mlua::String) -> mlua::Result<String> {
+    // (once more in the table of the functions and among the names of the library; an invalid byte becomes three)
+    let bytes = x.as_bytes().len().saturating_mul(3);
+    let fits = REG.with(|r| {
+        let mut r = r.borrow_mut();
+        let left = r.as_mut().map(|r| &mut r.2);
+        left.is_some_and(|left| left.checked_sub(bytes).map(|n| *left = n).is_some())
+    });
+    match fits {
+        true => Ok(x.to_string_lossy()),
+        false => Err(lerr("the names and descriptions of the functions are too long")),
+    }
 }
 
 /// `redis.register_function(name, f)` or `redis.register_function{function_name=, callback=, flags=,
@@ -933,7 +956,7 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
             for p in t.pairs::<Value, Value>() {
                 let (k, v) = p?;
                 let k = match k {
-                    Value::String(x) => x.to_string_lossy(),
+                    Value::String(x) => said(&x.as_bytes()),
                     _ => {
                         return Err(lerr(
                             "named argument key given to redis.register_function is not a string",
@@ -941,7 +964,7 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
                     }
                 };
                 match (k.as_str(), v) {
-                    ("function_name", Value::String(x)) => n = Some(x.to_string_lossy()),
+                    ("function_name", Value::String(x)) => n = Some(taken(&x)?),
                     ("function_name", _) => {
                         return Err(lerr(
                             "function_name argument given to redis.register_function must be a string",
@@ -953,7 +976,7 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
                             "callback argument given to redis.register_function must be a function",
                         ))
                     }
-                    ("description", Value::String(x)) => desc = Some(x.to_string_lossy()),
+                    ("description", Value::String(x)) => desc = Some(taken(&x)?),
                     ("description", _) => {
                         return Err(lerr(
                             "description argument given to redis.register_function must be a string",
@@ -962,7 +985,7 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
                     ("flags", Value::Table(fl)) => {
                         for x in fl.sequence_values::<Value>() {
                             let x = match x? {
-                                Value::String(x) => x.to_string_lossy(),
+                                Value::String(x) => said(&x.as_bytes()),
                                 _ => return Err(lerr("unknown flag given")),
                             };
                             match FLAG_NAMES.iter().find(|(n, _)| *n == x) {
@@ -989,7 +1012,7 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
         }
         2 => {
             let n = match &args[0] {
-                Value::String(x) => x.to_string_lossy(),
+                Value::String(x) => taken(x)?,
                 _ => return Err(lerr("first argument to redis.register_function must be a string")),
             };
             let f = match &args[1] {
@@ -1005,7 +1028,7 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
     }
     REG.with(|r| {
         let mut r = r.borrow_mut();
-        let Some((lib, fs)) = r.as_mut() else { return Ok(()) };
+        let Some((lib, fs, _)) = r.as_mut() else { return Ok(()) };
         if fs.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&fname)) {
             return Err(lerr("Function already exists in the library"));
         }
@@ -1574,7 +1597,7 @@ impl Engine {
             .set_environment(self.env.clone())
             .into_function()
             .map_err(|e| format!("ERR Error compiling function: {}", err_text(&e)))?;
-        REG.with(|r| *r.borrow_mut() = Some((name.clone(), Vec::new())));
+        REG.with(|r| *r.borrow_mut() = Some((name.as_str().into(), Vec::new(), most_told(code.len()))));
         LOAD_UNTIL.with(|d| d.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(500))));
         let _ = self.set_loading.call::<()>(true);
         let r = self.run.call::<(bool, Value)>(chunk);
@@ -1671,7 +1694,7 @@ fn known_as(name: &[u8]) -> Option<String> {
 
 /// [`known_as`] for the SHA1 of a script.
 fn sha_of(name: &[u8]) -> Option<String> {
-    known_as(name).filter(|n| n.len() == 40)
+    (name.len() == 40).then(|| known_as(name)).flatten()
 }
 
 /// Before the work on a script that nothing refuses: what it makes of its text or name `x` beside the interpreter (which
@@ -1709,9 +1732,9 @@ fn shown(argv: &[Bytes]) -> Vec<Bytes> {
 
 fn lua_err_value(v: &Value) -> String {
     match v {
-        Value::String(x) => x.to_string_lossy(),
+        Value::String(x) => said(&x.as_bytes()),
         Value::Table(t) => match t.raw_get::<Value>("err") {
-            Ok(Value::String(x)) => x.to_string_lossy(),
+            Ok(Value::String(x)) => said(&x.as_bytes()),
             _ => "unknown error".into(),
         },
         v => format!("{v:?}"),
@@ -2113,7 +2136,15 @@ impl Kv {
     /// `FUNCTION ...`; the record to wait for.
     pub fn function_cmd(&self, a: &[Bytes]) -> (Reply, u64) {
         // (the code of a library is kept and journaled, with copies of it on the way)
-        if let Err(e) = refuse::fits(a.iter().map(Vec::len).sum::<usize>().saturating_mul(8)) {
+        // (and what its functions say of themselves)
+        let bytes = a.iter().map(Vec::len).sum::<usize>();
+        let loads = a.get(1).is_some_and(|x| x.eq_ignore_ascii_case(b"load"));
+        let told = if loads {
+            most_told(bytes)
+        } else {
+            bytes.saturating_mul(4)
+        };
+        if let Err(e) = refuse::fits(bytes.saturating_mul(8).saturating_add(told)) {
             return (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
         }
         let adds = a
@@ -2198,6 +2229,11 @@ impl Kv {
                 let Some(e) = g.as_ref() else {
                     return (Reply::err(NO_LUA), 0);
                 };
+                // (what the functions say of themselves is no part of the code)
+                let told = |f: &Func| f.name.len() + f.desc.as_ref().map_or(0, String::len) + 500;
+                if let Err(e) = refuse::fits(e.funcs.values().map(told).sum::<usize>().saturating_mul(2)) {
+                    return (Reply::Err(no_space(&e)), 0);
+                }
                 Reply::Array(
                     e.libs
                         .iter()
@@ -2720,6 +2756,13 @@ fn check(r: &Run, spec: &Spec, argv: &[Bytes]) -> Option<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing is refused while the interpreter runs, so a text gets out of it only cut ([`said`]) or counted ([`taken`]).
+    #[test]
+    fn texts_of_scripts_have_one_way_out() {
+        let code = include_str!("script.rs").split("#[cfg(test)]").next().unwrap();
+        assert_eq!(code.matches(concat!("to_string", "_lossy()")).count(), 1);
+    }
 
     #[test]
     fn sha1_matches_known_values() {

@@ -3565,7 +3565,8 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             crate::kvglue::shard_snapshot(n, what, &body(req)).and_then(ok)
         }
         ("GET", ["_internal", "kv", "lease"]) => {
-            ok(json!({"granted": crate::kvglue::may_lead(n, req.param("node").unwrap_or(""))}))
+            let granted = crate::kvglue::may_lead(n, req.param("node").unwrap_or(""), req.param("history"));
+            ok(json!({ "granted": granted }))
         }
         ("GET", ["_internal", "copies"]) => {
             let c = n.copies.lock().map(|c| c.iter().map(|((u, s), x)| json!({"uuid": u, "shard": s, "primary": x.primary, "started": x.started, "term": x.term, "base": x.base, "recovering": x.recovering})).collect::<Vec<_>>()).unwrap_or_default();

@@ -880,6 +880,13 @@ struct Records {
     replica: bool,
 }
 
+impl Records {
+    /// Whether it has the records of `history`: as those of its own, or it went on from them since.
+    fn has(&self, history: &str) -> bool {
+        !history.is_empty() && (self.id == history || self.before.as_deref() == Some(history))
+    }
+}
+
 /// None when the module at `addr` does not answer.
 fn records_of(addr: &str, auth: Option<&(String, String)>) -> Option<Records> {
     use std::io::{BufRead, BufReader, Write};
@@ -944,7 +951,7 @@ fn others_off(
         .iter()
         .filter(|(name, n)| *name != me && n.alive && !n.kv.is_empty())
         .filter(|(name, _)| count == 1 || members.get(*name).copied() == shard)
-        .filter_map(|(_, n)| records_of(&n.kv, auth).filter(|r| r.id == history))
+        .filter_map(|(_, n)| records_of(&n.kv, auth).filter(|r| r.has(history)))
         .map(|r| r.off)
         .max()
 }
@@ -1500,15 +1507,35 @@ const TAKE_OVER: Duration = Duration::from_secs(9);
 /// that moves with its disk) before the shard goes on without them on a node that has none.
 const COME_BACK: Duration = Duration::from_secs(600);
 
+/// The leader was asked for the right to write by a primary whose history the cluster state does not have yet.
+static UNKNOWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the node of this entry may write records of `history` (None: a version that does not say it). The state has to
+/// have that history first: should the node go, the next primary is looked for by it, and one that has not these records
+/// would be taken for one that has them all.
+fn may_write(entry: &J, id: &str, history: Option<&str>) -> bool {
+    entry["node"] == json!(id) && !chosen_for(entry) && history.is_none_or(|h| entry["history"] == json!(h))
+}
+
 /// Whether kv node `id` may take writes: asked of the leader, which has to see the node alive and the primary of a
 /// shard.
-pub(crate) fn may_lead(node: &crate::cluster::Node, id: &str) -> bool {
+pub(crate) fn may_lead(node: &crate::cluster::Node, id: &str, history: Option<&str>) -> bool {
     if !node.raft.as_ref().is_some_and(|r| r.leads_now()) {
         return false;
     }
     let s = node.sm.get();
     let (count, _) = layout(&s);
-    let leads = |key: &str| primary_of(&s, key).as_deref() == Some(id);
+    let leads = |key: &str| {
+        if primary_of(&s, key).as_deref() != Some(id) {
+            return false;
+        }
+        let entry = s.meta.get("kv").and_then(|m| m.get(key));
+        let may = entry.is_some_and(|e| may_write(e, id, history));
+        if !may {
+            UNKNOWN.store(true, Ordering::Relaxed);
+        }
+        may
+    };
     s.nodes.get(id).is_some_and(|n| n.alive)
         && if count == 1 {
             leads("primary")
@@ -1536,12 +1563,14 @@ fn lease(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
         }
         let me = &node.conf.id;
         let (t, ms) = now();
-        let granted = may_lead(&node, me)
+        let history = kv.repl.id();
+        let granted = may_lead(&node, me, Some(&history))
             || node.conf.masters.iter().filter(|(id, _)| id != me).any(|(_, addr)| {
                 let url = crate::tls::peer_url(addr, "/_internal/kv/lease");
                 match node
                     .internal_get(&url)
                     .query("node", me)
+                    .query("history", &history)
                     .timeout(Duration::from_millis(800))
                     .call()
                 {
@@ -1554,7 +1583,7 @@ fn lease(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
                     Err(_) => false,
                 }
             });
-        if granted {
+        if granted && kv.repl.id() == history {
             kv.grant(t, ms, LEASE);
         }
     }
@@ -1680,6 +1709,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
             }
         }
         drop(entry);
+        let unknown = UNKNOWN.swap(false, Ordering::Relaxed);
         for shard in 0..count {
             let key = primary_key(count, shard);
             let in_shard = |name: &String| count == 1 || members.get(name) == Some(&shard);
@@ -1696,7 +1726,11 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 gone_since.remove(&shard);
                 away_since.remove(&shard);
                 // (the history of its records is kept: only nodes that have it can follow the primary)
-                if history.is_empty() || known.get(&shard).is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                // (and until the state has it, the primary takes no writes)
+                if unknown
+                    || history.is_empty()
+                    || known.get(&shard).is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+                {
                     known.insert(shard, std::time::Instant::now());
                     let p = primary.as_deref().unwrap_or("");
                     let now = s.nodes.get(p).and_then(|n| records_of(&n.kv, auth.as_ref()));
@@ -1707,7 +1741,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     // middle of that it may show a part of either)
                     let chosen = stored.is_some_and(|e| chosen_for(e));
                     if let Some(r) = now.as_ref().filter(|r| r.replica && !history.is_empty()) {
-                        let none = |r: &Records| r.replica && r.id != history && r.before.as_ref() != Some(&history);
+                        let none = |r: &Records| r.replica && !r.has(&history);
                         let again = || s.nodes.get(p).and_then(|n| records_of(&n.kv, auth.as_ref()));
                         lost = (!chosen || none(r) && again().is_some_and(|r| none(&r)))
                             && others_off(&s, Some(shard), p, &history, auth.as_ref())
@@ -1756,10 +1790,11 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 }
             }
             unsure_since.remove(&shard);
-            // (offsets compare within one history; a node with another one comes only when there is no other)
+            // (offsets compare within one history and the one that goes on from it; a node with another one comes only when
+            // there is no other)
             let best = live
                 .into_iter()
-                .filter_map(|(name, o)| o.map(|r| (!history.is_empty() && r.id == history, r.off, name)))
+                .filter_map(|(name, o)| o.map(|r| (r.has(&history), r.off, name, r.id)))
                 .max_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(b.2.cmp(&a.2)));
             // (the former primary may come back with the records: a node without them would drop them all. One that
             // is in another shard by now has them no more)
@@ -1780,14 +1815,14 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
             if best.is_none() && history.is_empty() {
                 away_since.entry(shard).or_insert_with(std::time::Instant::now);
             }
-            if let Some((same, off, name)) = best {
+            if let Some((same, off, name, has)) = best {
                 away_since.remove(&shard);
                 if !same && !history.is_empty() {
                     cdb_common::log!(Module::Core, Level::Warn, "kv: no node has the records of the former primary"; shard = shard as u64);
                 }
                 // (it is chosen for these records: it has to have them still when it becomes the primary)
                 let entry = match same {
-                    true => json!({"node": name, "history": history, "chosen": true}),
+                    true => json!({"node": name, "history": has, "chosen": true}),
                     false => json!({"node": name}),
                 };
                 if change(&node, &s, &key, Some(entry)) {
@@ -2018,6 +2053,8 @@ fn cluster(
                     }
                     (behind, told) = (None, false);
                     end(&mut follow);
+                    // (what was left of an earlier lease is not for the history that begins)
+                    kv.grant(std::time::Instant::now(), crate::util::now_ms() as u64, Duration::ZERO);
                     kv.promote();
                     cdb_common::log!(Module::Core, Level::Info, "kv primary on this node"; offset = kv.repl.end());
                 }
@@ -2070,6 +2107,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         run: crate::memgov::command,
         commit: crate::memgov::commit,
         room: crate::memgov::reserve,
+        taken: crate::memgov::unreserve,
         left: || {
             let left = crate::memgov::left();
             // (who asks takes no more than that)
@@ -2572,6 +2610,25 @@ mod chosen_tests {
         ] {
             assert!(!chosen_for(&e), "{e}");
         }
+        // it writes only what the state knows the history of
+        let e = json!({"node": "a", "history": "n"});
+        assert!(may_write(&e, "a", Some("n")) && may_write(&e, "a", None));
+        assert!(!may_write(&e, "a", Some("h")) && !may_write(&e, "b", Some("n")));
+        assert!(!may_write(&json!({"node": "a"}), "a", Some("n")));
+        assert!(!may_write(
+            &json!({"node": "a", "history": "n", "chosen": true}),
+            "a",
+            Some("n")
+        ));
+        // (one that went on with the new primary before the state knew of it has the records)
+        let r = |id: &str, before: Option<&str>| Records {
+            id: id.into(),
+            off: 1,
+            before: before.map(String::from),
+            replica: true,
+        };
+        assert!(r("h", None).has("h") && r("n", Some("h")).has("h"));
+        assert!(!r("n", Some("")).has("") && !r("n", Some("x")).has("h"));
         let (soon, late) = (Duration::ZERO, COME_BACK);
         assert!(takes_over("h", "h", || panic!("asked for nothing"), soon));
         // (it gave its copy up: another has the records, or the former primary may bring them back)

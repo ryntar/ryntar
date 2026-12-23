@@ -940,19 +940,21 @@ pub static PRESSURE: cdb_common::sync::LazyLock<Pressure> = cdb_common::sync::La
     rejected: std::sync::atomic::AtomicU64::new(0),
 });
 
-/// Bytes of a request, and what its documents became longer by in pipelines ([`PressureGuard::longer`]).
+/// Bytes counted for a request, and what its documents became longer by in pipelines ([`PressureGuard::longer`]).
 pub struct PressureGuard(usize, usize);
 
 impl PressureGuard {
     /// Counts a document of `from` bytes that a pipeline made `to` bytes long. All documents of a request are there before
     /// the first is written, and a pipeline can make each a thousand times as long: what has no room is refused, as the
-    /// operation it is, and may come again. It does not wait: this request has what others would wait for. (The first
-    /// that grows always has room, or it would never have.)
+    /// operation it is, and may come again. It does not wait: this request has what others would wait for. As much as was
+    /// counted for the request itself is let in however little room there is: one that was let in though it is larger than
+    /// the limit has none, and a pipeline that adds a field to each document is no flood. (So has the first that grows,
+    /// or it would never have.)
     pub fn longer(&mut self, from: usize, to: usize) -> Result<(), crate::error::EsError> {
         let more = to.saturating_sub(from);
         let mut u = PRESSURE.used.lock().unwrap_or_else(|p| p.into_inner());
         let limit = PRESSURE.limit.load(std::sync::atomic::Ordering::Relaxed);
-        if more > 0 && self.1 > 0 && *u + more > limit {
+        if more > 0 && self.1 > 0 && self.1 + more > self.0 && *u + more > limit {
             drop(u);
             return Err(PRESSURE.refused(more, limit));
         }
@@ -1230,6 +1232,14 @@ mod tests {
         assert_eq!(press.longer(0, limit).unwrap_err().status, 429);
         assert!(press.longer(limit, limit).is_ok(), "it is no longer than it was");
         drop(press);
+        // a request above the limit, each document of which gets a field
+        let mut press = PressureGuard(limit * 2, 0);
+        *PRESSURE.used.lock().unwrap() += limit * 2;
+        for _ in 0..1000 {
+            assert!(press.longer(1000, 1100).is_ok());
+        }
+        assert_eq!(press.longer(0, limit * 2).unwrap_err().status, 429);
+        drop(press);
         assert!(PRESSURE.used() < limit, "it is given back");
     }
 
@@ -1239,6 +1249,7 @@ mod tests {
         let s = crate::oracle::server();
         let fields: serde_json::Map<String, serde_json::Value> = (0..200)
             .map(|i| (format!("f{i}_en"), serde_json::json!({"type": "text"})))
+            .chain([("other".to_string(), serde_json::json!({"type": "text"}))])
             .collect();
         let body = serde_json::json!({"mappings": {"properties": fields}});
         assert_eq!(s.dispatch("PUT", "/i", vec![], &body).unwrap()["acknowledged"], true);
@@ -1251,8 +1262,13 @@ mod tests {
         for hit in 0..10_000 {
             let ctx = ShardCtx::new(&index, &snap, &mapping, false).with_names(&named);
             assert!(ctx.multi_match_names(&fields, &format!("f{}_en", hit % 200)));
-            assert!(!ctx.multi_match_names(&fields, "f1"));
+            assert!(!ctx.multi_match_names(&fields, "other"));
         }
+        // (what the mapping does not have is compared, and a name is no pattern)
+        let ctx = ShardCtx::new(&index, &snap, &mapping, false).with_names(&named);
+        assert!(ctx.multi_match_names(&fields, "x_en") && !ctx.multi_match_names(&fields, "f1"));
+        let one = std::sync::Arc::new(vec![("other".to_string(), 1.0)]);
+        assert!(ctx.multi_match_names(&one, "other") && !ctx.multi_match_names(&one, "f1_en"));
         let left = NAME_STEPS - 200 * 200;
         assert!(try_name_steps(left).is_ok(), "counted for each hit");
         count_names(false);

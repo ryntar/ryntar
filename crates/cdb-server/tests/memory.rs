@@ -263,9 +263,14 @@ impl Target {
     fn all(&self) -> String {
         // (one that fails shows in the numbers)
         self.send_from("=", "POST", "/_refresh", "");
+        self.whole("GET", "/_cat/indices?h=index,docs.count&s=index")
+    }
+
+    /// The whole body of an answer.
+    fn whole(&self, method: &str, path: &str) -> String {
         let mut c = TcpStream::connect(self.http).expect("connect");
         let get = format!(
-            "GET /_cat/indices?h=index,docs.count&s=index HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}\r\n",
             if signs_in() { BASIC } else { "" }
         );
         c.write_all(get.as_bytes()).unwrap();
@@ -3428,18 +3433,30 @@ const ATTACKS: &[Attack] = &[
             let with = json!({"settings": {"index.lifecycle.name": format!("{i}-{}", x % 2), "number_of_replicas": 0}});
             t.json("PUT", &format!("/{i}-{x}"), with);
         }
-        std::thread::sleep(Duration::from_millis(4000));
-        let (_, one) = t.send("GET", &format!("/{i}-1/_ilm/explain"), "");
-        assert!(!one.contains("\"phase\":\"new\""), "the policies do not run: {one}");
-        t.send("GET", &format!("/{i}-*/_ilm/explain"), "");
-        let step = |phase: &str, action: &str, name: &str| json!({"phase": phase, "action": action, "name": name});
-        for x in 0..4 {
-            // (where it is now: the policies run meanwhile)
-            let (_, at) = t.send("GET", &format!("/{i}-{x}/_ilm/explain"), "");
-            let at: Value = serde_json::from_str(at.split_once("\r\n\r\n").map_or(&at, |a| a.1)).unwrap_or_default();
+        // (where an index is; none before its policy has begun to run)
+        let place = |x: usize| -> Option<Value> {
+            let at: Value = serde_json::from_str(&t.whole("GET", &format!("/{i}-{x}/_ilm/explain"))).ok()?;
             let at = &at["indices"][format!("{i}-{x}")];
-            let now = |k: &str| at[k].as_str().unwrap_or("new").to_string();
-            let to = json!({"current_step": step(&now("phase"), &now("action"), &now("step")), "next_step": step("warm", "allocate", "allocate")});
+            let step = json!({"phase": at["phase"], "action": at["action"], "name": at["step"]});
+            (at["phase"].is_string() && at["phase"] != "new").then_some(step)
+        };
+        let start = Instant::now();
+        // (one index after the other, by their names: in a cluster each takes seconds)
+        while (0..2).any(|x| place(x).is_none()) {
+            assert!(start.elapsed() < Duration::from_secs(60), "the policies do not run");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        eprintln!(
+            "TOOK {i}: {:?}, of 60 indices {} have begun",
+            start.elapsed(),
+            (0..60).filter(|x| place(*x).is_some()).count()
+        );
+        t.send("GET", &format!("/{i}-1/_ilm/explain"), "");
+        t.send("GET", &format!("/{i}-*/_ilm/explain"), "");
+        for x in 0..2 {
+            // (where it is now: the policies run meanwhile)
+            let next = json!({"phase": "warm", "action": "allocate", "name": "allocate"});
+            let to = json!({"current_step": place(x), "next_step": next});
             t.json("POST", &format!("/_ilm/move/{i}-{x}"), to);
             t.send("POST", &format!("/{i}-{x}/_ilm/retry"), "");
         }
@@ -4234,6 +4251,9 @@ const ATTACKS: &[Attack] = &[
         let long = "k".repeat(60_000);
         let deep = format!("return {}1{}", "(".repeat(150), ")".repeat(150));
         let name = "n".repeat(1_000_000);
+        // (many different ones, of one slot)
+        let watched: String = (0..30_000).map(|k| format!("$8\r\n{{a}}{k:05}\r\n")).collect();
+        let watch = format!("*30001\r\n$5\r\nWATCH\r\n{watched}");
         let kinds = [
             // replies that are not sent yet
             (
@@ -4267,13 +4287,16 @@ const ATTACKS: &[Attack] = &[
             ("EVAL", cmd(&["EVAL", &deep, "0"]) + &cmd(&["BLPOP", "nokey", "0"])),
             // a transaction that is not over
             ("MULTI", cmd(&["MULTI"]) + &cmd(&["SET", "v", &long]).repeat(4)),
-            // names that were watched
+            // names that were watched, in the three ways to forget them
             (
                 "UNWATCH",
-                format!("*30001\r\n$5\r\nWATCH\r\n{}", "$1\r\nk\r\n".repeat(30_000))
-                    + &cmd(&["UNWATCH"])
-                    + &cmd(&["BLPOP", "nokey", "0"]),
+                watch.clone() + &cmd(&["UNWATCH"]) + &cmd(&["BLPOP", "nokey", "0"]),
             ),
+            (
+                "DISCARD",
+                watch.clone() + &cmd(&["MULTI"]) + &cmd(&["DISCARD"]) + &cmd(&["BLPOP", "nokey", "0"]),
+            ),
+            ("RESET", watch + &cmd(&["RESET"]) + &cmd(&["BLPOP", "nokey", "0"])),
             // names that are watched and subscribed to
             (
                 "WATCH",
@@ -4364,6 +4387,74 @@ const ATTACKS: &[Attack] = &[
             "the memory of the functions is not given back: {after}"
         );
     }),
+    ("kv what functions say of themselves", |t| {
+        let load = |code: String| t.redis(&[vec!["FUNCTION".into(), "LOAD".into(), "REPLACE".into(), code]]);
+        let n = t.n(10_000_000);
+        // (one string for all of them)
+        load(format!("#!lua name=x\nlocal s=('a'):rep({n}) for i=1,200 do redis.register_function{{function_name='f'..i, callback=function() end, description=s}} end"));
+        load(format!(
+            "#!lua name=x\nfor i=1,200 do redis.register_function(('f'):rep({n})..i, function() end) end"
+        ));
+        load(format!(
+            "#!lua name={}\nfor i=1,200 do redis.register_function('f'..i, function() end) end",
+            "x".repeat(t.n(5_000_000))
+        ));
+        // (an error that is as long as it likes)
+        let n = t.n(60_000_000);
+        for e in [
+            format!("error(('\\255'):rep({n}), 0)"),
+            format!("error({{err=('\\255'):rep({n})}}, 0)"),
+            format!("redis.register_function{{[('\\255'):rep({n})]=1}}"),
+            format!(
+                "redis.register_function{{function_name='f', callback=function() end, flags={{('\\255'):rep({n})}}}}"
+            ),
+        ] {
+            load(format!("#!lua name=x\n{e}"));
+        }
+        // (as much as a library may say, many times)
+        for i in 0..20 {
+            load(format!("#!lua name=l{i}\nredis.register_function{{function_name='g{i}', callback=function() end, description=('a'):rep(300000)}}"));
+        }
+        t.redis(&vec![words("FUNCTION LIST"); 20]);
+        t.redis(&[vec![
+            "SCRIPT".into(),
+            "EXISTS".into(),
+            "x".into(),
+            "a".repeat(t.n(80_000_000)),
+        ]]);
+        t.redis(&[words("FUNCTION FLUSH")]);
+    }),
+    ("kv changes of values that are shared", |t| {
+        let cmd = |a: &[&str]| t.redis(&[a.iter().map(|x| x.to_string()).collect()]);
+        // (a power of two each: no room to spare)
+        let zeros = |n: usize| format!("[{}]", vec!["0"; n].join(","));
+        let parts: Vec<String> = [1 << 20, 1 << 19, 1 << 16].map(|n: usize| zeros(t.n(n))).into();
+        let doc = format!("[{}]", parts.join(","));
+        cmd(&["JSON.SET", "k", "$", &doc]);
+        for change in [&["JSON.ARRAPPEND", "k2", "$"][..], &["JSON.ARRINSERT", "k2", "$", "0"]] {
+            cmd(&["COPY", "k", "k2", "REPLACE"]);
+            cmd(&[change, &[doc.as_str()]].concat());
+        }
+        cmd(&["COPY", "k", "k2", "REPLACE"]);
+        cmd(&["JSON.MERGE", "k2", "$", &format!("{{\"a\":{doc}}}")]);
+        cmd(&["DEL", "k", "k2"]);
+        for far in [100_000_000, 160_000_000] {
+            cmd(&["SETRANGE", "s", &t.n(far).to_string(), "x"]);
+            cmd(&["APPEND", "s", "x"]);
+            for change in [
+                &["APPEND", "s2", "y"][..],
+                &["SETRANGE", "s2", "5", "y"],
+                &["SETBIT", "s2", "9", "1"],
+            ] {
+                cmd(&["COPY", "s", "s2", "REPLACE"]);
+                cmd(change);
+                cmd(&["DEL", "s2"]);
+            }
+            cmd(&["BGREWRITEAOF"]);
+            cmd(&["APPEND", "s", "y"]);
+            cmd(&["DEL", "s"]);
+        }
+    }),
     ("kv the code of libraries", |t| {
         let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<String>>();
         // (long texts that take nothing of the interpreter: they are kept, and never copied to be looked at)
@@ -4385,6 +4476,32 @@ const ATTACKS: &[Attack] = &[
         t.redis(&[words("FUNCTION FLUSH")]);
         let left = t.redis(&[words("FUNCTION LIST")]);
         assert!(left.starts_with("*0"), "FUNCTION FLUSH left some: {left}");
+    }),
+    ("many clauses and fields to highlight", |t| {
+        let i = t.ix();
+        let fields = map(1_000, |f| (format!("f{f}"), json!({"type": "text"})));
+        t.ok("PUT", &format!("/{i}"), json!({"mappings": {"properties": fields}}));
+        t.ok("PUT", &format!("/{i}/_doc/1?refresh=true"), json!({"f0": "a"}));
+        for name in ["x", "x*"] {
+            let one = |c: usize| json!({"multi_match": {"query": "a", "fields": [format!("{name}{c}")]}});
+            let mut all: Vec<Value> = (0..t.n(4_000)).map(one).collect();
+            all.push(json!({"match_all": {}}));
+            t.json(
+                "POST",
+                &format!("/{i}/_search"),
+                json!({"_source": false, "query": {"bool": {"should": all}}, "highlight": {"fields": {"*": {}}}}),
+            );
+        }
+        // (the members of the answer, too, are compared with names)
+        let masks = |n: usize| (0..t.n(n)).map(|m| format!("*a{m:05}b")).collect::<Vec<_>>();
+        for n in [4_000, 200_000] {
+            t.json(
+                "POST",
+                &format!("/{i}/_search"),
+                json!({"_source": {"excludes": masks(n)}}),
+            );
+        }
+        t.wipe(&i);
     }),
     ("kv long names and texts of scripts", |t| {
         // (one at a time, and made as it is sent: they are in the memory of the server, too)

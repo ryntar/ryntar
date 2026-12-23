@@ -29,6 +29,8 @@ pub struct Refuser {
     /// The work will take this many bytes after it began to change something: it ends here if there is no room for
     /// them.
     pub room: fn(usize),
+    /// This many bytes of what `room` was asked for are taken now, before the change.
+    pub taken: fn(usize),
     /// How many bytes there is room for now, for work that has a limit of its own.
     pub left: fn() -> usize,
     /// Whether there is no room for this many bytes and a little more, as the memory is now.
@@ -73,6 +75,17 @@ pub(crate) fn room(bytes: usize) {
     if bytes >= 128 << 10 {
         if let Some(r) = REFUSER.get() {
             (r.room)(bytes);
+        }
+    }
+}
+
+/// What there was [`room`] for is kept for what follows the [`commit`]: nothing else that the command takes until then may
+/// use it up. So it says when it takes a part of it before that.
+#[inline]
+pub(crate) fn taken(bytes: usize) {
+    if bytes >= 128 << 10 {
+        if let Some(r) = REFUSER.get() {
+            (r.taken)(bytes);
         }
     }
 }
