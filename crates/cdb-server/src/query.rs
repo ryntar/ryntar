@@ -102,7 +102,11 @@ pub mod limits {
 pub enum Fuzz {
     None,
     Fixed(u32),
-    Auto,
+    Auto(u32, u32),
+}
+
+impl Fuzz {
+    pub const AUTO: Fuzz = Fuzz::Auto(3, 6);
 }
 
 #[derive(Clone, Debug)]
@@ -586,7 +590,8 @@ pub(crate) fn parse_fuzz(v: Option<&J>) -> EsResult<Fuzz> {
     };
     match v {
         None => Ok(Fuzz::None),
-        Some(J::String(s)) if s.to_ascii_uppercase().starts_with("AUTO") => Ok(Fuzz::Auto),
+        Some(J::String(s)) if s.eq_ignore_ascii_case("AUTO") => Ok(Fuzz::AUTO),
+        Some(J::String(s)) if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("AUTO:")) => auto_fuzz(s),
         Some(J::String(s)) => {
             let x: f64 = s
                 .trim()
@@ -613,6 +618,23 @@ fn each_once(fields: Vec<(String, f32)>) -> Vec<(String, f32)> {
         }
     }
     out
+}
+
+fn auto_fuzz(s: &str) -> EsResult<Fuzz> {
+    let bad = |why: String| EsError::new(400, "parse_exception", why);
+    let limits = s[5..].trim_end_matches(',');
+    let Some((low, high)) = limits.split_once(',').filter(|(_, high)| !high.contains(',')) else {
+        return Err(bad("failed to find low and high distance values".into()));
+    };
+    let (Ok(low), Ok(high)) = (low.parse::<i32>(), high.parse::<i32>()) else {
+        return Err(bad(format!("failed to parse [{s}] as a \"auto:int,int\"")));
+    };
+    if low < 0 || high < 0 || low > high {
+        return Err(EsError::illegal(
+            "fuzziness wrongly configured, must be: lowDistance > 0, highDistance > 0 and lowDistance <= highDistance",
+        ));
+    }
+    Ok(Fuzz::Auto(low as u32, high as u32))
 }
 
 /// Parse a query and validate it against the request limits (clause count, nesting depth, terms count).
@@ -1510,7 +1532,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             };
             // a fuzzy query without `fuzziness` means AUTO (unlike `match`, where it means exact)
             let fuzz = match p.get("fuzziness") {
-                None => Fuzz::Auto,
+                None => Fuzz::AUTO,
                 f => parse_fuzz(f)?,
             };
             Q::Fuzzy {
@@ -5994,14 +6016,13 @@ pub(crate) fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32, repeats: &Rep
 /// Damerau–Levenshtein distance (optimal string alignment), with cutoff by `max`.
 /// Edits a fuzzy term is allowed: the explicit number or AUTO by the length of the term.
 pub(crate) fn fuzz_edits(fuzz: &Fuzz, term: &str) -> u32 {
-    match fuzz {
-        Fuzz::Fixed(n) => *n,
-        _ => match term.chars().count() {
-            0..=2 => 0,
-            3..=5 => 1,
-            _ => 2,
-        },
-    }
+    let (low, high) = match fuzz {
+        Fuzz::Fixed(n) => return *n,
+        Fuzz::None => return 0,
+        Fuzz::Auto(low, high) => (*low as usize, *high as usize),
+    };
+    let length = term.chars().count();
+    u32::from(length >= low) + u32::from(length >= high)
 }
 
 /// What [`EditWalk::feed`] learned about a term.
@@ -6839,8 +6860,22 @@ mod limit_tests {
     #[test]
     fn fuzziness_is_auto_or_at_most_two_edits() {
         let fuzz = |v: J| parse_fuzz(Some(&v));
-        assert!(matches!(fuzz(json!("AUTO")), Ok(Fuzz::Auto)));
-        assert!(matches!(fuzz(json!("auto:3,6")), Ok(Fuzz::Auto)));
+        assert_eq!(fuzz(json!("AUTO")).unwrap(), Fuzz::Auto(3, 6));
+        let auto = fuzz(json!("auto:5,9")).unwrap();
+        assert_eq!(
+            ["мпз1", "abcde", "abcdefgh", "abcdefghi"].map(|term| fuzz_edits(&auto, term)),
+            [0, 1, 1, 2]
+        );
+        for (bad, typ) in [
+            ("AUTO:5", "parse_exception"),
+            ("AUTO:5,", "parse_exception"),
+            ("AUTO:a,9", "parse_exception"),
+            ("AUTO:9,5", "illegal_argument_exception"),
+            ("AUTO5", "illegal_argument_exception"),
+        ] {
+            let e = fuzz(json!(bad)).unwrap_err();
+            assert_eq!((e.status, e.typ.as_str()), (400, typ), "{bad}");
+        }
         assert!(matches!(fuzz(json!(0)), Ok(Fuzz::Fixed(0))));
         assert!(matches!(fuzz(json!(2)), Ok(Fuzz::Fixed(2))));
         assert!(matches!(fuzz(json!("2")), Ok(Fuzz::Fixed(2))));

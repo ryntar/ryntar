@@ -200,7 +200,7 @@ impl Opts {
             }
         };
         let fuzziness = match p.get("fuzziness") {
-            None => Fuzz::Auto,
+            None => Fuzz::AUTO,
             f => crate::query::parse_fuzz(f)?,
         };
         Ok(Opts {
@@ -299,7 +299,7 @@ pub fn parse_simple_query_string(p: &J) -> EsResult<Q> {
     let text = query_text("simple_query_string", p)?;
     let mut opts = Opts::parse("simple_query_string", p)?;
     // this query type is lenient about field types only on request, but its patterns are never an error
-    opts.fuzziness = Fuzz::Auto;
+    opts.fuzziness = Fuzz::AUTO;
     let node = Simple {
         s: text.chars().collect(),
         at: 0,
