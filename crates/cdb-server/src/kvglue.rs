@@ -1999,8 +1999,14 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         run: crate::memgov::command,
         commit: crate::memgov::commit,
         room: crate::memgov::reserve,
-        left: crate::memgov::left,
+        left: || {
+            let left = crate::memgov::left();
+            // (who asks takes no more than that)
+            crate::memgov::granted(left);
+            left
+        },
         accepted: |f| crate::memgov::acknowledged(f),
+        whole: |f| crate::memgov::unstoppable(f),
     });
     cdb_kv::cmd::limit_replies(match SHARED.load(Ordering::Relaxed) {
         0 => Memory::of(cfg)?.limit + k.maxmemory.unwrap_or(0),

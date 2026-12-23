@@ -2458,7 +2458,7 @@ impl MappingCell {
 
     /// Changes a mapping nobody else has (see [`Index::learner`]): not under the lock, so the change may be ended. It is
     /// lost with the mapping then.
-    pub(crate) fn change_own<T>(&self, f: impl FnOnce(&mut Mapping) -> T) -> T {
+    fn change_own<T>(&self, f: impl FnOnce(&mut Mapping) -> T) -> T {
         let mut m = std::mem::take(&mut *self.0.write().unwrap_or_else(|p| p.into_inner()));
         let r = f(Arc::make_mut(&mut m));
         self.put_own(m);
@@ -2902,7 +2902,7 @@ impl Index {
         let names = self.analyzers.reloadable();
         let newer = crate::analysis_files::collect_updateable(&settings.analysis)?;
         let files = settings.analysis_files.updated(&newer);
-        Registry::new(&settings.analysis, settings.analysis_version, &files)?;
+        crate::api::guarded_reading(|| Registry::new(&settings.analysis, settings.analysis_version, &files))?;
         Ok((names, files))
     }
 
@@ -2910,24 +2910,48 @@ impl Index {
     /// lock and as work that may end; `keep` puts it in place, or says that the mapping has changed meanwhile.
     pub fn update_mapping(&self, body: &J, keep: impl Fn(u64, Mapping) -> EsResult<bool>) -> EsResult<()> {
         loop {
-            let (generation, copy) = crate::api::guarded_reading(|| {
-                let (generation, now) = self.mapping.stamped();
-                let settings = self
-                    .settings
-                    .read()
-                    .map_err(|_| EsError::new(500, "exception", "settings lock"))?
-                    .clone();
-                let mut copy = (*now).clone();
-                copy.update(body)?;
-                copy.resolve(&settings.analysis)?;
-                check_analyzers(&copy, &self.analyzers)?;
-                crate::nested::check_fields_limit(&copy, &settings)?;
-                Ok((generation, copy))
-            })?;
+            let (generation, copy) = self.updated_mapping(body)?;
             if keep(generation, copy)? {
                 return Ok(());
             }
         }
+    }
+
+    /// The mapping with the `body` of a mapping request, and the number of the one it was made of.
+    fn updated_mapping(&self, body: &J) -> EsResult<(u64, Mapping)> {
+        crate::api::guarded_reading(|| {
+            let (generation, now) = self.mapping.stamped();
+            let settings = self
+                .settings
+                .read()
+                .map_err(|_| EsError::new(500, "exception", "settings lock"))?
+                .clone();
+            let mut copy = (*now).clone();
+            copy.update(body)?;
+            copy.resolve(&settings.analysis)?;
+            check_analyzers(&copy, &self.analyzers)?;
+            crate::nested::check_fields_limit(&copy, &settings)?;
+            Ok((generation, copy))
+        })
+    }
+
+    /// The mappings of several indices with the `body` of a mapping request, each with the number of the one it was made
+    /// of: all of them, before the first is changed.
+    pub fn updated_mappings(list: &[Arc<Index>], body: &J) -> EsResult<Vec<(u64, Mapping)>> {
+        list.iter().map(|i| i.updated_mapping(body)).collect()
+    }
+
+    /// [`Index::put_mapping`] of several indices: one that does not take it, or no memory for all of them, leaves
+    /// every one as it was.
+    pub fn put_mappings(list: &[Arc<Index>], body: &J) -> EsResult<()> {
+        let made = Self::updated_mappings(list, body)?;
+        for (i, (generation, new)) in list.iter().zip(made) {
+            // (changed by another request meanwhile: once more)
+            if !i.adopt(generation, new)? {
+                i.put_mapping(body)?;
+            }
+        }
+        Ok(())
     }
 
     /// [`Index::update_mapping`] of this process alone.
@@ -2944,7 +2968,8 @@ impl Index {
                 let s = self.settings.read().map_err(|_| failed(()))?;
                 (s.analysis.clone(), s.analysis_version)
             };
-            let analyzers = Registry::new(&analysis, version, &files)?;
+            // (also after another index has got its own: that one is not taken back)
+            let analyzers = crate::api::guarded_reading(|| Registry::new(&analysis, version, &files))?;
             crate::memgov::commit();
             let mut settings = self.settings.write().map_err(|_| failed(()))?;
             // (changed by another request meanwhile: once more)
@@ -3617,7 +3642,7 @@ impl Index {
     pub(crate) fn first_dims(
         &self,
         path: &str,
-        set: impl FnOnce(&mut FieldDef) -> EsResult<()>,
+        set: impl Fn(&mut FieldDef) -> EsResult<()>,
     ) -> EsResult<Option<crate::vectors::VecSpec>> {
         let spec = |def: Option<&FieldDef>| match def.map(|d| &d.ty) {
             Some(FType::DenseVector(s)) => Some(s.clone()),
@@ -3631,12 +3656,31 @@ impl Index {
         if !self.learns && !crate::mapping::is_fixed_but_quiet() {
             return Err(crate::mapping::not_agreed(path));
         }
-        self.mapping.change_own(|m| {
+        let give = |m: &mut Mapping| {
             if let Some(def) = m.fields.get_mut(path) {
                 set(def)?;
             }
             Ok(spec(m.get(path)))
-        })
+        };
+        if self.learns {
+            return self.change_own(give);
+        }
+        // (searches and other documents use the mapping meanwhile: it is replaced as a whole, unless it has changed)
+        loop {
+            let (generation, known) = self.mapping.stamped();
+            let mut copy = Mapping::clone(&known);
+            drop(known);
+            let got = give(&mut copy)?;
+            if crate::memgov::apart(|| self.adopt(generation, copy))? {
+                return Ok(got);
+            }
+        }
+    }
+
+    /// Changes the mapping of a [`learner`](Index::learner), which nobody else has.
+    fn change_own<T>(&self, f: impl FnOnce(&mut Mapping) -> T) -> T {
+        assert!(self.learns, "the mapping of an index in use is replaced, not changed");
+        self.mapping.change_own(f)
     }
 
     /// Whether `path` is an object the mapping has to be told of.
@@ -3667,7 +3711,7 @@ impl Index {
             crate::mapping::check_levels(path, levels)?;
         }
         let limit = self.settings.read().map(|s| s.total_fields_limit).unwrap_or(1000);
-        self.mapping.change_own(|m| {
+        self.change_own(|m| {
             let before = (m.fields.len(), m.objects.len());
             let added = m.dynamic_field(path, probe)?;
             // (an index over the limit already, which was lowered, still takes documents without new fields)
@@ -4044,7 +4088,7 @@ impl Index {
             return Err(too_many_flattened(key));
         }
         if self.learns {
-            return self.mapping.change_own(|m| m.flattened_key(key, root));
+            return self.change_own(|m| m.flattened_key(key, root));
         }
         if crate::mapping::is_fixed() {
             return Err(crate::mapping::not_agreed(key));
@@ -4151,7 +4195,7 @@ impl Index {
                 if self.mapping_brief().get(target).is_none() {
                     // an unmapped target is mapped by the first value it receives, like any new field
                     if self.add_dynamic(target, values[0])? {
-                        self.mapping.change_own(|m| {
+                        self.change_own(|m| {
                             if let Some(t) = m.fields.get_mut(target) {
                                 t.copy_from.push(f.source_path.clone());
                             }

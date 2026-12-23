@@ -717,3 +717,21 @@ fn scripted_metric_runs_init_map_combine_and_reduce() {
     );
     assert_eq!(st, 400);
 }
+
+/// The time of a search is over when its shards end: what they found is still put together.
+#[test]
+fn a_search_out_of_time_keeps_what_it_found() {
+    let s = setup(&docs(200));
+    let body = json!({"size": 0, "timeout": "1micros", "aggs": {
+        "h": {"histogram": {"field": "latency_ms", "interval": 100}, "aggs": {
+            "c": {"sum": {"field": "latency_ms"}},
+            "m": {"moving_fn": {"buckets_path": "c", "window": 3, "script": "MovingFunctions.max(values)"}}}},
+        "k": {"terms": {"field": "model"}}}});
+    let path = format!("{IX}/_search");
+    let (st, r) = http(&s, "POST", &path, body.to_string().as_bytes());
+    assert_eq!((st, &r["timed_out"]), (200, &json!(true)), "{r}");
+    for a in ["h", "k"] {
+        let buckets = r["aggregations"][a]["buckets"].as_array().map_or(0, Vec::len);
+        assert!(buckets > 0, "{a}: {r}");
+    }
+}

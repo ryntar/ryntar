@@ -313,7 +313,17 @@ impl Kv {
                         if more {
                             continue;
                         }
-                        seq = seq.max(self.run_records(&open));
+                        // (what the primary took is taken, but not while there is no room for it: that may pass)
+                        let bytes: usize = open.iter().flatten().map(Vec::len).sum();
+                        let end = Instant::now() + Duration::from_secs(5);
+                        while bytes > 1 << 20
+                            && crate::refuse::fits(3 * bytes).is_err()
+                            && !over()
+                            && Instant::now() < end
+                        {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        seq = seq.max(crate::refuse::accepted(|| self.run_records(&open)));
                         self.blk.settle();
                         open.clear();
                         off += std::mem::take(&mut ahead);

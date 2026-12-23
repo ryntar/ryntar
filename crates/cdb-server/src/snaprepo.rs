@@ -160,9 +160,12 @@ pub fn remove_dead(st: &dyn ObjectStore, key: &str, seen: &[u8]) -> EsResult<boo
 impl Claim {
     /// Claims `key` with create-if-absent. The file of a dead holder is replaced; a live one (or a finished
     /// snapshot) → `None`. `doc` needs a `uuid` of its own.
-    pub fn acquire(st: &Store, key: &str, mut doc: J, me: &Identity, watch_abort: bool) -> EsResult<Option<Claim>> {
-        // (files in a repository are changes, too)
-        crate::memgov::commit();
+    pub fn acquire(st: &Store, key: &str, doc: J, me: &Identity, watch_abort: bool) -> EsResult<Option<Claim>> {
+        // (a file without its claim would stay; with it, whatever ends the work removes it)
+        crate::memgov::step(|| Self::acquire_now(st, key, doc, me, watch_abort))
+    }
+
+    fn acquire_now(st: &Store, key: &str, mut doc: J, me: &Identity, watch_abort: bool) -> EsResult<Option<Claim>> {
         doc["server"] = json!(me.server);
         doc["run"] = json!(me.run);
         for _ in 0..3 {
@@ -328,6 +331,12 @@ impl ClaimInner {
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        crate::memgov::step(|| self.give_back())
+    }
+}
+
+impl Claim {
+    fn give_back(&mut self) {
         self.halt();
         if !self.done && matches!(self.i.mine(), Ok(true)) {
             let _ = self.i.st.delete(&self.i.key);
@@ -675,19 +684,26 @@ pub fn delete_snapshots(
         }
         std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 200 }));
     };
+    // (all are read before the first is deleted: reading may be refused. Nobody replaces one while the lock is held but
+    // who made it anew after it was deleted elsewhere)
+    let mut there = Vec::new();
     for (s, uuid) in snaps {
-        lock.check()?;
         let now = match read_doc(&**st, s)? {
             None => continue,
             Some(Ok(v)) => v.head["uuid"].as_str().map(String::from),
             Some(Err(_)) => None,
         };
-        if now != *uuid {
-            continue;
+        if now == *uuid {
+            there.push(snap_key(s));
         }
-        st.delete(&snap_key(s))?;
     }
-    match collect_blobs(&**st, &lock) {
+    crate::memgov::step(|| {
+        there.iter().try_for_each(|key| {
+            lock.check()?;
+            st.delete(key)
+        })
+    })?;
+    match crate::memgov::guarded(|| collect_blobs(&**st, &lock)) {
         // (the snapshots are gone; what only they used is left to a time with more memory)
         Err(e) if e.status == 429 => Ok(Collected {
             skipped: true,
@@ -713,8 +729,7 @@ pub fn ensure_repo_uuid(st: &dyn ObjectStore) -> EsResult<String> {
         return Ok(u);
     }
     let u = util::uuid();
-    crate::memgov::commit();
-    if st.put_if_absent(REPO_FILE, json!({"uuid": u}).to_string().as_bytes())? {
+    if crate::memgov::step(|| st.put_if_absent(REPO_FILE, json!({"uuid": u}).to_string().as_bytes()))? {
         return Ok(u);
     }
     Ok(repo_uuid(st)?.unwrap_or(u))

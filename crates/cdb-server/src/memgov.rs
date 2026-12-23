@@ -510,6 +510,21 @@ pub fn apart<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Runs a short last step of a long job, one that must not be left half way, and then the job goes on as before: it may
+/// be ended again. A job that takes long (a snapshot, a restore) is made of work that may be ended anywhere, because
+/// what it has done so far is taken back when it is dropped, and of such steps.
+pub fn step<T>(f: impl FnOnce() -> T) -> T {
+    apart(|| {
+        commit();
+        with_stop(false, f)
+    })
+}
+
+/// Runs a job on a thread of its own: like a [`request`], and its error is here.
+pub fn job<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
+    guarded(|| request(f))
+}
+
 /// Whether the request of this thread has begun to change something ([`commit`], [`note_change`]).
 pub fn has_changed() -> bool {
     PHASE.get() == Phase::Changed || NOTED.get()

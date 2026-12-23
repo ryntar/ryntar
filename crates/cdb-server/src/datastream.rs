@@ -173,6 +173,54 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
         .ok_or_else(|| EsError::index_not_found(name))
 }
 
+/// Whether the text of a document has a value of `@timestamp`: found without a tree of the document, which takes many
+/// times its text.
+fn has_timestamp(src: &[u8]) -> bool {
+    use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
+    /// a key: whether it is the one
+    struct Key(bool);
+    impl<'de> Deserialize<'de> for Key {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Key, D::Error> {
+            struct V;
+            impl Visitor<'_> for V {
+                type Value = Key;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a key")
+                }
+                fn visit_str<E>(self, k: &str) -> Result<Key, E> {
+                    Ok(Key(k == "@timestamp"))
+                }
+            }
+            d.deserialize_str(V)
+        }
+    }
+    struct Doc(bool);
+    impl<'de> Deserialize<'de> for Doc {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Doc, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Doc;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Doc, A::Error> {
+                    let mut has = false;
+                    while let Some(Key(it)) = m.next_key()? {
+                        match it {
+                            // (the last one counts)
+                            true => has = m.next_value::<Option<IgnoredAny>>()?.is_some(),
+                            false => drop(m.next_value::<IgnoredAny>()?),
+                        }
+                    }
+                    Ok(Doc(has))
+                }
+            }
+            d.deserialize_map(V)
+        }
+    }
+    serde_json::from_slice::<Doc>(src).is_ok_and(|d| d.0)
+}
+
 /// What a data stream asks of a document written to it.
 fn check_doc(name: &str, create_op: bool, source: Option<&[u8]>) -> EsResult<()> {
     if !create_op {
@@ -183,9 +231,7 @@ fn check_doc(name: &str, create_op: bool, source: Option<&[u8]>) -> EsResult<()>
         return Err(e);
     }
     if let Some(src) = source {
-        let doc: J = serde_json::from_slice(src).unwrap_or(J::Null);
-        let has = doc.get("@timestamp").is_some_and(|v| !v.is_null());
-        if !has {
+        if !has_timestamp(src) {
             let why = "data stream timestamp field [@timestamp] is missing";
             // (the position is where the parser stands after the document: its end)
             let text = String::from_utf8_lossy(src);

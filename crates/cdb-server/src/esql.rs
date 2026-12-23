@@ -3041,14 +3041,14 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
 
 /// The columns by name, for `KEEP` and `DROP` with many names.
 struct Names {
-    by: std::collections::BTreeMap<String, Vec<usize>>,
+    by: crate::btree::BTreeMap<String, Vec<usize>>,
     /// The bytes of names that were compared with patterns.
     seen: std::cell::Cell<usize>,
 }
 
 impl Names {
     fn of(cols: &[Col]) -> Names {
-        let mut by: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+        let mut by: crate::btree::BTreeMap<String, Vec<usize>> = Default::default();
         for (i, c) in cols.iter().enumerate() {
             by.entry(c.name.clone()).or_default().push(i);
         }

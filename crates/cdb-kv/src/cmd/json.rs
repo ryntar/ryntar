@@ -109,7 +109,7 @@ fn write_each_or(
     bad: Bad,
     f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
-    write_each_told(c, key, p, bad, |_| 0, f)
+    write_each_told(c, key, p, bad, |_, _| 0, f)
 }
 
 /// [`write_each_or`]; `told`: the bytes of what the reply says of a value.
@@ -118,7 +118,7 @@ fn write_each_told(
     key: &[u8],
     p: &Path,
     bad: Bad,
-    told: impl Fn(&J) -> usize,
+    told: impl Fn(&J, usize) -> usize,
     f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
     let r = write_all(c, key, p, told, f);
@@ -177,14 +177,16 @@ fn write_each(
     p: &Path,
     f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
-    write_all(c, key, p, |_| 0, f)
+    write_all(c, key, p, |_, _| 0, f)
 }
 
+/// `told`: about how much the reply says of a value, before the first of them is changed; and how many times the path
+/// has selected this very value before.
 fn write_all(
     c: &mut Ctx,
     key: &[u8],
     p: &Path,
-    told: impl Fn(&J) -> usize,
+    told: impl Fn(&J, usize) -> usize,
     mut f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
     let root = match doc(c, key)? {
@@ -196,7 +198,16 @@ fn write_all(
         return Err(missing(p));
     }
     let mut out = Vec::with_capacity(found.len());
-    let told: usize = found.iter().filter_map(|q| at(root, q)).map(told).sum();
+    let mut times = std::collections::HashMap::with_capacity(found.len());
+    let told: usize = found
+        .iter()
+        .filter_map(|q| {
+            let n = times.entry(q).or_insert(0usize);
+            *n += 1;
+            Some(told(at(root, q)?, *n - 1))
+        })
+        .sum();
+    drop(times);
     crate::refuse::room(found.len() * 100 + grown(root, &found) + told);
     let Some(root) = doc_mut(c, key)? else {
         return Err(no_key());
@@ -821,6 +832,23 @@ pub fn arrinsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
 }
 
+/// Where in an array of `n` values the one is that `JSON.ARRPOP` at `idx` takes after `before` such pops.
+fn nth_popped(n: usize, idx: i64, before: usize) -> Option<usize> {
+    let left = n.checked_sub(before).filter(|l| *l > 0)?;
+    Some(if idx >= 0 {
+        // (the values from there on, then those before it from the end)
+        let idx = idx as usize;
+        match idx < left {
+            true => idx + before,
+            false => left - 1,
+        }
+    } else {
+        // (the values from there towards the front, then those after it)
+        let back = idx.unsigned_abs() as usize;
+        left.checked_sub(back).unwrap_or(before)
+    })
+}
+
 pub fn arrpop(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if a.len() > 4 {
         return cmd::wrong_args("json.arrpop");
@@ -839,8 +867,8 @@ pub fn arrpop(c: &mut Ctx, a: &[Bytes]) -> Reply {
         (if idx < 0 { (len + idx).max(0) } else { idx.min(len - 1) }) as usize
     };
     // (a text that grows is in memory up to three times)
-    let told = |v: &J| match v {
-        J::Arr(x) if !x.is_empty() => 3 * x[place(x.len())].text_len(),
+    let told = |v: &J, before: usize| match v {
+        J::Arr(x) => nth_popped(x.len(), idx, before).map_or(0, |i| 3 * x[i].text_len()),
         _ => 0,
     };
     match write_each_told(c, &a[1], &p, Some((false, "an array")), told, |v| match v {
@@ -1038,5 +1066,25 @@ pub fn debug(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match r {
         Reply::Nil => Reply::Int(0),
         r => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nth_popped;
+
+    #[test]
+    fn the_places_of_repeated_pops() {
+        for n in 0..6usize {
+            for idx in -7..7i64 {
+                let mut x: Vec<usize> = (0..n).collect();
+                for before in 0..n + 2 {
+                    let len = x.len() as i64;
+                    let at = if idx < 0 { (len + idx).max(0) } else { idx.min(len - 1) };
+                    let got = (len > 0).then(|| x.remove(at as usize));
+                    assert_eq!(nth_popped(n, idx, before), got, "{n} {idx} {before}");
+                }
+            }
+        }
     }
 }

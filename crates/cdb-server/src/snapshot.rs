@@ -1124,9 +1124,12 @@ impl Drop for Pins {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        for (n, _) in locked(&self.names).drain(..) {
-            let _ = self.st.delete(&n);
-        }
+        let names = std::mem::take(&mut *locked(&self.names));
+        crate::memgov::step(|| {
+            for (n, _) in names {
+                let _ = self.st.delete(&n);
+            }
+        })
     }
 }
 
@@ -1246,7 +1249,7 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
             (Some(n), Some(pins)) => {
                 // the current state of the primaries goes to the object store first
                 let failed = if run.partial {
-                    crate::cluster::publish_shards(n, i)
+                    crate::memgov::apart(|| crate::cluster::publish_shards(n, i))
                 } else {
                     Default::default()
                 };
@@ -1259,7 +1262,7 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
                     body: vec![],
                 };
                 if !run.partial {
-                    if let Err(e) = srv.handle_checked(&fake) {
+                    if let Err(e) = crate::memgov::apart(|| srv.handle_checked(&fake)) {
                         return Err(snap_exc(&run.repo, &run.snap, &run.uuid, &e.reason));
                     }
                 }
@@ -1936,16 +1939,13 @@ impl<'a> Registered<'a> {
             let s = n.sm.get();
             for (k, v) in s.meta.get(RUNNING).into_iter().flatten() {
                 if !s.nodes.values().any(|x| v["run"] == x.incarnation.as_str()) {
-                    srv.meta_delete(RUNNING, k)?;
+                    crate::memgov::apart(|| srv.meta_delete(RUNNING, k))?;
                 }
             }
             let uuids: Vec<&String> = r.run.indices.iter().map(|x| &x.1).collect();
-            srv.meta_put(
-                RUNNING,
-                &r.run.uuid,
-                json!({"repository": r.run.repo, "snapshot": r.run.snap, "run": n.incarnation(),
-                       "indices": uuids, "partial": r.run.partial}),
-            )?;
+            let note = json!({"repository": r.run.repo, "snapshot": r.run.snap, "run": n.incarnation(),
+                              "indices": uuids, "partial": r.run.partial});
+            crate::memgov::apart(|| srv.meta_put(RUNNING, &r.run.uuid, note))?;
         }
         Ok(r)
     }
@@ -1956,12 +1956,14 @@ impl Drop for Registered<'_> {
         if self.moved {
             return;
         }
-        if self.srv.node.get().is_some() {
-            let _ = self.srv.meta_delete(RUNNING, &self.run.uuid);
-        }
-        locked(&self.srv.snaps.running).retain(|r| !Arc::ptr_eq(r, &self.run));
-        *locked(&self.run.done.0) = true;
-        self.run.done.1.notify_all();
+        crate::memgov::step(|| {
+            if self.srv.node.get().is_some() {
+                let _ = self.srv.meta_delete(RUNNING, &self.run.uuid);
+            }
+            locked(&self.srv.snaps.running).retain(|r| !Arc::ptr_eq(r, &self.run));
+            *locked(&self.run.done.0) = true;
+            self.run.done.1.notify_all();
+        })
     }
 }
 
@@ -2025,7 +2027,8 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     if !b["metadata"].is_null() {
         doc["metadata"] = b["metadata"].clone();
     }
-    // claim the name: from here on nobody else can create it, or delete a file this snapshot uses
+    // claim the name: from here on nobody else can create it, or delete a file this snapshot uses. (Until the description
+    // is written all of it may be ended: the claim, the registration and the pins are given back)
     let Some(claim) = Claim::acquire(&st, &repo::snap_key(snap), doc.clone(), &identity(srv), true)? else {
         let busy = matches!(repo::read_doc(&*st, snap)?, Some(Ok(v)) if in_progress(&v.head));
         return in_use(busy);
@@ -2064,7 +2067,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     if def["uuid"] != ruuid.as_str() {
         let mut d = def.clone();
         d["uuid"] = json!(ruuid);
-        save_repo(srv, rname, Some(d))?;
+        crate::memgov::apart(|| save_repo(srv, rname, Some(d)))?;
     }
     if global {
         doc["global"] = global_state(srv);
@@ -2088,12 +2091,15 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     let copies = capture(srv, &run, &list, pins.as_ref())?;
     drop(list);
     if wait {
-        let res = finish(srv, &st, &def, &run, claim, Taken { copies, kv }, doc);
+        let res = crate::memgov::guarded(|| finish(srv, &st, &def, &run, claim, Taken { copies, kv }, doc));
         drop(pins);
         drop(reg);
         after(srv, rname, &st, &def, res.is_ok());
-        return ok(json!({"snapshot": render(&res?, None, &View::default())}));
+        let done = res?;
+        crate::memgov::commit();
+        return ok(json!({"snapshot": render(&done, None, &View::default())}));
     }
+    crate::memgov::commit();
     reg.moved = true;
     drop(reg);
     let rname = rname.to_string();
@@ -2104,7 +2110,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
             run: run2.clone(),
             moved: false,
         };
-        let res = finish(srv, &st, &def, &run2, claim, Taken { copies, kv }, doc);
+        let res = crate::memgov::job(|| finish(srv, &st, &def, &run2, claim, Taken { copies, kv }, doc));
         drop(pins);
         drop(reg);
         if let Err(e) = &res {
@@ -2168,7 +2174,8 @@ fn finish(srv: &Server, st: &Store, def: &J, run: &Running, claim: Claim, taken:
     })?;
     let info = done.head;
     drop(done.payload);
-    claim.finish(&text, &blobs).map_err(|e| {
+    crate::memgov::reserve(text.len());
+    crate::memgov::step(|| claim.finish(&text, &blobs)).map_err(|e| {
         snap_exc(
             &run.repo,
             &run.snap,
@@ -2246,6 +2253,18 @@ fn collect_now(srv: &Server, rname: &str, st: &Store) {
 /// What follows a snapshot: the retention of `max_snapshots`, and the collection that an earlier deletion had to
 /// leave, or that a failed snapshot needs. Trouble here does not fail a snapshot that is already durable.
 fn after(srv: &Server, rname: &str, st: &Store, def: &J, created: bool) {
+    let r = crate::memgov::job(|| {
+        clear_away(srv, rname, st, def, created);
+        Ok(())
+    });
+    if let Err(e) = r {
+        // (at the next snapshot, when there may be more memory)
+        locked(&srv.snaps.uncollected).insert(rname.into());
+        warn("snapshot retention failed", &e);
+    }
+}
+
+fn clear_away(srv: &Server, rname: &str, st: &Store, def: &J, created: bool) {
     let mut collect = locked(&srv.snaps.uncollected).remove(rname) || !created;
     let max = text_of(def, "max_snapshots").and_then(|x| x.parse::<usize>().ok());
     if let Some(max) = max.filter(|_| created) {
@@ -2969,9 +2988,10 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
     };
     if wait {
         job(srv)?;
+        crate::memgov::commit();
     } else {
         in_background(srv, move |srv| {
-            if let Err(e) = job(srv) {
+            if let Err(e) = crate::memgov::job(|| job(srv)) {
                 warn("deleting snapshots failed", &e);
             }
         })?;
@@ -2982,7 +3002,10 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
 /// Asks the server that makes a snapshot to abort it, and waits until it did. The maker removes the request, unless
 /// it ended before the request was written: then it is removed here.
 fn abort_elsewhere(st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
-    crate::memgov::commit();
+    crate::memgov::step(|| abort_and_wait(st, rname, snap, v))
+}
+
+fn abort_and_wait(st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
     let uuid = v["uuid"].as_str().unwrap_or("");
     let key = format!("abort-{uuid}");
     if uuid.is_empty() || objstore::validate_name(&key).is_err() {

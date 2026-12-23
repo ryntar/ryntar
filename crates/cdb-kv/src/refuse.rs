@@ -31,6 +31,8 @@ pub struct Refuser {
     pub left: fn() -> usize,
     /// Runs work of which nothing is refused: what it brings was accepted before.
     pub accepted: fn(&mut dyn FnMut()),
+    /// Runs work that is not ended where it is, but for the parts of it that [`run`] on their own.
+    pub whole: fn(&mut dyn FnMut()),
 }
 
 static REFUSER: OnceLock<Refuser> = OnceLock::new();
@@ -92,9 +94,20 @@ pub(crate) fn left() -> usize {
 
 /// Runs work of which nothing is refused, however short memory is.
 pub(crate) fn accepted<T>(f: impl FnOnce() -> T) -> T {
+    within(|r| r.accepted, f)
+}
+
+/// Runs work that is not ended where it is, whoever has it run, but for the parts of it that [`run`] on their own. The
+/// Lua interpreter needs it: nothing may be thrown through its frames, and it asks for its memory from within them. It
+/// has a limit of its own.
+pub(crate) fn whole<T>(f: impl FnOnce() -> T) -> T {
+    within(|r| r.whole, f)
+}
+
+fn within<T>(how: impl Fn(&Refuser) -> fn(&mut dyn FnMut()), f: impl FnOnce() -> T) -> T {
     let Some(r) = REFUSER.get() else { return f() };
     let (mut f, mut out) = (Some(f), None);
-    (r.accepted)(&mut || out = f.take().map(|f| f()));
+    how(r)(&mut || out = f.take().map(|f| f()));
     match out {
         Some(x) => x,
         None => unreachable!("the work was run"),

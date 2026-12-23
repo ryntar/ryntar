@@ -1526,7 +1526,20 @@ impl Server {
     pub(crate) fn meta_put(&self, section: &str, name: &str, body: J) -> EsResult<()> {
         match self.node.get() {
             Some(n) => {
-                n.propose_sync(json!({"op": "meta_put", "section": section, "name": name, "body": body}))?;
+                // (written from the document, without a copy of it)
+                #[derive(serde::Serialize)]
+                struct Put<'a> {
+                    op: &'static str,
+                    section: &'a str,
+                    name: &'a str,
+                    body: J,
+                }
+                n.propose_sync(Put {
+                    op: "meta_put",
+                    section,
+                    name,
+                    body,
+                })?;
             }
             None => {
                 let mut cat = self.cat_mut();
@@ -2186,9 +2199,7 @@ impl Server {
             i.check_metadata_block()?;
         }
         check_copies(&body, list.len())?;
-        for i in list {
-            i.put_mapping(&body)?;
-        }
+        Index::put_mappings(&list, &body)?;
         ok(json!({"acknowledged": true}))
     }
 
@@ -2207,7 +2218,7 @@ impl Server {
     fn reload_analyzers(&self, expr: &str) -> EsResult<Response> {
         let mut details = Vec::new();
         for i in self.cat().resolve(expr, false)? {
-            let (names, files) = i.reread_analysis_files()?;
+            let (names, files) = guarded_reading(|| i.reread_analysis_files())?;
             if !names.is_empty() {
                 i.set_analysis_files(files)?;
             }
@@ -3123,14 +3134,14 @@ impl Server {
                     .map(|(k, (action, idx, _, src, _, _))| {
                         crate::memgov::guarded(|| {
                             let i = window.start + k;
-                            // (may create the index)
-                            let (index, join) = crate::memgov::unstoppable(|| match targets.get(idx.as_str()) {
-                                Some(Some(r)) => r.clone(),
+                            let (index, join) = match targets.get(idx.as_str()) {
+                                Some(Some(r)) => r.clone()?,
                                 _ => {
                                     failed.check(idx, action == "create", src.as_deref())?;
-                                    Ok((self.write_target_op(idx, action == "create", src.as_deref())?, true))
+                                    // (may create the index: that ends nowhere half way, see `write_target_op`)
+                                    (self.write_target_op(idx, action == "create", src.as_deref())?, true)
                                 }
-                            })?;
+                            };
                             let parsed = match (action.as_str(), src) {
                                 // dropped or failed in a pipeline: nothing to parse
                                 _ if skipped(i) => None,

@@ -1610,14 +1610,15 @@ impl Kv {
 
     /// The memory scripts may have: half of maxmemory, 1GB at most, and what there is room for now. (The interpreter
     /// says itself that it has no more: nothing can be thrown through it, as other commands are ended. A little is left
-    /// to a script however short memory is, as to them.)
+    /// to a script however short memory is, as to them. Half of the room: what grows is there twice while it is copied, and
+    /// the interpreter counts the difference only.)
     fn limit_lua(&self, lua: &Lua) {
         const LITTLE: usize = 1 << 20;
         let max = match self.maxmemory() {
             0 => 1 << 30,
             m => (m / 2).clamp(64 << 20, 1 << 30),
         };
-        let now = lua.used_memory().saturating_add(refuse::left().max(LITTLE));
+        let now = lua.used_memory().saturating_add((refuse::left() / 2).max(LITTLE));
         let _ = lua.set_memory_limit(max.min(now));
     }
 
@@ -1625,6 +1626,10 @@ impl Kv {
     /// Whether an EVAL/EVALSHA/FCALL may write (`CLIENT PAUSE WRITE` holds it): unless `*_RO` or the script
     /// declares no-writes.
     pub(crate) fn script_may_write(&self, argv: &[Bytes]) -> bool {
+        refuse::whole(|| self.may_write(argv))
+    }
+
+    fn may_write(&self, argv: &[Bytes]) -> bool {
         let name = s(&argv[0]).to_ascii_lowercase();
         if name.ends_with("_ro") || argv.len() < 2 {
             return false;
@@ -1670,6 +1675,10 @@ impl Kv {
     /// Runs a script under the locks of `held` (a transaction), or takes every lock; its reply, and the locks with
     /// what is to be journaled. Without `held` there are none when it did not run.
     pub(crate) fn script_in<'k>(&'k self, held: Option<Ctx<'k>>, argv: &[Bytes], o: &Opts) -> (Reply, Option<Ctx<'k>>) {
+        refuse::whole(|| self.run_script_in(held, argv, o))
+    }
+
+    fn run_script_in<'k>(&'k self, held: Option<Ctx<'k>>, argv: &[Bytes], o: &Opts) -> (Reply, Option<Ctx<'k>>) {
         let alone = held.is_none();
         let mut held = held;
         macro_rules! out {
@@ -1820,6 +1829,10 @@ impl Kv {
 
     /// `SCRIPT ...`.
     pub fn script_cmd(&self, a: &[Bytes]) -> Reply {
+        refuse::whole(|| self.script_cmd_in(a))
+    }
+
+    fn script_cmd_in(&self, a: &[Bytes]) -> Reply {
         let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
         match sub.as_str() {
             "load" if a.len() == 3 => {
@@ -1907,6 +1920,14 @@ impl Kv {
 
     /// `FUNCTION ...`; the record to wait for.
     pub fn function_cmd(&self, a: &[Bytes]) -> (Reply, u64) {
+        // (the code of a library is kept and journaled, with copies of it on the way)
+        if let Err(e) = refuse::fits(a.iter().map(Vec::len).sum::<usize>().saturating_mul(8)) {
+            return (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
+        }
+        refuse::whole(|| self.function_cmd_in(a))
+    }
+
+    fn function_cmd_in(&self, a: &[Bytes]) -> (Reply, u64) {
         let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
         let r = match sub.as_str() {
             "load" if a.len() >= 3 => {
@@ -2176,6 +2197,7 @@ impl Kv {
         if changes.is_empty() {
             return 0;
         }
+        refuse::commit();
         let _lk = self.db.lock_all();
         let before = self.lua_gen.load(Ordering::Acquire);
         let mut recs = Vec::new();

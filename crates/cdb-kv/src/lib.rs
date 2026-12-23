@@ -1282,7 +1282,7 @@ impl Kv {
         }
         if !o.loading {
             // (the keys there are now go first)
-            refuse::fits(need.saturating_sub(self.used_memory() as usize))
+            refuse::fits(need.saturating_sub(self.used_memory()))
                 .map_err(|e| io::Error::other(format!("there is no memory for these keys: {e}")))?;
         }
         refuse::accepted(|| self.replace_all(paths, o))
@@ -1449,18 +1449,34 @@ impl Kv {
             };
             let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let gone = || time_is_up() || std::time::Instant::now() > until;
-            match proxy::Upstreams::default().call_for(self, a, false, &cmds, &gone) {
-                Ok(r) => {
-                    let last = r.last().and_then(|r| proxy::reply(r));
-                    match last {
-                        Some(Reply::Array(mut v)) if waits && v.len() == 1 => v.pop(),
-                        // (it was not queued: that error says why)
-                        Some(Reply::Err(_)) if waits => r.get(1).and_then(|r| proxy::reply(r)),
-                        r => r,
+            // (what it changes there is changed whatever becomes of its reply here)
+            let writes = cmds[cmds.len() / 2]
+                .first()
+                .is_none_or(|n| cmd::lookup(n).is_none_or(|s| s.write()));
+            if writes {
+                refuse::commit();
+            }
+            let sent = refuse::run(
+                || match proxy::Upstreams::default().call_for(self, a, false, &cmds, &gone) {
+                    Ok(r) => {
+                        let last = r.last().and_then(|r| proxy::reply(r));
+                        match last {
+                            Some(Reply::Array(mut v)) if waits && v.len() == 1 => v.pop(),
+                            // (it was not queued: that error says why)
+                            Some(Reply::Err(_)) if waits => r.get(1).and_then(|r| proxy::reply(r)),
+                            r => r,
+                        }
+                        .unwrap_or_else(|| Reply::err("ERR a bad reply of another shard"))
                     }
-                    .unwrap_or_else(|| Reply::err("ERR a bad reply of another shard"))
-                }
-                Err(e) => Reply::err(format!("CLUSTERDOWN the primary {a} cannot be reached: {e}")),
+                    Err(e) => Reply::err(format!("CLUSTERDOWN the primary {a} cannot be reached: {e}")),
+                },
+            );
+            match sent {
+                Ok(r) => r,
+                Err(Reply::Err(e)) if writes => Reply::Err(format!(
+                    "{e} (the command was sent to its shard and may have been run: only its reply is lost)"
+                )),
+                Err(e) => e,
             }
         };
         if let (Some(v), Some(first)) = (self.cluster(), argv.first()) {
@@ -1701,14 +1717,22 @@ pub(crate) fn capture(lk: &mut db::Locked) -> Result<Vec<db::Entry>, String> {
 /// About what the record of a dump takes as a value. (Of JSON each value has a place of its own, however short its text
 /// is.)
 fn heap_of(r: &[Bytes]) -> usize {
-    let bytes: usize = r.iter().map(|x| x.len() + 64).sum();
-    let values = match r {
-        [c, _, _, v] if c.eq_ignore_ascii_case(b"JSON.SET") => {
-            v.iter().filter(|b| matches!(b, b',' | b'[' | b'{' | b':')).count()
+    let bytes = |r: &[Bytes]| r.iter().map(Vec::len).sum::<usize>();
+    let [c, key, rest @ ..] = r else { return bytes(r) };
+    // (as `Value::mem` counts them: it is held against what the keys there are now take)
+    let values = match (c.as_slice(), rest) {
+        (b"SET", [v, ..]) => v.len(),
+        (b"RPUSH", v) => bytes(v) + 32 * v.len(),
+        (b"SADD", v) => bytes(v) + 40 * v.len(),
+        // (names and values, scores and members)
+        (b"HSET", v) => bytes(v) + 32 * v.len(),
+        (b"ZADD", v) => 2 * bytes(v) + 48 * v.len(),
+        (b"JSON.SET", [_, v]) => {
+            v.len() + 64 + 80 * v.iter().filter(|b| matches!(b, b',' | b'[' | b'{' | b':')).count()
         }
-        _ => 0,
+        (_, v) => bytes(v) + 64 * v.len(),
     };
-    bytes + 128 + values * 80
+    key.len() + 96 + 48 + values
 }
 
 /// Runs `spec` in a context that holds its keys, and leaves the journal records in `c.fx.journal`.

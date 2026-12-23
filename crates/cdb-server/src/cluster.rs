@@ -221,6 +221,8 @@ pub struct Sm {
     /// immutable state snapshot behind a pointer: reading is an Arc clone, without copying mappings
     pub state: RwLock<Arc<CState>>,
     changed: (Mutex<u64>, cdb_common::sync::Condvar),
+    /// the node ends: other nodes do not wait at it any more
+    closed: std::sync::atomic::AtomicBool,
     /// The [`weight`] of the state when it was last measured, that of the commands that were let in since, and when
     /// that was.
     size: Mutex<Option<(usize, usize, Instant)>>,
@@ -231,6 +233,7 @@ impl Sm {
         Arc::new(Sm {
             state: RwLock::new(Arc::new(CState::default())),
             changed: (Mutex::new(0), cdb_common::sync::Condvar::new()),
+            closed: Default::default(),
             size: Mutex::default(),
         })
     }
@@ -245,11 +248,24 @@ impl Sm {
         *g = v;
         self.changed.1.notify_all();
     }
+    /// Answers the nodes that wait for the next state ([`Sm::wait_open`]).
+    pub fn close(&self) {
+        let _g = self.changed.0.lock().unwrap_or_else(|p| p.into_inner());
+        self.closed.store(true, Ordering::SeqCst);
+        self.changed.1.notify_all();
+    }
     /// Wait for a state version no lower than `v`.
     pub fn wait(&self, v: u64, timeout: Duration) -> bool {
+        self.wait_while(timeout, || self.version() < v)
+    }
+    /// [`Sm::wait`] of another node: it ends with this one.
+    pub fn wait_open(&self, v: u64, timeout: Duration) -> bool {
+        self.wait_while(timeout, || self.version() < v && !self.closed.load(Ordering::SeqCst))
+    }
+    fn wait_while(&self, timeout: Duration, waits: impl Fn() -> bool) -> bool {
         let end = Instant::now() + timeout;
         let mut g = self.changed.0.lock().unwrap_or_else(|p| p.into_inner());
-        while self.version() < v {
+        while waits() {
             let now = Instant::now();
             if now >= end {
                 return false;
@@ -3466,7 +3482,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         }
         ("GET", ["_internal", "state"]) => {
             let since: u64 = req.param("since").and_then(|x| x.parse().ok()).unwrap_or(0);
-            n.sm.wait(since + 1, Duration::from_secs(2));
+            n.sm.wait_open(since + 1, Duration::from_secs(2));
             let state = n.sm.get();
             crate::api::guarded_reading(|| Ok(Response::json(200, serde_json::to_vec(&*state).map_err(err500)?)))
         }
@@ -3945,17 +3961,38 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         i.check_metadata_block()?;
     }
     crate::api::check_copies(&b, list.len())?;
-    for i in list {
-        i.update_mapping(&b, |_, copy| {
-            // (the masters merge it into what they have by then)
-            let cmd = crate::api::guarded_reading(|| {
-                let copy = serde_json::to_value(copy).map_err(err500)?;
-                let all = n.masters_know(2);
-                Ok(json!({"op": "mapping_merge", "name": i.name, "mapping": copy, "replace": copy, "all": all}))
-            })?;
-            n.propose_sync(cmd).map(|_| true)
-        })?;
+    #[derive(Serialize)]
+    struct Merge<'a> {
+        op: &'static str,
+        name: &'a str,
+        mapping: &'a Mapping,
+        replace: &'a Mapping,
+        all: bool,
     }
+    // (every index takes it, and there is memory for all of them, before the first is changed)
+    let made = Index::updated_mappings(&list, &b)?;
+    let all = n.masters_know(2);
+    let end = Instant::now() + Duration::from_secs(30);
+    for (k, (i, (_, copy))) in list.iter().zip(made).enumerate() {
+        loop {
+            // (the masters merge it into what they have by then)
+            let merge = Merge {
+                op: "mapping_merge",
+                name: &i.name,
+                mapping: &copy,
+                replace: &copy,
+                all,
+            };
+            match n.propose(merge) {
+                // (the ones before have it: memory is waited for, as with a write)
+                Err(e) if e.status == 429 && k > 0 && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(250))
+                }
+                r => break r.map(|_| ())?,
+            }
+        }
+    }
+    n.catch_up();
     ok(json!({"acknowledged": true}))
 }
 
@@ -4501,24 +4538,8 @@ fn shard_bulk(n: &Node, b: &ShardBulk) -> EsResult<J> {
     crate::memgov::granted(b.ops.len() * ANSWER);
     // dynamic fields: agreed through the masters before anything is written (under the shard lock only what the
     // operations do not show, the fields a script adds)
-    let mut fields = None;
-    for o in b.ops.iter().filter(|o| o.action != "delete") {
-        if fields.is_none() {
-            fields = Some(NewFields::new(&index));
-        }
-        // (one that takes too much fails when it is written)
-        let _ = crate::api::guarded_reading(|| {
-            if let (Some(f), Ok(v)) = (&fields, serde_json::from_str::<J>(&o.src)) {
-                match o.action.as_str() {
-                    "update" => crate::api::Server::update_docs(&v).for_each(|d| drop(f.look(d))),
-                    _ => drop(f.look(&v)),
-                }
-            }
-            Ok(())
-        });
-    }
-    if let Some(f) = fields {
-        f.agree(n, &index)?;
+    if b.ops.iter().any(|o| o.action != "delete") {
+        NewFields::of(&index, &b.ops).agree(n, &index)?;
     }
     // (the masters may have to be asked: not for each operation, and not while others wait for the shard)
     let all_know = n.masters_know(2);
@@ -4851,15 +4872,70 @@ impl NewFields {
         NewFields { known, probe }
     }
 
+    /// The fields of the documents of these operations but those that are refused, which are told why when they are
+    /// written. All are looked at on one copy. What a refused one has added is in it, too: then once more without that
+    /// one, and if that goes on with a copy for each document that adds something.
+    fn of(index: &Index, ops: &[ShardOp]) -> NewFields {
+        const TRIES: usize = 3;
+        let _own = crate::mapping::unfixed();
+        let mut refused = HashSet::new();
+        for t in 0.. {
+            let new = NewFields::new(index);
+            let mut again = false;
+            for (i, o) in ops.iter().enumerate().filter(|(_, o)| o.action != "delete") {
+                // (one that takes too much is refused as well)
+                let _ = crate::api::guarded_reading(|| {
+                    let Ok(v) = serde_json::from_str::<J>(&o.src) else {
+                        return Ok(());
+                    };
+                    let one = (o.action != "update").then_some(&v);
+                    let docs = one
+                        .into_iter()
+                        .chain(crate::api::Server::update_docs(&v).filter(|_| one.is_none()));
+                    for (k, doc) in docs.enumerate() {
+                        if t == TRIES {
+                            let _ = new.look(doc);
+                        } else if !refused.contains(&(i, k))
+                            && crate::memgov::guarded(|| new.probe.parse_doc(doc)).is_err()
+                        {
+                            refused.insert((i, k));
+                            again |= new.has_learned();
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            if t == TRIES || !again && new.check().is_ok() {
+                return new;
+            }
+        }
+        unreachable!("the last try returns")
+    }
+
+    fn has_learned(&self) -> bool {
+        !Arc::ptr_eq(&self.known, &self.probe.mapping())
+    }
+
+    /// Whether the index may have what was learned. (That looks at the whole mapping: only if anything was.)
+    fn check(&self) -> EsResult<()> {
+        match self.has_learned() {
+            true => self.probe.mapping().check_learned(&self.known),
+            false => Ok(()),
+        }
+    }
+
     /// The error is that of the document: the masters are not asked for the fields of one that is refused.
     fn look(&self, doc: &J) -> EsResult<()> {
         // (its own limits hold for what it learns, also for a document whose write waits for the fields)
         let _own = crate::mapping::unfixed();
         let before = self.probe.mapping();
-        let r = self
-            .probe
-            .parse_doc(doc)
-            .and_then(|_| self.probe.mapping().check_learned(&self.known));
+        let r = crate::memgov::guarded(|| {
+            self.probe.parse_doc(doc)?;
+            match Arc::ptr_eq(&before, &self.probe.mapping()) {
+                true => Ok(()),
+                false => self.check(),
+            }
+        });
         if r.is_err() {
             self.probe.mapping.put_own(before);
         }
@@ -4869,7 +4945,7 @@ impl NewFields {
     /// Gives them their columns through the masters.
     fn agree(self, n: &Node, index: &Index) -> EsResult<()> {
         let learned = self.probe.mapping();
-        if learned.learned_over(&self.known) {
+        if self.has_learned() && learned.learned_over(&self.known) {
             let name = &index.name;
             let all = n.masters_know(2);
             // (see `mapping::fix_columns` for those without columns)

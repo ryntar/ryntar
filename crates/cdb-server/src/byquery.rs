@@ -226,8 +226,10 @@ fn bulk(srv: &Server, lines: String, s: &mut Stats, o: &Options) -> EsResult<boo
         body: lines.into_bytes(),
     };
     // (the batches after it can be refused again: the request then ends with what was done, as with a failure)
-    let v = crate::memgov::apart(|| srv.dispatch_raw(&req))?;
+    let v = crate::memgov::apart(|| srv.dispatch_raw(&req));
+    // (also when only its answer could not be read)
     crate::memgov::note_change();
+    let v = v?;
     s.batches += 1;
     let mut go_on = true;
     for item in v["items"].as_array().into_iter().flatten() {
@@ -271,6 +273,19 @@ fn bulk_of(srv: &Server, hits: &[J], lines: String, s: &mut Stats, o: &Options) 
         .filter_map(|h| h["_index"].as_str().map(String::from))
         .collect();
     crate::scope::with_names(names, || bulk(srv, lines, s, o))
+}
+
+/// A request that ends for want of memory after its first batches is answered with what they did, and why it ended.
+fn tell(ended: EsResult<()>, s: &mut Stats) -> EsResult<()> {
+    match ended {
+        Err(e) if e.status == 429 && s.batches > 0 => {
+            s.failures.push(crate::memgov::unstoppable(
+                || json!({"reason": {"type": e.typ, "reason": e.reason}, "status": e.status}),
+            ));
+            Ok(())
+        }
+        r => r,
+    }
 }
 
 fn failure(item: &J, status: u64) -> J {
@@ -348,7 +363,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
     let o = Options::parse(req, &body, None)?;
     let mut s = Stats::default();
     let mut seen = 0u64;
-    scan(
+    let ended = scan(
         srv,
         index,
         &which(req),
@@ -369,7 +384,8 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
             let go_on = n == 0 || bulk_of(srv, &hits[..n], lines, &mut s, &o)?;
             Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
         },
-    )?;
+    );
+    tell(ended, &mut s)?;
     refresh(srv, index, &o);
     crate::memgov::unstoppable(|| response(t0, s, "delete"))
 }
@@ -385,7 +401,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
     let mut s = Stats::default();
     let mut seen = 0u64;
     // without a script every document is indexed again as it is: it picks up mapping changes
-    scan(srv, index, &which(req), json!({ "query": query }), o.batch, |hits| {
+    let ended = scan(srv, index, &which(req), json!({ "query": query }), o.batch, |hits| {
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;
@@ -426,7 +442,8 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         }
         let go_on = n == 0 || bulk_of(srv, &hits[..n], lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
-    })?;
+    });
+    tell(ended, &mut s)?;
     refresh(srv, index, &o);
     crate::memgov::unstoppable(|| response(t0, s, "update"))
 }
@@ -510,7 +527,7 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     let to_json = json!(to);
     let mut s = Stats::default();
     let mut seen = 0u64;
-    scan(srv, &from, &[], search, o.batch, |hits| {
+    let ended = scan(srv, &from, &[], search, o.batch, |hits| {
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;
@@ -557,7 +574,8 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         })?;
         let go_on = lines.is_empty() || bulk(srv, lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
-    })?;
+    });
+    tell(ended, &mut s)?;
     refresh(srv, to, &o);
     crate::memgov::unstoppable(|| response(t0, s, "reindex"))
 }

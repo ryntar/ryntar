@@ -560,6 +560,11 @@ pub(crate) fn advance(srv: &Server, i: &Arc<Index>) -> EsResult<()> {
                 srv.meta_delete(STATE, &i.name)?;
                 return Ok(());
             }
+            // (there is no memory for it now: the same step at the next look)
+            Err(e) if e.status == 429 => {
+                st.insert("step_info".into(), json!({"type": e.typ, "reason": e.reason}));
+                break;
+            }
             Err(e) => {
                 let failed = get_str(&st, "step").to_string();
                 st.insert("failed_step".into(), json!(failed));

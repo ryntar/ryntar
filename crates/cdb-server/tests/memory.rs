@@ -173,7 +173,7 @@ impl Target {
             println!("  slow: {} ms", start.elapsed().as_millis());
         }
         // (500 is a bug of the server, or a panic)
-        assert_ne!(status, 500, "{shown}");
+        assert!(status != 500 || shown.contains("cannot be opened"), "{shown}");
         (status, shown)
     }
 
@@ -593,23 +593,43 @@ fn words(x: &str) -> Vec<String> {
     x.split(' ').map(String::from).collect()
 }
 
-/// Snapshots of `index`, and all that is asked of them.
-fn snapshots(t: &Target, index: &str) {
+/// A repository for snapshots, and where it is.
+fn repository(t: &Target) -> (String, std::path::PathBuf) {
     let r = format!("/_snapshot/r{}", t.part);
     let place = std::env::temp_dir().join(format!("ryntar-memory-{}", std::process::id()));
-    let settings = json!({"location": place.join("repo").join(t.ix())});
-    t.ok("PUT", &r, json!({"type": "fs", "settings": settings}));
+    let place = place.join("repo").join(t.ix());
+    t.ok("PUT", &r, json!({"type": "fs", "settings": {"location": place}}));
+    (r, place)
+}
+
+/// Snapshots of `index`, and all that is asked of them.
+fn snapshots(t: &Target, index: &str) {
+    let (r, _) = repository(t);
     let what = json!({"indices": index, "include_global_state": true});
-    for s in ["one", "two", "three"] {
-        t.json("PUT", &format!("{r}/{s}?wait_for_completion=true"), what.clone());
-    }
+    let made = ["one", "two", "three"].map(|s| {
+        let path = format!("{r}/{s}?wait_for_completion=true");
+        t.json("PUT", &path, what.clone()) == 200
+    });
+    // (one that is not there is a 500 for Elasticsearch, too)
+    let restore = |k: usize, s: &str, to: Value| {
+        if made[k] {
+            t.json("POST", &format!("{r}/{s}/_restore?wait_for_completion=true"), to);
+        }
+    };
     t.send("GET", &format!("{r}/_all"), "");
     t.send("GET", &format!("{r}/_all?index_details=true"), "");
     t.send("GET", &format!("{r}/one,two,three/_status"), "");
     t.send("GET", &format!("/_cat/snapshots/r{}", t.part), "");
     let to = json!({"indices": index, "rename_pattern": "^", "rename_replacement": "back-"});
-    t.json("POST", &format!("{r}/two/_restore?wait_for_completion=true"), to);
+    restore(1, "two", to.clone());
     t.wipe("back-");
+    // (on threads of their own, side by side with a request that waits)
+    t.json("PUT", &format!("{r}/four"), what.clone());
+    let mut all = to;
+    all["include_global_state"] = json!(true);
+    restore(2, "three", all);
+    t.wipe("back-");
+    t.send("DELETE", &format!("{r}/four"), "");
     t.send("DELETE", &format!("{r}/one"), "");
     t.send("POST", &format!("{r}/_cleanup"), "");
     t.send("DELETE", &format!("{r}/two,three"), "");
@@ -2452,6 +2472,221 @@ const ATTACKS: &[Attack] = &[
             let a: String = t.redis(std::slice::from_ref(&c)).chars().take(100).collect();
             println!("  1/{}: {}: {a:?}", t.part, c[0]);
         }
+    }),
+    ("kv scripts over HTTP", |t| {
+        let command = |c: &[&str]| t.json("POST", "/_kv/_command", json!(c));
+        command(&["SET", "a", &"v".repeat(t.n(40_000_000))]);
+        for source in [
+            format!(
+                "local t = {{}} for i = 1, {} do t[i] = i end return 1",
+                t.n(100_000_000)
+            ),
+            format!("return #string.rep('x', {})", t.n(500_000_000)),
+            "local t = {} for i = 1, 200 do t[i] = redis.call('GET', 'a') .. i end return 1".into(),
+            "local s = redis.call('GET', 'a') while true do s = s .. s end".into(),
+        ] {
+            command(&["EVAL", &source, "0"]);
+        }
+        let library = |name: &str, n: usize| {
+            let f = format!("redis.register_function('f{name}', function() return 1 end)");
+            format!("#!lua name=l{name}\n--{}\n{f}", "c".repeat(n))
+        };
+        for i in 0..8 {
+            command(&["FUNCTION", "LOAD", &library(&i.to_string(), t.n(8_000_000))]);
+        }
+        command(&["FUNCTION", "FLUSH"]);
+        command(&["FLUSHALL"]);
+    }),
+    ("kv pops of one array many times", |t| {
+        let s = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let times = |n: usize| format!("$[{}]", many("\"a\"", n));
+        let n = 180;
+        // (one byte in memory, six as text)
+        let long = format!("\"{}\"", "\\u0001".repeat(t.n(700_000)));
+        for c in [
+            s(&["JSON.SET", "k", "$", "{\"a\":[]}"]),
+            s(&["JSON.ARRAPPEND", "k", &times(n), &long]),
+            s(&["JSON.ARRAPPEND", "k", &times(n), "1"]),
+            s(&["JSON.ARRPOP", "k", &times(2 * n)]),
+            s(&["JSON.ARRPOP", "k", &times(2 * n), "0"]),
+            s(&["DEL", "k"]),
+        ] {
+            println!("  1/{}: {}: {:.100?}", t.part, c[0], t.redis(std::slice::from_ref(&c)));
+        }
+    }),
+    ("bulks into a data stream", |t| {
+        let name = format!("ds{}-x", t.part);
+        let template = json!({"index_patterns": [name], "data_stream": {}, "priority": 500});
+        t.ok("PUT", &format!("/_index_template/{name}"), template);
+        t.ok("PUT", &format!("/_data_stream/{name}"), Value::Null);
+        for (docs, ones) in [(1, 4_300_000), (6, 2_200_000), (60, 200_000)] {
+            let doc = format!("{{\"@timestamp\":1,\"a\":[{}]}}", many("1", t.n(ones)));
+            let body = format!("{{\"create\":{{}}}}\n{doc}\n").repeat(docs);
+            t.send("POST", &format!("/{name}/_bulk"), &body);
+        }
+        let doc = format!("{{\"@timestamp\":1,\"a\":[{}]}}", many("1", t.n(4_300_000)));
+        t.send("POST", &format!("/{name}/_doc"), &doc);
+        t.send("DELETE", &format!("/_data_stream/{name}"), "");
+    }),
+    ("snapshots of a large global state", |t| {
+        t.few();
+        for i in 0..12 {
+            let meta = json!({"many": vec![1; t.n(400_000)], "long": "m".repeat(t.n(500_000))});
+            t.json(
+                "PUT",
+                &format!("/_component_template/c{i}"),
+                json!({"template": {}, "_meta": meta}),
+            );
+        }
+        snapshots(t, "few");
+        for i in 0..12 {
+            t.send("DELETE", &format!("/_component_template/c{i}"), "");
+        }
+    }),
+    ("snapshots of indices with many fields", |t| {
+        let i = t.ix();
+        let fields = map(900, |k| {
+            (format!("a_field_with_a_name_{k:04}"), json!({"type": "keyword"}))
+        });
+        for k in 0..t.n(60) {
+            t.json(
+                "PUT",
+                &format!("/{i}-{k}"),
+                json!({"mappings": {"properties": fields}, "settings": {"number_of_replicas": 0}}),
+            );
+        }
+        snapshots(t, &format!("{i}-*"));
+        t.wipe(&format!("{i}-"));
+    }),
+    ("descriptions of snapshots with many deleted rows", |t| {
+        let (r, place) = repository(t);
+        t.few();
+        t.ok(
+            "PUT",
+            &format!("{r}/good?wait_for_completion=true"),
+            json!({"indices": "few"}),
+        );
+        // (as an earlier version wrote them, and as this one does)
+        for (k, deletes) in [
+            format!("[{}]", many("1", t.n(12_000_000))),
+            format!("\"{}\"", "AAAA".repeat(t.n(8_000_000))),
+        ]
+        .iter()
+        .enumerate()
+        {
+            // (that of the good one, with the rows of one of its segments)
+            let good = std::fs::read_to_string(place.join("snap-good.json")).expect("a description");
+            let mut v: Value = serde_json::from_str(&good).unwrap();
+            v["snapshot"] = json!(format!("s{k}"));
+            v["uuid"] = json!(format!("u{k}"));
+            v["payload"]["few"]["shards"][0]["segs"][0]["deletes"] = json!("HERE");
+            let text = v.to_string().replacen("\"HERE\"", deletes, 1);
+            assert!(text.len() > deletes.len() + 100, "no segment: {good}");
+            std::fs::write(place.join(format!("snap-s{k}.json")), text).expect("the description");
+        }
+        t.send("GET", &format!("{r}/_all?index_details=true"), "");
+        t.send("GET", &format!("{r}/s0,s1/_status"), "");
+        let to = json!({"rename_pattern": "^", "rename_replacement": "back-"});
+        // (these rows are none: such an index cannot be opened, and a cluster would wait for it)
+        t.json("POST", &format!("{r}/s0/_restore"), to);
+        std::thread::sleep(Duration::from_secs(2));
+        t.send("POST", &format!("{r}/_cleanup"), "");
+        t.json(
+            "PUT",
+            &format!("{r}/better?wait_for_completion=true"),
+            json!({"indices": "few"}),
+        );
+        t.send("DELETE", &format!("{r}/s0,s1"), "");
+        t.send("DELETE", &format!("{r}/good,better"), "");
+        t.wipe("back-");
+    }),
+    ("fields for many indices at once", |t| {
+        let i = t.ix();
+        for k in 0..t.n(80) {
+            t.json(
+                "PUT",
+                &format!("/{i}-{k}"),
+                json!({"settings": {"number_of_replicas": 0}}),
+            );
+        }
+        let fields = map(990, |k| (format!("f{k}"), json!({"type": "long"})));
+        let status = t.json("PUT", &format!("/{i}-*/_mapping"), json!({ "properties": fields }));
+        // (all of them or none)
+        let have = (0..t.n(80))
+            .filter(|k| {
+                let (_, text) = t.send("GET", &format!("/{i}-{k}/_mapping/field/f1"), "");
+                text.contains("full_name")
+            })
+            .count();
+        assert!(
+            if status == 200 { have == t.n(80) } else { have == 0 },
+            "{status}, and {have} have the fields"
+        );
+        t.wipe(&format!("{i}-"));
+    }),
+    ("large bodies for every endpoint that writes", |t| {
+        t.few();
+        let ones = many("1", t.n(4_300_000));
+        let bodies = [
+            format!("{{\"x\":[{ones}]}}"),
+            format!("[{ones}]"),
+            format!("{{\"query\":{{\"terms\":{{\"n\":[{ones}]}}}},\"settings\":{{\"a\":[{ones}]}},\"template\":{{\"mappings\":{{\"_meta\":{{\"a\":[{ones}]}}}}}}}}"),
+            format!("{{{}}}", (0..t.n(500_000)).map(|k| format!("\"k{k}\":0")).collect::<Vec<_>>().join(",")),
+            format!("{{\"x\":\"{}\"}}", "\\u0001".repeat(t.n(2_000_000))),
+        ];
+        for (method, path) in [
+            ("PUT", "/w1"),
+            ("PUT", "/few/_mapping"),
+            ("PUT", "/few/_settings"),
+            ("PUT", "/few/_doc/2"),
+            ("PUT", "/few/_create/3"),
+            ("POST", "/few/_update/1"),
+            ("POST", "/few/_doc"),
+            ("POST", "/_aliases"),
+            ("PUT", "/few/_alias/w2"),
+            ("PUT", "/_index_template/w3"),
+            ("PUT", "/_component_template/w4"),
+            ("PUT", "/_template/w5"),
+            ("PUT", "/_ingest/pipeline/w6"),
+            ("PUT", "/_scripts/w7"),
+            ("PUT", "/_ilm/policy/w8"),
+            ("PUT", "/_cluster/settings"),
+            ("PUT", "/_snapshot/w9"),
+            ("PUT", "/_query_rules/w10"),
+            ("PUT", "/_synonyms/w11"),
+            ("PUT", "/_application/search_application/w12"),
+            ("PUT", "/_security/role/w13"),
+            ("PUT", "/_security/user/w14"),
+            ("PUT", "/_enrich/policy/w15"),
+            ("PUT", "/_transform/w16"),
+            ("POST", "/few/_delete_by_query"),
+            ("POST", "/few/_update_by_query"),
+            ("POST", "/_reindex"),
+            ("POST", "/few/_rollover"),
+            ("PUT", "/few/_clone/w17"),
+            ("PUT", "/few/_shrink/w18"),
+            ("POST", "/_mcp"),
+            ("POST", "/_kv/_command"),
+            ("POST", "/_pit"),
+            ("POST", "/_render/template"),
+            ("POST", "/_search/scroll"),
+            ("DELETE", "/_search/scroll"),
+        ] {
+            for b in &bodies {
+                t.send(method, path, b);
+            }
+        }
+        t.send("GET", "/_cluster/health", "");
+        for path in [
+            "/w1",
+            "/_index_template/w3",
+            "/_component_template/w4",
+            "/_template/w5",
+            "/_scripts/w7",
+        ] {
+            t.send("DELETE", path, "");
+        }
+        t.few();
     }),
     ("filters in filters of a path", |t| {
         // (levels of the document, and filters that start at its root again)

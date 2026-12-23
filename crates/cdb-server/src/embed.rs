@@ -919,6 +919,9 @@ impl Server {
         };
         self.stop.store(true, Ordering::Relaxed);
         self.gate.close();
+        if let Some(n) = self.core.api.node.get() {
+            n.sm.close();
+        }
         settle("requests", &|| self.gate.busy());
         self.core.closed.store(true, Ordering::SeqCst);
         settle("requests of the program", &|| self.core.calls.load(Ordering::SeqCst));

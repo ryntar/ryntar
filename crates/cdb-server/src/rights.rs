@@ -367,7 +367,7 @@ pub fn sign_in(srv: &Server, name: &[u8], secret: &[u8]) -> Option<&'static Cred
     // what the credential was made of: the stamps of the roles
     let mut made_of = format!("{name}\0{}", user["stamp"]);
     srv.with_meta(ROLES, |m| {
-        for r in strings(&user["roles"]) {
+        for r in roles_of(&user) {
             let stamp = m.and_then(|m| m.get(r)).map_or(&J::Null, |r| &r["stamp"]);
             made_of.push_str(&format!("\0{r}\0{stamp}"));
         }
@@ -376,33 +376,47 @@ pub fn sign_in(srv: &Server, name: &[u8], secret: &[u8]) -> Option<&'static Cred
     // user or a role of the user changed.
     static MADE: OnceLock<Mutex<HashMap<String, (String, &'static Credential)>>> = OnceLock::new();
     let made = MADE.get_or_init(Default::default);
-    let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((of, c)) = made.get(name) {
-        if *of == made_of {
-            return Some(c);
-        }
+    let known = |made: &HashMap<String, (String, &'static Credential)>| {
+        made.get(name).filter(|(of, _)| *of == made_of).map(|(_, c)| *c)
+    };
+    if let Some(c) = known(&made.lock().unwrap_or_else(|e| e.into_inner())) {
+        return Some(c);
     }
+    // (made outside of the lock, of the roles where they are)
+    let roles = srv.with_meta(ROLES, |m| {
+        let of = |r: &str| match r == SUPERUSER {
+            true => Some((Role::Admin, Vec::new())),
+            false => m.and_then(|m| m.get(r)).map(|r| granted(&r["role"])),
+        };
+        roles_of(&user).into_iter().filter_map(of).collect::<Vec<_>>()
+    });
     let mut cred = Credential::new(name, "", Role::None);
-    for r in descriptors(srv, &user) {
-        if r["metadata"]["_reserved"] == J::Bool(true) {
-            cred.role = Role::Admin;
-            continue;
-        }
-        let (everywhere, on) = granted(&r);
+    for (everywhere, on) in roles {
         cred.role = cred.role.max(everywhere);
         for (role, names) in on {
             cred = cred.on(role, names);
         }
+    }
+    let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
+    // (another request of the user was faster)
+    if let Some(c) = known(&made) {
+        return Some(c);
     }
     let cred: &'static Credential = Box::leak(Box::new(cred));
     made.insert(name.to_string(), (made_of, cred));
     Some(cred)
 }
 
+/// The names of the roles of a user, each once however often the user has it.
+fn roles_of(user: &J) -> crate::btree::BTreeSet<&str> {
+    strings(&user["roles"]).collect()
+}
+
 /// The roles of a user that exist (a user may name others: they give nothing).
 fn descriptors(srv: &Server, user: &J) -> Vec<J> {
     srv.with_meta(ROLES, |m| {
-        strings(&user["roles"])
+        roles_of(user)
+            .into_iter()
             .filter_map(|r| {
                 if r == SUPERUSER {
                     return Some(superuser());

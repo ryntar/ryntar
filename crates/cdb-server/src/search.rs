@@ -10,7 +10,7 @@ use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::cmp::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Search target: a shard of a specific index in a fixed snapshot.
 #[derive(Clone)]
@@ -4237,7 +4237,9 @@ pub fn search_with(
     crate::obs::stage(&trace, 0, "response", t_resp, || J::Null);
     if let Some(a) = &req.aggs {
         let t_red = Instant::now();
-        let reduced = match req.deadline {
+        // (the shards may have used all of the time: what they found has its answer, which takes a moment as a rule)
+        const REDUCE: Duration = Duration::from_secs(10);
+        let reduced = match req.deadline.map(|end| end.max(t_red + REDUCE)) {
             None => aggs::reduce(a, shard_aggs)?,
             Some(end) => match crate::util::finished_by(end, || aggs::reduce(a, shard_aggs)) {
                 Some(r) => r?,
