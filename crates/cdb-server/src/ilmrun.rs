@@ -68,16 +68,21 @@ fn def_id(text: &str) -> String {
 
 /// Keeps the state of an index. The definition it names is there: if the last other index left the phase just before, it
 /// may have gone since [`enter_phase`] looked, and it goes no more now that the state names it.
-fn keep_state(srv: &Server, index: &str, st: Map<String, J>) -> EsResult<()> {
+///
+/// `seen`: the state the step was made from. If there is another one by now (`_ilm/move`, `_ilm/retry`, another policy),
+/// that one is what was asked for, and it stays.
+fn keep_state(srv: &Server, index: &str, seen: Option<&J>, st: Map<String, J>) -> EsResult<bool> {
     let of = st.get("phase_ref").and_then(J::as_str).map(String::from);
-    srv.meta_put(STATE, index, J::Object(st.clone()))?;
+    if !srv.meta_replace(STATE, index, seen, Some(J::Object(st.clone())))? {
+        return Ok(false);
+    }
     if let Some(id) = of.filter(|id| srv.meta_doc(DEFS, id).is_none()) {
         let def = phase_def(srv, &st);
         if def_id(&def.to_string()) == id {
             srv.meta_put(DEFS, &id, (*def).clone())?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The definition of the phase an index is in.
@@ -554,14 +559,14 @@ pub(crate) fn advance(srv: &Server, i: &Arc<Index>) -> EsResult<()> {
 
 /// Keeps the state of an index after a step of it. One that changed the index is not to be done again because its state
 /// could not be kept for want of memory: that is waited for.
-fn keep(srv: &Server, i: &Index, st: Map<String, J>) -> EsResult<()> {
+fn keep(srv: &Server, i: &Index, seen: Option<&J>, st: Map<String, J>) -> EsResult<()> {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
-        match keep_state(srv, &i.name, st.clone()) {
+        match keep_state(srv, &i.name, seen, st.clone()) {
             Err(e) if e.status == 429 && crate::memgov::has_changed() && Instant::now() < end => {
                 std::thread::sleep(Duration::from_millis(250))
             }
-            r => return r,
+            r => return r.map(|_| ()),
         }
     }
 }
@@ -572,9 +577,13 @@ fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
     let Some(policy) = setting_str(i, "index.lifecycle.name") else {
         return Ok(false);
     };
+    let seen = srv.meta_doc(STATE, &i.name);
+    let seen = seen.as_deref();
     let mut st = load(srv, i, &policy);
     if flag(i, "index.lifecycle.skip") {
-        return srv.meta_put(STATE, &i.name, J::Object(st)).map(|()| false);
+        return srv
+            .meta_replace(STATE, &i.name, seen, Some(J::Object(st)))
+            .map(|_| false);
     }
     let Some(stored) = srv.meta("ilm_policies").get(&policy).cloned() else {
         st.insert("step".into(), json!("ERROR"));
@@ -583,7 +592,9 @@ fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
             "step_info".into(),
             json!({"type": "illegal_argument_exception", "reason": format!("policy [{policy}] does not exist")}),
         );
-        return srv.meta_put(STATE, &i.name, J::Object(st)).map(|()| false);
+        return srv
+            .meta_replace(STATE, &i.name, seen, Some(J::Object(st)))
+            .map(|_| false);
     };
     if st.remove("missing_policy").is_some() {
         st.insert("step".into(), json!("complete"));
@@ -594,7 +605,7 @@ fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
             break;
         }
         if crate::memgov::has_changed() {
-            keep(srv, i, st)?;
+            keep(srv, i, seen, st)?;
             return Ok(true);
         }
         let phase = get_str(&st, "phase").to_string();
@@ -673,7 +684,7 @@ fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
             }
         }
     }
-    keep(srv, i, st)?;
+    keep(srv, i, seen, st)?;
     Ok(false)
 }
 
@@ -706,10 +717,10 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             }
         }
         // (in a cluster the leader runs the policies, for every index)
-        if !srv.runs_cluster_work() {
+        let Some(_led) = srv.lead() else {
             idle.clear();
             continue;
-        }
+        };
         let m = mode(&srv);
         if m != "RUNNING" {
             if m == "STOPPING" {
@@ -723,7 +734,10 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
         let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
         let names: HashSet<String> = list.iter().map(|i| i.name.clone()).collect();
         for i in list {
-            // (the steps of those before may have taken long)
+            // (the steps of those before may have taken long, and another may lead by now)
+            if !srv.runs_cluster_work() {
+                break;
+            }
             if srv.cat().indices.get(&i.name).is_none_or(|now| now.uuid != i.uuid) {
                 continue;
             }
@@ -739,7 +753,7 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
                 checked.insert(i.name.clone(), Instant::now());
                 let go = || crate::embed::unpanicked(|| advance_some(&srv, &i));
                 let mut more = go();
-                while !stop.load(Ordering::Relaxed) && more.as_ref().is_ok_and(|m| *m) {
+                while !stop.load(Ordering::Relaxed) && srv.runs_cluster_work() && more.as_ref().is_ok_and(|m| *m) {
                     more = go();
                 }
                 if let Err(e) = more {
@@ -944,7 +958,18 @@ pub fn move_to(srv: &Server, index: &str, body: &J) -> EsResult<J> {
         .map(String::from)
         .unwrap_or_else(|| first_step(&action).to_string());
     set_step(&mut st, Some(&action), &step);
-    keep_state(srv, index, st)?;
+    // (whatever a step under way made of it meanwhile)
+    let mut left = 50;
+    while !keep_state(srv, index, srv.meta_doc(STATE, index).as_deref(), st.clone())? {
+        left -= 1;
+        if left == 0 {
+            return Err(EsError::new(
+                503,
+                "process_cluster_event_timeout_exception",
+                format!("the lifecycle state of [{index}] changes all the time"),
+            ));
+        }
+    }
     mark_due(index);
     Ok(json!({"acknowledged": true}))
 }

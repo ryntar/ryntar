@@ -52,6 +52,9 @@ struct Lib {
 }
 
 /// The interpreter and what it has loaded.
+/// What a script may use however short memory is.
+const LITTLE: usize = 1 << 20;
+
 pub(crate) struct Engine {
     lua: Lua,
     /// What it uses without the garbage of scripts, as far as it is known.
@@ -1525,6 +1528,10 @@ impl Engine {
             .set_environment(self.env.clone())
             .into_function()
             .map_err(|e| format!("ERR Error compiling script (new function): {}", err_text(&e)))?;
+        // (it stays, as text and compiled. EVAL needs none of those before: they go where there is no room for all)
+        if refuse::kept(3 * body.len() + 500).is_err() {
+            self.flush_scripts();
+        }
         // (at most this many scripts are kept, and bytes of them)
         self.script_bytes += body.len();
         if self.scripts.len() >= 100_000 || self.script_bytes > 64 << 20 {
@@ -1686,8 +1693,12 @@ impl Kv {
                 let _ = e.lua.gc_collect();
                 e.live = e.lua.used_memory();
             }
-            self.limit_lua(&e.lua);
+            // (the libraries were accepted: they are loaded however short memory is now)
+            let _ = e.lua.set_memory_limit(self.most_lua());
             e.sync(self);
+            self.lua_least
+                .store(e.lua.used_memory().saturating_add(LITTLE), Ordering::Relaxed);
+            self.limit_lua(&e.lua);
         }
         g
     }
@@ -1697,13 +1708,18 @@ impl Kv {
     /// to a script however short memory is, as to them. Half of the room: what grows is there twice while it is copied, and
     /// the interpreter counts the difference only.)
     fn limit_lua(&self, lua: &Lua) {
-        const LITTLE: usize = 1 << 20;
-        let max = match self.maxmemory() {
+        // (the little is given once: this is asked after every command of the script)
+        let least = self.lua_least.load(Ordering::Relaxed);
+        let now = lua.used_memory().saturating_add(refuse::left() / 2).max(least);
+        let _ = lua.set_memory_limit(self.most_lua().min(now));
+    }
+
+    /// What the interpreter may have however much memory there is.
+    fn most_lua(&self) -> usize {
+        match self.maxmemory() {
             0 => 1 << 30,
             m => (m / 2).clamp(64 << 20, 1 << 30),
-        };
-        let now = lua.used_memory().saturating_add((refuse::left() / 2).max(LITTLE));
-        let _ = lua.set_memory_limit(max.min(now));
+        }
     }
 
     /// `EVAL`, `EVALSHA`, `FCALL` and their `_RO` forms.
@@ -2007,6 +2023,16 @@ impl Kv {
         // (the code of a library is kept and journaled, with copies of it on the way)
         if let Err(e) = refuse::fits(a.iter().map(Vec::len).sum::<usize>().saturating_mul(8)) {
             return (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
+        }
+        let adds = a
+            .get(1)
+            .is_some_and(|x| x.eq_ignore_ascii_case(b"load") || x.eq_ignore_ascii_case(b"restore"));
+        if adds {
+            // (a small one is not refused by itself)
+            let bytes = a.iter().map(Vec::len).sum::<usize>().saturating_mul(8);
+            if let Err(Reply::Err(e)) = refuse::kept(bytes) {
+                return (Reply::Err(e), 0);
+            }
         }
         // (as is the reply that tells the code of all of them)
         let tells = a
@@ -2323,6 +2349,11 @@ impl Kv {
         // each FUNCTION LOAD would be quadratic)
         let mut g = self.lua.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(e) = g.as_mut().filter(|e| e.gen == before) {
+            // (accepted by now, and in the journal; what the trial left goes first)
+            if refuse::left() < 64 << 20 {
+                let _ = e.lua.gc_collect();
+            }
+            let _ = e.lua.set_memory_limit(self.most_lua());
             for (name, code) in applied {
                 if let Some(old) = e.libs.remove(&name.to_ascii_lowercase()) {
                     for f in old.funcs {

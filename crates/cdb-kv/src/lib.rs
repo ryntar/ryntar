@@ -245,6 +245,8 @@ pub struct Kv {
     lua: Mutex<Option<script::Engine>>,
     /// Changes of the libraries of functions in the metadata.
     lua_gen: AtomicU64,
+    /// What the script that runs may use in any case (see `limit_lua`).
+    lua_least: AtomicUsize,
     /// The indexes of `FT.*` and the ids of their documents.
     pub ft: Mutex<cmd::search::Ft>,
     /// Some index of `FT.*` exists: writes give documents new ids.
@@ -442,6 +444,7 @@ impl Kv {
             port: AtomicU32::new(0),
             lua: Mutex::new(None),
             lua_gen: AtomicU64::new(0),
+            lua_least: AtomicUsize::new(0),
             ft: Mutex::new(cmd::search::Ft::default()),
             ft_on: AtomicBool::new(false),
             cluster_view: RwLock::new(None),
@@ -511,6 +514,7 @@ impl Kv {
                 kv.drop_index_local(&String::from_utf8_lossy(&r[1]));
                 return;
             }
+            let Some(r) = kv.take_string(r) else { return };
             let out = kv.run(&r, &o);
             if let Reply::Err(e) = &out.reply {
                 cdb_log(&format!(
@@ -784,14 +788,17 @@ impl Kv {
         }
         let mut c = Ctx::new(self, lk, now_ms());
         c.loading = o.loading;
+        c.fed = rec.is_some();
         c.no_block = !o.may_block;
         c.alone = rec.is_none() && !o.loading;
         c.client = o.client;
         c.v3 = o.v3;
         c.db = o.db;
         let reply = apply(&mut c, spec, argv);
+        let noted = rec.is_none_or(|r| may_note(self, r));
         let _firm = cdb_common::sync::Firm::new();
         let seq = match rec {
+            Some(_) if !noted => 0,
             Some(r) => self.journal_fed(r, true),
             None if o.loading => 0,
             None => self.journal(&c.fx.journal),
@@ -811,7 +818,31 @@ impl Kv {
 
     /// Applies the records of the primary that belong together (one, or a transaction with its `MULTI` and `EXEC`) and
     /// journals them as they came, so that offsets stay those of the primary; the journal record to wait for.
-    pub(crate) fn run_records(&self, recs: &[Vec<Bytes>]) -> u64 {
+    ///
+    /// None: there was no memory for one of them, and the copy has been given up.
+    pub(crate) fn run_records(&self, recs: &[Vec<Bytes>]) -> Option<u64> {
+        refuse::begin();
+        let seq = self.run_fed(recs);
+        if self.repl.no_room.swap(false, Ordering::Relaxed) {
+            self.give_up_copy();
+            return None;
+        }
+        Some(seq)
+    }
+
+    /// The keys here are not those of the primary at any offset: they go, so that they pass for nothing, and the next copy
+    /// is whole again.
+    fn give_up_copy(&self) {
+        let o = Opts {
+            loading: true,
+            over_limit: true,
+            ..Default::default()
+        };
+        let _ = self.run(&[b"FLUSHALL".to_vec()], &o);
+        self.repl.reset("", 0);
+    }
+
+    fn run_fed(&self, recs: &[Vec<Bytes>]) -> u64 {
         let o = Opts {
             loading: true,
             ..Default::default()
@@ -831,8 +862,8 @@ impl Kv {
             }
         }
         let mut c = Ctx::new(self, self.db.lock_all(), now_ms());
-        let _firm = cdb_common::sync::Firm::new();
         c.loading = true;
+        c.fed = true;
         c.no_block = true;
         for r in recs {
             if self.own_record(r) {
@@ -842,9 +873,16 @@ impl Kv {
                 Some(spec) => apply(&mut c, spec, r),
                 None => unknown_command(r),
             };
+            if self.repl.no_room.load(Ordering::Relaxed) {
+                return 0;
+            }
             failed(r, &reply);
             self.stats.commands.fetch_add(1, Ordering::Relaxed);
         }
+        if !may_note(self, recs) {
+            return 0;
+        }
+        let _firm = cdb_common::sync::Firm::new();
         let seq = self.journal_fed(recs, true);
         let fx = std::mem::take(&mut c.fx);
         drop(c);
@@ -899,11 +937,7 @@ impl Kv {
             }
         }
         let mut recs: Vec<Vec<Bytes>> = Vec::new();
-        let mut firm = None;
         for i in 0..n {
-            // (what follows from the last command is done, and this one may need more memory than there is; what is
-            // between two commands is not refused)
-            drop(firm.take());
             let next = step(i);
             let argv = match next {
                 Step::Done(r) => {
@@ -913,10 +947,12 @@ impl Kv {
                 Step::Script(argv, db) => {
                     c.db = db;
                     let (r, back) = self.script_in(Some(c), &argv, &Opts { db, ..*o });
-                    firm = Some(cdb_common::sync::Firm::new());
+                    let held = cdb_common::sync::Firm::new();
                     c = back.unwrap_or_else(|| unreachable!("a script gives its locks back"));
                     c.v3 = o.v3;
                     recs.append(&mut c.fx.journal);
+                    // (what it did is noted: from here on only its reply may be refused)
+                    drop(held);
                     replies.push(room.keep(r));
                     continue;
                 }
@@ -949,17 +985,17 @@ impl Kv {
                 continue;
             }
             let r = apply(&mut c, spec, &argv);
-            firm = Some(cdb_common::sync::Firm::new());
+            let held = cdb_common::sync::Firm::new();
             if spec.flags & cmd::WRITE == 0 && self.ctl.tracks() && !r.is_err() {
                 self.ctl.read(o.client, spec.keys(&argv).map(|i| &argv[i]), false);
             }
             c.owe(0);
             recs.append(&mut c.fx.journal);
+            drop(held);
             replies.push(room.keep(r));
             self.stats.commands.fetch_add(1, Ordering::Relaxed);
         }
         let _firm = cdb_common::sync::Firm::new();
-        drop(firm);
         let seq = if recs.len() > 1 {
             let mut all = vec![vec![b"MULTI".to_vec()]];
             all.extend(recs);
@@ -1314,10 +1350,51 @@ impl Kv {
     pub(crate) fn restore_as(self: &Arc<Self>, paths: &[std::path::PathBuf], o: &Opts) -> io::Result<usize> {
         // (whole and readable, before anything is thrown away)
         let need = self.restore_needs(paths)?;
-        if !o.loading {
-            refuse::fits(need).map_err(|e| io::Error::other(format!("there is no memory for these keys: {e}")))?;
+        refuse::fits(need).map_err(|e| io::Error::other(format!("there is no memory for these keys: {e}")))?;
+        if o.loading {
+            // (while the keys are replaced this replica has no records of any history: should the primary go now, half of
+            // them must not be taken for all of them)
+            self.repl.reset("", 0);
         }
-        refuse::accepted(|| self.replace_all(paths, o))
+        let done = refuse::accepted(|| self.replace_all(paths, o));
+        // (there may be less memory by now than it seemed. Half of the keys would pass for all of them)
+        match &done {
+            Err(_) if o.loading => self.give_up_copy(),
+            Err(_) => {
+                let _ = self.run(&[b"FLUSHALL".to_vec()], &Opts { over_limit: true, ..*o });
+            }
+            Ok(_) => {}
+        }
+        done
+    }
+
+    /// Puts the string of a plain `SET` that is read from a file where it belongs, without a copy: it may be as large as
+    /// half of the memory there is. Any other record is given back.
+    fn take_string(&self, mut r: Vec<Bytes>) -> Option<Vec<Bytes>> {
+        if r.len() != 3 || r[0] != b"SET" {
+            return Some(r);
+        }
+        let v = r.pop()?;
+        let mut c = Ctx::new(self, self.db.lock(std::iter::once(r[1].as_slice())), now_ms());
+        c.loading = true;
+        c.put(&r[1], types::Value::Str(v), 0);
+        let fx = std::mem::take(&mut c.fx);
+        drop(c);
+        self.post(fx);
+        self.stats.commands.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    /// Waits a moment for room for `bytes` more; whether there is any.
+    fn has_room(&self, bytes: usize) -> bool {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while refuse::left() < bytes {
+            if std::time::Instant::now() > end || self.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        true
     }
 
     /// The part of [`Kv::restore_as`] that cannot be left half way.
@@ -1343,7 +1420,18 @@ impl Kv {
         for (k, _) in self.meta() {
             self.del_meta(&k);
         }
+        let mut since = 0;
         let mut load = |r: Vec<Bytes>| {
+            // (nothing is refused in here: it is looked at from time to time whether the rest still fits)
+            since += r.iter().map(|x| x.len() + 100).sum::<usize>();
+            if since > 1 << 20 {
+                if !self.has_room(since.min(16 << 20)) {
+                    return Err(io::Error::other(
+                        "kv restore: there is no memory for the rest of the keys",
+                    ));
+                }
+                since = 0;
+            }
             match r.first().map(|c| c.as_slice()) {
                 Some(b"RYNTAR.SNAPSHOT") | None => {}
                 Some(_) if foreign(&r) => {}
@@ -1355,6 +1443,13 @@ impl Kv {
                 }
                 Some(_) => {
                     // (internal records of streams, RYNTAR.XPEL and the like, run as when a journal is read)
+                    let r = match o.loading {
+                        true => match self.take_string(r) {
+                            Some(r) => r,
+                            None => return Ok(()),
+                        },
+                        false => r,
+                    };
                     let out = self.run(&r, o);
                     if let Reply::Err(e) = &out.reply {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("kv restore: {e}")));
@@ -1776,6 +1871,41 @@ fn heap_of(r: &[Bytes]) -> usize {
     key.len() + 96 + 48 + values
 }
 
+/// Runs a command that the primary took. No limit applies to it, but there may be no memory for it here: then it is
+/// refused as a whole like that of a client. The keys are those of the primary no longer then, and
+/// [`Kv::give_up_copy`] is for whoever finds [`repl::Repl::no_room`].
+fn fed(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
+    let kv = c.kv;
+    in_a_moment(|| {
+        (c.would_block, c.retry_as) = (false, None);
+        (spec.f)(c, argv)
+    })
+    .unwrap_or_else(|e| {
+        kv.repl.no_room.store(true, Ordering::Relaxed);
+        e
+    })
+}
+
+/// Whether the records of the primary that were applied can be written down: they are copied into the journal and for the
+/// replicas of this one, and nothing refuses that.
+fn may_note(kv: &Kv, recs: &[Vec<Bytes>]) -> bool {
+    if !kv.repl.no_room.load(Ordering::Relaxed) && in_a_moment(|| refuse::records(recs)).is_err() {
+        kv.repl.no_room.store(true, Ordering::Relaxed);
+    }
+    !kv.repl.no_room.load(Ordering::Relaxed)
+}
+
+/// [`refuse::run`] for what a replica has to do: it waits a moment for memory first.
+fn in_a_moment<T>(mut f: impl FnMut() -> T) -> Result<T, Reply> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match refuse::run(&mut f) {
+            Err(_) if std::time::Instant::now() < end => std::thread::sleep(std::time::Duration::from_millis(50)),
+            r => return r,
+        }
+    }
+}
+
 /// Runs `spec` in a context that holds its keys, and leaves the journal records in `c.fx.journal`.
 fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     c.custom_journal = false;
@@ -1784,7 +1914,9 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     // (what a command before left behind says nothing about this one)
     json::too_many();
     json::limit_paths(if c.loading { usize::MAX } else { cmd::max_reply() });
-    let mut r = if c.loading {
+    let mut r = if c.fed {
+        fed(c, spec, argv)
+    } else if c.loading {
         // (it was accepted)
         (spec.f)(c, argv)
     } else {
@@ -1806,7 +1938,8 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     }
     let dirty = c.dirty();
     c.finish();
-    if spec.write() && !r.is_err() && !c.custom_journal && dirty {
+    // (what is loaded, or came from the primary, is written down as it came, if at all)
+    if spec.write() && !r.is_err() && !c.custom_journal && dirty && !c.loading {
         c.fx.journal.push(argv.to_vec());
     }
     if r.is_err() && c.custom_journal {

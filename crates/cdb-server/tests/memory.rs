@@ -2577,10 +2577,12 @@ const ATTACKS: &[Attack] = &[
     // --- kv commands that change something more than once
     ("kv scripts that take all", |t| {
         let n = t.n(400 << 20);
+        // (strings that differ all over: Lua 5.1 hashes a part of the bytes of a long one, and many that are alike there take
+        // time that grows with their square, here as in Redis)
         for script in [
             "local s = string.rep('x', tonumber(ARGV[1])) return #s",
             "local t = {} for i = 1, tonumber(ARGV[1]) / 100 do t[i] = {i} end return #t",
-            "for i = 1, tonumber(ARGV[1]) / 200 do redis.call('SADD', 'k', i .. string.rep('y', 90)) end return 1",
+            "for i = 1, tonumber(ARGV[1]) / 200 do redis.call('SADD', 'k', string.rep(i .. '-', 14)) end return 1",
             "local t = {} for i = 1, 20 do t[i] = redis.call('SMEMBERS', 'k') end return #t",
             "local s = string.rep('x', tonumber(ARGV[1]) / 10) local t = {} for i = 1, 10 do t[i] = s end return t",
             "local s = string.rep('x', tonumber(ARGV[1]) / 10) for i = 1, 10 do redis.call('SET', 's' .. i, s) end return 1",
@@ -4164,6 +4166,161 @@ const ATTACKS: &[Attack] = &[
         }
         t.redis(&[words("FLUSHALL")]);
     }),
+    ("requests of many parameters that wait", |t| {
+        let i = t.ix();
+        t.ok("PUT", &format!("/{i}"), json!({}));
+        let auth = if signs_in() { BASIC } else { "" };
+        for (what, more) in [("many", "a&".repeat(7_900)), ("headers", String::new())] {
+            let headers = match what {
+                "headers" => "a:b\r\n".repeat(90),
+                _ => String::new(),
+            };
+            let text = format!(
+                "GET /_cluster/health?wait_for_nodes=9&timeout=60s&{more} HTTP/1.1\r\nHost: x\r\n{auth}{headers}\r\n"
+            );
+            let mut open: Vec<TcpStream> = Vec::new();
+            for _ in 0..t.n(2_500) {
+                let Ok(mut c) = TcpStream::connect(t.http) else {
+                    continue;
+                };
+                c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                if c.write_all(text.as_bytes()).is_ok() {
+                    open.push(c);
+                }
+            }
+            t.held(&format!("PARAMETERS {what}"), open.len(), t.n(2_500));
+            let live = format!("GET /_health/live HTTP/1.1\r\n{auth}\r\n");
+            t.comes_in(t.http, &live, "HTTP/1.1 200");
+            drop(open);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        t.wipe(&i);
+    }),
+    ("kv what stands before a wait", |t| {
+        let Some(kv) = t.kv else { return };
+        let cmd = |a: &[&str]| -> String {
+            let args: String = a.iter().map(|x| format!("${}\r\n{x}\r\n", x.len())).collect();
+            format!("*{}\r\n{args}", a.len())
+        };
+        let long = "k".repeat(60_000);
+        let deep = format!("return {}1{}", "(".repeat(150), ")".repeat(150));
+        let kinds = [
+            // arguments that are gone when it waits
+            (
+                "DEL",
+                cmd(&["DEL", &long, &long, &long, &long]) + &cmd(&["BLPOP", "nokey", "0"]),
+            ),
+            // a stack that was deep
+            ("EVAL", cmd(&["EVAL", &deep, "0"]) + &cmd(&["BLPOP", "nokey", "0"])),
+            // a transaction that is not over
+            ("MULTI", cmd(&["MULTI"]) + &cmd(&["SET", "v", &long]).repeat(4)),
+            // names that are watched and subscribed to
+            (
+                "WATCH",
+                cmd(&["WATCH", &format!("a{long}"), &format!("b{long}")]) + &cmd(&["BLPOP", "nokey", "0"]),
+            ),
+            (
+                "SUBSCRIBE",
+                cmd(&["SUBSCRIBE", &format!("a{long}"), &format!("b{long}")]),
+            ),
+        ];
+        for (what, text) in &kinds {
+            let mut open = Vec::new();
+            let mut held = 0;
+            for _ in 0..t.n(2_500) {
+                let Ok(mut c) = TcpStream::connect(kv) else { continue };
+                c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                held += c.write_all(text.as_bytes()).map_or(0, |()| 1);
+                open.push(c);
+            }
+            t.held(&format!("BEFORE {what}"), held, t.n(2_500));
+            t.comes_in(kv, "PING\r\n", "+PONG");
+            drop(open);
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(
+                t.redis(&[words("SET small 1")]).starts_with("+OK"),
+                "their memory is not given back"
+            );
+        }
+    }),
+    ("kv links of many replicas", |t| {
+        let Some(kv) = t.kv else { return };
+        t.redis(&[words(&format!("SETRANGE big {} x", t.n(60_000_000)))]);
+        let mut open = Vec::new();
+        for _ in 0..t.n(600) {
+            let Ok(mut c) = TcpStream::connect(kv) else { continue };
+            if c.write_all(b"RYNTAR.SYNC x 0\r\n").is_ok() {
+                open.push(c);
+            }
+        }
+        t.held("SYNCS", open.len(), t.n(600));
+        std::thread::sleep(Duration::from_secs(2));
+        t.comes_in(kv, "PING\r\n", "+PONG");
+        drop(open);
+        t.redis(&[words("DEL big")]);
+    }),
+    ("kv replies that a transaction gathers", |t| {
+        t.redis(&[words(&format!("SET v {}", "v".repeat(100_000)))]);
+        let script: Vec<String> = ["EVAL", "return redis.call('GET', 'v')", "0"]
+            .map(String::from)
+            .to_vec();
+        for one in [words("GET v"), script] {
+            let mut c = vec![words("MULTI")];
+            c.extend(vec![one; t.n(10_000)]);
+            c.push(words("EXEC"));
+            t.redis(&c);
+        }
+        t.redis(&[words("DEL v")]);
+    }),
+    ("kv a script that takes little at a time", |t| {
+        t.redis(&[words(&format!("SET v {}", "v".repeat(300_000)))]);
+        let script = "local t = {} for i = 1, tonumber(ARGV[1]) do t[i] = redis.call('GET', 'v') .. i end return #t";
+        t.redis(&[vec!["EVAL".into(), script.into(), "0".into(), t.n(5_000).to_string()]]);
+        t.redis(&[words("DEL v")]);
+    }),
+    ("kv many small things that stay", |t| {
+        let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let pad = "x".repeat(400);
+        t.redis_each(t.n(200_000), |i| {
+            std::borrow::Cow::Owned(s(&["SCRIPT", "LOAD", &format!("return '{i}{pad}'")]))
+        });
+        t.redis(&[words("SCRIPT FLUSH")]);
+        t.redis_each(t.n(20_000), |i| {
+            let code = format!("#!lua name=l{i}\nredis.register_function('f{i}', function() return '{pad}' end)");
+            std::borrow::Cow::Owned(s(&["FUNCTION", "LOAD", &code]))
+        });
+        t.redis(&[words("FUNCTION FLUSH")]);
+        t.redis_each(t.n(20_000), |i| {
+            std::borrow::Cow::Owned(s(&[
+                "FT.CREATE",
+                &format!("i{i}"),
+                "PREFIX",
+                "1",
+                &pad,
+                "SCHEMA",
+                "t",
+                "TAG",
+            ]))
+        });
+        t.redis_each(t.n(20_000), |i| {
+            std::borrow::Cow::Owned(s(&["FT.DROPINDEX", &format!("i{i}")]))
+        });
+        assert!(t.redis(&[words("SET small 1")]).starts_with("+OK"));
+    }),
+    ("patterns of the name of the index", |t| {
+        let i = format!("{}{}", t.ix(), "ab".repeat(100));
+        for k in 0..3 {
+            t.ok("PUT", &format!("/{i}/_doc/{k}?refresh=true"), json!({"n": k}));
+        }
+        let names: Vec<String> = (0..t.n(65_000)).map(|k| format!("*a*b*a*b*a*b*{k}")).collect();
+        for q in [
+            json!({"terms": {"_index": names}}),
+            json!({"bool": {"should": [{"terms": {"_index": names}}, {"match_all": {}}]}}),
+        ] {
+            t.json("POST", &format!("/{i}/_search"), json!({ "query": q }));
+        }
+        t.wipe(&i);
+    }),
 ];
 
 const CHILD: &str = "RYNTAR_TEST_ATTACK";
@@ -4528,6 +4685,9 @@ fn done(said: &str) -> bool {
 
 /// Whether an answer says that something is more than a limit.
 fn of_limit(answer: &str) -> bool {
+    if MEANT.iter().any(|m| answer.contains(m)) {
+        return true;
+    }
     let a = answer.to_lowercase();
     // (these say what else may stand there, or repeat a name)
     let form = [
@@ -4559,7 +4719,7 @@ fn formless_kinds(text: &str) -> Vec<String> {
     let mut kinds: std::collections::BTreeMap<String, (bool, &str)> = Default::default();
     for (_, from, first, said) in attacks(text) {
         let good = match said.starts_with("kv") {
-            true => !said.starts_with("kv-error"),
+            true => !said.starts_with("kv-error") && !said.starts_with("kv-closed"),
             false => {
                 done(said)
                     || said.starts_with("429")
@@ -4580,6 +4740,13 @@ fn formless_kinds(text: &str) -> Vec<String> {
         .map(|(k, (_, said))| format!("{k}: {}", short(said)))
         .collect()
 }
+
+/// What an attack is refused for on purpose: to say so is the work.
+const MEANT: &[&str] = &[
+    "Provided Grok expressions do not match field value",
+    " problems\\nline 1:8: ",
+    "only write ops with an op_type of create are allowed in data streams",
+];
 
 /// Attacks that a limit refuses in every size.
 const ALWAYS_REFUSED: &[&str] = &[];

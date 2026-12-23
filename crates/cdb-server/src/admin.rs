@@ -709,36 +709,37 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
             check_cluster_setting(section, k, &text)?;
         }
     }
-    let stored = srv.meta("cluster_settings");
     let mut out = json!({"acknowledged": true, "persistent": {}, "transient": {}});
     for section in ["persistent", "transient"] {
         let Some(change) = o.get(section) else { continue };
         let mut flat = crate::btree::BTreeMap::new();
         flatten("", change, &mut flat);
-        let mut current: Map<String, J> = stored
-            .get(section)
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        let mut applied = Map::new();
-        for (k, v) in flat {
-            if v.is_null() {
+        let text = |v: &J| match v {
+            J::String(s) => J::String(s.clone()),
+            other => J::String(other.to_string()),
+        };
+        srv.meta_change("cluster_settings", section, |stored| {
+            let mut current: Map<String, J> = stored.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+            for (k, v) in &flat {
+                if !v.is_null() {
+                    current.insert(k.clone(), text(v));
+                    continue;
+                }
                 // `a.b.*: null` resets a group
                 match k.strip_suffix('*') {
                     Some(prefix) => current.retain(|name, _| !name.starts_with(prefix)),
                     None => {
-                        current.remove(&k);
+                        current.remove(k);
                     }
                 }
-            } else {
-                let text = match &v {
-                    J::String(s) => J::String(s.clone()),
-                    other => J::String(other.to_string()),
-                };
-                applied.insert(k.clone(), text.clone());
-                current.insert(k, text);
             }
-        }
-        srv.meta_put("cluster_settings", section, J::Object(current))?;
+            Ok(J::Object(current))
+        })?;
+        let applied: Map<String, J> = flat
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.clone(), text(v)))
+            .collect();
         let applied = J::Object(applied);
         out[section] = if req.flag("flat_settings") {
             applied

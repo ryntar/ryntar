@@ -576,6 +576,8 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
             let removed = s.meta.get_mut(section).is_some_and(|m| m.remove(&name).is_some());
             J::Bool(removed)
         }
+        // (`expect`: only over those the change was made from)
+        "templates_set" if c.get("expect").is_some_and(|e| *e != json!(s.templates.digest())) => J::Bool(false),
         "templates_set" => match serde_json::from_value(take(&mut c, "body")) {
             Ok(t) => {
                 s.templates = t;
@@ -1593,10 +1595,10 @@ impl Node {
         while !self.stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(500));
             let Some(r) = &self.raft else { return };
-            if !r.is_leader() {
+            let Some(_led) = r.lead() else {
                 misses.clear();
                 continue;
-            }
+            };
             let s = self.sm.get();
             // liveness: 3 consecutive misses (~3 s) — the node is unavailable
             // (all at once: nodes that are gone must not delay the word to the others)
@@ -5160,6 +5162,7 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
         .filter(|l| !l.iter().all(|b| b.is_ascii_whitespace()));
     let mut ops = Vec::new();
     let mut errs = Vec::new();
+    let mut last_checked = None;
     let mut kept = crate::error::KeptErrors::new();
     let mut pos = 0;
     // each index name is resolved (and auto-created) once per request, not once per operation
@@ -5231,7 +5234,7 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
         }
         if let Some(i) = id.as_deref().filter(|_| crate::scope::is_limited()) {
             let given = m.get("routing").and_then(|r| r.as_str()).or(req.param("routing"));
-            if let Err(e) = crate::scope::check_doc(&n.server, &idx, i, given) {
+            if let Err(e) = crate::scope::check_doc(&n.server, &idx, i, given, &mut last_checked) {
                 errs.push((pos, action.clone(), crate::api::Server::item_err(&idx, i, &e)));
                 pos += 1;
                 continue;

@@ -37,21 +37,91 @@ fn compare(p: &[u8], t: &[u8]) -> (bool, usize) {
 /// The steps that the patterns of one request may take together, each compared with many names: less than a second.
 const NAME_STEPS: usize = 200_000_000;
 
+/// What is left of [`NAME_STEPS`] for one request. (Those that a thread is done with serve another one.)
+type Steps = &'static std::sync::atomic::AtomicUsize;
+
+/// The counter of a thread for the requests it takes.
+struct OwnSteps(Steps);
+
+static FREE_STEPS: std::sync::Mutex<Vec<Steps>> = std::sync::Mutex::new(Vec::new());
+
+impl OwnSteps {
+    fn new() -> OwnSteps {
+        let free = FREE_STEPS.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        OwnSteps(free.unwrap_or_else(|| Box::leak(Box::default())))
+    }
+}
+
+impl Drop for OwnSteps {
+    fn drop(&mut self) {
+        FREE_STEPS.lock().unwrap_or_else(|p| p.into_inner()).push(self.0);
+    }
+}
+
 thread_local! {
-    /// What is left of [`NAME_STEPS`] for the request on this thread; `None`: it is none.
-    static STEPS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static OWN_STEPS: OwnSteps = OwnSteps::new();
+    /// What is left for the request on this thread; `None`: it is none.
+    static STEPS: std::cell::Cell<Option<Steps>> = const { std::cell::Cell::new(None) };
+    /// The same of the request that this thread does a part of, see [`Clock`]. Only what [`names_of_all`] runs counts there:
+    /// a search looks at the fields of each segment, and of ten thousand segments that is no fault of the request.
+    static STEPS_OF: std::cell::Cell<Option<Steps>> = const { std::cell::Cell::new(None) };
 }
 
 /// A request begins (ends) on this thread, see [`named`].
 pub fn count_names(on: bool) {
-    STEPS.set(on.then_some(NAME_STEPS));
+    STEPS.set(on.then(|| {
+        OWN_STEPS.with(|o| {
+            o.0.store(NAME_STEPS, std::sync::atomic::Ordering::Relaxed);
+            o.0
+        })
+    }));
+}
+
+/// Runs a part of a long request that is as much as a request itself: a batch of a reindex.
+pub fn names_anew<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Option<(Steps, usize)>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            if let Some((s, n)) = self.0 {
+                s.store(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    let _back = Back(
+        STEPS
+            .get()
+            .map(|s| (s, s.swap(NAME_STEPS, std::sync::atomic::Ordering::Relaxed))),
+    );
+    f()
+}
+
+/// Runs a part of a request, on whatever thread, whose comparisons of names count for it.
+pub fn names_of_all<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Steps>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            STEPS.set(self.0);
+        }
+    }
+    let _back = Back(STEPS.replace(STEPS.get().or(STEPS_OF.get())));
+    f()
+}
+
+/// Takes `n` of the steps that are left; how many there were.
+#[inline]
+fn take_steps(n: usize) -> Option<usize> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = STEPS.get()?;
+    // (threads of one request may take the same ones: it is a limit, no account)
+    let left = s.load(Relaxed);
+    s.store(left.saturating_sub(n), Relaxed);
+    Some(left)
 }
 
 /// `n` steps are taken for a pattern of the request or for what it names; the request ends here where all of them together
 /// are too many.
 pub fn name_steps(n: usize) {
-    let Some(left) = STEPS.get() else { return };
-    STEPS.set(Some(left.saturating_sub(n)));
+    let Some(left) = take_steps(n) else { return };
     if left < n && crate::memgov::may_raise() {
         crate::memgov::raise(EsError::illegal(
             "the request has too many or too long patterns to compare with all names",
@@ -61,8 +131,7 @@ pub fn name_steps(n: usize) {
 
 /// [`name_steps`] where the error is returned: also where a request must not be ended from within.
 pub fn try_name_steps(n: usize) -> EsResult<()> {
-    let Some(left) = STEPS.get() else { return Ok(()) };
-    STEPS.set(Some(left.saturating_sub(n)));
+    let Some(left) = take_steps(n) else { return Ok(()) };
     if left <= n {
         return Err(EsError::illegal(
             "the request has too many or too long patterns to compare with all names",
@@ -251,29 +320,32 @@ struct Expired;
 
 /// When the work of a thread has to be over ([`finished_by`]), for the threads that do a part of it.
 #[derive(Clone, Copy, Debug)]
-pub struct Clock(Option<std::time::Instant>);
+pub struct Clock(Option<std::time::Instant>, Option<Steps>);
 
 impl Clock {
     pub fn current() -> Clock {
-        Clock(BY.with(std::cell::Cell::get))
+        Clock(BY.with(std::cell::Cell::get), STEPS.get().or(STEPS_OF.get()))
     }
 
     /// Runs `f`, which is a part of that work.
     pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
-        struct Back(Option<std::time::Instant>);
+        struct Back(Clock);
         impl Drop for Back {
             fn drop(&mut self) {
-                BY.with(|u| u.set(self.0));
+                BY.with(|u| u.set(self.0 .0));
+                STEPS_OF.set(self.0 .1);
             }
         }
-        let _back = Back(BY.with(|u| u.replace(self.0)));
+        let _back = Back(Clock(BY.with(|u| u.replace(self.0)), STEPS_OF.replace(self.1)));
         f()
     }
 }
 
 /// Runs `f`, whose long loops look at the clock ([`in_time`]); `None`: `end` came.
 pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<T> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Clock(Some(end)).run(f))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Clock(Some(end), Clock::current().1).run(f)
+    })) {
         Ok(v) => Some(v),
         Err(p) if p.is::<Expired>() => None,
         Err(p) => std::panic::resume_unwind(p),
@@ -282,7 +354,7 @@ pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<
 
 /// Runs `f`, which has no end of its own, whatever the thread was doing.
 pub fn without_end<T>(f: impl FnOnce() -> T) -> T {
-    Clock(None).run(f)
+    Clock(None, Clock::current().1).run(f)
 }
 
 /// Ends the work of [`finished_by`] on this thread when its time is over.
@@ -1084,6 +1156,27 @@ pub fn json_heap(v: &serde_json::Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_threads_of_a_request_compare_names_for_it() {
+        count_names(true);
+        let mode = Clock::current();
+        let all = |n: usize| {
+            cdb_common::thread::scope(|s| {
+                s.spawn(move || mode.run(|| names_of_all(|| try_name_steps(n)).is_ok()))
+                    .join()
+                    .unwrap()
+            })
+        };
+        assert!(all(NAME_STEPS / 4) && all(NAME_STEPS / 2) && all(NAME_STEPS / 4 - 1));
+        assert!(!all(1_000_000), "each thread has as much as the request");
+        assert!(try_name_steps(1_000_000).is_err());
+        // a batch of a long request is one of its own, and leaves the rest as it was
+        assert!(names_anew(|| try_name_steps(1_000_000).is_ok()));
+        assert!(try_name_steps(1_000_000).is_err());
+        count_names(false);
+        assert!(try_name_steps(NAME_STEPS * 2).is_ok());
+    }
 
     #[test]
     fn names_are_compared_as_patterns_are() {

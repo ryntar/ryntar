@@ -10,7 +10,7 @@ use crate::db::Entry;
 use crate::resp::{self, Parsed, Part, Reply};
 use crate::types::{Bytes, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -114,49 +114,140 @@ fn journals(dir: &Path) -> io::Result<Vec<u64>> {
     Ok(v)
 }
 
+/// What a record read from a file is, see [`Records`].
+enum Next {
+    Rec(Vec<Bytes>),
+    /// Nothing, to be skipped.
+    Empty,
+    /// The file ends here, or within a record.
+    End,
+}
+
+/// Reads the records of a file one by one, each argument right into the memory it stays in: a value may be as large as
+/// half of the memory there is, and a copy of the bytes it came in would be the other half.
+struct Records {
+    r: io::BufReader<File>,
+    line: Vec<u8>,
+}
+
+impl Records {
+    /// Reads a line into `self.line`, without its end; false when the file ends within it.
+    fn line(&mut self, n: &mut u64) -> io::Result<bool> {
+        self.line.clear();
+        let most = resp::MAX_INLINE as u64 + 2;
+        *n += (&mut self.r).take(most).read_until(b'\n', &mut self.line)? as u64;
+        if self.line.last() != Some(&b'\n') {
+            return match self.line.len() as u64 == most {
+                true => Err(io::Error::other("a line that does not end")),
+                false => Ok(false),
+            };
+        }
+        self.line.pop();
+        if self.line.last() == Some(&b'\r') {
+            self.line.pop();
+        }
+        Ok(true)
+    }
+
+    /// The next record; `n`: the bytes it takes in the file.
+    fn next(&mut self, n: &mut u64) -> io::Result<Next> {
+        let what = |s: &str| io::Error::other(s.to_string());
+        let count = |l: &[u8]| std::str::from_utf8(l).ok().and_then(|s| s.parse::<i64>().ok());
+        if !self.line(n)? {
+            return Ok(Next::End);
+        }
+        let Some(args) = self.line.strip_prefix(b"*") else {
+            return match resp::split_args(&self.line) {
+                Some(a) if a.is_empty() => Ok(Next::Empty),
+                Some(a) => Ok(Next::Rec(a)),
+                None => Err(what("unbalanced quotes")),
+            };
+        };
+        let args = count(args)
+            .filter(|a| *a <= i32::MAX as i64)
+            .ok_or_else(|| what("a bad number of arguments"))?;
+        if args <= 0 {
+            return Ok(Next::Empty);
+        }
+        let mut out: Vec<Bytes> = Vec::with_capacity(args.min(1024) as usize);
+        for _ in 0..args {
+            if !self.line(n)? {
+                return Ok(Next::End);
+            }
+            let len = self.line.strip_prefix(b"$").and_then(count);
+            let len = len
+                .filter(|l| (0..=resp::MAX_RECORD_BULK).contains(l))
+                .ok_or_else(|| what("a bad length"))? as u64;
+            let mut v = Vec::new();
+            if len < 64 << 10 {
+                v.reserve_exact(len as usize);
+            } else {
+                // (a length that is none: the file is not as long)
+                let at = self.r.stream_position()?;
+                if self.r.get_ref().metadata()?.len() < at.saturating_add(len) {
+                    return Ok(Next::End);
+                }
+                // (the value of a `SET` stays as it is, others are taken apart)
+                let whole = args == 3 && out.first().is_some_and(|c| c == b"SET");
+                let need = if whole { len } else { len.saturating_mul(2) };
+                if (crate::refuse::left() as u64) < need {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        format!("there is no memory for a value of {len} bytes"),
+                    ));
+                }
+                v.reserve_exact(len as usize);
+            }
+            let got = (&mut self.r).take(len).read_to_end(&mut v)? as u64;
+            *n += got;
+            let mut end = [0u8; 2];
+            if got < len || !filled(&mut self.r, &mut end)? {
+                return Ok(Next::End);
+            }
+            *n += 2;
+            if end != *b"\r\n" {
+                return Err(what("a value that is longer than it says"));
+            }
+            out.push(v);
+        }
+        Ok(Next::Rec(out))
+    }
+}
+
+/// Fills `b`; false when the file ends before.
+fn filled(r: &mut impl Read, b: &mut [u8]) -> io::Result<bool> {
+    match r.read_exact(b) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Gives the commands of a file to `f` one by one, with the place each starts at; returns where the last whole
 /// one ends. A cut-off last record (a crash in the middle of a write) is left out when `cut` allows it; damage
 /// elsewhere is an error, and so is an error of `f`.
 fn each_record(path: &Path, cut: bool, f: &mut dyn FnMut(Vec<Bytes>, u64) -> io::Result<()>) -> io::Result<u64> {
-    let mut file = File::open(path)?;
-    let bad = |what: &str, at: u64| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: {what} at byte {at}", path.display()),
-        )
+    let mut r = Records {
+        r: io::BufReader::with_capacity(256 << 10, File::open(path)?),
+        line: Vec::new(),
     };
-    let mut b: Vec<u8> = Vec::new();
-    // (where `b` starts in the file)
-    let mut base = 0u64;
-    let mut want = 1u64 << 20;
+    let bad = |kind: io::ErrorKind, what: &str, at: u64| {
+        io::Error::new(kind, format!("{}: {what} at byte {at}", path.display()))
+    };
+    let mut at = 0u64;
     loop {
-        let n = (&mut file).take(want).read_to_end(&mut b)?;
-        let mut at = 0;
-        while at < b.len() {
-            match resp::parse_record(&b[at..]) {
-                Parsed::Cmd(a, n) => {
-                    f(a, base + at as u64)?;
-                    at += n;
-                }
-                Parsed::Skip(n) => at += n,
-                Parsed::Incomplete => break,
-                Parsed::Error(e) => return Err(bad(&e, base + at as u64)),
-            }
+        let mut n = 0;
+        let next = r.next(&mut n).map_err(|e| match e.kind() {
+            io::ErrorKind::Other => bad(io::ErrorKind::InvalidData, &e.to_string(), at),
+            k => bad(k, &e.to_string(), at),
+        })?;
+        match next {
+            Next::Rec(a) => f(a, at)?,
+            Next::Empty => {}
+            Next::End if n > 0 && !cut => return Err(bad(io::ErrorKind::InvalidData, "cut off", at)),
+            Next::End => return Ok(at),
         }
-        // (a record larger than what was read: twice as much, so that it is not looked at too often)
-        want = if at == 0 {
-            (b.len() as u64).max(1 << 20)
-        } else {
-            1 << 20
-        };
-        b.drain(..at);
-        base += at as u64;
-        if n == 0 {
-            if !b.is_empty() && !cut {
-                return Err(bad("cut off", base));
-            }
-            return Ok(base);
-        }
+        at += n;
     }
 }
 
@@ -728,6 +819,67 @@ impl Rotated<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_are_read_as_they_were_written() {
+        let d = temp("records");
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("f");
+        let long = vec![b'\n'; 300 << 10];
+        let recs = [
+            vec![b"SET".to_vec(), b"k".to_vec(), long.clone()],
+            vec![b"SET".to_vec(), Vec::new(), b"\r\n".to_vec()],
+            vec![b"SADD".to_vec(), b"s".to_vec(), long, b"x".to_vec()],
+        ];
+        let (mut b, mut ends) = (Vec::new(), vec![0]);
+        for r in &recs {
+            resp::encode_cmd(&mut b, r);
+            ends.push(b.len() as u64);
+        }
+        let read = |b: &[u8], cut: bool| {
+            fs::write(&p, b).unwrap();
+            let mut out = Vec::new();
+            each_record(&p, cut, &mut |r, at| {
+                out.push((r, at));
+                Ok(())
+            })
+            .map(|end| (out, end))
+        };
+        let (got, end) = read(&b, false).unwrap();
+        assert_eq!(end, b.len() as u64);
+        assert!(got.iter().map(|g| &g.0).eq(&recs) && got.iter().map(|g| g.1).eq(ends[..3].iter().copied()));
+        // cut anywhere: whole records only, and where the first that is not ends
+        for at in [
+            1,
+            3,
+            5,
+            12,
+            30,
+            1000,
+            300 << 10,
+            ends[1] as usize + 1,
+            ends[2] as usize + 40,
+            b.len() - 1,
+        ] {
+            let n = ends.iter().filter(|e| **e <= at as u64).count() - 1;
+            let (got, end) = read(&b[..at], true).unwrap();
+            assert_eq!((got.len(), end), (n, ends[n]), "cut at {at}");
+            assert!(read(&b[..at], false).is_err(), "cut at {at}");
+        }
+        for bad in [
+            "*x\r\n",
+            "*1\r\n+a\r\n",
+            "*1\r\n$-1\r\n",
+            "*1\r\n$1\r\nabc\r\n",
+            "\"a\r\n",
+        ] {
+            assert!(read(bad.as_bytes(), true).is_err(), "{bad:?}");
+        }
+        // (no line ends in what a power loss left)
+        assert!(read(&[0; 100 << 10], true).is_err());
+        assert_eq!(read(b"*1\r\n$99999999\r\nabc", true).unwrap().1, 0);
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ryntar-aof-{name}-{}", std::process::id()));

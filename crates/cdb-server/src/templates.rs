@@ -34,6 +34,15 @@ pub struct Templates {
     pub legacy: Docs,
 }
 
+impl Templates {
+    /// Stands for all of them, the same on every node.
+    pub fn digest(&self) -> String {
+        let text = serde_json::to_vec(self).unwrap_or_default();
+        let hash = <sha1::Sha1 as sha1::Digest>::digest(&text);
+        hash.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
 fn patterns(body: &J) -> Vec<String> {
     match body.get("index_patterns") {
         Some(J::String(s)) => vec![s.clone()],

@@ -598,7 +598,7 @@ mod tests {
                 .then_some(c)
         };
         idle.push(
-            (0..5)
+            (0..50)
                 .find_map(|_| held(TcpStream::connect(s.addr).unwrap()))
                 .expect("a slot"),
         );

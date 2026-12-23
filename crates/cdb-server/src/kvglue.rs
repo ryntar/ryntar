@@ -1179,7 +1179,7 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
         let sides = [(o[from as usize], &src), (shard, &dst)].into_iter().all(|(i, a)| {
             primary_of(&s, &primary_key(now, i)).is_some_and(|p| s.nodes.get(&p).is_some_and(|n| n.kv == *a))
         });
-        let leads = node.raft.as_ref().is_some_and(|r| r.is_leader());
+        let leads = node.raft.as_ref().is_some_and(|r| r.leads_now());
         if !leads || !same || !sides || shard >= target_of(&s, now) {
             let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t, &token]);
             return false;
@@ -1581,14 +1581,23 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
     // (since when no live node has the records of a shard)
     let mut away_since: std::collections::HashMap<usize, std::time::Instant> = Default::default();
     let mut moving: Option<JoinHandle<()>> = None;
+    let mut term = None;
     while !node.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(500));
-        if !node.raft.as_ref().is_some_and(|r| r.is_leader()) {
+        // (one that stood still may find out only later that another leads: what it decides then does not count)
+        let led = node.raft.as_ref().and_then(|r| r.lead());
+        if led.is_none() || term != crate::raft::Led::term() {
+            // (what an earlier term saw may have changed under the leaders in between)
             unsure_since.clear();
             gone_since.clear();
             away_since.clear();
-            continue;
+            known.clear();
         }
+        let Some(_led) = led else {
+            term = None;
+            continue;
+        };
+        term = crate::raft::Led::term();
         let entry = SHARDS.lock().unwrap_or_else(|p| p.into_inner());
         if apply_wanted(&node) {
             continue;
@@ -1771,6 +1780,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 .name("kv-reshard".into())
                 .stack_size(cdb_kv::STACK)
                 .spawn(move || {
+                    let _led = term.map(crate::raft::Led::of);
                     reshard_step(&n, a.as_ref());
                 })
                 .ok();
@@ -2034,7 +2044,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
             crate::memgov::granted(3 * n);
             crate::memgov::left() < n.saturating_add(1 << 20)
         },
-        accepted: |f| crate::memgov::acknowledged(f),
+        accepted: |f| crate::memgov::accepted(f),
         whole: |f| crate::memgov::unstoppable(f),
     });
     cdb_kv::cmd::limit_replies(match SHARED.load(Ordering::Relaxed) {

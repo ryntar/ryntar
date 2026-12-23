@@ -209,6 +209,9 @@ pub struct SearchReq {
     pub runtime: Vec<Arc<crate::runtime::RuntimeField>>,
     /// `timeout`: the instant after which shards stop and report what they have
     pub deadline: Option<Instant>,
+    /// the end of the work this search is a part of (see [`until`]). Unlike `timeout` it asks for no partial results,
+    /// so it takes no shortcut away ([`SearchReq::plain`])
+    pub until: Option<Instant>,
     /// the `knn` section: nearest-vector clauses whose documents join those of `query` (see `vectors`)
     pub knn: Option<Arc<crate::vectors::KnnSearch>>,
     /// a `retriever` that combines others (see `retrievers`)
@@ -868,7 +871,6 @@ impl SearchReq {
             }
             (None, None) => crate::query::limits::default_search_timeout().map(|d| Instant::now() + d),
         };
-        let deadline = [deadline, UNTIL.with(|u| u.get())].into_iter().flatten().min();
         let track_total = match o.get("track_total_hits") {
             Some(J::Bool(true)) => Some(u64::MAX),
             Some(J::Bool(false)) => None,
@@ -961,6 +963,7 @@ impl SearchReq {
                 _ => Vec::new(),
             },
             deadline,
+            until: UNTIL.with(|u| u.get()),
             knn: match knn_def {
                 Some(k) => crate::vectors::parse_section(k, size, query_def.is_some())?,
                 None => None,
@@ -983,6 +986,11 @@ impl SearchReq {
             .iter()
             .find(|(p, _)| p == index || crate::util::wildcard(p, index))
             .map_or(1.0, |(_, b)| *b)
+    }
+
+    /// When the shards stop: at the `timeout`, or with the work the search is a part of.
+    fn end(&self) -> Option<Instant> {
+        self.deadline.into_iter().chain(self.until).min()
     }
 
     /// Whether the shard may take the shortcuts that assume a plain top-N query.
@@ -2222,7 +2230,7 @@ pub fn run_shard(
     k: usize,
     after: Option<&Vec<SK>>,
 ) -> EsResult<ShardResult> {
-    let Some(end) = req.deadline else {
+    let Some(end) = req.end() else {
         // (the thread may wait for the parts of another search, which has an end)
         return crate::util::without_end(|| search_shard(t, shard_idx, req, specs, k, after));
     };
@@ -2829,7 +2837,7 @@ fn search_shard(
                 break;
             }
             // the deadline is looked at between segments: a segment, once started, is finished
-            if si > 0 && req.deadline.is_some_and(|d| Instant::now() >= d) {
+            if si > 0 && req.end().is_some_and(|d| Instant::now() >= d) {
                 timed_out = true;
                 break;
             }
@@ -4219,7 +4227,7 @@ pub fn search_with(
     let show_max = req.size > 0 && (!req.explicit_sort || req.track_scores);
     hits_obj.insert(
         "max_score".into(),
-        if show_max && max_score.is_finite() {
+        if show_max && has_max(max_score) {
             score_json(max_score)
         } else {
             J::Null
@@ -4249,7 +4257,7 @@ pub fn search_with(
         let t_red = Instant::now();
         // (the shards may have used all of the time: what they found has its answer, which takes a moment as a rule)
         const REDUCE: Duration = Duration::from_secs(10);
-        let reduced = match req.deadline.map(|end| end.max(t_red + REDUCE)) {
+        let reduced = match req.end().map(|end| end.max(t_red + REDUCE)) {
             None => aggs::reduce(a, shard_aggs)?,
             Some(end) => match crate::util::finished_by(end, || aggs::reduce(a, shard_aggs)) {
                 Some(r) => r?,
@@ -5208,7 +5216,7 @@ pub(crate) fn nested_page(
     };
     let hits = fetch_in(&[target], &page, req, &specs, Some(&level), cache)?;
     let show_max = req.size > 0 && (!req.explicit_sort || req.track_scores);
-    let max_score = if show_max && max_score.is_finite() {
+    let max_score = if show_max && has_max(max_score) {
         score_json(max_score)
     } else {
         J::Null
@@ -6439,7 +6447,12 @@ thread_local! {
     static UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// Runs `f`: the searches it makes on this thread stop at `end` (as with a `timeout`).
+/// Whether there is a highest score: negative infinity is that of no hits. (An infinite one is written, see `score_json`.)
+fn has_max(max_score: f32) -> bool {
+    max_score > f32::NEG_INFINITY
+}
+
+/// Runs `f`: the searches it makes on this thread stop at `end`, or before it where the work around this one ends.
 pub(crate) fn until<T>(end: Instant, f: impl FnOnce() -> T) -> T {
     struct Back(Option<Instant>);
     impl Drop for Back {
@@ -6447,6 +6460,6 @@ pub(crate) fn until<T>(end: Instant, f: impl FnOnce() -> T) -> T {
             UNTIL.with(|u| u.set(self.0));
         }
     }
-    let _back = Back(UNTIL.with(|u| u.replace(Some(end))));
+    let _back = Back(UNTIL.with(|u| u.replace(Some(u.get().map_or(end, |around| around.min(end))))));
     f()
 }

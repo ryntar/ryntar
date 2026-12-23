@@ -1580,6 +1580,27 @@ impl Server {
         Ok(true)
     }
 
+    /// Puts what `change` makes of the document there is, however many others change it at the same time.
+    pub(crate) fn meta_change(
+        &self,
+        section: &str,
+        name: &str,
+        change: impl Fn(Option<&J>) -> EsResult<J>,
+    ) -> EsResult<()> {
+        for _ in 0..50 {
+            let seen = self.meta_doc(section, name);
+            let new = change(seen.as_deref())?;
+            if self.meta_replace(section, name, seen.as_deref(), Some(new))? {
+                return Ok(());
+            }
+        }
+        Err(EsError::new(
+            503,
+            "process_cluster_event_timeout_exception",
+            format!("[{name}] is being changed by others all the time"),
+        ))
+    }
+
     /// A request the server makes to itself, answered with the status and the parsed body whatever the
     /// status is (see `dispatch` for the variant that turns error responses into errors).
     pub(crate) fn call(&self, method: &str, path: &str, query: Vec<(String, String)>, body: &J) -> (u16, J) {
@@ -1622,9 +1643,27 @@ impl Server {
     ) -> EsResult<Response> {
         match self.node.get() {
             Some(n) => {
-                let mut t = n.sm.get().templates.clone();
-                change(&mut t)?;
-                n.propose_sync(json!({"op": "templates_set", "name": "", "body": t}))?;
+                // (all of them are written: only over those the change was made from, or that of another would be lost)
+                let known = n.masters_know(2);
+                for left in (0..50).rev() {
+                    let before = n.sm.get().templates.clone();
+                    let mut t = before.clone();
+                    change(&mut t)?;
+                    let mut c = json!({"op": "templates_set", "name": "", "body": t});
+                    if known {
+                        c["expect"] = json!(before.digest());
+                    }
+                    if n.propose_sync(c)? != false {
+                        break;
+                    }
+                    if left == 0 {
+                        return Err(EsError::new(
+                            503,
+                            "process_cluster_event_timeout_exception",
+                            "the templates are being changed by others all the time",
+                        ));
+                    }
+                }
             }
             None => {
                 let mut cat = self.cat_mut();
@@ -2135,7 +2174,15 @@ impl Server {
     pub(crate) fn runs_cluster_work(&self) -> bool {
         self.node
             .get()
-            .is_none_or(|n| n.raft.as_ref().is_some_and(|r| r.is_leader()))
+            .is_none_or(|n| n.raft.as_ref().is_some_and(|r| r.leads_now()))
+    }
+
+    /// Before a round of that work; `None`: this server does not run it. See [`crate::raft::Led`].
+    pub(crate) fn lead(&self) -> Option<crate::raft::Led> {
+        match self.node.get() {
+            Some(n) => n.raft.as_ref()?.lead(),
+            None => Some(crate::raft::Led::alone()),
+        }
     }
 
     /// Deletes indices that a feature of the server owns: in cluster mode through the cluster state.
@@ -3058,11 +3105,12 @@ impl Server {
         }
         if crate::scope::is_limited() {
             ingest_errors.resize_with(ops.len(), || None);
+            let mut last = None;
             for (i, (_, idx, id, ..)) in ops.iter().enumerate() {
                 let new = replaced.get(i).and_then(|r| r.as_ref());
                 let (idx, id) = new.map_or((idx, id), |(idx, id, _)| (idx, id));
                 if let (None, Some(id)) = (&ingest_errors[i], id) {
-                    let r = crate::scope::check_doc(self, idx, id, routings[i].as_deref());
+                    let r = crate::scope::check_doc(self, idx, id, routings[i].as_deref(), &mut last);
                     ingest_errors[i] = r.err();
                 }
             }
@@ -4169,7 +4217,8 @@ impl Server {
             let target = if pit && target.is_none() {
                 Ok(None)
             } else {
-                crate::scope::narrow(self, "POST", "_search", target.as_deref())
+                // (what is refused of one search does not take the answers of the others)
+                guarded_reading(|| crate::scope::narrow(self, "POST", "_search", target.as_deref()))
             };
             let r = target.and_then(|t| match self.node.get() {
                 // (in a cluster the shards of a search may be on any node)

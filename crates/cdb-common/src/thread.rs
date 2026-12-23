@@ -152,6 +152,25 @@ pub fn wait_to_accept(listener: &std::net::TcpListener, ms: i32) {
     }
 }
 
+/// Gives back the pages of `buf`, of which nothing is needed any more: what is in it afterwards is not said.
+pub fn shed(buf: &mut [u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: a constant of the system is read
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let from = (buf.as_ptr() as usize).next_multiple_of(page);
+        let to = (buf.as_ptr() as usize + buf.len()) / page * page;
+        if to > from {
+            // SAFETY: whole pages within a slice this function alone may use; they read as zeros afterwards
+            unsafe {
+                libc::madvise(from as *mut libc::c_void, to - from, libc::MADV_DONTNEED);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = buf;
+}
+
 /// Gives back the pages of the stack of this thread but for `keep` bytes below here. What was used once stays with a
 /// thread until it ends, however long it only waits, and no allocator knows of it.
 #[inline(never)]

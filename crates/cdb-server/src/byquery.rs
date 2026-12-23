@@ -173,7 +173,7 @@ pub(crate) fn scan(
     search["track_total_hits"] = json!(true);
     // (nobody else knows this scroll: that it goes on changes nothing for the request)
     let ask = |method: &str, path: &str, query: Vec<(String, String)>, body: &J| {
-        crate::memgov::apart(|| srv.dispatch(method, path, query, body))
+        crate::memgov::apart(|| crate::util::names_anew(|| srv.dispatch(method, path, query, body)))
     };
     let first = ask(
         "POST",
@@ -229,7 +229,7 @@ fn bulk(srv: &Server, lines: String, s: &mut Stats, o: &Options) -> EsResult<boo
     };
     // (the batches after it can be refused again: the request then ends with what was done, as with a failure)
     let v = crate::memgov::apart(|| {
-        let resp = srv.route_own(&req)?;
+        let resp = crate::util::names_anew(|| srv.route_own(&req))?;
         // (done, whether its answer can be read or not)
         if resp.status < 400 {
             s.batches += 1;

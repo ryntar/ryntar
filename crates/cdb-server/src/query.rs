@@ -1010,7 +1010,7 @@ impl Q {
         pattern: &Option<Arc<crate::multiterm::TermMatcher>>,
         index: &crate::index::Index,
     ) -> bool {
-        names.iter().any(|n| index.goes_by(n))
+        names.iter().any(|n| crate::util::names_of_all(|| index.goes_by(n)))
             || pattern
                 .as_ref()
                 .is_some_and(|p| p.is_match(&index.name) || index.names().iter().any(|n| p.is_match(n)))

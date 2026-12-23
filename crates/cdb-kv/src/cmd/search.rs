@@ -2920,7 +2920,9 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
     }
     crate::refuse::room(keys.len() * 200);
-    save(c, &ix);
+    if let Err(e) = save(c, &ix) {
+        return e;
+    }
     let mut ft = c.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
     let ft = &mut *ft;
     for k in keys {
@@ -2930,7 +2932,7 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 /// Keeps the definition in the metadata (journal, snapshots, replicas) and in memory.
-fn save(c: &mut Ctx, ix: &Index) {
+fn save(c: &mut Ctx, ix: &Index) -> Result<(), Reply> {
     let v = J::Arr(
         ix.args
             .iter()
@@ -2945,9 +2947,14 @@ fn save(c: &mut Ctx, ix: &Index) {
     )
     .to_text();
     let k = format!("{META_PREFIX}{}", ix.name);
+    // (it stays, here and in the metadata, and is no key that counts. A small one is not refused by itself)
+    if !c.loading {
+        crate::refuse::kept(6 * v.len() + 1000)?;
+    }
     crate::refuse::commit();
     c.kv.meta_local(&k, Some(v.clone()));
     c.journal(vec![b"RYNTAR.META".to_vec(), k.into_bytes(), v.into_bytes()]);
+    Ok(())
 }
 
 /// An index from its metadata (`load` of the journal and snapshots).
@@ -3068,7 +3075,9 @@ pub fn alter(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return too_many_fields();
     }
     ix.args.push(add.to_vec());
-    save(c, &ix);
+    if let Err(e) = save(c, &ix) {
+        return e;
+    }
     Reply::Ok
 }
 

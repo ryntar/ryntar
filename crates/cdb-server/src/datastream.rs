@@ -557,11 +557,11 @@ pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_w
 
 /// [`record_rollover`] by itself, where it did not come with the rollover.
 fn note_rollover(srv: &Server, index: &str, target: &str, at: u64) -> EsResult<()> {
-    let mut of = srv
-        .meta_doc(ROLLOVERS, index)
-        .map_or_else(|| json!({}), |d| (*d).clone());
-    of[target] = json!(at);
-    srv.meta_put(ROLLOVERS, index, of)
+    srv.meta_change(ROLLOVERS, index, |of| {
+        let mut of = of.cloned().unwrap_or_else(|| json!({}));
+        of[target] = json!(at);
+        Ok(of)
+    })
 }
 
 /// Moves an alias from the old write index to the new one, in the catalog of this node.

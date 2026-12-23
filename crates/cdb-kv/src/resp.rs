@@ -303,7 +303,7 @@ pub struct Reader {
     /// arguments still to come (0: between commands)
     left: usize,
     bytes: usize,
-    /// what this server wrote itself is read, see [`parse_record`]
+    /// what this server wrote itself is read, see [`MAX_RECORD_BULK`]
     records: bool,
 }
 
@@ -416,12 +416,7 @@ pub fn parse(b: &[u8]) -> Parsed {
 }
 
 /// The largest argument of a record: many commands may have made the JSON document in it.
-const MAX_RECORD_BULK: i64 = 64 << 30;
-
-/// [`parse`] for what this server wrote itself (journals, replication): `SPOP` of many members is one record.
-pub fn parse_record(b: &[u8]) -> Parsed {
-    parse_up_to(b, i32::MAX as i64, MAX_RECORD_BULK)
-}
+pub const MAX_RECORD_BULK: i64 = 64 << 30;
 
 fn parse_up_to(b: &[u8], max: i64, bulk: i64) -> Parsed {
     if b.is_empty() {

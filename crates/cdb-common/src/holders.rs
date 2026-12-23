@@ -5,8 +5,9 @@
 //! taken) is little and was looked at when it was taken; ten thousand times that is more than there is, for as long as
 //! the clients like. No single place where a thread waits can know that, and there are too many such places to say it at
 //! each. So it is counted where the memory is taken: the allocator of the program tells [`took`] what the thread of a
-//! connection takes, and the connection corrects that with [`is`] where it knows better (what went into the data is no
-//! more its own). When memory is short
+//! connection takes. That is an estimate: what went into the data is no more its own, and what it frees another may have
+//! taken. So a connection that begins to wait, for whatever it is, says what it has ([`waits`]); there is no other way to
+//! wait while it is [`busy`]. When memory is short
 //!
 //! * a connection that would hold more is refused ([`fits`]), looked at where it takes something in from its client,
 //! * those that hold the most are ended ([`end_largest`], as `maxmemory-clients` of Redis does), except where that would
@@ -74,9 +75,12 @@ impl Holder {
         Serving(self)
     }
 
+    /// (Never less than nothing: it may free what others took, and would hide what they hold.)
     fn add(&self, n: isize) {
-        self.held.fetch_add(n, Relaxed);
-        HELD.fetch_add(n, Relaxed);
+        let before = self.held.load(Relaxed);
+        let now = before.saturating_add(n).max(0);
+        self.held.store(now, Relaxed);
+        HELD.fetch_add(now - before, Relaxed);
     }
 
     fn end(&self) {
@@ -162,6 +166,29 @@ pub fn busy() -> Busy {
 }
 
 impl Drop for Busy {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(before) = self.0 {
+            mine(|h| h.busy.store(before, Relaxed));
+        }
+    }
+}
+
+/// The connection of this thread waits while it lives, and may be ended.
+pub struct Waits(Option<bool>);
+
+/// The connection of this thread begins to wait, with `n` bytes that it holds.
+#[inline]
+pub fn waits(n: usize) -> Waits {
+    is(n);
+    Waits(mine(|h| {
+        let before = h.busy.load(Relaxed);
+        h.busy.store(false, Relaxed);
+        before
+    }))
+}
+
+impl Drop for Waits {
     #[inline]
     fn drop(&mut self) {
         if let Some(before) = self.0 {
@@ -287,6 +314,18 @@ mod tests {
             }
             assert!(!a.may_end());
         }
+        {
+            let _b = busy();
+            {
+                let _w = waits(7);
+                assert!(a.may_end() && a.held.load(Relaxed) == 7);
+            }
+            assert!(!a.may_end());
+        }
+        // what another took and this one frees is not taken from what others hold
+        took(-(1 << 30));
+        assert_eq!(HELD.load(Relaxed), 2 * FREE as isize);
+        assert!(!fits(1 << 20, || true));
         assert!(a.may_end() && !is_ended());
         a.end();
         assert!(is_ended());

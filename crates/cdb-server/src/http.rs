@@ -413,6 +413,23 @@ struct Timed<S> {
     taken: Option<usize>,
     /// They were more than one of many connections may hold while memory is short ([`cdb_common::holders`]).
     refused: bool,
+    /// The reader of the request has been told so.
+    told: bool,
+    /// It has waited for a request so long that its buffers are given back.
+    slim: bool,
+}
+
+impl<S> Timed<S> {
+    /// Before it waits for a request: the memory of a connection that has none is given back, at once where memory is short,
+    /// else after the first [`TICK`]. There may be thousands of them, for as long as they like. (`buf` is to be read into:
+    /// nothing is in it.)
+    fn rest(&mut self, buf: &mut [u8], waited: bool) {
+        if self.deadline.is_none() && !self.slim && (waited || crate::memgov::is_short()) {
+            self.slim = true;
+            cdb_common::thread::shed(buf);
+            cdb_common::thread::shed_stack(32 << 10);
+        }
+    }
 }
 
 /// The socket of a client, which another thread may close.
@@ -443,6 +460,11 @@ impl Write for Sock {
 
 impl<S: Read> Read for Timed<S> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.refused && !self.told {
+            self.told = true;
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        self.rest(buf, false);
         loop {
             match self.s.read(buf) {
                 Ok(n) => {
@@ -457,8 +479,8 @@ impl<S: Read> Read for Timed<S> {
                     if let Some(t) = &mut self.taken {
                         *t += n;
                         if !cdb_common::holders::fits(*t, crate::memgov::is_short) {
+                            // (these came and are given on: what is still to come is counted by them)
                             (self.refused, self.taken) = (true, None);
-                            return Err(std::io::ErrorKind::OutOfMemory.into());
                         }
                     }
                     return Ok(n);
@@ -469,6 +491,7 @@ impl<S: Read> Read for Timed<S> {
                         self.expired = self.deadline.is_some();
                         return Err(e);
                     }
+                    self.rest(buf, true);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
@@ -675,7 +698,7 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         t.deadline = None;
         t.expired = false;
         t.idle_until = Instant::now() + limits.idle_timeout;
-        t.refused = false;
+        (t.refused, t.told, t.slim) = (false, false, false);
         t.taken = Some(0);
         cdb_common::holders::is(0);
         // (a thread keeps the pages its stack once had, and thousands of them wait here)
@@ -918,6 +941,16 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
         }
         body = out;
     }
+    // (from here on it waits for its turn, or for the cluster, with all of this. What it is taken apart into may be many
+    // times the bytes that came: it is counted before it is made)
+    let size = weight(&target, &headers) + body.capacity();
+    if !node {
+        cdb_common::holders::is(size);
+        let refused = r.get_ref().refused || !cdb_common::holders::fits(size, crate::memgov::is_short);
+        if refused && room.held.is_none() {
+            return Err(ReadErr::Busy(Box::new(crate::memgov::too_much_held(size))));
+        }
+    }
     let (path, query) = parse_target(&target);
     Ok(Read1 {
         req: Request {
@@ -958,17 +991,24 @@ impl Room {
     }
 }
 
+/// The memory the parts of a request take, its body aside.
+fn weight(target: &str, headers: &[(String, String)]) -> usize {
+    // (two strings, each a piece of memory of its own of 16 bytes at least)
+    const PAIR: usize = std::mem::size_of::<(String, String)>() + 32;
+    let params = target.split_once('?').map_or(0, |(_, q)| 1 + q.matches('&').count());
+    let text: usize = headers.iter().map(|(k, v)| k.len() + v.len()).sum();
+    (params + headers.len()) * PAIR + 2 * target.len() + text
+}
+
 /// The path and the query parameters of a request target, decoded as [`Request`] has them.
 pub fn parse_target(target: &str) -> (String, Vec<(String, String)>) {
     let (p, q) = target.split_once('?').unwrap_or((target, ""));
-    let query = q
-        .split('&')
-        .filter(|s| !s.is_empty())
-        .map(|kv| match kv.split_once('=') {
-            Some((k, v)) => (decode_pct(k, true), decode_pct(v, true)),
-            None => (decode_pct(kv, true), String::new()),
-        })
-        .collect();
+    let all = || q.split('&').filter(|s| !s.is_empty());
+    let mut query = Vec::with_capacity(all().count());
+    query.extend(all().map(|kv| match kv.split_once('=') {
+        Some((k, v)) => (decode_pct(k, true), decode_pct(v, true)),
+        None => (decode_pct(kv, true), String::new()),
+    }));
     (decode_path(p), query)
 }
 
@@ -1415,6 +1455,8 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
             expired: false,
             taken: None,
             refused: false,
+            told: false,
+            slim: false,
         },
     );
     loop {
@@ -1510,6 +1552,10 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
         let method = req.method;
         drop((req.path, req.query, req.headers, req.body, _room));
         cdb_common::holders::is(resp.body.len());
+        // (and the stack that the request had, which nobody counts, is not)
+        if resp.body.len() > WRITE_WHOLE || crate::memgov::is_short() {
+            cdb_common::thread::shed_stack(32 << 10);
+        }
         let w = &mut r.get_mut().s;
         if write_response(w, &method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive {
             return;

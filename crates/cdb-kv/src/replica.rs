@@ -339,7 +339,10 @@ impl Kv {
                         // (what the primary took is taken, but not while there is no room for it: that may pass)
                         let bytes = std::mem::take(&mut held);
                         room(3 * bytes);
-                        seq = seq.max(crate::refuse::accepted(|| self.run_records(&open)));
+                        let done = crate::refuse::accepted(|| self.run_records(&open));
+                        seq = seq.max(
+                            done.ok_or("there is no memory for a change of the primary: its keys are taken anew")?,
+                        );
                         self.blk.settle();
                         open.clear();
                         off += std::mem::take(&mut ahead);
@@ -492,7 +495,7 @@ impl Spool {
     fn send(mut self, kv: &Kv, w: &mut TcpStream) -> std::io::Result<u64> {
         let mut f = std::fs::File::open(&self.file.0)?;
         let mut sent = 0;
-        let mut b = vec![0u8; 1 << 20];
+        let mut b = vec![0u8; kv.repl.part()];
         loop {
             let len = self.len.load(std::sync::atomic::Ordering::Acquire);
             if len == u64::MAX {
@@ -555,9 +558,9 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
     let _ = w.set_write_timeout(Some(Duration::from_secs(1)));
     const PATIENCE: Duration = Duration::from_secs(30);
     // (what a link holds as long as it lasts)
-    let mut out = Vec::with_capacity(crate::repl::PART);
+    let mut out = Vec::new();
     // (a replica is not ended like a client for want of memory: here it can be told)
-    if !crate::refuse::may_hold(out.capacity()) {
+    if !crate::refuse::may_hold(crate::repl::PART) {
         let _ = send(
             kv,
             &mut w,
@@ -721,6 +724,9 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
     let mut last = Instant::now();
     while ok && !gone.load(Relaxed) && !kv.stop.load(Relaxed) {
         out.clear();
+        if out.capacity() > kv.repl.part() {
+            out = Vec::new();
+        }
         match kv.repl.read(off, &mut out, Duration::from_millis(100)) {
             Some(_) if kv.repl.renamed.load(SeqCst) != named => ok = false,
             Some(end) => {

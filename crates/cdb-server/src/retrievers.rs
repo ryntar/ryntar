@@ -379,6 +379,7 @@ impl Compound {
                 None => {
                     let mut r = r.clone();
                     r.deadline = outer.deadline;
+                    r.until = outer.until;
                     r.indices_boost = outer.indices_boost.clone();
                     let (_, page) = crate::search::search_with(exec, &r, pool, allow_partial)?;
                     let all = if r.knn.is_some() || r.min_score.is_some() {

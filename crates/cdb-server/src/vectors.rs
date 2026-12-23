@@ -3160,7 +3160,10 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         match segs.len() > 1 && !segs.iter().all(|st| st.seg.vector_col_cached(f.col)) {
             true => {
                 use rayon::prelude::*;
-                segs.par_iter().map(load).collect::<EsResult<_>>()?
+                let mode = crate::exec::Mode::current();
+                segs.par_iter()
+                    .map(|st| mode.run(|| load(st)))
+                    .collect::<EsResult<_>>()?
             }
             false => segs.iter().map(load).collect::<EsResult<_>>()?,
         };
@@ -3284,9 +3287,11 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
                 *slot = Some(done);
             }
         };
+        // (the filters of the clause look at the clock of this search, and not at that of one whose thread helps)
+        let mode = crate::exec::Mode::current();
         rayon::scope(|s| {
             for _ in 1..jobs.len().min(rayon::current_num_threads()) {
-                s.spawn(|_| work());
+                s.spawn(|_| mode.run(work));
             }
             work();
         });
@@ -3595,7 +3600,8 @@ fn nearest_objects(
     };
     let parts: Vec<Vec<Worst>> = {
         use rayon::prelude::*;
-        jobs.par_iter().map(one).collect::<EsResult<_>>()?
+        let mode = crate::exec::Mode::current();
+        jobs.par_iter().map(|j| mode.run(|| one(j))).collect::<EsResult<_>>()?
     };
     let mut top = TopK {
         k,
@@ -3867,6 +3873,7 @@ pub fn search(
         // (the first pass's response is read only when profiling)
         first.page_only = !req.profile;
         first.deadline = req.deadline;
+        first.until = req.until;
         first.indices_boost = req.indices_boost.clone();
         let trace = crate::obs::current();
         let t_first = crate::obs::clock(&trace);

@@ -451,13 +451,13 @@ fn table() -> Vec<Spec> {
         spec!("json.resp", -2, R, 1, 1, 1, j::resp_),
         spec!("json.debug", -2, R, 2, 2, 1, j::debug),
         // search (the RediSearch module): queries read every shard
-        spec!("ft.create", -5, W | ALL, 0, 0, 1, ft::create),
+        spec!("ft.create", -5, WD | ALL, 0, 0, 1, ft::create),
         spec!("ft.search", -3, R | ALL, 0, 0, 1, ft::search),
         spec!("ft.aggregate", -3, R | ALL, 0, 0, 1, ft::aggregate),
         spec!("ft.info", 2, R | ALL, 0, 0, 1, ft::info),
         spec!("ft.dropindex", -2, W | ALL, 0, 0, 1, ft::dropindex),
         spec!("ft._list", 1, R | ALL, 0, 0, 1, ft::list),
-        spec!("ft.alter", -5, W | ALL, 0, 0, 1, ft::alter),
+        spec!("ft.alter", -5, WD | ALL, 0, 0, 1, ft::alter),
         spec!("ft.tagvals", 3, R | ALL, 0, 0, 1, ft::tagvals),
         // records only the journal and snapshots write
         spec!("ryntar.xpel", -7, W | INTERNAL, 1, 1, 1, x::xpel),

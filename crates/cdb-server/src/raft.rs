@@ -228,6 +228,40 @@ fn heard(all: &mut HashMap<String, Instant>, pid: &str, at: Instant) {
     *last = at.max(*last);
 }
 
+thread_local! {
+    /// The term in which this thread decides for the cluster.
+    static LED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// While it lives, what this thread proposes is a decision of the leader of one term. It is made from the state that node
+/// has, and holds only as long as that is the state there is: a process may stand still between the two (a paused machine),
+/// and go on when another leads, who has decided otherwise. So it is proposed in that term or not at all, and never handed
+/// on to another leader as the request of a client is.
+pub struct Led(Option<u64>);
+
+impl Led {
+    /// Of a server without a cluster.
+    pub fn alone() -> Led {
+        Led(LED.get())
+    }
+
+    /// For a thread that goes on with a decision of the term.
+    pub fn of(term: u64) -> Led {
+        Led(LED.replace(Some(term)))
+    }
+
+    /// The term this thread decides in.
+    pub fn term() -> Option<u64> {
+        LED.get()
+    }
+}
+
+impl Drop for Led {
+    fn drop(&mut self) {
+        LED.set(self.0);
+    }
+}
+
 fn election_timeout() -> Duration {
     // 1.0–2.0 s: with headroom for scheduler delays in containers
     // (random for each process: taken from the clock, nodes that start together would stand for election together, time
@@ -410,6 +444,15 @@ impl Raft {
     pub fn leads_now(&self) -> bool {
         let i = self.lock();
         i.role == Role::Leader && self.answered(&i) >= self.quorum()
+    }
+
+    /// This thread decides for the cluster from here on, if this node leads for sure.
+    pub fn lead(&self) -> Option<Led> {
+        let term = {
+            let i = self.lock();
+            (i.role == Role::Leader && self.answered(&i) >= self.quorum()).then_some(i.p.term)
+        };
+        term.map(Led::of)
     }
 
     fn answered(&self, i: &Inner) -> usize {
@@ -939,8 +982,12 @@ impl Raft {
         check_size(&cmd)?;
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut admitted = false;
+        let led = LED.get();
         loop {
             let mut i = self.lock();
+            if led.is_some_and(|t| i.role != Role::Leader || i.p.term != t) {
+                return Err(unavailable("this node does not lead the masters any longer"));
+            }
             if i.role == Role::Leader {
                 if !admitted {
                     drop(i);
@@ -955,7 +1002,7 @@ impl Raft {
                     drop(i);
                     crate::memgov::check_room(bytes, "<cluster_state>")?;
                     i = self.lock();
-                    if i.role != Role::Leader {
+                    if i.role != Role::Leader || led.is_some_and(|t| i.p.term != t) {
                         continue;
                     }
                 }
@@ -1103,6 +1150,33 @@ mod tests {
         r.on_append(
             &json!({"term": term, "leader": "b", "prev_index": prev, "prev_term": prev_term, "entries": entries, "commit": commit}),
         )
+    }
+
+    #[test]
+    fn a_decision_of_an_earlier_term_is_not_proposed() {
+        let (r, _, dir) = node("led");
+        assert!(r.lead().is_none() && Led::term().is_none());
+        let lead = |term: u64| {
+            let mut i = r.lock();
+            i.role = Role::Leader;
+            i.p.term = term;
+        };
+        let propose = || r.propose(text_of(&json!({"v": 7})).into()).map_err(|e| e.reason);
+        lead(5);
+        {
+            let _led = Led::of(5);
+            // another led meanwhile, and this node leads again
+            lead(7);
+            let start = Instant::now();
+            assert!(propose().unwrap_err().contains("does not lead"));
+            r.lock().role = Role::Follower;
+            assert!(propose().unwrap_err().contains("does not lead"));
+            assert!(start.elapsed() < Duration::from_secs(1), "it is not handed on");
+            assert_eq!(r.lock().last_index(), 0);
+        }
+        assert_eq!(Led::term(), None);
+        drop(r);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn log_vals(r: &Raft) -> Vec<(u64, u64)> {

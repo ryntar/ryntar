@@ -122,8 +122,14 @@ struct Session {
     /// The bytes of the commands queued.
     multi_bytes: usize,
     watch: std::collections::HashMap<Bytes, u64>,
+    /// The bytes of `watch`, if it is not empty.
+    watch_bytes: usize,
     subs: BTreeSet<Bytes>,
     psubs: BTreeSet<Bytes>,
+    /// The bytes of `subs` and `psubs`.
+    sub_bytes: usize,
+    /// What it is about to be told of the keys it read.
+    told: usize,
     seq: u64,
     /// `SELECT`.
     db: u32,
@@ -134,7 +140,7 @@ struct Session {
     /// What its buffers have beyond what every connection has.
     buffers: usize,
     /// Its commands may have used much of the stack of the thread.
-    deep: bool,
+    deep: std::cell::Cell<bool>,
 }
 
 /// What a connection has to read into and to write from while it waits for its client. There may be ten thousand of
@@ -142,6 +148,9 @@ struct Session {
 const BUFFER: usize = 16 << 10;
 /// As much is read and written at once where many commands come together.
 const MANY: usize = 64 << 10;
+
+/// What a name takes in the tables beside its bytes.
+const NAME: usize = 200;
 
 /// About the memory `argv` takes.
 fn heap(argv: &[Bytes]) -> usize {
@@ -198,21 +207,45 @@ impl Session {
             multi_err: false,
             multi_bytes: 0,
             watch: std::collections::HashMap::new(),
+            watch_bytes: 0,
             subs: BTreeSet::new(),
             psubs: BTreeSet::new(),
+            sub_bytes: 0,
+            told: 0,
             seq: 0,
             db: 0,
             close_after: false,
             tracks: false,
             buffers: 0,
-            deep: false,
+            deep: Default::default(),
         }
     }
 
-    /// Whether the client may hold `n` bytes beside its buffers, however long.
+    /// What stays with the client from one command to the next.
+    fn stays(&self) -> usize {
+        let queued = self.multi.as_ref().is_some_and(|q| !q.is_empty());
+        let queued = if queued { self.multi_bytes } else { 0 };
+        let watched = if self.watch.is_empty() { 0 } else { self.watch_bytes };
+        self.buffers + queued + watched + self.sub_bytes + self.told
+    }
+
+    /// Whether the client may hold `n` bytes beside [`Session::stays`], however long.
     fn may_hold(&self, n: usize) -> bool {
-        cdb_common::holders::is(self.buffers + n);
-        crate::refuse::may_hold(self.buffers + n)
+        let n = self.stays() + n;
+        cdb_common::holders::is(n);
+        crate::refuse::may_hold(n)
+    }
+
+    /// The one way for a session to wait: for its client to send or to read, for a key, for a replica, for the end of a
+    /// pause. It has `n` bytes meanwhile beside [`Session::stays`], and may be ended for them.
+    fn waits(&self, n: usize) -> cdb_common::holders::Waits {
+        // (the pages of a stack stay with the thread, counted nowhere. While memory is short none keeps what is beyond
+        // the usual, else those that ran something deep)
+        let short = crate::refuse::short(0);
+        if short || self.deep.take() {
+            cdb_common::thread::shed_stack(if short { 16 << 10 } else { 64 << 10 });
+        }
+        cdb_common::holders::waits(self.stays() + n)
     }
 
     fn close(&mut self) {
@@ -235,6 +268,8 @@ impl Session {
         // (without a journal there is nothing to wait for on disk, but the replicas have to take the writes all the same)
         let fed = crate::repl::Repl::take_fed();
         if self.seq > 0 || fed > 0 {
+            // (what was done is done: ended here, the client would not know)
+            let _busy = cdb_common::holders::busy();
             let safe = self.seq == 0 || self.kv.wait_durable(self.seq);
             self.seq = 0;
             // (writes wait for replicas too, as many as asked of those there are)
@@ -256,6 +291,7 @@ impl Session {
                 return false;
             }
         }
+        let _waits = self.waits(out.capacity());
         let ok = self.conn.send(out);
         out.clear();
         ok
@@ -291,6 +327,7 @@ impl Session {
                         // (whatever it waits for, it has all of this meanwhile. A short one is not worth the look: what
                         // came in is looked at when it is read)
                         let bytes = heap(&argv);
+                        let _busy = cdb_common::holders::busy();
                         let flow = if bytes > 4 << 10 && !self.may_hold(bytes) {
                             self.multi_err |= self.multi.is_some();
                             self.reply(&mut out, &Reply::err("OOM too much is held for clients that wait"));
@@ -337,14 +374,10 @@ impl Session {
                 tmp = vec![0; BUFFER];
             }
             self.buffers = (buf.capacity() + out.capacity() + tmp.len()).saturating_sub(3 * BUFFER);
-            cdb_common::holders::is(self.buffers + reader.held());
-            // (the pages of a stack stay with the thread, counted nowhere. While memory is short none keeps what is beyond
-            // the usual, else those that ran something deep)
-            let short = crate::refuse::short(0);
-            if short || std::mem::take(&mut self.deep) {
-                cdb_common::thread::shed_stack(if short { 16 << 10 } else { 64 << 10 });
-            }
-            let got = self.sock.read(&mut tmp);
+            let got = {
+                let _waits = self.waits(reader.held());
+                self.sock.read(&mut tmp)
+            };
             idle = got.is_err();
             match got {
                 Ok(0) => return,
@@ -405,6 +438,7 @@ impl Session {
         // (what it says has been done, so it cannot be refused any more: it goes out as it is written)
         if self.flush(out) {
             let v3 = self.v3;
+            let _waits = self.waits(r.mem());
             self.conn.send_pieces(|put| resp::write_long(r, v3, put));
         }
     }
@@ -426,17 +460,20 @@ impl Session {
     /// `over`: all replies are sent. False: the client is gone.
     fn tell(&mut self, over: bool, out: &mut Vec<u8>) -> bool {
         let mut later = self.kv.ctl.told(self.id, over);
-        if later.bytes() > LONG {
-            cdb_common::holders::is(self.buffers + later.bytes());
-        }
+        let mut ok = true;
         while let Some(note) = later.take() {
             out.extend_from_slice(&note[usize::from(self.v3)]);
             // (the replies in it may wait for the disk or a replica)
-            if out.len() > MANY && !self.flush(out) {
-                return false;
+            if out.len() > MANY {
+                self.told = later.bytes();
+                ok = self.flush(out);
+                if !ok {
+                    break;
+                }
             }
         }
-        true
+        self.told = 0;
+        ok
     }
 
     /// Whether a command may write or be replicated (`CLIENT PAUSE WRITE` holds it).
@@ -465,6 +502,7 @@ impl Session {
         // (commands that end a pause, or are needed to see it, go through: as in Redis, which exempts none,
         // a client may still get stuck behind CLIENT PAUSE ALL that it gave itself)
         let w = self.may_write(name, argv);
+        let _waits = self.waits(heap(argv));
         self.kv.ctl.paused.fetch_add(1, Ordering::Relaxed);
         let mut ok = true;
         while self.kv.ctl.paused_for(w) {
@@ -515,7 +553,11 @@ impl Session {
             return Some(true);
         }
         // (not once more beside itself)
-        let sent = self.flush(out) && self.conn.send_pieces(|put| raw.iter().all(|r| put(r)));
+        let bytes = raw.iter().map(Vec::capacity).sum();
+        let sent = self.flush(out) && {
+            let _waits = self.waits(bytes);
+            self.conn.send_pieces(|put| raw.iter().all(|r| put(r)))
+        };
         sent.then_some(true)
     }
 
@@ -683,6 +725,15 @@ impl Session {
     /// The replies of `addr` to `cmds`, as long as the client is there.
     fn upstream(&mut self, addr: &str, cmds: &[Vec<Bytes>]) -> std::io::Result<Vec<Vec<u8>>> {
         let mut ups = std::mem::take(&mut self.ups);
+        // (it may wait there for a key as it would here)
+        let blocks = |a: &Vec<Bytes>| match cmd::lookup(&a[0]) {
+            Some(s) => s.flags & cmd::BLOCKING != 0,
+            None => cmd::word(&a[0]) == "wait",
+        };
+        let _waits = cmds
+            .iter()
+            .any(blocks)
+            .then(|| self.waits(cmds.iter().map(|a| heap(a)).sum()));
         let r = ups.call_for(&self.kv, addr, self.v3, cmds, &|| self.gone());
         self.ups = ups;
         r
@@ -1260,11 +1311,10 @@ impl Session {
             }
         }
         let t0 = Instant::now();
-        self.deep |= spec.name.contains('.');
-        let o = {
-            let _busy = cdb_common::holders::busy();
-            self.kv.run(&argv, &self.opts(false))
-        };
+        if spec.name.contains('.') {
+            self.deep.set(true);
+        }
+        let o = self.kv.run(&argv, &self.opts(false));
         count_spec(spec, &o.reply, t0.elapsed().as_micros() as u64);
         self.seq = self.seq.max(o.seq);
         if spec.flags & cmd::WRITE != 0 {
@@ -1366,6 +1416,7 @@ impl Session {
             if self.gone() {
                 return None;
             }
+            let _waits = self.waits(bytes);
             kv.blk.wait(self.id, left.min(Duration::from_millis(100)));
         }
     }
@@ -1612,6 +1663,7 @@ impl Session {
                 false => self.subs.pop_first(),
             } {
                 any = true;
+                self.sub_bytes = self.sub_bytes.saturating_sub(NAME + t.len());
                 self.unsubscribe(name, t, pattern, out);
             }
             if !any {
@@ -1630,17 +1682,22 @@ impl Session {
         }
         for t in argv.into_iter().skip(1) {
             if unsub {
-                match pattern {
+                let was = match pattern {
                     true => self.psubs.remove(&t),
                     false => self.subs.remove(&t),
                 };
+                if was {
+                    self.sub_bytes = self.sub_bytes.saturating_sub(NAME + t.len());
+                }
                 self.unsubscribe(name, t, pattern, out);
                 continue;
             }
-            if pattern {
-                self.psubs.insert(t.clone());
-            } else {
-                self.subs.insert(t.clone());
+            let new = match pattern {
+                true => self.psubs.insert(t.clone()),
+                false => self.subs.insert(t.clone()),
+            };
+            if new {
+                self.sub_bytes += NAME + t.len();
             }
             let n = (self.subs.len() + self.psubs.len()) as i64;
             self.push(out, vec![Reply::str(name), Reply::Bulk(t.clone()), Reply::Int(n)]);
@@ -1748,8 +1805,7 @@ impl Session {
         let s = |x: &[u8]| String::from_utf8_lossy(x).to_string();
         Some(match name {
             "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" => {
-                self.deep = true;
-                let _busy = cdb_common::holders::busy();
+                self.deep.set(true);
                 let r = self.kv.script(a, &self.opts(false));
                 self.seq = self.seq.max(r.seq);
                 match r.reply {
@@ -1762,7 +1818,10 @@ impl Session {
                     r => r,
                 }
             }
-            "wait" => wait(&self.kv, a, None, &|| self.gone()),
+            "wait" => {
+                let _waits = self.waits(heap(a));
+                wait(&self.kv, a, None, &|| self.gone())
+            }
             "script" => self.kv.script_cmd(a),
             "function" => {
                 let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
@@ -1845,6 +1904,7 @@ impl Session {
                 for p in std::mem::take(&mut self.psubs) {
                     self.kv.ps.punsubscribe(&p, self.id);
                 }
+                self.sub_bytes = 0;
                 self.v3 = false;
                 self.conn.v3.store(false, Ordering::Relaxed);
                 self.authed = self.kv.cfg.auth.is_none();
@@ -1881,8 +1941,7 @@ impl Session {
                 }
             }
             "exec" => {
-                self.deep = true;
-                let _busy = cdb_common::holders::busy();
+                self.deep.set(true);
                 let r = self.exec(out);
                 self.kv.blk.settle();
                 r
@@ -1902,10 +1961,14 @@ impl Session {
                 } else if a.len() < 2 {
                     cmd::wrong_args("watch")
                 } else {
+                    if self.watch.is_empty() {
+                        self.watch_bytes = 0;
+                    }
                     for k in &a[1..] {
                         let k = crate::dbs::key(self.db, k);
                         if !self.watch.contains_key(&k) {
                             let v = self.kv.version(&k);
+                            self.watch_bytes += NAME + k.len();
                             self.watch.insert(k, v);
                         }
                     }

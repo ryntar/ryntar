@@ -99,6 +99,10 @@ impl std::io::Write for Pieces {
     }
 }
 
+fn part(links: usize) -> usize {
+    (PARTS / links.max(1)).clamp(4 << 10, PART)
+}
+
 impl St {
     fn end(&self) -> u64 {
         self.start + self.buf.len() as u64
@@ -107,6 +111,8 @@ impl St {
 
 /// The records that are read at a time for one replica.
 pub const PART: usize = 1 << 20;
+/// Those read at a time for all of them: each write wakes every link, and each has a copy of its own.
+const PARTS: usize = 16 << 20;
 
 pub struct Repl {
     /// The id of this history of records; a replica continues only within the same one.
@@ -129,6 +135,8 @@ pub struct Repl {
     /// A replica: the offset of the primary it has applied, and whether it is connected.
     pub applied: AtomicU64,
     pub linked: AtomicBool,
+    /// There was no memory for a record of the primary.
+    pub no_room: AtomicBool,
 }
 
 impl Default for Repl {
@@ -146,6 +154,7 @@ impl Default for Repl {
             primary: Mutex::new(None),
             applied: AtomicU64::new(0),
             linked: AtomicBool::new(false),
+            no_room: AtomicBool::new(false),
         }
     }
 }
@@ -308,7 +317,12 @@ impl Repl {
         }
         let from = (off - st.start) as usize;
         // (one that fell behind does not get a copy of the whole backlog)
-        Some(off + st.buf.read(from, PART, out) as u64)
+        Some(off + st.buf.read(from, part(st.replicas.len()), out) as u64)
+    }
+
+    /// How much is read at a time for one replica: what there is for all of them is shared.
+    pub fn part(&self) -> usize {
+        part(lock(&self.st).replicas.len())
     }
 
     /// `loading`: until it has the records there are at its first acknowledgement.

@@ -123,6 +123,8 @@ pub struct Ctx<'a> {
     pub now: i64,
     /// Replaying the journal: nothing expires, nothing is journaled.
     pub loading: bool,
+    /// A record of the primary is applied, see `fed`.
+    pub fed: bool,
     /// Inside `EXEC`, or not allowed to wait: blocking commands answer at once.
     pub no_block: bool,
     /// Set by a blocking command that found nothing and may wait.
@@ -167,6 +169,7 @@ impl<'a> Ctx<'a> {
             lk,
             now,
             loading: false,
+            fed: false,
             no_block: true,
             would_block: false,
             client: 0,
@@ -641,6 +644,11 @@ impl Ctx<'_> {
 
     /// [`Ctx::journal`] for several records, made before anything is changed.
     pub fn journals(&mut self, recs: Vec<Vec<Bytes>>) {
+        if self.loading {
+            crate::refuse::commit();
+            self.custom_journal = true;
+            return;
+        }
         crate::refuse::records(&recs);
         self.fx.journal.reserve(recs.len());
         crate::refuse::commit();
@@ -650,6 +658,11 @@ impl Ctx<'_> {
 
     /// The journal record of this command, written in place of the command itself.
     pub fn journal(&mut self, rec: Vec<Bytes>) {
+        if self.loading {
+            crate::refuse::commit();
+            self.custom_journal = true;
+            return;
+        }
         crate::refuse::records(std::slice::from_ref(&rec));
         crate::refuse::commit();
         self.custom_journal = true;

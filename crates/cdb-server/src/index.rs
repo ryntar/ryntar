@@ -7109,6 +7109,23 @@ impl Catalog {
             .map(str::trim)
             .filter(|p| !p.is_empty() && !p.starts_with('-'))
         {
+            // (a name is looked up: a caller with rights on some indices sends all of their names)
+            if !part.contains(['*', '?']) {
+                if self.indices.contains_key(part) {
+                    reach(part, None, &mut out);
+                }
+                let stream = self.meta.get("data_streams").and_then(|m| m.get(part));
+                for b in stream.and_then(|ds| ds["indices"].as_array()).into_iter().flatten() {
+                    b.as_str().into_iter().for_each(|b| reach(b, None, &mut out));
+                }
+                if let Some(members) = self.aliases.get(part) {
+                    util::name_steps(members.len());
+                    for (m, meta) in members {
+                        reach(m, meta.filter.as_deref(), &mut out);
+                    }
+                }
+                continue;
+            }
             for n in self.indices.keys() {
                 if n == part || (!n.starts_with('.') && util::named(part, n)) {
                     reach(n, None, &mut out);

@@ -59,7 +59,8 @@ Below 256 MB the server logs a warning at start and makes no promise. A 128 MB c
   * term maps and sorters of segment builds;
   * aggregation buckets and the copy made of them for the request cache;
   * freed memory the allocator had not yet returned;
-  * 90 to 170 MB of transparent huge pages, charged to the container but not shown as resident.
+  * 90 to 170 MB of transparent huge pages, charged to the container but not shown as resident. The server turns them
+    off for itself at any memory size: with them each connection that used 256 KB of stack took 4 MB.
 * Page cache did not matter: the kernel reclaimed it. A volume or the container's own layer as data directory made
   no difference.
 
@@ -84,7 +85,8 @@ The rules, for whoever changes the code. The module `memgov` has the details.
   Tests watch how much a request takes after its commit (`watch_unstoppable`), and fail over a tenth of the memory.
 * **Replicas may refuse, the last copy may not.** What the primary has accepted passes the limits for new data on a
   replica (`memgov::accepted`), but where there is no memory the copy is given up and made anew. A journal replayed
-  from storage may be the only copy (`memgov::acknowledged`).
+  from storage may be the only copy (`memgov::acknowledged`). A copy of all kv keys is read record by record, each value
+  right into the memory it stays in, and a replica without room for it has no keys and asks again.
 * **What is accepted has to be readable.** Files are read back at a start entry by entry, into the types they are of
   and never into trees of JSON values, which take up to seventy times as much; never with their text beside them. A new kind of metadata must not take more to read than it takes to keep.
 * **Shared pools** do not mix pieces of work: a thread that waits for a part takes up whatever its pool has. Each
@@ -107,6 +109,10 @@ The rules, for whoever changes the code. The module `memgov` has the details.
   ended then, like `maxmemory-clients` of Redis does it, except while they work or serve another node. A new client
   takes the place of the one that came first since memory is short, so an operator always comes in. No more than four
   replicas take all the keys at a time.
+* **A wait says what is held.** A kv connection works for the whole of a command, and every wait of it goes through one
+  entry (`Session::waits`): the exact bytes that stay with it (a queued transaction, watched keys, subscriptions), its
+  stack given back, and it may be ended until the wait is over. An HTTP request says so before it waits for its turn; its
+  parameters and headers are counted before they are taken apart, for they take many times the bytes they came in.
 * **A thread keeps the pages of its stack.** What went deep once (a script, a nested query) would stay with an idle
   connection until it ends, counted nowhere: before it waits for its client it gives them back
   (`cdb_common::thread::shed_stack`).

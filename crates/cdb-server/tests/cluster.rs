@@ -70,6 +70,14 @@ impl Cluster {
                 }
                 panic!("the nodes did not form a cluster");
             }
+            // (the port of one may have become that of a connection of somebody else, for a moment)
+            for i in 0..3 {
+                if c.nodes[i].try_wait().is_ok_and(|e| e.is_some()) {
+                    let log = std::fs::read_to_string(c.dir.join(format!("n{i}.log"))).unwrap_or_default();
+                    assert!(log.contains("Address already in use"), "a node ended: {log}");
+                    c.nodes[i] = c.spawn(i);
+                }
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
         c
@@ -494,6 +502,31 @@ fn alias_changes_of_several_nodes_do_not_undo_each_other() {
     for n in 0..3 {
         assert_eq!(c.try_call(n, "GET", "/old/_doc/1", "").map(|r| r.0), Some(404));
         assert_eq!(c.call(n, "POST", "/x/_count", "")["count"], json!(0));
+    }
+}
+
+#[test]
+fn templates_and_settings_changed_at_once_are_all_kept() {
+    let c = Cluster::start("templates");
+    cdb_common::thread::scope(|s| {
+        for n in 0..3 {
+            let c = &c;
+            s.spawn(move || {
+                for k in 0..10 {
+                    let body = format!(r#"{{"index_patterns":["t{n}-{k}-*"]}}"#);
+                    c.call(n, "PUT", &format!("/_index_template/t{n}-{k}"), &body);
+                    let body = format!(r#"{{"persistent":{{"logger.s{n}-{k}":"INFO"}}}}"#);
+                    c.call(n, "PUT", "/_cluster/settings", &body);
+                }
+            });
+        }
+    });
+    for n in 0..3 {
+        let r = c.call(n, "GET", "/_index_template/t*", "");
+        assert_eq!(r["index_templates"].as_array().map(|a| a.len()), Some(30), "{r}");
+        let r = c.call(n, "GET", "/_cluster/settings?flat_settings=true", "");
+        let all = r["persistent"].as_object().map(|a| a.len());
+        assert_eq!(all, Some(30), "{r}");
     }
 }
 
