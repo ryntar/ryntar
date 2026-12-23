@@ -687,6 +687,11 @@ impl Parser {
                         _ => return Err(unsupported("Math")),
                     };
                     self.i += 1;
+                    match f.as_str() {
+                        "PI" => return Ok((E::Num(std::f64::consts::PI), 1)),
+                        "E" => return Ok((E::Num(std::f64::consts::E), 1)),
+                        _ => {}
+                    }
                     let (args, h) = self.args()?;
                     return node(E::Call(f, args), h + 1);
                 }
@@ -1373,6 +1378,27 @@ enum Math {
     Floor,
     Ceil,
     Trunc,
+    Unary(fn(f64) -> f64),
+}
+
+pub(crate) fn unary_math(name: &str) -> Option<fn(f64) -> f64> {
+    Some(match name {
+        "sin" => f64::sin,
+        "cos" => f64::cos,
+        "tan" => f64::tan,
+        "asin" => f64::asin,
+        "acos" => f64::acos,
+        "atan" => f64::atan,
+        "sinh" => f64::sinh,
+        "cosh" => f64::cosh,
+        "tanh" => f64::tanh,
+        "cbrt" => f64::cbrt,
+        "expm1" => f64::exp_m1,
+        "log1p" => f64::ln_1p,
+        "toRadians" => f64::to_radians,
+        "toDegrees" => f64::to_degrees,
+        _ => return None,
+    })
 }
 
 fn fast_node(e: &E, p: &HashMap<String, Val>, cols: &dyn Fn(&str) -> Option<FastCol>, depth: usize) -> Option<F> {
@@ -1418,7 +1444,7 @@ fn fast_node(e: &E, p: &HashMap<String, Val>, cols: &dyn Fn(&str) -> Option<Fast
                 "floor" => Math::Floor,
                 "ceil" => Math::Ceil,
                 "__trunc" => Math::Trunc,
-                _ => return None,
+                other => Math::Unary(unary_math(other)?),
             };
             let a = args
                 .iter()
@@ -1530,6 +1556,7 @@ fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
                     Math::Floor => v.floor(),
                     Math::Ceil => v.ceil(),
                     Math::Trunc => v.trunc(),
+                    Math::Unary(f) => f(*v),
                 };
             }
             x
@@ -1590,6 +1617,7 @@ fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
                 Math::Floor => a[0].floor(),
                 Math::Ceil => a[0].ceil(),
                 Math::Trunc => a[0].trunc(),
+                Math::Unary(f) => f(a[0]),
             }
         }
     })
@@ -1683,7 +1711,7 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
                 "floor" => g(0).floor(),
                 "ceil" => g(0).ceil(),
                 "__trunc" => g(0).trunc(),
-                other => return Err(unsupported(&format!("Math.{other}"))),
+                other => unary_math(other).ok_or_else(|| unsupported(&format!("Math.{other}")))?(g(0)),
             })
         }
     })
@@ -1775,6 +1803,8 @@ mod tests {
         assert_eq!(ev("7.0 / 2"), Val::Num(3.5));
         assert_eq!(ev("(int) 2.7"), Val::Num(2.0));
         assert_eq!(ev("(1 + 2 * 3) / 2 + 0.5"), Val::Num(3.5));
+        assert_eq!(ev("0.5 + Math.atan(Math.log(1)) / Math.PI"), Val::Num(0.5));
+        assert_eq!(ev("Math.toDegrees(Math.acos(-1))"), Val::Num(180.0));
         assert_eq!(
             compile_lang("7 / 2", true).unwrap().eval(&p, &none).unwrap(),
             Val::Num(3.5)
