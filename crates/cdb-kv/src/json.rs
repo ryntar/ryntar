@@ -755,6 +755,16 @@ pub fn spent() -> bool {
     LEFT.get() == 0
 }
 
+/// Whether what a path of this command selected was too much: it is not all there.
+pub fn over() -> bool {
+    TOO_MANY.get() || spent()
+}
+
+/// Work of `n` steps beside that of the paths.
+pub fn takes(n: usize) {
+    work(n);
+}
+
 /// A value that the command goes through once more, or moves: a path may select it a hundred thousand times.
 pub fn again(v: &J) {
     let size = match v {

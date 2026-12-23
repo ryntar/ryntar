@@ -278,6 +278,17 @@ impl Kv {
         // always the end of whole transactions)
         let mut open: Vec<Vec<Bytes>> = Vec::new();
         let mut ahead = 0u64;
+        let mut reader = resp::Reader::of_records();
+        let mut held = 0usize;
+        // (a long record has to fit: it is waited for, and asked for again from its start when there is no room for long)
+        const LONG: usize = 1 << 20;
+        let room = |bytes: usize| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while bytes > LONG && crate::refuse::fits(bytes).is_err() && !over() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let short = |e: Reply| format!("no room for a record: {e:?}");
         loop {
             if stop.load(Relaxed) || !self.repl.replica.load(Relaxed) || self.stop.load(Relaxed) {
                 return Ok(());
@@ -286,7 +297,14 @@ impl Kv {
                 Ok(0) => return Err("the primary closed the connection".into()),
                 Ok(n) => {
                     heard = Instant::now();
-                    buf.extend_from_slice(&tmp[..n])
+                    if buf.len() < LONG {
+                        buf.extend_from_slice(&tmp[..n])
+                    } else {
+                        if buf.len() + n > buf.capacity() {
+                            room(3 * buf.len());
+                        }
+                        crate::refuse::run(|| buf.extend_from_slice(&tmp[..n])).map_err(short)?;
+                    }
                 }
                 Err(x) if matches!(x.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                     if beats && heard.elapsed() > SILENCE {
@@ -298,41 +316,36 @@ impl Kv {
             let mut at = 0;
             loop {
                 // (a sign of life between two records is no part of them)
-                if buf.get(at) == Some(&b'\n') {
+                if reader.is_between() && buf.get(at) == Some(&b'\n') {
                     at += 1;
                     beats = true;
                     continue;
                 }
-                match resp::parse_record(&buf[at..]) {
-                    Parsed::Cmd(argv, n) => {
-                        at += n;
-                        ahead += n as u64;
+                let (parsed, n) = match reader.is_long() || buf.len() - at > LONG || held > LONG {
+                    false => reader.next(&buf[at..], true),
+                    true => crate::refuse::run(|| reader.next(&buf[at..], true)).map_err(short)?,
+                };
+                at += n;
+                ahead += n as u64;
+                match parsed {
+                    Parsed::Cmd(argv, _) => {
                         let is = |c: &[u8]| argv.first().is_some_and(|a| a.eq_ignore_ascii_case(c));
                         let more = is(b"MULTI") || !open.is_empty() && !is(b"EXEC");
+                        held += argv.iter().map(Vec::len).sum::<usize>();
                         open.push(argv);
                         if more {
                             continue;
                         }
                         // (what the primary took is taken, but not while there is no room for it: that may pass)
-                        let bytes: usize = open.iter().flatten().map(Vec::len).sum();
-                        let end = Instant::now() + Duration::from_secs(5);
-                        while bytes > 1 << 20
-                            && crate::refuse::fits(3 * bytes).is_err()
-                            && !over()
-                            && Instant::now() < end
-                        {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
+                        let bytes = std::mem::take(&mut held);
+                        room(3 * bytes);
                         seq = seq.max(crate::refuse::accepted(|| self.run_records(&open)));
                         self.blk.settle();
                         open.clear();
                         off += std::mem::take(&mut ahead);
                         self.repl.applied.store(off, Relaxed);
                     }
-                    Parsed::Skip(n) => {
-                        at += n;
-                        ahead += n as u64;
-                    }
+                    Parsed::Skip(_) => {}
                     Parsed::Incomplete => break,
                     Parsed::Error(x) => return Err(format!("a bad record from the primary: {x}")),
                 }

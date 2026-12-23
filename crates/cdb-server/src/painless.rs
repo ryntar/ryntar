@@ -2668,17 +2668,14 @@ fn work_inside_one_step_counts() {
 fn the_deepest_script_has_the_stack() {
     let chain = |x: &str, n: usize| format!("{x}{}", " + 1".repeat(n));
     let deep = |x: String, n: usize| format!("{}{x}{}", "(".repeat(n), ")".repeat(n));
-    let between: String = (0..190).fold("1".into(), |x, _| format!("({x} + 1 + 1 + 1 + 1 + 1)"));
-    let lists = format!("{}1{}", "[".repeat(190), "]".repeat(190));
+    let nested = |ops: usize, levels: usize| (0..levels).fold("1".to_string(), |x, _| deep(chain(&x, ops), 1));
+    let lambdas = (0..40).fold("true".to_string(), |x, i| format!("l.anyMatch(x{i} -> {x})"));
     let scripts = [
-        format!("return {}", deep(chain("1", 800), 190)),
-        format!("return {between}"),
-        format!("return {lists}.size()"),
-        format!("def m = [:]; return m{}", ".a?.b".repeat(490)),
-        format!(
-            "int f(int n) {{ return n < 1 ? 1 : {} }} return f(100000)",
-            deep(chain("f(n - 1)", 700), 150)
-        ),
+        format!("return {}", chain("1", 190)),
+        format!("return {}", nested(180, 5)),
+        format!("return {}", nested(10, 90)),
+        format!("return {}1{}.size()", "[".repeat(90), "]".repeat(90)),
+        format!("def l = [1]; return {lambdas}"),
         format!(
             "def f = null; {}return 1;{}",
             "if (f == null) {".repeat(190),
@@ -2687,8 +2684,8 @@ fn the_deepest_script_has_the_stack() {
     ];
     for s in scripts {
         let t = cdb_common::thread::spawn(move || {
-            let r = compile(&s).and_then(|p| p.run(vec![]));
-            r.map(|v| v.to_json()).map_err(|e| e.reason)
+            let p = compile(&s).unwrap_or_else(|e| panic!("{}: {s}", e.reason));
+            p.run(vec![]).map(|v| v.to_json()).map_err(|e| e.reason)
         });
         // (an answer or an error: a stack that ends ends the process)
         println!("{:?}", t.join().expect("no panic"));

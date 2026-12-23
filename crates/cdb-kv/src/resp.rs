@@ -278,9 +278,24 @@ pub struct Reader {
     /// arguments still to come (0: between commands)
     left: usize,
     bytes: usize,
+    /// what this server wrote itself is read, see [`parse_record`]
+    records: bool,
 }
 
 impl Reader {
+    /// A reader of what another server of the cluster sends.
+    pub fn of_records() -> Reader {
+        Reader {
+            records: true,
+            ..Reader::default()
+        }
+    }
+
+    /// Whether the next byte is the first of a command.
+    pub fn is_between(&self) -> bool {
+        self.left == 0
+    }
+
     /// Whether the command being read is one that takes memory to speak of.
     pub fn is_long(&self) -> bool {
         self.bytes > 64 << 10
@@ -291,6 +306,10 @@ impl Reader {
     pub fn next(&mut self, b: &[u8], authed: bool) -> (Parsed, usize) {
         let mut at = 0;
         let error = |e: &str| (Parsed::Error(format!("ERR Protocol error: {e}")), 0);
+        let (most, bulk, command) = match self.records {
+            true => (i32::MAX as i64, MAX_RECORD_BULK, usize::MAX),
+            false => (MAX_ARGS as i64, MAX_BULK as i64, MAX_COMMAND),
+        };
         if self.left == 0 {
             if b.first() != Some(&b'*') {
                 let r = parse(b);
@@ -307,7 +326,7 @@ impl Reader {
                     (Parsed::Incomplete, 0)
                 };
             };
-            let Some(n) = num(&b[1..e]).filter(|&n| n <= MAX_ARGS as i64) else {
+            let Some(n) = num(&b[1..e]).filter(|&n| n <= most) else {
                 return error("invalid multibulk length");
             };
             if n > 10 && !authed {
@@ -335,14 +354,14 @@ impl Reader {
                     (Parsed::Incomplete, at)
                 };
             };
-            let Some(len) = num(&b[at + 1..e]).filter(|&l| (0..=MAX_BULK as i64).contains(&l)) else {
+            let Some(len) = num(&b[at + 1..e]).filter(|l| (0..=bulk).contains(l)) else {
                 return error("invalid bulk length");
             };
             let len = len as usize;
             if len > 16 << 10 && !authed {
                 return error("unauthenticated bulk length");
             }
-            if self.bytes + len > MAX_COMMAND {
+            if self.bytes.saturating_add(len) > command {
                 return error("the command is too big");
             }
             let (start, end) = (e + 2, e + 2 + len);

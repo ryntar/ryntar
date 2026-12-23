@@ -1429,6 +1429,12 @@ impl Analyzer {
         })
     }
 
+    /// The tokens of a text that another copy has accepted: as many as there. Unlike those of a stored one they may be
+    /// refused for want of memory, and the copy is made anew then.
+    pub fn analyze_accepted(&self, text: &str) -> Vec<Token> {
+        self.analyze_all(text)
+    }
+
     /// [`Analyzer::analyze`] without a limit of its own.
     fn analyze_all(&self, text: &str) -> Vec<Token> {
         self.filtered(self.tokens(text), text)

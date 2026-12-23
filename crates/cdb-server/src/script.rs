@@ -340,7 +340,9 @@ impl Parser {
     /// Run a recursive production one level deeper; the depth limit turns pathological nesting
     /// (`((((...`, `----...`, `(int)(int)...`) into a compile error instead of a stack overflow.
     fn nested(&mut self, f: fn(&mut Self) -> EsResult<Parsed>) -> EsResult<Parsed> {
-        if self.depth >= limits::MAX_SCRIPT_NESTING {
+        // (how much a level takes is the compiler's choice: the stack itself is looked at, too)
+        const SPARE: usize = 96 << 10;
+        if self.depth >= limits::MAX_SCRIPT_NESTING || cdb_common::thread::stack_left() < SPARE {
             return Err(too_deep());
         }
         self.depth += 1;

@@ -34,7 +34,7 @@ struct Queue {
 }
 
 /// Bytes that may wait for one client (`client-output-buffer-limit pubsub 32mb`).
-const MAX_QUEUE: usize = 32 << 20;
+pub(crate) const MAX_QUEUE: usize = 32 << 20;
 
 impl Conn {
     pub fn new(id: u64, s: Option<TcpStream>) -> Conn {

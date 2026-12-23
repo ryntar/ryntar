@@ -6,7 +6,8 @@ use crate::pubsub::Conn;
 use crate::resp::{self, Parsed, Reply};
 use crate::types::Bytes;
 use crate::{arity_ok, now_ms, unknown_command, ClientInfo, Kv, Opts, Policy, REDIS_VERSION};
-use std::collections::{BTreeMap, BTreeSet};
+use cdb_common::btree::{BTreeMap, BTreeSet};
+
 use std::io::{ErrorKind, Read};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -106,7 +107,7 @@ struct Session {
     multi_err: bool,
     /// The bytes of the commands queued.
     multi_bytes: usize,
-    watch: Vec<(Bytes, u64)>,
+    watch: std::collections::HashMap<Bytes, u64>,
     subs: BTreeSet<Bytes>,
     psubs: BTreeSet<Bytes>,
     seq: u64,
@@ -114,7 +115,14 @@ struct Session {
     db: u32,
     /// `CLIENT KILL` named this client: it closes after its reply.
     close_after: bool,
+    /// `CLIENT TRACKING` is on.
+    tracks: bool,
+    /// What [`PARTIAL`] has of this client.
+    partial: usize,
 }
+
+/// The bytes of commands that are not here whole yet, of all clients.
+static PARTIAL: AtomicUsize = AtomicUsize::new(0);
 
 impl Session {
     fn new(kv: Arc<Kv>, sock: TcpStream, addr: String) -> std::io::Result<Session> {
@@ -160,16 +168,31 @@ impl Session {
             multi: None,
             multi_err: false,
             multi_bytes: 0,
-            watch: Vec::new(),
+            watch: std::collections::HashMap::new(),
             subs: BTreeSet::new(),
             psubs: BTreeSet::new(),
             seq: 0,
             db: 0,
             close_after: false,
+            tracks: false,
+            partial: 0,
         })
     }
 
+    /// Counts what is here of a command that is not whole; false: with that of the others it is too much.
+    fn holds(&mut self, n: usize) -> bool {
+        if n != self.partial {
+            PARTIAL.fetch_add(n, Ordering::Relaxed);
+            PARTIAL.fetch_sub(self.partial, Ordering::Relaxed);
+        }
+        let more = n > self.partial;
+        self.partial = n;
+        // (a client that sends more is refused, and none of those that wait)
+        !more || PARTIAL.load(Ordering::Relaxed) < 32 << 20 || crate::refuse::left() >= 1 << 20
+    }
+
     fn close(&mut self) {
+        self.holds(0);
         self.kv.ctl.remove_conn(self.id);
         for c in std::mem::take(&mut self.subs) {
             self.kv.ps.unsubscribe(&c, self.id);
@@ -242,7 +265,9 @@ impl Session {
                 match parsed {
                     Parsed::Cmd(argv, _) => {
                         let flow = self.handle(argv, &mut out);
-                        self.after_command(&mut out);
+                        if self.tracks {
+                            self.tell(false, &mut out);
+                        }
                         if matches!(flow, Flow::Close) || self.close_after {
                             self.flush(&mut out);
                             return;
@@ -265,7 +290,21 @@ impl Session {
             if !out.is_empty() && !self.flush(&mut out) {
                 return;
             }
+            if self.tracks {
+                self.tell(true, &mut out);
+                self.conn.send(&out);
+                out.clear();
+            }
             if self.conn.is_dead() {
+                return;
+            }
+            if !self.holds(buf.len()) {
+                resp::write(
+                    &mut out,
+                    &Reply::err("OOM too many commands are not sent whole"),
+                    self.v3,
+                );
+                self.flush(&mut out);
                 return;
             }
             crate::cpufit::follow(&mut self.cpus);
@@ -338,15 +377,14 @@ impl Session {
         }
     }
 
-    /// After a command: invalidation messages for keys it wrote come after its reply.
-    fn after_command(&mut self, out: &mut Vec<u8>) {
-        for note in self.kv.ctl.take_later(self.id) {
-            if let Some((c, m)) = self.kv.ctl.later_message(self.id, &note) {
-                if c.id == self.id {
-                    out.extend_from_slice(m);
-                } else {
-                    c.post(m);
-                }
+    /// After a command: what the client is to be told of the keys it read and wrote comes after its reply.
+    /// `over`: all replies are sent.
+    fn tell(&mut self, over: bool, out: &mut Vec<u8>) {
+        for note in self.kv.ctl.told(self.id, over) {
+            out.extend_from_slice(&note[1]);
+            if out.len() > 1 << 20 {
+                self.conn.send(out);
+                out.clear();
             }
         }
     }
@@ -390,18 +428,56 @@ impl Session {
         ok
     }
 
+    /// Runs what gets its reply from the shards: a proxy has as little memory for that as for a command of its own, and what
+    /// they answer to one command may be many times what one of them would answer. True: `out` has the reply. None: the
+    /// client is gone.
+    fn of_shards(
+        &mut self,
+        argv: &[Bytes],
+        out: &mut Vec<u8>,
+        f: impl FnOnce(&mut Session, &mut Vec<Vec<u8>>) -> bool,
+    ) -> Option<bool> {
+        let r = crate::refuse::run(|| {
+            let mut raw = Vec::new();
+            f(self, &mut raw).then_some(raw)
+        });
+        let raw = match r {
+            Ok(None) => return Some(false),
+            Ok(Some(raw)) => raw,
+            Err(e) => {
+                // (the connections it was read from went with it. What was watched on them may have changed)
+                if let Some(w) = &mut self.watched {
+                    w.conn = None;
+                }
+                let writes = cmd::lookup(&argv[0]).is_none_or(|s| s.write());
+                let e = match e {
+                    Reply::Err(e) if writes => Reply::Err(format!(
+                        "{e} (the command was sent to its shard and may have been run: only its reply is lost)"
+                    )),
+                    e => e,
+                };
+                self.reply(out, &e);
+                return Some(true);
+            }
+        };
+        if raw.iter().map(Vec::len).sum::<usize>() < LONG {
+            raw.iter().for_each(|r| out.extend_from_slice(r));
+            return Some(true);
+        }
+        // (not once more beside itself)
+        let sent = self.flush(out) && self.conn.send_pieces(|put| raw.iter().all(|r| put(r)));
+        sent.then_some(true)
+    }
+
     /// A command of the table on a proxy: sent to the shard of its keys, or to all of them; false: here.
-    fn proxied(&mut self, spec: &cmd::Spec, name: &str, argv: &[Bytes], out: &mut Vec<u8>) -> bool {
+    fn proxied(&mut self, spec: &cmd::Spec, name: &str, argv: &[Bytes], out: &mut Vec<Vec<u8>>) -> bool {
         use crate::cluster::Route;
         let Some(v) = self.kv.cluster() else { return false };
         if spec.write() && self.read_only {
-            self.reply(
-                out,
-                &Reply::err(format!(
-                    "NOPERM User has no permissions to run the '{}' command",
-                    spec.name
-                )),
-            );
+            out.push(crate::proxy::err(format!(
+                "NOPERM User has no permissions to run the '{}' command",
+                spec.name
+            )));
             return true;
         }
         let keys = spec.keys(argv);
@@ -415,7 +491,13 @@ impl Session {
                 Route::Here => return false,
                 Route::Moved(_, a) => self.forward(&a, argv),
                 Route::Cross if matches!(name, "mget" | "mset" | "del" | "unlink" | "exists" | "touch") => {
-                    self.split(&v, name, argv)
+                    match self.split(&v, name, argv) {
+                        Ok(raw) => {
+                            out.extend(raw);
+                            return true;
+                        }
+                        Err(e) => e,
+                    }
                 }
                 Route::Cross => crate::proxy::err("CROSSSLOT Keys in request don't hash to the same slot"),
                 Route::Down => crate::proxy::err("CLUSTERDOWN Hash slot not served"),
@@ -440,9 +522,9 @@ impl Session {
                     bad.unwrap_or_else(|| format!(":{n}\r\n").into_bytes())
                 }
                 "keys" => {
-                    let (mut n, mut body, mut bad) = (0usize, Vec::new(), None);
+                    let (mut n, mut parts, mut bad) = (0usize, vec![Vec::new()], None);
                     for a in &all {
-                        let r = self.forward(a, argv);
+                        let mut r = self.forward(a, argv);
                         let head = r.iter().position(|&c| c == b'\n').map_or(0, |p| p + 1);
                         match (
                             r.first(),
@@ -452,16 +534,20 @@ impl Session {
                         ) {
                             (Some(b'*'), Some(k)) => {
                                 n += k;
-                                body.extend_from_slice(&r[head..]);
+                                r.drain(..head);
+                                parts.push(r);
                             }
                             _ => bad = Some(r),
                         }
                     }
-                    bad.unwrap_or_else(|| {
-                        let mut o = format!("*{n}\r\n").into_bytes();
-                        o.extend_from_slice(&body);
-                        o
-                    })
+                    match bad {
+                        Some(r) => r,
+                        None => {
+                            parts[0] = format!("*{n}\r\n").into_bytes();
+                            out.extend(parts);
+                            return true;
+                        }
+                    }
                 }
                 n if n == "scan" || n == "randomkey" || n.starts_with("ft.") => crate::proxy::err(format!(
                     "ERR '{n}' is not served by the kv proxy: use a Redis Cluster client, or a node of a shard"
@@ -469,53 +555,61 @@ impl Session {
                 _ => return false,
             }
         };
-        out.extend_from_slice(&raw);
+        out.push(raw);
         true
     }
 
     /// MGET, MSET, DEL, UNLINK, EXISTS, TOUCH with keys in several shards: a command to each, the replies put
     /// together (not atomic, as with other proxies of Redis).
-    fn split(&mut self, v: &crate::cluster::View, name: &str, argv: &[Bytes]) -> Vec<u8> {
+    fn split(&mut self, v: &crate::cluster::View, name: &str, argv: &[Bytes]) -> Result<Vec<Vec<u8>>, Vec<u8>> {
         let per = if name == "mset" { 2 } else { 1 };
         if !(argv.len() - 1).is_multiple_of(per) {
-            return crate::proxy::err(format!("ERR wrong number of arguments for '{name}' command"));
+            return Err(crate::proxy::err(format!(
+                "ERR wrong number of arguments for '{name}' command"
+            )));
         }
         // (a group a slot: the primary of its shard, and the places of its keys in the command)
-        let mut groups: Vec<(u16, String, Vec<usize>)> = Vec::new();
+        let mut groups: BTreeMap<u16, (String, Vec<usize>)> = BTreeMap::new();
         for (i, k) in argv[1..].chunks(per).enumerate() {
             let sl = crate::cluster::slot(&k[0]);
             let Some(p) = v.owner(sl).and_then(|o| o.primary.as_ref()) else {
-                return crate::proxy::err("CLUSTERDOWN Hash slot not served");
+                return Err(crate::proxy::err("CLUSTERDOWN Hash slot not served"));
             };
-            match groups.iter_mut().find(|g| g.0 == sl) {
-                Some(g) => g.2.push(i),
-                None => groups.push((sl, p.addr(), vec![i])),
-            }
+            groups.entry(sl).or_insert_with(|| (p.addr(), Vec::new())).1.push(i);
         }
         let n = (argv.len() - 1) / per;
-        let mut vals: Vec<Vec<u8>> = vec![Vec::new(); n];
+        // (one reply to all of them has the limit of one)
+        let mut room = cmd::max_reply();
+        // (of each value, the group it came with and its place there)
+        let mut vals: Vec<(u32, std::ops::Range<usize>)> = vec![(0, 0..0); if name == "mget" { n } else { 0 }];
+        let mut from: Vec<Vec<u8>> = Vec::new();
         let mut sum = 0i64;
-        for (_, a, idx) in &groups {
+        for (a, idx) in groups.values() {
             let mut c = vec![argv[0].clone()];
             for &i in idx {
                 c.extend_from_slice(&argv[1 + i * per..1 + (i + 1) * per]);
             }
             let r = self.forward(a, &c);
             if r.first() == Some(&b'-') {
-                return r;
+                return Err(r);
             }
             match name {
                 "mget" => {
+                    room = match room.checked_sub(r.len()) {
+                        Some(l) => l,
+                        None => return Err(crate::proxy::err("ERR the reply takes too much memory")),
+                    };
                     // (the elements of the array, in the order of the keys sent)
                     let head = r.iter().position(|&c| c == b'\n').map_or(r.len(), |p| p + 1);
                     let mut at = head;
                     for &i in idx {
                         let Some(l) = crate::proxy::value_len(&r[at..]) else {
-                            return crate::proxy::err("ERR a shard gave a reply that is cut short");
+                            return Err(crate::proxy::err("ERR a shard gave a reply that is cut short"));
                         };
-                        vals[i] = r[at..at + l].to_vec();
+                        vals[i] = (from.len() as u32, at..at + l);
                         at += l;
                     }
+                    from.push(r);
                 }
                 "mset" => {}
                 _ => {
@@ -526,17 +620,18 @@ impl Session {
                 }
             }
         }
-        match name {
+        Ok(vec![match name {
             "mget" => {
-                let mut o = format!("*{n}\r\n").into_bytes();
-                for x in vals {
-                    o.extend_from_slice(&x);
+                let mut o = Vec::with_capacity(16 + from.iter().map(Vec::len).sum::<usize>());
+                o.extend_from_slice(format!("*{n}\r\n").as_bytes());
+                for (g, at) in vals {
+                    o.extend_from_slice(&from[g as usize][at]);
                 }
                 o
             }
             "mset" => b"+OK\r\n".to_vec(),
             _ => format!(":{sum}\r\n").into_bytes(),
-        }
+        }])
     }
 
     /// The replies of `addr` to `cmds`, as long as the client is there.
@@ -679,11 +774,17 @@ impl Session {
         self.unwatch_upstream();
     }
 
+    fn raw(&self, r: &Reply) -> Vec<u8> {
+        let mut out = Vec::new();
+        resp::write(&mut out, r, self.v3);
+        out
+    }
+
     /// `WATCH`, `UNWATCH` and `EXEC` on a proxy; false: as anywhere.
-    fn proxy_session(&mut self, name: &str, argv: &[Bytes], out: &mut Vec<u8>) -> bool {
+    fn proxy_session(&mut self, name: &str, argv: &[Bytes], out: &mut Vec<Vec<u8>>) -> bool {
         let Some(v) = self.kv.cluster() else { return false };
         if let Some(raw) = self.proxied_script(&v, name, argv) {
-            out.extend_from_slice(&raw);
+            out.push(raw);
             return true;
         }
         match name {
@@ -710,7 +811,7 @@ impl Session {
                     }
                     _ => crate::proxy::err("CLUSTERDOWN Hash slot not served"),
                 };
-                out.extend_from_slice(&raw);
+                out.push(raw);
                 true
             }
             "unwatch" if self.multi.is_none() => {
@@ -734,12 +835,9 @@ impl Session {
                 let addr = match (&watched, self.multi_slot) {
                     (Some(w), Some(s)) if w.slot != s => {
                         self.drop_multi();
-                        self.reply(
-                            out,
-                            &Reply::err(
-                                "CROSSSLOT The watched keys and those of the transaction don't hash to the same slot",
-                            ),
-                        );
+                        out.push(crate::proxy::err(
+                            "CROSSSLOT The watched keys and those of the transaction don't hash to the same slot",
+                        ));
                         return true;
                     }
                     (w, slot) => match slot.or(w.as_ref().map(|w| w.slot)) {
@@ -752,13 +850,13 @@ impl Session {
                     // (another node, or a new connection, does not know what was watched)
                     if addr.as_ref() != Some(&w.addr) || w.conn.is_none() || self.ups.conn_id(&w.addr) != w.conn {
                         self.drop_multi();
-                        self.reply(out, &Reply::NilArray);
+                        out.push(self.raw(&Reply::NilArray));
                         return true;
                     }
                 }
                 let Some(addr) = addr else {
                     self.drop_multi();
-                    self.reply(out, &Reply::err("CLUSTERDOWN Hash slot not served"));
+                    out.push(crate::proxy::err("CLUSTERDOWN Hash slot not served"));
                     return true;
                 };
                 let mut queued = self.multi.take().unwrap_or_default();
@@ -766,7 +864,7 @@ impl Session {
                 if self.read_only {
                     if let Some(no) = queued.iter().find_map(|c| self.refused(c)) {
                         self.drop_multi();
-                        self.reply(out, &no);
+                        out.push(self.raw(&no));
                         return true;
                     }
                     for c in &mut queued {
@@ -785,7 +883,7 @@ impl Session {
                     Ok(mut r) => r.pop().unwrap_or_default(),
                     Err(e) => crate::proxy::err(format!("CLUSTERDOWN the primary {addr} cannot be reached: {e}")),
                 };
-                out.extend_from_slice(&raw);
+                out.push(raw);
                 true
             }
             _ => false,
@@ -851,6 +949,10 @@ impl Session {
     }
 
     fn handle(&mut self, argv: Vec<Bytes>, out: &mut Vec<u8>) -> Flow {
+        crate::refuse::begin();
+        if self.tracks {
+            self.kv.ctl.begin(self.id);
+        }
         let name = cmd::word(&argv[0]);
         // (the client's own slot: the registry of all clients is not locked for every command)
         {
@@ -1040,8 +1142,12 @@ impl Session {
             self.reply(out, &e);
             return Flow::Go;
         }
-        if self.kv.proxy.load(Ordering::Relaxed) && self.proxy_session(&name, &argv, out) {
-            return Flow::Go;
+        if self.kv.proxy.load(Ordering::Relaxed) {
+            match self.of_shards(&argv, out, |s, out| s.proxy_session(&name, &argv, out)) {
+                Some(true) => return Flow::Go,
+                Some(false) => {}
+                None => return Flow::Close,
+            }
         }
         // (a data command is looked up first: it runs as a request of its own)
         let data = cmd::lookup(&argv[0]).is_some_and(|s| s.flags & cmd::INTERNAL == 0);
@@ -1069,15 +1175,24 @@ impl Session {
         } else {
             argv
         };
-        if self.kv.proxy.load(Ordering::Relaxed) && arity_ok(spec, argv.len()) && self.proxied(spec, &name, &argv, out)
-        {
-            return Flow::Go;
+        if self.kv.proxy.load(Ordering::Relaxed) && arity_ok(spec, argv.len()) {
+            match self.of_shards(&argv, out, |s, out| s.proxied(spec, &name, &argv, out)) {
+                Some(true) => return Flow::Go,
+                Some(false) => {}
+                None => return Flow::Close,
+            }
         }
         if spec.flags & cmd::BLOCKING != 0 && arity_ok(spec, argv.len()) {
             if let Some(t) = block_timeout(&name, &argv) {
                 // replies before this one go out first: the client may wait long
                 if !self.flush(out) {
                     return Flow::Close;
+                }
+                if self.tracks {
+                    // (nothing of what it is told waits meanwhile)
+                    self.tell(true, out);
+                    self.conn.send(out);
+                    out.clear();
                 }
                 let t0 = Instant::now();
                 return match self.block(spec, argv, t, &name).map(|r| crate::dbs::unmap(&name, r)) {
@@ -1097,20 +1212,21 @@ impl Session {
             );
             return Flow::Go;
         }
+        // (before it runs: a change that comes between the two would never be told)
+        if self.tracks {
+            if spec.flags & cmd::WRITE == 0 && arity_ok(spec, argv.len()) {
+                let keys = spec.keys(&argv);
+                self.kv.ctl.read(self.id, keys.iter().map(|i| &argv[*i]), false);
+            } else {
+                self.kv.ctl.command_done(self.id);
+            }
+        }
         let t0 = Instant::now();
         let o = self.kv.run(&argv, &self.opts(false));
         count_spec(spec, &o.reply, t0.elapsed().as_micros() as u64);
         self.seq = self.seq.max(o.seq);
         if spec.flags & cmd::WRITE != 0 {
             self.kv.blk.settle();
-        }
-        if self.kv.ctl.tracks() {
-            if spec.flags & cmd::WRITE == 0 && !r_is_err(&o.reply) {
-                let keys = spec.keys(&argv);
-                self.kv.ctl.read(self.id, keys.iter().map(|i| &argv[*i]), false);
-            } else {
-                self.kv.ctl.command_done(self.id);
-            }
         }
         let r = crate::dbs::unmap(&name, o.reply);
         self.reply(out, &r);
@@ -1300,6 +1416,7 @@ impl Session {
                 Reply::err("ERR the commands of the transaction take too much memory")
             })
         });
+        let err = err.or_else(|| crate::refuse::kept(size).err());
         match err {
             Some(e) => {
                 self.multi_err = true;
@@ -1320,7 +1437,7 @@ impl Session {
         let Some(mut q) = self.multi.take() else {
             return Reply::err("ERR EXEC without MULTI");
         };
-        let watch = std::mem::take(&mut self.watch);
+        let watch: Vec<(Bytes, u64)> = std::mem::take(&mut self.watch).into_iter().collect();
         if std::mem::take(&mut self.multi_err) {
             return Reply::err("EXECABORT Transaction discarded because of previous errors.");
         }
@@ -1445,7 +1562,7 @@ impl Session {
         if !unsub {
             let ps = &self.kv.ps;
             let bytes = argv.iter().map(Vec::len).sum();
-            if let Err(e) = crate::refuse::run(|| crate::refuse::room(ps.room(argv.len(), bytes))) {
+            if let Err(e) = crate::refuse::kept(ps.room(argv.len(), bytes)) {
                 self.reply(out, &e);
                 return;
             }
@@ -1542,6 +1659,20 @@ impl Session {
                 "auth" | "hello" | "select" | "reset" | "multi" | "discard" | "unwatch"
             ),
         };
+        // (what stays with the client: its names and prefixes, the keys it watches)
+        let stays = match name {
+            "watch" | "hello" => true,
+            "client" => a
+                .get(1)
+                .is_some_and(|x| ["tracking", "setname", "setinfo"].iter().any(|w| eq(x, w))),
+            _ => false,
+        };
+        if stays {
+            let bytes = a.iter().map(|x| 3 * x.len() + 300).sum();
+            if let Err(e) = crate::refuse::kept(bytes) {
+                return Some(e);
+            }
+        }
         served(a, changes, || self.session_cmd_in(name, a, out))
     }
 
@@ -1653,6 +1784,7 @@ impl Session {
                 self.reply_off.set(false);
                 self.reply_skip.set(0);
                 self.kv.ctl.untrack(self.id);
+                self.tracks = false;
                 self.db = 0;
                 if let Some(c) = self
                     .kv
@@ -1698,12 +1830,11 @@ impl Session {
                 } else if a.len() < 2 {
                     cmd::wrong_args("watch")
                 } else {
-                    let mut seen: std::collections::HashSet<Bytes> = self.watch.iter().map(|w| w.0.clone()).collect();
                     for k in &a[1..] {
                         let k = crate::dbs::key(self.db, k);
-                        if seen.insert(k.clone()) {
+                        if !self.watch.contains_key(&k) {
                             let v = self.kv.version(&k);
-                            self.watch.push((k, v));
+                            self.watch.insert(k, v);
                         }
                     }
                     // (a FLUSHALL touches only the watched keys it removes, as in Redis 7: the versions show it)
@@ -1900,6 +2031,7 @@ impl Session {
 
     fn client_tracking(&mut self, a: &[Bytes]) -> Reply {
         let mut t = crate::clients::Track::default();
+        let mut prefixes: Vec<&[u8]> = Vec::new();
         let mut i = 3;
         while i < a.len() {
             let more = i + 1 < a.len();
@@ -1923,7 +2055,7 @@ impl Session {
                 "noloop" => t.noloop = true,
                 "prefix" if more => {
                     i += 1;
-                    t.prefixes.push(a[i].clone());
+                    prefixes.push(&a[i]);
                 }
                 _ => return cmd::syntax(),
             }
@@ -1931,54 +2063,18 @@ impl Session {
         }
         match String::from_utf8_lossy(&a[2]).to_ascii_lowercase().as_str() {
             "on" => {
-                if !t.bcast && !t.prefixes.is_empty() {
+                if !t.bcast && !prefixes.is_empty() {
                     return Reply::err("ERR PREFIX option requires BCAST mode to be enabled");
                 }
-                let old = self.kv.ctl.tracking_of(self.id);
-                if let Some(o) = &old {
-                    if o.bcast != t.bcast {
-                        return Reply::err("ERR You can't switch BCAST mode on/off before disabling tracking for this client, and then re-enabling it with a different mode.");
-                    }
+                if let Err(e) = self.kv.ctl.track(self.id, t, &prefixes) {
+                    return Reply::err(e);
                 }
-                if t.bcast && (t.optin || t.optout) {
-                    return Reply::err("ERR OPTIN and OPTOUT are not compatible with BCAST");
-                }
-                if t.optin && t.optout {
-                    return Reply::err("ERR You can't specify both OPTIN mode and OPTOUT mode");
-                }
-                if let Some(o) = &old {
-                    if (t.optin && o.optout) || (t.optout && o.optin) {
-                        return Reply::err("ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then re-enabling it with a different mode.");
-                    }
-                }
-                if t.bcast {
-                    let have: Vec<Bytes> = old.as_ref().map(|o| o.prefixes.clone()).unwrap_or_default();
-                    let show = |x: &[u8]| String::from_utf8_lossy(x).to_string();
-                    for (j, p) in t.prefixes.iter().enumerate() {
-                        if let Some(h) = have.iter().find(|h| *h != p && (h.starts_with(p) || p.starts_with(h))) {
-                            return Reply::err(format!("ERR Prefix '{}' overlaps with an existing prefix '{}'. Prefixes for a single client must not overlap.", show(p), show(h)));
-                        }
-                        if let Some(q) = t.prefixes[j + 1..]
-                            .iter()
-                            .find(|q| q.starts_with(p) || p.starts_with(q))
-                        {
-                            return Reply::err(format!("ERR Prefix '{}' overlaps with another provided prefix '{}'. Prefixes for a single client must not overlap.", show(p), show(q)));
-                        }
-                    }
-                    if t.prefixes.is_empty() {
-                        t.prefixes.push(Vec::new());
-                    }
-                    for h in have {
-                        if !t.prefixes.contains(&h) {
-                            t.prefixes.push(h);
-                        }
-                    }
-                }
-                self.kv.ctl.track(self.id, t);
+                self.tracks = true;
                 Reply::Ok
             }
             "off" => {
                 self.kv.ctl.untrack(self.id);
+                self.tracks = false;
                 Reply::Ok
             }
             _ => cmd::syntax(),
@@ -2205,7 +2301,7 @@ impl Session {
                     (
                         Reply::str("prefixes"),
                         Reply::Array(
-                            t.map(|t| t.prefixes.into_iter().map(Reply::Bulk).collect())
+                            t.map(|t| t.prefixes.iter().map(|p| Reply::Bulk(p.to_vec())).collect())
                                 .unwrap_or_default(),
                         ),
                     ),
@@ -3061,10 +3157,6 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
         }
         _ => return None,
     })
-}
-
-fn r_is_err(r: &Reply) -> bool {
-    matches!(r, Reply::Err(_))
 }
 
 fn is_script(name: &str) -> bool {

@@ -454,6 +454,7 @@ pub fn request<T>(f: impl FnOnce() -> T) -> T {
     TAKEN.set(0);
     // (those of the request before)
     WAITS.set(None);
+    VAIN.set(None);
     NOTED.set(false);
     f()
 }
@@ -553,9 +554,11 @@ pub fn command(f: &mut dyn FnMut()) -> Option<String> {
         }
     });
     let mut left = 0;
+    let vain = VAIN.get();
     let done = guarded(|| {
         request(|| {
-            // (a script or a transaction runs many, with the keys locked: each does not wait anew)
+            VAIN.set(vain);
+            // (a script or a transaction runs many, with the keys locked: each does not wait anew. See `begin`)
             WAITS.set(WAITED.get());
             f();
             left = TAKEN.get();
@@ -677,6 +680,11 @@ impl Gov {
 
     /// Whether a search has to end: over [`REFUSE`], also by a measurement made now.
     #[inline]
+    /// Whether writes wait for memory now.
+    pub fn writes_wait(&self) -> bool {
+        self.over(WAIT)
+    }
+
     fn short(&self) -> bool {
         self.over(REFUSE) && !must() && self.looked()
     }
@@ -866,7 +874,7 @@ pub fn is_acknowledged() -> bool {
 }
 
 /// Whether the thread is within [`acknowledged`]: nothing is refused.
-fn must() -> bool {
+pub fn must() -> bool {
     ACKNOWLEDGED.get() == Kept::Must
 }
 
@@ -1005,6 +1013,7 @@ pub fn check_room(bytes: usize, what: &str) -> EsResult<()> {
 /// The thread begins with other work: the waits of what it did before are not counted against that.
 pub fn begin() {
     WAITS.set(None);
+    WAITED.set(None);
 }
 
 /// The waits of a thread in [`has_room`] that follow each other closely.
@@ -1038,6 +1047,9 @@ thread_local! {
     static WAITS: std::cell::Cell<Option<Waits>> = const { std::cell::Cell::new(None) };
     /// The last [`WAITS`] of the thread, whatever became of the work: see [`command`].
     static WAITED: std::cell::Cell<Option<Waits>> = const { std::cell::Cell::new(None) };
+    /// When the thread waited for memory last and none came free. A client of the kv module may have sent thousands of
+    /// commands at once: each that is refused would wait anew, and the connection keep for an hour what it holds.
+    static VAIN: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether `bytes` more fit under the ceiling; waits a moment for the caches to give way.
@@ -1056,7 +1068,14 @@ fn has_room(bytes: usize) -> bool {
     if GOV.used().saturating_add(bytes) <= c / 100 * REFUSE {
         return true;
     }
+    if VAIN
+        .get()
+        .is_some_and(|v| start.saturating_duration_since(v) < Duration::from_secs(1))
+    {
+        return false;
+    }
     let came = came_free(bytes, c);
+    VAIN.set((!came).then(Instant::now));
     let waits = Waits::after(WAITS.get(), start, Instant::now());
     WAITS.set(Some(waits));
     WAITED.set(Some(waits));
@@ -1093,6 +1112,10 @@ pub fn gauges() -> Vec<(&'static str, Vec<(&'static str, String)>, f64)> {
 
 /// Sets the sizes for `limit` and says so when the memory is less than the server can keep within.
 pub fn init(limit: usize, total: usize) -> Sizes {
+    cdb_common::btree::looks_with(|bytes| match bytes {
+        0 => tick("<map>"),
+        n => made(n, "<map>"),
+    });
     let s = Sizes::of(limit, total);
     *SIZES.write().unwrap_or_else(|p| p.into_inner()) = s;
     if total < REACHABLE_TOTAL {

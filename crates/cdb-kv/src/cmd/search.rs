@@ -8,9 +8,9 @@ use crate::ctx::Ctx;
 use crate::json::{self, Path, J};
 use crate::resp::Reply;
 use crate::types::{Bytes, Value};
-use cdb_common::sync::firm;
+use cdb_common::btree::{BTreeMap, BTreeSet};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const META_PREFIX: &str = "ft.index:";
@@ -237,11 +237,11 @@ impl Cache {
         let doc = build_doc(ix, key, &e.val, id()).map(Arc::new);
         if let Some(d) = &doc {
             self.add(ix, d);
-            firm(|| self.by_id.insert(d.id, d.clone()));
+            self.by_id.insert(d.id, d.clone());
         }
         if e.exp != 0 {
             let k = (e.exp, key.to_vec());
-            firm(|| self.volatile.insert(k));
+            self.volatile.insert(k);
         }
         self.mem += entry_mem(key, doc.as_deref());
         self.keys.insert(
@@ -260,25 +260,25 @@ impl Cache {
             if matches!(f.kind, Kind::Numeric) {
                 for x in &d.nums[fi] {
                     let m = self.st.num_post.entry(fi).or_default();
-                    let ids = firm(|| m.entry(num_key(*x)).or_default());
-                    self.mem += if ids.is_empty() { VALUE_MEM } else { 0 };
-                    post_add(ids, d.id);
+                    let ids = m.entry(num_key(*x)).or_default();
+                    self.mem += if ids.ids.is_empty() { VALUE_MEM } else { 0 };
+                    ids.add(d.id);
                 }
             }
         }
         for t in d.terms.keys() {
             let k = t.clone();
-            let n = firm(|| self.st.df.entry(k).or_default());
+            let n = self.st.df.entry(k).or_default();
             self.mem += if *n == 0 { VALUE_MEM + 2 * t.len() } else { 0 };
             *n += 1;
-            post_add(self.st.post.entry(t.clone()).or_default(), d.id);
+            self.st.post.entry(t.clone()).or_default().add(d.id);
         }
         for (fi, ts) in d.tags.iter().enumerate() {
             for t in ts {
                 let n = self.st.tag_df.entry((fi, t.clone())).or_default();
                 self.mem += if *n == 0 { VALUE_MEM + 2 * t.len() } else { 0 };
                 *n += 1;
-                post_add(self.st.tag_post.entry((fi, t.clone())).or_default(), d.id);
+                self.st.tag_post.entry((fi, t.clone())).or_default().add(d.id);
             }
         }
     }
@@ -289,7 +289,7 @@ impl Cache {
                 if let Some(m) = self.st.num_post.get_mut(&fi) {
                     for x in &d.nums[fi] {
                         let k = num_key(*x);
-                        if m.get_mut(&k).is_some_and(|v| post_sub(v, d.id)) {
+                        if m.get_mut(&k).is_some_and(|v| v.sub(d.id, &self.by_id)) {
                             m.remove(&k);
                             self.mem = self.mem.saturating_sub(VALUE_MEM);
                         }
@@ -305,7 +305,7 @@ impl Cache {
                     self.mem = self.mem.saturating_sub(VALUE_MEM + 2 * t.len());
                 }
             }
-            if self.st.post.get_mut(t).is_some_and(|v| post_sub(v, d.id)) {
+            if self.st.post.get_mut(t).is_some_and(|v| v.sub(d.id, &self.by_id)) {
                 self.st.post.remove(t);
             }
         }
@@ -319,7 +319,7 @@ impl Cache {
                         self.mem = self.mem.saturating_sub(VALUE_MEM + 2 * t.len());
                     }
                 }
-                if self.st.tag_post.get_mut(&k).is_some_and(|v| post_sub(v, d.id)) {
+                if self.st.tag_post.get_mut(&k).is_some_and(|v| v.sub(d.id, &self.by_id)) {
                     self.st.tag_post.remove(&k);
                 }
             }
@@ -907,52 +907,47 @@ fn update(c: &mut Ctx, ix: &Index, ft: &mut Ft, until: &Until) -> Result<bool, R
         cache.mem += todo.iter().map(|(_, k)| todo_mem(k)).sum::<usize>();
         cache.todo = Some(todo);
     }
-    while let Some((id, k)) = cache.todo.as_mut().and_then(Vec::pop) {
-        cache.mem = cache.mem.saturating_sub(todo_mem(&k));
-        // (one that was written since has a new id, and is with those)
-        if ids.get(&k) == Some(id) {
-            let h = kv.db.hash(&k);
-            let e = c.lk.shard(h).get(h, &k).filter(|e| !e.expired(now));
-            cache.set(ix, &k, e, false, || id);
-            whole = fits(&cache);
-        }
-        if !whole {
-            break;
-        }
-        done = goes_on();
-        if !done {
-            break;
-        }
-    }
-    if whole && done {
-        cache.todo = Some(Vec::new());
-        // (keys whose time passed, then keys written since the last query)
-        while let Some((exp, k)) = cache.volatile.first().cloned() {
-            if exp > now {
-                break;
+    loop {
+        while let Some((id, k)) = cache.todo.as_mut().and_then(Vec::pop) {
+            cache.mem = cache.mem.saturating_sub(todo_mem(&k));
+            // (one that was written since has a new id, and is with those. One that has none was written and is gone)
+            if ids.get(&k).is_none_or(|i| i == id) {
+                let h = kv.db.hash(&k);
+                let e = c.lk.shard(h).get(h, &k).filter(|e| !e.expired(now) && mine(&e.key));
+                cache.set(ix, &k, e, false, || doc_id(ids, next, &k));
+                whole = fits(&cache);
             }
-            cache.set(ix, &k, None, false, || 0);
-        }
-        let pending: Vec<Bytes> = c.pending().iter().filter(|k| mine(k)).cloned().collect();
-        let mut dirty: Vec<(u64, Bytes)> = std::mem::take(&mut cache.dirty)
-            .into_iter()
-            .map(|k| (ids.get(&k).unwrap_or(0), k))
-            .collect();
-        dirty.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
-        while let Some((_, k)) = dirty.pop() {
-            let h = kv.db.hash(&k);
-            let e = c.lk.shard(h).get(h, &k).filter(|e| !e.expired(now) && mine(&e.key));
-            cache.set(ix, &k, e, false, || doc_id(ids, next, &k));
-            whole = fits(&cache);
             if !whole {
                 break;
             }
-            done = dirty.is_empty() || goes_on();
+            done = goes_on();
             if !done {
-                cache.dirty.extend(dirty.drain(..).map(|(_, k)| k));
                 break;
             }
         }
+        if !whole || !done || cache.dirty.is_empty() {
+            break;
+        }
+        // (the keys written since the last query, or since this one began with them: they are put in order once,
+        // however many parts it takes)
+        let mut todo: Vec<(u64, Bytes)> = std::mem::take(&mut cache.dirty)
+            .into_iter()
+            .map(|k| (ids.get(&k).unwrap_or(0), k))
+            .collect();
+        todo.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
+        cache.mem += todo.iter().map(|(_, k)| todo_mem(k)).sum::<usize>();
+        cache.todo = Some(todo);
+    }
+    // (keys whose time passed)
+    while whole && done {
+        match cache.volatile.first().cloned() {
+            Some((exp, k)) if exp <= now => cache.set(ix, &k, None, false, || 0),
+            _ => break,
+        }
+        done = goes_on();
+    }
+    if whole && done {
+        let pending: Vec<Bytes> = c.pending().iter().filter(|k| mine(k)).cloned().collect();
         // (what this very transaction wrote: all of it, or the query is not run)
         for k in &pending {
             if !whole || !done {
@@ -984,6 +979,8 @@ fn update(c: &mut Ctx, ix: &Index, ft: &mut Ft, until: &Until) -> Result<bool, R
 }
 
 /// The documents of the index now, in the order of their ids, and the counts to score with: see [`update`].
+///
+/// `ix` is of the indexes as they are with the locks that `c` has.
 fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>, &Stats) -> T) -> Result<T, Reply> {
     use std::sync::atomic::Ordering::Relaxed;
     let kv = c.kv;
@@ -1004,46 +1001,73 @@ fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>
     r
 }
 
+/// What [`ahead`] built stays while its command runs: another command would build its own index in its place.
+pub(crate) type Built<'a> = Option<std::sync::MutexGuard<'a, ()>>;
+
 /// Before a command that reads an index, with nothing locked: builds what is missing of it part by part, so that the
 /// other commands go on meanwhile. (Within a transaction or a script the command does it itself, and has a limit of time.)
-pub(crate) fn ahead(kv: &crate::Kv, a: &[Bytes]) -> Result<(), Reply> {
+pub(crate) fn ahead<'a>(kv: &'a crate::Kv, a: &[Bytes]) -> Result<Built<'a>, Reply> {
+    use std::sync::atomic::Ordering::Relaxed;
     const PART: std::time::Duration = std::time::Duration::from_millis(50);
     // (fewer changes than this are no work)
     const FEW: usize = 256;
     let reads = ["ft.search", "ft.aggregate", "ft.info", "ft.tagvals"];
     let Some(name) = a.get(1).filter(|_| reads.iter().any(|r| eq(&a[0], r))) else {
-        return Ok(());
+        return Ok(None);
     };
     let name = String::from_utf8_lossy(name).to_string();
-    let mut begun = false;
+    // (one after the other: two that do not fit together would each begin anew when the other has gone on)
+    let mut built: Built = None;
     loop {
-        let ix = {
+        {
             let ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(ix) = ft.idx.get(&name) else { return Ok(()) };
-            match ft.cache.get(&name) {
-                Some(c) if c.todo.as_ref().is_some_and(Vec::is_empty) && c.dirty.len() < FEW => return Ok(()),
-                // (there is no room to keep it: the command builds it for itself)
-                None if begun => return Ok(()),
-                _ => ix.clone(),
+            if !ft.idx.contains_key(&name) {
+                return Ok(None);
             }
-        };
-        if crate::time_is_up() || kv.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let ready = |c: &Cache| c.todo.as_ref().is_some_and(Vec::is_empty) && c.dirty.len() < FEW;
+            if ft.cache.get(&name).is_some_and(ready) {
+                return Ok(built);
+            }
+        }
+        if crate::time_is_up() || kv.stop.load(Relaxed) {
             return Err(timeout());
         }
-        begun = true;
+        if built.is_none() {
+            built = match kv.ft_build.try_lock() {
+                Ok(g) => Some(g),
+                Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if built.is_none() {
+                std::thread::sleep(PART / 10);
+                // (it may be the same index)
+                continue;
+            }
+        }
         let mut c = Ctx::new(kv, kv.db.lock_all(), crate::now_ms());
         let done = crate::refuse::run(|| {
             let mut ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
-            let done = update(&mut c, &ix, &mut ft, &Until::after(PART));
-            if kv.over_limit() {
-                ft.cache.clear();
-                kv.ft_mem.store(0, std::sync::atomic::Ordering::Relaxed);
+            // (as it is now that nothing changes: it may have been made anew since the last part)
+            let Some(ix) = ft.idx.get(&name).cloned() else {
+                return Ok(true);
+            };
+            let done = update(&mut c, &ix, &mut ft, &Until::after(PART))?;
+            if kv.over_limit() && ft.cache.len() > 1 {
+                // (those of the others can be built again)
+                ft.cache.retain(|n, _| *n == name);
+                kv.ft_mem.store(ft.mem(), Relaxed);
             }
-            done
+            // (what is whole is there for this command, which forgets it if there is no room to keep it)
+            if !done && kv.over_limit() {
+                ft.cache.clear();
+                kv.ft_mem.store(0, Relaxed);
+                return Err(crate::oom());
+            }
+            Ok(done)
         })??;
         drop(c);
         if done {
-            return Ok(());
+            return Ok(built);
         }
         // (those that wait for a lock get it)
         std::thread::sleep(PART / 10);
@@ -1882,10 +1906,20 @@ struct Stats {
     df: BTreeMap<String, usize>,
     tag_df: FxHashMap<(usize, String), usize>,
     /// The documents of each term and tag value, ids in rising order: what a query has to look at.
-    post: FxHashMap<String, Vec<u64>>,
-    tag_post: FxHashMap<(usize, String), Vec<u64>>,
+    post: FxHashMap<String, Post>,
+    tag_post: FxHashMap<(usize, String), Post>,
     /// Per NUMERIC field: the documents of each value, in the order of the values.
-    num_post: HashMap<usize, BTreeMap<i64, Vec<u64>>>,
+    num_post: HashMap<usize, BTreeMap<i64, Post>>,
+}
+
+/// The documents of a term or value, ids in rising order. Those of a long list that are gone stay in it until there are as
+/// many of them as of the others (half a million documents that leave one after the other would each move all that
+/// are behind it), so a query looks at the documents themselves: [`eval`].
+#[derive(Default)]
+struct Post {
+    ids: Vec<u64>,
+    /// How many of them may be gone.
+    gone: usize,
 }
 
 /// A key that orders numbers as they compare (negative ones below positive ones).
@@ -1899,23 +1933,39 @@ fn num_key(x: f64) -> i64 {
     }
 }
 
-fn post_add(v: &mut Vec<u64>, id: u64) {
-    match v.last() {
-        Some(&l) if l >= id => {
-            if let Err(i) = v.binary_search(&id) {
-                v.insert(i, id);
+impl Post {
+    /// The length from which on ids are not taken out one by one.
+    const LONG: usize = 256;
+
+    fn add(&mut self, id: u64) {
+        match self.ids.last() {
+            Some(&l) if l >= id => {
+                if let Err(i) = self.ids.binary_search(&id) {
+                    self.ids.insert(i, id);
+                }
+            }
+            _ => self.ids.push(id),
+        }
+    }
+
+    /// Takes `id` out; true when none are left. `there`: the documents there are, with this one or without.
+    fn sub(&mut self, id: u64, there: &BTreeMap<u64, Arc<Doc>>) -> bool {
+        if self.ids.len() < Post::LONG && self.gone == 0 {
+            if let Ok(i) = self.ids.binary_search(&id) {
+                self.ids.remove(i);
+            }
+        } else {
+            self.gone += 1;
+            if self.gone * 2 >= self.ids.len() || self.ids.len() < Post::LONG {
+                self.ids.retain(|x| *x != id && there.contains_key(x));
+                self.gone = 0;
+                if self.ids.capacity() > 4 * self.ids.len() {
+                    self.ids.shrink_to_fit();
+                }
             }
         }
-        _ => v.push(id),
+        self.ids.is_empty()
     }
-}
-
-/// Takes `id` out; true when none are left.
-fn post_sub(v: &mut Vec<u64>, id: u64) -> bool {
-    if let Ok(i) = v.binary_search(&id) {
-        v.remove(i);
-    }
-    v.is_empty()
 }
 
 fn idf(n: usize, df: usize) -> f64 {
@@ -1964,7 +2014,7 @@ fn term<'a>(d: &'a Doc, st: &Stats, t: &str, mask: u64) -> Option<R<'a>> {
     }
     Some(R::Term {
         freq: e.freq,
-        idf: idf(st.n, st.post.get(t).map_or(1, Vec::len)),
+        idf: idf(st.n, st.df.get(t).copied().unwrap_or(1)),
         pos: &e.pos,
     })
 }
@@ -2170,9 +2220,9 @@ fn merge(a: &[u64], b: &[u64]) -> Vec<u64> {
 fn candidates(n: &Node, st: &Stats, cost: &Until) -> Result<Option<Vec<u64>>, Reply> {
     cost.step(1)?;
     let found = match n {
-        Node::Token { t, .. } => Some(st.post.get(t).cloned().unwrap_or_default()),
+        Node::Token { t, .. } => Some(st.post.get(t).map(|p| p.ids.clone()).unwrap_or_default()),
         Node::Terms { list, .. } => Some(union(
-            list.iter().filter_map(|t| st.post.get(&**t)).map(|p| &p[..]),
+            list.iter().filter_map(|t| st.post.get(&**t)).map(|p| &p.ids[..]),
             st.n,
             cost,
         )?),
@@ -2212,7 +2262,7 @@ fn candidates(n: &Node, st: &Stats, cost: &Until) -> Result<Option<Vec<u64>>, Re
             }
             let mut all: Vec<u64> = m
                 .range(num_key(*lo)..=num_key(*hi))
-                .flat_map(|(_, v)| v.iter().copied())
+                .flat_map(|(_, v)| v.ids.iter().copied())
                 .collect();
             all.sort_unstable();
             all.dedup();
@@ -2220,7 +2270,7 @@ fn candidates(n: &Node, st: &Stats, cost: &Until) -> Result<Option<Vec<u64>>, Re
         }
         Node::Tag { field, vals } if vals.iter().all(|(_, prefix)| !prefix) => {
             let lists = vals.iter().filter_map(|(v, _)| st.tag_post.get(&(*field, v.clone())));
-            Some(union(lists.map(|p| &p[..]), st.n, cost)?)
+            Some(union(lists.map(|p| &p.ids[..]), st.n, cost)?)
         }
         _ => None,
     };
@@ -2231,12 +2281,15 @@ fn candidates(n: &Node, st: &Stats, cost: &Until) -> Result<Option<Vec<u64>>, Re
 /// than a few times all documents are held.
 fn union<'a>(lists: impl Iterator<Item = &'a [u64]>, n: usize, cost: &Until) -> Result<Vec<u64>, Reply> {
     let mut all: Vec<u64> = Vec::new();
+    let mut most = 2 * n + 4096;
     for p in lists {
         cost.step(1 + p.len() / 16)?;
         all.extend_from_slice(p);
-        if all.len() > 2 * n + 4096 {
+        if all.len() > most {
             all.sort_unstable();
             all.dedup();
+            // (some are of documents that are gone)
+            most = most.max(2 * all.len());
         }
     }
     all.sort_unstable();

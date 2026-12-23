@@ -550,7 +550,9 @@ impl Trace {
 
     fn push(&self, level: u8, name: &str, start_ns: u64, end_ns: u64, attrs: J) {
         if let Ok(mut s) = self.spans.lock() {
-            if s.len() >= Trace::MOST {
+            // (the stages of the request itself, which are over last, say where its time went)
+            let most = if level == 0 { 2 * Trace::MOST } else { Trace::MOST };
+            if s.len() >= most {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 return;
             }

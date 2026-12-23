@@ -1,4 +1,5 @@
 //! Common foundation: errors, configuration, logging, metrics, memory budget.
+pub mod btree;
 pub mod config;
 pub mod error;
 pub mod hash;

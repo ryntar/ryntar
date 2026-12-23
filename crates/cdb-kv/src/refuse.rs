@@ -13,13 +13,15 @@
 //! it asks for [`room`].
 //!
 //! What a command changes without a [`commit`], because it goes on reading after that (an expired key it removes, the
-//! table a map keeps), is a critical section: `cdb_common::sync::Firm`. Those of `std::collections::BTreeMap` are, too:
-//! the standard library does not expect one to be left while it splits a node.
+//! table a map keeps), is a critical section: `cdb_common::sync::Firm`. Ordered maps are those of `cdb_common::btree`: the
+//! ones of the standard library do not expect to be left while they split a node.
 use crate::resp::Reply;
 use std::sync::OnceLock;
 
 /// What the program gives the module to end commands with.
 pub struct Refuser {
+    /// The thread begins with a command of a client: how long the one before waited for memory is not counted against it.
+    pub begin: fn(),
     /// Runs the work, which may be ended at any allocation; why it was.
     pub run: fn(&mut dyn FnMut()) -> Option<String>,
     /// The work begins to change something: it is not ended any more.
@@ -40,6 +42,14 @@ static REFUSER: OnceLock<Refuser> = OnceLock::new();
 /// Commands may be ended from now on.
 pub fn set(r: Refuser) {
     let _ = REFUSER.set(r);
+}
+
+/// A command that stands for itself begins, and is no part of a script or a transaction.
+#[inline]
+pub(crate) fn begin() {
+    if let Some(r) = REFUSER.get() {
+        (r.begin)();
+    }
 }
 
 /// Runs work that may be ended until it calls [`commit`].
@@ -85,6 +95,27 @@ pub(crate) fn fits(bytes: usize) -> Result<(), String> {
         Err(Reply::Err(e)) => Err(e),
         Err(_) => Err("OOM".into()),
     }
+}
+
+/// Something of `bytes` bytes stays with a client or with what is shared by all when the command is over: a subscription,
+/// a command of a transaction, a watched key. Each is little, and nothing else stands in the way of the next, so all of
+/// them together are held against the memory there is, a megabyte at a time.
+pub(crate) fn kept(bytes: usize) -> Result<(), Reply> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    /// Since the memory was looked at last.
+    static KEPT: AtomicUsize = AtomicUsize::new(0);
+    if REFUSER.get().is_none() {
+        return Ok(());
+    }
+    let all = KEPT.fetch_add(bytes, Relaxed).saturating_add(bytes);
+    if all < 1 << 20 {
+        return Ok(());
+    }
+    let r = run(|| room(all));
+    let _ = KEPT.try_update(Relaxed, Relaxed, |k| {
+        Some(if r.is_ok() { 0 } else { k.saturating_sub(bytes) })
+    });
+    r
 }
 
 /// How many bytes there is room for now.

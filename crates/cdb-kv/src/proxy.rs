@@ -107,7 +107,11 @@ impl Up {
         let mut tmp = [0u8; 16 << 10];
         while out.len() < n {
             if let Some(l) = self.scan.end(&self.buf) {
-                out.push(self.buf.drain(..l).collect());
+                // (a long one is not there twice)
+                out.push(match l == self.buf.len() {
+                    true => std::mem::take(&mut self.buf),
+                    false => self.buf.drain(..l).collect(),
+                });
                 continue;
             }
             let r = match self.s.read(&mut tmp) {

@@ -523,10 +523,15 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
             let all: Vec<_> = (0..threads)
                 .map(|_| {
                     s.spawn(memgov::along(|| {
-                        memgov::guarded(|| {
+                        let r = memgov::guarded(|| {
                             work();
                             Ok(())
-                        })
+                        });
+                        if r.is_err() {
+                            // (nothing is left for the others: what they build is of no use)
+                            next.store(n, AtomicOrdering::Relaxed);
+                        }
+                        r
                     }))
                 })
                 .collect();

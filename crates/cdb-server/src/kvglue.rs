@@ -1044,6 +1044,7 @@ fn next_move(
     count: usize,
     target: usize,
     table: &[(u16, u16, usize)],
+    waits: &dyn Fn(u16) -> bool,
 ) -> Option<(u16, u16, usize, String, String)> {
     let now = owners(table);
     let want = owners(&even_table(target));
@@ -1065,7 +1066,7 @@ fn next_move(
         while y + 1 < now.len() && y + 1 - x < 256 && now[y + 1] == from && want[y + 1] == to {
             y += 1;
         }
-        if let (Some(a), Some(b)) = (addr(from), addr(to)) {
+        if let (Some(a), Some(b), false) = (addr(from), addr(to), waits(x as u16)) {
             return Some((x as u16, y as u16, to, a, b));
         }
         x = y + 1;
@@ -1104,6 +1105,12 @@ fn apply_wanted(node: &crate::cluster::Node) -> bool {
     true
 }
 
+/// The ranges whose copy failed, by their first slot: when each is tried again, and how long it waited. A key that does
+/// not fit in the memory of its new shard would block the writes to its slots nearly all the time otherwise, and keep
+/// the other ranges from moving.
+static FAILED: Mutex<crate::btree::BTreeMap<u16, (std::time::Instant, Duration)>> =
+    Mutex::new(crate::btree::BTreeMap::new());
+
 /// One step of a resharding, on the leader: copies a range to its new shard, gives it to that shard in the
 /// state, and has the old shard delete its keys. False when there is nothing to move (or it failed: the
 /// next round tries again).
@@ -1112,7 +1119,9 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
     let (count, _) = layout(&s);
     let table = slot_table(&s, count);
     let target = target_of(&s, count);
-    let Some((from, to, shard, src, dst)) = next_move(&s, count, target, &table) else {
+    let failed = || FAILED.lock().unwrap_or_else(|p| p.into_inner());
+    let waits = |x: u16| failed().get(&x).is_some_and(|f| std::time::Instant::now() < f.0);
+    let Some((from, to, shard, src, dst)) = next_move(&s, count, target, &table, &waits) else {
         if target < count && owners(&table) == owners(&even_table(target)) {
             // (the shards being removed hold no slot: they go, their nodes join the others as replicas)
             let _entry = SHARDS.lock().unwrap_or_else(|p| p.into_inner());
@@ -1148,9 +1157,14 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
         r => {
             cdb_common::log!(Module::Core, Level::Warn, "kv slots not copied"; from = from as u64, to = to as u64, reply = r.unwrap_or_default().as_str());
             let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t, &token]);
+            let mut failed = failed();
+            let wait = failed.get(&from).map_or(Duration::from_millis(500), |f| 2 * f.1);
+            let wait = wait.min(Duration::from_secs(60));
+            failed.insert(from, (std::time::Instant::now() + wait, wait));
             return false;
         }
     }
+    failed().remove(&from);
     {
         // (the entry as it is now: the copy took a while)
         let _entry = SHARDS.lock().unwrap_or_else(|p| p.into_inner());
@@ -2000,6 +2014,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     };
     // (the memory of the process, as `carve_memory` divided it)
     cdb_kv::refuse::set(cdb_kv::refuse::Refuser {
+        begin: crate::memgov::begin,
         run: crate::memgov::command,
         commit: crate::memgov::commit,
         room: crate::memgov::reserve,

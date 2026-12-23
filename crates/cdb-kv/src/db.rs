@@ -1,8 +1,8 @@
 //! The keyspace: 64 shards, each a map ordered by the hash of the key, each under its own lock. The hash order
 //! gives `SCAN` a cursor that survives inserts and deletes, as Redis's reverse-binary cursor does.
 use crate::types::{Bytes, Value};
+use cdb_common::btree::BTreeMap;
 use std::collections::hash_map::RandomState;
-use std::collections::BTreeMap;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -93,11 +93,11 @@ impl Shard {
         }
         // (one walk of the tree: an overwrite replaces the entry in its bucket)
         let old = match self.map.entry(h) {
-            std::collections::btree_map::Entry::Vacant(v) => {
+            cdb_common::btree::Entry::Vacant(v) => {
                 v.insert(Bucket::One(e));
                 None
             }
-            std::collections::btree_map::Entry::Occupied(mut o) => match o.get_mut() {
+            cdb_common::btree::Entry::Occupied(mut o) => match o.get_mut() {
                 Bucket::One(x) if x.key == e.key => Some(std::mem::replace(x, e)),
                 Bucket::One(_) => {
                     let Bucket::One(x) = o.insert(Bucket::Many(Vec::new())) else {

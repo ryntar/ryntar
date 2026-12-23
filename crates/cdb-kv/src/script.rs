@@ -9,9 +9,10 @@ use crate::ctx::Ctx;
 use crate::resp::Reply;
 use crate::types::Bytes;
 use crate::{apply, arity_ok, now_ms, oom, refuse, Kv, Opts, Out, Policy};
+use cdb_common::btree::BTreeMap;
 use mlua::{Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value, Variadic};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 

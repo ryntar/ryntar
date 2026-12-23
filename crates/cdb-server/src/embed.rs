@@ -1003,11 +1003,14 @@ struct Relief(cdb_common::sync::Weak<Core>);
 impl memgov::Relief for Relief {
     fn evict(&self, bytes: usize) -> usize {
         let Some(core) = self.0.upgrade() else { return 0 };
+        // (the expressions of a pipeline are needed again with the next document, and take long to make: they go when
+        // writes have to wait anyway)
+        let last = |n: usize, f: fn(usize) -> usize| if memgov::GOV.writes_wait() { f(n) } else { 0 };
         let caches: [&dyn Fn(usize) -> usize; 4] = [
             &|n| core.api.cache.shrink(n),
             &|n| index::STRUCTS.shrink(n),
-            &crate::ingest::shrink_regexes,
-            &crate::grok::shrink,
+            &|n| last(n, crate::ingest::shrink_regexes),
+            &|n| last(n, crate::grok::shrink),
         ];
         let mut free = 0;
         for shrink in caches {

@@ -253,6 +253,7 @@ version = "1.3.0"
 dependencies = [
  "criterion",
  "libc",
+ "serde",
  "toml",
 ]
 

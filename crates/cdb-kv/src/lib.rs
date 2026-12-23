@@ -40,7 +40,7 @@ use crate::db::Db;
 use crate::pubsub::PubSub;
 use crate::resp::Reply;
 use crate::types::Bytes;
-use std::collections::BTreeMap;
+use cdb_common::btree::BTreeMap;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -272,6 +272,8 @@ pub struct Kv {
     pub(crate) slots_gen: AtomicU64,
     /// About how many bytes the built documents of `FT.SEARCH` take.
     pub(crate) ft_mem: AtomicUsize,
+    /// Held while an index is built part by part.
+    pub(crate) ft_build: std::sync::Mutex<()>,
     /// What this node answers as a Sentinel.
     sentinel_view: RwLock<Option<sentinel::View>>,
     sentinel_on: AtomicBool,
@@ -455,6 +457,7 @@ impl Kv {
             import_at: AtomicI64::new(0),
             slots_gen: AtomicU64::new(0),
             ft_mem: AtomicUsize::new(0),
+            ft_build: Default::default(),
             sentinel_view: RwLock::new(None),
             sentinel_on: AtomicBool::new(false),
             pub_fwd: std::sync::Once::new(),
@@ -749,9 +752,12 @@ impl Kv {
                 };
             }
         }
+        // (what was built for this command stays until it has run)
+        let _built;
         if rec.is_none() && !o.loading && spec.name.starts_with("ft.") {
-            if let Err(e) = cmd::search::ahead(self, argv) {
-                return refused(e);
+            match cmd::search::ahead(self, argv) {
+                Ok(b) => _built = b,
+                Err(e) => return refused(e),
             }
         }
         let lk = if spec.flags & cmd::ALL != 0 {
@@ -1011,7 +1017,7 @@ impl Kv {
     /// Effects of a command after its locks: notifications, index updates, blocked clients.
     fn post(&self, fx: Effects) {
         if fx.flushed {
-            self.ctl.flushed(fx.by);
+            self.ctl.flushed();
         } else if !fx.modified.is_empty() {
             self.ctl.changed(&fx.modified, fx.by);
         }
@@ -1777,7 +1783,8 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     };
     // (what it changed is told to everyone who has to know: the journal, the replicas, the indexes)
     c.firm = Some(cdb_common::sync::Firm::new());
-    if spec.name.starts_with("json.") && json::too_many() {
+    // (one that writes looks at it before it changes anything, see `cmd::json::places`: what was changed is no error)
+    if spec.name.starts_with("json.") && json::too_many() && !spec.write() {
         r = json::too_many_error();
     }
     let dirty = c.dirty();

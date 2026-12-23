@@ -93,6 +93,13 @@ The rules, for whoever changes the code. The module `memgov` has the details.
   all. Commands that take less than 128 KB never are, so those that free memory work when it is short. A command
   first plans: it reads, makes its records and its reply, reserves the room; then it changes. Long replies go to the
   socket in pieces.
+* **What stays when a request is over** (subscriptions, watched keys, queued commands of a transaction, tracking tables
+  and prefixes) is little each time, so no single request is too large. All of it together is held against the memory
+  there is, a megabyte at a time (`refuse::kept`).
+* **The state of the cluster has a limit,** of which the server's own documents may take all and those of clients seven
+  eighths. A long phase of a lifecycle policy is there once for all indices that are in it, not in each of them.
+* **Ordered maps** are those of `cdb_common::btree`. One of the standard library that is left in the middle of an
+  insertion ends the process; `clippy.toml` of the server and of the kv module keeps it out.
 
 `crates/cdb-server/tests/memory.rs` attacks a server, a node and a cluster of two in 640 MB with requests of growing
 size, and starts each again over its files. Whatever is added to the API and can be made long gets an attack there.

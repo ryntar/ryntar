@@ -783,15 +783,16 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             }
         }
     } else if let Some(n) = content_length {
-        if n > limits.max_body {
-            // the body would have to be read to the end to keep the connection; it is closed instead
-            return Err(too_large(limits));
-        }
-        // (a write of another node was admitted there: refused here, the primary would give the replica up)
+        // (a write of another node was admitted there: refused here, the primary would give the replica up. And a state
+        // that is too long for the masters that follow would leave the cluster without one)
         let node = target.starts_with("/_internal/")
             && all(crate::auth::CLUSTER_HEADER)
                 .next()
                 .is_some_and(crate::auth::is_cluster_secret);
+        if n > limits.max_body && !node {
+            // the body would have to be read to the end to keep the connection; it is closed instead
+            return Err(too_large(limits));
+        }
         // (a message of the masters is the heartbeat, too: without it the follower would stand for election)
         if node && n >= crate::memgov::BODY_COUNTED && !target.starts_with("/_internal/raft/") {
             // (it does not wait for the room of bodies, only for memory there is none of)

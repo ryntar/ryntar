@@ -658,7 +658,7 @@ const GROWING: [&str; 10] = [
 ];
 
 /// The documents the server keeps itself: with the state full, a kv shard still gets a primary, and an index its next
-/// step.
+/// step. A part of the limit is for them alone; they have none beyond it.
 const OWN: [&str; 4] = [
     "kv",
     crate::ilmrun::STATE,
@@ -717,13 +717,17 @@ impl StateMachine for Sm {
         }
         let before = self.get();
         let (text, limit) = (cmd.get(), state_limit(&before));
-        let grows = |c: &Op| GROWING.contains(&&*c.op) && !c.section.as_ref().is_some_and(|s| OWN.contains(&&**s));
+        let grows = |c: &Op| GROWING.contains(&&*c.op);
         let Some(op) = serde_json::from_str::<Op>(text).ok().filter(grows) else {
             return Ok(());
         };
         if limit == usize::MAX {
             return Ok(());
         }
+        let limit = match op.section.as_ref().is_some_and(|s| OWN.contains(&&**s)) {
+            true => limit,
+            false => limit / 8 * 7,
+        };
         // (each of the indices named gets it)
         let own = util::tree_bytes(text.as_bytes()).saturating_mul(op.names.len().max(1)) + (4 << 10);
         let last = || self.size.lock().unwrap_or_else(|p| p.into_inner());
@@ -763,6 +767,9 @@ impl StateMachine for Sm {
     }
     fn snapshot(&self) -> Box<serde_json::value::RawValue> {
         crate::raft::text_of(&*self.get())
+    }
+    fn write_snapshot(&self, w: &mut dyn std::io::Write) -> serde_json::Result<()> {
+        serde_json::to_writer(w, &*self.get())
     }
     fn restore(&self, snap: &str) {
         if let Ok(s) = util::read_deep::<CState>(snap.as_bytes()) {
@@ -4041,9 +4048,10 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
             all,
         })
         .collect();
-    let tree = |m: &Mapping| serde_json::to_vec(m).map_or(0, |t| util::tree_bytes(&t));
-    let sizes: Vec<usize> = match cmds.len() {
-        1 => vec![0],
+    // (in memory, and as text)
+    let tree = |m: &Mapping| serde_json::to_vec(m).map_or((0, 0), |t| (util::tree_bytes(&t), t.len()));
+    let sizes: Vec<(usize, usize)> = match cmds.len() {
+        1 => vec![(0, 0)],
         _ => made.iter().map(|m| tree(&m.1)).collect(),
     };
     // (one command for all of them, which the masters take whole or not at all, if the smallest node has the memory for
@@ -4052,13 +4060,16 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let limit = state_limit(&state);
     let most = if all { limit / 8 } else { 0 };
     let mut parts: Vec<&[Merge]> = Vec::new();
-    let (mut from, mut held) = (0, 0usize);
-    for (k, size) in sizes.iter().enumerate() {
-        if k > from && held + size > most {
+    // (every master that follows gets the text in one message, which is the heartbeat, too)
+    const TEXT: usize = 16 << 20;
+    let (mut from, mut held, mut text) = (0, 0usize, 0usize);
+    for (k, (size, len)) in sizes.iter().enumerate() {
+        if k > from && (held + size > most || text + len > TEXT) {
             parts.push(&cmds[from..k]);
-            (from, held) = (k, 0);
+            (from, held, text) = (k, 0, 0);
         }
         held += size;
+        text += len;
     }
     parts.push(&cmds[from..]);
     if parts.len() > 1 && limit != usize::MAX {
@@ -4066,8 +4077,8 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         let had = list
             .iter()
             .filter_map(|i| state.indices.get(&i.name))
-            .map(|im| tree(&im.mapping));
-        let more = sizes.iter().sum::<usize>().saturating_sub(had.sum());
+            .map(|im| tree(&im.mapping).0);
+        let more = sizes.iter().map(|s| s.0).sum::<usize>().saturating_sub(had.sum());
         let after = weight(&state) + more;
         if more > 0 && after > limit {
             return Err(crate::qmem::parent_error("<cluster_state>", after, limit));

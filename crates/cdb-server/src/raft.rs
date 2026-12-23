@@ -21,6 +21,10 @@ pub trait StateMachine: Send + Sync {
     }
     /// (a JSON text)
     fn snapshot(&self) -> Box<RawValue>;
+    /// [`StateMachine::snapshot`] into a file, without the text in memory.
+    fn write_snapshot(&self, w: &mut dyn std::io::Write) -> serde_json::Result<()> {
+        serde_json::to_writer(w, &self.snapshot())
+    }
     fn restore(&self, snap: &str);
 }
 
@@ -46,7 +50,26 @@ impl Entry {
 
 pub fn text_of<T: Serialize>(v: &T) -> Box<RawValue> {
     let null = || RawValue::from_string("null".into()).unwrap_or_default();
-    serde_json::value::to_raw_value(v).unwrap_or_else(|_| null())
+    // (its length first: a buffer that grows is there twice, and the state is long)
+    struct Len(usize);
+    impl std::io::Write for Len {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = Len(0);
+    if serde_json::to_writer(&mut n, v).is_err() {
+        return null();
+    }
+    let mut text = Vec::with_capacity(n.0);
+    let made = serde_json::to_writer(&mut text, v).ok();
+    made.and_then(|()| String::from_utf8(text).ok())
+        .and_then(|t| RawValue::from_string(t).ok())
+        .unwrap_or_else(null)
 }
 
 /// What a leader sends: a part of its log, or its snapshot.
@@ -79,7 +102,8 @@ pub enum Role {
     Leader,
 }
 
-#[derive(Serialize, Deserialize)]
+/// (written by [`Raft::write_with`])
+#[derive(Deserialize)]
 struct Persist {
     term: u64,
     voted_for: Option<String>,
@@ -174,6 +198,9 @@ const COMPACT_BYTES: usize = 8 << 20;
 /// Entries per AppendEntries RPC, and bytes after which no further one goes with it.
 const BATCH: usize = 256;
 const BATCH_BYTES: usize = 4 << 20;
+/// The longest command: masters of 1.3.0 and before take no message over 100 MB, and one that was in the log and could
+/// not be sent would end the cluster.
+const MOST_BYTES: usize = 90 << 20;
 
 fn election_timeout() -> Duration {
     // 1.0–2.0 s: with headroom for scheduler delays in containers
@@ -265,6 +292,15 @@ impl Raft {
 
     /// Durably replace the state file: temp file + fsync, atomic rename, fsync of the directory.
     fn write(&self, p: &Persist) -> Result<(), String> {
+        self.write_with(p, &|w| serde_json::to_writer(w, &*p.snap))
+    }
+
+    /// [`Raft::write`] with the snapshot that `snap` writes in the place of the one in `p`.
+    fn write_with(
+        &self,
+        p: &Persist,
+        snap: &dyn Fn(&mut dyn std::io::Write) -> serde_json::Result<()>,
+    ) -> Result<(), String> {
         #[cfg(test)]
         if self.fail_persist.load(Ordering::Relaxed) {
             return Err("injected persistence failure".into());
@@ -273,7 +309,18 @@ impl Raft {
         let io = |e: std::io::Error| e.to_string();
         let tmp = self.path.with_extension("tmp");
         let mut f = std::io::BufWriter::with_capacity(64 << 10, std::fs::File::create(&tmp).map_err(io)?);
-        serde_json::to_writer(&mut f, p).map_err(|e| e.to_string())?;
+        let json = |e: serde_json::Error| e.to_string();
+        let vote = serde_json::to_string(&p.voted_for).map_err(json)?;
+        write!(
+            f,
+            "{{\"term\":{},\"voted_for\":{vote},\"snap_index\":{},\"snap_term\":{},\"snap\":",
+            p.term, p.snap_index, p.snap_term
+        )
+        .map_err(io)?;
+        snap(&mut f).map_err(json)?;
+        f.write_all(b",\"log\":").map_err(io)?;
+        serde_json::to_writer(&mut f, &p.log).map_err(json)?;
+        f.write_all(b"}").map_err(io)?;
         f.flush().map_err(io)?;
         let f = f.into_inner().map_err(|e| e.to_string())?;
         f.sync_all().map_err(io)?;
@@ -531,7 +578,7 @@ impl Raft {
         };
         // (the answer tells how it was when this was asked: it may be read long after)
         let asked = Instant::now();
-        let Some(r) = self.rpc(addr, "append", &req) else {
+        let Some(r) = self.rpc_append(addr, req) else {
             return;
         };
         let mut i = self.lock();
@@ -603,13 +650,16 @@ impl Raft {
                 voted_for: i.p.voted_for.clone(),
                 snap_index: upto,
                 snap_term: i.term_at(upto).unwrap_or(0),
-                snap: self.sm.snapshot().into(),
+                snap: text_of(&J::Null).into(),
                 log: i.p.log[i.pos(upto) + 1..].to_vec(),
             };
             // swap only after the compacted state is durable; on error keep the longer log and retry later
-            if self.write(&np).is_ok() {
+            // (the state goes into the file as it is, and its text is made when the one before is gone: this thread cannot
+            // be refused, and has the tree and one text at the most. The lock is held, nothing changes it meanwhile)
+            if self.write_with(&np, &|w| self.sm.write_snapshot(w)).is_ok() {
                 i.p = np;
                 i.dirty = false;
+                i.p.snap = self.sm.snapshot().into();
             }
         }
         self.cv.notify_all();
@@ -627,6 +677,33 @@ impl Raft {
     fn rpc(&self, addr: &str, what: &str, body: &impl Serialize) -> Option<J> {
         let body = serde_json::to_string(body).ok()?;
         let r = self.request(addr, what).send_string(&body).ok()?;
+        serde_json::from_str(&r.into_string().ok()?).ok()
+    }
+
+    /// Sends an [`Append`]. The text of a snapshot goes out as it is: one for each master, beside the one that is kept,
+    /// would not fit in the memory there is.
+    fn rpc_append(&self, addr: &str, req: Append) -> Option<J> {
+        use std::io::Read;
+        let Some(s) = req.snapshot else {
+            return self.rpc(addr, "append", &req);
+        };
+        let head = format!(
+            "{{\"term\":{},\"leader\":{},\"commit\":{},\"snapshot\":{{\"index\":{},\"term\":{},\"state\":",
+            req.term,
+            J::from(req.leader),
+            req.commit,
+            s.index,
+            s.term
+        );
+        let (state, tail) = (s.state.get().as_bytes(), "}}");
+        let len = head.len() + state.len() + tail.len();
+        let r = self
+            .request(addr, "append")
+            // (longer than a heartbeat may take)
+            .timeout(Duration::from_secs(3 + (len >> 20) as u64))
+            .set("content-length", &len.to_string())
+            .send(head.as_bytes().chain(state).chain(tail.as_bytes()))
+            .ok()?;
         serde_json::from_str(&r.into_string().ok()?).ok()
     }
 
@@ -779,6 +856,16 @@ impl Raft {
     /// Propose a command. On the leader — append and wait for it to be applied; otherwise — forward to the leader.
     /// It is refused before it is appended, or not at all: every master has to hold and apply it then.
     pub fn propose(&self, cmd: Arc<RawValue>) -> EsResult<J> {
+        if cmd.get().len() > MOST_BYTES {
+            return Err(EsError::new(
+                413,
+                "content_too_large_exception",
+                format!(
+                    "the change of the cluster state takes {} bytes, more than the limit of [{MOST_BYTES}]",
+                    cmd.get().len()
+                ),
+            ));
+        }
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut admitted = false;
         loop {

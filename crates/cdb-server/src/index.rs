@@ -2212,6 +2212,12 @@ fn lookup_in<'a>(
 }
 
 impl Shard {
+    /// The most rows of a merge, by what the last ones had memory for.
+    fn fewer_rows(&self) -> u64 {
+        let f = *self.fewer.lock().unwrap_or_else(|p| p.into_inner());
+        f.filter(|f| std::time::Instant::now() < f.1).map_or(u64::MAX, |f| f.0)
+    }
+
     /// Whether a merge of the shard runs now (index stats: `merges.current`).
     pub fn merging_now(&self) -> bool {
         matches!(self.merging.try_lock(), Err(cdb_common::sync::TryLockError::WouldBlock))
@@ -2381,11 +2387,15 @@ pub struct Shard {
     /// side by side (one of them would be thrown away, its sources kept on disk until it is). In it: before when the
     /// background ones are not tried again, after one that did not fit into the memory
     merging: Mutex<Option<std::time::Instant>>,
+    /// After a merge there was no memory for: the most rows of the next ones, and until when.
+    fewer: Mutex<Option<(u64, std::time::Instant)>>,
     snap: RwLock<Arc<ShardSnapshot>>,
 }
 
 /// A merge that was refused for want of memory filled it before: it is not tried again at once.
 const MERGE_AGAIN: std::time::Duration = std::time::Duration::from_secs(20);
+/// For how long merges are smaller after one there was no memory for: what took the memory may be gone.
+const MERGE_LESS: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl Shard {
     /// The write state once no batch is being written out: what a refresh, a recovery or a replica operation
@@ -3038,6 +3048,7 @@ impl Index {
                 }),
                 settled: cdb_common::sync::Condvar::new(),
                 merging: Mutex::new(None),
+                fewer: Mutex::new(None),
                 snap: RwLock::new(Arc::new(ShardSnapshot::default())),
             })
             .collect();
@@ -4422,10 +4433,14 @@ impl Index {
                 if let Some(analyzer) = &def.token_count {
                     if let J::String(text) = x {
                         let an = self.analyzers.get(analyzer)?;
-                        let n = match crate::memgov::is_acknowledged() {
-                            false => Some(an.analyze(text).len()),
+                        use crate::memgov;
+                        let n = if memgov::must() {
                             // (the field may be younger than the document: see `text::each_term`)
-                            true => an.analyze_stored(text, |t| t.map(|t| t.len())),
+                            an.analyze_stored(text, |t| t.map(|t| t.len()))
+                        } else if memgov::is_acknowledged() {
+                            Some(an.analyze_accepted(text).len())
+                        } else {
+                            Some(an.analyze(text).len())
                         };
                         match n {
                             Some(n) => got.push(Val::I(n as i64)),
@@ -6290,7 +6305,7 @@ impl Index {
     pub(crate) fn merge_wanted(&self, shard_id: u32) -> bool {
         self.shards.get(shard_id as usize).is_some_and(|shard| {
             let snap = shard.snapshot();
-            let max_rows = self.merge_rows_max(&snap.segs);
+            let max_rows = self.merge_rows_max(&snap.segs).min(shard.fewer_rows());
             crate::merge_policy::pick_within(&Self::merge_sizes(&snap.segs), max_rows).is_some()
         })
     }
@@ -6307,7 +6322,8 @@ impl Index {
         let mapping = self.mapping();
         let mut links: HashMap<u32, u64> = HashMap::new();
         let mut vectors: HashMap<u32, u64> = HashMap::new();
-        for d in segs.iter().flat_map(|s| s.seg.vectors.iter()) {
+        let tables = segs.iter().flat_map(|s| s.seg.nested.iter()).map(|t| &t.seg.vectors);
+        for d in segs.iter().map(|s| &s.seg.vectors).chain(tables).flatten() {
             let elem = if d.elem == crate::vectors::Elem::Float { 9 } else { 2 };
             // (read from the sources, gathered, and for floats in their int8 form; the links of the graph)
             let links = *links
@@ -6608,8 +6624,11 @@ impl Index {
         }
         *merging = None;
         let snap = shard.snapshot();
-        let picks =
-            crate::merge_policy::pick_many(&Self::merge_sizes(&snap.segs), width, self.merge_rows_max(&snap.segs));
+        let max_rows = self.merge_rows_max(&snap.segs).min(shard.fewer_rows());
+        let sizes = Self::merge_sizes(&snap.segs);
+        let picks = crate::merge_policy::pick_many(&sizes, width, max_rows);
+        let rows = |p: &Vec<usize>| p.iter().map(|i| sizes[*i].live).sum::<u64>();
+        let most = picks.iter().map(rows).max().unwrap_or(0);
         if picks.is_empty() {
             return Ok(false);
         }
@@ -6665,6 +6684,9 @@ impl Index {
             Some(e) => {
                 if e.status == 429 {
                     *merging = Some(std::time::Instant::now() + MERGE_AGAIN);
+                    // (the same one again would be refused again, and all it had read would be read for nothing)
+                    let less = (most / 2, std::time::Instant::now() + MERGE_LESS);
+                    *shard.fewer.lock().unwrap_or_else(|p| p.into_inner()) = Some(less);
                 }
                 Err(e)
             }
@@ -8303,6 +8325,7 @@ impl Index {
             cache: self.cache.clone(),
         };
         drop(firm);
+        crate::vectors::queue_missing(&seg, &self.mapping());
         crate::segparts::rebuild_one(self, &seg, crate::segparts::Rebuild::Opened)?;
         Ok(seg)
     }

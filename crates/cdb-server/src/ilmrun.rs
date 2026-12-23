@@ -22,6 +22,54 @@ use crate::error::{EsError, EsResult};
 use crate::index::Index;
 
 pub(crate) const STATE: &str = "ilm_state";
+
+/// Definitions of phases that are too long to be in the state of every index that is in them, by their hash. An index
+/// keeps the one it entered the phase with, whatever becomes of the policy.
+pub(crate) const DEFS: &str = "ilm_phases";
+
+/// The longest definition (as text) that is in the state of the index itself, where versions before 1.3.1 look for it.
+const SHORT_DEF: usize = 2 << 10;
+
+/// Puts the definition of the phase an index enters into its state. (Before the state itself is kept: one that names a
+/// definition finds it.)
+fn enter_phase(srv: &Server, st: &mut Map<String, J>, policy: &str, stored: &J, def: &J) -> EsResult<()> {
+    let mut run = json!({
+        "policy": policy, "version": stored["version"], "modified_date_in_millis": stored["modified_date"]
+    });
+    let text = def.to_string();
+    if text.len() <= SHORT_DEF {
+        run["phase_definition"] = shown_phase(def);
+        st.insert("phase_def".into(), def.clone());
+        st.remove("phase_ref");
+    } else {
+        let id: String = <sha1::Sha1 as sha1::Digest>::digest(text.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        drop(text);
+        if srv.meta_doc(DEFS, &id).is_none() {
+            srv.meta_put(DEFS, &id, def.clone())?;
+        }
+        st.insert("phase_ref".into(), json!(id));
+        st.remove("phase_def");
+    }
+    st.insert("phase_execution".into(), run);
+    Ok(())
+}
+
+/// The definition of the phase an index is in.
+fn phase_def(srv: &Server, st: &Map<String, J>) -> Arc<J> {
+    let null = || Arc::new(J::Null);
+    let Some(id) = st.get("phase_ref").and_then(|r| r.as_str()) else {
+        return st.get("phase_def").cloned().map_or_else(null, Arc::new);
+    };
+    srv.meta_doc(DEFS, id).unwrap_or_else(|| {
+        // (as the policy has it now)
+        let policy = srv.meta_doc("ilm_policies", get_str(st, "policy"));
+        let def = policy.and_then(|p| p["policy"]["phases"].get(get_str(st, "phase")).cloned());
+        def.map_or_else(null, Arc::new)
+    })
+}
 pub(crate) const STATUS: &str = "ilm_status";
 const PHASES: [&str; 5] = ["hot", "warm", "cold", "frozen", "delete"];
 
@@ -546,16 +594,9 @@ fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
             if now().saturating_sub(lifecycle_date(i, &st)) < min_age {
                 break;
             }
+            enter_phase(srv, &mut st, &policy, &stored, def)?;
             st.insert("phase".into(), json!(next));
             st.insert("phase_time".into(), json!(now()));
-            st.insert(
-                "phase_execution".into(),
-                json!({
-                    "policy": policy, "phase_definition": shown_phase(def),
-                    "version": stored["version"], "modified_date_in_millis": stored["modified_date"]
-                }),
-            );
-            st.insert("phase_def".into(), def.clone());
             match actions_of(next, def).first() {
                 Some((a, _)) => set_step(&mut st, Some(a), first_step(a)),
                 None => set_step(&mut st, Some("complete"), "complete"),
@@ -564,7 +605,7 @@ fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
         }
         // (what the state takes once more when it is kept)
         crate::memgov::reserve(3 * st.values().map(crate::util::json_heap).sum::<usize>());
-        let def = st.get("phase_def").cloned().unwrap_or(J::Null);
+        let def = phase_def(srv, &st);
         let actions = actions_of(&phase, &def);
         let Some(k) = actions.iter().position(|(a, _)| *a == action.as_str()) else {
             set_step(&mut st, Some("complete"), "complete");
@@ -628,6 +669,8 @@ fn poll_interval(srv: &Server) -> Duration {
 pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
     RUNNER.store(true, Ordering::Relaxed);
     let mut checked: HashMap<String, Instant> = HashMap::new();
+    // (definitions that no index was in a minute ago)
+    let mut idle: HashMap<String, Instant> = HashMap::new();
     while !stop.load(Ordering::Relaxed) {
         // (one second, in pieces: a server being shut down does not wait for it)
         for _ in 0..10 {
@@ -682,6 +725,18 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             let _ = srv.meta_delete(STATE, n);
         }
         checked.retain(|n, _| names.contains(n));
+        // definitions of phases that no index is in any more (one is kept a moment before the state that names it)
+        let defs = srv.meta(DEFS);
+        if !defs.is_empty() || !idle.is_empty() {
+            let states = srv.meta(STATE);
+            let used: HashSet<&str> = states.values().filter_map(|s| s["phase_ref"].as_str()).collect();
+            idle.retain(|d, _| defs.contains_key(d) && !used.contains(d.as_str()));
+            for d in defs.keys().filter(|d| !used.contains(d.as_str())) {
+                if idle.entry(d.clone()).or_insert_with(Instant::now).elapsed() > Duration::from_secs(60) {
+                    let _ = srv.meta_delete(DEFS, d);
+                }
+            }
+        }
     }
 }
 
@@ -741,7 +796,11 @@ pub fn explain(srv: &Server, target: &str, only_managed: bool, only_errors: bool
                     e.insert("step_info".into(), v.clone());
                 }
                 if let Some(v) = st.get("phase_execution") {
-                    e.insert("phase_execution".into(), v.clone());
+                    let mut v = v.clone();
+                    if st.contains_key("phase_ref") {
+                        v["phase_definition"] = shown_phase(&phase_def(srv, &st));
+                    }
+                    e.insert("phase_execution".into(), v);
                 }
             }
         }
@@ -845,13 +904,9 @@ pub fn move_to(srv: &Server, index: &str, body: &J) -> EsResult<J> {
             "step [{{\"phase\":\"{phase}\",\"action\":\"{action}\"}}] for index [{index}] with policy [{policy}] does not exist"
         )));
     }
+    enter_phase(srv, &mut st, &policy, &stored, &def)?;
     st.insert("phase".into(), json!(phase));
     st.insert("phase_time".into(), json!(now()));
-    st.insert("phase_def".into(), def.clone());
-    st.insert(
-        "phase_execution".into(),
-        json!({"policy": policy, "phase_definition": shown_phase(&def), "version": stored["version"], "modified_date_in_millis": stored["modified_date"]}),
-    );
     st.remove("failed_step");
     let step = next
         .get("name")

@@ -3,9 +3,10 @@
 use crate::pubsub::{Conn, Message};
 use crate::resp::{self, Reply};
 use crate::types::Bytes;
+use cdb_common::btree::{BTreeMap, BTreeSet};
 use cdb_common::sync::Mutex;
 use indexmap::IndexMap;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -15,7 +16,8 @@ pub struct Track {
     /// The client that gets the messages (`REDIRECT`), 0: the client itself.
     pub redirect: u64,
     pub bcast: bool,
-    pub prefixes: Vec<Bytes>,
+    /// Of BCAST, none of which begins with another. (The table of all has the same ones: a long name is there once.)
+    pub prefixes: BTreeSet<Arc<[u8]>>,
     pub optin: bool,
     pub optout: bool,
     pub noloop: bool,
@@ -23,17 +25,70 @@ pub struct Track {
     pub caching: Option<bool>,
     /// The redirect client went away (reported once).
     pub broken: bool,
+    /// A command of the client runs, or replies wait to be sent: what the client is told meanwhile comes after them.
+    /// (Before them it would keep the old value for good.)
+    busy: bool,
+    later: Vec<Note>,
+    later_bytes: usize,
 }
 
 #[derive(Default)]
 struct Tables {
     clients: HashMap<u64, Track>,
-    /// Key (stored name) → clients that read it.
-    keys: IndexMap<Bytes, HashSet<u64>, std::hash::RandomState>,
+    /// Key (stored name) → clients that read it, in order.
+    keys: IndexMap<Bytes, Vec<u64>, std::hash::RandomState>,
     /// About the bytes of `keys`.
     size: usize,
-    /// Messages for a client that come after its current reply.
-    later: HashMap<u64, Vec<Note>>,
+    /// The prefixes of BCAST clients, with those of each.
+    prefixes: BTreeMap<Arc<[u8]>, Vec<u64>>,
+}
+
+impl Tables {
+    /// The client has read nothing of what is there.
+    fn unread(&mut self, id: u64) {
+        self.keys.retain(|_, ids| {
+            if let Ok(i) = ids.binary_search(&id) {
+                ids.remove(i);
+            }
+            !ids.is_empty()
+        });
+        self.size = self.keys.iter().map(|(k, ids)| tracked(k, ids.capacity())).sum();
+    }
+
+    fn without_prefixes(&mut self, id: u64) {
+        let had = self.clients.get_mut(&id).map(|t| std::mem::take(&mut t.prefixes));
+        for p in had.unwrap_or_default() {
+            if let Some(ids) = self.prefixes.get_mut(&p) {
+                ids.retain(|x| *x != id);
+                if ids.is_empty() {
+                    self.prefixes.remove(&p);
+                }
+            }
+        }
+    }
+
+    /// The prefixes that any of `keys` (names of the user) begins with.
+    fn prefixes_of<'a>(&'a self, keys: &[&[u8]]) -> BTreeSet<&'a Arc<[u8]>> {
+        use std::ops::Bound::{Included, Unbounded};
+        let mut hit = BTreeSet::new();
+        for k in keys {
+            // (from the longest to the shortest: each is the last one that is not above what is left of the key)
+            let mut left = *k;
+            while let Some((p, _)) = self.prefixes.range::<[u8], _>((Unbounded, Included(left))).next_back() {
+                let same = p.iter().zip(*k).take_while(|(a, b)| a == b).count();
+                if same < p.len() {
+                    left = &k[..same];
+                    continue;
+                }
+                // (those that are shorter were found with it before)
+                if !hit.insert(p) || p.is_empty() {
+                    break;
+                }
+                left = &k[..same - 1];
+            }
+        }
+        hit
+    }
 }
 
 #[derive(Default)]
@@ -53,8 +108,9 @@ pub struct Ctl {
 const MAX_TRACKED: usize = 1_000_000;
 const MAX_TRACKED_BYTES: usize = 128 << 20;
 
-fn tracked(k: &[u8]) -> usize {
-    160 + k.len()
+/// About what a key with a list for `n` clients takes.
+fn tracked(k: &[u8], n: usize) -> usize {
+    160 + k.len() + 8 * n
 }
 
 /// An invalidation message as it is sent: for a client that others are redirected to (RESP2), and in RESP3. All that get the
@@ -155,18 +211,78 @@ impl Ctl {
             .cloned()
     }
 
-    pub fn track(&self, id: u64, t: Track) {
+    /// `CLIENT TRACKING ON` with the options `t`, and of BCAST with `prefixes` beside those the client has.
+    pub fn track(&self, id: u64, t: Track, prefixes: &[&[u8]]) -> Result<(), String> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let show = String::from_utf8_lossy;
+        let mut new = prefixes.to_vec();
+        new.sort_unstable();
         let mut g = self.t.lock().unwrap_or_else(|p| p.into_inner());
-        // (keys read before BCAST give no messages afterwards)
-        if t.bcast {
-            for set in g.keys.values_mut() {
-                set.remove(&id);
+        let g = &mut *g;
+        let old = g.clients.get(&id);
+        if let Some(o) = old {
+            if o.bcast != t.bcast {
+                return Err("ERR You can't switch BCAST mode on/off before disabling tracking for this client, and then re-enabling it with a different mode.".into());
             }
-            g.keys.retain(|_, s| !s.is_empty());
-            g.size = g.keys.keys().map(|k| tracked(k)).sum();
         }
-        g.clients.insert(id, t);
+        if t.bcast && (t.optin || t.optout) {
+            return Err("ERR OPTIN and OPTOUT are not compatible with BCAST".into());
+        }
+        if t.optin && t.optout {
+            return Err("ERR You can't specify both OPTIN mode and OPTOUT mode".into());
+        }
+        // (in order, what begins with a prefix comes right after it)
+        if let Some(w) = new.windows(2).find(|w| w[1].starts_with(w[0])) {
+            return Err(format!("ERR Prefix '{}' overlaps with another provided prefix '{}'. Prefixes for a single client must not overlap.", show(w[0]), show(w[1])));
+        }
+        if let Some(o) = old {
+            if (t.optin && o.optout) || (t.optout && o.optin) {
+                return Err("ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then re-enabling it with a different mode.".into());
+            }
+            for p in &new {
+                // (those of the client do not begin with each other: the one before is the only one this may begin with)
+                let before = o.prefixes.range::<[u8], _>((Unbounded, Excluded(*p))).next_back();
+                let after = o.prefixes.range::<[u8], _>((Excluded(*p), Unbounded)).next();
+                let over = before
+                    .filter(|h| p.starts_with(h))
+                    .or(after.filter(|h| h.starts_with(p)));
+                if let Some(h) = over {
+                    return Err(format!("ERR Prefix '{}' overlaps with an existing prefix '{}'. Prefixes for a single client must not overlap.", show(p), show(h)));
+                }
+            }
+        }
+        if t.bcast && new.is_empty() {
+            new.push(b"");
+        }
+        // (keys read before BCAST give no messages afterwards)
+        if t.bcast && !g.clients.contains_key(&id) {
+            g.unread(id);
+        }
+        let mine = g.clients.entry(id).or_default();
+        // (what it has, and what it is still to be told, stays)
+        *mine = Track {
+            prefixes: std::mem::take(&mut mine.prefixes),
+            busy: mine.busy,
+            later: std::mem::take(&mut mine.later),
+            later_bytes: mine.later_bytes,
+            ..t
+        };
+        for p in new {
+            if mine.prefixes.contains(p) {
+                continue;
+            }
+            let p = g
+                .prefixes
+                .get_key_value(p)
+                .map_or_else(|| Arc::from(p), |(p, _)| p.clone());
+            mine.prefixes.insert(p.clone());
+            let ids = g.prefixes.entry(p).or_default();
+            if let Err(i) = ids.binary_search(&id) {
+                ids.insert(i, id);
+            }
+        }
         self.tracking.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn untrack(&self, id: u64) {
@@ -174,18 +290,33 @@ impl Ctl {
             return;
         }
         let mut g = self.t.lock().unwrap_or_else(|p| p.into_inner());
+        g.without_prefixes(id);
         if g.clients.remove(&id).is_none() {
             return;
         }
-        for set in g.keys.values_mut() {
-            set.remove(&id);
-        }
-        g.keys.retain(|_, s| !s.is_empty());
-        g.size = g.keys.keys().map(|k| tracked(k)).sum();
-        g.later.remove(&id);
+        g.unread(id);
         if g.clients.is_empty() {
             self.tracking.store(false, Ordering::Relaxed);
         }
+    }
+
+    /// The client begins a command: what it is to be told from now on waits for [`Ctl::told`].
+    pub fn begin(&self, id: u64) {
+        let mut g = self.t.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(t) = g.clients.get_mut(&id) {
+            t.busy = true;
+        }
+    }
+
+    /// What the client was to be told meanwhile; `over`: its replies are sent, and it is told at once again.
+    pub fn told(&self, id: u64, over: bool) -> Vec<Note> {
+        let mut g = self.t.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(t) = g.clients.get_mut(&id) else {
+            return Vec::new();
+        };
+        t.busy = !over;
+        t.later_bytes = 0;
+        std::mem::take(&mut t.later)
     }
 
     pub fn set_caching(&self, id: u64, v: Option<bool>) {
@@ -220,30 +351,43 @@ impl Ctl {
             return;
         }
         for k in keys {
-            if let Some(ids) = g.keys.get_mut(k) {
-                ids.insert(id);
-                continue;
-            }
             // (too many, or too little memory: some are forgotten, as if they had changed)
             loop {
-                // (a table that is full is made anew, twice as large)
-                let table = match g.keys.len() == g.keys.capacity() {
-                    true => 2 * 160 * g.keys.len(),
-                    false => 0,
+                let there = g
+                    .keys
+                    .get(k)
+                    .map(|ids| (ids.binary_search(&id), ids.len(), ids.capacity()));
+                let (more, table) = match there {
+                    Some((Ok(_), ..)) => break,
+                    // (a list that is full is made anew, twice as long, and so is the table)
+                    Some((Err(_), len, cap)) if len == cap => (8 * cap.max(1), 0),
+                    Some(_) => (0, 0),
+                    None if g.keys.len() == g.keys.capacity() => (tracked(k, 1), 2 * 160 * g.keys.len()),
+                    None => (tracked(k, 1), 0),
                 };
-                if g.keys.len() < MAX_TRACKED
-                    && g.size + tracked(k) <= MAX_TRACKED_BYTES
-                    && crate::refuse::left() >= 2 * tracked(k) + table
-                {
-                    g.size += tracked(k);
-                    g.keys.insert(k.clone(), HashSet::from([id]));
+                let fits = g.size + more <= MAX_TRACKED_BYTES
+                    && (there.is_some() || g.keys.len() < MAX_TRACKED)
+                    && (more == 0 || crate::refuse::left() >= 2 * more + table);
+                if fits {
+                    g.size += more;
+                    match (there, g.keys.get_mut(k)) {
+                        (Some((Err(i), ..)), Some(ids)) => {
+                            if more > 0 {
+                                ids.reserve_exact(ids.len().max(1));
+                            }
+                            ids.insert(i, id);
+                        }
+                        _ => {
+                            g.keys.insert(k.clone(), vec![id]);
+                        }
+                    }
                     break;
                 }
                 let Some((old, ids)) = g.keys.swap_remove_index(0) else {
                     self.deliver(&mut g, id, &note(Some(&[k])));
                     break;
                 };
-                g.size = g.size.saturating_sub(tracked(&old));
+                g.size = g.size.saturating_sub(tracked(&old, ids.capacity()));
                 let n = note(Some(&[&old]));
                 for id in ids {
                     self.deliver(&mut g, id, &n);
@@ -271,10 +415,10 @@ impl Ctl {
         }
         let mut g = self.t.lock().unwrap_or_else(|p| p.into_inner());
         // (keys that the same clients have read go in one message, which they share)
-        let mut same: Option<(HashSet<u64>, Vec<&Bytes>)> = None;
+        let mut same: Option<(Vec<u64>, Vec<&Bytes>)> = None;
         for k in keys {
             let Some(ids) = g.keys.swap_remove(k) else { continue };
-            g.size = g.size.saturating_sub(tracked(k));
+            g.size = g.size.saturating_sub(tracked(k, ids.capacity()));
             match &mut same {
                 Some((of, ks)) if *of == ids => ks.push(k),
                 _ => {
@@ -287,58 +431,53 @@ impl Ctl {
         if let Some((of, ks)) = same {
             self.tell(&mut g, of, &note(Some(&ks)), by);
         }
-        // (BCAST: one message for every prefix, as Redis sends them)
-        let mut bcast: Vec<(&Bytes, u64, usize)> = Vec::new();
-        for (id, t) in g.clients.iter().filter(|(_, t)| t.bcast) {
-            for (i, p) in t.prefixes.iter().enumerate() {
-                if keys.iter().any(|k| crate::dbs::user(k).starts_with(p)) {
-                    bcast.push((p, *id, i));
-                }
-            }
+        // (BCAST: one message for every prefix, as Redis sends them. There may be very many of both: the keys are in order,
+        // so that those of a prefix are next to one another)
+        if g.prefixes.is_empty() {
+            return;
         }
-        bcast.sort_unstable();
-        let bcast: Vec<(u64, usize)> = bcast.into_iter().map(|(_, id, i)| (id, i)).collect();
+        let mut ks: Vec<(&[u8], &Bytes)> = keys.iter().map(|k| (crate::dbs::user(k), k)).collect();
+        ks.sort_unstable();
+        ks.dedup();
+        let names: Vec<&[u8]> = ks.iter().map(|k| k.0).collect();
+        let hits: Vec<(std::ops::Range<usize>, Vec<u64>)> = g
+            .prefixes_of(&names)
+            .into_iter()
+            .map(|p| {
+                let from = names.partition_point(|k| *k < &p[..]);
+                let n = names[from..].partition_point(|k| k.starts_with(p));
+                (from..from + n, g.prefixes.get(p).cloned().unwrap_or_default())
+            })
+            .collect();
         // (prefixes of the same keys share one, too. There is one at a time, beside those that wait for clients that do not
         // read.)
-        let mut last: Option<(Vec<&Bytes>, Note)> = None;
-        for (id, i) in bcast {
-            let Some(p) = g.clients.get(&id).and_then(|t| t.prefixes.get(i)) else {
-                continue;
-            };
-            let ks: Vec<&Bytes> = keys.iter().filter(|k| crate::dbs::user(k).starts_with(p)).collect();
-            if ks.is_empty() {
-                continue;
-            }
-            let known = |(l, _): &(Vec<&Bytes>, Note)| {
-                l.len() == ks.len() && l.iter().zip(&ks).all(|(a, b)| std::ptr::eq(*a, *b))
-            };
-            let (ks, n) = match last.take_if(|l| known(l)) {
-                Some(l) => l,
+        let mut last: Option<(std::ops::Range<usize>, Note)> = None;
+        for (of, ids) in hits {
+            let n = match last.take_if(|l| l.0 == of) {
+                Some((_, n)) => n,
                 None => {
                     // (the one before goes first)
                     drop(last.take());
-                    let n = note(Some(&ks));
-                    (ks, n)
+                    let ks: Vec<&Bytes> = ks[of.clone()].iter().map(|k| k.1).collect();
+                    note(Some(&ks))
                 }
             };
-            self.tell(&mut g, [id], &n, by);
-            last = Some((ks, n));
+            self.tell(&mut g, ids, &n, by);
+            last = Some((of, n));
         }
     }
 
-    /// Sends a message to `ids`; the one for `by`, whose command it is about, comes after its reply.
+    /// Sends a message to `ids`, which client `by` gave rise to.
     fn tell(&self, g: &mut Tables, ids: impl IntoIterator<Item = u64>, n: &Note, by: u64) {
         for id in ids {
-            if id != by {
+            if id != by || !g.clients.get(&id).is_some_and(|t| t.noloop) {
                 self.deliver(g, id, n);
-            } else if !g.clients.get(&id).is_some_and(|t| t.noloop) {
-                g.later.entry(id).or_default().push(n.clone());
             }
         }
     }
 
     /// FLUSHALL/FLUSHDB: every tracking client gets an invalidation of all keys (null).
-    pub fn flushed(&self, by: u64) {
+    pub fn flushed(&self) {
         if !self.tracking.load(Ordering::Relaxed) {
             return;
         }
@@ -348,25 +487,8 @@ impl Ctl {
         let ids: Vec<u64> = g.clients.keys().copied().collect();
         let n = note(None);
         for id in ids {
-            if id == by {
-                g.later.entry(id).or_default().push(n.clone());
-                continue;
-            }
             self.deliver(&mut g, id, &n);
         }
-    }
-
-    /// Messages for `id` that wait for the end of its reply.
-    pub fn take_later(&self, id: u64) -> Vec<Note> {
-        if !self.tracking.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
-        self.t
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .later
-            .remove(&id)
-            .unwrap_or_default()
     }
 
     /// The message for a client that tracks: to itself (RESP3) or to its redirect client.
@@ -386,36 +508,102 @@ impl Ctl {
             }
             return;
         };
-        if c.v3() {
-            c.post(&n[1]);
-        } else if t.redirect != 0 {
-            c.post(&n[0]);
+        let m = match (c.v3(), t.redirect) {
+            (true, _) => &n[1],
+            (false, 0) => return,
+            _ => &n[0],
+        };
+        if !t.busy || target != id {
+            c.post(m);
+            return;
         }
-    }
-
-    /// The message itself for the client's own connection (after its reply).
-    pub fn later_message<'n>(&self, id: u64, n: &'n Note) -> Option<(Arc<Conn>, &'n Message)> {
-        let g = self.t.lock().unwrap_or_else(|p| p.into_inner());
-        let t = g.clients.get(&id)?;
-        let target = if t.redirect != 0 { t.redirect } else { id };
-        let c = self.conn(target)?;
-        if c.v3() {
-            Some((c, &n[1]))
-        } else if t.redirect != 0 {
-            Some((c, &n[0]))
-        } else {
-            None
+        // (it waits, as what a client does not read does: see `Conn::post`)
+        t.later_bytes += m.len() + 200;
+        let much = t.later_bytes > 1 << 20 && crate::refuse::left() < t.later_bytes;
+        if much || t.later_bytes > crate::pubsub::MAX_QUEUE {
+            (t.later, t.later_bytes) = (Vec::new(), 0);
+            c.kill();
+            return;
         }
+        t.later.push(n.clone());
     }
 
     /// `INFO`: tracked keys, (key, client) pairs, BCAST prefixes, tracking clients.
     pub fn stats(&self) -> (usize, usize, usize, usize) {
         let g = self.t.lock().unwrap_or_else(|p| p.into_inner());
         let items = g.keys.values().map(|s| s.len()).sum();
-        let mut prefixes: HashSet<&Bytes> = HashSet::new();
-        for t in g.clients.values().filter(|t| t.bcast) {
-            prefixes.extend(t.prefixes.iter());
+        (g.keys.len(), items, g.prefixes.len(), g.clients.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixes_are_found_in_order() {
+        let c = Ctl::default();
+        for (id, ps) in [(1, vec!["", "zz"]), (2, vec!["a", "abc"]), (3, vec!["ab", "abd", "b"])] {
+            // (these begin with each other, which one client cannot ask for)
+            for p in ps {
+                let ids = &mut c.t.lock().unwrap().prefixes;
+                ids.entry(Arc::from(p.as_bytes())).or_default().push(id);
+            }
         }
-        (g.keys.len(), items, prefixes.len(), g.clients.len())
+        let g = c.t.lock().unwrap();
+        let of = |ks: &[&str]| -> Vec<String> {
+            let ks: Vec<&[u8]> = ks.iter().map(|k| k.as_bytes()).collect();
+            let of = |p: &Arc<[u8]>| String::from_utf8(p.to_vec()).unwrap();
+            g.prefixes_of(&ks).into_iter().map(of).collect()
+        };
+        assert_eq!(of(&["abcd"]), ["", "a", "ab", "abc"]);
+        assert_eq!(of(&["abcc", "abz", "az"]), ["", "a", "ab", "abc"]);
+        assert_eq!(of(&["abca", "abd"]), ["", "a", "ab", "abc", "abd"]);
+        assert_eq!(of(&["x"]), [""]);
+        assert_eq!(of(&["zz", "b1"]), ["", "b", "zz"]);
+        drop(g);
+        let c = Ctl::default();
+        let with = |id: u64, ps: &[&str]| {
+            let t = Track {
+                bcast: true,
+                ..Default::default()
+            };
+            c.track(id, t, &ps.iter().map(|p| p.as_bytes()).collect::<Vec<_>>())
+        };
+        with(1, &["b", "ad"]).unwrap();
+        with(1, &["ac", "b"]).unwrap();
+        with(2, &["b"]).unwrap();
+        for bad in [&["a"][..], &["bx"], &["acc"], &["x", "xy"]] {
+            assert!(with(1, bad).unwrap_err().contains("overlaps"), "{bad:?}");
+        }
+        assert_eq!(c.stats().2, 3);
+        c.untrack(1);
+        assert_eq!(c.stats().2, 1);
+        c.untrack(2);
+        assert_eq!(c.stats().2, 0);
+    }
+
+    #[test]
+    fn readers_are_counted_and_forgotten() {
+        let c = Ctl::default();
+        let ks: Vec<Bytes> = (0..100).map(|i| format!("k{i}").into_bytes()).collect();
+        for id in 1..=50 {
+            c.track(id, Track::default(), &[]).unwrap();
+            c.read(id, ks.iter(), false);
+            c.read(id, ks.iter(), false);
+        }
+        assert_eq!((c.stats().0, c.stats().1), (100, 5000));
+        let size = |c: &Ctl| {
+            let g = c.t.lock().unwrap();
+            (
+                g.size,
+                g.keys.iter().map(|(k, i)| tracked(k, i.capacity())).sum::<usize>(),
+            )
+        };
+        assert_eq!(size(&c).0, size(&c).1);
+        c.untrack(7);
+        c.changed(&ks[..10], 0);
+        assert_eq!((c.stats().0, c.stats().1), (90, 90 * 49));
+        assert_eq!(size(&c).0, size(&c).1);
     }
 }

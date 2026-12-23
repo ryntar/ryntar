@@ -6,10 +6,14 @@ edition.workspace = true
 
 [dependencies]
 toml.workspace = true
+serde = { workspace = true, optional = true }
 
 # sysinfo.rs reads a sysctl of macOS, thread.rs where the stack of a thread ends
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc.workspace = true
+
+[features]
+serde = ["dep:serde"]
 
 [dev-dependencies]
 criterion.workspace = true

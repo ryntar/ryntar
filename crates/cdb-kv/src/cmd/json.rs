@@ -202,7 +202,7 @@ fn write_all(
         Some(r) => r,
         None => return Err(no_key()),
     };
-    let found = p.find(root);
+    let found = places(root, p)?;
     if p.legacy && found.is_empty() {
         return Err(missing(p));
     }
@@ -221,7 +221,7 @@ fn write_all(
         })
         .sum();
     drop(times);
-    if json::spent() {
+    if json::over() {
         return Err(json::too_many_error());
     }
     crate::refuse::room(found.len() * 100 + grown(root, &found) + told);
@@ -234,6 +234,16 @@ fn write_all(
         }
     }
     Ok(out)
+}
+
+/// The values a path selects in a document that is to be changed: all of them, or an error. (A change of some of them would
+/// not be the one that the journal and the replicas run.)
+fn places(root: &J, p: &Path) -> Result<Vec<Vec<Step>>, Reply> {
+    let found = p.find(root);
+    match json::over() {
+        true => Err(json::too_many_error()),
+        false => Ok(found),
+    }
 }
 
 /// The reply of a change: a legacy path gives its one item (or error), a JSONPath an array of them.
@@ -253,7 +263,7 @@ fn shaped(p: &Path, items: Vec<Result<Reply, String>>) -> Reply {
 /// (`more`: levels between the place and the value).
 fn fits(c: &mut Ctx, key: &[u8], p: &Path, more: usize, depth: usize) -> Result<(), Reply> {
     let Ok(Some(root)) = doc(c, key) else { return Ok(()) };
-    let place = p.find(root).iter().map(|q| q.len() + more).max();
+    let place = places(root, p)?.iter().map(|q| q.len() + more).max();
     if place.unwrap_or(0) + depth > json::MAX_DEPTH {
         return Err(Reply::err("ERR recursion limit exceeded"));
     }
@@ -273,7 +283,7 @@ fn copies(c: &mut Ctx, n: usize, each: usize) -> Result<(), Reply> {
 /// [`copies`] for the values the path selects.
 fn copies_at(c: &mut Ctx, key: &[u8], p: &Path, each: usize) -> Result<(), Reply> {
     let n = match doc(c, key) {
-        Ok(Some(root)) => p.find(root).len(),
+        Ok(Some(root)) => places(root, p)?.len(),
         _ => 0,
     };
     copies(c, n, each)
@@ -617,7 +627,10 @@ pub fn del(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::Int(c.del(&a[1]) as i64);
     }
     let found = match doc(c, &a[1]) {
-        Ok(Some(r)) => p.find(r),
+        Ok(Some(r)) => match places(r, &p) {
+            Ok(f) => f,
+            Err(e) => return e,
+        },
         Ok(None) => return Reply::Int(0),
         Err(e) => return e,
     };
@@ -838,6 +851,24 @@ pub fn arrappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
 }
 
+/// Refuses to put `n` values into one array again and again: all that is in it moves each time.
+fn moves(c: &mut Ctx, key: &[u8], p: &Path, n: usize) -> Result<(), Reply> {
+    let Some(root) = doc(c, key)? else { return Ok(()) };
+    let found = places(root, p)?;
+    let mut times = std::collections::HashMap::with_capacity(found.len());
+    for q in &found {
+        let before = times.entry(q).or_insert(0usize);
+        if let (Some(J::Arr(x)), 1..) = (at(root, q), *before) {
+            json::takes(x.len() + *before * n);
+        }
+        *before += 1;
+    }
+    match json::over() {
+        true => Err(json::too_many_error()),
+        false => Ok(()),
+    }
+}
+
 pub fn arrinsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let p = match path_of(a, 2) {
         Ok(p) => p,
@@ -853,6 +884,7 @@ pub fn arrinsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0))
         .and_then(|()| copies_at(c, &a[1], &p, vs.iter().map(J::held).sum()))
+        .and_then(|()| moves(c, &a[1], &p, vs.len()))
     {
         return e;
     }
@@ -1023,7 +1055,10 @@ pub fn merge(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::Ok;
     }
     let found = match doc(c, &a[1]) {
-        Ok(Some(r)) => p.find(r),
+        Ok(Some(r)) => match places(r, &p) {
+            Ok(f) => f,
+            Err(e) => return e,
+        },
         _ => Vec::new(),
     };
     if found.is_empty() {
