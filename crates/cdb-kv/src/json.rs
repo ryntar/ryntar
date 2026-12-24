@@ -985,7 +985,7 @@ fn eval(root: &J, cur: &J, e: &Expr) -> bool {
             let ord = match (x.num(), y.num()) {
                 (Some(p), Some(q)) => p.partial_cmp(&q),
                 _ => match (&*x, &*y) {
-                    (J::Str(p), J::Str(q)) => work(p.len().min(q.len()) / 64).then(|| p.cmp(q)),
+                    (J::Str(p), J::Str(q)) => work(1 + p.len().min(q.len()) / 64).then(|| p.cmp(q)),
                     (p, q) if same(p, q) => Some(std::cmp::Ordering::Equal),
                     _ => None,
                 },
@@ -1313,6 +1313,22 @@ mod tests {
         assert_eq!(p(t).to_text(), t);
         assert_eq!(p("1e3").to_text(), "1000.0");
         assert_eq!(p("12345678901234567890").to_text(), "12345678901234567890");
+    }
+
+    /// A filter that compares long strings again and again ends once its work is done.
+    #[test]
+    fn comparisons_of_strings_are_work() {
+        let long = "x".repeat(8 << 20);
+        let d = p(&format!(r#"{{"x":[{{"a":"{long}","b":"{long}"}}]}}"#));
+        let find = |n: usize| {
+            work_anew();
+            let terms = vec!["@.a==@.b"; n].join("&&");
+            let found = Path::parse(format!("$.x[?({terms})]").as_bytes()).unwrap().find(&d);
+            (found.len(), spent())
+        };
+        assert_eq!(find(2), (1, false));
+        assert!(find(1020).1);
+        work_anew();
     }
 
     #[test]

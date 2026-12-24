@@ -286,16 +286,35 @@ impl Repl {
 
     /// A replica continues with the records of history `id` (its primary's, after a promotion there). It keeps the one it
     /// had them of, as after a promotion of its own: who looks for the records of that finds them here.
-    pub fn continue_as(&self, id: &str) {
+    /// Whether it had another one.
+    pub fn continue_as(&self, id: &str) -> bool {
         let end = self.end();
         let old = self.id();
-        if old != id {
+        let other = old != id;
+        if other {
             // (first, as in `promote`)
             *lock(&self.prev) = (old, end);
             *lock(&self.id) = id.to_string();
             self.renamed.fetch_add(1, SeqCst);
         }
         self.on.store(true, Relaxed);
+        other
+    }
+
+    /// The records of the journal that say which history this is, and which one it goes on from.
+    pub fn history(&self) -> Vec<Vec<Bytes>> {
+        let rec = |name: &str, id: String, off: u64| vec![name.into(), id.into_bytes(), off.to_string().into_bytes()];
+        let mut all = vec![rec("RYNTAR.REPL", self.id(), self.end())];
+        let (id, off) = lock(&self.prev).clone();
+        if !id.is_empty() {
+            all.push(rec("RYNTAR.PREV", id, off));
+        }
+        all
+    }
+
+    /// The history before the one it has, after a restart.
+    pub fn load_prev(&self, id: &str, off: u64) {
+        *lock(&self.prev) = (id.to_string(), off);
     }
 
     /// A replica took the state of history `id` at `off`: its own records continue from there, so that its
@@ -402,8 +421,8 @@ impl Repl {
         }
     }
 
-    /// A new history begins: a replica that became the primary.
-    pub fn promote(&self) {
+    /// A new history begins: a replica that became the primary. `note` is called before the first write of it.
+    pub fn promote(&self, note: impl FnOnce()) {
         let end = self.end();
         // (first: who sees the new history finds the one before it)
         let old = lock(&self.id).clone();
@@ -411,6 +430,7 @@ impl Repl {
         *lock(&self.id) = new_id();
         // (before the first write of the new history)
         self.renamed.fetch_add(1, SeqCst);
+        note();
         self.on.store(true, Relaxed);
         self.replica.store(false, Relaxed);
         *lock(&self.primary) = None;

@@ -366,11 +366,40 @@ fn long_streams_move_to_segment_files() {
         panic!()
     };
     assert_eq!(all, (100..=n).map(entry).collect::<Vec<_>>());
-    assert!(files() > 1);
+    until("the files of the stream", || files() > 1);
     c.cmd(&["DEL", "st"]);
     assert_eq!(files(), 0);
     s.stop();
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The masters know a node by the history of its records: a restart changes nothing about it, whether or not a snapshot
+/// was written since it began.
+#[test]
+fn the_history_of_the_records_survives_a_restart() {
+    let d = tmpdir("history");
+    let known = |s: &Server| (s.kv.repl.id(), s.kv.repl.id2(), s.kv.repl.end());
+    let mut was = None;
+    for step in 0..4 {
+        let s = start(Some(d.clone()));
+        if let Some(was) = was {
+            assert_eq!(known(&s), was, "step {step}");
+        }
+        let mut c = Cli::new(s.addr);
+        c.cmd(&["INCR", "n"]);
+        if step == 1 {
+            s.kv.promote();
+            c.cmd(&["INCR", "n"]);
+        }
+        if step == 2 {
+            s.kv.rewrite(true).unwrap();
+            c.cmd(&["INCR", "n"]);
+        }
+        was = Some(known(&s));
+        s.stop();
+    }
+    assert!(was.is_some_and(|w| !w.1.is_empty() && w.0 != w.1));
+    let _ = std::fs::remove_dir_all(d);
 }
 
 #[test]
@@ -535,7 +564,7 @@ fn a_replica_follows_its_primary_and_takes_over() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     t.join().unwrap();
     p.stop();
-    r.kv.repl.promote();
+    r.kv.promote();
     assert_eq!(cr.cmd(&["INCR", "n"]), V::I(201));
     // and keeps them over a restart, with the offset of replication
     let offset = |c: &mut Cli| {
@@ -1436,6 +1465,27 @@ fn hostile_scripts_get_errors() {
         c.cmd(&["EVAL", "local n = 0 for i = 1, 100000 do n = n + 1 end return n", "0"]),
         V::I(100_000)
     );
+    // (scripts see their own globals after it)
+    let all = "redis.call('SET', KEYS[1], ARGV[1]) return string.len(cjson.encode({1})) + math.floor(1.5)";
+    assert_eq!(c.cmd(&["EVAL", all, "1", "k", "v"]), V::I(4));
+    // nothing is put into a table that outlives the script
+    for t in ["_G", "redis", "string", "table", "cjson", "server"] {
+        for f in [
+            "table.insert(%, 'x')",
+            "table.insert(%, 1, 'x')",
+            "table.remove(%)",
+            "table.sort(%)",
+        ] {
+            let r = c.cmd(&["EVAL", &format!("{} return 1", f.replace('%', t)), "0"]);
+            assert!(matches!(&r, V::E(e) if e.contains("readonly")), "{f} {t}: {r:?}");
+        }
+        let r = c.cmd(&["EVAL", &format!("return rawget({t}, 1) == nil"), "0"]);
+        assert_eq!(r, V::I(1), "{t}");
+    }
+    let own =
+        "local t = {3, 1} table.insert(t, 2) table.insert(t, 1, 9) table.sort(t, function(a, b) return a > b end) \
+        return table.concat(t, ',') .. table.remove(t) .. #t";
+    assert_eq!(c.cmd(&["EVAL", own, "0"]), V::B(b"9,3,2,113".to_vec()));
     s.stop();
 }
 
