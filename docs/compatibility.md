@@ -609,6 +609,14 @@ through indexing with every way of naming a pipeline. The newer processors have 
 `scripts/compat/ingest-*.txt`, all matching Elasticsearch 9.5.7. Date math index names (`<logs-{now/d}>`)
 resolve in request paths, bulk actions and the `_index` a pipeline sets.
 
+As in Elasticsearch, `{{field}}` escapes the value for JSON; `{{{field}}}` or a `media_type` of `text/plain` does not.
+`html_strip` is a port of Lucene's `HTMLStripCharFilter`, `dissect` of Elasticsearch's parser. `date` reads names of
+months and days in English (another `locale` is refused where a format has such names), half days, days of the year,
+zone names, optional parts and `TAI64N`; a text without a year is in this one. Some 2,450 requests to `_simulate`,
+`PUT` and the write path were compared with Elasticsearch 9.5.7 on 2026-12-25. What is left differs in the wording of
+errors, and in this: a bad `dissect` pattern or `script` configuration is a 400, where Elasticsearch answers with 500;
+`sort` takes values of mixed types; the keys of a printed object are in the order of the document.
+
 Not implemented (a pipeline that uses one is refused): `geoip`, `user_agent`, `redact`, `enrich`,
 `inference`, `attachment`, `circle`, `geo_grid`, `cef`, `set_security_user`. Processors may be nested 100 deep, called
 pipelines included.

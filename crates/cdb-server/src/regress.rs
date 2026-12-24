@@ -502,10 +502,7 @@ fn small_requests_do_not_grow_without_end() {
     let set = json!({"set": {"field": "a", "value": "{{a}}{{a}}"}});
     let sim = json!({"pipeline": {"processors": vec![set; 60]}, "docs": [{"_source": {"a": "xxxxxxxx"}}]});
     let (_, r) = call("POST", "/_ingest/pipeline/_simulate", &sim.to_string());
-    assert!(r["docs"][0]["error"]["reason"]
-        .as_str()
-        .unwrap()
-        .contains("more than the limit"));
+    assert!(r["docs"][0]["error"]["reason"].as_str().unwrap().contains("too long"));
     let q = json!({"runtime_mappings": {"e": {"type": "long", "script": "for (int i = 0; i < 200; i++) { emit(i) }"}},
         "query": {"match_all": {}}, "sort": ["e"]});
     refused(
@@ -909,4 +906,351 @@ fn work_without_an_end_ends() {
     let t = now();
     assert!(call("PUT", "/w/_doc/x?pipeline=p", &doc).0 >= 400);
     quick(t);
+}
+
+/// Runs processors over one document: its source afterwards, or the error.
+fn ingested(s: &Server, processors: J, doc: J) -> J {
+    let body = json!({"pipeline": {"processors": processors}, "docs": [{"_source": doc}]});
+    let r = good(s, "POST /_ingest/pipeline/_simulate", &body.to_string())["docs"][0].take();
+    match r.get("error") {
+        Some(e) => e["reason"].clone(),
+        None => r["doc"]["_source"].clone(),
+    }
+}
+
+/// What Elasticsearch 9.5.7 gives for the same requests.
+#[test]
+fn processors_follow_elasticsearch() {
+    let s = crate::oracle::server();
+    let run = |p: J, doc: J| ingested(&s, json!([p]), doc);
+    // (processor, document, what is there afterwards or the reason of the failure)
+    let cases = [
+        // templates: escaped for JSON unless they say otherwise, keys too, `null` in a list is printed
+        (
+            json!({"set": {"field": "x", "value": "{{q}}|{{{q}}}"}}),
+            json!({"q": "a\"b"}),
+            json!({"q": "a\"b", "x": "a\\\"b|a\"b"}),
+        ),
+        (
+            json!({"set": {"field": "x", "value": "{{q}}", "media_type": "text/plain"}}),
+            json!({"q": "a\"b"}),
+            json!({"q": "a\"b", "x": "a\"b"}),
+        ),
+        (
+            json!({"set": {"field": "x", "value": {"{{q}}": "{{q}}"}}}),
+            json!({"q": "k"}),
+            json!({"q": "k", "x": {"k": "k"}}),
+        ),
+        (
+            json!({"set": {"field": "x", "value": "{{l}}"}}),
+            json!({"l": ["x", null, 2]}),
+            json!({"l": ["x", null, 2], "x": "{0=x, 1=null, 2=2}"}),
+        ),
+        // paths
+        (
+            json!({"set": {"field": "", "value": 1}}),
+            json!({}),
+            json!("path cannot be null nor empty"),
+        ),
+        (
+            json!({"set": {"field": "a..b", "value": 1}}),
+            json!({}),
+            json!("path [a..b] is not valid"),
+        ),
+        (json!({"set": {"field": "a.", "value": 1}}), json!({}), json!({"a": 1})),
+        (
+            json!({"set": {"field": "ctx.a", "value": 1}}),
+            json!({}),
+            json!({"ctx": {"a": 1}}),
+        ),
+        (
+            json!({"remove": {"field": "a.1"}}),
+            json!({"a": [1, 2, 3]}),
+            json!({"a": [1, 3]}),
+        ),
+        (
+            json!({"remove": {"keep": ["a.b"]}}),
+            json!({"a": {"b": 1, "c": 2}, "d": 3}),
+            json!({"a": {"b": 1}}),
+        ),
+        // what cannot be moved is not lost
+        (
+            json!({"rename": {"field": "a", "target_field": "b.c", "ignore_failure": true}}),
+            json!({"a": 1, "b": 2}),
+            json!({"b": 2, "a": 1}),
+        ),
+        (
+            json!({"dot_expander": {"field": "a.b"}}),
+            json!({"a.b": 1, "a": {"b": 2}}),
+            json!({"a": {"b": [2, 1]}}),
+        ),
+        (
+            json!({"dot_expander": {"field": "*"}}),
+            json!({"a.b": 1, "c": {"d.e": 2}}),
+            json!({"c": {"d.e": 2}, "a": {"b": 1}}),
+        ),
+        (
+            json!({"dot_expander": {"field": "a.b", "override": true}}),
+            json!({"a.b": 1, "a": {"b": 2}}),
+            json!({"a": {"b": 1}}),
+        ),
+        // kv
+        (
+            json!({"kv": {"field": "m", "field_split": " ", "value_split": "="}}),
+            json!({"m": "a=1 b=2 a=3"}),
+            json!({"m": "a=1 b=2 a=3", "a": ["1", "3"], "b": "2"}),
+        ),
+        (
+            json!({"kv": {"field": "m", "field_split": "&", "value_split": "=", "strip_brackets": true, "trim_key": " "}}),
+            json!({"m": " a =(x)&b=\"y=z\""}),
+            json!({"m": " a =(x)&b=\"y=z\"", "a": "x", "b": "y=z"}),
+        ),
+        (
+            json!({"kv": {"field": "m", "field_split": " ", "value_split": "="}}),
+            json!({"m": "a"}),
+            json!("field [m] does not contain value_split [=]"),
+        ),
+        // json
+        (
+            json!({"json": {"field": "f"}}),
+            json!({"f": "{} x"}),
+            json!("The input {} x is not valid JSON and the strict_json_parsing parameter is true"),
+        ),
+        (
+            json!({"json": {"field": "f", "strict_json_parsing": false}}),
+            json!({"f": "1 x"}),
+            json!({"f": 1}),
+        ),
+        (
+            json!({"json": {"field": "f", "allow_duplicate_keys": true}}),
+            json!({"f": "{\"a\":1,\"a\":2}"}),
+            json!({"f": {"a": 2}}),
+        ),
+        (json!({"json": {"field": "f"}}), json!({"f": ""}), json!({"f": null})),
+        (
+            json!({"json": {"field": "f", "add_to_root": true, "add_to_root_conflict_strategy": "merge"}}),
+            json!({"f": "{\"o\":{\"b\":2}}", "o": {"a": 1}}),
+            json!({"f": "{\"o\":{\"b\":2}}", "o": {"a": 1, "b": 2}}),
+        ),
+        // the rest
+        (
+            json!({"append": {"field": "a", "copy_from": "b", "ignore_empty_values": true}}),
+            json!({"a": [1], "b": [2, null, ""]}),
+            json!({"a": [1, 2], "b": [2, null, ""]}),
+        ),
+        (
+            json!({"convert": {"field": "a", "type": "string"}}),
+            json!({"a": {"k": 1.5}}),
+            json!({"a": "{k=1.5}"}),
+        ),
+        (
+            json!({"gsub": {"field": "a", "pattern": "(b)", "replacement": "$10"}}),
+            json!({"a": "abc"}),
+            json!({"a": "ab0c"}),
+        ),
+        (
+            json!({"gsub": {"field": "a", "pattern": "b", "replacement": "$1"}}),
+            json!({"a": "abc"}),
+            json!("No group 1"),
+        ),
+        (
+            json!({"urldecode": {"field": "a"}}),
+            json!({"a": "x%4"}),
+            json!("URLDecoder: Incomplete trailing escape (%) pattern"),
+        ),
+        (json!({"bytes": {"field": "a"}}), json!({"a": "-1"}), json!({"a": -1})),
+        (
+            json!({"csv": {"field": "a", "target_fields": ["x", "y"]}}),
+            json!({"a": "1,b\"c"}),
+            json!("Illegal character inside unquoted field at 3"),
+        ),
+        (
+            json!({"csv": {"field": "a", "target_fields": ["x", "y"]}}),
+            json!({"a": "\"1"}),
+            json!("Unmatched quote"),
+        ),
+        (
+            json!({"split": {"field": "a", "separator": ""}}),
+            json!({"a": "abc"}),
+            json!({"a": ["a", "b", "c"]}),
+        ),
+        (
+            json!({"html_strip": {"field": "a"}}),
+            json!({"a": "<p>x &amp; <b>y</b></p>"}),
+            json!({"a": "\nx & y\n"}),
+        ),
+        (
+            json!({"foreach": {"field": "o", "processor": {"set": {"field": "_ingest._value", "value": "{{_ingest._key}}{{_ingest._value}}"}}}}),
+            json!({"o": {"a": 1, "b": 2}}),
+            json!({"o": {"a": "a1", "b": "b2"}}),
+        ),
+    ];
+    for (p, doc, want) in cases {
+        assert_eq!(run(p.clone(), doc.clone()), want, "{p} {doc}");
+    }
+    // dates
+    let date = |format: &str, text: &str, zone: &str| {
+        run(
+            json!({"date": {"field": "t", "formats": [format], "timezone": zone}}),
+            json!({ "t": text }),
+        )["@timestamp"]
+            .clone()
+    };
+    for (format, text, zone, want) in [
+        (
+            "d MMM yyyy h:mm a",
+            "1 Jul 2024 1:05 PM",
+            "UTC",
+            "2024-07-01T13:05:00.000Z",
+        ),
+        (
+            "EEE MMM dd HH:mm:ss zzz yyyy",
+            "Mon Jul 01 10:00:00 CET 2024",
+            "UTC",
+            "2024-07-01T08:00:00.000Z",
+        ),
+        (
+            "dd/MMM/yyyy:HH:mm:ss Z",
+            "01/Jul/2024:10:00:00 +0200",
+            "UTC",
+            "2024-07-01T08:00:00.000Z",
+        ),
+        ("yyyy-DDD", "2024-060", "UTC", "2024-02-29T00:00:00.000Z"),
+        (
+            "yyyy-MM-dd[ HH:mm]",
+            "2024-07-01",
+            "Europe/Berlin",
+            "2024-07-01T00:00:00.000+02:00",
+        ),
+        ("yy.M.d", "24.7.1", "UTC", "2024-07-01T00:00:00.000Z"),
+        ("TAI64N", "@4000000050d506482dbdf024", "UTC", "2012-12-22T01:00:46.767Z"),
+    ] {
+        assert_eq!(date(format, text, zone), want, "{format} {text}");
+    }
+    let year = date("MMM d HH:mm", "Jul 1 10:00", "UTC");
+    assert!(!year.as_str().unwrap().starts_with("1970"), "{year}");
+}
+
+/// A pipeline that cannot do what it says is refused when it is stored.
+#[test]
+fn a_pipeline_is_checked_when_it_is_stored() {
+    let s = crate::oracle::server();
+    for p in [
+        json!({"set": {"field": "a", "value": 1, "valeu": 2}}),
+        json!({"set": {"field": "a", "value": 1, "override": "yes"}}),
+        json!({"set": {"field": "a", "value": "{{#a}}"}}),
+        json!({"set": {"field": "a", "value": 1, "if": 5}}),
+        json!({"set": {"field": "a", "value": 1, "copy_from": "b"}}),
+        json!({"set": {"field": "a", "value": 1, "on_failure": []}}),
+        json!({"convert": {"field": "a", "type": "strin"}}),
+        json!({"dissect": {"field": "a", "pattern": "abc"}}),
+        json!({"foreach": {"field": "a", "processor": {}}}),
+        json!({"csv": {"field": "a", "target_fields": ["x"], "separator": "ab"}}),
+        json!({"date": {"field": "a", "formats": ["d MMMM"], "locale": "fr"}}),
+    ] {
+        let body = json!({ "processors": [p] }).to_string();
+        let (status, r) = call(&s, "PUT /_ingest/pipeline/p", &body);
+        assert_eq!(status, 400, "{body}: {r}");
+    }
+    let (status, _) = call(&s, "PUT /_ingest/pipeline/p", r#"{"processors":[],"on_failure":[]}"#);
+    assert_eq!(status, 400);
+
+    // a version is compared with the one that is there
+    let put = |url: &str, v: J| {
+        let mut body = json!({"processors": []});
+        if !v.is_null() {
+            body["version"] = v;
+        }
+        call(&s, &format!("PUT /_ingest/pipeline/v{url}"), &body.to_string())
+    };
+    let reason = |r: (u16, J)| (r.0, r.1["error"]["reason"].as_str().unwrap_or("").to_string());
+    let (status, why) = reason(put("?if_version=1", J::Null));
+    assert_eq!(status, 400);
+    assert!(why.ends_with("but no pipeline was found"), "{why}");
+    assert_eq!(put("", json!(5)).0, 200);
+    assert_eq!(put("?if_version=4", J::Null).0, 400);
+    assert_eq!(put("?if_version=5", json!(5)).0, 400);
+    assert_eq!(put("?if_version=5", J::Null).0, 200);
+    assert_eq!(good(&s, "GET /_ingest/pipeline/v", "")["v"]["version"], 6);
+    assert_eq!(put("?if_version=x", J::Null).0, 400);
+    assert_eq!(put("", json!("a")).0, 400);
+}
+
+/// Of two that change version 1 of a pipeline at the same time one is told that it was changed.
+#[test]
+fn one_of_two_changes_of_a_version_is_refused() {
+    let s = crate::oracle::server();
+    for round in 0..20 {
+        let url = format!("PUT /_ingest/pipeline/p{round}");
+        good(&s, &url, r#"{"version":1,"processors":[]}"#);
+        let done: Vec<u16> = cdb_common::thread::scope(|t| {
+            let each: Vec<_> = (0..4)
+                .map(|i| {
+                    let (s, url) = (&s, &url);
+                    let body = json!({"description": i.to_string(), "processors": []}).to_string();
+                    t.spawn(move || call(s, &format!("{url}?if_version=1"), &body).0)
+                })
+                .collect();
+            each.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(done.iter().filter(|c| **c == 200).count(), 1, "{done:?}");
+    }
+}
+
+/// The handlers of a failure are told of it, and nothing after them.
+#[test]
+fn a_failure_is_told_to_its_handlers_only() {
+    let s = crate::oracle::server();
+    let told = "{{_ingest.on_failure_message}}|{{_ingest.on_failure_processor_type}}|{{_ingest.on_failure_processor_tag}}|{{_ingest.on_failure_pipeline}}";
+    let note = json!({"set": {"field": "m", "value": told}});
+    let after = json!({"set": {"field": "n", "value": "[{{_ingest.on_failure_message}}]"}});
+    let fail = json!({"fail": {"message": "no", "tag": "T", "on_failure": [note]}});
+    let r = ingested(&s, json!([fail, after]), json!({}));
+    assert_eq!(r, json!({"m": "no|fail|T|_simulate_pipeline", "n": "[]"}));
+    // a condition that fails is not handled by its processor
+    let set = json!({"set": {"field": "x", "value": 1, "if": "ctx.a.b.c == 1", "ignore_failure": true}});
+    let r = ingested(&s, json!([set]), json!({}));
+    assert!(r.is_string(), "{r}");
+    // and must not change the document; what one processor changed the next condition sees
+    let set = json!({"set": {"field": "x", "value": 1, "if": "ctx.y = 1; return true"}});
+    let r = ingested(&s, json!([set]), json!({}));
+    assert!(r.as_str().is_some_and(|r| r.contains("Mutating")), "{r}");
+    let set = |f: &str, c: &str| json!({"set": {"field": f, "value": 1, "if": c}});
+    let list = json!([
+        set("a", "ctx.a == null"),
+        set("b", "ctx.a == null"),
+        set("c", "ctx.a == 1")
+    ]);
+    assert_eq!(ingested(&s, list, json!({})), json!({"a": 1, "c": 1}));
+}
+
+/// The index a pipeline sends a document to has pipelines of its own.
+#[test]
+fn a_document_goes_through_the_final_pipeline_of_its_new_index() {
+    let s = crate::oracle::server();
+    let set = |f: &str, v: &str| json!({"set": {"field": f, "value": v}});
+    for (name, p) in [
+        ("move", set("_index", "b")),
+        ("reroute", json!({"reroute": {"destination": "b"}})),
+        ("default", set("default", "ran")),
+        ("final", set("final", "ran")),
+    ] {
+        let url = format!("PUT /_ingest/pipeline/{name}");
+        good(&s, &url, &json!({ "processors": [p] }).to_string());
+    }
+    let b = r#"{"settings":{"index.default_pipeline":"default","index.final_pipeline":"final"}}"#;
+    good(&s, "PUT /b", b);
+    good(&s, "PUT /f", r#"{"settings":{"index.final_pipeline":"move"}}"#);
+    let source = |id: &str| good(&s, &format!("GET /b/_doc/{id}"), "")["_source"].clone();
+    good(&s, "PUT /a/_doc/1?pipeline=move", "{}");
+    assert_eq!(source("1"), json!({"final": "ran"}));
+    good(&s, "PUT /a/_doc/2?pipeline=reroute", "{}");
+    assert_eq!(source("2"), json!({"default": "ran", "final": "ran"}));
+    // a final pipeline sends nothing elsewhere
+    let (status, r) = call(&s, "PUT /f/_doc/3", "{}");
+    assert_eq!(
+        (status, &r["error"]["type"]),
+        (500, &json!("illegal_state_exception")),
+        "{r}"
+    );
 }

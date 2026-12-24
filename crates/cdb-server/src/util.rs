@@ -433,10 +433,6 @@ impl<T> Default for Compiled<T> {
 }
 
 impl<T> Compiled<T> {
-    /// About what an expression that is searched with keeps beside its program: the automaton the library makes of it as
-    /// it goes, one for each thread, of up to some megabytes. Not known, so not counted against [`Compiled::MOST`].
-    const SEARCHED: usize = 256 << 10;
-
     /// Forgets the oldest until about `bytes` are free or nothing is left; how many are.
     pub fn shrink(&mut self, bytes: usize) -> usize {
         let mut free = 0;
@@ -444,14 +440,15 @@ impl<T> Compiled<T> {
             let Some(old) = self.order.pop_front() else { break };
             let n = self.map.remove(&old).map_or(0, |v| v.1);
             self.bytes -= n;
-            free += n + Self::SEARCHED;
+            free += n;
         }
         free
     }
 }
 
 impl<T: Clone> Compiled<T> {
-    const MOST: usize = 32 << 20;
+    /// (counted as if each expression had been searched with until its tables were full, which few are)
+    const MOST: usize = 96 << 20;
 
     pub fn get(&self, key: &str) -> Option<T> {
         self.map.get(key).map(|v| v.0.clone())
@@ -500,8 +497,7 @@ impl<T> Drop for Lent<T> {
     }
 }
 
-/// A regular expression and the bytes it takes at most: the smallest limit it compiles under (10 MB, the limit of the
-/// library, at last).
+/// A regular expression and the smallest limit it compiles under (10 MB, the limit of the library, at last).
 ///
 /// That limit is about the compiled program. The syntax tree before it has none, and holds some kilobytes for each
 /// class such as `\w`: a pattern whose tree would take too much is refused here, before it is read.
@@ -512,14 +508,23 @@ pub fn regex_and_size(pattern: &str) -> Result<(regex::Regex, usize), regex::Err
         return Err(regex::Error::CompiledTooBig(MOST));
     }
     crate::memgov::made(tree, "regex");
+    let build = |limit: usize| {
+        let mut b = regex::RegexBuilder::new(pattern);
+        b.size_limit(limit).dfa_size_limit(tables_of(limit)).build()
+    };
     for limit in [32 << 10, 256 << 10, 2 << 20] {
-        match regex::RegexBuilder::new(pattern).size_limit(limit).build() {
-            Ok(re) => return Ok((re, limit)),
+        match build(limit) {
             Err(regex::Error::CompiledTooBig(_)) => {}
-            Err(e) => return Err(e),
+            done => return Ok((done?, limit)),
         }
     }
-    Ok((regex::Regex::new(pattern)?, 10 << 20))
+    Ok((build(10 << 20)?, 10 << 20))
+}
+
+/// How large the automaton may get that the library makes of an expression while it is searched with (one that goes
+/// forwards, one that goes back, for each thread; it begins again when that is full): it stays with the expression.
+fn tables_of(limit: usize) -> usize {
+    (limit / 4).clamp(128 << 10, 2 << 20)
 }
 
 /// What the syntax tree of a pattern may take: nodes for each character, a list of ranges for each class.
@@ -540,7 +545,7 @@ fn tree_of_regex(pattern: &str) -> usize {
 #[derive(Debug)]
 pub struct Groups {
     re: regex::Regex,
-    /// bytes it keeps: the program and the tables, of which those in [`SPARE`] are counted there
+    /// bytes it keeps at most: the program, the automaton of one thread and the tables, of which those in [`SPARE`] are counted there
     pub bytes: usize,
     /// the bytes of the tables of one thread
     table: usize,
@@ -614,16 +619,6 @@ impl Borrowed<'_> {
     pub fn captures_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Captures<'t>> + 's {
         Searches::new(move || self.re().captures_iter(text))
     }
-
-    pub fn split<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = &'t str> + 's {
-        Searches::new(move || self.re().split(text))
-    }
-
-    /// The text before the first match, and what follows it.
-    pub fn split_once<'t>(&self, text: &'t str) -> Option<(&'t str, &'t str)> {
-        let m = search(|| self.re().find(text))?;
-        Some((&text[..m.start()], &text[m.end()..]))
-    }
 }
 
 impl Drop for Borrowed<'_> {
@@ -678,7 +673,7 @@ impl Groups {
         };
         Ok(Groups {
             re,
-            bytes: bytes + kept,
+            bytes: bytes + 2 * tables_of(bytes) + kept,
             table,
             spare: Default::default(),
         })

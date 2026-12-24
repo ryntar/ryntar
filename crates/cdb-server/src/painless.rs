@@ -2467,7 +2467,38 @@ pub fn run_update(def: &J, source: J, meta: &[(&str, J)], op: &str) -> EsResult<
 
 /// `{"source": "...", "params": {...}}` or a bare string: the program and its `params` map.
 pub fn parse(def: &J) -> EsResult<(Program, J)> {
-    let (src, params) = match def {
+    let (src, params) = source_of(def)?;
+    Ok((compile(src)?, params))
+}
+
+/// As [`parse`]; the program is kept for the next time this thread runs the script.
+pub fn parsed(def: &J) -> EsResult<(Rc<Program>, J)> {
+    /// The most bytes of scripts a thread keeps, and of one of them (a program takes some ten times as much).
+    const KEPT: usize = 128 << 10;
+    const ONE: usize = 16 << 10;
+    thread_local! {
+        static KNOWN: RefCell<std::collections::VecDeque<(Box<str>, Rc<Program>)>> = const { RefCell::new(std::collections::VecDeque::new()) };
+    }
+    let (src, params) = source_of(def)?;
+    let there = KNOWN.with_borrow(|k| k.iter().find(|p| &*p.0 == src).map(|p| p.1.clone()));
+    if let Some(p) = there {
+        return Ok((p, params));
+    }
+    let program = Rc::new(compile(src)?);
+    if src.len() <= ONE {
+        let new = (src.into(), program.clone());
+        KNOWN.with_borrow_mut(|k| {
+            k.push_back(new);
+            while k.iter().map(|p| p.0.len()).sum::<usize>() > KEPT || k.len() > 256 {
+                k.pop_front();
+            }
+        });
+    }
+    Ok((program, params))
+}
+
+fn source_of(def: &J) -> EsResult<(&str, J)> {
+    Ok(match def {
         J::String(s) => (s.as_str(), J::Object(Map::new())),
         J::Object(o) => {
             if let Some(lang) = o.get("lang").and_then(|x| x.as_str()) {
@@ -2488,8 +2519,7 @@ pub fn parse(def: &J) -> EsResult<(Program, J)> {
             )
         }
         _ => return Err(EsError::parsing("[script] malformed")),
-    };
-    Ok((compile(src)?, params))
+    })
 }
 
 #[cfg(test)]

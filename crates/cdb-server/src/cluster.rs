@@ -5944,12 +5944,14 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
     // an ingest pipeline may rewrite the document, send it elsewhere or drop it
     let mut target = (idx.to_string(), id.map(|s| s.to_string()));
     let mut src = req.body.clone();
+    let mut chosen = false;
     if req.param("pipeline").is_some() || crate::ingest::any_index_pipeline(&n.server) {
         match crate::ingest::apply(&n.server, req.param("pipeline"), idx, id.copied(), &req.body)? {
             crate::ingest::Ingested::Unchanged => {}
             crate::ingest::Ingested::Doc { index, id, source } => {
                 target = (index, id);
                 src = source;
+                chosen = true;
             }
             crate::ingest::Ingested::Dropped => {
                 return ok(json!({
@@ -5958,6 +5960,10 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
                 }));
             }
         }
+    }
+    // (the pipelines may have chosen a document that is not there for the one who asks)
+    if let (true, Some(id)) = (chosen, &target.1) {
+        crate::scope::check_doc(&n.server, &target.0, id, req.param("routing"), &mut None)?;
     }
     let index = write_index(n, &target.0, create, Some(&src))?;
     let id = target.1.unwrap_or_else(util::new_id);

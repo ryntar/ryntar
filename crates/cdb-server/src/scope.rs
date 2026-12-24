@@ -1140,6 +1140,11 @@ mod tests {
         let w = cred(Credential::new("w", "x", Role::None).on(Role::Write, ["open*"]));
         refused(&s, w, "PUT /openalias/_doc/1", r#"{"k":"x"}"#);
         refused(&s, w, "DELETE /openalias/_doc/1", "");
+        // nor by an id that a pipeline makes
+        let p = r#"{"processors":[{"set":{"field":"_id","value":"{{id}}"}}]}"#;
+        good(&s, None, "PUT /_ingest/pipeline/ids", p);
+        refused(&s, w, "POST /openalias/_doc?pipeline=ids", r#"{"k":"shared","id":"1"}"#);
+        good(&s, w, "POST /openalias/_doc?pipeline=ids", r#"{"k":"shared","id":"2"}"#);
         refused(&s, w, "POST /openalias/_update/1", r#"{"doc":{"k":"shared"}}"#);
         let b = good(
             &s,

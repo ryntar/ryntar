@@ -4044,6 +4044,10 @@ impl Server {
                 }
             }
         }
+        // (the pipelines may have chosen a document that is not there for the one who asks)
+        if let (true, Some(id)) = (rewritten.is_some(), &target.1) {
+            crate::scope::check_doc(self, &target.0, id, req.param("routing"), &mut None)?;
+        }
         let index = self.write_target_op(
             &target.0,
             create || target.1.is_none(),
