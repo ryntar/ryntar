@@ -70,3 +70,5 @@ should_implement_trait = "allow"
 # QuickJS that looks at the clock in its long loops too: see vendor/rquickjs-sys/ryntar.patch
 [patch.crates-io]
 rquickjs-sys = { path = "vendor/rquickjs-sys" }
+# Lua 5.1 with the security fixes made since, whose loops in C look at the clock: see vendor/lua-src/ryntar.patch
+lua-src = { path = "vendor/lua-src" }

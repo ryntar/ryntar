@@ -299,6 +299,8 @@ pub fn point_in_shape(lat: f64, lon: f64, shape: &[Rings]) -> bool {
 pub struct Outline {
     /// (min_lat, max_lat, min_lon, max_lon)
     pub bbox: (f64, f64, f64, f64),
+    /// a shape of few edges as it is: to go through all of them is less than to look for some
+    few: Option<Vec<Rings>>,
     edges: Vec<Edge>,
     /// by ring: its part, whether it is a hole, whether it has an inside
     rings: Vec<(u32, bool, bool)>,
@@ -317,10 +319,14 @@ struct Edge {
     ring: u32,
 }
 
+/// The vertices of a shape of which all edges are gone through.
+const FEW: usize = 32;
+
 impl Outline {
     pub fn new(shape: &[Rings]) -> Outline {
         let mut o = Outline {
             bbox: bbox(shape),
+            few: (shape.iter().flatten().map(Vec::len).sum::<usize>() <= FEW).then(|| shape.to_vec()),
             edges: Vec::new(),
             rings: Vec::new(),
             bands: Vec::new(),
@@ -383,6 +389,9 @@ impl Outline {
         let (a, b, c, d) = self.bbox;
         if !(lat >= a && lat <= b && lon >= c && lon <= d) {
             return false;
+        }
+        if let Some(shape) = &self.few {
+            return point_in_shape(lat, lon, shape);
         }
         if self.vertices.binary_search(&bits((lon, lat))).is_ok() {
             return true;
@@ -832,11 +841,16 @@ mod distance_tests {
                 line_part(ring(true)),
                 vec![vec![(3.0, 4.0)]],
             ];
-            let o = Outline::new(&shape);
+            let mut o = Outline::new(&shape);
+            o.few = None;
+            let mut all = Outline::new(&shape);
+            all.few = Some(shape.clone());
             for lat in -22..=22 {
                 for lon in -32..=32 {
                     let (lat, lon) = (f64::from(lat) / 2.0, f64::from(lon) / 2.0);
-                    assert_eq!(o.holds(lat, lon), point_in_shape(lat, lon, &shape), "{n}: {lat} {lon}");
+                    let is = point_in_shape(lat, lon, &shape);
+                    assert_eq!(o.holds(lat, lon), is, "{n}: {lat} {lon}");
+                    assert_eq!(all.holds(lat, lon), is, "{n}: {lat} {lon}");
                 }
             }
         }

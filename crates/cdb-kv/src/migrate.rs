@@ -290,7 +290,32 @@ fn copy(kv: &Arc<Kv>, addr: &str, (from, to): (u16, u16), token: &[u8]) -> Resul
     if cmds.len() > 1 {
         send(&cmds)?;
     }
-    Ok(n)
+    // (the keys are deleted here after this: by then they are on the disk there, and on the replicas)
+    let settle = vec![b"RYNTAR.SETTLE".to_vec()];
+    match ups.call(kv, addr, false, &[settle]) {
+        // (a node of a version that does not know it)
+        Ok(r) if r[0].first() != Some(&b'-') || r[0].starts_with(b"-ERR unknown command") => Ok(n),
+        Ok(r) => Err(Reply::err(format!(
+            "ERR copy to {addr}: {}",
+            String::from_utf8_lossy(&r[0]).trim()
+        ))),
+        Err(e) => Err(Reply::err(format!("ERR copy to {addr}: {e}"))),
+    }
+}
+
+/// `RYNTAR.SETTLE`: answers once all that was written here is on the disk and on every replica that follows.
+pub fn settle(kv: &Arc<Kv>) -> Reply {
+    if let Some(Err(e)) = kv.aof.as_ref().map(|a| a.flush(true)) {
+        return Reply::err(format!("ERR the journal cannot be written: {e}"));
+    }
+    if let Some(e) = kv.no_role() {
+        return e;
+    }
+    let (end, want) = (kv.repl.end(), kv.repl.ready());
+    if kv.repl.wait(end, want, Some(Duration::from_secs(30))) < want.min(kv.repl.ready()) {
+        return Reply::err("ERR a replica does not keep up");
+    }
+    Reply::Ok
 }
 
 /// How much is sent to the other shard at once.

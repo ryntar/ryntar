@@ -214,7 +214,10 @@ name, with the reasons: `crates/cdb-kv/tests/redis-suite/skip.txt`.
 - `MIGRATE`, `MONITOR`, `DEBUG`, `ACL`, `MODULE`.
 - Replication to or from a Redis (`REPLICAOF`, `PSYNC`). Replication between ryntar nodes is described under
   "In a cluster".
-- In search: dialects other than 1 and scorers other than TFIDF.
+- In search: dialects other than 1 (the number is taken, `PARAMS` work), scorers other than TFIDF, languages other than
+  English. `FT.CREATE` refuses `FILTER`, `TEMPORARY`, `LANGUAGE_FIELD` and `PAYLOAD_FIELD`; `FT.SEARCH` refuses
+  `HIGHLIGHT`, `SUMMARIZE`, `GEOFILTER`, `SLOP`, `INORDER`, `EXPANDER`, `PAYLOAD`, `WITHPAYLOADS`, `WITHSORTKEYS` and
+  `EXPLAINSCORE`. With several shards the `FT.*` commands, `SCAN` and `RANDOMKEY` need a connection to a node of a shard.
 - `INCRBYFLOAT` and `HINCRBYFLOAT` compute with 64-bit doubles: past 17 significant digits Redis (long double)
   may answer with more digits.
 - A `BYLEX` range over members of different scores: undefined in Redis, and the results differ.

@@ -110,7 +110,12 @@ pub(crate) fn bulk(out: &mut Vec<u8>, b: &[u8]) {
 pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
     match r {
         Reply::Ok => out.extend_from_slice(b"+OK\r\n"),
-        Reply::Simple(s) => line(out, b'+', s.as_bytes()),
+        // (nor here: a script chooses what it says)
+        Reply::Simple(s) => {
+            out.push(b'+');
+            out.extend(s.bytes().map(one_line));
+            out.extend_from_slice(b"\r\n");
+        }
         Reply::Err(s) => {
             // (a line break would end the error early and desynchronize the client)
             out.push(b'-');
@@ -204,7 +209,7 @@ pub fn write_long(r: &Reply, v3: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bo
             }
             Reply::Simple(s) if s.len() >= PIECE => {
                 out.push(b'+');
-                text(out, s, false, put)
+                text(out, s, true, put)
             }
             Reply::Verbatim(s) if s.len() >= PIECE => {
                 if v3 {

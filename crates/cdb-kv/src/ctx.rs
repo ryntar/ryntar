@@ -230,7 +230,8 @@ impl<'a> Ctx<'a> {
         self.growing += bytes;
         // (with a policy that evicts, the next command makes room)
         let used = match self.kv.policy() {
-            crate::Policy::NoEviction => self.kv.used_memory(),
+            // (what searches built goes before a write is refused: with the next command)
+            crate::Policy::NoEviction => self.kv.db.used.load(Relaxed),
             _ => 0,
         };
         if used + all > max {
@@ -602,7 +603,7 @@ impl Ctx<'_> {
         let old = e.exp;
         e.exp = exp;
         let m = e.mem;
-        sh.account(m, m, old, exp);
+        sh.account(key, m, m, old, exp);
         self.touch(key);
         true
     }
@@ -651,7 +652,7 @@ impl Ctx<'_> {
                 Value::Hash(_) => self.kv.index_for(&key),
                 _ => None,
             };
-            sh.account(old, new, exp, exp);
+            sh.account(&key, old, new, exp, exp);
             if let Some(ix) = ix {
                 self.fx.hashes.push(HashChange {
                     index: ix,

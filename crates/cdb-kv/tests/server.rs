@@ -2890,3 +2890,205 @@ fn a_waiting_client_that_went_away_takes_nothing() {
     assert_eq!(o.cmd(&["LLEN", "q"]), V::I(1));
     s.stop();
 }
+
+/// What scripts give and take is as in Redis, and none of them can hold the server by one call of the interpreter.
+#[test]
+fn scripts_keep_digits_holes_lines_and_the_time() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let mut ev = |x: &str| c.cmd(&["EVAL", x, "0"]);
+    ev("redis.call('SET', 'n', 1734567890.123456) redis.call('SET', 'm', 0.1 + 0.2)");
+    assert_eq!(ev("return redis.call('GET', 'n')"), b("1734567890.123456"));
+    assert_eq!(ev("return redis.call('GET', 'm')"), b("0.30000000000000004"));
+    assert_eq!(ev("return cjson.encode({1, nil, 3})"), b("[1,null,3]"));
+    assert_eq!(ev("return cjson.encode({})"), b("{}"));
+    assert!(
+        matches!(ev("local t = {} t[1] = 1 t[100] = 1 return cjson.encode(t)"), V::E(e) if e.contains("excessively sparse"))
+    );
+    let own = "local t = {} t[100] = 1 cjson.encode_sparse_array(true) local x = cjson.encode(t) cjson.encode_sparse_array(false) return x";
+    assert_eq!(ev(own), b("{\"100\":1}"));
+    // a status of two lines is one reply
+    assert_eq!(ev("return {ok = 'a\\r\\n+b'}"), V::S("a  +b".into()));
+    assert_eq!(ev("return 1"), V::I(1));
+    // one instruction that would run for years
+    for x in [
+        "return string.find(string.rep('a', 5000), string.rep('.-', 6) .. 'b')",
+        "return string.find(string.rep('a', 4000000), string.rep('a', 2000000) .. 'b', 1, true)",
+        "local t = {} for i = 1, 300000 do t[i] = i end while true do table.insert(t, 1, 0) end",
+    ] {
+        let mut k = Cli::new(s.addr);
+        k.send(&["EVAL", x, "0"]);
+        std::thread::sleep(Duration::from_millis(700));
+        let mut o = Cli::new(s.addr);
+        until("the script is stopped", || {
+            o.cmd(&["SCRIPT", "KILL"]) != V::S("OK".into())
+        });
+        assert!(matches!(k.read(), V::E(e) if e.contains("killed")), "{x}");
+        assert_eq!(o.cmd(&["PING"]), V::S("PONG".into()));
+    }
+    s.stop();
+}
+
+/// Lua keeps the name of a chunk while it reads the chunk.
+#[test]
+fn the_name_of_a_chunk_outlives_the_reading_of_it() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let x = "collectgarbage('setpause', 0) for i = 1, 300 do \
+             local ok, e = loadstring('local a = {' .. string.rep('\"' .. i .. 'x\", ', 500) .. '} = 1', 'name' .. i) \
+             if ok or not string.find(e, 'name' .. i, 1, true) then return e or 'loaded' end end return 'ok'";
+    let r = c.cmd(&["EVAL", x, "0"]);
+    // (the sandbox may have no `collectgarbage`)
+    let r = match r {
+        V::E(_) => c.cmd(&["EVAL", x.strip_prefix("collectgarbage('setpause', 0) ").unwrap(), "0"]),
+        r => r,
+    };
+    assert_eq!(r, b("ok"));
+    s.stop();
+}
+
+/// The keys of every database are counted, and a random one is found however few there are.
+#[test]
+fn few_keys_are_found_and_counted_in_their_databases() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    assert_eq!(c.cmd(&["RANDOMKEY"]), V::Nil);
+    c.cmd(&["SET", "one", "1"]);
+    for _ in 0..50 {
+        assert_eq!(c.cmd(&["RANDOMKEY"]), b("one"));
+    }
+    c.cmd(&["SELECT", "3"]);
+    assert_eq!(c.cmd(&["RANDOMKEY"]), V::Nil);
+    for k in ["a", "b", "c"] {
+        c.cmd(&["SET", k, "1", "EX", "1000"]);
+    }
+    c.cmd(&["PERSIST", "a"]);
+    c.cmd(&["DEL", "b"]);
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..200 {
+        let V::B(k) = c.cmd(&["RANDOMKEY"]) else {
+            panic!("no key")
+        };
+        seen.insert(k);
+    }
+    assert_eq!(seen.len(), 2);
+    let V::B(i) = c.cmd(&["INFO", "keyspace"]) else {
+        panic!("no text")
+    };
+    let i = String::from_utf8(i).unwrap();
+    assert!(
+        i.contains("db0:keys=1,expires=0") && i.contains("db3:keys=2,expires=1"),
+        "{i}"
+    );
+    c.cmd(&["FLUSHDB"]);
+    let V::B(i) = c.cmd(&["INFO", "keyspace"]) else {
+        panic!("no text")
+    };
+    let i = String::from_utf8(i).unwrap();
+    assert!(i.contains("db0:keys=1") && !i.contains("db3"), "{i}");
+    s.stop();
+}
+
+/// A parameter of a search is a value, and what is not served is refused.
+#[test]
+fn parameters_of_a_search_are_no_syntax() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let ok = || V::S("OK".into());
+    let schema = ["SCHEMA", "owner", "TAG", "text", "TEXT", "n", "NUMERIC"];
+    let create = |more: &[&'static str]| [&["FT.CREATE", "i", "PREFIX", "1", "d:"][..], more, &schema].concat();
+    for no in [&["FILTER", "@n > 1"][..], &["TEMPORARY", "9"], &["LANGUAGE", "german"]] {
+        assert!(
+            matches!(c.cmd(&create(no)), V::E(e) if e.contains("not supported")),
+            "{no:?}"
+        );
+    }
+    assert_eq!(c.cmd(&create(&["LANGUAGE", "english"])), ok());
+    c.cmd(&["HSET", "d:1", "owner", "ann", "text", "red apple", "n", "5"]);
+    c.cmd(&["HSET", "d:2", "owner", "bob", "text", "green pear", "n", "7"]);
+    c.cmd(&["HSET", "d:3", "owner", "a|b c", "text", "blue", "n", "9"]);
+    let mut find = |q: &str, p: &[&str]| {
+        let n = p.len().to_string();
+        let r = c.cmd(&[&["FT.SEARCH", "i", q, "NOCONTENT", "DIALECT", "2", "PARAMS", &n][..], p].concat());
+        match r {
+            V::A(v) => Ok(v[1..].iter().map(|x| format!("{x:?}")).collect::<Vec<_>>().len()),
+            V::E(e) => Err(e),
+            r => panic!("{r:?}"),
+        }
+    };
+    assert_eq!(find("@owner:{$me}", &["me", "ann"]), Ok(1));
+    assert_eq!(find("@owner:{$me}", &["me", "ann|bob"]), Ok(0));
+    assert_eq!(find("@owner:{$me}", &["me", "a|b c"]), Ok(1));
+    assert_eq!(
+        find("@owner:{$me} @text:$q", &["me", "ann", "q", "x | @owner:{bob}"]),
+        Ok(0)
+    );
+    assert_eq!(find("@text:$q", &["q", "*"]), Ok(0));
+    assert_eq!(find("@text:$q", &["q", "red apple"]), Ok(1));
+    assert_eq!(find("@text:$q*", &["q", "gre"]), Ok(1));
+    assert_eq!(find("@text:%$q%", &["q", "peer"]), Ok(1));
+    assert_eq!(find("@n:[$lo $hi]", &["lo", "6", "hi", "+inf"]), Ok(2));
+    assert_eq!(find("@n:[($lo $hi]", &["lo", "7", "hi", "9"]), Ok(1));
+    assert!(find("@n:[$lo $hi]", &["lo", "6 9] | @n:[0", "hi", "9"]).is_err());
+    for no in ["WITHPAYLOADS", "WITHSORTKEYS", "INORDER", "EXPLAINSCORE"] {
+        assert!(matches!(c.cmd(&["FT.SEARCH", "i", "*", no]), V::E(e) if e.contains("not supported")));
+    }
+    assert!(matches!(c.cmd(&["FT.SEARCH", "i", "*", "TIMEOUT", "500"]), V::A(_)));
+    s.stop();
+}
+
+/// Names of consumers take memory, and a reader learns of entries it did not get.
+#[test]
+fn names_in_groups_are_counted_and_cut_histories_are_left_out() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let used = |c: &mut Cli| match c.cmd(&["MEMORY", "USAGE", "s"]) {
+        V::I(n) => n,
+        r => panic!("{r:?}"),
+    };
+    c.cmd(&["XADD", "s", "1-1", "a", "1"]);
+    c.cmd(&["XGROUP", "CREATE", "s", "g", "0"]);
+    let before = used(&mut c);
+    let name = "n".repeat(100_000);
+    c.cmd(&["XGROUP", "CREATECONSUMER", "s", "g", &name]);
+    assert!(used(&mut c) > before + 100_000);
+    c.cmd(&["XGROUP", "DELCONSUMER", "s", "g", &name]);
+    assert!(used(&mut c) <= before + 200);
+    c.cmd(&["CONFIG", "SET", "maxmemory", "1"]);
+    assert!(matches!(c.cmd(&["XGROUP", "CREATECONSUMER", "s", "g", "x"]), V::E(e) if e.starts_with("OOM")));
+    assert_eq!(c.cmd(&["XGROUP", "DESTROY", "s", "g"]), V::I(1));
+    s.stop();
+}
+
+/// Over HTTP a command over all keys is of all shards, and one that cannot be is refused. A replica changes no library.
+#[test]
+fn commands_over_all_keys_and_roles() {
+    let (sa, sb, p, _) = proxied();
+    let v = |a: &[&str]| a.iter().map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>();
+    use cdb_kv::resp::Reply;
+    Cli::new(sa.addr).cmd(&["SET", "bar", "1"]);
+    Cli::new(sb.addr).cmd(&["SET", "foo", "1"]);
+    for s in [&sa, &p] {
+        assert!(matches!(s.kv.call_routed(v(&["DBSIZE"])), Reply::Int(2)));
+        assert!(matches!(s.kv.call_routed(v(&["KEYS", "*"])), Reply::Array(a) if a.len() == 2));
+        assert!(matches!(s.kv.call_routed(v(&["SCAN", "0"])), Reply::Err(_)));
+    }
+    assert!(matches!(p.kv.call_routed(v(&["FLUSHALL"])), Reply::Ok));
+    assert!(matches!(sa.kv.call_routed(v(&["DBSIZE"])), Reply::Int(0)));
+    let mut c = Cli::new(sa.addr);
+    let lib = "#!lua name=l\nredis.register_function('f', function() return 1 end)";
+    assert_eq!(c.cmd(&["FUNCTION", "LOAD", lib]), b("l"));
+    sa.kv.repl.replica.store(true, std::sync::atomic::Ordering::Relaxed);
+    for f in [
+        &["FUNCTION", "FLUSH"][..],
+        &["FUNCTION", "DELETE", "l"],
+        &["FUNCTION", "LOAD", "REPLACE", lib],
+    ] {
+        assert!(matches!(c.cmd(f), V::E(e) if e.starts_with("READONLY")), "{f:?}");
+    }
+    sa.kv.repl.replica.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(c.cmd(&["FUNCTION", "DELETE", "l"]), V::S("OK".into()));
+    for s in [sa, sb, p] {
+        s.stop();
+    }
+}

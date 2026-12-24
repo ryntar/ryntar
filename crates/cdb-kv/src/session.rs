@@ -1289,6 +1289,7 @@ impl Session {
             }
             // (resharding: from the cluster's own user only)
             "ryntar.migrate" | "ryntar.dropslots" | "ryntar.clearslots" | "ryntar.unblock" | "ryntar.importing"
+            | "ryntar.settle"
                 if self.cluster_peer || self.kv.cfg.auth.is_none() =>
             {
                 let r = match name.as_str() {
@@ -1297,6 +1298,7 @@ impl Session {
                         Reply::Ok
                     }
                     "ryntar.migrate" => crate::migrate::migrate(&self.kv, &argv),
+                    "ryntar.settle" => crate::migrate::settle(&self.kv),
                     "ryntar.dropslots" => crate::migrate::drop_slots(&self.kv, &argv),
                     "ryntar.clearslots" => crate::migrate::clear_slots(&self.kv, &argv),
                     _ => crate::migrate::unblock(&self.kv, &argv),

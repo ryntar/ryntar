@@ -435,7 +435,8 @@ pub(crate) const COLD: usize = 28;
 #[derive(Clone, Debug, Default)]
 pub struct Log {
     /// Older entries, in files; all of them before those in memory.
-    cold: Vec<Seg>,
+    /// (shared with a snapshot: only a segment that changes is copied)
+    cold: Vec<Arc<Seg>>,
     cold_len: usize,
     /// Shared between copies of the stream (a snapshot holds one while writes go on): a write copies only the
     /// block it changes, not the whole stream.
@@ -583,7 +584,7 @@ impl Log {
         let Some((s, k)) = self.seg_of(id) else {
             return false;
         };
-        let seg = &mut self.cold[s];
+        let seg = Arc::make_mut(&mut self.cold[s]);
         seg.ids.remove(k);
         seg.at.remove(k);
         seg.len.remove(k);
@@ -601,7 +602,7 @@ impl Log {
         for s in self.cold.drain(..whole) {
             self.cold_len -= s.ids.len();
         }
-        if let Some(s) = self.cold.first_mut() {
+        if let Some(s) = self.cold.first_mut().map(Arc::make_mut) {
             let n = s.ids.partition_point(|i| *i <= last);
             s.ids.cut(n);
             s.at.cut(n);
@@ -723,7 +724,7 @@ impl Log {
         };
         self.cold[from..to.max(from)]
             .iter()
-            .map(move |s| (s, s.bounds(lo.as_ref(), hi.as_ref())))
+            .map(move |s| (&**s, s.bounds(lo.as_ref(), hi.as_ref())))
             .filter(|(_, r)| !r.is_empty())
     }
 
@@ -800,12 +801,12 @@ impl Log {
         self.hot_len -= ids.len();
         self.hot_bytes -= moved;
         self.cold_len += ids.len();
-        self.cold.push(Seg {
+        self.cold.push(Arc::new(Seg {
             file: Arc::new(file),
             ids: ids.into(),
             at: at.into(),
             len: len.into(),
-        });
+        }));
     }
 }
 

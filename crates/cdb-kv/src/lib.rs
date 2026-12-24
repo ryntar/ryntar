@@ -294,6 +294,8 @@ pub struct Kv {
     /// Held while an index is built part by part.
     /// What this node answers as a Sentinel.
     sentinel_view: RwLock<Option<sentinel::View>>,
+    /// The last primary of a view of [`Kv::sentinel`] that had one.
+    last_primary: Mutex<Option<sentinel::Addr>>,
     sentinel_on: AtomicBool,
     pub(crate) pub_fwd: std::sync::Once,
     script_kill: AtomicBool,
@@ -506,6 +508,7 @@ impl Kv {
             slots_gen: AtomicU64::new(0),
             ft_mem: AtomicUsize::new(0),
             sentinel_view: RwLock::new(None),
+            last_primary: Mutex::new(None),
             sentinel_on: AtomicBool::new(false),
             pub_fwd: std::sync::Once::new(),
             script_kill: AtomicBool::new(false),
@@ -1294,6 +1297,10 @@ impl Kv {
         if self.over_limit() && self.ft_mem.load(Ordering::Relaxed) > 0 {
             cmd::search::drop_caches(self);
         }
+        // (what takes no writes evicts nothing: a replica would have fewer keys than its primary)
+        if self.no_role().is_some() {
+            return Ok(());
+        }
         let t0 = std::time::Instant::now();
         let mut n = 0u32;
         while self.over_limit() {
@@ -1805,6 +1812,40 @@ impl Kv {
                     first.get_or_insert(r);
                 }
                 return first.unwrap_or_else(|| Reply::err("CLUSTERDOWN no shard has a primary"));
+            }
+            // (these read all the keys, or change them: those of every shard, as on the Redis port of a proxy)
+            if forward && matches!(name.as_str(), "flushall" | "flushdb" | "dbsize" | "keys") {
+                let me = v.mine().and_then(|s| s.primary.as_ref()).filter(|p| p.id == v.me);
+                let me = me.map(|p| p.addr());
+                let (mut told, mut n, mut left): (Option<Reply>, i64, _) = (None, 0, cmd::max_reply());
+                for a in proxy::primaries(&v) {
+                    let r = match me.as_ref() == Some(&a) {
+                        true => self.call_as(argv.clone(), &o),
+                        false => there(&a, argv.clone()),
+                    };
+                    left = match left.checked_sub(r.mem()) {
+                        Some(l) => l,
+                        None => return cmd::too_large(),
+                    };
+                    told = Some(match (told, r) {
+                        (_, Reply::Err(e)) => return Reply::Err(e),
+                        (_, Reply::Int(i)) => {
+                            n += i;
+                            Reply::Int(n)
+                        }
+                        (Some(Reply::Array(mut all)), Reply::Array(more)) => {
+                            all.extend(more);
+                            Reply::Array(all)
+                        }
+                        (_, r) => r,
+                    });
+                }
+                return told.unwrap_or_else(|| Reply::err("CLUSTERDOWN no shard has a primary"));
+            }
+            if forward && (matches!(name.as_str(), "scan" | "randomkey") || name.starts_with("ft.")) {
+                return Reply::err(format!(
+                    "ERR '{name}' is not served over HTTP where kv has shards: use a Redis Cluster client, or a node of a shard"
+                ));
             }
             let (keys, write) = match (session::script_keys(&name, &argv), cmd::lookup(first)) {
                 (Some(k), _) => (k, !name.ends_with("_ro")),
