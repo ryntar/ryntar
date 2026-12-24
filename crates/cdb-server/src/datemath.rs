@@ -466,8 +466,13 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
         (to_utc(&p, o), math, None)
     } else {
         let p = parse_absolute(s, o)?;
-        // a date with missing components is rounded like `/unit`
-        (to_utc(&p, o), "", (p.unit != Unit::Milli).then_some(p.unit))
+        // the end of a date with missing components is that of its day, hour, ...: a month that is not given is the
+        // first one, and so is a day
+        let unit = match p.unit {
+            Unit::Year | Unit::Month | Unit::Week => Unit::Day,
+            unit => unit,
+        };
+        (to_utc(&p, o), "", (unit != Unit::Milli).then_some(unit))
     };
     if let Some(u) = unit_up.take() {
         if round_up {
@@ -818,8 +823,10 @@ mod tests {
     fn incomplete_dates_round_by_what_is_missing() {
         let o = opts(None, None);
         assert_eq!(at("2026-02", false, &o), ms("2026-02-01T00:00:00.000Z"));
-        assert_eq!(at("2026-02", true, &o), ms("2026-02-28T23:59:59.999Z"));
-        assert_eq!(at("2026", true, &o), ms("2026-12-31T23:59:59.999Z"));
+        // (Elasticsearch takes the first month and the first day for those that are missing)
+        assert_eq!(at("2026-02", true, &o), ms("2026-02-01T23:59:59.999Z"));
+        assert_eq!(at("2026", true, &o), ms("2026-01-01T23:59:59.999Z"));
+        assert_eq!(at("2026-02||/M", true, &o), ms("2026-02-28T23:59:59.999Z"));
         assert_eq!(at("2026-02-10", true, &o), ms("2026-02-10T23:59:59.999Z"));
         assert_eq!(at("2026-02-10T07", true, &o), ms("2026-02-10T07:59:59.999Z"));
         assert_eq!(at("2026-02-10T07:08:09", true, &o), ms("2026-02-10T07:08:09.999Z"));
@@ -853,7 +860,7 @@ mod tests {
         assert_eq!(at("2026-07-15", true, &b), ms("2026-07-15T21:59:59.999Z"));
         // a month that contains the switch to summer time: its ends use different offsets
         assert_eq!(at("2026-03", false, &b), ms("2026-02-28T23:00:00.000Z"));
-        assert_eq!(at("2026-03", true, &b), ms("2026-03-31T21:59:59.999Z"));
+        assert_eq!(at("2026-03||/M", true, &b), ms("2026-03-31T21:59:59.999Z"));
         assert!(parse_zone("+25:00").is_none());
     }
 
@@ -903,7 +910,7 @@ mod tests {
         let o = opts(Some("dd/MM/yyyy||yyyy"), None);
         assert_eq!(at("10/02/2026", false, &o), ms("2026-02-10T00:00:00.000Z"));
         assert_eq!(at("10/02/2026", true, &o), ms("2026-02-10T23:59:59.999Z"));
-        assert_eq!(at("2026", true, &o), ms("2026-12-31T23:59:59.999Z"));
+        assert_eq!(at("2026", true, &o), ms("2026-01-01T23:59:59.999Z"));
         assert!(resolve(&json!("2026-02-10"), false, &o).is_err());
         let o = opts(Some("yyyy-MM-dd HH:mm:ss"), None);
         assert_eq!(at("2026-02-10 07:08:09", false, &o), ms("2026-02-10T07:08:09.000Z"));

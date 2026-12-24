@@ -253,7 +253,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
                 return legacy();
             }
             let pred = term_pred(f, value)?;
-            let score = if need && matches!(f.ty, FType::Keyword { .. } | FType::Version) {
+            let score = if need && crate::query::scores_as_term(f) {
                 // term over keyword in query context: BM25 without norms (a version by its key)
                 let key;
                 let value = if matches!(f.ty, FType::Version) {
@@ -320,7 +320,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             let cols: Vec<u32> = fields.iter().map(|f| f.col).collect();
             Box::new(ExistsLeaf::new(st, &cols, score_of(need, *boost))?)
         }
-        Q::Ids(ids) => Box::new(IdsLeaf::new(st, ids.iter().cloned(), score_of(need, 1.0))),
+        Q::Ids(ids, boost) => Box::new(IdsLeaf::new(st, ids.iter().cloned(), score_of(need, *boost))),
         Q::ConstantScore { filter, boost } => {
             let inner = compile(ctx, filter, st, false)?;
             Box::new(ConstScore::new(inner, score_of(need, *boost)))
@@ -644,7 +644,7 @@ pub fn compile_pure(ctx: &ShardCtx, q: &Q) -> bool {
     };
     match q {
         Q::Named { query, .. } => compile_pure(ctx, query),
-        Q::MatchAll(_) | Q::MatchNone | Q::Ids(_) => true,
+        Q::MatchAll(_) | Q::MatchNone | Q::Ids(..) => true,
         Q::ConstantScore { filter, .. } => compile_pure(ctx, filter),
         Q::Term { field, .. } | Q::Terms { field, .. } | Q::Range { field, .. } => native(field),
         Q::Match { field, fuzz, .. } => {
@@ -714,7 +714,7 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
     };
     match q {
         Q::Named { query, .. } => const_shape(ctx, query),
-        Q::MatchAll(_) | Q::MatchNone | Q::IndexName { .. } | Q::ConstantScore { .. } | Q::Ids(_) => true,
+        Q::MatchAll(_) | Q::MatchNone | Q::IndexName { .. } | Q::ConstantScore { .. } | Q::Ids(..) => true,
         Q::Term { field, .. } | Q::Terms { field, .. } => field == "_id" || native(field),
         Q::Range { field, .. } => field != "_id" && native(field),
         Q::Exists { field, .. } => {

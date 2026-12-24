@@ -34,7 +34,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::{Dv, SegState};
 use crate::mapping::{FType, FieldDef};
 use crate::phrasematch::Repeats;
-use crate::query::{fuzz_edits, parse_msm, value_text, Fuzz, ShardCtx, Q};
+use crate::query::{fuzz_edits, value_text, Fuzz, ShardCtx, Q};
 use crate::scoreform::both;
 use crate::search::{Cand, SearchReq, SK};
 use crate::text::{idf, Bm25, TextField};
@@ -227,6 +227,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             fuzz,
             prefix_length,
             max_expansions,
+            transpositions,
             msm,
             boost,
             analyzer,
@@ -245,14 +246,10 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 return Ok(None);
             }
             let n = graph.len();
-            let min = if *and {
-                n
-            } else {
-                match msm {
-                    Some(v) => parse_msm(v, n as i64)?.max(1) as usize,
-                    None => 1,
-                }
-            };
+            let min = crate::query::words_least(msm.as_ref(), *and, n)? as usize;
+            if min > n {
+                return Ok(Some(Node::Nothing));
+            }
             let need = scored && ctx.scores;
             let mut parts = Vec::with_capacity(n);
             for alts in &graph {
@@ -263,7 +260,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                     fuzz_edits(fuzz, t),
                     *prefix_length,
                     *max_expansions,
-                    true,
+                    *transpositions,
                     *boost,
                     need,
                 )?;
@@ -304,14 +301,10 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 return Ok(None);
             }
             let n = graph.len();
-            let min = if *and {
-                n
-            } else {
-                match msm {
-                    Some(v) => parse_msm(v, n as i64)?.max(1) as usize,
-                    None => 1,
-                }
-            };
+            let min = crate::query::words_least(msm.as_ref(), *and, n)? as usize;
+            if min > n {
+                return Ok(Some(Node::Nothing));
+            }
             let mut parts = Vec::with_capacity(n);
             for mut alts in graph {
                 parts.push(term_node(ctx, f, alts.remove(0).remove(0), *boost, scored)?);
@@ -498,6 +491,9 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 return Ok(parts.pop());
             }
             let min = more.min(parts.len())?.max(1) as usize;
+            if min > parts.len() {
+                return Ok(Some(Node::Nothing));
+            }
             Node::Sum { parts, min }
         }
         Q::MultiMatch { .. } => match ctx.multi_match_expand(q) {
@@ -554,14 +550,10 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 s.push(p);
             }
             let required = !must.is_empty() || !filter.is_empty();
-            let n = should.len() as i64;
-            let min_should = match msm {
-                // without required clauses one optional clause must match whatever the minimum says (Lucene)
-                Some(v) if !required => parse_msm(v, n)?.max(1.min(n)),
-                Some(v) => parse_msm(v, n)?,
-                None if !required => 1.min(n),
-                None => 0,
-            };
+            let min_should = crate::scoreform::least(msm.as_ref(), should.len(), required)?;
+            if min_should > should.len() as i64 {
+                return Ok(Some(Node::Nothing));
+            }
             Node::Bool {
                 must: m,
                 should: s,

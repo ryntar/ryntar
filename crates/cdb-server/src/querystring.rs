@@ -1177,6 +1177,7 @@ impl<'a> Expander<'a> {
                         fuzz: Fuzz::None,
                         prefix_length: 0,
                         max_expansions: 50,
+                        transpositions: true,
                         msm: None,
                         boost: 1.0,
                         analyzer: o.analyzer.clone(),
@@ -1365,6 +1366,35 @@ pub fn expand(ast: &Node, opts: &Opts, mapping: &Mapping) -> EsResult<Q> {
             msm: opts.msm.clone(),
             boost: opts.boost,
         },
+        // (words that make one full-text query are its clauses)
+        Q::Match {
+            field,
+            query,
+            and,
+            fuzz,
+            prefix_length,
+            max_expansions,
+            transpositions,
+            msm: None,
+            boost,
+            analyzer,
+            split_synonyms,
+        } if opts.msm.is_some() => with_boost(
+            Q::Match {
+                field,
+                query,
+                and,
+                fuzz,
+                prefix_length,
+                max_expansions,
+                transpositions,
+                msm: opts.msm.clone(),
+                boost,
+                analyzer,
+                split_synonyms,
+            },
+            opts.boost,
+        ),
         q => with_boost(q, opts.boost),
     })
 }

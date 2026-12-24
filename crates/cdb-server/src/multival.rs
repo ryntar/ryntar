@@ -610,6 +610,11 @@ impl MultiCol {
             Value::F64(x) => Some(*x),
             _ => None,
         };
+        if let Pred::Or(any) = p {
+            return any
+                .iter()
+                .fold(RoaringBitmap::new(), |acc, p| acc | self.matching(p, dict));
+        }
         match self.vals() {
             MvVals::K(codes) => {
                 let code_of = |v: &Value| match v {
@@ -652,9 +657,6 @@ impl MultiCol {
                             _ => RoaringBitmap::new(),
                         }
                     }
-                    Pred::Or(any) => any
-                        .iter()
-                        .fold(RoaringBitmap::new(), |acc, p| acc | self.matching(p, dict)),
                     _ => RoaringBitmap::new(),
                 }
             }

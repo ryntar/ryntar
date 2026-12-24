@@ -4356,7 +4356,7 @@ fn query_type(q: &Q) -> &'static str {
         Q::MatchPhrasePrefix { .. } => "MultiPhraseQuery",
         Q::MultiTerm { .. } | Q::Prefix { .. } => "MultiTermQueryConstantScoreBlendedWrapper",
         Q::Fuzzy { .. } => "FuzzyQuery",
-        Q::Ids(_) => "TermInSetQuery",
+        Q::Ids(..) => "TermInSetQuery",
         Q::GeoBox { .. } | Q::GeoShape { .. } | Q::GeoDistance { .. } | Q::GeoGrid { .. } | Q::GeoCircle { .. } => {
             "IndexOrDocValuesQuery"
         }

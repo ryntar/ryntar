@@ -329,7 +329,10 @@ fn typed_value(f: &FieldDef, v: &J, format: Option<&str>) -> Option<J> {
         FType::Double => f64_json(num_of(v)?),
         FType::Float | FType::HalfFloat => {
             // the value the field stores: single precision, printed the way a float prints
-            let x = num_of(v)? as f32;
+            let x = match matches!(f.ty, FType::HalfFloat) {
+                true => crate::query::half(num_of(v)?) as f32,
+                false => num_of(v)? as f32,
+            };
             x.to_string().parse::<f64>().ok().map(f64_json)?
         }
         FType::Date { format: mapped } => {
@@ -878,7 +881,7 @@ pub fn describe(q: &Q) -> String {
             if lte.is_some() || lt.is_none() { ']' } else { '}' },
         ),
         Q::Exists { field, .. } => format!("FieldExistsQuery [field={field}]"),
-        Q::Ids(ids) => format!("_id:({})", ids.join(" ")),
+        Q::Ids(ids, _) => format!("_id:({})", ids.join(" ")),
         Q::Prefix { field, value, .. } => format!("{field}:{value}*"),
         Q::Bool {
             must,

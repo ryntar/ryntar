@@ -811,17 +811,38 @@ pub fn range_docs(
 #[inline(never)]
 pub fn terms_docs(st: &SegState, f: &FieldDef, kind: &RangeKind, values: &[&J]) -> EsResult<RoaringBitmap> {
     let date = DateOpts::new(None, None).map_err(EsError::illegal)?;
-    let mut docs = RoaringBitmap::new();
+    let mut points: Vec<(Pt, Pt)> = Vec::with_capacity(values.len());
     for v in values {
-        docs |= range_docs(
-            st,
-            f,
-            kind,
-            Some((v, true)),
-            Some((v, true)),
-            Relation::Intersects,
-            &date,
-        )?;
+        crate::util::paced(1);
+        points.extend(query_range(f, kind, Some((v, true)), Some((v, true)), &date)?);
+    }
+    if let [one] = points[..] {
+        return matching(st, f, Relation::Intersects, one);
+    }
+    // (a day of a date is a range, too) those that touch are one, so each range of a row is looked up among them
+    points.sort_unstable();
+    let mut apart: Vec<(Pt, Pt)> = Vec::with_capacity(points.len());
+    for (from, to) in points {
+        match apart.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => apart.push((from, to)),
+        }
+    }
+    let mut docs = RoaringBitmap::new();
+    if apart.is_empty() {
+        return Ok(docs);
+    }
+    let cols = RangeCols::open(st, f)?;
+    for row in 0..st.seg.rows {
+        crate::util::paced(1);
+        let mut hit = false;
+        cols.for_each(row, |lo, hi| {
+            let i = apart.partition_point(|p| p.1 < lo);
+            hit |= apart.get(i).is_some_and(|p| p.0 <= hi);
+        });
+        if hit && st.live(row) {
+            docs.push(row);
+        }
     }
     Ok(docs)
 }

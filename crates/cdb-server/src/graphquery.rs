@@ -280,6 +280,7 @@ struct Builder<'a, 'b> {
     fuzz: Fuzz,
     prefix_length: usize,
     max_expansions: usize,
+    transpositions: bool,
     /// multi-word alternatives are phrases (`auto_generate_synonyms_phrase_query`)
     phrases: bool,
 }
@@ -316,7 +317,7 @@ impl Builder<'_, '_> {
             fuzz: self.fuzz.clone(),
             prefix_length: self.prefix_length,
             max_expansions: self.max_expansions,
-            transpositions: true,
+            transpositions: self.transpositions,
             boost: self.boost,
         }
     }
@@ -584,6 +585,7 @@ impl ShardCtx<'_> {
                     fuzz: Fuzz::None,
                     prefix_length: 0,
                     max_expansions: 50,
+                    transpositions: true,
                     msm: more.msm.clone(),
                     boost,
                     analyzer: more.analyzer.clone(),
@@ -605,6 +607,7 @@ impl ShardCtx<'_> {
             fuzz: Fuzz::None,
             prefix_length: 0,
             max_expansions: 50,
+            transpositions: true,
             phrases: true,
         };
         let built = match q {
@@ -613,6 +616,7 @@ impl ShardCtx<'_> {
                 fuzz,
                 prefix_length,
                 max_expansions,
+                transpositions,
                 msm,
                 split_synonyms,
                 ..
@@ -620,6 +624,7 @@ impl ShardCtx<'_> {
                 b.fuzz = fuzz.clone();
                 b.prefix_length = *prefix_length;
                 b.max_expansions = *max_expansions;
+                b.transpositions = *transpositions;
                 b.phrases = !*split_synonyms;
                 b.build(toks, Kind::Boolean, *and, msm.clone())?
             }

@@ -537,3 +537,247 @@ fn a_wildcard_field_takes_long_values() {
     assert_eq!(ids(&s, "i", json!({"query": {"wildcard": {"w": "begin*end"}}})), ["1"]);
     assert_eq!(ids(&s, "i", json!({"query": {"term": {"w": long}}})), ["1"]);
 }
+
+/// The documents each query finds.
+fn finds(s: &Server, cases: &[(J, &[&str])]) {
+    for (q, want) in cases {
+        let mut got = ids(s, "q", json!({"size": 50, "query": q}));
+        got.sort();
+        assert_eq!(got, *want, "{q}");
+    }
+}
+
+#[test]
+fn values_of_queries_are_read_exactly_and_by_the_type_of_the_field() {
+    let s = crate::oracle::server();
+    let types = r#"{"mappings":{"properties":{"d":{"type":"date"},"f":{"type":"float"},"h":{"type":"half_float"},
+        "l":{"type":"long"},"i":{"type":"integer"},"b":{"type":"boolean"},"ip":{"type":"ip"},"r":{"type":"integer_range"}}}}"#;
+    good(&s, "PUT /q", types);
+    for (id, doc) in [
+        (
+            "1",
+            json!({"d": "2024-01-01T00:00:00Z", "f": 0.1, "h": 0.1, "l": 9007199254740993i64, "i": 5, "b": true,
+                   "ip": "10.0.0.1", "r": {"gte": 1, "lte": 5}}),
+        ),
+        (
+            "2",
+            json!({"d": "2024-01-01T15:30:00Z", "f": 0.3, "h": 0.3, "l": 9007199254740992i64, "i": -7, "b": false,
+                   "ip": ["10.9.9.9", "10.0.1.1"], "r": {"gte": 10, "lte": 20}}),
+        ),
+        (
+            "3",
+            json!({"d": ["2020-01-01", "2024-01-20T00:00:00Z"], "l": 1, "i": 2000}),
+        ),
+    ] {
+        good(&s, &format!("PUT /q/_doc/{id}?refresh=true"), &doc.to_string());
+    }
+    finds(
+        &s,
+        &[
+            // a day is all of it; a month that is not given is the first one, and so is a day
+            (json!({"term": {"d": "2024-01-01"}}), &["1", "2"]),
+            (json!({"match": {"d": "2024"}}), &["1", "2"]),
+            (json!({"term": {"d": "2024-01||/M"}}), &["1", "2", "3"]),
+            (
+                json!({"terms": {"d": ["2024-01-01", "2020-01-01", 1704067200000i64]}}),
+                &["1", "2", "3"],
+            ),
+            (
+                json!({"bool": {"filter": [{"terms": {"d": ["2024-01-20", "2024-01-01T15"]}}]}}),
+                &["2", "3"],
+            ),
+            (json!({"term": {"d": 1704067200000i64}}), &["1"]),
+            // bounds of the width of the field
+            (json!({"range": {"f": {"lte": 0.1}}}), &["1"]),
+            (json!({"range": {"f": {"gt": 0.1}}}), &["2"]),
+            (
+                json!({"bool": {"filter": [{"term": {"i": 5}}, {"range": {"f": {"gte": 0.1}}}]}}),
+                &["1"],
+            ),
+            (json!({"term": {"h": 0.1}}), &["1"]),
+            (json!({"range": {"h": {"lt": 0.1}}}), &["1"]),
+            (json!({"range": {"f": {"gte": "NaN"}}}), &[]),
+            // integers past 2^53
+            (json!({"term": {"l": "9007199254740993"}}), &["1"]),
+            (json!({"term": {"l": 9007199254740992i64}}), &["2"]),
+            (json!({"range": {"l": {"gt": "9007199254740992.0"}}}), &["1"]),
+            (json!({"range": {"i": {"gt": 4.5, "lt": 5.5}}}), &["1"]),
+            (json!({"range": {"i": {"gte": -7.5, "lte": -6.5}}}), &["2"]),
+            (json!({"term": {"i": 99999999999i64}}), &[]),
+            (json!({"range": {"l": {"gt": i64::MAX}}}), &[]),
+            (json!({"range": {"b": {"gt": false}}}), &["1"]),
+            (
+                json!({"terms": {"ip": ["10.0.0.0/24", "10.0.0.0/16", "1.1.1.1"]}}),
+                &["1", "2"],
+            ),
+            (json!({"terms": {"r": [5, 5, 7, 20]}}), &["1", "2"]),
+            (json!({"terms": {"r": [0, 6, 9]}}), &[]),
+            (json!({"ids": {"values": "1"}}), &["1"]),
+            (json!({"ids": {"values": [1, "2"], "boost": 3}}), &["1", "2"]),
+        ],
+    );
+    for (q, what) in [
+        (
+            json!({"range": {"i": {"lt": 2147483648i64}}}),
+            "is out of range for an integer",
+        ),
+        (json!({"range": {"l": {"lt": 1e30}}}), "is out of range for a long"),
+        (json!({"range": {"b": {"gte": 1}}}), "Can't parse boolean value [1]"),
+        (json!({"term": {"d": "soon"}}), "soon"),
+        (json!({"ids": {"values": [null]}}), "[ids]"),
+        (json!({"ids": {"values": 5}}), "[ids]"),
+        (json!({"ids": {"values": [], "x": 1}}), "[ids]"),
+        (
+            json!({"match": {"i": {"query": "5", "fuzziness": 1}}}),
+            "Can only use fuzzy queries on",
+        ),
+        (
+            json!({"match": {"i": {"query": "5", "max_expansions": 0}}}),
+            "requires maxExpansions to be positive",
+        ),
+        (
+            json!({"match": {"i": {"query": "5", "max_expansions": "x"}}}),
+            "For input string",
+        ),
+    ] {
+        refused(&s, "POST /q/_search", &json!({ "query": q }).to_string(), 400, what);
+    }
+    let top = good(&s, "POST /q/_search", r#"{"query":{"ids":{"values":["1"],"boost":3}}}"#);
+    assert_eq!(top["hits"]["max_score"], 3.0);
+}
+
+#[test]
+fn a_minimum_above_the_number_of_clauses_matches_nothing() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /q",
+        r#"{"mappings":{"properties":{"t":{"type":"text"},"u":{"type":"text"},"k":{"type":"keyword"},"n":{"type":"integer"},"d":{"type":"date"}}}}"#,
+    );
+    for (id, doc) in [
+        (
+            "1",
+            json!({"t": "red green blue", "u": "apple", "k": "abcd", "n": 5, "d": "2024-05-05"}),
+        ),
+        ("2", json!({"t": "red 5", "u": "pear", "k": "xy", "n": 7})),
+        ("3", json!({"t": "aa", "u": "2024-05-05", "k": "acbd"})),
+    ] {
+        good(&s, &format!("PUT /q/_doc/{id}?refresh=true"), &doc.to_string());
+    }
+    let red = json!({"term": {"t": "red"}});
+    let words = |kind: &str, msm: J| json!({kind: {"t": {"query": "red green", "minimum_should_match": msm}}});
+    let fuzzy = |v: &str, more: J| {
+        let mut o = json!({"value": v, "fuzziness": 2});
+        o.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({"fuzzy": {"k": o}})
+    };
+    let multi = |q: &str, typ: &str, fields: J| json!({"multi_match": {"query": q, "type": typ, "fields": fields}});
+    finds(
+        &s,
+        &[
+            (json!({"bool": {"should": [red], "minimum_should_match": 2}}), &[]),
+            (
+                json!({"bool": {"filter": [red], "should": [red], "minimum_should_match": 2}}),
+                &[],
+            ),
+            (
+                json!({"bool": {"must_not": [{"term": {"n": 5}}], "minimum_should_match": 1}}),
+                &["2", "3"],
+            ),
+            (
+                json!({"bool": {"should": [red], "minimum_should_match": -9}}),
+                &["1", "2"],
+            ),
+            (words("match", json!(2)), &["1"]),
+            (words("match", json!(3)), &[]),
+            (words("match", json!("200%")), &[]),
+            (words("match_bool_prefix", json!(3)), &[]),
+            (
+                json!({"match": {"t": {"query": "red", "minimum_should_match": 5}}}),
+                &["1", "2"],
+            ),
+            (
+                json!({"query_string": {"query": "red green", "fields": ["t"], "minimum_should_match": "100%"}}),
+                &["1"],
+            ),
+            // more edits than letters, and nothing left to change
+            (json!({"fuzzy": {"t": {"value": "a", "fuzziness": 2}}}), &["2", "3"]),
+            (fuzzy("abcd", json!({"prefix_length": 4})), &["1"]),
+            (fuzzy("abcd", json!({})), &["1", "3"]),
+            (json!({"match": {"k": {"query": "acbd", "fuzziness": 1}}}), &["1", "3"]),
+            (
+                json!({"match": {"k": {"query": "acbd", "fuzziness": 1, "fuzzy_transpositions": false}}}),
+                &["3"],
+            ),
+            // numbers and dates are fields like others
+            (multi("5", "best_fields", json!(["t", "n"])), &["1", "2"]),
+            (multi("2024-05-05", "best_fields", json!(["*"])), &["1", "3"]),
+            (multi("red", "best_fields", json!(["*"])), &["1", "2"]),
+            (multi("5", "cross_fields", json!(["u", "n"])), &["1"]),
+            (multi("red 7", "phrase", json!(["t", "k"])), &[]),
+        ],
+    );
+    for (q, what) in [
+        (multi("red", "best_fields", json!(["t", "n"])), "For input string"),
+        (
+            multi("5", "phrase_prefix", json!(["t", "n"])),
+            "Can only use phrase prefix queries on text fields",
+        ),
+    ] {
+        refused(&s, "POST /q/_search", &json!({ "query": q }).to_string(), 400, what);
+    }
+    // the one search that is refused leaves the others their answers
+    let many = format!(
+        "{{}}\n{{}}\n{{}}\n{}\n",
+        json!({"query": multi("red", "best_fields", json!(["n"]))})
+    );
+    let r = good(&s, "POST /q/_msearch", &many);
+    assert_eq!([&r["responses"][0]["status"], &r["responses"][1]["status"]], [200, 400]);
+}
+
+#[test]
+fn a_by_query_request_does_what_it_says_or_nothing() {
+    let s = crate::oracle::server();
+    for d in 0..40 {
+        good(&s, &format!("PUT /q/_doc/{d}?refresh=true"), r#"{"v":1}"#);
+    }
+    let all = |more: &str| format!("{{\"query\":{{\"match_all\":{{}}}}{more}}}");
+    for (line, body, what) in [
+        (
+            "POST /q/_delete_by_query?max_docs=1,000",
+            all(""),
+            "Failed to parse int parameter [max_docs]",
+        ),
+        (
+            "POST /q/_delete_by_query?scroll_size=x",
+            all(""),
+            "Failed to parse int parameter [scroll_size]",
+        ),
+        ("POST /q/_delete_by_query", all(",\"max_docs\":{}"), "[max_docs]"),
+        ("POST /q/_delete_by_query", all(",\"max_doc\":1"), "[max_doc]"),
+        (
+            "POST /q/_update_by_query",
+            all(",\"slice\":{\"id\":2,\"max\":2}"),
+            "max must be greater than id",
+        ),
+    ] {
+        refused(&s, line, &body, 400, what);
+    }
+    assert_eq!(count(&s, "/q/_count"), 40);
+    let r = good(
+        &s,
+        "POST /q/_delete_by_query?refresh=true",
+        &all(",\"max_docs\":\"10\""),
+    );
+    assert_eq!(r["deleted"], 10);
+    let part = |i: u8| {
+        let r = good(
+            &s,
+            "POST /q/_update_by_query",
+            &all(&format!(",\"slice\":{{\"id\":{i},\"max\":2}}")),
+        );
+        r["updated"].as_u64().unwrap()
+    };
+    let (a, b) = (part(0), part(1));
+    assert!(a > 0 && b > 0 && a + b == 30, "{a} {b}");
+}

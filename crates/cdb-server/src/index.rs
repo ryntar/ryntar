@@ -4906,7 +4906,7 @@ impl Index {
                             };
                             let narrowed = match t {
                                 FType::Float => f as f32 as f64,
-                                FType::HalfFloat if f.abs() > 65504.0 => f64::INFINITY,
+                                FType::HalfFloat => crate::query::half(f),
                                 _ => f,
                             };
                             if !narrowed.is_finite() || !f.is_finite() {
@@ -4923,7 +4923,7 @@ impl Index {
                             }
                             Val::F(match t {
                                 FType::Float => f as f32 as f64,
-                                FType::HalfFloat => f as f32 as f64,
+                                FType::HalfFloat => crate::query::half(f),
                                 _ => f,
                             })
                         }

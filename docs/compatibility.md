@@ -94,7 +94,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_analyze` (analyzer, field, tokenizer + filter) | yes, up to `index.analyze.max_token_count` tokens (10,000) |
 | `preference=_shards:N` | yes |
 | `?q=` with `df`, `default_operator`, `analyzer`, `lenient` on `_search` and `_count` (replaces the query of the body) | yes |
-| `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); `wait_for_completion=false` and remote sources — no |
+| `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `slice` by `_id`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); any other key, `sort` among them, is refused; `wait_for_completion=false` and remote sources — no |
 | index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes, including data streams (a template with `data_stream`, then `PUT _data_stream/{name}` or a first write) |
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
@@ -164,9 +164,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   an object; a range-typed sub-field, which ES would index, fails too); `stored_fields` does not print
   stored ranges; `_explanation` describes the query as `field:[from TO to]`; a `missing` parameter on the
   `missing` aggregation is ignored where ES fails the request; `more_like_this` over a range field matches
-  nothing where ES fails the request; a year or year-month date of a bound that rounds up (`lte: 2020`)
-  rounds to the end of the year or month, as for `date` fields here, where ES rounds to the end of the
-  first day;
+  nothing where ES fails the request;
 * also accepted: `percolator` (and the `percolate` query), `join` (and `has_child` / `has_parent` /
   `parent_id`), `completion` (the `completion` suggester), `rank_feature` / `rank_features` (the
   `rank_feature` query), `sparse_vector` (the `sparse_vector` query with `query_vector`), `histogram`, `version`;
@@ -293,7 +291,10 @@ The `knn` section: see "Vectors and kNN search". `runtime_mappings`: see `docs/s
 
 Dates in `range`: date math (`now-1d/d`, `2026-01-01||+1M/M`; units `y M w d h H m s`), `format` (named formats
 and Java-style patterns, `||`-separated), `time_zone` (UTC offsets and IANA names such as `Europe/Berlin`, with daylight saving). Incomplete dates and `/unit` round down
-for `gte` / `lt` and up to the last millisecond for `gt` / `lte`, as in Elasticsearch. A request that mentions
+for `gte` / `lt` and up to the last millisecond for `gt` / `lte`, as in Elasticsearch: a month or a day that is not
+given is the first one, so `lte: 2020` ends with the first of January and `lte: 2020||/y` with the year. `term`,
+`terms` and `match` on a date find all of what is named (`2020-05-05` is the whole day). A `date_nanos` field reads them
+the same way; ES refuses a date with an hour and no minutes there. A request that mentions
 `now` is never served from the request cache.
 
 `regexp` takes the Lucene syntax (anchored; `. ? + * | ( ) [ ] { }`, `"quoted"`, `@`, `#`, `\d \w \s`); the
@@ -800,6 +801,18 @@ Other queries that answer differently than before, on indexes of every version:
   are found as Lucene finds them.
 * `match_bool_prefix`: `analyzer`, `operator` and `minimum_should_match` are taken into account, and a last word with
   something after it, a space or a removed stop word, is a whole word and not a prefix.
+
+* `minimum_should_match` above the number of clauses or words: nothing matches (before, all of them had to).
+* `term`, `terms` and `match` on a `date`: all of the day, hour or minute that is named (before, its first millisecond).
+* Dates without a month or a day as a bound that rounds up: see "Dates in `range`" above.
+* Bounds of `range` on `float` and `half_float` are rounded to the width of the field, and a `half_float` holds the
+  number of 16 bits that ES shows. Integers are compared with all their digits, and a bound that is no number of the
+  type (`2147483648` on an `integer`) is refused.
+* `multi_match` searches numeric, date and boolean fields, too; a text that is no value of them is refused unless
+  `lenient` is set, which it is by itself for all fields (`*`). `cross_fields` takes the fields of each analyzer apart.
+* `match` with a `fuzziness` on a `keyword` field is fuzzy, and refused on numbers, dates and the like.
+* `term` on a `boolean` scores by how rare the value is. `ids` takes a `boost`.
+* `max_expansions`, `prefix_length` and `slop` that are no number, or out of range, are refused.
 
 A last digit still differs where two words of a fuzzy `match` stand for the same indexed word: Lucene joins the two.
 

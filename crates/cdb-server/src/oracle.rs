@@ -1063,7 +1063,13 @@ impl Gen {
                         continue;
                     };
                     // integer bounds at the extremes of the type
-                    let v = *self.r.pick(&[i64::MAX, i64::MIN, 1 << 53, -(1 << 53) - 1]);
+                    // (a bound that is no number of the type is refused)
+                    let v = match f.kind {
+                        Kind::Long => *self.r.pick(&[i64::MAX, i64::MIN, 1 << 53, -(1 << 53) - 1]),
+                        _ => *self
+                            .r
+                            .pick(&[i32::MAX as i64, i32::MIN as i64, 1 << 16, -(1 << 16) - 1]),
+                    };
                     let op = *self.r.pick(&["gt", "gte", "lt", "lte"]);
                     return json!({"range": {f.name: {op: v}}});
                 }

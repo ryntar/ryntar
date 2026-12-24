@@ -685,6 +685,55 @@ pub fn shapes_intersect(shape: &[Rings], query: &[Rings], qb: (f64, f64, f64, f6
     polys_intersect(shape, query)
 }
 
+/// [`shapes_intersect`] with a shape that is compared with many: `outline` is its outline, `bounds` those of its parts.
+pub fn shapes_intersect_of(
+    shape: &[Rings],
+    query: &[Rings],
+    bounds: &[(f64, f64, f64, f64)],
+    outline: &Outline,
+) -> bool {
+    let (sb, qb) = (bbox(shape), outline.bbox);
+    if sb.1 < qb.0 || sb.0 > qb.1 || sb.3 < qb.2 || sb.2 > qb.3 {
+        return false;
+    }
+    if outline.few.is_some() {
+        return polys_intersect(shape, query);
+    }
+    // a part of the one begins inside the other, or their edges meet
+    for p in shape {
+        if p.first()
+            .and_then(|r| r.first())
+            .is_some_and(|&(x, y)| outline.holds(y, x))
+        {
+            return true;
+        }
+        let pb = bbox(std::slice::from_ref(p));
+        crate::util::paced(query.len());
+        for (part, b) in query.iter().zip(bounds) {
+            if pb.1 < b.0 || pb.0 > b.1 || pb.3 < b.2 || pb.2 > b.3 {
+                continue;
+            }
+            crate::util::paced(p.iter().map(Vec::len).sum());
+            if part
+                .first()
+                .and_then(|r| r.first())
+                .is_some_and(|&(x, y)| point_in_poly(x, y, p))
+            {
+                return true;
+            }
+        }
+        for r in p {
+            let meets = |a: (f64, f64), b: (f64, f64)| {
+                outline.any_near(a.1.min(b.1), a.1.max(b.1), |c, d| segs_intersect(a, b, c, d))
+            };
+            if r.windows(2).any(|e| meets(e[0], e[1])) || matches!(r[..], [p] if meets(p, p)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Mean earth radius in meters, as Lucene's `SloppyMath` / Elasticsearch use for `arc` distances.
 pub(crate) const EARTH_MEAN_RADIUS_M: f64 = 6_371_008.771_4;
 
@@ -1601,5 +1650,50 @@ mod pair_tests {
         let (a, b) = (ring(100_000, 0.0, 0.0, 10.0, 1), ring(100_000, 0.0, 0.0, 1.0, 2));
         assert!(!any_pair(&a, &b, meet));
         assert!(shape_within(&[vec![b]], &[vec![ring(1000, 0.0, 0.0, 10.0, 1)]], true));
+    }
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+
+    #[test]
+    fn a_shape_meets_others_the_same_way_with_its_outline() {
+        let round = |x: f64, y: f64, r: f64, n: usize| -> Rings {
+            let at = |i: usize| {
+                let a = i as f64 / n as f64 * std::f64::consts::TAU;
+                (x + r * a.cos(), y + r * a.sin())
+            };
+            let mut ring: Vec<_> = (0..n).map(at).collect();
+            ring.push(ring[0]);
+            vec![ring]
+        };
+        let hole = round(0.0, 0.0, 4.0, 50).remove(0);
+        let mut with_hole = round(0.0, 0.0, 10.0, 200);
+        with_hole.push(hole);
+        let query = vec![with_hole, round(30.0, 0.0, 3.0, 60), vec![vec![(50.0, 50.0)]]];
+        let bounds: Vec<_> = query.iter().map(|p| bbox(std::slice::from_ref(p))).collect();
+        let outline = Outline::new(&query);
+        let (mut yes, mut no) = (0, 0);
+        for i in 0..60 {
+            for j in 0..25 {
+                let (x, y) = (i as f64 - 15.0, j as f64 - 12.0);
+                for shape in [
+                    vec![round(x, y, 1.5, 7)],
+                    vec![vec![vec![(x, y)]]],
+                    vec![vec![vec![(x, y), (x + 5.0, y + 1.0)]]],
+                    vec![round(x, y, 40.0, 12), round(x, y, 0.5, 4)],
+                ] {
+                    let want = shapes_intersect(&shape, &query, bbox(&query));
+                    assert_eq!(
+                        shapes_intersect_of(&shape, &query, &bounds, &outline),
+                        want,
+                        "{shape:?}"
+                    );
+                    *(if want { &mut yes } else { &mut no }) += 1;
+                }
+            }
+        }
+        assert!(yes > 500 && no > 500, "{yes} {no}");
     }
 }

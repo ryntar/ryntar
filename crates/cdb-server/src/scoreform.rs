@@ -197,6 +197,7 @@ fn same(a: &Q, b: &Q) -> Option<(f32, f32)> {
                 fuzz,
                 prefix_length,
                 max_expansions,
+                transpositions,
                 msm,
                 boost,
                 analyzer,
@@ -209,13 +210,14 @@ fn same(a: &Q, b: &Q) -> Option<(f32, f32)> {
                 fuzz: z,
                 prefix_length: p,
                 max_expansions: m,
+                transpositions: t,
                 msm: s,
                 boost: b,
                 analyzer: a,
                 split_synonyms: y,
             },
         ) if (field, query, and, fuzz) == (f, q, n, z)
-            && (prefix_length, max_expansions, msm) == (p, m, s)
+            && (prefix_length, max_expansions, transpositions, msm) == (p, m, t, s)
             && (analyzer, split_synonyms) == (a, y) =>
         {
             Some((*boost, *b))
@@ -397,7 +399,8 @@ enum Parts {
     All(Vec<Q>, Vec<Q>, Vec<Q>),
 }
 
-/// The optional clauses that must match, of `n`.
+/// The optional clauses that must match, of `n`; more than there are: nothing does. Without required clauses it is one
+/// at least, whatever the minimum says (Lucene).
 pub(crate) fn least(msm: Option<&J>, n: usize, required: bool) -> EsResult<i64> {
     let n = n as i64;
     Ok(match msm {
@@ -472,6 +475,9 @@ impl ShardCtx<'_> {
                 boost,
             } => {
                 let required = !must.is_empty() || !filter.is_empty();
+                if least(msm.as_ref(), should.len(), required)? > should.len() as i64 {
+                    return Ok(None);
+                }
                 let mut new = Form {
                     must: must.iter().map(only).collect(),
                     filter: filter.clone(),
@@ -550,7 +556,7 @@ impl ShardCtx<'_> {
                 // (the limit counts the words as written)
                 crate::query::limits::check_clauses(terms.len())?;
                 let n = terms.len() as i64;
-                if (min > 1 && min < n) || !merge(&mut terms) {
+                if min > n || (min > 1 && min < n) || !merge(&mut terms) {
                     return Ok(None);
                 }
                 let (must, should) = if min > 1 { (terms, vec![]) } else { (vec![], terms) };
@@ -585,6 +591,9 @@ impl ShardCtx<'_> {
         if !matches!(fuzz, Fuzz::None) {
             return Ok(None);
         }
+        if self.cross_groups(q)?.is_some() {
+            return Ok(None);
+        }
         let texts = self.multi_match_texts(fields);
         let Some(f) = texts.first().and_then(|(f, _)| self.mapping.get(f)) else {
             return Ok(None);
@@ -597,11 +606,7 @@ impl ShardCtx<'_> {
         if n < 2 || *boost != 1.0 || words.iter().any(|w| an.terms(w) != std::slice::from_ref(w)) {
             return Ok(None);
         }
-        let min = if *and {
-            n as i64
-        } else {
-            least(more.msm.as_ref(), n, false)?
-        };
+        let min = crate::query::words_least(more.msm.as_ref(), *and, n)?;
         let one = |w: &String| match q {
             Q::MultiMatch {
                 fields,
@@ -631,7 +636,7 @@ impl ShardCtx<'_> {
         let v: Vec<Q> = words.iter().map(one).collect();
         Ok(if min <= 1 {
             Some(Parts::Any(v))
-        } else if min >= n as i64 {
+        } else if min == n as i64 {
             Some(Parts::All(v, vec![], vec![]))
         } else {
             None
@@ -884,7 +889,7 @@ impl ShardCtx<'_> {
                 match more.min(n)? {
                     _ if n == 1 => Some(Parts::Any(v)),
                     m if m <= 1 => Some(Parts::Any(v)),
-                    m if m >= n as i64 => Some(Parts::All(v, vec![], vec![])),
+                    m if m == n as i64 => Some(Parts::All(v, vec![], vec![])),
                     _ => None,
                 }
             }
@@ -902,6 +907,7 @@ impl ShardCtx<'_> {
             fuzz,
             prefix_length,
             max_expansions,
+            transpositions,
             msm,
             boost,
             analyzer,
@@ -919,7 +925,7 @@ impl ShardCtx<'_> {
         if n == 0 || graph.iter().any(|a| a.len() != 1 || a[0].len() != 1) {
             return Ok(None);
         }
-        let min = if *and { n as i64 } else { least(msm.as_ref(), n, false)? };
+        let min = crate::query::words_least(msm.as_ref(), *and, n)?;
         let exact = matches!(fuzz, Fuzz::None | Fuzz::Fixed(0));
         let terms = graph
             .into_iter()
@@ -936,7 +942,7 @@ impl ShardCtx<'_> {
                     fuzz: fuzz.clone(),
                     prefix_length: *prefix_length,
                     max_expansions: *max_expansions,
-                    transpositions: true,
+                    transpositions: *transpositions,
                     boost: *boost,
                 },
             })
@@ -1004,10 +1010,7 @@ pub struct PrefixMore {
 impl PrefixMore {
     /// How many of `n` words must match.
     pub fn min(&self, n: usize) -> EsResult<i64> {
-        if self.and {
-            return Ok(n as i64);
-        }
-        least(self.msm.as_ref(), n, false)
+        crate::query::words_least(self.msm.as_ref(), self.and, n)
     }
     pub fn none() -> Arc<PrefixMore> {
         Arc::new(PrefixMore::default())

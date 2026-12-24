@@ -7912,7 +7912,7 @@ mod server_tests {
         assert_eq!(ids(json!({"range": {"d": {"gt": "2026-02-10"}}})), "3,4");
         assert_eq!(ids(json!({"range": {"d": {"lt": "2026-02-11"}}})), "1,2");
         assert_eq!(
-            ids(json!({"range": {"d": {"gte": "2026-02", "lte": "2026-02"}}})),
+            ids(json!({"range": {"d": {"gte": "2026-02", "lte": "2026-02||/M"}}})),
             "1,2,3"
         );
         // date math on an explicit anchor

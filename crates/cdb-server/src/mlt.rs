@@ -267,7 +267,7 @@ impl Mlt {
                 })
                 .collect();
             if !ids.is_empty() {
-                must_not.push(Q::Ids(ids));
+                must_not.push(Q::Ids(ids, 1.0));
             }
         }
         Ok(Q::Bool {

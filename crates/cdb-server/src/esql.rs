@@ -3640,41 +3640,49 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
             let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
             let search = json!({"query": query, "_source": names});
             let mut err = None;
-            crate::byquery::scan(srv, index, &[], search, PAGE, |hits| {
-                for h in hits {
-                    let src = match &h["_source"] {
-                        J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-                            serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
-                        }
-                        v => v.clone(),
-                    };
-                    let mut row = Vec::with_capacity(fields.len());
-                    for (name, ty) in fields {
-                        if *ty == Ty::Unsupported {
-                            row.push(V::Null);
-                            continue;
-                        }
-                        match source_value(&src, name, *ty) {
-                            Ok(v) => {
-                                if !v.is_null() {
-                                    values += 1;
+            crate::byquery::scan(
+                srv,
+                index,
+                &[],
+                search,
+                PAGE,
+                |_| true,
+                |hits| {
+                    for h in hits {
+                        let src = match &h["_source"] {
+                            J::String(s) if s.starts_with(crate::util::raw_mark()) => {
+                                serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
+                            }
+                            v => v.clone(),
+                        };
+                        let mut row = Vec::with_capacity(fields.len());
+                        for (name, ty) in fields {
+                            if *ty == Ty::Unsupported {
+                                row.push(V::Null);
+                                continue;
+                            }
+                            match source_value(&src, name, *ty) {
+                                Ok(v) => {
+                                    if !v.is_null() {
+                                        values += 1;
+                                    }
+                                    row.push(v)
                                 }
-                                row.push(v)
-                            }
-                            Err(e) => {
-                                err = Some(e);
-                                return Ok(false);
+                                Err(e) => {
+                                    err = Some(e);
+                                    return Ok(false);
+                                }
                             }
                         }
+                        documents += 1;
+                        ex.push(row);
+                        if ex.done {
+                            return Ok(false);
+                        }
                     }
-                    documents += 1;
-                    ex.push(row);
-                    if ex.done {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            })?;
+                    Ok(true)
+                },
+            )?;
             if let Some(e) = err {
                 return Err(e);
             }
