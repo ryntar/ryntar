@@ -11,7 +11,7 @@ target/release/ryntar-server --http-addr 127.0.0.1:9200 --data-dir ./data --memo
 
 The crate `cdb-server` is also a library: a Rust program can start the server in its own process, add HTTP routes of
 its own next to the Elasticsearch API, and query the database from them without a network round trip. One server runs
-in a process at a time. The program then contains ryntar, so its licence (AGPL-3.0) applies to the whole.
+in a process at a time. The program then contains ryntar: ship its LICENSE and NOTICE with it (Apache-2.0).
 
 ```rust
 let server = Server::builder(Config { data_dir: "./data".into(), ..Config::default() })
