@@ -1292,6 +1292,7 @@ impl CompSource {
                             format: format.clone(),
                             zone: zone.clone(),
                             now: 0,
+                            texts: format.is_some(),
                         };
                         crate::datemath::resolve(a, false, &opts)
                             .map(|ms| zone.to_local(ms.saturating_sub(*shift as i64)))
@@ -1610,6 +1611,19 @@ fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
         e.reason = format!("Trying to create too many buckets. Must be less than or equal to: [{}] but was [{size}]. This limit can be set by changing the [search.max_buckets] cluster level setting.", limits::max_buckets());
         return Err(e);
     }
+    for s in &sources {
+        let CompKind::Date {
+            format: Some(format), ..
+        } = &s.kind
+        else {
+            continue;
+        };
+        if let Some(a) = after.as_ref().and_then(|a| a.get(&s.name)).filter(|a| !a.is_null()) {
+            let mut opts = crate::datemath::DateOpts::new(Some(format), None).map_err(EsError::illegal)?;
+            opts.texts = true;
+            crate::datemath::resolve(a, false, &opts).map_err(|e| EsError::new(400, "parse_exception", e))?;
+        }
+    }
     Ok(Kind::Composite { sources, size, after })
 }
 
@@ -1916,6 +1930,7 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
                             format: Some(mapped.to_string()),
                             zone: zone.clone(),
                             now: crate::util::now_ms() as i64,
+                            texts: true,
                         };
                         let read = |x: &Option<J>| -> EsResult<Option<f64>> {
                             match x {
@@ -3298,6 +3313,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 "date_range" => {
                     let format = v.get("format").and_then(|x| x.as_str());
                     let mut opts = crate::datemath::DateOpts::new(format, None).map_err(EsError::illegal)?;
+                    opts.texts = true;
                     if let Some(z) = time_zone(v)? {
                         opts.zone = z;
                     }
@@ -5555,12 +5571,11 @@ fn collect_top(
         }
         if p.binds.len() < m.script_fields.len() {
             for (_, sc) in &m.script_fields {
-                p.binds
-                    .push(crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?);
+                p.binds.push(crate::hitfields::SegBinding::new(&sc.prog, ctx, st)?);
             }
         }
         for ((name, sc), bind) in m.script_fields.iter().zip(&p.binds) {
-            let v = sc.prog.eval(&sc.params, &bind.row(row, score))?;
+            let v = bind.prog.eval(&sc.params, &bind.row(row, score))?;
             out.direct(name, J::Array(vec![sc.field_value(&v, ctx.mapping)]));
         }
         let (fields, ignored) = out.finish();
@@ -6561,7 +6576,20 @@ impl ShardAggs {
             // (documents remembered for later are of no use when there is no later)
             return self.collect(ctx, st, docs, scores, kr).map(|()| true);
         }
-        match crate::util::cut_short(|| self.collect(ctx, st, docs, scores, kr)) {
+        // (every document of a bucket is one the query found, but for what goes beyond it)
+        fn beyond(d: &AggDef) -> bool {
+            let more = match &d.kind {
+                Kind::Global(_) => true,
+                Kind::X(x) => matches!(x.as_ref(), ext::XDef::SigTerms(_)),
+                _ => false,
+            };
+            more || d.subs.iter().any(beyond)
+        }
+        let mut collect = || match self.defs.iter().any(beyond) {
+            true => self.collect(ctx, st, docs, scores, kr),
+            false => crate::scorefn::among(st, docs, || self.collect(ctx, st, docs, scores, kr)),
+        };
+        match crate::util::cut_short(&mut collect) {
             Some(r) => r.map(|()| true),
             None => Ok(false),
         }

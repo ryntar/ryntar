@@ -2821,3 +2821,174 @@ fn distance_ranges_count_by_stretches() {
     ];
     assert_eq!(got, want.map(|(k, n)| (k.to_string(), n)), "{r}");
 }
+
+/// Integers divide as integers, a filter by a script sees only what the other clauses leave, and a score cannot be
+/// negative or no number.
+#[test]
+fn scripts_count_as_in_elasticsearch() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /x",
+        r#"{"mappings":{"properties":{"n":{"type":"integer"},"d":{"type":"double"}}}}"#,
+    );
+    for (i, d) in [r#"{"n":7,"d":2.5}"#, r#"{"n":-7}"#, r#"{"n":1,"d":0}"#]
+        .iter()
+        .enumerate()
+    {
+        good(&s, &format!("PUT /x/_doc/{i}?refresh=true"), d);
+    }
+    let field = |src: &str, params: J| {
+        let q = json!({"sort": "_doc", "query": {"term": {"n": 7}},
+            "script_fields": {"x": {"script": {"source": src, "params": params}}}});
+        let (status, r) = call(&s, "POST /x/_search", &q.to_string());
+        match status {
+            200 => r["hits"]["hits"][0]["fields"]["x"][0].clone(),
+            _ => json!(r["error"]["failed_shards"][0]["reason"]["reason"]),
+        }
+    };
+    for (src, want) in [
+        ("doc['n'].value / 2", json!(3)),
+        ("doc['n'].value / params.i", json!(3)),
+        ("doc['n'].value / params.f", json!(3.5)),
+        ("doc['d'].value / 2", json!(1.25)),
+        ("doc['d'].value / 0", json!("Infinity")),
+        ("doc['n'].value % 4", json!(3)),
+        ("doc['n'].value / (params.i - 2)", json!("runtime error: / by zero")),
+    ] {
+        assert_eq!(field(src, json!({"i": 2, "f": 2.0})), want, "{src}");
+    }
+    // the second document has no `d`: a script that reads it fails where it is asked of that document
+    let script = json!({"script": {"script": "doc['d'].value > 1"}});
+    let alone = json!({"query": script});
+    assert_eq!(call(&s, "POST /x/_search", &alone.to_string()).0, 400);
+    let has = json!({"exists": {"field": "d"}});
+    for q in [
+        json!({"query": {"bool": {"filter": [script, has]}}}),
+        json!({"query": {"bool": {"must": [script, has]}}}),
+        json!({"query": {"bool": {"filter": [{"bool": {"filter": script}}, has]}}}),
+        json!({"query": has, "post_filter": script}),
+    ] {
+        let r = good(&s, "POST /x/_search", &q.to_string());
+        assert_eq!(r["hits"]["total"]["value"], 1, "{q}");
+    }
+    let q = json!({"size": 0, "query": has, "aggs": {"f": {"filter": script}}});
+    let r = good(&s, "POST /x/_search", &q.to_string());
+    assert_eq!(r["aggregations"]["f"]["doc_count"], 1);
+    let why = |f: J| {
+        let q = json!({"query": {"function_score": {"functions": [f]}}});
+        let (status, r) = call(&s, "POST /x/_search", &q.to_string());
+        assert_eq!(status, 400, "{r}");
+        r["error"]["root_cause"][0]["reason"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        why(json!({"field_value_factor": {"field": "n"}})),
+        "field value function must not produce negative scores, but got: [-7.0] for field value: [-7.0]"
+    );
+    assert!(why(json!({"weight": -1})).contains("[weight] cannot be negative"));
+    assert!(why(json!({"script_score": {"script": "doc['n'].value"}})).contains("must not produce negative scores"));
+}
+
+/// Every letter of a date pattern is read and printed, and a number is a text where Elasticsearch takes it for one.
+#[test]
+fn dates_by_every_format() {
+    let s = crate::oracle::server();
+    let made = |format: &str| {
+        call(&s, "DELETE /x", "");
+        let m = json!({"mappings": {"properties": {"t": {"type": "date", "format": format}}}});
+        call(&s, "PUT /x", &m.to_string())
+    };
+    let read = |v: J| {
+        let (status, _) = call(&s, "PUT /x/_doc/1?refresh=true", &json!({"t": v}).to_string());
+        let q = json!({"docvalue_fields": [{"field": "t", "format": "epoch_millis"}]});
+        let r = good(&s, "POST /x/_search", &q.to_string());
+        (status < 300).then(|| r["hits"]["hits"][0]["fields"]["t"][0].as_str().unwrap().to_string())
+    };
+    for (format, text, want) in [
+        ("YYYY-'W'ww-e", json!("2024-W03-1"), Some("1705190400000")),
+        ("week_date", json!("2020-W53-5"), Some("1609459200000")),
+        ("week_date", json!("2021-W53-1"), None),
+        ("weekyear_week", json!("2021-W53"), Some("1641168000000")),
+        ("ordinal_date", json!("2024-60"), Some("1709164800000")),
+        (
+            "strict_date_hour_minute",
+            json!("2024-01-05T05:06"),
+            Some("1704431160000"),
+        ),
+        ("basic_date_time", json!("20240105T010203.4Z"), Some("1704416523400")),
+        ("strict_date", json!("2024-01"), None),
+        (
+            "yyyy-MM-dd h B",
+            json!("2024-01-02 5 in the afternoon"),
+            Some("1704214800000"),
+        ),
+        ("yyyy-MM-dd HH O", json!("2024-01-02 10 GMT+3"), Some("1704178800000")),
+        ("yyyy-MM-dd HH xxx", json!("2024-01-02 10 Z"), None),
+        ("G yyyy", json!("BC 0001"), Some("-62167219200000")),
+        ("yyyyMMdd", json!(20240115), Some("1705276800000")),
+        ("epoch_second||epoch_millis", json!(5), Some("5000")),
+        ("epoch_second", json!(1.5), Some("1500")),
+        (
+            "strict_date_optional_time||epoch_millis",
+            json!(2024),
+            Some("1704067200000"),
+        ),
+        ("strict_date_optional_time||epoch_millis", json!(20240), Some("20240")),
+    ] {
+        let (status, r) = made(format);
+        assert_eq!(status, 200, "{format}: {r}");
+        assert_eq!(read(text.clone()).as_deref(), want, "{format} {text}");
+    }
+    for bad in ["ddd", "yyyy#", "strict_basic_date", "yyyy||", ""] {
+        assert_eq!(made(bad).0, 400, "{bad}");
+    }
+    made("yyyyMMdd");
+    good(&s, "PUT /x/_doc/1?refresh=true", r#"{"t":"20240115"}"#);
+    let hits = |q: J| {
+        let r = good(&s, "POST /x/_count", &json!({"query": q}).to_string());
+        r["count"].as_i64().unwrap()
+    };
+    // (without a format of the query a number is milliseconds, whatever the field says)
+    assert_eq!(hits(json!({"range": {"t": {"gte": 20240116}}})), 1);
+    assert_eq!(
+        hits(json!({"range": {"t": {"gte": 20240116, "format": "yyyyMMdd"}}})),
+        0
+    );
+    let q = r#"{"size":0,"aggs":{"d":{"date_range":{"field":"t","ranges":[{"from":20240115}]}},
+        "h":{"date_histogram":{"field":"t","calendar_interval":"day","format":"yyyy 'Q'Q DDD"}}}}"#;
+    let r = good(&s, "POST /x/_search", q);
+    assert_eq!(
+        r["aggregations"]["d"]["buckets"][0]["from_as_string"], "20240115",
+        "{r}"
+    );
+    assert_eq!(r["aggregations"]["h"]["buckets"][0]["key_as_string"], "2024 Q1 015");
+}
+
+/// A runtime field without a script passes over values that are not of its type, and queries inside aggregations know it.
+#[test]
+fn runtime_fields_read_what_is_there() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /x", r#"{"mappings":{"dynamic":false}}"#);
+    for (i, v) in [json!("abc"), json!("1.5"), json!(true), json!([4, "x", 3]), json!(5)]
+        .iter()
+        .enumerate()
+    {
+        let line = format!("PUT /x/_doc/{i}?refresh=true");
+        good(&s, &line, &json!({"v": v}).to_string());
+    }
+    let q = json!({"runtime_mappings": {"v": {"type": "long"}}, "sort": "_doc", "fields": ["v"], "aggs": {
+        "s": {"stats": {"field": "v"}},
+        "f": {"filter": {"range": {"v": {"gte": 3}}}},
+        "g": {"filters": {"filters": {"a": {"term": {"v": 5}}, "b": {"bool": {"must_not": {"exists": {"field": "v"}}}}}}}}});
+    let r = good(&s, "POST /x/_search", &q.to_string());
+    let hits = r["hits"]["hits"].as_array().unwrap();
+    let got: Vec<&J> = hits.iter().map(|h| &h["fields"]["v"]).collect();
+    assert_eq!(got, [&J::Null, &json!([1]), &J::Null, &json!([3, 4]), &json!([5])]);
+    let a = &r["aggregations"];
+    assert_eq!(
+        (a["s"]["count"].as_i64(), a["s"]["sum"].as_f64()),
+        (Some(4), Some(13.0))
+    );
+    assert_eq!(a["f"]["doc_count"], 2);
+    assert_eq!(a["g"]["buckets"], json!({"a": {"doc_count": 1}, "b": {"doc_count": 2}}));
+}

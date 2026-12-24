@@ -76,6 +76,7 @@ mod cjkfilters;
 mod cluster;
 mod col;
 mod datastream;
+mod datefmt;
 mod datemath;
 mod decfmt;
 mod dictseg;

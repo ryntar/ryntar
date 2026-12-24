@@ -325,6 +325,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             let inner = compile(ctx, filter, st, false)?;
             Box::new(ConstScore::new(inner, score_of(need, *boost)))
         }
+        Q::Bool { .. } if q.has_script() => return legacy(),
         Q::Bool {
             must,
             filter,

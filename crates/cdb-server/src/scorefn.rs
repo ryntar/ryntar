@@ -269,6 +269,9 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
         }
     }
     let weight = o.get("weight").and_then(|x| x.as_f64()).map(|w| w as f32);
+    if weight.is_some_and(|w| w < 0.0) {
+        return Err(EsError::illegal("[weight] cannot be negative for a filtering function"));
+    }
     let filter = match o.get("filter") {
         Some(f) if !top_level => Some(crate::query::parse_inner(f)?),
         _ => None,
@@ -501,8 +504,8 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
             },
         },
         FuncKind::Script(s) => {
-            let b = SegBinding::new(&s.prog.fields(), ctx, st)?;
-            let fast = s.prog.fast(&s.params, &|f| b.fast_col(f));
+            let b = SegBinding::new(&s.prog, ctx, st)?;
+            let fast = b.prog.fast(&s.params, &|f| b.fast_col(f));
             Bound::Script(b, fast, s)
         }
         FuncKind::Random { seed } => Bound::Random(*seed),
@@ -531,8 +534,9 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
                         single: !st.seg.multi.contains_key(&fd.col) && !st.seg.multi.contains_key(&(fd.col + 1)),
                     }
                 }
-                FType::Date { .. } => {
-                    let opts = crate::datemath::DateOpts::new(None, None).map_err(EsError::illegal)?;
+                FType::Date { format } => {
+                    let mut opts = crate::datemath::DateOpts::new(Some(format), None).map_err(EsError::illegal)?;
+                    opts.texts = true;
                     let origin = match origin {
                         Some(o) => crate::datemath::resolve(o, false, &opts)
                             .map_err(|e| EsError::new(400, "parse_exception", e))?
@@ -594,6 +598,20 @@ impl Modifier {
             Modifier::Reciprocal => 1.0 / v,
         }
     }
+
+    /// The refusal of a negative result for the value `v`.
+    fn negative(self, got: f64, v: f64) -> EsError {
+        let shown = crate::util_fmt::java_double_string;
+        let (got, v) = (shown(got), shown(v));
+        let hint = match self {
+            Modifier::Log => "; consider using log1p or log2p instead of log to avoid negative scores",
+            Modifier::Ln => "; consider using ln1p or ln2p instead of ln to avoid negative scores",
+            _ => "",
+        };
+        EsError::illegal(format!(
+            "field value function must not produce negative scores, but got: [{got}] for field value: [{v}]{hint}"
+        ))
+    }
 }
 
 impl Bound<'_> {
@@ -613,15 +631,25 @@ impl Bound<'_> {
                     (Some(v), _) => v,
                     (None, Some(m)) => *m,
                     (None, None) => return Err(EsError::illegal(format!("Missing value for field [{field}]"))),
-                } * factor;
-                modifier.of(v)
+                };
+                let got = modifier.of(v * factor);
+                if got < 0.0 {
+                    return Err(modifier.negative(got, v));
+                }
+                got
             }
             Bound::Script(binding, fast, s) => match quick
                 .or_else(|| fast.as_ref().and_then(|f| f.eval(row, query_score as f64)))
                 .map_or_else(
-                    || s.prog.eval(&s.params, &binding.row(row, query_score)),
+                    || binding.prog.eval(&s.params, &binding.row(row, query_score)),
                     |x| Ok(Val::Num(x)),
                 )? {
+                Val::Num(x) if x < 0.0 => {
+                    return Err(EsError::illegal(format!(
+                        "script score function must not produce negative scores, but got: [{}]",
+                        crate::util_fmt::java_double_string(x)
+                    )))
+                }
                 Val::Num(x) => x,
                 other => {
                     return Err(EsError::new(
@@ -692,6 +720,8 @@ fn combine(mode: Mode, a: f64, b: f64) -> f64 {
         Mode::Multiply => a * b,
         Mode::Sum => a + b,
         Mode::Avg => (a + b) / 2.0,
+        // (as `Math.max` and `Math.min`: what is no number stays none)
+        Mode::Max | Mode::Min if a.is_nan() || b.is_nan() => f64::NAN,
         Mode::Max => a.max(b),
         Mode::Min => a.min(b),
         Mode::Replace | Mode::First => b,
@@ -710,7 +740,7 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
     let mut bound = Vec::with_capacity(fs.functions.len());
     for f in &fs.functions {
         let filter = match &f.filter {
-            Some(q) => Some(ctx.eval(q, st, false)?.docs),
+            Some(q) => Some(among(st, &base.docs, || ctx.eval(q, st, false))?.docs),
             None => None,
         };
         bound.push((filter, f.weight, bind(f, ctx, st)?));
@@ -780,9 +810,15 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
                 (None, _) => 1.0,
                 (Some(a), Mode::Avg) if n > 0 && weights != 0.0 => a / weights,
                 (Some(a), _) => a,
-            }
-            .min(fs.max_boost as f64);
+            };
+            let factor = combine(Mode::Min, factor, fs.max_boost as f64);
             let score = (combine(fs.boost_mode, qs as f64, factor) * fs.boost as f64) as f32;
+            if score < 0.0 || score.is_nan() {
+                return Err(EsError::illegal(format!(
+                    "function score query returned an invalid score: {} for doc: {row}; score must be a non-negative real number",
+                    crate::util_fmt::java_double_string(score as f64)
+                )));
+            }
             if fs.min_score.is_some_and(|m| score < m) {
                 dropped.push(row);
             } else {
@@ -847,9 +883,15 @@ fn arithmetic_only(
                 let factor = match fs.score_mode {
                     Mode::Avg if w != 0.0 => v? * w / w,
                     _ => v? * w,
+                };
+                // (the general loop tells what is wrong with a value or a score)
+                if v? < 0.0 || factor.is_nan() {
+                    return None;
                 }
-                .min(fs.max_boost as f64);
-                *s = (combine(fs.boost_mode, qs, factor) * fs.boost as f64) as f32;
+                *s = (combine(fs.boost_mode, qs, factor.min(fs.max_boost as f64)) * fs.boost as f64) as f32;
+                if *s < 0.0 || s.is_nan() {
+                    return None;
+                }
             }
         }
         Some(())
@@ -948,8 +990,8 @@ pub fn eval_script_score(
             scores: None,
         });
     }
-    let binding = SegBinding::new(&script.prog.fields(), ctx, st)?;
-    let fast = script.prog.fast(&script.params, &|f| binding.fast_col(f));
+    let binding = SegBinding::new(&script.prog, ctx, st)?;
+    let fast = binding.prog.fast(&script.params, &|f| binding.fast_col(f));
     let mut docs = base.docs;
     let mut scores = vec![0f32; st.seg.rows as usize];
     let mut dropped: Vec<u32> = Vec::new();
@@ -983,6 +1025,7 @@ pub fn eval_script_score(
         if chunk.is_empty() {
             break;
         }
+        crate::util::in_time();
         if !all_pre.is_empty() {
             debug_assert_eq!(all.get(done), chunk.first());
             pre.clear();
@@ -999,7 +1042,7 @@ pub fn eval_script_score(
             let qs = base.scores.as_ref().map_or(0.0, |s| s[row as usize]);
             let quick = pre.get(j).copied().flatten();
             let v = match quick.map_or_else(
-                || script.prog.eval(&script.params, &binding.row(row, qs)),
+                || binding.prog.eval(&script.params, &binding.row(row, qs)),
                 |x| Ok(Val::Num(x)),
             )? {
                 Val::Num(x) => x,
@@ -1036,18 +1079,50 @@ pub fn eval_script_score(
     })
 }
 
+thread_local! {
+    /// The rows of a segment (told by its address) outside which nobody asks what a script says.
+    static AMONG: std::cell::RefCell<Option<(usize, RoaringBitmap)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, of whose results only the rows `docs` of `st` count: a script need not run on the others, and must not: it
+/// may read what only the documents have that the other conditions leave.
+pub fn among<T>(st: &SegState, docs: &RoaringBitmap, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<(usize, RoaringBitmap)>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            AMONG.with_borrow_mut(|a| *a = self.0.take());
+        }
+    }
+    let at = st as *const SegState as usize;
+    let _back = Back(AMONG.with_borrow_mut(|a| {
+        let docs = match a {
+            Some((of, outer)) if *of == at => &*outer & docs,
+            _ => docs.clone(),
+        };
+        a.replace((at, docs))
+    }));
+    f()
+}
+
 /// `script` query: documents for which the script returns `true`.
 pub fn eval_script_filter(ctx: &ShardCtx<'_>, script: &Script, st: &SegState) -> EsResult<RoaringBitmap> {
-    let binding = SegBinding::new(&script.prog.fields(), ctx, st)?;
+    let binding = SegBinding::new(&script.prog, ctx, st)?;
     let mut docs = RoaringBitmap::new();
-    for row in 0..st.seg.rows {
-        if row % 64 == 0 {
+    let mut all = RoaringBitmap::new();
+    all.insert_range(0..st.seg.rows);
+    AMONG.with_borrow(|a| {
+        if let Some((_, docs)) = a.as_ref().filter(|a| a.0 == st as *const SegState as usize) {
+            all &= docs;
+        }
+    });
+    for (i, row) in all.iter().enumerate() {
+        if i % 64 == 0 {
             crate::util::in_time();
         }
         if !st.live(row) {
             continue;
         }
-        match script.prog.eval(&script.params, &binding.row(row, 0.0)) {
+        match binding.prog.eval(&script.params, &binding.row(row, 0.0)) {
             Ok(Val::Bool(true)) => {
                 docs.insert(row);
             }
@@ -1091,9 +1166,10 @@ pub fn eval_distance_feature(
         }
     };
     match &fd.ty {
-        FType::Date { .. } => {
-            let opts = crate::datemath::DateOpts::new(None, None).map_err(EsError::illegal)?;
-            let o = crate::datemath::resolve(origin, false, &opts).map_err(|e| EsError::new(400, "parse_exception", e))?
+        FType::Date { format } => {
+            let mut opts = crate::datemath::DateOpts::new(Some(format), None).map_err(EsError::illegal)?;
+            opts.texts = true;
+            let o = crate::datemath::resolve(origin, true, &opts).map_err(|e| EsError::new(400, "parse_exception", e))?
                 as f64;
             let p = Some(duration_ms(pivot, "pivot")?)
                 .filter(|p| p.is_finite() && *p > 0.0)
@@ -1288,10 +1364,12 @@ pub fn eval_terms_set(
             Box::new(move |row| Ok(dv.f64(row as usize).map_or(i64::MAX, |x| x as i64)))
         }
         Required::Script(s) => {
-            let binding = SegBinding::new(&s.prog.fields(), ctx, st)?;
+            let mut prog = s.prog.clone();
+            prog.integers(std::iter::once("num_terms".to_string()));
+            let binding = SegBinding::new(&prog, ctx, st)?;
             let mut params = s.params.clone();
             params.insert("num_terms".into(), Val::Num(n as f64));
-            Box::new(move |row| match s.prog.eval(&params, &binding.row(row, 0.0))? {
+            Box::new(move |row| match binding.prog.eval(&params, &binding.row(row, 0.0))? {
                 Val::Num(x) => Ok(x as i64),
                 other => Err(EsError::new(
                     400,
@@ -1305,7 +1383,10 @@ pub fn eval_terms_set(
         }
     };
     let mut docs = RoaringBitmap::new();
-    for row in &any {
+    for (i, row) in any.iter().enumerate() {
+        if i % 64 == 63 {
+            crate::util::in_time();
+        }
         // at least one term always has to match, whatever the document asks for
         if counts[row as usize] as i64 >= need_of(row)?.max(1) {
             docs.insert(row);

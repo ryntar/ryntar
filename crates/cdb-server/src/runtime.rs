@@ -108,7 +108,53 @@ impl RuntimeField {
                 raw.len()
             )));
         }
-        raw.iter().filter(|v| !v.is_null()).map(|v| self.convert(v)).collect()
+        let given = raw.iter().filter(|v| !v.is_null());
+        let mut out: Vec<J> = match compiled {
+            // (what a document has there need not be of the type: such a value is passed over)
+            None => given.filter_map(|v| self.read(v)).collect(),
+            Some(_) => given.map(|v| self.convert(v)).collect::<EsResult<_>>()?,
+        };
+        out.sort_by(|a, b| match (a, b) {
+            (J::String(a), J::String(b)) => a.cmp(b),
+            (J::Bool(a), J::Bool(b)) => a.cmp(b),
+            _ => match (a.as_i64(), b.as_i64()) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                _ => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(Ordering::Equal),
+            },
+        });
+        Ok(out)
+    }
+
+    /// A value of a document as a mapped field of the type takes it.
+    fn read(&self, v: &J) -> Option<J> {
+        // (a fraction is cut off)
+        let whole = |x: f64| (x > -9.3e18 && x < 9.223_372_036_854_775e18).then(|| json!(x as i64));
+        match (self.typ.as_str(), v) {
+            ("keyword", J::Number(n)) if n.is_f64() => {
+                let text = crate::util_fmt::java_double_string(n.as_f64()?);
+                Some(J::String(text))
+            }
+            ("long", J::Number(n)) => n.as_i64().map(J::from).or_else(|| whole(n.as_f64()?)),
+            ("long", J::String(s)) => match s.parse::<i64>() {
+                Ok(i) => Some(json!(i)),
+                Err(_) if s.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b)) => whole(s.parse().ok()?),
+                Err(_) => None,
+            },
+            ("double", J::String(s)) => {
+                let s = s.trim_matches(|c| c <= ' ');
+                match s.trim_start_matches(['+', '-']) {
+                    "NaN" => Some(json!("NaN")),
+                    "Infinity" => Some(json!(if s.starts_with('-') { "-Infinity" } else { "Infinity" })),
+                    _ => {
+                        let s = s.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(s);
+                        let plain = s.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b));
+                        let x = s.parse::<f64>().ok().filter(|x| plain && x.is_finite())?;
+                        Some(json!(x))
+                    }
+                }
+            }
+            _ => self.convert(v).ok(),
+        }
     }
 
     /// The field over the rows of a segment as a column, for aggregations and sorting: per row the smallest
@@ -428,15 +474,24 @@ pub fn rewrite(body: &mut J) -> EsResult<Requested> {
         parsed.push(name.clone());
     }
     let known: std::collections::HashSet<&str> = parsed.iter().map(String::as_str).collect();
+    let mut query = |q: &mut J| {
+        replace(q, &defs)?;
+        match mentions(q, &known) {
+            Some(n) => Err(EsError::unsupported(format!(
+                "this query on the runtime field [{n}] (supported: {})",
+                LEAVES.join(", ")
+            ))),
+            None => Ok(()),
+        }
+    };
     for key in ["query", "post_filter"] {
         if let Some(q) = o.get_mut(key) {
-            replace(q, &defs)?;
-            if let Some(n) = mentions(q, &known) {
-                return Err(EsError::unsupported(format!(
-                    "this query on the runtime field [{n}] (supported: {})",
-                    LEAVES.join(", ")
-                )));
-            }
+            query(q)?;
+        }
+    }
+    for key in ["aggs", "aggregations"] {
+        if let Some(a) = o.get_mut(key) {
+            queries_of(a, &mut query)?;
         }
     }
     // aggregations and sorting read the fields as columns computed per segment (see `column`)
@@ -482,6 +537,37 @@ pub fn rewrite(body: &mut J) -> EsResult<Requested> {
         .map(|n| RuntimeField::parse(n, &defs[n]).map(Arc::new))
         .collect::<EsResult<_>>()?;
     Ok(Requested { fields })
+}
+
+/// Gives `f` every query inside these aggregations.
+fn queries_of(aggs: &mut J, f: &mut dyn FnMut(&mut J) -> EsResult<()>) -> EsResult<()> {
+    for def in aggs.as_object_mut().into_iter().flat_map(|a| a.values_mut()) {
+        for (kind, body) in def.as_object_mut().into_iter().flatten() {
+            match kind.as_str() {
+                "aggs" | "aggregations" => queries_of(body, f)?,
+                "filter" => f(body)?,
+                "filters" | "adjacency_matrix" => match body.get_mut("filters") {
+                    Some(J::Object(m)) => m.values_mut().try_for_each(&mut *f)?,
+                    Some(J::Array(l)) => l.iter_mut().try_for_each(&mut *f)?,
+                    _ => {}
+                },
+                "t_test" => {
+                    for side in ["a", "b"] {
+                        if let Some(q) = body.get_mut(side).and_then(|s| s.get_mut("filter")) {
+                            f(q)?;
+                        }
+                    }
+                }
+                "significant_terms" | "significant_text" => {
+                    if let Some(q) = body.get_mut("background_filter") {
+                        f(q)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Replaces the leaf queries on runtime fields by `__runtime` queries.

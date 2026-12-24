@@ -115,7 +115,22 @@ pub fn filter_within(ctx: &ShardCtx, q: &Q, st: &SegState, rows: &RoaringBitmap)
     if !ctx.new_exec {
         return Ok(ctx.eval(q, st, false)?.docs & rows);
     }
-    compile(ctx, q, st, false)?.bitmap(Some(&Within::Set(rows)))
+    let c = match q.has_script() {
+        true => crate::scorefn::among(st, rows, || compile(ctx, q, st, false)),
+        false => compile(ctx, q, st, false),
+    }?;
+    c.bitmap(Some(&Within::Set(rows)))
+}
+
+/// `post_filter` compiled for the matches of `c`, the query of the request.
+pub fn compile_after(ctx: &ShardCtx, q: &Q, st: &SegState, c: &dyn Clause) -> EsResult<Box<dyn Clause>> {
+    match q.has_script() {
+        true => {
+            let rows = live_matches(c, st, None)?;
+            crate::scorefn::among(st, &rows, || compile(ctx, q, st, false))
+        }
+        false => compile(ctx, q, st, false),
+    }
 }
 
 /// The live matches of a clause (inside `within`): its rows with the segment's deletes subtracted last

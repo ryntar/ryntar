@@ -9869,7 +9869,7 @@ mod server_tests {
             vec!["2"]
         );
         // distance_feature over a date and a point
-        let sc = scores_by_id(&search(json!({"query": {"distance_feature": {"field": "d", "origin": "2026-01-06", "pivot": "1d", "boost": 2}}})).1);
+        let sc = scores_by_id(&search(json!({"query": {"distance_feature": {"field": "d", "origin": "2026-01-06T00:00:00.000Z", "pivot": "1d", "boost": 2}}})).1);
         assert!((sc["6"] - 2.0).abs() < 1e-6 && (sc["5"] - 1.0).abs() < 1e-6);
         let sc = scores_by_id(
             &search(

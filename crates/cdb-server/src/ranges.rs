@@ -178,6 +178,9 @@ impl RangeKind {
             },
             zone: crate::tz::Zone::UTC,
             now,
+            // (an older version took a number for milliseconds, or seconds where all formats are)
+            texts: !crate::memgov::is_acknowledged()
+                || matches!(self, RangeKind::Date { format } if format.split("||").all(|p| p.trim() == "epoch_second")),
         }
     }
 }
@@ -272,12 +275,6 @@ fn doc_date(v: &J, round_up: bool, opts: &DateOpts) -> Result<i64, String> {
     let text = scalar_text(v).ok_or("Current token is not a date")?;
     if text.trim_start().starts_with("now") {
         return Err("could not read the current timestamp: now is not used at indexing time".into());
-    }
-    if v.is_number() {
-        let formats = opts.format.as_deref().unwrap_or(DEFAULT_DATE_FORMAT);
-        if !formats.split("||").any(|f| f.trim().starts_with("epoch_")) {
-            return Err(format!("failed to parse date field [{text}] with format [{formats}]"));
-        }
     }
     if v.is_boolean() {
         return Err(format!("failed to parse date field [{text}]"));
@@ -595,18 +592,12 @@ fn query_point(kind: &RangeKind, v: &J, round_up: bool, date: &DateOpts) -> EsRe
         RangeKind::Double => Pt::N(float_key(finite_float(v, true, false).map_err(query_error)?)),
         RangeKind::Date { format } => {
             // without a `format` of its own the query reads dates as the field does
-            let own;
-            let opts = if date.format.is_none() && format != DEFAULT_DATE_FORMAT {
-                own = DateOpts {
-                    format: Some(format.clone()),
-                    zone: date.zone.clone(),
-                    now: date.now,
-                };
-                &own
-            } else {
-                date
+            let opts = DateOpts {
+                format: date.format.clone().or_else(|| Some(format.clone())),
+                texts: true,
+                ..date.clone()
             };
-            Pt::N(crate::datemath::resolve(v, round_up, opts).map_err(|e| EsError::new(400, "parse_exception", e))?)
+            Pt::N(crate::datemath::resolve(v, round_up, &opts).map_err(|e| EsError::new(400, "parse_exception", e))?)
         }
         RangeKind::Ip => Pt::A(u128::from_be_bytes(crate::ip::value_addr(v).map_err(query_error)?)),
     })

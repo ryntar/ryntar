@@ -519,11 +519,18 @@ pub enum Dynamic {
     Strict,
 }
 
-fn date_format(v: &J) -> String {
-    v.get("format")
-        .and_then(|f| f.as_str())
-        .unwrap_or("strict_date_optional_time||epoch_millis")
-        .to_string()
+fn date_format(path: &str, v: &J) -> EsResult<String> {
+    let format = match v.get("format") {
+        None | Some(J::Null) => return Ok("strict_date_optional_time||epoch_millis".into()),
+        Some(J::String(f)) => f.clone(),
+        Some(f) => f.to_string(),
+    };
+    match crate::datemath::check_format(&format) {
+        Err(e) if !crate::memgov::is_acknowledged() => Err(EsError::mapper_parsing(format!(
+            "Failed to parse mapping: Error parsing [format] on field [{path}]: {e}"
+        ))),
+        _ => Ok(format),
+    }
 }
 
 /// Checks the parameters of an `ip` field and drops from the printed definition those left at their default,
@@ -750,7 +757,9 @@ impl Mapping {
             "double" | "scaled_float" | "histogram" => FType::Double,
             "float" | "rank_feature" | "rank_features" => FType::Float,
             "half_float" => FType::HalfFloat,
-            "date" | "date_nanos" => FType::Date { format: date_format(v) },
+            "date" | "date_nanos" => FType::Date {
+                format: date_format(path, v)?,
+            },
             "boolean" => FType::Boolean,
             "geo_point" => FType::GeoPoint,
             "geo_shape" | "shape" => FType::GeoShape,
@@ -760,7 +769,10 @@ impl Mapping {
             "token_count" => FType::Integer,
             "dense_vector" => FType::DenseVector(crate::vectors::parse_spec(path, v)?),
             "object" | "nested" | "binary" | "alias" => return Ok(None),
-            other => match crate::ranges::RangeKind::of_type(other, || date_format(v)) {
+            "date_range" => FType::Range(crate::ranges::RangeKind::Date {
+                format: date_format(path, v)?,
+            }),
+            other => match crate::ranges::RangeKind::of_type(other, String::new) {
                 Some(kind) => FType::Range(kind),
                 None => {
                     return Err(EsError::mapper_parsing(format!(

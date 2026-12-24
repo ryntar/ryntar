@@ -2847,16 +2847,20 @@ pub fn parse_date_as(v: &J, format: &str) -> Option<i64> {
     if format == "strict_date_optional_time||epoch_millis" || format.is_empty() {
         return match v {
             // (what an older version took is there to stay)
-            J::String(s) if !crate::memgov::is_acknowledged() => crate::datemath::parse_default(s),
-            _ => parse_date(v),
+            _ if crate::memgov::is_acknowledged() => parse_date(v),
+            // (a number is read as its text: of four digits it is a year)
+            J::Number(n) => match n.as_i64() {
+                Some(ms) if !(1000..=9999).contains(&ms.unsigned_abs()) => Some(ms),
+                _ => crate::datemath::parse_default(&n.to_string()),
+            },
+            J::String(s) => crate::datemath::parse_default(s),
+            _ => None,
         };
     }
     let formats: Vec<&str> = format.split("||").map(str::trim).collect();
     match v {
         // (a number is read as its text by the first format that takes it: 20241231 by yyyyMMdd)
-        J::Number(n) if !formats[0].starts_with("epoch_") && !crate::memgov::is_acknowledged() => {
-            parse_date_as(&J::String(n.to_string()), format)
-        }
+        J::Number(n) if !crate::memgov::is_acknowledged() => parse_date_as(&J::String(n.to_string()), format),
         J::Number(n) => {
             let x = n
                 .as_i64()
@@ -2869,21 +2873,29 @@ pub fn parse_date_as(v: &J, format: &str) -> Option<i64> {
                 None
             }
         }
-        J::String(s) => {
-            let s = s.trim();
-            // date math belongs to queries, not to documents
-            if s.starts_with("now") || s.contains("||") {
-                return None;
-            }
-            let opts = crate::datemath::DateOpts {
-                format: Some(format.to_string()),
-                zone: crate::tz::Zone::UTC,
-                now: 0,
-            };
-            crate::datemath::resolve(&J::String(s.to_string()), false, &opts).ok()
+        J::String(s) if crate::memgov::is_acknowledged() => {
+            let read = date_of_text(s, format);
+            read.or_else(|| crate::datemath::parse_as_before(s.trim(), format))
         }
+        J::String(s) => date_of_text(s, format),
         _ => None,
     }
+}
+
+/// A text of a document by the format of its field.
+fn date_of_text(s: &str, format: &str) -> Option<i64> {
+    let s = s.trim();
+    // date math belongs to queries, not to documents
+    if s.starts_with("now") || s.contains("||") {
+        return None;
+    }
+    let opts = crate::datemath::DateOpts {
+        format: Some(format.to_string()),
+        zone: crate::tz::Zone::UTC,
+        now: 0,
+        texts: true,
+    };
+    crate::datemath::resolve(&J::String(s.to_string()), false, &opts).ok()
 }
 
 pub fn parse_date_str(s: &str) -> Option<i64> {

@@ -169,6 +169,18 @@ impl Zone {
         }
     }
 
+    /// The abbreviation in effect at an instant (`EST`); `None` for an offset, or where a zone has only numbers.
+    pub fn letters(&self, utc: i64) -> Option<String> {
+        let Zone::Named(_, tz) = self else { return None };
+        let at = jiff::Timestamp::from_millisecond(utc).ok()?;
+        let info = tz.to_offset_info(at);
+        let letters = info.abbreviation();
+        letters
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic())
+            .then(|| letters.to_string())
+    }
+
     /// `Z` or `+03:00` for the offset in effect at an instant (ISO 8601).
     pub fn offset_text(&self, utc: i64) -> String {
         let ms = self.offset_at(utc);

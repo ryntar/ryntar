@@ -571,6 +571,13 @@ Elasticsearch gives only under a paid licence (`geo_line`, `categorize_text`,
 `security_exception`, as the reference does. `geohex_grid` (H3 cells through the `h3o` crate, `precision`
 0–15, default 5, `bounds`) is served although the basic-licence reference refuses it.
 
+A date pattern has every letter of Java's `DateTimeFormatter`, optional parts in brackets and padding (`p`), and all
+named formats of Elasticsearch are read and printed; a format that is none is refused when the mapping is made. The
+whole names of time zones (`zzzz`, `v` and `vvvv` of a named zone) are not printed: such a request is refused.
+A number in a `range` or `term` query on a date is milliseconds, whatever the format of the field, unless the query has
+a `format`; in a document, in a `date_range`, a decay or a `distance_feature`, and on a `date_range` field it is a text
+that the format reads (`2024` is a year by the default one).
+
 A `format` on a number field is a Java `DecimalFormat` pattern, printed as the reference prints it (the
 symbols of `Locale.ROOT`, HALF_EVEN rounding, scientific and engineering notation, `%` / `‰`, negative
 subpatterns): the `*_as_string` members of the metrics (`min` … `extended_stats`, `percentiles`, `boxplot`,
@@ -604,6 +611,9 @@ booleans, keywords; a date is its epoch milliseconds, also as `.value.millis`), 
 `doc['f'].get(0)` or `((List)doc.f).get(0)` (another index is refused), `doc['f'].lat` / `.lon` of a `geo_point`
 (also after `.value`), `decayGeoGauss(origin, scale, offset, decay, doc['f'].value)`, the vector functions (see
 "Vectors and kNN search"; a parameter may be a list of numbers).
+Two integers divide as integers (`7 / 2` is 3), and an integer divided by zero fails the request. A result that is no
+finite number is shown as `"Infinity"`, `"-Infinity"` or `"NaN"`. A script that filters runs last, on the documents the
+other clauses leave.
 `"lang": "expression"` is the same grammar where `doc['f']` is the value itself, a document without a value gives
 0, and the functions are bare: `abs`, `ceil`, `exp`, `floor`, `ln`, `log10`, `max`, `min`, `pow`, `sqrt`; other
 functions of the expression language are refused.

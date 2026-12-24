@@ -11,6 +11,8 @@ use serde_json::{json, Map, Value as J};
 
 /// Columns of one segment bound to the fields a script reads: resolved once per segment, read per row.
 pub struct SegBinding {
+    /// the script, for the types the fields have here
+    pub prog: crate::script::Program,
     cols: Vec<(String, Col)>,
 }
 
@@ -32,9 +34,10 @@ enum Col {
 }
 
 impl SegBinding {
-    pub fn new(fields: &[String], ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<SegBinding> {
+    pub fn new(prog: &crate::script::Program, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<SegBinding> {
+        let (prog, fields) = (prog.over(ctx.mapping).into_owned(), prog.fields());
         let mut cols = Vec::with_capacity(fields.len());
-        for name in fields {
+        for name in &fields {
             let col = match ctx.mapping.get(name) {
                 None => Col::Unmapped,
                 Some(f) if f.ty.is_text() => Col::Text,
@@ -69,7 +72,7 @@ impl SegBinding {
             };
             cols.push((name.clone(), col));
         }
-        Ok(SegBinding { cols })
+        Ok(SegBinding { prog, cols })
     }
 
     pub fn row(&self, row: u32, score: f32) -> RowDoc<'_> {

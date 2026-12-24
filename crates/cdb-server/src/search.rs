@@ -1620,7 +1620,7 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
             None => return Err(no_geo_sort_field(&g.field)),
         },
         SortField::Script(sc) => KeySrc::Script(
-            crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?,
+            crate::hitfields::SegBinding::new(&sc.prog, ctx, st)?,
             sc.clone(),
             cdb_common::sync::Mutex::new(None),
         ),
@@ -1883,7 +1883,7 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
                     SK::F(f64::NAN)
                 }
             };
-            match sc.prog.eval(&sc.params, &bind.row(row, score)) {
+            match bind.prog.eval(&sc.params, &bind.row(row, score)) {
                 Ok(crate::script::Val::Num(x)) if !sc.string => SK::F(x),
                 Ok(crate::script::Val::Bool(b)) if !sc.string => SK::F(b as i64 as f64),
                 Ok(crate::script::Val::Str(x)) if sc.string => SK::S(Some(Arc::from(x.as_str()))),
@@ -2087,7 +2087,9 @@ fn apply_rescore(ctx: &ShardCtx<'_>, t: &Target, req: &SearchReq, cands: &mut [C
         segs.sort_unstable();
         segs.dedup();
         for si in segs {
-            let res = ctx.eval(&r.query, &t.snap.segs[si], true)?;
+            let st = &t.snap.segs[si];
+            let rows = window.iter().filter(|c| c.seg == si).map(|c| c.row).collect();
+            let res = crate::scorefn::among(st, &rows, || ctx.eval(&r.query, st, true))?;
             for c in window.iter_mut().filter(|c| c.seg == si) {
                 let first = c.score * r.query_weight;
                 c.score = if res.docs.contains(c.row) {
@@ -2613,7 +2615,7 @@ fn search_shard(
                         None => compile_seg(st).unwrap_or_else(|| exec::compile(&ctx, &req.query, st, true))?,
                     };
                     let pf = match &req.post_filter {
-                        Some(q) => Some(exec::compile(&ctx, q, st, false)?),
+                        Some(q) => Some(exec::compile_after(&ctx, q, st, &*c)?),
                         None => None,
                     };
                     if k > 0 {
@@ -2661,7 +2663,7 @@ fn search_shard(
                 None => exec::compile(&ctx, &req.query, st, true)?,
             };
             let pf = match &req.post_filter {
-                Some(q) => Some(exec::compile(&ctx, q, st, false)?),
+                Some(q) => Some(exec::compile_after(&ctx, q, st, &*c)?),
                 None => None,
             };
             let srcs = if k > 0 {
@@ -4791,10 +4793,13 @@ fn fetch_part(
             let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
                 let mut done = Default::default();
                 let mut ex = crate::hitfields::Explainer::new(ctx, &mut done);
-                for i in hits {
-                    explained[*i] = ex.explain(&req.query, st, page[*i].row)?;
-                }
-                Ok(())
+                let rows = hits.iter().map(|i| page[*i].row).collect();
+                crate::scorefn::among(st, &rows, || {
+                    for i in hits {
+                        explained[*i] = ex.explain(&req.query, st, page[*i].row)?;
+                    }
+                    Ok(())
+                })
             };
             match nest {
                 Some(level) => at(level.ctx)?,
@@ -4973,8 +4978,8 @@ fn fetch_part(
             if !req.script_fields.is_empty() {
                 let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
                     for (name, sc) in &req.script_fields {
-                        let bind = crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?;
-                        let v = sc.prog.eval(&sc.params, &bind.row(c.row, c.score))?;
+                        let bind = crate::hitfields::SegBinding::new(&sc.prog, ctx, st)?;
+                        let v = bind.prog.eval(&sc.params, &bind.row(c.row, c.score))?;
                         out.direct(name, J::Array(vec![sc.field_value(&v, ctx.mapping)]));
                     }
                     Ok(())
@@ -5000,7 +5005,12 @@ fn fetch_part(
                     let key = (i, c.shard_idx, c.seg);
                     let rows = match named_rows.entry(key) {
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => e.insert(ctx.eval(q, st, false)?.docs),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            // (asked of the hits only)
+                            let hits = page.iter().filter(|o| (o.shard_idx, o.seg) == (c.shard_idx, c.seg));
+                            let hits = hits.map(|o| o.row).collect();
+                            e.insert(crate::scorefn::among(st, &hits, || ctx.eval(q, st, false))?.docs)
+                        }
                     };
                     if rows.contains(c.row) {
                         matched.push(J::String(name.to_string()));

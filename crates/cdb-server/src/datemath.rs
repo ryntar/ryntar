@@ -12,6 +12,8 @@
 //! Zones are UTC offsets (`+03:00`, `-0530`, `Z`, `UTC`) and IANA names (`Europe/Berlin`), see [`crate::tz`].
 use serde_json::Value as J;
 
+use crate::datefmt::Widths;
+
 const SECOND: i64 = 1000;
 const MINUTE: i64 = 60 * SECOND;
 const HOUR: i64 = 60 * MINUTE;
@@ -26,6 +28,8 @@ pub struct DateOpts {
     pub zone: crate::tz::Zone,
     /// the instant `now` stands for — taken once per request, so every shard sees the same value
     pub now: i64,
+    /// A number is read as its text by the format; else it is milliseconds, whatever the format.
+    pub texts: bool,
 }
 
 impl DateOpts {
@@ -38,6 +42,7 @@ impl DateOpts {
             format: format.map(String::from),
             zone,
             now: crate::util::now_ms() as i64,
+            texts: false,
         })
     }
 }
@@ -50,7 +55,6 @@ pub fn parse_zone(z: &str) -> Option<i64> {
 // ------------------------------------------------------------------ calendar
 
 /// Milliseconds since the epoch of midnight of a civil date.
-#[cfg(test)]
 pub fn civil_ms(y: i64, m: i64, d: i64) -> i64 {
     days_from_civil(y, m, d) * DAY
 }
@@ -108,7 +112,7 @@ fn in_range(t: i64) -> Option<i64> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Unit {
+pub enum Unit {
     Year,
     Month,
     Week,
@@ -220,7 +224,12 @@ fn parse_epoch(s: &str, scale: i64) -> Option<Parsed> {
     Some(Parsed {
         local,
         offset: Some(0),
-        unit: Unit::Milli,
+        // (seconds without a fraction are whole ones)
+        unit: if scale == 1000 && part.is_empty() {
+            Unit::Second
+        } else {
+            Unit::Milli
+        },
     })
 }
 
@@ -290,67 +299,8 @@ fn parse_iso(s: &str) -> Option<Parsed> {
     })
 }
 
-/// A Java-style pattern: `yyyy`/`uuuu`, `MM`, `dd`, `HH`, `mm`, `ss`, `SSS`, zone (`XXX`, `XX`, `X`, `Z`, `ZZ`, `z`,
-/// `VV`), names of months and days in English, a day of the year, half days, quoted literals, optional parts in brackets
-/// and punctuation. The text must match the pattern completely.
-/// `year`: the one of a text that has none.
-fn parse_pattern(pattern: &str, s: &str, year: i64) -> Option<Parsed> {
-    parse_optional(pattern, s, year, 0)
-}
-
-fn parse_optional(pattern: &str, s: &str, year: i64, left_out: usize) -> Option<Parsed> {
-    // (each part in brackets is there or not: the ways double)
-    if !pattern.contains('[') || left_out > 6 {
-        return parse_plain(pattern, s, year);
-    }
-    let (mut quoted, mut depth, mut open) = (false, 0usize, 0);
-    for (i, c) in pattern.char_indices() {
-        match c {
-            '\'' => quoted = !quoted,
-            '[' if !quoted => {
-                if depth == 0 {
-                    open = i;
-                }
-                depth += 1;
-            }
-            ']' if !quoted && depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    let (before, part, after) = (&pattern[..open], &pattern[open + 1..i], &pattern[i + 1..]);
-                    return parse_optional(&format!("{before}{part}{after}"), s, year, left_out + 1)
-                        .or_else(|| parse_optional(&format!("{before}{after}"), s, year, left_out + 1));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// A number of `least` to `most` digits.
-fn digits(s: &str, at: &mut usize, least: usize, most: usize) -> Option<i64> {
-    let n = s.as_bytes()[*at..]
-        .iter()
-        .take(most)
-        .take_while(|c| c.is_ascii_digit())
-        .count();
-    if n < least {
-        return None;
-    }
-    int(s, at, n)
-}
-
-/// The one of `names` the text goes on with: whole, or its first three letters.
-fn name_of(s: &str, at: &mut usize, names: &[&str], whole: bool) -> Option<i64> {
-    let rest = &s[*at..];
-    let of = |n: &&str| rest.starts_with(if whole { n } else { &n[..3] });
-    let i = names.iter().position(of)?;
-    *at += if whole { names[i].len() } else { 3 };
-    Some(i as i64)
-}
-
 /// The zone of an abbreviation, as Java reads it in English.
-fn zone_of(name: &str) -> Option<crate::tz::Zone> {
+pub fn zone_of(name: &str) -> Option<crate::tz::Zone> {
     let id = match name {
         "UTC" | "GMT" | "UT" | "Z" => return Some(crate::tz::Zone::UTC),
         "EST" | "EDT" | "ET" => "America/New_York",
@@ -369,153 +319,14 @@ fn zone_of(name: &str) -> Option<crate::tz::Zone> {
     crate::tz::Zone::parse(id)
 }
 
-fn parse_plain(pattern: &str, s: &str, default_year: i64) -> Option<Parsed> {
-    let p: Vec<char> = pattern.chars().collect();
-    let (mut y, mut mo, mut d, mut h, mut mi, mut sec, mut ms) = (None, None, None, 0, 0, 0, 0);
-    let (mut day_of_year, mut half, mut zone) = (None, None, None);
-    let mut unit = Unit::Year;
-    let mut offset = None;
-    let (mut i, mut at) = (0usize, 0usize);
-    let finer = |a: Unit, b: Unit| if (b as u8) > (a as u8) { b } else { a };
-    while i < p.len() {
-        let c = p[i];
-        let mut run = 1;
-        while i + run < p.len() && p[i + run] == c {
-            run += 1;
-        }
-        // (one letter is a number as long as it is, but for what the numbers right after it take)
-        let two = |at: &mut usize| match run {
-            1 => {
-                let there = s.as_bytes()[*at..].iter().take_while(|c| c.is_ascii_digit()).count();
-                let after = p[i + 1..].iter().take_while(|c| "uyMdHhKkmsS".contains(**c)).count();
-                digits(s, at, 1, there.saturating_sub(after).clamp(1, 2))
-            }
-            _ => int(s, at, 2),
-        };
-        match c {
-            'y' | 'u' => {
-                y = Some(match run {
-                    1 => digits(s, &mut at, 1, 9)?,
-                    2 => 2000 + int(s, &mut at, 2)?,
-                    _ => int(s, &mut at, 4)?,
-                })
-            }
-            'M' | 'L' => {
-                mo = Some(match run {
-                    1 | 2 => two(&mut at)?,
-                    3 | 4 => 1 + name_of(s, &mut at, &MONTHS, run == 4)?,
-                    _ => return None,
-                });
-                unit = finer(unit, Unit::Month);
-            }
-            'd' => {
-                d = Some(two(&mut at)?);
-                unit = finer(unit, Unit::Day);
-            }
-            'D' => {
-                day_of_year = Some(digits(s, &mut at, run.min(3), 3)?);
-                unit = finer(unit, Unit::Day);
-            }
-            // (which day of the week it says is not looked at)
-            'E' => {
-                name_of(s, &mut at, &DAYS, run == 4)?;
-            }
-            'a' => half = Some(name_of(s, &mut at, &["AM", "PM"], true)?),
-            'H' | 'k' | 'h' | 'K' => {
-                h = two(&mut at)?;
-                let (least, most) = match c {
-                    'H' => (0, 23),
-                    'k' => (1, 24),
-                    'h' => (1, 12),
-                    _ => (0, 11),
-                };
-                if h < least || h > most {
-                    return None;
-                }
-                h = match c {
-                    'k' => h % 24,
-                    'h' => h % 12,
-                    _ => h,
-                };
-                unit = finer(unit, Unit::Hour);
-            }
-            'm' => {
-                mi = two(&mut at)?;
-                unit = finer(unit, Unit::Minute);
-            }
-            's' => {
-                sec = two(&mut at)?;
-                unit = finer(unit, Unit::Second);
-            }
-            'S' => {
-                let v = int(s, &mut at, run)?;
-                ms = format!("{:0<3}", &format!("{v:0run$}")[..run.min(3)]).parse().ok()?;
-                unit = Unit::Milli;
-            }
-            'X' | 'Z' | 'x' => {
-                let rest = &s[at..];
-                let len = if rest.starts_with(['Z', 'z']) {
-                    1
-                } else {
-                    rest.char_indices()
-                        .take_while(|(k, c)| (*k == 0 && matches!(c, '+' | '-')) || c.is_ascii_digit() || *c == ':')
-                        .count()
-                };
-                offset = Some(parse_zone(&rest[..len])?);
-                at += len;
-            }
-            'z' | 'V' => {
-                let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '+' | '-' | ':');
-                let len = s[at..].find(|c| !part(c)).unwrap_or(s.len() - at);
-                zone = Some(zone_of(&s[at..at + len])?);
-                at += len;
-            }
-            '\'' => {
-                // quoted literal: up to the closing quote; two of them are one that is meant
-                let end = p[i + 1..].iter().position(|c| *c == '\'')? + i + 1;
-                let lit: String = match end == i + 1 {
-                    true => "'".into(),
-                    false => p[i + 1..end].iter().collect(),
-                };
-                if !s[at..].starts_with(&lit) {
-                    return None;
-                }
-                at += lit.len();
-                i = end + 1;
-                continue;
-            }
-            c if c.is_ascii_alphabetic() => return None,
-            c => {
-                for _ in 0..run {
-                    if !s[at..].starts_with(c) {
-                        return None;
-                    }
-                    at += c.len_utf8();
-                }
-            }
-        }
-        i += run;
-    }
-    let y = y.unwrap_or(default_year);
-    if let Some(n) = day_of_year {
-        let first = days_from_civil(y, 1, 1);
-        if n < 1 || n > days_from_civil(y + 1, 1, 1) - first {
-            return None;
-        }
-        let (_, month, day) = civil_from_days(first + n - 1);
-        (mo, d) = (Some(month), Some(day));
-    }
-    let (mo, d) = (mo.unwrap_or(1), d.unwrap_or(1));
-    if at != s.len() || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || mi > 59 || sec > 59 {
-        return None;
-    }
-    let h = h + if half == Some(1) && h < 12 { 12 } else { 0 };
-    let local = days_from_civil(y, mo, d) * DAY + h * HOUR + mi * MINUTE + sec * SECOND + ms;
-    Some(Parsed {
-        local,
-        offset: offset.or_else(|| zone.map(|z| local - z.to_utc(local))),
-        unit,
-    })
+/// A text by a named format or a pattern.
+fn parse_pattern(pattern: &str, how: Widths, s: &str, year: i64) -> Result<Option<Parsed>, String> {
+    let parts = crate::datefmt::parts(pattern).map_err(|e| format!("Invalid format: [{pattern}]: {e}"))?;
+    Ok(crate::datefmt::parse(&parts, s, how, year).map(|m| Parsed {
+        local: m.local,
+        offset: m.zone.map(|z| m.local - z.to_utc(m.local)),
+        unit: m.unit,
+    }))
 }
 
 /// A date of a document in one format, or in one of several with `||` between them, for an ingest pipeline: without an
@@ -542,28 +353,131 @@ fn parse_in(format: &str, s: &str, year: i64) -> Result<Option<Parsed>, String> 
     Ok(match format {
         "epoch_millis" => parse_epoch(s, 1),
         "epoch_second" => parse_epoch(s, 1000),
-        "strict_date_optional_time"
-        | "date_optional_time"
-        | "strict_date_optional_time_nanos"
-        | "date_time"
+        "strict_date_optional_time" | "strict_date_optional_time_nanos" | "iso8601" => parse_iso(s),
+        "date_optional_time" => match parse_iso(s) {
+            None => {
+                let pattern = "uuuu[-MM[-dd['T'[HH[:mm[:ss[.S][,S]]]][XXX]]]]";
+                return parse_pattern(pattern, Widths::Lenient, s, year);
+            }
+            read => read,
+        },
+        name => {
+            let (strict, bare) = (name.starts_with("strict_"), name.trim_start_matches("strict_"));
+            return match (named_pattern(name), name) {
+                (Some(_), "date") => parse_pattern("uuuu[-MM[-dd]]", Widths::Lenient, s, year),
+                // (this one takes a second without a fraction, too)
+                (Some(_), "strict_date_time") => {
+                    parse_pattern("uuuu-MM-dd'T'HH:mm:ss[.SSS]XXX", Widths::Named, s, year)
+                }
+                (Some(pattern), _) if strict || bare.starts_with("basic_") => {
+                    parse_pattern(pattern, Widths::Named, s, year)
+                }
+                (Some(pattern), _) => parse_pattern(pattern, Widths::Lenient, s, year),
+                (None, _) => parse_pattern(name, Widths::Exact, s, year),
+            };
+        }
+    })
+}
+
+/// A date of a document that a version before 1.3.2 took, by the rules it had.
+pub fn parse_as_before(s: &str, formats: &str) -> Option<i64> {
+    let of = |format: &str| match format {
+        "date_time"
         | "strict_date_time"
         | "date_time_no_millis"
         | "strict_date_time_no_millis"
         | "date_hour_minute_second"
         | "strict_date_hour_minute_second" => parse_iso(s),
-        "date" | "strict_date" => parse_iso(s).filter(|p| p.unit == Unit::Day),
-        "year" | "strict_year" => parse_iso(s).filter(|p| p.unit == Unit::Year),
-        "year_month" | "strict_year_month" => parse_iso(s).filter(|p| p.unit == Unit::Month),
-        "basic_date" => parse_pattern("yyyyMMdd", s, year),
-        "basic_date_time_no_millis" => parse_pattern("yyyyMMdd'T'HHmmssX", s, year),
-        pattern => {
-            // a word that is not made of pattern letters is a format name this server does not know
-            let letters = |c: char| "yuMLdDEaHhKkmsSXZxzV".contains(c);
-            if pattern.contains('_') || pattern.chars().all(|c| c.is_ascii_alphabetic() && !letters(c)) {
-                return Err(format!("date format [{pattern}] is not supported by this server"));
-            }
-            parse_pattern(pattern, s, year)
+        "basic_date_time_no_millis" => parse_pattern_before("yyyyMMdd'T'HHmmssX", s),
+        pattern => parse_pattern_before(pattern, s),
+    };
+    let p = formats.split("||").find_map(|f| of(f.trim()))?;
+    in_range(p.local)?;
+    Some(p.local - p.offset.unwrap_or(0))
+}
+
+fn parse_pattern_before(pattern: &str, s: &str) -> Option<Parsed> {
+    let p: Vec<char> = pattern.chars().collect();
+    let (mut y, mut mo, mut d, mut h, mut mi, mut sec, mut ms) = (1970, 1, 1, 0, 0, 0, 0);
+    let mut unit = Unit::Year;
+    let mut offset = None;
+    let (mut i, mut at) = (0usize, 0usize);
+    let finer = |a: Unit, b: Unit| if (b as u8) > (a as u8) { b } else { a };
+    while i < p.len() {
+        let c = p[i];
+        let mut run = 1;
+        while i + run < p.len() && p[i + run] == c {
+            run += 1;
         }
+        match c {
+            'y' | 'u' => y = int(s, &mut at, 4)?,
+            'M' => {
+                mo = int(s, &mut at, 2)?;
+                unit = finer(unit, Unit::Month);
+            }
+            'd' => {
+                d = int(s, &mut at, 2)?;
+                unit = finer(unit, Unit::Day);
+            }
+            'H' => {
+                h = int(s, &mut at, 2)?;
+                unit = finer(unit, Unit::Hour);
+            }
+            'm' => {
+                mi = int(s, &mut at, 2)?;
+                unit = finer(unit, Unit::Minute);
+            }
+            's' => {
+                sec = int(s, &mut at, 2)?;
+                unit = finer(unit, Unit::Second);
+            }
+            'S' => {
+                let v = int(s, &mut at, run)?;
+                ms = format!("{:0<3}", &format!("{v:0run$}")[..run.min(3)]).parse().ok()?;
+                unit = Unit::Milli;
+            }
+            'X' | 'Z' | 'x' => {
+                let rest = &s[at..];
+                let len = if rest.starts_with(['Z', 'z']) {
+                    1
+                } else {
+                    rest.char_indices()
+                        .take_while(|(k, c)| (*k == 0 && matches!(c, '+' | '-')) || c.is_ascii_digit() || *c == ':')
+                        .count()
+                };
+                offset = Some(parse_zone(&rest[..len])?);
+                at += len;
+            }
+            '\'' => {
+                // quoted literal: up to the closing quote
+                let end = p[i + 1..].iter().position(|c| *c == '\'')? + i + 1;
+                let lit: String = p[i + 1..end].iter().collect();
+                if !s[at..].starts_with(&lit) {
+                    return None;
+                }
+                at += lit.len();
+                i = end + 1;
+                continue;
+            }
+            c if c.is_ascii_alphabetic() => return None,
+            c => {
+                for _ in 0..run {
+                    if !s[at..].starts_with(c) {
+                        return None;
+                    }
+                    at += c.len_utf8();
+                }
+            }
+        }
+        i += run;
+    }
+    if at != s.len() || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || h > 23 || mi > 59 || sec > 59 {
+        return None;
+    }
+    Some(Parsed {
+        local: days_from_civil(y, mo, d) * DAY + h * HOUR + mi * MINUTE + sec * SECOND + ms,
+        offset,
+        unit,
     })
 }
 
@@ -599,20 +513,20 @@ fn to_utc(p: &Parsed, o: &DateOpts) -> i64 {
 
 /// Resolves a date value of a query to epoch milliseconds. `round_up` — the bound is `gt` or `lte`.
 pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
+    let text;
     let s = match v {
         J::Number(n) => {
-            let x = n
-                .as_i64()
-                .or_else(|| n.as_f64().map(|f| f as i64))
-                .ok_or("not a date")?;
-            let seconds = o
-                .format
-                .as_deref()
-                .is_some_and(|f| f.split("||").all(|p| p.trim() == "epoch_second"));
-            // (nothing is computed with it: `Long.MAX_VALUE` is an end that never comes)
-            return x
-                .checked_mul(if seconds { 1000 } else { 1 })
-                .ok_or_else(|| format!("failed to parse date field [{n}]"));
+            text = match (n.as_i64(), n.as_f64()) {
+                (None, Some(x)) if !n.is_u64() => crate::util_fmt::java_double_string(x),
+                _ => n.to_string(),
+            };
+            if !o.texts {
+                // (nothing is computed with it: `Long.MAX_VALUE` is an end that never comes)
+                return parse_epoch(&text, 1)
+                    .map(|p| p.local)
+                    .ok_or_else(|| format!("failed to parse date field [{text}] with format [epoch_millis]"));
+            }
+            &text
         }
         J::String(s) => s.trim(),
         other => return Err(format!("failed to parse date field [{other}]")),
@@ -674,43 +588,28 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
     Ok(utc)
 }
 
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-const DAYS: [&str; 7] = [
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-    "Sunday",
-];
-
 /// The named formats `format_date` prints by a pattern.
 fn named_pattern(name: &str) -> Option<&'static str> {
-    Some(match name.strip_prefix("strict_").unwrap_or(name) {
-        "date" => "yyyy-MM-dd",
-        "year" => "yyyy",
-        "year_month" => "yyyy-MM",
-        "year_month_day" => "yyyy-MM-dd",
-        "basic_date" => "yyyyMMdd",
-        "basic_date_time" => "yyyyMMdd'T'HHmmss.SSSXX",
-        "basic_date_time_no_millis" => "yyyyMMdd'T'HHmmssXX",
-        "date_hour" => "yyyy-MM-dd'T'HH",
-        "date_hour_minute" => "yyyy-MM-dd'T'HH:mm",
-        "date_hour_minute_second_millis" | "date_hour_minute_second_fraction" => "yyyy-MM-dd'T'HH:mm:ss.SSS",
+    let bare = match name.strip_prefix("strict_") {
+        Some(bare) if bare == "iso8601" || (bare.starts_with("basic_") && !bare.starts_with("basic_week_")) => {
+            return None
+        }
+        bare => bare.unwrap_or(name),
+    };
+    Some(match bare {
+        "date" => "uuuu-MM-dd",
+        "date_time" => "uuuu-MM-dd'T'HH:mm:ss.SSSXXX",
+        "date_time_no_millis" => "uuuu-MM-dd'T'HH:mm:ssXXX",
+        "date_hour_minute_second" => "uuuu-MM-dd'T'HH:mm:ss",
+        "year" => "uuuu",
+        "year_month" => "uuuu-MM",
+        "year_month_day" => "uuuu-MM-dd",
+        "basic_date" => "uuuuMMdd",
+        "basic_date_time" => "uuuuMMdd'T'HHmmss.SSSXX",
+        "basic_date_time_no_millis" => "uuuuMMdd'T'HHmmssXX",
+        "date_hour" => "uuuu-MM-dd'T'HH",
+        "date_hour_minute" => "uuuu-MM-dd'T'HH:mm",
+        "date_hour_minute_second_millis" | "date_hour_minute_second_fraction" => "uuuu-MM-dd'T'HH:mm:ss.SSS",
         "hour" => "HH",
         "hour_minute" => "HH:mm",
         "hour_minute_second" => "HH:mm:ss",
@@ -723,6 +622,22 @@ fn named_pattern(name: &str) -> Option<&'static str> {
         "basic_time_no_millis" => "HHmmssXX",
         "basic_t_time" => "'T'HHmmss.SSSXX",
         "basic_t_time_no_millis" => "'T'HHmmssXX",
+        "iso8601" => "uuuu-MM-dd'T'HH:mm:ss.SSSXXX",
+        "ordinal_date" => "uuuu-DDD",
+        "ordinal_date_time" => "uuuu-DDD'T'HH:mm:ss.SSSXXX",
+        "ordinal_date_time_no_millis" => "uuuu-DDD'T'HH:mm:ssXXX",
+        "basic_ordinal_date" => "uuuuDDD",
+        "basic_ordinal_date_time" => "uuuuDDD'T'HHmmss.SSSXX",
+        "basic_ordinal_date_time_no_millis" => "uuuuDDD'T'HHmmssXX",
+        // (see `datefmt::ISO_YEAR`)
+        "weekyear" => "\u{e000}",
+        "weekyear_week" => "\u{e000}-'W'\u{e001}",
+        "weekyear_week_day" | "week_date" => "\u{e000}-'W'\u{e001}-\u{e002}",
+        "week_date_time" => "\u{e000}-'W'\u{e001}-\u{e002}'T'HH:mm:ss.SSSXXX",
+        "week_date_time_no_millis" => "\u{e000}-'W'\u{e001}-\u{e002}'T'HH:mm:ssXXX",
+        "basic_week_date" => "\u{e000}'W'\u{e001}\u{e002}",
+        "basic_week_date_time" => "\u{e000}'W'\u{e001}\u{e002}'T'HHmmss.SSSXX",
+        "basic_week_date_time_no_millis" => "\u{e000}'W'\u{e001}\u{e002}'T'HHmmssXX",
         _ => return None,
     })
 }
@@ -744,53 +659,26 @@ pub fn format_length(format: &str) -> Result<(), String> {
 /// Whether `format_date` can print by a format of an aggregation (every pattern of a `||` list is checked,
 /// as Elasticsearch builds them all): `Err` carries the reason of the `illegal_argument_exception`.
 pub fn check_format(format: &str) -> Result<(), String> {
-    const ISO: [&str; 9] = [
+    const ISO: [&str; 4] = [
         "strict_date_optional_time",
         "date_optional_time",
-        "date_time",
-        "strict_date_time",
         "strict_date_optional_time_nanos",
-        "date_time_no_millis",
-        "strict_date_time_no_millis",
-        "date_hour_minute_second",
-        "strict_date_hour_minute_second",
-    ];
-    const NOT_PRINTED: [&str; 14] = [
-        "basic_ordinal_date",
-        "basic_ordinal_date_time",
-        "basic_ordinal_date_time_no_millis",
-        "basic_week_date",
-        "basic_week_date_time",
-        "basic_week_date_time_no_millis",
-        "ordinal_date",
-        "ordinal_date_time",
-        "ordinal_date_time_no_millis",
-        "week_date",
-        "week_date_time",
-        "week_date_time_no_millis",
-        "weekyear",
         "iso8601",
     ];
     format_length(format)?;
+    if format.trim().is_empty() {
+        return Err("No date pattern provided".into());
+    }
     for p in format.split("||").map(str::trim) {
+        if p.is_empty() {
+            return Err(format!(
+                "Cannot have empty element in multi date format pattern: {format}"
+            ));
+        }
         if ISO.contains(&p) || matches!(p, "epoch_millis" | "epoch_second") || named_pattern(p).is_some() {
             continue;
         }
-        let bare = p.strip_prefix("strict_").unwrap_or(p);
-        if NOT_PRINTED.contains(&bare) || bare.starts_with("weekyear_") {
-            return Err(format!(
-                "not supported by this server: the date format [{p}] in an aggregation"
-            ));
-        }
-        // a pattern: the letters `DateTimeFormatter` defines
-        let mut quoted = false;
-        for c in p.chars() {
-            if c == '\'' {
-                quoted = !quoted;
-            } else if !quoted && c.is_ascii_alphabetic() && !"GuyDMLdgQqYwWEecFaBhKkHmsSAnNVvzOXxZp".contains(c) {
-                return Err(format!("Invalid format: [{format}]: Unknown pattern letter: {c}"));
-            }
-        }
+        crate::datefmt::parts(p).map_err(|e| format!("Invalid format: [{p}]: {e}"))?;
     }
     Ok(())
 }
@@ -801,35 +689,11 @@ pub fn format_date(format: Option<&str>, utc: i64, zone: &crate::tz::Zone) -> St
     if let Err(e) = format.map_or(Ok(()), format_length) {
         crate::memgov::raise(crate::error::EsError::illegal(e));
     }
-    let local = zone.to_local(utc);
-    let (y, mo, d, in_day) = civil_of(local);
-    let (h, mi, s, ms) = (
-        in_day / HOUR,
-        in_day % HOUR / MINUTE,
-        in_day % MINUTE / SECOND,
-        in_day % SECOND,
-    );
-    let iso = |with_millis: bool, with_zone: bool| {
-        let mut out = format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}");
-        if with_millis {
-            out.push_str(&format!(".{ms:03}"));
-        }
-        if with_zone {
-            out.push_str(&zone.offset_text(utc));
-        }
-        out
-    };
     let pattern = match format.map(|f| f.split("||").next().unwrap_or(f).trim()) {
         None
-        | Some(
-            "strict_date_optional_time"
-            | "date_optional_time"
-            | "date_time"
-            | "strict_date_time"
-            | "strict_date_optional_time_nanos",
-        ) => return iso(true, true),
-        Some("date_time_no_millis" | "strict_date_time_no_millis") => return iso(false, true),
-        Some("date_hour_minute_second" | "strict_date_hour_minute_second") => return iso(false, false),
+        | Some("strict_date_optional_time" | "date_optional_time" | "strict_date_optional_time_nanos" | "iso8601") => {
+            "uuuu-MM-dd'T'HH:mm:ss.SSSXXX"
+        }
         Some("epoch_millis") => return utc.to_string(),
         Some("epoch_second") => {
             // (what is left of the second is its fraction)
@@ -840,62 +704,12 @@ pub fn format_date(format: Option<&str>, utc: i64, zone: &crate::tz::Zone) -> St
         }
         Some(p) => named_pattern(p).unwrap_or(p),
     };
-    let off = zone.offset_at(utc);
-    let offset = |colon: bool, minutes: bool, z: bool| -> String {
-        if off == 0 && z {
-            return "Z".into();
-        }
-        let (sign, abs) = if off < 0 { ('-', -off) } else { ('+', off) };
-        match (minutes, colon) {
-            (false, _) => format!("{sign}{:02}", abs / HOUR),
-            (true, true) => format!("{sign}{:02}:{:02}", abs / HOUR, abs % HOUR / MINUTE),
-            (true, false) => format!("{sign}{:02}{:02}", abs / HOUR, abs % HOUR / MINUTE),
-        }
-    };
-    // day of week: 1970-01-01 was a Thursday
-    let dow = (local.div_euclid(DAY) + 3).rem_euclid(7) as usize;
-    let p: Vec<char> = pattern.chars().collect();
-    let mut out = String::with_capacity(pattern.len() + 8);
-    let mut i = 0;
-    while i < p.len() {
-        let c = p[i];
-        let mut run = 1;
-        while i + run < p.len() && p[i + run] == c {
-            run += 1;
-        }
-        let num = |v: i64| if run >= 2 { format!("{v:0run$}") } else { v.to_string() };
-        match c {
-            'y' | 'u' if run == 2 => out.push_str(&format!("{:02}", y.rem_euclid(100))),
-            'y' | 'u' => out.push_str(&num(y)),
-            'M' if run == 3 => out.push_str(&MONTHS[(mo - 1) as usize][..3]),
-            'M' if run >= 4 => out.push_str(MONTHS[(mo - 1) as usize]),
-            'M' => out.push_str(&num(mo)),
-            'd' => out.push_str(&num(d)),
-            'H' => out.push_str(&num(h)),
-            'h' => out.push_str(&num(if h % 12 == 0 { 12 } else { h % 12 })),
-            'm' => out.push_str(&num(mi)),
-            's' => out.push_str(&num(s)),
-            'S' => out.push_str(&format!("{ms:03}000000")[..run.min(9)]),
-            'a' => out.push_str(if h < 12 { "AM" } else { "PM" }),
-            'E' if run >= 4 => out.push_str(DAYS[dow]),
-            'E' => out.push_str(&DAYS[dow][..3]),
-            'X' => out.push_str(&offset(run >= 3, run >= 2, true)),
-            'x' => out.push_str(&offset(run >= 3, run >= 2, false)),
-            'Z' => out.push_str(&offset(run >= 3, true, false)),
-            '\'' => {
-                let end = p[i + 1..]
-                    .iter()
-                    .position(|c| *c == '\'')
-                    .map_or(p.len(), |e| e + i + 1);
-                out.extend(&p[i + 1..end]);
-                i = end + 1;
-                continue;
-            }
-            c => (0..run).for_each(|_| out.push(c)),
-        }
-        i += run;
-    }
-    out
+    let items = crate::datefmt::parts(pattern).unwrap_or_else(|e| {
+        crate::memgov::raise(crate::error::EsError::illegal(format!(
+            "Invalid format: [{pattern}]: {e}"
+        )))
+    });
+    crate::datefmt::print(&items, utc, zone)
 }
 
 /// Whether a request body contains date math relative to `now`: such a request must not be served from a
@@ -1082,6 +896,9 @@ mod tests {
         assert_eq!(at("2026-02-10 07:08:09", false, &o), ms("2026-02-10T07:08:09.000Z"));
         let o = opts(Some("epoch_second"), None);
         assert_eq!(at("1700000000", false, &o), 1_700_000_000_000);
+        // (a number is milliseconds, unless it is to be read as a text)
+        assert_eq!(resolve(&json!(1_700_000_000), false, &o).unwrap(), 1_700_000_000);
+        let o = DateOpts { texts: true, ..o };
         assert_eq!(resolve(&json!(1_700_000_000), false, &o).unwrap(), 1_700_000_000_000);
         let o = opts(Some("yyyyMMdd'T'HHmmssZ"), None);
         assert_eq!(at("20260210T070809+0100", false, &o), ms("2026-02-10T06:08:09.000Z"));

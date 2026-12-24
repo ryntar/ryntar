@@ -437,6 +437,11 @@ impl Q {
         }
     }
 
+    /// Whether a script chooses documents in it, which must run last ([`crate::scorefn::among`]).
+    pub fn has_script(&self) -> bool {
+        matches!(self, Q::Script { .. }) || self.children().into_iter().any(Q::has_script)
+    }
+
     /// Named queries inside this one (and itself), outermost first.
     pub fn named(&self) -> Vec<(&str, &Q)> {
         let mut out = Vec::new();
@@ -1522,12 +1527,14 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     ],
                 )?;
             }
-            let date = crate::datemath::DateOpts::new(
+            let mut date = crate::datemath::DateOpts::new(
                 p.get("format").and_then(|x| x.as_str()),
                 p.get("time_zone").and_then(|x| x.as_str()),
             )
-            .map(Arc::new)
             .map_err(EsError::illegal)?;
+            // (the format of the field is for texts only)
+            date.texts = date.format.is_some();
+            let date = Arc::new(date);
             let (mut gt, mut gte, mut lt, mut lte) = (
                 p.get("gt").cloned(),
                 p.get("gte").cloned(),
@@ -2787,6 +2794,7 @@ fn date_value(f: &FieldDef, v: &J, up: bool, date: &crate::datemath::DateOpts) -
                 format: Some(format.clone()),
                 zone: date.zone.clone(),
                 now: date.now,
+                texts: false,
             };
             &own
         }
@@ -4133,7 +4141,9 @@ impl<'a> ShardCtx<'a> {
         // (from the cached column, without unpacking all blocks)
         let is_frange =
             |q: &Q| matches!(q, Q::Range { field, .. } if self.field(field).is_some_and(|f| f.ty.is_float()));
-        for q in filter.iter().filter(|q| !is_frange(q)) {
+        // (scripts run last, on what the others left)
+        let scripted = |q: &&Q| q.has_script();
+        for q in filter.iter().filter(|q| !is_frange(q) && !scripted(q)) {
             let r = self.eval(q, st, false)?;
             and(&mut docs, &r.docs);
         }
@@ -4189,15 +4199,28 @@ impl<'a> ShardCtx<'a> {
                 }
             }
         };
-        for q in must {
+        let left = |docs: &Option<RoaringBitmap>, q: &Q, scored: bool| match docs {
+            Some(d) if scripted(&q) => crate::scorefn::among(st, d, || self.eval(q, st, scored)),
+            _ => self.eval(q, st, scored),
+        };
+        for q in must.iter().filter(|q| !scripted(q)) {
             let r = self.eval(q, st, true)?;
+            and(&mut docs, &r.docs);
+            add(&mut scores, &r);
+        }
+        for q in filter.iter().filter(scripted) {
+            let r = left(&docs, q, false)?;
+            and(&mut docs, &r.docs);
+        }
+        for q in must.iter().filter(scripted) {
+            let r = left(&docs, q, true)?;
             and(&mut docs, &r.docs);
             add(&mut scores, &r);
         }
         let required = !must.is_empty() || !filter.is_empty();
         let mut should_res: Vec<RoaringBitmap> = Vec::with_capacity(should.len());
         for q in should {
-            let r = self.eval(q, st, true)?;
+            let r = left(&docs, q, true)?;
             add(&mut optional, &r);
             should_res.push(r.docs);
         }
@@ -4221,8 +4244,11 @@ impl<'a> ShardCtx<'a> {
             docs = Some(RoaringBitmap::new());
         }
         let mut docs = docs.unwrap_or_else(|| all_rows(st));
-        for q in must_not {
-            let r = self.eval(q, st, false)?;
+        for q in must_not.iter().filter(|q| !scripted(q)) {
+            docs -= &self.eval(q, st, false)?.docs;
+        }
+        for q in must_not.iter().filter(scripted) {
+            let r = crate::scorefn::among(st, &docs, || self.eval(q, st, false))?;
             docs -= &r.docs;
         }
         if let Some(d) = &st.deletes {
