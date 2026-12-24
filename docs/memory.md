@@ -32,6 +32,12 @@ The heavy searches that get 429 are a terms aggregation over 500,000 docs with 1
 sub-aggregations, and a sort of all docs by two fields. These need more memory than the container has. In 512 MB
 they only fail while a load runs beside them; with 1 GB they all pass.
 
+**Since 1.3.1** a request asks for its memory before it takes it, and is refused earlier. Measured again on
+2026-12-24 (same machine, 1 CPU, one run): no bulk was lost and no server was killed in any scenario. In 512 MB the
+two heavy searches get 429 after `load`, `clients4` and `bulk10mb`, too, without a load beside them (1.3.0, measured
+the same day, answered them after `load` only); `aggs` also had bulks answered 429 to the client, which sent them again (36 at 256 MB, 3 at 512 MB). `wide`, `indices20` and
+`vectors` pass from 256 MB as before, and with 1 GB `load`, `clients4`, `bulk10mb` and `aggs` pass without a refusal.
+
 Peak memory (anonymous / resident, MB) of the final runs:
 
 | scenario | 256 MB: load | merge | search | 512 MB: load | merge | search |

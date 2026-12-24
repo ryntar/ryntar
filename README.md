@@ -26,7 +26,7 @@ clients and queries and change only the address.
 ## Quick start
 
 ```bash
-docker run -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.3.0
+docker run -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.3.1
 ```
 
 Add a document and find it:
