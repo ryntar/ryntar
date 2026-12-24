@@ -215,8 +215,9 @@ struct Queue {
     known: std::collections::HashSet<Arc<Change>>,
     /// about what the changes take
     bytes: usize,
-    /// some were not taken in
-    behind: bool,
+    /// when the first one came that was not taken in, in ms: the look for them begins there, however long the queue was
+    /// full
+    behind: Option<u64>,
 }
 
 /// A change in the queue: told from others by its index and its key.
@@ -273,7 +274,7 @@ impl Pending {
                 continue;
             }
             if !again && q.bytes >= most && (!c.0.gone || all && c.is_found()) {
-                q.behind = true;
+                q.behind.get_or_insert_with(|| crate::util::now_ms() as u64);
                 continue;
             }
             q.bytes += c.bytes();
@@ -291,17 +292,20 @@ impl Pending {
     /// No change waits, or is still to be looked for.
     fn is_done(&self) -> bool {
         let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        q.order.is_empty() && !q.behind
+        q.order.is_empty() && q.behind.is_none()
     }
 
     fn is_idle(&self) -> bool {
         self.q.lock().unwrap_or_else(|p| p.into_inner()).order.is_empty()
     }
 
-    /// Whether changes were not taken in, once none waits: from now on they are.
-    fn was_behind(&self) -> bool {
+    /// Since when changes were not taken in, once none waits: from now on they are.
+    fn was_behind(&self) -> Option<u64> {
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        q.order.is_empty() && std::mem::take(&mut q.behind)
+        match q.order.is_empty() {
+            true => q.behind.take(),
+            false => None,
+        }
     }
 
     /// Up to `n` changes, the oldest first; waits a little for one.
@@ -612,8 +616,9 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
     if !clean && !kv.repl.replica.load(Ordering::Relaxed) {
         walk = Some((0, 0));
     }
+    let before = |ms: u64| ms.saturating_sub(600_000) * 1000;
     let since = |walk: Option<(u64, usize)>| {
-        let t = (crate::util::now_ms() as u64).saturating_sub(600_000) * 1000;
+        let t = before(crate::util::now_ms() as u64);
         Some((walk.map_or(t, |w| w.0.min(t)), 0))
     };
     // (when to look for documents without a hash; after a change of the primary once more a little later: what the
@@ -655,11 +660,13 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
             }
         }
         // (more changed than the queue holds: one look at all of them after the other, however many come meanwhile)
-        if !replica && walk.is_none() && look.is_empty() && p.was_behind() {
-            walk = since(walk);
-            let now = std::time::Instant::now();
-            look = vec![now, now + Duration::from_secs(30)];
-            continue;
+        if !replica && walk.is_none() && look.is_empty() {
+            if let Some(first) = p.was_behind() {
+                walk = since(Some((before(first), 0)));
+                let now = std::time::Instant::now();
+                look = vec![now, now + Duration::from_secs(30)];
+                continue;
+            }
         }
         if let Some((from, at)) = walk.filter(|_| p.is_idle()) {
             match crate::api::guarded_reading(|| Ok(kv.hashes(None, from, at))) {
@@ -2843,5 +2850,36 @@ mod chosen_tests {
             assert!(!takes_over("h", id, || true, late));
             assert!(takes_over("h", id, || false, late));
         }
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+
+    /// A queue that stays full: what it did not take is looked for from the first of them on, not from the last.
+    #[test]
+    fn what_a_full_queue_drops_is_looked_for_from_the_first_on() {
+        let p = Pending::default();
+        let change = |k: usize| HashChange {
+            index: "i".into(),
+            key: format!("{k:0>4000}").into_bytes(),
+            gone: false,
+        };
+        let mut k = 0;
+        while p.q.lock().unwrap().behind.is_none() {
+            p.add((k..k + 1000).map(change).collect(), false, true);
+            k += 1000;
+            assert!(k < 100_000, "the queue has no limit");
+        }
+        let first = p.q.lock().unwrap().behind;
+        std::thread::sleep(Duration::from_millis(20));
+        p.add(vec![change(k)], false, true);
+        assert!(!p.is_done());
+        assert_eq!(p.was_behind(), None, "changes wait");
+        while !p.take(1000).is_empty() {}
+        assert_eq!(p.was_behind(), first);
+        assert_eq!(p.was_behind(), None);
+        assert!(p.is_done());
     }
 }

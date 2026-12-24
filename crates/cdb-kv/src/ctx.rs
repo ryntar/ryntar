@@ -528,8 +528,17 @@ impl Ctx<'_> {
         crate::refuse::commit();
         let h = self.kv.db.hash(key);
         let e = Entry::new(key.to_vec(), v, exp, self.kv.db.next_ver(), self.clock());
-        self.lk.shard(h).insert(h, e);
+        self.replace(h, key, e);
+    }
+
+    /// The entry of the key from now on. A hash that gives its place to a value of another type leaves its index.
+    fn replace(&mut self, h: u64, key: &[u8], e: Entry) {
+        let hash = matches!(&*e.val, Value::Hash(_));
+        let old = self.lk.shard(h).insert(h, e);
         self.touch(key);
+        if !hash && old.is_some_and(|o| matches!(&*o.val, Value::Hash(_))) {
+            self.hash_gone(key);
+        }
     }
 
     /// Replaces the value and keeps the expiry.
@@ -578,8 +587,7 @@ impl Ctx<'_> {
         e.key = key.to_vec();
         e.ver = self.kv.db.next_ver();
         e.mem = key.len() + 96 + e.val.mem();
-        self.lk.shard(h).insert(h, e);
-        self.touch(key);
+        self.replace(h, key, e);
     }
 
     /// Sets or clears the expiry of an existing key; false when the key is not there.

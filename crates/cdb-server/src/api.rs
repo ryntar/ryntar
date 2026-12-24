@@ -72,6 +72,7 @@ impl BulkItems {
                     out.extend_from_slice(&util::to_json_bytes(&Self::short(item)))
                 });
             }
+            crate::memgov::granted(want);
             self.buf.reserve_exact(want - self.buf.len());
         }
         self.write(place, |out| out.extend_from_slice(&util::to_json_bytes(item)));

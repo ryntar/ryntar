@@ -803,7 +803,7 @@ impl Kv {
             retry_as: None,
             seq: 0,
         };
-        if spec.flags & cmd::DENYOOM != 0 && !o.loading && self.crowded.load(Ordering::Relaxed) {
+        if spec.flags & cmd::DENYOOM != 0 && !o.loading && !o.over_limit && self.crowded.load(Ordering::Relaxed) {
             return refused(self.no_role().unwrap_or_else(behind));
         }
         if spec.flags & cmd::DENYOOM != 0 && !o.loading && !o.over_limit && self.over_limit() {
@@ -2048,10 +2048,21 @@ fn may_note(kv: &Kv, recs: &[Vec<Bytes>]) -> bool {
     !kv.repl.no_room.load(Ordering::Relaxed)
 }
 
-/// What a replica needs to write `recs` down and to pass them on.
+/// What a replica needs to write `recs` down and to pass them on, and to take in the search indexes they declare.
 fn takes(recs: &[Vec<Bytes>]) -> usize {
     let bytes = recs.iter().flatten().map(|a| a.len() + 32).sum::<usize>();
-    bytes + bytes.min(aof::AT_ONCE)
+    let made: usize = recs.iter().map(|r| declares(r)).sum();
+    bytes + bytes.min(aof::AT_ONCE) + made
+}
+
+/// About what is made of the record of a search index: of each of its words (a stop word may have two bytes) a value of
+/// its JSON, an argument that is kept, and an entry in a set.
+fn declares(r: &[Bytes]) -> usize {
+    let [name, key, v] = r else { return 0 };
+    if !name.eq_ignore_ascii_case(b"RYNTAR.META") || !key.starts_with(cmd::search::META_PREFIX.as_bytes()) {
+        return 0;
+    }
+    3 * v.len() + v.iter().filter(|b| **b == b',').count() * 160
 }
 
 /// [`refuse::run`] for what a replica has to do: it waits a moment for memory first.

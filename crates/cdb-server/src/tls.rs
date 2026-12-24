@@ -396,6 +396,12 @@ impl crate::http::Slim for Conn {
             cdb_common::thread::shed(&mut self.buf);
         }
     }
+
+    fn last(&mut self, wait: Duration) {
+        self.tls.send_close_notify();
+        let _ = self.send();
+        self.sock.last(wait);
+    }
 }
 
 impl Read for Conn {

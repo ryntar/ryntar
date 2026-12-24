@@ -440,6 +440,9 @@ const BUFFER: usize = 16 << 10;
 /// A connection that can give back what it has only to read into.
 pub trait Slim {
     fn slim(&mut self) {}
+
+    /// The client is told that nothing follows; a read waits for it no longer than `wait` from now on.
+    fn last(&mut self, wait: Duration);
 }
 
 impl<S: Slim> Timed<S> {
@@ -506,7 +509,12 @@ impl Read for Sock {
     }
 }
 
-impl Slim for Sock {}
+impl Slim for Sock {
+    fn last(&mut self, wait: Duration) {
+        let _ = self.0.set_read_timeout(Some(wait));
+        let _ = self.0.shutdown(std::net::Shutdown::Write);
+    }
+}
 
 impl Write for Sock {
     /// (whether the client keeps it waiting is seen where it does)
@@ -1542,6 +1550,7 @@ fn linger<S: Read + Slim>(r: &mut Reader<S>) {
     let t = r.get_mut();
     t.deadline = Some(Instant::now() + LINGER);
     t.taken = None;
+    t.s.last(LINGER);
     let _ = std::io::copy(&mut r.by_ref().take(LINGER_BYTES), &mut std::io::sink());
 }
 
@@ -1736,6 +1745,34 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One that is refused and says no more sees the end of the answer at once, and is let go soon.
+    #[test]
+    fn a_refused_client_sees_the_end() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let addr = l.local_addr().unwrap();
+        let handler: Handler = Arc::new(|_| Response::json(200, b"{}".to_vec()));
+        let (gate, stop) = (Gate::new(Limits::default()), Arc::new(AtomicBool::new(false)));
+        let (g, s) = (gate.clone(), stop.clone());
+        let t = cdb_common::thread::spawn(move || serve(l, None, handler, g, s));
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c.write_all(b"POST /a HTTP/1.1\r\nContent-Length: 99999999999999\r\n\r\n")
+            .unwrap();
+        let (start, mut said) = (Instant::now(), String::new());
+        c.read_to_string(&mut said).unwrap();
+        assert!(said.starts_with("HTTP/1.1 413"), "{said}");
+        assert!(start.elapsed() < Duration::from_millis(900), "{:?}", start.elapsed());
+        // (the client has not closed: the server does)
+        while start.elapsed() < Duration::from_secs(4) && c.write_all(b"x").is_ok() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(start.elapsed() < Duration::from_secs(4), "still open");
+        stop.store(true, Ordering::SeqCst);
+        drop(c);
+        t.join().unwrap();
+    }
 
     #[test]
     fn a_wait_ends_with_its_client() {

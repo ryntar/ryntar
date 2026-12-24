@@ -658,6 +658,7 @@ impl Groups {
             }
             spare.unwrap_or_else(|| {
                 crate::memgov::made(self.table, "regex");
+                crate::memgov::granted(self.table);
                 // (a clone has tables of its own)
                 cdb_common::sync::firm(|| self.re.clone())
             })

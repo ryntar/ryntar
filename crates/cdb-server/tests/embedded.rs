@@ -720,6 +720,12 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
     resp(&mut c, &["HSET", "user:1", "city", "Oslo"]);
     resp(&mut c, &["HSET", "user:3", "name", "Cid"]);
     resp(&mut c, &["DEL", "user:3"]);
+    // (a hash that gives its place to a value of another type is no document any more)
+    resp(&mut c, &["HSET", "user:4", "city", "Oslo"]);
+    resp(&mut c, &["SET", "user:4", "x"]);
+    resp(&mut c, &["HSET", "user:5", "city", "Oslo"]);
+    resp(&mut c, &["SET", "text", "x"]);
+    assert_eq!(resp(&mut c, &["RENAME", "text", "user:5"]), "+OK\r\n");
     // a stream feeds an index
     let (st, _) = call(
         &server,

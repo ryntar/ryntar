@@ -6799,9 +6799,15 @@ impl Index {
             drop(w);
             // (the replaced sources are deleted here, with one listing of the shard directory for all of them)
             crate::segparts::shared_listing(|| drop(sources));
-            if done? {
-                Self::warm_merged(shard, seg_id);
-                any = true;
+            match done {
+                Ok(true) => {
+                    Self::warm_merged(shard, seg_id);
+                    any = true;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
             }
         }
         match first_err {

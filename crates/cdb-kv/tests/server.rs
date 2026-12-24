@@ -2495,6 +2495,38 @@ fn a_restore_goes_on_past_the_memory_limit() {
     to.stop();
 }
 
+/// The keys that go first may fill the queue of the indexes: the restore must not be refused for that, with the old keys
+/// gone.
+#[test]
+fn a_restore_does_not_wait_for_the_indexes() {
+    struct Full;
+    impl cdb_kv::Hooks for Full {
+        fn hashes(&self, _: Vec<cdb_kv::ctx::HashChange>) -> bool {
+            true
+        }
+    }
+    let (from, to) = (start(None), start(None));
+    let mut c = Cli::new(from.addr);
+    c.cmd(&["SET", "a", "1"]);
+    c.cmd(&["HSET", "h", "f", "1"]);
+    let d = tmpdir("restore-indexes");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("dump");
+    let mut w = std::fs::File::create(&f).unwrap();
+    from.kv.dump().unwrap().write_to(&mut w).unwrap();
+    drop(w);
+    to.kv.set_hooks(Arc::new(Full));
+    to.kv.declare_index("all", b"");
+    let mut c = Cli::new(to.addr);
+    c.cmd(&["HSET", "old", "f", "1"]);
+    assert!(matches!(c.cmd(&["SET", "b", "1"]), V::E(e) if e.starts_with("OOM")));
+    assert_eq!(to.kv.restore(&[f]).unwrap(), 2);
+    assert_eq!(c.cmd(&["DBSIZE"]), V::I(2));
+    let _ = std::fs::remove_dir_all(&d);
+    from.stop();
+    to.stop();
+}
+
 /// Requests that name one thing again and again: the answer or the index would be many thousand times the document.
 #[test]
 fn what_a_command_repeats_is_counted() {
