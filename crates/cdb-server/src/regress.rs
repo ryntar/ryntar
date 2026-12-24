@@ -1724,3 +1724,210 @@ fn a_runtime_field_hides_the_field_the_index_is_sorted_by() {
         .collect();
     assert_eq!(ids, ["4", "3"]);
 }
+
+/// Runs a statement and gives its types and rows, or the reason it is refused for.
+fn sql(s: &crate::api::Server, query: &str) -> Result<(Vec<String>, J), String> {
+    let (status, r) = call(s, "POST /_sql", &json!({"query": query}).to_string());
+    if status != 200 {
+        return Err(r["error"]["reason"].as_str().unwrap_or("").to_string());
+    }
+    let of = |c: &J| c["type"].as_str().unwrap().to_string();
+    Ok((
+        r["columns"].as_array().unwrap().iter().map(of).collect(),
+        r["rows"].clone(),
+    ))
+}
+
+/// SQL counted in f64 without types: integers lost digits, sums of nothing were 0, casts kept what does not fit.
+#[test]
+fn sql_counts_in_the_types_of_its_values() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /q",
+        r#"{"mappings":{"properties":{"i":{"type":"integer"},"l":{"type":"long"},"e":{"type":"long"},
+            "k":{"type":"keyword"},"t":{"type":"text","fields":{"raw":{"type":"keyword"}}}}}}"#,
+    );
+    for (id, d) in [
+        json!({"i": 2147483647, "l": 9007199254740993_i64, "k": "a", "t": "one two"}),
+        json!({"i": 1, "l": 1, "k": "b", "t": "two"}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        good(&s, &format!("PUT /q/_doc/{id}?refresh=true"), &d.to_string());
+    }
+    let one = |q: &str| {
+        let (types, rows) = sql(&s, q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        (types[0].clone(), rows[0][0].clone())
+    };
+    assert_eq!(
+        one("SELECT l FROM q WHERE l = 9007199254740993"),
+        ("long".into(), json!(9007199254740993_i64))
+    );
+    assert_eq!(one("SELECT l + 1 FROM q WHERE i > 1").1, json!(9007199254740994_i64));
+    assert_eq!(one("SELECT SUM(e) FROM q").1, J::Null);
+    assert_eq!(one("SELECT CAST(2.5 AS INTEGER) FROM q").0, "integer");
+    assert_eq!(one("SELECT COUNT(*) FROM q WHERE t.raw = 'two'").1, json!(1));
+    for (q, why) in [
+        ("SELECT i + 1 FROM q WHERE i > 1", "integer overflow"),
+        ("SELECT CASE WHEN i > 1 THEN 1 ELSE 'x' END FROM q", ""),
+        ("SELECT K FROM q", "K"),
+    ] {
+        let e = sql(&s, q).expect_err(q);
+        assert!(e.contains(why), "{q}: {e}");
+    }
+}
+
+/// A statement with a few hundred `OR`s ended the server: every one was a level of the stack.
+#[test]
+fn long_chains_of_sql_do_not_end_the_server() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /q/_doc/1?refresh=true", r#"{"i":3}"#);
+    let or = vec!["i = 3"; 900].join(" OR ");
+    assert_eq!(sql(&s, &format!("SELECT i FROM q WHERE {or}")).unwrap().1, json!([[3]]));
+    let sum = vec!["1"; 900].join(" + ");
+    assert_eq!(sql(&s, &format!("SELECT i + {sum} FROM q")).unwrap().1, json!([[903]]));
+}
+
+/// `fields` gave what the document says, not what the field holds.
+#[test]
+fn fields_are_presented_as_the_field_has_them() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /p",
+        r#"{"mappings":{"properties":{"d":{"type":"date","format":"dd/MM/yyyy"},
+            "s":{"type":"scaled_float","scaling_factor":10},"c":{"type":"constant_keyword","value":"z"},
+            "a":{"type":"keyword","copy_to":"all"},"all":{"type":"keyword"},"g":{"type":"geo_point"},
+            "f":{"type":"float"},"fl":{"type":"flattened"}}}}"#,
+    );
+    let d = r#"{"d":"31/01/2024","s":1.26,"a":"x","g":"1,2","f":0.1,"fl":{"b":"2","a":"1"}}"#;
+    good(&s, "PUT /p/_doc/1?refresh=true", d);
+    let hit = |b: J| search(&s, "/p/_search", b)["hits"]["hits"][0]["fields"].clone();
+    let f = hit(json!({"fields": ["d", "s", "c", "all", "fl", {"field": "g", "format": "wkt"}]}));
+    assert_eq!(
+        f,
+        json!({"d": ["31/01/2024"], "s": [1.3], "c": ["z"], "all": ["x"], "g": ["POINT (2.0 1.0)"],
+               "fl": [{"b": "2", "a": "1"}]})
+    );
+    let f = hit(json!({"docvalue_fields": ["f", "fl", {"field": "d", "format": "yyyy"}]}));
+    assert_eq!(f, json!({"f": [0.10000000149011612], "fl": ["1", "2"], "d": ["2024"]}));
+    let b = json!({"fields": [{"field": "a", "format": "x"}]}).to_string();
+    assert_eq!(call(&s, "POST /p/_search", &b).0, 400);
+}
+
+/// `_mget`, `_explain` and `_termvectors` looked for a document on the shard of its id, whatever its routing.
+#[test]
+fn documents_are_found_by_their_routing() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /r",
+        r#"{"settings":{"number_of_shards":5},"mappings":{"properties":{"t":{"type":"text"},"k":{"type":"keyword","store":true}}}}"#,
+    );
+    // (each of them on a shard that is not that of its id)
+    let mut far = Vec::new();
+    for i in 0..12 {
+        good(
+            &s,
+            &format!("PUT /r/_doc/{i}?routing=u{i}"),
+            r#"{"t":"red fox","k":"v"}"#,
+        );
+        if call(&s, &format!("GET /r/_doc/{i}?routing=zz{i}"), "").0 == 404 {
+            far.push(i);
+        }
+    }
+    good(&s, "POST /r/_refresh", "");
+    assert!(!far.is_empty());
+    for i in far {
+        let one = |d: J| good(&s, "POST /_mget", &json!({"docs": [d]}).to_string())["docs"][0].clone();
+        let d = json!({"_index": "r", "_id": i.to_string(), "routing": format!("u{i}"), "stored_fields": ["k"]});
+        assert_eq!(one(d)["fields"], json!({"k": ["v"]}));
+        let d = json!({"_index": "r", "_id": i.to_string(), "routing": format!("zz{i}")});
+        assert_eq!(one(d)["found"], json!(false));
+        let q = r#"{"query":{"match":{"t":"fox"}}}"#;
+        let r = good(&s, &format!("GET /r/_explain/{i}?routing=u{i}&_source=true"), q);
+        assert_eq!(r["matched"], json!(true), "{r}");
+        assert_eq!(call(&s, &format!("GET /r/_explain/{i}?routing=zz{i}"), q).0, 404);
+        let r = good(&s, &format!("GET /r/_termvectors/{i}?routing=zz{i}"), "");
+        assert_eq!(r["found"], json!(false));
+    }
+    for (b, why) in [
+        (json!({"docs": [{"_id": "1", "nope": 1}]}), "unknown field [nope]"),
+        (
+            json!({"docs": [{"_index": "r"}, {"_index": "r", "_id": "1"}]}),
+            "1: id is missing for doc 0;",
+        ),
+        (json!({"ids": [["1"]]}), "should only contain ids"),
+        (json!({"ids": "1"}), "expected [FIELD_NAME] or [START_ARRAY]"),
+    ] {
+        let (status, r) = call(&s, "POST /r/_mget", &b.to_string());
+        assert_eq!(status, 400, "{r}");
+        assert!(r.to_string().contains(why), "{r}");
+    }
+}
+
+/// `_validate/query` said a query was good when the shards of one index refused it.
+#[test]
+fn validate_looks_at_every_index() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /v1", r#"{"mappings":{"properties":{"n":{"type":"integer"}}}}"#);
+    good(&s, "PUT /v2", r#"{"mappings":{"properties":{"n":{"type":"keyword"}}}}"#);
+    let q = r#"{"query":{"term":{"n":"x"}}}"#;
+    let r = good(&s, "GET /v1,v2/_validate/query?explain=true", q);
+    assert_eq!(r["valid"], json!(false), "{r}");
+    let of = |i: usize| r["explanations"][i]["valid"].clone();
+    assert_eq!((of(0), of(1)), (json!(false), json!(true)), "{r}");
+    let r = good(&s, "GET /v1/_validate/query", r#"{"query":{"match_all":{}},"size":1}"#);
+    assert_eq!(r, json!({"valid": false}));
+}
+
+/// An alias with a filter told how often a term is in the documents it hides.
+#[test]
+fn term_vectors_of_a_filtered_alias_count_nothing() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /tv/_doc/1?refresh=true", r#"{"t":"red fox","u":"a"}"#);
+    good(
+        &s,
+        "POST /_aliases",
+        r#"{"actions":[{"add":{"index":"tv","alias":"mine","filter":{"term":{"u":"b"}}}}]}"#,
+    );
+    let b = r#"{"doc":{"t":"red"},"fields":["t"],"term_statistics":true}"#;
+    let of = |name: &str| good(&s, &format!("POST /{name}/_termvectors"), b)["term_vectors"]["t"].clone();
+    assert_eq!(of("tv")["terms"]["red"]["doc_freq"], json!(1));
+    let t = of("mine");
+    assert_eq!(t.get("field_statistics"), None, "{t}");
+    assert_eq!(t["terms"]["red"].get("doc_freq"), None, "{t}");
+}
+
+/// `explain` evaluated the whole query over the segment for every hit of the page.
+#[test]
+fn explain_gives_every_hit_its_own_score() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /x",
+        r#"{"mappings":{"properties":{"t":{"type":"text"},"o":{"type":"nested","properties":{"t":{"type":"text"}}}}}}"#,
+    );
+    for i in 0..30 {
+        let t = vec!["red"; i % 5 + 1].join(" ");
+        let d = json!({"t": t, "o": [{"t": t}, {"t": "red blue"}]});
+        good(&s, &format!("PUT /x/_doc/{i}"), &d.to_string());
+        if i % 10 == 9 {
+            good(&s, "POST /x/_refresh", "");
+        }
+    }
+    let b = json!({"size": 30, "explain": true, "query": {"bool": {"should": [
+        {"match": {"t": "red"}}, {"nested": {"path": "o", "query": {"match": {"o.t": "red"}}}}]}}});
+    let r = search(&s, "/x/_search", b);
+    let hits = r["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 30);
+    for h in hits {
+        let (score, value) = (
+            h["_score"].as_f64().unwrap(),
+            h["_explanation"]["value"].as_f64().unwrap(),
+        );
+        assert!((score - value).abs() < 1e-5, "{h}");
+    }
+}

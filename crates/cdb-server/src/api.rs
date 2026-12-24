@@ -277,13 +277,55 @@ pub(crate) fn found_doc(
     id: &str,
     (src, seq, ver, routing): (&[u8], u64, u64, Option<&str>),
 ) -> EsResult<Response> {
+    if let Some(v) = req.param("version") {
+        let v: u64 = v
+            .parse()
+            .map_err(|_| EsError::illegal(format!("Failed to parse long parameter [version] with value [{v}]")))?;
+        let other = match req.param("version_type") {
+            Some("external" | "external_gt" | "external_gte") => ver > v,
+            _ => ver != v,
+        };
+        if other {
+            let why =
+                format!("[{id}]: version conflict, current version [{ver}] is different than the one provided [{v}]");
+            return Err(EsError::new(409, "version_conflict_engine_exception", why));
+        }
+    }
     let source: J = serde_json::from_slice(src).unwrap_or(J::Null);
     let list = |s: &str| s.split(',').map(String::from).collect::<Vec<_>>();
+    // the fields the mapping stores (`store: true`); `_source` then goes out only when it is asked for
+    let stored = req.param("stored_fields").map(|names| {
+        let mapping = index.mapping();
+        let reader = crate::present::Reader {
+            mapping: &mapping,
+            analyzers: &index.analyzers,
+            index: &index.name,
+        };
+        let mut out = serde_json::Map::new();
+        for name in list(names) {
+            let field = mapping
+                .get(&name)
+                .filter(|f| f.extra.get("store") == Some(&J::Bool(true)));
+            let vals = field.map(|f| crate::present::values(&reader, f, &source, None, false));
+            if let Some(vals) = vals.filter(|v| !v.is_empty()) {
+                out.insert(name, J::Array(vals));
+            }
+        }
+        out
+    });
+    let unasked = stored.is_some()
+        && ["_source", "_source_includes", "_source_excludes"]
+            .iter()
+            .all(|k| req.param(k).is_none())
+        && !req
+            .param("stored_fields")
+            .is_some_and(|s| s.split(',').any(|n| n == "_source"));
     let filter = match (
         req.param("_source"),
         req.param("_source_includes"),
         req.param("_source_excludes"),
     ) {
+        _ if unasked => search::SourceFilter::None,
         (Some("false"), _, _) => search::SourceFilter::None,
         (Some(s), _, _) if s != "true" => search::SourceFilter::of(list(s), vec![])?,
         (_, None, None) => search::SourceFilter::All,
@@ -292,7 +334,7 @@ pub(crate) fn found_doc(
     let mut b = json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1});
     // (without `_source` Elasticsearch loads no stored metadata fields)
     let routing = match filter {
-        search::SourceFilter::None => None,
+        search::SourceFilter::None if stored.is_none() => None,
         _ => routing,
     };
     if let Some(r) = routing {
@@ -313,6 +355,9 @@ pub(crate) fn found_doc(
     };
     if let Some(s) = vectors.or_else(whole) {
         b["_source"] = s;
+    }
+    if let Some(fields) = stored.filter(|f| !f.is_empty()) {
+        b["fields"] = J::Object(fields);
     }
     ok(b)
 }
@@ -9256,7 +9301,7 @@ mod server_tests {
         assert_eq!((st, &r["valid"]), (200, &json!(false)));
         let (_, r) = call(&s, "GET", "/_validate/query?explain=true", r#"{"query":{"foo":{}}}"#);
         assert_eq!(r["valid"], json!(false));
-        assert!(r["explanations"][0]["error"].as_str().unwrap().contains("foo"));
+        assert!(r["error"].as_str().unwrap().contains("foo"));
         assert_eq!(call(&s, "GET", "/q/_validate/query?q=k:k1", "").1["valid"], json!(true));
         assert_eq!(call(&s, "GET", "/nope/_validate/query", "").0, 404);
         // _field_caps: types by family, conflicts list their indices
@@ -9292,7 +9337,8 @@ mod server_tests {
             "/q*/_field_caps?fields=*",
             r#"{"index_filter":{"term":{"k":"k1"}}}"#,
         );
-        assert_eq!(r["indices"], json!(["q"]));
+        // (a value the long cannot hold keeps its index)
+        assert_eq!(r["indices"], json!(["q", "q2"]));
         assert_eq!(call(&s, "GET", "/q/_field_caps", "").0, 400);
         // _terms_enum
         let (_, r) = call(
@@ -9303,7 +9349,7 @@ mod server_tests {
         );
         assert_eq!((&r["terms"], &r["complete"]), (&json!(["k0", "k1"]), &json!(true)));
         let (_, r) = call(&s, "POST", "/q/_terms_enum", r#"{"field":"k","string":"k","size":1}"#);
-        assert_eq!((&r["terms"], &r["complete"]), (&json!(["k0"]), &json!(false)));
+        assert_eq!((&r["terms"], &r["complete"]), (&json!(["k0"]), &json!(true)));
         let (_, r) = call(&s, "POST", "/q/_terms_enum", r#"{"field":"k","search_after":"k0"}"#);
         assert_eq!(r["terms"], json!(["k1"]));
         assert_eq!(

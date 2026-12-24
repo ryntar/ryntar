@@ -1,0 +1,667 @@
+//! The values of a field as `fields` and `docvalue_fields` print them: read from `_source`, presented by the type
+//! of the field.
+
+use crate::error::{EsError, EsResult};
+use crate::mapping::{FType, FieldDef, Mapping};
+use serde_json::{json, Map, Value as J};
+
+/// What the values of a document are read with.
+pub struct Reader<'a> {
+    pub mapping: &'a Mapping,
+    pub analyzers: &'a crate::analysis::Registry,
+    /// the name of the index, for errors
+    pub index: &'a str,
+}
+
+fn number(v: &J) -> Option<f64> {
+    match v {
+        J::Number(n) => n.as_f64(),
+        J::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn f64_json(x: f64) -> J {
+    serde_json::Number::from_f64(x).map(J::Number).unwrap_or(J::Null)
+}
+
+/// A field whose values are texts: those have no doc values.
+fn is_text(f: &FieldDef) -> bool {
+    f.ty.is_text() && f.constant.is_none()
+}
+
+/// The places in `_source` the values of a field come from: its own and those of the fields copied into it.
+fn paths<'a>(mapping: &'a Mapping, f: &'a FieldDef) -> Vec<&'a str> {
+    let own = match f.source_path.as_str() {
+        "" => f.path.as_str(),
+        parent => parent,
+    };
+    let from = match mapping.get(own) {
+        Some(parent) if f.copy_from.is_empty() => &parent.copy_from,
+        _ => &f.copy_from,
+    };
+    if from.is_empty() {
+        return vec![own];
+    }
+    // (in the order of the `HashSet` Elasticsearch keeps them in)
+    let mut all = crate::jmap::JavaMap::default();
+    all.put(own);
+    from.iter().for_each(|p| all.put(p));
+    let find = |p: String| {
+        if p == own {
+            Some(own)
+        } else {
+            from.iter().find(|x| **x == p).map(String::as_str)
+        }
+    };
+    all.keys().filter_map(find).collect()
+}
+
+/// Refuses a format the type of the field does not print by.
+fn check_format(f: &FieldDef, format: &str, doc_values: bool) -> EsResult<()> {
+    let (path, typ) = (&f.path, f.type_name());
+    let because = |e: String, why: &str| {
+        let mut e = EsError::illegal(e);
+        let cause = json!({"type": "illegal_argument_exception", "reason": why});
+        e.extra.push(("caused_by".into(), cause));
+        e
+    };
+    let fetching = |why: String| because(format!("error fetching [{path}]: {why}"), &why);
+    match &f.ty {
+        FType::Date { .. } => crate::datemath::check_format(format).map_err(|e| {
+            let why = e.find("Unknown pattern").map_or(e.as_str(), |i| &e[i..]).to_string();
+            match doc_values {
+                true => because(e, &why),
+                false => because(format!("error fetching [{path}]: {e}"), &why),
+            }
+        }),
+        FType::GeoPoint | FType::GeoShape if !doc_values => match format {
+            "geojson" | "wkt" | "wkb" => Ok(()),
+            _ => Err(fetching(format!("Unrecognized geometry format [{format}]."))),
+        },
+        // (these know their formats themselves)
+        FType::Range(_) | FType::DenseVector(_) => Ok(()),
+        t if t.is_numeric() && !matches!(t, FType::Boolean) && (doc_values || f.token_count.is_some()) => {
+            crate::decfmt::DecFmt::parse(format)
+                .map(|_| ())
+                .map_err(EsError::illegal)
+        }
+        _ if doc_values => Err(EsError::illegal(format!(
+            "Field [{path}] of type [{typ}] does not support custom formats"
+        ))),
+        FType::Text { .. } | FType::SearchAsYouType { .. } | FType::Version => {
+            Err(fetching(format!("Field [{path}] doesn't support formats.")))
+        }
+        _ => Err(fetching(format!(
+            "Field [{path}] of type [{typ}] doesn't support formats."
+        ))),
+    }
+}
+
+/// Whether a request may read the field: `false` for one a pattern leaves out.
+pub fn check(r: &Reader<'_>, f: &FieldDef, format: Option<&str>, doc_values: bool, by_pattern: bool) -> EsResult<bool> {
+    if doc_values && is_text(f) && by_pattern {
+        return Ok(false);
+    }
+    if let Some(format) = format {
+        check_format(f, format, doc_values)?;
+    }
+    if !doc_values {
+        return Ok(true);
+    }
+    if is_text(f) {
+        return Err(EsError::illegal(if f.type_name() == "match_only_text" {
+            "match_only_text fields do not support sorting and aggregations".to_string()
+        } else {
+            format!(
+                "Fielddata is disabled on [{0}] in [{1}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{0}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
+                f.path, r.index
+            )
+        }));
+    }
+    match f.ty {
+        FType::GeoShape if by_pattern => return Ok(false),
+        FType::GeoShape => {
+            return Err(EsError::new(
+                500,
+                "unsupported_operation_exception",
+                "scripts and term aggs are not supported by geo_shape or shape doc values",
+            ))
+        }
+        FType::Ip => crate::ip::check_doc_values(f)?,
+        _ => {}
+    }
+    Ok(true)
+}
+
+/// The values of a field in a document (`src`), as they are printed; see [`check`].
+pub fn values(r: &Reader<'_>, f: &FieldDef, src: &J, format: Option<&str>, doc_values: bool) -> Vec<J> {
+    if let Some(constant) = &f.constant {
+        return vec![json!(constant)];
+    }
+    let whole = matches!(f.ty, FType::GeoPoint | FType::GeoShape);
+    let mut raw = Vec::new();
+    for path in paths(r.mapping, f) {
+        match &f.null_value {
+            // (a point or a shape is one value even when it is written as an array or an object)
+            _ if whole => crate::hitfields::source_holders(src, path, &mut raw),
+            Some(null) => crate::hitfields::source_values_or(src, path, null, &mut raw),
+            None => crate::hitfields::source_values(src, path, &mut raw),
+        }
+    }
+    of_raw(r, f, raw, format, doc_values)
+}
+
+/// [`values`] of what `_source` has.
+pub fn of_raw<'v>(
+    r: &Reader<'_>,
+    f: &'v FieldDef,
+    mut raw: Vec<&'v J>,
+    format: Option<&str>,
+    doc_values: bool,
+) -> Vec<J> {
+    crate::hitfields::empty_strings_as_null(f, &mut raw);
+    if let FType::Date { format: mapped } = &f.ty {
+        // (an instant has its place among the others; its text in any format has not)
+        let mut at: Vec<i64> = raw
+            .into_iter()
+            .filter_map(|v| crate::index::parse_date_as(v, mapped))
+            .collect();
+        if doc_values {
+            at.sort_unstable();
+        }
+        let format = format.or(Some(mapped.as_str()).filter(|m| !m.is_empty()));
+        let text = |ms: i64| J::String(crate::datemath::format_date(format, ms, &crate::tz::Zone::UTC));
+        return at.into_iter().map(text).collect();
+    }
+    if let Some(analyzer) = &f.token_count {
+        let Ok(analyzer) = r.analyzers.get(analyzer) else {
+            return vec![];
+        };
+        let texts = raw.into_iter().filter_map(|v| v.as_str());
+        let mut counts: Vec<i64> = texts.map(|t| analyzer.analyze(t).len() as i64).collect();
+        // (they are read from the doc values in both cases)
+        counts.sort_unstable();
+        return numbers(counts.into_iter().map(J::from).collect(), format);
+    }
+    if matches!(f.ty, FType::GeoPoint) && doc_values {
+        let points = raw.into_iter().flat_map(points_of);
+        let mut at: Vec<(i64, (f64, f64))> = points
+            .map(|(lat, lon)| (crate::geo::doc_value(lat, lon), crate::geo::quantize(lat, lon)))
+            .collect();
+        at.sort_unstable_by_key(|p| p.0);
+        let text = |(_, (lat, lon)): (i64, (f64, f64))| {
+            let of = crate::util_fmt::java_double_string;
+            J::String(format!("{}, {}", of(lat), of(lon)))
+        };
+        return at.into_iter().map(text).collect();
+    }
+    if matches!(f.ty, FType::GeoPoint) {
+        let points = raw.into_iter().flat_map(points_of);
+        let shape = |(lat, lon): (f64, f64)| json!({"coordinates": [lon, lat], "type": "Point"});
+        return points.filter_map(|p| printed(&shape(p), format)).collect();
+    }
+    let mut vals: Vec<J> = raw
+        .into_iter()
+        .filter_map(|v| value(f, v, format, doc_values))
+        .collect();
+    if doc_values {
+        sort(&f.ty, &mut vals);
+        if f.ty.is_numeric() && f.type_name() != "unsigned_long" {
+            return numbers(vals, format);
+        }
+    }
+    vals
+}
+
+/// The points a value of a `geo_point` stands for: an array holds several, unless it is one of two numbers.
+fn points_of(v: &J) -> Vec<(f64, f64)> {
+    match v {
+        J::Array(a) if a.first().is_none_or(|x| !x.is_number()) => {
+            a.iter().filter_map(crate::geo::parse_point).collect()
+        }
+        v => crate::geo::parse_point(v).into_iter().collect(),
+    }
+}
+
+/// Numbers as a `DecimalFormat` prints them.
+fn numbers(vals: Vec<J>, format: Option<&str>) -> Vec<J> {
+    let Some(format) = format.and_then(|f| crate::decfmt::DecFmt::parse(f).ok()) else {
+        return vals;
+    };
+    let text = |v: J| match v.as_i64() {
+        Some(i) => J::String(format.i64(i)),
+        None => J::String(format.f64(v.as_f64().unwrap_or(0.0))),
+    };
+    vals.into_iter().map(text).collect()
+}
+
+/// A value of `_source` as the type of the field presents it; none for one that does not parse (it was ignored, as a
+/// malformed value is).
+pub fn value(f: &FieldDef, v: &J, format: Option<&str>, doc_values: bool) -> Option<J> {
+    Some(match &f.ty {
+        FType::Keyword { ignore_above } => {
+            let s = match v {
+                J::String(s) => s.clone(),
+                J::Bool(b) => b.to_string(),
+                J::Number(n) => n.to_string(),
+                _ => return None,
+            };
+            if ignore_above.is_some_and(|n| s.chars().count() > n) {
+                return None;
+            }
+            J::String(f.normalize(&s).into_owned())
+        }
+        FType::Text { .. } | FType::SearchAsYouType { .. } => match v {
+            J::String(s) => J::String(s.clone()),
+            J::Bool(_) | J::Number(_) => J::String(v.to_string()),
+            _ => return None,
+        },
+        FType::Long | FType::Integer | FType::Short | FType::Byte => match v {
+            J::Number(n) if n.is_i64() || n.is_u64() => v.clone(),
+            // a whole number written as a string keeps all its digits (a double would round past 2^53)
+            J::String(t) if t.trim().parse::<i64>().is_ok() => J::from(t.trim().parse::<i64>().ok()?),
+            other => J::from(number(other)?.trunc() as i64),
+        },
+        FType::Double => f64_json(match f.scaling {
+            // (doc values are multiplied by the reciprocal of the factor, as Elasticsearch does)
+            Some(k) if doc_values => java_round(number(v)? * k) * (1.0 / k),
+            Some(k) => java_round(number(v)? * k) / k,
+            None => number(v)?,
+        }),
+        FType::Float | FType::HalfFloat => {
+            // the value the field stores: single precision
+            let x = match matches!(f.ty, FType::HalfFloat) {
+                true => crate::query::half(number(v)?) as f32,
+                false => number(v)? as f32,
+            };
+            // (its doc value is a double; from the source it is printed the way a float prints)
+            f64_json(if doc_values {
+                x as f64
+            } else {
+                x.to_string().parse().ok()?
+            })
+        }
+        FType::Date { format: mapped } => {
+            let ms = crate::index::parse_date_as(v, mapped)?;
+            J::String(crate::datemath::format_date(format, ms, &crate::tz::Zone::UTC))
+        }
+        FType::Boolean => match v {
+            J::Bool(_) => v.clone(),
+            J::String(s) if s == "true" => J::Bool(true),
+            J::String(s) if s == "false" || s.is_empty() => J::Bool(false),
+            _ => return None,
+        },
+        FType::GeoPoint => {
+            let (lat, lon) = crate::geo::parse_point(v)?;
+            // (in the order of the `HashMap` Elasticsearch prints)
+            json!({"coordinates": [lon, lat], "type": "Point"})
+        }
+        FType::GeoShape => printed(&geometry(v, 0)?, format)?,
+        FType::Ip => J::String(crate::ip::format(&crate::ip::parse(v.as_str()?)?)),
+        FType::Version => J::String(v.as_str()?.to_string()),
+        FType::Range(kind) => crate::ranges::fetch_value(f, kind, v, format)?,
+        // (a vector is fetched as a whole, see `source_fields_at`)
+        FType::DenseVector(_) => return None,
+    })
+}
+
+/// `Math.round`: halves go up.
+pub(crate) fn java_round(x: f64) -> f64 {
+    let down = x.floor();
+    if x - down >= 0.5 {
+        down + 1.0
+    } else {
+        down
+    }
+}
+
+/// The order of doc values: numbers ascending (duplicates stay), the others ascending and each once.
+fn sort(ty: &FType, vals: &mut Vec<J>) {
+    match ty {
+        FType::Keyword { .. } => {
+            vals.sort_by(|a, b| {
+                let bytes = |v: &J| v.as_str().unwrap_or("").as_bytes().to_vec();
+                bytes(a).cmp(&bytes(b))
+            });
+            vals.dedup();
+        }
+        FType::Version => {
+            vals.sort_by_cached_key(|v| crate::version::key(v.as_str().unwrap_or("")));
+            vals.dedup();
+        }
+        FType::Ip => {
+            // address order, which is not the order of the printed form
+            vals.sort_by_cached_key(|v| v.as_str().and_then(crate::ip::parse));
+            vals.dedup();
+        }
+        FType::Boolean => vals.sort_by_key(|v| v.as_bool().unwrap_or(false)),
+        t if t.is_numeric() => vals.sort_by(|a, b| match (a.as_i64(), b.as_i64()) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            _ => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(std::cmp::Ordering::Equal),
+        }),
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------- geometries
+
+/// Shapes inside shapes deeper than this are not read.
+const MAX_LEVELS: usize = 100;
+
+const TYPES: [&str; 8] = [
+    "Point",
+    "LineString",
+    "Polygon",
+    "MultiPoint",
+    "MultiLineString",
+    "MultiPolygon",
+    "GeometryCollection",
+    "Envelope",
+];
+
+/// A shape, GeoJSON or WKT, as the GeoJSON Elasticsearch prints: the known members only, coordinates as doubles.
+fn geometry(v: &J, level: usize) -> Option<J> {
+    if level > MAX_LEVELS {
+        return None;
+    }
+    let made = |typ: &str, coordinates: J| Some(json!({"coordinates": coordinates, "type": typ}));
+    match v {
+        J::String(s) => {
+            let mut p = Wkt {
+                text: s.as_bytes(),
+                at: 0,
+            };
+            p.geometry(level)
+        }
+        J::Object(o) => {
+            let typ = o.get("type")?.as_str()?;
+            let typ = TYPES.iter().find(|t| t.eq_ignore_ascii_case(typ))?;
+            if *typ == "GeometryCollection" {
+                let parts = o.get("geometries")?.as_array()?;
+                let parts = parts
+                    .iter()
+                    .map(|g| geometry(g, level + 1))
+                    .collect::<Option<Vec<J>>>()?;
+                return Some(json!({"geometries": parts, "type": typ}));
+            }
+            made(typ, doubles(o.get("coordinates")?, 0)?)
+        }
+        _ => None,
+    }
+}
+
+fn doubles(v: &J, level: usize) -> Option<J> {
+    match v {
+        J::Array(a) if level < 5 => a
+            .iter()
+            .map(|x| doubles(x, level + 1))
+            .collect::<Option<Vec<J>>>()
+            .map(J::Array),
+        J::Array(_) => None,
+        v => number(v).map(f64_json),
+    }
+}
+
+/// A reader of WKT.
+struct Wkt<'a> {
+    text: &'a [u8],
+    at: usize,
+}
+
+impl Wkt<'_> {
+    fn space(&mut self) {
+        while self.text.get(self.at).is_some_and(u8::is_ascii_whitespace) {
+            self.at += 1;
+        }
+    }
+    fn eat(&mut self, c: u8) -> bool {
+        self.space();
+        let is = self.text.get(self.at) == Some(&c);
+        self.at += usize::from(is);
+        is
+    }
+    fn word(&mut self, of: impl Fn(u8) -> bool) -> &str {
+        self.space();
+        let start = self.at;
+        while self.text.get(self.at).is_some_and(|c| of(*c)) {
+            self.at += 1;
+        }
+        std::str::from_utf8(&self.text[start..self.at]).unwrap_or("")
+    }
+    /// The items between parentheses.
+    fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        if !self.eat(b'(') {
+            return None;
+        }
+        let mut out = vec![item(self)?];
+        while self.eat(b',') {
+            out.push(item(self)?);
+        }
+        self.eat(b')').then_some(out)
+    }
+    /// Numbers with spaces between them.
+    fn point(&mut self) -> Option<J> {
+        let mut out = Vec::new();
+        loop {
+            let n = self.word(|c| c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'e' | b'E'));
+            if n.is_empty() {
+                return (!out.is_empty()).then_some(J::Array(out));
+            }
+            out.push(f64_json(n.parse().ok()?));
+        }
+    }
+    fn line(&mut self) -> Option<J> {
+        self.list(Self::point).map(J::Array)
+    }
+    fn lines(&mut self) -> Option<J> {
+        self.list(Self::line).map(J::Array)
+    }
+    fn geometry(&mut self, level: usize) -> Option<J> {
+        if level > MAX_LEVELS {
+            return None;
+        }
+        let word = self.word(|c| c.is_ascii_alphabetic());
+        if word.eq_ignore_ascii_case("BBOX") {
+            // (west, east, north, south)
+            let n: Vec<J> = self.list(|p| p.point().map(|x| x[0].clone()))?;
+            let [w, e, n, s] = n.as_slice() else { return None };
+            return Some(json!({"coordinates": [[w, n], [e, s]], "type": "Envelope"}));
+        }
+        let typ = *TYPES.iter().find(|t| t.eq_ignore_ascii_case(word))?;
+        let coordinates = match typ {
+            "Point" => self.list(Self::point)?.swap_remove(0),
+            "LineString" => self.line()?,
+            // (a point of several may have parentheses of its own)
+            "MultiPoint" => J::Array(self.list(|p| match p.eat(b'(') {
+                true => p.point().filter(|_| p.eat(b')')),
+                false => p.point(),
+            })?),
+            "Polygon" | "MultiLineString" => self.lines()?,
+            "MultiPolygon" => J::Array(self.list(Self::lines)?),
+            "GeometryCollection" => {
+                let parts = self.list(|p| p.geometry(level + 1))?;
+                return Some(json!({"geometries": parts, "type": typ}));
+            }
+            _ => return None,
+        };
+        Some(json!({"coordinates": coordinates, "type": typ}))
+    }
+}
+
+/// A shape of [`geometry`] in the format asked for.
+fn printed(g: &J, format: Option<&str>) -> Option<J> {
+    match format {
+        Some("wkt") => {
+            let mut out = String::new();
+            wkt(g, &mut out)?;
+            Some(J::String(out))
+        }
+        Some("wkb") => {
+            let mut out = Vec::new();
+            wkb(g, &mut out)?;
+            Some(J::String(crate::auth::base64_encode(&out)))
+        }
+        _ => Some(g.clone()),
+    }
+}
+
+fn xy(p: &J) -> Option<(f64, f64)> {
+    Some((p.get(0)?.as_f64()?, p.get(1)?.as_f64()?))
+}
+
+fn wkt(g: &J, out: &mut String) -> Option<()> {
+    fn coordinates(c: &J, out: &mut String) -> Option<()> {
+        let a = c.as_array()?;
+        if a.first()?.is_number() {
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                crate::util_fmt::java_double(x.as_f64()?, out);
+            }
+            return Some(());
+        }
+        out.push('(');
+        for (i, x) in a.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            coordinates(x, out)?;
+        }
+        out.push(')');
+        Some(())
+    }
+    let typ = g["type"].as_str()?;
+    if typ == "Envelope" {
+        let ((w, n), (e, s)) = (xy(&g["coordinates"][0])?, xy(&g["coordinates"][1])?);
+        let t = [w, e, n, s].map(crate::util_fmt::java_double_string);
+        out.push_str(&format!("BBOX ({})", t.join(", ")));
+        return Some(());
+    }
+    out.push_str(&typ.to_ascii_uppercase());
+    out.push(' ');
+    match typ {
+        "GeometryCollection" => {
+            for (i, part) in g["geometries"].as_array()?.iter().enumerate() {
+                out.push(if i == 0 { '(' } else { ',' });
+                wkt(part, out)?;
+            }
+            out.push(')');
+        }
+        "Point" => {
+            out.push('(');
+            coordinates(&g["coordinates"], out)?;
+            out.push(')');
+        }
+        _ => coordinates(&g["coordinates"], out)?,
+    }
+    Some(())
+}
+
+/// Well-known binary, little-endian.
+fn wkb(g: &J, out: &mut Vec<u8>) -> Option<()> {
+    fn points(line: &J, out: &mut Vec<u8>) -> Option<()> {
+        let a = line.as_array()?;
+        out.extend((a.len() as u32).to_le_bytes());
+        a.iter().try_for_each(|p| one(p, out))
+    }
+    fn one(p: &J, out: &mut Vec<u8>) -> Option<()> {
+        let (x, y) = xy(p)?;
+        out.extend(x.to_le_bytes());
+        out.extend(y.to_le_bytes());
+        Some(())
+    }
+    let head = |code: u32, out: &mut Vec<u8>| {
+        out.push(1);
+        out.extend(code.to_le_bytes());
+    };
+    let (typ, c) = (g["type"].as_str()?, &g["coordinates"]);
+    let parts = |code: u32, of: &str, out: &mut Vec<u8>| -> Option<()> {
+        head(code, out);
+        let a = c.as_array()?;
+        out.extend((a.len() as u32).to_le_bytes());
+        a.iter()
+            .try_for_each(|x| wkb(&json!({"type": of, "coordinates": x}), out))
+    };
+    match typ {
+        "Point" => {
+            head(1, out);
+            one(c, out)
+        }
+        "LineString" => {
+            head(2, out);
+            points(c, out)
+        }
+        "Polygon" => {
+            head(3, out);
+            let rings = c.as_array()?;
+            out.extend((rings.len() as u32).to_le_bytes());
+            rings.iter().try_for_each(|r| points(r, out))
+        }
+        "MultiPoint" => parts(4, "Point", out),
+        "MultiLineString" => parts(5, "LineString", out),
+        "MultiPolygon" => parts(6, "Polygon", out),
+        "GeometryCollection" => {
+            head(7, out);
+            let a = g["geometries"].as_array()?;
+            out.extend((a.len() as u32).to_le_bytes());
+            a.iter().try_for_each(|x| wkb(x, out))
+        }
+        _ => {
+            head(18, out);
+            let ((w, n), (e, s)) = (xy(&c[0])?, xy(&c[1])?);
+            [w, e, n, s].iter().for_each(|x| out.extend(x.to_le_bytes()));
+            Some(())
+        }
+    }
+}
+
+/// The values of the fields that are no fields of the index (`binary`, `flattened`) at a requested name.
+pub fn kept(mapping: &Mapping, src: &J, pattern: &str, doc_values: bool, out: &mut Map<String, J>) -> EsResult<()> {
+    fn leaves(v: &J, out: &mut Vec<String>) {
+        match v {
+            J::Null => {}
+            J::Array(a) => a.iter().for_each(|x| leaves(x, out)),
+            J::Object(o) => o.values().for_each(|x| leaves(x, out)),
+            J::String(s) => out.push(s.clone()),
+            v => out.push(v.to_string()),
+        }
+    }
+    let by_pattern = pattern.contains('*');
+    let typ = |path: &String| mapping.declared.get(path)?.get("type")?.as_str();
+    let binary = mapping.declared.keys().filter(|p| typ(p) == Some("binary"));
+    let flattened = mapping
+        .flattened
+        .iter()
+        .filter(|p| typ(p).is_none_or(|t| t == "flattened"));
+    for (path, typ) in binary.map(|p| (p, "binary")).chain(flattened.map(|p| (p, "flattened"))) {
+        if path != pattern && !(by_pattern && crate::util::named(pattern, path)) {
+            continue;
+        }
+        if doc_values && typ == "binary" {
+            if by_pattern {
+                continue;
+            }
+            return Err(EsError::illegal(format!(
+                "Can't load fielddata on [{path}] because fielddata is unsupported on fields of type [binary]. Use doc values instead."
+            )));
+        }
+        let mut raw = Vec::new();
+        crate::hitfields::source_holders(src, path, &mut raw);
+        let vals: Vec<J> = match doc_values {
+            true => {
+                let mut all = Vec::new();
+                raw.into_iter().for_each(|v| leaves(v, &mut all));
+                all.sort_unstable();
+                all.dedup();
+                all.into_iter().map(J::String).collect()
+            }
+            false => raw.into_iter().cloned().collect(),
+        };
+        if !vals.is_empty() {
+            out.insert(path.clone(), J::Array(vals));
+        }
+    }
+    Ok(())
+}

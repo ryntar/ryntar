@@ -4751,6 +4751,33 @@ fn fetch_part(
     let trace = if nest.is_none() { crate::obs::current() } else { None };
     let mut lap_at = crate::obs::clock(&trace);
     let mut acc: [crate::obs::Acc; 5] = Default::default();
+    // (a segment after another: its part of the query is evaluated for all its hits at once)
+    let mut explained: Vec<J> = Vec::new();
+    if req.explain {
+        explained.resize(page.len(), J::Null);
+        let mut order: Vec<usize> = (0..page.len()).collect();
+        order.sort_by_key(|i| (page[*i].shard_idx, page[*i].seg));
+        for hits in order.chunk_by(|a, b| (page[*a].shard_idx, page[*a].seg) == (page[*b].shard_idx, page[*b].seg)) {
+            let c = &page[hits[0]];
+            let t = &targets[c.shard_idx];
+            let st = &t.snap.segs[c.seg];
+            let mapping = t.index.mapping();
+            let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
+                let mut done = Default::default();
+                let mut ex = crate::hitfields::Explainer::new(ctx, &mut done);
+                for i in hits {
+                    explained[*i] = ex.explain(&req.query, st, page[*i].row)?;
+                }
+                Ok(())
+            };
+            match nest {
+                Some(level) => at(level.ctx)?,
+                None => at(&ShardCtx::new(t.index, t.snap, &mapping, true)
+                    .with_names(&found[c.shard_idx])
+                    .with_expanded(&likes[c.shard_idx]))?,
+            }
+        }
+    }
     for (hi, c) in page.iter().enumerate() {
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
@@ -4890,7 +4917,12 @@ fn fetch_part(
             let mapping = t.index.mapping();
             if let Some(src) = &parsed {
                 let scope = nest.map(|level| level.path);
-                out.read(&mapping, src, &req.docvalue_fields, &req.fields, scope)?;
+                let reader = crate::present::Reader {
+                    mapping: &mapping,
+                    analyzers: &t.index.analyzers,
+                    index: &t.index.name,
+                };
+                out.read(&reader, src, &req.docvalue_fields, &req.fields, scope)?;
                 if nest.is_none() {
                     if let Some(names) = st.seg.ignored.get(&c.row) {
                         out.read_ignored(&mapping, src, names, &req.fields);
@@ -4909,16 +4941,15 @@ fn fetch_part(
                     out.direct(&col.field, J::Array(vec![v]));
                 }
             }
-            if !req.script_fields.is_empty() || req.explain {
+            if let Some(e) = explained.get_mut(hi) {
+                h.insert("_explanation".into(), e.take());
+            }
+            if !req.script_fields.is_empty() {
                 let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
                     for (name, sc) in &req.script_fields {
                         let bind = crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?;
                         let v = sc.prog.eval(&sc.params, &bind.row(c.row, c.score))?;
                         out.direct(name, J::Array(vec![sc.field_value(&v, ctx.mapping)]));
-                    }
-                    if req.explain {
-                        let mut ex = crate::hitfields::Explainer::new(ctx);
-                        h.insert("_explanation".into(), ex.explain(&req.query, c.seg, st, c.row)?);
                     }
                     Ok(())
                 };

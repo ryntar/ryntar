@@ -2853,6 +2853,10 @@ pub fn parse_date_as(v: &J, format: &str) -> Option<i64> {
     }
     let formats: Vec<&str> = format.split("||").map(str::trim).collect();
     match v {
+        // (a number is read as its text by the first format that takes it: 20241231 by yyyyMMdd)
+        J::Number(n) if !formats[0].starts_with("epoch_") && !crate::memgov::is_acknowledged() => {
+            parse_date_as(&J::String(n.to_string()), format)
+        }
         J::Number(n) => {
             let x = n
                 .as_i64()
@@ -5004,7 +5008,7 @@ impl Index {
                     }
                     Ok(Some(Val::F(x))) => got.push(Val::F(match def.scaling {
                         // a scaled_float keeps what its scaling factor can represent
-                        Some(factor) => (x * factor).round() / factor,
+                        Some(factor) => crate::present::java_round(x * factor) / factor,
                         None => x,
                     })),
                     Ok(Some(val)) => got.push(val),

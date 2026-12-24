@@ -149,6 +149,7 @@ mod phrase;
 mod phrasematch;
 mod pipeline;
 mod pools;
+mod present;
 mod qmem;
 mod qrules;
 mod qsyntax;

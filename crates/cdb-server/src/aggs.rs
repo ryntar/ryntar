@@ -5543,7 +5543,12 @@ fn collect_top(
         let mut out = crate::hitfields::HitFields::default();
         if !m.fields.is_empty() || !m.docvalue_fields.is_empty() {
             let doc: J = serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-            out.read(ctx.mapping, &doc, &m.docvalue_fields, &m.fields, None)?;
+            let reader = crate::present::Reader {
+                mapping: ctx.mapping,
+                analyzers: &ctx.index.analyzers,
+                index: &ctx.index.name,
+            };
+            out.read(&reader, &doc, &m.docvalue_fields, &m.fields, None)?;
             if let Some(names) = st.seg.ignored.get(&row) {
                 out.read_ignored(ctx.mapping, &doc, names, &m.fields);
             }

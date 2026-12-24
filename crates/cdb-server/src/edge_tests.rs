@@ -200,7 +200,7 @@ fn terms_enum_goes_on_behind_documents_with_earlier_terms() {
     );
     assert_eq!(
         (&r["terms"], &r["complete"]),
-        (&json!(["t02501", "t02502", "t02503"]), &json!(false))
+        (&json!(["t02501", "t02502", "t02503"]), &json!(true))
     );
     let r = good(
         &s,

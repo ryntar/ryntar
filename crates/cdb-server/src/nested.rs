@@ -804,14 +804,22 @@ impl<'a> ShardCtx<'a> {
 
 /// `_explanation` of a nested query for a row it matches, in the words of Lucene's block join. The object
 /// numbers are rows of the table of the path (Lucene prints document numbers of its own).
-pub(crate) fn explain(ctx: &ShardCtx<'_>, n: &NestedQ, st: &SegState, row: u32, value: f32) -> EsResult<J> {
+pub(crate) fn explain(
+    ctx: &ShardCtx<'_>,
+    done: &mut crate::hitfields::Evaluated,
+    n: &NestedQ,
+    st: &SegState,
+    row: u32,
+    value: f32,
+) -> EsResult<J> {
+    let done = done.nested.entry(n as *const NestedQ as usize).or_default();
     let mut best: Option<(f32, u32)> = None;
     let (mut count, mut range) = (0u32, (0usize, 0usize));
     let mut detail = Vec::new();
     if let Some(t) = ctx.table(&n.path, st)? {
         let mine = children(&t.join, row);
         range = (mine.start, mine.end.saturating_sub(1));
-        let res = t.ctx.eval(&n.query, &t.st, true)?;
+        let res = done.eval(&t.ctx, &n.query, &t.st)?;
         for c in mine {
             if res.docs.contains(c as u32) {
                 count += 1;
@@ -822,7 +830,7 @@ pub(crate) fn explain(ctx: &ShardCtx<'_>, n: &NestedQ, st: &SegState, row: u32, 
             }
         }
         if let Some((_, c)) = best {
-            detail.push(crate::hitfields::Explainer::new(&t.ctx).explain(&n.query, 0, &t.st, c)?);
+            detail.push(crate::hitfields::Explainer::new(&t.ctx, done).explain(&n.query, &t.st, c)?);
         }
     }
     Ok(json!({
@@ -1386,12 +1394,12 @@ impl NestedKeys<'_> {
 /// `fields` values of nested fields, grouped as Elasticsearch returns them: under the outermost nested path
 /// one object per nested object that has a value, its fields by their path inside it, the nested paths
 /// inside it grouped the same way. `fields` — the requested fields that lie in a nested object, with the
-/// function that presents a `_source` value of each.
+/// function that presents the `_source` values of each.
 pub(crate) fn group_fields(
     mapping: &Mapping,
     src: &J,
     fields: &[(&crate::mapping::FieldDef, Option<&str>)],
-    present: &dyn Fn(&crate::mapping::FieldDef, &J, Option<&str>) -> Vec<J>,
+    present: &dyn Fn(&crate::mapping::FieldDef, Vec<&J>, Option<&str>) -> Vec<J>,
     out: &mut Map<String, J>,
 ) {
     fn level(
@@ -1399,7 +1407,7 @@ pub(crate) fn group_fields(
         holder: &J,
         path: &str,
         fields: &[(&crate::mapping::FieldDef, Option<&str>)],
-        present: &dyn Fn(&crate::mapping::FieldDef, &J, Option<&str>) -> Vec<J>,
+        present: &dyn Fn(&crate::mapping::FieldDef, Vec<&J>, Option<&str>) -> Vec<J>,
     ) -> Vec<J> {
         let mut objects: Vec<&J> = Vec::new();
         match holder {
@@ -1445,8 +1453,10 @@ pub(crate) fn group_fields(
                     Some(null) => crate::hitfields::source_values_or(o, rel, null, &mut raw),
                     None => crate::hitfields::source_values(o, rel, &mut raw),
                 }
-                crate::hitfields::empty_strings_as_null(f, &mut raw);
-                let vals: Vec<J> = raw.into_iter().flat_map(|v| present(f, v, *format)).collect();
+                let vals: Vec<J> = match raw.is_empty() {
+                    true => vec![],
+                    false => present(f, raw, *format),
+                };
                 if !vals.is_empty() {
                     m.insert(f.path[path.len() + 1..].to_string(), J::Array(vals));
                 }

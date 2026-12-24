@@ -83,7 +83,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | custom `routing` | a document with a routing lives on the shard of its routing (Elasticsearch's murmur3 placement); `GET` / `_update` / `DELETE` take `routing`; a search `routing` (or an alias's `search_routing`) searches only the shards it leads to (`scripts/compat/dfs.txt`). Indices made by versions before 2026-12-04 place every document by `_id` and refuse search routing over several shards |
 | `search_type` | `query_then_fetch`, `dfs_query_then_fetch` (term statistics of all shards; in cluster mode a DFS phase between nodes, also for a search with a `knn` section and a query) |
 | `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool`, `_cat/repositories`, `_cat/snapshots[/{repo}]` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`); `format=json`, `h=`, `v`, `s=`, `help` | yes |
-| `_mget` (`docs` / `ids`, per-document `_source`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `index_filter`, `include_unmapped`), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
+| `_mget` (`docs` / `ids`, per-document `_source`, `routing`, `stored_fields`, `version`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `index_filter`, `include_unmapped`), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
 | `_stats` and `/{index}/_stats[/{metric}]` (`level=cluster\|indices\|shards`; a shard entry has `routing` and the statistics, without `commit`, `seq_no`, `retention_leases`, `shard_path`), `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
 | `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; cluster settings are stored and returned but do not change limits yet |
 | `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state`, `_cat/nodes` and `_cat/shards` print the cluster's own routing state |
@@ -295,8 +295,8 @@ the unified highlighter does; it ends with the `timeout` of the search, after 10
 `min_score` (applies to hits, the total and aggregations), `terminate_after` (`terminated_early` in the response),
 `timeout` (checked between segments and within long work; `timed_out: true` with the partial result), `explain` (`_explanation` with the
 BM25 breakdown of term scores in Lucene's wording; other queries are explained by their score and description),
-`fields` and `docvalue_fields` (patterns, date `format`; values are read from `_source` and presented by the mapped
-type), `stored_fields` (`_none_`, or a list — only `_source` is stored), `script_fields`, `collapse` (keyword and
+`fields` and `docvalue_fields` (patterns, date, number and geometry `format`; values are read from `_source`, go through
+the parsing of the field — date formats, normalizer, scaling, `copy_to` — and are presented by the mapped type), `stored_fields` (`_none_`, or a list — only `_source` is stored), `script_fields`, `collapse` (keyword and
 numeric fields, and beyond Elasticsearch `boolean`, dates, `scaled_float`, `constant_keyword` and `wildcard`; `inner_hits` with a second
 `collapse`, not on runtime fields), `rescore` (query rescorer: `window_size`, weights, `score_mode`), `indices_boost`,
 `profile` (one entry per shard with the query-phase time; no per-clause breakdown; with a `knn` section also `dfs.knn` per clause), `stats` and `ext` (accepted).
@@ -578,7 +578,7 @@ an index with a number and another with a string in the field is always refused,
 orders of the indices answers with a part of the documents; the page of a `composite` with `missing_order: last` and
 `after` ends with the bucket without a value, which ES leaves out of it; the `_doc` sort values
 and the tie order of equal hits in a `top_hits` follow this server's document order, which is that of ES only
-until segments merge; `docvalue_fields` of a `geo_point` prints GeoJSON, as `fields` does. The `script_fields` of a
+until segments merge. The `script_fields` of a
 `top_hits` are computed for every document collected, not only for the hits returned, so a script that fails on
 some document of the bucket fails the request.
 
@@ -840,6 +840,16 @@ Other queries that answer differently than before, on indexes of every version:
 A last digit still differs where two words of a fuzzy `match` stand for the same indexed word: Lucene joins the two.
 
 BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — `_score` matches ES to 1e-5.
+
+## SQL and field presentation: differences
+
+* `_sql`: a chain of more than 1,000 operators, `MIN` / `MAX` of a text or keyword and `SELECT` without `FROM` are
+  refused; there are no cursors (`fetch_size` above the rows there are is taken); `date_nanos` have milliseconds.
+* `fields`: values that `copy_to` brings from several fields may come in another order; geometries and ranges inside
+  nested objects are not presented; `docvalue_fields: ["*"]` leaves out the fields without doc values.
+* `_termvectors`: text fields only; `filter` and `per_field_analyzer` are refused; the statistics are those of the
+  index (Elasticsearch: of one shard) and left out for an alias with a filter.
+* `_validate/query`: errors are given as `type: reason`; `all_shards` is not looked at.
 
 ## ES|QL
 

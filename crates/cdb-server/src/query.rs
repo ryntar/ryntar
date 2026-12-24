@@ -2643,6 +2643,20 @@ fn not_a_number(v: &J) -> EsError {
     )
 }
 
+const NO_FUZZY: &str = "Can only use fuzzy queries on keyword and text fields";
+const NO_PHRASE_PREFIX: &str = "failed to create query: Can only use phrase prefix queries on text fields";
+
+/// A query over the terms of a field that has none.
+fn no_text_query(f: &FieldDef, field: &str, why: &str) -> EsError {
+    let why = format!("{why} - not on [{field}] which is of type [{}]", f.ty.name());
+    EsError::new(400, "query_shard_exception", why)
+}
+
+/// Whether the values of a query over the field are read by its type: numbers, dates, addresses, booleans.
+fn takes_values(f: &FieldDef) -> bool {
+    f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean | FType::Ip)
+}
+
 fn float_value(v: &J) -> EsResult<f64> {
     num_value(v).ok_or_else(|| not_a_number(v))
 }
@@ -4747,14 +4761,10 @@ impl<'a> ShardCtx<'a> {
                 );
             }
             if !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
-                return Err(EsError::new(
-                    400,
-                    "query_shard_exception",
-                    format!(
-                        "failed to create query: Can only use fuzzy queries on keyword and text fields - not on \
-                         [{field}] which is of type [{}]",
-                        f.ty.name()
-                    ),
+                return Err(no_text_query(
+                    f,
+                    field,
+                    "failed to create query: Can only use fuzzy queries on keyword and text fields",
                 ));
             }
             if f.ty.is_keyword_column()
@@ -5287,9 +5297,66 @@ impl<'a> ShardCtx<'a> {
             } => {
                 self.mapped_for(field, *ignore_unmapped, "shape")?;
             }
+            Q::Term { field, value, .. } => self.value_check(field, value, "term")?,
+            Q::Terms { field, values, .. } => {
+                if let Some(f) = self.field(field).filter(|f| takes_values(f)) {
+                    terms_pred(f, values)?;
+                }
+            }
+            Q::Range {
+                field,
+                gt,
+                gte,
+                lt,
+                lte,
+                date,
+                ..
+            } => match self.field(field) {
+                Some(f) if matches!(f.ty, FType::DenseVector(_)) => return Err(crate::vectors::no_query(f, "range")),
+                // (a shard without a date in the field answers before the bounds are read)
+                Some(f) if takes_values(f) && !matches!(f.ty, FType::Date { .. }) => {
+                    range_pred(f, gt, gte, lt, lte, date)?;
+                }
+                _ => {}
+            },
+            Q::Match { field, query, fuzz, .. } => match self.field(field) {
+                Some(f) if !f.ty.is_text() && !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) => {
+                    if !matches!(f.ty, FType::Keyword { .. }) {
+                        return Err(no_text_query(
+                            f,
+                            field,
+                            "failed to create query: Can only use fuzzy queries on keyword and text fields",
+                        ));
+                    }
+                }
+                _ => self.value_check(field, &J::String(query.clone()), "match")?,
+            },
+            Q::MatchPhrase { field, query, .. } => {
+                self.value_check(field, &J::String(query.clone()), "match_phrase")?
+            }
+            Q::MatchPhrasePrefix { field, .. } => {
+                if let Some(f) = self.field(field).filter(|f| !f.ty.is_text()) {
+                    return Err(no_text_query(f, field, NO_PHRASE_PREFIX));
+                }
+            }
+            Q::Fuzzy { field, .. } => {
+                let bad = |f: &&FieldDef| !f.ty.is_text() && !matches!(f.ty, FType::Keyword { .. });
+                if let Some(f) = self.field(field).filter(bad) {
+                    return Err(no_text_query(f, field, NO_FUZZY));
+                }
+            }
             _ => {}
         }
         q.children().into_iter().try_for_each(|c| self.build_check(c))
+    }
+
+    /// Reads a value as the field does, for its errors only.
+    fn value_check(&self, field: &str, value: &J, query: &str) -> EsResult<()> {
+        match self.field(field) {
+            Some(f) if matches!(f.ty, FType::DenseVector(_)) => Err(crate::vectors::no_query(f, query)),
+            Some(f) if takes_values(f) => term_pred(f, value).map(|_| ()),
+            _ => Ok(()),
+        }
     }
 
     /// The ordinary queries a query string stands for in this index.
@@ -5839,14 +5906,7 @@ impl<'a> ShardCtx<'a> {
             return Ok(self.blended_res(st, &tf, &exp, boost, dc, ttf, need));
         }
         if !matches!(f.ty, FType::Keyword { .. }) {
-            return Err(EsError::new(
-                400,
-                "query_shard_exception",
-                format!(
-                    "Can only use fuzzy queries on keyword and text fields - not on [{field}] which is of type [{}]",
-                    f.ty.name()
-                ),
-            ));
+            return Err(no_text_query(f, field, NO_FUZZY));
         }
         let Some((docs, table)) =
             self.keyword_fuzzy(st, f, value, fuzz, prefix_length, max_exp, transpositions, boost, need)?
@@ -5973,15 +6033,7 @@ impl<'a> ShardCtx<'a> {
         };
         let Some(f) = self.field(field) else { return Ok(none()) };
         if !f.ty.is_text() {
-            return Err(EsError::new(
-                400,
-                "query_shard_exception",
-                format!(
-                    "failed to create query: Can only use phrase prefix queries on text fields - not on [{field}] which \
-                     is of type [{}]",
-                    f.ty.name()
-                ),
-            ));
+            return Err(no_text_query(f, field, NO_PHRASE_PREFIX));
         }
         let an = self.search_analyzer(f, analyzer)?;
         let toks = an.analyze(query);

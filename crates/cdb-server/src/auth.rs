@@ -269,6 +269,21 @@ pub(crate) fn sealed(name: &str, data: &str, mark: &str) -> bool {
     get().cluster_secret.is_some() && ct_eq(seal(name, data).as_bytes(), mark.as_bytes())
 }
 
+pub(crate) fn base64_encode(b: &[u8]) -> String {
+    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = c.iter().fold(0u32, |n, x| (n << 8) | *x as u32) << (8 * (3 - c.len()));
+        for i in 0..4 {
+            out.push(match i <= c.len() {
+                true => CHARS[(n >> (18 - 6 * i) & 63) as usize] as char,
+                false => '=',
+            });
+        }
+    }
+    out
+}
+
 pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.trim_end_matches('=');
     let mut out = Vec::with_capacity(s.len() * 3 / 4);

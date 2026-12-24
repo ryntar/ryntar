@@ -831,7 +831,13 @@ pub fn format_date(format: Option<&str>, utc: i64, zone: &crate::tz::Zone) -> St
         Some("date_time_no_millis" | "strict_date_time_no_millis") => return iso(false, true),
         Some("date_hour_minute_second" | "strict_date_hour_minute_second") => return iso(false, false),
         Some("epoch_millis") => return utc.to_string(),
-        Some("epoch_second") => return utc.div_euclid(1000).to_string(),
+        Some("epoch_second") => {
+            // (what is left of the second is its fraction)
+            let sign = if utc < 0 { "-" } else { "" };
+            let (s, ms) = (utc.unsigned_abs() / 1000, utc.unsigned_abs() % 1000);
+            let text = format!("{sign}{s}.{ms:03}");
+            return text.trim_end_matches('0').trim_end_matches('.').to_string();
+        }
         Some(p) => named_pattern(p).unwrap_or(p),
     };
     let off = zone.offset_at(utc);
@@ -1043,7 +1049,7 @@ mod tests {
             "2026-03-05T07:08:09.123Z"
         );
         assert_eq!(format_date(Some("epoch_millis"), t, &utc), t.to_string());
-        assert_eq!(format_date(Some("epoch_second"), t, &utc), (t / 1000).to_string());
+        assert_eq!(format_date(Some("epoch_second"), t, &utc), "1772694489.123");
         assert_eq!(format_date(Some("yyyy-MM||yyyy"), t, &utc), "2026-03");
         // in a zone: the wall clock and the offset of that instant
         let berlin = Zone::parse("Europe/Berlin").unwrap();
