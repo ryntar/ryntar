@@ -90,9 +90,8 @@ pub fn wrongtype() -> Reply {
 /// ([`crate::Kv::hash_doc`]), so that a queue of changes holds keys only.
 #[derive(Clone, Debug)]
 pub struct HashChange {
-    pub index: String,
+    pub index: Arc<str>,
     pub key: Bytes,
-    pub ver: u64,
     /// The key went.
     pub gone: bool,
 }
@@ -300,7 +299,6 @@ impl<'a> Ctx<'a> {
             self.fx.hashes.push(HashChange {
                 index: ix,
                 key: key.to_vec(),
-                ver: self.kv.db.next_ver(),
                 gone: true,
             });
         }
@@ -368,6 +366,15 @@ impl<'a> Ctx<'a> {
             e.val = Arc::new(own);
         }
         Arc::make_mut(&mut e.val).reserve(more);
+    }
+
+    /// [`Ctx::prepare`] before these entries of a stream are changed: the parts of it that hold them may be shared, too.
+    pub fn own_entries(&mut self, key: &[u8], ids: &[crate::stream::Sid]) {
+        self.prepare(key);
+        let h = self.kv.db.hash(key);
+        if let Some(Value::Stream(s)) = self.lk.shard(h).get_mut(h, key).map(|e| Arc::make_mut(&mut e.val)) {
+            s.entries.own(ids.iter());
+        }
     }
 
     /// The string of `key`, made if there is none, with room for `len` bytes and one more.
@@ -633,7 +640,7 @@ impl Ctx<'_> {
             e.mem = key.len() + 96 + e.val.mem();
             let new = e.mem;
             let ix = match &*e.val {
-                Value::Hash(_) => self.kv.index_of(&key),
+                Value::Hash(_) => self.kv.index_for(&key),
                 _ => None,
             };
             sh.account(old, new, exp, exp);
@@ -641,7 +648,6 @@ impl Ctx<'_> {
                 self.fx.hashes.push(HashChange {
                     index: ix,
                     key: key.clone(),
-                    ver,
                     gone: false,
                 });
             }

@@ -419,6 +419,9 @@ impl Ctl {
                     && (there.is_some() || g.keys.len() < MAX_TRACKED)
                     && (more == 0 || crate::refuse::left() >= 2 * more + table);
                 if fits {
+                    if more > 0 {
+                        crate::refuse::found(2 * more + table);
+                    }
                     g.size += more;
                     match (there, g.keys.get_mut(k)) {
                         (Some((Err(i), ..)), Some(ids)) => {

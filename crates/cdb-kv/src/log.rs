@@ -200,6 +200,10 @@ impl<T: Copy> SysVec<T> {
         if cap == self.cap || std::mem::size_of::<T>() == 0 {
             return;
         }
+        // (it is not the allocator of the program: that is told)
+        if !crate::refuse::takes(Self::layout(cap).size(), Self::layout(self.cap).size()) {
+            std::alloc::handle_alloc_error(Self::layout(cap));
+        }
         // SAFETY: ptr was allocated by System with the layout of `self.cap` (when cap > 0); the new size is
         // non-zero; the first `len` values are kept by realloc.
         let p = unsafe {
@@ -260,6 +264,16 @@ impl<T: Copy> SysVec<T> {
         self.len -= 1;
         v
     }
+    /// Takes the first `n` values out.
+    fn cut(&mut self, n: usize) {
+        assert!(n <= self.len);
+        // SAFETY: n <= len; moves the rest to the front.
+        unsafe {
+            let p = self.ptr.as_ptr();
+            std::ptr::copy(p.add(n), p, self.len - n);
+        }
+        self.len -= n;
+    }
     fn last(&self) -> Option<&T> {
         self.as_slice().last()
     }
@@ -313,7 +327,8 @@ struct Block {
     ids: SysVec<Sid>,
     at: SysVec<u32>,
     len: SysVec<u32>,
-    data: SysVec<u8>,
+    /// (shared by the copies of the block: to take entries out needs none of its own)
+    data: Arc<SysVec<u8>>,
     /// Bytes of deleted entries in `data`.
     dead: usize,
 }
@@ -339,7 +354,8 @@ impl Block {
             } else {
                 need.max(BLOCK_BYTES + 4096)
             };
-            self.data.reserve_exact(cap - self.data.len());
+            let more = cap - self.data.len();
+            Arc::make_mut(&mut self.data).reserve_exact(more);
         }
         if self.ids.len() == self.ids.capacity() {
             let n = self.ids.len();
@@ -351,12 +367,17 @@ impl Block {
         self.ids.push(id);
         self.at.push(self.data.len() as u32);
         self.len.push(f.len() as u32);
-        self.data.extend_from_slice(f);
+        Arc::make_mut(&mut self.data).extend_from_slice(f);
     }
     fn remove(&mut self, k: usize) {
         self.ids.remove(k);
         self.at.remove(k);
         self.dead += self.len.remove(k) as usize;
+        self.compact();
+    }
+    /// Writes what is left anew where that is less than half: an entry of any length is not among it, for the block ended
+    /// with that one.
+    fn compact(&mut self) {
         if self.dead > self.data.len() / 2 {
             let mut b = Block::default();
             for k in 0..self.ids.len() {
@@ -368,17 +389,11 @@ impl Block {
     }
     /// Takes the first `n` entries out.
     fn cut(&mut self, n: usize) {
-        // (each moves the ones after it: few of them are cheaper than a new block)
-        if n < 8 {
-            (0..n).for_each(|_| self.remove(0));
-            return;
-        }
-        let mut b = Block::default();
-        for k in n..self.ids.len() {
-            b.push(self.ids[k], self.fields(k));
-        }
-        b.shrink();
-        *self = b;
+        self.dead += self.len[..n].iter().map(|l| *l as usize).sum::<usize>();
+        self.ids.cut(n);
+        self.at.cut(n);
+        self.len.cut(n);
+        self.compact();
     }
     /// A full block gives back what it does not use.
     fn shrink(&mut self) {
@@ -386,7 +401,9 @@ impl Block {
             self.ids.shrink_to_fit();
             self.at.shrink_to_fit();
             self.len.shrink_to_fit();
-            self.data.shrink_to_fit();
+            if let Some(d) = Arc::get_mut(&mut self.data) {
+                d.shrink_to_fit();
+            }
         }
     }
     fn mem(&self) -> usize {
@@ -611,6 +628,16 @@ impl Log {
                 if !grows {
                     self.hot_mem = self.hot_mem - before + b.mem();
                 }
+            }
+        }
+    }
+
+    /// Makes the blocks that hold these entries this copy's own, before anything changes: to take an entry out copies its
+    /// block, and there may be one in each.
+    pub fn own<'a>(&mut self, ids: impl Iterator<Item = &'a Sid>) {
+        for id in ids {
+            if let Some((bi, Ok(_))) = self.hot_at(id) {
+                Arc::make_mut(&mut self.hot[bi]);
             }
         }
     }

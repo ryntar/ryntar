@@ -201,7 +201,8 @@ fn auth_fn(secret: Option<String>) -> Option<Arc<cdb_kv::AuthFn>> {
 }
 
 /// Hash changes go to a thread that indexes them in batches (a command does not wait for the index). The queue holds
-/// each key once, however often it changed; its fields are read when it is indexed.
+/// each key once, however often it changed; its fields are read when it is indexed. It has a limit ([`Pending::most`]):
+/// beyond it only the time is noted, and the hashes, and the documents without one, are looked for later.
 #[derive(Default)]
 struct Pending {
     q: Mutex<Queue>,
@@ -210,30 +211,97 @@ struct Pending {
 
 #[derive(Default)]
 struct Queue {
-    order: std::collections::VecDeque<(String, Vec<u8>)>,
-    changes: std::collections::HashMap<(String, Vec<u8>), HashChange>,
+    order: std::collections::VecDeque<Arc<Change>>,
+    known: std::collections::HashSet<Arc<Change>>,
+    /// about what the changes take
+    bytes: usize,
+    /// some were not taken in
+    behind: bool,
+}
+
+/// A change in the queue: told from others by its index and its key.
+struct Change(HashChange);
+
+impl Change {
+    fn bytes(&self) -> usize {
+        self.0.key.capacity() + 160
+    }
+
+    /// Whether [`stale_docs`] would find the document of this one: it knows the documents of an index by the prefix.
+    fn is_found(&self) -> bool {
+        let key = std::str::from_utf8(&self.0.key);
+        !self.0.gone || key.is_ok_and(|k| !k.contains(char::REPLACEMENT_CHARACTER))
+    }
+}
+
+impl PartialEq for Change {
+    fn eq(&self, o: &Change) -> bool {
+        self.0.key == o.0.key && self.0.index == o.0.index
+    }
+}
+
+impl Eq for Change {}
+
+impl std::hash::Hash for Change {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        (&self.0.index, &self.0.key).hash(h);
+    }
 }
 
 impl Pending {
-    /// `again`: changes that were not indexed; a newer one of the same key stays.
-    fn add(&self, changes: Vec<HashChange>, again: bool) {
+    /// How many bytes of changes may wait.
+    fn most() -> usize {
+        match crate::memgov::GOV.ceiling() {
+            0 => 64 << 20,
+            c => (c / 32).clamp(1 << 20, 64 << 20),
+        }
+    }
+
+    /// `again`: changes that were not indexed. `all`: the prefixes of all indices tell their documents.
+    fn add(&self, changes: Vec<HashChange>, again: bool, all: bool) {
+        // (without the memory for them they are looked for later, like those that are too many)
+        let bytes = 3 * changes.iter().map(|c| c.key.capacity() + 160).sum::<usize>();
+        let most = match crate::memgov::left() > bytes {
+            true => Pending::most(),
+            false => 0,
+        };
+        crate::memgov::granted(bytes);
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
         for c in changes {
-            let k = (c.index.clone(), c.key.clone());
-            match q.changes.get_mut(&k) {
-                Some(_) if again => {}
-                Some(x) => *x = c,
-                None => {
-                    q.order.push_back(k.clone());
-                    q.changes.insert(k, c);
-                }
+            let c = Arc::new(Change(c));
+            if q.known.contains(&c) {
+                continue;
             }
+            if !again && q.bytes >= most && (!c.0.gone || all && c.is_found()) {
+                q.behind = true;
+                continue;
+            }
+            q.bytes += c.bytes();
+            q.order.push_back(c.clone());
+            q.known.insert(c);
         }
         self.more.notify_one();
     }
 
-    fn is_empty(&self) -> bool {
+    /// Whether there are so many that no more may come: those that nothing would find later.
+    fn is_crowded(&self) -> bool {
+        self.q.lock().unwrap_or_else(|p| p.into_inner()).bytes > 2 * Pending::most()
+    }
+
+    /// No change waits, or is still to be looked for.
+    fn is_done(&self) -> bool {
+        let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        q.order.is_empty() && !q.behind
+    }
+
+    fn is_idle(&self) -> bool {
         self.q.lock().unwrap_or_else(|p| p.into_inner()).order.is_empty()
+    }
+
+    /// Whether changes were not taken in, once none waits: from now on they are.
+    fn was_behind(&self) -> bool {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        q.order.is_empty() && std::mem::take(&mut q.behind)
     }
 
     /// Up to `n` changes, the oldest first; waits a little for one.
@@ -244,16 +312,28 @@ impl Pending {
             .wait_timeout_while(q, Duration::from_millis(200), |q| q.order.is_empty())
             .unwrap_or_else(|p| p.into_inner());
         let n = n.min(q.order.len());
-        let keys: Vec<_> = q.order.drain(..n).collect();
-        keys.iter().filter_map(|k| q.changes.remove(k)).collect()
+        let part: Vec<Arc<Change>> = q.order.drain(..n).collect();
+        for c in &part {
+            q.known.remove(c);
+            q.bytes -= c.bytes();
+        }
+        if q.order.is_empty() {
+            (q.order, q.known) = Default::default();
+        }
+        part.into_iter()
+            .filter_map(|c| Arc::into_inner(c).map(|c| c.0))
+            .collect()
     }
 }
 
-struct Indexer(Arc<Pending>);
+struct Indexer(Arc<Pending>, Weak<cdb_kv::Kv>);
 
 impl cdb_kv::Hooks for Indexer {
-    fn hashes(&self, changes: Vec<HashChange>) {
-        self.0.add(changes, false);
+    fn hashes(&self, changes: Vec<HashChange>) -> bool {
+        let kv = self.1.upgrade();
+        let all = kv.is_some_and(|kv| kv.indices().iter().all(|(_, p)| !p.is_empty()));
+        self.0.add(changes, false, all);
+        self.0.is_crowded()
     }
 }
 
@@ -272,9 +352,12 @@ fn ask(core: &Core, method: &str, path: &str, query: &[(&str, &str)], body: Vec<
         body,
     };
     let r = core.execute(&req);
-    match serde_json::from_slice(&r.body) {
-        Ok(v) => (r.status, v),
-        Err(e) => (r.status.max(500), json!(e.to_string())),
+    let tree = crate::api::guarded_reading(|| Ok(serde_json::from_slice(&r.body).map_err(|e| e.to_string())));
+    match tree {
+        Ok(Ok(v)) => (r.status, v),
+        Ok(Err(e)) => (r.status.max(500), json!(e)),
+        // (it is done, but nobody can tell how: whoever asked does it again)
+        Err(e) => (e.status, json!(e.reason)),
     }
 }
 
@@ -308,11 +391,12 @@ fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> EsResult<(Vec<u8>, usi
             out.push(b'\n');
         };
         for (i, c) in changes.iter().enumerate() {
-            if out.len() >= BATCH {
+            // (the answer has an item for each)
+            if out.len() >= BATCH || i >= 1000 {
                 return Ok((out, i));
             }
             let now = kv.hash_doc(&c.key);
-            let meta = json!({"_index": c.index, "_id": text(&c.key)});
+            let meta = json!({"_index": *c.index, "_id": text(&c.key)});
             let action = if now.is_some() { "index" } else { "delete" };
             line(&mut out, &object([(action, meta)]));
             if let Some((f, _)) = now {
@@ -338,15 +422,39 @@ const TOO_MUCH: &str = "circuit_breaking_exception";
 /// earlier must not write it later.
 static INDEXING: cdb_common::sync::Turn = cdb_common::sync::Turn::new();
 
-/// Indexes hash changes: those to try again (the index is busy or away), and the errors of those it will never take.
-fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<HashChange>, Vec<String>) {
+/// Hashes that an index will never take: how many, and why it does not take the first of them.
+#[derive(Default)]
+struct Refused {
+    n: usize,
+    why: Vec<String>,
+}
+
+impl Refused {
+    fn push(&mut self, c: &HashChange, why: impl FnOnce() -> String) {
+        self.n += 1;
+        if self.why.len() < 10 {
+            let why = why();
+            let why = crate::util::shortened(&why);
+            self.why.push(format!("{}/{}: {why}", c.index, text(&c.key)));
+        }
+    }
+
+    fn append(&mut self, o: Refused) {
+        self.n += o.n;
+        let more = 10usize.saturating_sub(self.why.len());
+        self.why.extend(o.why.into_iter().take(more));
+    }
+}
+
+/// Indexes hash changes: those to try again (the index is busy or away), and those it will never take.
+fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<HashChange>, Refused) {
     let _one = INDEXING.wait();
-    let (mut again, mut refused) = (Vec::new(), Vec::new());
+    let (mut again, mut refused) = (Vec::new(), Refused::default());
     // (a node that is no primary any more leaves its changes to the one that is; an index may be gone meanwhile)
     if kv.repl.replica.load(Ordering::Relaxed) {
         return (again, refused);
     }
-    let declared: std::collections::HashSet<String> = kv.indices().into_iter().map(|(n, _)| n).collect();
+    let declared: std::collections::HashSet<Arc<str>> = kv.indices().into_iter().map(|(n, _)| n).collect();
     let mut mine = Vec::new();
     for c in changes.into_iter().filter(|c| declared.contains(&c.index)) {
         match kv.place(&c.key) {
@@ -391,7 +499,7 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
                     parts.push(rest);
                     parts.push(part);
                 } else {
-                    refused.push(format!("{}/{}: {e}", part[0].index, text(&part[0].key)));
+                    refused.push(&part[0], || e);
                 }
                 continue;
             }
@@ -420,7 +528,7 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
                 // (404: nothing to delete)
                 0..=299 | 404 if item["error"].is_null() => {}
                 429 | 500.. => again.push(c),
-                _ => refused.push(format!("{}/{}: {}", c.index, text(&c.key), item["error"])),
+                _ => refused.push(&c, || item["error"].to_string()),
             }
         }
     }
@@ -464,7 +572,6 @@ fn stale_docs(core: &Core, kv: &cdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
                 .map(|id| HashChange {
                     index: index.clone(),
                     key: id.as_bytes().to_vec(),
-                    ver: 0,
                     gone: true,
                 })
                 .collect();
@@ -539,28 +646,38 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
             look.remove(0);
             let over = || stop.load(Ordering::Relaxed) || kv.repl.replica.load(Ordering::Relaxed);
             walk = since(walk);
-            // (this thread is no request: what it reads is refused like that of one, and read again later)
-            let whole = || Ok(stale_docs(&core, &kv, &over, &mut |gone| p.add(gone, true)));
+            // (this thread is no request: what it reads is refused like that of one, and read again later. There may be
+            // as many as documents: they go as they are found)
+            let mut each = |gone| p.add(index_hashes(&core, &kv, gone).0, true, true);
+            let whole = || Ok(stale_docs(&core, &kv, &over, &mut each));
             if !crate::api::guarded_reading(whole).unwrap_or(false) && !over() {
                 look.push(std::time::Instant::now() + Duration::from_secs(10));
             }
         }
-        if let Some((from, at)) = walk.filter(|_| p.is_empty()) {
+        // (more changed than the queue holds: one look at all of them after the other, however many come meanwhile)
+        if !replica && walk.is_none() && look.is_empty() && p.was_behind() {
+            walk = since(walk);
+            let now = std::time::Instant::now();
+            look = vec![now, now + Duration::from_secs(30)];
+            continue;
+        }
+        if let Some((from, at)) = walk.filter(|_| p.is_idle()) {
             match crate::api::guarded_reading(|| Ok(kv.hashes(None, from, at))) {
-                Ok((part, next)) => {
-                    walk = next.map(|at| (from, at));
-                    p.add(part, true);
+                Ok(part) => {
+                    walk = part.next.map(|at| (from, at));
+                    p.add(part.found, true, true);
                 }
                 Err(_) => std::thread::sleep(PAUSE),
             }
         }
         let batch = p.take(1000);
+        kv.crowded.store(p.is_crowded(), Ordering::Relaxed);
         if batch.is_empty() {
             if walk.is_some() {
                 continue;
             }
             if stop.load(Ordering::Relaxed) {
-                if let Some(m) = mark.filter(|_| !replica && look.is_empty()) {
+                if let Some(m) = mark.filter(|_| !replica && look.is_empty() && p.is_done()) {
                     let _ = std::fs::write(m, b"");
                 }
                 return;
@@ -571,9 +688,9 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
         let n = batch.len();
         let (again, refused) = index_hashes(&core, &kv, batch);
         drop(core);
-        if let Some(e) = refused.first() {
-            lost += refused.len() as u64;
-            cdb_common::log!(Module::Ingest, Level::Warn, "kv: the index refuses hashes"; hashes = refused.len() as u64, since_start = lost, first = e.chars().take(300).collect::<String>().as_str());
+        if let Some(e) = refused.why.first() {
+            lost += refused.n as u64;
+            cdb_common::log!(Module::Ingest, Level::Warn, "kv: the index refuses hashes"; hashes = refused.n as u64, since_start = lost, first = e.chars().take(300).collect::<String>().as_str());
         }
         if !again.is_empty() {
             // (nothing went in: what fills the memory each time must not do so all the time)
@@ -582,7 +699,7 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
             } else {
                 (pause * 2).min(20 * PAUSE)
             };
-            p.add(again, true);
+            p.add(again, true, true);
             let end = std::time::Instant::now() + pause;
             while std::time::Instant::now() < end && !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
@@ -2158,12 +2275,11 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         commit: crate::memgov::commit,
         room: crate::memgov::reserve,
         taken: crate::memgov::unreserve,
-        left: || {
-            let left = crate::memgov::left();
-            // (who asks takes no more than that)
-            crate::memgov::granted(left);
-            left
-        },
+        asks: crate::memgov::asks,
+        left: crate::memgov::left,
+        takes: crate::memgov::takes,
+        found: crate::memgov::granted,
+        inner: |f| crate::memgov::inner(f),
         short: |n| {
             // (who asks goes by the answer: a message in two forms, and its copy)
             crate::memgov::granted(3 * n);
@@ -2183,7 +2299,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     }
     let stop = Arc::new(AtomicBool::new(false));
     let pending = Arc::new(Pending::default());
-    kv.set_hooks(Arc::new(Indexer(pending.clone())));
+    kv.set_hooks(Arc::new(Indexer(pending.clone(), Arc::downgrade(&kv))));
     let mut threads = Vec::new();
     let (k2, w, st) = (kv.clone(), Arc::downgrade(core), stop.clone());
     threads.push(
@@ -2391,7 +2507,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             json!(kv
                 .indices()
                 .into_iter()
-                .map(|(n, p)| json!({"name": n, "prefix": text(&p)}))
+                .map(|(n, p)| json!({"name": *n, "prefix": text(&p)}))
                 .collect::<Vec<_>>()),
         ),
         ("PUT", ["_kv", "_index", name]) => {
@@ -2413,27 +2529,43 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                 ));
             }
             let there = kv.indices();
-            if let Err(e) = declared(name, "prefix", prefix, there.iter().map(|(n, _)| n.as_str())) {
+            if let Err(e) = declared(name, "prefix", prefix, there.iter().map(|(n, _)| &**n)) {
                 return Some(err(e.status, &e.typ, e.reason));
             }
             drop(there);
             kv.declare_index(name, prefix.as_bytes());
             let mut n = 0;
-            let (mut errors, mut lost) = (Vec::new(), 0);
+            let mut lost = Refused::default();
             let mut at = Some(0);
             while let Some(from) = at {
-                let (now, next) = kv.hashes(Some(name), 0, from);
-                at = next;
-                n += now.len();
-                let (mut left, mut refused) = index_hashes(core, &kv, now);
+                // (it is declared by now; what it reads can be refused all the same, and the request sent again)
+                let part = match crate::api::guarded_reading(|| Ok(kv.hashes(Some(name), 0, from))) {
+                    Ok(p) => p,
+                    Err(e) => return Some(err(e.status, &e.typ, e.reason)),
+                };
+                at = part.next;
+                n += part.found.len();
+                let most = cdb_kv::LONGEST_ID;
+                let long = part.long.1.into_iter();
+                lost.append(Refused {
+                    n: part.long.0,
+                    why: long
+                        .map(|k| {
+                            format!(
+                                "{name}/{k}...: the key is longer than {most} bytes, no document may have such an id"
+                            )
+                        })
+                        .collect(),
+                });
+                let (mut left, mut refused) = index_hashes(core, &kv, part.found);
                 for _ in 0..20 {
                     if left.is_empty() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(250));
-                    let (l, mut r) = index_hashes(core, &kv, left);
+                    let (l, r) = index_hashes(core, &kv, left);
                     left = l;
-                    refused.append(&mut r);
+                    refused.append(r);
                 }
                 if !left.is_empty() {
                     return Some(err(
@@ -2442,15 +2574,13 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                         format!("[{}] hashes cannot be indexed now: send the request again", left.len()),
                     ));
                 }
-                n -= refused.len();
-                lost += refused.len();
-                errors.append(&mut refused);
-                errors.truncate(10);
+                n -= refused.n;
+                lost.append(refused);
             }
             let mut r = json!({"acknowledged": true, "indexed": n});
-            if !errors.is_empty() {
-                r["refused"] = json!(lost);
-                r["errors"] = json!(errors);
+            if lost.n > 0 {
+                r["refused"] = json!(lost.n);
+                r["errors"] = json!(lost.why);
             }
             out(200, r)
         }

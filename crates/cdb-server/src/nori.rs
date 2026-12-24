@@ -291,7 +291,8 @@ fn dict() -> &'static Dict {
             unknown,
         }
     });
-    &D
+    static THERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    crate::memgov::once(&D, &THERE, 100 << 20, "<dictionary>")
 }
 
 impl Dict {

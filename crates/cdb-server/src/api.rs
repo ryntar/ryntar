@@ -124,13 +124,13 @@ pub struct Server {
     saved: Mutex<Option<(u64, u64)>>,
 }
 
-/// Consecutive parts of a bulk request of about `max` bytes of documents each (one at least): the documents of a
+/// Consecutive parts of a bulk request of about `max` bytes of documents and `most` operations each (one at least): the documents of a
 /// part are parsed and applied before the next one is parsed. Parsed documents take several times the memory of
 /// their JSON; with normal memory the request is one part.
-fn bulk_windows(sizes: impl Iterator<Item = usize>, max: usize) -> Vec<std::ops::Range<usize>> {
+fn bulk_windows(sizes: impl Iterator<Item = usize>, max: usize, most: usize) -> Vec<std::ops::Range<usize>> {
     let (mut out, mut start, mut held, mut n) = (Vec::new(), 0, 0usize, 0);
     for s in sizes {
-        if n > start && held.saturating_add(s) > max {
+        if n > start && (held.saturating_add(s) > max || n - start >= most) {
             out.push(start..n);
             (start, held) = (n, 0);
         }
@@ -1624,6 +1624,10 @@ impl Server {
 
     /// Puts `body` (None: removes the document) where `seen` is what there is. `false`: there is something else.
     pub(crate) fn meta_replace(&self, section: &str, name: &str, seen: Option<&J>, body: Option<J>) -> EsResult<bool> {
+        crate::memgov::if_unchanged(|| self.replace_meta(section, name, seen, body))
+    }
+
+    fn replace_meta(&self, section: &str, name: &str, seen: Option<&J>, body: Option<J>) -> EsResult<bool> {
         if let Some(n) = self.node.get() {
             // (written from the documents, without copies of them)
             #[derive(serde::Serialize)]
@@ -1735,20 +1739,24 @@ impl Server {
                 // (all of them are written: only over those the change was made from, or that of another would be lost)
                 let known = n.masters_know(2);
                 for left in (0..50).rev() {
-                    let before = n.sm.get().templates.clone();
+                    let state = n.sm.get();
+                    let before = &state.templates;
                     let t = guarded_reading(|| {
                         let mut t = before.clone();
                         change(&mut t)?;
                         Ok(t)
                     })?;
-                    let done = n.propose_sync(Set {
-                        op: "templates_set",
-                        name: "",
-                        body: &t,
-                        expect: known.then(|| before.digest()),
+                    let done = crate::memgov::if_unchanged(|| {
+                        let r = n.propose_sync(Set {
+                            op: "templates_set",
+                            name: "",
+                            body: &t,
+                            expect: known.then(|| before.digest()),
+                        })?;
+                        // (or this very change was there already: its answer was lost, and it was sent again)
+                        Ok(r != false || n.sm.get().templates == t)
                     })?;
-                    // (or this very change was there already: its answer was lost, and it was sent again)
-                    if done != false || n.sm.get().templates == t {
+                    if done {
                         break;
                     }
                     if left == 0 {
@@ -2949,6 +2957,13 @@ impl Server {
         loop {
             // (until the write it changes nothing, and it holds the document several times)
             let planned = guarded_reading(|| self.plan_update(index, id, routing, body))?;
+            if let Update::Write { source, .. } = &planned {
+                // (a short script makes a long document: the copies of it, for the index and for the replicas, go on when
+                // it was written)
+                let copies = 5 * source.len();
+                crate::memgov::check_room(copies, "<bulk>")?;
+                crate::memgov::granted(copies);
+            }
             match planned.run(index, id, routing) {
                 Err(e) if e.status == 409 && attempt < retry_on_conflict => attempt += 1,
                 r => return r,
@@ -3157,6 +3172,9 @@ impl Server {
         let mut dropped: Vec<bool> = Vec::new();
         let mut ingest_errors: Vec<Option<EsError>> = Vec::new();
         let mut ingest_took: Option<u64> = None;
+        // (from which operation on all are refused, and why: once one was, for want of memory, all after it are. A later
+        // operation on a document must not overtake an earlier one that the client sends again)
+        let mut refused: Option<(usize, EsError)> = None;
         if req.param("pipeline").is_some() || !op_pipelines.is_empty() || crate::ingest::any_index_pipeline(self) {
             let ingest_t0 = Instant::now();
             dropped = vec![false; ops.len()];
@@ -3167,22 +3185,37 @@ impl Server {
                     continue;
                 };
                 let requested = op_pipelines
-                    .iter()
-                    .find(|(at, _)| *at == i)
-                    .map(|(_, p)| p.as_str())
+                    .binary_search_by_key(&i, |(at, _)| *at)
+                    .ok()
+                    .map(|at| op_pipelines[at].1.as_str())
                     .or(req.param("pipeline"));
-                match crate::ingest::apply(self, requested, idx, id.as_deref(), source) {
-                    Ok(crate::ingest::Ingested::Unchanged) => {}
+                let error = match crate::ingest::apply(self, requested, idx, id.as_deref(), source) {
+                    Ok(crate::ingest::Ingested::Unchanged) => None,
                     Ok(crate::ingest::Ingested::Doc {
                         index,
                         id: new,
                         source: s,
                     }) => match press.longer(source.len(), s.len()) {
-                        Ok(()) => replaced[i] = Some((index, new, s)),
-                        Err(e) => ingest_errors[i] = Some(kept.keep(e)),
+                        Ok(()) => {
+                            replaced[i] = Some((index, new, s));
+                            None
+                        }
+                        Err(e) => Some(e),
                     },
-                    Ok(crate::ingest::Ingested::Dropped) => dropped[i] = true,
-                    Err(e) => ingest_errors[i] = Some(kept.keep(e)),
+                    Ok(crate::ingest::Ingested::Dropped) => {
+                        dropped[i] = true;
+                        None
+                    }
+                    Err(e) => Some(e),
+                };
+                let Some(e) = error.map(|e| kept.keep(e)) else {
+                    continue;
+                };
+                let full = short_of_memory(&e).then(|| e.clone());
+                ingest_errors[i] = Some(e);
+                if let Some(e) = full {
+                    refused = Some((i + 1, e));
+                    break;
                 }
             }
             ingest_took = Some(ingest_t0.elapsed().as_millis() as u64);
@@ -3262,6 +3295,11 @@ impl Server {
             // (an operation without a document takes memory, too)
             ops.iter().map(|op| 256 + op.3.map_or(0, |s| s.len())),
             crate::memgov::sizes().bulk_window,
+            // (what each takes on its way to the shards is asked for at once)
+            match crate::memgov::GOV.ceiling() {
+                0 => usize::MAX,
+                c => (c / 10 / crate::index::NewDoc::HANDED_ON).max(1000),
+            },
         );
         // the items, serialized as they come (comma-separated), after a place for the head of the answer. They have their
         // place before the first operation is done: from there on nothing is refused but single operations.
@@ -3294,14 +3332,13 @@ impl Server {
                 "_shards": {"total": 0, "successful": 0, "failed": 0}, "status": 200
             }})
         };
-        // (once a part was refused all after it are: a later operation on a document must not overtake an earlier one that
-        // the client sends again)
-        let mut refused = None;
         for window in windows {
             if window.start > 0 && refused.is_none() {
-                refused = crate::memgov::settled(req.body.len(), std::time::Duration::from_secs(5)).err();
+                let e = crate::memgov::settled(req.body.len(), std::time::Duration::from_secs(5)).err();
+                refused = e.map(|e| (window.start, e));
             }
-            if let Some(full) = &refused {
+            // (those up to there are still done)
+            if let Some((_, full)) = refused.as_ref().filter(|(from, _)| *from <= window.start) {
                 for (i, op) in window.clone().zip(&ops[window]) {
                     if dropped.get(i) == Some(&true) {
                         items.push(&noop(op), place(op));
@@ -3316,9 +3353,10 @@ impl Server {
             }
             // (the operations of one window; those of the windows before are in the buffers, which have a limit)
             crate::memgov::next_part();
+            let end = refused.as_ref().map_or(window.end, |r| r.0.min(window.end));
             let prepare = || -> Vec<Prepared> {
                 use rayon::prelude::*;
-                ops[window.clone()]
+                ops[window.start..end]
                     .par_iter()
                     .enumerate()
                     .map(|(k, (action, idx, _, src, _, _))| {
@@ -3368,42 +3406,40 @@ impl Server {
                     })
                     .collect()
             };
-            let prepared = match crate::memgov::guarded(|| Ok(self.pool.install(prepare))) {
+            // (there is one error for all that are refused, however many: nothing could refuse a copy for each)
+            let mut prepared = match crate::memgov::guarded(|| Ok(self.pool.install(prepare))) {
                 Ok(p) => p,
-                Err(e) => window.clone().map(|_| Err(e.clone())).collect(),
+                Err(e) => {
+                    refused = Some((window.start, e));
+                    Vec::new()
+                }
             };
-            // (as after a window that was refused: one operation that was not done for want of memory ends the bulk there)
-            let mut prepared = prepared;
             if let Some(k) = prepared.iter().position(|p| p.as_ref().is_err_and(short_of_memory)) {
-                let (done, later) = prepared.split_at_mut(k + 1);
-                if let Some(Err(e)) = done.last() {
-                    refused = Some(e.clone());
-                    later.fill_with(|| Err(e.clone()));
+                prepared.truncate(k + 1);
+                if let Some(Err(e)) = prepared.pop() {
+                    refused = Some((window.start + k, e));
                 }
             }
             // (what the operations take beside their documents, from here to their place in the buffers of the shards)
-            let ids = ops[window.clone()]
+            let ids = ops[window.start..window.start + prepared.len()]
                 .iter()
                 .map(|op| op.2.as_deref().map_or(24, str::len));
             let more = ids.map(|n| crate::index::NewDoc::HANDED_ON + 4 * n).sum::<usize>();
-            if refused.is_none() {
-                match crate::memgov::check_room(more, "<bulk_operations>") {
-                    Ok(()) => crate::memgov::granted(more),
-                    Err(e) => {
-                        prepared.fill_with(|| Err(e.clone()));
-                        refused = Some(e);
-                    }
+            match crate::memgov::check_room(more, "<bulk_operations>") {
+                Ok(()) => crate::memgov::granted(more),
+                Err(e) => {
+                    prepared.clear();
+                    refused = Some((window.start, e));
                 }
             }
-            let mut stopped: Option<EsError> = None;
             // a bulk of only index/create operations takes each shard's lock once (see `Index::index_docs`); with
             // deletes or updates among them the operations stay one by one, in order
             type Applied = EsResult<(Arc<Index>, String, crate::index::OpOutcome, u16)>;
-            let mut applied: Vec<Option<Applied>> = window.clone().map(|_| None).collect();
+            let mut applied: Vec<Option<Applied>> = prepared.iter().map(|_| None).collect();
             let mut prepared: Vec<Option<Prepared>> = prepared.into_iter().map(Some).collect();
             if only_index {
                 let mut groups: Vec<(Arc<Index>, Vec<usize>, Vec<crate::index::NewDoc>)> = Vec::new();
-                for (k, (action, _, id, _, _, cas)) in ops[window.clone()].iter().enumerate() {
+                for (k, (action, _, id, _, _, cas)) in ops[window.start..].iter().enumerate().take(prepared.len()) {
                     if skipped(window.start + k) || !matches!(prepared[k], Some(Ok(_))) {
                         continue;
                     }
@@ -3441,21 +3477,22 @@ impl Server {
                     }
                 }
             }
-            for (k, (op, prep)) in ops[window.clone()].iter().zip(prepared).enumerate() {
+            for (k, op) in ops[window.clone()].iter().enumerate() {
                 let i = window.start + k;
+                let prep = prepared.get_mut(k).and_then(Option::take);
                 if dropped.get(i) == Some(&true) {
                     items.push(&noop(op), place(op));
                     continue;
                 }
                 let (action, idx, id, src, retry, cas) = op;
                 let res: Applied = (|| {
-                    if let Some(r) = applied[k].take() {
+                    if let Some(r) = applied.get_mut(k).and_then(Option::take) {
                         return r;
                     }
                     if let Some(e) = ingest_errors.get_mut(i).and_then(|e| e.take()) {
                         return Err(e);
                     }
-                    if let Some(e) = &stopped {
+                    if let Some((_, e)) = refused.as_ref().filter(|(from, _)| *from <= i) {
                         return Err(e.clone());
                     }
                     let (index, parsed) =
@@ -3522,8 +3559,8 @@ impl Server {
                     }
                     Err(e) => {
                         errors = true;
-                        if stopped.is_none() && short_of_memory(&e) {
-                            stopped = Some(e.clone());
+                        if short_of_memory(&e) && refused.as_ref().is_none_or(|(from, _)| *from > i) {
+                            refused = Some((i + 1, e.clone()));
                         }
                         let e = kept.keep(e);
                         let it = Self::item_err(idx, id.as_deref().unwrap_or(""), &e);
@@ -3531,7 +3568,6 @@ impl Server {
                     }
                 }
             }
-            refused = refused.or(stopped);
         }
         self.after_write(req, &touched)?;
         let mut items = items.buf;
@@ -5051,7 +5087,7 @@ mod server_tests {
 
     #[test]
     fn a_bulk_request_is_cut_into_parts_of_bounded_size() {
-        let cut = |sizes: &[usize], max| super::bulk_windows(sizes.iter().copied(), max);
+        let cut = |sizes: &[usize], max| super::bulk_windows(sizes.iter().copied(), max, usize::MAX);
         assert!(cut(&[], 10).is_empty());
         assert_eq!(cut(&[4, 4, 4], usize::MAX), vec![0..3]);
         assert_eq!(cut(&[4, 4, 4, 0, 0], 8), vec![0..2, 2..5]);

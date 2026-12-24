@@ -110,6 +110,7 @@ mod ip;
 mod jmap;
 mod join;
 mod joinagg;
+mod jsheap;
 mod kstem;
 mod kuromoji;
 mod kvglue;

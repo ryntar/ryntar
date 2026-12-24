@@ -276,6 +276,7 @@ pub fn xdel(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(_) => return Reply::Int(0),
         Err(e) => return e,
     }
+    c.own_entries(&a[1], &ids);
     let Ok(Some(st)) = c.stream_mut(&a[1], false) else {
         return Reply::Int(0);
     };

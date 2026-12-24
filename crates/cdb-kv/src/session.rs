@@ -495,15 +495,24 @@ impl Session {
         let mut later = self.kv.ctl.told(self.id, over);
         let mut ok = true;
         while let Some(note) = later.take() {
-            out.extend_from_slice(&note[usize::from(self.v3)]);
-            // (the replies in it may wait for the disk or a replica)
-            if out.len() > MANY {
-                self.told = later.bytes();
+            let text = &note[usize::from(self.v3)];
+            // (all who are told share it: a long one goes out from where it is, for a copy of each could not be refused)
+            if out.len() + text.len() > MANY {
+                self.told = later.bytes() + text.len();
+                // (the replies in it may wait for the disk or a replica)
                 ok = self.flush(out);
+                if ok && text.len() > MANY / 2 {
+                    let _waits = self.waits(0);
+                    ok = self.conn.send(text);
+                    if ok {
+                        continue;
+                    }
+                }
                 if !ok {
                     break;
                 }
             }
+            out.extend_from_slice(text);
         }
         self.told = 0;
         ok
@@ -520,12 +529,9 @@ impl Session {
             }),
             "publish" | "spublish" | "pfcount" => true,
             "eval" | "evalsha" | "fcall" => self.kv.script_may_write(argv),
-            "function" => argv.get(1).is_some_and(|s| {
-                matches!(
-                    String::from_utf8_lossy(s).to_ascii_lowercase().as_str(),
-                    "load" | "delete" | "flush" | "restore"
-                )
-            }),
+            "function" => argv
+                .get(1)
+                .is_some_and(|s| matches!(cmd::word(s).as_str(), "load" | "delete" | "flush" | "restore")),
             _ => cmd::lookup(&argv[0]).is_some_and(|s| s.flags & cmd::WRITE != 0),
         }
     }
@@ -889,10 +895,7 @@ impl Session {
             let _held = self.holds(heap(&argv));
             return Some(self.forward(&to, &argv));
         }
-        let sub = argv
-            .get(1)
-            .map(|x| String::from_utf8_lossy(x).to_ascii_lowercase())
-            .unwrap_or_default();
+        let sub = argv.get(1).map(|x| cmd::word(x)).unwrap_or_default();
         match (name, sub.as_str()) {
             ("function", "load" | "delete" | "flush" | "restore") | ("script", "load" | "flush") => {
                 Some(self.broadcast(&all, argv))
@@ -1017,7 +1020,7 @@ impl Session {
                         return true;
                     }
                     for c in &mut queued {
-                        let name = String::from_utf8_lossy(&c[0]).to_ascii_lowercase();
+                        let name = cmd::word(&c[0]);
                         if script_keys(&name, c).is_some() && !name.ends_with("_ro") {
                             c[0].extend_from_slice(b"_ro");
                         }
@@ -1133,10 +1136,7 @@ impl Session {
             return Flow::Go;
         }
         if let Some(busy) = self.kv.script_too_long(busy_threshold()) {
-            let sub = argv
-                .get(1)
-                .map(|x| String::from_utf8_lossy(x).to_ascii_lowercase())
-                .unwrap_or_default();
+            let sub = argv.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             let allowed = match name.as_str() {
                 "script" | "function" => matches!(sub.as_str(), "kill" | "stats"),
                 "shutdown" | "auth" | "hello" | "quit" | "reset" | "multi" | "discard" | "watch" | "unwatch" => true,
@@ -1526,7 +1526,7 @@ impl Session {
         if !self.read_only {
             return None;
         }
-        let low = |i: usize| argv.get(i).map(|x| String::from_utf8_lossy(x).to_ascii_lowercase());
+        let low = |i: usize| argv.get(i).map(|x| cmd::word(x));
         let (name, sub) = (low(0)?, low(1).unwrap_or_default());
         let no = match name.as_str() {
             "config" => sub != "get" && sub != "help",
@@ -1581,6 +1581,10 @@ impl Session {
             })
         });
         let err = err.or_else(|| crate::refuse::kept(size).err());
+        // (the queue grows by doubling: the one of twice the size is there beside it)
+        let grows = self.multi.as_ref().filter(|q| q.len() == q.capacity());
+        let grows = grows.map_or(0, |q| 2 * q.len() * std::mem::size_of::<Vec<Bytes>>());
+        let err = err.or_else(|| crate::refuse::fits(grows).map_err(Reply::Err).err());
         match err {
             Some(e) => {
                 self.multi_err = true;
@@ -1605,9 +1609,7 @@ impl Session {
         if std::mem::take(&mut self.multi_err) {
             return Reply::err("EXECABORT Transaction discarded because of previous errors.");
         }
-        let writes = q
-            .iter()
-            .any(|c| self.may_write(&String::from_utf8_lossy(&c[0]).to_ascii_lowercase(), c));
+        let writes = q.iter().any(|c| self.may_write(&cmd::word(&c[0]), c));
         // (the slot of the transaction moved, or began to, after its commands were queued)
         if let (Some(sl), Some(v)) = (self.multi_slot.take(), self.kv.cluster()) {
             match v.route(&[sl], writes, self.cluster_ro) {
@@ -1628,10 +1630,7 @@ impl Session {
         // (there may be millions of them, and once the first has run none of this can be refused)
         let tables = crate::refuse::run(|| {
             crate::refuse::room(q.len().saturating_mul(100));
-            let names: Vec<String> = q
-                .iter()
-                .map(|c| String::from_utf8_lossy(&c[0]).to_ascii_lowercase())
-                .collect();
+            let names: Vec<String> = q.iter().map(|c| cmd::word(&c[0])).collect();
             let together: Vec<bool> = q
                 .iter()
                 .zip(&names)
@@ -1693,11 +1692,11 @@ impl Session {
             }
             if j < q.len() {
                 // (what changes something has been done: "nothing was run" is no answer after it)
-                let sub = q[j].get(1).map(|x| x.to_ascii_lowercase()).unwrap_or_default();
+                let sub = q[j].get(1).map(|x| cmd::word(x)).unwrap_or_default();
                 let looks = match names[j].as_str() {
-                    "config" => sub == b"get",
-                    "script" => sub == b"exists",
-                    "function" => matches!(sub.as_slice(), b"list" | b"stats" | b"dump"),
+                    "config" => sub == "get",
+                    "script" => sub == "exists",
+                    "function" => matches!(sub.as_str(), "list" | "stats" | "dump"),
                     n => matches!(n, "info" | "memory" | "lastsave" | "object" | "debug"),
                 };
                 first &= looks;
@@ -1874,7 +1873,7 @@ impl Session {
     }
 
     fn session_cmd_in(&mut self, name: &str, a: &[Bytes], out: &mut Vec<u8>) -> Option<Reply> {
-        let s = |x: &[u8]| String::from_utf8_lossy(x).to_string();
+        let s = text;
         Some(match name {
             "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro" => {
                 self.deep.set(true);
@@ -1900,7 +1899,7 @@ impl Session {
             }
             "script" => self.kv.script_cmd(a),
             "function" => {
-                let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
+                let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
                 if self.read_only && matches!(sub.as_str(), "load" | "delete" | "flush" | "restore") {
                     Reply::err("NOPERM User has no permissions to run the 'function' command")
                 } else {
@@ -2078,26 +2077,20 @@ impl Session {
         let mut setname = None;
         while i < a.len() {
             if eq(&a[i], "auth") && i + 2 < a.len() {
-                let (u, p) = (
-                    String::from_utf8_lossy(&a[i + 1]).to_string(),
-                    String::from_utf8_lossy(&a[i + 2]).to_string(),
-                );
+                let (u, p) = (text(&a[i + 1]), text(&a[i + 2]));
                 if self.kv.cfg.auth.is_some() && !self.try_auth(&u, &p) {
                     return Reply::err("WRONGPASS invalid username-password pair or user is disabled.");
                 }
                 i += 3;
             } else if eq(&a[i], "setname") && i + 1 < a.len() {
-                let n = String::from_utf8_lossy(&a[i + 1]).to_string();
+                let n = text(&a[i + 1]);
                 if n.bytes().any(|c| c <= b' ' || c > b'~') {
                     return Reply::err("ERR Client names cannot contain spaces, newlines or special characters.");
                 }
                 setname = Some(n);
                 i += 2;
             } else {
-                return Reply::err(format!(
-                    "ERR Syntax error in HELLO option '{}'",
-                    String::from_utf8_lossy(&a[i])
-                ));
+                return Reply::err(format!("ERR Syntax error in HELLO option '{}'", text(&a[i])));
             }
         }
         if !self.authed {
@@ -2138,7 +2131,7 @@ impl Session {
 
     /// CLIENT KILL addr, or CLIENT KILL with filters (ID, TYPE, USER, ADDR, LADDR, SKIPME, MAXAGE).
     fn client_kill(&mut self, a: &[Bytes]) -> Reply {
-        let st = |x: &[u8]| String::from_utf8_lossy(x).to_string();
+        let st = text;
         let old = a.len() == 3;
         let (mut id, mut kind, mut user, mut addr, mut laddr) = (None, None, None, None, None);
         let (mut skipme, mut maxage) = (true, None::<u64>);
@@ -2151,13 +2144,13 @@ impl Session {
                     return cmd::syntax();
                 }
                 let v = &a[i + 1];
-                match String::from_utf8_lossy(&a[i]).to_ascii_lowercase().as_str() {
+                match cmd::word(&a[i]).as_str() {
                     "id" => match crate::num::parse_i64(v) {
                         Some(n) if n > 0 => id = Some(n as u64),
                         _ => return Reply::err("ERR client-id should be greater than 0"),
                     },
                     "type" => {
-                        let t = st(v).to_ascii_lowercase();
+                        let t = cmd::word(v);
                         if !matches!(t.as_str(), "normal" | "master" | "replica" | "slave" | "pubsub") {
                             return Reply::err(format!("ERR Unknown client type '{}'", st(v)));
                         }
@@ -2180,7 +2173,7 @@ impl Session {
                     }
                     "addr" => addr = Some(st(v)),
                     "laddr" => laddr = Some(st(v)),
-                    "skipme" => match st(v).to_ascii_lowercase().as_str() {
+                    "skipme" => match cmd::word(v).as_str() {
                         "yes" => skipme = true,
                         "no" => skipme = false,
                         _ => return cmd::syntax(),
@@ -2246,7 +2239,7 @@ impl Session {
         let mut i = 3;
         while i < a.len() {
             let more = i + 1 < a.len();
-            match String::from_utf8_lossy(&a[i]).to_ascii_lowercase().as_str() {
+            match cmd::word(&a[i]).as_str() {
                 "redirect" if more => {
                     i += 1;
                     if t.redirect != 0 {
@@ -2272,7 +2265,7 @@ impl Session {
             }
             i += 1;
         }
-        match String::from_utf8_lossy(&a[2]).to_ascii_lowercase().as_str() {
+        match cmd::word(&a[2]).as_str() {
             "on" => {
                 if !t.bcast && !prefixes.is_empty() {
                     return Reply::err("ERR PREFIX option requires BCAST mode to be enabled");
@@ -2297,7 +2290,7 @@ impl Session {
         if a.len() < 2 {
             return cmd::wrong_args("client");
         }
-        let sub = String::from_utf8_lossy(&a[1]).to_ascii_lowercase();
+        let sub = cmd::word(&a[1]);
         let mut clients = self.kv.clients.lock().unwrap_or_else(|p| p.into_inner());
         let me = self.id;
         // (the query buffer of this client holds the command it runs now)
@@ -2324,7 +2317,7 @@ impl Session {
         match sub.as_str() {
             "id" => Reply::Int(me as i64),
             "setname" if a.len() == 3 => {
-                let n = String::from_utf8_lossy(&a[2]).to_string();
+                let n = text(&a[2]);
                 if n.bytes().any(|c| c <= b' ' || c > b'~') {
                     return Reply::err("ERR Client names cannot contain spaces, newlines or special characters.");
                 }
@@ -2338,11 +2331,11 @@ impl Session {
                 _ => Reply::Nil,
             },
             "setinfo" if a.len() == 4 => {
-                let v = String::from_utf8_lossy(&a[3]).to_string();
+                let v = text(&a[3]);
                 if v.bytes().any(|c| !(b'!'..=b'~').contains(&c)) {
                     return Reply::err(format!(
                         "ERR {} cannot contain spaces, newlines or special characters.",
-                        String::from_utf8_lossy(&a[2]).to_ascii_lowercase()
+                        cmd::word(&a[2])
                     ));
                 }
                 let Some(c) = clients.get_mut(&me) else {
@@ -2353,7 +2346,7 @@ impl Session {
                 } else if eq(&a[2], "lib-ver") {
                     c.lib_ver = v;
                 } else {
-                    return Reply::err(format!("ERR Unrecognized option '{}'", String::from_utf8_lossy(&a[2])));
+                    return Reply::err(format!("ERR Unrecognized option '{}'", text(&a[2])));
                 }
                 Reply::Ok
             }
@@ -2366,12 +2359,10 @@ impl Session {
                 Reply::Verbatim(s)
             }
             "info" => Reply::Verbatim(clients.get(&me).map(|c| line(me, c) + "\n").unwrap_or_default()),
-            "no-evict" | "no-touch" if a.len() == 3 => {
-                match String::from_utf8_lossy(&a[2]).to_ascii_lowercase().as_str() {
-                    "on" | "off" => Reply::Ok,
-                    _ => cmd::syntax(),
-                }
-            }
+            "no-evict" | "no-touch" if a.len() == 3 => match cmd::word(&a[2]).as_str() {
+                "on" | "off" => Reply::Ok,
+                _ => cmd::syntax(),
+            },
             "help" => Reply::Array(
                 [
                     "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
@@ -2388,7 +2379,7 @@ impl Session {
                 .collect(),
             ),
             "unblock" if a.len() == 3 || a.len() == 4 => {
-                let mode = a.get(3).map(|m| String::from_utf8_lossy(m).to_ascii_lowercase());
+                let mode = a.get(3).map(|m| cmd::word(m));
                 let error = match mode.as_deref() {
                     None | Some("timeout") => false,
                     Some("error") => true,
@@ -2399,7 +2390,7 @@ impl Session {
                     _ => Reply::err("ERR value is not an integer or out of range"),
                 }
             }
-            "reply" if a.len() == 3 => match String::from_utf8_lossy(&a[2]).to_ascii_lowercase().as_str() {
+            "reply" if a.len() == 3 => match cmd::word(&a[2]).as_str() {
                 "on" => {
                     self.reply_off.set(false);
                     self.reply_skip.set(0);
@@ -2429,7 +2420,7 @@ impl Session {
                 if t < 0 {
                     return Reply::err("ERR timeout is negative");
                 }
-                let all = match a.get(3).map(|m| String::from_utf8_lossy(m).to_ascii_lowercase()) {
+                let all = match a.get(3).map(|m| cmd::word(m)) {
                     None => true,
                     Some(m) if m == "all" => true,
                     Some(m) if m == "write" => false,
@@ -2450,7 +2441,7 @@ impl Session {
                 let Some(t) = self.kv.ctl.tracking_of(me) else {
                     return Reply::err("ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled");
                 };
-                match String::from_utf8_lossy(&a[2]).to_ascii_lowercase().as_str() {
+                match cmd::word(&a[2]).as_str() {
                     "yes" if t.optin => self.kv.ctl.set_caching(me, Some(true)),
                     "yes" => {
                         return Reply::err(
@@ -2525,7 +2516,7 @@ impl Session {
             }
             _ => Reply::err(format!(
                 "ERR unknown subcommand or wrong number of arguments for '{}'. Try CLIENT HELP.",
-                String::from_utf8_lossy(&a[1])
+                text(&a[1])
             )),
         }
     }
@@ -2592,8 +2583,14 @@ pub(crate) fn script_keys(name: &str, argv: &[Bytes]) -> Option<Vec<usize>> {
     })
 }
 
+/// A name or a value of a command of the session, as text. A client may send one of any length, and what is not text takes
+/// three times as much: none that means anything has as many bytes as are left of it.
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(&b[..b.len().min(64 << 10)]).into_owned()
+}
+
 fn is_other_command(name: &[u8]) -> bool {
-    let n = String::from_utf8_lossy(name).to_ascii_lowercase();
+    let n = cmd::word(name);
     matches!(
         n.as_str(),
         "ping"
@@ -3123,7 +3120,7 @@ fn served(a: &[Bytes], changes: bool, f: impl FnOnce() -> Option<Reply>) -> Opti
 
 fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
     let name = cmd::word(&a[0]);
-    let s = |x: &[u8]| String::from_utf8_lossy(x).to_string();
+    let s = text;
     Some(match name.as_str() {
         "ping" => match a.len() {
             1 => Reply::Simple("PONG".into()),
@@ -3145,10 +3142,7 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             ])
         }
         "info" => {
-            let want: Vec<String> = a[1..]
-                .iter()
-                .map(|x| String::from_utf8_lossy(x).to_ascii_lowercase())
-                .collect();
+            let want: Vec<String> = a[1..].iter().map(|x| cmd::word(x)).collect();
             Reply::Verbatim(info(kv, &want))
         }
         "publish" => match a.len() {
@@ -3156,7 +3150,7 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             _ => cmd::wrong_args("publish"),
         },
         "pubsub" => {
-            let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
+            let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             match sub.as_str() {
                 "channels" => Reply::bulks(kv.ps.channels(a.get(2).map(|x| x.as_slice()))),
                 "numsub" => Reply::Map(
@@ -3170,12 +3164,12 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             }
         }
         "config" => {
-            let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
+            let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             match sub.as_str() {
                 "get" if a.len() >= 3 => {
                     let mut m = Vec::new();
                     for p in &a[2..] {
-                        let p = s(p).to_ascii_lowercase();
+                        let p = cmd::word(p);
                         for c in config_names() {
                             if crate::glob::matches(p.as_bytes(), c.as_bytes())
                                 && !m.iter().any(|(k, _): &(Reply, Reply)| *k == Reply::str(c))
@@ -3188,7 +3182,7 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                 }
                 "set" if a.len() >= 4 && a.len().is_multiple_of(2) => {
                     for p in a[2..].chunks(2) {
-                        let (k, v) = (s(&p[0]).to_ascii_lowercase(), s(&p[1]));
+                        let (k, v) = (cmd::word(&p[0]), s(&p[1]));
                         let k = ALIASES
                             .iter()
                             .find(|(x, _)| *x == k)
@@ -3260,7 +3254,7 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             }
         }
         "command" => {
-            let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
+            let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             let specs: Vec<&cmd::Spec> = cmd::all()
                 .into_iter()
                 .filter(|s| s.flags & cmd::INTERNAL == 0)
@@ -3294,7 +3288,7 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                     }
                     // (scripts: the keys follow their number)
                     None if matches!(
-                        String::from_utf8_lossy(&a[2]).to_ascii_lowercase().as_str(),
+                        cmd::word(&a[2]).as_str(),
                         "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro"
                     ) && a.len() >= 5 =>
                     {
@@ -3332,7 +3326,7 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
         "wait" => wait(kv, a, Some(Duration::from_secs(60)), &crate::time_is_up),
         "waitaof" => Reply::Array(vec![Reply::Int(kv.aof.is_some() as i64), Reply::Int(0)]),
         "slowlog" => {
-            let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
+            let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             match sub.as_str() {
                 "get" => Reply::Array(vec![]),
                 "len" => Reply::Int(0),
@@ -3341,7 +3335,7 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             }
         }
         "memory" => {
-            let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
+            let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             match sub.as_str() {
                 "usage" if a.len() >= 3 => {
                     let h = kv.db.hash(&a[2]);

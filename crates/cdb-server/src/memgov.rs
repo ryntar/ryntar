@@ -269,6 +269,9 @@ fn meter(n: isize) {
 
 #[cold]
 fn metered(n: isize) {
+    if INNER.get() {
+        return;
+    }
     if STOPPABLE.get() && may_end() {
         TAKEN.set(TAKEN.get().min(0));
         return;
@@ -353,6 +356,8 @@ pub fn granted(bytes: usize) {
 thread_local! {
     /// Whether a [`command`] runs.
     static IN_COMMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`inner`].
+    static INNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`stoppable`].
     static STOPPABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the [`request`] of the thread has asked for with [`reserve`].
@@ -475,9 +480,11 @@ pub fn request<T>(f: impl FnOnce() -> T) -> T {
         asked: usize,
         held: usize,
         taken: isize,
+        inner: bool,
     }
     impl Drop for Back {
         fn drop(&mut self) {
+            INNER.set(self.inner);
             let changed = has_changed();
             PHASE.set(self.phase);
             ASKED.set(self.asked);
@@ -502,6 +509,7 @@ pub fn request<T>(f: impl FnOnce() -> T) -> T {
         asked,
         held,
         taken: TAKEN.get(),
+        inner: INNER.replace(false),
     };
     TAKEN.set(match _back.phase {
         Phase::None => 0,
@@ -589,6 +597,16 @@ pub fn apart<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Runs a change that is only made where things are as they were seen; `false`: they are not, and nothing was changed.
+/// The request then tries again, and may be ended as before.
+pub fn if_unchanged(f: impl FnOnce() -> EsResult<bool>) -> EsResult<bool> {
+    let r = apart(f);
+    if !matches!(r, Ok(false)) {
+        commit();
+    }
+    r
+}
+
 /// Runs a short last step of a long job, one that must not be left half way, and then the job goes on as before: it may
 /// be ended again. A job that takes long (a snapshot, a restore) is made of work that may be ended anywhere, because
 /// what it has done so far is taken back when it is dropped, and of such steps.
@@ -624,13 +642,15 @@ pub fn command(f: &mut dyn FnMut()) -> Option<String> {
         }
     });
     // (the command runs in no other: a script or a transaction is one, too)
-    struct Outermost(bool);
+    struct Outermost(bool, bool);
     impl Drop for Outermost {
         fn drop(&mut self) {
             IN_COMMAND.set(!self.0);
+            INNER.set(self.1);
         }
     }
-    let outermost = Outermost(!IN_COMMAND.replace(true));
+    let outermost = Outermost(!IN_COMMAND.replace(true), INNER.replace(false));
+    let before = TAKEN.get();
     let mut left = 0;
     let vain = VAIN.get();
     let done = guarded(|| {
@@ -643,11 +663,44 @@ pub fn command(f: &mut dyn FnMut()) -> Option<String> {
         });
         Ok(())
     });
-    // (the journal and the replicas get what it did after this: a part of what it takes)
+    // (the journal and the replicas get what it did after this: a part of what it takes. Of a script they get what all
+    // its commands did: the last one that asked asked for that, too)
     if outermost.0 {
-        TAKEN.set(left);
+        TAKEN.set(if outermost.1 && left >= 0 { before + left } else { left });
     }
     done.err().map(|e| e.reason)
+}
+
+/// Whether there is room for `bytes` that work outside of a [`command`], or around one, takes now; why there is not. What
+/// it has room for already stays.
+pub fn asks(bytes: usize) -> Option<String> {
+    let before = TAKEN.get();
+    let no = command(&mut || reserve(bytes));
+    TAKEN.set(before);
+    if no.is_none() {
+        granted(bytes);
+    }
+    no
+}
+
+/// Runs an interpreter: what it takes has a limit of its own and is not told of ([`watch_unstoppable`]), but for what the
+/// commands it calls take.
+pub fn inner<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            INNER.set(self.0);
+        }
+    }
+    let _back = Back(INNER.replace(true));
+    f()
+}
+
+/// `new` bytes are taken from another allocator than that of the program, for `old` that were taken there before. False:
+/// they are refused.
+pub fn takes(new: usize, old: usize) -> bool {
+    let grows = if new > old { new } else { 0 };
+    admitted(grows, new as isize - old as isize)
 }
 
 fn with_stop<T>(on: bool, f: impl FnOnce() -> T) -> T {
@@ -1015,9 +1068,18 @@ pub fn take(bytes: usize, what: &str) {
         }
         // (only what was asked for: work that cannot be refused takes what it takes)
     }
-    if may_raise() {
+}
+
+/// What is made once and stays (a dictionary): [`take`] for the about `bytes` of it before the first use, and where it is
+/// made nothing is refused.
+pub fn once<T>(it: &'static cdb_common::sync::LazyLock<T>, there: &AtomicBool, bytes: usize, what: &str) -> &'static T {
+    if !there.load(Ordering::Relaxed) {
+        take(bytes, what);
         granted(bytes);
+        let _ = &**it;
+        there.store(true, Ordering::Relaxed);
     }
+    it
 }
 
 thread_local! {
@@ -1234,6 +1296,7 @@ pub fn init(limit: usize, total: usize) -> Sizes {
             }
         }
         n => {
+            // (it is a critical section of the map that takes them)
             let looks = may_raise();
             made(n, "<map>");
             if looks {

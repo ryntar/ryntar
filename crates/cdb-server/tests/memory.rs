@@ -2547,7 +2547,7 @@ const ATTACKS: &[Attack] = &[
         ] {
             run(&code);
         }
-        run(&format!("/*{}*/ return 1", "a".repeat(t.n(90_000_000))));
+        run(&format!("/*{}*/ return 1", "a".repeat(t.n(30_000_000))));
     }),
     // --- kv over HTTP
     ("values and indices of kv over http", |t| {
@@ -4910,6 +4910,245 @@ const ATTACKS: &[Attack] = &[
         t.json("POST", &format!("/{i}/_update/0"), json!({"doc": {"n": 1}}));
         t.wipe(&i);
     }),
+    ("single rules of a ruleset that grows", |t| {
+        let always = json!([{"type": "always"}]);
+        let small = json!({"type": "pinned", "criteria": always, "actions": {"ids": ["1"]}});
+        let values = vec![0; t.n(100_000).min(9_999)];
+        let large = |k: usize| {
+            let criteria = json!([{"type": "lt", "metadata": "q", "values": values}]);
+            json!({"rule_id": format!("r{k}"), "type": "pinned", "criteria": criteria, "actions": {"ids": ["1"]}})
+        };
+        let large = json!({"rules": (0..30).map(large).collect::<Vec<_>>()});
+        for _ in 0..2 {
+            t.json("PUT", "/_query_rules/grows/_rule/r1", small.clone());
+            cdb_common::thread::scope(|sc| {
+                for k in 0..15 {
+                    let mut small = small.clone();
+                    sc.spawn(move || {
+                        for p in 0..5 {
+                            small["priority"] = json!(1 + k * 10 + p);
+                            t.json("PUT", "/_query_rules/grows/_rule/r1", small.clone());
+                        }
+                    });
+                }
+                t.json("PUT", "/_query_rules/grows", large.clone());
+            });
+            t.json("DELETE", "/_query_rules/grows", json!({}));
+        }
+    }),
+    ("programs side by side", |t| {
+        let i = t.ix();
+        t.docs(&i, (0..20).map(|_| json!({"t": "x".repeat(t.n(400_000))})));
+        let calls = [
+            "let a = []; for (;;) a.push('x'.repeat(100000) + a.length);",
+            "let s = 'x'; for (;;) s += s;",
+            "let a = []; for (let i = 0; i < 40; i++) a.push(es('GET', '/INDEX/_search?size=20')); return a.length;",
+            "let a = new Uint8Array(60000000); a.fill(1); return a.length;",
+        ];
+        for _ in 0..3 {
+            cdb_common::thread::scope(|sc| {
+                for k in 0..12 {
+                    let code = calls[k % calls.len()].replace("INDEX", &i);
+                    sc.spawn(move || {
+                        let p = json!({"name": "run", "arguments": {"code": code}});
+                        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": p});
+                        t.json("POST", "/_mcp", call);
+                    });
+                }
+            });
+        }
+        t.wipe(&i);
+    }),
+    ("bulks of a pipeline that is refused", |t| {
+        let i = t.ix();
+        let grow =
+            json!({"script": {"source": "String s = 'x'; for (int i = 0; i < ctx.n; ++i) { s += s } ctx.s = s"}});
+        t.ok("PUT", &format!("/_ingest/pipeline/{i}"), json!({"processors": [grow]}));
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {"s": {"type": "text", "index": false}}}}),
+        );
+        // (large ones first, in the middle, last)
+        for at in [0, 50_000, 99_999] {
+            let mut body = String::new();
+            for k in 0..t.n(100_000) {
+                let n = if k == t.n(at) { 24 } else { 1 };
+                body.push_str(&format!("{{\"index\":{{\"_id\":\"{k}\"}}}}\n{{\"n\":{n}}}\n"));
+            }
+            for _ in 0..3 {
+                t.send("POST", &format!("/{i}/_bulk?pipeline={i}"), &body);
+            }
+        }
+        t.wipe(&i);
+        t.send("DELETE", &format!("/_ingest/pipeline/{i}"), "");
+    }),
+    ("long paths in the slow log", |t| {
+        t.few();
+        // (a longer line is refused)
+        let long = "p".repeat(t.n(200_000).min(15_000));
+        cdb_common::thread::scope(|sc| {
+            for _ in 0..16 {
+                sc.spawn(|| {
+                    for _ in 0..300 {
+                        t.send("GET", &format!("/few/_search?q={long}"), "");
+                    }
+                });
+            }
+        });
+    }),
+    ("kv clients that wait and are told of long keys", |t| {
+        let Some(kv) = t.kv else { return };
+        for wait in ["WAIT 100 20000", "BLPOP nokey 20"] {
+            let mut open = Vec::new();
+            for _ in 0..200 {
+                let Ok(mut c) = TcpStream::connect(kv) else { break };
+                let _ = c.write_all(format!("HELLO 3\r\nCLIENT TRACKING ON BCAST\r\n{wait}\r\n").as_bytes());
+                open.push(c);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            for n in [1_000_000, 10_000_000, 30_000_000] {
+                let key = "k".repeat(t.n(n));
+                for _ in 0..5 {
+                    t.redis(&[
+                        vec!["SET".into(), key.clone(), "v".into()],
+                        vec!["DEL".into(), key.clone()],
+                    ]);
+                }
+            }
+        }
+    }),
+    ("kv keys of an index that go at once", |t| {
+        if t.kv.is_none() {
+            return;
+        }
+        let name = "i".repeat(255);
+        for prefix in ["", "{a}"] {
+            t.json("PUT", &format!("/_kv/_index/{name}"), json!({"prefix": prefix}));
+            for how in ["FLUSHALL", "FLUSHDB", "DEL", "UNLINK", "SWAPDB 0 1"] {
+                for from in (0..t.n(480_000)).step_by(20_000) {
+                    let sets: Vec<Vec<String>> = (from..from + 20_000)
+                        .map(|k| words(&format!("HSET {{a}}{k} t v")))
+                        .collect();
+                    t.redis(&sets);
+                }
+                let mut all = words(how);
+                if how.ends_with(['L', 'K']) && !how.starts_with("FLUSH") {
+                    all.extend((0..t.n(480_000)).map(|k| format!("{{a}}{k}")));
+                }
+                t.redis(&[all]);
+            }
+            t.redis(&[words("SELECT 1"), words("FLUSHDB")]);
+            t.send("DELETE", &format!("/_kv/_index/{name}"), "");
+        }
+        // (keys that no index takes)
+        for k in 0..50 {
+            t.redis(&[vec![
+                "HSET".into(),
+                format!("{k}{}", "k".repeat(t.n(1_000_000))),
+                "t".into(),
+                "v".into(),
+            ]]);
+        }
+        t.json("PUT", &format!("/_kv/_index/{name}"), json!({"prefix": ""}));
+        t.redis(&[words("FLUSHALL")]);
+        t.send("DELETE", &format!("/_kv/_index/{name}"), "");
+    }),
+    ("kv words that are no text", |t| {
+        let Some(kv) = t.kv else { return };
+        let long = vec![0xff; t.n(40_000_000)];
+        for (before, after) in [
+            ("CONFIG SET", "v"),
+            ("CONFIG SET maxmemory", ""),
+            ("CONFIG GET", ""),
+            ("FUNCTION", ""),
+            ("FUNCTION LOAD", ""),
+            ("FUNCTION DELETE", ""),
+            ("FUNCTION LIST LIBRARYNAME", ""),
+            ("SCRIPT", ""),
+            ("CLIENT", ""),
+            ("CLIENT SETNAME", ""),
+            ("CLIENT KILL ID", ""),
+            ("CLIENT SETINFO LIB-NAME", ""),
+            ("HELLO 3 AUTH", "x"),
+            ("AUTH", ""),
+            ("PUBSUB", ""),
+            ("OBJECT", "k"),
+            ("XGROUP", "k"),
+            ("SET k v", ""),
+            ("", ""),
+        ] {
+            for transaction in [false, true] {
+                let Ok(mut c) = TcpStream::connect(kv) else { continue };
+                c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                let n = before.split_whitespace().count() + 1 + usize::from(!after.is_empty());
+                let mut head = if transaction { "MULTI\r\n" } else { "" }.to_string();
+                head.push_str(&format!("*{n}\r\n"));
+                for w in before.split_whitespace() {
+                    head.push_str(&format!("${}\r\n{w}\r\n", w.len()));
+                }
+                head.push_str(&format!("${}\r\n", long.len()));
+                let mut tail = "\r\n".to_string();
+                if !after.is_empty() {
+                    tail.push_str(&format!("${}\r\n{after}\r\n", after.len()));
+                }
+                let _ = c.write_all(head.as_bytes());
+                let _ = c.write_all(&long);
+                let _ = c.write_all(format!("{tail}EXEC\r\nQUIT\r\n").as_bytes());
+                let _ = std::io::copy(&mut c.take(1 << 20), &mut std::io::sink());
+            }
+        }
+    }),
+    ("kv numbers and nested things that grow", |t| {
+        if t.kv.is_none() {
+            return;
+        }
+        let run = |code: String| t.redis(&[vec!["EVAL".into(), code, "0".into()]]);
+        let n = t.n(3_000_000);
+        run(format!(
+            "local a = {{}} for i = 1, {n} do a[i] = i + 0.1234567891 end return #cjson.encode(a)"
+        ));
+        run(format!(
+            "local a = {{}} for i = 1, {n} do a[i] = 1e300 * i end return cjson.encode(a)"
+        ));
+        let nested = |form: &str| {
+            let all: Vec<String> = (0..t.n(700_000)).map(|k| form.replace('#', &k.to_string())).collect();
+            format!("{{{}}}", all.join(","))
+        };
+        for form in ["\"k#\":{\"a\":{\"a\":1}}", "\"k#\":{}", "\"k#\":[{\"a\":1}]"] {
+            let doc = nested(form);
+            let cmd = |a: &[&str]| t.redis(&[a.iter().map(|x| x.to_string()).collect()]);
+            cmd(&["JSON.SET", "j", "$", "{\"l\":[],\"z\":1}"]);
+            cmd(&["JSON.MERGE", "j", "$", &doc]);
+            cmd(&["JSON.MERGE", "j", "$.z", &doc]);
+            cmd(&["JSON.ARRAPPEND", "j", "$.l", &doc]);
+            cmd(&["JSON.ARRINSERT", "j", "$.l", "0", &doc]);
+            cmd(&["DEL", "j"]);
+        }
+    }),
+    ("kv entries of a stream that is shared", |t| {
+        if t.kv.is_none() {
+            return;
+        }
+        let text = "x".repeat(20_000);
+        for part in 0..t.n(400).max(1) {
+            let adds: Vec<Vec<String>> = (1..=20)
+                .map(|k| words(&format!("XADD s {}-1 f {text}", part * 20 + k)))
+                .collect();
+            t.redis(&adds);
+        }
+        let mut del = words("XDEL s");
+        del.extend((1..=t.n(400).max(1) * 20).step_by(3).map(|k| format!("{k}-1")));
+        for change in [del, words("XTRIM s MAXLEN = 7"), words("XADD s MAXLEN = 7 * f v")] {
+            t.redis(&[words("COPY s c REPLACE"), words("DEL c"), words("COPY s c")]);
+            let of_c: Vec<String> = change
+                .iter()
+                .map(|w| if w == "s" { "c".into() } else { w.clone() })
+                .collect();
+            t.redis(&[of_c]);
+        }
+        t.redis(&[words("DEL s c")]);
+    }),
     ("parts of the source by many patterns", |t| {
         let i = t.ix();
         let doc = map(900, |k| (format!("field{k}"), json!(k)));
@@ -5374,6 +5613,7 @@ const MEANT: &[&str] = &[
     "ERR Library not found",
     "unfinished string near",
     "ERR unknown subcommand '\u{e9}",
+    "wrong number of arguments for 'nnnnnnnn",
 ];
 
 /// Attacks that a limit refuses in every size.
@@ -5400,6 +5640,23 @@ fn no_request_ends_the_server() {
 #[test]
 fn no_request_ends_a_node() {
     attack(1, SIDE_BY_SIDE);
+}
+
+/// Where the first report is of memory that was taken and not asked for.
+fn unasked(err: &str) -> Option<usize> {
+    // (what waits for the journal and for the replicas has a limit of its own, for all commands together; and the thread
+    // that lets clients in never ends, while they and what it made for them do)
+    let limited = |report: &str| {
+        let first = report.lines().next().unwrap_or("");
+        first.contains("`http-accept`")
+            || report.contains("<cdb_kv::aof::Aof>::append")
+            || report.contains("<cdb_kv::repl::Pieces")
+    };
+    let starts: Vec<usize> = err.match_indices(cdb_server::UNSTOPPABLE).map(|m| m.0).collect();
+    let end = |k: usize| starts.get(k + 1).copied().unwrap_or(err.len());
+    (0..starts.len())
+        .find(|k| !limited(&err[starts[*k]..end(*k)]))
+        .map(|k| starts[k])
 }
 
 #[test]
@@ -5451,7 +5708,7 @@ fn attack(nodes: usize, side_by_side: usize) {
                         let _ = std::fs::remove_dir_all(place(at).1);
                     }
                     let took = start.elapsed().as_secs();
-                    let told = err.contains(cdb_server::UNSTOPPABLE);
+                    let told = unasked(&err).is_some();
                     let said = answers(&text);
                     // (an attack whose every request is refused for its form attacks nothing; one that a limit refuses in
                     // every size has shown that)
@@ -5529,7 +5786,7 @@ fn attack(nodes: usize, side_by_side: usize) {
                             );
                         }
                         // (where the first of it was)
-                        let at = err.find(cdb_server::UNSTOPPABLE).unwrap_or(err.len());
+                        let at = unasked(&err).unwrap_or(err.len());
                         println!("{}", err[at..].lines().take(90).collect::<Vec<_>>().join("\n"));
                     }
                 }

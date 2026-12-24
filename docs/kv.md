@@ -166,7 +166,7 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
   notifications (`notify-keyspace-events`, expiry and eviction events included).
 - **Bitmaps, HyperLogLog, geo:** `SETBIT GETBIT BITCOUNT BITPOS BITOP BITFIELD BITFIELD_RO`, `PFADD PFCOUNT
   PFMERGE`, `GEOADD GEOHASH GEOPOS GEODIST GEORADIUS GEORADIUSBYMEMBER (and _RO) GEOSEARCH GEOSEARCHSTORE`
-- **Scripts:** `EVAL EVALSHA SCRIPT FUNCTION FCALL` and their `_RO` forms (Lua)
+- **Scripts:** `EVAL EVALSHA SCRIPT FUNCTION FCALL` and their `_RO` forms (Lua); the name of a library has at most 64 KB
 - **Databases and copies of values:** `SELECT 0..15 MOVE SWAPDB COPY ... DB`, `DUMP RESTORE`, `SORT SORT_RO`
 - **JSON:** the `JSON.*` commands of RedisJSON, with JSONPath and the legacy paths
 - **Search:** `FT.CREATE SEARCH AGGREGATE INFO DROPINDEX ALTER TAGVALS _LIST` of RediSearch 2.10 (dialect 1, TFIDF
@@ -232,6 +232,12 @@ curl 'localhost:9200/users/_search?q=city:Oslo'
 The index belongs to the hashes: after a crash, or a change of the primary, documents under the prefix whose hash is
 gone are deleted (with an empty prefix none are, as nothing would tell them from documents written by others). The hashes that exist when the index is declared are indexed at once; the answer counts them in `indexed`,
 and those the index does not take (a value that does not fit the mapping) in `refused`, with the first errors.
+A key is the `_id` of its document, which may have 512 bytes: hashes with longer keys are not indexed, and the log says so.
+
+Changes wait in a queue until they are indexed. When too many wait, the module notes only that it is behind, and looks
+through the hashes and the documents once the queue is empty. Deleted hashes that nothing would find that way have to stay in
+the queue; while it is full of them, commands that take memory get `OOM command not allowed: too many deleted hashes still
+have to leave their indexes, try again later.`
 
 **A stream into an index.** A sink reads a stream with a consumer group and bulk-indexes its entries; an
 entry is acknowledged once its document is in, so a crash between the two sends it again under the same id.

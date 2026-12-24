@@ -269,7 +269,7 @@ pub fn slowlog(
         })
         .unwrap_or_default();
     let mut line = json!({
-        "type": "slowlog", "ts": now_ns() / 1_000_000, "endpoint": endpoint, "path": path, "status": status,
+        "type": "slowlog", "ts": now_ns() / 1_000_000, "endpoint": endpoint, "path": crate::util::shortened(path), "status": status,
         "took_ms": took.as_secs_f64() * 1e3, "total_ms": total.map(|d| d.as_secs_f64() * 1e3),
         "trace_id": trace.map(|t| t.trace_id.clone()), "source": src, "stages": stages,
     });
@@ -287,6 +287,9 @@ enum LogMsg {
     Flush(cdb_common::sync::mpsc::Sender<()>),
 }
 
+/// The bytes of the lines that wait.
+static LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 static LOG_TX: OnceLock<Option<cdb_common::sync::mpsc::SyncSender<LogMsg>>> = OnceLock::new();
 
 /// Starts a writer thread that writes the queued lines to `out`, one per line, in order; `None` if the thread could
@@ -303,6 +306,9 @@ fn log_writer<W: std::io::Write + Send + 'static>(
                 match m {
                     LogMsg::Line(l) => {
                         let _ = writeln!(out, "{l}");
+                        // (one that came another way was not counted)
+                        let less = |n: usize| Some(n.saturating_sub(l.len()));
+                        let _ = LINES.try_update(Ordering::Relaxed, Ordering::Relaxed, less);
                     }
                     LogMsg::Flush(done) => {
                         let _ = out.flush();
@@ -341,11 +347,16 @@ fn log_drain(tx: &cdb_common::sync::mpsc::SyncSender<LogMsg>, timeout: Duration)
 
 /// Writes a slow log line to stderr on a background thread: the connection thread does not wait for the write
 /// (stderr may be a file on a slow disk, and the next request of a kept-alive connection would wait behind it).
-/// A full queue (4,096 lines) makes the caller wait rather than drop lines. Lines still queued when the process
+/// A full queue (4,096 lines, or [`most_waiting`]) makes the caller wait rather than drop lines. Lines still queued when the process
 /// exits are lost unless [`flush_slowlog`] ran first (the server calls it on an orderly shutdown).
 fn log_line(line: String) {
     match LOG_TX.get_or_init(|| log_writer(std::io::stderr(), 4096)) {
         Some(tx) => {
+            let n = line.len();
+            while LINES.load(Ordering::Relaxed) > most_waiting() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            LINES.fetch_add(n, Ordering::Relaxed);
             if let Err(e) = tx.send(LogMsg::Line(line)) {
                 if let LogMsg::Line(l) = e.0 {
                     eprintln!("{l}");
@@ -414,7 +425,16 @@ fn rand_hex(bytes: usize) -> String {
 }
 
 static SAMPLE_PPM: AtomicU64 = AtomicU64::new(0);
-static EXPORTER: OnceLock<Mutex<Vec<J>>> = OnceLock::new();
+/// The spans that wait to be sent, and about what they take.
+static EXPORTER: OnceLock<Mutex<(Vec<J>, usize)>> = OnceLock::new();
+
+/// How many bytes may wait: of spans for the collector, and of lines for the slow log.
+fn most_waiting() -> usize {
+    match crate::memgov::GOV.ceiling() {
+        0 => 32 << 20,
+        c => (c / 64).clamp(1 << 20, 32 << 20),
+    }
+}
 
 /// Where the exporter thread sends traces (the endpoint and the service name); `None`: they are dropped.
 static EXPORT_TO: Mutex<Option<(String, String)>> = Mutex::new(None);
@@ -428,7 +448,7 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
         *t = to;
     }
     // (the thread is started with the first server that exports and serves the later ones of the process too)
-    if !wanted || EXPORTER.set(Mutex::new(Vec::new())).is_err() {
+    if !wanted || EXPORTER.set(Mutex::default()).is_err() {
         return;
     }
     cdb_common::thread::Builder::new()
@@ -437,7 +457,7 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
             std::thread::sleep(Duration::from_secs(2));
             let batch: Vec<J> = EXPORTER
                 .get()
-                .and_then(|q| q.lock().ok().map(|mut v| std::mem::take(&mut *v)))
+                .and_then(|q| q.lock().ok().map(|mut v| std::mem::take(&mut *v).0))
                 .unwrap_or_default();
             if batch.is_empty() {
                 continue;
@@ -445,14 +465,26 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
             let Some((ep, service)) = EXPORT_TO.lock().ok().and_then(|t| t.clone()) else {
                 continue;
             };
-            let body = json!({"resourceSpans": [{
-                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
-                "scopeSpans": [{"scope": {"name": "ryntar"}, "spans": batch}]
-            }]});
+            // (as text at once: a tree around the spans would be a copy of them)
+            let made = crate::memgov::job(move || {
+                let service = json!([{"key": "service.name", "value": {"stringValue": service}}]);
+                let mut body = format!(
+                    r#"{{"resourceSpans":[{{"resource":{{"attributes":{service}}},"scopeSpans":[{{"scope":{{"name":"ryntar"}},"spans":"#
+                )
+                .into_bytes();
+                serde_json::to_writer(&mut body, &batch).map_err(|e| crate::error::EsError::illegal(e.to_string()))?;
+                body.extend_from_slice(b"}]}]}");
+                Ok(body)
+            });
+            // (without the memory for it there is no trace)
+            let Ok(body) = made else {
+                count("otlp_exports_total", &[("result", "error")], 1);
+                continue;
+            };
             let r = ureq::post(&ep)
                 .timeout(Duration::from_secs(5))
                 .set("content-type", "application/json")
-                .send_string(&body.to_string());
+                .send_bytes(&body);
             count(
                 "otlp_exports_total",
                 &[("result", if r.is_ok() { "ok" } else { "error" })],
@@ -584,10 +616,24 @@ impl Trace {
             return;
         }
         let Some(q) = EXPORTER.get() else { return };
+        // (nobody waits for a trace: while the queue is full there is none)
+        if q.lock().is_ok_and(|v| v.1 > most_waiting()) {
+            return;
+        }
         let dur = start.elapsed().as_nanos() as u64;
         let end = now_ns();
         let kv = |a: &J| -> Vec<J> {
-            a.as_object().into_iter().flatten().map(|(k, v)| json!({"key": k, "value": {"stringValue": v.as_str().map(String::from).unwrap_or_else(|| v.to_string())}})).collect()
+            a.as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| {
+                    json!({"key": k, "value": {"stringValue": match v.as_str() {
+                        // (a path is as long as the client likes)
+                        Some(s) => crate::util::shortened(s).into_owned(),
+                        None => v.to_string(),
+                    }}})
+                })
+                .collect()
         };
         let mut out = vec![json!({
             "traceId": self.trace_id, "spanId": self.root, "parentSpanId": self.parent.clone().unwrap_or_default(), "name": name, "kind": 2,
@@ -602,9 +648,8 @@ impl Trace {
             }
         }
         if let Ok(mut v) = q.lock() {
-            if v.len() < 20_000 {
-                v.extend(out);
-            }
+            v.1 += out.iter().map(crate::util::json_heap).sum::<usize>();
+            v.0.extend(out);
         }
     }
 }

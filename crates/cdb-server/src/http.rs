@@ -980,7 +980,13 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
                 std::io::copy(&mut r.by_ref().take(n as u64), &mut std::io::sink()).map_err(|_| ReadErr::Closed)?;
                 return Err(ReadErr::Busy(Box::new(e)));
             }
-            crate::memgov::granted(n);
+        }
+        if node {
+            // (what the masters send is limited where it is sent)
+            let copies = if target == "/_internal/raft/propose" { 2 } else { 1 };
+            crate::memgov::granted(copies * n);
+            // (at once: it is there several times while it grows. The other node has the secret, and says how long it is)
+            body.reserve_exact(n);
         }
         let held = if node { None } else { Some(&mut room) };
         if let Err(e) = receive(r, &mut body, n, held, &mut clock, limits) {
@@ -1269,7 +1275,11 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<Vec<u
             for (i, p) in parts.iter().enumerate().skip(1) {
                 let slot = &done[i];
                 sc.spawn(move |_| {
-                    let done = crate::memgov::unstoppable(|| part(p, i + 1 == n));
+                    let done = crate::memgov::unstoppable(|| {
+                        // (there was room for all parts, and a few compressors are kept)
+                        crate::memgov::granted(p.len() / 2 * 3 + (1 << 20));
+                        part(p, i + 1 == n)
+                    });
                     *slot.lock().unwrap_or_else(|e| e.into_inner()) = done;
                 });
             }
@@ -1399,6 +1409,7 @@ fn write_framed(
     // takes, it goes out as it is)
     let room = len < GZIP_PAR_MIN || crate::memgov::fits(len / 2 * 3);
     if accept_gzip && len > 256 && room {
+        crate::memgov::granted(len / 2 * 3);
         if len >= GZIP_PAR_MIN {
             if let Some(c) = gzip_parallel(&body[0]) {
                 body = c;

@@ -221,6 +221,22 @@ impl Shard {
                 .spawn(move || drop(old));
         }
     }
+    /// [`Shard::clear`], with each entry given to `each`: it may keep the key without a copy of it.
+    pub fn clear_into(&mut self, mut each: impl FnMut(Entry)) {
+        self.count = 0;
+        self.mem = 0;
+        self.volatile = 0;
+        for (h, b) in std::mem::take(&mut self.map) {
+            let v = match b {
+                Bucket::One(e) => vec![e],
+                Bucket::Many(v) => v,
+            };
+            if let Some(g) = &mut self.gone {
+                g[h as usize % GONE] = v.iter().map(|e| e.ver).max().unwrap_or(0);
+            }
+            v.into_iter().for_each(&mut each);
+        }
+    }
     /// The first entry at or after `h`, wrapping around: a random pick when `h` is random.
     pub fn at_or_after(&self, h: u64) -> Option<&Entry> {
         self.from(h).next().or_else(|| self.from(0).next()).map(|(_, e)| e)

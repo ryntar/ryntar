@@ -124,9 +124,12 @@ const VALUES: &[(&str, &str)] = &[
     ("members", "JSON.SET members $ <{|N*\"k#\":{\"a\":1},|\"z\":1}>"),
     ("stream", "XADD stream 1-1 {f# v#}!"),
     ("log", ""),
+    ("long", ""),
+    ("some", "SADD some 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255 256 257 258 259 260 261 262 263 264 265 266 267 268 269 270 271 272 273 274 275 276 277 278 279 280 281 282 283 284 285 286 287 288 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319 320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383 384 385 386 387 388 389 390 391 392 393 394 395 396 397 398 399"),
 ];
 
-/// For each command that writes, what it is asked to do.
+/// For each command that writes, what it is asked to do. `~`: it is refused, whatever the memory (`§`: a byte that is no
+/// text).
 const CASES: &[&str] = &[
     "SET str <4000000*y>",
     "SET str <4000000*y> GET",
@@ -192,6 +195,8 @@ const CASES: &[&str] = &[
     "SADD set {x#}!",
     "SADD ints {x#}!",
     "SADD ints one-that-is-no-number",
+    "SADD some one-that-is-no-number",
+    "SADD some {x#}!",
     "SADD new {#}!",
     "SREM set {v#}!",
     "SREM set v1",
@@ -252,6 +257,9 @@ const CASES: &[&str] = &[
     "XADD log * f <4000000*x>",
     "XDEL log {1-#}!",
     "XDEL log 1-20000",
+    "XDEL long {1-#}!",
+    "XTRIM long MAXLEN = 7",
+    "XADD long MAXLEN = 7 * f v",
     "XTRIM log MAXLEN = 5",
     "XTRIM log MINID = 1-39000",
     "XREADGROUP GROUP g two STREAMS log >",
@@ -317,6 +325,9 @@ const CASES: &[&str] = &[
     "JSON.NUMMULTBY arr $[*] 5",
     "JSON.STRAPPEND texts $[*] \"more-of-it-than-there-was\"",
     "JSON.ARRAPPEND arr $ {#}!",
+    "JSON.ARRAPPEND arr $ <{|N*\"k#\":{\"a\":{\"a\":1}},|\"z\":1}>",
+    "JSON.ARRINSERT arr $ 0 <{|N*\"k#\":{\"a\":{\"a\":1}},|\"z\":1}>",
+    "JSON.MERGE arr $ <{|N*\"k#\":{\"a\":{\"a\":1}},|\"z\":1}>",
     "JSON.ARRAPPEND lists $[*] 1",
     "JSON.ARRAPPEND lists $[*] 1 2 3 4 5 6",
     "JSON.ARRINSERT arr $ 0 {#}!",
@@ -340,6 +351,34 @@ const CASES: &[&str] = &[
     "FT.DROPINDEX i0 DD",
     "EVAL <40000*redis.call('SET',KEYS[1],'v')\n> 1 a",
     "EVAL for\u{a0}i=1,40000\u{a0}do\u{a0}redis.call('SET','k'..i,'v')\u{a0}end 0",
+    "EVAL for\u{a0}i=1,40000\u{a0}do\u{a0}redis.call('SET','k'..i,'v')\u{a0}end\u{a0}return\u{a0}redis.call('GET','k1') 0",
+    "EVAL for\u{a0}i=1,40000\u{a0}do\u{a0}redis.call('DEL','k'..i-1)\u{a0}end 0",
+    "~CONFIG SET <3000000*§> v",
+    "~CONFIG SET maxmemory <3000000*§>",
+    "~CONFIG <3000000*§>",
+    "~FUNCTION <3000000*§>",
+    "~SCRIPT <3000000*§>",
+    "~CLIENT <3000000*§>",
+    "~CLIENT SETNAME <3000000*§>",
+    "~CLIENT KILL TYPE <3000000*§>",
+    "~CLIENT KILL USER <3000000*§>",
+    "~HELLO 3 <3000000*§>",
+    "~AUTH <3000000*§>",
+    "~AUTH <3000000*§> <3000000*§>",
+    "~PUBSUB <3000000*§>",
+    "~<3000000*§> a",
+];
+
+/// Commands that work on all keys there are.
+const ON_ALL: &[&str] = &[
+    "SWAPDB",
+    "FLUSHDB",
+    "FLUSHALL",
+    "DEL {",
+    "UNLINK {",
+    "FT.CREATE",
+    "FT.DROPINDEX",
+    "EVAL for\u{a0}i=1,40000\u{a0}do\u{a0}redis.call('DEL'",
 ];
 
 /// Which commands write, but for those only the server itself sends.
@@ -380,7 +419,13 @@ fn run(crowded: bool) {
     let mut c = Client::new(at);
     let named: BTreeSet<String> = CASES
         .iter()
-        .map(|c| c.split(' ').next().expect("a name").to_lowercase())
+        .map(|c| {
+            c.trim_start_matches('~')
+                .split(' ')
+                .next()
+                .expect("a name")
+                .to_lowercase()
+        })
         .collect();
     let missing: Vec<String> = writes(&mut c).into_iter().filter(|n| !named.contains(n)).collect();
     assert!(missing.is_empty(), "no case for the commands {missing:?}");
@@ -403,6 +448,12 @@ fn run(crowded: bool) {
             });
         }
     }
+    if crowded {
+        // (each hash that changes is told to its index: here to one of a long name)
+        let index = format!("PUT /_kv/_index/{} {{\"prefix\":\"\"}}", "i".repeat(255));
+        let (status, said) = ask(server.addr(), &index);
+        assert!(status < 300, "{said}");
+    }
     for case in CASES {
         // (alone, and with a copy that shares it: then it is copied before it is changed)
         for shared in [false, true] {
@@ -413,7 +464,13 @@ fn run(crowded: bool) {
             let mut there = 0;
             for (key, make) in VALUES.iter().filter(|v| words.contains(v.0)) {
                 there += 1;
-                if *key == "log" {
+                if *key == "long" {
+                    // (every block of it holds a few)
+                    let text = "x".repeat(20_000);
+                    for i in 0..400 {
+                        c.call(&command(&format!("XADD long 1-{} f {text}", i + 1)));
+                    }
+                } else if *key == "log" {
                     for i in 0..N {
                         c.send(&command(&format!("XADD log 1-{} f v{i}", i + 1)));
                         c.reply();
@@ -441,9 +498,6 @@ fn run(crowded: bool) {
             if shared && there == 0 {
                 continue;
             }
-            if case.starts_with("DEL {") || case.starts_with("UNLINK {") {
-                c.call(&command("MSET {k# v#}!"));
-            }
             let indexes = if crowded { 30 } else { 1 };
             for i in 0..indexes {
                 c.call(&command(&format!("FT.DROPINDEX i{i}")));
@@ -452,8 +506,18 @@ fn run(crowded: bool) {
                     c.call(&command(&format!("FT.SEARCH i{i} a")));
                 }
             }
-            let mut args = command(case);
+            if ON_ALL.iter().any(|x| case.starts_with(x)) {
+                for part in 0..N / 1000 {
+                    let keys = part * 1000..(part + 1) * 1000;
+                    keys.clone().for_each(|k| c.send(&command(&format!("HSET k{k} t v"))));
+                    keys.for_each(|_| assert_eq!(c.reply().0, ":1"));
+                }
+            }
+            let mut args = command(case.trim_start_matches('~'));
             for a in &mut args {
+                if a.starts_with("§".as_bytes()) {
+                    *a = vec![0xff; a.len() / 2];
+                }
                 if let Some(d) = dumps.get(a) {
                     a.clone_from(d);
                 }
@@ -463,7 +527,14 @@ fn run(crowded: bool) {
             }
             eprintln!("CASE {case}{}", if shared { " (shared)" } else { "" });
             cdb_server::watch_unstoppable(MOST);
-            let r = c.call(&args).0;
+            let mut r = c.call(&args).0;
+            if case.starts_with('~') {
+                r = if r.starts_with('-') {
+                    "refused".into()
+                } else {
+                    format!("-not refused: {r}")
+                };
+            }
             // (what follows the reply)
             c.call(&command("PING"));
             cdb_server::watch_unstoppable(0);
@@ -506,6 +577,10 @@ const REQUESTS: &[(&str, &str)] = &[
     ("", "PUT /_cluster/settings?flat_settings=true {\"persistent\":{\"logger\":{\"«10000^k»\":{«1000*\"a#\":1»}}}}"),
     ("", "PUT /_cluster/settings {\"persistent\":{\"logger\":{\"«10000^k»\":{«500*\"a#\":1»}}},\"transient\":{\"logger\":{\"«10000^k»\":{«500*\"a#\":1»}}}}"),
     ("", "PUT /_query_rules/r {\"rules\":[«99*{\"rule_id\":\"r#\",\"type\":\"pinned\",\"criteria\":[{\"type\":\"exact\",\"metadata\":\"m\",\"values\":[\"«10000^x»\"]}],\"actions\":{\"ids\":[\"1\"]}}»]}"),
+    (
+        "PUT /_query_rules/r {\"rules\":[«99*{\"rule_id\":\"r#\",\"type\":\"pinned\",\"criteria\":[{\"type\":\"exact\",\"metadata\":\"m\",\"values\":[\"«10000^x»\"]}],\"actions\":{\"ids\":[\"1\"]}}»]}",
+        "PUT /_query_rules/r/_rule/r1 {\"type\":\"pinned\",\"criteria\":[{\"type\":\"always\"}],\"actions\":{\"ids\":[\"1\"]}}",
+    ),
     ("PUT /i", "PUT /_application/search_application/s {\"indices\":[\"i\"],\"template\":{\"script\":{\"source\":\"«60000^x»\"}}}"),
     ("", "PUT /i/_doc/1 {\"a\":\"«4000000^x»\"}"),
     ("", "PUT /i/_doc/1 {\"a\":[«N*\"v#\"»]}"),
@@ -583,7 +658,7 @@ fn ask(at: SocketAddr, request: &str) -> (u16, String) {
     c.write_all(body.as_bytes()).expect("send");
     let mut answer = Vec::new();
     c.read_to_end(&mut answer).expect("an answer");
-    let text = String::from_utf8_lossy(&answer[..answer.len().min(1500)]).into_owned();
+    let text = String::from_utf8_lossy(&answer[..answer.len().min(200_000)]).into_owned();
     let status = text.split(' ').nth(1).and_then(|s| s.parse().ok()).expect("a status");
     (status, text.split_once("\r\n\r\n").map_or("", |t| t.1).to_string())
 }
@@ -663,6 +738,8 @@ fn child(name: &str, kind: &str) -> String {
     let text = String::from_utf8_lossy(&out.stderr);
     let end = text.lines().skip_while(|l| !l.contains("panicked at")).take(6);
     let end = end.collect::<Vec<_>>().join("\n");
+    let last = text.rsplit("CASE ").next().unwrap_or("");
+    let end = format!("{:.3000}\n{end}", last);
     assert!(out.status.success(), "{kind}: {}\n{end}", out.status);
     let mut wrong = String::new();
     for part in text.split("CASE ").skip(1) {
@@ -672,18 +749,22 @@ fn child(name: &str, kind: &str) -> String {
         if let Some(e) = said.filter(|s| s.starts_with('-')) {
             wrong.push_str(&format!("{kind}: {name:.80}: {e}\n"));
         }
-        // (what waits to be written into the journal has a limit of its own, for all commands together)
-        let waits = |at: &usize| !part[*at..].contains("<cdb_kv::aof::Aof>::append");
-        if let Some(at) = part.find(UNSTOPPABLE).filter(waits) {
+        for at in part.match_indices(UNSTOPPABLE).map(|m| m.0) {
+            let part = &part[at..];
+            let part = part[1..].find(UNSTOPPABLE).map_or(part, |end| &part[..=end]);
+            // (what waits to be written into the journal has a limit of its own, for all commands together)
+            if part.contains("<cdb_kv::aof::Aof>::append") {
+                continue;
+            }
             let ours = |l: &&str| l.contains("cdb_kv::") || l.contains("cdb_server::");
             let own = |l: &&str| {
                 !["memgov", "Allocator", "alloc::", "core::"]
                     .iter()
                     .any(|x| l.contains(x))
             };
-            let from = part[at..].lines().filter(ours).filter(own).map(str::trim);
+            let from = part.lines().filter(ours).filter(own).map(str::trim);
             let from: Vec<&str> = from.take(12).collect();
-            let first = part[at..].lines().next().unwrap_or("");
+            let first = part.lines().next().unwrap_or("");
             wrong.push_str(&format!("{kind}: {name:.80}: {first}\n    {}\n", from.join("\n    ")));
         }
     }
@@ -714,4 +795,69 @@ fn what_a_request_takes_after_its_change_is_asked_for() {
     let wrong = ["http", "cluster"].map(|kind| child("what_a_request_takes_after_its_change_is_asked_for", kind));
     let wrong = wrong.concat();
     assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// The memory of a program of `_mcp` is counted, and all of it comes back.
+#[test]
+fn programs_give_back_their_memory() {
+    if std::env::var(CHILD).is_err() {
+        eprintln!("{}", child("programs_give_back_their_memory", "programs"));
+        return;
+    }
+    as_client(|| {
+        let dir = std::env::temp_dir().join(format!("ryntar-programs-{}", std::process::id()));
+        let server = Server::builder(Config {
+            http_addr: "127.0.0.1:0".into(),
+            data_dir: dir.clone(),
+            mcp: Some(cdb_server::McpConfig::default()),
+            ..Config::default()
+        })
+        .start()
+        .expect("start");
+        let at = server.addr();
+        let run = |code: &str| {
+            let call = r#"POST /_mcp {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"code":"CODE"}}}"#;
+            ask(at, &call.replace("CODE", code)).1
+        };
+        let used = || -> f64 {
+            let all = ask(at, "GET /_prometheus/metrics").1;
+            let line = all.lines().find(|l| l.starts_with("ryntar_memory_process_bytes"));
+            let n = line.and_then(|l| l.rsplit(' ').next()?.parse().ok());
+            n.expect("the memory")
+        };
+        run("return 1");
+        let before = used();
+        for code in [
+            "let a = []; for (let i = 0; i < 300; i++) a.push('x'.repeat(100000) + i); return a.length",
+            "let a = []; for (;;) a.push([1, 2, 3]);",
+            "return 'x'.repeat(3000000)",
+            "for (let i = 0; i < 20; i++) es('GET', '/' + 'a'.repeat(1000000)); throw 'x'.repeat(3000000)",
+            "return es('GET', '/?' + '&a'.repeat(14000000))",
+            r#"return 'я'.repeat(14000000).length"#,
+            r#"return es('GET', '/' + 'я'.repeat(14000000))"#,
+            r#"return es('PUT', '/few/_doc/3', '{\"a\":\"' + 'x'.repeat(14000000) + '\"}')"#,
+            r#"return es('PUT', '/few/_doc/4', 'x'.repeat(14000000))"#,
+            r#"return es('PUT', '/few/_doc/3', '{\"a\":\"' + 'я'.repeat(14000000) + '\"}')"#,
+            "const e = new Error('x'.repeat(14000000)); e.stack = 'я'.repeat(14000000); throw e",
+            "console.log('x'.repeat(14000000)); return 1",
+            "JSON.stringify = () => 'x'.repeat(14000000); return 1",
+        ] {
+            for _ in 0..8 {
+                run(code);
+            }
+            // (documents wait for their segment, and one that is being built goes when it is done)
+            ask(at, "DELETE /few");
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut more = used() - before;
+            while more >= (40 << 20) as f64 && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                more = used() - before;
+            }
+            eprintln!("{more} bytes more after {code}");
+            assert!(more < (40 << 20) as f64, "{more} bytes more after {code}");
+        }
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::process::exit(0);
+    });
 }

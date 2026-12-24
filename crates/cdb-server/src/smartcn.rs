@@ -54,7 +54,8 @@ fn dicts() -> &'static Dicts {
         }
         Dicts { words, pairs }
     });
-    &D
+    static THERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    crate::memgov::once(&D, &THERE, 16 << 20, "<dictionary>")
 }
 
 impl Dicts {

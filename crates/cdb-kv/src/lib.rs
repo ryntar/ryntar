@@ -63,7 +63,21 @@ pub type AuthFn = dyn Fn(&str, &str) -> Option<bool> + Send + Sync;
 
 /// Receives the changes of hashes under the prefix of a declared index, after the command.
 pub trait Hooks: Send + Sync {
-    fn hashes(&self, changes: Vec<HashChange>);
+    /// Whether so many wait that commands that take memory have to wait for them, too ([`Kv::crowded`]).
+    fn hashes(&self, changes: Vec<HashChange>) -> bool;
+}
+
+/// The longest id a document may have: a hash with a longer key is in no index.
+pub const LONGEST_ID: usize = 512;
+
+/// A part of the hashes of the declared indices ([`Kv::hashes`]).
+#[derive(Default)]
+pub struct Hashes {
+    pub found: Vec<HashChange>,
+    /// How many have a key that is too long for an id, and what some of those begin with.
+    pub long: (usize, Vec<String>),
+    /// Where to go on, if that was not all.
+    pub next: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -233,8 +247,10 @@ pub struct Kv {
     pub clients: Mutex<BTreeMap<u64, ClientInfo>>,
     next_client: AtomicU64,
     /// Declared indices of hashes: name and key prefix.
-    indices: RwLock<Vec<(String, Bytes)>>,
+    indices: RwLock<Vec<(Arc<str>, Bytes)>>,
     has_indices: AtomicBool,
+    /// The indexes are so far behind that commands that take memory are refused.
+    pub crowded: AtomicBool,
     /// Settings of the embedding program (stream sinks), journaled with the data.
     /// (shared: the code of a library of functions is as long as it likes, and nobody copies it to look at it)
     meta: RwLock<BTreeMap<String, Arc<str>>>,
@@ -438,6 +454,7 @@ impl Kv {
             next_client: AtomicU64::new(1),
             indices: RwLock::new(Vec::new()),
             has_indices: AtomicBool::new(false),
+            crowded: AtomicBool::new(false),
             meta: RwLock::new(BTreeMap::new()),
             hooks: RwLock::new(None),
             cfg,
@@ -566,12 +583,29 @@ impl Kv {
     }
 
     /// The index whose prefix `key` has.
-    pub fn index_of(&self, key: &[u8]) -> Option<String> {
-        if !self.has_indices() {
+    pub fn index_of(&self, key: &[u8]) -> Option<Arc<str>> {
+        if !self.has_indices() || key.len() > LONGEST_ID {
             return None;
         }
         let ix = self.indices.read().unwrap_or_else(|p| p.into_inner());
         ix.iter().find(|(_, p)| key.starts_with(p)).map(|(n, _)| n.clone())
+    }
+
+    /// [`Kv::index_of`] for a hash that was written: the log says once a minute that one is in no index.
+    pub(crate) fn index_for(&self, key: &[u8]) -> Option<Arc<str>> {
+        if key.len() > LONGEST_ID && self.has_indices() {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let minute = now_ms() as u64 / 60_000;
+            let ix = self.indices.read().unwrap_or_else(|p| p.into_inner());
+            if ix.iter().any(|(_, p)| key.starts_with(p)) && SAID.swap(minute, Ordering::Relaxed) != minute {
+                let from = String::from_utf8_lossy(&key[..64]);
+                cdb_log(&format!(
+                    "kv: hashes with keys longer than {LONGEST_ID} bytes are not indexed: [{from}...]"
+                ));
+            }
+            return None;
+        }
+        self.index_of(key)
     }
 
     pub(crate) fn meta_local(&self, k: &str, v: Option<Arc<str>>) {
@@ -630,20 +664,20 @@ impl Kv {
         self.journal(&[vec![b"RYNTAR.UNMETA".to_vec(), k.as_bytes().to_vec()]]);
     }
 
-    pub fn indices(&self) -> Vec<(String, Bytes)> {
+    pub fn indices(&self) -> Vec<(Arc<str>, Bytes)> {
         self.indices.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     pub(crate) fn declare_index_local(&self, name: &str, prefix: &[u8]) {
         let mut ix = self.indices.write().unwrap_or_else(|p| p.into_inner());
-        ix.retain(|(n, _)| n != name);
-        ix.push((name.to_string(), prefix.to_vec()));
+        ix.retain(|(n, _)| **n != *name);
+        ix.push((name.into(), prefix.to_vec()));
         self.has_indices.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn drop_index_local(&self, name: &str) {
         let mut ix = self.indices.write().unwrap_or_else(|p| p.into_inner());
-        ix.retain(|(n, _)| n != name);
+        ix.retain(|(n, _)| **n != *name);
         self.has_indices.store(!ix.is_empty(), Ordering::Relaxed);
     }
 
@@ -663,13 +697,14 @@ impl Kv {
 
     /// The hashes of the declared indices (of `only` one, if named) whose version is `since` or later (versions are
     /// times in microseconds): what an index may lack. A few at a time, for the keys of all may be most of the memory:
-    /// those of the shards from `at` on, until there are a thousand; and where to go on, if that was not all.
-    pub fn hashes(&self, only: Option<&str>, since: u64, mut at: usize) -> (Vec<HashChange>, Option<usize>) {
+    /// those of the shards from `at` on, until there are a thousand.
+    pub fn hashes(&self, only: Option<&str>, since: u64, mut at: usize) -> Hashes {
         const ENOUGH: usize = 1000;
         let mut out = Vec::new();
+        let mut long = (0, Vec::new());
         let indices = self.indices();
         let index = |key: &[u8]| match only {
-            Some(one) => indices.iter().find(|(n, p)| n == one && key.starts_with(p)),
+            Some(one) => indices.iter().find(|(n, p)| **n == *one && key.starts_with(p)),
             None => indices.iter().find(|(_, p)| key.starts_with(p)),
         };
         let now = now_ms();
@@ -677,10 +712,16 @@ impl Kv {
             for e in self.db.shard(at).all() {
                 if e.ver >= since && !e.expired(now) && matches!(&*e.val, types::Value::Hash(_)) {
                     if let Some((name, _)) = index(&e.key) {
+                        if e.key.len() > LONGEST_ID {
+                            long.0 += 1;
+                            if long.1.len() < 10 {
+                                long.1.push(String::from_utf8_lossy(&e.key[..64]).into_owned());
+                            }
+                            continue;
+                        }
                         out.push(HashChange {
                             index: name.clone(),
                             key: e.key.clone(),
-                            ver: e.ver,
                             gone: false,
                         });
                     }
@@ -689,7 +730,11 @@ impl Kv {
             at += 1;
         }
         let more = at < db::SHARDS && !indices.is_empty();
-        (out, more.then_some(at))
+        Hashes {
+            found: out,
+            long,
+            next: more.then_some(at),
+        }
     }
 
     /// The hash under `key` now, and its version.
@@ -758,6 +803,9 @@ impl Kv {
             retry_as: None,
             seq: 0,
         };
+        if spec.flags & cmd::DENYOOM != 0 && !o.loading && self.crowded.load(Ordering::Relaxed) {
+            return refused(self.no_role().unwrap_or_else(behind));
+        }
         if spec.flags & cmd::DENYOOM != 0 && !o.loading && !o.over_limit && self.over_limit() {
             // (what takes no writes evicts nothing either)
             if let Some(e) = self.no_role() {
@@ -1007,6 +1055,10 @@ impl Kv {
                 )));
                 continue;
             }
+            if spec.flags & cmd::DENYOOM != 0 && self.crowded.load(Ordering::Relaxed) {
+                replies.push(behind());
+                continue;
+            }
             if spec.flags & cmd::DENYOOM != 0 && (full || self.over_limit() && self.policy() == Policy::NoEviction) {
                 replies.push(oom());
                 continue;
@@ -1124,17 +1176,23 @@ impl Kv {
             });
         }
         let _firm = cdb_common::sync::Firm::new();
-        // (the primary indexes hashes; a replica has the same index through it)
-        if !fx.hashes.is_empty() && !self.repl.replica.load(Ordering::Relaxed) {
-            let h = self.hooks.read().unwrap_or_else(|p| p.into_inner()).clone();
-            if let Some(h) = h {
-                h.hashes(fx.hashes);
-            }
-        }
+        self.tell_hashes(fx.hashes);
         if fx.wake {
             self.blk.wake_all();
         }
         self.blk.wake(&fx.woken);
+    }
+
+    /// The indexes learn of these changes; they read the hashes later, when no command holds them.
+    pub(crate) fn tell_hashes(&self, changes: Vec<HashChange>) {
+        // (the primary indexes hashes; a replica has the same index through it)
+        if changes.is_empty() || self.repl.replica.load(Ordering::Relaxed) {
+            return;
+        }
+        let h = self.hooks.read().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(h) = h {
+            self.crowded.store(h.hashes(changes), Ordering::Relaxed);
+        }
     }
 
     /// This node may take writes as a primary for `time` from `asked` (and `asked_ms`, the wall clock then): when the
@@ -1340,7 +1398,7 @@ impl Kv {
     /// The records of the declared indices and of the metadata (they come first in a snapshot).
     pub(crate) fn meta_records(&self) -> Vec<MetaRec> {
         let indices = self.indices().into_iter();
-        let indices = indices.map(|(n, p)| MetaRec::Own(vec![b"RYNTAR.INDEX".to_vec(), n.into_bytes(), p]));
+        let indices = indices.map(|(n, p)| MetaRec::Own(vec![b"RYNTAR.INDEX".to_vec(), n.as_bytes().to_vec(), p]));
         let meta = self.meta().into_iter().map(|(k, v)| MetaRec::Meta(k, v));
         indices.chain(meta).collect()
     }
@@ -1673,14 +1731,14 @@ impl Kv {
         };
         if let (Some(v), Some(first)) = (self.cluster(), argv.first()) {
             o.slots = Some(slots_now);
-            let name = String::from_utf8_lossy(first).to_ascii_lowercase();
-            let sub = argv.get(1).map(|x| x.to_ascii_lowercase()).unwrap_or_default();
+            let name = cmd::word(first);
+            let sub = argv.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             let everywhere = match name.as_str() {
-                "script" => matches!(sub.as_slice(), b"load" | b"flush"),
-                "function" => matches!(sub.as_slice(), b"load" | b"delete" | b"flush" | b"restore"),
+                "script" => matches!(sub.as_str(), "load" | "flush"),
+                "function" => matches!(sub.as_str(), "load" | "delete" | "flush" | "restore"),
                 _ => false,
             };
-            if forward && matches!(name.as_str(), "script" | "function") && sub == b"kill" {
+            if forward && matches!(name.as_str(), "script" | "function") && sub == "kill" {
                 // (any shard may be the one that runs the script)
                 let me = v.mine().and_then(|s| s.primary.as_ref()).filter(|p| p.id == v.me);
                 let me = me.map(|p| p.addr());
@@ -1911,6 +1969,11 @@ impl Dump {
         drop(out);
         Ok(n.1)
     }
+}
+
+/// The answer to a write while too many hashes that are gone wait to leave their indexes.
+fn behind() -> Reply {
+    Reply::err("OOM command not allowed: too many deleted hashes still have to leave their indexes, try again later.")
 }
 
 pub fn oom() -> Reply {

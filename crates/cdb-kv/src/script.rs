@@ -521,6 +521,7 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
             });
             return Ok(());
         }
+        grow(out, 32)?;
         match lua.coerce_string(Value::Number(f))? {
             Some(x) => out.extend_from_slice(&x.as_bytes()),
             None => out.push(b'0'),
@@ -942,7 +943,8 @@ const BAD_NAME: &str =
     "Library names can only contain letters, numbers, or underscores(_) and must be at least one character long";
 
 fn valid_name(n: &str) -> bool {
-    !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    // (Redis has no limit. One of megabytes is copied many times, for its records and the tables)
+    !n.is_empty() && n.len() <= 64 << 10 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 thread_local! {
@@ -1624,6 +1626,11 @@ impl Engine {
 
     /// Runs a library's code; its name and functions.
     fn load_lib(&self, code: &[u8]) -> Result<(String, Found), String> {
+        // (what comes out of the interpreter is limited, and was asked for: see [`most_told`])
+        refuse::inner(|| self.load_lib_in(code))
+    }
+
+    fn load_lib_in(&self, code: &[u8]) -> Result<(String, Found), String> {
         let (_, name, body) = shebang(code, true)?;
         let name = name.unwrap_or_default();
         if !valid_name(&name) {
@@ -1874,7 +1881,7 @@ impl Kv {
     }
 
     fn may_write(&self, argv: &[Bytes]) -> bool {
-        let name = s(&argv[0]).to_ascii_lowercase();
+        let name = cmd::word(&argv[0]);
         if name.ends_with("_ro") || argv.len() < 2 {
             return false;
         }
@@ -1923,7 +1930,7 @@ impl Kv {
         if let Err(e) = room_for(argv.get(1)) {
             return (e, held);
         }
-        refuse::whole(|| self.run_script_in(held, argv, o))
+        refuse::whole(|| refuse::inner(|| self.run_script_in(held, argv, o)))
     }
 
     fn run_script_in<'k>(&'k self, held: Option<Ctx<'k>>, argv: &[Bytes], o: &Opts) -> (Reply, Option<Ctx<'k>>) {
@@ -1934,7 +1941,7 @@ impl Kv {
                 return ($r, held.take())
             };
         }
-        let name = s(&argv[0]).to_ascii_lowercase();
+        let name = cmd::word(&argv[0]);
         if argv.len() < 3 {
             out!(cmd::wrong_args(&name));
         }
@@ -2085,7 +2092,7 @@ impl Kv {
         if let Err(e) = room_for(a.get(2)) {
             return e;
         }
-        refuse::whole(|| self.script_cmd_in(a))
+        refuse::whole(|| refuse::inner(|| self.script_cmd_in(a)))
     }
 
     fn script_cmd_in(&self, a: &[Bytes]) -> Reply {
@@ -2112,7 +2119,7 @@ impl Kv {
                 )
             }
             "flush" if a.len() <= 3 => {
-                if let Some(m) = a.get(2).map(|x| s(x).to_ascii_lowercase()) {
+                if let Some(m) = a.get(2).map(|x| cmd::word(x)) {
                     if m != "sync" && m != "async" {
                         return Reply::err("ERR SCRIPT FLUSH only support SYNC|ASYNC option");
                     }
@@ -2212,15 +2219,18 @@ impl Kv {
     }
 
     fn function_cmd_in(&self, a: &[Bytes]) -> (Reply, u64) {
-        let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
+        let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
         let r = match sub.as_str() {
             "load" if a.len() >= 3 => {
                 let mut replace = false;
                 for o in &a[2..a.len() - 1] {
-                    if s(o).eq_ignore_ascii_case("replace") {
+                    if o.eq_ignore_ascii_case(b"replace") {
                         replace = true;
                     } else {
-                        return (Reply::err(format!("ERR Unknown option given: {}", s(o))), 0);
+                        return (
+                            Reply::err(format!("ERR Unknown option given: {}", s(&o[..o.len().min(128)]))),
+                            0,
+                        );
                     }
                 }
                 return self.function_load(&a[a.len() - 1], replace);
@@ -2234,7 +2244,7 @@ impl Kv {
                 return (Reply::Ok, self.set_libs(vec![(name, None)]));
             }
             "flush" if a.len() <= 3 => {
-                if let Some(m) = a.get(2).map(|x| s(x).to_ascii_lowercase()) {
+                if let Some(m) = a.get(2).map(|x| cmd::word(x)) {
                     if m != "sync" && m != "async" {
                         return (Reply::err("ERR FUNCTION FLUSH only supports SYNC|ASYNC option"), 0);
                     }
@@ -2251,7 +2261,7 @@ impl Kv {
                 let mut code = false;
                 let mut i = 2;
                 while i < a.len() {
-                    match s(&a[i]).to_ascii_lowercase().as_str() {
+                    match cmd::word(&a[i]).as_str() {
                         "withcode" if code => return (Reply::err("ERR Unknown argument withcode"), 0),
                         "withcode" => code = true,
                         "libraryname" if pattern.is_some() => {
@@ -2354,10 +2364,7 @@ impl Kv {
                 Reply::Bulk(buf)
             }
             "restore" if a.len() == 3 || a.len() == 4 => {
-                let policy = a
-                    .get(3)
-                    .map(|x| s(x).to_ascii_lowercase())
-                    .unwrap_or_else(|| "append".into());
+                let policy = a.get(3).map(|x| cmd::word(x)).unwrap_or_else(|| "append".into());
                 if !matches!(policy.as_str(), "append" | "replace" | "flush") {
                     return (
                         Reply::err("ERR Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE."),
@@ -2682,7 +2689,7 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
         return fail("ERR Please specify at least one argument for this redis lib call");
     }
     let mut r = run.borrow_mut();
-    let name = s(&argv[0]).to_ascii_lowercase();
+    let name = cmd::word(&argv[0]);
     let reply = match cmd::lookup(&argv[0]).filter(|sp| sp.flags & cmd::INTERNAL == 0) {
         Some(spec) => match check(&r, spec, &argv) {
             Some(e) => e,

@@ -237,8 +237,11 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
 fn change<T>(srv: &Server, id: &str, f: impl Fn(Option<&J>) -> EsResult<(T, Vec<J>)>) -> EsResult<T> {
     for _ in 0..50 {
         let old = srv.meta_doc(SECTION, id);
-        let (out, rules) = f(old.as_deref())?;
-        let new = (!rules.is_empty()).then(|| json!({ "rules": sorted(rules) }));
+        // (also after a change of another request was found here)
+        let (out, new) = crate::api::guarded_reading(|| {
+            let (out, rules) = f(old.as_deref())?;
+            Ok((out, (!rules.is_empty()).then(|| json!({ "rules": sorted(rules) }))))
+        })?;
         if srv.meta_replace(SECTION, id, old.as_deref(), new)? {
             return Ok(out);
         }

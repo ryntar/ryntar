@@ -83,6 +83,15 @@ The rules, for whoever changes the code. The module `memgov` has the details.
 * **What a change needs is had before it.** `memgov::reserve` counts what the change will take (a copy of a shared
   value, the room of a table that grows, the records of the journal) and refuses it while that is still possible.
   Tests watch how much a request takes after its commit (`watch_unstoppable`), and fail over a tenth of the memory.
+  `crates/cdb-server/tests/accounted.rs` compares, for each command and each kind of write request, what was asked for with
+  what the allocator gave: a new command needs a case there. A compare-and-set that lost changed nothing, so what follows
+  it may be refused again (`memgov::if_unchanged`).
+* **Lists that grow by doubling** take twice all they hold for one more entry. A list that all requests share is looked at
+  before the change (`ShardWrite::may_grow`), not the one entry.
+* **What is made once** (a dictionary of an analyzer, up to 100 MB) is asked for by the first request that needs it
+  (`memgov::once`).
+* **Queues of work for later** have a limit in bytes that follows the memory of the server, and a way to go on without what
+  did not fit: spans are dropped, changed hashes are looked for again.
 * **Replicas may refuse, the last copy may not.** What the primary has accepted passes the limits for new data on a
   replica (`memgov::accepted`), but where there is no memory the copy is given up and made anew. A journal replayed
   from storage may be the only copy (`memgov::acknowledged`). A copy of all kv keys is read record by record, each value

@@ -135,16 +135,19 @@ pub fn randomkey(c: &mut Ctx, _a: &[Bytes]) -> Reply {
     Reply::Nil
 }
 
-/// The hashes of these keys leave their indexes.
-fn gone(c: &mut Ctx, keys: Vec<Bytes>) {
-    for k in keys {
-        if let Some(ix) = c.kv.index_of(&k) {
-            c.fx.hashes.push(crate::ctx::HashChange {
-                index: ix,
-                key: k,
-                ver: c.kv.db.next_ver(),
-                gone: true,
-            });
+/// The hash of this key leaves its index. What went made room for less than a copy of its key takes, where the keys are
+/// long: so it is the key that was in the entry, or in its record.
+///
+/// `now`: nothing can undo it, and the indexes are told a part at a time: a list of all of them would be one more copy.
+fn gone(kv: &crate::Kv, hashes: &mut Vec<crate::ctx::HashChange>, key: Bytes, now: bool) {
+    // (a replica tells no index, see `tell_hashes`)
+    if kv.repl.replica.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if let Some(index) = kv.index_of(&key) {
+        hashes.push(crate::ctx::HashChange { index, key, gone: true });
+        if now && hashes.len() >= 1000 {
+            kv.tell_hashes(std::mem::take(hashes));
         }
     }
 }
@@ -162,7 +165,7 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
         let of = |e: &&crate::db::Entry| dbs::of(&e.key) == db;
         let bytes = c.lk.shards().flat_map(|g| g.all().filter(of).map(|e| e.key.len() + 32));
         let bytes: usize = bytes.sum();
-        crate::refuse::room(bytes.saturating_mul(3));
+        crate::refuse::room(bytes.saturating_mul(4));
     }
     // (it makes room: it is not refused for want of it)
     crate::refuse::commit();
@@ -174,7 +177,6 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
         // (what goes to the journal at once goes to its file and is not kept, see `Aof::append`)
         const PART: usize = 5 << 20;
         let (mut bytes, mut waits) = (0, 0);
-        let mut indexed = Vec::new();
         for g in c.lk.shards() {
             let hs: Vec<u64> = g
                 .from(0)
@@ -183,9 +185,6 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 .collect();
             for h in hs {
                 while let Some(e) = g.remove_any(h, |k| dbs::of(k) == db) {
-                    if c.kv.index_of(&e.key).is_some() {
-                        indexed.push(e.key.clone());
-                    }
                     bytes += e.key.len();
                     waits += e.key.len() + 16;
                     rec.push(e.key);
@@ -196,7 +195,9 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     if c.alone && waits > PART && bytes == 0 {
                         // (the last ones are written by whoever ran the command, and waited for)
                         c.kv.journal(&c.fx.journal);
-                        c.fx.journal.clear();
+                        for key in c.fx.journal.drain(..).flat_map(|rec| rec.into_iter().skip(1)) {
+                            gone(c.kv, &mut c.fx.hashes, key, true);
+                        }
                         waits = 0;
                     }
                 }
@@ -205,7 +206,11 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
         if rec.len() > 1 {
             c.fx.journal.push(rec);
         }
-        gone(c, indexed);
+        if c.kv.has_indices() {
+            for key in c.fx.journal.iter().flat_map(|rec| rec.iter().skip(1)) {
+                gone(c.kv, &mut c.fx.hashes, key.clone(), c.alone);
+            }
+        }
         c.custom_journal = true;
         c.kv.db.epoch.fetch_add(1, Ordering::Relaxed);
         c.fx.wake = true;
@@ -215,16 +220,18 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     c.fx.flushed = true;
     crate::cmd::search::drop_all(c);
-    let mut indexed = Vec::new();
     let any = c.kv.has_indices();
     for g in c.lk.shards() {
         if any {
-            let of = g.all().filter(|e| c.kv.index_of(&e.key).is_some());
-            indexed.extend(of.map(|e| e.key.clone()));
+            g.clear_into(|e| {
+                if matches!(&*e.val, crate::types::Value::Hash(_)) {
+                    gone(c.kv, &mut c.fx.hashes, e.key, c.alone);
+                }
+            });
+        } else {
+            g.clear();
         }
-        g.clear();
     }
-    gone(c, indexed);
     c.kv.db.epoch.fetch_add(1, Ordering::Relaxed);
     c.kv.db.used.store(0, Ordering::Relaxed);
     c.journal(vec![b"FLUSHALL".to_vec()]);

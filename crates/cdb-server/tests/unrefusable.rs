@@ -49,8 +49,8 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "cdb-server/src/mcp.rs",
         "unstoppable(",
         2,
-        "nothing is thrown through the interpreter: it has a limit of its own, the length of a program too, and all texts \
-         that leave it are measured in its prelude",
+        "nothing is thrown through the interpreter: it has a limit of its own, for which there was room when it began \
+         (`memory_for`), the length of a program too, and all texts that leave it are measured in its prelude",
     ),
     ("cdb-server/src/pools.rs", "unstoppable(", 1, "threads are started"),
     ("cdb-server/src/analysis.rs", "acknowledged(", 1, "a text of a stored document, one at a time in the process"),
@@ -127,7 +127,11 @@ const THREADS: &[(&str, usize, &str)] = &[
         7,
         "hashes and sinks: what they read is a job or `guarded_reading`; who is the primary of what",
     ),
-    ("cdb-server/src/obs.rs", 2, "lines that wait in a queue with a limit"),
+    (
+        "cdb-server/src/obs.rs",
+        2,
+        "lines and spans that wait in queues with a limit in bytes; the text of a batch of spans is a job",
+    ),
     ("cdb-server/src/painless.rs", 1, "a test"),
     (
         "cdb-server/src/raft.rs",
@@ -243,4 +247,14 @@ fn every_thread_that_serves_no_request_is_known() {
         found, known,
         "look at what the new thread may take outside of a job, then write it down in THREADS"
     );
+}
+
+/// A session looks at the words of a command before it knows whether that is one, and nothing is refused there: it makes
+/// texts of them by `cmd::word` and `text` only, which have a limit.
+#[test]
+fn a_session_makes_no_long_texts() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cdb-kv/src/session.rs");
+    let text = std::fs::read_to_string(file).expect("the source");
+    let n = code(&text).filter(|l| l.contains("from_utf8_lossy(")).count();
+    assert_eq!(n, 1, "use `cmd::word` or `text`");
 }

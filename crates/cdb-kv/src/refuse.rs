@@ -31,10 +31,19 @@ pub struct Refuser {
     pub room: fn(usize),
     /// This many bytes of what `room` was asked for are taken now, before the change.
     pub taken: fn(usize),
+    /// Whether there is room for this many bytes, which work that is no command, or is around one, takes now; why not.
+    pub asks: fn(usize) -> Option<String>,
     /// How many bytes there is room for now, for work that has a limit of its own.
     pub left: fn() -> usize,
     /// Whether there is no room for this many bytes and a little more, as the memory is now.
     pub short: fn(usize) -> bool,
+    /// So many bytes are taken from another allocator than that of the program, for as many as were taken there before
+    /// (either may be none). False: they are refused.
+    pub takes: fn(usize, usize) -> bool,
+    /// So many bytes that [`left`] had room for are taken now.
+    pub found: fn(usize),
+    /// Runs the interpreter: what it takes has a limit of its own. The commands it calls stand for themselves.
+    pub inner: fn(&mut dyn FnMut()),
     /// Runs work of which nothing is refused: what it brings was accepted before.
     pub accepted: fn(&mut dyn FnMut()),
     /// Runs work that is not ended where it is, but for the parts of it that [`run`] on their own.
@@ -46,6 +55,25 @@ static REFUSER: OnceLock<Refuser> = OnceLock::new();
 /// Commands may be ended from now on.
 pub fn set(r: Refuser) {
     let _ = REFUSER.set(r);
+}
+
+/// See [`Refuser::takes`].
+#[inline]
+pub(crate) fn takes(new: usize, old: usize) -> bool {
+    REFUSER.get().is_none_or(|r| (r.takes)(new, old))
+}
+
+/// See [`Refuser::found`].
+#[inline]
+pub(crate) fn found(bytes: usize) {
+    if let Some(r) = REFUSER.get() {
+        (r.found)(bytes);
+    }
+}
+
+/// See [`Refuser::inner`].
+pub(crate) fn inner<T>(f: impl FnOnce() -> T) -> T {
+    within(|r| r.inner, f)
 }
 
 /// A command that stands for itself begins, and is no part of a script or a transaction.
@@ -94,7 +122,8 @@ pub(crate) fn taken(bytes: usize) {
 /// that are told of them.
 #[inline]
 pub(crate) fn copies(n: usize, bytes: usize) {
-    room(bytes.saturating_mul(4).saturating_add(n.saturating_mul(250)));
+    // (the list of what changed, the journal, the replicas, a message in either protocol, the key of a hash)
+    room(bytes.saturating_mul(6).saturating_add(n.saturating_mul(250)));
 }
 
 /// [`copies`] of journal records.
@@ -103,12 +132,16 @@ pub(crate) fn records(recs: &[Vec<Vec<u8>>]) {
     copies(n, recs.iter().flatten().map(Vec::len).sum());
 }
 
-/// Whether there is room for `bytes`, for work that is no command and has another way out.
+/// Whether there is room for `bytes`, for work that is no command and has another way out. It takes them now.
 pub(crate) fn fits(bytes: usize) -> Result<(), String> {
-    match run(|| room(bytes)) {
-        Ok(()) => Ok(()),
-        Err(Reply::Err(e)) => Err(e),
-        Err(_) => Err("OOM".into()),
+    // (little of it is never refused)
+    if bytes < 128 << 10 {
+        found(bytes);
+        return Ok(());
+    }
+    match REFUSER.get().and_then(|r| (r.asks)(bytes)) {
+        None => Ok(()),
+        Some(why) => Err(format!("OOM {why}")),
     }
 }
 
@@ -119,14 +152,17 @@ pub(crate) fn kept(bytes: usize) -> Result<(), Reply> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     /// Since the memory was looked at last.
     static KEPT: AtomicUsize = AtomicUsize::new(0);
-    if REFUSER.get().is_none() {
-        return Ok(());
-    }
+    let Some(refuser) = REFUSER.get() else { return Ok(()) };
     let all = KEPT.fetch_add(bytes, Relaxed).saturating_add(bytes);
     if all < 1 << 20 {
+        found(bytes);
         return Ok(());
     }
-    let r = run(|| room(all));
+    let r = match (refuser.asks)(all) {
+        // (what the others kept is there by now)
+        None => Ok(()),
+        Some(why) => Err(Reply::err(format!("OOM {why}"))),
+    };
     let _ = KEPT.try_update(Relaxed, Relaxed, |k| {
         Some(if r.is_ok() { 0 } else { k.saturating_sub(bytes) })
     });

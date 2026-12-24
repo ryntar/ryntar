@@ -2045,11 +2045,14 @@ impl Node {
     fn latest_manifest_named(&self, uuid: &str, shard: u32) -> EsResult<Option<(String, Manifest)>> {
         let names = self.store.list(&format!("idx/{uuid}/{shard}/manifest-"))?;
         let Some(last) = names.last() else { return Ok(None) };
-        let b = self
-            .store
-            .get(last)?
-            .ok_or_else(|| EsError::new(503, "storage_exception", format!("manifest vanished: {last}")))?;
-        Ok(Some((last.clone(), serde_json::from_slice(&b).map_err(err500)?)))
+        let m = crate::api::guarded_reading(|| {
+            let b = self
+                .store
+                .get(last)?
+                .ok_or_else(|| EsError::new(503, "storage_exception", format!("manifest vanished: {last}")))?;
+            serde_json::from_slice(&b).map_err(err500)
+        })?;
+        Ok(Some((last.clone(), m)))
     }
 
     fn set_base(&self, uuid: &str, shard: u32, name: Option<String>) {
@@ -4590,7 +4593,8 @@ pub(crate) fn publish_shards(n: &Node, i: &Index) -> HashMap<u32, String> {
 /// `held`: bytes that what the answer has already will take.
 fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool, held: usize) -> EsResult<Vec<(usize, String, J)>> {
     // (from the first shard on nothing is refused: the texts sent to the nodes and the answers have to have their place)
-    let ids: usize = ops.iter().map(|o| util::escaped(&o.op.id)).sum();
+    let ids = |o: &WOp| util::escaped(&o.op.id) + o.op.routing.as_deref().map_or(0, util::escaped);
+    let ids: usize = ops.iter().map(ids).sum();
     let text: usize = ops.iter().map(|o| util::escaped(&o.op.src)).sum::<usize>() + ids;
     let answer: usize = ops.iter().map(|o| ANSWER + o.index.name.len()).sum::<usize>() + 3 * ids;
     let all = answer + 2 * text + held + ops.len() * LISTED;
@@ -4746,7 +4750,8 @@ fn shard_bulk(n: &Node, b: &ShardBulk) -> EsResult<J> {
         let (action, id, src, cas) = (o.action.as_str(), &o.id, o.src.as_bytes(), o.cas);
         let routing = o.routing.as_deref();
         // (what is done goes to the replicas whatever it takes: as a text of twice its size, made of a copy)
-        let takes = 4 * (src.len() + id.len()) + crate::index::NewDoc::HANDED_ON;
+        let texts = src.len() + id.len() + routing.map_or(0, str::len);
+        let takes = 4 * texts + crate::index::NewDoc::HANDED_ON;
         if full.is_none() {
             full = crate::memgov::check_room(takes, "<bulk>").err();
         }
@@ -4831,8 +4836,8 @@ fn shard_bulk(n: &Node, b: &ShardBulk) -> EsResult<J> {
                             .map(|x| x.0.to_vec())
                             .unwrap_or_default();
                         // (the document came from trees that took more than its copies here, and are gone)
-                        crate::memgov::granted(2 * source.len());
-                        journal += source.len() + id.len();
+                        crate::memgov::granted(4 * source.len());
+                        journal += source.len() + id.len() + routing.map_or(0, str::len);
                         rops.push(match index.get_routing(id, routing) {
                             Some(r) => ReplicaOp::IndexRouted {
                                 id: id.clone(),
@@ -5223,6 +5228,8 @@ fn parse_bulk(
     let mut resolved: HashMap<String, EsResult<Arc<Index>>> = HashMap::new();
     let mut failed = crate::datastream::Failed::default();
     let ingest_any = req.param("pipeline").is_some() || crate::ingest::any_index_pipeline(&n.server);
+    // (once an operation was refused for want of memory all after it are: see `Server::bulk`)
+    let mut full: Option<EsError> = None;
     while let Some(line) = lines.next() {
         let meta: J = crate::api::guarded_reading(|| {
             serde_json::from_slice(line)
@@ -5253,6 +5260,13 @@ fn parse_bulk(
             "delete" => vec![],
             other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", pos + 1))),
         };
+        if let Some(e) = &full {
+            let e = kept.keep(e.clone());
+            let it = crate::api::Server::item_err(&idx, id.as_deref().unwrap_or(""), &e);
+            errs.push((pos, action.clone(), it));
+            pos += 1;
+            continue;
+        }
         // ingest pipelines run on the coordinator, before the document is routed to its shard
         if matches!(action.as_str(), "index" | "create") && (ingest_any || m.get("pipeline").is_some()) {
             let requested = m.get("pipeline").and_then(|p| p.as_str()).or(req.param("pipeline"));
@@ -5283,11 +5297,10 @@ fn parse_bulk(
                     continue;
                 }
                 Err(e) => {
-                    errs.push((
-                        pos,
-                        action.clone(),
-                        crate::api::Server::item_err(&idx, id.as_deref().unwrap_or(""), &kept.keep(e)),
-                    ));
+                    let e = kept.keep(e);
+                    let it = crate::api::Server::item_err(&idx, id.as_deref().unwrap_or(""), &e);
+                    errs.push((pos, action.clone(), it));
+                    full = Some(e).filter(crate::api::short_of_memory);
                     pos += 1;
                     continue;
                 }
@@ -5357,11 +5370,12 @@ fn parse_bulk(
                 };
                 ops.push(WOp { pos, index, op });
             }
-            Err(e) => errs.push((
-                pos,
-                action.clone(),
-                crate::api::Server::item_err(&idx, id.as_deref().unwrap_or(""), &kept.keep(e)),
-            )),
+            Err(e) => {
+                let e = kept.keep(e);
+                let it = crate::api::Server::item_err(&idx, id.as_deref().unwrap_or(""), &e);
+                errs.push((pos, action.clone(), it));
+                full = Some(e).filter(crate::api::short_of_memory);
+            }
         }
         pos += 1;
     }

@@ -43,6 +43,29 @@ const MAX_LOG: usize = 64 << 10;
 /// Calls of `run` at once: each may hold its interpreter's memory limit.
 const MAX_RUNNING: usize = 4;
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// What the programs that run may take, all of them: the next one finds room beside that.
+static PROMISED: AtomicUsize = AtomicUsize::new(0);
+
+/// The memory for one more program: `most`, or half of what there is room for (what grows is there twice while it is
+/// copied). None: too little to run anything.
+///
+/// `least`: so much is needed before it runs.
+fn memory_for(most: usize, least: usize) -> Option<usize> {
+    const LEAST: usize = 4 << 20;
+    let mut there = PROMISED.load(Ordering::Acquire);
+    loop {
+        let left = crate::memgov::left().saturating_sub(there);
+        let limit = (left / 2).min(most);
+        if limit < LEAST.min(most) || left < least {
+            return None;
+        }
+        let takes = (2 * limit).max(least / 2 * 2);
+        match PROMISED.compare_exchange(there, there + takes, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(limit),
+            Err(now) => there = now,
+        }
+    }
+}
 
 pub fn is_mcp_path(path: &str) -> bool {
     let p = path.trim_end_matches('/');
@@ -167,7 +190,8 @@ fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits:
                     return Some(rpc_error(&id, -32602, why));
                 }
                 // (nothing is thrown through the interpreter; what the program asks for may end)
-                let run = crate::memgov::unstoppable(|| run(core, cfg, db, role, limits, code));
+                let run =
+                    crate::memgov::unstoppable(|| crate::memgov::inner(|| run(core, cfg, db, role, limits, code)));
                 let (ok, text) = match run {
                     Ok(r) => (true, r),
                     Err(e) => (false, e),
@@ -223,6 +247,11 @@ const PRELUDE: &str = r#"
 (function (g) {
   const { __es: es0, __redis: redis0, __log: log0, __room: room } = g;
   delete g.__es; delete g.__redis; delete g.__log; delete g.__room;
+  // (nothing is compiled while a program runs: the compiler does not expect that there is no memory)
+  for (const f of [() => 0, async () => 0, function* () {}, async function* () {}]) {
+    delete Object.getPrototypeOf(f).constructor;
+  }
+  delete g.eval; delete g.Function;
   const { parse, stringify } = JSON, S = String, E = Error, R = RangeError;
   const call = Reflect.apply, slice = String.prototype.slice;
   const unit = String.prototype.charCodeAt;
@@ -407,24 +436,31 @@ fn run(
     limits: &Arc<Limits>,
     code: &str,
 ) -> Result<String, String> {
-    struct Slot;
+    struct Slot(usize);
     impl Drop for Slot {
         fn drop(&mut self) {
             RUNNING.fetch_sub(1, Ordering::AcqRel);
+            PROMISED.fetch_sub(2 * self.0, Ordering::AcqRel);
         }
     }
     if RUNNING.fetch_add(1, Ordering::AcqRel) >= MAX_RUNNING {
         RUNNING.fetch_sub(1, Ordering::AcqRel);
         return Err(format!("{MAX_RUNNING} programs are running: try again later"));
     }
-    let _slot = Slot;
+    let mut slot = Slot(0);
+    let least = room_to_compile(code.len() + PRELUDE.len());
+    let Some(memory) = memory_for(cfg.memory, least) else {
+        return Err("there is no memory for a program now: try again later".into());
+    };
+    slot.0 = memory.max(least / 2);
+    use crate::jsheap::{compile, room_to_compile, Heap};
     use rquickjs::{Context, Function, Runtime};
     let call = Arc::new(Call {
         limits: limits.clone(),
         log: Mutex::new(Vec::new()),
     });
-    let rt = Runtime::new().map_err(|e| format!("interpreter: {e}"))?;
-    rt.set_memory_limit(cfg.memory);
+    let (heap, limit) = Heap::new(code.len() + PRELUDE.len());
+    let rt = Runtime::new_with_alloc(heap).map_err(|e| format!("interpreter: {e}"))?;
     rt.set_max_stack_size(512 << 10);
     let deadline = limits.deadline;
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
@@ -432,19 +468,24 @@ fn run(
     let result = ctx.with(|ctx| -> Result<String, String> {
         let g = ctx.globals();
         let js = |e: rquickjs::Error| e.to_string();
-        let (c, d, max) = (call.clone(), db.clone(), cfg.memory);
+        let (c, d, max, l) = (call.clone(), db.clone(), memory, limit.clone());
         g.set(
             "__es",
             Function::new(ctx.clone(), move |m: String, p: String, b: String| {
+                l.told();
                 es_op(&d, &c, &m, &p, b, max)
             })
             .map_err(js)?,
         )
         .map_err(js)?;
-        let (c, k) = (call.clone(), core.clone());
+        let (c, k, l) = (call.clone(), core.clone(), limit.clone());
         g.set(
             "__redis",
-            Function::new(ctx.clone(), move |a: String| redis_op(&k, role, &c, a, max)).map_err(js)?,
+            Function::new(ctx.clone(), move |a: String| {
+                l.told();
+                redis_op(&k, role, &c, a, max)
+            })
+            .map_err(js)?,
         )
         .map_err(js)?;
         let c = call.clone();
@@ -465,15 +506,25 @@ fn run(
         )
         .map_err(js)?;
         // (a character of the interpreter is up to three bytes here)
-        let room = |n: f64| n < 65536.0 || crate::memgov::fits((n as usize).saturating_mul(3));
+        let l = limit.clone();
+        let room = move |n: f64| {
+            let n = (n as usize).saturating_mul(3);
+            let fits = n < 196_608 || crate::memgov::fits(n);
+            if fits {
+                l.tells(n + 1024);
+            }
+            fits
+        };
         g.set("__room", Function::new(ctx.clone(), room).map_err(js)?)
             .map_err(js)?;
         let out: rquickjs::Object = ctx.eval(PRELUDE).map_err(js)?;
         let result: Function = out.get("result").map_err(js)?;
         let error: Function = out.get("error").map_err(js)?;
         let wrapped = format!("(function () {{\n{code}\n}})()");
-        let done = ctx
-            .eval::<rquickjs::Value, _>(wrapped)
+        let program = compile(&ctx, &wrapped);
+        limit.run(memory);
+        let done = program
+            .and_then(|p| p.run())
             .and_then(|v| result.call::<_, String>((v,)));
         match done {
             Ok(text) => Ok(text),

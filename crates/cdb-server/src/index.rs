@@ -2290,6 +2290,28 @@ const GC_DELETES: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_TOMBS: usize = 500_000;
 
 impl ShardWrite {
+    /// Before an operation: the lists it is noted in grow by doubling, so one of very many has to find room for twice all
+    /// of them. (Nobody waits here for memory: the lock is what those need that make some.)
+    fn may_grow(&self) -> EsResult<()> {
+        fn more<T>(len: usize, there: usize) -> usize {
+            if len < there {
+                return 0;
+            }
+            2 * len.max(8) * (std::mem::size_of::<T>() + 1)
+        }
+        let bytes = more::<PendingDoc>(self.pending.len(), self.pending.capacity())
+            // (a table is an eighth larger than what goes into it)
+            + more::<(Box<str>, IdEntry)>(self.ids.len(), self.ids.capacity()) / 7 * 8
+            + more::<(std::time::Instant, u64, Box<str>)>(self.tombs.len(), self.tombs.capacity())
+            + more::<(u64, u32)>(self.pending_deletes.len(), self.pending_deletes.capacity())
+            + more::<((u64, u32), u64)>(self.replaced_by.len(), self.replaced_by.capacity()) / 7 * 8;
+        if bytes > 1 << 20 && !crate::memgov::must() && crate::memgov::left() < bytes {
+            return Err(crate::memgov::too_much_held(bytes));
+        }
+        crate::memgov::granted(bytes);
+        Ok(())
+    }
+
     /// Remembers a deleted document.
     fn bury(&mut self, id: &str, version: u64, seq_no: u64) {
         self.ids.insert(
@@ -4956,6 +4978,9 @@ impl Index {
             ];
             return (w, Err(e));
         }
+        if let Err(e) = w.may_grow() {
+            return (w, Err(e));
+        }
         let version = prev.map_or(1, |p| p.version + 1);
         let seq_no = w.next_seq;
         w.next_seq += 1;
@@ -4969,20 +4994,6 @@ impl Index {
         }
         // (a previous version still in the buffer is skipped when the buffer is written out: checked by ids)
         let pi = w.next_pending();
-        // (they grow by doubling. That is a part of the buffer, which has a limit: nobody is asked for it)
-        let grows = |full: bool, n: usize, each: usize| if full { 2 * n.max(8) * each } else { 0 };
-        let (docs, ids) = (&w.pending, &w.ids);
-        crate::memgov::granted(
-            grows(
-                docs.len() == docs.capacity(),
-                docs.len(),
-                std::mem::size_of::<PendingDoc>(),
-            ) + grows(
-                ids.len() == ids.capacity(),
-                2 * ids.len(),
-                std::mem::size_of::<(Box<str>, IdEntry)>() + 1,
-            ),
-        );
         w.pending_bytes += PendingDoc::held(&id, &source, &doc);
         w.pending.push(PendingDoc {
             id: id.clone(),
@@ -5022,6 +5033,7 @@ impl Index {
             .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
         let prev = shard.lookup(&w, id);
         check_cas(id, prev.as_ref(), if_seq)?;
+        w.may_grow()?;
         let seq_no = w.next_seq;
         w.next_seq += 1;
         match prev {
@@ -5409,6 +5421,8 @@ impl Index {
         }
         let out = built.map(|b| {
             if let Some((seg_id, seg, order)) = b {
+                // (a row is noted in some bytes; its document, which goes with the batch, took many times that)
+                crate::memgov::granted(100 * live.len());
                 for (row, k) in order.iter().enumerate() {
                     let i = live[*k];
                     let p = &pending[i];
@@ -5629,6 +5643,8 @@ impl Index {
     /// Publishes the segments written out so far (`flushed`) and the queued deletes. Documents still buffered or
     /// in a batch being written out stay unpublished, and so do the deletes of the rows they replace.
     fn publish_locked(&self, shard: &Shard, w: &mut ShardWrite) -> EsResult<()> {
+        // (the rows that go are noted a few times until it is done, in a part of what the operations on them took)
+        crate::memgov::granted(100 * w.pending_deletes.len());
         // (the buffered state is cleared only once the manifest is written: a storage error keeps it)
         let (segs, published, kept) = self.staged(shard, w);
         let version = shard.snapshot().version;
@@ -6589,6 +6605,16 @@ impl Index {
         if !sources.iter().all(|s| current(s).is_some()) {
             return Ok(false);
         }
+        // (asked for before anything changes: the rows that were deleted meanwhile, each noted a few times, and what the
+        // manifest holds of the deleted rows of all segments)
+        let deleted = |s: &SegState| s.deletes.as_deref().map_or(0, RoaringBitmap::len);
+        let rows = |s: &SegState| current(s).map_or(0, |c| deleted(c).saturating_sub(deleted(s)));
+        let rows = w.pending_deletes.len() + sources.iter().map(rows).sum::<u64>() as usize;
+        let listed = cur.segs.iter().filter_map(|s| s.deletes.as_deref());
+        let listed: usize = listed.map(RoaringBitmap::serialized_size).sum();
+        let bytes = 250 * rows + 3 * listed;
+        crate::memgov::check_room(bytes, "<merge>")?;
+        crate::memgov::granted(bytes);
         let source_ids: std::collections::HashSet<u64> = sources.iter().map(|s| s.seg.id).collect();
         let mut deletes = RoaringBitmap::new();
         if let Some(seg) = &merged {
@@ -6634,16 +6660,9 @@ impl Index {
                 }
             }
             // (the map holds no locations in segments any more, only buffered writes and deletes)
-            let moved_ids: Vec<Box<str>> = w
-                .ids
-                .iter()
-                .filter(|(_, e)| matches!(e.loc, Some(Loc::Seg(s, _)) if source_ids.contains(&s)))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for id in moved_ids {
-                let row = seg.idt.row_of(&id);
-                if let Some(e) = w.ids.get_mut(&id) {
-                    e.loc = row.map(|r| Loc::Seg(seg_id, r));
+            for (id, e) in w.ids.iter_mut() {
+                if matches!(e.loc, Some(Loc::Seg(s, _)) if source_ids.contains(&s)) {
+                    e.loc = seg.idt.row_of(id).map(|r| Loc::Seg(seg_id, r));
                 }
             }
         }
@@ -8694,23 +8713,9 @@ impl Index {
     /// Apply an operation with the given seq_no/version (replica and journal replay after promotion).
     pub fn apply_replica_op(&self, shard: u32, op: &ReplicaOp) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
-        let (op, routing) = match op {
-            ReplicaOp::IndexRouted {
-                id,
-                source,
-                seq_no,
-                version,
-                routing,
-            } => (
-                &ReplicaOp::Index {
-                    id: id.clone(),
-                    source: source.clone(),
-                    seq_no: *seq_no,
-                    version: *version,
-                },
-                Some(routing.clone()),
-            ),
-            op => (op, None),
+        let routed = match op {
+            ReplicaOp::IndexRouted { routing, .. } => Some(routing),
+            _ => None,
         };
         match op {
             ReplicaOp::Index {
@@ -8718,12 +8723,23 @@ impl Index {
                 source,
                 seq_no,
                 version,
+            }
+            | ReplicaOp::IndexRouted {
+                id,
+                source,
+                seq_no,
+                version,
+                ..
             } => {
                 let mut doc = crate::api::guarded_reading(|| {
                     let v: J = serde_json::from_slice(source).map_err(|e| EsError::document_parsing(e.to_string()))?;
                     self.parse_stored(&v)
                 })?;
-                doc.routing = routing;
+                doc.routing = routed.cloned();
+                // (a copy with no room for it says so, and is made anew once there is some)
+                let bytes = PendingDoc::held(id, source, &doc);
+                crate::memgov::check_room(bytes, "<bulk>")?;
+                crate::memgov::granted(bytes);
                 let mut w = sh.lock_settled()?;
                 let prev = sh.lookup(&w, id.as_str());
                 if prev.is_some_and(|e| e.seq_no >= *seq_no) {
@@ -8738,7 +8754,7 @@ impl Index {
                     w.replaced_by.insert((s, r), *seq_no);
                 }
                 let pi = w.next_pending();
-                w.pending_bytes += PendingDoc::held(id, source, &doc);
+                w.pending_bytes += bytes;
                 w.pending.push(PendingDoc {
                     id: id.clone(),
                     source: Arc::from(&source[..]),
@@ -8760,9 +8776,6 @@ impl Index {
                 if over_pending_budget(&w) {
                     self.flush_locked(&mut w, shard)?;
                 }
-            }
-            ReplicaOp::IndexRouted { .. } => {
-                return Err(EsError::new(500, "exception", "replica operation not normalized"))
             }
             ReplicaOp::Delete { id, seq_no, version } => {
                 let mut w = sh.lock_settled()?;

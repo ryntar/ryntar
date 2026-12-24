@@ -67,10 +67,26 @@ impl J {
             + match self {
                 J::Str(s) => 16 + s.len(),
                 J::Arr(a) => 16 + a.iter().map(J::held).sum::<usize>(),
-                // (the smallest table has places for a few)
-                J::Obj(o) => 64 + o.iter().map(|(k, v)| 56 + k.len() + v.held()).sum::<usize>(),
+                J::Obj(o) => {
+                    let below = |(k, v): (&String, &J)| 16 + k.len() + v.held() - std::mem::size_of::<J>();
+                    J::table(o.len()) + o.iter().map(below).sum::<usize>()
+                }
                 _ => 0,
             }
+    }
+
+    /// What the table of an object with `n` keys takes: places for as many as its index has room for, and the smallest one
+    /// has it for three.
+    pub fn table(n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let slots = match n {
+            1..=3 => 4,
+            4..=7 => 8,
+            n => (n * 8 / 7 + 1).next_power_of_two(),
+        };
+        (slots * 7).div_ceil(8) * (std::mem::size_of::<J>() + 32) + slots * 9 + 32
     }
 
     /// `mem` from a few elements of each large array and object: what a write recomputes, so a write into

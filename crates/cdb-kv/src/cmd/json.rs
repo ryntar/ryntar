@@ -1073,7 +1073,7 @@ pub fn merge(c: &mut Ctx, a: &[Bytes]) -> Reply {
             Err(e) => e,
         };
     }
-    if let Err(e) = fits(c, &a[1], &p, 0, patch.depth()).and_then(|()| copies(c, found.len(), patch.held())) {
+    if let Err(e) = fits(c, &a[1], &p, 0, patch.depth()).and_then(|()| copies(c, found.len(), patch.held() / 2 * 3)) {
         return e;
     }
     let more = match doc(c, &a[1]) {
