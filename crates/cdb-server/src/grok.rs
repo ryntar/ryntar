@@ -4,8 +4,8 @@
 //! look-arounds are dropped and atomic groups become plain groups, which only matters for rare inputs.
 //! A pattern that is not in the library is an error, as in Elasticsearch.
 
+use cdb_common::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
 
 use regex::Regex;
 use serde_json::{json, Value as J};
@@ -130,7 +130,7 @@ struct Capture {
 }
 
 pub struct Grok {
-    re: Regex,
+    re: crate::util::Groups,
     captures: Vec<Capture>,
 }
 
@@ -141,7 +141,9 @@ fn library() -> &'static HashMap<&'static str, &'static str> {
 
 /// Bounds on the expanded regex, so nested pattern definitions cannot grow exponentially.
 const MAX_EXPANDED_LEN: usize = 1 << 20;
-const MAX_CAPTURES: usize = 10_000;
+const MAX_CAPTURES: usize = 1_000;
+/// How deep patterns may stand inside one another.
+const MAX_DEPTH: usize = 100;
 
 /// Expands `%{...}` references into a regex; `stack` holds the patterns being expanded (to find cycles).
 fn expand(
@@ -174,6 +176,11 @@ fn expand(
         if stack.iter().any(|s| s == name) {
             return Err(format!("circular reference in pattern [{name}][{}]", stack.join("=>")));
         }
+        if stack.len() >= MAX_DEPTH {
+            return Err(format!(
+                "grok patterns are nested deeper than the limit of [{MAX_DEPTH}]"
+            ));
+        }
         stack.push(name.to_string());
         let inner = expand(body, custom, captures, stack)?;
         stack.pop();
@@ -200,16 +207,29 @@ fn expand(
     Ok(out)
 }
 
+static COMPILED: LazyLock<Mutex<crate::util::Compiled<Arc<Grok>>>> = LazyLock::new(Default::default);
+
+/// As [`crate::ingest::shrink_regexes`].
+pub fn shrink(bytes: usize) -> usize {
+    COMPILED.try_lock().map_or(0, |mut c| c.shrink(bytes))
+}
+
 impl Grok {
     pub fn compile(pattern: &str, custom: &HashMap<String, String>) -> Result<Arc<Grok>, String> {
-        static CACHE: OnceLock<Mutex<HashMap<String, Arc<Grok>>>> = OnceLock::new();
-        let key = format!("{pattern}\u{0}{:?}", {
+        // (a digest: the definitions may be megabytes, and every pattern of a pipeline has them)
+        let key = {
+            use sha2::Digest;
             let mut c: Vec<_> = custom.iter().collect();
             c.sort();
-            c
-        });
-        let cache = CACHE.get_or_init(Default::default);
-        if let Some(g) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+            let mut h = sha2::Sha256::new();
+            for s in std::iter::once(pattern).chain(c.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()])) {
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s);
+            }
+            crate::s3::hex(&h.finalize())
+        };
+        let cache = &*COMPILED;
+        if let Some(g) = cache.lock().ok().and_then(|c| c.get(&key)) {
             return Ok(g);
         }
         let mut captures = Vec::new();
@@ -229,24 +249,30 @@ impl Grok {
             })
             .into_owned();
         captures.extend(extra);
-        let re = Regex::new(&text).map_err(|e| e.to_string())?;
+        if captures.len() > MAX_CAPTURES {
+            return Err(format!(
+                "grok pattern has more than the limit of [{MAX_CAPTURES}] captures"
+            ));
+        }
+        let re = crate::util::Groups::new(&text).map_err(|e| e.to_string())?;
+        let bytes = re.bytes;
         let g = Arc::new(Grok { re, captures });
         if let Ok(mut c) = cache.lock() {
-            if c.len() > 1000 {
-                c.clear();
-            }
-            c.insert(key, g.clone());
+            c.insert(key, g.clone(), bytes);
         }
         Ok(g)
     }
 
     /// The fields a match of `text` sets, in capture order; `None` when it does not match.
     pub fn captures(&self, text: &str) -> Option<Vec<(String, J)>> {
-        let m = self.re.captures(text)?;
+        let re = self.re.get();
+        let m = re.captures(text)?;
         let mut out: Vec<(String, J)> = Vec::new();
         for c in &self.captures {
             let Some(v) = m.name(&c.group) else { continue };
             let v = v.as_str();
+            // (groups in groups: each has the text of those in it)
+            crate::memgov::made(v.len() + c.field.len() + 64, "<ingest>");
             let value = match c.typ.as_deref() {
                 Some("int" | "long") => v.parse::<i64>().map(J::from).unwrap_or(J::Null),
                 Some("float" | "double") => v.parse::<f64>().map(|f| json!(f)).unwrap_or(J::Null),
@@ -267,6 +293,23 @@ mod tests {
     use super::Grok;
 
     #[test]
+    fn patterns_with_large_tables_stay_compiled() {
+        let none = Default::default();
+        let list: Vec<String> = (0..12)
+            .map(|i| format!("{i} %{{IP:a}} %{{URI:b}} %{{TIMESTAMP_ISO8601:c}} %{{IPORHOST:d}}"))
+            .collect();
+        let make = || {
+            list.iter()
+                .map(|p| Grok::compile(p, &none).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let (first, second) = (make(), make());
+        for (a, b) in first.iter().zip(&second) {
+            assert!(cdb_common::sync::Arc::ptr_eq(a, b));
+        }
+    }
+
+    #[test]
     fn exponential_definitions_rejected() {
         let mut custom = std::collections::HashMap::new();
         for i in 0..40 {
@@ -274,6 +317,17 @@ mod tests {
         }
         custom.insert("P40".to_string(), "a".to_string());
         assert!(Grok::compile("%{P0}", &custom).is_err());
+    }
+
+    #[test]
+    fn a_long_chain_of_definitions_is_rejected() {
+        let mut custom = std::collections::HashMap::new();
+        for i in 0..100_000 {
+            custom.insert(format!("P{i}"), format!("%{{P{}}}", i + 1));
+        }
+        custom.insert("P100000".to_string(), "a".to_string());
+        assert!(Grok::compile("%{P0}", &custom).err().unwrap().contains("nested deeper"));
+        assert!(Grok::compile("%{P99950}", &custom).is_ok());
     }
 
     #[test]

@@ -163,16 +163,30 @@ fn least(v: &J) -> usize {
     }
 }
 
-/// Counts what printing `v` takes, before it is done: `room` is what the text may still grow by.
-fn spend(v: &J, steps: &mut usize, room: usize) -> EsResult<()> {
-    *steps += weight(v);
-    if *steps > MAX_STEPS {
-        return Err(too_often());
+/// What one rendering may still take, whatever sections it is in: the text of a section inside a function is made
+/// beside that of the sections around it.
+struct Budget {
+    steps: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn steps(&mut self, n: usize) -> EsResult<()> {
+        self.steps = self.steps.checked_sub(n).ok_or_else(too_often)?;
+        Ok(())
     }
-    if least(v) > room {
-        return Err(too_long());
+
+    /// `n` bytes of text about to be made.
+    fn text(&mut self, n: usize) -> EsResult<()> {
+        self.bytes = self.bytes.checked_sub(n).ok_or_else(too_long)?;
+        Ok(())
     }
-    Ok(())
+
+    /// `v` is about to be printed: as it is, and into the text around it.
+    fn value(&mut self, v: &J) -> EsResult<()> {
+        self.steps(weight(v))?;
+        self.text(2 * least(v))
+    }
 }
 
 fn too_often() -> EsError {
@@ -196,9 +210,26 @@ fn url_encode(text: &str) -> String {
     out
 }
 
-fn json_escape(out: &mut String, s: &str) {
+/// The bytes [`url_encode`] gives.
+fn encoded_len(text: &str) -> usize {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'*' | b'_' | b' ');
+    text.bytes().map(|b| if plain(b) { 1 } else { 3 }).sum()
+}
+
+fn json_escape(out: &mut String, s: &str, left: &mut Budget) -> EsResult<()> {
+    // (a control character prints as six)
+    left.text(
+        s.bytes()
+            .map(|b| match b {
+                0..0x20 => 12,
+                b'"' | b'\\' => 4,
+                _ => 2,
+            })
+            .sum(),
+    )?;
     let quoted = J::from(s).to_string();
     out.push_str(&quoted[1..quoted.len() - 1]);
+    Ok(())
 }
 
 fn truthy(v: Option<&J>) -> bool {
@@ -210,45 +241,48 @@ fn truthy(v: Option<&J>) -> bool {
     }
 }
 
-fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, steps: &mut usize) -> EsResult<()> {
+fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, left: &mut Budget) -> EsResult<()> {
     // (lists in lists over the same list multiply, and may print nothing)
-    *steps += 1 + parts.len();
-    if *steps > MAX_STEPS {
-        return Err(too_often());
-    }
+    left.steps(1 + parts.len())?;
     for p in parts {
         if out.len() > MAX_OUTPUT {
             return Err(too_long());
         }
         match p {
-            Part::Text(t) => out.push_str(t),
+            Part::Text(t) => {
+                left.text(t.len())?;
+                out.push_str(t)
+            }
             Part::Value { name, escape } => {
+                left.steps(name.len() / 64)?;
                 let size = name
                     .strip_suffix(".size")
                     .and_then(|n| lookup(scopes, n))
                     .and_then(|v| v.as_array())
                     .map(|a| J::from(a.len()));
                 if let Some(v) = size.as_ref().or_else(|| lookup(scopes, name)) {
-                    spend(v, steps, MAX_OUTPUT)?;
+                    left.value(v)?;
                     let text = variable(v);
                     if *escape {
-                        json_escape(out, &text);
+                        json_escape(out, &text, left)?;
                     } else {
                         out.push_str(&text);
                     }
                 }
             }
             Part::Section { name, inverted, body } => {
+                // (the name is read again each time)
+                left.steps(name.len() / 64)?;
                 let mut words = name.splitn(2, char::is_whitespace);
                 let function = words.next().unwrap_or("");
                 if !*inverted && matches!(function, "toJson" | "join" | "url") {
-                    call(function, words.next().unwrap_or("").trim(), body, scopes, out, steps)?;
+                    call(function, words.next().unwrap_or("").trim(), body, scopes, out, left)?;
                     continue;
                 }
                 let v = lookup(scopes, name);
                 if *inverted {
                     if !truthy(v) {
-                        run(body, scopes, out, steps)?;
+                        run(body, scopes, out, left)?;
                     }
                     continue;
                 }
@@ -256,14 +290,14 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, steps: &mut usize
                     Some(J::Array(a)) => {
                         for x in a {
                             scopes.push(x);
-                            let r = run(body, scopes, out, steps);
+                            let r = run(body, scopes, out, left);
                             scopes.pop();
                             r?;
                         }
                     }
                     v if truthy(v) => {
                         scopes.push(v.unwrap_or(&J::Null));
-                        let r = run(body, scopes, out, steps);
+                        let r = run(body, scopes, out, left);
                         scopes.pop();
                         r?;
                     }
@@ -282,15 +316,16 @@ fn call(
     body: &[Part],
     scopes: &mut Vec<&J>,
     out: &mut String,
-    steps: &mut usize,
+    left: &mut Budget,
 ) -> EsResult<()> {
     if function == "url" {
         let mut text = String::new();
-        run(body, scopes, &mut text, steps)?;
+        run(body, scopes, &mut text, left)?;
         // (one inside another triples the text each time; the last value of the inner one is not looked at yet)
         if text.len() > MAX_OUTPUT {
             return Err(too_long());
         }
+        left.text(2 * encoded_len(&text))?;
         out.push_str(&url_encode(&text));
         if out.len() > MAX_OUTPUT {
             return Err(too_long());
@@ -298,7 +333,10 @@ fn call(
         return Ok(());
     }
     let name = match body {
-        [Part::Text(t)] => t.trim(),
+        [Part::Text(t)] => {
+            left.steps(t.len() / 64)?;
+            t.trim()
+        }
         _ => {
             return Err(invalid(format!(
                 "Mustache function [{function}] must contain one and only one identifier"
@@ -307,14 +345,19 @@ fn call(
     };
     let v = lookup(scopes, name);
     if let Some(v) = v {
-        spend(v, steps, MAX_OUTPUT)?;
+        left.value(v)?;
     }
     if function == "toJson" {
         if let Some(v) = v {
             // (a string is put in as it is, without quotes or escapes)
             match v {
                 J::String(s) => out.push_str(s),
-                other => out.push_str(&other.to_string()),
+                other => {
+                    // (a character may print as six)
+                    let text = other.to_string();
+                    left.text(2 * text.len())?;
+                    out.push_str(&text)
+                }
             }
         }
         return Ok(());
@@ -328,24 +371,47 @@ fn call(
     };
     if let Some(v) = v {
         let text = match v {
-            J::Array(a) => a.iter().map(text_of).collect::<Vec<_>>().join(delimiter),
+            J::Array(a) => {
+                left.text(delimiter.len().saturating_mul(a.len()))?;
+                a.iter().map(text_of).collect::<Vec<_>>().join(delimiter)
+            }
             other => text_of(other),
         };
-        json_escape(out, &text);
+        json_escape(out, &text, left)?;
+    }
+    Ok(())
+}
+
+/// `script.max_size_in_bytes`: a tag of four bytes makes a part of fifty.
+const MAX_SOURCE: usize = 65_535;
+
+fn fits(template: &str, kind: &str) -> EsResult<()> {
+    if template.len() > MAX_SOURCE {
+        return Err(EsError::illegal(format!(
+            "exceeded max allowed {kind} script size in bytes [{MAX_SOURCE}] with size [{}] for a template",
+            template.len()
+        )));
     }
     Ok(())
 }
 
 /// Whether the text is a template.
 pub fn check(template: &str) -> EsResult<()> {
+    fits(template, "stored")?;
     parse(template, None, 0).map(|_| ())
 }
 
 /// The text a template gives with these parameters.
 pub fn render(template: &str, params: &J) -> EsResult<String> {
+    fits(template, "inline")?;
     let (parts, _) = parse(template, None, 0)?;
     let mut out = String::with_capacity(template.len());
-    run(&parts, &mut vec![params], &mut out, &mut 0)?;
+    let mut left = Budget {
+        steps: MAX_STEPS,
+        // (a value is there as text and escaped, and in the output, which grows by doubling)
+        bytes: 5 * MAX_OUTPUT,
+    };
+    run(&parts, &mut vec![params], &mut out, &mut left)?;
     Ok(out)
 }
 
@@ -356,6 +422,10 @@ pub fn render_body(source: &J, params: &J) -> EsResult<J> {
         other => other.to_string(),
     };
     let text = render(&text, params)?;
+    // (`[0],` is 4 bytes of text and 360 in memory)
+    if text.len() > 64 << 10 {
+        crate::memgov::check_room(text.len().saturating_mul(90), "<template>")?;
+    }
     serde_json::from_str(&text).map_err(|e| {
         EsError::x_content(format!(
             "[{}:{}] the rendered template is not JSON: {e}",

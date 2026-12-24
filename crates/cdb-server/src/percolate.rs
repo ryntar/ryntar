@@ -29,15 +29,16 @@ struct TempIndex<'a> {
 
 impl Drop for TempIndex<'_> {
     fn drop(&mut self) {
-        let _ = self.srv.delete_index(&self.name);
+        let _firm = cdb_common::sync::Firm::new();
+        let _ = crate::memgov::apart(|| self.srv.delete_index(&self.name));
         live().remove(&self.name);
     }
 }
 
 /// The temporary indices of the queries that run now.
-fn live() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
-    static LIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::LazyLock::new(Default::default);
+fn live() -> cdb_common::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static LIVE: cdb_common::sync::LazyLock<cdb_common::sync::Mutex<std::collections::HashSet<String>>> =
+        cdb_common::sync::LazyLock::new(Default::default);
     LIVE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -317,19 +318,26 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         srv,
         name: temp.clone(),
     };
-    srv.create_index_like(&temp, &create, analysis_of)?;
+    // (the index is part of this search alone, which may be ended at any allocation after each of these steps: `guard`
+    // deletes it)
+    crate::memgov::apart(|| srv.create_index_like(&temp, &create, analysis_of))?;
     let result = crate::scope::with_names([temp.clone()], || -> EsResult<J> {
         for (slot, d) in docs.iter().enumerate() {
-            let (status, v) = srv.call("PUT", &format!("/{temp}/_doc/{slot}"), vec![], d);
+            let path = format!("/{temp}/_doc/{slot}");
+            let (status, v) = crate::memgov::apart(|| srv.call("PUT", &path, vec![], d));
             if status >= 400 {
                 return Err(crate::docapi::error_of(status, &v));
             }
         }
-        srv.call("POST", &format!("/{temp}/_refresh"), vec![], &J::Null);
+        let path = format!("/{temp}/_refresh");
+        let (status, v) = crate::memgov::apart(|| srv.call("POST", &path, vec![], &J::Null));
+        if status >= 400 {
+            return Err(crate::docapi::error_of(status, &v));
+        }
         // every stored query
-        let stored = crate::join::in_time(srv.dispatch(
+        let stored = crate::join::whole(srv.dispatch(
             "POST",
-            &format!("/{target}/_search"),
+            &format!("/{}/_search", crate::util::url_encode(target)),
             vec![],
             &json!({"size": MAX_QUERIES, "track_total_hits": MAX_QUERIES + 1, "query": {"exists": {"field": field}}, "sort": ["_doc"]}),
         )?)?;
@@ -342,12 +350,10 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         for h in stored["hits"]["hits"].as_array().into_iter().flatten() {
             let src = source_of(h);
             let Some(q) = value_at(&src, field) else { continue };
-            let res = crate::join::in_time(srv.dispatch(
-                "POST",
-                &format!("/{temp}/_search"),
-                vec![],
-                &json!({"size": docs.len(), "query": q, "_source": false, "track_total_hits": false}),
-            )?)?;
+            // (a search of its own: each was accepted by itself, and how many there may be has its own limit)
+            let one = json!({"size": docs.len(), "query": q, "_source": false, "track_total_hits": false});
+            let search = || srv.dispatch("POST", &format!("/{temp}/_search"), vec![], &one);
+            let res = crate::join::whole(crate::util::names_anew(search)?)?;
             let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
             if hits.is_empty() {
                 continue;

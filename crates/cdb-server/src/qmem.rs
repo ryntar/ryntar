@@ -9,8 +9,8 @@
 //! Elasticsearch does.
 use crate::error::{EsError, EsResult};
 use cdb_common::mem::{MemoryBudget, Pool};
+use cdb_common::sync::{Arc, Mutex};
 use serde_json::json;
-use std::sync::{Arc, Mutex};
 
 /// Reservations smaller than this are added up without touching the shared counters.
 const STEP: usize = 64 << 10;

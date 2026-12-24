@@ -27,7 +27,18 @@ struct Token {
     col: usize,
 }
 
+/// What `concat` makes at most, as the string functions of Elasticsearch.
+const MAX_MADE: usize = 1 << 20;
+/// Characters of a query, as many as an ES|QL query may have.
+const MAX_TEXT: usize = 1_000_000;
+
 fn lex(text: &str) -> EsResult<Vec<Token>> {
+    if text.len() > MAX_TEXT {
+        return Err(EsError::illegal(format!(
+            "the EQL query is too large [{} bytes > {MAX_TEXT}]",
+            text.len()
+        )));
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let (mut i, mut line, mut col0) = (0usize, 1usize, 0usize);
@@ -256,6 +267,23 @@ impl Ex {
                     _ => o != Less,
                 })
             }
+            Ex::Call(name, args, _) if name == "concat" => {
+                // (one argument after another: each may be a copy of a large field)
+                let mut out = String::new();
+                for a in args {
+                    match eql_text(&a.eval(src)) {
+                        Some(t) => out.push_str(&t),
+                        None => return J::Null,
+                    }
+                    if out.len() > MAX_MADE {
+                        crate::memgov::raise(EsError::illegal(format!(
+                            "Required result length [{}] exceeds implementation limit [{MAX_MADE}] bytes",
+                            out.len()
+                        )));
+                    }
+                }
+                J::String(out)
+            }
             Ex::Call(name, args, ci) => {
                 let vals: Vec<J> = args.iter().map(|a| a.eval(src)).collect();
                 let text = |i: usize| -> Option<String> {
@@ -271,16 +299,6 @@ impl Ex {
                         }),
                         _ => J::Null,
                     },
-                    "concat" => {
-                        let mut out = String::new();
-                        for v in &vals {
-                            match eql_text(v) {
-                                Some(t) => out.push_str(&t),
-                                None => return J::Null,
-                            }
-                        }
-                        J::String(out)
-                    }
                     "length" => match vals.first().and_then(eql_text) {
                         Some(t) => json!(t.chars().count()),
                         None => J::Null,
@@ -335,7 +353,12 @@ fn post_filter(srv: &Server, target: &str, cond: &Cond, events: Vec<J>) -> EsRes
             "query": {"bool": {"filter": [{"ids": {"values": ids}}, q]}},
             "track_total_hits": false
         });
-        let res = srv.dispatch("POST", &format!("/{target}/_search"), vec![], &req)?;
+        let res = crate::join::whole(srv.dispatch(
+            "POST",
+            &format!("/{}/_search", crate::util::url_encode(target)),
+            vec![],
+            &req,
+        )?)?;
         sets.push(
             res["hits"]["hits"]
                 .as_array()
@@ -366,7 +389,7 @@ struct Parser<'a> {
     toks: Vec<Token>,
     pos: usize,
     srv: &'a Server,
-    fields: std::collections::BTreeSet<String>,
+    fields: crate::btree::BTreeSet<String>,
     /// nesting depth of conditions and function calls
     depth: usize,
 }
@@ -685,9 +708,16 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         .unwrap_or("event.category");
 
     let indices = srv.cat().resolve(target, false)?;
-    let mut fields = std::collections::BTreeSet::new();
+    let mut fields = crate::btree::BTreeSet::new();
     for i in &indices {
         fields.extend(i.mapping().fields.keys().cloned());
+    }
+    if text.len() > crate::sql::MAX_QUERY_BYTES {
+        return Err(EsError::parsing(format!(
+            "EQL statement is too large: [{}] bytes, the limit is [{}]",
+            text.len(),
+            crate::sql::MAX_QUERY_BYTES
+        )));
     }
     let mut p = Parser {
         toks: lex(text)?,
@@ -765,7 +795,12 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         "sort": sort,
         "track_total_hits": if exact { J::Bool(false) } else { json!(MAX_STAGE_EVENTS + 1) }
     });
-    let res = srv.dispatch("POST", &format!("/{target}/_search"), vec![], &req)?;
+    let res = crate::join::whole(srv.dispatch(
+        "POST",
+        &format!("/{}/_search", crate::util::url_encode(target)),
+        vec![],
+        &req,
+    )?)?;
     if !exact && res["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_STAGE_EVENTS as u64 {
         return Err(EsError::unsupported(format!(
             "EQL functions over more than {MAX_STAGE_EVENTS} candidate events"
@@ -871,6 +906,9 @@ fn stage(p: &mut Parser, cat_field: &str) -> EsResult<(J, Cond)> {
 /// The most events of one stage a sequence query reads.
 const MAX_STAGE_EVENTS: usize = 10_000;
 
+/// The most events of a sequence.
+const MAX_STAGES: usize = 256;
+
 /// `sequence [by k] [with maxspan=t] [..] [by k] [..] ... [until [..]]`: per join key, the latest event of
 /// each stage waits for the next stage; a completed sequence is reported (in the order they complete),
 /// an `until` event drops the pending ones of its key, `maxspan` bounds first to last event.
@@ -939,6 +977,12 @@ fn sequence(
         }
         stages.push((q, k));
     }
+    if stages.len() > MAX_STAGES {
+        return Err(EsError::parsing(format!(
+            "a sequence of [{}] events: the most is [{MAX_STAGES}]",
+            stages.len()
+        )));
+    }
     if stages.len() < 2 {
         return Err(p.fail("mismatched input"));
     }
@@ -980,6 +1024,7 @@ fn sequence(
     let mut matches: Vec<std::collections::HashSet<(String, String)>> = Vec::new();
     let all: Vec<&Stage> = stages.iter().chain(until.iter()).collect();
     for ((q, cond), _) in &all {
+        crate::memgov::check_search("<eql>")?;
         let mut filter = vec![q.clone()];
         if let Some(f) = obj.get("filter") {
             filter.push(f.clone());
@@ -990,7 +1035,12 @@ fn sequence(
             "sort": ["_doc"],
             "track_total_hits": MAX_STAGE_EVENTS + 1
         });
-        let res = srv.dispatch("POST", &format!("/{target}/_search"), vec![], &req)?;
+        let res = crate::join::whole(srv.dispatch(
+            "POST",
+            &format!("/{}/_search", crate::util::url_encode(target)),
+            vec![],
+            &req,
+        )?)?;
         let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
         if res["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_STAGE_EVENTS as u64 {
             return Err(EsError::unsupported(format!(
@@ -1055,6 +1105,7 @@ fn sequence(
     let mut pending: Vec<std::collections::HashMap<String, Vec<usize>>> = vec![Default::default(); n];
     let mut done: Vec<(Vec<J>, Vec<usize>)> = Vec::new();
     for (i, (id, (t, _, ev))) in order.iter().enumerate() {
+        crate::memgov::check_search("<eql>")?;
         if let Some((_, uk)) = &until {
             if matches[n].contains(id) {
                 let Some(kv) = key_of(&ev["_source"], uk) else { continue };
@@ -1105,6 +1156,7 @@ fn sequence(
     let sequences: Vec<J> = done
         .into_iter()
         .map(|(kv, seq)| {
+            crate::memgov::tick("<eql>");
             let mut o = serde_json::Map::new();
             if width > 0 {
                 o.insert("join_keys".into(), J::Array(kv));

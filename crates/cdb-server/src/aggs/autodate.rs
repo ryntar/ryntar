@@ -426,17 +426,20 @@ impl AutoSt {
             self.min = self.min.min(at);
             self.max = self.max.max(at);
             let fits = |buckets: i64, idx: usize, span: i64| {
-                buckets <= target * LADDER[idx].max_inner() && span <= target.saturating_mul(LADDER[idx].max_rough_ms())
+                buckets <= target.saturating_mul(LADDER[idx].max_inner())
+                    && span <= target.saturating_mul(LADDER[idx].max_rough_ms())
             };
             match shared.as_deref_mut() {
                 None => {
-                    if fits(self.counts.len() as i64, self.idx, self.max - self.min) {
+                    if fits(self.counts.len() as i64, self.idx, self.max.saturating_sub(self.min)) {
                         continue;
                     }
                     loop {
                         self.idx += 1;
                         self.reround();
-                        if self.idx >= LAST || fits(self.counts.len() as i64, self.idx, self.max - self.min) {
+                        if self.idx >= LAST
+                            || fits(self.counts.len() as i64, self.idx, self.max.saturating_sub(self.min))
+                        {
                             break;
                         }
                     }
@@ -444,7 +447,7 @@ impl AutoSt {
                 Some(sh) => {
                     self.estimate += 1;
                     let old_estimate = self.estimate;
-                    if fits(old_estimate, self.idx, self.max - self.min) {
+                    if fits(old_estimate, self.idx, self.max.saturating_sub(self.min)) {
                         continue;
                     }
                     // the buckets are not re-rounded now: their number is estimated from the lengths of
@@ -455,7 +458,7 @@ impl AutoSt {
                         self.idx += 1;
                         new_estimate =
                             (old_estimate as f64 * (old_rough / LADDER[self.idx].rough_ms as f64)).ceil() as i64;
-                        if self.idx >= LAST || fits(new_estimate, self.idx, self.max - self.min) {
+                        if self.idx >= LAST || fits(new_estimate, self.idx, self.max.saturating_sub(self.min)) {
                             break;
                         }
                     }
@@ -681,22 +684,28 @@ fn appropriate_rounding(def: &AutoDef, first: i64, last: i64, idx: usize) -> usi
     }
     let target = def.target;
     let mut current = idx;
-    let span = def.instant(last) - def.instant(first);
+    let span = def.instant(last).saturating_sub(def.instant(first));
     for i in idx + 1..LADDER.len() {
-        if span / LADDER[i].rough_ms < target * LADDER[i].max_inner() {
+        if span / LADDER[i].rough_ms < target.saturating_mul(LADDER[i].max_inner()) {
             current = i - 1;
             break;
         }
     }
     loop {
+        let most = target.saturating_mul(LADDER[current].max_inner());
         let mut required = 0i64;
         let mut key = first;
-        while key < last {
+        // (more than fit are not counted: the span may be the whole of a long)
+        while key < last && required <= most {
             required += 1;
-            key = next(current, key);
+            let after = next(current, key);
+            if after <= key {
+                break;
+            }
+            key = after;
         }
         current += 1;
-        if !(required > target * LADDER[current - 1].max_inner() && current < LADDER.len()) {
+        if !(required > most && current < LADDER.len()) {
             return current - 1;
         }
     }

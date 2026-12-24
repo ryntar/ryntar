@@ -61,10 +61,10 @@
 //! values, array contents) give wrong answers but never a panic or an out-of-bounds read, and whole-run
 //! materialization re-checks the containers (`RoaringBitmap::deserialize_from`) and reports an error.
 use crate::error::{EsError, EsResult};
+use cdb_common::sync::Arc;
 use cdb_format::storage::{Mapped, Storage, StorageWrite};
 use roaring::RoaringBitmap;
 use std::io::Read;
-use std::sync::Arc;
 
 pub const MAGIC: &[u8; 8] = b"RVIX0001";
 /// Entries per leaf.

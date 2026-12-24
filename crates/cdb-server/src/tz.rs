@@ -3,7 +3,7 @@
 //!
 //! Local time is represented as "milliseconds since the epoch of the wall clock": the instant that would
 //! show the same date and time in UTC. Rounding to days, months and so on happens on that number.
-use std::sync::Arc;
+use cdb_common::sync::Arc;
 
 const HOUR: i64 = 3_600_000;
 const MINUTE: i64 = 60_000;
@@ -98,7 +98,7 @@ impl Zone {
     /// The wall-clock time of an instant.
     #[inline]
     pub fn to_local(&self, utc: i64) -> i64 {
-        utc + self.offset_at(utc)
+        utc.saturating_add(self.offset_at(utc))
     }
 
     /// The instant of a wall-clock time. A time skipped by a transition (spring forward) maps to the instant
@@ -106,7 +106,7 @@ impl Zone {
     /// and java.time use.
     pub fn to_utc(&self, local: i64) -> i64 {
         match self {
-            Zone::Fixed(ms) => local - ms,
+            Zone::Fixed(ms) => local.saturating_sub(*ms),
             Zone::Named(_, tz) => {
                 let dt = match jiff::Timestamp::from_millisecond(local) {
                     Ok(ts) => ts.to_zoned(jiff::tz::TimeZone::UTC).datetime(),

@@ -46,9 +46,9 @@ use crate::index::SegState;
 use crate::query::ShardCtx;
 use crate::search::ColKind;
 use crate::vix::f64_key;
+use cdb_common::sync::{Arc, Mutex};
 use roaring::RoaringBitmap;
 use std::cmp::Ordering;
-use std::sync::{Arc, Mutex};
 
 /// How often each path ran (tests: the oracle prints them to show what it covered).
 #[cfg(test)]
@@ -134,10 +134,8 @@ thread_local! {
 
 /// Runs `f` (a shard's query phase) with the request's shared bound visible to it.
 pub fn with_bound<R>(b: Option<Arc<SharedBound>>, f: impl FnOnce() -> R) -> R {
-    let prev = BOUND.with(|x| x.replace(b));
-    let r = f();
-    BOUND.with(|x| *x.borrow_mut() = prev);
-    r
+    let _back = crate::util::lend(&BOUND, b);
+    f()
 }
 
 fn current_bound() -> Option<Arc<SharedBound>> {
@@ -235,6 +233,9 @@ pub(crate) struct SegRank<'a> {
     /// rows whose first-key rank is above it cannot be hits
     bound: Option<u64>,
 }
+
+/// Rows whose further sort keys are held at once ([`Walk`] ties and those of a selection).
+const TIED_AT_ONCE: usize = if cfg!(test) { 32 } else { 1 << 16 };
 
 impl<'a> SegRank<'a> {
     /// `None`: a start whose first key the ranks cannot express (the caller ranks the legacy way).
@@ -336,21 +337,33 @@ impl<'a> SegRank<'a> {
     }
 
     /// `rows` (ranked `rank` by the first key, all equal there) ordered by the further keys, then row.
-    fn order_ties(&mut self, rows: &mut [(u64, u32)]) -> EsResult<()> {
+    /// Only the first `keep` of them are wanted: the order of the others is left open.
+    fn order_ties(&mut self, rows: &mut [(u64, u32)], keep: usize) -> EsResult<()> {
         if self.specs.len() == 1 || rows.len() < 2 {
             return Ok(());
         }
-        let mut keyed: Vec<((u64, u32), Vec<SK>)> = Vec::with_capacity(rows.len());
-        for &x in rows.iter() {
-            keyed.push((x, self.keys.keys_from(1, x.1)?));
-        }
+        // (the rows of one first key may be the whole segment: the keys of a part of them are held at a time)
+        let most = keep.saturating_mul(2).max(TIED_AT_ONCE);
+        let mut keyed: Vec<((u64, u32), Vec<SK>)> = Vec::with_capacity(rows.len().min(most));
+        let mut out: Vec<(u64, u32)> = Vec::new();
         let rest = &self.specs[1..];
-        keyed.sort_by(|a, b| {
+        type Keyed = ((u64, u32), Vec<SK>);
+        let order = |a: &Keyed, b: &Keyed| {
             a.0 .0
                 .cmp(&b.0 .0)
                 .then_with(|| cmp_keys(rest, &a.1, &b.1))
                 .then(a.0 .1.cmp(&b.0 .1))
-        });
+        };
+        for &x in rows.iter() {
+            if keyed.len() >= most {
+                keyed.sort_by(order);
+                out.extend(keyed.drain(keep..).map(|k| k.0));
+                crate::memgov::check_search("<sort>")?;
+            }
+            keyed.push((x, self.keys.keys_from(1, x.1)?));
+        }
+        keyed.sort_by(order);
+        keyed.extend(out.into_iter().map(|x| (x, Vec::new())));
         for (slot, (x, _)) in rows.iter_mut().zip(keyed) {
             *slot = x;
         }
@@ -490,7 +503,7 @@ impl<'a> SegRank<'a> {
                 j += 1;
             }
             if j - i > 1 {
-                self.order_ties(&mut sel[i..j])?;
+                self.order_ties(&mut sel[i..j], need.saturating_sub(i))?;
             }
             i = j;
         }
@@ -547,7 +560,7 @@ impl<'a> SegRank<'a> {
             w.out.append(&mut tied);
         } else {
             let mut t: Vec<(u64, u32)> = tied.into_iter().map(|row| (r, row)).collect();
-            self.order_ties(&mut t)?;
+            self.order_ties(&mut t, w.need - w.out.len())?;
             let left = w.need - w.out.len();
             w.out.extend(t.into_iter().take(left).map(|x| x.1));
         }
@@ -827,6 +840,7 @@ pub(crate) fn sorted_shard(
     // the first key of every segment, and the best key it can hold
     let mut plan: Vec<(usize, Option<ColKey>, Option<SK>)> = Vec::with_capacity(segs.len());
     for (si, st) in segs.iter().enumerate() {
+        ctx.next_segment();
         let Ok(KeyIx::Col(ck)) = KeyIx::of(spec0, ctx, st) else {
             bump!(SORTED_FALLBACK);
             return Ok(None);
@@ -874,6 +888,7 @@ pub(crate) fn sorted_shard(
     // the doc of the candidate that set `local` (the k-th then)
     let mut local_doc = i64::MAX;
     for (si, ck, best) in plan.iter_mut() {
+        ctx.next_segment();
         let si = *si;
         let st = &segs[si];
         let _t = crate::obs::timer(

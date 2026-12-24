@@ -119,7 +119,11 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
         ));
     }
     let mut docs = Vec::with_capacity(entries.len());
+    // the bytes of the documents so far, and of the largest: all of them are written once more as the answer, and one
+    // is there as an answer of its own, as a value and as its text while it is read
+    let (mut held, mut largest) = (0usize, 0usize);
     for (index, id, source) in entries {
+        crate::memgov::check_room(held.saturating_add(largest.saturating_mul(3)), "<mget>")?;
         let Some(index) = index else {
             return Err(EsError::new(
                 400,
@@ -135,6 +139,8 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
         let params = source_params(source.as_ref(), req)?;
         let whole = !params.iter().any(|(k, _)| k.starts_with("_source"));
         let (status, body, v) = srv.call_text("GET", &path, params, &J::Null);
+        held = held.saturating_add(body.len());
+        largest = largest.max(body.len());
         docs.push(match (status, v) {
             (200 | 404, mut v) if v.get("found").is_some() => {
                 // (a whole `_source` goes out as the stored text, not as a response string)
@@ -160,7 +166,7 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
             }
         });
     }
-    ok(json!({ "docs": docs }))
+    ok(crate::util::object([("docs", docs.into())]))
 }
 
 /// `GET|POST /{index}/_explain/{id}`: how (and whether) one document matches a query.
@@ -178,7 +184,11 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
     })?;
     let (status, doc) = srv.call(
         "GET",
-        &format!("/{index}/_doc/{}", crate::util::url_encode(id)),
+        &format!(
+            "/{}/_doc/{}",
+            crate::util::url_encode(index),
+            crate::util::url_encode(id)
+        ),
         vec![],
         &J::Null,
     );
@@ -195,10 +205,16 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
     let search = json!({
         "query": query, "post_filter": {"ids": {"values": [id]}}, "size": 1, "explain": true, "_source": false
     });
-    let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &search);
+    let (status, r) = srv.call(
+        "POST",
+        &format!("/{}/_search", crate::util::url_encode(index)),
+        vec![],
+        &search,
+    );
     if status >= 400 {
         return Err(error_of(status, &r));
     }
+    let r = crate::join::whole(r)?;
     let hit = r["hits"]["hits"].get(0);
     let explanation = match hit {
         Some(h) => h["_explanation"].clone(),
@@ -282,7 +298,7 @@ pub fn validate(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Re
     };
     // values are checked against the mappings by running the query for no hits
     let path = match index {
-        Some(i) => format!("/{i}/_search"),
+        Some(i) => format!("/{}/_search", crate::util::url_encode(i)),
         None => "/_search".to_string(),
     };
     let (status, r) = srv.call(
@@ -344,6 +360,9 @@ fn key_position(body: &[u8], key: &str) -> (usize, usize) {
     (line, col)
 }
 
+/// The most wildcards of one `_field_caps`.
+const MAX_PATTERNS: usize = 4_096;
+
 /// `GET|POST /_field_caps`, `/{index}/_field_caps`.
 pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Response> {
     if !matches!(req.method.as_str(), "GET" | "POST") {
@@ -362,7 +381,29 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
             ))
         }
     };
-    let wanted = |name: &str| patterns.iter().any(|p| p == name || crate::util::wildcard(p, name));
+    let (wild, exact): (std::collections::HashSet<&str>, std::collections::HashSet<&str>) = patterns
+        .iter()
+        .map(String::as_str)
+        .partition(|p| p.contains(['*', '?']));
+    if wild.len() > MAX_PATTERNS {
+        return Err(EsError::illegal(format!(
+            "[fields] has [{}] patterns, the most is [{MAX_PATTERNS}]",
+            wild.len()
+        )));
+    }
+    // (every index has much the same names, and an object asks for all below it)
+    let asked: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
+    let wanted = |name: &str| {
+        if exact.contains(name) {
+            return true;
+        }
+        if let Some(w) = asked.borrow().get(name) {
+            return *w;
+        }
+        let w = wild.iter().any(|p| crate::util::named(p, name));
+        asked.borrow_mut().insert(name.to_string(), w);
+        w
+    };
     // `filters`: `+metadata` keeps only metadata fields; `-metadata`, `-nested`, `-multifield`, `-parent`
     // leave out metadata fields, fields inside nested objects, multi-fields, objects
     if let Some(k) = body.as_object().and_then(|o| {
@@ -404,10 +445,16 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                 search["query"] = json!({"bool": {"filter": [filter, {"term": {"_index": i.name}}]}});
                 target = named.to_string();
             }
-            let (status, r) = srv.call("POST", &format!("/{target}/_search"), vec![], &search);
+            let (status, r) = srv.call(
+                "POST",
+                &format!("/{}/_search", crate::util::url_encode(&target)),
+                vec![],
+                &search,
+            );
             if status >= 400 {
                 return Err(error_of(status, &r));
             }
+            let r = crate::join::whole(r)?;
             if r["hits"]["total"]["value"].as_u64().unwrap_or(0) > 0 {
                 kept.push(i);
             }
@@ -417,8 +464,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     let names: Vec<String> = indices.iter().map(|i| i.name.clone()).collect();
     // field → type → (searchable, aggregatable, metadata, indices that map it so)
     type Caps = (bool, bool, bool, Vec<String>);
-    let mut fields: std::collections::BTreeMap<String, std::collections::BTreeMap<&'static str, Caps>> =
-        Default::default();
+    let mut fields: crate::btree::BTreeMap<String, crate::btree::BTreeMap<&'static str, Caps>> = Default::default();
     let mut add = |field: &str, ty: &'static str, searchable: bool, aggregatable: bool, meta: bool, index: &str| {
         let e = fields.entry(field.to_string()).or_default().entry(ty).or_insert((
             searchable,
@@ -474,7 +520,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                             && wanted(&f.path)
                     })
                 };
-                let parents: std::collections::BTreeSet<&String> = m.objects.iter().chain(m.nested.keys()).collect();
+                let parents: crate::btree::BTreeSet<&String> = m.objects.iter().chain(m.nested.keys()).collect();
                 for o in parents {
                     let in_nested = m.nested.keys().any(|n| o == n || o.starts_with(&format!("{n}.")));
                     if (wanted(o) || below(o)) && !(no_nested && in_nested) {
@@ -541,7 +587,7 @@ pub fn field_mapping(srv: &Server, req: &Request, expr: &str, fields: &str) -> E
         ));
     }
     let patterns: Vec<&str> = fields.split(',').collect();
-    let wanted = |name: &str| patterns.iter().any(|p| *p == name || crate::util::wildcard(p, name));
+    let wanted = |name: &str| patterns.iter().any(|p| *p == name || crate::util::named(p, name));
     // (full path, last name, definition) in the order of the mapping
     fn walk(prefix: &str, props: &Map<String, J>, out: &mut Vec<(String, String, J)>) {
         for (name, def) in props {
@@ -647,10 +693,16 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
             "size": 0, "track_total_hits": false, "query": query,
             "aggs": {"t": {"terms": {"field": field, "include": pattern, "size": asked, "order": {"_key": "asc"}}}}
         });
-        let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &search);
+        let (status, r) = srv.call(
+            "POST",
+            &format!("/{}/_search", crate::util::url_encode(index)),
+            vec![],
+            &search,
+        );
         if status >= 400 {
             return Err(error_of(status, &r));
         }
+        let r = crate::join::whole(r)?;
         let buckets = r["aggregations"]["t"]["buckets"].as_array().map_or(&[][..], |b| b);
         let terms: Vec<String> = buckets
             .iter()
@@ -722,7 +774,7 @@ fn terms_enum_dict(
         return Ok(None);
     }
     let want = size as usize + 1;
-    let mut terms: std::collections::BTreeSet<Vec<u8>> = Default::default();
+    let mut terms: crate::btree::BTreeSet<Vec<u8>> = Default::default();
     for t in &targets {
         let mapping = t.index.mapping();
         if !mapping.nested_chain(field).is_empty() {
@@ -825,7 +877,11 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
         (Some(id), None) => {
             let (status, d) = srv.call(
                 "GET",
-                &format!("/{index}/_doc/{}", crate::util::url_encode(id)),
+                &format!(
+                    "/{}/_doc/{}",
+                    crate::util::url_encode(index),
+                    crate::util::url_encode(id)
+                ),
                 vec![],
                 &J::Null,
             );
@@ -854,7 +910,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
             continue;
         }
         match &wanted {
-            Some(w) if !w.iter().any(|p| *p == f.path || crate::util::wildcard(p, &f.path)) => continue,
+            Some(w) if !w.iter().any(|p| *p == f.path || crate::util::named(p, &f.path)) => continue,
             _ => {}
         }
         let analyzer = match &f.ty {
@@ -869,7 +925,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
         };
         crate::hitfields::source_values(&source, path, &mut values);
         // term → (position, start, end) of every occurrence; arrays leave a position gap between values
-        let mut terms: std::collections::BTreeMap<String, Vec<(u32, usize, usize)>> = Default::default();
+        let mut terms: crate::btree::BTreeMap<String, Vec<(u32, usize, usize)>> = Default::default();
         let (mut pos_base, mut off_base) = (0u32, 0usize);
         for v in values {
             let text = match v {
@@ -878,6 +934,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
                 _ => continue,
             };
             let mut last = 0;
+            crate::memgov::check_room(text.len().saturating_mul(40), "_termvectors")?;
             // byte offset → UTF-16 offset, built once per value (offsets are reported in UTF-16 units)
             let mut prefix = vec![0usize; text.len() + 1];
             let mut units = 0usize;
@@ -887,6 +944,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
             }
             prefix[text.len()] = units;
             for tok in analyzer.analyze(&text) {
+                crate::memgov::check_search("_termvectors")?;
                 let utf16 = |byte: usize| prefix.get(byte).copied().unwrap_or(units);
                 terms.entry(tok.term.clone()).or_default().push((
                     pos_base + tok.pos,

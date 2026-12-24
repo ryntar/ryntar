@@ -42,10 +42,10 @@ use crate::idtable::IdTable;
 use crate::index::{ChildOf, Index, MultiCols, PendingDoc, Seg, SegState, Val};
 use crate::mapping::{FType, FieldDef};
 use crate::vectors::VecDir;
+use cdb_common::sync::{Arc, LazyLock, OnceLock};
 use cdb_format::storage::Storage;
 use cdb_format::SegmentReader;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, OnceLock};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Row map
@@ -165,7 +165,7 @@ pub struct BuildCx<'a> {
     pub docs: &'a [&'a PendingDoc],
     pub order: &'a [usize],
     /// per column: the first value of every row (`None`: the row has none)
-    pub cols: &'a HashMap<u32, Vec<Option<&'a Val>>>,
+    pub cols: &'a crate::index::ColRows<'a>,
     /// per column: the further values of multi-valued rows, (row, value) in row order
     pub extra: &'a HashMap<u32, Vec<(u32, &'a Val)>>,
     /// the multi-value structures computed while the columns were written (in memory, not yet in files)
@@ -338,7 +338,7 @@ static BUILTIN: LazyLock<Vec<Arc<dyn SegPart>>> = LazyLock::new(|| {
 
 /// Parts registered by tests (after the built-in ones).
 #[cfg(test)]
-static EXTRA: std::sync::Mutex<Vec<Arc<dyn SegPart>>> = std::sync::Mutex::new(Vec::new());
+static EXTRA: cdb_common::sync::Mutex<Vec<Arc<dyn SegPart>>> = cdb_common::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub(crate) fn register_test_part(p: Arc<dyn SegPart>) {
@@ -417,7 +417,7 @@ pub(crate) fn remove_all(seg: &Seg) {
 /// directory holds some files per segment for every part, and a merge drops several segments at once.
 pub struct DirFiles<'a> {
     seg: &'a Seg,
-    list: std::sync::OnceLock<Option<Arc<Vec<String>>>>,
+    list: cdb_common::sync::OnceLock<Option<Arc<Vec<String>>>>,
 }
 
 thread_local! {
@@ -430,17 +430,15 @@ thread_local! {
 /// segments it drops: each part's `remove` looks for its own files of its own segment in it, so files deleted
 /// meanwhile and files created after the listing (of other segments) do not matter.
 pub(crate) fn shared_listing<R>(f: impl FnOnce() -> R) -> R {
-    let outer = LISTINGS.with(|l| l.borrow_mut().replace(HashMap::new()));
-    let r = f();
-    LISTINGS.with(|l| *l.borrow_mut() = outer);
-    r
+    let _back = crate::util::lend(&LISTINGS, Some(HashMap::new()));
+    f()
 }
 
 impl<'a> DirFiles<'a> {
     fn new(seg: &'a Seg) -> Self {
         DirFiles {
             seg,
-            list: std::sync::OnceLock::new(),
+            list: cdb_common::sync::OnceLock::new(),
         }
     }
 
@@ -591,12 +589,13 @@ impl SegPart for VectorsPart {
     }
 
     fn build(&self, cx: &BuildCx<'_>) -> EsResult<PartOut> {
-        let fields: Vec<(&FieldDef, &Vec<Option<&Val>>)> = cx
+        let built: Vec<(&FieldDef, Vec<Option<&Val>>)> = cx
             .defs
             .iter()
             .filter(|d| matches!(d.ty, FType::DenseVector(_)))
-            .filter_map(|d| cx.cols.get(&d.col).map(|v| (d, v)))
+            .filter_map(|d| cx.cols.get(d.col).map(|v| (d, v)))
             .collect();
+        let fields: Vec<(&FieldDef, &Vec<Option<&Val>>)> = built.iter().map(|(d, v)| (*d, v)).collect();
         let vectors = if fields.is_empty() {
             Vec::new()
         } else {
@@ -752,11 +751,11 @@ impl SegPart for TextPart {
 mod tests {
     use super::*;
     use crate::api::{Server, ServerConf};
+    use crate::btree::BTreeSet;
     use crate::oracle::http;
+    use cdb_common::sync::Mutex;
     use cdb_format::storage::MemStorage;
     use serde_json::{json, Value as J};
-    use std::collections::BTreeSet;
-    use std::sync::Mutex;
 
     fn server(storage: Arc<dyn Storage>) -> Server {
         let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);

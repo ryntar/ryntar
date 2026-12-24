@@ -33,6 +33,7 @@ use crate::mapping::FieldDef;
 use crate::multival::{MultiCol, MvVals};
 use crate::query::ShardCtx;
 use crate::vix::{f64_key, RunView, ValueIndex, VxKind};
+use cdb_common::sync::{Arc, OnceLock};
 use cdb_engine::scan::{Bound, Pred};
 use cdb_engine::schema::Value;
 use cdb_format::segment::BlockMeta;
@@ -40,7 +41,6 @@ use cdb_format::ColType;
 use cdb_format::SortedKeys;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
-use std::sync::{Arc, OnceLock};
 
 /// Key of a double value (`-0.0` and `+0.0` are both stored; comparisons treat them as one value).
 #[inline]
@@ -484,6 +484,8 @@ impl ColLeaf {
     /// All matches, kept for later calls.
     fn cached(&self) -> EsResult<&RoaringBitmap> {
         if self.full.get().is_none() {
+            // (every clause of a query keeps its own)
+            crate::memgov::check_room(self.rows as usize / 8, "<bitmap>")?;
             let b = self.all()?;
             let _ = self.full.set(b);
         }

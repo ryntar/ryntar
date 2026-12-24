@@ -1008,7 +1008,14 @@ fn too_deep(toks: &[Tok]) -> bool {
     false
 }
 
+const MAX_TOKENS: usize = 16 * crate::query::limits::MAX_CLAUSE_COUNT;
+const MAX_TEXT: usize = 8 << 20;
+
 pub fn check(text: &str) -> Option<SyntaxError> {
+    // (the parser keeps some hundred bytes for each: a query of so many has more clauses than allowed)
+    if text.len() > MAX_TEXT {
+        return None;
+    }
     let mut lexer = Lexer::new(text);
     let mut toks = Vec::new();
     loop {
@@ -1018,6 +1025,9 @@ pub fn check(text: &str) -> Option<SyntaxError> {
                 toks.push(t);
                 if eof {
                     break;
+                }
+                if toks.len() > MAX_TOKENS {
+                    return None;
                 }
             }
             // the parser reads tokens as it goes: a lexical error after a syntax error is not reached

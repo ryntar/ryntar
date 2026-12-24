@@ -1,8 +1,11 @@
 //! Streams: an ordered log of entries with ids `ms-seq`, and consumer groups that deliver each entry until it is
 //! acknowledged.
 use crate::types::Bytes;
+use cdb_common::btree::{BTreeMap, BTreeSet};
 use indexmap::IndexMap;
-use std::collections::{BTreeMap, BTreeSet};
+
+use std::ops::Bound;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Debug, Hash)]
 pub struct Sid {
@@ -75,7 +78,8 @@ impl Sid {
 
 #[derive(Clone, Debug)]
 pub struct Pend {
-    pub consumer: Bytes,
+    /// (shared: one consumer may have a million of them)
+    pub consumer: Arc<[u8]>,
     /// When it was last delivered, ms.
     pub time: i64,
     pub count: u64,
@@ -115,32 +119,33 @@ impl Group {
     /// Gives pending entry `id` to `consumer`.
     pub fn assign(&mut self, id: Sid, consumer: &[u8], time: i64, count: u64) {
         if let Some(old) = self.pel.get(&id) {
-            if old.consumer != consumer {
+            if *old.consumer != *consumer {
                 let prev = old.consumer.clone();
-                if let Some(c) = self.consumers.get_mut(&prev) {
+                if let Some(c) = self.consumers.get_mut(&*prev) {
                     c.pel.remove(&id);
                 }
             }
         }
-        self.pel.insert(
-            id,
-            Pend {
-                consumer: consumer.to_vec(),
-                time,
-                count,
-            },
-        );
-        let c = self.consumers.entry(consumer.to_vec()).or_insert_with(|| Consumer {
-            seen: time,
-            active: -1,
-            pel: BTreeSet::new(),
-        });
+        if !self.consumers.contains_key(consumer) {
+            self.consumer(consumer, time);
+        }
+        let Some(c) = self.consumers.get_mut(consumer) else {
+            return;
+        };
+        // (the name as another entry of the consumer has it)
+        let name = c
+            .pel
+            .first()
+            .and_then(|other| self.pel.get(other))
+            .map(|p| p.consumer.clone());
         c.pel.insert(id);
+        let consumer = name.unwrap_or_else(|| consumer.into());
+        self.pel.insert(id, Pend { consumer, time, count });
     }
     pub fn ack(&mut self, id: Sid) -> bool {
         match self.pel.remove(&id) {
             Some(p) => {
-                if let Some(c) = self.consumers.get_mut(&p.consumer) {
+                if let Some(c) = self.consumers.get_mut(&*p.consumer) {
                     c.pel.remove(&id);
                 }
                 true
@@ -148,6 +153,26 @@ impl Group {
             None => false,
         }
     }
+}
+
+/// Adds the record of a pending entry (`RYNTAR.XPEL key group consumer id time count`) to `recs`. With long names many
+/// entries share one: `id time count` again and again.
+pub fn pending_record(recs: &mut Vec<Vec<Bytes>>, names: [&[u8]; 3], id: Sid, time: i64, count: u64) {
+    const NAME: &[u8] = b"RYNTAR.XPEL";
+    let what = [id.fmt(), time.to_string().into_bytes(), count.to_string().into_bytes()];
+    if names.iter().map(|n| n.len()).sum::<usize>() > 256 {
+        if let Some(last) = recs.last_mut() {
+            let same = last.len() < 3000 && last[0] == NAME && last[1..4].iter().zip(names).all(|(a, b)| *a == b);
+            if same {
+                last.extend(what);
+                return;
+            }
+        }
+    }
+    let mut r = vec![NAME.to_vec()];
+    r.extend(names.iter().map(|n| n.to_vec()));
+    r.extend(what);
+    recs.push(r);
 }
 
 /// The fields and values of an entry, packed in one allocation: each as a varint length and its bytes.
@@ -267,7 +292,7 @@ impl Stream {
         self.entries.first_id().unwrap_or_default()
     }
     pub fn mem(&self) -> usize {
-        let pel: usize = self.groups.values().map(|g| g.pel.len() * 64).sum();
+        let pel: usize = self.groups.values().map(|g| g.pel.len() * 128).sum();
         self.entries.mem() + pel + 128
     }
 
@@ -438,23 +463,21 @@ impl Stream {
         } else {
             limit
         };
+        // (what goes is counted first, and goes at once: up to this id)
         let mut deleted = 0usize;
+        let mut last: Option<Sid> = None;
         while let Some(n) = self.nodes.front() {
             if limit > 0 && deleted + n.live > limit {
                 break;
             }
             let whole = match (maxlen, minid) {
-                (Some(m), _) => self.entries.len() - n.live >= m,
+                (Some(m), _) => self.entries.len() - deleted - n.live >= m,
                 (None, Some(min)) => n.last < min,
                 _ => false,
             };
             if whole {
-                let first = Sid::MIN;
-                let ids: Vec<Sid> = self.entries.ids(first..=n.last).collect();
-                for id in &ids {
-                    self.entries.remove(id);
-                }
-                deleted += ids.len();
+                deleted += n.live;
+                last = Some(n.last);
                 self.nodes.pop_front();
                 continue;
             }
@@ -462,18 +485,18 @@ impl Stream {
                 break;
             }
             // entries of this node one by one
-            let ids: Vec<Sid> = self.entries.ids(..=n.last).collect();
+            let after = last.map_or(Bound::Unbounded, Bound::Excluded);
             let mut cut = 0;
-            for id in ids {
+            for id in self.entries.ids((after, Bound::Included(n.last))) {
                 let stop = match (maxlen, minid) {
-                    (Some(m), _) => self.entries.len() <= m,
+                    (Some(m), _) => self.entries.len() - deleted - cut <= m,
                     (None, Some(min)) => id >= min,
                     _ => true,
                 };
                 if stop {
                     break;
                 }
-                self.entries.remove(&id);
+                last = Some(id);
                 cut += 1;
             }
             if let Some(n) = self.nodes.front_mut() {
@@ -484,6 +507,9 @@ impl Stream {
             }
             deleted += cut;
             break;
+        }
+        if let Some(last) = last {
+            self.entries.cut(last);
         }
         // (trimming from the head leaves the counters valid: Redis does not move max-deleted-entry-id)
         deleted

@@ -327,7 +327,7 @@ pub fn get(srv: &Server, names: Option<&str>) -> EsResult<J> {
         }
     }
     for (n, p) in &all {
-        if !wanted.is_empty() && !wanted.iter().any(|w| crate::util::wildcard(w, n)) {
+        if !wanted.is_empty() && !wanted.iter().any(|w| crate::util::named(w, n)) {
             continue;
         }
         let date = p["modified_date"].as_u64().unwrap_or(0);

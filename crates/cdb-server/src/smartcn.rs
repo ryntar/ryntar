@@ -22,7 +22,7 @@ struct Dicts {
 }
 
 fn dicts() -> &'static Dicts {
-    static D: std::sync::LazyLock<Dicts> = std::sync::LazyLock::new(|| {
+    static D: cdb_common::sync::LazyLock<Dicts> = cdb_common::sync::LazyLock::new(|| {
         let unpack = |gz: &[u8]| {
             let mut out = Vec::new();
             let _ = flate2::read::GzDecoder::new(gz).read_to_end(&mut out);
@@ -54,7 +54,8 @@ fn dicts() -> &'static Dicts {
         }
         Dicts { words, pairs }
     });
-    &D
+    static THERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    crate::memgov::once(&D, &THERE, 16 << 20, "<dictionary>")
 }
 
 impl Dicts {

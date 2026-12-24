@@ -273,6 +273,92 @@ struct Cluster {
     id: u32,
 }
 
+/// The most clusters of a block of [`Clusters`].
+const BLOCK: usize = if cfg!(test) { 8 } else { 1024 };
+
+/// The clusters in the order of their centroids, in blocks: Elasticsearch keeps them in one array and moves all that
+/// follow for each new one, which is quadratic for a large `shard_size`.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[serde(from = "Vec<Cluster>", into = "Vec<Cluster>")]
+struct Clusters {
+    /// none is empty
+    blocks: Vec<Vec<Cluster>>,
+    /// the position of the first cluster of each block
+    starts: Vec<usize>,
+    len: usize,
+}
+
+impl From<Vec<Cluster>> for Clusters {
+    fn from(v: Vec<Cluster>) -> Clusters {
+        let mut out = Clusters::default();
+        v.into_iter().for_each(|c| out.push(c));
+        out
+    }
+}
+
+impl From<Clusters> for Vec<Cluster> {
+    fn from(c: Clusters) -> Vec<Cluster> {
+        c.blocks.into_iter().flatten().collect()
+    }
+}
+
+impl Clusters {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The block of position `i` and the place in it.
+    fn place(&self, i: usize) -> (usize, usize) {
+        if self.blocks.len() == 1 {
+            return (0, i);
+        }
+        let b = self.starts.partition_point(|&s| s <= i) - 1;
+        (b, i - self.starts[b])
+    }
+
+    fn push(&mut self, c: Cluster) {
+        match self.blocks.last_mut() {
+            Some(b) if b.len() < BLOCK => b.push(c),
+            _ => {
+                self.starts.push(self.len);
+                self.blocks.push(vec![c]);
+            }
+        }
+        self.len += 1;
+    }
+
+    /// Puts `c` before the cluster at `i`, or at the end.
+    fn insert(&mut self, i: usize, c: Cluster) {
+        if i == self.len {
+            return self.push(c);
+        }
+        let (b, at) = self.place(i);
+        self.blocks[b].insert(at, c);
+        self.len += 1;
+        self.starts[b + 1..].iter_mut().for_each(|s| *s += 1);
+        if self.blocks[b].len() > BLOCK {
+            let rest = self.blocks[b].split_off(BLOCK / 2);
+            self.starts.insert(b + 1, self.starts[b] + BLOCK / 2);
+            self.blocks.insert(b + 1, rest);
+        }
+    }
+}
+
+impl std::ops::Index<usize> for Clusters {
+    type Output = Cluster;
+    fn index(&self, i: usize) -> &Cluster {
+        let (b, at) = self.place(i);
+        &self.blocks[b][at]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Clusters {
+    fn index_mut(&mut self, i: usize) -> &mut Cluster {
+        let (b, at) = self.place(i);
+        &mut self.blocks[b][at]
+    }
+}
+
 /// A bucket a shard sends, or one of the reduce.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct VBucket {
@@ -290,7 +376,7 @@ pub struct VwhSt {
     /// the merge phase has started (the buffer was clustered)
     merging: bool,
     /// the clusters, ordered by centroid
-    clusters: Vec<Cluster>,
+    clusters: Clusters,
     avg_distance: f64,
     /// with sub-aggregations: every value collected, as (segment, row, score), and the bucket it is in (the
     /// buffer slot during the buffer phase, the cluster id after)
@@ -325,14 +411,10 @@ impl VwhSt {
         let distance = (self.clusters[ord].centroid - val).abs();
         if distance > 2.0 * self.avg_distance && self.clusters.len() < def.shard_size {
             let id = self.clusters.len() as u32;
-            self.clusters.push(Cluster {
-                min: val,
-                max: val,
-                centroid: val,
-                size: 1.0,
-                count: 1,
-                id,
-            });
+            if id.is_multiple_of(1024) {
+                crate::memgov::tick("<agg>");
+                crate::util::in_time();
+            }
             if let Some(doc) = doc {
                 self.docs.push(doc);
                 self.ords.push(id);
@@ -340,12 +422,15 @@ impl VwhSt {
             if val > self.clusters[ord].centroid {
                 ord += 1;
             }
-            // `moveLastCluster`
-            let last = self.clusters.len() - 1;
-            if ord != last {
-                let c = self.clusters.remove(last);
-                self.clusters.insert(ord, c);
-            }
+            let c = Cluster {
+                min: val,
+                max: val,
+                centroid: val,
+                size: 1.0,
+                count: 1,
+                id,
+            };
+            self.clusters.insert(ord, c);
             self.update_avg();
         } else {
             self.add_to(ord, val);
@@ -456,7 +541,11 @@ impl VwhSt {
         if !self.merging {
             self.cluster_buffer(def);
         }
-        let clusters = std::mem::take(&mut self.clusters);
+        let clusters: Vec<Cluster> = std::mem::take(&mut self.clusters).into();
+        crate::memgov::take(
+            clusters.len() * (size_of::<VBucket>() + d.subs.len() * size_of::<St>()),
+            "<agg>",
+        );
         let mut pos = vec![0u32; clusters.len()];
         for (i, c) in clusters.iter().enumerate() {
             pos[c.id as usize] = i as u32;
@@ -682,6 +771,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn clusters_in_blocks_are_as_in_one_array() {
+        let c = |id: u32| Cluster {
+            min: 0.0,
+            max: 0.0,
+            centroid: id as f64,
+            size: 1.0,
+            count: 1,
+            id,
+        };
+        let (mut blocks, mut plain) = (Clusters::default(), Vec::new());
+        let mut s = 7u64;
+        for id in 0..2000u32 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            // (at the front, at the end, anywhere)
+            let at = match id % 5 {
+                0 => 0,
+                1 => plain.len(),
+                _ => (s >> 33) as usize % (plain.len() + 1),
+            };
+            blocks.insert(at, c(id));
+            plain.insert(at, id);
+            assert_eq!(blocks.len(), plain.len());
+            let i = (s >> 20) as usize % plain.len();
+            assert_eq!(blocks[i].id, plain[i]);
+        }
+        assert!((0..plain.len()).all(|i| blocks[i].id == plain[i]));
+        let all: Vec<Cluster> = blocks.into();
+        assert!(all.iter().map(|c| c.id).eq(plain));
+    }
+
+    #[test]
+    fn values_that_fall_do_not_move_all_clusters() {
+        let def = def(10, 1_000_000, 5_000);
+        let mut st = VwhSt::default();
+        (0..5_000).for_each(|i| st.collect(&def, i as f64 / 1000.0, None));
+        let mut seen = 5_000;
+        for i in 1..5_000 {
+            st.collect(&def, i as f64 * -1000.0, None);
+            seen += 1;
+        }
+        // (nearly every one a cluster of its own, before all others)
+        assert!(st.clusters.len() > 9_000, "{}", st.clusters.len());
+        let at = |i: usize| &st.clusters[i];
+        assert!((1..st.clusters.len()).all(|i| at(i - 1).centroid < at(i).centroid));
+        assert_eq!((0..st.clusters.len()).map(|i| at(i).count).sum::<u64>(), seen);
+    }
+
     fn agg() -> AggDef {
         AggDef {
             name: "h".into(),
@@ -806,7 +943,7 @@ mod tests {
 /// Merges the two neighbours whose centroids are nearest (the first such pair) until `target` ranges are left.
 /// A range: start, end, centroid, documents.
 fn merge_nearest(ranges: &mut Vec<(usize, usize, f64, u64)>, target: usize) {
-    use std::collections::BTreeSet;
+    use crate::btree::BTreeSet;
     // (non-negative distances order as their bits; a NaN is never the smallest)
     let key = |a: f64, b: f64| match b - a {
         d if d.is_nan() || d == f64::INFINITY => u64::MAX,

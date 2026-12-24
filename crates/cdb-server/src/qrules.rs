@@ -1,10 +1,10 @@
 //! Query rules: named lists of rules (`_query_rules`) that pin documents to the top of the results of a search, or
 //! leave them out, when the metadata sent with the `rule` query match.
 use crate::api::{body_json, Server};
+use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use serde_json::{json, Map, Value as J};
-use std::collections::BTreeMap;
 
 const SECTION: &str = "query_rules";
 const DEFAULT_MAX_RULES: usize = 100;
@@ -62,6 +62,14 @@ fn rule(v: &J, id: Option<&str>) -> EsResult<J> {
     };
     if criteria.is_empty() {
         return Err(EsError::illegal("criteria cannot be empty"));
+    }
+    // (every value is compared with those of every query that names the ruleset)
+    let values = |c: &&J| c.get("values").and_then(|v| v.as_array()).map_or(0, Vec::len);
+    let n = criteria.len() + criteria.iter().map(values).sum::<usize>();
+    if n > MAX_CRITERIA {
+        return Err(EsError::illegal(format!(
+            "a rule may have at most [{MAX_CRITERIA}] criteria and values, found [{n}]"
+        )));
     }
     for c in &criteria {
         let t = c.get("type").and_then(|x| x.as_str()).unwrap_or("");
@@ -139,10 +147,10 @@ fn too_many(srv: &Server, n: usize) -> EsResult<()> {
 
 pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
     let body = || body_json(req);
-    let get = |id: &str| srv.meta(SECTION).get(id).cloned().ok_or_else(|| not_found(id));
+    let get = |id: &str| srv.meta_doc(SECTION, id).ok_or_else(|| not_found(id));
     let out = match (req.method.as_str(), rest) {
         ("GET", []) => list(srv, req)?,
-        ("GET", [id]) => json!({"ruleset_id": id, "rules": rules_of(&get(id)?)}),
+        ("GET", [id]) => json!({"ruleset_id": id, "rules": rules_of(&*get(id)?)}),
         ("PUT", [id]) => {
             let body = body()?;
             let given = match body.get("rules") {
@@ -173,14 +181,16 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
                 .get("match_criteria")
                 .and_then(|c| c.as_object())
                 .ok_or_else(|| EsError::illegal("Required [match_criteria]"))?;
-            let matched: Vec<J> = rules_of(&get(id)?)
-                .iter()
-                .filter(|r| matches(r, criteria))
-                .map(|r| json!({"ruleset_id": id, "rule_id": r["rule_id"]}))
-                .collect();
+            let mut matched: Vec<J> = Vec::new();
+            let mut work = Work::default();
+            for r in &rules_of(&*get(id)?) {
+                if matches(r, criteria, &mut work)? {
+                    matched.push(json!({"ruleset_id": id, "rule_id": r["rule_id"]}));
+                }
+            }
             json!({"total_matched_rules": matched.len(), "matched_rules": matched})
         }
-        ("GET", [id, "_rule", rid]) => rules_of(&get(id)?)
+        ("GET", [id, "_rule", rid]) => rules_of(&*get(id)?)
             .into_iter()
             .find(|r| r["rule_id"] == **rid)
             .ok_or_else(|| not_found(rid))?,
@@ -226,10 +236,13 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
 /// meanwhile. A ruleset does not stay without rules.
 fn change<T>(srv: &Server, id: &str, f: impl Fn(Option<&J>) -> EsResult<(T, Vec<J>)>) -> EsResult<T> {
     for _ in 0..50 {
-        let old = srv.meta(SECTION).get(id).cloned();
-        let (out, rules) = f(old.as_ref())?;
-        let new = (!rules.is_empty()).then(|| json!({ "rules": sorted(rules) }));
-        if srv.meta_replace(SECTION, id, old.as_ref(), new)? {
+        let old = srv.meta_doc(SECTION, id);
+        // (also after a change of another request was found here)
+        let (out, new) = crate::api::guarded_reading(|| {
+            let (out, rules) = f(old.as_deref())?;
+            Ok((out, (!rules.is_empty()).then(|| json!({ "rules": sorted(rules) }))))
+        })?;
+        if srv.meta_replace(SECTION, id, old.as_deref(), new)? {
             return Ok(out);
         }
     }
@@ -287,15 +300,20 @@ fn text(v: &J) -> String {
 }
 
 /// Whether two words are close: one minus the edit distance over the longer length is above a half.
-fn close(a: &str, b: &str) -> bool {
+fn close(a: &str, b: &str, work: &mut Work) -> EsResult<bool> {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let longest = a.len().max(b.len());
     if longest == 0 {
-        return true;
+        return Ok(true);
     }
     if longest > 1000 {
-        return a == b;
+        return Ok(a == b);
     }
+    // (each character more is a change)
+    if 1.0 - a.len().abs_diff(b.len()) as f32 / longest as f32 <= 0.5 {
+        return Ok(false);
+    }
+    work.step(a.len() * b.len())?;
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.iter().enumerate() {
         let mut diag = std::mem::replace(&mut row[0], i + 1);
@@ -304,49 +322,92 @@ fn close(a: &str, b: &str) -> bool {
             diag = std::mem::replace(&mut row[j + 1], next);
         }
     }
-    1.0 - row[b.len()] as f32 / longest as f32 > 0.5
+    Ok(1.0 - row[b.len()] as f32 / longest as f32 > 0.5)
 }
 
-fn criterion(c: &J, given: &Map<String, J>) -> bool {
+/// What the rules of one request may take to compare: some seconds at most.
+pub struct Work(usize);
+
+impl Default for Work {
+    fn default() -> Work {
+        Work(1_000_000_000)
+    }
+}
+
+impl Work {
+    fn step(&mut self, n: usize) -> EsResult<()> {
+        self.0 = self.0.checked_sub(n).ok_or_else(|| {
+            EsError::illegal("the query rules of the request have too many or too long values to compare")
+        })?;
+        Ok(())
+    }
+}
+
+/// Whether the criterion `c` holds.
+fn criterion(c: &J, given: &Map<String, J>, work: &mut Work) -> EsResult<bool> {
+    work.step(16)?;
     let kind = c["type"].as_str().unwrap_or("");
     if kind == "always" {
-        return true;
+        return Ok(true);
     }
     let Some(input) = c["metadata"].as_str().and_then(|m| given.get(m)) else {
-        return false;
+        return Ok(false);
     };
     let values = c["values"].as_array().into_iter().flatten();
     let word = text(input);
-    let mut values = values;
-    values.any(|v| match kind {
-        "exact" => word == text(v),
-        "prefix" => word.starts_with(&text(v)),
-        "suffix" => word.ends_with(&text(v)),
-        "contains" => word.contains(&text(v)),
-        "fuzzy" => close(&word, &text(v)),
-        _ => match (number(input), number(v)) {
-            (Some(x), Some(y)) => match kind {
-                "lt" => x < y,
-                "lte" => x <= y,
-                "gt" => x > y,
-                "gte" => x >= y,
-                _ => false,
-            },
-            _ => false,
-        },
-    })
+    for v in values {
+        let holds = match kind {
+            "exact" | "prefix" | "suffix" | "contains" | "fuzzy" => {
+                let v = text(v);
+                work.step(word.len() + v.len() + 16)?;
+                match kind {
+                    "exact" => word == v,
+                    "prefix" => word.starts_with(&v),
+                    "suffix" => word.ends_with(&v),
+                    "contains" => word.contains(&v),
+                    _ => close(&word, &v, work)?,
+                }
+            }
+            _ => {
+                work.step(word.len() + v.as_str().map_or(0, str::len) + 64)?;
+                match (number(input), number(v)) {
+                    (Some(x), Some(y)) => match kind {
+                        "lt" => x < y,
+                        "lte" => x <= y,
+                        "gt" => x > y,
+                        "gte" => x >= y,
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+        };
+        if holds {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether all criteria of a rule hold.
-fn matches(rule: &J, given: &Map<String, J>) -> bool {
-    rule["criteria"]
-        .as_array()
-        .is_some_and(|l| !l.is_empty() && l.iter().all(|c| criterion(c, given)))
+fn matches(rule: &J, given: &Map<String, J>, work: &mut Work) -> EsResult<bool> {
+    let Some(l) = rule["criteria"].as_array().filter(|l| !l.is_empty()) else {
+        return Ok(false);
+    };
+    for c in l {
+        if !criterion(c, given, work)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
+
+/// Criteria and their values in one rule.
+const MAX_CRITERIA: usize = 10_000;
 
 /// A `rule` query as the queries it stands for: `organic` with the documents of the matching `pinned` rules on top
 /// and without those of the matching `exclude` rules.
-pub fn rewrite(srv: &Server, body: &J) -> EsResult<J> {
+pub fn rewrite(srv: &Server, body: &J, work: &mut Work) -> EsResult<J> {
     let o = body
         .as_object()
         .ok_or_else(|| EsError::parsing("[rule] query malformed"))?;
@@ -380,31 +441,39 @@ pub fn rewrite(srv: &Server, body: &J) -> EsResult<J> {
             "rulesetIds must not contain more than {MAX_RULESETS} rulesets"
         )));
     }
+    // (the documents of a set are taken once, however often it is named)
+    let mut once = std::collections::HashSet::new();
+    let ids: Vec<&str> = ids.into_iter().filter(|i| once.insert(*i)).collect();
     let (mut pinned, mut excluded): (Vec<J>, Vec<J>) = (vec![], vec![]);
-    srv.with_meta(SECTION, |sets| -> EsResult<()> {
-        for id in ids {
-            let set = sets.and_then(|s| s.get(id)).ok_or_else(|| not_found(id))?;
+    // (copies: the rules are matched without the lock of the catalog)
+    let sets: Vec<cdb_common::sync::Arc<J>> = srv.with_meta(SECTION, |sets| {
+        ids.iter()
+            .map(|id| sets.and_then(|s| s.get(*id)).cloned().ok_or_else(|| not_found(id)))
+            .collect::<EsResult<_>>()
+    })?;
+    let mut seen: std::collections::HashSet<(bool, String)> = Default::default();
+    {
+        for set in &sets {
             for r in set["rules"].as_array().into_iter().flatten() {
-                if !matches(r, given) {
+                work.step(16)?;
+                if !matches(r, given, work)? {
                     continue;
                 }
-                let to = if r["type"] == "exclude" {
-                    &mut excluded
-                } else {
-                    &mut pinned
-                };
+                let exclude = r["type"] == "exclude";
+                let to = if exclude { &mut excluded } else { &mut pinned };
                 let actions = &r["actions"];
                 let ids = actions["ids"].as_array().into_iter().flatten().cloned();
                 let docs = actions["docs"].as_array().into_iter().flatten();
                 for d in ids.map(|i| json!({"_id": text(&i)})).chain(docs.cloned()) {
-                    if !to.contains(&d) {
+                    let text = d.to_string();
+                    work.step(64 + text.len())?;
+                    if seen.insert((exclude, text)) {
                         to.push(d);
                     }
                 }
             }
         }
-        Ok(())
-    })?;
+    }
     pinned.truncate(MAX_PINNED);
     let mut out = organic;
     if !pinned.is_empty() {
@@ -459,8 +528,15 @@ mod tests {
             ("exact", "other", json!(["pugs"]), false),
         ] {
             let c = json!({"type": kind, "metadata": key, "values": values});
-            assert_eq!(criterion(&c, given), want, "{c}");
+            assert_eq!(criterion(&c, given, &mut Work::default()).unwrap(), want, "{c}");
         }
-        assert!(criterion(&json!({"type": "always"}), given));
+        // (each criterion counts: there may be a million of them)
+        assert!(criterion(&json!({"type": "always"}), given, &mut Work(16)).unwrap());
+        assert!(criterion(&json!({"type": "always"}), given, &mut Work(15)).is_err());
+        let c = json!({"type": "fuzzy", "metadata": "q", "values": ["x".repeat(900)]});
+        let long = json!({"q": "y".repeat(900)});
+        let long = long.as_object().unwrap();
+        assert!(!criterion(&c, long, &mut Work(1_000_000)).unwrap());
+        assert!(criterion(&c, long, &mut Work(100_000)).is_err());
     }
 }

@@ -1,16 +1,16 @@
 //! TLS on the client port and between the nodes of a cluster: rustls with the `ring` provider (both are in the tree
 //! for the object stores), TLS 1.2 and 1.3, certificates from PEM files that are read again when they change.
+use crate::http::Sock;
 use crate::settings::{Error, TlsConfig};
 use cdb_common::log::{Level, Module};
+use cdb_common::sync::{Arc, RwLock};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often the files are looked at for a change.
@@ -286,6 +286,11 @@ fn peers() -> Option<Arc<Tls>> {
     PEERS.read().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+/// Whether nodes speak TLS to each other.
+pub fn on() -> bool {
+    peers().is_some()
+}
+
 /// The URL of `path` on the node `addr`.
 pub fn peer_url(addr: &str, path: &str) -> String {
     let scheme = if peers().is_some() { "https" } else { "http" };
@@ -313,15 +318,22 @@ pub fn peer_agent(b: ureq::AgentBuilder) -> ureq::AgentBuilder {
 /// A connection of a client. Reads take one read of the socket at most, so that the caller sees the clock between
 /// them whatever the client sends; a timeout of the socket surfaces as it is, and the read can be repeated.
 pub struct Conn {
-    sock: BufReader<TcpStream>,
+    sock: Sock,
+    /// what came of the socket, from `at` to `end` not taken yet
+    buf: Box<[u8]>,
+    at: usize,
+    end: usize,
     tls: ServerConnection,
 }
 
 impl Conn {
     /// Completes the handshake until `deadline`, unless `closing` says that the server goes down.
-    pub fn accept(sock: TcpStream, tls: &Tls, deadline: Instant, closing: &dyn Fn() -> bool) -> std::io::Result<Conn> {
+    pub fn accept(sock: Sock, tls: &Tls, deadline: Instant, closing: &dyn Fn() -> bool) -> std::io::Result<Conn> {
         let mut c = Conn {
-            sock: BufReader::with_capacity(32 << 10, sock),
+            sock,
+            buf: vec![0; 32 << 10].into_boxed_slice(),
+            at: 0,
+            end: 0,
             tls: ServerConnection::new(tls.server()).map_err(std::io::Error::other)?,
         };
         loop {
@@ -344,7 +356,7 @@ impl Conn {
     /// Writes what the protocol has to send.
     fn send(&mut self) -> std::io::Result<()> {
         while self.tls.wants_write() {
-            if self.tls.write_tls(self.sock.get_mut())? == 0 {
+            if self.tls.write_tls(&mut self.sock)? == 0 {
                 return Err(ErrorKind::WriteZero.into());
             }
         }
@@ -353,13 +365,18 @@ impl Conn {
 
     /// Takes in what one read of the socket gives; 0 at its end.
     fn receive(&mut self) -> std::io::Result<usize> {
-        if self.sock.buffer().is_empty() {
-            match self.sock.fill_buf() {
-                Err(e) if e.kind() == ErrorKind::Interrupted => return self.receive(),
-                r => r?,
-            };
+        while self.at == self.end {
+            match self.sock.read(&mut self.buf) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                // (it has to know: without a word of the client that this is the end, reading is an error from now on.
+                // Else nothing would block any more, and nothing come)
+                Ok(0) => return self.tls.read_tls(&mut std::io::empty()),
+                r => (self.at, self.end) = (0, r?),
+            }
         }
-        let n = self.tls.read_tls(&mut self.sock)?;
+        let mut left = &self.buf[self.at..self.end];
+        let n = self.tls.read_tls(&mut left)?;
+        self.at = self.end - left.len();
         if let Err(e) = self.tls.process_new_packets() {
             // the alert that says why
             let _ = self.send();
@@ -373,6 +390,20 @@ fn timed_out(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
+impl crate::http::Slim for Conn {
+    fn slim(&mut self) {
+        if self.at == self.end {
+            cdb_common::thread::shed(&mut self.buf);
+        }
+    }
+
+    fn last(&mut self, wait: Duration) {
+        self.tls.send_close_notify();
+        let _ = self.send();
+        self.sock.last(wait);
+    }
+}
+
 impl Read for Conn {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
@@ -382,12 +413,12 @@ impl Read for Conn {
             }
             // (key updates are answered here)
             self.send()?;
-            let more = !self.sock.buffer().is_empty();
+            let more = self.at < self.end;
             self.receive()?;
             if !more {
                 // after a read of the socket the caller looks at the clock, if there is nothing for it yet
                 return match self.tls.reader().read(buf) {
-                    Err(e) if e.kind() == ErrorKind::WouldBlock && !self.sock.buffer().is_empty() => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && self.at < self.end => continue,
                     r => r,
                 };
             }
@@ -409,7 +440,7 @@ impl Write for Conn {
 impl Drop for Conn {
     /// Tells the client that nothing was cut off.
     fn drop(&mut self) {
-        let _ = self.sock.get_ref().set_write_timeout(Some(Duration::from_millis(500)));
+        let _ = self.sock.set_write_timeout(Some(Duration::from_millis(500)));
         self.tls.send_close_notify();
         let _ = self.send();
     }
@@ -420,7 +451,7 @@ mod tests {
     use super::*;
     use crate::http::{self, Gate, Handler, Limits, Request, Response};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::PathBuf;
 
     struct Ca(rcgen::Certificate, KeyPair);
@@ -490,7 +521,7 @@ mod tests {
         let handler: Handler = Arc::new(|r: &Request| Response::text(200, format!("{} {}", r.path, r.body.len())));
         let (gate, stop) = (Gate::new(limits), Arc::new(AtomicBool::new(false)));
         let (g, s) = (gate.clone(), stop.clone());
-        std::thread::spawn(move || http::serve(l, Some(tls), handler, g, s));
+        cdb_common::thread::spawn(move || http::serve(l, Some(tls), handler, g, s));
         Srv { addr, stop, gate }
     }
 
@@ -531,6 +562,26 @@ mod tests {
         // (fails without the close_notify of the server)
         c.read_to_string(&mut out)?;
         Ok(out)
+    }
+
+    #[test]
+    fn a_client_that_is_gone_without_a_word_leaves_no_thread_behind() {
+        let (ca, d) = (ca(), Dir::new("gone"));
+        let tls = Arc::new(Tls::load(d.pair(&leaf(&ca, (2020, 2090)))).unwrap().0);
+        let s = serve(tls, Limits::default());
+        for half in ["", "POST /a HTTP/1.1\r\nContent-Length: 9\r\n\r\nx"] {
+            let mut c = connect(s.addr, &ca, BOTH, None);
+            c.write_all(b"GET /a HTTP/1.1\r\n\r\n").unwrap();
+            let mut said = [0u8; 12];
+            c.read_exact(&mut said).unwrap();
+            assert_eq!(&said, b"HTTP/1.1 200");
+            c.write_all(half.as_bytes()).unwrap();
+            // (its end without the message of TLS that says so; the answer to that is the end of the server)
+            c.sock.shutdown(std::net::Shutdown::Write).unwrap();
+            c.sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut rest = Vec::new();
+            c.sock.read_to_end(&mut rest).expect("the server goes on with it");
+        }
     }
 
     const BOTH: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12, &rustls::version::TLS13];
@@ -586,8 +637,17 @@ mod tests {
         let t = Instant::now();
         assert!(ask(&mut connect(s.addr, &ca, BOTH, None), 1).is_ok());
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
-        idle.push(TcpStream::connect(s.addr).unwrap());
-        std::thread::sleep(Duration::from_millis(50));
+        // (the slot of the one answered is free a moment after its answer: one that comes before that is closed at once)
+        let held = |mut c: TcpStream| {
+            c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            matches!(c.read(&mut [0]), Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+                .then_some(c)
+        };
+        idle.push(
+            (0..50)
+                .find_map(|_| held(TcpStream::connect(s.addr).unwrap()))
+                .expect("a slot"),
+        );
         assert!(
             ask(&mut connect(s.addr, &ca, BOTH, None), 1).is_err(),
             "all slots are taken"

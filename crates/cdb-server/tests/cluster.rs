@@ -1,5 +1,7 @@
 //! Three nodes as processes of their own (one process holds at most one node) over a shared file store: what a
 //! client gets must not depend on the node it asks, nor on where the shards are.
+// (the standard collections are kept out of the server, where memory may be refused)
+#![allow(clippy::disallowed_types)]
 
 use serde_json::{json, Value as J};
 use std::collections::BTreeSet;
@@ -67,6 +69,14 @@ impl Cluster {
                     );
                 }
                 panic!("the nodes did not form a cluster");
+            }
+            // (the port of one may have become that of a connection of somebody else, for a moment)
+            for i in 0..3 {
+                if c.nodes[i].try_wait().is_ok_and(|e| e.is_some()) {
+                    let log = std::fs::read_to_string(c.dir.join(format!("n{i}.log"))).unwrap_or_default();
+                    assert!(log.contains("Address already in use"), "a node ended: {log}");
+                    c.nodes[i] = c.spawn(i);
+                }
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -473,7 +483,7 @@ fn alias_changes_of_several_nodes_do_not_undo_each_other() {
         c.call(0, "PUT", &format!("/{i}"), r#"{"settings":{"number_of_replicas":0}}"#);
     }
     c.call(0, "PUT", "/old/_doc/1?refresh=true", r#"{"n":1}"#);
-    std::thread::scope(|s| {
+    cdb_common::thread::scope(|s| {
         for n in 0..3 {
             let c = &c;
             s.spawn(move || {
@@ -492,6 +502,31 @@ fn alias_changes_of_several_nodes_do_not_undo_each_other() {
     for n in 0..3 {
         assert_eq!(c.try_call(n, "GET", "/old/_doc/1", "").map(|r| r.0), Some(404));
         assert_eq!(c.call(n, "POST", "/x/_count", "")["count"], json!(0));
+    }
+}
+
+#[test]
+fn templates_and_settings_changed_at_once_are_all_kept() {
+    let c = Cluster::start("templates");
+    cdb_common::thread::scope(|s| {
+        for n in 0..3 {
+            let c = &c;
+            s.spawn(move || {
+                for k in 0..10 {
+                    let body = format!(r#"{{"index_patterns":["t{n}-{k}-*"]}}"#);
+                    c.call(n, "PUT", &format!("/_index_template/t{n}-{k}"), &body);
+                    let body = format!(r#"{{"persistent":{{"logger.s{n}-{k}":"INFO"}}}}"#);
+                    c.call(n, "PUT", "/_cluster/settings", &body);
+                }
+            });
+        }
+    });
+    for n in 0..3 {
+        let r = c.call(n, "GET", "/_index_template/t*", "");
+        assert_eq!(r["index_templates"].as_array().map(|a| a.len()), Some(30), "{r}");
+        let r = c.call(n, "GET", "/_cluster/settings?flat_settings=true", "");
+        let all = r["persistent"].as_object().map(|a| a.len());
+        assert_eq!(all, Some(30), "{r}");
     }
 }
 
@@ -834,7 +869,7 @@ fn writers(
     (0..4)
         .map(|w| {
             let (kv, stop) = (kv.clone(), stop.clone());
-            std::thread::spawn(move || {
+            cdb_common::thread::spawn(move || {
                 let (mut acked, mut ids, mut at) = (0u64, Vec::new(), w % kv.len());
                 let mut i = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -958,13 +993,13 @@ fn a_kv_primary_that_was_frozen_acknowledges_no_lost_writes() {
     // (writes that wait in its queue all this time)
     let port = c.kv[p];
     let queued: Vec<_> = (0..4)
-        .map(|i| std::thread::spawn(move || (i, redis(port, &["SET", &format!("old{i}"), "1"]))))
+        .map(|i| cdb_common::thread::spawn(move || (i, redis(port, &["SET", &format!("old{i}"), "1"]))))
         .collect();
     let rest: Vec<usize> = (0..3).filter(|&i| i != p).collect();
     // (the clients of `redis` wait 10 s: the frozen node wakes up while the first ones may still be there)
     let q = wait_primary(&c, &rest, "after the freeze");
     let late: Vec<_> = (4..8)
-        .map(|i| std::thread::spawn(move || (i, redis(port, &["SET", &format!("old{i}"), "1"]))))
+        .map(|i| cdb_common::thread::spawn(move || (i, redis(port, &["SET", &format!("old{i}"), "1"]))))
         .collect();
     std::thread::sleep(Duration::from_millis(300));
     signal("-CONT");
@@ -978,8 +1013,18 @@ fn a_kv_primary_that_was_frozen_acknowledges_no_lost_writes() {
         }
     }
     let t0 = Instant::now();
-    while !redis(port, &["SET", "x", "1"]).is_ok_and(|r| r.starts_with("-READONLY")) {
-        assert!(t0.elapsed() < Duration::from_secs(20), "it does not become a replica");
+    loop {
+        let said = redis(port, &["SET", "x", "1"]);
+        if said.as_ref().is_ok_and(|r| r.starts_with("-READONLY")) {
+            break;
+        }
+        if t0.elapsed() > Duration::from_secs(20) {
+            for i in 0..3 {
+                let log = std::fs::read_to_string(c.dir.join(format!("n{i}.log"))).unwrap_or_default();
+                eprintln!("--- n{i} (frozen: n{p})\n{log}");
+            }
+            panic!("it does not become a replica: {said:?}");
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -1007,6 +1052,61 @@ fn redis_routed(port: u16, args: &[&str]) -> Result<String, String> {
         }
         None => Ok(r),
     }
+}
+
+/// A primary without a journal that is back at once has no keys: a replica takes its place, and is not emptied by it.
+#[test]
+fn a_kv_primary_in_memory_that_restarts_gives_way_to_its_replica() {
+    let mut c = Cluster::start_kv("kvmem", true, &["--kv-persist", "false"]);
+    let mut n = wait_primary(&c, &[0, 1, 2], "at the start");
+    // (a node chosen before the others are there has them follow it first)
+    std::thread::sleep(Duration::from_secs(3));
+    for round in 0..3 {
+        for i in 0..50 {
+            let r = redis(c.kv[n], &["SET", &format!("r{round}k{i}"), "v"]);
+            assert_eq!(r.unwrap(), "+OK");
+        }
+        redis(c.kv[n], &["WAIT", "2", "5000"]).unwrap();
+        // (the history of the primary gets into the state)
+        std::thread::sleep(Duration::from_secs(4));
+        let _ = c.nodes[n].kill();
+        let _ = c.nodes[n].wait();
+        c.nodes[n] = c.spawn(n);
+        n = wait_primary(&c, &[0, 1, 2], "after the restart");
+        for r in 0..=round {
+            for i in 0..50 {
+                let got = redis(c.kv[n], &["GET", &format!("r{r}k{i}")]);
+                assert_eq!(got.unwrap(), "v", "r{r}k{i} in round {round}");
+            }
+        }
+    }
+}
+
+/// A master that is away is not an old one: changes of two nodes at once stay both.
+#[test]
+fn alias_changes_stay_while_a_master_is_away() {
+    let mut c = Cluster::start("aliasaway");
+    c.call(0, "PUT", "/x", r#"{"settings":{"number_of_replicas":0}}"#);
+    let _ = c.nodes[2].kill();
+    let _ = c.nodes[2].wait();
+    let up = Instant::now() + Duration::from_secs(40);
+    while c.try_call(0, "PUT", "/x/_alias/first", "").map(|r| r.0) != Some(200) {
+        assert!(Instant::now() < up, "no leader");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    cdb_common::thread::scope(|s| {
+        for n in 0..2 {
+            let c = &c;
+            s.spawn(move || {
+                for i in 0..15 {
+                    c.call(n, "PUT", &format!("/x/_alias/n{n}a{i}"), "");
+                }
+            });
+        }
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let r = c.call(0, "GET", "/x/_alias", "");
+    assert_eq!(r["x"]["aliases"].as_object().map(|a| a.len()), Some(31), "{r}");
 }
 
 /// Three nodes and two shards: one of the shards has a single node. A clean stop of it, as in an upgrade one node at a
@@ -1048,8 +1148,16 @@ fn a_kv_shard_waits_for_its_only_node() {
         wait_writable(&c);
         for r in 0..=round {
             for i in 0..100 {
-                let got = redis_routed(c.kv[(n + 1) % 3], &["GET", &format!("r{r}k{i}")]);
-                assert_eq!(got.unwrap(), i.to_string(), "r{r}k{i} after the stop of n{n}");
+                // (the other nodes hear of the one that is back a moment later than that one)
+                let end = Instant::now() + Duration::from_secs(10);
+                let got = loop {
+                    let got = redis_routed(c.kv[(n + 1) % 3], &["GET", &format!("r{r}k{i}")]).unwrap();
+                    if !got.starts_with("-CLUSTERDOWN") || Instant::now() > end {
+                        break got;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                assert_eq!(got, i.to_string(), "r{r}k{i} after the stop of n{n}");
             }
         }
     }
@@ -1162,13 +1270,34 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
         redis_routed(c.kv[0], &["SET", "ttl1", "x", "EX", "1000"]).unwrap(),
         "+OK"
     );
+    // (hashes that are documents too, whatever shard has them)
+    for n in 0..3 {
+        c.try_call(n, "PUT", "/_kv/_index/users", r#"{"prefix":"user:"}"#);
+    }
+    for i in 0..200 {
+        let k = format!("user:{i}");
+        assert_eq!(redis_routed(c.kv[0], &["HSET", &k, "f", "v"]).unwrap(), ":1");
+    }
+    let documents = |what: &str| {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            c.try_call(0, "POST", "/users/_refresh", "");
+            let r = c.try_call(0, "GET", "/users/_count", "");
+            if r.as_ref().is_some_and(|r| r.1["count"] == json!(200)) {
+                break;
+            }
+            assert!(Instant::now() < end, "{what}: {r:?}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    documents("before the move");
     let r = c.call(0, "PUT", "/_kv/_shards", r#"{"count":3}"#);
     assert_eq!(r["count"], json!(3), "{r}");
     // writers keep going while slots move: TRYAGAIN is retried, as clients of Redis Cluster do
     let kv = c.kv.clone();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let st = stop.clone();
-    let w = std::thread::spawn(move || {
+    let w = cdb_common::thread::spawn(move || {
         let mut acked = 0u64;
         let mut n = 0u64;
         while !st.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1211,6 +1340,7 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
     let acked = w.join().unwrap();
     // (every node knows the new owners)
     std::thread::sleep(Duration::from_secs(2));
+    documents("after the move");
     for i in 0..300 {
         for n in 0..3 {
             assert_eq!(
@@ -1249,7 +1379,7 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
     let kv = c.kv.clone();
     let st = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let st2 = st.clone();
-    let w = std::thread::spawn(move || {
+    let w = cdb_common::thread::spawn(move || {
         let mut acked = 0u64;
         let mut n = 0u64;
         while !st2.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1354,7 +1484,7 @@ fn first_writes_to_a_stream_at_once_all_arrive() {
         "/_index_template/t",
         r#"{"index_patterns":["once-*"],"data_stream":{},"template":{"settings":{"number_of_replicas":0}}}"#,
     );
-    std::thread::scope(|s| {
+    cdb_common::thread::scope(|s| {
         for i in 0..9 {
             let c = &c;
             s.spawn(move || {
@@ -1370,4 +1500,143 @@ fn first_writes_to_a_stream_at_once_all_arrive() {
     });
     c.call(0, "POST", "/once-a/_refresh", "");
     assert_eq!(c.call(1, "POST", "/once-a/_count", "")["count"], json!(9));
+}
+
+/// Fields that came with an update, and the dimensions of a vector field, were known to one node only: the next change
+/// of the cluster state took them away, and their columns went to other fields.
+#[test]
+fn what_updates_add_to_the_mapping_every_node_keeps() {
+    let c = Cluster::start("learned");
+    c.call(
+        0,
+        "PUT",
+        "/u",
+        r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"mappings":{"properties":{"v":{"type":"dense_vector"}}}}"#,
+    );
+    for i in 0..12 {
+        let (n, doc) = (i % 3, format!("/u/_doc/{i}"));
+        c.call(n, "PUT", &doc, &format!(r#"{{"base":{i}}}"#));
+        let up = format!("/u/_update/{i}");
+        c.call(n, "POST", &up, &format!(r#"{{"doc":{{"by_doc":"d{i}"}}}}"#));
+        let script = format!(r#"{{"script":"ctx._source.by_script = 's{i}'"}}"#);
+        c.call((n + 1) % 3, "POST", &up, &script);
+        let upsert = format!(r#"{{"doc":{{"x":1}},"upsert":{{"by_upsert":"u{i}"}}}}"#);
+        c.call(n, "POST", &format!("/u/_update/new{i}"), &upsert);
+        c.call(
+            n,
+            "PUT",
+            &doc.replace("_doc/", "_doc/v"),
+            &format!(r#"{{"v":[{i},1,2]}}"#),
+        );
+    }
+    // (any change of the state)
+    c.call(1, "PUT", "/other", "");
+    for i in 0..12 {
+        let later = format!(r#"{{"later":"l{i}","more":"m{i}"}}"#);
+        c.call(i % 3, "PUT", &format!("/u/_doc/later{i}"), &later);
+    }
+    let (status, r) = c.try_call(0, "PUT", "/u/_doc/wide", r#"{"v":[1,2,3,4]}"#).unwrap();
+    assert_eq!(status, 400, "a vector of another width was taken: {r}");
+    c.call(0, "POST", "/u/_refresh", "");
+    for n in 0..3 {
+        let m = c.call(n, "GET", "/u/_mapping", "");
+        let props = &m["u"]["mappings"]["properties"];
+        assert_eq!(props["v"]["dims"], json!(3), "node {n}: {props}");
+        for f in ["by_doc", "by_script", "by_upsert", "later", "more"] {
+            assert!(props[f].is_object(), "node {n} does not know [{f}]: {props}");
+            for i in 0..12 {
+                let v = match f {
+                    "later" => format!("l{i}"),
+                    _ => format!("{}{i}", f.trim_start_matches("by_").chars().next().unwrap()),
+                };
+                let q = format!("/u/_count?q={f}:{v}");
+                assert_eq!(c.call(n, "GET", &q, "")["count"], json!(1), "node {n}: {q}");
+            }
+        }
+        let knn = r#"{"knn":{"field":"v","query_vector":[1,1,2],"k":12,"num_candidates":100},"size":20}"#;
+        let r = c.call(n, "POST", "/u/_search", knn);
+        assert_eq!(hits(&r).count(), 12, "node {n}: {r}");
+    }
+}
+
+/// Fields that are only kept have no column, and the masters have to take them all the same.
+#[test]
+fn a_dynamic_template_may_make_a_field_that_is_only_kept() {
+    let c = Cluster::start("kept");
+    c.call(
+        0,
+        "PUT",
+        "/b",
+        r#"{"settings":{"number_of_replicas":2},"mappings":{"dynamic_templates":[{"b":{"match":"b_*","mapping":{"type":"binary"}}}]}}"#,
+    );
+    for n in 0..3 {
+        let doc = format!(r#"{{"b_{n}":"aGVsbG8="}}"#);
+        c.call(n, "PUT", &format!("/b/_doc/{n}"), &doc);
+        c.call(n, "PUT", &format!("/b/_doc/again{n}"), &doc);
+    }
+    c.call(0, "POST", "/b/_refresh", "");
+    for n in 0..3 {
+        let m = c.call(n, "GET", "/b/_mapping", "");
+        for f in ["b_0", "b_1", "b_2"] {
+            assert_eq!(
+                m["b"]["mappings"]["properties"][f]["type"],
+                json!("binary"),
+                "node {n}: {m}"
+            );
+        }
+        assert_eq!(c.call(n, "GET", "/b/_count", "")["count"], json!(6), "node {n}");
+    }
+}
+
+/// The keys of a `flattened` field that a template made are found on every node, as if the mapping had it.
+#[test]
+fn a_dynamic_template_may_make_a_flattened_field() {
+    let c = Cluster::start("flat");
+    let t = r#"{"settings":{"number_of_replicas":2},"mappings":{"dynamic_templates":[{"f":{"match":"f_*","mapping":{"type":"flattened"}}}]}}"#;
+    c.call(0, "PUT", "/f", t);
+    for n in 0..3 {
+        let doc = format!(r#"{{"f_{n}":{{"a":"x","b":{{"c":"y{n}"}}}}}}"#);
+        c.call(n, "PUT", &format!("/f/_doc/{n}"), &doc);
+    }
+    c.call(0, "POST", "/f/_refresh", "");
+    for n in 0..3 {
+        for k in 0..3 {
+            let q = format!(r#"{{"query":{{"term":{{"f_{k}.b.c":"y{k}"}}}}}}"#);
+            assert_eq!(
+                c.call(n, "POST", "/f/_count", &q)["count"],
+                json!(1),
+                "node {n}, field {k}"
+            );
+        }
+        let m = c.call(n, "GET", "/f/_mapping", "");
+        assert_eq!(
+            m["f"]["mappings"]["properties"]["f_1"],
+            json!({"type": "flattened"}),
+            "node {n}: {m}"
+        );
+    }
+}
+
+/// A primary that is stopped in order hands its shard over: it took writes for the rest of its lease after another
+/// node had become the primary.
+#[cfg(unix)]
+#[test]
+fn a_kv_primary_that_leaves_loses_no_writes() {
+    let mut c = Cluster::start_with("kvleave", true);
+    let p = wait_primary(&c, &[0, 1, 2], "at the start");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w = writers(c.kv.clone(), stop.clone());
+    std::thread::sleep(Duration::from_secs(1));
+    let ok = Command::new("sh")
+        .args(["-c", &format!("kill -TERM {}", c.nodes[p].id())])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "kill -TERM");
+    let _ = c.nodes[p].wait();
+    let rest: Vec<usize> = (0..3).filter(|&i| i != p).collect();
+    let q = wait_primary(&c, &rest, "after it left");
+    std::thread::sleep(Duration::from_secs(1));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let results: Vec<(u64, Vec<String>)> = w.into_iter().map(|h| h.join().unwrap()).collect();
+    check_writes("after it left", c.kv[q], &results);
 }

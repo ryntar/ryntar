@@ -2,8 +2,8 @@
 //!
 //! After `KStemmer` of Apache Lucene, which was developed by Bob Krovetz and Sergio Guzman-Lara (CIIR, University
 //! of Massachusetts Amherst); the word lists are theirs. See THIRD-PARTY.md for the licence.
+use cdb_common::sync::LazyLock;
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 static WORDS: &[u8] = include_bytes!("../data/kstem.txt.gz");
 

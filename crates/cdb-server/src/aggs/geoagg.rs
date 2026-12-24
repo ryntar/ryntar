@@ -54,6 +54,7 @@ impl DistDef {
             let key = r.get("key").and_then(|k| k.as_str()).map(str::to_string);
             ranges.push((key, bound("from").unwrap_or(0.0), bound("to")));
         }
+        super::fits_buckets(ranges.len())?;
         ranges.sort_by(|a, b| {
             let to = |r: &(Option<String>, f64, Option<f64>)| r.2.unwrap_or(f64::INFINITY);
             a.1.total_cmp(&b.1).then(to(a).total_cmp(&to(b)))

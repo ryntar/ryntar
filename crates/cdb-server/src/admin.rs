@@ -5,12 +5,12 @@ use crate::api::{body_json, format_bytes, ok, Server};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use crate::index::Index;
+use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
-use std::sync::Arc;
 
 /// Process start, for uptimes.
-static STARTED: std::sync::LazyLock<(std::time::Instant, u128)> =
-    std::sync::LazyLock::new(|| (std::time::Instant::now(), crate::util::now_ms()));
+static STARTED: cdb_common::sync::LazyLock<(std::time::Instant, u128)> =
+    cdb_common::sync::LazyLock::new(|| (std::time::Instant::now(), crate::util::now_ms()));
 
 pub fn mark_started() {
     let _ = &*STARTED;
@@ -85,6 +85,16 @@ pub(crate) fn rollover_numbers_of(shards: &[IndexNumbers]) -> (u64, u64, u64) {
 
 fn replicas(i: &Index) -> u32 {
     i.settings.read().map(|s| s.replicas).unwrap_or(0)
+}
+
+/// The copies nowhere to be found that one answer lists one by one: an index may ask for 2^31 of each shard.
+pub(crate) const MAX_LISTED: usize = 20_000;
+
+/// How many of `n` such copies are listed, `left` being those the answer has room for.
+pub(crate) fn list_some(left: &mut usize, n: usize) -> usize {
+    let n = n.min(*left);
+    *left -= n;
+    n
 }
 
 /// Health of an index on a single node: replicas have nowhere to go, so an index that asks for them is yellow.
@@ -478,7 +488,7 @@ pub fn resolve_index(srv: &Server, expr: &str) -> EsResult<Response> {
     let cat = srv.cat();
     let matches = |name: &str| {
         expr.split(',')
-            .any(|p| p == name || ((crate::util::wildcard(p, name) || p == "_all") && !name.starts_with(".ds-")))
+            .any(|p| p == name || ((crate::util::named(p, name) || p == "_all") && !name.starts_with(".ds-")))
     };
     let mut indices = Vec::new();
     for (name, _) in cat.indices.iter().filter(|(n, _)| matches(n)) {
@@ -525,7 +535,7 @@ pub fn resolve_index(srv: &Server, expr: &str) -> EsResult<Response> {
 pub fn cluster_settings_get(srv: &Server, req: &Request) -> EsResult<Response> {
     let m = srv.meta("cluster_settings");
     let section = |name: &str| -> J {
-        let flat = m.get(name).cloned().unwrap_or_else(|| json!({}));
+        let flat = m.get(name).map_or_else(|| json!({}), |s| (**s).clone());
         if req.flag("flat_settings") {
             flat
         } else {
@@ -556,7 +566,7 @@ fn nest(flat: &J) -> J {
 }
 
 /// Nested settings as flat dotted keys.
-fn flatten(prefix: &str, v: &J, out: &mut std::collections::BTreeMap<String, J>) {
+fn flatten(prefix: &str, v: &J, out: &mut crate::btree::BTreeMap<String, J>) {
     match v {
         J::Object(o) => {
             for (k, x) in o {
@@ -686,9 +696,17 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
         ));
     }
     // (validated as a whole first: a refused setting changes nothing)
+    let text = |v: &J| match v {
+        J::String(s) => J::String(s.clone()),
+        other => J::String(other.to_string()),
+    };
+    // (and the answer is made first: a long name above many settings is a copy of it in each of theirs, and nothing is
+    // refused any more once the first section is changed)
+    let mut out = json!({"acknowledged": true, "persistent": {}, "transient": {}});
+    let mut changes = Vec::new();
     for section in ["persistent", "transient"] {
         let Some(change) = o.get(section) else { continue };
-        let mut flat = std::collections::BTreeMap::new();
+        let mut flat = crate::btree::BTreeMap::new();
         flatten("", change, &mut flat);
         for (k, v) in &flat {
             let text = match v {
@@ -698,50 +716,48 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
             };
             check_cluster_setting(section, k, &text)?;
         }
-    }
-    let stored = srv.meta("cluster_settings");
-    let mut out = json!({"acknowledged": true, "persistent": {}, "transient": {}});
-    for section in ["persistent", "transient"] {
-        let Some(change) = o.get(section) else { continue };
-        let mut flat = std::collections::BTreeMap::new();
-        flatten("", change, &mut flat);
-        let mut current: Map<String, J> = stored
-            .get(section)
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        let mut applied = Map::new();
-        for (k, v) in flat {
-            if v.is_null() {
-                // `a.b.*: null` resets a group
-                match k.strip_suffix('*') {
-                    Some(prefix) => current.retain(|name, _| !name.starts_with(prefix)),
-                    None => {
-                        current.remove(&k);
-                    }
-                }
-            } else {
-                let text = match &v {
-                    J::String(s) => J::String(s.clone()),
-                    other => J::String(other.to_string()),
-                };
-                applied.insert(k.clone(), text.clone());
-                current.insert(k, text);
-            }
-        }
-        srv.meta_put("cluster_settings", section, J::Object(current))?;
+        let applied: Map<String, J> = flat
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.clone(), text(v)))
+            .collect();
         let applied = J::Object(applied);
         out[section] = if req.flag("flat_settings") {
             applied
         } else {
             nest(&applied)
         };
+        changes.push((section, flat));
     }
-    ok(out)
+    let answer = ok(out)?;
+    for (section, flat) in changes {
+        srv.meta_change("cluster_settings", section, |stored| {
+            let mut current: Map<String, J> = stored.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+            for (k, v) in &flat {
+                if !v.is_null() {
+                    current.insert(k.clone(), text(v));
+                    continue;
+                }
+                // `a.b.*: null` resets a group
+                match k.strip_suffix('*') {
+                    Some(prefix) => current.retain(|name, _| !name.starts_with(prefix)),
+                    None => {
+                        current.remove(k);
+                    }
+                }
+            }
+            Ok(J::Object(current))
+        })?;
+    }
+    Ok(answer)
 }
 
 /// `GET /_cluster/state[/{metrics}[/{indices}]]` of a single node.
 pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: Option<&str>) -> EsResult<Response> {
     let flat = req.flag("flat_settings");
+    // (before the catalog: the templates are read under the same lock, and a writer between two readers of one thread
+    // would wait for the first and keep out the second)
+    let templates = srv.templates();
     let cat = srv.cat();
     let list = cat.resolve(expr.unwrap_or("_all"), true)?;
     let node = crate::obs::node_id();
@@ -785,7 +801,6 @@ pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: O
                 }),
             );
         }
-        let templates = srv.templates();
         out.insert(
             "metadata".into(),
             json!({
@@ -813,18 +828,19 @@ pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: O
             .iter()
             .flat_map(|i| i.shards.iter().map(move |s| shard_routing(i, s.id, true, Some(node))))
             .collect();
-        let unassigned: Vec<J> = list
-            .iter()
-            .flat_map(|i| {
-                let reps = replicas(i);
-                i.shards
-                    .iter()
-                    .flat_map(move |s| (0..reps).map(move |_| shard_routing(i, s.id, false, None)))
-            })
-            .collect();
+        let mut left = MAX_LISTED;
+        let mut unassigned = Vec::new();
+        for i in &list {
+            for s in &i.shards {
+                let n = list_some(&mut left, replicas(i) as usize);
+                unassigned.extend((0..n).map(|_| shard_routing(i, s.id, false, None)));
+            }
+        }
+        // (moved, not copied)
+        let nodes = crate::util::object([(node, J::Array(assigned))]);
         out.insert(
             "routing_nodes".into(),
-            json!({"unassigned": unassigned, "nodes": {node: assigned}}),
+            crate::util::object([("unassigned", J::Array(unassigned)), ("nodes", nodes)]),
         );
     }
     ok(J::Object(out))
@@ -1229,7 +1245,9 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
         }
         ["count"] | ["count", _] => {
             // (a count as any other: through the filters of aliases, and from every node)
-            let path = parts.get(1).map_or("/_count".to_string(), |i| format!("/{i}/_count"));
+            let path = parts.get(1).map_or("/_count".to_string(), |i| {
+                format!("/{}/_count", crate::util::url_encode(i))
+            });
             let n = srv.dispatch("GET", &path, vec![], &J::Null)?["count"].clone();
             table(
                 req,
@@ -1366,6 +1384,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
         ["shards"] | ["shards", _] => {
             let list = srv.cat().resolve(parts.get(1).copied().unwrap_or("_all"), true)?;
             let mut rows = Vec::new();
+            let mut left = MAX_LISTED;
             for i in &list {
                 for s in &i.shards {
                     let snap = s.snapshot();
@@ -1381,7 +1400,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
                         "127.0.0.1".into(),
                         name.to_string(),
                     ]);
-                    for _ in 0..replicas(i) {
+                    for _ in 0..list_some(&mut left, replicas(i) as usize) {
                         rows.push(vec![
                             i.name.clone(),
                             s.id.to_string(),
@@ -1455,7 +1474,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
         ["templates"] | ["templates", _] | ["component_templates"] | ["component_templates", _] => {
             let t = srv.templates();
             let pattern = parts.get(1).copied();
-            let keep = |n: &str| pattern.is_none_or(|p| p == n || crate::util::wildcard(p, n));
+            let keep = |n: &str| pattern.is_none_or(|p| p == n || crate::util::named(p, n));
             if parts[0] == "component_templates" {
                 let all = t.get(crate::templates::Kind::Component, None).unwrap_or(J::Null);
                 let rows = all["component_templates"]

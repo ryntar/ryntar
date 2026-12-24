@@ -9,8 +9,8 @@ use crate::error::{EsError, EsResult};
 use crate::mapping::FieldDef;
 use crate::query::{limits, Fuzz, ShardCtx, Q};
 use crate::spans::{Positional, SpanQ};
+use cdb_common::sync::Arc;
 use serde_json::Value as J;
-use std::sync::Arc;
 
 /// Lucene refuses graphs deeper than this.
 const MAX_DEPTH: usize = 1000;
@@ -454,11 +454,14 @@ impl Builder<'_, '_> {
                 continue;
             }
             let mut ways = Vec::new();
+            let mut words_of = 0;
             for s in g.strings(from, to)? {
                 let n = s.len();
                 let mut row = Vec::with_capacity(n);
                 for (i, t) in s.into_iter().enumerate() {
                     let words = self.span_terms(&[t.term], prefix && i + 1 == n)?;
+                    words_of += words.len();
+                    crate::query::limits::check_clauses(words_of)?;
                     row.push((t.incr.saturating_sub(1), or(words)));
                 }
                 match row.len() {
@@ -487,6 +490,8 @@ impl Builder<'_, '_> {
     fn span_terms(&self, terms: &[String], prefix: bool) -> EsResult<Vec<SpanQ>> {
         let mut out = Vec::new();
         for t in terms {
+            // (each string of a graph has its own)
+            crate::memgov::check_search("<query>")?;
             let words = match prefix {
                 true => self
                     .ctx

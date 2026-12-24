@@ -440,6 +440,19 @@ fn scan_with(text: &str, max_len: usize, quick: bool, mut emit: impl FnMut(usize
         };
         let Some(mut end) = bounded.token(i, class) else {
             i = next;
+            // No token starts in a run of connectors or joiners either when its end was in sight: each would walk the
+            // rest of it again.
+            let kind = class & WORD_BREAK;
+            if matches!(kind, EXTENDNUMLET | ZWJ) {
+                let mut to = next;
+                while let Some((c, n)) = bounded.at(to).filter(|(c, _)| c & WORD_BREAK == kind) {
+                    let _ = c;
+                    to = n;
+                }
+                if to + 64 <= lim || lim == text.len() {
+                    i = to;
+                }
+            }
             continue;
         };
         // a character takes at least as many bytes as UTF-16 units, so a short token needs no counting

@@ -2,13 +2,13 @@
 //! Object storage (S3/GCS) implements the same trait: all operations are range reads,
 //! whole-object writes, atomic pointer replacement.
 use cdb_common::metrics::METRICS;
+use cdb_common::sync::{Arc, Mutex, RwLock, Weak};
 use cdb_common::{io_ctx, Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
 
 pub trait StorageWrite: Send {
     fn write_all(&mut self, buf: &[u8]) -> Result<()>;

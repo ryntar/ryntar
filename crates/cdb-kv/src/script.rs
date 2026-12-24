@@ -8,10 +8,11 @@ use crate::cmd::{self, Spec};
 use crate::ctx::Ctx;
 use crate::resp::Reply;
 use crate::types::Bytes;
-use crate::{apply, arity_ok, now_ms, oom, Kv, Opts, Out, Policy};
+use crate::{apply, arity_ok, now_ms, oom, refuse, Arc, Kv, Opts, Out, Policy};
+use cdb_common::btree::BTreeMap;
 use mlua::{Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value, Variadic};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
@@ -37,7 +38,7 @@ const FLAG_NAMES: [(&str, u32); 5] = [
 struct Func {
     name: String,
     flags: u32,
-    lib: String,
+    lib: Arc<str>,
     desc: Option<String>,
 }
 
@@ -46,18 +47,27 @@ type Found = Vec<(String, Func, Function)>;
 
 struct Lib {
     name: String,
-    code: String,
+    /// (that of the metadata, no copy)
+    code: Arc<str>,
     funcs: Vec<String>,
 }
+
+/// What the interpreter may use beyond what it takes when it is new, however short memory is: once, for all scripts and
+/// libraries together. All else it gets from what there is room for (see `limit_lua`).
+const LITTLE: usize = 1 << 20;
+/// What a caller is told when there is no room for the libraries: they are loaded at the next call.
+const NO_LUA: &str = "OOM there is no memory for the Lua interpreter and its libraries now";
 
 /// The interpreter and what it has loaded.
 pub(crate) struct Engine {
     lua: Lua,
+    /// What it uses without the garbage of scripts, as far as it is known.
+    live: usize,
     /// The generation of the libraries in the metadata that `funcs` was loaded from.
     gen: u64,
-    /// Cached scripts: their flags and code; the compiled ones are in `script_fns` by their SHA1 (mlua has
+    /// Cached scripts: their flags and how long they are; the compiled ones are in `script_fns` by their SHA1 (mlua has
     /// room for only a few thousand references to Lua values: tables of Lua keep them).
-    scripts: HashMap<String, (u32, Vec<u8>)>,
+    scripts: HashMap<String, (u32, usize)>,
     script_bytes: usize,
     script_fns: Table,
     funcs: HashMap<String, Func>,
@@ -90,14 +100,15 @@ struct Run<'a, 'k> {
 
 pub(crate) fn sha1_hex(data: &[u8]) -> String {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let mut msg = data.to_vec();
-    let bits = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bits.to_be_bytes());
-    for chunk in msg.chunks(64) {
+    // (the text itself is not copied, it may be long: only its last piece gets the padding)
+    let whole = data.len() / 64 * 64;
+    let rest = &data[whole..];
+    let mut end = [0u8; 128];
+    end[..rest.len()].copy_from_slice(rest);
+    end[rest.len()] = 0x80;
+    let n = if rest.len() < 56 { 64 } else { 128 };
+    end[n - 8..n].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
+    for chunk in data[..whole].chunks_exact(64).chain(end[..n].chunks_exact(64)) {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
@@ -144,7 +155,7 @@ fn lerr(e: impl std::fmt::Display) -> mlua::Error {
 fn err_text(e: &mlua::Error) -> String {
     let t = match e {
         mlua::Error::CallbackError { cause, .. } => return err_text(cause),
-        mlua::Error::RuntimeError(m) | mlua::Error::SyntaxError { message: m, .. } => m.clone(),
+        mlua::Error::RuntimeError(m) | mlua::Error::SyntaxError { message: m, .. } => said(m.as_bytes()),
         e => e.to_string(),
     };
     t.split("\nstack traceback:")
@@ -154,13 +165,21 @@ fn err_text(e: &mlua::Error) -> String {
         .to_string()
 }
 
-/// The flags of a shebang line (`#!lua flags=no-writes,allow-oom name=lib`); the code with that line blanked.
-fn shebang(code: &[u8], need_name: bool) -> Result<(u32, Option<String>, Vec<u8>), String> {
+/// The text of an error, which a script may make as long as it likes: its beginning says what it is. The interpreter still
+/// has all of it, and nothing is refused where it is copied.
+fn said(b: &[u8]) -> String {
+    const MOST: usize = 64 << 10;
+    String::from_utf8_lossy(&b[..b.len().min(MOST)]).into_owned()
+}
+
+/// The flags of a shebang line (`#!lua flags=no-writes,allow-oom name=lib`); the code with that line blanked (a part of
+/// `code`: a script may be long, and nothing refuses a copy of it here).
+fn shebang(code: &[u8], need_name: bool) -> Result<(u32, Option<String>, &[u8]), String> {
     if !code.starts_with(b"#!") {
         if need_name {
             return Err("ERR Missing library metadata".into());
         }
-        return Ok((0, None, code.to_vec()));
+        return Ok((0, None, code));
     }
     let end = code.iter().position(|&b| b == b'\n').unwrap_or(code.len());
     let line = s(&code[2..end]);
@@ -203,7 +222,7 @@ fn shebang(code: &[u8], need_name: bool) -> Result<(u32, Option<String>, Vec<u8>
         return Err("ERR Library name was not given".into());
     }
     // (the line stays, blank, so that the lines of errors are those of the code)
-    Ok((flags, name, code[end..].to_vec()))
+    Ok((flags, name, &code[end..]))
 }
 
 /// A Lua value as an argument of a command.
@@ -291,7 +310,8 @@ fn seq(lua: &Lua, a: Vec<Reply>, v3: bool) -> mlua::Result<Value> {
 
 /// What a script returned, as a reply.
 fn from_lua(v: &Value, v3: bool) -> Reply {
-    LEFT.set(cmd::MAX_REPLY);
+    // (the interpreter still has it all)
+    LEFT.set(cmd::max_reply().min(refuse::left().max(1 << 20)));
     let r = from_lua_at(v, v3, 0);
     if LEFT.get() == 0 {
         return cmd::too_large();
@@ -302,6 +322,27 @@ fn from_lua(v: &Value, v3: bool) -> Reply {
 thread_local! {
     /// The bytes the reply being made may still take: a table that holds itself twice makes one without end.
     static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Room for `n` more elements in a list of the reply being made: nothing is refused here, and what grows is copied, so both
+/// have to fit. False: they do not, and the reply ends.
+fn more_room<T>(out: &mut Vec<T>, n: usize) -> bool {
+    let cap = out.len().saturating_add(n);
+    let bytes = cap.saturating_mul(size_of::<T>());
+    // (the elements themselves are counted as they come)
+    let spare = (cap - out.len()).saturating_mul(size_of::<T>());
+    if LEFT.get() <= spare || bytes >= 128 << 10 && refuse::left() < bytes {
+        LEFT.set(0);
+        return false;
+    }
+    out.reserve_exact(n);
+    true
+}
+
+/// [`more_room`] for the next one, twice as many as there are.
+#[inline]
+fn one_more<T>(out: &mut Vec<T>) -> bool {
+    out.len() < out.capacity() || more_room(out, out.len().max(4))
 }
 
 fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
@@ -321,6 +362,12 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
     if left == 0 {
         return Reply::Nil;
     }
+    // (the strings in tables that stand for a reply)
+    let fits = |bytes: usize| {
+        let left = LEFT.get().saturating_sub(bytes);
+        LEFT.set(left);
+        left > 0
+    };
     match v {
         Value::Nil => Reply::Nil,
         Value::Boolean(false) => Reply::Nil,
@@ -330,11 +377,21 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
         Value::String(x) => Reply::Bulk(x.as_bytes().to_vec()),
         Value::Table(t) => {
             if let Ok(Value::String(e)) = t.raw_get::<Value>("err") {
-                let m = e.to_string_lossy().trim_start_matches('-').to_string();
-                return Reply::Err(if m.is_empty() { "ERR".into() } else { m });
+                let m = said(&e.as_bytes());
+                if !fits(m.len()) {
+                    return Reply::Nil;
+                }
+                let m = m.trim_start_matches('-');
+                return Reply::Err(if m.is_empty() { "ERR" } else { m }.into());
             }
             if let Ok(Value::String(o)) = t.raw_get::<Value>("ok") {
-                return Reply::Simple(o.to_string_lossy());
+                let bytes = o.as_bytes();
+                let text = std::str::from_utf8(&bytes).is_ok();
+                // (a byte that is no text becomes three, in a string that grows by being copied into one twice as large)
+                if !fits(bytes.len() * if text { 1 } else { 9 }) {
+                    return Reply::Nil;
+                }
+                return Reply::Simple(String::from_utf8_lossy(&bytes).into_owned());
             }
             match t.raw_get::<Value>("double") {
                 Ok(Value::Number(d)) => return Reply::Double(d),
@@ -344,26 +401,50 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
             if let Ok(Value::Table(m)) = t.raw_get::<Value>("map") {
                 let mut out = Vec::new();
                 for (k, v) in m.pairs::<Value, Value>().flatten() {
+                    if !one_more(&mut out) {
+                        break;
+                    }
                     out.push((from_lua_at(&k, v3, depth + 1), from_lua_at(&v, v3, depth + 1)));
+                    if LEFT.get() == 0 {
+                        break;
+                    }
                 }
                 return Reply::Map(out);
             }
             if let Ok(Value::Table(m)) = t.raw_get::<Value>("set") {
                 let mut out = Vec::new();
                 for (k, _) in m.pairs::<Value, Value>().flatten() {
+                    if !one_more(&mut out) {
+                        break;
+                    }
                     out.push(from_lua_at(&k, v3, depth + 1));
+                    if LEFT.get() == 0 {
+                        break;
+                    }
                 }
                 return Reply::Set(out);
             }
             if let Ok(Value::String(x)) = t.raw_get::<Value>("big_number") {
+                if !fits(x.as_bytes().len()) {
+                    return Reply::Nil;
+                }
                 return Reply::Bulk(x.as_bytes().to_vec());
             }
+            // (a list is as long as the table says, or a little longer where it has holes)
             let mut out = Vec::new();
+            if !more_room(&mut out, t.raw_len()) {
+                return Reply::Nil;
+            }
             let mut i = 1;
             loop {
                 match t.raw_get::<Value>(i) {
                     Ok(Value::Nil) | Err(_) => break,
-                    Ok(x) => out.push(from_lua_at(&x, v3, depth + 1)),
+                    Ok(x) => {
+                        if !one_more(&mut out) {
+                            break;
+                        }
+                        out.push(from_lua_at(&x, v3, depth + 1));
+                    }
                 }
                 if LEFT.get() == 0 {
                     break;
@@ -387,6 +468,43 @@ struct JsonCfg {
     invalid_numbers: bool,
 }
 
+/// Room for `n` more bytes in `out`, which a script makes outside of the memory the interpreter counts.
+fn grow(out: &mut Vec<u8>, n: usize) -> mlua::Result<()> {
+    let need = out.len() + n;
+    if need <= out.capacity() {
+        return Ok(());
+    }
+    if need > cmd::max_reply().saturating_mul(2) {
+        return Err(lerr("the result is larger than 512MB"));
+    }
+    let mut cap = need.max(2 * out.capacity()).max(256);
+    if cap >= 128 << 10 {
+        let left = refuse::left();
+        if left < cap {
+            cap = need;
+        }
+        if left < cap {
+            return Err(lerr("not enough memory"));
+        }
+    }
+    out.reserve_exact(cap - out.len());
+    Ok(())
+}
+
+fn put(out: &mut Vec<u8>, b: &[u8]) -> mlua::Result<()> {
+    grow(out, b.len())?;
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+/// `out` as a string of the script.
+fn made(lua: &Lua, out: Vec<u8>) -> mlua::Result<mlua::String> {
+    if out.len() >= 128 << 10 && refuse::left() < out.len() {
+        return Err(lerr("not enough memory"));
+    }
+    lua.create_string(out)
+}
+
 /// `cjson.encode`: as lua-cjson writes it (numbers as `%.14g`, `/` escaped, an empty table is `{}`).
 fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg) -> mlua::Result<()> {
     let num = |out: &mut Vec<u8>, f: f64| -> mlua::Result<()> {
@@ -403,13 +521,25 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
             });
             return Ok(());
         }
+        grow(out, 32)?;
         match lua.coerce_string(Value::Number(f))? {
             Some(x) => out.extend_from_slice(&x.as_bytes()),
             None => out.push(b'0'),
         }
         Ok(())
     };
-    let string = |out: &mut Vec<u8>, b: &[u8]| {
+    let string = |out: &mut Vec<u8>, b: &[u8]| -> mlua::Result<()> {
+        // (a byte takes six at most; a long string is measured)
+        let size = |c: u8| match c {
+            b'"' | b'\\' | b'/' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+            c if c < 0x20 || c == 0x7f => 6,
+            _ => 1,
+        };
+        let n = match b.len() {
+            n if n < 1024 => 6 * n,
+            _ => b.iter().map(|c| size(*c)).sum(),
+        };
+        grow(out, n + 2)?;
         out.push(b'"');
         for &c in b {
             match c {
@@ -426,43 +556,44 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
             }
         }
         out.push(b'"');
+        Ok(())
     };
-    if out.len() > cmd::MAX_REPLY {
+    if out.len() > cmd::max_reply() {
         return Err(lerr("the result is larger than 512MB"));
     }
     match v {
-        Value::Nil => out.extend_from_slice(b"null"),
-        Value::LightUserData(p) if p.0.is_null() => out.extend_from_slice(b"null"),
-        Value::Boolean(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-        Value::Integer(i) => out.extend_from_slice(i.to_string().as_bytes()),
+        Value::Nil => put(out, b"null")?,
+        Value::LightUserData(p) if p.0.is_null() => put(out, b"null")?,
+        Value::Boolean(b) => put(out, if *b { b"true" } else { b"false" })?,
+        Value::Integer(i) => put(out, i.to_string().as_bytes())?,
         Value::Number(f) => num(out, *f)?,
-        Value::String(x) => string(out, &x.as_bytes()),
+        Value::String(x) => string(out, &x.as_bytes())?,
         Value::Table(t) => {
             if depth >= cfg.enc_depth.min(MAX_JSON_DEPTH) {
                 return Err(lerr(format!("Cannot serialise, excessive nesting ({})", depth + 1)));
             }
             match array_len(t) {
                 Some(n) if n > 0 => {
-                    out.push(b'[');
+                    put(out, b"[")?;
                     for i in 1..=n {
                         if i > 1 {
-                            out.push(b',');
+                            put(out, b",")?;
                         }
                         json_enc(lua, out, &t.raw_get::<Value>(i)?, depth + 1, cfg)?;
                     }
-                    out.push(b']');
+                    put(out, b"]")?;
                 }
                 _ => {
-                    out.push(b'{');
+                    put(out, b"{")?;
                     let mut first = true;
                     for p in t.pairs::<Value, Value>() {
                         let (k, x) = p?;
                         if !first {
-                            out.push(b',');
+                            put(out, b",")?;
                         }
                         first = false;
                         match &k {
-                            Value::String(x) => string(out, &x.as_bytes()),
+                            Value::String(x) => string(out, &x.as_bytes())?,
                             Value::Integer(_) | Value::Number(_) => {
                                 let mut b = Vec::new();
                                 match k {
@@ -470,14 +601,14 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
                                     Value::Number(f) => num(&mut b, f)?,
                                     _ => {}
                                 }
-                                string(out, &b);
+                                string(out, &b)?;
                             }
                             _ => return Err(lerr("Cannot serialise table: table key must be a number or string")),
                         }
-                        out.push(b':');
+                        put(out, b":")?;
                         json_enc(lua, out, &x, depth + 1, cfg)?;
                     }
-                    out.push(b'}');
+                    put(out, b"}")?;
                 }
             }
         }
@@ -489,14 +620,6 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
         }
     }
     Ok(())
-}
-
-fn json_depth(j: &serde_json::Value) -> usize {
-    match j {
-        serde_json::Value::Array(a) => 1 + a.iter().map(json_depth).max().unwrap_or(0),
-        serde_json::Value::Object(m) => 1 + m.values().map(json_depth).max().unwrap_or(0),
-        _ => 0,
-    }
 }
 
 /// The length of a table that is an array (keys 1..n and nothing else).
@@ -516,31 +639,103 @@ fn array_len(t: &Table) -> Option<usize> {
     (n == max).then_some(n)
 }
 
-fn lua_of_json(lua: &Lua, j: &serde_json::Value) -> mlua::Result<Value> {
-    use serde_json::Value as J;
-    Ok(match j {
-        J::Null => Value::LightUserData(mlua::LightUserData(std::ptr::null_mut())),
-        J::Bool(b) => Value::Boolean(*b),
-        J::Number(n) => Value::Number(n.as_f64().unwrap_or(0.0)),
-        J::String(x) => Value::String(lua.create_string(x)?),
-        J::Array(a) => {
-            let t = lua.create_table_with_capacity(a.len(), 0)?;
-            for (i, x) in a.iter().enumerate() {
-                t.raw_set(i + 1, lua_of_json(lua, x)?)?;
-            }
-            Value::Table(t)
+/// Reads JSON straight into values of Lua: what they take counts against the memory of scripts as it is read.
+struct ToLua<'a> {
+    lua: &'a Lua,
+    /// levels that may still follow
+    left: usize,
+    max: usize,
+}
+
+impl ToLua<'_> {
+    fn deeper<E: serde::de::Error>(&self) -> Result<Self, E> {
+        match self.left.checked_sub(1) {
+            Some(left) => Ok(ToLua { left, ..*self }),
+            None => Err(E::custom(format!("{TOO_DEEP} ({})", self.max + 1))),
         }
-        J::Object(m) => {
-            let t = lua.create_table_with_capacity(0, m.len())?;
-            for (k, x) in m {
-                t.raw_set(k.as_str(), lua_of_json(lua, x)?)?;
-            }
-            Value::Table(t)
+    }
+}
+
+const TOO_DEEP: &str = "Found too many nested data structures";
+
+impl<'de> serde::de::DeserializeSeed<'de> for ToLua<'_> {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ToLua<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::LightUserData(mlua::LightUserData(std::ptr::null_mut())))
+    }
+    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
+        Ok(Value::Boolean(b))
+    }
+    fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
+        Ok(Value::Number(n as f64))
+    }
+    fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
+        Ok(Value::Number(n as f64))
+    }
+    fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
+        Ok(Value::Number(n))
+    }
+    fn visit_str<E: serde::de::Error>(self, x: &str) -> Result<Value, E> {
+        self.lua.create_string(x).map(Value::String).map_err(E::custom)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        use serde::de::Error;
+        self.deeper::<A::Error>()?;
+        let t = self.lua.create_table().map_err(A::Error::custom)?;
+        let mut i = 0;
+        while let Some(v) = a.next_element_seed(self.deeper()?)? {
+            i += 1;
+            t.raw_set(i, v).map_err(A::Error::custom)?;
         }
+        Ok(Value::Table(t))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        use serde::de::Error;
+        self.deeper::<A::Error>()?;
+        let t = self.lua.create_table().map_err(A::Error::custom)?;
+        while let Some(k) = a.next_key::<String>()? {
+            let v = a.next_value_seed(self.deeper()?)?;
+            t.raw_set(k, v).map_err(A::Error::custom)?;
+        }
+        Ok(Value::Table(t))
+    }
+}
+
+/// `cjson.decode`.
+fn json_dec(lua: &Lua, b: &[u8], max: usize) -> mlua::Result<Value> {
+    use serde::de::DeserializeSeed;
+    let mut d = serde_json::Deserializer::from_slice(b);
+    let r = ToLua { lua, left: max, max }.deserialize(&mut d);
+    r.and_then(|v| d.end().map(|()| v)).map_err(|e| {
+        let e = e.to_string();
+        lerr(match e.strip_prefix(TOO_DEEP) {
+            Some(_) => e.split(" at line").next().unwrap_or(&e).to_string(),
+            None => format!("Expected value but found invalid token: {e}"),
+        })
     })
 }
 
+/// The most values a function may give a script: they go on the stack of Lua.
+const MAX_RESULTS: usize = 4000;
+
+fn too_many_results() -> mlua::Error {
+    lerr("too many results to unpack")
+}
+
 fn mp_pack(out: &mut Vec<u8>, v: &Value, depth: usize) -> mlua::Result<()> {
+    // (what is written of a number, or before a string or a table)
+    grow(out, 16)?;
     let int = |out: &mut Vec<u8>, i: i64| {
         if (0..128).contains(&i) {
             out.push(i as u8);
@@ -588,7 +783,7 @@ fn mp_pack(out: &mut Vec<u8>, v: &Value, depth: usize) -> mlua::Result<()> {
         out.push(0xc0);
         return Ok(());
     }
-    if out.len() > cmd::MAX_REPLY {
+    if out.len() > cmd::max_reply() {
         return Err(lerr("the result is larger than 512MB"));
     }
     match v {
@@ -614,7 +809,7 @@ fn mp_pack(out: &mut Vec<u8>, v: &Value, depth: usize) -> mlua::Result<()> {
             } else {
                 len(out, b.len(), 0xa0, 0, 0xda, 0xdb);
             }
-            out.extend_from_slice(&b);
+            put(out, &b)?;
         }
         Value::Table(t) => match array_len(t) {
             Some(n) => {
@@ -734,6 +929,9 @@ fn mp_limit(lua: &Lua, b: &[u8], limit: i64, off: i64) -> mlua::Result<MultiValu
     let mut pos = off as usize;
     let mut out = Vec::new();
     while pos < b.len() && (limit <= 0 || (out.len() as i64) < limit) {
+        if out.len() == MAX_RESULTS {
+            return Err(too_many_results());
+        }
         out.push(mp_unpack(lua, b, &mut pos, 0)?);
     }
     let next = if pos >= b.len() { -1 } else { pos as i64 };
@@ -745,14 +943,42 @@ const BAD_NAME: &str =
     "Library names can only contain letters, numbers, or underscores(_) and must be at least one character long";
 
 fn valid_name(n: &str) -> bool {
-    !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    // (Redis has no limit. One of megabytes is copied many times, for its records and the tables)
+    !n.is_empty() && n.len() <= 64 << 10 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 thread_local! {
-    /// The library loading on this thread and the functions it registered so far.
-    static REG: RefCell<Option<(String, Found)>> = const { RefCell::new(None) };
+    /// The library loading on this thread, the functions it registered so far, and how many bytes of names and
+    /// descriptions it may still give ([`taken`]).
+    static REG: RefCell<Option<(Arc<str>, Found, usize)>> = const { RefCell::new(None) };
     /// When the library loading on this thread runs out of time.
     static LOAD_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most bytes of names and descriptions that the functions of a library with this code have.
+fn most_told(code: usize) -> usize {
+    code.saturating_mul(4).saturating_add(1 << 20)
+}
+
+/// A text that a loading library gives, to be kept: the only way one gets out of the interpreter whole. One string of Lua
+/// may be given for a thousand functions, and nothing is refused here, so all of a library have a limit together. (The
+/// same everywhere and always: what a primary took a replica has to take.)
+fn taken(x: &mlua::String) -> mlua::Result<String> {
+    // (once more in the table of the functions and among the names of the library; an invalid byte becomes three)
+    let bytes = x.as_bytes().len().saturating_mul(3);
+    let fits = REG.with(|r| {
+        let mut r = r.borrow_mut();
+        let left = r.as_mut().map(|r| &mut r.2);
+        left.is_some_and(|left| left.checked_sub(bytes).map(|n| *left = n).is_some())
+    });
+    match fits {
+        true => {
+            let mut s = x.to_string_lossy();
+            s.shrink_to_fit();
+            Ok(s)
+        }
+        false => Err(lerr("the names and descriptions of the functions are too long")),
+    }
 }
 
 /// `redis.register_function(name, f)` or `redis.register_function{function_name=, callback=, flags=,
@@ -772,7 +998,7 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
             for p in t.pairs::<Value, Value>() {
                 let (k, v) = p?;
                 let k = match k {
-                    Value::String(x) => x.to_string_lossy(),
+                    Value::String(x) => said(&x.as_bytes()),
                     _ => {
                         return Err(lerr(
                             "named argument key given to redis.register_function is not a string",
@@ -780,7 +1006,7 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
                     }
                 };
                 match (k.as_str(), v) {
-                    ("function_name", Value::String(x)) => n = Some(x.to_string_lossy()),
+                    ("function_name", Value::String(x)) => n = Some(taken(&x)?),
                     ("function_name", _) => {
                         return Err(lerr(
                             "function_name argument given to redis.register_function must be a string",
@@ -792,7 +1018,7 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
                             "callback argument given to redis.register_function must be a function",
                         ))
                     }
-                    ("description", Value::String(x)) => desc = Some(x.to_string_lossy()),
+                    ("description", Value::String(x)) => desc = Some(taken(&x)?),
                     ("description", _) => {
                         return Err(lerr(
                             "description argument given to redis.register_function must be a string",
@@ -801,7 +1027,7 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
                     ("flags", Value::Table(fl)) => {
                         for x in fl.sequence_values::<Value>() {
                             let x = match x? {
-                                Value::String(x) => x.to_string_lossy(),
+                                Value::String(x) => said(&x.as_bytes()),
                                 _ => return Err(lerr("unknown flag given")),
                             };
                             match FLAG_NAMES.iter().find(|(n, _)| *n == x) {
@@ -828,7 +1054,7 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
         }
         2 => {
             let n = match &args[0] {
-                Value::String(x) => x.to_string_lossy(),
+                Value::String(x) => taken(x)?,
                 _ => return Err(lerr("first argument to redis.register_function must be a string")),
             };
             let f = match &args[1] {
@@ -844,7 +1070,7 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
     }
     REG.with(|r| {
         let mut r = r.borrow_mut();
-        let Some((lib, fs)) = r.as_mut() else { return Ok(()) };
+        let Some((lib, fs, _)) = r.as_mut() else { return Ok(()) };
         if fs.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&fname)) {
             return Err(lerr("Function already exists in the library"));
         }
@@ -870,6 +1096,8 @@ fn install_hook(lua: &Lua, n: u32) -> mlua::Result<()> {
             .with(|d| d.get())
             .is_some_and(|t| std::time::Instant::now() > t)
         {
+            // (also within a `pcall` of the library)
+            let _ = install_hook(lua, 1);
             return Err(lerr("FUNCTION LOAD timeout"));
         }
         if crate::time_is_up() {
@@ -912,6 +1140,43 @@ local function readonly(real, index)
   ro[p] = real
   return p
 end
+-- (the length of the range in numbers of Lua: in C it overflows, and more results than its stack holds follow)
+local cunpack, ctype, cnum = unpack, type, tonumber
+realG.unpack = function(t, i, j)
+  if ctype(t) ~= "table" then return cunpack(t, i, j) end
+  local a, b = i, j
+  if a == nil then a = 1 end
+  if b == nil then b = #t end
+  a, b = cnum(a), cnum(b)
+  if not a or not b then return cunpack(t, i, j) end
+  if not (a > -2147483648 and a < 2147483647 and b > -2147483648 and b < 2147483647 and b - a < 8000) then
+    error("too many results to unpack", 2)
+  end
+  return cunpack(t, a, b)
+end
+-- (each of these in a pattern is one more call in C: thousands of them overflow its stack)
+local rgsub = string.gsub
+local function simple(p)
+  if ctype(p) == "string" and #p > 200 then
+    local _, n = rgsub(p, "[?*+%-()]", "")
+    if n > 200 then error("pattern too complex", 3) end
+  end
+end
+for _, name in ripairs({"find", "match", "gmatch", "gsub"}) do
+  local f = string[name]
+  if name == "find" then
+    string.find = function(s, p, init, plain)
+      if not plain then simple(p) end
+      return f(s, p, init, plain)
+    end
+  else
+    string[name] = function(s, p, ...)
+      simple(p)
+      return f(s, p, ...)
+    end
+  end
+end
+if string.gfind then string.gfind = string.gmatch end
 local redis = realG.redis
 redis.call = function(...)
   local ok, v, line = rcall(select('#', ...), {...})
@@ -1029,8 +1294,24 @@ impl Engine {
             "log",
             lua.create_function(|_, (level, msg): (i64, Variadic<Value>)| {
                 if level >= 3 {
-                    let m: Vec<String> = msg.iter().map(|v| format!("{v:?}")).collect();
-                    crate::cdb_log(&format!("kv script: {}", m.join(" ")));
+                    // (as long as a line of Redis's log may be)
+                    const LINE: usize = 1024;
+                    let mut line = String::new();
+                    for v in msg.iter() {
+                        if line.len() >= LINE {
+                            break;
+                        }
+                        line.push(' ');
+                        match v {
+                            Value::String(x) => {
+                                let b = x.as_bytes();
+                                line.push_str(&format!("{:?}", String::from_utf8_lossy(&b[..b.len().min(LINE)])));
+                            }
+                            v => line.push_str(&format!("{v:?}")),
+                        }
+                    }
+                    let line: String = line.chars().take(LINE).collect();
+                    crate::cdb_log(&format!("kv script:{line}"));
                 }
                 Ok(())
             })?,
@@ -1071,7 +1352,7 @@ impl Engine {
                 let cfg = *c.lock().unwrap_or_else(|p| p.into_inner());
                 let mut out = Vec::new();
                 json_enc(lua, &mut out, &v, 0, cfg)?;
-                lua.create_string(out)
+                made(lua, out)
             })?,
         )?;
         let c = jcfg.clone();
@@ -1079,16 +1360,7 @@ impl Engine {
             "decode",
             lua.create_function(move |lua, x: mlua::String| {
                 let cfg = *c.lock().unwrap_or_else(|p| p.into_inner());
-                let j: serde_json::Value = serde_json::from_slice(&x.as_bytes())
-                    .map_err(|e| lerr(format!("Expected value but found invalid token: {e}")))?;
-                let d = json_depth(&j);
-                if d > cfg.dec_depth.min(MAX_JSON_DEPTH) {
-                    return Err(lerr(format!(
-                        "Found too many nested data structures ({})",
-                        cfg.dec_depth + 1
-                    )));
-                }
-                lua_of_json(lua, &j)
+                json_dec(lua, &x.as_bytes(), cfg.dec_depth.min(MAX_JSON_DEPTH))
             })?,
         )?;
         for name in ["encode_max_depth", "decode_max_depth"] {
@@ -1153,16 +1425,19 @@ impl Engine {
                 for a in args.iter() {
                     mp_pack(&mut out, a, 0)?;
                 }
-                lua.create_string(out)
+                made(lua, out)
             })?,
         )?;
         mp.raw_set(
             "unpack",
             lua.create_function(|lua, x: mlua::String| {
-                let b = x.as_bytes().to_vec();
+                let b = x.as_bytes();
                 let mut pos = 0;
                 let mut out = Vec::new();
                 while pos < b.len() {
+                    if out.len() == MAX_RESULTS {
+                        return Err(too_many_results());
+                    }
                     out.push(mp_unpack(lua, &b, &mut pos, 0)?);
                 }
                 Ok(MultiValue::from_iter(out))
@@ -1233,9 +1508,28 @@ impl Engine {
                 // (the arguments come in a table: thousands of them would not fit the stack of a call)
                 // (converted one by one: thousands of strings held at once would take more references than
                 // mlua has)
-                let mut args = Some(Vec::with_capacity(n));
+                let mut args = Some(Vec::new());
+                let mut bytes = 0usize;
+                let mut look = 128 << 10;
                 for i in 1..=n {
                     let v = t.raw_get::<Value>(i)?;
+                    // (one string may be given many times)
+                    bytes += 48;
+                    if let Value::String(x) = &v {
+                        bytes += x.as_bytes().len();
+                    }
+                    // (there has to be room for what they take until the next look, and for as much again in the command)
+                    let short = bytes > look && refuse::left() < bytes.saturating_mul(3);
+                    if bytes > look {
+                        look = bytes * 2;
+                    }
+                    if short || bytes > cmd::max_reply().saturating_mul(2) {
+                        return Ok((
+                            false,
+                            Value::String(lua.create_string("ERR the arguments of the command are too large")?),
+                            None,
+                        ));
+                    }
                     match (arg_of(lua, &v), args.as_mut()) {
                         (Some(b), Some(a)) => a.push(b),
                         _ => args = None,
@@ -1276,6 +1570,7 @@ impl Engine {
         let (script_fns, fn_tab) = (lua.create_table()?, lua.create_table()?);
         Ok(Engine {
             lua,
+            live: 0,
             gen: u64::MAX,
             scripts: HashMap::new(),
             script_bytes: 0,
@@ -1297,12 +1592,16 @@ impl Engine {
         let (flags, _, code) = shebang(body, false)?;
         let f = self
             .lua
-            .load(&code[..])
+            .load(code)
             .set_name("@user_script")
             .set_mode(mlua::ChunkMode::Text)
             .set_environment(self.env.clone())
             .into_function()
             .map_err(|e| format!("ERR Error compiling script (new function): {}", err_text(&e)))?;
+        // (it stays, as text and compiled. EVAL needs none of those before: they go where there is no room for all)
+        if refuse::kept(3 * body.len() + 500).is_err() {
+            self.flush_scripts();
+        }
         // (at most this many scripts are kept, and bytes of them)
         self.script_bytes += body.len();
         if self.scripts.len() >= 100_000 || self.script_bytes > 64 << 20 {
@@ -1312,7 +1611,7 @@ impl Engine {
         self.script_fns
             .raw_set(sha.as_str(), f)
             .map_err(|e| format!("ERR {e}"))?;
-        self.scripts.insert(sha.clone(), (flags, body.to_vec()));
+        self.scripts.insert(sha.clone(), (flags, body.len()));
         Ok(sha)
     }
 
@@ -1327,6 +1626,11 @@ impl Engine {
 
     /// Runs a library's code; its name and functions.
     fn load_lib(&self, code: &[u8]) -> Result<(String, Found), String> {
+        // (what comes out of the interpreter is limited, and was asked for: see [`most_told`])
+        refuse::inner(|| self.load_lib_in(code))
+    }
+
+    fn load_lib_in(&self, code: &[u8]) -> Result<(String, Found), String> {
         let (_, name, body) = shebang(code, true)?;
         let name = name.unwrap_or_default();
         if !valid_name(&name) {
@@ -1334,18 +1638,19 @@ impl Engine {
         }
         let chunk = self
             .lua
-            .load(&body[..])
+            .load(body)
             .set_name("@user_function")
             .set_mode(mlua::ChunkMode::Text)
             .set_environment(self.env.clone())
             .into_function()
             .map_err(|e| format!("ERR Error compiling function: {}", err_text(&e)))?;
-        REG.with(|r| *r.borrow_mut() = Some((name.clone(), Vec::new())));
+        REG.with(|r| *r.borrow_mut() = Some((name.as_str().into(), Vec::new(), most_told(code.len()))));
         LOAD_UNTIL.with(|d| d.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(500))));
         let _ = self.set_loading.call::<()>(true);
         let r = self.run.call::<(bool, Value)>(chunk);
         let _ = self.set_loading.call::<()>(false);
         LOAD_UNTIL.with(|d| d.set(None));
+        let _ = install_hook(&self.lua, 10_000);
         let found = REG.with(|r| r.borrow_mut().take()).map(|x| x.1).unwrap_or_default();
         match r {
             Ok((true, _)) => {}
@@ -1364,34 +1669,56 @@ impl Engine {
         Ok((name, found))
     }
 
-    /// Loads the libraries of the metadata again when they changed.
-    fn sync(&mut self, kv: &Kv) {
+    /// Loads the libraries of the metadata again when they changed. False: there is no room for them now.
+    fn sync(&mut self, kv: &Kv) -> bool {
         let gen = kv.lua_gen.load(Ordering::Acquire);
         if gen == self.gen {
-            return;
+            return true;
         }
         self.funcs.clear();
         self.libs.clear();
         if let Ok(t) = self.lua.create_table() {
             self.fn_tab = t;
         }
-        for (k, code) in kv.meta() {
-            let Some(_) = k.strip_prefix(LIB_PREFIX) else { continue };
-            match self.load_lib(code.as_bytes()) {
-                Ok((name, fs)) => self.add(name, code, fs),
+        for (k, code) in kv.meta_of(LIB_PREFIX) {
+            // (they were accepted, but what they build is as large as they like: there may be no room for it by now)
+            match self.take_in(kv, &code) {
+                Err(e) if no_room(&e) => return false,
                 Err(e) => crate::cdb_log(&format!("kv: library {k} not loaded: {e}")),
+                Ok(()) => {}
             }
         }
         self.gen = gen;
         *kv.lua_counts.lock().unwrap_or_else(|p| p.into_inner()) = (self.libs.len(), self.funcs.len());
+        true
+    }
+
+    /// Loads a library that was accepted. What the ones before it left behind goes first where it is in the way: the
+    /// interpreter does not look for it before it says that it has no more.
+    fn take_in(&mut self, kv: &Kv, code: &Arc<str>) -> Result<(), String> {
+        for again in [false, true] {
+            kv.limit_lua(&self.lua);
+            let r = self
+                .load_lib(code.as_bytes())
+                .and_then(|(name, fs)| self.add(name, code.clone(), fs));
+            match r {
+                Err(e) if no_room(&e) && !again => {
+                    let _ = self.lua.gc_collect();
+                }
+                r => return r,
+            }
+        }
+        Ok(())
     }
 
     /// Adds a loaded library (names are kept in lower case: they are matched ignoring case).
-    fn add(&mut self, name: String, code: String, fs: Found) {
+    fn add(&mut self, name: String, code: Arc<str>, fs: Found) -> Result<(), String> {
         let names = fs.iter().map(|(n, _, _)| n.to_ascii_lowercase()).collect();
         for (n, f, lf) in fs {
             let k = n.to_ascii_lowercase();
-            let _ = self.fn_tab.raw_set(k.as_str(), lf);
+            self.fn_tab
+                .raw_set(k.as_str(), lf)
+                .map_err(|e| format!("not enough memory: {}", err_text(&e)))?;
             self.funcs.insert(k, f);
         }
         self.libs.insert(
@@ -1402,14 +1729,59 @@ impl Engine {
                 funcs: names,
             },
         );
+        Ok(())
     }
+}
+
+/// A name in the case it is known by; None for one that nothing can have. (A name of a client may be as long as a
+/// request, and nothing refuses a copy of it here: see [`room_for`].)
+fn known_as(name: &[u8]) -> Option<String> {
+    Some(std::str::from_utf8(name).ok()?.to_ascii_lowercase())
+}
+
+/// [`known_as`] for the SHA1 of a script.
+fn sha_of(name: &[u8]) -> Option<String> {
+    (name.len() == 40).then(|| known_as(name)).flatten()
+}
+
+/// Before the work on a script that nothing refuses: what it makes of its text or name `x` beside the interpreter (which
+/// has a limit of its own) are a copy of the name, and errors that repeat a part of the text.
+fn room_for(x: Option<&Bytes>) -> Result<(), Reply> {
+    refuse::fits(x.map_or(0, |x| x.len().saturating_mul(4))).map_err(|e| Reply::Err(no_space(&e)))
+}
+
+fn no_space(e: &str) -> String {
+    format!("OOM {}", e.trim_start_matches("OOM "))
+}
+
+/// Whether a library ended for want of memory.
+fn no_room(e: &str) -> bool {
+    e.contains("not enough memory")
+}
+
+/// What FUNCTION STATS shows of the command that runs: not a copy of all it was given.
+fn shown(argv: &[Bytes]) -> Vec<Bytes> {
+    const ARGS: usize = 32;
+    const BYTES: usize = 128;
+    let mut out: Vec<Bytes> = argv
+        .iter()
+        .take(ARGS)
+        .map(|a| match a.len().saturating_sub(BYTES) {
+            0 => a.clone(),
+            more => [&a[..BYTES], format!("... ({more} more bytes)").as_bytes()].concat(),
+        })
+        .collect();
+    if argv.len() > ARGS {
+        out.push(format!("... ({} more arguments)", argv.len() - ARGS).into_bytes());
+    }
+    out
 }
 
 fn lua_err_value(v: &Value) -> String {
     match v {
-        Value::String(x) => x.to_string_lossy(),
+        Value::String(x) => said(&x.as_bytes()),
         Value::Table(t) => match t.raw_get::<Value>("err") {
-            Ok(Value::String(x)) => x.to_string_lossy(),
+            Ok(Value::String(x)) => said(&x.as_bytes()),
             _ => "unknown error".into(),
         },
         v => format!("{v:?}"),
@@ -1424,6 +1796,10 @@ impl Kv {
     /// Memory of the interpreter, of the cached scripts' code, and the counts of scripts, functions and libraries.
     pub(crate) fn lua_stats(&self) -> (usize, usize, usize, usize, usize) {
         // (not while a script runs: INFO is answered BUSY then, or waits for nothing)
+        refuse::whole(|| self.lua_stats_in())
+    }
+
+    fn lua_stats_in(&self) -> (usize, usize, usize, usize, usize) {
         let Ok(g) = self.lua.try_lock() else {
             return (0, 0, 0, 0, 0);
         };
@@ -1434,7 +1810,7 @@ impl Kv {
         match g.as_ref() {
             Some(e) => (
                 e.lua.used_memory(),
-                e.scripts.values().map(|x| x.1.len()).sum(),
+                e.scripts.values().map(|x| x.1).sum(),
                 e.scripts.len(),
                 e.funcs.len(),
                 e.libs.len(),
@@ -1448,37 +1824,73 @@ impl Kv {
         if g.is_none() {
             match Engine::new() {
                 Ok(e) => {
-                    // (scripts have a limit of their own: half of maxmemory, 1GB at most)
-                    let max = match self.maxmemory() {
-                        0 => 1 << 30,
-                        m => (m / 2).clamp(64 << 20, 1 << 30),
-                    };
-                    let _ = e.lua.set_memory_limit(max);
-                    *g = Some(e)
+                    let least = e.lua.used_memory().saturating_add(LITTLE);
+                    self.lua_least.store(least, Ordering::Relaxed);
+                    *g = Some(e);
                 }
                 Err(e) => crate::cdb_log(&format!("kv: the Lua interpreter cannot start: {e}")),
             }
         }
         if let Some(e) = g.as_mut() {
-            e.sync(self);
+            // (what the scripts before left behind counts as used for the limit, and is room for this one once it is
+            // collected: with little memory left it goes first)
+            let used = e.lua.used_memory();
+            e.live = e.live.min(used);
+            let garbage = (refuse::left() / 4).saturating_add(LITTLE);
+            // (what was in use at the last look may be garbage by now, a library that was deleted: where the limit is near,
+            // nothing but looking again tells. The interpreter does not do it by itself before it says that it has no more)
+            if used > e.live.saturating_add(garbage) || self.limit_lua(&e.lua) < used.saturating_add(LITTLE / 2) {
+                let _ = e.lua.gc_collect();
+                e.live = e.lua.used_memory();
+                self.limit_lua(&e.lua);
+            }
+            if !e.sync(self) {
+                // (what was loaded goes too: the next call begins again)
+                *g = None;
+            }
         }
         g
+    }
+
+    /// The memory scripts may have: half of maxmemory, 1GB at most, and what there is room for now. (The interpreter
+    /// says itself that it has no more: nothing can be thrown through it, as other commands are ended. A little is left
+    /// however short memory is, as to them, counted from what the interpreter takes when it is new: whatever scripts and
+    /// libraries keep, all of them together never have more than that beyond what there was room for. Half of the room:
+    /// what grows is there twice while it is copied, and the interpreter counts the difference only.) Returns the limit.
+    fn limit_lua(&self, lua: &Lua) -> usize {
+        let least = self.lua_least.load(Ordering::Relaxed);
+        let now = lua.used_memory().saturating_add(refuse::left() / 2).max(least);
+        let limit = self.most_lua().min(now);
+        let _ = lua.set_memory_limit(limit);
+        limit
+    }
+
+    /// What the interpreter may have however much memory there is.
+    fn most_lua(&self) -> usize {
+        match self.maxmemory() {
+            0 => 1 << 30,
+            m => (m / 2).clamp(64 << 20, 1 << 30),
+        }
     }
 
     /// `EVAL`, `EVALSHA`, `FCALL` and their `_RO` forms.
     /// Whether an EVAL/EVALSHA/FCALL may write (`CLIENT PAUSE WRITE` holds it): unless `*_RO` or the script
     /// declares no-writes.
     pub(crate) fn script_may_write(&self, argv: &[Bytes]) -> bool {
-        let name = s(&argv[0]).to_ascii_lowercase();
+        room_for(argv.get(1)).is_err() || refuse::whole(|| self.may_write(argv))
+    }
+
+    fn may_write(&self, argv: &[Bytes]) -> bool {
+        let name = cmd::word(&argv[0]);
         if name.ends_with("_ro") || argv.len() < 2 {
             return false;
         }
         let mut g = self.engine();
         let Some(e) = g.as_mut() else { return true };
         let flags = if name.starts_with("fcall") {
-            e.funcs.get(&s(&argv[1]).to_ascii_lowercase()).map(|x| x.flags)
+            known_as(&argv[1]).and_then(|f| e.funcs.get(&f)).map(|x| x.flags)
         } else if name.starts_with("evalsha") {
-            e.scripts.get(&s(&argv[1]).to_ascii_lowercase()).map(|x| x.0)
+            sha_of(&argv[1]).and_then(|f| e.scripts.get(&f)).map(|x| x.0)
         } else {
             e.compile(&argv[1]).ok().map(|sha| e.scripts[&sha].0)
         };
@@ -1489,6 +1901,7 @@ impl Kv {
         let (reply, c) = self.script_in(None, argv, o);
         let mut seq = 0;
         if let Some(mut c) = c {
+            let firm = cdb_common::sync::Firm::new();
             let recs = std::mem::take(&mut c.fx.journal);
             seq = if recs.len() > 1 {
                 let mut all = vec![vec![b"MULTI".to_vec()]];
@@ -1500,6 +1913,7 @@ impl Kv {
             };
             let fx = std::mem::take(&mut c.fx);
             drop(c);
+            drop(firm);
             self.post(fx);
         }
         Out {
@@ -1513,6 +1927,13 @@ impl Kv {
     /// Runs a script under the locks of `held` (a transaction), or takes every lock; its reply, and the locks with
     /// what is to be journaled. Without `held` there are none when it did not run.
     pub(crate) fn script_in<'k>(&'k self, held: Option<Ctx<'k>>, argv: &[Bytes], o: &Opts) -> (Reply, Option<Ctx<'k>>) {
+        if let Err(e) = room_for(argv.get(1)) {
+            return (e, held);
+        }
+        refuse::whole(|| refuse::inner(|| self.run_script_in(held, argv, o)))
+    }
+
+    fn run_script_in<'k>(&'k self, held: Option<Ctx<'k>>, argv: &[Bytes], o: &Opts) -> (Reply, Option<Ctx<'k>>) {
         let alone = held.is_none();
         let mut held = held;
         macro_rules! out {
@@ -1520,7 +1941,7 @@ impl Kv {
                 return ($r, held.take())
             };
         }
-        let name = s(&argv[0]).to_ascii_lowercase();
+        let name = cmd::word(&argv[0]);
         if argv.len() < 3 {
             out!(cmd::wrong_args(&name));
         }
@@ -1545,18 +1966,16 @@ impl Kv {
         let mut flags = {
             let mut g = self.engine();
             let Some(e) = g.as_mut() else {
-                out!(Reply::err("ERR the Lua interpreter is not available"));
+                out!(Reply::err(NO_LUA));
             };
             let r = if fcall {
-                let f = s(&argv[1]).to_ascii_lowercase();
-                e.funcs
-                    .get(&f)
+                known_as(&argv[1])
+                    .and_then(|f| e.funcs.get(&f))
                     .map(|x| x.flags)
                     .ok_or_else(|| "ERR Function not found".to_string())
             } else if name.starts_with("evalsha") {
-                let sha = s(&argv[1]).to_ascii_lowercase();
-                e.scripts
-                    .get(&sha)
+                sha_of(&argv[1])
+                    .and_then(|sha| e.scripts.get(&sha))
                     .map(|x| x.0)
                     .ok_or_else(|| "NOSCRIPT No matching script. Please use EVAL.".to_string())
             } else {
@@ -1608,19 +2027,25 @@ impl Kv {
         held = Some(c);
         let mut g = self.engine();
         let Some(e) = g.as_mut() else {
-            out!(Reply::err("ERR the Lua interpreter is not available"));
+            out!(Reply::err(NO_LUA));
         };
         let (f, sha) = if fcall {
-            match e.fn_tab.raw_get::<Value>(s(&argv[1]).to_ascii_lowercase()) {
+            match e.fn_tab.raw_get::<Value>(known_as(&argv[1]).unwrap_or_default()) {
                 Ok(Value::Function(f)) => (f, s(&argv[1])),
                 _ => out!(Reply::err("ERR Function not found")),
             }
         } else {
             let sha = if name.starts_with("evalsha") {
-                s(&argv[1]).to_ascii_lowercase()
+                sha_of(&argv[1]).unwrap_or_default()
             } else {
                 sha1_hex(&argv[1])
             };
+            // (another script may have taken its place meanwhile: they are kept while there is room)
+            if !e.scripts.contains_key(&sha) && !name.starts_with("evalsha") {
+                if let Err(m) = e.compile(&argv[1]) {
+                    out!(Reply::Err(m));
+                }
+            }
             match e.script_fns.raw_get::<Value>(sha.as_str()) {
                 Ok(Value::Function(f)) => (f, sha),
                 _ => out!(Reply::err("NOSCRIPT No matching script. Please use EVAL.")),
@@ -1647,7 +2072,7 @@ impl Kv {
         self.script_wrote.store(false, Ordering::Relaxed);
         self.script_start.store(now_ms(), Ordering::Relaxed);
         self.script_fn.store(fcall, Ordering::Relaxed);
-        *self.script_desc.lock().unwrap_or_else(|p| p.into_inner()) = (sha.clone(), argv.to_vec());
+        *self.script_desc.lock().unwrap_or_else(|p| p.into_inner()) = (sha.clone(), shown(argv));
         self.script_busy.store(true, Ordering::Relaxed);
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             e.exec(&run, &f, keys, args, fcall, &sha)
@@ -1663,14 +2088,22 @@ impl Kv {
 
     /// `SCRIPT ...`.
     pub fn script_cmd(&self, a: &[Bytes]) -> Reply {
-        let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
+        // (LOAD has the text there)
+        if let Err(e) = room_for(a.get(2)) {
+            return e;
+        }
+        refuse::whole(|| refuse::inner(|| self.script_cmd_in(a)))
+    }
+
+    fn script_cmd_in(&self, a: &[Bytes]) -> Reply {
+        let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
         match sub.as_str() {
             "load" if a.len() == 3 => {
                 let mut g = self.engine();
                 match g.as_mut().map(|e| e.compile(&a[2])) {
                     Some(Ok(sha)) => Reply::Bulk(sha.into_bytes()),
                     Some(Err(m)) => Reply::Err(m),
-                    None => Reply::err("ERR the Lua interpreter is not available"),
+                    None => Reply::err(NO_LUA),
                 }
             }
             "exists" if a.len() >= 3 => {
@@ -1679,14 +2112,14 @@ impl Kv {
                     a[2..]
                         .iter()
                         .map(|x| {
-                            let sha = s(x).to_ascii_lowercase();
-                            Reply::Int(g.as_ref().is_some_and(|e| e.scripts.contains_key(&sha)) as i64)
+                            let has = |sha: String| g.as_ref().is_some_and(|e| e.scripts.contains_key(&sha));
+                            Reply::Int(sha_of(x).is_some_and(has) as i64)
                         })
                         .collect(),
                 )
             }
             "flush" if a.len() <= 3 => {
-                if let Some(m) = a.get(2).map(|x| s(x).to_ascii_lowercase()) {
+                if let Some(m) = a.get(2).map(|x| cmd::word(x)) {
                     if m != "sync" && m != "async" {
                         return Reply::err("ERR SCRIPT FLUSH only support SYNC|ASYNC option");
                     }
@@ -1750,45 +2183,85 @@ impl Kv {
 
     /// `FUNCTION ...`; the record to wait for.
     pub fn function_cmd(&self, a: &[Bytes]) -> (Reply, u64) {
-        let sub = a.get(1).map(|x| s(x).to_ascii_lowercase()).unwrap_or_default();
+        // (the code of a library is kept and journaled, with copies of it on the way)
+        // (and what its functions say of themselves)
+        let bytes = a.iter().map(Vec::len).sum::<usize>();
+        let loads = a.get(1).is_some_and(|x| x.eq_ignore_ascii_case(b"load"));
+        let told = if loads {
+            most_told(bytes)
+        } else {
+            bytes.saturating_mul(4)
+        };
+        if let Err(e) = refuse::fits(bytes.saturating_mul(8).saturating_add(told)) {
+            return (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
+        }
+        let adds = a
+            .get(1)
+            .is_some_and(|x| x.eq_ignore_ascii_case(b"load") || x.eq_ignore_ascii_case(b"restore"));
+        if adds {
+            // (a small one is not refused by itself)
+            let bytes = a.iter().map(Vec::len).sum::<usize>().saturating_mul(8);
+            if let Err(Reply::Err(e)) = refuse::kept(bytes) {
+                return (Reply::Err(e), 0);
+            }
+        }
+        // (as is the reply that tells the code of all of them)
+        let tells = a
+            .get(1)
+            .is_some_and(|x| x.eq_ignore_ascii_case(b"dump") || x.eq_ignore_ascii_case(b"list"));
+        if tells {
+            let code = self.meta_of(LIB_PREFIX).iter().map(|(_, c)| c.len()).sum::<usize>();
+            if let Err(e) = refuse::fits(code.saturating_mul(2)) {
+                return (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
+            }
+        }
+        refuse::whole(|| self.function_cmd_in(a))
+    }
+
+    fn function_cmd_in(&self, a: &[Bytes]) -> (Reply, u64) {
+        let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
         let r = match sub.as_str() {
             "load" if a.len() >= 3 => {
                 let mut replace = false;
                 for o in &a[2..a.len() - 1] {
-                    if s(o).eq_ignore_ascii_case("replace") {
+                    if o.eq_ignore_ascii_case(b"replace") {
                         replace = true;
                     } else {
-                        return (Reply::err(format!("ERR Unknown option given: {}", s(o))), 0);
+                        return (
+                            Reply::err(format!("ERR Unknown option given: {}", s(&o[..o.len().min(128)]))),
+                            0,
+                        );
                     }
                 }
                 return self.function_load(&a[a.len() - 1], replace);
             }
             "delete" if a.len() == 3 => {
                 let name = s(&a[2]).to_ascii_lowercase();
-                if !self.engine().as_ref().is_some_and(|e| e.libs.contains_key(&name)) {
+                // (also one there is no memory to load)
+                if !self.has_meta(&format!("{LIB_PREFIX}{name}")) {
                     return (Reply::err("ERR Library not found"), 0);
                 }
                 return (Reply::Ok, self.set_libs(vec![(name, None)]));
             }
             "flush" if a.len() <= 3 => {
-                if let Some(m) = a.get(2).map(|x| s(x).to_ascii_lowercase()) {
+                if let Some(m) = a.get(2).map(|x| cmd::word(x)) {
                     if m != "sync" && m != "async" {
                         return (Reply::err("ERR FUNCTION FLUSH only supports SYNC|ASYNC option"), 0);
                     }
                 }
-                let names: Vec<(String, Option<String>)> = self
-                    .engine()
-                    .as_ref()
-                    .map(|e| e.libs.keys().map(|n| (n.clone(), None)).collect())
-                    .unwrap_or_default();
-                return (Reply::Ok, self.set_libs(names));
+                // (also those there is no memory to load)
+                let all = self.meta_of(LIB_PREFIX);
+                return (
+                    Reply::Ok,
+                    self.set_libs(all.into_iter().map(|(n, _)| (n, None)).collect()),
+                );
             }
             "list" => {
                 let mut pattern = None;
                 let mut code = false;
                 let mut i = 2;
                 while i < a.len() {
-                    match s(&a[i]).to_ascii_lowercase().as_str() {
+                    match cmd::word(&a[i]).as_str() {
                         "withcode" if code => return (Reply::err("ERR Unknown argument withcode"), 0),
                         "withcode" => code = true,
                         "libraryname" if pattern.is_some() => {
@@ -1805,8 +2278,13 @@ impl Kv {
                 }
                 let g = self.engine();
                 let Some(e) = g.as_ref() else {
-                    return (Reply::Array(vec![]), 0);
+                    return (Reply::err(NO_LUA), 0);
                 };
+                // (what the functions say of themselves is no part of the code)
+                let told = |f: &Func| f.name.len() + f.desc.as_ref().map_or(0, String::len) + 500;
+                if let Err(e) = refuse::fits(e.funcs.values().map(told).sum::<usize>().saturating_mul(2)) {
+                    return (Reply::Err(no_space(&e)), 0);
+                }
                 Reply::Array(
                     e.libs
                         .iter()
@@ -1876,21 +2354,17 @@ impl Kv {
             }
             "kill" if a.len() == 2 => self.kill_script(true),
             "dump" if a.len() == 2 => {
-                let g = self.engine();
+                let all = self.meta_of(LIB_PREFIX);
                 let mut buf = b"RYNTARFN1".to_vec();
-                if let Some(e) = g.as_ref() {
-                    for l in e.libs.values() {
-                        buf.extend_from_slice(&(l.code.len() as u32).to_be_bytes());
-                        buf.extend_from_slice(l.code.as_bytes());
-                    }
+                buf.reserve_exact(all.iter().map(|(_, c)| c.len() + 4).sum());
+                for (_, code) in &all {
+                    buf.extend_from_slice(&(code.len() as u32).to_be_bytes());
+                    buf.extend_from_slice(code.as_bytes());
                 }
                 Reply::Bulk(buf)
             }
             "restore" if a.len() == 3 || a.len() == 4 => {
-                let policy = a
-                    .get(3)
-                    .map(|x| s(x).to_ascii_lowercase())
-                    .unwrap_or_else(|| "append".into());
+                let policy = a.get(3).map(|x| cmd::word(x)).unwrap_or_else(|| "append".into());
                 if !matches!(policy.as_str(), "append" | "replace" | "flush") {
                     return (
                         Reply::err("ERR Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE."),
@@ -1933,7 +2407,7 @@ impl Kv {
         let name = {
             let g = self.engine();
             let Some(e) = g.as_ref() else {
-                return (Reply::err("ERR the Lua interpreter is not available"), 0);
+                return (Reply::err(NO_LUA), 0);
             };
             let (name, fs) = match e.load_lib(code) {
                 Ok(x) => x,
@@ -1952,7 +2426,7 @@ impl Kv {
             }
             name
         };
-        let seq = self.set_libs(vec![(name.clone(), Some(s(code)))]);
+        let seq = self.set_libs(vec![(name.clone(), Some(s(code).into()))]);
         (Reply::Bulk(name.into_bytes()), seq)
     }
 
@@ -1975,14 +2449,30 @@ impl Kv {
         }
         let g = self.engine();
         let Some(e) = g.as_ref() else {
-            return (Reply::err("ERR the Lua interpreter is not available"), 0);
+            return (Reply::err(NO_LUA), 0);
         };
         let mut libs = Vec::new();
+        // (what the functions of all of them say of themselves: it is here, and once more when they are taken in)
+        let mut told = 0usize;
+        let oom = |e: String| (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
         for c in &codes {
+            // (each may say as much as [`most_told`] lets it, however short it is, and nothing is refused in there)
+            if let Err(e) = refuse::fits(told.saturating_add(2 * most_told(c.len()))) {
+                return oom(e);
+            }
             match e.load_lib(c) {
-                Ok((n, fs)) => libs.push((n, fs)),
+                Ok((n, fs)) => {
+                    let of = |(name, f, _): &(String, Func, Function)| {
+                        200 + name.len() + f.desc.as_ref().map_or(0, |d| d.len())
+                    };
+                    told += fs.iter().map(of).sum::<usize>();
+                    libs.push((n, fs));
+                }
                 Err(m) => return (Reply::Err(m), 0),
             }
+        }
+        if let Err(Reply::Err(e)) = refuse::kept(2 * told) {
+            return oom(e);
         }
         // (the libraries that go first: every one with FLUSH, those of the same names with REPLACE)
         let restored: std::collections::HashSet<String> = libs.iter().map(|(n, _)| n.to_ascii_lowercase()).collect();
@@ -2003,22 +2493,24 @@ impl Kv {
                 }
             }
         }
-        let mut changes: Vec<(String, Option<String>)> = Vec::new();
+        let mut changes: Vec<(String, Option<Arc<str>>)> = Vec::new();
         if policy == "flush" {
-            changes.extend(e.libs.keys().map(|n| (n.clone(), None)));
+            // (also those there is no memory to load)
+            changes.extend(self.meta_of(LIB_PREFIX).into_iter().map(|(n, _)| (n, None)));
         }
         drop(g);
         for (c, (n, _)) in codes.iter().zip(libs) {
-            changes.push((n, Some(s(c))));
+            changes.push((n, Some(s(c).into())));
         }
         (Reply::Ok, self.set_libs(changes))
     }
 
     /// Changes libraries: their records go to the journal and to the replicas like data.
-    fn set_libs(&self, changes: Vec<(String, Option<String>)>) -> u64 {
+    fn set_libs(&self, changes: Vec<(String, Option<Arc<str>>)>) -> u64 {
         if changes.is_empty() {
             return 0;
         }
+        refuse::commit();
         let _lk = self.db.lock_all();
         let before = self.lua_gen.load(Ordering::Acquire);
         let mut recs = Vec::new();
@@ -2030,7 +2522,7 @@ impl Kv {
                     recs.push(vec![
                         b"RYNTAR.META".to_vec(),
                         k.clone().into_bytes(),
-                        c.clone().into_bytes(),
+                        c.as_bytes().to_vec(),
                     ]);
                     self.meta_local(&k, Some(c));
                 }
@@ -2045,6 +2537,11 @@ impl Kv {
         // each FUNCTION LOAD would be quadratic)
         let mut g = self.lua.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(e) = g.as_mut().filter(|e| e.gen == before) {
+            // (accepted by now, and in the journal; what the trial left goes first)
+            if refuse::left() < 64 << 20 {
+                let _ = e.lua.gc_collect();
+            }
+            let mut fits = true;
             for (name, code) in applied {
                 if let Some(old) = e.libs.remove(&name.to_ascii_lowercase()) {
                     for f in old.funcs {
@@ -2053,14 +2550,19 @@ impl Kv {
                     }
                 }
                 if let Some(c) = code {
-                    match e.load_lib(c.as_bytes()) {
-                        Ok((n, fs)) => e.add(n, c, fs),
+                    match e.take_in(self, &c) {
+                        Ok(()) => {}
+                        Err(m) if no_room(&m) => fits = false,
                         Err(m) => crate::cdb_log(&format!("kv: library {name} not loaded: {m}")),
                     }
                 }
             }
             e.gen = self.lua_gen.load(Ordering::Acquire);
             *self.lua_counts.lock().unwrap_or_else(|p| p.into_inner()) = (e.libs.len(), e.funcs.len());
+            if !fits {
+                // (they are loaded with the next call, if there is room then)
+                *g = None;
+            }
         }
         seq
     }
@@ -2143,7 +2645,7 @@ fn script_error(e: &Value, sha: &str, fcall: bool) -> Reply {
     match e {
         Value::Table(t) => {
             let msg = match t.raw_get::<Value>("err") {
-                Ok(Value::String(x)) => x.to_string_lossy(),
+                Ok(Value::String(x)) => said(&x.as_bytes()),
                 _ => return Reply::err("ERR unknown error"),
             };
             let line = match t.raw_get::<Value>("line") {
@@ -2158,7 +2660,7 @@ fn script_error(e: &Value, sha: &str, fcall: bool) -> Reply {
             }
         }
         Value::String(x) => {
-            let m = x.to_string_lossy();
+            let m = said(&x.as_bytes());
             if m.contains("Script killed by user") {
                 return Reply::err("ERR Script killed by user with SCRIPT KILL...");
             }
@@ -2187,7 +2689,7 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
         return fail("ERR Please specify at least one argument for this redis lib call");
     }
     let mut r = run.borrow_mut();
-    let name = s(&argv[0]).to_ascii_lowercase();
+    let name = cmd::word(&argv[0]);
     let reply = match cmd::lookup(&argv[0]).filter(|sp| sp.flags & cmd::INTERNAL == 0) {
         Some(spec) => match check(&r, spec, &argv) {
             Some(e) => e,
@@ -2195,12 +2697,13 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
                 let rr = &mut *r;
                 rr.c.v3 = rr.resp3;
                 rr.c.script = true;
-                let argv = crate::dbs::map(rr.c.db, spec, argv.clone());
+                let argv = crate::dbs::map(rr.c.db, spec, argv);
+                let from = rr.c.fx.journal.len();
                 let reply = crate::dbs::unmap(spec.name, apply(&mut rr.c, spec, &argv));
+                rr.c.owe(from);
                 // (keys read by a script are tracked for its client)
                 if spec.flags & cmd::WRITE == 0 && rr.kv.ctl.tracks() && !reply.is_err() {
-                    let keys: Vec<Bytes> = spec.keys(&argv).into_iter().map(|i| argv[i].clone()).collect();
-                    rr.kv.ctl.read(rr.o.client, &keys, true);
+                    rr.kv.ctl.read(rr.o.client, spec.keys(&argv).map(|i| &argv[i]), true);
                 }
                 if spec.write() && !rr.c.fx.journal.is_empty() {
                     rr.kv.script_wrote.store(true, Ordering::Relaxed);
@@ -2215,7 +2718,7 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
             "publish" if argv.len() == 3 && r.o.read_only => {
                 Reply::err("NOPERM User has no permissions to run the 'publish' command")
             }
-            "publish" if argv.len() == 3 => Reply::Int(r.kv.publish(&argv[1], &argv[2])),
+            "publish" if argv.len() == 3 => r.kv.publish(&argv[1], &argv[2]).map_or_else(|e| e, Reply::Int),
             "ping" if argv.len() <= 2 => match argv.get(1) {
                 Some(m) => Reply::Bulk(m.clone()),
                 None => Reply::Simple("PONG".into()),
@@ -2257,6 +2760,8 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
         },
     };
     let v3 = r.resp3;
+    // (what the command wrote is no room for the script any more)
+    r.kv.limit_lua(lua);
     drop(r);
     match reply {
         Reply::Err(m) => {
@@ -2316,9 +2821,29 @@ fn check(r: &Run, spec: &Spec, argv: &[Bytes]) -> Option<Reply> {
 mod tests {
     use super::*;
 
+    /// Nothing is refused while the interpreter runs, so a text gets out of it only cut ([`said`]) or counted ([`taken`]).
+    #[test]
+    fn texts_of_scripts_have_one_way_out() {
+        let code = include_str!("script.rs").split("#[cfg(test)]").next().unwrap();
+        assert_eq!(code.matches(concat!("to_string", "_lossy()")).count(), 1);
+    }
+
     #[test]
     fn sha1_matches_known_values() {
         assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        // (the padding fits into the last piece, or needs one more)
+        let long: Vec<u8> = (0..200).collect();
+        for (n, want) in [
+            (55, "8ae2d46729cfe68ff927af5eec9c7d1b66d65ac2"),
+            (56, "636e2ec698dac903498e648bd2f3af641d3c88cb"),
+            (63, "6d942da0c4392b123528f2905c713a3ce28364bd"),
+            (64, "c6138d514ffa2135bfce0ed0b8fac65669917ec7"),
+            (119, "41c89d06001bab4ab78736b44efe7ce18ce6ae08"),
+            (120, "d3dbd653bd8597b7475321b60a36891278e6a04a"),
+            (200, "54d11e99127d159799dbce10f51a75e697780478"),
+        ] {
+            assert_eq!(sha1_hex(&long[..n]), want, "{n}");
+        }
         assert_eq!(sha1_hex(b"return 1"), "e0e1f9fabfc9d4800c877a703b823ac0578ff8db");
     }
 

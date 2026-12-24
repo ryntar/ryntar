@@ -5,8 +5,8 @@ use crate::index::{Dv, MultiCol, SegState};
 use crate::mapping::{FType, FieldDef, Mapping};
 use crate::query::{ShardCtx, Q};
 use crate::script::{DocView, Val};
+use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
-use std::sync::Arc;
 
 /// Columns of one segment bound to the fields a script reads: resolved once per segment, read per row.
 pub struct SegBinding {
@@ -552,22 +552,22 @@ impl HitFields {
 
     /// The values of the requested fields that the document had ignored (`ignore_above`, `ignore_malformed`),
     /// as they are in `_source`; `names`: its fields with such values.
-    pub fn read_ignored(&mut self, mapping: &Mapping, src: &J, names: &[String], fields: &[FieldReq]) {
+    pub fn read_ignored(&mut self, mapping: &Mapping, src: &J, names: &[Arc<str>], fields: &[FieldReq]) {
         for name in names {
             if !fields
                 .iter()
-                .any(|r| r.pattern == *name || crate::util::wildcard(&r.pattern, name))
+                .any(|r| r.pattern == **name || crate::util::wildcard(&r.pattern, name))
             {
                 continue;
             }
             let field = mapping.get(name);
             let mut found = Vec::new();
-            source_values(src, field.map_or(name.as_str(), source_path), &mut found);
+            source_values(src, field.map_or(&**name, source_path), &mut found);
             // (the other values of the field are among its `fields`)
             found.retain(|v| field.is_none_or(|f| typed_value(f, v, None).is_none()));
             if !found.is_empty() {
                 let found = found.into_iter().cloned().collect();
-                self.ignored.insert(name.clone(), J::Array(found));
+                self.ignored.insert(name.to_string(), J::Array(found));
             }
         }
     }
@@ -679,6 +679,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
         if let Some(r) = self.cache.get(&key) {
             return Ok(r.clone());
         }
+        crate::memgov::check_room(st.seg.rows as usize * 5, "<explain>")?;
         let r = Arc::new(self.ctx.eval(q, st, true)?);
         self.cache.insert(key, r.clone());
         Ok(r)
@@ -916,14 +917,22 @@ pub fn describe(q: &Q) -> String {
         Q::MatchPhrasePrefix { field, query, .. } => format!("{field}:\"{query}*\""),
         Q::MultiTerm { field, name, .. } => format!("{field}:{name}"),
         Q::Fuzzy { field, value, .. } => format!("{field}:{value}~"),
-        Q::MultiMatch { fields, query, .. } => format!(
-            "({})",
-            fields
-                .iter()
-                .map(|(f, _)| format!("{f}:{query}"))
-                .collect::<Vec<_>>()
-                .join(" | ")
-        ),
+        Q::MultiMatch { fields, query, .. } => {
+            // (the text of the query once for every field)
+            const MOST: usize = 64 << 10;
+            let mut out = String::from("(");
+            for (i, (f, _)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" | ");
+                }
+                if i > 0 && out.len() + f.len() + query.len() > MOST {
+                    out.push_str("...");
+                    break;
+                }
+                out.push_str(&format!("{f}:{query}"));
+            }
+            out + ")"
+        }
         Q::QueryString { .. } => "query_string".into(),
         Q::GeoBox { field, .. } => format!("{field}:geo_bounding_box"),
         Q::GeoShape { field, .. } | Q::GeoCircle { field, .. } => format!("{field}:geo_shape"),

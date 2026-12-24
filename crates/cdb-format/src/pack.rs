@@ -10,9 +10,9 @@
 //! `{base}` when the pack has it. Files written after the pack (a text index built on first use) stay files
 //! of their own; a member and a file of the same name do not occur together for long, and the file wins.
 use crate::storage::{Mapped, ReadAt, Storage, StorageWrite};
+use cdb_common::sync::{Arc, RwLock};
 use cdb_common::{Error, Result};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 
 const MAGIC: &[u8; 8] = b"RPCK0001";
 /// Before the CRC-32 of the directory, after its last entry.
@@ -108,11 +108,17 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
         w.write_all(&zeros[..pad as usize])?;
         at += pad;
         // (piece by piece: a member may be larger than the memory there is)
+        // (opened for this alone: a storage keeps the files open it is asked to read from, and there may be thousands)
         let p = format!("{base}.{s}");
+        let own = st.open_read(&p)?;
         let mut off = 0;
         while off < *len {
             let n = (len - off).min(PIECE);
-            w.write_all(&st.read_at(&p, off, n as usize)?)?;
+            let piece = match &own {
+                Some(f) => f.read_at(off, n as usize)?,
+                None => st.read_at(&p, off, n as usize)?,
+            };
+            w.write_all(&piece)?;
             off += n;
         }
         dir.extend_from_slice(&(s.len() as u16).to_le_bytes());

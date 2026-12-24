@@ -398,6 +398,7 @@ fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
 fn not_blank(env: &str) -> Result<(), String> {
     match std::env::var(env) {
         Ok(v) if v.trim().is_empty() => Err(format!("{env} is set but empty: give it a value or do not set it")),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{env} is not valid UTF-8")),
         _ => Ok(()),
     }
 }
@@ -405,6 +406,9 @@ fn not_blank(env: &str) -> Result<(), String> {
 /// The file with secrets that `--<name>` or `env` gives; empty: neither is there.
 fn path_flag(rest: &[String], name: &str, env: &str) -> Result<String, String> {
     const NONE: &str = "\0";
+    if matches!(std::env::var(env), Err(std::env::VarError::NotUnicode(_))) {
+        return Err(format!("{env} is not valid UTF-8"));
+    }
     let v = flag(rest, name, env, NONE);
     if v == NONE {
         return Ok(String::new());

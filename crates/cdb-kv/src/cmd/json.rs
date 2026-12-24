@@ -58,6 +58,29 @@ fn doc_mut<'c>(c: &'c mut Ctx, key: &[u8]) -> Result<Option<&'c mut J>, Reply> {
     }
 }
 
+/// About what the values at `places` take when each of them grows by a little: a text or a table is copied into one twice
+/// as large.
+fn grown(root: &J, places: &[Vec<Step>]) -> usize {
+    let one = |v: &J| match v {
+        J::Str(s) => 2 * s.len().max(8),
+        J::Arr(a) => 2 * a.len().max(4) * std::mem::size_of::<J>(),
+        // (the first table of an empty one has places for a few)
+        J::Obj(o) => 2 * o.len().max(4) * (std::mem::size_of::<J>() + 64),
+        _ => 0,
+    };
+    places.iter().filter_map(|q| at(root, q)).map(one).sum()
+}
+
+/// About what the objects of `target` take that get a new key from `patch`, at any depth ([`json::merge`]).
+fn merge_grown(target: &J, patch: &J) -> usize {
+    let (J::Obj(t), J::Obj(p)) = (target, patch) else {
+        return 0;
+    };
+    let below: usize = p.iter().filter_map(|(k, v)| Some(merge_grown(t.get(k)?, v))).sum();
+    let new = p.iter().any(|(k, v)| *v != J::Null && !t.contains_key(k));
+    below + if new { grown(target, &[Vec::new()]) } else { 0 }
+}
+
 fn text(v: &J) -> Reply {
     Reply::Bulk(v.to_text().into_bytes())
 }
@@ -87,7 +110,19 @@ fn write_each_or(
     bad: Bad,
     f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
-    let r = write_each(c, key, p, f);
+    write_each_told(c, key, p, bad, |_, _| 0, f)
+}
+
+/// [`write_each_or`]; `told`: the bytes of what the reply says of a value.
+fn write_each_told(
+    c: &mut Ctx,
+    key: &[u8],
+    p: &Path,
+    bad: Bad,
+    told: impl Fn(&J, usize) -> usize,
+    f: impl FnMut(&mut J) -> Result<Reply, String>,
+) -> Result<Vec<Result<Reply, String>>, Reply> {
+    let r = write_all(c, key, p, told, f);
     let Some(b) = bad else { return r };
     match r {
         Err(Reply::Err(e)) if e.contains("does not exist") => Err(Reply::Err(bad_path(p, b))),
@@ -125,12 +160,22 @@ fn read_any(c: &mut Ctx, a: &[Bytes], nil_if_absent: bool, bad: Bad, f: impl Fn(
             }),
         };
     }
-    Reply::Array(
+    // (one value may be selected many times)
+    let mut seen = std::collections::HashSet::new();
+    for v in found.iter().filter_map(|q| at(root, q)) {
+        if found.len() > 1 && !seen.insert(std::ptr::from_ref(v)) {
+            json::again(v);
+            if json::spent() {
+                return json::too_many_error();
+            }
+        }
+    }
+    let mut room = super::Room::new();
+    super::array(
         found
             .iter()
             .filter_map(|q| at(root, q))
-            .map(|v| f(v).unwrap_or(Reply::Nil))
-            .collect(),
+            .map(|v| room.fit(f(v).unwrap_or(Reply::Nil))),
     )
 }
 
@@ -140,23 +185,66 @@ fn write_each(
     c: &mut Ctx,
     key: &[u8],
     p: &Path,
+    f: impl FnMut(&mut J) -> Result<Reply, String>,
+) -> Result<Vec<Result<Reply, String>>, Reply> {
+    write_all(c, key, p, |_, _| 0, f)
+}
+
+/// `told`: about how much the reply says of a value, before the first of them is changed; and how many times the path
+/// has selected this very value before.
+fn write_all(
+    c: &mut Ctx,
+    key: &[u8],
+    p: &Path,
+    told: impl Fn(&J, usize) -> usize,
     mut f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
-    let root = match doc_mut(c, key)? {
+    let root = match doc(c, key)? {
         Some(r) => r,
         None => return Err(no_key()),
     };
-    let found = p.find(root);
+    let found = places(root, p)?;
     if p.legacy && found.is_empty() {
         return Err(missing(p));
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(found.len());
+    let mut times = std::collections::HashMap::with_capacity(found.len());
+    let told: usize = found
+        .iter()
+        .filter_map(|q| {
+            let n = times.entry(q).or_insert(0usize);
+            *n += 1;
+            let v = at(root, q)?;
+            if *n > 1 {
+                json::again(v);
+            }
+            Some(told(v, *n - 1))
+        })
+        .sum();
+    drop(times);
+    if json::over() {
+        return Err(json::too_many_error());
+    }
+    crate::refuse::room(found.len() * 100 + grown(root, &found) + told);
+    let Some(root) = doc_mut(c, key)? else {
+        return Err(no_key());
+    };
     for q in &found {
         if let Some(v) = at_mut(root, q) {
             out.push(f(v));
         }
     }
     Ok(out)
+}
+
+/// The values a path selects in a document that is to be changed: all of them, or an error. (A change of some of them would
+/// not be the one that the journal and the replicas run.)
+fn places(root: &J, p: &Path) -> Result<Vec<Vec<Step>>, Reply> {
+    let found = p.find(root);
+    match json::over() {
+        true => Err(json::too_many_error()),
+        false => Ok(found),
+    }
 }
 
 /// The reply of a change: a legacy path gives its one item (or error), a JSONPath an array of them.
@@ -176,11 +264,30 @@ fn shaped(p: &Path, items: Vec<Result<Reply, String>>) -> Reply {
 /// (`more`: levels between the place and the value).
 fn fits(c: &mut Ctx, key: &[u8], p: &Path, more: usize, depth: usize) -> Result<(), Reply> {
     let Ok(Some(root)) = doc(c, key) else { return Ok(()) };
-    let place = p.find(root).iter().map(|q| q.len() + more).max();
+    let place = places(root, p)?.iter().map(|q| q.len() + more).max();
     if place.unwrap_or(0) + depth > json::MAX_DEPTH {
         return Err(Reply::err("ERR recursion limit exceeded"));
     }
     Ok(())
+}
+
+/// Refuses a change that puts `each` bytes into every one of `n` places when they do not fit.
+fn copies(c: &mut Ctx, n: usize, each: usize) -> Result<(), Reply> {
+    crate::refuse::room(n.saturating_mul(each));
+    if n < 2 {
+        return Ok(());
+    }
+    super::Room::of_write(c).take(n.saturating_mul(each))?;
+    c.grow(n * each)
+}
+
+/// [`copies`] for the values the path selects.
+fn copies_at(c: &mut Ctx, key: &[u8], p: &Path, each: usize) -> Result<(), Reply> {
+    let n = match doc(c, key) {
+        Ok(Some(root)) => places(root, p)?.len(),
+        _ => 0,
+    };
+    copies(c, n, each)
 }
 
 fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result<bool, Reply> {
@@ -224,6 +331,10 @@ fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result
         };
         (found, parents, name)
     };
+    // (before anything is changed: what was not found whole is not written in part)
+    if json::too_many() {
+        return Err(json::too_many_error());
+    }
     let deepest = found
         .iter()
         .map(Vec::len)
@@ -232,25 +343,30 @@ fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result
     if deepest.unwrap_or(0) + v.depth() > json::MAX_DEPTH {
         return Err(Reply::err("ERR recursion limit exceeded"));
     }
+    if nx && !found.is_empty() || found.is_empty() && (xx || parents.is_empty()) {
+        return Ok(false);
+    }
+    copies(c, found.len().max(parents.len()), v.held() + name.len())?;
     if !found.is_empty() {
-        if nx {
-            return Ok(false);
-        }
         let Some(root) = doc_mut(c, key)? else { return Ok(false) };
-        for q in &found {
-            if let Some(x) = at_mut(root, q) {
-                *x = v.clone();
+        // (the last of them gets the value itself)
+        let mut v = Some(v);
+        for (i, q) in found.iter().enumerate() {
+            let one = if i + 1 == found.len() { v.take() } else { v.clone() };
+            if let (Some(x), Some(one)) = (at_mut(root, q), one) {
+                *x = one;
             }
         }
         return Ok(true);
     }
-    if xx || parents.is_empty() {
-        return Ok(false);
-    }
+    let more = doc(c, key)?.map_or(0, |r| grown(r, &parents));
+    crate::refuse::room(more);
     let Some(root) = doc_mut(c, key)? else { return Ok(false) };
-    for q in &parents {
-        if let Some(J::Obj(m)) = at_mut(root, q) {
-            m.insert(name.clone(), v.clone());
+    let mut v = Some(v);
+    for (i, q) in parents.iter().enumerate() {
+        let one = if i + 1 == parents.len() { v.take() } else { v.clone() };
+        if let (Some(J::Obj(m)), Some(one)) = (at_mut(root, q), one) {
+            m.insert(name.clone(), one);
         }
     }
     Ok(true)
@@ -303,8 +419,13 @@ pub fn mset(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         todo.push((t[0].clone(), p, v));
     }
+    // (their own copies of documents that a copy or a snapshot has too: all of them, or nothing is changed)
+    for (k, ..) in &todo {
+        c.prepare(k);
+    }
     for (i, (k, p, v)) in todo.into_iter().enumerate() {
-        let r = set_at(c, &k, &p, v, false, false);
+        // (what a path selects depends on what was set before it)
+        let r = c.step(|c| set_at(c, &k, &p, v, false, false)).unwrap_or_else(Err);
         let e = match r {
             Err(e) => e,
             Ok(_) if json::too_many() => json::too_many_error(),
@@ -323,7 +444,7 @@ pub fn mset(c: &mut Ctx, a: &[Bytes]) -> Reply {
 fn all(root: &J, p: &Path, room: &mut usize) -> Option<J> {
     let mut out = Vec::new();
     for v in p.find(root).iter().filter_map(|q| at(root, q)) {
-        *room = room.checked_sub(v.mem())?;
+        *room = room.checked_sub(v.held())?;
         out.push(v.clone());
     }
     Some(J::Arr(out))
@@ -361,14 +482,14 @@ pub fn get(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let out = |v: &J| {
-        if f.adds(v, 0) > super::MAX_REPLY {
+        if f.adds(v, 0) > super::max_reply() || v.held() > 2 * super::max_reply() {
             return super::too_large();
         }
         let mut s = String::new();
         v.write(&mut s, &f, 0);
         Reply::Bulk(s.into_bytes())
     };
-    let mut room = super::MAX_REPLY;
+    let mut room = super::max_reply();
     if paths.is_empty() {
         return out(root);
     }
@@ -390,7 +511,13 @@ pub fn get(c: &mut Ctx, a: &[Bytes]) -> Reply {
     for (t, p) in &paths {
         let v = if legacy {
             match p.find(root).first().and_then(|q| at(root, q)) {
-                Some(v) => v.clone(),
+                Some(v) => match room.checked_sub(v.held()) {
+                    Some(left) => {
+                        room = left;
+                        v.clone()
+                    }
+                    None => return super::too_large(),
+                },
                 None => return missing(p),
             }
         } else {
@@ -411,7 +538,7 @@ pub fn mget(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let mut out = Vec::new();
-    let mut room = super::MAX_REPLY;
+    let mut room = super::max_reply();
     for k in &a[1..a.len() - 1] {
         let r = match c.get(k) {
             Some(Value::Json(root)) => match all(root, &p, &mut room) {
@@ -424,6 +551,64 @@ pub fn mget(c: &mut Ctx, a: &[Bytes]) -> Reply {
         out.push(r);
     }
     Reply::Array(out)
+}
+
+/// Removes the values at these places; how many went.
+fn take_out(root: &mut J, mut found: Vec<Vec<Step>>) -> i64 {
+    let mut n = 0;
+    // (the last elements of an array first: removing one does not move those still to remove; and nothing under a
+    // value that goes itself, as RedisJSON does)
+    found.sort_by(|x, y| {
+        let steps = x.iter().zip(y).map(|s| match s {
+            (Step::Key(a), Step::Key(b)) => a.cmp(b),
+            (Step::Idx(a), Step::Idx(b)) => b.cmp(a),
+            (Step::Idx(_), Step::Key(_)) => std::cmp::Ordering::Less,
+            (Step::Key(_), Step::Idx(_)) => std::cmp::Ordering::Greater,
+        });
+        steps
+            .fold(std::cmp::Ordering::Equal, |o, s| o.then(s))
+            .then(x.len().cmp(&y.len()))
+    });
+    found.dedup_by(|x, kept| x.starts_with(kept));
+    // (the deepest first: what is taken out of an array moves nothing that is still to be found. Those of one parent
+    // stay together, and go at once)
+    found.sort_by_key(|q| std::cmp::Reverse(q.len()));
+    let parent = |q: &Vec<Step>| q.len().saturating_sub(1);
+    for of in found.chunk_by(|x, y| x.len() == y.len() && x[..parent(x)] == y[..parent(y)]) {
+        let q = &of[0];
+        let lasts = of.iter().filter_map(|q| q.last());
+        match at_mut(root, &q[..parent(q)]) {
+            Some(J::Obj(m)) => {
+                for k in lasts {
+                    // (as RedisJSON removes a key: the last key takes its place)
+                    if let Step::Key(k) = k {
+                        n += i64::from(m.swap_remove(k).is_some());
+                    }
+                }
+            }
+            Some(J::Arr(v)) => {
+                // (from the last to the first)
+                let mut out: Vec<usize> = lasts
+                    .filter_map(|s| match s {
+                        Step::Idx(i) if *i < v.len() => Some(*i),
+                        _ => None,
+                    })
+                    .collect();
+                n += out.len() as i64;
+                let mut i = 0;
+                v.retain(|_| {
+                    let goes = out.last() == Some(&i);
+                    if goes {
+                        out.pop();
+                    }
+                    i += 1;
+                    !goes
+                });
+            }
+            _ => {}
+        }
+    }
+    n
 }
 
 pub fn del(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -443,49 +628,22 @@ pub fn del(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::Int(c.del(&a[1]) as i64);
     }
     let found = match doc(c, &a[1]) {
-        Ok(Some(r)) => p.find(r),
+        Ok(Some(r)) => match places(r, &p) {
+            Ok(f) => f,
+            Err(e) => return e,
+        },
         Ok(None) => return Reply::Int(0),
         Err(e) => return e,
     };
     if found.is_empty() {
         return Reply::Int(0);
     }
+    // (they are put in order after the change has begun)
+    crate::refuse::room(found.len() * 40);
     let Ok(Some(root)) = doc_mut(c, &a[1]) else {
         return Reply::Int(0);
     };
-    let mut n = 0;
-    // (the last elements of an array first: removing one does not move those still to remove; and nothing under a
-    // value that goes itself, as RedisJSON does)
-    let mut found = found;
-    found.sort_by(|x, y| {
-        let steps = x.iter().zip(y).map(|s| match s {
-            (Step::Key(a), Step::Key(b)) => a.cmp(b),
-            (Step::Idx(a), Step::Idx(b)) => b.cmp(a),
-            (Step::Idx(_), Step::Key(_)) => std::cmp::Ordering::Less,
-            (Step::Key(_), Step::Idx(_)) => std::cmp::Ordering::Greater,
-        });
-        steps
-            .fold(std::cmp::Ordering::Equal, |o, s| o.then(s))
-            .then(x.len().cmp(&y.len()))
-    });
-    found.dedup_by(|x, kept| x.starts_with(kept));
-    for q in &found {
-        let Some((last, parent)) = q.split_last() else { continue };
-        match (at_mut(root, parent), last) {
-            (Some(J::Obj(m)), Step::Key(k)) => {
-                // (as RedisJSON removes a key: the last key takes its place)
-                if m.swap_remove(k).is_some() {
-                    n += 1;
-                }
-            }
-            (Some(J::Arr(v)), Step::Idx(i)) if *i < v.len() => {
-                v.remove(*i);
-                n += 1;
-            }
-            _ => {}
-        }
-    }
-    Reply::Int(n)
+    Reply::Int(take_out(root, found))
 }
 
 pub fn type_(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -566,7 +724,11 @@ fn num_op(c: &mut Ctx, a: &[Bytes], mul: bool) -> Reply {
         }
         Err(e) => return e,
     };
-    let ptext = p.text.clone();
+    // (a JSONPath shows null for each value that is no number, and may select a hundred thousand of them)
+    let none = match p.legacy {
+        true => format!("ERR Path '{}' does not exist or does not contains a number", p.text),
+        false => String::new(),
+    };
     let items = match write_each(c, &a[1], &p, |v| {
         let r = match (&*v, &by) {
             (J::Int(x), J::Int(y)) => {
@@ -582,12 +744,7 @@ fn num_op(c: &mut Ctx, a: &[Bytes], mul: bool) -> Reply {
             }
             (x, y) => match (x.num(), y.num()) {
                 (Some(x), Some(y)) => J::Float(if mul { x * y } else { x + y }),
-                _ => {
-                    return Err(format!(
-                        "ERR Path '{}' does not exist or does not contains a number",
-                        ptext
-                    ))
-                }
+                _ => return Err(none.clone()),
             },
         };
         if let J::Float(f) = r {
@@ -611,14 +768,18 @@ fn num_op(c: &mut Ctx, a: &[Bytes], mul: bool) -> Reply {
         return shaped(&p, items);
     }
     // (a JSONPath gives one text: the new values, null where there was no number)
-    let vals: Vec<J> = items
-        .into_iter()
-        .map(|r| match r {
-            Ok(Reply::Bulk(b)) => json::parse(&b).unwrap_or(J::Null),
-            _ => J::Null,
-        })
-        .collect();
-    text(&J::Arr(vals))
+    let mut out = b"[".to_vec();
+    for (i, r) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(match r {
+            Ok(Reply::Bulk(b)) => b,
+            _ => b"null",
+        });
+    }
+    out.push(b']');
+    Reply::Bulk(out)
 }
 
 pub fn numincrby(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -648,6 +809,9 @@ pub fn strappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         Err(e) => return e,
     };
+    if let Err(e) = copies_at(c, &a[1], &p, add.len()) {
+        return e;
+    }
     match write_each_or(c, &a[1], &p, Some((false, "a string")), |v| match v {
         J::Str(s) => {
             s.push_str(&add);
@@ -673,7 +837,9 @@ pub fn arrappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(v) => v,
         Err(e) => return e,
     };
-    if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0)) {
+    if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0))
+        .and_then(|()| copies_at(c, &a[1], &p, vs.iter().map(J::held).sum()))
+    {
         return e;
     }
     match write_each_or(c, &a[1], &p, Some((true, "an array")), |v| match v {
@@ -685,6 +851,24 @@ pub fn arrappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }) {
         Ok(items) => shaped(&p, items),
         Err(e) => e,
+    }
+}
+
+/// Refuses to put `n` values into one array again and again: all that is in it moves each time.
+fn moves(c: &mut Ctx, key: &[u8], p: &Path, n: usize) -> Result<(), Reply> {
+    let Some(root) = doc(c, key)? else { return Ok(()) };
+    let found = places(root, p)?;
+    let mut times = std::collections::HashMap::with_capacity(found.len());
+    for q in &found {
+        let before = times.entry(q).or_insert(0usize);
+        if let (Some(J::Arr(x)), 1..) = (at(root, q), *before) {
+            json::takes(x.len() + *before * n);
+        }
+        *before += 1;
+    }
+    match json::over() {
+        true => Err(json::too_many_error()),
+        false => Ok(()),
     }
 }
 
@@ -701,7 +885,10 @@ pub fn arrinsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(v) => v,
         Err(e) => return e,
     };
-    if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0)) {
+    if let Err(e) = fits(c, &a[1], &p, 1, vs.iter().map(J::depth).max().unwrap_or(0))
+        .and_then(|()| copies_at(c, &a[1], &p, vs.iter().map(J::held).sum()))
+        .and_then(|()| moves(c, &a[1], &p, vs.len()))
+    {
         return e;
     }
     match write_each_or(c, &a[1], &p, Some((false, "an array")), |v| match v {
@@ -722,6 +909,23 @@ pub fn arrinsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
 }
 
+/// Where in an array of `n` values the one is that `JSON.ARRPOP` at `idx` takes after `before` such pops.
+fn nth_popped(n: usize, idx: i64, before: usize) -> Option<usize> {
+    let left = n.checked_sub(before).filter(|l| *l > 0)?;
+    Some(if idx >= 0 {
+        // (the values from there on, then those before it from the end)
+        let idx = idx as usize;
+        match idx < left {
+            true => idx + before,
+            false => left - 1,
+        }
+    } else {
+        // (the values from there towards the front, then those after it)
+        let back = idx.unsigned_abs() as usize;
+        left.checked_sub(back).unwrap_or(before)
+    })
+}
+
 pub fn arrpop(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if a.len() > 4 {
         return cmd::wrong_args("json.arrpop");
@@ -735,13 +939,18 @@ pub fn arrpop(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Some(Ok(i)) => i,
         Some(Err(e)) => return e,
     };
-    match write_each_or(c, &a[1], &p, Some((false, "an array")), |v| match v {
+    let place = |len: usize| {
+        let len = len as i64;
+        (if idx < 0 { (len + idx).max(0) } else { idx.min(len - 1) }) as usize
+    };
+    // (a text that grows is in memory up to three times)
+    let told = |v: &J, before: usize| match v {
+        J::Arr(x) => nth_popped(x.len(), idx, before).map_or(0, |i| 3 * x[i].text_len()),
+        _ => 0,
+    };
+    match write_each_told(c, &a[1], &p, Some((false, "an array")), told, |v| match v {
         J::Arr(x) if x.is_empty() => Ok(Reply::Nil),
-        J::Arr(x) => {
-            let len = x.len() as i64;
-            let i = if idx < 0 { (len + idx).max(0) } else { idx.min(len - 1) };
-            Ok(text(&x.remove(i as usize)))
-        }
+        J::Arr(x) => Ok(text(&x.remove(place(x.len())))),
         _ => Err(String::new()),
     }) {
         Ok(items) => shaped(&p, items),
@@ -849,7 +1058,10 @@ pub fn merge(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::Ok;
     }
     let found = match doc(c, &a[1]) {
-        Ok(Some(r)) => p.find(r),
+        Ok(Some(r)) => match places(r, &p) {
+            Ok(f) => f,
+            Err(e) => return e,
+        },
         _ => Vec::new(),
     };
     if found.is_empty() {
@@ -861,9 +1073,18 @@ pub fn merge(c: &mut Ctx, a: &[Bytes]) -> Reply {
             Err(e) => e,
         };
     }
-    if let Err(e) = fits(c, &a[1], &p, 0, patch.depth()) {
+    if let Err(e) = fits(c, &a[1], &p, 0, patch.depth()).and_then(|()| copies(c, found.len(), patch.held() / 2 * 3)) {
         return e;
     }
+    let more = match doc(c, &a[1]) {
+        Ok(Some(r)) => found
+            .iter()
+            .filter_map(|q| at(r, q))
+            .map(|x| merge_grown(x, &patch))
+            .sum(),
+        _ => 0,
+    };
+    crate::refuse::room(more);
     let Ok(Some(root)) = doc_mut(c, &a[1]) else {
         return Reply::Ok;
     };
@@ -925,5 +1146,79 @@ pub fn debug(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match r {
         Reply::Nil => Reply::Int(0),
         r => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_taken_out_together_go_as_one_by_one() {
+        let doc =
+            r#"{"a":[0,1,{"x":1,"y":[5,1,1,6],"z":1},1,[1,2,[1,3,1]],1],"b":{"k":1,"l":[1],"m":1,"n":2},"c":1,"d":3}"#;
+        let paths = [
+            "$..[?(@==1)]",
+            "$..*",
+            "$.a[0,2,4]",
+            "$..x",
+            "$.a[*][*]",
+            "$['c','a','c']",
+            "$.b.*",
+            "$..[0]",
+        ];
+        for p in paths {
+            let root = json::parse(doc.as_bytes()).unwrap();
+            let found = Path::parse(p.as_bytes()).unwrap().find(&root);
+            assert!(!found.is_empty(), "{p}");
+            // (each marked where it is, then a document made without them)
+            fn without(v: &J, at: &mut Vec<Step>, found: &[Vec<Step>], n: &mut i64) -> Option<J> {
+                if found.contains(at) {
+                    *n += 1;
+                    return None;
+                }
+                let mut each = |s: Step, x: &J| {
+                    at.push(s);
+                    let r = without(x, at, found, n);
+                    at.pop();
+                    r
+                };
+                Some(match v {
+                    J::Arr(a) => J::Arr(
+                        a.iter()
+                            .enumerate()
+                            .filter_map(|(i, x)| each(Step::Idx(i), x))
+                            .collect(),
+                    ),
+                    J::Obj(m) => J::Obj(
+                        m.iter()
+                            .filter_map(|(k, x)| Some((k.clone(), each(Step::Key(k.clone()), x)?)))
+                            .collect(),
+                    ),
+                    v => v.clone(),
+                })
+            }
+            let mut n = 0;
+            let want = without(&root, &mut Vec::new(), &found, &mut n).unwrap();
+            let mut got = root.clone();
+            assert_eq!(take_out(&mut got, found), n, "{p}");
+            // (the order of names is the one RedisJSON leaves)
+            assert!(got == want, "{p}: {} {}", got.to_text(), want.to_text());
+        }
+    }
+
+    #[test]
+    fn the_places_of_repeated_pops() {
+        for n in 0..6usize {
+            for idx in -7..7i64 {
+                let mut x: Vec<usize> = (0..n).collect();
+                for before in 0..n + 2 {
+                    let len = x.len() as i64;
+                    let at = if idx < 0 { (len + idx).max(0) } else { idx.min(len - 1) };
+                    let got = (len > 0).then(|| x.remove(at as usize));
+                    assert_eq!(nth_popped(n, idx, before), got, "{n} {idx} {before}");
+                }
+            }
+        }
     }
 }

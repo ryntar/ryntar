@@ -50,7 +50,7 @@ pub fn check_mapping(path: &str, v: &J) -> EsResult<()> {
     let Some(r) = v.get("relations").and_then(|r| r.as_object()) else {
         return Ok(());
     };
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = crate::btree::BTreeSet::new();
     for (p, c) in r {
         let list: Vec<&str> = match c {
             J::String(s) => vec![s.as_str()],
@@ -173,7 +173,31 @@ fn join_field(srv: &Server, target: &str) -> EsResult<Option<(String, Vec<(Strin
 }
 
 /// The answer of a search inside another one: with a part of its hits the outer one would be wrong without a sign.
-pub(crate) fn in_time(res: J) -> EsResult<J> {
+/// (A field that some indices do not have fails there, as it always did: they have nothing to give.)
+pub(crate) fn whole(res: J) -> EsResult<J> {
+    let failures = res["_shards"]["failures"].as_array();
+    let failed = failures
+        .into_iter()
+        .flatten()
+        .find(|f| f["reason"]["type"] != "query_shard_exception");
+    if let Some(f) = failed {
+        let why = &f["reason"];
+        let short = why["type"] == "circuit_breaking_exception";
+        return Err(EsError::new(
+            if short { 429 } else { 503 },
+            if short {
+                "circuit_breaking_exception"
+            } else {
+                "search_phase_execution_exception"
+            },
+            format!(
+                "an inner search of the request has no answer of the shard [{}] of [{}]: {}",
+                f["shard"],
+                f["index"].as_str().unwrap_or(""),
+                why["reason"].as_str().unwrap_or("")
+            ),
+        ));
+    }
     if res["timed_out"].as_bool() == Some(true) {
         return Err(EsError::new(
             504,
@@ -197,7 +221,12 @@ fn matches(srv: &Server, target: &str, query: J, scores: bool) -> EsResult<Vec<(
         "sort": if scores { json!(["_score"]) } else { json!(["_doc"]) },
         "track_scores": scores
     });
-    let res = in_time(srv.dispatch("POST", &format!("/{target}/_search"), vec![], &req)?)?;
+    let res = whole(srv.dispatch(
+        "POST",
+        &format!("/{}/_search", crate::util::url_encode(target)),
+        vec![],
+        &req,
+    )?)?;
     let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
     if res["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_MATCHES as u64 {
         return Err(EsError::unsupported(format!(
@@ -282,14 +311,12 @@ thread_local! {
     static INNER: std::cell::RefCell<Vec<InnerSpec>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Takes the inner hits the join queries rewritten on this thread asked for (searches nest: each one takes
-/// what was there before it and puts it back with [`restore_inner`]).
-pub fn take_inner() -> Vec<InnerSpec> {
-    INNER.with(|v| std::mem::take(&mut *v.borrow_mut()))
-}
-
-pub fn restore_inner(saved: Vec<InnerSpec>) {
-    INNER.with(|v| *v.borrow_mut() = saved);
+/// Runs a rewrite; with its result the inner hits the join queries in it asked for (searches nest: those of
+/// enclosing ones are kept aside).
+pub fn with_inner<T>(f: impl FnOnce() -> T) -> (T, Vec<InnerSpec>) {
+    let kept = crate::util::lend(&INNER, Vec::new());
+    let r = f();
+    (r, kept.end().unwrap_or_default())
 }
 
 fn want_inner(o: &Map<String, J>, children: bool, field: &str, typ: &str, parent: &str, query: &J) -> EsResult<()> {
@@ -349,7 +376,11 @@ pub fn fill_inner_hits(srv: &Server, target: &str, out: &mut J, specs: &[InnerSp
                             .unwrap_or_default();
                         srv.dispatch(
                             "GET",
-                            &format!("/{index}/_doc/{}", crate::util::url_encode(&id)),
+                            &format!(
+                                "/{}/_doc/{}",
+                                crate::util::url_encode(&index),
+                                crate::util::url_encode(&id)
+                            ),
                             routing,
                             &J::Null,
                         )
@@ -376,7 +407,12 @@ pub fn fill_inner_hits(srv: &Server, target: &str, out: &mut J, specs: &[InnerSp
                     req[k] = v.clone();
                 }
             }
-            let res = in_time(srv.dispatch("POST", &format!("/{index}/_search"), vec![], &req)?)?;
+            let res = whole(srv.dispatch(
+                "POST",
+                &format!("/{}/_search", crate::util::url_encode(&index)),
+                vec![],
+                &req,
+            )?)?;
             all.insert(s.name.clone(), json!({"hits": res["hits"].clone()}));
         }
         h["inner_hits"] = J::Object(all);
@@ -541,4 +577,21 @@ pub fn parent_id(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         json!({"bool": {"must": [term], "filter": [{"term": {field: typ}}]}}),
         o,
     ))
+}
+
+#[cfg(test)]
+mod whole_tests {
+    use super::*;
+
+    #[test]
+    fn a_part_of_an_inner_search_is_no_answer() {
+        let of = |shards: J, late: bool| whole(json!({"_shards": shards, "timed_out": late, "hits": {"hits": [1]}}));
+        let failed =
+            |typ: &str| json!({"failures": [{"shard": 1, "index": "i", "reason": {"type": typ, "reason": "r"}}]});
+        assert!(of(json!({"failed": 0}), false).is_ok());
+        assert!(of(failed("query_shard_exception"), false).is_ok());
+        assert_eq!(of(failed("circuit_breaking_exception"), false).unwrap_err().status, 429);
+        assert_eq!(of(failed("i_o_exception"), false).unwrap_err().status, 503);
+        assert_eq!(of(json!({"failed": 0}), true).unwrap_err().status, 504);
+    }
 }

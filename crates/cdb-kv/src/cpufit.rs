@@ -63,19 +63,21 @@ pub fn start(kv: Arc<crate::Kv>) {
         cpus.len()
     );
     choose(chosen);
-    let _ = std::thread::Builder::new().name("kv-cpufit".into()).spawn(move || {
-        let mut mine = 0;
-        while !kv.stop.load(Ordering::Relaxed) {
-            for _ in 0..100 {
-                if kv.stop.load(Ordering::Relaxed) {
-                    return;
+    let _ = cdb_common::thread::Builder::new()
+        .name("kv-cpufit".into())
+        .spawn(move || {
+            let mut mine = 0;
+            while !kv.stop.load(Ordering::Relaxed) {
+                for _ in 0..100 {
+                    if kv.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                follow(&mut mine);
+                rebalance(&cpus, n);
             }
-            follow(&mut mine);
-            rebalance(&cpus, n);
-        }
-    });
+        });
 }
 
 #[cfg(target_os = "linux")]

@@ -6,9 +6,9 @@ use crate::index::{Dv, SegState};
 use crate::mapping::FType;
 use crate::query::{Res, ShardCtx, Q};
 use crate::script::{Script, Val};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
@@ -578,6 +578,24 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
     })
 }
 
+impl Modifier {
+    #[inline]
+    fn of(self, v: f64) -> f64 {
+        match self {
+            Modifier::None => v,
+            Modifier::Log => v.log10(),
+            Modifier::Log1p => (v + 1.0).log10(),
+            Modifier::Log2p => (v + 2.0).log10(),
+            Modifier::Ln => v.ln(),
+            Modifier::Ln1p => v.ln_1p(),
+            Modifier::Ln2p => (v + 2.0).ln(),
+            Modifier::Square => v * v,
+            Modifier::Sqrt => v.sqrt(),
+            Modifier::Reciprocal => 1.0 / v,
+        }
+    }
+}
+
 impl Bound<'_> {
     /// The value of the function for a row (before its weight).
     /// `quick`: the value of a script computed ahead for the row (see [`crate::script::Fast::eval_many`]).
@@ -596,18 +614,7 @@ impl Bound<'_> {
                     (None, Some(m)) => *m,
                     (None, None) => return Err(EsError::illegal(format!("Missing value for field [{field}]"))),
                 } * factor;
-                match modifier {
-                    Modifier::None => v,
-                    Modifier::Log => v.log10(),
-                    Modifier::Log1p => (v + 1.0).log10(),
-                    Modifier::Log2p => (v + 2.0).log10(),
-                    Modifier::Ln => v.ln(),
-                    Modifier::Ln1p => v.ln_1p(),
-                    Modifier::Ln2p => (v + 2.0).ln(),
-                    Modifier::Square => v * v,
-                    Modifier::Sqrt => v.sqrt(),
-                    Modifier::Reciprocal => 1.0 / v,
-                }
+                modifier.of(v)
             }
             Bound::Script(binding, fast, s) => match quick
                 .or_else(|| fast.as_ref().and_then(|f| f.eval(row, query_score as f64)))
@@ -714,6 +721,12 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
             scores: need.then_some(scores),
         });
     }
+    if let Some(scores) = arithmetic_only(fs, &bound, &base.docs, base.scores.as_deref(), rows) {
+        return Ok(Res {
+            docs: base.docs,
+            scores: need.then_some(scores),
+        });
+    }
     let mut docs = base.docs;
     let mut scores = vec![0f32; rows];
     let mut dropped: Vec<u32> = Vec::new();
@@ -725,6 +738,7 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
         if chunk.is_empty() {
             break;
         }
+        crate::util::in_time();
         let chunk = &chunk[..];
         let pre: Vec<Vec<Option<f64>>> = bound
             .iter()
@@ -785,6 +799,69 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
     })
 }
 
+/// The scores of `function_score` over all rows of a segment with one function and no filter, a
+/// `field_value_factor` or a script that compiles to arithmetic: as the general loop has them, in parallel parts. `None`
+/// also where a row needs the interpreter or an error.
+fn arithmetic_only(
+    fs: &FunctionScore,
+    bound: &[(Option<RoaringBitmap>, Option<f32>, Bound<'_>)],
+    docs: &RoaringBitmap,
+    base: Option<&[f32]>,
+    rows: usize,
+) -> Option<Vec<f32>> {
+    use rayon::prelude::*;
+    const PART: usize = 1 << 12;
+    let [(None, weight, one)] = bound else {
+        return None;
+    };
+    if !matches!(one, Bound::Script(_, Some(_), _) | Bound::Field { .. }) {
+        return None;
+    }
+    if fs.min_score.is_some() || docs.len() != rows as u64 || rows < 4 * PART {
+        return None;
+    }
+    let w = weight.unwrap_or(1.0) as f64;
+    let mut scores = vec![0f32; rows];
+    let part = |(p, out): (usize, &mut [f32])| -> Option<()> {
+        for (i, out) in out.chunks_mut(512).enumerate() {
+            let from = p * PART + i * 512;
+            let of = |row: usize| base.map_or(1.0, |s| s[row]);
+            let qs: Vec<f64> = (from..from + out.len()).map(|r| of(r) as f64).collect();
+            let vals: Vec<Option<f64>> = match one {
+                Bound::Script(_, Some(f), _) => {
+                    f.eval_many(&(from as u32..(from + out.len()) as u32).collect::<Vec<u32>>(), &qs)
+                }
+                Bound::Field {
+                    dv,
+                    factor,
+                    modifier,
+                    missing,
+                    ..
+                } => (from..from + out.len())
+                    .map(|r| dv.f64(r).or(*missing).map(|v| modifier.of(v * factor)))
+                    .collect(),
+                _ => return None,
+            };
+            for ((s, v), qs) in out.iter_mut().zip(vals).zip(qs) {
+                // one function: score_mode combines nothing (`avg` divides by its own weight)
+                let factor = match fs.score_mode {
+                    Mode::Avg if w != 0.0 => v? * w / w,
+                    _ => v? * w,
+                }
+                .min(fs.max_boost as f64);
+                *s = (combine(fs.boost_mode, qs, factor) * fs.boost as f64) as f32;
+            }
+        }
+        Some(())
+    };
+    let mode = crate::exec::Mode::current();
+    scores
+        .par_chunks_mut(PART)
+        .enumerate()
+        .try_for_each(|p| mode.run(|| part(p)))?;
+    Some(scores)
+}
+
 /// The scores of `function_score` with one geo decay function and no filter, over single-valued points in
 /// decoded columns: the same arithmetic as the general loop, without its per-row allocation, in parallel parts.
 fn geo_decay_only(
@@ -838,10 +915,13 @@ fn geo_decay_only(
     let mut scores = vec![0f32; rows];
     const PART: usize = 1 << 14;
     if docs.len() == rows as u64 {
+        let mode = crate::exec::Mode::current();
         scores.par_chunks_mut(PART).enumerate().for_each(|(p, out)| {
-            for (i, s) in out.iter_mut().enumerate() {
-                *s = one(p * PART + i);
-            }
+            mode.run(|| {
+                for (i, s) in out.iter_mut().enumerate() {
+                    *s = one(p * PART + i);
+                }
+            })
         });
     } else {
         for row in docs {
@@ -879,6 +959,7 @@ pub fn eval_script_score(
         Some(f) if docs.len() >= PAR_ROWS => {
             use rayon::prelude::*;
             let all: Vec<u32> = docs.iter().collect();
+            let mode = crate::exec::Mode::current();
             let pre = all
                 .par_chunks(4096)
                 .flat_map_iter(|rows| {
@@ -886,7 +967,7 @@ pub fn eval_script_score(
                         .iter()
                         .map(|r| base.scores.as_ref().map_or(0.0, |s| s[*r as usize]) as f64)
                         .collect();
-                    f.eval_many(rows, &qs)
+                    mode.run(|| f.eval_many(rows, &qs))
                 })
                 .collect();
             (all, pre)
@@ -960,6 +1041,9 @@ pub fn eval_script_filter(ctx: &ShardCtx<'_>, script: &Script, st: &SegState) ->
     let binding = SegBinding::new(&script.prog.fields(), ctx, st)?;
     let mut docs = RoaringBitmap::new();
     for row in 0..st.seg.rows {
+        if row % 64 == 0 {
+            crate::util::in_time();
+        }
         if !st.live(row) {
             continue;
         }

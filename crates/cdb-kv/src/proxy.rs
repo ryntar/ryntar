@@ -94,6 +94,7 @@ pub fn reply(b: &[u8]) -> Option<Reply> {
 }
 
 struct Up {
+    id: u64,
     s: TcpStream,
     buf: Vec<u8>,
     scan: Scan,
@@ -106,7 +107,11 @@ impl Up {
         let mut tmp = [0u8; 16 << 10];
         while out.len() < n {
             if let Some(l) = self.scan.end(&self.buf) {
-                out.push(self.buf.drain(..l).collect());
+                // (a long one is not there twice)
+                out.push(match l == self.buf.len() {
+                    true => std::mem::take(&mut self.buf),
+                    false => self.buf.drain(..l).collect(),
+                });
                 continue;
             }
             let r = match self.s.read(&mut tmp) {
@@ -165,6 +170,8 @@ const AWAY: Duration = Duration::from_secs(5);
 pub struct Upstreams {
     conns: HashMap<String, Up>,
     v3: bool,
+    /// How many connections were made.
+    made: u64,
 }
 
 impl Upstreams {
@@ -181,13 +188,15 @@ impl Upstreams {
             let _ = s.set_nodelay(true);
             s.set_read_timeout(Some(Duration::from_millis(250)))?;
             keep_alive(&s);
+            self.made += 1;
             let mut up = Up {
+                id: self.made,
                 s,
                 buf: Vec::new(),
                 scan: Scan::default(),
             };
             let mut b = Vec::new();
-            let mut n = 0;
+            let mut n = 1;
             if let Some((u, p)) = kv.cluster_auth.lock().unwrap_or_else(|p| p.into_inner()).clone() {
                 crate::resp::encode_cmd(&mut b, &[b"AUTH".to_vec(), u.into_bytes(), p.into_bytes()]);
                 n += 1;
@@ -196,18 +205,23 @@ impl Upstreams {
                 crate::resp::encode_cmd(&mut b, &[b"HELLO".to_vec(), b"3".to_vec()]);
                 n += 1;
             }
-            if n > 0 {
-                up.s.write_all(&b)?;
-                let t = std::time::Instant::now();
-                for r in up.read_values(n, &|| t.elapsed() > Duration::from_secs(5))? {
-                    if r.first() == Some(&b'-') {
-                        return Err(io::Error::other(String::from_utf8_lossy(&r).trim().to_string()));
-                    }
+            // (a node of an older version does not know this one: its answer, the last, is not looked at)
+            crate::resp::encode_cmd(&mut b, &[b"RYNTAR.PROXY".to_vec()]);
+            up.s.write_all(&b)?;
+            let t = std::time::Instant::now();
+            for r in &up.read_values(n, &|| t.elapsed() > Duration::from_secs(5))?[..n - 1] {
+                if r.first() == Some(&b'-') {
+                    return Err(io::Error::other(String::from_utf8_lossy(r).trim().to_string()));
                 }
             }
             self.conns.insert(addr.to_string(), up);
         }
         self.conns.get_mut(addr).ok_or(io::ErrorKind::NotConnected.into())
+    }
+
+    /// The number of the connection to `addr`, if there is one.
+    pub fn conn_id(&self, addr: &str) -> Option<u64> {
+        self.conns.get(addr).map(|u| u.id)
     }
 
     /// Sends `cmds` to `addr` and returns their replies, as they came.
@@ -228,10 +242,7 @@ impl Upstreams {
         // (the cluster took the node for dead: its replies do not come)
         let since = std::cell::Cell::new(None::<std::time::Instant>);
         let away = || {
-            let known = kv.cluster().is_none_or(|v| {
-                let of_shards = v.shards.iter().flat_map(|s| s.nodes()).map(|(n, _)| n);
-                of_shards.chain(&v.extra).any(|n| n.addr() == addr)
-            });
+            let known = kv.cluster().is_none_or(|v| v.knows(addr));
             match since.get() {
                 _ if known => since.set(None),
                 None => since.set(Some(std::time::Instant::now())),
@@ -241,11 +252,14 @@ impl Upstreams {
         };
         let r = (|| {
             let up = self.conn(kv, addr, v3)?;
-            let mut b = Vec::new();
+            // (long ones are not in memory once more)
+            let bytes: u64 = cmds.iter().map(|c| crate::repl::encoded_len(c)).sum();
+            let mut w = io::BufWriter::with_capacity(bytes.min(64 << 10) as usize, &mut up.s);
             for c in cmds {
-                crate::resp::encode_cmd(&mut b, c);
+                crate::resp::write_cmd(&mut w, c)?;
             }
-            up.s.write_all(&b)?;
+            w.flush()?;
+            drop(w);
             up.read_values(cmds.len(), &|| {
                 gone() || kv.stop.load(std::sync::atomic::Ordering::Relaxed) || away()
             })
@@ -257,11 +271,11 @@ impl Upstreams {
         r
     }
 
-    /// `UNWATCH` on every connection there is.
-    pub fn unwatch(&mut self, kv: &crate::Kv) {
+    /// `UNWATCH` on every connection there is, unless the client is `gone`.
+    pub fn unwatch(&mut self, kv: &crate::Kv, gone: &dyn Fn() -> bool) {
         let addrs: Vec<String> = self.conns.keys().cloned().collect();
         for a in addrs {
-            let _ = self.call(kv, &a, self.v3, &[vec![b"UNWATCH".to_vec()]]);
+            let _ = self.call_for(kv, &a, self.v3, &[vec![b"UNWATCH".to_vec()]], gone);
         }
     }
 }

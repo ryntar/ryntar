@@ -21,9 +21,9 @@
 //! A merge reads either and writes version 2.
 use crate::error::{EsError, EsResult};
 use cdb_common::log::{Level, Module};
+use cdb_common::sync::Arc;
 use cdb_format::storage::{Mapped, Storage, StorageWrite};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 const MAGIC: u32 = 0x5344_4952; // "RIDS"
 const STRIDE: usize = 64;

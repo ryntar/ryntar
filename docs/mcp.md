@@ -14,7 +14,7 @@ Off by default. A server without `--mcp` answers `/_mcp` with 400; other request
 |---|---|---|---|
 | `--mcp` | `RYNTAR_MCP=true` | off | serve `/_mcp` |
 | `--mcp-timeout-ms` | `RYNTAR_MCP_TIMEOUT_MS` | `5000` | wall time of one call |
-| `--mcp-memory` | `RYNTAR_MCP_MEMORY` | `64mb` | memory of the interpreter of one call |
+| `--mcp-memory` | `RYNTAR_MCP_MEMORY` | `64mb` | memory of the interpreter of one call at most; with less free memory a call gets less, and with very little it is told to try again |
 | `--mcp-max-ops` | `RYNTAR_MCP_MAX_OPS` | `100` | database operations of one call |
 
 At most four programs run at once; a fifth call gets an error result and can be retried.

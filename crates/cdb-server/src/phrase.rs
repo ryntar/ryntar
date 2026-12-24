@@ -2,8 +2,8 @@
 //! from direct generators (terms of a field within a few edits), and the corrections — the token
 //! sequences with at most `max_errors` changed tokens — are scored by a language model over the terms
 //! (and shingles) of the field: `exp(Σ log10(channel · P(word | previous words)))`.
+use cdb_common::sync::Arc;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use serde_json::{json, Map, Value as J};
 
@@ -13,6 +13,8 @@ use crate::search::Target;
 
 /// Most correction paths one phrase suggestion explores.
 const MAX_PATHS: usize = 1_000_000;
+/// The most words of a text that is corrected, whatever the `token_limit`: the search takes a level of the stack for each.
+const MAX_TOKENS: usize = 1_000;
 
 /// The terms of a field: (document frequency, total term frequency) per term.
 struct Dict {
@@ -27,8 +29,8 @@ impl Dict {
     fn load(field: &str, targets: &[Target]) -> EsResult<Option<(Arc<Dict>, Arc<Analyzer>)>> {
         type Kept = (String, Vec<ShardRef>, Arc<Dict>);
         /// (a snapshot is not kept alive for it)
-        type ShardRef = std::sync::Weak<crate::index::ShardSnapshot>;
-        static KEPT: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
+        type ShardRef = cdb_common::sync::Weak<crate::index::ShardSnapshot>;
+        static KEPT: cdb_common::sync::Mutex<Vec<Kept>> = cdb_common::sync::Mutex::new(Vec::new());
         /// Terms of all dictionaries kept.
         const MOST: usize = 1 << 20;
         let same = |k: &Kept| {
@@ -518,6 +520,12 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
     let tokens = words.analyze(text);
     if tokens.is_empty() || tokens.len() > token_limit {
         return Ok(vec![entry(vec![])]);
+    }
+    if tokens.len() > MAX_TOKENS {
+        return Err(EsError::illegal(format!(
+            "[phrase] suggestion of a text of [{}] terms: the most is [{MAX_TOKENS}]",
+            tokens.len()
+        )));
     }
     // candidate sets: the input's own term and the candidates of every generator, best `shard_size` kept
     let first = dicts[0];

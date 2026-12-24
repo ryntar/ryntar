@@ -3,9 +3,9 @@
 //! Expected answers of the functions free in Elasticsearch are those of version 9.5.7 for the same requests.
 use crate::api::{Server, ServerConf};
 use crate::http::Request;
+use cdb_common::sync::Arc;
 use cdb_format::cache::BlockCache;
 use serde_json::{json, Value as J};
-use std::sync::Arc;
 
 struct Dir(std::path::PathBuf);
 

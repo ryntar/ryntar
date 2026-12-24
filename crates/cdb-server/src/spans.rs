@@ -5,9 +5,9 @@ use crate::index::SegState;
 use crate::multiterm::TermMatcher;
 use crate::query::{Res, ShardCtx};
 use crate::text::{idf, Postings, TextField};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{Map, Value as J};
-use std::sync::Arc;
 
 /// No limit on the distance between the parts (`max_gaps: -1`).
 pub const UNBOUNDED: u32 = u32::MAX;
@@ -477,6 +477,7 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
             }
         }
         SpanQ::Multi { matcher } => {
+            crate::memgov::check_search("span_multi")?;
             let mut lists = Vec::new();
             let dict = tf.terms()?;
             for i in dict.matching(matcher) {
@@ -484,6 +485,11 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
                 lists.push(tf.try_posting(i as usize)?);
             }
             terms.extend(of_index(matcher)?);
+            // (the same words of many clauses once)
+            if terms.len() > 4 * crate::query::limits::MAX_CLAUSE_COUNT {
+                terms.sort_unstable();
+                terms.dedup();
+            }
             if lists.is_empty() {
                 Node::Empty
             } else {
@@ -619,13 +625,21 @@ impl Node<'_> {
                 pre,
                 post,
             } => {
-                let ex = exclude.spans(doc);
+                let mut ex: Vec<(u32, u32)> = exclude.spans(doc).iter().map(|e| (e.start, e.end)).collect();
+                ex.sort_unstable();
+                // (the furthest end of the spans up to each)
+                let mut far = 0;
+                for e in ex.iter_mut() {
+                    far = far.max(e.1);
+                    e.1 = far;
+                }
                 include
                     .spans(doc)
                     .into_iter()
                     .filter(|s| {
                         let (lo, hi) = (s.start.saturating_sub(*pre), s.end.saturating_add(*post));
-                        !ex.iter().any(|e| e.start < hi && lo < e.end)
+                        let before = ex.partition_point(|e| e.0 < hi);
+                        before == 0 || ex[before - 1].1 <= lo
                     })
                     .collect()
             }
@@ -689,17 +703,20 @@ fn merged(mut lists: Vec<Vec<Span>>) -> Vec<Span> {
     if lists.len() == 1 {
         return lists.remove(0);
     }
+    use std::cmp::Reverse;
     let mut at = vec![0usize; lists.len()];
     let mut out = Vec::with_capacity(lists.iter().map(Vec::len).sum());
-    while let Some((_, i)) = lists
+    let mut next: std::collections::BinaryHeap<_> = lists
         .iter()
-        .zip(&at)
         .enumerate()
-        .filter_map(|(i, (l, at))| l.get(*at).map(|s| ((s.start, s.end), i)))
-        .min()
-    {
+        .map(|(i, l)| Reverse(((l[0].start, l[0].end), i)))
+        .collect();
+    while let Some(Reverse((_, i))) = next.pop() {
         out.push(lists[i][at[i]]);
         at[i] += 1;
+        if let Some(s) = lists[i].get(at[i]) {
+            next.push(Reverse(((s.start, s.end), i)));
+        }
     }
     out
 }
@@ -819,7 +836,7 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
     }
     let mut terms = Vec::new();
     let of_index = |m: &TermMatcher| -> EsResult<Vec<String>> {
-        let mut out = std::collections::BTreeSet::new();
+        let mut out = crate::btree::BTreeSet::new();
         for st in ctx.snap.segs.iter().filter(|_| need) {
             let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
             let dict = tf.terms()?;

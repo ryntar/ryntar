@@ -6,8 +6,10 @@ edition.workspace = true
 description = "Key-value store, pub/sub and queues of ryntar, spoken over the Redis protocol (RESP2 and RESP3)"
 
 [dependencies]
+cdb-common.workspace = true
 indexmap = "2"
 mlua = { version = "0.11", features = ["lua51", "vendored", "send"] }
+serde.workspace = true
 serde_json.workspace = true
 rustc-hash = "2"
 libc.workspace = true

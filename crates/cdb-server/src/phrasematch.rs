@@ -2,7 +2,7 @@
 //! (Apache License 2.0). Two slots of the phrase with the same word must not stand on the same token of the text.
 
 /// The slots of a phrase that share words, as groups of at least two, each in the order of the slots.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Repeats {
     groups: Vec<Vec<usize>>,
     /// a slot of a group has several words: the group is more than one word at several offsets
@@ -11,7 +11,36 @@ pub(crate) struct Repeats {
 
 impl Repeats {
     /// `slots`: the words of each slot.
-    pub(crate) fn of<T: PartialEq>(slots: &[&[T]]) -> Repeats {
+    pub(crate) fn of<T: Eq + std::hash::Hash>(slots: &[&[T]]) -> Repeats {
+        if slots.iter().all(|s| s.len() == 1) {
+            return Repeats::of_words(slots);
+        }
+        Repeats::of_sets(slots)
+    }
+
+    /// Slots of one word each: the groups in the order of their second slots, as [`Repeats::of_sets`] finds them.
+    fn of_words<T: Eq + std::hash::Hash>(slots: &[&[T]]) -> Repeats {
+        let mut out = Repeats::default();
+        // the first slot of a word, and its group once there is a second one
+        let mut seen: std::collections::HashMap<&T, (usize, Option<usize>)> = Default::default();
+        for (i, w) in slots.iter().enumerate() {
+            match seen.entry(&w[0]) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((i, None));
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => match *e.get() {
+                    (_, Some(g)) => out.groups[g].push(i),
+                    (first, None) => {
+                        e.insert((first, Some(out.groups.len())));
+                        out.groups.push(vec![first, i]);
+                    }
+                },
+            }
+        }
+        out
+    }
+
+    fn of_sets<T: PartialEq>(slots: &[&[T]]) -> Repeats {
         let mut out = Repeats::default();
         let mut group: Vec<Option<usize>> = vec![None; slots.len()];
         for i in 1..slots.len() {
@@ -222,6 +251,21 @@ impl<'a> Sloppy<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeats_of_words_are_those_of_sets() {
+        let mut x = 7u32;
+        for n in 0..200 {
+            let words: Vec<[u32; 1]> = (0..n % 23)
+                .map(|_| {
+                    x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    [(x >> 16) % (1 + n % 7)]
+                })
+                .collect();
+            let slots: Vec<&[u32]> = words.iter().map(|w| &w[..]).collect();
+            assert_eq!(Repeats::of_words(&slots), Repeats::of_sets(&slots), "{words:?}");
+        }
+    }
 
     #[test]
     fn slots_that_share_words() {

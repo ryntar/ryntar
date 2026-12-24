@@ -7,8 +7,8 @@
 //! (other queries, highlighting, ...) is refused rather than answered as if the field were unmapped.
 //! Aggregations and sorting read a column computed from `_source` for every segment (`RuntimeField::column`).
 
+use cdb_common::sync::Arc;
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use serde_json::{json, Map, Value as J};
 
@@ -18,6 +18,9 @@ use crate::painless::{Program, V};
 
 const TYPES: &[&str] = &["keyword", "long", "double", "boolean"];
 const LEAVES: &[&str] = &["term", "terms", "range", "exists", "prefix", "wildcard", "match"];
+
+/// The most values a runtime field may have in a document, as in Elasticsearch.
+const MAX_VALUES: usize = 100;
 
 #[derive(Debug)]
 pub struct RuntimeField {
@@ -98,6 +101,13 @@ impl RuntimeField {
                 }
             }
         };
+        if raw.len() > MAX_VALUES {
+            return Err(EsError::illegal(format!(
+                "Runtime field [{}] is emitting [{}] values while the maximum number of values allowed is [{MAX_VALUES}]",
+                self.name,
+                raw.len()
+            )));
+        }
         raw.iter().filter(|v| !v.is_null()).map(|v| self.convert(v)).collect()
     }
 
@@ -113,6 +123,10 @@ impl RuntimeField {
         let rows = st.seg.rows as usize;
         let mut per: Vec<Vec<J>> = vec![Vec::new(); rows];
         for row in 0..st.seg.rows {
+            if row % 64 == 0 {
+                crate::memgov::check_search("runtime field")?;
+                crate::util::in_time();
+            }
             if !st.live(row) {
                 continue;
             }
@@ -413,10 +427,11 @@ pub fn rewrite(body: &mut J) -> EsResult<Requested> {
         RuntimeField::parse(name, def)?;
         parsed.push(name.clone());
     }
+    let known: std::collections::HashSet<&str> = parsed.iter().map(String::as_str).collect();
     for key in ["query", "post_filter"] {
         if let Some(q) = o.get_mut(key) {
             replace(q, &defs)?;
-            if let Some(n) = mentions(q, &parsed) {
+            if let Some(n) = mentions(q, &known) {
                 return Err(EsError::unsupported(format!(
                     "this query on the runtime field [{n}] (supported: {})",
                     LEAVES.join(", ")
@@ -428,10 +443,10 @@ pub fn rewrite(body: &mut J) -> EsResult<Requested> {
     let mut cols = Map::new();
     for key in ["aggs", "aggregations", "sort"] {
         if let Some(v) = o.get(key) {
-            for n in &parsed {
-                if mentions(v, std::slice::from_ref(n)).is_some() {
-                    cols.insert(n.clone(), defs[n].clone());
-                }
+            let mut found = Default::default();
+            mentioned(v, &known, &mut found);
+            for n in parsed.iter().filter(|n| found.contains(n.as_str())) {
+                cols.insert(n.clone(), defs[n].clone());
             }
         }
     }
@@ -439,12 +454,13 @@ pub fn rewrite(body: &mut J) -> EsResult<Requested> {
         o.insert("__runtime_cols".into(), J::Object(cols));
     }
     for key in ["docvalue_fields", "highlight", "collapse", "script_fields", "rescore"] {
-        if let Some(n) = o.get(key).and_then(|v| mentions(v, &parsed)) {
+        if let Some(n) = o.get(key).and_then(|v| mentions(v, &known)) {
             return Err(EsError::unsupported(format!("[{key}] on the runtime field [{n}]")));
         }
     }
     // `fields`: the runtime ones are computed after the search
     let mut wanted = Vec::new();
+    let mut taken = std::collections::HashSet::new();
     if let Some(J::Array(list)) = o.get_mut("fields") {
         list.retain(|f| {
             let pat = f
@@ -453,7 +469,7 @@ pub fn rewrite(body: &mut J) -> EsResult<Requested> {
                 .unwrap_or("");
             let hits: Vec<&String> = parsed.iter().filter(|n| crate::util::wildcard(pat, n)).collect();
             for n in &hits {
-                if !wanted.contains(*n) {
+                if taken.insert((*n).clone()) {
                     wanted.push((*n).clone());
                 }
             }
@@ -482,6 +498,8 @@ fn replace(q: &mut J, defs: &Map<String, J>) -> EsResult<()> {
                             .and_then(|b| b.keys().find(|k| !matches!(k.as_str(), "boost" | "_name")).cloned())
                     };
                     if let Some(f) = field.filter(|f| defs.contains_key(f)) {
+                        // (each clause has the definition, and the parameters of its script)
+                        crate::memgov::take(crate::util::json_heap(&defs[&f]), "runtime_mappings");
                         *q = json!({"__runtime": {"field": f, "def": defs[&f], "kind": kind, "query": body}});
                         return Ok(());
                     }
@@ -501,8 +519,23 @@ fn replace(q: &mut J, defs: &Map<String, J>) -> EsResult<()> {
     Ok(())
 }
 
+/// The runtime fields named anywhere in `v`, as [`mentions`] finds one.
+fn mentioned<'n>(v: &J, names: &std::collections::HashSet<&'n str>, out: &mut std::collections::HashSet<&'n str>) {
+    match v {
+        J::Object(o) if !o.contains_key("__runtime") => {
+            for (k, x) in o {
+                out.extend(names.get(k.split(':').next().unwrap_or(k)));
+                mentioned(x, names, out);
+            }
+        }
+        J::Array(a) => a.iter().for_each(|x| mentioned(x, names, out)),
+        J::String(s) => out.extend(names.get(s.as_str())),
+        _ => {}
+    }
+}
+
 /// A runtime field named anywhere in `v` outside the `__runtime` queries (as a key or a string value).
-fn mentions(v: &J, names: &[String]) -> Option<String> {
+fn mentions(v: &J, names: &std::collections::HashSet<&str>) -> Option<String> {
     match v {
         J::Object(o) => {
             if o.contains_key("__runtime") {
@@ -510,15 +543,11 @@ fn mentions(v: &J, names: &[String]) -> Option<String> {
             }
             o.iter().find_map(|(k, x)| {
                 let base = k.split(':').next().unwrap_or(k);
-                names
-                    .iter()
-                    .find(|n| *n == base)
-                    .cloned()
-                    .or_else(|| mentions(x, names))
+                names.get(base).map(|n| n.to_string()).or_else(|| mentions(x, names))
             })
         }
         J::Array(a) => a.iter().find_map(|x| mentions(x, names)),
-        J::String(s) => names.iter().find(|n| *n == s).cloned(),
+        J::String(s) => names.get(s.as_str()).map(|n| n.to_string()),
         _ => None,
     }
 }

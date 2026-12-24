@@ -66,8 +66,15 @@ pub enum Lang {
     Turkish,
 }
 
-/// Stems one word.
+/// The longest word that is stemmed, in bytes: the Turkish stemmer takes a level of the stack for every suffix, and
+/// some of the others look at the whole word for each one.
+const MAX_WORD: usize = 4096;
+
+/// Stems one word. A longer one than [`MAX_WORD`] stays as it is.
 pub fn stem(lang: Lang, word: &str) -> String {
+    if word.len() > MAX_WORD {
+        return word.to_string();
+    }
     let mut env = SnowballEnv::create(word);
     match lang {
         Lang::Armenian => algorithms::armenian::stem(&mut env),

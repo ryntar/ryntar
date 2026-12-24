@@ -7,10 +7,10 @@ use crate::{
     tls, util, vectors, ES_VERSION,
 };
 use cdb_common::log::{Level, Module};
+use cdb_common::sync::{Arc, Condvar, Mutex};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ enum Slot {
 
 static SLOT: Mutex<Slot> = Mutex::new(Slot::Free);
 
-fn slot() -> std::sync::MutexGuard<'static, Slot> {
+fn slot() -> cdb_common::sync::MutexGuard<'static, Slot> {
     SLOT.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -116,8 +116,7 @@ impl Core {
                 http::error_body(503, "node_closed_exception", "the server has shut down"),
             );
         }
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.api.handle(req)))
-            .unwrap_or_else(|_| http::panicked())
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.api.handle(req))).unwrap_or_else(http::panicked)
     }
 
     /// A request that came over HTTP.
@@ -134,6 +133,17 @@ impl Core {
             }
             _ => {}
         }
+        // (a message of another node may be a part of a write that has begun: its handler says itself what may end)
+        if req.path.starts_with("/_internal") {
+            return self.answer(req);
+        }
+        // whatever a client asks for may end at any allocation, until it changes something: also what is done around
+        // the handler, and endpoints that have never heard of it
+        let _one = crate::rewrite::OneRequest::new();
+        crate::memgov::guarded(|| Ok(crate::memgov::request(|| self.answer(req)))).unwrap_or_else(|e| http::refusal(&e))
+    }
+
+    fn answer(self: &Arc<Self>, req: &http::Request) -> http::Response {
         let own = if self.routes.is_empty() {
             Found::Nothing
         } else {
@@ -210,18 +220,26 @@ impl Core {
         if let (Some(t), Some(r)) = (&trace, read_start) {
             t.span_at(0, "http.read", r, t0, serde_json::json!({"bytes": req.body.len()}));
         }
+        struct Untraced;
+        impl Drop for Untraced {
+            fn drop(&mut self) {
+                obs::set_current(None);
+            }
+        }
         obs::set_current(trace.clone());
+        let traced = Untraced;
         let _scope = crate::scope::enter(caller);
         let mut resp = match own {
             Found::Nothing => self.api.handle(req),
             Found::Route(route, path) => {
                 // without authentication every client may do everything, as over HTTP
                 let role = caller.map_or(Role::Admin, |c: &'static Credential| c.role);
-                route.call(req, &path, Database::new(self.clone(), caller, role))
+                // (code of the program: nothing is thrown through it. Its requests to the server may end)
+                crate::memgov::unstoppable(|| route.call(req, &path, Database::new(self.clone(), caller, role)))
             }
             Found::OtherMethods(allowed) => routes::wrong_method(req, &allowed),
         };
-        obs::set_current(None);
+        drop(traced);
         let took = t0.elapsed();
         obs::count(
             "http_requests_total",
@@ -367,6 +385,7 @@ impl Builder {
         }
         // (a panic below leaves the slot taken)
         let mut reached = Slot::Free;
+        crate::memgov::end_requests();
         let r = start(self.config, routes, &mut reached);
         if r.is_err() {
             *slot() = reached;
@@ -409,9 +428,10 @@ fn init_auth(cfg: &mut Config) -> Result<(), Error> {
     Ok(())
 }
 
-/// Runs a step of a background thread: a panic in it is an error of this step, not the end of the thread.
+/// Runs a step of a background thread: a panic in it is an error of this step, not the end of the thread. As a request it
+/// may be ended for want of memory until it begins to change something: nobody waits for it, and it is done again later.
 pub(crate) fn unpanicked<T>(f: impl FnOnce() -> crate::error::EsResult<T>) -> crate::error::EsResult<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::memgov::job(f))).unwrap_or_else(|p| {
         let why = p
             .downcast_ref::<String>()
             .map(String::as_str)
@@ -422,7 +442,7 @@ pub(crate) fn unpanicked<T>(f: impl FnOnce() -> crate::error::EsResult<T>) -> cr
 }
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, Error> {
-    std::thread::Builder::new()
+    cdb_common::thread::Builder::new()
         .name(name.into())
         .spawn(f)
         .map_err(|e| Error::Start(format!("cannot start the thread [{name}]: {e}")))
@@ -522,6 +542,9 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("search-{i}"))
+            // (as the connections have: a search is parsed on one of those and may run on one of these)
+            .stack_size(8 << 20)
+            .start_handler(|_| crate::memgov::always_stoppable())
             .build()
             .map_err(|e| Error::Start(format!("thread pool: {e}")))?,
     );
@@ -637,7 +660,7 @@ impl Server {
     /// Handlers of routes should use [`Request::database`], which has the permissions of their client.
     pub fn database(&self, role: Role) -> Database {
         // below `read` the endpoints decide, as for a client with such a role
-        static LOW: std::sync::LazyLock<[Credential; 2]> = std::sync::LazyLock::new(|| {
+        static LOW: cdb_common::sync::LazyLock<[Credential; 2]> = cdb_common::sync::LazyLock::new(|| {
             [Role::None, Role::Monitor].map(|r| Credential::new("embedding program", "", r))
         });
         let caller = LOW.iter().find(|c| c.role == role);
@@ -775,7 +798,11 @@ impl Server {
             term.wait();
             if let Some(n) = node {
                 cdb_common::log!(Module::Core, Level::Info, "SIGTERM: draining node before exit");
-                n.drain(grace);
+                n.drain(grace, || {
+                    if let Some(kv) = core.kv() {
+                        crate::kvglue::leave(&kv, &n);
+                    }
+                });
             } else {
                 // single-node mode: flush buffers into segments and save the catalog
                 if let Err(e) = core.flush() {
@@ -832,7 +859,7 @@ impl Server {
                 let due: Vec<(Arc<index::Index>, u32)> = server
                     .indices()
                     .iter()
-                    .flat_map(|i| (0..i.shard_count()).filter(|s| i.merge_wanted(*s)).map(|s| (i.clone(), s)))
+                    .flat_map(|i| (0..i.shard_count()).filter(|s| i.merge_wanted(*s, false)).map(|s| (i.clone(), s)))
                     .collect();
                 let alone = due.len() == 1;
                 let next = AtomicUsize::new(0);
@@ -856,7 +883,7 @@ impl Server {
                     }
                 };
                 if due.len() > 1 && memgov::sizes().merge_shards > 1 {
-                    std::thread::scope(|sc| {
+                    cdb_common::thread::scope(|sc| {
                         sc.spawn(work);
                         work();
                     });
@@ -894,6 +921,9 @@ impl Server {
         };
         self.stop.store(true, Ordering::Relaxed);
         self.gate.close();
+        if let Some(n) = self.core.api.node.get() {
+            n.sm.close();
+        }
         settle("requests", &|| self.gate.busy());
         self.core.closed.store(true, Ordering::SeqCst);
         settle("requests of the program", &|| self.core.calls.load(Ordering::SeqCst));
@@ -911,6 +941,7 @@ impl Server {
         });
         // what was written since the flush before `stop`
         let failed = if flush { self.core.flush().err() } else { None };
+        vectors::forget_waiting();
         settle("vector graph builds", &vectors::graphs_pending);
         if !left.is_empty() || failed.is_some() {
             return self.unfinished(left, failed);
@@ -969,16 +1000,27 @@ impl Core {
 }
 
 /// What the memory governor may ask of the server.
-struct Relief(std::sync::Weak<Core>);
+struct Relief(cdb_common::sync::Weak<Core>);
 
 impl memgov::Relief for Relief {
     fn evict(&self, bytes: usize) -> usize {
         let Some(core) = self.0.upgrade() else { return 0 };
-        let n = core.api.cache.shrink(bytes);
-        if n >= bytes {
-            return n;
+        // (the expressions of a pipeline are needed again with the next document, and take long to make: they go when
+        // writes have to wait anyway)
+        let last = |n: usize, f: fn(usize) -> usize| if memgov::GOV.writes_wait() { f(n) } else { 0 };
+        let caches: [&dyn Fn(usize) -> usize; 4] = [
+            &|n| core.api.cache.shrink(n),
+            &|n| index::STRUCTS.shrink(n),
+            &|n| last(n, crate::ingest::shrink_regexes),
+            &|n| last(n, crate::grok::shrink),
+        ];
+        let mut free = 0;
+        for shrink in caches {
+            if free < bytes {
+                free += shrink(bytes - free);
+            }
         }
-        n + index::STRUCTS.shrink(bytes - n)
+        free
     }
 
     fn flush(&self) {
@@ -1012,9 +1054,9 @@ mod node_lock_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let st = cdb_format::storage::LocalFs::new(&dir).unwrap();
         let first = lock_data_dir(&st, &dir).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = cdb_common::sync::mpsc::channel();
         let d = dir.clone();
-        let t = std::thread::spawn(move || {
+        let t = cdb_common::thread::spawn(move || {
             let st = cdb_format::storage::LocalFs::new(&d).unwrap();
             let l = lock_data_dir(&st, &d);
             tx.send(()).unwrap();

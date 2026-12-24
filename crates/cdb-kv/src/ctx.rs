@@ -90,9 +90,8 @@ pub fn wrongtype() -> Reply {
 /// ([`crate::Kv::hash_doc`]), so that a queue of changes holds keys only.
 #[derive(Clone, Debug)]
 pub struct HashChange {
-    pub index: String,
+    pub index: Arc<str>,
     pub key: Bytes,
-    pub ver: u64,
     /// The key went.
     pub gone: bool,
 }
@@ -123,6 +122,8 @@ pub struct Ctx<'a> {
     pub now: i64,
     /// Replaying the journal: nothing expires, nothing is journaled.
     pub loading: bool,
+    /// A record of the primary is applied, see `fed`.
+    pub fed: bool,
     /// Inside `EXEC`, or not allowed to wait: blocking commands answer at once.
     pub no_block: bool,
     /// Set by a blocking command that found nothing and may wait.
@@ -137,11 +138,27 @@ pub struct Ctx<'a> {
     pub custom_journal: bool,
     /// Called from a Lua script (SORT orders what it would leave unordered, as Redis does there).
     pub script: bool,
+    /// Nothing else is in this transaction: a command that makes many records may write them as it makes them.
+    pub alone: bool,
     /// The database of the client (`SELECT`): the keys in `argv` are already its stored names.
     pub db: u32,
     pub fx: Effects,
     touched: Vec<Bytes>,
     touched_set: rustc_hash::FxHashSet<Bytes>,
+    /// Bytes of [`Ctx::grow`] that are not counted as used yet.
+    growing: usize,
+    /// The most items the command adds to a value.
+    items: usize,
+    /// bytes of the records of the script or transaction so far, which are journaled and sent to the replicas at its end
+    owed: usize,
+    /// What is left of the time to build search indexes with all keys locked.
+    pub(crate) ft_left: std::time::Duration,
+}
+
+impl Drop for Ctx<'_> {
+    fn drop(&mut self) {
+        self.grown();
+    }
 }
 
 impl<'a> Ctx<'a> {
@@ -151,6 +168,7 @@ impl<'a> Ctx<'a> {
             lk,
             now,
             loading: false,
+            fed: false,
             no_block: true,
             would_block: false,
             client: 0,
@@ -158,10 +176,74 @@ impl<'a> Ctx<'a> {
             retry_as: None,
             custom_journal: false,
             script: false,
+            alone: false,
             db: 0,
             fx: Effects::default(),
             touched: Vec::new(),
             touched_set: Default::default(),
+            growing: 0,
+            items: 0,
+            owed: 0,
+            ft_left: crate::cmd::search::QUERY_TIME,
+        }
+    }
+
+    /// Counts the records from the `from`th on, those of the command that ran last.
+    pub(crate) fn owe(&mut self, from: usize) {
+        let new = self.fx.journal.get(from..).unwrap_or_default();
+        self.owed += new.iter().flatten().map(|x| x.len() + 32).sum::<usize>();
+    }
+
+    /// Before `spec` runs with `argv`: room for what it copies of them.
+    pub(crate) fn begin(&mut self, writes: bool, argv: &[Bytes]) {
+        self.items = argv.len().saturating_sub(2);
+        if writes {
+            // (one copy of the records so far for the journal, one for the replicas, beside what this command takes)
+            crate::refuse::room(self.owed.saturating_mul(2));
+            let bytes = argv.iter().map(Vec::len).sum::<usize>();
+            crate::refuse::copies(argv.len(), bytes);
+            // (and for the search indexes)
+            if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) {
+                crate::refuse::room(bytes.saturating_mul(2).saturating_add(argv.len() * 200));
+            }
+            // (its keys are kept for the clients that track, and are in two messages for them)
+            if self.kv.ctl.tracks() {
+                crate::refuse::room(bytes.saturating_mul(3));
+            }
+        }
+    }
+
+    /// Before a short command makes a value `bytes` longer: refuses it when they do not fit under `maxmemory`, with
+    /// those of the commands that run beside it. (The memory in use is looked at before a command, and is what it
+    /// was until the command ends.)
+    pub fn grow(&mut self, bytes: usize) -> Result<(), crate::resp::Reply> {
+        use std::sync::atomic::Ordering::Relaxed;
+        const SMALL: usize = 1 << 20;
+        if !self.loading {
+            crate::refuse::room(bytes);
+        }
+        let max = self.kv.maxmemory();
+        if bytes < SMALL || max == 0 || self.loading || self.kv.repl.replica.load(Relaxed) {
+            return Ok(());
+        }
+        let all = self.kv.growing.fetch_add(bytes, Relaxed) + bytes;
+        self.growing += bytes;
+        // (with a policy that evicts, the next command makes room)
+        let used = match self.kv.policy() {
+            crate::Policy::NoEviction => self.kv.used_memory(),
+            _ => 0,
+        };
+        if used + all > max {
+            self.grown();
+            return Err(crate::oom());
+        }
+        Ok(())
+    }
+
+    fn grown(&mut self) {
+        let n = std::mem::take(&mut self.growing);
+        if n > 0 {
+            self.kv.growing.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -183,6 +265,8 @@ impl<'a> Ctx<'a> {
                 false
             }
             Some(e) if !loading && e.expired(now) => {
+                // (a command that only reads may still be ended after this)
+                let _firm = cdb_common::sync::Firm::new();
                 sh.remove(h, key);
                 self.expired(key);
                 false
@@ -215,7 +299,6 @@ impl<'a> Ctx<'a> {
             self.fx.hashes.push(HashChange {
                 index: ix,
                 key: key.to_vec(),
-                ver: self.kv.db.next_ver(),
                 gone: true,
             });
         }
@@ -230,27 +313,140 @@ impl<'a> Ctx<'a> {
 
     /// Marks `key` modified: a new version, memory counted again, empty aggregates removed (in `finish`).
     pub fn touch(&mut self, key: &[u8]) {
-        // (few keys as a rule; a set of them once there are more)
-        const FEW: usize = 16;
-        let new = if self.touched.len() < FEW {
-            !self.touched.iter().any(|k| k == key)
-        } else {
-            if self.touched_set.is_empty() {
-                self.touched_set = self.touched.iter().cloned().collect();
-            }
-            !self.touched_set.contains(key)
+        touch_key(self.kv, &mut self.touched, &mut self.touched_set, &mut self.fx, key);
+    }
+
+    /// The entry, to be changed: its value is this key's own, and has room for `more` items. What that takes can still
+    /// be refused; from here on nothing is.
+    fn change(&mut self, key: &[u8], more: usize, quiet: bool) -> Option<&mut Entry> {
+        let h = self.kv.db.hash(key);
+        if !self.live(h, key) {
+            return None;
+        }
+        let clock = self.clock();
+        let lfu = self.kv.lfu();
+        let e = self.lk.shard(h).get_mut(h, key)?;
+        // (a snapshot or a copy of the key has it too)
+        if Arc::strong_count(&e.val) > 1 {
+            let own = Value::clone(&e.val);
+            e.val = Arc::new(own);
+        }
+        if more > 0 {
+            Arc::make_mut(&mut e.val).reserve(more);
+        }
+        crate::refuse::commit();
+        if !quiet {
+            touch_key(self.kv, &mut self.touched, &mut self.touched_set, &mut self.fx, key);
+            touch_access(e, clock, lfu);
+        }
+        Some(e)
+    }
+
+    /// Runs a step of a command that has changed something already, or takes care of what it had: the step may be refused
+    /// until it changes something itself. What was accepted before is not refused.
+    pub fn step<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> Result<T, Reply> {
+        if self.loading {
+            return Ok(f(self));
+        }
+        crate::refuse::run(|| f(self))
+    }
+
+    /// Before a command changes another key and then this one: what [`Ctx::change`] does to it before the change.
+    pub fn prepare(&mut self, key: &[u8]) {
+        let h = self.kv.db.hash(key);
+        if !self.live(h, key) {
+            return;
+        }
+        let more = self.items;
+        let Some(e) = self.lk.shard(h).get_mut(h, key) else {
+            return;
         };
-        if new {
-            if self.touched.len() >= FEW {
-                self.touched_set.insert(key.to_vec());
-            }
-            self.touched.push(key.to_vec());
-            if self.kv.blk.count.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-                self.fx.woken.push(key.to_vec());
-            }
+        if Arc::strong_count(&e.val) > 1 {
+            let own = Value::clone(&e.val);
+            e.val = Arc::new(own);
+        }
+        Arc::make_mut(&mut e.val).reserve(more);
+    }
+
+    /// [`Ctx::prepare`] before these entries of a stream are changed: the parts of it that hold them may be shared, too.
+    pub fn own_entries(&mut self, key: &[u8], ids: &[crate::stream::Sid]) {
+        self.prepare(key);
+        let h = self.kv.db.hash(key);
+        if let Some(Value::Stream(s)) = self.lk.shard(h).get_mut(h, key).map(|e| Arc::make_mut(&mut e.val)) {
+            s.entries.own(ids.iter());
         }
     }
 
+    /// The string of `key`, made if there is none, with room for `len` bytes and one more.
+    pub fn str_grow(&mut self, key: &[u8], len: usize) -> Result<&mut Bytes, Reply> {
+        let had = match self.peek(key).map(|e| &*e.val) {
+            None => None,
+            Some(Value::Str(s)) => Some((s.len(), s.capacity())),
+            Some(_) => return Err(wrongtype()),
+        };
+        let (old, room) = had.unwrap_or_default();
+        // (a snapshot or a copy of the key has it too: the copy this one gets has no room to spare by itself)
+        let shared = self.peek(key).is_some_and(|e| Arc::strong_count(&e.val) > 1);
+        let len = len.max(old);
+        self.grow(len - old)?;
+        // (that room is taken here, before the change)
+        crate::refuse::taken(len - old);
+        // (raw, as Redis leaves a string it changed in place, see Value::encoding: there is always a byte to spare)
+        if had.is_none() {
+            let s = Vec::with_capacity(len + 1);
+            self.insert(key, Value::Str(s), 0);
+        } else if room <= len || shared {
+            // (twice as long, so that many short appends copy it a few times only; a long one by an eighth)
+            let more = if old < 1 << 20 { old } else { old / 8 };
+            let want = (len + 1).max(old + more);
+            let h = self.kv.db.hash(key);
+            if let Some(e) = self.lk.shard(h).get_mut(h, key) {
+                if let Some(Value::Str(s)) = Arc::get_mut(&mut e.val) {
+                    s.reserve_exact(want - old);
+                } else if let Value::Str(s) = &*e.val {
+                    let mut own = Vec::with_capacity(want);
+                    own.extend_from_slice(s);
+                    e.val = Arc::new(Value::Str(own));
+                }
+            }
+        }
+        match self.get_mut(key) {
+            Some(Value::Str(s)) => Ok(s),
+            _ => Err(wrongtype()),
+        }
+    }
+}
+
+/// See [`Ctx::touch`].
+fn touch_key(
+    kv: &Kv,
+    touched: &mut Vec<Bytes>,
+    touched_set: &mut rustc_hash::FxHashSet<Bytes>,
+    fx: &mut Effects,
+    key: &[u8],
+) {
+    // (few keys as a rule; a set of them once there are more)
+    const FEW: usize = 16;
+    let new = if touched.len() < FEW {
+        !touched.iter().any(|k| k == key)
+    } else {
+        if touched_set.is_empty() {
+            *touched_set = touched.iter().cloned().collect();
+        }
+        !touched_set.contains(key)
+    };
+    if new {
+        if touched.len() >= FEW {
+            touched_set.insert(key.to_vec());
+        }
+        touched.push(key.to_vec());
+        if kv.blk.count.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            fx.woken.push(key.to_vec());
+        }
+    }
+}
+
+impl Ctx<'_> {
     pub fn dirty(&self) -> bool {
         !self.touched.is_empty()
     }
@@ -307,25 +503,12 @@ impl<'a> Ctx<'a> {
 
     /// The entry, to be modified (marks it touched).
     pub fn entry_mut(&mut self, key: &[u8]) -> Option<&mut Entry> {
-        let h = self.kv.db.hash(key);
-        if !self.live(h, key) {
-            return None;
-        }
-        self.touch(key);
-        let clock = self.clock();
-        let lfu = self.kv.lfu();
-        let e = self.lk.shard(h).get_mut(h, key)?;
-        touch_access(e, clock, lfu);
-        Some(e)
+        self.change(key, 0, false)
     }
 
     /// `get_mut` for what is no change of the key to anyone (when a consumer was last seen).
     pub fn quiet_mut(&mut self, key: &[u8]) -> Option<&mut Value> {
-        let h = self.kv.db.hash(key);
-        if !self.live(h, key) {
-            return None;
-        }
-        self.lk.shard(h).get_mut(h, key).map(|e| Arc::make_mut(&mut e.val))
+        self.change(key, 0, true).map(|e| Arc::make_mut(&mut e.val))
     }
 
     pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut Value> {
@@ -338,10 +521,24 @@ impl<'a> Ctx<'a> {
         if let Value::Str(b) = &mut v {
             b.shrink_to_fit();
         }
+        self.insert(key, v, exp);
+    }
+
+    fn insert(&mut self, key: &[u8], v: Value, exp: i64) {
+        crate::refuse::commit();
         let h = self.kv.db.hash(key);
         let e = Entry::new(key.to_vec(), v, exp, self.kv.db.next_ver(), self.clock());
-        self.lk.shard(h).insert(h, e);
+        self.replace(h, key, e);
+    }
+
+    /// The entry of the key from now on. A hash that gives its place to a value of another type leaves its index.
+    fn replace(&mut self, h: u64, key: &[u8], e: Entry) {
+        let hash = matches!(&*e.val, Value::Hash(_));
+        let old = self.lk.shard(h).insert(h, e);
         self.touch(key);
+        if !hash && old.is_some_and(|o| matches!(&*o.val, Value::Hash(_))) {
+            self.hash_gone(key);
+        }
     }
 
     /// Replaces the value and keeps the expiry.
@@ -359,6 +556,7 @@ impl<'a> Ctx<'a> {
         if !self.live(h, key) {
             return false;
         }
+        crate::refuse::commit();
         let gone = self.lk.shard(h).remove(h, key).is_some();
         if gone {
             self.touch(key);
@@ -373,6 +571,7 @@ impl<'a> Ctx<'a> {
         if !self.live(h, key) {
             return None;
         }
+        crate::refuse::commit();
         let e = self.lk.shard(h).remove(h, key);
         if e.is_some() {
             self.touch(key);
@@ -383,12 +582,12 @@ impl<'a> Ctx<'a> {
 
     /// Puts a whole entry back under `key` (a new version).
     pub fn put_entry(&mut self, key: &[u8], mut e: Entry) {
+        crate::refuse::commit();
         let h = self.kv.db.hash(key);
         e.key = key.to_vec();
         e.ver = self.kv.db.next_ver();
         e.mem = key.len() + 96 + e.val.mem();
-        self.lk.shard(h).insert(h, e);
-        self.touch(key);
+        self.replace(h, key, e);
     }
 
     /// Sets or clears the expiry of an existing key; false when the key is not there.
@@ -397,6 +596,7 @@ impl<'a> Ctx<'a> {
         if !self.live(h, key) {
             return false;
         }
+        crate::refuse::commit();
         let sh = self.lk.shard(h);
         let Some(e) = sh.get_mut(h, key) else { return false };
         let old = e.exp;
@@ -437,7 +637,8 @@ impl<'a> Ctx<'a> {
             e.ver = ver;
             if let Value::List(l) = &*e.val {
                 let quick = l.quick_after(false);
-                if quick != l.quick {
+                // (one that is shared was not changed: only its settings were)
+                if quick != l.quick && Arc::strong_count(&e.val) == 1 {
                     if let Value::List(l) = Arc::make_mut(&mut e.val) {
                         l.quick = quick;
                     }
@@ -447,7 +648,7 @@ impl<'a> Ctx<'a> {
             e.mem = key.len() + 96 + e.val.mem();
             let new = e.mem;
             let ix = match &*e.val {
-                Value::Hash(_) => self.kv.index_of(&key),
+                Value::Hash(_) => self.kv.index_for(&key),
                 _ => None,
             };
             sh.account(old, new, exp, exp);
@@ -455,16 +656,37 @@ impl<'a> Ctx<'a> {
                 self.fx.hashes.push(HashChange {
                     index: ix,
                     key: key.clone(),
-                    ver,
                     gone: false,
                 });
             }
         }
         self.lk.settle(&self.kv.db.used);
+        self.grown();
+    }
+
+    /// [`Ctx::journal`] for several records, made before anything is changed.
+    pub fn journals(&mut self, recs: Vec<Vec<Bytes>>) {
+        if self.loading {
+            crate::refuse::commit();
+            self.custom_journal = true;
+            return;
+        }
+        crate::refuse::records(&recs);
+        self.fx.journal.reserve(recs.len());
+        crate::refuse::commit();
+        self.custom_journal = true;
+        self.fx.journal.extend(recs);
     }
 
     /// The journal record of this command, written in place of the command itself.
     pub fn journal(&mut self, rec: Vec<Bytes>) {
+        if self.loading {
+            crate::refuse::commit();
+            self.custom_journal = true;
+            return;
+        }
+        crate::refuse::records(std::slice::from_ref(&rec));
+        crate::refuse::commit();
         self.custom_journal = true;
         self.fx.journal.push(rec);
     }
@@ -507,7 +729,8 @@ macro_rules! typed {
                     None => self.put(key, Value::$variant($new), 0),
                     Some(true) => {}
                 }
-                match self.get_mut(key) {
+                let more = if create { self.items } else { 0 };
+                match self.change(key, more, false).map(|e| Arc::make_mut(&mut e.val)) {
                     Some(Value::$variant(x)) => Ok(Some(x)),
                     _ => Ok(None),
                 }

@@ -42,7 +42,7 @@ fn bench(c: &mut Criterion) {
         });
         c.bench_function(&format!("alloc/{name}/4x64KiB+1000x64B/8_threads"), |b| {
             b.iter(|| {
-                std::thread::scope(|s| {
+                cdb_common::thread::scope(|s| {
                     for _ in 0..8 {
                         s.spawn(|| {
                             for _ in 0..20 {

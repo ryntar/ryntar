@@ -75,25 +75,29 @@ impl Kv {
         Ok(())
     }
 
+    /// Whether the replica that sends this `RYNTAR.SYNC <id> <offset>` can go on from what it has.
+    pub(crate) fn has_records(&self, argv: &[Bytes]) -> bool {
+        let text = |i: usize| argv.get(i).and_then(|b| std::str::from_utf8(b).ok());
+        let off = text(2).and_then(|o| o.parse().ok());
+        text(1).zip(off).is_some_and(|(id, o)| self.repl.can_continue(id, o))
+    }
+
     /// The keys and the offset they are at, taken together; records after it are kept for the replica.
-    pub fn begin_sync(&self) -> (Dump, u64, String) {
-        let mut entries = Vec::new();
-        let off;
+    pub fn begin_sync(&self) -> Result<(Dump, u64, String), String> {
+        let (entries, off);
         {
             let mut lk = self.db.lock_all();
-            for g in lk.shards() {
-                entries.extend(g.snapshot());
-            }
+            entries = crate::capture(&mut lk)?;
             off = self.repl.begin();
         }
-        (
+        Ok((
             Dump {
                 entries,
                 meta: self.meta_records(),
             },
             off,
             self.repl.id(),
-        )
+        ))
     }
 
     /// Applies a record that is no command (`MULTI` and `EXEC` around a transaction, what the store knows besides the
@@ -106,7 +110,7 @@ impl Kv {
         match (r[0].to_ascii_lowercase().as_slice(), r.len()) {
             (b"ryntar.index", 3) => self.declare_index_local(&text(1), &r[2]),
             (b"ryntar.unindex", 2) => self.drop_index_local(&text(1)),
-            (b"ryntar.meta", 3) => self.meta_local(&text(1), Some(text(2))),
+            (b"ryntar.meta", 3) => self.meta_local(&text(1), Some(text(2).into())),
             (b"ryntar.unmeta", 2) => self.meta_local(&text(1), None),
             _ => {}
         }
@@ -121,6 +125,7 @@ impl Kv {
             let _lk = self.db.lock_all();
             self.repl.demote();
         }
+        self.forget_moves();
         *self.repl.primary.lock().unwrap_or_else(|p| p.into_inner()) = Some(primary.clone());
         let mut fails = 0u32;
         while !stop.load(Relaxed) && self.repl.replica.load(Relaxed) && !self.stop.load(Relaxed) {
@@ -229,17 +234,22 @@ impl Kv {
                 if let Some(aof) = &self.aof {
                     // (one that runs already is of the state before: a replica with the new offset and the old keys on
                     // disk would continue from there after a restart)
-                    loop {
-                        while aof.rewriting.load(Relaxed) {
-                            if over() {
-                                return Ok(());
-                            }
+                    let kept = loop {
+                        while aof.rewriting.load(Relaxed) && !over() {
                             std::thread::sleep(Duration::from_millis(20));
+                        }
+                        if over() {
+                            break Err("stopped before the keys were on disk".to_string());
                         }
                         match self.rewrite(true) {
                             Err(e) if e.contains("already in progress") => {}
-                            r => break r?,
+                            r => break r.map(|_| ()),
                         }
+                    };
+                    if let Err(e) = kept {
+                        // (nor may it continue without one: the next copy is whole again)
+                        self.repl.reset("", 0);
+                        return Err(e);
                     }
                 }
                 crate::cdb_log(&format!("kv: replica of {primary}: {} keys taken", self.db.len()));
@@ -268,6 +278,17 @@ impl Kv {
         // always the end of whole transactions)
         let mut open: Vec<Vec<Bytes>> = Vec::new();
         let mut ahead = 0u64;
+        let mut reader = resp::Reader::of_records();
+        let mut held = 0usize;
+        // (a long record has to fit: it is waited for, and asked for again from its start when there is no room for long)
+        const LONG: usize = 1 << 20;
+        let room = |bytes: usize| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while bytes > LONG && crate::refuse::fits(bytes).is_err() && !over() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let short = |e: Reply| format!("no room for a record: {e:?}");
         loop {
             if stop.load(Relaxed) || !self.repl.replica.load(Relaxed) || self.stop.load(Relaxed) {
                 return Ok(());
@@ -276,7 +297,14 @@ impl Kv {
                 Ok(0) => return Err("the primary closed the connection".into()),
                 Ok(n) => {
                     heard = Instant::now();
-                    buf.extend_from_slice(&tmp[..n])
+                    if buf.len() < LONG {
+                        buf.extend_from_slice(&tmp[..n])
+                    } else {
+                        if buf.len() + n > buf.capacity() {
+                            room(3 * buf.len());
+                        }
+                        crate::refuse::run(|| buf.extend_from_slice(&tmp[..n])).map_err(short)?;
+                    }
                 }
                 Err(x) if matches!(x.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                     if beats && heard.elapsed() > SILENCE {
@@ -288,31 +316,39 @@ impl Kv {
             let mut at = 0;
             loop {
                 // (a sign of life between two records is no part of them)
-                if buf.get(at) == Some(&b'\n') {
+                if reader.is_between() && buf.get(at) == Some(&b'\n') {
                     at += 1;
                     beats = true;
                     continue;
                 }
-                match resp::parse_record(&buf[at..]) {
-                    Parsed::Cmd(argv, n) => {
-                        at += n;
-                        ahead += n as u64;
+                let (parsed, n) = match reader.is_long() || buf.len() - at > LONG || held > LONG {
+                    false => reader.next(&buf[at..], true),
+                    true => crate::refuse::run(|| reader.next(&buf[at..], true)).map_err(short)?,
+                };
+                at += n;
+                ahead += n as u64;
+                match parsed {
+                    Parsed::Cmd(argv, _) => {
                         let is = |c: &[u8]| argv.first().is_some_and(|a| a.eq_ignore_ascii_case(c));
                         let more = is(b"MULTI") || !open.is_empty() && !is(b"EXEC");
+                        held += argv.iter().map(Vec::len).sum::<usize>();
                         open.push(argv);
                         if more {
                             continue;
                         }
-                        seq = seq.max(self.run_records(&open));
+                        // (what the primary took is taken, but not while there is no room for it: that may pass)
+                        let bytes = std::mem::take(&mut held);
+                        room(3 * bytes);
+                        let done = crate::refuse::accepted(|| self.run_records(&open));
+                        seq = seq.max(
+                            done.ok_or("there is no memory for a change of the primary: its keys are taken anew")?,
+                        );
                         self.blk.settle();
                         open.clear();
                         off += std::mem::take(&mut ahead);
                         self.repl.applied.store(off, Relaxed);
                     }
-                    Parsed::Skip(n) => {
-                        at += n;
-                        ahead += n as u64;
-                    }
+                    Parsed::Skip(_) => {}
                     Parsed::Incomplete => break,
                     Parsed::Error(x) => return Err(format!("a bad record from the primary: {x}")),
                 }
@@ -423,7 +459,7 @@ impl Spool {
         let mut f = std::fs::File::create_new(&file.0)?;
         let (len, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
         let (kv, l, d) = (kv.clone(), len.clone(), done.clone());
-        let job = std::thread::Builder::new()
+        let job = cdb_common::thread::Builder::new()
             .name("kv-repl-spool".into())
             .spawn(move || {
                 let mut out = Vec::new();
@@ -459,7 +495,7 @@ impl Spool {
     fn send(mut self, kv: &Kv, w: &mut TcpStream) -> std::io::Result<u64> {
         let mut f = std::fs::File::open(&self.file.0)?;
         let mut sent = 0;
-        let mut b = vec![0u8; 1 << 20];
+        let mut b = vec![0u8; kv.repl.part()];
         loop {
             let len = self.len.load(std::sync::atomic::Ordering::Acquire);
             if len == u64::MAX {
@@ -492,6 +528,24 @@ impl Drop for Spool {
     }
 }
 
+/// One of the few dumps for replicas that are made and sent at a time.
+struct One<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl One<'_> {
+    const MOST: usize = 4;
+
+    fn of(dumps: &std::sync::atomic::AtomicUsize) -> Option<One<'_>> {
+        let one = One(dumps);
+        (dumps.fetch_add(1, SeqCst) < One::MOST).then_some(one)
+    }
+}
+
+impl Drop for One<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
 /// How long a replica may take to load a dump: it reads nothing meanwhile.
 const LOADING: Duration = Duration::from_secs(1800);
 
@@ -503,6 +557,19 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
     let Ok(mut w) = sock.try_clone() else { return };
     let _ = w.set_write_timeout(Some(Duration::from_secs(1)));
     const PATIENCE: Duration = Duration::from_secs(30);
+    // (what a link holds as long as it lasts)
+    let mut out = Vec::new();
+    // (a replica is not ended like a client for want of memory: here it can be told)
+    if !crate::refuse::may_hold(crate::repl::PART) {
+        let _ = send(
+            kv,
+            &mut w,
+            b"-OOM there is no memory for one more replica\r\n",
+            PATIENCE,
+        );
+        return;
+    }
+    cdb_common::holders::keep();
     let mut spool = None;
     // (the replica is told the history once: when it gets another name, as after a promotion here, the replica has to
     // come again. With the old name it would not be taken for one that has the records of this node)
@@ -516,7 +583,23 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             o
         }
         None => {
-            let (dump, o, id) = kv.begin_sync();
+            // (each writes all the keys to the disk once more; the replica comes again)
+            let Some(_one) = One::of(&kv.repl.dumps) else {
+                let _ = send(
+                    kv,
+                    &mut w,
+                    b"-ERR too many replicas take all the keys now\r\n",
+                    PATIENCE,
+                );
+                return;
+            };
+            let (dump, o, id) = match kv.begin_sync() {
+                Ok(s) => s,
+                Err(e) => {
+                    crate::cdb_log(&format!("kv: a new replica gets no copy of the keys now: {e}"));
+                    return;
+                }
+            };
             spool = match Spool::start(kv, o) {
                 Ok(s) => Some(s),
                 Err(e) => {
@@ -532,7 +615,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
                 Ok(n)
             };
             // (a replica waits 10 s for a sign of life)
-            let len = std::thread::scope(|sc| {
+            let len = cdb_common::thread::scope(|sc| {
                 let job = sc.spawn(write);
                 let mut t = Instant::now();
                 while !job.is_finished() {
@@ -584,43 +667,49 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             return;
         };
         let _ = r.set_read_timeout(Some(Duration::from_millis(250)));
-        std::thread::Builder::new().name("kv-repl-acks".into()).spawn(move || {
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let mut heard = Instant::now();
-            while !gone.load(Relaxed) && !kv.stop.load(Relaxed) {
-                match r.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        heard = Instant::now();
-                        buf.extend_from_slice(&tmp[..n])
-                    }
-                    Err(x) if matches!(x.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                        // (it acknowledges every second; a slow disk may hold it up)
-                        if beat.load(Relaxed) && heard.elapsed() > 4 * SILENCE {
-                            break;
+        cdb_common::thread::Builder::new()
+            .name("kv-repl-acks".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut heard = Instant::now();
+                while !gone.load(Relaxed) && !kv.stop.load(Relaxed) {
+                    match r.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            heard = Instant::now();
+                            buf.extend_from_slice(&tmp[..n])
                         }
-                        continue;
+                        Err(x) if matches!(x.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                            // (it acknowledges every second; a slow disk may hold it up)
+                            if beat.load(Relaxed) && heard.elapsed() > 4 * SILENCE {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
+                    let mut at = 0;
+                    while let Parsed::Cmd(argv, n) = resp::parse(&buf[at..]) {
+                        at += n;
+                        if argv.len() >= 2 && argv[0].eq_ignore_ascii_case(b"ryntar.ack") {
+                            if let Some(o) = std::str::from_utf8(&argv[1]).ok().and_then(|s| s.parse().ok()) {
+                                kv.repl.ack(conn, o);
+                            }
+                            if argv.get(2).is_some_and(|x| x == b"BEAT") {
+                                beat.store(true, Relaxed);
+                            }
+                        }
+                    }
+                    buf.drain(..at);
+                    // (it acknowledges, and sends nothing else)
+                    if buf.len() > 1 << 10 {
+                        break;
+                    }
                 }
-                let mut at = 0;
-                while let Parsed::Cmd(argv, n) = resp::parse(&buf[at..]) {
-                    at += n;
-                    if argv.len() >= 2 && argv[0].eq_ignore_ascii_case(b"ryntar.ack") {
-                        if let Some(o) = std::str::from_utf8(&argv[1]).ok().and_then(|s| s.parse().ok()) {
-                            kv.repl.ack(conn, o);
-                        }
-                        if argv.get(2).is_some_and(|x| x == b"BEAT") {
-                            beat.store(true, Relaxed);
-                        }
-                    }
-                }
-                buf.drain(..at);
-            }
-            gone.store(true, Relaxed);
-            let _ = r.shutdown(std::net::Shutdown::Both);
-        })
+                gone.store(true, Relaxed);
+                let _ = r.shutdown(std::net::Shutdown::Both);
+            })
     };
     let mut ok = true;
     if let Some(s) = spool.take() {
@@ -632,10 +721,12 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             }
         }
     }
-    let mut out = Vec::with_capacity(1 << 20);
     let mut last = Instant::now();
     while ok && !gone.load(Relaxed) && !kv.stop.load(Relaxed) {
         out.clear();
+        if out.capacity() > kv.repl.part() {
+            out = Vec::new();
+        }
         match kv.repl.read(off, &mut out, Duration::from_millis(100)) {
             Some(_) if kv.repl.renamed.load(SeqCst) != named => ok = false,
             Some(end) => {

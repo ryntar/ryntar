@@ -4,7 +4,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::{Dv, MultiCol, MvData, SegState, STRUCTS};
 use crate::mapping::FieldDef;
 use crate::query::ShardCtx;
-use std::sync::Arc;
+use cdb_common::sync::Arc;
 
 pub type Column = (Arc<Dv>, Arc<MultiCol>);
 
@@ -30,6 +30,10 @@ pub fn column(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> EsResult<Colum
         let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
         let terms = tf.terms()?;
         let rows = st.seg.rows as usize;
+        crate::memgov::check_room(
+            rows * 12 + crate::multiterm::SortedTerms::len(&*terms) * 48,
+            "<fielddata>",
+        )?;
         // the terms in their order, so the numbers of a row ascend: counted first, then written
         let each = |take: &mut dyn FnMut(usize, u32)| -> EsResult<()> {
             for (i, t) in terms.iter().enumerate() {
@@ -56,6 +60,7 @@ pub fn column(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> EsResult<Colum
             }
         }
         offs.push(total);
+        crate::memgov::check_room(total as usize * 4, "<fielddata>")?;
         let mut codes = vec![0u32; rows];
         let mut vals = vec![0u32; total as usize];
         let mut seen = cdb_codec::Bitmap::from_fn(rows, |_| false);

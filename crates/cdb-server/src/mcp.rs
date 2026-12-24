@@ -22,9 +22,10 @@ use crate::embed::Core;
 use crate::http::{Request, Response};
 use crate::routes::Database;
 use crate::settings::McpConfig;
+use crate::util::{object, shortened};
+use cdb_common::sync::{Arc, Mutex};
 use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// The protocol version answered when the client names none it shares with us.
@@ -33,11 +34,38 @@ const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LOG_LINES: usize = 100;
 const MAX_RESULT: usize = 4 << 20;
 const MAX_BATCH: usize = 100;
+/// Bytes of a program.
+const MAX_CODE: usize = 1 << 20;
+/// Bytes of the id of a message: each answer has a copy of it.
+const MAX_ID: usize = 1024;
 /// The bytes of all log lines together; what is past them is cut.
 const MAX_LOG: usize = 64 << 10;
 /// Calls of `run` at once: each may hold its interpreter's memory limit.
 const MAX_RUNNING: usize = 4;
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// What the programs that run may take, all of them: the next one finds room beside that.
+static PROMISED: AtomicUsize = AtomicUsize::new(0);
+
+/// The memory for one more program: `most`, or half of what there is room for (what grows is there twice while it is
+/// copied). None: too little to run anything.
+///
+/// `least`: so much is needed before it runs.
+fn memory_for(most: usize, least: usize) -> Option<usize> {
+    const LEAST: usize = 4 << 20;
+    let mut there = PROMISED.load(Ordering::Acquire);
+    loop {
+        let left = crate::memgov::left().saturating_sub(there);
+        let limit = (left / 2).min(most);
+        if limit < LEAST.min(most) || left < least {
+            return None;
+        }
+        let takes = (2 * limit).max(least / 2 * 2);
+        match PROMISED.compare_exchange(there, there + takes, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(limit),
+            Err(now) => there = now,
+        }
+    }
+}
 
 pub fn is_mcp_path(path: &str) -> bool {
     let p = path.trim_end_matches('/');
@@ -65,8 +93,10 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
         // (no server-sent event stream: every answer is the response to its POST)
         return Response::json(405, b"{\"error\":\"POST JSON-RPC messages to /_mcp\"}".to_vec());
     }
-    let Ok(msg) = serde_json::from_slice::<J>(&req.body) else {
-        return out(400, &rpc_error(&J::Null, -32700, "parse error"));
+    let msg = match crate::api::guarded_reading(|| Ok(serde_json::from_slice::<J>(&req.body))) {
+        Ok(Ok(m)) => m,
+        Ok(Err(_)) => return out(400, &rpc_error(&J::Null, -32700, "parse error")),
+        Err(e) => return out(e.status, &rpc_error(&J::Null, -32000, e.reason)),
     };
     let role = caller.map_or(Role::Admin, |c| c.role);
     let db = Database::new(core.clone(), caller, role);
@@ -83,7 +113,26 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
             &rpc_error(&J::Null, -32600, format!("more than {MAX_BATCH} messages in a batch")),
         ),
         J::Array(batch) => {
-            let answers: Vec<J> = batch.iter().filter_map(one).collect();
+            // (and one result: the answers are together in memory until the last is there)
+            let mut left = MAX_RESULT;
+            let mut answers: Vec<J> = Vec::new();
+            for m in &batch {
+                let answer = match left {
+                    0 => m.get("id").map(|id| {
+                        rpc_error(
+                            valid_id(id).unwrap_or(&J::Null),
+                            -32000,
+                            format!("the results of the batch are more than {MAX_RESULT} bytes: return less"),
+                        )
+                    }),
+                    _ => one(m),
+                };
+                if let Some(a) = answer {
+                    let text = a["result"]["content"][0]["text"].as_str().map_or(0, str::len);
+                    left = left.saturating_sub(text);
+                    answers.push(a);
+                }
+            }
             if answers.is_empty() {
                 Response::json(202, Vec::new())
             } else {
@@ -97,9 +146,24 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
     }
 }
 
+/// The id of a message, which its answer repeats.
+fn valid_id(id: &J) -> Option<&J> {
+    match id {
+        J::String(s) if s.len() > MAX_ID => None,
+        J::String(_) | J::Number(_) | J::Null => Some(id),
+        _ => None,
+    }
+}
+
 /// The answer to one message; None for a notification or a response.
 fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits: &Arc<Limits>, m: &J) -> Option<J> {
-    let id = m.get("id")?.clone();
+    let id = match valid_id(m.get("id")?) {
+        Some(id) => id.clone(),
+        None => {
+            let why = format!("[id] must be a number or a string of at most {MAX_ID} bytes");
+            return Some(rpc_error(&J::Null, -32600, why));
+        }
+    };
     let Some(method) = m["method"].as_str() else {
         // (a response of the client: nothing to answer)
         return None;
@@ -121,16 +185,29 @@ fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits:
         "tools/call" => match p["name"].as_str() {
             Some("run") => {
                 let code = p["arguments"]["code"].as_str().unwrap_or("");
-                let (ok, text) = match run(core, cfg, db, role, limits, code) {
+                if code.len() > MAX_CODE {
+                    let why = format!("[code] is {} bytes, more than {MAX_CODE}", code.len());
+                    return Some(rpc_error(&id, -32602, why));
+                }
+                // (nothing is thrown through the interpreter; what the program asks for may end)
+                let run =
+                    crate::memgov::unstoppable(|| crate::memgov::inner(|| run(core, cfg, db, role, limits, code)));
+                let (ok, text) = match run {
                     Ok(r) => (true, r),
                     Err(e) => (false, e),
                 };
                 json!({"content": [{"type": "text", "text": text}], "isError": !ok})
             }
-            Some(other) => return Some(rpc_error(&id, -32602, format!("unknown tool [{other}]"))),
+            Some(other) => return Some(rpc_error(&id, -32602, format!("unknown tool [{}]", shortened(other)))),
             None => return Some(rpc_error(&id, -32602, "[name] is required")),
         },
-        other => return Some(rpc_error(&id, -32601, format!("method [{other}] not found"))),
+        other => {
+            return Some(rpc_error(
+                &id,
+                -32601,
+                format!("method [{}] not found", shortened(other)),
+            ))
+        }
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
@@ -163,25 +240,84 @@ fn tools(cfg: &McpConfig) -> J {
     }])
 }
 
-/// The JavaScript around the host functions (`__es`, `__redis`, `__log` take and give JSON text).
+/// The JavaScript around the host functions (`__es`, `__redis`, `__log` take and give JSON text). A program does not get at
+/// those themselves: nothing is refused while one takes a text out of the interpreter, so whatever leaves it, the result
+/// and the errors too, goes through `text`, `cut` or `held` here first, which use nothing that a program can replace.
 const PRELUDE: &str = r#"
 (function (g) {
+  const { __es: es0, __redis: redis0, __log: log0, __room: room } = g;
+  delete g.__es; delete g.__redis; delete g.__log; delete g.__room;
+  // (nothing is compiled while a program runs: the compiler does not expect that there is no memory)
+  for (const f of [() => 0, async () => 0, function* () {}, async function* () {}]) {
+    delete Object.getPrototypeOf(f).constructor;
+  }
+  delete g.eval; delete g.Function;
+  const { parse, stringify } = JSON, S = String, E = Error, R = RangeError;
+  const call = Reflect.apply, slice = String.prototype.slice;
+  const unit = String.prototype.charCodeAt;
+  const cut = (s, n) => {
+    if (s.length <= n) return s;
+    const last = call(unit, s, [n - 1]);
+    return call(slice, s, [0, last >= 0xD800 && last < 0xDC00 ? n - 1 : n]);
+  };
+  const text = (x, n, what) => {
+    const s = S(x);
+    if (s.length > n) throw new R(what + " is " + s.length + " characters, more than " + n);
+    return s;
+  };
+  const held = (x) => {
+    const s = S(x);
+    if (!room(s.length)) throw new E("the server has no memory for " + s.length + " characters now");
+    return s;
+  };
   const host = (r) => {
-    const o = JSON.parse(r);
+    const o = parse(r);
     if (o.ok) return o.v;
-    const e = new Error(o.e);
+    const e = new E(o.e);
     if (o.status !== undefined) { e.status = o.status; e.body = o.body; }
     throw e;
   };
   g.es = (method, path, body) =>
-    host(__es(String(method), String(path), body === undefined ? "" :
-      (typeof body === "string" ? body : JSON.stringify(body))));
+    host(es0(text(method, 16, "the method"), text(path, 16384, "the path"), body === undefined ? "" :
+      held(typeof body === "string" ? body : stringify(body))));
   g.search = (index, body) => g.es("POST", "/" + encodeURIComponent(index) + "/_search", body || {});
   g.index = (index, doc, id) => id === undefined
     ? g.es("POST", "/" + encodeURIComponent(index) + "/_doc", doc)
     : g.es("PUT", "/" + encodeURIComponent(index) + "/_doc/" + encodeURIComponent(id), doc);
-  g.redis = (...args) => host(__redis(JSON.stringify(args.map(String))));
-  g.console = { log: (...a) => __log(a.map((x) => typeof x === "string" ? x : JSON.stringify(x)).join(" ")) };
+  g.redis = (...args) => host(redis0(held(stringify(args.map((x) => S(x))))));
+  // (the interpreter does not look at the clock inside these, and an array may be long and empty)
+  for (const k of Object.getOwnPropertyNames(Array.prototype)) {
+    const f = Array.prototype[k];
+    if (typeof f !== "function" || k === "constructor") continue;
+    const apply = Reflect.apply, limit = 1e7;
+    const w = { [k](...a) {
+      if (this !== null && this !== undefined && this.length > limit) throw new RangeError("the array is too long");
+      return apply(f, this, a);
+    } }[k];
+    Object.defineProperty(w, "length", { value: f.length, configurable: true });
+    Object.defineProperty(Array.prototype, k, { value: w, writable: true, configurable: true, enumerable: false });
+  }
+  Object.defineProperty(Array.prototype, Symbol.iterator,
+    { value: Array.prototype.values, writable: true, configurable: true, enumerable: false });
+  g.console = { log: (...a) => log0(cut(S(a.map((x) => typeof x === "string" ? x : stringify(x)).join(" ")), 65536)) };
+  return {
+    result: (v) => {
+      const s = stringify(v);
+      if (s === undefined) return "null";
+      if (s.length > 4194304) throw new R("the result is " + s.length + " bytes, more than 4194304: return less");
+      return s;
+    },
+    error: (e) => {
+      try {
+        if (typeof e === "string") return cut(e, 65536);
+        if (e instanceof E) {
+          const m = cut(S(e.message), 65536), at = e.stack;
+          return at ? m + "\n" + cut(S(at), 65536) : m;
+        }
+      } catch (_) { /* it throws when it is looked at */ }
+      return "the program threw";
+    },
+  };
 })(globalThis);
 "#;
 
@@ -214,6 +350,12 @@ fn fail(e: impl Into<String>) -> String {
     json!({"ok": false, "e": e.into()}).to_string()
 }
 
+/// The text of what `make` makes of an answer; the operation is done, and only its answer may be too much. (The error
+/// is one of the program: nothing goes up through the interpreter.)
+fn told(make: impl FnOnce() -> J) -> String {
+    crate::api::guarded_reading(|| Ok(make().to_string())).unwrap_or_else(|e| fail(e.reason))
+}
+
 fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max: usize) -> String {
     if let Err(e) = call.admit() {
         return fail(e);
@@ -230,17 +372,20 @@ fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max
             r.body().len()
         ));
     }
-    let v: J =
-        serde_json::from_slice(r.body()).unwrap_or_else(|_| J::String(String::from_utf8_lossy(r.body()).into_owned()));
-    if status >= 400 {
-        let reason = v["error"]["reason"]
-            .as_str()
-            .or(v["error"].as_str())
-            .unwrap_or("request failed")
-            .to_string();
-        return json!({"ok": false, "e": format!("{status}: {reason}"), "status": status, "body": v}).to_string();
-    }
-    json!({"ok": true, "v": v}).to_string()
+    told(|| {
+        let v: J = serde_json::from_slice(r.body())
+            .unwrap_or_else(|_| J::String(String::from_utf8_lossy(r.body()).into_owned()));
+        if status >= 400 {
+            let reason = v["error"]["reason"]
+                .as_str()
+                .or(v["error"].as_str())
+                .unwrap_or("request failed")
+                .to_string();
+            let e = J::String(format!("{status}: {reason}"));
+            return object([("ok", J::Bool(false)), ("e", e), ("status", json!(status)), ("body", v)]);
+        }
+        object([("ok", J::Bool(true)), ("v", v)])
+    })
 }
 
 fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String, max: usize) -> String {
@@ -255,7 +400,9 @@ fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String, max: usize)
         body: args.into_bytes(),
     };
     // (a script or a WAIT ends with the call)
-    let done = cdb_kv::until(call.limits.deadline, || crate::kvglue::http(core, &req, role));
+    // (the module says itself what of a command may be refused)
+    let done =
+        crate::memgov::unstoppable(|| cdb_kv::until(call.limits.deadline, || crate::kvglue::http(core, &req, role)));
     let Some(r) = done else {
         return fail("the kv module is off");
     };
@@ -265,12 +412,19 @@ fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String, max: usize)
             r.body.len()
         ));
     }
-    let mut v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
-    if r.status >= 400 {
-        let reason = v["error"]["reason"].as_str().unwrap_or("command failed").to_string();
-        return json!({"ok": false, "e": reason, "status": r.status, "body": v}).to_string();
-    }
-    json!({"ok": true, "v": v["result"].take()}).to_string()
+    told(|| {
+        let mut v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
+        if r.status >= 400 {
+            let e = J::String(v["error"]["reason"].as_str().unwrap_or("command failed").to_string());
+            return object([
+                ("ok", J::Bool(false)),
+                ("e", e),
+                ("status", json!(r.status)),
+                ("body", v),
+            ]);
+        }
+        object([("ok", J::Bool(true)), ("v", v["result"].take())])
+    })
 }
 
 /// Runs one program: the text of its result (JSON, with the log lines when there are any), or of its error.
@@ -282,24 +436,31 @@ fn run(
     limits: &Arc<Limits>,
     code: &str,
 ) -> Result<String, String> {
-    struct Slot;
+    struct Slot(usize);
     impl Drop for Slot {
         fn drop(&mut self) {
             RUNNING.fetch_sub(1, Ordering::AcqRel);
+            PROMISED.fetch_sub(2 * self.0, Ordering::AcqRel);
         }
     }
     if RUNNING.fetch_add(1, Ordering::AcqRel) >= MAX_RUNNING {
         RUNNING.fetch_sub(1, Ordering::AcqRel);
         return Err(format!("{MAX_RUNNING} programs are running: try again later"));
     }
-    let _slot = Slot;
+    let mut slot = Slot(0);
+    let least = room_to_compile(code.len() + PRELUDE.len());
+    let Some(memory) = memory_for(cfg.memory, least) else {
+        return Err("there is no memory for a program now: try again later".into());
+    };
+    slot.0 = memory.max(least / 2);
+    use crate::jsheap::{compile, room_to_compile, Heap};
     use rquickjs::{Context, Function, Runtime};
     let call = Arc::new(Call {
         limits: limits.clone(),
         log: Mutex::new(Vec::new()),
     });
-    let rt = Runtime::new().map_err(|e| format!("interpreter: {e}"))?;
-    rt.set_memory_limit(cfg.memory);
+    let (heap, limit) = Heap::new(code.len() + PRELUDE.len());
+    let rt = Runtime::new_with_alloc(heap).map_err(|e| format!("interpreter: {e}"))?;
     rt.set_max_stack_size(512 << 10);
     let deadline = limits.deadline;
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
@@ -307,19 +468,24 @@ fn run(
     let result = ctx.with(|ctx| -> Result<String, String> {
         let g = ctx.globals();
         let js = |e: rquickjs::Error| e.to_string();
-        let (c, d, max) = (call.clone(), db.clone(), cfg.memory);
+        let (c, d, max, l) = (call.clone(), db.clone(), memory, limit.clone());
         g.set(
             "__es",
             Function::new(ctx.clone(), move |m: String, p: String, b: String| {
+                l.told();
                 es_op(&d, &c, &m, &p, b, max)
             })
             .map_err(js)?,
         )
         .map_err(js)?;
-        let (c, k) = (call.clone(), core.clone());
+        let (c, k, l) = (call.clone(), core.clone(), limit.clone());
         g.set(
             "__redis",
-            Function::new(ctx.clone(), move |a: String| redis_op(&k, role, &c, a, max)).map_err(js)?,
+            Function::new(ctx.clone(), move |a: String| {
+                l.told();
+                redis_op(&k, role, &c, a, max)
+            })
+            .map_err(js)?,
         )
         .map_err(js)?;
         let c = call.clone();
@@ -339,26 +505,34 @@ fn run(
             .map_err(js)?,
         )
         .map_err(js)?;
-        ctx.eval::<(), _>(PRELUDE).map_err(js)?;
-        let wrapped = format!("JSON.stringify((function () {{\n{code}\n}})())");
-        match ctx.eval::<rquickjs::Value, _>(wrapped) {
-            Ok(v) => Ok(v
-                .as_string()
-                .and_then(|s| s.to_string().ok())
-                .unwrap_or_else(|| "null".into())),
+        // (a character of the interpreter is up to three bytes here)
+        let l = limit.clone();
+        let room = move |n: f64| {
+            let n = (n as usize).saturating_mul(3);
+            let fits = n < 196_608 || crate::memgov::fits(n);
+            if fits {
+                l.tells(n + 1024);
+            }
+            fits
+        };
+        g.set("__room", Function::new(ctx.clone(), room).map_err(js)?)
+            .map_err(js)?;
+        let out: rquickjs::Object = ctx.eval(PRELUDE).map_err(js)?;
+        let result: Function = out.get("result").map_err(js)?;
+        let error: Function = out.get("error").map_err(js)?;
+        let wrapped = format!("(function () {{\n{code}\n}})()");
+        let program = compile(&ctx, &wrapped);
+        limit.run(memory);
+        let done = program
+            .and_then(|p| p.run())
+            .and_then(|v| result.call::<_, String>((v,)));
+        match done {
+            Ok(text) => Ok(text),
             Err(rquickjs::Error::Exception) => {
                 let ex = ctx.catch();
-                let msg = ex
-                    .as_exception()
-                    .map(|e| {
-                        let m = e.message().unwrap_or_default();
-                        match e.stack() {
-                            Some(s) if !s.is_empty() => format!("{m}\n{s}"),
-                            _ => m,
-                        }
-                    })
-                    .or_else(|| ex.as_string().and_then(|s| s.to_string().ok()))
-                    .unwrap_or_else(|| "the program threw".into());
+                let msg = error
+                    .call::<_, String>((ex,))
+                    .unwrap_or_else(|_| "the program threw".into());
                 if Instant::now() >= deadline {
                     Err(format!("the call ran out of time ({} ms)", cfg.timeout.as_millis()))
                 } else {

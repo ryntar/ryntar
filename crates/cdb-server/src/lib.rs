@@ -41,7 +41,11 @@
 //! It installs no global allocator, no signal handlers and no panic hook, and does not change the limit of open
 //! files; the `ryntar-server` binary does these in its `main.rs`. In a small container it also turns transparent huge
 //! pages off and gives [`Config::release_memory`], without which memory the program's allocator keeps after it was
-//! freed counts as used. It writes its log to stderr (level `info`);
+//! freed counts as used. So that a request which takes more memory than there is ends with an error, and not the whole
+//! program, two things are needed: the global allocator is an [`Allocator`] around the one of your choice, and the
+//! program is built with `RUSTC_BOOTSTRAP=cdb_alloc` in the environment (`[env]` of its `.cargo/config.toml`), which
+//! lets one small crate, `cdb-alloc`, use an interface that is not stable yet. Without them the log warns at the start.
+//! The library writes its log to stderr (level `info`);
 //! [`init_logging`] changes the level and format and is never called by the library. Its threads for vector graph
 //! builds, segment builds, the slow log and trace export, once started, stay for the life of the process, and
 //! it uses rayon's global thread pool. Some rarely used settings are read from the environment only
@@ -62,6 +66,7 @@ mod anatests;
 mod api;
 mod auth;
 mod brstem;
+mod btree;
 mod byquery;
 mod charfilter;
 mod cjkfilters;
@@ -92,6 +97,8 @@ mod hitfields;
 mod hll;
 mod hll_tables;
 mod hnsw;
+#[cfg(test)]
+mod hostile_tests;
 mod http;
 mod idtable;
 mod ilm;
@@ -103,6 +110,7 @@ mod ip;
 mod jmap;
 mod join;
 mod joinagg;
+mod jsheap;
 mod kstem;
 mod kuromoji;
 mod kvglue;
@@ -110,6 +118,7 @@ mod langstem;
 mod lattice;
 mod mapping;
 mod marks;
+mod masks;
 mod mcp;
 mod memgov;
 mod merge_policy;
@@ -130,6 +139,7 @@ mod percolate;
 mod phrase;
 mod phrasematch;
 mod pipeline;
+mod pools;
 mod qmem;
 mod qrules;
 mod qsyntax;
@@ -137,6 +147,8 @@ mod query;
 mod querystring;
 mod raft;
 mod ranges;
+#[cfg(test)]
+mod regress;
 mod retrievers;
 mod rewrite;
 mod rights;
@@ -188,6 +200,9 @@ mod vixpart;
 pub use auth::{Credential, Role};
 pub use embed::{Builder, Server, StopHandle};
 pub use http::Limits as HttpLimits;
+pub use memgov::{allocated, Allocator};
+#[doc(hidden)]
+pub use memgov::{pretend, watch_unstoppable, UNSTOPPABLE};
 pub use routes::{encode_segment, Database, Request, Response};
 pub use settings::{help, init_logging, ClusterConfig, Config, Error, KvConfig, McpConfig, TlsConfig};
 

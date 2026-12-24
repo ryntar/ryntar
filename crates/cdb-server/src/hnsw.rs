@@ -19,11 +19,11 @@
 //! (level 0 first) — for the upper levels the count and the nodes (delta varints) — and per node its degree
 //! and its sorted neighbours (delta varints).
 
+use cdb_common::sync::Mutex;
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::Mutex;
 
 /// Similarity between two stored vectors of a field (larger — closer).
 pub trait Space: Sync {
@@ -517,11 +517,34 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
     if threads <= 1 || n < 20_000 {
         work();
     } else {
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(work);
-            }
+        // (each may be ended for want of memory where the caller may: then the build is)
+        use crate::memgov;
+        let ended = cdb_common::thread::scope(|s| {
+            let all: Vec<_> = (0..threads)
+                .map(|_| {
+                    s.spawn(memgov::along(|| {
+                        let r = memgov::guarded(|| {
+                            work();
+                            Ok(())
+                        });
+                        if r.is_err() {
+                            // (nothing is left for the others: what they build is of no use)
+                            next.store(n, AtomicOrdering::Relaxed);
+                        }
+                        r
+                    }))
+                })
+                .collect();
+            // (all of them are waited for)
+            let all: Vec<_> = all.into_iter().map(|t| t.join()).collect();
+            all.into_iter().find_map(|r| match r {
+                Ok(r) => r.err(),
+                Err(p) => std::panic::resume_unwind(p),
+            })
         });
+        if let Some(e) = ended {
+            memgov::raise(e);
+        }
     }
     b.freeze()
 }

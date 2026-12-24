@@ -5,8 +5,8 @@
 //! `KatakanaRomanizer`.
 use crate::analysis::Token;
 use crate::kuromoji::katakana_of;
+use cdb_common::sync::LazyLock;
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 // ------------------------------------------------------------------ readings
 
@@ -48,7 +48,11 @@ fn romanize(s: &str) -> String {
 pub fn reading_form(romaji: bool, mut toks: Vec<Token>) -> Vec<Token> {
     for t in &mut toks {
         let reading = match t.attr.as_ref().and_then(|a| a.japanese_reading()) {
-            Some(r) => Some(r.to_string()),
+            Some(r) => {
+                // (one of a user dictionary may be of any length; in Latin letters up to three times as long)
+                crate::analysis::charge(r.len() * if romaji { 4 } else { 1 });
+                Some(r.to_string())
+            }
             None if t.term.chars().any(|c| ('\u{3041}'..='\u{3096}').contains(&c)) => Some(katakana_of(&t.term)),
             None => None,
         };
@@ -124,14 +128,16 @@ impl Decimal {
         self
     }
     fn plus(mut self, mut other: Decimal) -> Decimal {
-        let scale = self.part.len().max(other.part.len());
-        self.part.resize(scale, 0);
-        other.part.resize(scale, 0);
+        // (into the longer of each: a sum of many small numbers does not walk a long one for every one of them)
+        if self.part.len() < other.part.len() {
+            std::mem::swap(&mut self.part, &mut other.part);
+        }
         if self.whole.len() < other.whole.len() {
-            std::mem::swap(&mut self, &mut other);
+            std::mem::swap(&mut self.whole, &mut other.whole);
         }
         let mut carry = 0;
-        for (a, b) in self.part.iter_mut().zip(&other.part).rev() {
+        let common = other.part.len();
+        for (a, b) in self.part[..common].iter_mut().zip(&other.part).rev() {
             let sum = *a + b + carry;
             (*a, carry) = (sum % 10, sum / 10);
         }
@@ -362,6 +368,8 @@ fn keystrokes(reading: &str) -> Vec<String> {
             full |= out.len() > most;
             out.truncate(most);
         } else {
+            let made = out.first().map_or(0, |w| w.len() + 4) + std::mem::size_of::<String>();
+            crate::analysis::charge(latin.len() * out.len() * made);
             out = latin
                 .iter()
                 .flat_map(|l| out.iter().map(move |before| format!("{before}{l}")))
@@ -373,8 +381,13 @@ fn keystrokes(reading: &str) -> Vec<String> {
             out.truncate(MAX_SPELLINGS);
         }
     }
+    let rest = &reading[bounds[i]..];
+    if let Some(w) = out.first() {
+        // (what no syllable is known for goes to every spelling)
+        out.truncate((MAX_SPELLED / (w.len() + rest.len()).max(1)).max(1));
+    }
     for o in &mut out {
-        o.push_str(&reading[bounds[i]..]);
+        o.push_str(rest);
     }
     out
 }
@@ -409,7 +422,10 @@ pub fn completion(query: bool, toks: Vec<Token>) -> Vec<Token> {
     let mut pending: Option<Pending> = None;
     for t in toks {
         let reading = match t.attr.filter(|a| a.korean_tag.is_none()).and_then(|a| a.reading) {
-            Some(r) => r.into_string(),
+            Some(r) => {
+                crate::analysis::charge(r.len());
+                r.to_string()
+            }
             None if kana(&t.term) => t
                 .term
                 .chars()

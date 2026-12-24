@@ -1,7 +1,7 @@
 //! Scored full-text queries without dense score arrays (plan tasks 6.4, 6.5).
 //!
 //! A scored request sorted by `_score` alone whose query is made of text terms, `match` (operator `or`/`and`,
-//! `minimum_should_match`), `match_phrase` (any slop) and `bool` over those (with constant-score clauses and
+//! `minimum_should_match`), `match_phrase` and `match_phrase_prefix` (any slop) and `bool` over those (with constant-score clauses and
 //! any filters) is ranked here instead of through the legacy evaluator's per-segment score vectors:
 //!
 //! 1. **Shard plan** ([`plan`]): the query is analyzed once per shard and request, and the BM25 statistics
@@ -33,13 +33,14 @@ use super::leaf_text::{CursorVerifier, TermDocs, TermScorer};
 use crate::error::{EsError, EsResult};
 use crate::index::{Dv, SegState};
 use crate::mapping::{FType, FieldDef};
+use crate::phrasematch::Repeats;
 use crate::query::{fuzz_edits, parse_msm, value_text, Fuzz, ShardCtx, Q};
 use crate::scoreform::both;
 use crate::search::{Cand, SearchReq, SK};
 use crate::text::{idf, Bm25, TextField};
 use crate::textfmt::{TermInfo, NO_MORE};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
-use std::sync::Arc;
 
 /// A segment's matches of a query in row order, with their scores. `next`/`advance` cannot fail: a read
 /// error ends the iteration and is reported by `status`.
@@ -81,6 +82,15 @@ pub(crate) enum Node {
         sim: Arc<Bm25>,
         /// per term: as `Term::pre`
         pre: Vec<Pre>,
+    },
+    /// `match_phrase_prefix` of several words: `lead`, then any of the terms the last word expands to
+    PhrasePrefix {
+        f: FieldDef,
+        lead: Vec<String>,
+        last: Arc<crate::query::Expansion>,
+        offs: Vec<u32>,
+        slop: u32,
+        sim: Arc<Bm25>,
     },
     /// `match` of several terms: at least `min` of the parts
     Sum {
@@ -359,6 +369,62 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 pre,
             }
         }
+        Q::MatchPhrasePrefix {
+            field,
+            query,
+            slop,
+            max_expansions,
+            boost,
+            analyzer,
+        } => {
+            let Some(f) = text_field(ctx, field) else {
+                return Ok(None);
+            };
+            let mut toks = ctx.search_analyzer(f, analyzer.as_deref())?.analyze(query);
+            let Some(end) = toks.pop() else {
+                return Ok(Some(Node::Nothing));
+            };
+            if toks.len() >= MAX_PARTS {
+                return Ok(None);
+            }
+            let (dc, ttf) = if scored { ctx.field_stats(f)? } else { (0, 0) };
+            let last = ctx.prefix_expansion(f, &end.term, *max_expansions, scored, dc)?;
+            if last.terms.is_empty() {
+                return Ok(Some(Node::Nothing));
+            }
+            if toks.is_empty() {
+                // a single position: a disjunction of the terms, each scored on its own
+                if last.terms.len() > MAX_PARTS {
+                    return Ok(None);
+                }
+                let mut parts = Vec::with_capacity(last.terms.len());
+                for (t, _) in &last.terms {
+                    parts.push(term_node(ctx, f, t.clone(), *boost, scored)?);
+                }
+                if parts.len() == 1 {
+                    return Ok(parts.pop());
+                }
+                return Ok(Some(Node::Sum { parts, min: 1 }));
+            }
+            let sim = if scored {
+                let mut sum_idf = last.sum_idf;
+                for t in &toks {
+                    sum_idf += idf(ctx.doc_freq(f, &t.term)?, dc) as f64;
+                }
+                ctx.bm25(*boost, sum_idf as f32, dc, ttf)
+            } else {
+                Bm25::new(0.0, 0.0, 0, 0)
+            };
+            let base = toks[0].pos;
+            Node::PhrasePrefix {
+                f: f.clone(),
+                offs: toks.iter().map(|t| t.pos - base).chain([end.pos - base]).collect(),
+                lead: toks.into_iter().map(|t| t.term).collect(),
+                last,
+                slop: *slop,
+                sim: Arc::new(sim),
+            }
+        }
         Q::Fuzzy {
             field,
             value,
@@ -531,6 +597,14 @@ pub(crate) enum Bound {
         slop: u32,
         sim: Arc<Bm25>,
     },
+    /// `None`: a word of the phrase is not in the segment
+    PhrasePrefix {
+        terms: Option<(Vec<TermDocs>, Vec<TermDocs>)>,
+        offs: Vec<u32>,
+        slop: u32,
+        repeats: Repeats,
+        sim: Arc<Bm25>,
+    },
     Sum {
         parts: Vec<Bound>,
         min: usize,
@@ -602,6 +676,44 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
                 terms: (ts.len() == terms.len()).then_some(ts),
                 offs: offs.clone(),
                 slop: *slop,
+                sim: sim.clone(),
+            }
+        }
+        Node::PhrasePrefix {
+            f,
+            lead,
+            last,
+            offs,
+            slop,
+            sim,
+        } => {
+            let tf = ctx.seg_text_field(st, f)?;
+            let mut ls = Vec::with_capacity(lead.len());
+            for t in lead {
+                match TermDocs::open(tf.clone(), t)? {
+                    Some(t) => ls.push(t),
+                    None => break,
+                }
+            }
+            let mut any = Vec::new();
+            if ls.len() == lead.len() {
+                for (t, _) in &last.terms {
+                    any.extend(TermDocs::open(tf.clone(), t)?);
+                }
+            }
+            // (which positions share words is told by the terms of the shard, not of the segment)
+            let repeats = if *slop > 0 {
+                let ends: Vec<&str> = last.terms.iter().map(|(t, _)| t.as_str()).collect();
+                let words: Vec<[&str; 1]> = lead.iter().map(|t| [t.as_str()]).collect();
+                Repeats::of(&words.iter().map(|w| &w[..]).chain([&ends[..]]).collect::<Vec<_>>())
+            } else {
+                Repeats::default()
+            };
+            Bound::PhrasePrefix {
+                terms: (!any.is_empty()).then_some((ls, any)),
+                offs: offs.clone(),
+                slop: *slop,
+                repeats,
                 sim: sim.clone(),
             }
         }
@@ -740,7 +852,10 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
 /// The scorer of a bound plan.
 pub(crate) fn scorer(b: &Bound) -> EsResult<Box<dyn DocScorer + '_>> {
     Ok(match b {
-        Bound::Nothing | Bound::Term { t: None, .. } | Bound::Phrase { terms: None, .. } => Box::new(Empty),
+        Bound::Nothing
+        | Bound::Term { t: None, .. }
+        | Bound::Phrase { terms: None, .. }
+        | Bound::PhrasePrefix { terms: None, .. } => Box::new(Empty),
         Bound::Term { t: Some(t), sim } => Box::new(TermScorer::new(t, sim)?),
         Bound::Codes { docs, table, dv } => Box::new(CodeScorer::new(docs, table, dv)),
         Bound::Sparse { docs, scores } => Box::new(SparseScorer::new(docs, scores)),
@@ -754,7 +869,14 @@ pub(crate) fn scorer(b: &Bound) -> EsResult<Box<dyn DocScorer + '_>> {
             offs,
             slop,
             sim,
-        } => Box::new(PhraseScorer::new(ts, offs, *slop, sim)?),
+        } => Box::new(PhraseScorer::new(ts, offs, *slop, sim)?.start()),
+        Bound::PhrasePrefix {
+            terms: Some((lead, last)),
+            offs,
+            slop,
+            repeats,
+            sim,
+        } => Box::new(PhraseScorer::with_prefix(lead, last, offs, *slop, repeats.clone(), sim)?.start()),
         Bound::Sum { parts, min } => {
             let ps: Vec<Box<dyn DocScorer + '_>> = parts.iter().map(scorer).collect::<EsResult<_>>()?;
             if *min >= ps.len() {
@@ -1470,7 +1592,10 @@ struct BoolScorer<'a> {
 fn part_scorer(p: &BPart) -> EsResult<Box<dyn DocScorer + '_>> {
     Ok(match p {
         BPart::Scored(b) => scorer(b)?,
-        BPart::Const(c, v) => Box::new(ConstScorer::new(c.bitmap(None)?, *v)),
+        BPart::Const(c, v) => {
+            crate::memgov::check_search("<bitmap>")?;
+            Box::new(ConstScorer::new(c.bitmap(None)?, *v))
+        }
     })
 }
 
@@ -1731,11 +1856,11 @@ impl DocScorer for BoolScorer<'_> {
 
 // ------------------------------------------------------------------------------------------ unscored clause
 
-/// A `match` of several terms or a `match_phrase` compiled for a segment where nothing is scored (filter
+/// A `match` of several terms, a `match_phrase` or a `match_phrase_prefix` compiled for a segment where nothing is scored (filter
 /// context, or a request without scores): its rows are those its scorer visits (deleted rows included, as
 /// the clause contract allows). `None` when the plan does not cover the query.
 pub(crate) fn text_clause(ctx: &ShardCtx, q: &Q, st: &SegState) -> EsResult<Option<Box<dyn Clause>>> {
-    if !matches!(q, Q::Match { .. } | Q::MatchPhrase { .. }) {
+    if !matches!(q, Q::Match { .. } | Q::MatchPhrase { .. } | Q::MatchPhrasePrefix { .. }) {
         return Ok(None);
     }
     let Some(node) = plan_with(ctx, q, false)? else {
@@ -1749,13 +1874,24 @@ pub(crate) fn text_clause(ctx: &ShardCtx, q: &Q, st: &SegState) -> EsResult<Opti
         b,
         rows: st.seg.rows,
         est,
+        all: Default::default(),
     })))
 }
 
 fn estimate(b: &Bound, rows: u32) -> super::clause::Est {
     use super::clause::Est;
     match b {
-        Bound::Nothing | Bound::Term { t: None, .. } | Bound::Phrase { terms: None, .. } => Est::exact(0),
+        Bound::Nothing
+        | Bound::Term { t: None, .. }
+        | Bound::Phrase { terms: None, .. }
+        | Bound::PhrasePrefix { terms: None, .. } => Est::exact(0),
+        Bound::PhrasePrefix {
+            terms: Some((lead, last)),
+            ..
+        } => {
+            let any = last.iter().map(TermDocs::df).sum::<u64>();
+            Est::bound(lead.iter().map(TermDocs::df).fold(any, u64::min))
+        }
         Bound::Term { t: Some(t), .. } => Est::exact(t.df()),
         Bound::Phrase { terms: Some(ts), .. } => Est::bound(ts.iter().map(|t| t.df()).min().unwrap_or(0)),
         Bound::Sum { parts, min } => {
@@ -1784,6 +1920,8 @@ struct TextClause {
     b: Bound,
     rows: u32,
     est: super::clause::Est,
+    /// every match, once something asked for all of them
+    all: cdb_common::sync::OnceLock<RoaringBitmap>,
 }
 
 impl TextClause {
@@ -1799,6 +1937,59 @@ impl TextClause {
         s.status()?;
         Ok(out)
     }
+
+    /// The terms of the segment, when the rows are those of any of them.
+    fn any_term(&self) -> Option<Vec<&TermDocs>> {
+        let Bound::Sum { parts, min: 0 | 1 } = &self.b else {
+            return None;
+        };
+        parts
+            .iter()
+            .filter(|p| !matches!(p, Bound::Term { t: None, .. }))
+            .map(|p| match p {
+                Bound::Term { t, .. } => t.as_ref(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn all(&self) -> EsResult<&RoaringBitmap> {
+        if self.all.get().is_none() {
+            let all = self.bitmap_in(0, self.rows)?;
+            let _ = self.all.set(all);
+        }
+        Ok(self.all.get_or_init(RoaringBitmap::new))
+    }
+
+    /// The rows in `lo..hi` as a bitmap. A disjunction of terms sets the bits of each term's postings: a merge
+    /// of the cursors in row order costs every row a look at every term.
+    fn bitmap_in(&self, lo: u32, hi: u32) -> EsResult<RoaringBitmap> {
+        use super::leaf_text::sorted_bitmap;
+        let hi = hi.min(self.rows);
+        let span = hi.saturating_sub(lo);
+        let Some(terms) = self
+            .any_term()
+            .filter(|t| t.iter().map(|t| t.df()).sum::<u64>() * 64 >= span as u64)
+        else {
+            return Ok(sorted_bitmap(&self.rows_in(lo, hi)?, span));
+        };
+        let base = lo & !63;
+        let mut words = vec![0u64; ((hi.max(base) - base) as usize).div_ceil(64)];
+        for t in terms {
+            let mut c = t.cursor()?;
+            let mut d = c.advance(lo);
+            while d < hi {
+                words[((d - base) / 64) as usize] |= 1 << (d % 64);
+                d = c.next();
+            }
+            c.status()?;
+        }
+        let mut sink = super::clause::BitSink::new();
+        for (i, w) in words.iter().enumerate().filter(|(_, w)| **w != 0) {
+            sink.put_word(base + i as u32 * 64, *w);
+        }
+        Ok(sink.finish())
+    }
 }
 
 /// Membership by a scorer advanced to each row asked (a new scorer when a row goes back).
@@ -1806,12 +1997,129 @@ struct ScorerVerifier<'a> {
     b: &'a Bound,
     s: Box<dyn DocScorer + 'a>,
     last: u32,
+    /// how many times a row went back
+    back: u32,
+    /// all matches, once rows went back often: a new scorer may read the lists of its words to the first match
+    all: Option<RoaringBitmap>,
+}
+
+/// New scorers a verifier makes before it reads all matches instead.
+const MAX_BACK: u32 = if cfg!(test) { 1 } else { 16 };
+
+/// The words of a clause asked for one row at a time.
+enum Words<'a> {
+    /// any of these terms, the most frequent first
+    Any(Vec<CursorVerifier<'a>>),
+    Phrase(Box<PhraseScorer<'a>>),
+}
+
+impl<'a> Words<'a> {
+    /// `None`: another kind of query, or a word of the phrase is not in the segment.
+    fn of(c: &'a TextClause) -> EsResult<Option<Words<'a>>> {
+        if let Some(mut terms) = c.any_term() {
+            terms.sort_by_key(|t| std::cmp::Reverse(t.df()));
+            return Ok(Some(Words::Any(
+                terms.into_iter().map(CursorVerifier::new).collect::<EsResult<_>>()?,
+            )));
+        }
+        Ok(match &c.b {
+            Bound::Phrase {
+                terms: Some(ts),
+                offs,
+                slop,
+                sim,
+            } => Some(Words::Phrase(Box::new(PhraseScorer::new(ts, offs, *slop, sim)?))),
+            Bound::PhrasePrefix {
+                terms: Some((lead, last)),
+                offs,
+                slop,
+                repeats,
+                sim,
+            } => Some(Words::Phrase(Box::new(PhraseScorer::with_prefix(
+                lead,
+                last,
+                offs,
+                *slop,
+                repeats.clone(),
+                sim,
+            )?))),
+            _ => None,
+        })
+    }
+
+    /// The words, and the rows read to find every match.
+    fn size(&self, c: &TextClause) -> (usize, u64) {
+        match self {
+            Words::Any(t) => (t.len(), c.est.rows),
+            Words::Phrase(p) => p.size(),
+        }
+    }
+
+    fn contains(&mut self, row: u32) -> EsResult<bool> {
+        match self {
+            Words::Any(terms) => {
+                for t in terms {
+                    if t.contains(row)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Words::Phrase(p) => p.is_match(row),
+        }
+    }
+}
+
+/// Membership by the cursors of the words advanced to each row asked. A row that goes back starts them again (a
+/// block of each is read); once that has cost as much as reading every match, all matches are read instead.
+struct WordsVerifier<'a> {
+    of: &'a TextClause,
+    words: Words<'a>,
+    last: u32,
+    reread: u64,
+}
+
+impl Verifier for WordsVerifier<'_> {
+    fn matches(&mut self, row: u32) -> EsResult<bool> {
+        if let Some(all) = self.of.all.get() {
+            return Ok(all.contains(row));
+        }
+        if row < self.last {
+            let (n, rows) = self.words.size(self.of);
+            self.reread += n as u64 * 128;
+            if self.reread > rows {
+                return Ok(self.of.all()?.contains(row));
+            }
+            if let (Words::Phrase(_), Some(w)) = (&self.words, Words::of(self.of)?) {
+                self.words = w;
+            }
+        }
+        self.last = row;
+        self.words.contains(row)
+    }
 }
 
 impl Verifier for ScorerVerifier<'_> {
     fn matches(&mut self, row: u32) -> EsResult<bool> {
+        if let Some(all) = &self.all {
+            return Ok(all.contains(row));
+        }
         if row < self.last {
             self.s = scorer(self.b)?;
+            self.back += 1;
+            let single = matches!(self.b, Bound::Term { .. } | Bound::Codes { .. } | Bound::Const(..));
+            if self.back > MAX_BACK && !single {
+                let mut all = RoaringBitmap::new();
+                let mut d = self.s.advance(0);
+                while d != NO_MORE {
+                    all.push(d);
+                    d = self.s.advance(d + 1);
+                }
+                self.s.status()?;
+                let found = all.contains(row);
+                self.all = Some(all);
+                return Ok(found);
+            }
         }
         self.last = row;
         let d = self.s.advance(row);
@@ -1829,15 +2137,15 @@ impl Clause for TextClause {
 
     fn bitmap(&self, within: Option<&super::clause::Within>) -> EsResult<RoaringBitmap> {
         use super::clause::Within;
-        use super::leaf_text::sorted_bitmap;
         Ok(match within {
-            None => sorted_bitmap(&self.rows_in(0, self.rows)?, self.rows),
-            Some(Within::Rows(w)) => sorted_bitmap(&self.rows_in(w.start, w.end)?, w.end.saturating_sub(w.start)),
+            None => self.all()?.clone(),
+            Some(Within::Set(set)) if self.all.get().is_some() => self.all()? & *set,
+            Some(Within::Rows(w)) => self.bitmap_in(w.start, w.end)?,
             Some(Within::Set(set)) => {
                 let (Some(lo), Some(hi)) = (set.min(), set.max()) else {
                     return Ok(RoaringBitmap::new());
                 };
-                let mut b = sorted_bitmap(&self.rows_in(lo, hi.saturating_add(1))?, hi - lo + 1);
+                let mut b = self.bitmap_in(lo, hi.saturating_add(1))?;
                 b &= *set;
                 b
             }
@@ -1845,8 +2153,26 @@ impl Clause for TextClause {
     }
 
     fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
+        match Words::of(self) {
+            Ok(None) => {}
+            Ok(Some(words)) => {
+                return Some(Box::new(WordsVerifier {
+                    of: self,
+                    words,
+                    last: 0,
+                    reread: 0,
+                }))
+            }
+            Err(e) => return Some(Box::new(super::leaf_text::Failed(e))),
+        }
         Some(match scorer(&self.b) {
-            Ok(s) => Box::new(ScorerVerifier { b: &self.b, s, last: 0 }),
+            Ok(s) => Box::new(ScorerVerifier {
+                b: &self.b,
+                s,
+                last: 0,
+                back: 0,
+                all: None,
+            }),
             Err(e) => Box::new(super::leaf_text::Failed(e)),
         })
     }
@@ -2106,13 +2432,18 @@ fn scored_topk_run(
     // count while the total is at most the cap (one more row tells that it is above)
     let cap = req.track_total;
     let mut total = 0u64;
-    let mut heap: std::collections::BinaryHeap<Entry> = std::collections::BinaryHeap::with_capacity(k + 1);
+    let mut heap: std::collections::BinaryHeap<Entry> = {
+        // (no more than the shard has: `k` is what the request says)
+        let rows: usize = segs.iter().map(|s| s.seg.rows as usize).sum();
+        std::collections::BinaryHeap::with_capacity(k.min(rows) + 1)
+    };
     let mut max_score = f32::NEG_INFINITY;
     let mut doc_base = 0i64;
     // the count the shards of the request share (`window::SharedTotal`): read as the segments start, added to
     // only once the shard is ranked here (a shard that leaves the plan for the legacy path counts again there)
     let shared = super::window::current_total();
     for (si, st) in segs.iter().enumerate() {
+        ctx.next_segment();
         let _t = crate::obs::timer(
             &trace,
             2,
@@ -2358,6 +2689,66 @@ mod tests {
             }
         }
         assert!(SHARDS_RANKED.load(Relaxed) > ranked);
+    }
+
+    /// `match_phrase_prefix` (one word and several, a repeated word, `slop`, few expansions, words no segment or
+    /// not every segment has) ranks on the scorers, filters and sorts by a field as the legacy evaluation does.
+    #[test]
+    fn phrase_prefixes_rank_on_the_scorers_as_legacy() {
+        let s = places();
+        let mut some = 0;
+        for text in [
+            "geo",
+            "s",
+            "york",
+            "san jo",
+            "san y",
+            "new york",
+            "newport s",
+            "york new yo",
+            "jose san j",
+            "san san s",
+            "zz",
+            "zz s",
+            "san zz",
+            "",
+        ] {
+            for (slop, max) in [(0, 50), (0, 1), (2, 50), (1, 2)] {
+                for field in ["name", "alt"] {
+                    let q = json!({"match_phrase_prefix": {field: {"query": text, "slop": slop, "max_expansions": max,
+                        "boost": 1.5}}});
+                    for (body, ranked) in [
+                        (json!({"query": q}), true),
+                        (json!({"query": q, "size": 3, "track_total_hits": 5}), true),
+                        (json!({"query": q, "size": 200, "track_total_hits": true}), true),
+                        (
+                            json!({"query": {"bool": {"must": q, "filter": {"term": {"cc": "us"}}}}}),
+                            true,
+                        ),
+                        (json!({"query": q, "sort": [{"k": "desc"}, "_doc"]}), false),
+                        (
+                            json!({"query": {"bool": {"must_not": q}}, "size": 30, "sort": ["k", "_doc"]}),
+                            false,
+                        ),
+                        (
+                            json!({"query": q, "size": 0, "aggs": {"k": {"terms": {"field": "k"}}}}),
+                            false,
+                        ),
+                    ] {
+                        let before = SHARDS_RANKED.load(Relaxed);
+                        let (old, new) = run_both_at(&s, "/pl/_search", &body);
+                        assert_eq!(old.0, 200, "{body}\n{}", old.1);
+                        assert_same(&old, &new).unwrap_or_else(|d| panic!("{body}\n{d}"));
+                        assert!(
+                            !ranked || SHARDS_RANKED.load(Relaxed) > before,
+                            "not ranked on the scorers: {body}"
+                        );
+                        some += (new.1["hits"]["total"]["value"].as_u64() > Some(0)) as u32;
+                    }
+                }
+            }
+        }
+        assert!(some > 300, "too few matches: {some}");
     }
 
     /// A conjunction whose rows all score the same (a prefix, constant, and a term of a one-token field): once

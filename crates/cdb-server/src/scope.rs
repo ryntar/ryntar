@@ -190,7 +190,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         // (the search of an application is a request of its own, on the indices the application names)
         ["_application", "search_application", _, "_search"] => Handler,
         ["_application", ..] | ["_query_rules", ..] => cluster,
-        ["_security", "_authenticate"] | ["_security", "user", "_has_privileges"] => Open,
+        ["_security", "_authenticate"] if matches!(method, "GET" | "HEAD") => Open,
+        ["_security", "user", "_has_privileges"] if matches!(method, "GET" | "POST") => Open,
         ["_security", ..] => Cluster(Role::Admin),
         ["_render", "template"] | ["_render", "template", _] => cluster,
         ["_search", "template"] => Insert(0, Any),
@@ -429,19 +430,39 @@ fn expand(
     }
     let mut out: Vec<String> = Vec::new();
     let mut refused: Vec<&str> = Vec::new();
+    // (of `out`, and the parts looked at since the last that took names away)
+    let there = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
+    let mut seen: std::collections::HashSet<&str> = Default::default();
+    // (taken away since the last that added names)
+    let mut gone: std::collections::HashSet<&str> = Default::default();
     let add = |n: &str, out: &mut Vec<String>| {
-        if !out.iter().any(|o| o == n) {
+        if there.borrow_mut().insert(n.to_string()) {
             out.push(n.to_string());
         }
     };
     let expr = if expr.trim().is_empty() { "*" } else { expr };
+    // (each is matched with every name there is)
+    if expr.matches(',').count() > MAX_EXPR_PARTS {
+        return Err(EsError::illegal(format!(
+            "the index expression has more than [{MAX_EXPR_PARTS}] names"
+        )));
+    }
     for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         if let Some(not) = part.strip_prefix('-') {
             // it takes away names found so far, as in Elasticsearch: an index that is also reached through a
             // permitted alias stays. Left to the resolver it would hide that one too
-            out.retain(|n| n != not && !util::wildcard(not, n));
+            if !gone.insert(not) {
+                continue;
+            }
+            out.retain(|n| n != not && !util::named(not, n));
+            *there.borrow_mut() = out.iter().cloned().collect();
+            seen.clear();
             continue;
         }
+        if !seen.insert(part) {
+            continue;
+        }
+        gone.clear();
         let part = if part == "_all" { "*" } else { part };
         if !part.contains(['*', '?']) {
             if ok(part) {
@@ -453,21 +474,21 @@ fn expand(
         }
         if matches!(names, Names::Any | Names::Listed | Names::Indices) {
             for n in cat.indices.keys() {
-                if !n.starts_with('.') && util::wildcard(part, n) && ok(n) {
+                if !n.starts_with('.') && util::named(part, n) && ok(n) {
                     add(n, &mut out);
                 }
             }
         }
         if matches!(names, Names::Any | Names::Listed | Names::Aliases) {
             for n in cat.aliases.keys() {
-                if util::wildcard(part, n) && ok(n) {
+                if util::named(part, n) && ok(n) {
                     add(n, &mut out);
                 }
             }
         }
         if matches!(names, Names::Any | Names::Listed | Names::Streams) {
             for n in cat.meta.get("data_streams").into_iter().flat_map(|d| d.keys()) {
-                if util::wildcard(part, n) && ok(n) {
+                if util::named(part, n) && ok(n) {
                     add(n, &mut out);
                 }
             }
@@ -489,6 +510,9 @@ fn expand(
         out.join(",")
     })
 }
+
+/// The names and wildcards of one index expression.
+const MAX_EXPR_PARTS: usize = 10_000;
 
 /// Whether the caller may not read `name`, which is not a wildcard.
 pub(crate) fn denies(srv: &Server, name: &str) -> bool {
@@ -541,6 +565,72 @@ pub(crate) fn check_write(srv: &Server, name: &str) -> EsResult<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// The indices that the caller reaches only through the filter of the alias `name`.
+fn hidden_behind(srv: &Server, cred: &Credential, name: &str) -> Vec<String> {
+    let cat = srv.cat();
+    if !cat.aliases.contains_key(name) {
+        return Vec::new();
+    }
+    let hides = |i: &str| !permitted(&cat, cred, Role::Read, i);
+    let filtered = cat.alias_filters(name).into_iter().filter(|(_, f)| f.is_some());
+    filtered.map(|(i, _)| i).filter(|i| hides(i)).collect()
+}
+
+/// Refuses a caller who reaches the document `id` only through an alias whose filter hides it. The index behind the
+/// alias is not theirs, so the filter holds for reads and writes by id as well as for searches. (Elasticsearch
+/// ignores the filter here; it has document level security instead.) A document that does not exist is no secret.
+///
+/// `last`: what is behind the name of the call before, for the many documents of one request.
+pub(crate) fn check_doc(
+    srv: &Server,
+    name: &str,
+    id: &str,
+    routing: Option<&str>,
+    last: &mut Option<(String, Vec<String>)>,
+) -> EsResult<()> {
+    let Some(cred) = limited() else { return Ok(()) };
+    if last.as_ref().is_none_or(|(n, _)| n != name) {
+        *last = Some((name.to_string(), hidden_behind(srv, cred, name)));
+    }
+    let behind = last.as_ref().map_or(&[][..], |(_, b)| b);
+    if behind.is_empty() {
+        return Ok(());
+    }
+    let routing = srv
+        .write_routing(name, routing)
+        .unwrap_or_else(|_| routing.map(String::from));
+    for index in behind {
+        let own = util::url_encode(index);
+        let seen = || {
+            let mut query = vec![("_source".to_string(), "false".to_string())];
+            query.extend(routing.iter().map(|r| ("routing".to_string(), r.clone())));
+            let path = format!("/{own}/_doc/{}", util::url_encode(id));
+            let (status, doc) = with_names([index.clone()], || srv.call("GET", &path, query, &J::Null));
+            if status == 404 {
+                return Some(true);
+            }
+            let find = serde_json::json!({
+                "size": 1, "_source": false, "seq_no_primary_term": true,
+                "query": {"bool": {"filter": [{"ids": {"values": [id]}}, {"term": {"_index": index}}]}},
+            });
+            let (_, found) = srv.call("POST", &format!("/{}/_search", util::url_encode(name)), vec![], &find);
+            let hit = &found["hits"]["hits"][0]["_seq_no"];
+            // (the search may still see an older version of the document)
+            (hit.is_u64() && *hit == doc["_seq_no"]).then_some(true)
+        };
+        let shown = seen().is_some() || {
+            with_names([index.clone()], || {
+                srv.call("POST", &format!("/{own}/_refresh"), vec![], &J::Null)
+            });
+            seen().is_some()
+        };
+        if !shown {
+            return Err(denied(cred, action("GET", &["_doc"]), &[name]));
+        }
+    }
+    Ok(())
 }
 
 /// Whether the caller may know of the index, alias or data stream `name`.
@@ -657,6 +747,9 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
             }
             if state {
                 return Err(denied(cred, STATE, &[]));
+            }
+            if let [name, "_doc" | "_source" | "_create" | "_update" | "_termvectors", id, ..] = parts.as_slice() {
+                check_doc(srv, name, id, req.param("routing"), &mut None)?;
             }
             if let (Place::Path([(i, _), (a, Names::Aliases)]), true) = (place, act.0 == "indices:admin/aliases") {
                 // a wildcard among aliases means those of the indices
@@ -950,6 +1043,10 @@ mod tests {
             ("GET /open1,secret/_doc/1", ""),
             ("GET /open*,secret/_source/1", ""),
             ("GET /secret/_source/1", ""),
+            ("GET /openalias/_doc/1", ""),
+            ("GET /openalias/_source/1", ""),
+            ("GET /openalias/_termvectors/1?fields=t", ""),
+            ("POST /openalias/_mget", r#"{"ids":["1"]}"#),
             ("GET /secret/_explain/1", r#"{"query":{"match_all":{}}}"#),
             ("GET /open1,secret/_termvectors/1?fields=t", ""),
             ("POST /secret/_terms_enum", r#"{"field":"k","string":"T"}"#),
@@ -1036,6 +1133,30 @@ mod tests {
             (&g["docs"][0]["found"], &g["docs"][1]["error"]["type"]),
             (&json!(true), &json!("security_exception"))
         );
+        // through an alias with a filter: the documents it shows, by id too
+        good(&s, r, "GET /openalias/_doc/2", "");
+        refused(&s, r, "GET /openalias/_doc/1", "");
+        assert_eq!(text(&s, r, "GET /openalias/_doc/none", "").0, 404);
+        let w = cred(Credential::new("w", "x", Role::None).on(Role::Write, ["open*"]));
+        refused(&s, w, "PUT /openalias/_doc/1", r#"{"k":"x"}"#);
+        refused(&s, w, "DELETE /openalias/_doc/1", "");
+        refused(&s, w, "POST /openalias/_update/1", r#"{"doc":{"k":"shared"}}"#);
+        let b = good(
+            &s,
+            w,
+            "POST /openalias/_bulk",
+            "{\"delete\":{\"_id\":\"1\"}}\n{\"index\":{\"_id\":\"3\"}}\n{\"k\":\"shared\"}\n{\"update\":{\"_id\":\"2\"}}\n{\"doc\":{\"n\":4}}\n",
+        );
+        let st: Vec<J> = b["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i.as_object().unwrap().values().next().unwrap()["status"].clone())
+            .collect();
+        assert_eq!(st, [403, 201, 200], "{b}");
+        // (a document written a moment ago is judged as it is now)
+        good(&s, w, "PUT /openalias/_doc/3", r#"{"k":"other"}"#);
+        refused(&s, w, "GET /openalias/_doc/3", "");
         good(&s, r, "POST /_query", r#"{"query":"FROM open1 | LIMIT 10"}"#);
         assert_eq!(
             good(&s, r, "GET /_data_stream", "")["data_streams"]
@@ -1191,6 +1312,33 @@ mod tests {
         good(&s, m, "GET /_tasks", "");
         refused(&s, m, "GET /_search", "");
         refused(&s, m, "GET /_cat/indices", "");
+    }
+
+    #[test]
+    fn a_limited_caller_may_name_all_it_may_read() {
+        let s = seeded();
+        let names: Vec<String> = (0..300).map(|i| format!("open-many-{i:04}")).collect();
+        for n in &names {
+            good(
+                &s,
+                None,
+                &format!("PUT /{n}"),
+                &format!(r#"{{"aliases":{{"al-{n}":{{}}}}}}"#),
+            );
+        }
+        let a = cred(Credential::new("a", "x", Role::None).on(Role::Write, ["open*", "al-*"]));
+        // (what the client names is all there is)
+        let ix = json!({ "index": names }).to_string();
+        let start = std::time::Instant::now();
+        let r = good(&s, a, "POST /_msearch", &format!("{ix}\n{{\"size\":0}}\n").repeat(20));
+        for one in r["responses"].as_array().unwrap() {
+            assert_eq!(one["status"], 200, "{one}");
+        }
+        eprintln!("20 searches of 300 indices: {:?}", start.elapsed());
+        let ops: String = (0..3000)
+            .map(|i| format!("{{\"index\":{{\"_index\":\"al-{}\"}}}}\n{{\"n\":1}}\n", names[i % 300]))
+            .collect();
+        assert_eq!(good(&s, a, "POST /_bulk", &ops)["errors"], false);
     }
 
     #[test]

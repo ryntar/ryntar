@@ -10,8 +10,9 @@ use crate::multiterm::TermMatcher;
 use crate::query::{limits, ShardCtx};
 use crate::spans::{postings_docs, Rel, SpanQ, UNBOUNDED};
 use crate::text::{Postings, TextField};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 
 /// The end of an iterator.
 const END: i64 = i32::MAX as i64;
@@ -40,6 +41,38 @@ enum Source {
         rel: Rel,
         negate: bool,
     },
+}
+
+impl Source {
+    /// The same digest for equal sources, and for no others. (Of one size: the text of rules in rules multiplies.)
+    fn key(&self) -> [u8; 32] {
+        use sha2::Digest;
+        use Source::*;
+        let of = |name: String, keys: &[[u8; 32]]| -> [u8; 32] {
+            let mut h = sha2::Sha256::new();
+            h.update((name.len() as u64).to_le_bytes());
+            h.update(name);
+            keys.iter().for_each(|k| h.update(k));
+            h.finalize().into()
+        };
+        let list = |name: &str, l: &[Source]| of(name.into(), &l.iter().map(Source::key).collect::<Vec<_>>());
+        match self {
+            Or(l) => {
+                let mut keys: Vec<[u8; 32]> = l.iter().map(Source::key).collect();
+                keys.sort_unstable();
+                of("or".into(), &keys)
+            }
+            Block(l) => list("block", l),
+            Ordered(l) => list("ordered", l),
+            Unordered(l) => list("unordered", l),
+            Repeated(s, n) => of(format!("repeated {n}"), &[s.key()]),
+            MaxGaps(s, n) => of(format!("gaps {n}"), &[s.key()]),
+            Extended(s, a, b) => of(format!("extended {a},{b}"), &[s.key()]),
+            Beside(s, before) => of(format!("beside {before}"), &[s.key()]),
+            Related { a, b, rel, negate } => of(format!("{rel:?} {negate}"), &[a.key(), b.key()]),
+            Nothing | Term(_) | Multi(_) => of(format!("= {self:?}"), &[]),
+        }
+    }
 }
 
 impl PartialEq for Source {
@@ -72,13 +105,20 @@ impl PartialEq for Source {
 
 fn or(parts: Vec<Source>) -> Source {
     let mut set: Vec<Source> = Vec::new();
+    // (the words are looked up: there may be very many)
+    let mut words = HashSet::new();
+    let mut others = HashSet::new();
     for p in parts {
         let each = match p {
             Source::Or(inner) => inner,
             p => vec![p],
         };
         for p in each {
-            if !set.contains(&p) {
+            let new = match &p {
+                Source::Term(t) => words.insert(t.clone()),
+                p => others.insert(p.key()),
+            };
+            if new {
                 set.push(p);
             }
         }
@@ -103,17 +143,23 @@ fn alternatives(s: &Source) -> EsResult<Vec<Source>> {
 /// `of` every row of alternatives of the parts.
 fn pull_up(parts: &[Source], of: impl Fn(Vec<Source>) -> Source) -> EsResult<Vec<Source>> {
     let mut rows: Vec<Vec<Source>> = vec![Vec::new()];
+    // the parts of all rows
+    let mut size = 0usize;
     for p in parts {
         let alt = alternatives(p)?;
+        // (before the copies are made: one part may be a text of any length)
+        size = size
+            .saturating_mul(alt.len())
+            .saturating_add(rows.len().saturating_mul(alt.iter().map(Source::parts).sum()));
+        if rows.len() * alt.len() > 1 && size > MAX_PARTS {
+            return Err(EsError::illegal("Too many disjunctions to expand"));
+        }
         if alt.len() == 1 {
             rows.iter_mut().for_each(|r| r.push(alt[0].clone()));
             continue;
         }
         if rows.len() * alt.len() > limits::MAX_CLAUSE_COUNT {
             return Err(EsError::illegal("Too many disjunctions to expand"));
-        }
-        for r in rows.iter().take(1) {
-            check_copies(alt.len() * rows.len(), &Source::Ordered(r.clone()))?;
         }
         rows = alt
             .iter()
@@ -171,9 +217,27 @@ fn ordered(parts: Vec<Source>) -> Source {
 
 fn unordered(parts: Vec<Source>) -> Source {
     let mut counts: Vec<(Source, usize)> = Vec::new();
+    let mut words: HashMap<String, usize> = HashMap::new();
+    let mut others: HashMap<[u8; 32], usize> = HashMap::new();
     for p in parts {
-        match counts.iter_mut().find(|(s, _)| *s == p) {
-            Some((_, n)) => *n += 1,
+        let at = match &p {
+            Source::Term(t) => match words.get(t) {
+                Some(i) => Some(*i),
+                None => {
+                    words.insert(t.clone(), counts.len());
+                    None
+                }
+            },
+            p => match others.entry(p.key()) {
+                std::collections::hash_map::Entry::Occupied(e) => Some(*e.get()),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(counts.len());
+                    None
+                }
+            },
+        };
+        match at {
+            Some(i) => counts[i].1 += 1,
             None => counts.push((p, 1)),
         }
     }
@@ -572,7 +636,14 @@ impl Node<'_> {
     }
 
     fn intervals(&self, doc: u32) -> Vec<Interval> {
-        let cursors = |v: &[Node]| -> Vec<Cursor> { v.iter().map(|n| Cursor::new(n.intervals(doc))).collect() };
+        let cursors = |v: &[Node]| -> Vec<Cursor> {
+            let one = |n: &Node| {
+                // (every word has its places of its own)
+                crate::memgov::tick("intervals");
+                Cursor::new(n.intervals(doc))
+            };
+            v.iter().map(one).collect()
+        };
         match self {
             Node::Empty => Vec::new(),
             Node::Term(p) => match p.docs.binary_search(&doc) {
@@ -864,6 +935,29 @@ mod tests {
         let mut made = 0;
         let n = (0..100).take_while(|_| count_parts(&big, &mut made).is_ok()).count();
         assert_eq!(n, 7);
+    }
+
+    #[test]
+    fn keys_tell_sources_apart_as_equality_does() {
+        let t = |w: &str| Source::Term(w.into());
+        let all = [
+            t("a"),
+            t("b"),
+            Source::Or(vec![t("a"), t("b")]),
+            Source::Or(vec![t("b"), t("a")]),
+            Source::Ordered(vec![t("a"), t("b")]),
+            Source::Ordered(vec![t("b"), t("a")]),
+            Source::Unordered(vec![t("a"), t("b")]),
+            Source::Block(vec![t("a"), t("b")]),
+            Source::Ordered(vec![Source::Or(vec![t("a"), t("b")]), t("c")]),
+            Source::Ordered(vec![Source::Or(vec![t("b"), t("a")]), t("c")]),
+            Source::Nothing,
+        ];
+        for x in &all {
+            for y in &all {
+                assert_eq!(x.key() == y.key(), x == y, "{x:?} {y:?}");
+            }
+        }
     }
 
     #[test]

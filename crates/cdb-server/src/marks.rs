@@ -15,10 +15,10 @@ use roaring::RoaringBitmap;
 pub(crate) type Value = (usize, Vec<Token>);
 
 /// A marked piece: its bytes in the joined text and the text of the query that found it.
-pub(crate) type Mark = (usize, usize, String);
+pub(crate) type Mark = (usize, usize, cdb_common::sync::Arc<str>);
 
 /// A word of a phrase: a term, or the start of one.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Word {
     Is(String),
     Starts(String),
@@ -70,9 +70,7 @@ pub(crate) fn marks(
 /// Whether the query can mark something in the field.
 pub(crate) fn touches(ctx: &ShardCtx<'_>, q: &Q, field: &str) -> bool {
     match q {
-        Q::MultiMatch { fields, .. } => fields
-            .iter()
-            .any(|(pat, _)| pat == field || crate::util::wildcard(pat, field)),
+        Q::MultiMatch { fields, .. } => ctx.multi_match_names(fields, field),
         // (an error of the query is reported where it is used)
         Q::QueryString { ast, opts } => ctx.query_string(ast, opts).map_or(true, |q| touches(ctx, &q, field)),
         Q::MoreLikeThis(_) => true,
@@ -172,7 +170,7 @@ impl Marker<'_, '_> {
             Q::FunctionScore(fs) => self.query(&fs.query, known, false)?,
             Q::Pinned { organic, .. } => self.query(organic, false, false)? || known || self.matches_row(q)?,
             Q::MoreLikeThis(m) => {
-                let q = ctx.expand_once(std::sync::Arc::as_ptr(m) as usize, || m.expand(ctx))?;
+                let q = ctx.expand_once(cdb_common::sync::Arc::as_ptr(m) as usize, || m.expand(ctx))?;
                 self.query(&q, known, unscored)?
             }
             Q::MultiMatch { .. } => match ctx.multi_match_expand(q) {
@@ -282,7 +280,7 @@ impl Marker<'_, '_> {
         for (base, toks) in self.values {
             let hits = toks.iter().filter(|t| fits(t));
             self.marks
-                .extend(hits.map(|t| (base + t.start as usize, base + t.end as usize, t.term.clone())));
+                .extend(hits.map(|t| (base + t.start as usize, base + t.end as usize, t.term.as_str().into())));
         }
         self.marks.len() > from
     }
@@ -301,7 +299,7 @@ impl Marker<'_, '_> {
             let w = word(p);
             let from = self.marks.len();
             let hit = self.tokens(|t| w.fits(&t.term));
-            self.marks[from..].iter_mut().for_each(|m| m.2 = p.to_string());
+            self.marks[from..].iter_mut().for_each(|m| m.2 = p.into());
             return hit;
         }
         let slots: Vec<(Vec<Word>, u32)> = p
@@ -329,43 +327,72 @@ impl Marker<'_, '_> {
             None => String::new(),
         };
         let name = words.iter().map(|w| name(w)).collect::<Vec<_>>().join(PHRASE_SEP);
+        let name: cdb_common::sync::Arc<str> = name.into();
+        let forward = offs.is_sorted();
+        // the first slot of every word there is, and for each slot which of these it repeats: the places of a word are
+        // collected once
+        let (mut distinct, mut list_of): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::with_capacity(words.len()));
+        let mut known: std::collections::HashMap<&[Word], usize> = Default::default();
+        for (k, w) in words.iter().enumerate() {
+            let l = *known.entry(w).or_insert_with(|| {
+                distinct.push(k);
+                distinct.len() - 1
+            });
+            list_of.push(l);
+        }
         let from = self.marks.len();
         for (base, toks) in self.values {
-            let fits = |k: usize, t: &Token| words[k].iter().any(|w| w.fits(&t.term));
-            let mut pos: Vec<Vec<u32>> = (0..words.len())
-                .map(|k| toks.iter().filter(|t| fits(k, t)).map(|t| t.pos).collect())
-                .collect();
-            if pos.iter().any(|p| p.is_empty()) {
+            // (each word has a place of its own)
+            if words.len() > toks.len() {
                 continue;
             }
-            pos.iter_mut().for_each(|p| p.dedup());
-            let pos: Vec<&[u32]> = pos.iter().map(|p| &p[..]).collect();
-            let mut found: Vec<Vec<u32>> = Vec::new();
-            if slop > 0 && words.len() > 1 {
-                let mut m = Sloppy::new(&pos, &offs, slop, &repeats);
-                while m.next().is_some() {
-                    found.push(m.tokens().collect());
+            let fits = |k: usize, t: &Token| words[k].iter().any(|w| w.fits(&t.term));
+            let mut lists: Vec<Vec<u32>> = Vec::with_capacity(distinct.len());
+            for &k in &distinct {
+                let mut p: Vec<u32> = toks.iter().filter(|t| fits(k, t)).map(|t| t.pos).collect();
+                p.dedup();
+                if p.is_empty() {
+                    break;
                 }
-            } else {
-                for &p in pos[0] {
-                    let at: Vec<u32> = offs.iter().map(|o| p + o - offs[0]).collect();
-                    if at.iter().zip(&pos).all(|(p, l)| l.binary_search(p).is_ok()) {
-                        found.push(at);
-                    }
-                }
+                crate::memgov::tick("highlight");
+                lists.push(p);
             }
-            for at in found {
-                let tokens = at.iter().enumerate().filter_map(|(k, p)| {
+            if lists.len() < distinct.len() {
+                continue;
+            }
+            let pos: Vec<&[u32]> = list_of.iter().map(|&l| &lists[l][..]).collect();
+            let marks = &mut self.marks;
+            // (the words of a phrase come one after another: the first and the last give its bounds)
+            let ends = !apart && forward && toks.is_sorted_by(|a, b| a.start <= b.start && a.end <= b.end);
+            // (slots of the phrase with their places)
+            let mut mark = |at: &[(usize, u32)]| {
+                let tokens = at.iter().filter_map(|(k, p)| {
                     let from = toks.partition_point(|t| t.pos < *p);
                     let mut here = toks[from..].iter().take_while(|t| t.pos == *p);
-                    here.find(|t| fits(k, t))
+                    here.find(|t| fits(*k, t))
                 });
                 let spans = tokens.map(|t| (base + t.start as usize, base + t.end as usize));
                 if apart {
-                    self.marks.extend(spans.map(|(a, b)| (a, b, name.clone())));
+                    marks.extend(spans.map(|(a, b)| (a, b, name.clone())));
                 } else if let Some((a, b)) = spans.reduce(|x, y| (x.0.min(y.0), x.1.max(y.1))) {
-                    self.marks.push((a, b, name.clone()));
+                    marks.push((a, b, name.clone()));
                 }
+            };
+            if slop > 0 && words.len() > 1 {
+                let mut m = Sloppy::new(&pos, &offs, slop, &repeats);
+                while m.next().is_some() {
+                    mark(&m.tokens().enumerate().collect::<Vec<_>>());
+                }
+            } else {
+                crate::query::phrase_starts(&pos, &offs, |p| {
+                    crate::memgov::tick("highlight");
+                    crate::util::in_time();
+                    let at = |k: usize| (k, p + offs[k] - offs[0]);
+                    match ends {
+                        true => mark(&[at(0), at(offs.len() - 1)]),
+                        false => mark(&(0..offs.len()).map(at).collect::<Vec<_>>()),
+                    }
+                });
             }
         }
         self.marks.len() > from

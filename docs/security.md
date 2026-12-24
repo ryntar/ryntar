@@ -106,7 +106,8 @@ index roles register it with `Role::None` and let the database decide.
 What a credential without its role everywhere may do, as in Elasticsearch:
 
 * **Names are checked as they are written.** A permission on an alias gives the documents its filter shows, not the
-  index behind it; one on an index does not cover an alias by another name. An exclusion (`*,-secret`) takes the name
+  index behind it, by search and by id: a document the filter hides is refused with 403 (Elasticsearch ignores the
+  filter for requests by id); one on an index does not cover an alias by another name. An exclusion (`*,-secret`) takes the name
   away, not an alias that leads to it. Backing indices of a data stream follow
   the name of the stream.
 * **Wildcards, `_all` and no index** mean the permitted names they match, and nothing is no error. A name without

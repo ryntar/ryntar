@@ -182,16 +182,15 @@ fn french_norm(mut s: Vec<char>, mut len: usize) -> String {
             };
         }
         let mut ch = s[0];
-        let mut i = 1;
-        while i < len {
-            if s[i] == ch && ch.is_alphabetic() {
-                s.remove(i);
-                len -= 1;
-            } else {
+        let mut kept = 1;
+        for i in 1..len {
+            if s[i] != ch || !ch.is_alphabetic() {
                 ch = s[i];
-                i += 1;
+                s[kept] = ch;
+                kept += 1;
             }
         }
+        len = kept;
     }
     if len > 4 && ends(&s, len, "ie") {
         len -= 2;
@@ -837,7 +836,8 @@ fn rslp_steps(data: &str) -> std::collections::HashMap<String, RslpStep> {
 
 /// `GalicianStemmer` (RSLP-based).
 pub fn galician(w: &str) -> String {
-    static STEPS: std::sync::OnceLock<std::collections::HashMap<String, RslpStep>> = std::sync::OnceLock::new();
+    static STEPS: cdb_common::sync::OnceLock<std::collections::HashMap<String, RslpStep>> =
+        cdb_common::sync::OnceLock::new();
     let steps = STEPS.get_or_init(|| rslp_steps(include_str!("../data/rslp/galician.tsv")));
     let mut s: Vec<char> = w.chars().collect();
     let mut len = s.len();

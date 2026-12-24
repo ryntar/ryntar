@@ -6,8 +6,7 @@
 //! The streams are kept as cluster-wide documents of the section `data_streams`:
 //! `{"template", "generation", "indices": [...]}`.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use cdb_common::sync::Arc;
 
 use serde_json::{json, Value as J};
 
@@ -18,7 +17,7 @@ use crate::index::Index;
 const SECTION: &str = "data_streams";
 /// By index: when it was rolled over, by the stream or alias it was the write index of. The age of an index in its
 /// lifecycle counts from there.
-const ROLLOVERS: &str = "rollovers";
+pub(crate) const ROLLOVERS: &str = "rollovers";
 
 /// `yyyy.MM.dd` of the current day (UTC).
 fn today() -> String {
@@ -41,12 +40,17 @@ fn backing_name(name: &str, generation: u64) -> String {
 }
 
 /// The stream of this name, if there is one.
-pub fn get(srv: &Server, name: &str) -> Option<J> {
-    srv.meta(SECTION).get(name).cloned()
+pub fn get(srv: &Server, name: &str) -> Option<Arc<J>> {
+    srv.meta_doc(SECTION, name)
+}
+
+/// Whether `meta` has a stream of this name.
+pub(crate) fn is_in(meta: &crate::index::MetaDocs, name: &str) -> bool {
+    meta.get(SECTION).is_some_and(|s| s.contains_key(name))
 }
 
 /// Every stream: name → state.
-pub fn all(srv: &Server) -> std::collections::BTreeMap<String, J> {
+pub fn all(srv: &Server) -> crate::index::Docs {
     srv.meta(SECTION)
 }
 
@@ -79,18 +83,42 @@ fn create_backing(srv: &Server, name: &str, index: &str, with: Option<J>) -> EsR
     }
 }
 
+/// The document `now` of a stream with one more index at its end, the generation being that of `next`.
+pub(crate) fn with_index(now: &J, next: &J, index: &str) -> J {
+    let mut d = now.clone();
+    d["generation"] = json!(now["generation"].as_u64().max(next["generation"].as_u64()));
+    let mut all = indices_of(now);
+    if !all.iter().any(|i| i == index) {
+        all.push(index.to_string());
+    }
+    d["indices"] = json!(all);
+    d
+}
+
 /// Creates the backing index `index` of the stream `name`, whose document is `doc` from then on; `old`: the write
 /// index until now, which rolled over. Both or neither where the masters can do that. Where the index was made and the
 /// stream was not told of it (the node stopped between the two), the empty index is taken.
 fn add_backing(srv: &Server, name: &str, index: &str, doc: J, old: Option<&str>) -> EsResult<Arc<Index>> {
     let at = crate::util::now_ms() as u64;
     let told = || get(srv, name).is_some_and(|d| indices_of(&d).iter().any(|i| i == index));
-    let with = srv.node.get().filter(|n| n.masters_know()).map(|_| {
+    // (a stream that rolls over is there: only its new index is added to what it is by then)
+    let rolls = doc["generation"].as_u64().is_some_and(|g| g > 1);
+    let with = srv.node.get().filter(|n| n.masters_know(1)).map(|n| {
         let rolled: Vec<J> = old.iter().map(|o| json!([o, name, at])).collect();
-        json!({"meta": [[SECTION, name, doc]], "rolled": rolled})
+        let mut stream = vec![json!(SECTION), json!(name), doc.clone()];
+        if rolls && n.masters_know(2) {
+            stream.push(json!(index));
+        }
+        json!({"meta": [stream], "rolled": rolled})
     });
     let made = match create_backing(srv, name, index, with) {
         Err(e) if e.typ == "resource_already_exists_exception" => {
+            // (one with documents was not made for the stream just now)
+            let full = |i: &Arc<Index>| srv.rollover_measure(i).is_ok_and(|m| m.0 > 0);
+            let there = srv.cat().indices.get(index).cloned();
+            if there.as_ref().is_some_and(full) && !told() {
+                return Err(e);
+            }
             // (another request made it and is about to tell the stream)
             let wait = std::time::Duration::from_secs(if srv.node.get().is_some() { 30 } else { 1 });
             let end = std::time::Instant::now() + wait;
@@ -112,8 +140,16 @@ fn add_backing(srv: &Server, name: &str, index: &str, doc: J, old: Option<&str>)
     if let Some(old) = old {
         note_rollover(srv, old, name, at)?;
     }
-    srv.meta_put(SECTION, name, doc)?;
-    Ok(made)
+    let told = srv.meta_change(SECTION, name, |now| match now {
+        Some(now) if rolls => Ok(with_index(now, &doc, index)),
+        None if rolls => Err(EsError::index_not_found(name)),
+        _ => Ok(doc.clone()),
+    });
+    if told.as_ref().is_err_and(|e| e.typ == "index_not_found_exception") {
+        // (the stream was deleted meanwhile: this index is of nobody)
+        srv.delete_this_index(&made)?;
+    }
+    told.map(|()| made)
 }
 
 /// Creates the stream `name`; its template must exist and declare `data_stream`.
@@ -145,6 +181,74 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
     if existing.is_none() && srv.templates().data_stream_template(name).is_none() {
         return Ok(None);
     }
+    check_doc(name, create_op, source)?;
+    let ds = match existing {
+        Some(ds) => ds,
+        None => match create(srv, name) {
+            Ok(_) => get(srv, name).unwrap_or_default(),
+            Err(e) if e.typ == "resource_already_exists_exception" => get(srv, name).unwrap_or_default(),
+            Err(e) => return Err(e),
+        },
+    };
+    let last = indices_of(&ds).pop().unwrap_or_default();
+    srv.cat()
+        .indices
+        .get(&last)
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| EsError::index_not_found(name))
+}
+
+/// Whether the text of a document has a value of `@timestamp`: found without a tree of the document, which takes many
+/// times its text.
+fn has_timestamp(src: &[u8]) -> bool {
+    use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
+    /// a key: whether it is the one
+    struct Key(bool);
+    impl<'de> Deserialize<'de> for Key {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Key, D::Error> {
+            struct V;
+            impl Visitor<'_> for V {
+                type Value = Key;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a key")
+                }
+                fn visit_str<E>(self, k: &str) -> Result<Key, E> {
+                    Ok(Key(k == "@timestamp"))
+                }
+            }
+            d.deserialize_str(V)
+        }
+    }
+    struct Doc(bool);
+    impl<'de> Deserialize<'de> for Doc {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Doc, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Doc;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Doc, A::Error> {
+                    let mut has = false;
+                    while let Some(Key(it)) = m.next_key()? {
+                        match it {
+                            // (the last one counts)
+                            true => has = m.next_value::<Option<IgnoredAny>>()?.is_some(),
+                            false => drop(m.next_value::<IgnoredAny>()?),
+                        }
+                    }
+                    Ok(Doc(has))
+                }
+            }
+            d.deserialize_map(V)
+        }
+    }
+    serde_json::from_slice::<Doc>(src).is_ok_and(|d| d.0)
+}
+
+/// What a data stream asks of a document written to it.
+fn check_doc(name: &str, create_op: bool, source: Option<&[u8]>) -> EsResult<()> {
     if !create_op {
         let mut e = EsError::illegal("only write ops with an op_type of create are allowed in data streams");
         let mut c = EsError::index_not_found(name);
@@ -153,9 +257,7 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
         return Err(e);
     }
     if let Some(src) = source {
-        let doc: J = serde_json::from_slice(src).unwrap_or(J::Null);
-        let has = doc.get("@timestamp").is_some_and(|v| !v.is_null());
-        if !has {
+        if !has_timestamp(src) {
             let why = "data stream timestamp field [@timestamp] is missing";
             // (the position is where the parser stands after the document: its end)
             let text = String::from_utf8_lossy(src);
@@ -168,21 +270,42 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
             return Err(e);
         }
     }
-    let ds = match existing {
-        Some(ds) => ds,
-        None => match create(srv, name) {
-            Ok(_) => get(srv, name).unwrap_or(J::Null),
-            Err(e) if e.typ == "resource_already_exists_exception" => get(srv, name).unwrap_or(J::Null),
-            Err(e) => return Err(e),
-        },
-    };
-    let last = indices_of(&ds).pop().unwrap_or_default();
-    srv.cat()
-        .indices
-        .get(&last)
-        .cloned()
-        .map(Some)
-        .ok_or_else(|| EsError::index_not_found(name))
+    Ok(())
+}
+
+/// The streams that a bulk request could not create: tried once, not for each of its documents (it may take long).
+#[derive(Default)]
+pub struct Failed(std::collections::HashMap<String, EsError>);
+
+impl Failed {
+    /// Why the document cannot be written, when its stream could not be created.
+    pub fn check(&self, name: &str, create_op: bool, source: Option<&[u8]>) -> EsResult<()> {
+        let Some(e) = self.0.get(name) else { return Ok(()) };
+        check_doc(name, create_op, source)?;
+        Err(e.clone())
+    }
+
+    /// `e`: what a write to `name` gave.
+    pub fn note(&mut self, srv: &Server, name: &str, create_op: bool, source: Option<&[u8]>, e: &EsError) {
+        if get(srv, name).is_none() && check_doc(name, create_op, source).is_ok() {
+            self.0.insert(name.to_string(), e.clone());
+        }
+    }
+
+    /// Creates the stream `name` for the first of its documents that it takes (`docs`: the action and the source).
+    pub fn create<'a>(&mut self, srv: &Server, name: &str, mut docs: impl Iterator<Item = (bool, Option<&'a [u8]>)>) {
+        if get(srv, name).is_some() || srv.templates().data_stream_template(name).is_none() {
+            return;
+        }
+        if docs.any(|(create_op, source)| check_doc(name, create_op, source).is_ok()) {
+            match create(srv, name) {
+                Err(e) if get(srv, name).is_none() => {
+                    self.0.insert(name.to_string(), e);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// A rollover condition: its name (`max_docs`, ...) and limit (a count, milliseconds or bytes).
@@ -421,7 +544,7 @@ pub fn write_of(srv: &Server, alias: &str) -> EsResult<(String, bool)> {
 pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool, body: &J) -> EsResult<()> {
     let at = crate::util::now_ms() as u64;
     let i = match srv.node.get() {
-        Some(n) if !n.masters_know() => crate::cluster::create_index_with(n, new, body, None)?,
+        Some(n) if !n.masters_know(1) => crate::cluster::create_index_with(n, new, body, None)?,
         Some(n) => {
             let moves = {
                 let cat = srv.cat();
@@ -460,9 +583,11 @@ pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_w
 
 /// [`record_rollover`] by itself, where it did not come with the rollover.
 fn note_rollover(srv: &Server, index: &str, target: &str, at: u64) -> EsResult<()> {
-    let mut of = srv.meta(ROLLOVERS).get(index).cloned().unwrap_or_else(|| json!({}));
-    of[target] = json!(at);
-    srv.meta_put(ROLLOVERS, index, of)
+    srv.meta_change(ROLLOVERS, index, |of| {
+        let mut of = of.cloned().unwrap_or_else(|| json!({}));
+        of[target] = json!(at);
+        Ok(of)
+    })
 }
 
 /// Moves an alias from the old write index to the new one, in the catalog of this node.
@@ -486,9 +611,11 @@ pub fn move_alias(srv: &Server, alias: &str, old: &str, new: &str, explicit_writ
 }
 
 /// Takes a deleted index out of the list of its data stream.
-pub(crate) fn forget(meta: &mut BTreeMap<String, BTreeMap<String, J>>, index: &str) {
+pub(crate) fn forget(meta: &mut crate::index::MetaDocs, index: &str) {
     for ds in meta.get_mut(SECTION).into_iter().flat_map(|m| m.values_mut()) {
-        if let Some(l) = ds["indices"].as_array_mut() {
+        // (only the stream that has it: the body may be shared)
+        let has = ds["indices"].as_array().is_some_and(|l| l.iter().any(|i| i == index));
+        if let Some(l) = has.then(|| Arc::make_mut(ds)["indices"].as_array_mut()).flatten() {
             l.retain(|i| i != index);
         }
     }
@@ -498,9 +625,10 @@ pub(crate) fn forget(meta: &mut BTreeMap<String, BTreeMap<String, J>>, index: &s
 }
 
 /// Notes that `index` was rolled over as the write index of `target` (a stream or an alias) at `at`.
-pub(crate) fn record_rollover(meta: &mut BTreeMap<String, BTreeMap<String, J>>, index: &str, target: &str, at: u64) {
+pub(crate) fn record_rollover(meta: &mut crate::index::MetaDocs, index: &str, target: &str, at: u64) {
     let of = meta.entry(ROLLOVERS.to_string()).or_default();
-    of.entry(index.to_string()).or_insert_with(|| json!({}))[target] = json!(at);
+    let doc = of.entry(index.to_string()).or_insert_with(|| Arc::new(json!({})));
+    Arc::make_mut(doc)[target] = json!(at);
 }
 
 /// When `index` was rolled over as the write index of `target`.
@@ -509,7 +637,7 @@ pub(crate) fn rolled_over_at(srv: &Server, index: &str, target: &str) -> Option<
 }
 
 /// The data stream whose write index is `index`.
-fn stream_writing_to(meta: &BTreeMap<String, BTreeMap<String, J>>, index: &str) -> Option<String> {
+fn stream_writing_to(meta: &crate::index::MetaDocs, index: &str) -> Option<String> {
     let streams = meta.get(SECTION)?;
     let found = streams.iter().find(|(_, ds)| {
         ds["indices"]
@@ -546,7 +674,7 @@ pub(crate) fn names_to_delete(srv: &Server, expr: &str) -> EsResult<Option<Strin
     if !cat.meta.get(SECTION).is_some_and(|m| !m.is_empty()) {
         return Ok(Some(expr.to_string()));
     }
-    let mut list = cat.resolve(expr, true)?;
+    let mut list = cat.resolve_own(expr, true)?;
     let named: Vec<&str> = expr.split(',').map(str::trim).collect();
     let wild = |i: &Index| {
         let ds = cat.meta[SECTION]
@@ -648,7 +776,7 @@ pub fn rollover_with(
     let (go, results) = conditions_met_with(numbers, conditions);
     if !dry_run && go {
         indices.push(new.clone());
-        let mut next = ds;
+        let mut next = (*ds).clone();
         next["generation"] = json!(generation);
         next["indices"] = json!(indices);
         add_backing(srv, name, &new, next, write.is_some().then_some(old.as_str()))?;
@@ -665,7 +793,7 @@ pub fn describe(srv: &Server, expr: Option<&str>) -> EsResult<J> {
     let mut out = Vec::new();
     for (name, ds) in all(srv) {
         if let Some(e) = expr {
-            if !e.split(',').any(|p| crate::util::wildcard(p, &name)) {
+            if !e.split(',').any(|p| crate::util::named(p, &name)) {
                 continue;
             }
         }
@@ -710,15 +838,15 @@ pub(crate) fn delete_with(srv: &Server, name: &str, only: &crate::index::Index) 
     srv.delete_this_index(only)?;
     let now = all(srv).get(name).cloned();
     if now.as_ref().is_some_and(|ds| indices_of(ds).is_empty()) {
-        srv.meta_replace(SECTION, name, now.as_ref(), None)?;
+        srv.meta_replace(SECTION, name, now.as_deref(), None)?;
     }
     Ok(())
 }
 
 pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
-    let names: Vec<(String, J)> = all(srv)
+    let names: Vec<(String, Arc<J>)> = all(srv)
         .into_iter()
-        .filter(|(n, _)| expr.split(',').any(|p| crate::util::wildcard(p, n)))
+        .filter(|(n, _)| expr.split(',').any(|p| crate::util::named(p, n)))
         .collect();
     if names.is_empty() && !expr.contains('*') {
         return Err(EsError::index_not_found(expr));
@@ -734,4 +862,20 @@ pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
         srv.meta_delete(SECTION, &name)?;
     }
     Ok(json!({"acknowledged": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_index_is_added_to_the_stream_as_it_is_by_then() {
+        // (made from a, b; meanwhile a was deleted and the document got a field)
+        let next = json!({"generation": 3, "indices": ["a", "b", "c"]});
+        let now = json!({"generation": 2, "indices": ["b"], "x": 1});
+        let d = with_index(&now, &next, "c");
+        assert_eq!(d, json!({"generation": 3, "indices": ["b", "c"], "x": 1}));
+        // (sent twice: nothing changes)
+        assert_eq!(with_index(&d, &next, "c"), d);
+    }
 }

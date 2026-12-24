@@ -15,15 +15,13 @@
 //! enclosing level with the row arrays. Term statistics of a nested field are those of the tables of the
 //! shard, which is what Lucene computes over its nested documents.
 use crate::error::{EsError, EsResult};
-use crate::index::{
-    ChildOf, Index, NestedDir, NestedDoc, NestedTable, ParsedDoc, PendingDoc, Seg, SegState, ShardSnapshot,
-};
+use crate::index::{ChildOf, Index, NestedDir, NestedDoc, NestedTable, PendingDoc, Seg, SegState, ShardSnapshot};
 use crate::mapping::{Mapping, Settings};
 use crate::query::{Res, ShardCtx, Q};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::borrow::Cow;
-use std::sync::Arc;
 
 // ------------------------------------------------------------------ settings and limits
 
@@ -36,7 +34,7 @@ fn limit_of(settings: &Settings, key: &str, default: u64) -> u64 {
 }
 
 /// `index.mapping.nested_objects.limit`: nested objects one document may hold, over all its nested fields.
-pub fn objects_limit(settings: &std::sync::RwLock<Settings>) -> u64 {
+pub fn objects_limit(settings: &cdb_common::sync::RwLock<std::sync::Arc<Settings>>) -> u64 {
     match settings.read() {
         Ok(s) => limit_of(&s, "index.mapping.nested_objects.limit", 10_000),
         Err(_) => 10_000,
@@ -45,6 +43,15 @@ pub fn objects_limit(settings: &std::sync::RwLock<Settings>) -> u64 {
 
 /// `index.mapping.nested_fields.limit`: distinct nested paths of a mapping.
 pub fn check_fields_limit(mapping: &Mapping, settings: &Settings) -> EsResult<()> {
+    let levels = depth_limit(settings);
+    for path in mapping.fields.keys() {
+        crate::mapping::check_levels(path, levels)?;
+    }
+    for path in &mapping.objects {
+        if path.bytes().filter(|&b| b == b'.').count() + 2 > levels {
+            crate::mapping::check_levels(&format!("{path}."), levels)?;
+        }
+    }
     if mapping.nested.is_empty() {
         return Ok(());
     }
@@ -57,14 +64,9 @@ pub fn check_fields_limit(mapping: &Mapping, settings: &Settings) -> EsResult<()
     Ok(())
 }
 
-/// Memory estimate of the nested objects of a buffered document.
-pub fn pending_bytes(doc: &ParsedDoc) -> usize {
-    doc.nested
-        .iter()
-        .map(|n| {
-            n.row.source.len() + 96 + (n.row.doc.vals.len() + n.row.doc.extra.len()) * 48 + pending_bytes(&n.row.doc)
-        })
-        .sum()
+/// `index.mapping.depth.limit`
+pub fn depth_limit(settings: &Settings) -> usize {
+    limit_of(settings, "index.mapping.depth.limit", 20) as usize
 }
 
 // ------------------------------------------------------------------ tables: build, merge
@@ -94,11 +96,11 @@ pub(crate) fn build_tables(
     }
     fn walk<'d>(list: &'d [NestedDoc], root: u32, parent: Option<(u32, u32)>, tabs: &mut Vec<Acc<'d>>) {
         for nd in list {
-            let ti = match tabs.iter().position(|t| t.path == nd.path) {
+            let ti = match tabs.iter().position(|t| *t.path == *nd.path) {
                 Some(i) => i,
                 None => {
                     tabs.push(Acc {
-                        path: nd.path.clone(),
+                        path: nd.path.to_string(),
                         rows: Vec::new(),
                         root: Vec::new(),
                         parent: parent.map(|(t, _)| (t, Vec::new())),
@@ -312,6 +314,8 @@ impl<'a> ShardCtx<'a> {
         let mut ctx = ShardCtx::new(self.index, snap, self.mapping, self.scores);
         ctx.knn.k = self.knn.k;
         ctx.new_exec = self.new_exec;
+        ctx.until = self.until;
+        ctx = ctx.with_names(self.names());
         ctx.stat_segs = root_stats.as_ref().map(|all| {
             let tables = all.iter().flat_map(|st| {
                 st.seg.nested.iter().filter(|t| t.dir.path == path).map(|t| SegState {
@@ -693,7 +697,7 @@ fn check_inner(list: &[Arc<NestedQ>], mapping: &Mapping) -> EsResult<()> {
             )));
         }
         seen.push(name);
-        let window = ih.req.from + ih.req.size;
+        let window = ih.req.from.saturating_add(ih.req.size);
         if window > crate::query::limits::MAX_INNER_RESULT_WINDOW {
             return Err(EsError::illegal(format!(
                 "Inner result window is too large, the inner hit definition's [{}]'s from + size must be less than or equal to: [{}] but was [{window}]. This limit can be set by changing the [index.max_inner_result_window] index level setting.",
@@ -781,7 +785,7 @@ impl<'a> ShardCtx<'a> {
         let Some(ti) = root.seg.nested.iter().position(|t| Arc::ptr_eq(&t.seg, &st.seg)) else {
             return Ok(docs);
         };
-        let root_ctx = ShardCtx::new(self.index, self.root_snap(), self.mapping, false);
+        let root_ctx = ShardCtx::new(self.index, self.root_snap(), self.mapping, false).with_names(self.names());
         let matched = root_ctx.eval(q, root, false)?.docs;
         for (row, r) in root.seg.nested[ti].dir.root.iter().enumerate() {
             if matched.contains(*r) {
@@ -972,6 +976,8 @@ pub(crate) fn inner_hits(
         let inner = match cached {
             Some(r) => r,
             None => {
+                // (kept until the page is fetched, for every clause)
+                crate::memgov::check_room(t.st.seg.rows as usize * 5, "<inner_hits>")?;
                 // a constant-score inner query on the clause executor: only the objects of the hits are read
                 let mut r = None;
                 if t.ctx.new_exec && crate::exec::scope_const(&t.ctx, &ih.req.query) {
@@ -1581,7 +1587,7 @@ pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, 
         .iter()
         .position(|t| Arc::ptr_eq(&t.seg, &st.seg))
         .ok_or_else(lost)?;
-    let mut root_ctx = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, ctx.scores);
+    let mut root_ctx = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, ctx.scores).with_names(ctx.names());
     root_ctx.new_exec = ctx.new_exec;
     root_ctx.stat_segs = ctx.scope.as_ref().and_then(|s| s.root_stats.clone());
     let (up_ctx, up_st) = match path {
@@ -1878,7 +1884,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cdb-nested-{}", crate::util::new_id()));
         let idx = index(&dir);
         if let Ok(mut s) = idx.settings.write() {
-            s.update(&json!({"index.mapping.nested_objects.limit": 2}))
+            std::sync::Arc::make_mut(&mut s)
+                .update(&json!({"index.mapping.nested_objects.limit": 2}))
                 .expect("settings");
         }
         assert!(idx.parse_doc(&json!({"a": [{"k": "x"}, {"k": "y", "c": []}]})).is_ok());

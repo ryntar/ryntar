@@ -168,11 +168,13 @@ pub fn legacy_enabled() -> bool {
 }
 
 /// The executor choice of the current thread, carried to the threads that work for the same request (shard and
-/// segment tasks on the search pool): only tests choose per thread ([`with_legacy`]).
+/// segment tasks on the search pool): only tests choose per thread ([`with_legacy`]). With it goes when the work has to be
+/// over ([`crate::util::finished_by`]): a part on another thread is a part of the same work.
 #[derive(Clone, Copy, Debug)]
 pub struct Mode {
     #[cfg(test)]
     legacy: Option<bool>,
+    clock: crate::util::Clock,
 }
 
 impl Mode {
@@ -181,6 +183,7 @@ impl Mode {
         Mode {
             #[cfg(test)]
             legacy: OVERRIDE.with(|o| o.get()),
+            clock: crate::util::Clock::current(),
         }
     }
 
@@ -188,7 +191,7 @@ impl Mode {
     pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
         #[cfg(test)]
         let _restore = Restore(OVERRIDE.with(|o| o.replace(self.legacy)));
-        f()
+        self.clock.run(f)
     }
 }
 

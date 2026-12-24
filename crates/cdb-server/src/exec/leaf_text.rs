@@ -13,8 +13,8 @@ use super::wand::DocScorer;
 use crate::error::{EsError, EsResult};
 use crate::text::{Bm25, TextField};
 use crate::textfmt::{PostingsCursor, TermInfo, NO_MORE};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
-use std::sync::Arc;
 
 /// One term of a segment's text index.
 pub(crate) struct TermDocs {
@@ -325,18 +325,18 @@ mod tests {
             crate::mapping::Mapping::from_json(&serde_json::json!({"properties": {"t": {"type": "text"}}})).unwrap();
         let f = m.get("t").unwrap().clone();
         let n = 5000u32;
-        let rows: Vec<Option<Vec<String>>> = (0..n)
+        let rows: Vec<Option<Vec<Arc<str>>>> = (0..n)
             .map(|r| {
                 let run = r / 300;
                 let freq = if run % 3 == 0 { 1 } else { 1 + (r * 7 + run) % 6 };
                 let filler = (r * 13 + run * 5) % 40;
                 let mut words: Vec<String> = (0..freq).map(|_| "zq".to_string()).collect();
                 words.extend((0..filler).map(|i| format!("w{}", i % 9)));
-                Some(vec![words.join(" ")])
+                Some(vec![words.join(" ").into()])
             })
             .collect();
         let st: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
-        let get = |r: u32| -> EsResult<Option<Vec<String>>> { Ok(rows[r as usize].clone()) };
+        let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> { Ok(rows[r as usize].clone()) };
         TextField::build_to(&f, &reg, n, &get, &st, "t").unwrap();
         Arc::new(TextField::open(st, "t").unwrap())
     }

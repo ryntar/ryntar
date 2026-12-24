@@ -25,10 +25,10 @@ fn not_found(name: &str) -> EsError {
 }
 
 pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
-    let get = |name: &str| srv.meta(SECTION).get(name).cloned().ok_or_else(|| not_found(name));
+    let get = |name: &str| srv.meta_doc(SECTION, name).ok_or_else(|| not_found(name));
     let out = match (req.method.as_str(), rest) {
         ("GET", []) => list(srv, req)?,
-        ("GET", [name]) => get(name)?,
+        ("GET", [name]) => (*get(name)?).clone(),
         ("PUT", [name]) => put(srv, req, name)?,
         ("DELETE", [name]) => {
             if !srv.meta_delete(SECTION, name)? {
@@ -36,8 +36,8 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
             }
             json!({"acknowledged": true})
         }
-        ("GET" | "POST", [name, "_search"]) => return search(srv, req, &get(name)?),
-        ("POST", [name, "_render_query"]) => render(&get(name)?, &body_json(req)?)?,
+        ("GET" | "POST", [name, "_search"]) => return search(srv, req, &*get(name)?),
+        ("POST", [name, "_render_query"]) => render(&*get(name)?, &body_json(req)?)?,
         (m, _) => {
             return Err(EsError::new(
                 405,
@@ -55,7 +55,7 @@ fn list(srv: &Server, req: &Request) -> EsResult<J> {
     let all = srv.meta(SECTION);
     let found: Vec<J> = all
         .values()
-        .filter(|a| crate::util::wildcard(&pattern, a["name"].as_str().unwrap_or("")))
+        .filter(|a| crate::util::named(&pattern, a["name"].as_str().unwrap_or("")))
         .map(|a| json!({"name": a["name"], "updated_at_millis": a["updated_at_millis"]}))
         .collect();
     let page: Vec<&J> = found.iter().skip(num("from", 0)).take(num("size", 10)).collect();
@@ -131,7 +131,7 @@ fn search(srv: &Server, req: &Request, app: &J) -> EsResult<Response> {
         .collect();
     let mut r = req.clone();
     r.method = "POST".into();
-    r.path = format!("/{}/_search", names.join(","));
+    r.path = format!("/{}/_search", crate::util::url_encode(&names.join(",")));
     r.body = body.to_string().into_bytes();
     // (a request of its own: the caller's rights on the indices are checked there)
     srv.route(&r)

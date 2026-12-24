@@ -310,7 +310,7 @@ fn memory_budget_is_never_exceeded() {
     let stop = AtomicBool::new(false);
     let peak = AtomicUsize::new(0);
     let (mut ok, mut rejected) = (0, 0);
-    std::thread::scope(|s| {
+    cdb_common::thread::scope(|s| {
         s.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
                 peak.fetch_max(budget.used(), Ordering::Relaxed);
@@ -512,7 +512,7 @@ fn concurrent_load_query_merge_delete() {
         .unwrap_or(25);
     let stop = AtomicBool::new(false);
     let merger = t.spawn_merger(Duration::from_millis(3));
-    let loaded: Vec<Vec<Vec<Value>>> = std::thread::scope(|s| {
+    let loaded: Vec<Vec<Vec<Value>>> = cdb_common::thread::scope(|s| {
         let loaders: Vec<_> = (0..3u64)
             .map(|l| {
                 let t = &t;

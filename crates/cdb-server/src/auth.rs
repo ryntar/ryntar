@@ -320,8 +320,10 @@ pub fn required_role(method: &str, parts: &[&str]) -> Role {
 fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     if endpoint == "_security" {
         // who one is and what one may do is open to everyone, all else, reading included, to administrators
-        return match parts {
-            ["_security", "_authenticate"] | ["_security", "user", "_has_privileges"] => Role::None,
+        // (these methods only: another one of the same path would be a user of that name)
+        return match (method, parts) {
+            ("GET" | "HEAD", ["_security", "_authenticate"])
+            | ("GET" | "POST", ["_security", "user", "_has_privileges"]) => Role::None,
             _ => Role::Admin,
         };
     }
@@ -354,6 +356,10 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
         "_refresh",
         "_flush",
     ];
+    // (runs a pipeline the request brings along, whatever the method)
+    if endpoint == "_ingest" && parts.last() == Some(&"_simulate") {
+        return Role::Admin;
+    }
     if matches!(method, "GET" | "HEAD") {
         // refresh and flush change what searches see and what is on disk, so they are writes on every method
         return if endpoint == "_reload_search_analyzers" {

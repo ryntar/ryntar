@@ -4,8 +4,8 @@
 //! Ported from Apache Lucene 10 (Apache License 2.0; see THIRD-PARTY.md): `MappingCharFilter`,
 //! `BaseCharFilter`, `JapaneseIterationMarkCharFilter`.
 use crate::error::{EsError, EsResult};
+use cdb_common::sync::Arc;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 const ILLEGAL: &str = "illegal_argument_exception";
 
@@ -26,6 +26,14 @@ pub struct Filtered {
 }
 
 impl CharFilter {
+    /// The most units a rule puts in the place of one.
+    pub fn growth(&self) -> usize {
+        match self {
+            CharFilter::Mapping(m) => m.rules.values().map(Vec::len).max().unwrap_or(1).max(1),
+            CharFilter::IterationMark { .. } => 1,
+        }
+    }
+
     pub fn apply(&self, text: &str) -> Filtered {
         match self {
             CharFilter::Mapping(m) => m.apply(text),
@@ -79,6 +87,8 @@ impl Mapping {
         for rule in rules {
             let (left, right) = crate::tokengraph::split_rule(rule)
                 .ok_or_else(|| (RUNTIME, format!("Invalid Mapping Rule : [{rule}]")))?;
+            // (the rule, a node of the tree for each unit of it)
+            crate::analysis::charge(160 + 4 * rule.len() + 40 * left.len());
             let left = crate::tokengraph::unescape_units(left.trim()).map_err(|e| (RUNTIME, e))?;
             let right = crate::tokengraph::unescape_units(right.trim()).map_err(|e| (RUNTIME, e))?;
             if left.is_empty() {
@@ -108,6 +118,8 @@ impl Mapping {
     }
 
     fn apply(&self, text: &str) -> Filtered {
+        // (its units, the units of the result, the offsets between them)
+        crate::analysis::charge(text.len() * 20);
         let units: Vec<u16> = text.encode_utf16().collect();
         let mut out: Vec<u16> = Vec::with_capacity(units.len());
         // (offset in the result, what is to be added to the offsets from there on)
@@ -122,6 +134,7 @@ impl Mapping {
             // the longest rule from here
             let (mut at, mut longest) = (0, 0);
             for (k, u) in units[i..].iter().enumerate() {
+                crate::analysis::work(8);
                 let Some(n) = self.next.get(&(at, *u)) else { break };
                 at = *n;
                 if self.ends[at as usize] {

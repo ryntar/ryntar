@@ -219,8 +219,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdb-alloc"
+version = "1.3.1"
+
+[[package]]
 name = "cdb-cli"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "cdb-codec",
  "cdb-common",
@@ -234,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "cdb-codec"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "cdb-common",
  "criterion",
@@ -245,16 +249,17 @@ dependencies = [
 
 [[package]]
 name = "cdb-common"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "criterion",
  "libc",
+ "serde",
  "toml",
 ]
 
 [[package]]
 name = "cdb-engine"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "cdb-codec",
  "cdb-common",
@@ -273,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "cdb-format"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "cdb-codec",
  "cdb-common",
@@ -289,22 +294,25 @@ dependencies = [
 
 [[package]]
 name = "cdb-kv"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
+ "cdb-common",
  "indexmap",
  "libc",
  "mimalloc",
  "mlua",
  "rustc-hash",
+ "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "cdb-server"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "base64 0.22.1",
  "bincode",
+ "cdb-alloc",
  "cdb-codec",
  "cdb-common",
  "cdb-engine",
@@ -1805,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "ryntar-client"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "axum",
  "bytes",

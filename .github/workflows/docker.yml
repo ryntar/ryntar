@@ -48,7 +48,8 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
         env:
           CARGO_BUILD_JOBS: 1
-      - run: cargo test --locked --workspace
+      # (the attacks on the memory take hours here: the whole set runs before a release, see docs/memory.md)
+      - run: cargo test --locked --workspace -- --skip no_request_ends
         env:
           CARGO_BUILD_JOBS: 1
 

@@ -1,8 +1,8 @@
 //! The keyspace: 64 shards, each a map ordered by the hash of the key, each under its own lock. The hash order
 //! gives `SCAN` a cursor that survives inserts and deletes, as Redis's reverse-binary cursor does.
 use crate::types::{Bytes, Value};
+use cdb_common::btree::BTreeMap;
 use std::collections::hash_map::RandomState;
-use std::collections::BTreeMap;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -93,11 +93,11 @@ impl Shard {
         }
         // (one walk of the tree: an overwrite replaces the entry in its bucket)
         let old = match self.map.entry(h) {
-            std::collections::btree_map::Entry::Vacant(v) => {
+            cdb_common::btree::Entry::Vacant(v) => {
                 v.insert(Bucket::One(e));
                 None
             }
-            std::collections::btree_map::Entry::Occupied(mut o) => match o.get_mut() {
+            cdb_common::btree::Entry::Occupied(mut o) => match o.get_mut() {
                 Bucket::One(x) if x.key == e.key => Some(std::mem::replace(x, e)),
                 Bucket::One(_) => {
                     let Bucket::One(x) = o.insert(Bucket::Many(Vec::new())) else {
@@ -139,6 +139,14 @@ impl Shard {
         if o.exp != 0 {
             self.volatile -= 1;
         }
+    }
+    /// Removes an entry of the hash `h` whose key is one of `which`.
+    pub fn remove_any(&mut self, h: u64, which: impl Fn(&[u8]) -> bool) -> Option<Entry> {
+        let key = match self.map.get(&h)? {
+            Bucket::One(e) => which(&e.key).then(|| e.key.clone()),
+            Bucket::Many(v) => v.iter().find(|e| which(&e.key)).map(|e| e.key.clone()),
+        }?;
+        self.remove(h, &key)
     }
     pub fn remove(&mut self, h: u64, key: &[u8]) -> Option<Entry> {
         let out = match self.map.get_mut(&h)? {
@@ -208,14 +216,26 @@ impl Shard {
             }
         }
         if old.len() > 10_000 {
-            let _ = std::thread::Builder::new()
+            let _ = cdb_common::thread::Builder::new()
                 .name("kv-free".into())
                 .spawn(move || drop(old));
         }
     }
-    /// A copy whose values are shared, for a snapshot.
-    pub fn snapshot(&self) -> Vec<Entry> {
-        self.all().cloned().collect()
+    /// [`Shard::clear`], with each entry given to `each`: it may keep the key without a copy of it.
+    pub fn clear_into(&mut self, mut each: impl FnMut(Entry)) {
+        self.count = 0;
+        self.mem = 0;
+        self.volatile = 0;
+        for (h, b) in std::mem::take(&mut self.map) {
+            let v = match b {
+                Bucket::One(e) => vec![e],
+                Bucket::Many(v) => v,
+            };
+            if let Some(g) = &mut self.gone {
+                g[h as usize % GONE] = v.iter().map(|e| e.ver).max().unwrap_or(0);
+            }
+            v.into_iter().for_each(&mut each);
+        }
     }
     /// The first entry at or after `h`, wrapping around: a random pick when `h` is random.
     pub fn at_or_after(&self, h: u64) -> Option<&Entry> {
@@ -277,10 +297,19 @@ impl Db {
         self.shards[i].lock().unwrap_or_else(|p| p.into_inner())
     }
     /// Locks the shards of `keys` in index order (so two commands never wait on each other in a circle).
-    pub fn lock(&self, keys: &[&[u8]]) -> Locked<'_> {
-        let mut idx: Vec<usize> = keys.iter().map(|k| Db::shard_of(self.hash(k))).collect();
-        idx.sort_unstable();
-        idx.dedup();
+    pub fn lock<'k>(&self, keys: impl Iterator<Item = &'k [u8]>) -> Locked<'_> {
+        let mut with = [0u64; SHARDS.div_ceil(64)];
+        for k in keys {
+            let i = Db::shard_of(self.hash(k));
+            with[i / 64] |= 1 << (i % 64);
+        }
+        let mut idx = Vec::with_capacity(with.iter().map(|w| w.count_ones() as usize).sum());
+        for (n, mut w) in with.into_iter().enumerate() {
+            while w != 0 {
+                idx.push(n * 64 + w.trailing_zeros() as usize);
+                w &= w - 1;
+            }
+        }
         let guards: Vec<_> = idx.iter().map(|&i| self.shard(i)).collect();
         let start = guards.iter().map(|g| g.mem).sum();
         Locked { idx, guards, start }

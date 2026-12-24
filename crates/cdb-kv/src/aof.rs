@@ -7,10 +7,10 @@
 //! `always` (one `fsync` serves every command waiting, the group commit), with an `fsync` each second for
 //! `everysec`, and leaving it to the system for `no`.
 use crate::db::Entry;
-use crate::resp::{self, Parsed, Reply};
+use crate::resp::{self, Parsed, Part, Reply};
 use crate::types::{Bytes, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -56,6 +56,8 @@ struct State {
     seq: u64,
     /// Bytes of the current journal file, written or buffered.
     size: u64,
+    /// A record went past the buffer ([`Aof::append_long`]): it still has to reach the disk.
+    long: bool,
 }
 
 /// What of the current file is good.
@@ -112,49 +114,141 @@ fn journals(dir: &Path) -> io::Result<Vec<u64>> {
     Ok(v)
 }
 
+/// What a record read from a file is, see [`Records`].
+enum Next {
+    Rec(Vec<Bytes>),
+    /// Nothing, to be skipped.
+    Empty,
+    /// The file ends here, or within a record.
+    End,
+}
+
+/// Reads the records of a file one by one, each argument right into the memory it stays in: a value may be as large as
+/// half of the memory there is, and a copy of the bytes it came in would be the other half.
+struct Records {
+    r: io::BufReader<File>,
+    line: Vec<u8>,
+}
+
+impl Records {
+    /// Reads a line into `self.line`, without its end; false when the file ends within it.
+    fn line(&mut self, n: &mut u64) -> io::Result<bool> {
+        self.line.clear();
+        let most = resp::MAX_INLINE as u64 + 2;
+        *n += (&mut self.r).take(most).read_until(b'\n', &mut self.line)? as u64;
+        if self.line.last() != Some(&b'\n') {
+            return match self.line.len() as u64 == most {
+                true => Err(io::Error::other("a line that does not end")),
+                false => Ok(false),
+            };
+        }
+        self.line.pop();
+        if self.line.last() == Some(&b'\r') {
+            self.line.pop();
+        }
+        Ok(true)
+    }
+
+    /// The next record; `n`: the bytes it takes in the file.
+    fn next(&mut self, n: &mut u64) -> io::Result<Next> {
+        let what = |s: &str| io::Error::other(s.to_string());
+        let count = |l: &[u8]| std::str::from_utf8(l).ok().and_then(|s| s.parse::<i64>().ok());
+        if !self.line(n)? {
+            return Ok(Next::End);
+        }
+        let Some(args) = self.line.strip_prefix(b"*") else {
+            return match resp::split_args(&self.line) {
+                Some(a) if a.is_empty() => Ok(Next::Empty),
+                Some(a) => Ok(Next::Rec(a)),
+                None => Err(what("unbalanced quotes")),
+            };
+        };
+        let args = count(args)
+            .filter(|a| *a <= i32::MAX as i64)
+            .ok_or_else(|| what("a bad number of arguments"))?;
+        if args <= 0 {
+            return Ok(Next::Empty);
+        }
+        let mut out: Vec<Bytes> = Vec::with_capacity(args.min(1024) as usize);
+        for _ in 0..args {
+            if !self.line(n)? {
+                return Ok(Next::End);
+            }
+            let len = self.line.strip_prefix(b"$").and_then(count);
+            let len = len
+                .filter(|l| (0..=resp::MAX_RECORD_BULK).contains(l))
+                .ok_or_else(|| what("a bad length"))? as u64;
+            let mut v = Vec::new();
+            if len < 64 << 10 {
+                v.reserve_exact(len as usize);
+            } else {
+                // (a length that is none: the file is not as long)
+                let at = self.r.stream_position()?;
+                if self.r.get_ref().metadata()?.len() < at.saturating_add(len) {
+                    return Ok(Next::End);
+                }
+                // (the value of a `SET` stays as it is, others are taken apart)
+                let whole = args == 3 && out.first().is_some_and(|c| c == b"SET");
+                let need = if whole { len } else { len.saturating_mul(2) };
+                if (crate::refuse::left() as u64) < need {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        format!("there is no memory for a value of {len} bytes"),
+                    ));
+                }
+                crate::refuse::found(len as usize);
+                v.reserve_exact(len as usize);
+            }
+            let got = (&mut self.r).take(len).read_to_end(&mut v)? as u64;
+            *n += got;
+            let mut end = [0u8; 2];
+            if got < len || !filled(&mut self.r, &mut end)? {
+                return Ok(Next::End);
+            }
+            *n += 2;
+            if end != *b"\r\n" {
+                return Err(what("a value that is longer than it says"));
+            }
+            out.push(v);
+        }
+        Ok(Next::Rec(out))
+    }
+}
+
+/// Fills `b`; false when the file ends before.
+fn filled(r: &mut impl Read, b: &mut [u8]) -> io::Result<bool> {
+    match r.read_exact(b) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Gives the commands of a file to `f` one by one, with the place each starts at; returns where the last whole
 /// one ends. A cut-off last record (a crash in the middle of a write) is left out when `cut` allows it; damage
 /// elsewhere is an error, and so is an error of `f`.
 fn each_record(path: &Path, cut: bool, f: &mut dyn FnMut(Vec<Bytes>, u64) -> io::Result<()>) -> io::Result<u64> {
-    let mut file = File::open(path)?;
-    let bad = |what: &str, at: u64| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: {what} at byte {at}", path.display()),
-        )
+    let mut r = Records {
+        r: io::BufReader::with_capacity(256 << 10, File::open(path)?),
+        line: Vec::new(),
     };
-    let mut b: Vec<u8> = Vec::new();
-    // (where `b` starts in the file)
-    let mut base = 0u64;
-    let mut want = 1u64 << 20;
+    let bad = |kind: io::ErrorKind, what: &str, at: u64| {
+        io::Error::new(kind, format!("{}: {what} at byte {at}", path.display()))
+    };
+    let mut at = 0u64;
     loop {
-        let n = (&mut file).take(want).read_to_end(&mut b)?;
-        let mut at = 0;
-        while at < b.len() {
-            match resp::parse_record(&b[at..]) {
-                Parsed::Cmd(a, n) => {
-                    f(a, base + at as u64)?;
-                    at += n;
-                }
-                Parsed::Skip(n) => at += n,
-                Parsed::Incomplete => break,
-                Parsed::Error(e) => return Err(bad(&e, base + at as u64)),
-            }
+        let mut n = 0;
+        let next = r.next(&mut n).map_err(|e| match e.kind() {
+            io::ErrorKind::Other => bad(io::ErrorKind::InvalidData, &e.to_string(), at),
+            k => bad(k, &e.to_string(), at),
+        })?;
+        match next {
+            Next::Rec(a) => f(a, at)?,
+            Next::Empty => {}
+            Next::End if n > 0 && !cut => return Err(bad(io::ErrorKind::InvalidData, "cut off", at)),
+            Next::End => return Ok(at),
         }
-        // (a record larger than what was read: twice as much, so that it is not looked at too often)
-        want = if at == 0 {
-            (b.len() as u64).max(1 << 20)
-        } else {
-            1 << 20
-        };
-        b.drain(..at);
-        base += at as u64;
-        if n == 0 {
-            if !b.is_empty() && !cut {
-                return Err(bad("cut off", base));
-            }
-            return Ok(base);
-        }
+        at += n;
     }
 }
 
@@ -273,6 +367,7 @@ impl Aof {
                 buf: Vec::new(),
                 seq: 0,
                 size,
+                long: false,
             }),
             more: Condvar::new(),
             wlock: Mutex::new(Written {
@@ -309,8 +404,20 @@ impl Aof {
         if recs.is_empty() {
             return 0;
         }
+        // (what is long goes to the file from here: beside the values there may be no room for it once more)
+        const LONG: u64 = AT_ONCE as u64;
+        const MOST: u64 = 16 << 20;
+        let long: u64 = recs.iter().map(|r| crate::repl::encoded_len(r)).sum();
+        if long > LONG {
+            return self.append_long(recs, long);
+        }
         let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
         let before = st.buf.len();
+        // (the writer does not keep up: the commands wait for the disk, not the records in memory)
+        if before as u64 + long > MOST {
+            drop(st);
+            return self.append_long(recs, long);
+        }
         for r in recs {
             resp::encode_cmd(&mut st.buf, r);
         }
@@ -318,6 +425,39 @@ impl Aof {
         st.seq += 1;
         let s = st.seq;
         drop(st);
+        self.more.notify_one();
+        s
+    }
+
+    /// [`Aof::append`] of `len` bytes, straight to the file. If that fails they wait in the buffer, as others do.
+    fn append_long(&self, recs: &[Vec<Bytes>], len: u64) -> u64 {
+        let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut *st;
+        let r = Aof::put(&mut st.file, &mut w, &st.buf).and_then(|()| {
+            st.buf = Vec::new();
+            w.torn = true;
+            let mut out = io::BufWriter::with_capacity(64 << 10, &st.file);
+            for r in recs {
+                resp::write_cmd(&mut out, r)?;
+            }
+            out.flush()?;
+            drop(out);
+            w.torn = false;
+            w.len += len;
+            w.unsynced = true;
+            Ok(())
+        });
+        if r.is_err() {
+            // (the writer tries again, says why it fails, and nothing is acknowledged until it does not)
+            for r in recs {
+                resp::encode_cmd(&mut st.buf, r);
+            }
+        }
+        st.size += len;
+        st.seq += 1;
+        st.long = true;
+        let s = st.seq;
         self.more.notify_one();
         s
     }
@@ -348,8 +488,8 @@ impl Aof {
         loop {
             let stopping = stop.load(Ordering::Relaxed);
             {
-                let st = self.st.lock().unwrap_or_else(|p| p.into_inner());
-                if st.buf.is_empty() && !stopping {
+                let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+                if !std::mem::take(&mut st.long) && st.buf.is_empty() && !stopping {
                     let wait = if self.fsync() == Fsync::Always {
                         Duration::from_millis(100)
                     } else {
@@ -477,25 +617,17 @@ impl Aof {
     }
 
     /// Writes a snapshot of `entries` (the state when journal `gen` started) and drops the journals before `gen`.
-    pub fn write_snapshot(&self, gen: u64, entries: Vec<Entry>, meta: Vec<Vec<Bytes>>) -> io::Result<()> {
+    pub(crate) fn write_snapshot(&self, gen: u64, entries: Vec<Entry>, meta: Vec<crate::MetaRec>) -> io::Result<()> {
         let tmp = self.dir.join("snapshot.tmp");
         let mut f = io::BufWriter::new(File::create(&tmp)?);
         let mut buf = Vec::new();
         resp::encode_cmd(&mut buf, &[b"RYNTAR.SNAPSHOT".to_vec(), gen.to_string().into_bytes()]);
-        for r in &meta {
-            resp::encode_cmd(&mut buf, r);
-        }
         f.write_all(&buf)?;
+        for r in &meta {
+            r.write(&mut f)?;
+        }
         for e in entries {
-            buf.clear();
-            crate::log::read_failed();
-            for r in records_of(&e) {
-                resp::encode_cmd(&mut buf, &r);
-            }
-            if crate::log::read_failed() {
-                return Err(io::Error::other("an entry of a stream cannot be read"));
-            }
-            f.write_all(&buf)?;
+            write_entry(&mut f, &e)?;
         }
         let f = f.into_inner().map_err(|e| e.into_error())?;
         f.sync_all()?;
@@ -526,108 +658,124 @@ fn n(x: impl ToString) -> Bytes {
 
 /// The commands that make an entry again.
 pub fn records_of(e: &Entry) -> Vec<Vec<Bytes>> {
-    let k = &e.key;
     let mut out = Vec::new();
-    const CHUNK: usize = 64;
+    let _ = each_record_of(e, &mut |r| {
+        let mut args = Vec::with_capacity(r.len());
+        r.iter().for_each(|p| p.to_args(&mut args));
+        out.push(args);
+        Ok(())
+    });
+    out
+}
+
+/// Records of so many bytes are gathered in memory for the journal; longer ones go to the file from where they are.
+pub(crate) const AT_ONCE: usize = 4 << 20;
+
+/// Gives the commands that make an entry again to `f` one by one. They point into the value: a snapshot writes values
+/// that a command had room for once, and there may be none for a copy.
+pub fn each_record_of(e: &Entry, f: &mut dyn FnMut(&[Part]) -> io::Result<()>) -> io::Result<()> {
+    use Part::{Bytes as B, Own};
+    let k = e.key.as_slice();
     match &*e.val {
-        Value::Str(s) => out.push(vec![b"SET".to_vec(), k.clone(), s.clone()]),
-        Value::List(l) => {
-            let v: Vec<&Bytes> = l.iter().collect();
-            for c in v.chunks(CHUNK) {
-                let mut r = vec![b"RPUSH".to_vec(), k.clone()];
-                r.extend(c.iter().map(|x| (*x).clone()));
-                out.push(r);
-            }
-        }
-        Value::Hash(h) => {
-            let v: Vec<(&Bytes, &Bytes)> = h.map().iter().collect();
-            for c in v.chunks(CHUNK) {
-                let mut r = vec![b"HSET".to_vec(), k.clone()];
-                for (f, x) in c {
-                    r.push((*f).clone());
-                    r.push((*x).clone());
-                }
-                out.push(r);
-            }
-        }
-        Value::Set(s) => {
-            let v = s.members();
-            for c in v.chunks(CHUNK) {
-                let mut r = vec![b"SADD".to_vec(), k.clone()];
-                r.extend(c.iter().cloned());
-                out.push(r);
-            }
-        }
+        Value::Str(s) => f(&[B(b"SET"), B(k), B(s)])?,
+        Value::List(l) => in_parts(b"RPUSH", k, l.iter().map(|x| (B(x), None)), f)?,
+        Value::Hash(h) => in_parts(b"HSET", k, h.map().iter().map(|(n, x)| (B(n), Some(B(x)))), f)?,
+        // (integers are put in order by who reads them)
+        Value::Set(s) => in_parts(b"SADD", k, s.all().iter().map(|x| (B(x), None)), f)?,
         Value::ZSet(z) => {
-            let v: Vec<(&Bytes, f64)> = z.iter().collect();
-            for c in v.chunks(CHUNK) {
-                let mut r = vec![b"ZADD".to_vec(), k.clone()];
-                for (m, s) in c {
-                    r.push(crate::num::fmt_f64(*s).into_bytes());
-                    r.push((*m).clone());
-                }
-                out.push(r);
-            }
+            let score = |s: f64| Own(crate::num::fmt_f64(s).into_bytes());
+            in_parts(b"ZADD", k, z.iter().map(|(m, s)| (score(s), Some(B(m)))), f)?
         }
-        Value::Json(j) => out.push(vec![
-            b"JSON.SET".to_vec(),
-            k.clone(),
-            b"$".to_vec(),
-            j.to_text().into_bytes(),
-        ]),
+        Value::Json(j) => f(&[B(b"JSON.SET"), B(k), B(b"$"), Part::Json(j)])?,
         Value::Stream(st) => {
-            out.push(vec![b"RYNTAR.XNEW".to_vec(), k.clone()]);
-            for (id, f) in st.entries.range(..) {
-                let mut r = vec![b"XADD".to_vec(), k.clone(), id.fmt()];
-                r.extend(crate::stream::items(&f).map(|x| x.to_vec()));
-                out.push(r);
+            f(&[B(b"RYNTAR.XNEW"), B(k)])?;
+            for (id, x) in st.entries.range(..) {
+                f(&[B(b"XADD"), B(k), Own(id.fmt()), Part::Packed(&x)])?;
             }
-            out.push(vec![
-                b"XSETID".to_vec(),
-                k.clone(),
-                st.last.fmt(),
-                b"ENTRIESADDED".to_vec(),
-                n(st.added),
-                b"MAXDELETEDID".to_vec(),
-                st.max_deleted.fmt(),
-            ]);
+            f(&[
+                B(b"XSETID"),
+                B(k),
+                Own(st.last.fmt()),
+                B(b"ENTRIESADDED"),
+                Own(n(st.added)),
+                B(b"MAXDELETEDID"),
+                Own(st.max_deleted.fmt()),
+            ])?;
             for (g, grp) in &st.groups {
-                out.push(vec![
-                    b"XGROUP".to_vec(),
-                    b"CREATE".to_vec(),
-                    k.clone(),
-                    g.clone(),
-                    grp.last.fmt(),
-                    b"ENTRIESREAD".to_vec(),
-                    n(grp.read),
-                ]);
+                f(&[
+                    B(b"XGROUP"),
+                    B(b"CREATE"),
+                    B(k),
+                    B(g),
+                    Own(grp.last.fmt()),
+                    B(b"ENTRIESREAD"),
+                    Own(n(grp.read)),
+                ])?;
                 for c in grp.consumers.keys() {
-                    out.push(vec![
-                        b"XGROUP".to_vec(),
-                        b"CREATECONSUMER".to_vec(),
-                        k.clone(),
-                        g.clone(),
-                        c.clone(),
-                    ]);
+                    f(&[B(b"XGROUP"), B(b"CREATECONSUMER"), B(k), B(g), B(c)])?;
                 }
+                // (packed as `pending_record` does it)
+                let mut r: Vec<Part> = Vec::new();
+                let mut of: &[u8] = b"";
                 for (id, p) in &grp.pel {
-                    out.push(vec![
-                        b"RYNTAR.XPEL".to_vec(),
-                        k.clone(),
-                        g.clone(),
-                        p.consumer.clone(),
-                        id.fmt(),
-                        n(p.time),
-                        n(p.count),
-                    ]);
+                    let c = &p.consumer[..];
+                    let long = k.len() + g.len() + c.len() > 256;
+                    if !r.is_empty() && !(long && r.len() < 3000 && of == c) {
+                        f(&r)?;
+                        r.clear();
+                    }
+                    if r.is_empty() {
+                        of = c;
+                        r.extend([B(b"RYNTAR.XPEL"), B(k), B(g), B(c)]);
+                    }
+                    r.extend([Own(id.fmt()), Own(n(p.time)), Own(n(p.count))]);
+                }
+                if !r.is_empty() {
+                    f(&r)?;
                 }
             }
         }
     }
     if e.exp != 0 {
-        out.push(vec![b"PEXPIREAT".to_vec(), k.clone(), n(e.exp)]);
+        f(&[B(b"PEXPIREAT"), B(k), Own(n(e.exp))])?;
     }
-    out
+    Ok(())
+}
+
+/// Records of `cmd` with some of the items each.
+fn in_parts<'a>(
+    cmd: &'static [u8],
+    k: &'a [u8],
+    items: impl Iterator<Item = (Part<'a>, Option<Part<'a>>)>,
+    f: &mut dyn FnMut(&[Part]) -> io::Result<()>,
+) -> io::Result<()> {
+    const CHUNK: usize = 64;
+    let mut r = vec![Part::Bytes(cmd), Part::Bytes(k)];
+    let mut had = 0;
+    for (a, b) in items {
+        r.push(a);
+        r.extend(b);
+        had += 1;
+        if had == CHUNK {
+            f(&r)?;
+            r.truncate(2);
+            had = 0;
+        }
+    }
+    if had > 0 {
+        f(&r)?;
+    }
+    Ok(())
+}
+
+/// Writes entries as records; an entry of a stream that cannot be read is an error.
+pub(crate) fn write_entry(w: &mut dyn Write, e: &Entry) -> io::Result<()> {
+    crate::log::read_failed();
+    each_record_of(e, &mut |r| resp::write_parts(w, r))?;
+    if crate::log::read_failed() {
+        return Err(io::Error::other("an entry of a stream cannot be read"));
+    }
+    Ok(())
 }
 
 /// Makes the entries of a directory durable (after a rename into it). Filesystems that cannot sync a directory
@@ -675,6 +823,67 @@ impl Rotated<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_are_read_as_they_were_written() {
+        let d = temp("records");
+        fs::create_dir_all(&d).unwrap();
+        let p = d.join("f");
+        let long = vec![b'\n'; 300 << 10];
+        let recs = [
+            vec![b"SET".to_vec(), b"k".to_vec(), long.clone()],
+            vec![b"SET".to_vec(), Vec::new(), b"\r\n".to_vec()],
+            vec![b"SADD".to_vec(), b"s".to_vec(), long, b"x".to_vec()],
+        ];
+        let (mut b, mut ends) = (Vec::new(), vec![0]);
+        for r in &recs {
+            resp::encode_cmd(&mut b, r);
+            ends.push(b.len() as u64);
+        }
+        let read = |b: &[u8], cut: bool| {
+            fs::write(&p, b).unwrap();
+            let mut out = Vec::new();
+            each_record(&p, cut, &mut |r, at| {
+                out.push((r, at));
+                Ok(())
+            })
+            .map(|end| (out, end))
+        };
+        let (got, end) = read(&b, false).unwrap();
+        assert_eq!(end, b.len() as u64);
+        assert!(got.iter().map(|g| &g.0).eq(&recs) && got.iter().map(|g| g.1).eq(ends[..3].iter().copied()));
+        // cut anywhere: whole records only, and where the first that is not ends
+        for at in [
+            1,
+            3,
+            5,
+            12,
+            30,
+            1000,
+            300 << 10,
+            ends[1] as usize + 1,
+            ends[2] as usize + 40,
+            b.len() - 1,
+        ] {
+            let n = ends.iter().filter(|e| **e <= at as u64).count() - 1;
+            let (got, end) = read(&b[..at], true).unwrap();
+            assert_eq!((got.len(), end), (n, ends[n]), "cut at {at}");
+            assert!(read(&b[..at], false).is_err(), "cut at {at}");
+        }
+        for bad in [
+            "*x\r\n",
+            "*1\r\n+a\r\n",
+            "*1\r\n$-1\r\n",
+            "*1\r\n$1\r\nabc\r\n",
+            "\"a\r\n",
+        ] {
+            assert!(read(bad.as_bytes(), true).is_err(), "{bad:?}");
+        }
+        // (no line ends in what a power loss left)
+        assert!(read(&[0; 100 << 10], true).is_err());
+        assert_eq!(read(b"*1\r\n$99999999\r\nabc", true).unwrap().1, 0);
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ryntar-aof-{name}-{}", std::process::id()));
@@ -789,6 +998,31 @@ mod tests {
         a.whole_again(gen);
         a.flush(true).unwrap();
         assert!(a.wait(seq) && a.refusal().is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// What goes to the file at once stands behind what was in the buffer, and after an error it waits there.
+    #[test]
+    fn long_records_keep_their_place() {
+        let d = temp("order");
+        let (a, _) = Aof::open(&d, Fsync::Always).unwrap();
+        let long = |k: &str| vec![b"SET".to_vec(), k.as_bytes().to_vec(), vec![b'x'; 5 << 20]];
+        a.append(&[rec("SET a 1")]);
+        let seq = a.append(&[long("b")]);
+        a.flush(true).unwrap();
+        assert!(a.wait(seq));
+        let good = a.st.lock().unwrap().file.try_clone().unwrap();
+        a.st.lock().unwrap().file = File::open(journal_path(&d, 1)).unwrap();
+        a.append(&[rec("SET c 1")]);
+        a.append(&[long("d")]);
+        assert!(a.flush(true).is_err());
+        a.st.lock().unwrap().file = good;
+        a.append(&[rec("SET e 1")]);
+        a.flush(true).unwrap();
+        let size = fs::metadata(journal_path(&d, 1)).unwrap().len();
+        assert_eq!(a.journal_size(), size);
+        let keys: String = all(&d).iter().map(|r| r.as_bytes()[4] as char).collect();
+        assert_eq!(keys, "abcde");
         let _ = fs::remove_dir_all(&d);
     }
 

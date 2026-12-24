@@ -28,9 +28,9 @@ use crate::index::SegState;
 use crate::multival::{MultiCol, MvVals};
 use crate::query::{ShardCtx, Q};
 use crate::vix::ValueIndex;
+use cdb_common::sync::{Arc, OnceLock};
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
 
 type Rings = Vec<Vec<Vec<(f64, f64)>>>;
 

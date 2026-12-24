@@ -68,6 +68,14 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
     if !mentions(body) {
         return Ok(out);
     }
+    struct Forget;
+    impl Drop for Forget {
+        fn drop(&mut self) {
+            forget();
+        }
+    }
+    let _forget = Forget;
+    let _work = OneRequest::new();
     if let Some(q) = body.get_mut("query") {
         percolate(srv, q, default_index, &mut out.slots, 0)?;
     }
@@ -197,7 +205,7 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
                 }) =>
         {
             let x = o.values().next().cloned().unwrap_or(J::Null);
-            *v = crate::qrules::rewrite(srv, &x)?;
+            *v = RULES.with(|w| crate::qrules::rewrite(srv, &x, &mut w.borrow_mut()))?;
             query(srv, v, default_index, depth + 1)?;
         }
         J::Object(o) => {
@@ -221,6 +229,58 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
     Ok(())
 }
 
+thread_local! {
+    /// The last document [`fetched`]: a request may name one any number of times.
+    static LAST: std::cell::RefCell<Option<(String, std::rc::Rc<Option<J>>)>> = const { std::cell::RefCell::new(None) };
+    /// What the `rule` queries of the request may still take, all together.
+    static RULES: std::cell::RefCell<crate::qrules::Work> = Default::default();
+}
+
+/// [`fetch`] for one of many lookups of a request ([`forget`] ends it).
+fn fetched(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResult<std::rc::Rc<Option<J>>> {
+    let key = json!([index, id, routing]).to_string();
+    let last = LAST.with(|l| l.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, d)| d.clone()));
+    if let Some(d) = last {
+        return Ok(d);
+    }
+    let d = std::rc::Rc::new(fetch(srv, index, id, routing)?);
+    LAST.with(|l| *l.borrow_mut() = Some((key, d.clone())));
+    Ok(d)
+}
+
+fn forget() {
+    LAST.with(|l| *l.borrow_mut() = None);
+}
+
+/// The searches on this thread are parts of one request while it lives, as those of an `_msearch` and those within a
+/// query are: what their `rule` queries may take is counted together.
+pub struct OneRequest(std::marker::PhantomData<*const ()>);
+
+thread_local! {
+    static REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl OneRequest {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> OneRequest {
+        if REQUESTS.get() == 0 {
+            crate::util::count_names(true);
+        }
+        REQUESTS.set(REQUESTS.get() + 1);
+        OneRequest(std::marker::PhantomData)
+    }
+}
+
+impl Drop for OneRequest {
+    fn drop(&mut self) {
+        REQUESTS.set(REQUESTS.get() - 1);
+        if REQUESTS.get() == 0 {
+            RULES.with(|w| *w.borrow_mut() = Default::default());
+            crate::util::count_names(false);
+        }
+    }
+}
+
 /// Values of a document at a dotted path, flattened.
 fn values_at(source: &J, path: &str) -> Vec<J> {
     let mut found = Vec::new();
@@ -242,10 +302,20 @@ fn terms_lookup(srv: &Server, terms: &mut J) -> EsResult<()> {
         };
         let (index, id, path) = (get("index")?, get("id")?, get("path")?);
         let routing = s.get("routing").and_then(|x| x.as_str());
-        let values = match fetch(srv, index, id, routing)? {
-            Some(src) => values_at(&src, path),
+        let values = match &*fetched(srv, index, id, routing)? {
+            Some(src) => {
+                crate::memgov::take(crate::util::json_heap(src), "terms");
+                values_at(src, path)
+            }
             None => vec![],
         };
+        if values.len() > crate::query::limits::MAX_TERMS_COUNT {
+            return Err(EsError::illegal(format!(
+                "The number of terms [{}] used in the Terms Query request has exceeded the allowed maximum of [{}]. This maximum can be set by changing the [index.max_terms_count] index level setting.",
+                values.len(),
+                crate::query::limits::MAX_TERMS_COUNT
+            )));
+        }
         *spec = J::Array(values);
     }
     Ok(())
@@ -271,9 +341,12 @@ fn like_docs(srv: &Server, items: &mut J, default_index: Option<&str>) -> EsResu
             .or(o.get("_routing"))
             .and_then(|x| x.as_str())
             .map(String::from);
-        match fetch(srv, &index, &id, routing.as_deref()) {
-            Ok(Some(src)) => {
-                o.insert("doc".into(), src);
+        match fetched(srv, &index, &id, routing.as_deref()) {
+            Ok(doc) => {
+                if let Some(src) = &*doc {
+                    crate::memgov::take(crate::util::json_heap(src), "more_like_this");
+                    o.insert("doc".into(), src.clone());
+                }
             }
             // (a document the caller may not read is as one that is not there)
             Err(e) if e.status != 403 => return Err(e),

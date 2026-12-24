@@ -555,29 +555,26 @@ pub fn pfmerge(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn pfdebug(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let sub = String::from_utf8_lossy(&a[1]).to_ascii_lowercase();
-    match c.str_of(&a[2]) {
+    let s = match c.str_of(&a[2]) {
         Ok(None) => return Reply::err("ERR The specified key does not exist"),
-        Ok(Some(s)) => {
-            if let Err(e) = check(s) {
-                return e;
-            }
-        }
+        Ok(Some(s)) => s,
         Err(e) => return e,
+    };
+    if let Err(e) = check(s) {
+        return e;
     }
-    let arity = || {
-        Reply::err(format!(
+    let known = matches!(sub.as_str(), "getreg" | "todense" | "decode" | "encoding");
+    if known && a.len() != 3 {
+        return Reply::err(format!(
             "ERR Wrong number of arguments for the '{}' subcommand",
             String::from_utf8_lossy(&a[1])
-        ))
-    };
-    let Ok(Some(s)) = c.str_mut(&a[2], false) else {
-        return Reply::Nil;
-    };
+        ));
+    }
     match sub.as_str() {
         "getreg" | "todense" => {
-            if a.len() != 3 {
-                return arity();
-            }
+            let Ok(Some(s)) = c.str_mut(&a[2], false) else {
+                return Reply::Nil;
+            };
             let conv = s[4] == SPARSE;
             if conv && to_dense(s).is_err() {
                 return invalid();
@@ -588,35 +585,34 @@ pub fn pfdebug(c: &mut Ctx, a: &[Bytes]) -> Reply {
             Reply::Array((0..REGS).map(|i| Reply::Int(dense_get(&s[HDR..], i) as i64)).collect())
         }
         "decode" => {
-            if a.len() != 3 {
-                return arity();
-            }
             if s[4] != SPARSE {
                 return Reply::err("ERR HLL encoding is not sparse");
             }
             let mut out = Vec::new();
-            let mut p = HDR;
-            while p < s.len() {
+            let (mut idx, mut p) = (0, HDR);
+            // (a value of any length may say that it is one of these: its registers end where they do)
+            while p < s.len() && idx <= REGS {
                 let b = s[p];
                 if is_zero(b) {
                     out.push(format!("z:{}", zero_len(b)));
+                    idx += zero_len(b);
                     p += 1;
                 } else if is_xzero(b) {
                     out.push(format!("Z:{}", xzero_len(s, p)));
+                    idx += xzero_len(s, p);
                     p += 2;
                 } else {
                     out.push(format!("v:{},{}", val_value(b), val_len(b)));
+                    idx += val_len(b);
                     p += 1;
                 }
             }
+            if idx != REGS {
+                return invalid();
+            }
             Reply::Bulk(out.join(" ").into_bytes())
         }
-        "encoding" => {
-            if a.len() != 3 {
-                return arity();
-            }
-            Reply::Simple(if s[4] == DENSE { "dense" } else { "sparse" }.into())
-        }
+        "encoding" => Reply::Simple(if s[4] == DENSE { "dense" } else { "sparse" }.into()),
         _ => Reply::err(format!(
             "ERR Unknown PFDEBUG subcommand '{}'",
             String::from_utf8_lossy(&a[1])

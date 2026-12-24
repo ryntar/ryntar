@@ -34,23 +34,46 @@ pub struct ScriptDef {
 }
 
 thread_local! {
-    /// Compiled scripts by their definition (a compiled script stays on its thread).
+    /// Compiled scripts by their definition, while a [`Compiled`] lives on the thread.
     static SCRIPTS: std::cell::RefCell<HashMap<String, std::rc::Rc<(crate::painless::Program, J)>>> =
         std::cell::RefCell::new(HashMap::new());
+    /// How many of those there are.
+    static KEEPERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The aggregations of a shard are collected, or the shards are reduced: a script is compiled once for all buckets and
+/// rows. It goes with the work. It takes some hundred times its text, and there are as many threads as connections.
+pub struct Compiled(std::marker::PhantomData<*const ()>);
+
+impl Compiled {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Compiled {
+        KEEPERS.set(KEEPERS.get() + 1);
+        Compiled(std::marker::PhantomData)
+    }
+}
+
+impl Drop for Compiled {
+    fn drop(&mut self) {
+        KEEPERS.set(KEEPERS.get() - 1);
+        if KEEPERS.get() == 0 {
+            let _ = SCRIPTS.try_with(|c| std::mem::take(&mut *c.borrow_mut()));
+        }
+    }
 }
 
 /// Runs the script `def` with the variables `vars` (its own `params` over the aggregation's).
 fn run_script(def: &J, agg_params: &J, vars: Vec<(&str, crate::painless::V)>) -> EsResult<crate::painless::V> {
     let (prog, params) = script_of(def, agg_params)?;
-    run_with(&prog.0, &params, vars)
+    run_with(&prog.0, crate::painless::V::from_json(&params), vars)
 }
 
 fn run_with(
     prog: &crate::painless::Program,
-    params: &J,
+    params: crate::painless::V,
     mut vars: Vec<(&str, crate::painless::V)>,
 ) -> EsResult<crate::painless::V> {
-    vars.push(("params", crate::painless::V::from_json(params)));
+    vars.push(("params", params));
     prog.run(vars)
 }
 
@@ -58,19 +81,17 @@ type Script = std::rc::Rc<(crate::painless::Program, J)>;
 
 /// The compiled script and its parameters.
 fn script_of(def: &J, agg_params: &J) -> EsResult<(Script, J)> {
+    // (once for each bucket, with the parameters copied)
+    crate::util::in_time();
     let key = def.to_string();
     let compiled = SCRIPTS.with(|c| c.borrow().get(&key).cloned());
     let compiled = match compiled {
         Some(p) => p,
         None => {
             let p = std::rc::Rc::new(crate::painless::parse(def)?);
-            SCRIPTS.with(|c| {
-                let mut c = c.borrow_mut();
-                if c.len() > 256 {
-                    c.clear();
-                }
-                c.insert(key, p.clone());
-            });
+            if KEEPERS.get() > 0 {
+                SCRIPTS.with(|c| c.borrow_mut().insert(key, p.clone()));
+            }
             p
         }
     };
@@ -93,10 +114,14 @@ fn run_map(def: &ScriptDef, state: &mut J, waiting: &mut Vec<MapRow>) -> EsResul
     let (prog, params) = script_of(&def.map, &def.params)?;
     // (every bucket has a state of its own, and each run looks at the size of the one it changed)
     crate::memgov::check_search("scripted_metric")?;
+    crate::util::in_time();
     let sv = V::from_json(state);
+    // (the documents of a segment share the parameters, as in Elasticsearch)
+    let params = V::from_json(&params);
     for (n, (vals, score)) in waiting.drain(..).enumerate() {
         if n % 16 == 15 {
             crate::memgov::check_search("scripted_metric")?;
+            crate::util::in_time();
         }
         let mut doc = indexmap::IndexMap::new();
         for (i, vals) in vals {
@@ -110,10 +135,10 @@ fn run_map(def: &ScriptDef, state: &mut J, waiting: &mut Vec<MapRow>) -> EsResul
         }
         run_with(
             &prog.0,
-            &params,
+            params.clone(),
             vec![
                 ("state", sv.clone()),
-                ("doc", V::Map(std::rc::Rc::new(std::cell::RefCell::new(doc)))),
+                ("doc", V::map(doc)),
                 ("_score", V::Num(score as f64)),
             ],
         )?;
@@ -147,7 +172,8 @@ fn doc_fields(src: &str) -> Vec<String> {
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
                 .collect();
             let mut acc = String::new();
-            for part in name.split('.').filter(|p| !p.is_empty()) {
+            // (no field lies deeper)
+            for part in name.split('.').filter(|p| !p.is_empty()).take(50) {
                 if !acc.is_empty() {
                     acc.push('.');
                 }
@@ -614,16 +640,22 @@ pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
         return;
     }
     let mapped = script_init(def, state, init).and_then(|_| run_map(def, state, waiting));
+    // (no fault of the script: it is the server that has no memory)
+    let busy = |e: &EsError| e.status == 429;
     let out = mapped.and_then(|_| {
         let sv = crate::painless::V::from_json(state);
         run_script(&def.combine, &def.params, vec![("state", sv)])?.checked_json()
     });
     match out {
         Ok(v) => parts.push(v),
+        Err(e) if busy(&e) => *error = Some(format!("{BUSY}{}", e.reason)),
         Err(e) => *error = Some(e.reason),
     }
     *state = J::Null;
 }
+
+/// Before the reason of a refusal for want of memory, in the `error` of a shard.
+const BUSY: &str = "\u{1}busy:";
 
 /// `scripted_metric`: the reduce script over the shards' results, as `{"value": ...}`.
 pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
@@ -631,7 +663,10 @@ pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
         return Ok(J::Null);
     };
     if let Some(e) = error {
-        return Err(EsError::new(400, "script_exception", e));
+        return Err(match e.strip_prefix(BUSY) {
+            Some(e) => EsError::new(429, "circuit_breaking_exception", e),
+            None => EsError::new(400, "script_exception", e),
+        });
     }
     let states = crate::painless::V::from_json(&J::Array(parts));
     let v = run_script(&def.reduce, &def.params, vec![("states", states)])?.checked_json()?;

@@ -7,8 +7,8 @@ use super::*;
 use crate::index::Index;
 use crate::oracle::{self, http};
 use crate::query::{parse, ShardCtx};
+use cdb_common::sync::Arc;
 use serde_json::json;
-use std::sync::Arc;
 use std::time::Instant;
 
 struct R(u64);

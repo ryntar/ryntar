@@ -60,12 +60,10 @@ pub fn hget(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 pub fn hmget(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.hash_of(&a[1]) {
-        Ok(h) => Reply::Array(
-            a[2..]
-                .iter()
-                .map(|f| Reply::opt(h.and_then(|h| h.map().get(f).cloned())))
-                .collect(),
-        ),
+        Ok(h) => {
+            let mut room = super::Room::new();
+            super::array(a[2..].iter().map(|f| room.bulk(h.and_then(|h| h.map().get(f)))))
+        }
         Err(e) => e,
     }
 }

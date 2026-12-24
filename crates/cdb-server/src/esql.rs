@@ -16,6 +16,7 @@
 //! keeps only the best `n` rows. Spatial values follow ES|QL: distances are Lucene's `haversinMeters` over
 //! the coordinates as doc values hold them (quantized to 32 bits), as are centroids and grid cells.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value as J};
@@ -85,7 +86,20 @@ const SYMS: [&str; 19] = [
     "::", "==", "!=", "<=", ">=", "|", ",", "(", ")", "=", "<", ">", "+", "-", "*", "/", "%", ".", "[",
 ];
 
+/// Characters of a query.
+const MAX_TEXT: usize = 1_000_000;
+
 fn lex(src: &str) -> EsResult<Vec<Lx>> {
+    if src.len() > MAX_TEXT {
+        let n = src.chars().count();
+        if n > MAX_TEXT {
+            return Err(EsError::new(
+                400,
+                "parsing_exception",
+                format!("line -1:-1: ESQL statement is too large [{n} characters > {MAX_TEXT}]"),
+            ));
+        }
+    }
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -315,9 +329,16 @@ struct Parser<'a> {
     i: usize,
     /// expression nesting depth, bounded like ES's MAX_EXPRESSION_DEPTH
     depth: usize,
+    /// operators of chains in the expression so far
+    chained: usize,
 }
 
 const MAX_EXPRESSION_DEPTH: usize = 400;
+const MAX_CHAINED: usize = 1_000;
+/// The most columns the `EVAL` commands of a query may make: each is looked up among all others.
+const MAX_EVALS: usize = 5_000;
+/// The longest query, in characters (as in Elasticsearch).
+const MAX_QUERY_LENGTH: usize = 1_000_000;
 
 fn tok_text(src: &str, l: &Lx) -> String {
     match l.t {
@@ -628,9 +649,30 @@ impl<'a> Parser<'a> {
         Node { ast, at, end }
     }
 
+    /// One more operator in a chain (`a + b + c`): every one makes the tree a level taller, and chains in
+    /// parentheses one in another add up. Counted for the whole of an expression.
+    fn chain(&mut self) -> EsResult<()> {
+        self.chained += 1;
+        if self.chained > MAX_CHAINED {
+            return Err(self.too_deep(MAX_CHAINED));
+        }
+        Ok(())
+    }
+    fn too_deep(&self, limit: usize) -> EsError {
+        parsing(
+            self.src,
+            self.peek().at,
+            format!("ESQL statement exceeded the maximum expression depth allowed ({limit})"),
+        )
+    }
+
     fn expr(&mut self) -> EsResult<Node> {
+        if self.depth == 0 {
+            self.chained = 0;
+        }
         let mut l = self.and()?;
         while self.eat_kw("or") {
+            self.chain()?;
             let r = self.and()?;
             let at = l.at;
             l = self.node(Ast::Bin("or", Box::new(l), Box::new(r)), at);
@@ -640,6 +682,7 @@ impl<'a> Parser<'a> {
     fn and(&mut self) -> EsResult<Node> {
         let mut l = self.not()?;
         while self.eat_kw("and") {
+            self.chain()?;
             let r = self.not()?;
             let at = l.at;
             l = self.node(Ast::Bin("and", Box::new(l), Box::new(r)), at);
@@ -649,11 +692,7 @@ impl<'a> Parser<'a> {
     fn enter(&mut self) -> EsResult<()> {
         self.depth += 1;
         if self.depth > MAX_EXPRESSION_DEPTH {
-            return Err(parsing(
-                self.src,
-                self.peek().at,
-                format!("ESQL statement exceeded the maximum expression depth allowed ({MAX_EXPRESSION_DEPTH})"),
-            ));
+            return Err(self.too_deep(MAX_EXPRESSION_DEPTH));
         }
         Ok(())
     }
@@ -712,6 +751,7 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
+            self.chain()?;
             let r = self.mul()?;
             let at = l.at;
             l = self.node(Ast::Bin(op, Box::new(l), Box::new(r)), at);
@@ -730,6 +770,7 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
+            self.chain()?;
             let r = self.unary()?;
             let at = l.at;
             l = self.node(Ast::Bin(op, Box::new(l), Box::new(r)), at);
@@ -756,6 +797,7 @@ impl<'a> Parser<'a> {
     fn cast(&mut self) -> EsResult<Node> {
         let mut e = self.primary()?;
         while self.eat_sym("::") {
+            self.chain()?;
             let l = self.next();
             let Tok::Ident(t) = l.t else {
                 self.i -= 1;
@@ -990,6 +1032,25 @@ enum V {
 }
 
 impl V {
+    /// The bytes of the value in a row.
+    fn heap(&self) -> usize {
+        std::mem::size_of::<V>()
+            + match self {
+                V::S(s) => s.len(),
+                V::Shape(s) => match &**s {
+                    Shape::Polys(p) => p.iter().flatten().map(|r| 24 + 16 * r.len()).sum::<usize>() + 64,
+                    _ => 64,
+                },
+                _ => 0,
+            }
+    }
+
+    /// A copy that is counted before it is made: a wide value may go into any number of columns and keys.
+    fn copy(&self) -> V {
+        crate::memgov::made(self.heap(), "esql");
+        self.clone()
+    }
+
     fn is_null(&self) -> bool {
         matches!(self, V::Null)
     }
@@ -1202,6 +1263,9 @@ fn function_error(src: &str, at: usize, name: &str) -> EsError {
 }
 
 fn unknown_function(name: &str) -> String {
+    if name.len() > 100 {
+        return format!("Unknown function [{name}]");
+    }
     let lower = name.to_ascii_lowercase();
     let mut scored: Vec<(f32, &str)> = include_str!("../data/esql/functions.txt")
         .lines()
@@ -1328,7 +1392,11 @@ impl<'a> Ctx<'a> {
                 }
             }
             Ast::Dec(d) => (E::Lit(V::D(*d)), Ty::Double),
-            Ast::Str(s) => (E::Lit(V::S(s.clone())), Ty::Keyword),
+            Ast::Str(s) => {
+                // (there is no limit on the expressions of a query that name it: one per key, one per column)
+                crate::memgov::made(s.len() + 32, "esql");
+                (E::Lit(V::S(s.clone())), Ty::Keyword)
+            }
             Ast::Star => return Err(self.err(n, "Using wildcards [*] in COUNT is the only supported use")),
             Ast::Col(name) => {
                 let i = cols
@@ -1704,10 +1772,22 @@ impl<'a> Ctx<'a> {
 
 // ---------------------------------------------------------------- evaluation
 
+/// The value of an expression. Every value of a query is made here, and counted here, whichever step asks for it.
 fn eval(e: &E, row: &[V], w: &mut Warnings) -> V {
     match e {
-        E::Lit(v) => v.clone(),
-        E::Col(i) => row[*i].clone(),
+        E::Lit(v) => v.copy(),
+        E::Col(i) => row[*i].copy(),
+        e => {
+            let v = eval_in(e, row, w);
+            crate::memgov::made(v.heap(), "esql");
+            v
+        }
+    }
+}
+
+fn eval_in(e: &E, row: &[V], w: &mut Warnings) -> V {
+    match e {
+        E::Lit(_) | E::Col(_) => eval(e, row, w),
         E::IsNull(x, neg) => V::B(eval(x, row, w).is_null() != *neg),
         E::Not(x) => match eval(x, row, w) {
             V::B(b) => V::B(!b),
@@ -2173,39 +2253,32 @@ enum Origin {
     Expr(E),
 }
 
-/// Replaces columns defined by `EVAL` with their expressions, so that a condition on them can be pushed.
-fn inline(e: &E, origins: &[Origin]) -> E {
-    match e {
-        E::Col(i) => match &origins[*i] {
-            Origin::Expr(x) => inline(x, origins),
-            Origin::Field(_) => E::Col(*i),
-        },
-        E::Fun(f, a) => E::Fun(*f, a.iter().map(|x| inline(x, origins)).collect()),
-        E::Cmp(op, a, b) => E::Cmp(op, Box::new(inline(a, origins)), Box::new(inline(b, origins))),
-        E::And(a, b) => E::And(Box::new(inline(a, origins)), Box::new(inline(b, origins))),
-        E::Or(a, b) => E::Or(Box::new(inline(a, origins)), Box::new(inline(b, origins))),
-        E::Not(a) => E::Not(Box::new(inline(a, origins))),
-        E::Neg(a) => E::Neg(Box::new(inline(a, origins))),
-        E::Arith(op, a, b, t) => E::Arith(op, Box::new(inline(a, origins)), Box::new(inline(b, origins)), *t),
-        E::IsNull(a, n) => E::IsNull(Box::new(inline(a, origins)), *n),
-        E::Lit(v) => E::Lit(v.clone()),
-    }
+/// The most nodes of an expression whose columns were replaced by what they are made of: columns that use one another
+/// (`EVAL b = a + a, c = b + b, ...`) double it each time.
+const MAX_INLINED: usize = 4_000;
+
+/// Replaces columns defined by `EVAL` with their expressions, so that a condition on them can be pushed. `None`: the
+/// result would be too large.
+fn inline(e: &E, origins: &[Origin]) -> Option<E> {
+    inline_in(e, origins, &|i| Some(E::Col(i)), &Cell::new(MAX_INLINED))
 }
 
-/// [`inline`] for the native executor: also columns that are fields become the field's position among the
-/// source's fields (`src`), so that the expression evaluates on a row as the source produces it. `None` when a
-/// column is a field the source does not read.
-fn inline_src(e: &E, origins: &[Origin], src: &[(String, Ty)]) -> Option<E> {
+/// `field`: what the column of a field becomes.
+fn inline_in(e: &E, origins: &[Origin], field: &dyn Fn(usize) -> Option<E>, left: &Cell<usize>) -> Option<E> {
+    left.set(left.get().checked_sub(1)?);
+    // (the limit is that of one expression, a plan keeps any number of them)
+    let own = if let E::Lit(v) = e { v.heap() } else { 0 };
+    crate::memgov::made(std::mem::size_of::<E>() + 16 + own, "esql");
     let all = |a: &[E]| {
         a.iter()
-            .map(|x| inline_src(x, origins, src))
+            .map(|x| inline_in(x, origins, field, left))
             .collect::<Option<Vec<E>>>()
     };
-    let one = |a: &E| inline_src(a, origins, src).map(Box::new);
+    let one = |a: &E| inline_in(a, origins, field, left).map(Box::new);
     Some(match e {
         E::Col(i) => match &origins[*i] {
-            Origin::Expr(x) => inline_src(x, origins, src)?,
-            Origin::Field(f) => E::Col(src.iter().position(|(n, _)| n == f)?),
+            Origin::Expr(x) => inline_in(x, origins, field, left)?,
+            Origin::Field(_) => field(*i)?,
         },
         E::Fun(f, a) => E::Fun(*f, all(a)?),
         E::Cmp(op, a, b) => E::Cmp(op, one(a)?, one(b)?),
@@ -2217,6 +2290,17 @@ fn inline_src(e: &E, origins: &[Origin], src: &[(String, Ty)]) -> Option<E> {
         E::IsNull(a, n) => E::IsNull(one(a)?, *n),
         E::Lit(v) => E::Lit(v.clone()),
     })
+}
+
+/// [`inline`] for the native executor: also columns that are fields become the field's position among the
+/// source's fields (`src`), so that the expression evaluates on a row as the source produces it. `None` also when a
+/// column is a field the source does not read.
+fn inline_src(e: &E, origins: &[Origin], src: &[(String, Ty)]) -> Option<E> {
+    let field = |i: usize| match &origins[i] {
+        Origin::Field(f) => src.iter().position(|(n, _)| n == f).map(E::Col),
+        Origin::Expr(_) => None,
+    };
+    inline_in(e, origins, &field, &Cell::new(MAX_INLINED))
 }
 
 fn conjuncts(e: E, out: &mut Vec<E>) {
@@ -2530,6 +2614,27 @@ fn group_key(v: &V) -> String {
     }
 }
 
+/// The key of a group: of all its values, which have no limit in number or length. (Kept twice, by the map and as the
+/// order of the groups, and it grows by being copied.)
+fn group_keys(values: &[V]) -> String {
+    let bytes: usize = values.iter().map(V::heap).sum();
+    crate::memgov::made(4 * bytes, "esql");
+    let mut out = String::with_capacity(bytes);
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            out.push('\u{1}');
+        }
+        match v {
+            V::S(s) => {
+                out.push('s');
+                out.push_str(s);
+            }
+            v => out.push_str(&group_key(v)),
+        }
+    }
+    out
+}
+
 enum Step {
     Eval(Vec<E>),
     Where(E),
@@ -2587,7 +2692,7 @@ fn field_cols(srv: &Server, names: &[String], src: &str) -> EsResult<(String, Ve
             format!("Unknown index [{expr}]"),
         ));
     }
-    let mut types: std::collections::BTreeMap<String, Ty> = std::collections::BTreeMap::new();
+    let mut types: crate::btree::BTreeMap<String, Ty> = crate::btree::BTreeMap::new();
     for i in indices.iter() {
         let m = i.mapping();
         for (path, f) in m.fields.iter() {
@@ -2647,7 +2752,10 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
     }
     // while the plan reads the index row for row, conditions may still go into the search
     let mut pushable = p.source.is_some();
+    // columns made by EVAL
+    let mut evals = 0;
     for cmd in it {
+        crate::memgov::check_search("esql")?;
         match cmd {
             Cmd::Where(n) => {
                 let (e, t) = cx.compile(&n, &cols)?;
@@ -2660,7 +2768,10 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                 let e = fold(e);
                 if pushable {
                     let mut cs = Vec::new();
-                    conjuncts(inline(&e, &origins), &mut cs);
+                    // (what cannot be pushed is looked at row by row)
+                    if let Some(x) = inline(&e, &origins) {
+                        conjuncts(x, &mut cs);
+                    }
                     for c in &cs {
                         if let Some(q) = push(&fold(c.clone()), &origins) {
                             p.filter.push(q);
@@ -2682,8 +2793,14 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
             Cmd::Eval(fields) => {
                 let mut exprs = Vec::new();
                 for f in fields {
+                    evals += 1;
+                    if evals > MAX_EVALS {
+                        return Err(unsupported(format!("more than [{MAX_EVALS}] fields in EVAL")));
+                    }
                     let (e, t) = cx.compile(&f.expr, &cols)?;
                     let e = fold(e);
+                    // (kept as a step and as what the column is made of)
+                    crate::memgov::made(3 * held(&e), "esql");
                     let name = f.name.unwrap_or_else(|| cx.text(&f.expr).to_string());
                     // a new column with an existing name replaces it at the end
                     exprs.push(e.clone());
@@ -2872,17 +2989,22 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                 p.steps.push(Step::LimitBy(n, keys));
             }
             Cmd::Keep(names) => {
-                let mut keep = Vec::new();
-                for (n, at) in names {
-                    let matched: Vec<usize> = (0..cols.len()).filter(|&i| wildcard(&n, &cols[i].name)).collect();
-                    if matched.is_empty() && !n.contains('*') {
-                        return Err(verification(src, at, format!("Unknown column [{n}]")));
-                    }
-                    for i in matched {
-                        keep.retain(|&k| k != i);
-                        keep.push(i);
-                    }
+                // (a column stands where the last name that matches it puts it)
+                let mut place: Vec<Option<usize>> = vec![None; cols.len()];
+                let by_name = Names::of(&cols);
+                // (the first one that is not there is told of)
+                if let Some((n, at)) = names.iter().find(|(n, _)| !n.contains('*') && !by_name.has(n)) {
+                    return Err(verification(src, *at, format!("Unknown column [{n}]")));
                 }
+                let last: HashMap<&str, usize> = names.iter().enumerate().map(|(k, (n, _))| (n.as_str(), k)).collect();
+                for (k, (n, _)) in names.iter().enumerate() {
+                    if last.get(n.as_str()) != Some(&k) {
+                        continue;
+                    }
+                    by_name.each(n, |i| place[i] = Some(k))?;
+                }
+                let mut keep: Vec<usize> = (0..cols.len()).filter(|&i| place[i].is_some()).collect();
+                keep.sort_by_key(|&i| place[i]);
                 cols = keep.iter().map(|&i| cols[i].clone()).collect();
                 if pushable {
                     origins = keep.iter().map(|&i| origins[i].clone()).collect();
@@ -2891,16 +3013,14 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
             }
             Cmd::Drop(names) => {
                 let mut dropped = vec![false; cols.len()];
-                for (n, at) in names {
-                    let mut any = false;
-                    for (i, c) in cols.iter().enumerate() {
-                        if wildcard(&n, &c.name) {
-                            dropped[i] = true;
-                            any = true;
-                        }
+                let by_name = Names::of(&cols);
+                let mut had = std::collections::HashSet::new();
+                for (n, at) in &names {
+                    if !had.insert(n.as_str()) {
+                        continue;
                     }
-                    if !any && !n.contains('*') {
-                        return Err(verification(src, at, format!("Unknown column [{n}]")));
+                    if !by_name.each(n, |i| dropped[i] = true)? && !n.contains('*') {
+                        return Err(verification(src, *at, format!("Unknown column [{n}]")));
                     }
                 }
                 let keep: Vec<usize> = (0..cols.len()).filter(|&i| !dropped[i]).collect();
@@ -2917,6 +3037,58 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
     p.steps.push(Step::Limit(DEFAULT_LIMIT));
     p.cols = cols;
     Ok(p)
+}
+
+/// The columns by name, for `KEEP` and `DROP` with many names.
+struct Names {
+    by: crate::btree::BTreeMap<String, Vec<usize>>,
+    /// The bytes of names that were compared with patterns.
+    seen: std::cell::Cell<usize>,
+}
+
+impl Names {
+    fn of(cols: &[Col]) -> Names {
+        let mut by: crate::btree::BTreeMap<String, Vec<usize>> = Default::default();
+        for (i, c) in cols.iter().enumerate() {
+            by.entry(c.name.clone()).or_default().push(i);
+        }
+        Names {
+            by,
+            seen: Default::default(),
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.by.contains_key(name)
+    }
+
+    /// Gives `f` the columns that `pattern` matches; whether there are any.
+    fn each(&self, pattern: &str, mut f: impl FnMut(usize)) -> EsResult<bool> {
+        /// About a second of comparing.
+        const MOST: usize = 1 << 30;
+        let Some(star) = pattern.find('*') else {
+            let found = self.by.get(pattern);
+            found.into_iter().flatten().for_each(|&i| f(i));
+            return Ok(found.is_some());
+        };
+        let start = &pattern[..star];
+        let from = (std::ops::Bound::Included(start), std::ops::Bound::Unbounded);
+        let mut any = false;
+        for (name, at) in self.by.range::<str, _>(from).take_while(|(n, _)| n.starts_with(start)) {
+            let seen = self.seen.get() + name.len() + pattern.len() + 32;
+            self.seen.set(seen);
+            if seen > MOST {
+                return Err(EsError::illegal(
+                    "too many patterns of column names for this many columns",
+                ));
+            }
+            if wildcard(pattern, name) {
+                at.iter().for_each(|&i| f(i));
+                any = true;
+            }
+        }
+        Ok(any)
+    }
 }
 
 fn wildcard(pattern: &str, name: &str) -> bool {
@@ -2996,7 +3168,7 @@ impl<'a> Exec<'a> {
             return;
         }
         self.pushed += 1;
-        if self.pushed.is_multiple_of(1024) {
+        if self.pushed.is_multiple_of(16) {
             if let Err(e) = crate::memgov::check_search("esql") {
                 (self.done, self.refused) = (true, Some(e));
                 return;
@@ -3016,7 +3188,7 @@ impl<'a> Exec<'a> {
                         return;
                     }
                 }
-                Step::Project(keep) => row = keep.iter().map(|&k| row[k].clone()).collect(),
+                Step::Project(keep) => row = project(row, keep),
                 Step::Limit(n) => {
                     if self.taken[i] >= *n {
                         self.done = true;
@@ -3048,7 +3220,7 @@ impl<'a> Exec<'a> {
             Step::Stats(aggs, groups) => {
                 let (map, order) = self.stats.get_or_insert_with(|| (HashMap::new(), Vec::new()));
                 let gv: Vec<V> = groups.iter().map(|g| eval(g, &row, &mut self.w)).collect();
-                let key: String = gv.iter().map(group_key).collect::<Vec<_>>().join("\u{1}");
+                let key = group_keys(&gv);
                 let entry = map.entry(key.clone()).or_insert_with(|| {
                     order.push(key);
                     (gv, vec![AggState::default(); aggs.len()])
@@ -3134,12 +3306,7 @@ impl<'a> Exec<'a> {
                     }
                 }
                 Step::Where(e) => rows.retain(|r| matches!(eval(e, r, &mut self.w), V::B(true))),
-                Step::Project(keep) => {
-                    rows = rows
-                        .into_iter()
-                        .map(|r| keep.iter().map(|&k| r[k].clone()).collect())
-                        .collect()
-                }
+                Step::Project(keep) => rows = rows.into_iter().map(|r| project(r, keep)).collect(),
                 Step::Limit(n) => rows.truncate(*n),
                 Step::LimitBy(n, keys) => {
                     let mut groups = HashMap::new();
@@ -3163,13 +3330,27 @@ impl<'a> Exec<'a> {
     }
 }
 
+/// The columns `keep` of a row, in that order: moved, each is there once.
+fn project(mut row: Vec<V>, keep: &[usize]) -> Vec<V> {
+    keep.iter().map(|&k| std::mem::replace(&mut row[k], V::Null)).collect()
+}
+
+/// The bytes of an expression.
+fn held(e: &E) -> usize {
+    std::mem::size_of::<E>()
+        + match e {
+            E::Lit(v) => v.heap(),
+            E::Col(_) => 0,
+            E::Fun(_, a) => a.iter().map(held).sum(),
+            E::Cmp(_, a, b) | E::And(a, b) | E::Or(a, b) | E::Arith(_, a, b, _) => held(a) + held(b),
+            E::Not(a) | E::Neg(a) | E::IsNull(a, _) => held(a),
+        }
+}
+
 /// Counts the row in its group; `false`: the group already has its `n` rows.
 fn within_group(groups: &mut HashMap<String, usize>, n: usize, keys: &[E], row: &[V], w: &mut Warnings) -> bool {
-    let key = keys
-        .iter()
-        .map(|k| group_key(&eval(k, row, w)))
-        .collect::<Vec<_>>()
-        .join("\u{1}");
+    let values: Vec<V> = keys.iter().map(|k| eval(k, row, w)).collect();
+    let key = group_keys(&values);
     let seen = groups.entry(key).or_default();
     *seen += 1;
     *seen <= n
@@ -3320,6 +3501,8 @@ fn shape_of_source(v: &J) -> Option<Shape> {
 }
 
 fn render(v: &V, ty: Ty) -> J {
+    // (a point of a shape is written with some 40 characters)
+    crate::memgov::made(v.heap() * if matches!(v, V::Shape(_)) { 3 } else { 1 }, "esql");
     match v {
         V::Null => J::Null,
         V::B(b) => J::Bool(*b),
@@ -3336,6 +3519,13 @@ fn render(v: &V, ty: Ty) -> J {
         V::Shape(s) => J::String(s.wkt()),
         V::Cell(c) => J::String(cell_text(ty, *c)),
     }
+}
+
+/// serde_json's text of an answer.
+fn json_bytes(v: &J) -> Vec<u8> {
+    let mut out = crate::util::Counted::default();
+    let _ = serde_json::to_writer(&mut out, v);
+    out.into_vec()
 }
 
 fn now_ms() -> i64 {
@@ -3387,6 +3577,12 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
             "Validation Failed: 1: [query] is required;",
         )
     })?;
+    if query.len() > MAX_QUERY_LENGTH && query.chars().count() > MAX_QUERY_LENGTH {
+        return Err(EsError::parsing(format!(
+            "ESQL statement is too large [{} characters > {MAX_QUERY_LENGTH}]",
+            query.chars().count()
+        )));
+    }
     let columnar = o.get("columnar").and_then(|c| c.as_bool()).unwrap_or(false);
     let start = now_ms();
     let t0 = std::time::Instant::now();
@@ -3395,6 +3591,7 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
         toks: lex(query)?,
         i: 0,
         depth: 0,
+        chained: 0,
     }
     .query()?;
     crate::obs::stage(&trace, 0, "parse", c, || json!({"part": "esql"}));
@@ -3411,7 +3608,7 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
         _ => None,
     };
     match (&p.source, native_src) {
-        (None, _) => ex.push(p.row.clone()),
+        (None, _) => ex.push(p.row.iter().map(V::copy).collect()),
         (Some(_), Some(src)) => {
             let out = native::run(&src, &p, &mut ex)?;
             documents = out.documents;
@@ -3427,7 +3624,7 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
             let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
             let search = json!({"query": query, "_source": names});
             let mut err = None;
-            crate::byquery::scan(srv, index, search, PAGE, |hits| {
+            crate::byquery::scan(srv, index, &[], search, PAGE, |hits| {
                 for h in hits {
                     let src = match &h["_source"] {
                         J::String(s) if s.starts_with(crate::util::raw_mark()) => {
@@ -3506,7 +3703,7 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
     out.insert("values".into(), J::Array(values_json));
     crate::obs::stage(&trace, 0, "execute", c_exec, || json!({"documents": documents}));
     let c = crate::obs::clock(&trace);
-    let mut resp = crate::http::Response::json(200, serde_json::to_vec(&J::Object(out)).unwrap_or_default());
+    let mut resp = crate::http::Response::json(200, json_bytes(&J::Object(out)));
     crate::obs::stage(&trace, 0, "serialize", c, || json!({"bytes": resp.body.len()}));
     if !warnings.0.is_empty() {
         let (l, c) = (1, 1);
@@ -3583,6 +3780,7 @@ mod tests {
             toks: lex(&q).unwrap(),
             i: 0,
             depth: 0,
+            chained: 0,
         }
         .query()
         .unwrap_err();
@@ -3592,7 +3790,8 @@ mod tests {
             src: &q,
             toks: lex(&q).unwrap(),
             i: 0,
-            depth: 0
+            depth: 0,
+            chained: 0,
         }
         .query()
         .is_err());
@@ -3606,6 +3805,7 @@ mod tests {
             toks: lex(q).unwrap(),
             i: 0,
             depth: 0,
+            chained: 0,
         }
         .query()
         .unwrap_err();

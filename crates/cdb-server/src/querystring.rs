@@ -15,8 +15,9 @@
 use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef, Mapping};
 use crate::query::{Fuzz, Q};
+use cdb_common::sync::Arc;
 use serde_json::{json, Value as J};
-use std::sync::Arc;
+use std::collections::HashSet;
 
 /// Fields a default-field pattern may expand to (the Elasticsearch limit derives from
 /// `indices.query.bool.max_clause_count`).
@@ -33,41 +34,57 @@ pub enum Occur {
 pub enum Node {
     /// one or more words, analyzed by each field
     Text {
-        field: Option<String>,
+        field: Option<Arc<str>>,
         text: String,
     },
     Phrase {
-        field: Option<String>,
+        field: Option<Arc<str>>,
         text: String,
         slop: Option<u32>,
     },
     Prefix {
-        field: Option<String>,
+        field: Option<Arc<str>>,
         value: String,
     },
     Wildcard {
-        field: Option<String>,
+        field: Option<Arc<str>>,
         pattern: String,
     },
     Regex {
-        field: Option<String>,
+        field: Option<Arc<str>>,
         pattern: String,
     },
     Fuzzy {
-        field: Option<String>,
+        field: Option<Arc<str>>,
         term: String,
         edits: Option<u32>,
     },
     Range {
-        field: Option<String>,
+        field: Option<Arc<str>>,
         lo: Option<(String, bool)>,
         hi: Option<(String, bool)>,
     },
-    Exists(String),
+    Exists(Arc<str>),
     MatchAll,
     MatchNone,
     Bool(Vec<(Occur, Node)>),
     Boost(Box<Node>, f32),
+}
+
+impl Node {
+    /// The bytes of all its texts.
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Node::Text { text, .. } | Node::Phrase { text, .. } => text.len(),
+            Node::Prefix { value, .. } => value.len(),
+            Node::Wildcard { pattern, .. } | Node::Regex { pattern, .. } => pattern.len(),
+            Node::Fuzzy { term, .. } => term.len(),
+            Node::Range { lo, hi, .. } => [lo, hi].into_iter().flatten().map(|x| x.0.len()).sum(),
+            Node::Bool(all) => all.iter().map(|x| x.1.bytes()).sum(),
+            Node::Boost(x, _) => x.bytes(),
+            Node::Exists(_) | Node::MatchAll | Node::MatchNone => 0,
+        }
+    }
 }
 
 /// How words become queries: the `query_string` / `simple_query_string` parameters.
@@ -235,6 +252,7 @@ pub fn parse_query_string(p: &J) -> EsResult<Q> {
         and: opts.and,
         allow_leading,
         depth: 0,
+        clauses: 0,
     };
     let fail = |why: String| {
         let mut e = EsError::new(400, "query_shard_exception", format!("Failed to parse query [{text}]"));
@@ -288,6 +306,7 @@ pub fn parse_simple_query_string(p: &J) -> EsResult<Q> {
         and: opts.and,
         depth: 0,
         too_deep: false,
+        clauses: 0,
     }
     .parse()?;
     Ok(Q::QueryString {
@@ -324,6 +343,8 @@ struct Classic {
     and: bool,
     allow_leading: bool,
     depth: usize,
+    /// clauses read so far, of all levels
+    clauses: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -412,7 +433,7 @@ impl Classic {
     }
 
     /// A sequence of clauses up to `)` or the end.
-    fn query(&mut self, field: Option<&str>) -> Result<Node, String> {
+    fn query(&mut self, field: Option<&Arc<str>>) -> Result<Node, String> {
         self.depth += 1;
         if self.depth > 64 {
             return Err("too many nested clauses".into());
@@ -452,6 +473,7 @@ impl Classic {
             if self.peek().is_none() || self.peek() == Some(')') {
                 return Err("an operator or modifier without a clause".into());
             }
+            let before = self.clauses;
             let (node, bare) = self.clause(field)?;
             // Adjacent words with no operator between them are one piece of text for the analyzer
             // (the classic parser with split_on_whitespace = false).
@@ -468,6 +490,14 @@ impl Classic {
                 }
             }
             joinable = bare && plain;
+            // (each becomes a clause at least: more of them than a query may have are not kept until it is made. A
+            // group is none of its own, its clauses are counted)
+            if self.clauses == before {
+                self.clauses += 1;
+            }
+            if self.clauses > crate::query::limits::MAX_CLAUSE_COUNT {
+                return Err("too many boolean clauses".into());
+            }
             self.add(&mut clauses, conj, mods, node);
         }
         self.depth -= 1;
@@ -556,7 +586,7 @@ impl Classic {
     }
 
     /// One clause; the flag says whether it is a bare word (which adjacent bare words may join).
-    fn clause(&mut self, field: Option<&str>) -> Result<(Node, bool), String> {
+    fn clause(&mut self, field: Option<&Arc<str>>) -> Result<(Node, bool), String> {
         // `field:` prefix
         let save = self.at;
         if !matches!(self.peek(), Some('(' | '"' | '[' | '{' | '/')) {
@@ -564,10 +594,11 @@ impl Classic {
             // (Lucene's token manager skips whitespace on both sides of the colon: `message: fox` is a field too)
             self.skip_ws();
             if !name.is_empty() && self.eat(':') {
+                let name: Arc<str> = name.into();
                 self.skip_ws();
-                if name == "_exists_" {
+                if &*name == "_exists_" {
                     let (f, _) = self.bare();
-                    return Ok((self.boost(Node::Exists(f))?, false));
+                    return Ok((self.boost(Node::Exists(f.into()))?, false));
                 }
                 if self.eat('(') {
                     let inner = self.query(Some(&name))?;
@@ -625,8 +656,8 @@ impl Classic {
         Ok((v != "*").then_some(v))
     }
 
-    fn primary(&mut self, field: Option<&str>) -> Result<(Node, bool), String> {
-        let f = field.map(String::from);
+    fn primary(&mut self, field: Option<&Arc<str>>) -> Result<(Node, bool), String> {
+        let f = field.cloned();
         let Some(c) = self.peek() else {
             return Err("unexpected end of the query".into());
         };
@@ -729,7 +760,7 @@ impl Classic {
             }
             let node = if text == "*" {
                 match &f {
-                    Some(name) if name != "*" => Node::Exists(name.clone()),
+                    Some(name) if &**name != "*" => Node::Exists(name.clone()),
                     _ => Node::MatchAll,
                 }
             } else if text.ends_with('*') && !text.ends_with("\\*") && !text[..text.len() - 1].contains(['*', '?']) {
@@ -770,6 +801,8 @@ struct Simple {
     depth: usize,
     /// the query nests deeper than [`SIMPLE_MAX_DEPTH`]
     too_deep: bool,
+    /// clauses read so far, of all levels
+    clauses: usize,
 }
 
 /// Bound on the parentheses nesting and on the height of the tree built by `simple_query_string`: the
@@ -790,6 +823,7 @@ struct State {
 impl Simple {
     fn parse(mut self) -> EsResult<Node> {
         let node = self.sub().map_or(Node::MatchNone, |(n, _)| n);
+        crate::query::limits::check_clauses(self.clauses)?;
         if self.too_deep {
             return Err(EsError::parsing(format!(
                 "[simple_query_string] query nests deeper than {SIMPLE_MAX_DEPTH} levels"
@@ -804,6 +838,12 @@ impl Simple {
 
     fn push(&mut self, st: &mut State, mut branch: Node, mut bh: usize) {
         if self.too_deep {
+            return;
+        }
+        self.clauses += 1;
+        if self.clauses > crate::query::limits::MAX_CLAUSE_COUNT {
+            // (`parse` reports it)
+            self.at = self.s.len();
             return;
         }
         if st.not % 2 == 1 {
@@ -859,6 +899,8 @@ impl Simple {
                     let sub = self.sub();
                     self.depth -= 1;
                     if let Some((n, h)) = sub {
+                        // (a group is no clause of its own: there is one in it at least, and `push` counts it)
+                        self.clauses = self.clauses.saturating_sub(1);
                         self.push(&mut st, n, h);
                     }
                 }
@@ -967,19 +1009,31 @@ struct Expander<'a> {
     /// always when the fields come from a pattern — a pattern meets fields of every type. A field the query
     /// names explicitly is strict.
     skip_misfits: std::cell::Cell<bool>,
+    /// the fields of a clause that names none
+    default: std::cell::OnceCell<Vec<(&'a FieldDef, f32)>>,
+    /// queries made so far
+    made: std::cell::Cell<usize>,
 }
 
-impl Expander<'_> {
+impl<'a> Expander<'a> {
     /// The fields a clause addresses, with their boosts.
-    fn fields(&self, field: &Option<String>) -> EsResult<Vec<(&FieldDef, f32)>> {
-        let mut out: Vec<(&FieldDef, f32)> = Vec::new();
+    fn fields(&self, field: &Option<Arc<str>>) -> EsResult<Vec<(&'a FieldDef, f32)>> {
+        let mut out: Vec<(&'a FieldDef, f32)> = Vec::new();
         self.skip_misfits.set(match field {
             Some(f) => self.opts.lenient || f.contains('*'),
             None => self.opts.lenient || self.opts.all_fields || self.opts.fields.iter().any(|(f, _)| f.contains('*')),
         });
+        if let Some(known) = self.default.get().filter(|_| field.is_none()) {
+            return Ok(known.clone());
+        }
+        let mapping: &'a Mapping = self.mapping;
+        let (mut there, mut asked) = (HashSet::<&'a str>::new(), HashSet::<String>::new());
         let mut add = |pattern: &str, boost: f32| {
-            for f in self.mapping.matching(pattern) {
-                if (searchable(f) || !pattern.contains('*')) && !out.iter().any(|(o, _)| o.path == f.path) {
+            if !asked.insert(pattern.to_string()) {
+                return;
+            }
+            for f in mapping.matching(pattern) {
+                if (searchable(f) || !pattern.contains('*')) && there.insert(f.path.as_str()) {
                     out.push((f, boost));
                 }
             }
@@ -1004,7 +1058,19 @@ impl Expander<'_> {
                 return Err(crate::vectors::no_query(f, "match"));
             }
         }
+        if field.is_none() {
+            let _ = self.default.set(out.clone());
+        }
         Ok(out)
+    }
+
+    /// Counts queries as they are made: the limit of clauses is checked once all of them are there.
+    fn count(&self, n: usize) -> EsResult<()> {
+        self.made.set(self.made.get() + n);
+        if self.made.get() > 4 * crate::query::limits::MAX_CLAUSE_COUNT {
+            return Err(crate::query::limits::too_many_clauses());
+        }
+        crate::memgov::check_search("query_string")
     }
 
     /// Whether a word can be a value of the field (numbers, dates and booleans are picky).
@@ -1024,13 +1090,14 @@ impl Expander<'_> {
     /// One clause over its fields: the best field wins (`dis_max`), `most_fields` adds them up.
     fn over_fields(
         &self,
-        field: &Option<String>,
+        field: &Option<Arc<str>>,
         mut leaf: impl FnMut(&FieldDef) -> EsResult<Option<Q>>,
     ) -> EsResult<Q> {
         let mut queries = Vec::new();
         for (f, boost) in self.fields(field)? {
             if let Some(q) = leaf(f)? {
                 queries.push(with_boost(q, boost));
+                self.count(1)?;
             }
         }
         Ok(match queries.len() {
@@ -1086,6 +1153,7 @@ impl Expander<'_> {
                         "field expansion matches too many fields, limit: {MOST}, got: {n}"
                     )));
                 }
+                self.count(n)?;
                 let names: Vec<String> = self.mapping.matching(field).iter().map(|f| f.path.clone()).collect();
                 let mut should: Vec<Q> = names.into_iter().map(|field| Q::Exists { field, boost: 1.0 }).collect();
                 match should.len() {
@@ -1277,6 +1345,8 @@ pub fn expand(ast: &Node, opts: &Opts, mapping: &Mapping) -> EsResult<Q> {
         mapping,
         opts,
         skip_misfits: std::cell::Cell::new(false),
+        default: Default::default(),
+        made: Default::default(),
     }
     .expand(ast)?;
     // minimum_should_match and boost apply to the query as a whole
@@ -1310,6 +1380,7 @@ mod tests {
             and,
             allow_leading: true,
             depth: 0,
+            clauses: 0,
         };
         let n = p.query(None)?;
         if p.at < p.s.len() {
@@ -1514,6 +1585,7 @@ mod tests {
             and,
             depth: 0,
             too_deep: false,
+            clauses: 0,
         }
         .parse()
         .unwrap()
@@ -1526,6 +1598,7 @@ mod tests {
             and: false,
             depth: 0,
             too_deep: false,
+            clauses: 0,
         }
         .parse()
         .is_err()

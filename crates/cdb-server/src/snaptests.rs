@@ -2,17 +2,18 @@
 //! step, damaged repositories, several servers with one repository, and S3 against a fake service that checks
 //! signatures and misbehaves on request.
 use crate::api::{Server, ServerConf};
+use crate::btree::{BTreeMap, BTreeSet};
 use crate::error::{EsError, EsResult};
 use crate::http::Request;
 use crate::objstore::{FsStore, ObjectStore, TEST_STORES};
 use crate::snaprepo;
 use crate::util;
+use cdb_common::sync::{Arc, Mutex};
 use serde_json::{json, Value as J};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------ servers and stores
@@ -233,7 +234,7 @@ fn age(st: &dyn ObjectStore) {
 fn no_garbage(st: &dyn ObjectStore) {
     let mut used = HashSet::new();
     for n in st.list("snap-").unwrap() {
-        let v: J = serde_json::from_slice(&st.get(&n).unwrap().unwrap()).unwrap();
+        let v = snaprepo::Doc::new(st.get(&n).unwrap().unwrap()).unwrap();
         snaprepo::referenced(&v, &mut used).expect("a finished snapshot");
     }
     let mut have: HashSet<String> = st.list("blobs/").unwrap().into_iter().collect();
@@ -694,7 +695,7 @@ fn a_snapshot_is_one_moment_of_the_shard() {
             .collect()
     };
     let (acked, stop) = (AtomicU64::new(0), AtomicBool::new(false));
-    std::thread::scope(|sc| {
+    cdb_common::thread::scope(|sc| {
         sc.spawn(|| {
             let mut i = 0usize;
             while !stop.load(Ordering::SeqCst) {
@@ -933,7 +934,7 @@ fn a_restarted_server_removes_what_it_left() {
         st.put("blobs/u~u1_0_seg-1.seg", b"x").unwrap();
     }
     let s = server(&d.0);
-    std::thread::spawn(move || crate::snapshot::janitor(&s, &AtomicBool::new(false)));
+    cdb_common::thread::spawn(move || crate::snapshot::janitor(&s, &AtomicBool::new(false)));
     let end = Instant::now() + Duration::from_secs(30);
     while st.head("snap-x.json").unwrap().is_some() {
         assert!(Instant::now() < end);
@@ -1097,7 +1098,7 @@ fn two_servers_share_a_repository() {
         bulk(s, &format!("i{k}"), 0..60, "one");
     }
     let wins = AtomicU64::new(0);
-    std::thread::scope(|sc| {
+    cdb_common::thread::scope(|sc| {
         for (k, s) in servers.iter().enumerate() {
             let wins = &wins;
             sc.spawn(move || {
@@ -1324,10 +1325,10 @@ impl FakeS3 {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let (m, secret) = (me.clone(), secret.to_string());
-        std::thread::spawn(move || {
+        cdb_common::thread::spawn(move || {
             for c in l.incoming().flatten() {
                 let (m, secret) = (m.clone(), secret.clone());
-                std::thread::spawn(move || while m.serve(&c, &secret).is_some() {});
+                cdb_common::thread::spawn(move || while m.serve(&c, &secret).is_some() {});
             }
         });
         (me, format!("http://{addr}"))
@@ -1718,10 +1719,10 @@ impl FakeGcs {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let m = me.clone();
-        std::thread::spawn(move || {
+        cdb_common::thread::spawn(move || {
             for c in l.incoming().flatten() {
                 let m = m.clone();
-                std::thread::spawn(move || while m.serve(&c).is_some() {});
+                cdb_common::thread::spawn(move || while m.serve(&c).is_some() {});
             }
         });
         (me, format!("http://{addr}"))

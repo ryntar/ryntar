@@ -222,9 +222,9 @@ fn transactions_and_watch() {
 fn blocked_pops_are_served_in_order() {
     let s = start(None);
     let addr = s.addr;
-    let first = std::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
+    let first = cdb_common::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
     std::thread::sleep(Duration::from_millis(100));
-    let second = std::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
+    let second = cdb_common::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
     std::thread::sleep(Duration::from_millis(100));
     let mut c = Cli::new(addr);
     c.cmd(&["RPUSH", "q", "one"]);
@@ -291,7 +291,8 @@ fn streams_with_consumer_groups() {
     assert_eq!(r, V::A(vec![b("0-0"), V::A(vec![]), V::A(vec![])]));
     // a blocked XREAD with $ gets what is added after it
     let addr = s.addr;
-    let waiter = std::thread::spawn(move || Cli::new(addr).cmd(&["XREAD", "BLOCK", "5000", "STREAMS", "st", "$"]));
+    let waiter =
+        cdb_common::thread::spawn(move || Cli::new(addr).cmd(&["XREAD", "BLOCK", "5000", "STREAMS", "st", "$"]));
     std::thread::sleep(Duration::from_millis(150));
     c.cmd(&["XADD", "st", "5-0", "k", "new"]);
     assert_eq!(
@@ -500,7 +501,7 @@ fn a_replica_follows_its_primary_and_takes_over() {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let follow = |stop: Arc<std::sync::atomic::AtomicBool>| {
         let (kv, addr) = (r.kv.clone(), p.addr.to_string());
-        std::thread::spawn(move || kv.replicate(addr, None, stop))
+        cdb_common::thread::spawn(move || kv.replicate(addr, None, stop))
     };
     let t = follow(stop.clone());
     until("the full sync", || cr.cmd(&["GET", "before"]) == b("1"));
@@ -864,7 +865,7 @@ fn shards_move_clients_and_a_proxy_routes_them() {
     assert_eq!(cp.cmd(&["EXEC"]), V::A(vec![V::S("OK".into()), V::I(2)]));
     // a blocked pop waits on the shard and is served by a push through the proxy
     let addr = p.addr;
-    let t = std::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
+    let t = cdb_common::thread::spawn(move || Cli::new(addr).cmd(&["BLPOP", "q", "5"]));
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(cp.cmd(&["RPUSH", "q", "job"]), V::I(1));
     assert_eq!(t.join().unwrap(), arr(&["q", "job"]));
@@ -1214,7 +1215,7 @@ fn nothing_comes_between_the_commands_of_a_transaction() {
     let (addr, stop) = (s.addr, Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let mut c = Cli::new(addr);
     let st = stop.clone();
-    let other = std::thread::spawn(move || {
+    let other = cdb_common::thread::spawn(move || {
         let mut c = Cli::new(addr);
         while !st.load(std::sync::atomic::Ordering::Relaxed) {
             c.cmd(&["INCR", "n"]);
@@ -1320,6 +1321,186 @@ fn replies_have_a_limit_and_deletes_find_their_elements() {
 }
 
 #[test]
+fn small_commands_cannot_make_large_replies() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let big = "x".repeat(4 << 20);
+    let large = |v: V| matches!(v, V::E(e) if e.contains("512MB"));
+    let times = |head: &[&str], word: &[&str], n: usize| -> Vec<String> {
+        let words = (0..n).flat_map(|_| word.iter());
+        head.iter().chain(words).map(|x| x.to_string()).collect()
+    };
+    let mut run = |a: &[String]| c.cmd(&a.iter().map(String::as_str).collect::<Vec<_>>());
+    run(&times(&["SET", "k", &big], &[], 0));
+    run(&times(&["HSET", "h", "f", &big], &[], 0));
+    run(&times(&["RPUSH", "l"], &["1"], 200));
+    assert!(large(run(&times(&["MGET"], &["k"], 200))));
+    assert!(large(run(&times(&["HMGET", "h"], &["f"], 200))));
+    run(&times(&["SET", "w1", &big], &[], 0));
+    assert!(large(run(&times(&["SORT", "l", "GET", "w*"], &[], 0))));
+    // (JSON)
+    run(&times(
+        &["JSON.SET", "j", "$", &format!("[{}]", vec!["0"; 200].join(","))],
+        &[],
+        0,
+    ));
+    assert!(large(run(&times(
+        &["JSON.SET", "j", "$[*]", &format!("\"{big}\"")],
+        &[],
+        0
+    ))));
+    run(&times(&["JSON.SET", "o", "$", &format!("{{\"a\":\"{big}\"}}")], &[], 0));
+    let names = format!("$[{}]", vec!["'a'"; 200].join(","));
+    for cmd in ["JSON.RESP", "JSON.GET"] {
+        assert!(large(run(&times(&[cmd, "o", &names], &[], 0))), "{cmd}");
+    }
+    // (streams: a reader gets what fits, and the group knows of that only)
+    for _ in 0..3 {
+        run(&times(&["XADD", "x", "*", "f", &big], &[], 0));
+    }
+    let many = times(&["XREAD", "STREAMS"], &["x"], 100)
+        .into_iter()
+        .chain((0..100).map(|_| "0".to_string()));
+    match run(&many.collect::<Vec<_>>()) {
+        V::A(v) => assert!(v.len() < 100, "{}", v.len()),
+        v => panic!("{v:?}"),
+    }
+    run(&times(&["XGROUP", "CREATE", "x", "g", "0"], &[], 0));
+    let who = "c".repeat(100_000);
+    for i in 0..3 {
+        run(&times(&["XADD", "y", "*", "n", &i.to_string()], &[], 0));
+    }
+    run(&times(&["XGROUP", "CREATE", "y", "g", "0"], &[], 0));
+    run(&times(&["XREADGROUP", "GROUP", "g", &who, "STREAMS", "y", ">"], &[], 0));
+    match run(&times(&["XPENDING", "y", "g"], &[], 0)) {
+        V::A(v) => assert_eq!(v[0], V::I(3)),
+        v => panic!("{v:?}"),
+    }
+    // (a transaction)
+    run(&times(&["MULTI"], &[], 0));
+    for _ in 0..200 {
+        run(&times(&["GET", "k"], &[], 0));
+    }
+    run(&times(&["SET", "after", "1"], &[], 0));
+    match run(&times(&["EXEC"], &[], 0)) {
+        V::A(v) => {
+            assert!(matches!(&v[0], V::B(_)));
+            assert!(matches!(&v[199], V::E(e) if e.contains("512MB")));
+        }
+        v => panic!("{v:?}"),
+    }
+    assert_eq!(run(&times(&["GET", "after"], &[], 0)), b("1"));
+    s.stop();
+}
+
+#[test]
+fn hostile_scripts_get_errors() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for (script, says) in [
+        ("return {unpack({1,2,3}, 0, 2147483647)}", "too many results"),
+        ("return {unpack({1,2,3}, -2147483648, 2147483646)}", "too many results"),
+        ("return {unpack({1,2,3}, 1, 1e10)}", "too many results"),
+        ("return string.find(string.rep('a', 200000), string.rep('a?', 200000))", "too complex"),
+        ("return ('x'):match(string.rep('(', 100000))", "too complex"),
+        ("local s = string.rep('x', 1048576) local t = {} for i = 1, 7000 do t[i] = s end return redis.call('MSET', unpack(t))", "too large"),
+        ("return #{cmsgpack.unpack(string.rep('\\1', 100000))}", "too many results"),
+        ("local s = string.rep('x', 1048576) local t = {} for i = 1, 600 do t[i] = {ok = s} end return t", "512MB"),
+        ("return cjson.decode(string.rep('[', 100) .. string.rep(']', 99))", "Expected value"),
+    ] {
+        match c.cmd(&["EVAL", script, "0"]) {
+            V::E(e) => assert!(e.contains(says), "{script}: {e}"),
+            v => panic!("{script}: {v:?}"),
+        }
+    }
+    for (script, want) in [
+        ("return #{unpack({1,2,3})}", 3),
+        ("return #{unpack({1,2,3}, 2)}", 2),
+        ("return #{unpack({1,2,3}, '2', '3')}", 2),
+        ("return #{unpack({}, 5, 1)}", 0),
+        ("return (string.find('a.b', '.', 1, true))", 2),
+        ("local n = 0 for w in ('a b c'):gmatch('%a') do n = n + 1 end return n", 3),
+        ("return select(2, ('aXbX'):gsub('X', 'y'))", 2),
+        ("local v = cjson.decode('{\"a\":[1,2,{\"b\":3}],\"a2\":null}') return v.a[3].b + (v.a2 == cjson.null and 1 or 0)", 4),
+        ("return cjson.decode(' 7 ')", 7),
+        ("return select('#', cmsgpack.unpack(cmsgpack.pack(1, 2, {3})))", 3),
+    ] {
+        assert_eq!(c.cmd(&["EVAL", script, "0"]), V::I(want), "{script}");
+    }
+    // (a library that catches the end of its time)
+    let t0 = Instant::now();
+    let lib = "#!lua name=l\nwhile true do pcall(function() while true do end end) end";
+    assert!(matches!(c.cmd(&["FUNCTION", "LOAD", lib]), V::E(_)));
+    assert!(t0.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        c.cmd(&["EVAL", "local n = 0 for i = 1, 100000 do n = n + 1 end return n", "0"]),
+        V::I(100_000)
+    );
+    s.stop();
+}
+
+#[test]
+fn hostile_searches_get_errors() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&[
+        "FT.CREATE",
+        "i",
+        "PREFIX",
+        "1",
+        "d:",
+        "SCHEMA",
+        "t",
+        "TEXT",
+        "g",
+        "TAG",
+        "n",
+        "NUMERIC",
+        "SORTABLE",
+    ]);
+    c.cmd(&["HSET", "d:1", "t", "hello brave new world", "g", "a,b,a", "n", "1"]);
+    c.cmd(&["HSET", "d:2", "t", "hello old world", "g", "b,c", "n", "2"]);
+    let n = |v: V| match v {
+        V::A(v) => match v[0] {
+            V::I(n) => n,
+            _ => -1,
+        },
+        v => panic!("{v:?}"),
+    };
+    for (q, want) in [
+        ("hello", 2),
+        ("\"hello brave\"", 1),
+        ("\"new world\"", 1),
+        ("\"world new\"", 0),
+        ("hel*", 2),
+        ("%hallo%", 2),
+        ("%%wrld%%", 2),
+        ("%zzzzz%", 0),
+        ("@g:{b}", 2),
+        ("@g:{a|c}", 2),
+        ("@n:[2 3]", 1),
+        ("hello -brave", 1),
+        ("(brave | old) world", 2),
+    ] {
+        assert_eq!(n(c.cmd(&["FT.SEARCH", "i", q])), want, "{q}");
+    }
+    let many = vec!["hel*"; 3000].join(" ");
+    assert!(matches!(c.cmd(&["FT.SEARCH", "i", &many]), V::E(e) if e.contains("too complex")));
+    let big = "y".repeat(4 << 20);
+    c.cmd(&["HSET", "d:3", "t", "large", "x", &big]);
+    let mut a = vec!["FT.SEARCH", "i", "large", "RETURN", "200"];
+    a.extend(vec!["x"; 200]);
+    assert!(matches!(c.cmd(&a), V::E(e) if e.contains("512MB")));
+    let mut a: Vec<String> = ["FT.CREATE", "w", "SCHEMA"].iter().map(|x| x.to_string()).collect();
+    for i in 0..1100 {
+        a.extend([format!("f{i}"), "NUMERIC".into()]);
+    }
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    assert!(matches!(c.cmd(&a), V::E(e) if e.contains("1024")));
+    s.stop();
+}
+
+#[test]
 fn sorted_set_ranges_seek() {
     let s = start(None);
     let mut c = Cli::new(s.addr);
@@ -1352,10 +1533,19 @@ fn sorted_set_ranges_seek() {
 fn replicas_learn_the_history_that_begins_with_a_promotion() {
     use std::sync::atomic::Ordering::Relaxed;
     let (p, r) = (start(None), start(None));
+    let follow = || {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
+        (stop, cdb_common::thread::spawn(move || kv.replicate(addr, None, st)))
+    };
+    let (stop, t) = follow();
+    until("the first copy", || {
+        r.kv.repl.linked.load(Relaxed) && r.kv.repl.id() == p.kv.repl.id()
+    });
+    stop.store(true, Relaxed);
+    t.join().unwrap();
     p.kv.repl.demote();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
-    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    let (stop, t) = follow();
     until("the replica to follow", || {
         r.kv.repl.linked.load(Relaxed) && r.kv.repl.id() == p.kv.repl.id()
     });
@@ -1385,7 +1575,7 @@ fn a_full_sync_ends_however_much_is_written_meanwhile() {
     }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
-    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    let t = cdb_common::thread::spawn(move || kv.replicate(addr, None, st));
     until("the sync to begin", || {
         p.kv.repl.on.load(std::sync::atomic::Ordering::Relaxed)
     });
@@ -1421,14 +1611,14 @@ fn a_snapshot_of_a_replica_has_a_record_or_its_journal_does() {
     let (p, r) = (start(Some(dp.clone())), start(Some(dr.clone())));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
-    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    let t = cdb_common::thread::spawn(move || kv.replicate(addr, None, st));
     until("the link", || {
         r.kv.repl.linked.load(std::sync::atomic::Ordering::Relaxed)
     });
     let writers: Vec<_> = (0..3)
         .map(|w| {
             let addr = p.addr;
-            std::thread::spawn(move || {
+            cdb_common::thread::spawn(move || {
                 let mut c = Cli::new(addr);
                 for _ in 0..600 {
                     c.cmd(&["INCR", &format!("n{w}")]);
@@ -1655,7 +1845,7 @@ fn a_write_larger_than_the_backlog_reaches_the_replica_without_a_new_copy() {
     let mut c = Cli::new(p.addr);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
-    let t = std::thread::spawn(move || kv.replicate(addr, None, st));
+    let t = cdb_common::thread::spawn(move || kv.replicate(addr, None, st));
     until("the replica to follow", || p.kv.repl.ready() == 1);
     // (a key only the replica has goes with a new copy)
     c.cmd(&["SET", "a", "1"]);
@@ -1736,7 +1926,11 @@ fn a_move_of_slots_is_ended_by_its_own_leader_only() {
     sa.kv.settle_moves();
     sa.kv.set_cluster(Some(view("a", 8192, true)));
     assert_eq!(c.cmd(&["GET", "bar"]), b("1"));
+    // a new leader takes the slots over at once, and the former one has no say in it any more
+    assert_eq!(c.cmd(&["RYNTAR.MIGRATE", &to, "5000", "8191", "t1b"]), V::I(1));
     c.cmd(&["RYNTAR.UNBLOCK", "5000", "8191", "t1"]);
+    assert!(moving(c.cmd(&["SET", "bar", "2"])));
+    c.cmd(&["RYNTAR.UNBLOCK", "5000", "8191", "t1b"]);
     assert_eq!(c.cmd(&["SET", "bar", "3"]), V::S("OK".into()));
     // the whole way: copied, given away, dropped
     assert_eq!(c.cmd(&["RYNTAR.MIGRATE", &to, "5000", "8191", "t3"]), V::I(1));
@@ -1804,8 +1998,11 @@ fn search_parameters_and_the_memory_of_what_is_built() {
         c.cmd(&["FT.SEARCH", "ix", "$a", "PARAMS", "2", &long, "1", "DIALECT", "2"]),
         V::E(_)
     ));
-    // evicted keys leave what was built too, so that it does not cost all the others
+    // what was built goes before any key, then keys go
     c.cmd(&["CONFIG", "SET", "maxmemory-policy", "allkeys-lru"]);
+    c.cmd(&["CONFIG", "SET", "maxmemory", &(before + 10_000).to_string()]);
+    c.cmd(&["SET", "x", "1"]);
+    assert_eq!(c.cmd(&["DBSIZE"]), V::I(201));
     let half = s.kv.used_memory() / 2;
     c.cmd(&["CONFIG", "SET", "maxmemory", &half.to_string()]);
     c.cmd(&["SET", "x", "1"]);
@@ -1853,7 +2050,7 @@ fn a_group_may_have_the_name_of_an_option_and_a_quiet_wait_changes_nothing() {
     let mut c = Cli::new(s.addr);
     c.cmd(&["XGROUP", "CREATE", "s", "streams", "$", "MKSTREAM"]);
     let addr = s.addr;
-    let t = std::thread::spawn(move || {
+    let t = cdb_common::thread::spawn(move || {
         let mut c = Cli::new(addr);
         c.cmd(&[
             "XREADGROUP",
@@ -1991,7 +2188,7 @@ fn a_proxy_follows_the_shard_and_finds_the_script_to_kill() {
         .find(|k| cdb_kv::cluster::slot(k.as_bytes()) > 13000)
         .unwrap();
     let addr = p.addr;
-    let t = std::thread::spawn(move || Cli::new(addr).cmd(&["EVAL", "while true do end", "1", &key]));
+    let t = cdb_common::thread::spawn(move || Cli::new(addr).cmd(&["EVAL", "while true do end", "1", &key]));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(c.cmd(&["SCRIPT", "KILL"]), V::S("OK".into()));
     assert!(matches!(t.join().unwrap(), V::E(_)));
@@ -1999,6 +2196,278 @@ fn a_proxy_follows_the_shard_and_finds_the_script_to_kill() {
     for s in [sa, sb, p] {
         s.stop();
     }
+}
+
+/// Two shards (the first has the slots up to 8191) and a proxy; `auth`: the secret of the cluster.
+fn proxied() -> (Server, Server, Server, impl Fn(&str, u16) -> cdb_kv::cluster::View) {
+    use cdb_kv::cluster::{Node, Shard, View};
+    let (sa, sb, p) = (start(None), start(None), start(None));
+    let node = |id: &str, s: &Server| Node {
+        id: id.into(),
+        host: "127.0.0.1".into(),
+        port: s.addr.port(),
+        offset: 0,
+    };
+    let (a, b, x) = (node("a", &sa), node("b", &sb), node("p", &p));
+    let view = move |me: &str, at: u16| View {
+        shards: vec![
+            Shard {
+                slots: vec![(0, at)],
+                primary: Some(a.clone()),
+                replicas: vec![],
+            },
+            Shard {
+                slots: vec![(at + 1, 16383)],
+                primary: Some(b.clone()),
+                replicas: vec![],
+            },
+        ],
+        me: me.into(),
+        epoch: 1,
+        extra: vec![x.clone()],
+    };
+    for (s, me) in [(&sa, "a"), (&sb, "b"), (&p, "p")] {
+        s.kv.set_cluster(Some(view(me, 8191)));
+    }
+    p.kv.proxy.store(true, std::sync::atomic::Ordering::Relaxed);
+    (sa, sb, p, view)
+}
+
+#[test]
+fn a_script_does_not_send_a_proxy_anywhere() {
+    let (sa, sb, p, _) = proxied();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let mut c = Cli::new(p.addr);
+    let to = other.local_addr().unwrap().to_string();
+    for addr in [to, sa.addr.to_string(), sb.addr.to_string()] {
+        for word in ["MOVED 1", "TRYAGAIN"] {
+            let s = format!("redis.call('INCR', KEYS[1]) return redis.error_reply('{word} {addr}')");
+            c.cmd(&["DEL", "n"]);
+            assert_eq!(c.cmd(&["EVAL", &s, "1", "n"]), V::E(format!("{word} {addr}")));
+            // (it ran once)
+            assert_eq!(c.cmd(&["GET", "n"]), b("1"));
+        }
+    }
+    assert!(
+        other.accept().is_err(),
+        "the proxy connected to an address of the script"
+    );
+    for s in [sa, sb, p] {
+        s.stop();
+    }
+}
+
+#[test]
+fn a_transaction_of_a_proxy_knows_what_was_watched() {
+    // ("bar" is in slot 5061, on a; "foo" in slot 12182, on b)
+    let (sa, sb, p, view) = proxied();
+    let (mut c, mut o) = (Cli::new(p.addr), Cli::new(p.addr));
+    let ok = || V::S("OK".into());
+    let run = |c: &mut Cli, cmd: &[&str]| {
+        assert_eq!(c.cmd(&["MULTI"]), V::S("OK".into()));
+        c.cmd(cmd);
+        c.cmd(&["EXEC"])
+    };
+    // the keys of another shard
+    assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+    assert!(matches!(run(&mut c, &["SET", "foo", "1"]), V::E(e) if e.starts_with("CROSSSLOT")));
+    assert_eq!(c.cmd(&["GET", "foo"]), V::Nil);
+    assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+    assert!(matches!(c.cmd(&["WATCH", "foo"]), V::E(e) if e.starts_with("CROSSSLOT")));
+    // a change, with and without keys in the transaction
+    for cmd in [&["SET", "bar", "2"][..], &["PING"]] {
+        c.cmd(&["UNWATCH"]);
+        assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+        o.cmd(&["SET", "bar", "1"]);
+        assert_eq!(run(&mut c, cmd), V::Nil, "{cmd:?}");
+        // (nothing is watched any more)
+        o.cmd(&["SET", "bar", "1"]);
+        assert!(matches!(run(&mut c, cmd), V::A(_)), "{cmd:?}");
+    }
+    // no change
+    assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+    assert!(matches!(run(&mut c, &["SET", "bar", "3"]), V::A(_)));
+    // given up
+    assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+    c.cmd(&["MULTI"]);
+    c.cmd(&["DISCARD"]);
+    o.cmd(&["SET", "bar", "4"]);
+    assert!(matches!(run(&mut c, &["SET", "bar", "5"]), V::A(_)));
+    // the slot goes to another node meanwhile
+    assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+    for (s, me) in [(&sa, "a"), (&sb, "b"), (&p, "p")] {
+        s.kv.set_cluster(Some(view(me, 5000)));
+    }
+    assert_eq!(run(&mut c, &["SET", "bar", "6"]), V::Nil);
+    assert_eq!(c.cmd(&["GET", "bar"]), V::Nil);
+    for s in [sa, sb, p] {
+        s.stop();
+    }
+}
+
+/// A primary that restarted with fewer records than its replica waits to be chosen, or not: until then nobody copies it.
+#[test]
+fn a_node_that_is_no_primary_gives_nobody_its_keys() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (p, r) = (start(None), start(None));
+    Cli::new(r.addr).cmd(&["SET", "a", "1"]);
+    p.kv.repl.replica.store(true, Relaxed);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (kv, addr, st) = (r.kv.clone(), p.addr.to_string(), stop.clone());
+    let t = cdb_common::thread::spawn(move || kv.replicate(addr, None, st));
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(Cli::new(r.addr).cmd(&["GET", "a"]), b("1"));
+    p.kv.promote();
+    until("the replica to follow", || r.kv.repl.linked.load(Relaxed));
+    stop.store(true, Relaxed);
+    t.join().unwrap();
+    r.stop();
+    p.stop();
+}
+
+#[test]
+fn blocking_reads_take_their_options_in_any_order() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["XGROUP", "CREATE", "s", "block", "$", "MKSTREAM"]);
+    for q in [
+        [
+            "XREADGROUP",
+            "BLOCK",
+            "5000",
+            "GROUP",
+            "block",
+            "block",
+            "STREAMS",
+            "s",
+            ">",
+        ],
+        [
+            "XREADGROUP",
+            "GROUP",
+            "block",
+            "block",
+            "BLOCK",
+            "5000",
+            "STREAMS",
+            "s",
+            ">",
+        ],
+    ] {
+        let addr = s.addr;
+        let t = cdb_common::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            Cli::new(addr).cmd(&["XADD", "s", "*", "f", "v"])
+        });
+        assert!(matches!(c.cmd(&q), V::A(_)), "{q:?}");
+        t.join().unwrap();
+    }
+    s.stop();
+}
+
+/// What a search builds is not kept where there is no room, and goes with its index.
+#[test]
+fn what_a_search_built_makes_no_write_fail() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let make = [
+        "FT.CREATE",
+        "i",
+        "ON",
+        "HASH",
+        "PREFIX",
+        "1",
+        "d:",
+        "SCHEMA",
+        "t",
+        "TEXT",
+    ];
+    c.cmd(&make);
+    for i in 0..500 {
+        let t = (0..40).map(|w| format!("w{i}x{w}")).collect::<Vec<_>>().join(" ");
+        c.cmd(&["HSET", &format!("d:{i}"), "t", &t]);
+    }
+    let bare = s.kv.used_memory();
+    let found = |c: &mut Cli| match c.cmd(&["FT.SEARCH", "i", "*", "LIMIT", "0", "0"]) {
+        V::A(v) => v[0] == V::I(500),
+        _ => false,
+    };
+    assert!(found(&mut c));
+    assert!(s.kv.used_memory() > bare + 100_000);
+    // room for the keys and a little more
+    for policy in ["noeviction", "allkeys-lru"] {
+        c.cmd(&["CONFIG", "SET", "maxmemory-policy", policy]);
+        c.cmd(&["CONFIG", "SET", "maxmemory", "0"]);
+        assert!(found(&mut c));
+        c.cmd(&["CONFIG", "SET", "maxmemory", &(bare + 20_000).to_string()]);
+        assert_eq!(c.cmd(&["SET", "x", "1"]), V::S("OK".into()), "{policy}");
+        assert!(found(&mut c));
+        assert_eq!(c.cmd(&["SET", "x", "2"]), V::S("OK".into()), "{policy}");
+        assert_eq!(c.cmd(&["DBSIZE"]), V::I(501), "{policy}");
+    }
+    c.cmd(&["CONFIG", "SET", "maxmemory", "0"]);
+    assert!(found(&mut c));
+    c.cmd(&["FT.DROPINDEX", "i"]);
+    assert!(s.kv.used_memory() < bare + 10_000);
+    c.cmd(&make);
+    assert!(found(&mut c));
+    c.cmd(&["FLUSHALL"]);
+    assert!(s.kv.used_memory() < 10_000, "{}", s.kv.used_memory());
+    s.stop();
+}
+
+/// The same with an index that is built in many parts, by itself, in a transaction, and beside another one.
+#[test]
+fn a_long_index_answers_where_there_is_no_room_to_keep_it() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for i in ["i d:", "j e:"] {
+        let (n, p) = i.split_once(' ').unwrap();
+        c.cmd(&["FT.CREATE", n, "ON", "HASH", "PREFIX", "1", p, "SCHEMA", "t", "TEXT"]);
+    }
+    let write = |c: &mut Cli, p: &str, n: usize| {
+        for i in 0..n {
+            let t = (0..40).map(|w| format!("w{i}x{w}")).collect::<Vec<_>>().join(" ");
+            c.cmd(&["HSET", &format!("{p}{i}"), "t", &t]);
+        }
+    };
+    write(&mut c, "d:", 6000);
+    write(&mut c, "e:", 400);
+    let found = |c: &mut Cli, i: &str, n: i64| match c.cmd(&["FT.SEARCH", i, "*", "LIMIT", "0", "0"]) {
+        V::A(v) => assert_eq!(v[0], V::I(n)),
+        o => panic!("{i}: {o:?}"),
+    };
+    let max = s.kv.used_memory() + 20_000;
+    c.cmd(&["CONFIG", "SET", "maxmemory", &max.to_string()]);
+    for policy in ["noeviction", "allkeys-lru"] {
+        c.cmd(&["CONFIG", "SET", "maxmemory-policy", policy]);
+        found(&mut c, "i", 6000);
+        found(&mut c, "j", 400);
+        c.cmd(&["MULTI"]);
+        c.cmd(&["FT.SEARCH", "i", "*", "LIMIT", "0", "0"]);
+        match c.cmd(&["EXEC"]) {
+            V::A(v) => assert!(matches!(&v[0], V::A(r) if r[0] == V::I(6000)), "{v:?}"),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(c.cmd(&["SET", "x", "1"]), V::S("OK".into()), "{policy}");
+        assert_eq!(c.cmd(&["DBSIZE"]), V::I(6401), "{policy}");
+        assert!(s.kv.used_memory() <= max);
+    }
+    // writes and another index go on while it is built
+    cdb_common::thread::scope(|t| {
+        let long = t.spawn(|| {
+            let mut c = Cli::new(s.addr);
+            for _ in 0..3 {
+                found(&mut c, "i", 6000);
+            }
+        });
+        while !long.is_finished() {
+            assert_eq!(c.cmd(&["SET", "x", "2"]), V::S("OK".into()));
+            found(&mut c, "j", 400);
+        }
+    });
+    s.stop();
 }
 
 #[test]
@@ -2013,7 +2482,7 @@ fn a_restore_goes_on_past_the_memory_limit() {
     std::fs::create_dir_all(&d).unwrap();
     let f = d.join("dump");
     let mut w = std::fs::File::create(&f).unwrap();
-    from.kv.dump().write_to(&mut w).unwrap();
+    from.kv.dump().unwrap().write_to(&mut w).unwrap();
     drop(w);
     let mut c = Cli::new(to.addr);
     c.cmd(&["SET", "old", "1"]);
@@ -2024,4 +2493,146 @@ fn a_restore_goes_on_past_the_memory_limit() {
     let _ = std::fs::remove_dir_all(&d);
     from.stop();
     to.stop();
+}
+
+/// The keys that go first may fill the queue of the indexes: the restore must not be refused for that, with the old keys
+/// gone.
+#[test]
+fn a_restore_does_not_wait_for_the_indexes() {
+    struct Full;
+    impl cdb_kv::Hooks for Full {
+        fn hashes(&self, _: Vec<cdb_kv::ctx::HashChange>) -> bool {
+            true
+        }
+    }
+    let (from, to) = (start(None), start(None));
+    let mut c = Cli::new(from.addr);
+    c.cmd(&["SET", "a", "1"]);
+    c.cmd(&["HSET", "h", "f", "1"]);
+    let d = tmpdir("restore-indexes");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("dump");
+    let mut w = std::fs::File::create(&f).unwrap();
+    from.kv.dump().unwrap().write_to(&mut w).unwrap();
+    drop(w);
+    to.kv.set_hooks(Arc::new(Full));
+    to.kv.declare_index("all", b"");
+    let mut c = Cli::new(to.addr);
+    c.cmd(&["HSET", "old", "f", "1"]);
+    assert!(matches!(c.cmd(&["SET", "b", "1"]), V::E(e) if e.starts_with("OOM")));
+    assert_eq!(to.kv.restore(&[f]).unwrap(), 2);
+    assert_eq!(c.cmd(&["DBSIZE"]), V::I(2));
+    let _ = std::fs::remove_dir_all(&d);
+    from.stop();
+    to.stop();
+}
+
+/// Requests that name one thing again and again: the answer or the index would be many thousand times the document.
+#[test]
+fn what_a_command_repeats_is_counted() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let ok = V::S("OK".into());
+    // an error for each of the values that are no numbers, with the path in it
+    let words = format!(r#"{{"a":[{}]}}"#, vec!["\"x\""; 20_000].join(","));
+    assert_eq!(c.cmd(&["JSON.SET", "words", "$", &words]), ok);
+    let path = format!("$[{},'a'][*]", vec!["'none'"; 20_000].join(","));
+    let nulls = format!("[{}]", vec!["null"; 20_000].join(","));
+    assert_eq!(c.cmd(&["JSON.NUMINCRBY", "words", &path, "1"]), b(&nulls));
+    assert!(
+        matches!(c.cmd(&["JSON.NUMINCRBY", "words", ".a[0]", "1"]), V::E(e) if e.contains("does not contains a number"))
+    );
+    // an index of one value named many times
+    let text = "word ".repeat(20_000);
+    let path = format!("$[{}]", vec!["'t'"; 20_000].join(","));
+    let new = [
+        "FT.CREATE",
+        "many",
+        "ON",
+        "JSON",
+        "SCHEMA",
+        &path,
+        "AS",
+        "t",
+        "TEXT",
+        "$.n",
+        "AS",
+        "n",
+        "NUMERIC",
+    ];
+    assert_eq!(c.cmd(&new), ok);
+    assert_eq!(
+        c.cmd(&["JSON.SET", "d", "$", &format!(r#"{{"t":"{text}","n":1}}"#)]),
+        ok
+    );
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "many", "word", "NOCONTENT"]),
+        V::A(vec![V::I(1), b("d")])
+    );
+    // (a value named twice is there once, so the document of an ordinary size is indexed)
+    let new = [
+        "FT.CREATE",
+        "twice",
+        "ON",
+        "JSON",
+        "SCHEMA",
+        "$['w','w','w']",
+        "AS",
+        "w",
+        "TEXT",
+    ];
+    assert_eq!(c.cmd(&new), ok);
+    assert_eq!(c.cmd(&["JSON.SET", "e", "$", r#"{"w":"x x x"}"#]), ok);
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "twice", "x", "NOCONTENT"]),
+        V::A(vec![V::I(1), b("e")])
+    );
+    // a word repeated in a union: the places of it are read once
+    assert_eq!(
+        c.cmd(&["FT.CREATE", "words", "PREFIX", "1", "w:", "SCHEMA", "t", "TEXT"]),
+        ok
+    );
+    assert_eq!(
+        c.cmd(&["HSET", "w:1", "t", &format!("{} x", "w ".repeat(100_000))]),
+        V::I(1)
+    );
+    let q = format!("({}) x", vec!["w"; 20_000].join("|"));
+    assert!(matches!(c.cmd(&["FT.SEARCH", "words", &q, "NOCONTENT"]), V::A(a) if a.len() == 2));
+    // a property to group by named many times
+    assert_eq!(
+        c.cmd(&["FT.CREATE", "one", "PREFIX", "1", "h", "SCHEMA", "g", "TAG", "SORTABLE"]),
+        ok
+    );
+    let long = "g".repeat(1 << 20);
+    assert_eq!(c.cmd(&["HSET", "h", "g", &long]), V::I(1));
+    let count = "5000".to_string();
+    let mut q = vec!["FT.AGGREGATE", "one", "*", "GROUPBY", &count];
+    q.extend(vec!["@g"; 5000]);
+    assert_eq!(c.cmd(&q), V::A(vec![V::I(1), arr(&["g", &long])]));
+    s.stop();
+}
+
+/// The deepest path on the deepest document, on the stack of a thread that runs commands.
+#[test]
+fn a_path_of_nested_filters_ends_on_the_stack_there_is() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let doc = format!("{}[1]{}", r#"{"a":"#.repeat(120), "}".repeat(120));
+    assert_eq!(c.cmd(&["JSON.SET", "deep", "$", &doc]), V::S("OK".into()));
+    let to = format!("$.{}", vec!["a"; 120].join("."));
+    let mut path = format!("{to}[?(@==1)]");
+    for _ in 0..62 {
+        path = format!("{to}[?({path})]");
+    }
+    let refused = |v: V| matches!(v, V::E(e) if e.contains("selects too many values"));
+    assert!(refused(c.cmd(&["JSON.GET", "deep", &path])));
+    assert!(refused(c.cmd(&["JSON.DEL", "deep", &path])));
+    // (the thread of a replica that applies the command may have the usual stack of 2 MB only)
+    let kv = s.kv.clone();
+    let del = ["JSON.DEL", "deep", &path].map(|a| a.as_bytes().to_vec()).to_vec();
+    let small = cdb_common::thread::Builder::new().stack_size(2 << 20);
+    let r = small.spawn(move || kv.call(del)).unwrap().join().unwrap();
+    assert!(matches!(r, cdb_kv::resp::Reply::Err(_)));
+    assert_eq!(c.cmd(&["PING"]), V::S("PONG".into()));
+    s.stop();
 }

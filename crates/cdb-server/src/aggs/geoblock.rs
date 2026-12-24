@@ -12,8 +12,8 @@ use crate::error::EsResult;
 use crate::index::{Dv, MultiCol, MvVals, Seg, SegState};
 use crate::mapping::FType;
 use crate::query::ShardCtx;
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
-use std::sync::Arc;
 
 /// An aggregation this module collects in a segment, with the columns of its field.
 pub(super) struct Planned {
@@ -234,8 +234,10 @@ fn by_tasks<T: Send>(
         .collect();
     // (a few tasks per thread at a time, so that the results waiting for the fold stay small)
     let wave = rayon::current_num_threads().max(1) * 2;
+    let mode = crate::exec::Mode::current();
     for group in tasks.chunks(wave) {
-        let done: Vec<EsResult<T>> = group.par_iter().map(|r| work(r.clone())).collect();
+        let one = |r: &std::ops::Range<u32>| mode.run(|| work(r.clone()));
+        let done: Vec<EsResult<T>> = group.par_iter().map(one).collect();
         for t in done {
             fold(t?);
         }
@@ -411,7 +413,12 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                         if ds.is_empty() {
                             return;
                         }
+                        let far = ds.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                         for (i, (_, from, to)) in def.ranges.iter().enumerate() {
+                            // (in the order of `from`)
+                            if *from > far {
+                                break;
+                            }
                             if ds.iter().any(|d| *d >= *from && to.is_none_or(|to| *d < to)) {
                                 counts[i] += 1;
                             }
@@ -457,6 +464,9 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                 if cells.len() > 1 {
                     cells.sort_unstable();
                     cells.dedup();
+                }
+                if map.len() % 1024 == 0 {
+                    crate::memgov::tick("<agg>");
                 }
                 for &c in &cells {
                     map.entry(super::TKey::I(c))
@@ -510,7 +520,7 @@ fn centroid_sums(acc: &mut [f64], pts: &[(f64, f64)]) {
     acc[6] += pts.len() as f64;
 }
 
-static NO_ROWS: std::sync::LazyLock<RoaringBitmap> = std::sync::LazyLock::new(RoaringBitmap::new);
+static NO_ROWS: cdb_common::sync::LazyLock<RoaringBitmap> = cdb_common::sync::LazyLock::new(RoaringBitmap::new);
 
 /// The `geo_centroid` of the rows `docs` from a state whose sums are exact (`lat`, `lon`: their totals in units
 /// of 2⁻³⁰, see [`exact_total`]): every point's quantized coordinates are `enc_lat · 45` and `enc_lon · 90` such

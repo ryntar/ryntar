@@ -1,0 +1,9 @@
+[package]
+license.workspace = true
+name = "cdb-alloc"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true

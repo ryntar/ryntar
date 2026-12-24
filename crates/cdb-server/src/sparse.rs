@@ -8,10 +8,10 @@ use crate::error::{EsError, EsResult};
 use crate::index::{Seg, SegState};
 use crate::mapping::FieldDef;
 use crate::query::{feature_value, Res, ShardCtx, Q};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 pub const TYPE: &str = "sparse_vector";
 
@@ -190,20 +190,18 @@ pub fn parse_weighted(body: &J) -> EsResult<Q> {
         None => Prune::Off,
         Some(c) => Prune::On(Pruning::parse(c, true).ok_or_else(|| field_error(NAME, "pruning_config"))?),
     };
+    let tokens = tokens.ok_or_else(|| field_error(NAME, "tokens"))?;
+    crate::query::limits::check_clauses(tokens.len())?;
     Ok(Q::Sparse(Arc::new(SparseQ {
         field: field.clone(),
-        tokens: tokens.ok_or_else(|| field_error(NAME, "tokens"))?,
+        tokens,
         prune,
         boost: boost_of(o)?,
     })))
 }
 
 /// The parameters of a `sparse_vector` field, checked and as the mapping prints them.
-pub fn mapping_options(
-    path: &str,
-    o: &Map<String, J>,
-    extra: &mut std::collections::BTreeMap<String, J>,
-) -> EsResult<()> {
+pub fn mapping_options(path: &str, o: &Map<String, J>, extra: &mut crate::btree::BTreeMap<String, J>) -> EsResult<()> {
     let fail = |why: String| EsError::mapper_parsing(format!("Failed to parse mapping: {why}"));
     for (k, v) in o {
         match k.as_str() {
@@ -485,8 +483,9 @@ impl SparseCol {
         let mut col = SparseCol::default();
         let mut total = 0usize;
         // (a few parts at a time: each is a map of its own)
+        let mode = crate::exec::Mode::current();
         for wave in starts.chunks(16) {
-            for p in wave.par_iter().map(|&a| part(a)).collect::<Vec<_>>() {
+            for p in wave.par_iter().map(|&a| mode.run(|| part(a))).collect::<Vec<_>>() {
                 let (map, docs) = p?;
                 col.docs += docs;
                 for (k, mut l) in map {
@@ -499,7 +498,8 @@ impl SparseCol {
                     }
                 }
             }
-            crate::memgov::check_room(total * 14, "<sparse_vector>")?;
+            // (a posting in a list that grows, and each token once more: its text, its list and its place in the maps)
+            crate::memgov::check_room(total * 14 + merged.len() * 120, "<sparse_vector>")?;
         }
         if total > u32::MAX as usize {
             return Err(EsError::illegal(format!(
