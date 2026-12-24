@@ -475,6 +475,95 @@ fn an_alias_rolls_over_on_the_numbers_of_all_nodes() {
     }
 }
 
+/// An alias keeps its filter however it came with its index: by the request, a template, a rollover.
+#[test]
+fn an_alias_made_with_its_index_keeps_its_filter() {
+    let c = Cluster::start("aliasnew");
+    let own = r#"{"settings":{"number_of_replicas":0},"aliases":{"seen":{"filter":{"term":{"k":"x"}}},"all":{}}}"#;
+    c.call(0, "PUT", "/a", own);
+    let t = r#"{"index_patterns":["t-*"],"template":{"settings":{"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"keyword"}}},"aliases":{"tseen":{"filter":{"term":{"k":"x"}}}}}}"#;
+    c.call(1, "PUT", "/_index_template/t", t);
+    c.call(
+        2,
+        "PUT",
+        "/t-000001",
+        r#"{"aliases":{"w":{"is_write_index":true,"filter":{"term":{"k":"x"}}}}}"#,
+    );
+    let r = c.call(
+        1,
+        "POST",
+        "/w/_rollover",
+        r#"{"aliases":{"rolled":{"filter":{"term":{"k":"x"}}}}}"#,
+    );
+    assert_eq!(r["new_index"], json!("t-000002"), "{r}");
+    // (made by the write itself)
+    c.call(0, "PUT", "/t-auto/_doc/1?refresh=true", r#"{"k":"y"}"#);
+    for i in ["a", "t-000001", "t-000002"] {
+        c.call(0, "PUT", &format!("/{i}/_doc/1"), r#"{"k":"x"}"#);
+        c.call(0, "PUT", &format!("/{i}/_doc/2?refresh=true"), r#"{"k":"y"}"#);
+        c.call(0, "POST", &format!("/{i}/_refresh"), "");
+    }
+    for n in 0..3 {
+        for (alias, want) in [("seen", 1), ("all", 2), ("tseen", 2), ("rolled", 1)] {
+            let r = c.call(n, "POST", &format!("/{alias}/_count"), "");
+            assert_eq!(r["count"], json!(want), "{alias} on node {n}: {r}");
+        }
+        let r = c.call(n, "GET", "/t-000001/_alias", "");
+        assert_eq!(
+            r["t-000001"]["aliases"]["w"]["filter"],
+            json!({"term": {"k": "x"}}),
+            "{r}"
+        );
+    }
+    let bad = r#"{"aliases":{"b":{"filter":{"nonsense":{}}}}}"#;
+    assert_eq!(c.try_call(0, "PUT", "/bad", bad).map(|r| r.0), Some(400));
+    assert_eq!(c.try_call(0, "HEAD", "/bad", "").map(|r| r.0), Some(404));
+}
+
+/// Both addresses of an update change every copy of the document, whichever node is asked.
+#[test]
+fn an_update_changes_every_copy() {
+    let c = Cluster::start("updates");
+    c.call(
+        0,
+        "PUT",
+        "/u",
+        r#"{"settings":{"number_of_shards":3,"number_of_replicas":2}}"#,
+    );
+    c.call(0, "GET", "/_cluster/health?wait_for_status=green&timeout=30s", "");
+    for i in 0..6 {
+        c.call(0, "PUT", &format!("/u/_doc/{i}"), r#"{"n":0}"#);
+    }
+    for i in 0..6 {
+        for n in 0..3 {
+            for (k, path) in ["_doc/{}/_update", "_update/{}"].iter().enumerate() {
+                let want = n * 2 + k + 1;
+                let r = c.call(
+                    n,
+                    "POST",
+                    &format!("/u/{}?refresh=true", path.replace("{}", &i.to_string())),
+                    &format!(r#"{{"doc":{{"n":{want}}}}}"#),
+                );
+                assert_eq!(
+                    (&r["result"], &r["_version"]),
+                    (&json!("updated"), &json!(want + 1)),
+                    "{r}"
+                );
+                for m in 0..3 {
+                    let r = c.call(m, "GET", &format!("/u/_doc/{i}"), "");
+                    assert_eq!(r["_source"]["n"], json!(want), "{r}");
+                }
+            }
+        }
+    }
+    c.call(1, "POST", "/u/_refresh", "");
+    // (searches go around the copies)
+    for k in 0..12 {
+        let r = c.call(k % 3, "POST", "/u/_count", r#"{"query":{"term":{"n":6}}}"#);
+        assert_eq!(r["count"], json!(6), "{r}");
+    }
+}
+
 /// Aliases changed on every node at once all stay, and an index removed with them is gone everywhere.
 #[test]
 fn alias_changes_of_several_nodes_do_not_undo_each_other() {

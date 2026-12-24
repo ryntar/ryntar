@@ -3755,7 +3755,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("PUT" | "POST", [idx, "_doc" | "_create", id]) => single_write(n, req, idx, Some(id), parts[1] == "_create"),
         ("POST", [idx, "_doc"]) => single_write(n, req, idx, None, false),
         ("DELETE", [idx, "_doc", id]) => single_delete(n, req, idx, id),
-        ("POST", [idx, "_update", id]) => single_update(n, req, idx, id),
+        ("POST", [idx, "_update", id] | [idx, "_doc", id, "_update"]) => single_update(n, req, idx, id),
         ("GET" | "HEAD", [idx, "_doc", id]) => {
             get_doc(n, idx, id, req.param("routing"), req.param("_source") == Some("false"))
         }
@@ -3883,9 +3883,40 @@ fn created(name: &str, r: &J) -> EsResult<bool> {
 
 fn create_index_cmd(n: &Node, name: &str, b: &J, moves: Option<J>) -> EsResult<J> {
     // (a bulk may have written into other indices before this one: what is made of the templates may end even then)
-    let meta = crate::api::guarded_reading(|| new_index_meta(n, name, b))?;
+    let (meta, moves) = crate::api::guarded_reading(|| {
+        let meta = new_index_meta(n, name, b)?;
+        let moves = with_aliases_of(name, &meta.body, moves)?;
+        Ok((meta, moves))
+    })?;
     let r = n.propose_sync(json!({"op": "create_index", "name": name, "meta": meta, "aliases": moves}))?;
     Ok(if is_own(&r, &meta.uuid) { J::Bool(true) } else { r })
+}
+
+/// `moves` with the aliases that the definition of the index gives, whole: `create_index` itself makes them without
+/// their filters, and has to go on doing so, as masters of an older version and the log do.
+fn with_aliases_of(name: &str, body: &J, moves: Option<J>) -> EsResult<Option<J>> {
+    let Some(of) = body
+        .get("aliases")
+        .and_then(|a| a.as_object())
+        .filter(|a| !a.is_empty())
+    else {
+        return Ok(moves);
+    };
+    let mut set = Vec::with_capacity(of.len());
+    for (alias, def) in of {
+        let m = AliasMeta::from_def(def);
+        if let Some(f) = &m.filter {
+            crate::api::check_alias_filter(alias, f)?;
+        }
+        set.push(json!([alias, name, m]));
+    }
+    let mut moves = moves.unwrap_or_else(|| json!({}));
+    // (what is asked for beside the definition, as by a rollover, comes last and holds)
+    if let Some(J::Array(more)) = moves.get_mut("set").map(J::take) {
+        set.extend(more);
+    }
+    moves["set"] = J::Array(set);
+    Ok(Some(moves))
 }
 
 /// The index `name` as the masters keep it.

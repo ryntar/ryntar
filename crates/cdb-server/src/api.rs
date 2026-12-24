@@ -441,7 +441,7 @@ pub(crate) fn window_error(e: EsError, index: &str) -> EsError {
 }
 
 /// An alias filter must be a valid query.
-fn check_alias_filter(alias: &str, f: &J) -> EsResult<()> {
+pub(crate) fn check_alias_filter(alias: &str, f: &J) -> EsResult<()> {
     SearchReq::parse(&json!({ "query": f }), &[])
         .map(|_| ())
         .map_err(|mut e| {
