@@ -269,7 +269,7 @@ mod tests {
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
             let here = 0u8;
             let here = std::ptr::from_ref(std::hint::black_box(&here)) as usize;
-            let from = super::lowest().next_multiple_of(page) / page;
+            let from = super::lowest().div_ceil(page);
             let mut of = vec![0; (here / page + 1 - from) * 8];
             let map = std::fs::File::open("/proc/thread-self/pagemap").unwrap();
             map.read_exact_at(&mut of, from as u64 * 8).unwrap();
