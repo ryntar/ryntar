@@ -337,6 +337,8 @@ pub enum Q {
         boost: f32,
     },
     /// `script`: a filter by a boolean script
+    /// a condition of the functions of EQL
+    Eql(Arc<crate::eql::Filter>),
     Script {
         script: Arc<crate::script::Script>,
         boost: f32,
@@ -2304,6 +2306,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 boost: boost_of(body)?,
             }
         }
+        crate::eql::FILTER => Q::Eql(Arc::new(crate::eql::filter(body)?)),
         "distance_feature" => {
             let o = body
                 .as_object()
@@ -3631,6 +3634,7 @@ impl<'a> ShardCtx<'a> {
                 min_score,
                 boost,
             } => crate::scorefn::eval_script_score(self, query, script, *min_score, *boost, st, need)?,
+            Q::Eql(f) => filt(f.eval(self, st)?, 1.0),
             Q::Script { script, boost } => filt(crate::scorefn::eval_script_filter(self, script, st)?, *boost),
             Q::DistanceFeature {
                 field,

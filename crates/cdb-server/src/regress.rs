@@ -2090,3 +2090,174 @@ fn esql_conditions_follow_the_columns_that_move() {
         assert_eq!(esql(&s, &q).unwrap(), want, "{q}");
     }
 }
+
+/// What an EQL search finds: the `n` of the events, of every sequence a list of them.
+fn eql(s: &crate::api::Server, index: &str, query: &str, size: usize) -> Result<J, String> {
+    let body = json!({"query": query, "size": size}).to_string();
+    let (status, r) = call(s, &format!("POST /{index}/_eql/search"), &body);
+    if status != 200 {
+        return Err(r["error"]["reason"].as_str().unwrap_or("").to_string());
+    }
+    let ns = |v: &J| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["_source"]["n"].clone())
+            .collect::<J>()
+    };
+    Ok(match r["hits"].get("sequences") {
+        Some(v) => v.as_array().unwrap().iter().map(|s| ns(&s["events"])).collect(),
+        None => ns(&r["hits"]["events"]),
+    })
+}
+
+fn events(s: &crate::api::Server, index: &str, docs: &[(i64, &str, J)]) {
+    let map = json!({"mappings": {"properties": {"@timestamp": {"type": "date"}, "n": {"type": "integer"},
+        "event": {"properties": {"category": {"type": "keyword"}}}, "u": {"type": "keyword"}, "l": {"type": "long"},
+        "t": {"type": "text", "fields": {"raw": {"type": "keyword"}}}, "tt": {"type": "text"}}}});
+    good(s, &format!("PUT /{index}"), &map.to_string());
+    for (i, (time, category, more)) in docs.iter().enumerate() {
+        let mut d = json!({"@timestamp": time * 1000, "event": {"category": category}});
+        let more = more.as_object().unwrap().clone();
+        d.as_object_mut().unwrap().extend(more);
+        good(s, &format!("PUT /{index}/_doc/{i}"), &d.to_string());
+    }
+    good(s, &format!("POST /{index}/_refresh"), "");
+}
+
+/// `head` took the first events of the index, not the earliest; only the last pipe counted, and the `size` cut what
+/// the pipes had chosen.
+#[test]
+fn eql_pipes_apply_in_order() {
+    let s = crate::oracle::server();
+    let docs: Vec<_> = [5, 3, 1, 4, 2, 6, 8, 7]
+        .iter()
+        .map(|n| (*n, "p", json!({"n": n})))
+        .collect();
+    events(&s, "q", &docs);
+    for (pipes, size, want) in [
+        ("", 3, json!([6, 7, 8])),
+        ("| head 3", 10, json!([1, 2, 3])),
+        ("| tail 3", 10, json!([6, 7, 8])),
+        ("| head 5", 2, json!([1, 2])),
+        ("| head 5 | tail 2", 10, json!([4, 5])),
+        ("| tail 5 | head 2", 10, json!([4, 5])),
+        ("| tail 5 | head 2", 3, json!([6, 7])),
+        ("| head 5 | head 3 | tail 2 | head 1", 10, json!([2])),
+        ("| head 0", 10, json!([])),
+    ] {
+        assert_eq!(
+            eql(&s, "q", &format!("any where n > 0 {pipes}"), size).unwrap(),
+            want,
+            "{pipes}"
+        );
+    }
+    for (pipes, size, want) in [
+        ("| head 4 | tail 2", 10, json!([[3, 4], [4, 5]])),
+        ("| tail 4 | head 2", 10, json!([[4, 5], [5, 6]])),
+        ("| head 4", 2, json!([[1, 2], [2, 3]])),
+        ("", 1, json!([[7, 8]])),
+    ] {
+        let q = format!("sequence [any where n > 0] [any where n > 0] {pipes}");
+        assert_eq!(eql(&s, "q", &q, size).unwrap(), want, "{pipes}");
+    }
+    assert!(eql(&s, "q", "any where true | head -1", 10)
+        .unwrap_err()
+        .contains("positive integer"));
+}
+
+/// The functions read `_source` by the name of the field, of candidates found by their `_id` alone, 10,000 at most.
+#[test]
+fn eql_functions_are_a_condition_of_the_search() {
+    let s = crate::oracle::server();
+    let a = [
+        (
+            1,
+            "p",
+            json!({"n": 1, "u": "abc", "t": "Cmd.exe", "l": 9007199254740993i64}),
+        ),
+        (
+            2,
+            "p",
+            json!({"n": 2, "u": "Abd", "t": "cmd two", "l": 9007199254740992i64}),
+        ),
+        (3, "p", json!({"n": 3})),
+        (4, "f", json!({"n": 4, "u": ["zz", "ab"]})),
+        (5, "p", json!({"n": 5, "u": "a*c"})),
+    ];
+    events(&s, "a", &a);
+    // the same `_id`s in another index, of another category
+    events(
+        &s,
+        "b",
+        &[
+            (6, "f", json!({"n": 6, "u": "abc"})),
+            (7, "f", json!({"n": 7, "u": "abc"})),
+        ],
+    );
+    let found = |index: &str, q: &str| eql(&s, index, q, 10).unwrap_or_else(|e| panic!("{q}: {e}"));
+    assert_eq!(found("a,b", "p where length(u) == 3"), json!([1, 2, 5]));
+    for (q, want) in [
+        // a field in parts of `_source` of another name
+        (r#"any where startsWith(t.raw, "Cmd")"#, json!([1])),
+        (r#"any where concat(t, "!") == "cmd two!""#, json!([2])),
+        // no value: neither equal nor like, and `not` of that holds
+        (r#"any where not startsWith(u, "a")"#, json!([2, 3])),
+        (r#"any where length(u) != 3"#, json!([3, 4])),
+        (r#"any where length(u) == null"#, json!([3])),
+        (r#"any where startsWith(u, "a") == null"#, json!([3])),
+        // `:` in either case, with wildcards
+        (r#"any where concat(u, "x") : "ABCX""#, json!([1])),
+        (r#"any where concat(u, "x") : ("A?DX", "z*")"#, json!([2, 4])),
+        // any of the values of a field
+        (r#"any where concat(u, u) == "abzz""#, json!([4])),
+        (r#"any where endsWith(u, "z")"#, json!([4])),
+        (r#"any where stringContains(u, "*")"#, json!([5])),
+        (r#"any where between(u, "a", "c") == "b""#, json!([1])),
+        (r#"any where 2 == length(u) or (n > 4) == true"#, json!([4, 5])),
+        // whole numbers beyond the precision of a double
+        ("any where l == 9007199254740993", json!([1])),
+        ("any where l in (9007199254740992, 1)", json!([2])),
+        (r#"any where concat(l) == "9007199254740993""#, json!([1])),
+        ("any where l == 99999999999999999999", json!([])),
+    ] {
+        assert_eq!(found("a", q), want, "{q}");
+    }
+    for (q, why) in [
+        (r#"any where startsWith(n, "5")"#, "must be [string]"),
+        ("any where length(u)", "needs to be boolean"),
+        (r#"any where startsWith(tt, "x")"#, "No keyword/multi-field"),
+        ("any where u == t", "Comparisons against fields"),
+        ("any where n : 5", "must be [string]"),
+        (r#"any where startsWith(u, null)"#, "cannot be null"),
+    ] {
+        let e = eql(&s, "a", q, 10).expect_err(q);
+        assert!(e.contains(why), "{q}: {e}");
+    }
+    // the keys of a sequence too
+    assert_eq!(
+        found("a,b", "sequence by u [any where true] [any where true]"),
+        json!([[1, 6], [6, 7]])
+    );
+    assert_eq!(
+        found("a", "sequence by t.raw [any where true] [any where true]"),
+        json!([])
+    );
+    // an event may complete a sequence and end the others
+    let q = "sequence by u [any where true] [any where true] until [f where n == 6]";
+    assert_eq!(found("a,b", q), json!([[1, 6]]));
+
+    // more events than were looked at, and more comparisons
+    let lines: String = (0..12_000)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"@timestamp\":{i},\"n\":{i},\"u\":\"k{i}\"}}\n"))
+        .collect();
+    good(
+        &s,
+        "PUT /m",
+        r#"{"mappings":{"properties":{"u":{"type":"keyword"},"@timestamp":{"type":"date"}}}}"#,
+    );
+    good(&s, "POST /m/_bulk?refresh=true", &lines);
+    let any: Vec<_> = (0..1000).map(|i| format!("n == {}", 11 * i)).collect();
+    let q = format!("any where length(u) == 6 and ({})", any.join(" or "));
+    assert_eq!(eql(&s, "m", &q, 3).unwrap(), json!([10967, 10978, 10989]));
+}

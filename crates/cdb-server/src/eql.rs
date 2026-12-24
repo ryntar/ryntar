@@ -1,11 +1,11 @@
 //! `<target>/_eql/search`: event queries of the Event Query Language, translated into searches.
 //!
 //! Supported: `<category> where <condition>` and `any where <condition>`, with `==`, `!=`, `<`, `<=`, `>`,
-//! `>=`, `:` (case-insensitive wildcard), `in`, `not in`, `and`, `or`, `not`, `true`, `false`, `null`; pipes
+//! `>=`, `:` (case-insensitive wildcard), `in`, `not in`, `and`, `or`, `not`, `true`, `false`, `null`; the pipes
 //! `| head n` and `| tail n`; request options `size`, `filter`, `timestamp_field`, `event_category_field`.
 //! Sequences (`by`, `?optional` keys, `with maxspan`, `until`). The string functions `startsWith`,
-//! `endsWith`, `stringContains`, `concat`, `length`, `between` (and their `~` case-insensitive forms) are
-//! evaluated on the `_source` of the events a wider query finds. Samples and the other pipes are refused.
+//! `endsWith`, `stringContains`, `concat`, `length`, `between` (and their `~` case-insensitive forms) are a query of
+//! their own ([`Filter`]), which every shard evaluates over its columns. Samples and the other pipes are refused.
 
 use serde_json::{json, Value as J};
 use std::borrow::Cow;
@@ -24,6 +24,9 @@ enum Tok {
 
 struct Token {
     tok: Tok,
+    /// the characters it is made of
+    start: usize,
+    end: usize,
     line: usize,
     col: usize,
 }
@@ -45,6 +48,7 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
     let (mut i, mut line, mut col0) = (0usize, 1usize, 0usize);
     while i < chars.len() {
         let c = chars[i];
+        let start = i;
         let col = i - col0 + 1;
         if c == '\n' {
             line += 1;
@@ -62,10 +66,24 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
                 i += 1;
             }
             Tok::Word(chars[s..i].iter().collect())
-        } else if c.is_ascii_digit() {
+        } else if c.is_ascii_digit() || (c == '.' && chars.get(i + 1).is_some_and(char::is_ascii_digit)) {
             let s = i;
-            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
-                i += 1;
+            let digits = |mut i: usize| {
+                while chars.get(i).is_some_and(char::is_ascii_digit) {
+                    i += 1;
+                }
+                i
+            };
+            i = digits(i);
+            if chars.get(i) == Some(&'.') {
+                i = digits(i + 1);
+            }
+            if matches!(chars.get(i), Some('e' | 'E')) {
+                let sign = matches!(chars.get(i + 1), Some('+' | '-')) as usize;
+                let end = digits(i + 1 + sign);
+                if end > i + 1 + sign {
+                    i = end;
+                }
             }
             Tok::Num(chars[s..i].iter().collect())
         } else if c == '"' {
@@ -83,12 +101,19 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
                         break;
                     }
                     Some('\\') => {
-                        let e = chars.get(i + 1).copied().unwrap_or('\\');
-                        s.push(match e {
-                            'n' => '\n',
-                            't' => '\t',
-                            'r' => '\r',
-                            other => other,
+                        s.push(match chars.get(i + 1) {
+                            Some('n') => '\n',
+                            Some('t') => '\t',
+                            Some('r') => '\r',
+                            Some('b') => '\u{8}',
+                            Some('f') => '\u{c}',
+                            Some(e @ ('"' | '\\')) => *e,
+                            e => {
+                                return Err(EsError::parsing(format!(
+                                    "line {line}:{col}: token recognition error at: '\"{s}\\{}'",
+                                    e.map_or(String::new(), char::to_string)
+                                )))
+                            }
                         });
                         i += 2;
                     }
@@ -135,163 +160,491 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
                 })
             }
         };
-        out.push(Token { tok, line, col });
+        out.push(Token {
+            tok,
+            start,
+            end: i,
+            line,
+            col,
+        });
     }
     let col = chars.len() - col0 + 1;
     out.push(Token {
         tok: Tok::End,
+        start: chars.len(),
+        end: chars.len(),
         line,
         col,
     });
     Ok(out)
 }
 
-/// A condition: queries the index answers, and function expressions evaluated on the events.
+/// A condition as a search answers it. Every comparison is true or false, as in Elasticsearch: one of a value that
+/// is not there is false, and `not` makes it true.
 #[derive(Clone, Debug)]
 enum Cond {
+    /// a query of a field
     Q(J),
+    /// a condition of functions: see [`filter`]
     F(Ex),
+    /// `null`: neither it nor its negation holds
+    Null,
     And(Vec<Cond>),
     Or(Vec<Cond>),
     Not(Box<Cond>),
 }
 
 /// An expression of the functions.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Ex {
-    Field(String),
+    /// a field, and its place among the fields of the condition
+    Field(String, usize),
     Lit(J),
-    /// name (lower case), arguments, case-insensitive (`~`)
-    Call(String, Vec<Ex>, bool),
-    Cmp(&'static str, Box<Ex>, Box<Ex>),
+    /// a function, its arguments, case-insensitive (`~`)
+    Call(Fun, Vec<Ex>, bool),
+    /// `==`, `<`, `<=`, `>` or `>=` of two values
+    Cmp(Op, Box<Ex>, Box<Ex>),
+    /// whether a value is one of those
+    In(Box<Ex>, Vec<J>),
+    IsNull(Box<Ex>),
+    /// `:`: whether a text is like a pattern, in either case
+    Like(Box<Ex>, String),
 }
 
-type DocKey = (String, String);
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Op {
+    Eq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+const OPS: [(&str, Op); 5] = [
+    ("==", Op::Eq),
+    ("<", Op::Lt),
+    ("<=", Op::Le),
+    (">", Op::Gt),
+    (">=", Op::Ge),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fun {
+    StartsWith,
+    EndsWith,
+    StringContains,
+    Concat,
+    Length,
+    Between,
+}
+
+/// The functions known (lower case).
+const FUNCTIONS: [(&str, Fun); 6] = [
+    ("startswith", Fun::StartsWith),
+    ("endswith", Fun::EndsWith),
+    ("stringcontains", Fun::StringContains),
+    ("concat", Fun::Concat),
+    ("length", Fun::Length),
+    ("between", Fun::Between),
+];
+
+/// What the values of an expression are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ty {
+    Str,
+    Int,
+    Dec,
+    Bool,
+    Null,
+    /// a date, an address, a version: only comparisons and `concat` take them
+    Other,
+}
 
 impl Cond {
-    fn exact(&self) -> bool {
-        match self {
-            Cond::Q(_) => true,
-            Cond::F(_) => false,
-            Cond::And(v) | Cond::Or(v) => v.iter().all(Cond::exact),
-            Cond::Not(c) => c.exact(),
-        }
-    }
-    /// The query: exact when no function is involved, otherwise one that finds at least the events that
-    /// match.
     fn query(&self) -> J {
+        let all = |v: &[Cond]| v.iter().map(Cond::query).collect::<Vec<_>>();
         match self {
             Cond::Q(q) => q.clone(),
-            Cond::F(_) => json!({"match_all": {}}),
-            Cond::And(v) => json!({"bool": {"filter": v.iter().map(Cond::query).collect::<Vec<_>>()}}),
-            Cond::Or(v) if v.iter().all(Cond::exact) => {
-                json!({"bool": {"should": v.iter().map(Cond::query).collect::<Vec<_>>(), "minimum_should_match": 1}})
-            }
-            Cond::Or(_) => json!({"match_all": {}}),
-            Cond::Not(c) if c.exact() => json!({"bool": {"must_not": [c.query()]}}),
-            Cond::Not(_) => json!({"match_all": {}}),
-        }
-    }
-    /// The condition as it is checked for one event after another; the query leaves are put into `out`.
-    fn check<'a>(&'a self, out: &mut Vec<&'a J>, functions: &mut usize) -> Check<'a> {
-        let mut all = |v: &'a [Cond]| v.iter().map(|c| c.check(out, functions)).collect();
-        match self {
-            Cond::Q(q) => {
-                out.push(q);
-                Check::Found(out.len() - 1)
-            }
             Cond::F(e) => {
-                *functions += 1;
-                Check::F(e)
+                let mut steps = Vec::new();
+                e.steps(&mut steps);
+                json!({FILTER: {"steps": steps}})
             }
-            Cond::And(v) => Check::And(all(v)),
-            Cond::Or(v) => Check::Or(all(v)),
-            Cond::Not(c) => Check::Not(Box::new(c.check(out, functions))),
+            Cond::Null => json!({"match_none": {}}),
+            Cond::And(v) => json!({"bool": {"filter": all(v)}}),
+            Cond::Or(v) => json!({"bool": {"should": all(v), "minimum_should_match": 1}}),
+            Cond::Not(c) => json!({"bool": {"must_not": [c.query()]}}),
         }
     }
-}
-
-/// See [`Cond::check`].
-enum Check<'a> {
-    /// a query leaf, by its number
-    Found(usize),
-    F(&'a Ex),
-    And(Vec<Check<'a>>),
-    Or(Vec<Check<'a>>),
-    Not(Box<Check<'a>>),
-}
-
-impl Check<'_> {
-    /// Whether an event matches; `sets` are the events each query leaf matches.
-    fn holds(&self, src: &J, key: &DocKey, sets: &[std::collections::HashSet<DocKey>]) -> bool {
+    fn not(self) -> Cond {
         match self {
-            Check::Found(i) => sets[*i].contains(key),
-            Check::F(e) => {
-                crate::util::in_time();
-                *e.eval(src) == J::Bool(true)
-            }
-            Check::And(v) => v.iter().all(|c| c.holds(src, key, sets)),
-            Check::Or(v) => v.iter().any(|c| c.holds(src, key, sets)),
-            Check::Not(c) => !c.holds(src, key, sets),
+            Cond::Null => Cond::Null,
+            Cond::Not(c) => *c,
+            c => Cond::Not(Box::new(c)),
         }
     }
 }
 
-/// A value as EQL makes text of it.
+/// The query of a condition of functions, which every shard evaluates over the columns of its documents. It is made
+/// here alone: Elasticsearch puts a script in its place.
+pub const FILTER: &str = "_eql_condition";
+
+/// See [`FILTER`].
+#[derive(Clone, Debug)]
+pub struct Filter(Ex);
+
+impl Ex {
+    /// The steps that make the value, one after another: a step takes its operands from those before it.
+    fn steps(&self, out: &mut Vec<J>) {
+        let of: &[Ex] = match self {
+            Ex::Call(_, a, _) => a,
+            Ex::Cmp(_, a, b) => {
+                a.steps(out);
+                b.steps(out);
+                &[]
+            }
+            Ex::In(a, _) | Ex::IsNull(a) | Ex::Like(a, _) => std::slice::from_ref(&**a),
+            Ex::Field(..) | Ex::Lit(_) => &[],
+        };
+        of.iter().for_each(|x| x.steps(out));
+        out.push(match self {
+            Ex::Field(f, _) => json!({"field": f}),
+            Ex::Lit(v) => json!({"value": v}),
+            Ex::Call(f, a, ci) => {
+                let name = FUNCTIONS.iter().find(|x| x.1 == *f).map_or("", |x| x.0);
+                json!({"function": name, "arguments": a.len(), "any_case": ci})
+            }
+            Ex::Cmp(op, ..) => json!({"compare": OPS.iter().find(|x| x.1 == *op).map_or("", |x| x.0)}),
+            Ex::In(_, list) => json!({"in": list}),
+            Ex::IsNull(_) => json!({"is_null": true}),
+            Ex::Like(_, p) => json!({"like": p}),
+        });
+    }
+
+    fn of_steps(steps: &[J]) -> Option<Ex> {
+        let mut fields = 0;
+        // (with the height of every value)
+        let mut made: Vec<(Ex, usize)> = Vec::new();
+        for step in steps {
+            let (key, v) = step
+                .as_object()?
+                .iter()
+                .find(|(k, _)| *k != "arguments" && *k != "any_case")?;
+            let takes = match key.as_str() {
+                "field" | "value" => 0,
+                "function" => step["arguments"].as_u64()? as usize,
+                "compare" => 2,
+                _ => 1,
+            };
+            let mut of = made.split_off(made.len().checked_sub(takes)?);
+            let height = 1 + of.iter().map(|x| x.1).max().unwrap_or(0);
+            if height > MAX_EXPRESSION_DEPTH + 2 {
+                return None;
+            }
+            let mut last = || of.pop().map(|x| Box::new(x.0));
+            let e = match key.as_str() {
+                "field" => {
+                    fields += 1;
+                    Ex::Field(v.as_str()?.to_string(), fields - 1)
+                }
+                "value" => Ex::Lit(v.clone()),
+                "compare" => {
+                    let (b, a) = (last()?, last()?);
+                    Ex::Cmp(OPS.iter().find(|x| *v == x.0)?.1, a, b)
+                }
+                "in" => Ex::In(last()?, v.as_array()?.clone()),
+                "like" => Ex::Like(last()?, v.as_str()?.to_string()),
+                "is_null" => Ex::IsNull(last()?),
+                "function" => {
+                    let f = FUNCTIONS.iter().find(|x| *v == x.0)?.1;
+                    let args = of.into_iter().map(|x| x.0).collect();
+                    Ex::Call(f, args, step["any_case"].as_bool()?)
+                }
+                _ => return None,
+            };
+            made.push((e, height));
+        }
+        match (made.pop(), made.pop()) {
+            (Some((e, _)), None) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// The fields, in the order of their places.
+    fn fields<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Ex::Field(f, _) => out.push(f),
+            Ex::Lit(_) => {}
+            Ex::Call(_, a, _) => a.iter().for_each(|x| x.fields(out)),
+            Ex::Cmp(_, a, b) => {
+                a.fields(out);
+                b.fields(out);
+            }
+            Ex::In(a, _) | Ex::IsNull(a) | Ex::Like(a, _) => a.fields(out),
+        }
+    }
+}
+
+/// The query of [`FILTER`].
+pub fn filter(body: &J) -> EsResult<Filter> {
+    body["steps"]
+        .as_array()
+        .and_then(|steps| Ex::of_steps(steps))
+        .map(Filter)
+        .ok_or_else(|| EsError::parsing(format!("[{FILTER}] query malformed")))
+}
+
+impl Filter {
+    /// The documents of a segment the condition holds for: for one of the values of a field that has several, or of
+    /// their combinations when it has several such fields (as in Elasticsearch).
+    pub fn eval(
+        &self,
+        ctx: &crate::query::ShardCtx<'_>,
+        st: &crate::index::SegState,
+    ) -> EsResult<roaring::RoaringBitmap> {
+        let mut names = Vec::new();
+        self.0.fields(&mut names);
+        let cols = names
+            .into_iter()
+            .map(|f| Column::of(ctx, st, f))
+            .collect::<EsResult<Vec<_>>>()?;
+        let mut docs = roaring::RoaringBitmap::new();
+        let (mut vals, mut further) = (vec![J::Null; cols.len()], vec![0; cols.len()]);
+        for row in (0..st.seg.rows).filter(|r| st.live(*r)) {
+            crate::util::paced(64);
+            for ((v, n), c) in vals.iter_mut().zip(&mut further).zip(&cols) {
+                *v = c.first(row);
+                *n = c.further(row).len();
+            }
+            // (the value of each field, 0: the first)
+            let mut at = vec![0; if further.iter().any(|n| *n > 0) { cols.len() } else { 0 }];
+            loop {
+                if *self.0.eval(&vals) == J::Bool(true) {
+                    docs.insert(row);
+                    break;
+                }
+                crate::util::paced(64);
+                let Some(i) = (0..at.len()).find(|i| at[*i] < further[*i]) else {
+                    break;
+                };
+                at[i] += 1;
+                vals[i] = cols[i].value(row, at[i] - 1);
+                for i in 0..i {
+                    at[i] = 0;
+                    vals[i] = cols[i].first(row);
+                }
+            }
+        }
+        Ok(docs)
+    }
+}
+
+/// The values of a field in a segment.
+struct Column {
+    dv: cdb_common::sync::Arc<crate::index::Dv>,
+    /// the values after the first
+    multi: Option<cdb_common::sync::Arc<crate::index::MultiCol>>,
+    kind: Kind,
+}
+
+enum Kind {
+    /// the index does not have the field
+    None,
+    Const(J),
+    /// numbers as they are
+    Number,
+    Bool,
+    Date,
+    /// how to show the key of a text, an address or a version
+    Key(fn(&str) -> String),
+}
+
+impl Column {
+    fn of(ctx: &crate::query::ShardCtx<'_>, st: &crate::index::SegState, name: &str) -> EsResult<Column> {
+        use crate::mapping::FType;
+        let bare = |kind| Column {
+            dv: cdb_common::sync::Arc::new(crate::index::Dv::Missing),
+            multi: None,
+            kind,
+        };
+        let Some(f) = ctx.mapping.get(name) else {
+            return Ok(bare(Kind::None));
+        };
+        if let Some(c) = &f.constant {
+            return Ok(bare(Kind::Const(json!(c))));
+        }
+        let kind = match &f.ty {
+            FType::Keyword { .. } => Kind::Key(str::to_string),
+            FType::Ip => Kind::Key(crate::ip::key_text),
+            FType::Version => Kind::Key(crate::version::text),
+            FType::Boolean => Kind::Bool,
+            FType::Date { .. } => Kind::Date,
+            t if t.is_numeric() => Kind::Number,
+            _ => {
+                return Err(EsError::unsupported(format!(
+                    "field [{name}] of type [{}] in EQL functions",
+                    f.type_name()
+                )))
+            }
+        };
+        Ok(Column {
+            dv: st.seg.dv(f.col)?,
+            multi: st.seg.multi.get(&f.col).cloned(),
+            kind,
+        })
+    }
+
+    fn first(&self, row: u32) -> J {
+        let r = row as usize;
+        match &self.kind {
+            Kind::None => J::Null,
+            Kind::Const(v) => v.clone(),
+            Kind::Key(show) => self.dv.str(r).map_or(J::Null, |k| show(k).into()),
+            _ => match self.dv.i64(r) {
+                Some(v) => self.whole(v),
+                None => self.dv.f64(r).map_or(J::Null, J::from),
+            },
+        }
+    }
+
+    fn whole(&self, v: i64) -> J {
+        match self.kind {
+            Kind::Bool => (v != 0).into(),
+            Kind::Date => zoned(v).into(),
+            _ => v.into(),
+        }
+    }
+
+    /// The places of the values of a document after its first one.
+    fn further(&self, row: u32) -> std::ops::Range<usize> {
+        match &self.multi {
+            Some(m) if self.dv.has(row as usize) => m.range(row),
+            _ => 0..0,
+        }
+    }
+
+    /// The value `i` of them.
+    fn value(&self, row: u32, i: usize) -> J {
+        use crate::index::{Dv, MvVals};
+        let Some(m) = &self.multi else { return J::Null };
+        let i = m.range(row).start + i;
+        match (m.vals(), &*self.dv, &self.kind) {
+            (MvVals::K(codes), Dv::K { dict, .. }, Kind::Key(show)) => {
+                dict.get(codes.get(i) as usize).map_or(J::Null, |k| show(k).into())
+            }
+            (MvVals::I(v), ..) => self.whole(v.get(i)),
+            (MvVals::F(v), ..) => v.get(i).into(),
+            _ => J::Null,
+        }
+    }
+}
+
+/// A date as Java prints a `ZonedDateTime` of UTC: `2024-01-02T00:00Z`, seconds and their parts only when there are any.
+fn zoned(ms: i64) -> String {
+    let t = crate::util_fmt::date_string(ms);
+    let t = t.strip_suffix(".000Z").map_or(t.clone(), |t| format!("{t}Z"));
+    match t.strip_suffix(":00Z") {
+        Some(t) => format!("{t}Z"),
+        None => t,
+    }
+}
+
+/// A value as `concat` writes it.
 fn eql_text(v: &J) -> Option<Cow<'_, str>> {
     match v {
         J::String(s) => Some(s.as_str().into()),
-        J::Number(n) => Some(match n.as_i64() {
-            Some(i) => i.to_string().into(),
-            None => n.to_string().into(),
-        }),
+        J::Number(n) if n.is_f64() => n.as_f64().map(|x| crate::util_fmt::java_double_string(x).into()),
+        J::Number(n) => Some(n.to_string().into()),
         J::Bool(b) => Some(if *b { "true" } else { "false" }.into()),
         _ => None,
     }
 }
 
-impl Ex {
-    fn eval<'a>(&'a self, src: &'a J) -> Cow<'a, J> {
-        Cow::Owned(match self {
-            Ex::Field(f) => {
-                return Cow::Borrowed(match value_at(src, f) {
-                    // (one value of an array: the first)
-                    J::Array(a) => a.first().unwrap_or(&J::Null),
-                    v => v,
-                });
+/// How two values compare; `None`: they are of different kinds.
+fn order(x: &J, y: &J) -> Option<std::cmp::Ordering> {
+    match (x, y) {
+        (J::String(p), J::String(q)) => Some(p.cmp(q)),
+        (J::Bool(p), J::Bool(q)) => Some(p.cmp(q)),
+        (J::Number(p), J::Number(q)) => {
+            let whole = |n: &serde_json::Number| n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from));
+            match (whole(p), whole(q)) {
+                (Some(p), Some(q)) => Some(p.cmp(&q)),
+                _ => p.as_f64()?.partial_cmp(&q.as_f64()?),
             }
+        }
+        _ => None,
+    }
+}
+
+/// Whether a text is like a pattern of `*` and `?`, both in lower case. As in Elasticsearch neither stands for the
+/// end of a line (it is the `.` of a regular expression there).
+fn like(text: &str, pattern: &str) -> bool {
+    let (t, p): (Vec<char>, Vec<char>) = (text.chars().collect(), pattern.chars().collect());
+    let (mut i, mut j) = (0, 0);
+    // (the last `*` and where the text it stands for ends)
+    let mut star: Option<(usize, usize)> = None;
+    let ends = |c: char| matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    while i < t.len() {
+        crate::util::paced(1);
+        match p.get(j) {
+            Some('*') => {
+                star = Some((j, i));
+                j += 1;
+            }
+            Some(c) if *c == t[i] || (*c == '?' && !ends(t[i])) => {
+                i += 1;
+                j += 1;
+            }
+            _ => match star {
+                Some((s, end)) if !ends(t[end]) => {
+                    star = Some((s, end + 1));
+                    i = end + 1;
+                    j = s + 1;
+                }
+                _ => return false,
+            },
+        }
+    }
+    p[j..].iter().all(|c| *c == '*')
+}
+
+impl Ex {
+    /// The value; `vals`: those of the fields.
+    fn eval<'a>(&'a self, vals: &'a [J]) -> Cow<'a, J> {
+        const NULL: Cow<J> = Cow::Owned(J::Null);
+        Cow::Owned(match self {
+            Ex::Field(_, i) => return vals.get(*i).map_or(NULL, Cow::Borrowed),
             Ex::Lit(v) => return Cow::Borrowed(v),
             Ex::Cmp(op, a, b) => {
-                let (x, y) = (a.eval(src), b.eval(src));
-                if x.is_null() || y.is_null() {
-                    return Cow::Owned(J::Null);
-                }
-                let ord = match (x.as_f64(), y.as_f64()) {
-                    (Some(p), Some(q)) => p.partial_cmp(&q),
-                    _ => match (&*x, &*y) {
-                        (J::Bool(p), J::Bool(q)) => Some(p.cmp(q)),
-                        _ => eql_text(&x).zip(eql_text(&y)).map(|(p, q)| p.cmp(&q)),
-                    },
-                };
-                let Some(o) = ord else { return Cow::Owned(J::Null) };
                 use std::cmp::Ordering::*;
-                J::Bool(match *op {
-                    "==" | ":" => o == Equal,
-                    "!=" => o != Equal,
-                    "<" => o == Less,
-                    "<=" => o != Greater,
-                    ">" => o == Greater,
-                    _ => o != Less,
-                })
+                let (x, y) = (a.eval(vals), b.eval(vals));
+                J::Bool(order(&x, &y).is_some_and(|o| match op {
+                    Op::Eq => o == Equal,
+                    Op::Lt => o == Less,
+                    Op::Le => o != Greater,
+                    Op::Gt => o == Greater,
+                    Op::Ge => o != Less,
+                }))
             }
-            Ex::Call(name, args, _) if name == "concat" => {
+            Ex::In(a, list) => {
+                let x = a.eval(vals);
+                crate::util::paced(list.len());
+                J::Bool(list.iter().any(|y| order(&x, y) == Some(std::cmp::Ordering::Equal)))
+            }
+            Ex::IsNull(a) => J::Bool(a.eval(vals).is_null()),
+            Ex::Like(a, pattern) => J::Bool(match &*a.eval(vals) {
+                J::String(s) => like(&s.to_lowercase(), pattern),
+                _ => false,
+            }),
+            Ex::Call(Fun::Concat, args, _) => {
                 // (one argument after another: each may be a copy of a large field)
                 let mut out = String::new();
                 for a in args {
-                    match eql_text(&a.eval(src)) {
+                    match eql_text(&a.eval(vals)) {
                         Some(t) => out.push_str(&t),
-                        None => return Cow::Owned(J::Null),
+                        None => return NULL,
                     }
+                    crate::util::paced(1 + out.len() / 64);
                     if out.len() > MAX_MADE {
                         crate::memgov::raise(EsError::illegal(format!(
                             "Required result length [{}] exceeds implementation limit [{MAX_MADE}] bytes",
@@ -301,121 +654,116 @@ impl Ex {
                 }
                 J::String(out)
             }
-            Ex::Call(name, args, ci) => {
-                let vals: Vec<Cow<J>> = args.iter().map(|a| a.eval(src)).collect();
-                let text = |i: usize| -> Option<Cow<str>> {
-                    let t = eql_text(vals.get(i)?)?;
-                    Some(if *ci { t.to_lowercase().into() } else { t })
-                };
-                match name.as_str() {
-                    "startswith" | "endswith" | "stringcontains" => match (text(0), text(1)) {
-                        (Some(a), Some(b)) => J::Bool(match name.as_str() {
-                            "startswith" => a.starts_with(&*b),
-                            "endswith" => a.ends_with(&*b),
-                            _ => a.contains(&*b),
-                        }),
-                        _ => J::Null,
-                    },
-                    "length" => match vals.first().and_then(|v| eql_text(v)) {
-                        Some(t) => json!(t.chars().count()),
-                        None => J::Null,
-                    },
+            Ex::Call(f, args, ci) => {
+                let args: Vec<Cow<J>> = args.iter().map(|a| a.eval(vals)).collect();
+                let mut texts = Vec::with_capacity(3);
+                for v in args.iter().take(3) {
+                    let J::String(s) = &**v else { return NULL };
+                    crate::util::paced(1 + s.len() / 64);
+                    texts.push(match ci {
+                        true => Cow::Owned(s.to_lowercase()),
+                        false => Cow::Borrowed(s.as_str()),
+                    });
+                }
+                match (f, &texts[..]) {
+                    (Fun::StartsWith, [a, b]) => a.starts_with(&**b).into(),
+                    (Fun::EndsWith, [a, b]) => a.ends_with(&**b).into(),
+                    (Fun::StringContains, [a, b]) => (!b.is_empty() && a.contains(&**b)).into(),
+                    // (as Java counts the characters)
+                    (Fun::Length, [a]) => a.encode_utf16().count().into(),
+                    (Fun::Between, [_, l, r]) if l.is_empty() || r.is_empty() => args[0].clone().into_owned(),
                     // between(source, left, right[, greedy])
-                    _ => {
-                        let (Some(src_t), Some(l), Some(r)) = (text(0), text(1), text(2)) else {
-                            return Cow::Owned(J::Null);
-                        };
-                        let greedy = vals.get(3).is_some_and(|v| **v == J::Bool(true));
-                        let orig = eql_text(&vals[0]).unwrap_or_default();
-                        let Some(i) = src_t.find(&*l) else {
-                            return Cow::Owned(J::String(String::new()));
-                        };
-                        let start = i + l.len();
-                        let rest = &src_t[start..];
-                        let end = if greedy { rest.rfind(&*r) } else { rest.find(&*r) };
-                        match end {
-                            Some(e) => J::String(lowered_part(&orig, &src_t, start, start + e)),
-                            None => J::String(String::new()),
+                    (Fun::Between, [a, l, r]) => {
+                        let greedy = args.get(3).is_some_and(|v| **v == J::Bool(true));
+                        let start = a.find(&**l).map(|i| i + l.len());
+                        let end = start.and_then(|s| match greedy {
+                            true => a[s..].rfind(&**r),
+                            false => a[s..].find(&**r),
+                        });
+                        match (start, end, &*args[0]) {
+                            (Some(s), Some(e), J::String(orig)) => lowered_part(orig, a, s, s + e).into(),
+                            _ => "".into(),
                         }
                     }
+                    _ => J::Null,
                 }
             }
         })
     }
 }
 
-/// The function names known (lower case).
-const FUNCTIONS: [&str; 6] = [
-    "startswith",
-    "endswith",
-    "stringcontains",
-    "concat",
-    "length",
-    "between",
-];
-
-/// Keeps the events (`_index`, `_id`, `_source`) a condition with functions matches.
-fn post_filter(srv: &Server, target: &str, cond: &Cond, events: Vec<J>) -> EsResult<Vec<J>> {
-    if cond.exact() || events.is_empty() {
-        return Ok(events);
-    }
-    let (mut leaves, mut functions) = (Vec::new(), 0);
-    let check = cond.check(&mut leaves, &mut functions);
-    // (each is a clause of the query in Elasticsearch)
-    crate::query::limits::check_clauses(functions)?;
-    let ids: Vec<&J> = events.iter().map(|e| &e["_id"]).collect();
-    let mut sets = Vec::with_capacity(leaves.len());
-    for q in leaves {
-        let req = json!({
-            "size": events.len(),
-            "_source": false,
-            "query": {"bool": {"filter": [{"ids": {"values": ids}}, q]}},
-            "track_total_hits": false
-        });
-        let res = crate::join::whole(srv.dispatch(
-            "POST",
-            &format!("/{}/_search", crate::util::url_encode(target)),
-            vec![],
-            &req,
-        )?)?;
-        sets.push(
-            res["hits"]["hits"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|h| {
-                    (
-                        h["_index"].as_str().unwrap_or_default().to_string(),
-                        h["_id"].as_str().unwrap_or_default().to_string(),
-                    )
-                })
-                .collect::<std::collections::HashSet<_>>(),
-        );
-    }
-    Ok(events
-        .into_iter()
-        .filter(|e| {
-            let key = (
-                e["_index"].as_str().unwrap_or_default().to_string(),
-                e["_id"].as_str().unwrap_or_default().to_string(),
-            );
-            check.holds(&e["_source"], &key, &sets)
-        })
-        .collect())
+/// A field as the indices of the search have it.
+struct Field {
+    /// the field its exact values are read from; none for a text without a keyword of its own
+    exact: Option<String>,
+    ty: Ty,
+    date: bool,
 }
 
-struct Parser<'a> {
+/// The fields of the indices by name.
+fn fields_of(srv: &Server, target: &str) -> EsResult<crate::btree::BTreeMap<String, Field>> {
+    use crate::mapping::FType;
+    let mut out = crate::btree::BTreeMap::new();
+    for i in &srv.cat().resolve(target, false)? {
+        let m = i.mapping();
+        // (the first keyword of every text)
+        let mut keywords = std::collections::HashMap::new();
+        for (p, f) in m
+            .fields
+            .iter()
+            .filter(|(p, f)| f.source_path != **p && !f.source_path.is_empty())
+        {
+            if matches!(f.ty, FType::Keyword { .. }) && !f.hidden {
+                keywords.entry(f.source_path.as_str()).or_insert(p);
+            }
+        }
+        for name in m.fields.keys() {
+            let Some(f) = m.get(name).filter(|f| !f.hidden) else {
+                continue;
+            };
+            let exact = match f.ty.is_text() {
+                true => keywords.get(f.path.as_str()).map(|p| p.to_string()),
+                false => Some(name.clone()),
+            };
+            let ty = match &f.ty {
+                FType::Keyword { .. } | FType::Text { .. } | FType::SearchAsYouType { .. } => Ty::Str,
+                FType::Boolean => Ty::Bool,
+                FType::Long | FType::Integer | FType::Short | FType::Byte => Ty::Int,
+                FType::Double | FType::Float | FType::HalfFloat => Ty::Dec,
+                _ => Ty::Other,
+            };
+            match out.get_mut(name) {
+                None => {
+                    let date = matches!(f.ty, FType::Date { .. });
+                    out.insert(name.clone(), Field { exact, ty, date });
+                }
+                // (a text in one index and a keyword in another)
+                Some(Field { exact: e @ None, .. }) => *e = exact,
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct Parser {
+    chars: Vec<char>,
     toks: Vec<Token>,
     pos: usize,
-    srv: &'a Server,
-    fields: crate::btree::BTreeSet<String>,
+    fields: crate::btree::BTreeMap<String, Field>,
     /// nesting depth of conditions and function calls
     depth: usize,
 }
 
 const MAX_EXPRESSION_DEPTH: usize = 200;
 
-impl Parser<'_> {
+/// A part of a condition, before it is known whether it is a value or a condition of its own.
+enum Part {
+    Value(Ex),
+    Cond(Cond),
+}
+
+impl Parser {
     fn peek(&self) -> &Tok {
         &self.toks[self.pos].tok
     }
@@ -428,6 +776,20 @@ impl Parser<'_> {
             self.pos += 1;
         }
         t
+    }
+    /// Takes the sign when it is next.
+    fn sym(&mut self, s: &str) -> bool {
+        let next = matches!(self.peek(), Tok::Sym(x) if *x == s);
+        if next {
+            self.bump();
+        }
+        next
+    }
+    fn need(&mut self, s: &str) -> EsResult<()> {
+        match self.sym(s) {
+            true => Ok(()),
+            false => Err(self.fail("mismatched input")),
+        }
     }
     fn word(&self, w: &str) -> bool {
         matches!(self.peek(), Tok::Word(s) if s == w)
@@ -444,6 +806,16 @@ impl Parser<'_> {
         let (l, c) = self.at();
         EsError::parsing(format!("line {l}:{c}: {what} '{}'", self.shown()))
     }
+    /// The text from a token to the one before the next.
+    fn text(&self, from: usize) -> String {
+        let end = self.toks[self.pos.max(from + 1) - 1].end;
+        self.chars[self.toks[from].start..end].iter().take(200).collect()
+    }
+    /// An error of what was read from the token `from` on.
+    fn wrong(&self, from: usize, why: String) -> EsError {
+        let t = &self.toks[from];
+        crate::sql::verification(vec![((t.line, t.col), why)])
+    }
 
     fn or(&mut self) -> EsResult<Cond> {
         let mut parts = vec![self.and()?];
@@ -451,10 +823,9 @@ impl Parser<'_> {
             self.bump();
             parts.push(self.and()?);
         }
-        Ok(if parts.len() == 1 {
-            parts.pop().unwrap_or(Cond::Q(J::Null))
-        } else {
-            Cond::Or(parts)
+        Ok(match parts.pop() {
+            Some(one) if parts.is_empty() => one,
+            last => Cond::Or(parts.into_iter().chain(last).collect()),
         })
     }
     fn and(&mut self) -> EsResult<Cond> {
@@ -463,10 +834,9 @@ impl Parser<'_> {
             self.bump();
             parts.push(self.not()?);
         }
-        Ok(if parts.len() == 1 {
-            parts.pop().unwrap_or(Cond::Q(J::Null))
-        } else {
-            Cond::And(parts)
+        Ok(match parts.pop() {
+            Some(one) if parts.is_empty() => one,
+            last => Cond::And(parts.into_iter().chain(last).collect()),
         })
     }
     fn enter(&mut self) -> EsResult<()> {
@@ -481,220 +851,467 @@ impl Parser<'_> {
     }
     fn not(&mut self) -> EsResult<Cond> {
         self.enter()?;
-        let r = self.not_inner();
+        let r = if self.word("not") {
+            self.bump();
+            self.not().map(Cond::not)
+        } else {
+            self.predicate()
+        };
         self.depth -= 1;
         r
     }
-    fn not_inner(&mut self) -> EsResult<Cond> {
-        if self.word("not") {
-            self.bump();
-            let q = self.not()?;
-            return Ok(Cond::Not(Box::new(q)));
+    /// A field, by the one its exact values are in.
+    fn field(&self, name: &str, at: usize) -> EsResult<Ex> {
+        let Some(f) = self.fields.get(name) else {
+            return Err(self.wrong(at, format!("Unknown column [{name}]")));
+        };
+        match &f.exact {
+            Some(e) => Ok(Ex::Field(e.clone(), 0)),
+            None => Err(self.wrong(
+                at,
+                format!(
+                    "[{}] cannot operate on first argument field of data type [text]: {}",
+                    self.text(at),
+                    crate::sql::no_exact(name)
+                ),
+            )),
         }
-        self.predicate()
     }
-    /// An operand of a function: a literal, a field or another call.
+    /// A literal, a field or a call.
     fn operand(&mut self) -> EsResult<Ex> {
         self.enter()?;
-        let r = self.operand_inner();
+        let from = self.pos;
+        let r = match self.peek().clone() {
+            Tok::Word(w) if !matches!(w.as_str(), "true" | "false" | "null") => {
+                self.bump();
+                if matches!(self.peek(), Tok::Sym("(" | "~")) {
+                    self.call(w, from)
+                } else {
+                    self.field(&w, from)
+                }
+            }
+            _ => self.value().map(Ex::Lit),
+        };
         self.depth -= 1;
         r
     }
-    fn operand_inner(&mut self) -> EsResult<Ex> {
-        let at = self.at();
-        match self.peek().clone() {
-            Tok::Word(w) if !matches!(w.as_str(), "true" | "false" | "null") => {
-                self.bump();
-                if self.peek() == &Tok::Sym("(") || self.peek() == &Tok::Sym("~") {
-                    return self.call(w);
-                }
-                if !self.fields.contains(&w) {
-                    return Err(crate::sql::verification(vec![(at, format!("Unknown column [{w}]"))]));
-                }
-                Ok(Ex::Field(w))
-            }
-            _ => Ok(Ex::Lit(self.value()?)),
+    fn type_of(&self, e: &Ex) -> Ty {
+        match e {
+            Ex::Field(f, _) => self.fields.get(f).map_or(Ty::Other, |f| f.ty),
+            Ex::Lit(J::String(_)) => Ty::Str,
+            Ex::Lit(J::Bool(_)) => Ty::Bool,
+            Ex::Lit(J::Number(n)) if n.is_f64() => Ty::Dec,
+            Ex::Lit(J::Number(_)) => Ty::Int,
+            Ex::Lit(_) => Ty::Null,
+            Ex::Call(Fun::Concat | Fun::Between, ..) => Ty::Str,
+            Ex::Call(Fun::Length, ..) => Ty::Int,
+            _ => Ty::Bool,
         }
     }
-    /// `name[~](args...)`, the name already read.
-    fn call(&mut self, name: String) -> EsResult<Ex> {
-        let ci = if self.peek() == &Tok::Sym("~") {
-            self.bump();
-            true
-        } else {
-            false
-        };
+    /// `name[~](args...)`, the name (the token `from`) already read.
+    fn call(&mut self, name: String, from: usize) -> EsResult<Ex> {
+        let ci = self.sym("~");
         let lower = name.to_lowercase();
-        if !FUNCTIONS.contains(&lower.as_str()) {
+        let Some((_, f)) = FUNCTIONS.iter().find(|x| x.0 == lower) else {
             return Err(EsError::unsupported(format!("EQL function [{name}]")));
-        }
-        if self.bump() != Tok::Sym("(") {
-            self.pos -= 1;
-            return Err(self.fail("mismatched input"));
-        }
-        let mut args = Vec::new();
-        if self.peek() != &Tok::Sym(")") {
-            args.push(self.operand()?);
-            while self.peek() == &Tok::Sym(",") {
-                self.bump();
-                args.push(self.operand()?);
-            }
-        }
-        if self.bump() != Tok::Sym(")") {
-            self.pos -= 1;
-            return Err(self.fail("mismatched input"));
-        }
-        let (lo, hi) = match lower.as_str() {
-            "concat" => (1, usize::MAX),
-            "length" => (1, 1),
-            "between" => (3, 4),
-            _ => (2, 2),
         };
-        if args.len() < lo || args.len() > hi {
-            return Err(EsError::parsing(format!(
-                "error building [{lower}]: expects {} arguments",
-                if lo == hi {
-                    lo.to_string()
-                } else {
-                    format!("at least {lo}")
+        self.need("(")?;
+        // (the arguments and the tokens they begin at)
+        let (mut args, mut at) = (Vec::new(), Vec::new());
+        if !self.sym(")") {
+            loop {
+                at.push(self.pos);
+                args.push(self.operand()?);
+                if !self.sym(",") {
+                    break;
                 }
+            }
+            self.need(")")?;
+        }
+        let (least, most, expects) = match f {
+            Fun::Concat => (1, usize::MAX, "at least one argument"),
+            Fun::Length => (1, 1, "exactly one argument"),
+            Fun::Between => (3, 4, "between three and four arguments"),
+            _ => (2, 2, "exactly two arguments"),
+        };
+        if args.len() < least || args.len() > most {
+            let t = &self.toks[from];
+            return Err(EsError::parsing(format!(
+                "line {}:{}: error building [{lower}]: expects {expects}",
+                t.line,
+                t.col + 1
             )));
         }
-        Ok(Ex::Call(lower, args, ci))
+        for (i, a) in args.iter().enumerate().filter(|_| *f != Fun::Concat) {
+            let (want, kind) = match i {
+                3 => (Ty::Bool, "boolean"),
+                _ => (Ty::Str, "string"),
+            };
+            let ty = self.type_of(a);
+            if ty != want && ty != Ty::Null {
+                let which = ["first ", "second ", "third ", "fourth "][i];
+                let end = self.toks[at.get(i + 1).copied().unwrap_or(self.pos) - 1].start;
+                let shown: String = self.chars[self.toks[at[i]].start..end].iter().take(200).collect();
+                return Err(self.wrong(
+                    from,
+                    format!(
+                        "{}argument of [{}] must be [{kind}], found value [{}]",
+                        if *f == Fun::Length { "" } else { which },
+                        self.text(from),
+                        shown.trim_end()
+                    ),
+                ));
+            }
+        }
+        if matches!(f, Fun::StartsWith | Fun::EndsWith | Fun::StringContains) && args[1] == Ex::Lit(J::Null) {
+            return Err(EsError::illegal("value cannot be null"));
+        }
+        if *f == Fun::Between && args[1..].contains(&Ex::Lit(J::Null)) {
+            return Err(EsError::illegal("A string/char is required; received [null]"));
+        }
+        Ok(Ex::Call(*f, args, ci))
     }
     fn value(&mut self) -> EsResult<J> {
-        let neg = if self.peek() == &Tok::Sym("-") {
-            self.bump();
-            true
-        } else {
-            false
-        };
+        let neg = self.sym("-");
+        let at = self.pos;
         match self.bump() {
             Tok::Str(s) if !neg => Ok(J::String(s)),
             Tok::Num(n) => {
-                let v: f64 = n.parse().map_err(|_| self.fail("mismatched input"))?;
-                let v = if neg { -v } else { v };
-                Ok(if n.contains('.') { json!(v) } else { json!(v as i64) })
+                let n = if neg { format!("-{n}") } else { n };
+                // (a whole number out of the range of all types equals no value of theirs)
+                let v = match (n.parse::<i64>(), n.parse::<u64>()) {
+                    (Ok(v), _) => json!(v),
+                    (_, Ok(v)) => json!(v),
+                    _ => json!(n.parse::<f64>().ok().filter(|v| v.is_finite())),
+                };
+                match v {
+                    J::Null => {
+                        self.pos = at;
+                        Err(self.fail("mismatched input"))
+                    }
+                    v => Ok(v),
+                }
             }
-            Tok::Word(w) if w == "true" || w == "false" => Ok(J::Bool(w == "true")),
-            Tok::Word(w) if w == "null" => Ok(J::Null),
+            Tok::Word(w) if !neg && (w == "true" || w == "false") => Ok(J::Bool(w == "true")),
+            Tok::Word(w) if !neg && w == "null" => Ok(J::Null),
             _ => {
-                self.pos -= 1;
+                self.pos = at;
                 Err(EsError::unsupported(
                     "EQL comparisons other than of a field and a literal",
                 ))
             }
         }
     }
-    fn predicate(&mut self) -> EsResult<Cond> {
-        if self.peek() == &Tok::Sym("(") {
-            self.bump();
-            let q = self.or()?;
-            if self.bump() != Tok::Sym(")") {
-                self.pos -= 1;
-                return Err(self.fail("mismatched input"));
-            }
-            return Ok(q);
+    /// `( value, ... )`
+    fn list(&mut self) -> EsResult<Vec<J>> {
+        self.need("(")?;
+        let mut out = vec![self.value()?];
+        while self.sym(",") {
+            out.push(self.value()?);
         }
-        if let Tok::Word(w) = self.peek().clone() {
-            let next = self.toks.get(self.pos + 1).map(|t| &t.tok);
-            if matches!(next, Some(Tok::Sym("(" | "~"))) {
-                self.bump();
-                let call = self.call(w)?;
-                if let Tok::Sym(op @ ("==" | "!=" | "<" | "<=" | ">" | ">=" | ":")) = self.peek().clone() {
-                    self.bump();
-                    let rhs = self.operand()?;
-                    return Ok(Cond::F(Ex::Cmp(op, Box::new(call), Box::new(rhs))));
+        self.need(")")?;
+        Ok(out)
+    }
+    fn part(&mut self) -> EsResult<Part> {
+        if self.sym("(") {
+            let from = self.pos;
+            // (a value in parentheses is one still)
+            if !matches!(self.peek(), Tok::Sym("(")) && !self.word("not") {
+                if let Ok(v) = self.operand() {
+                    if self.sym(")") {
+                        return Ok(Part::Value(v));
+                    }
                 }
-                return Ok(Cond::F(call));
+                self.pos = from;
             }
+            let c = self.or()?;
+            self.need(")")?;
+            return Ok(Part::Cond(c));
         }
-        if self.word("true") || self.word("false") {
-            let t = self.word("true");
+        self.operand().map(Part::Value)
+    }
+    /// A value where a condition has to be.
+    fn condition(&self, e: Ex, from: usize) -> EsResult<Cond> {
+        match (self.type_of(&e), e) {
+            (_, Ex::Lit(J::Null)) => Ok(Cond::Null),
+            (_, Ex::Lit(J::Bool(b))) => Ok(Cond::Q(all_or_none(b))),
+            (Ty::Bool, Ex::Field(f, _)) => Ok(Cond::Q(json!({"term": {f: {"value": true}}}))),
+            (Ty::Bool, e) => Ok(holds(e)),
+            (_, _) => Err(self.wrong(
+                from,
+                format!("Condition expression needs to be boolean, found [{}]", self.text(from)),
+            )),
+        }
+    }
+    fn predicate(&mut self) -> EsResult<Cond> {
+        let from = self.pos;
+        let left = self.part()?;
+        let negated = self.word("not");
+        if negated {
             self.bump();
-            return Ok(Cond::Q(if t {
-                json!({"match_all": {}})
-            } else {
-                json!({"match_none": {}})
-            }));
         }
-        let at = self.at();
-        let field = match self.bump() {
-            Tok::Word(w) => w,
-            _ => {
-                self.pos -= 1;
-                return Err(self.fail("mismatched input"));
-            }
-        };
-        if !self.fields.contains(&field) {
-            return Err(crate::sql::verification(vec![(
-                at,
-                format!("Unknown column [{field}]"),
-            )]));
-        }
-        let _ = self.srv;
-        let neg_in = if self.word("not") {
-            self.bump();
-            true
-        } else {
-            false
-        };
         if self.word("in") || self.word("like") || self.word("regex") {
             let Tok::Word(op) = self.bump() else { unreachable!() };
-            if self.peek() == &Tok::Sym("~") {
-                return Err(EsError::unsupported(format!("EQL [{op}~]")));
+            if op != "in" || self.peek() == &Tok::Sym("~") {
+                let ci = if self.sym("~") { "~" } else { "" };
+                return Err(EsError::unsupported(format!("EQL [{op}{ci}]")));
             }
-            if op != "in" {
-                return Err(EsError::unsupported(format!("EQL [{op}]")));
-            }
-            if self.bump() != Tok::Sym("(") {
-                self.pos -= 1;
-                return Err(self.fail("mismatched input"));
-            }
-            let mut list = vec![self.value()?];
-            while self.peek() == &Tok::Sym(",") {
-                self.bump();
-                list.push(self.value()?);
-            }
-            if self.bump() != Tok::Sym(")") {
-                self.pos -= 1;
-                return Err(self.fail("mismatched input"));
-            }
-            let q = json!({"terms": {field: list}});
-            return Ok(Cond::Q(if neg_in { json!({"bool": {"must_not": [q]}}) } else { q }));
+            let mut list = self.list()?;
+            // (no value equals null)
+            list.retain(|v| !v.is_null());
+            let c = match left {
+                Part::Value(_) if list.is_empty() => Cond::Null,
+                Part::Value(Ex::Field(f, _)) => Cond::Q(json!({"terms": {f: list}})),
+                Part::Value(e) => Cond::F(Ex::In(Box::new(e), list)),
+                Part::Cond(_) => return Err(EsError::unsupported("EQL [in] of a condition")),
+            };
+            return Ok(if negated { c.not() } else { c });
         }
-        if neg_in {
+        if negated {
             return Err(self.fail("mismatched input"));
         }
-        let op = match self.bump() {
-            Tok::Sym(op @ ("==" | "!=" | "<" | "<=" | ">" | ">=" | ":")) => op,
+        let op = match self.peek() {
+            Tok::Sym(op @ ("==" | "!=" | "<" | "<=" | ">" | ">=" | ":")) => *op,
             _ => {
-                self.pos -= 1;
+                return match left {
+                    Part::Cond(c) => Ok(c),
+                    Part::Value(e) => self.condition(e, from),
+                }
+            }
+        };
+        self.bump();
+        if op == ":" {
+            return self.like(left, from);
+        }
+        let to = self.pos;
+        let right = self.operand()?;
+        let (left, right, op) = match (left, right) {
+            (Part::Value(l), Ex::Lit(r)) => (l, r, op),
+            // (a literal goes to the right)
+            (Part::Value(Ex::Lit(l)), r) => {
+                let turned = match op {
+                    "<" => ">",
+                    "<=" => ">=",
+                    ">" => "<",
+                    ">=" => "<=",
+                    op => op,
+                };
+                (r, l, turned)
+            }
+            // a condition is only compared with `true` and `false`
+            (Part::Cond(c), Ex::Lit(J::Bool(b))) if matches!(op, "==" | "!=") => {
+                return Ok(if b == (op == "==") { c } else { c.not() });
+            }
+            (Part::Cond(_), _) => return Err(EsError::unsupported("EQL comparisons of a condition")),
+            _ => {
+                let t = &self.toks[to];
+                return Err(EsError::new(
+                    400,
+                    "invalid_argument_exception",
+                    format!(
+                        "Line {}:{}: Comparisons against fields are not (currently) supported; offender [{}] in [{op}]",
+                        t.line,
+                        t.col,
+                        self.text(to)
+                    ),
+                ));
+            }
+        };
+        self.compared(left, op, right)
+    }
+    fn compared(&self, left: Ex, op: &str, right: J) -> EsResult<Cond> {
+        if op == "!=" {
+            return Ok(self.compared(left, "==", right)?.not());
+        }
+        let whole = OPS.iter().find(|x| x.0 == op).map_or(Op::Eq, |x| x.1);
+        Ok(match (left, right) {
+            (Ex::Lit(l), r) => {
+                let e = match r.is_null() && whole == Op::Eq {
+                    true => Ex::IsNull(Box::new(Ex::Lit(l))),
+                    false => Ex::Cmp(whole, Box::new(Ex::Lit(l)), Box::new(Ex::Lit(r))),
+                };
+                Cond::Q(all_or_none(*e.eval(&[]) == J::Bool(true)))
+            }
+            (Ex::Field(f, _), J::Null) if whole == Op::Eq => Cond::Q(json!({"exists": {"field": f}})).not(),
+            (e, J::Null) if whole == Op::Eq => Cond::F(Ex::IsNull(Box::new(e))),
+            (_, J::Null) => Cond::Q(all_or_none(false)),
+            (Ex::Field(f, _), v) => {
+                let key = match whole {
+                    Op::Eq => return Ok(Cond::Q(json!({"term": {f: {"value": v}}}))),
+                    Op::Lt => "lt",
+                    Op::Le => "lte",
+                    Op::Gt => "gt",
+                    Op::Ge => "gte",
+                };
+                Cond::Q(json!({"range": {f: {key: v}}}))
+            }
+            // (of a function that is true or false)
+            (e, J::Bool(b)) if whole == Op::Eq && self.type_of(&e) == Ty::Bool => match b {
+                true => holds(e),
+                false => holds(e).not(),
+            },
+            (e, v) => Cond::F(Ex::Cmp(whole, Box::new(e), Box::new(Ex::Lit(v)))),
+        })
+    }
+    /// `value : pattern` or `value : (pattern, ...)`, the sign already read.
+    fn like(&mut self, left: Part, from: usize) -> EsResult<Cond> {
+        let shown = self.chars[self.toks[from].start..self.toks[self.pos - 1].start]
+            .iter()
+            .take(200);
+        let shown = shown.collect::<String>();
+        let ty = match &left {
+            Part::Value(e) => self.type_of(e),
+            Part::Cond(_) => Ty::Bool,
+        };
+        let (Part::Value(e), Ty::Str) = (left, ty) else {
+            return Err(self.wrong(
+                from,
+                format!(
+                    "first argument of [:] must be [string], found value [{}]; consider using [==] instead",
+                    shown.trim_end()
+                ),
+            ));
+        };
+        let patterns = match self.peek() {
+            Tok::Sym("(") => self.list()?,
+            _ => vec![self.value()?],
+        };
+        let mut any = Vec::with_capacity(patterns.len());
+        for p in patterns {
+            let J::String(p) = p else {
+                return Err(self.wrong(
+                    from,
+                    format!("second argument of [:] must be [string], found value [{p}]; consider using [==] instead"),
+                ));
+            };
+            any.push(match &e {
+                // (`\` is a character like any other here)
+                Ex::Field(f, _) => {
+                    let p = p.replace('\\', "\\\\");
+                    Cond::Q(json!({"wildcard": {f.clone(): {"value": p, "case_insensitive": true}}}))
+                }
+                e => Cond::F(Ex::Like(Box::new(e.clone()), p.to_lowercase())),
+            });
+        }
+        Ok(match any.pop() {
+            Some(one) if any.is_empty() => one,
+            last => Cond::Or(any.into_iter().chain(last).collect()),
+        })
+    }
+
+    /// `[<category>] where <condition>`: its query.
+    fn event(&mut self, cat_field: &str) -> EsResult<J> {
+        let category = match self.bump() {
+            Tok::Word(w) => w,
+            Tok::Str(s) => s,
+            _ => {
+                self.pos = self.pos.saturating_sub(1);
                 return Err(self.fail("mismatched input"));
             }
         };
-        if self.peek() == &Tok::Sym("(") {
-            return Err(EsError::unsupported("EQL lists after an operator"));
+        if !self.word("where") {
+            return Err(self.fail("missing 'where' at"));
         }
-        let v = self.value()?;
-        Ok(Cond::Q(match (op, &v) {
-            ("==", J::Null) => json!({"bool": {"must_not": [{"exists": {"field": field}}]}}),
-            ("!=", J::Null) => json!({"exists": {"field": field}}),
-            (_, J::Null) => json!({"match_none": {}}),
-            ("==", _) => json!({"term": {field: {"value": v}}}),
-            ("!=", _) => json!({"bool": {"must_not": [{"term": {field: {"value": v}}}]}}),
-            (":", J::String(s)) => json!({"wildcard": {field: {"value": s, "case_insensitive": true}}}),
-            (":", _) => json!({"term": {field: {"value": v}}}),
-            _ => {
-                let k = match op {
-                    "<" => "lt",
-                    "<=" => "lte",
-                    ">" => "gt",
-                    _ => "gte",
-                };
-                json!({"range": {field: {k: v}}})
+        self.bump();
+        let from = self.pos;
+        let cond = self.or()?;
+        if matches!(cond, Cond::Null) && self.text(from) == "null" {
+            return Err(self.wrong(from, "Condition expression needs to be boolean, found [NULL]".into()));
+        }
+        let mut filter = vec![cond.query()];
+        if category != "any" {
+            filter.push(json!({"term": {cat_field: {"value": category}}}));
+        }
+        Ok(json!({"bool": {"filter": filter}}))
+    }
+
+    /// `| head n | tail m ...` to the end of the query.
+    fn pipes(&mut self) -> EsResult<Vec<Pipe>> {
+        let mut out = Vec::new();
+        while self.sym("|") {
+            let Tok::Word(pipe) = self.peek().clone() else {
+                return Err(self.fail("mismatched input"));
+            };
+            if pipe != "head" && pipe != "tail" {
+                return Err(EsError::unsupported(format!("EQL pipe [{pipe}]")));
             }
-        }))
+            self.bump();
+            let at = self.at();
+            let n = self.value().ok();
+            let Some(n) = n.as_ref().and_then(J::as_u64) else {
+                let found = n.map_or(self.shown(), |n| n.to_string());
+                return Err(EsError::parsing(format!(
+                    "line {}:{}: Pipe [{pipe}] expects a positive integer but found [{found}]",
+                    at.0, at.1
+                )));
+            };
+            out.push(Pipe {
+                tail: pipe == "tail",
+                n: usize::try_from(n).unwrap_or(usize::MAX),
+            });
+        }
+        if self.peek() != &Tok::End {
+            return Err(self.fail("extraneous input"));
+        }
+        Ok(out)
+    }
+}
+
+/// A condition that is a function. How a field begins, what it ends with and what it contains is a query of its terms,
+/// which finds them without a look at every document.
+fn holds(e: Ex) -> Cond {
+    if let Ex::Call(f, args, ci) = &e {
+        if let [Ex::Field(field, _), Ex::Lit(J::String(s))] = &args[..] {
+            // (`*`, `?` and `\` are characters like any other)
+            let mut escaped = String::with_capacity(s.len() + 2);
+            for c in s.chars() {
+                if matches!(c, '*' | '?' | '\\') {
+                    escaped.push('\\');
+                }
+                escaped.push(c);
+            }
+            let (kind, text) = match f {
+                Fun::StartsWith => ("prefix", s.clone()),
+                Fun::EndsWith => ("wildcard", format!("*{escaped}")),
+                Fun::StringContains => ("wildcard", format!("*{escaped}*")),
+                _ => return Cond::F(e),
+            };
+            return Cond::Q(json!({kind: {field: {"value": text, "case_insensitive": ci}}}));
+        }
+    }
+    Cond::F(e)
+}
+
+fn all_or_none(all: bool) -> J {
+    match all {
+        true => json!({"match_all": {}}),
+        false => json!({"match_none": {}}),
+    }
+}
+
+/// `head n` or `tail n`
+#[derive(Clone, Copy)]
+struct Pipe {
+    tail: bool,
+    n: usize,
+}
+
+impl Pipe {
+    /// Applies the pipes, one after another, to what is in the order of time.
+    fn apply<T>(pipes: &[Pipe], rows: &mut Vec<T>) {
+        for p in pipes {
+            match p.tail {
+                true => drop(rows.drain(..rows.len().saturating_sub(p.n))),
+                false => rows.truncate(p.n),
+            }
+        }
+    }
+    /// The `size` of a request goes before the pipes, from the end of the first of them; without any it takes the
+    /// latest.
+    fn with_size(mut pipes: Vec<Pipe>, size: usize) -> Vec<Pipe> {
+        let tail = pipes.first().is_none_or(|p| p.tail);
+        pipes.insert(0, Pipe { tail, n: size });
+        pipes
     }
 }
 
@@ -706,6 +1323,27 @@ pub fn in_time(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         let reason = format!("the functions of the query took longer than [{}s]", MOST.as_secs());
         Err(EsError::new(429, "timeout_exception", reason))
     })
+}
+
+/// The hits of a search.
+fn hits(srv: &Server, target: &str, req: &J) -> EsResult<J> {
+    crate::join::whole(srv.dispatch(
+        "POST",
+        &format!("/{}/_search", crate::util::url_encode(target)),
+        vec![],
+        req,
+    )?)
+}
+
+/// A hit as an event is given.
+fn event_of(h: &J) -> J {
+    let src = match &h["_source"] {
+        J::String(s) if s.starts_with(crate::util::raw_mark()) => {
+            serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
+        }
+        v => v.clone(),
+    };
+    json!({"_index": h["_index"], "_id": h["_id"], "_source": src})
 }
 
 /// `GET|POST <target>/_eql/search`.
@@ -736,11 +1374,7 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         .and_then(|s| s.as_str())
         .unwrap_or("event.category");
 
-    let indices = srv.cat().resolve(target, false)?;
-    let mut fields = crate::btree::BTreeSet::new();
-    for i in &indices {
-        fields.extend(i.mapping().fields.keys().cloned());
-    }
+    let fields = fields_of(srv, target)?;
     if text.len() > crate::sql::MAX_QUERY_BYTES {
         return Err(EsError::parsing(format!(
             "EQL statement is too large: [{}] bytes, the limit is [{}]",
@@ -750,8 +1384,8 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     }
     let mut p = Parser {
         toks: lex(text)?,
+        chars: text.chars().collect(),
         pos: 0,
-        srv,
         fields,
         depth: 0,
     };
@@ -762,101 +1396,29 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         p.bump();
         return sequence(srv, target, &obj, &mut p, size, ts, cat_field, started);
     }
-    let category = match p.bump() {
-        Tok::Word(w) => w,
-        Tok::Str(s) => s,
-        _ => {
-            p.pos = p.pos.saturating_sub(1);
-            return Err(p.fail("mismatched input"));
-        }
-    };
-    if !p.word("where") {
-        return Err(p.fail("missing 'where' at"));
-    }
-    p.bump();
-    let cond = p.or()?;
-    let mut limit = size;
-    let mut tail = false;
-    while p.peek() == &Tok::Sym("|") {
-        p.bump();
-        let pipe = match p.bump() {
-            Tok::Word(w) => w,
-            _ => {
-                p.pos -= 1;
-                return Err(p.fail("mismatched input"));
-            }
-        };
-        if pipe != "head" && pipe != "tail" {
-            return Err(EsError::unsupported(format!("EQL pipe [{pipe}]")));
-        }
-        let n = match p.bump() {
-            Tok::Num(n) => n.parse::<usize>().map_err(|_| p.fail("mismatched input"))?,
-            _ => {
-                p.pos -= 1;
-                return Err(p.fail("mismatched input"));
-            }
-        };
-        limit = limit.min(n);
-        tail = pipe == "tail";
-    }
-    if p.peek() != &Tok::End {
-        return Err(p.fail("extraneous input"));
-    }
-    let mut filter = vec![cond.query()];
-    if category != "any" {
-        filter.push(json!({"term": {cat_field: {"value": category}}}));
-    }
-    if let Some(f) = obj.get("filter") {
-        filter.push(f.clone());
-    }
-    // with functions: the events of a wider query, filtered here
-    let exact = cond.exact();
-    // (as Elasticsearch does: `tail` takes the latest events; otherwise the first ones in index order are
-    // taken and then put in time order)
-    let sort = if tail {
-        json!([{ts: {"order": "desc"}}])
-    } else {
-        json!(["_doc"])
-    };
+    let mut filter = vec![p.event(cat_field)?];
+    let pipes = Pipe::with_size(p.pipes()?, size);
+    filter.extend(obj.get("filter").cloned());
+    // (the first two take from the same end)
+    let tail = pipes[0].tail;
+    let least = pipes.iter().take_while(|x| x.tail == tail).map(|x| x.n).min();
     let req = json!({
-        "size": if exact { limit } else { MAX_STAGE_EVENTS },
+        "size": least,
         "query": {"bool": {"filter": filter}},
-        "sort": sort,
-        "track_total_hits": if exact { J::Bool(false) } else { json!(MAX_STAGE_EVENTS + 1) }
+        "sort": [{ts: {"order": if tail { "desc" } else { "asc" }}}],
+        "track_total_hits": false
     });
-    let res = crate::join::whole(srv.dispatch(
-        "POST",
-        &format!("/{}/_search", crate::util::url_encode(target)),
-        vec![],
-        &req,
-    )?)?;
-    if !exact && res["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_STAGE_EVENTS as u64 {
-        return Err(EsError::unsupported(format!(
-            "EQL functions over more than {MAX_STAGE_EVENTS} candidate events"
-        )));
-    }
-    let events: Vec<J> = res["hits"]["hits"]
+    let res = hits(srv, target, &req)?;
+    let mut events: Vec<J> = res["hits"]["hits"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|h| {
-            let src = match &h["_source"] {
-                J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-                    serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
-                }
-                v => v.clone(),
-            };
-            json!({"_index": h["_index"], "_id": h["_id"], "_source": src})
-        })
+        .map(event_of)
         .collect();
-    let mut events = post_filter(srv, target, &cond, events)?;
-    events.truncate(limit);
     if tail {
         events.reverse();
-    } else {
-        let time = |e: &J| crate::index::parse_date(value_at(&e["_source"], ts)).unwrap_or(i64::MIN);
-        events.sort_by_key(time);
     }
+    Pipe::apply(&pipes, &mut events);
     Ok(json!({
         "is_partial": false,
         "is_running": false,
@@ -866,9 +1428,18 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     }))
 }
 
-/// `by f1, ?f2, ...`: the fields (they must be known unless optional) and whether each is optional (an
-/// event without it joins as null; without a required key an event takes no part).
-fn keys(p: &mut Parser) -> EsResult<Vec<(String, bool)>> {
+/// A field the events of a sequence have in common.
+#[derive(Clone)]
+struct Key {
+    name: String,
+    /// an event without it joins as null; without a required key an event takes no part
+    optional: bool,
+    /// whether an index has it
+    known: bool,
+}
+
+/// `by f1, ?f2, ...`: the fields; they must be known unless optional.
+fn keys(p: &mut Parser) -> EsResult<Vec<Key>> {
     let mut out = Vec::new();
     if !p.word("by") {
         return Ok(out);
@@ -881,13 +1452,18 @@ fn keys(p: &mut Parser) -> EsResult<Vec<(String, bool)>> {
         } else {
             false
         };
-        let at = p.at();
+        let at = p.pos;
         match p.bump() {
             Tok::Word(w) => {
-                if !optional && !p.fields.contains(&w) {
-                    return Err(crate::sql::verification(vec![(at, format!("Unknown column [{w}]"))]));
-                }
-                out.push((w, optional));
+                let (name, known) = match p.fields.get(&w) {
+                    Some(_) => match p.field(&w, at)? {
+                        Ex::Field(f, _) => (f, true),
+                        _ => (w, true),
+                    },
+                    None if optional => (w, false),
+                    None => return Err(p.wrong(at, format!("Unknown column [{w}]"))),
+                };
+                out.push(Key { name, optional, known });
             }
             _ => {
                 p.pos -= 1;
@@ -901,39 +1477,27 @@ fn keys(p: &mut Parser) -> EsResult<Vec<(String, bool)>> {
     }
 }
 
-/// `[ <category> where <condition> ]` → its query (wider than the condition when it has functions) and
-/// the condition.
-fn stage(p: &mut Parser, cat_field: &str) -> EsResult<(J, Cond)> {
-    if p.bump() != Tok::Sym("[") {
-        p.pos -= 1;
-        return Err(p.fail("mismatched input"));
-    }
-    let category = match p.bump() {
-        Tok::Word(w) => w,
-        Tok::Str(s) => s,
-        _ => {
-            p.pos -= 1;
-            return Err(p.fail("mismatched input"));
-        }
-    };
-    if !p.word("where") {
-        return Err(p.fail("missing 'where' at"));
-    }
-    p.bump();
-    let cond = p.or()?;
-    if p.bump() != Tok::Sym("]") {
-        p.pos -= 1;
-        return Err(p.fail("mismatched input"));
-    }
-    let mut filter = vec![cond.query()];
-    if category != "any" {
-        filter.push(json!({"term": {cat_field: {"value": category}}}));
-    }
-    Ok((json!({"bool": {"filter": filter}}), cond))
+/// `[ <category> where <condition> ]`: its query.
+fn stage(p: &mut Parser, cat_field: &str) -> EsResult<J> {
+    p.need("[")?;
+    let q = p.event(cat_field)?;
+    p.need("]")?;
+    Ok(q)
 }
 
 /// The most events of one stage a sequence query reads.
 const MAX_STAGE_EVENTS: usize = 10_000;
+
+/// An event of a sequence.
+struct Event {
+    time: i64,
+    /// its place in the answer of its first stage
+    place: usize,
+    /// the values of the keys
+    fields: J,
+    /// the event as it is given
+    shown: J,
+}
 
 /// The most events of a sequence.
 const MAX_STAGES: usize = 256;
@@ -989,7 +1553,7 @@ fn sequence(
                 .ok_or_else(|| EsError::parsing(format!("maxspan [{n}] is out of range")))?,
         );
     }
-    type Stage = ((J, Cond), Vec<(String, bool)>);
+    type Stage = (J, Vec<Key>);
     let mut stages: Vec<Stage> = Vec::new();
     let mut until: Option<Stage> = None;
     while p.peek() == &Tok::Sym("[") || p.word("until") {
@@ -1021,135 +1585,87 @@ fn sequence(
             "EQL sequences whose stages have different numbers of join keys",
         ));
     }
-    // pipes
-    let (mut head, mut tail) = (None, None);
-    while p.peek() == &Tok::Sym("|") {
-        p.bump();
-        let pipe = match p.bump() {
-            Tok::Word(w) => w,
-            _ => {
-                p.pos -= 1;
-                return Err(p.fail("mismatched input"));
-            }
-        };
-        let n = match p.bump() {
-            Tok::Num(n) => n.parse::<usize>().map_err(|_| p.fail("mismatched input"))?,
-            _ => {
-                p.pos -= 1;
-                return Err(p.fail("mismatched input"));
-            }
-        };
-        match pipe.as_str() {
-            "head" => head = Some(n),
-            "tail" => tail = Some(n),
-            _ => return Err(EsError::unsupported(format!("EQL pipe [{pipe}]"))),
-        }
-    }
-    if p.peek() != &Tok::End {
-        return Err(p.fail("extraneous input"));
-    }
+    let pipes = Pipe::with_size(p.pipes()?, size);
     // the events of every stage, in time order (then index order)
-    let mut events: indexmap::IndexMap<(String, String), (i64, usize, J)> = Default::default();
+    let mut events: indexmap::IndexMap<(String, String), Event> = Default::default();
     let mut matches: Vec<std::collections::HashSet<(String, String)>> = Vec::new();
     let all: Vec<&Stage> = stages.iter().chain(until.iter()).collect();
-    for ((q, cond), _) in &all {
+    // (the values of the keys as the index has them; those of an event are read with its first stage)
+    let mut read: Vec<J> = Vec::new();
+    for k in all.iter().flat_map(|s| &s.1).filter(|k| k.known) {
+        let f = match p.fields.get(&k.name).is_some_and(|f| f.date) {
+            true => json!({"field": k.name, "format": "strict_date_optional_time"}),
+            false => json!({"field": k.name}),
+        };
+        if !read.contains(&f) {
+            read.push(f);
+        }
+    }
+    for (q, _) in &all {
         crate::memgov::check_search("<eql>")?;
         let mut filter = vec![q.clone()];
-        if let Some(f) = obj.get("filter") {
-            filter.push(f.clone());
-        }
+        filter.extend(obj.get("filter").cloned());
         let req = json!({
             "size": MAX_STAGE_EVENTS,
             "query": {"bool": {"filter": filter}},
-            "sort": ["_doc"],
+            "sort": [{ts: {"order": "asc", "format": "epoch_millis"}}],
+            "fields": read,
             "track_total_hits": MAX_STAGE_EVENTS + 1
         });
-        let res = crate::join::whole(srv.dispatch(
-            "POST",
-            &format!("/{}/_search", crate::util::url_encode(target)),
-            vec![],
-            &req,
-        )?)?;
-        let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
+        let mut res = hits(srv, target, &req)?;
         if res["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_STAGE_EVENTS as u64 {
             return Err(EsError::unsupported(format!(
                 "EQL sequences with more than {MAX_STAGE_EVENTS} events in a stage"
             )));
         }
-        let hits: Vec<J> = if cond.exact() {
-            hits
-        } else {
-            let evs: Vec<J> = hits
-                .into_iter()
-                .map(|h| {
-                    let src = match &h["_source"] {
-                        J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-                            serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
-                        }
-                        v => v.clone(),
-                    };
-                    json!({"_index": h["_index"], "_id": h["_id"], "_source": src})
-                })
-                .collect();
-            post_filter(srv, target, cond, evs)?
+        let J::Array(found) = res["hits"]["hits"].take() else {
+            continue;
         };
         let mut set = std::collections::HashSet::new();
-        for (order, h) in hits.into_iter().enumerate() {
+        for (place, mut h) in found.into_iter().enumerate() {
             let key = (
                 h["_index"].as_str().unwrap_or_default().to_string(),
                 h["_id"].as_str().unwrap_or_default().to_string(),
             );
             set.insert(key.clone());
             events.entry(key).or_insert_with(|| {
-                let src = match &h["_source"] {
-                    J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-                        serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
-                    }
-                    v => v.clone(),
-                };
-                let t = crate::index::parse_date(value_at(&src, ts)).unwrap_or(i64::MIN);
-                (
-                    t,
-                    order,
-                    json!({"_index": h["_index"], "_id": h["_id"], "_source": src}),
-                )
+                let shown = event_of(&h);
+                Event {
+                    time: match &h["sort"][0] {
+                        J::String(ms) => ms.parse().unwrap_or(i64::MIN),
+                        v => v.as_i64().unwrap_or(i64::MIN),
+                    },
+                    place,
+                    fields: h["fields"].take(),
+                    shown,
+                }
             });
         }
         matches.push(set);
     }
-    let mut order: Vec<((String, String), (i64, usize, J))> = events.into_iter().collect();
-    order.sort_by(|a, b| (a.1 .0, &a.0 .0, a.1 .1).cmp(&(b.1 .0, &b.0 .0, b.1 .1)));
+    let mut order: Vec<((String, String), Event)> = events.into_iter().collect();
+    order.sort_by(|(a, x), (b, y)| (x.time, &a.0, x.place).cmp(&(y.time, &b.0, y.place)));
     let n = stages.len();
     // (None: a required key is missing, the event takes no part)
-    let key_of = |src: &J, fields: &[(String, bool)]| -> Option<Vec<J>> {
-        fields
-            .iter()
-            .map(|(f, optional)| {
-                let v = value_at(src, f);
-                (!v.is_null() || *optional).then(|| v.clone())
+    let key_of = |e: &Event, keys: &[Key]| -> Option<Vec<J>> {
+        keys.iter()
+            .map(|k| match e.fields[&k.name].get(0) {
+                Some(v) => Some(v.clone()),
+                None => k.optional.then_some(J::Null),
             })
             .collect()
     };
     // pending[stage][join key] = the events so far (indices into `order`)
     let mut pending: Vec<std::collections::HashMap<String, Vec<usize>>> = vec![Default::default(); n];
     let mut done: Vec<(Vec<J>, Vec<usize>)> = Vec::new();
-    for (i, (id, (t, _, ev))) in order.iter().enumerate() {
+    for (i, (id, ev)) in order.iter().enumerate() {
+        crate::util::in_time();
         crate::memgov::check_search("<eql>")?;
-        if let Some((_, uk)) = &until {
-            if matches[n].contains(id) {
-                let Some(kv) = key_of(&ev["_source"], uk) else { continue };
-                let k = serde_json::to_string(&kv).unwrap_or_default();
-                for st in pending.iter_mut() {
-                    st.remove(&k);
-                }
-                continue;
-            }
-        }
         for s in (0..n).rev() {
             if !matches[s].contains(id) {
                 continue;
             }
-            let Some(kv) = key_of(&ev["_source"], &stages[s].1) else {
+            let Some(kv) = key_of(ev, &stages[s].1) else {
                 continue;
             };
             let k = serde_json::to_string(&kv).unwrap_or_default();
@@ -1161,7 +1677,7 @@ fn sequence(
                 continue;
             };
             if let Some(span) = maxspan {
-                if t.saturating_sub(order[seq[0]].1 .0) > span {
+                if ev.time.saturating_sub(order[seq[0]].1.time) > span {
                     continue;
                 }
             }
@@ -1172,16 +1688,15 @@ fn sequence(
                 pending[s].insert(k, seq);
             }
         }
-    }
-    if let Some(h) = head {
-        done.truncate(h);
-    }
-    // (`tail` and the request's `size` keep the last ones)
-    for keep in [tail, Some(size)].into_iter().flatten() {
-        if done.len() > keep {
-            done.drain(..done.len() - keep);
+        // (an event that ends the sequences may complete one)
+        if let Some((_, keys)) = until.as_ref().filter(|_| matches[n].contains(id)) {
+            if let Some(kv) = key_of(ev, keys) {
+                let k = serde_json::to_string(&kv).unwrap_or_default();
+                pending.iter_mut().for_each(|st| drop(st.remove(&k)));
+            }
         }
     }
+    Pipe::apply(&pipes, &mut done);
     let sequences: Vec<J> = done
         .into_iter()
         .map(|(kv, seq)| {
@@ -1192,7 +1707,7 @@ fn sequence(
             }
             o.insert(
                 "events".into(),
-                J::Array(seq.iter().map(|&i| order[i].1 .2.clone()).collect()),
+                J::Array(seq.iter().map(|&i| order[i].1.shown.clone()).collect()),
             );
             J::Object(o)
         })
@@ -1204,21 +1719,6 @@ fn sequence(
         "timed_out": false,
         "hits": {"total": {"value": sequences.len(), "relation": "eq"}, "sequences": sequences}
     }))
-}
-
-/// The value at a dotted path of a document.
-fn value_at<'a>(src: &'a J, path: &str) -> &'a J {
-    if let Some(v) = src.get(path) {
-        return v;
-    }
-    let mut cur = src;
-    for part in path.split('.') {
-        match cur.get(part) {
-            Some(v) => cur = v,
-            None => return &J::Null,
-        }
-    }
-    cur
 }
 
 /// The part of `orig` that `low[from..to]` was made of; `low`: `orig`, or its lower case, whose letters may take

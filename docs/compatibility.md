@@ -980,8 +980,16 @@ time, error rate, store size and segment count are real.
 
 * An EQL search ends after 90 s, an ES|QL query after 10 minutes, with 429 `timeout_exception`.
 
-* Functions `startsWith`, `endsWith`, `stringContains`, `concat`, `length`, `between` and their `~` forms. A
-  condition with functions is evaluated on the `_source` of the events a wider query finds, at most 10,000 of
-  them per query or sequence stage (otherwise an error).
+* Functions `startsWith`, `endsWith`, `stringContains`, `concat`, `length`, `between` and their `~` forms. Every shard
+  evaluates them over its columns, as the scripts Elasticsearch makes of them: on every value of a field that has
+  several, and a comparison of a value that is not there is false, so `not f(x)` finds the events without `x`.
+  `*` and `?` in the text of `stringContains` and `endsWith` are characters (Elasticsearch takes them for wildcards).
+* `:` takes a pattern or a list of them, for fields and for functions that give texts.
+* `size` goes before the pipes, from the end of the first of them (as in Elasticsearch); then the pipes apply in order.
+  `any where true | head n` gives the earliest events; Elasticsearch gives the latest ones when a condition is always true.
+* A sequence reads at most 10,000 events of each stage (otherwise an error). Events of the same time are in the order
+  of the index; without `head` Elasticsearch may pair them otherwise.
+* Refused: `like`, `regex`, `in~`, arithmetic, `?field` in a condition, comments, `` `quoted` `` names, `runs`,
+  missing events, samples.
 * Optional join keys (`by ?field`): an event without the field joins as null. An event without a required
   key takes no part in a sequence.

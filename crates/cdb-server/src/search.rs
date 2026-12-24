@@ -4434,7 +4434,7 @@ fn query_type(q: &Q) -> &'static str {
         Q::TermsSet { .. } => "CoveringQuery",
         Q::FunctionScore(_) => "FunctionScoreQuery",
         Q::ScriptScore { .. } => "ScriptScoreQuery",
-        Q::Script { .. } => "ScriptQuery",
+        Q::Script { .. } | Q::Eql(_) => "ScriptQuery",
         Q::DistanceFeature { .. } => "DistanceFeatureQuery",
         Q::Pinned { .. } => "DisjunctionMaxQuery",
         Q::Knn(_) | Q::KnnDocs(_) => "KnnScoreDocQuery",

@@ -831,7 +831,7 @@ pub fn describe(q: &Q) -> String {
         }
         Q::FunctionScore(fs) => format!("function score ({})", describe(&fs.query)),
         Q::ScriptScore { query, .. } => format!("ScriptScoreQuery ({})", describe(query)),
-        Q::Script { .. } => "ScriptQuery".into(),
+        Q::Script { .. } | Q::Eql(_) => "ScriptQuery".into(),
         Q::DistanceFeature { field, .. } => format!("DistanceFeatureQuery(field={field})"),
         Q::Pinned { ids, organic } => format!(
             "pinned(ids=[{}], organic={})",

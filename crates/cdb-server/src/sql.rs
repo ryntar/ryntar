@@ -1165,7 +1165,7 @@ fn agg_spec(
 }
 
 /// Why a text field cannot be sorted by, grouped by or counted.
-fn no_exact(c: &str) -> String {
+pub fn no_exact(c: &str) -> String {
     format!("No keyword/multi-field defined exact matches for [{c}]; define one or use MATCH/QUERY instead")
 }
 
