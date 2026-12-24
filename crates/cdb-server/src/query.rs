@@ -356,6 +356,8 @@ pub enum Q {
         ids: Vec<(String, Option<String>)>,
         organic: Box<Q>,
     },
+    /// documents the server itself has found, by id, each with its score (see [`Listed`])
+    Listed(Arc<Listed>),
     /// `more_like_this`, expanded into term queries on the shard (see `mlt`)
     MoreLikeThis(Arc<crate::mlt::Mlt>),
     /// `span_*` and `intervals`: positions of terms relative to each other (see `spans`)
@@ -774,6 +776,7 @@ pub(crate) fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult
                 Q::Terms { values, .. } => values.len(),
                 Q::TermsSet { terms, .. } => terms.len(),
                 Q::Ids(ids, _) => ids.len(),
+                Q::Listed(l) => l.ids.len(),
                 _ => 0,
             };
             if n > limits::MAX_TERMS_COUNT {
@@ -914,6 +917,40 @@ const QUERY_NAMES: &[&str] = &[
     "wildcard",
     "wrapper",
 ];
+
+/// The key of [`Listed`] in a request of the server to itself.
+pub(crate) const LISTED: &str = "_listed";
+
+/// The documents of one index a join or percolate query has found: a list, where a `bool` with a clause for each would go
+/// past the limit of clauses.
+#[derive(Debug)]
+pub struct Listed {
+    pub index: Option<String>,
+    /// the keyword field that has the ids (`None`: the documents of these ids)
+    pub field: Option<String>,
+    pub ids: Vec<(String, f32)>,
+}
+
+impl Listed {
+    fn parse(body: &J) -> EsResult<Listed> {
+        let ids = body["ids"].as_array().into_iter().flatten();
+        let ids: Option<Vec<(String, f32)>> = ids
+            .map(|x| Some((x[0].as_str()?.to_string(), x[1].as_f64()? as f32)))
+            .collect();
+        let of = |k: &str| body[k].as_str().map(String::from);
+        Ok(Listed {
+            index: of("index"),
+            field: of("field"),
+            ids: ids.ok_or_else(|| EsError::parsing("[_listed] requires ids with scores"))?,
+        })
+    }
+
+    /// The request: documents of `index` with these ids, or with one of them in `field`.
+    pub fn json(index: Option<&str>, field: Option<&str>, ids: &[(String, f64)]) -> J {
+        let ids: Vec<J> = ids.iter().map(|(id, s)| serde_json::json!([id, s])).collect();
+        serde_json::json!({LISTED: {"index": index, "field": field, "ids": ids}})
+    }
+}
 
 /// "unknown query [x] did you mean [y]?", as Elasticsearch words it: the known names whose Levenshtein
 /// similarity (Lucene's: 1 − distance / longer length) is above 0.5, the closest first, then by name.
@@ -2372,6 +2409,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 )?),
             }
         }
+        LISTED => Q::Listed(Arc::new(Listed::parse(body)?)),
         "more_like_this" => Q::MoreLikeThis(Arc::new(crate::mlt::Mlt::parse(body)?)),
         "wrapper" => {
             let encoded = body
@@ -3659,6 +3697,7 @@ impl<'a> ShardCtx<'a> {
                 pivot,
                 boost,
             } => crate::scorefn::eval_distance_feature(self, field, origin, pivot, *boost, st, need)?,
+            Q::Listed(l) => crate::scorefn::eval_listed(self, l, st, need)?,
             Q::Pinned { ids, organic } => crate::scorefn::eval_pinned(self, ids, organic, st, need)?,
             Q::MoreLikeThis(m) => {
                 let q = self.expand_once(Arc::as_ptr(m) as usize, || m.expand(self))?;

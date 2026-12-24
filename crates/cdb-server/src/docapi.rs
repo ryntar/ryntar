@@ -86,6 +86,18 @@ fn listed(v: &J) -> String {
     }
 }
 
+/// What the JSON parser of Elasticsearch calls the beginning of a value.
+pub(crate) fn token_name(v: &J) -> &'static str {
+    match v {
+        J::Object(_) => "START_OBJECT",
+        J::String(_) => "VALUE_STRING",
+        J::Number(_) => "VALUE_NUMBER",
+        J::Bool(_) => "VALUE_BOOLEAN",
+        J::Null => "VALUE_NULL",
+        J::Array(_) => "START_ARRAY",
+    }
+}
+
 /// The documents of a body of `_mget`, checked as Elasticsearch checks them.
 fn mget_entries<'a>(body: &'a J, default_index: Option<&'a str>) -> EsResult<Vec<MgetEntry<'a>>> {
     use std::borrow::Cow;
@@ -94,14 +106,7 @@ fn mget_entries<'a>(body: &'a J, default_index: Option<&'a str>) -> EsResult<Vec
         J::Number(_) | J::Bool(_) => Some(Cow::Owned(v.to_string())),
         _ => None,
     };
-    let kind = |v: &J| match v {
-        J::Object(_) => "START_OBJECT",
-        J::String(_) => "VALUE_STRING",
-        J::Number(_) => "VALUE_NUMBER",
-        J::Bool(_) => "VALUE_BOOLEAN",
-        J::Null => "VALUE_NULL",
-        J::Array(_) => "START_ARRAY",
-    };
+    let kind = token_name;
     let mut entries = Vec::new();
     let mut problems = Vec::new();
     let mut place = 0;

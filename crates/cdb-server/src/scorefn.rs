@@ -1191,6 +1191,45 @@ pub fn eval_pinned(
     Ok(res)
 }
 
+/// The documents of a list, with their scores.
+pub fn eval_listed(ctx: &ShardCtx<'_>, l: &crate::query::Listed, st: &SegState, need: bool) -> EsResult<Res> {
+    let mut docs = RoaringBitmap::new();
+    let mut scores = need.then(|| vec![0f32; st.seg.rows as usize]);
+    if l.index.as_ref().is_some_and(|i| *i != ctx.index.name) {
+        return Ok(Res { docs, scores });
+    }
+    if let Some(field) = &l.field {
+        // (the ids of one score at once)
+        let mut by: std::collections::HashMap<u32, Vec<J>> = Default::default();
+        for (id, s) in &l.ids {
+            by.entry(s.to_bits()).or_default().push(id.as_str().into());
+        }
+        for (score, values) in by {
+            crate::util::in_time();
+            let q = Q::Terms {
+                field: field.clone(),
+                values: values.into(),
+                boost: 1.0,
+            };
+            let found = ctx.eval(&q, st, false)?.docs;
+            if let Some(s) = scores.as_mut() {
+                found.iter().for_each(|row| s[row as usize] = f32::from_bits(score));
+            }
+            docs |= found;
+        }
+    } else {
+        for (id, score) in &l.ids {
+            if let Some(row) = st.seg.idt.row_of(id.as_str()).filter(|r| st.live(*r)) {
+                docs.insert(row);
+                if let Some(s) = scores.as_mut() {
+                    s[row as usize] = *score;
+                }
+            }
+        }
+    }
+    Ok(Res { docs, scores })
+}
+
 /// How many of the terms a document must have for `terms_set` to match.
 #[derive(Debug)]
 pub enum Required {

@@ -2482,3 +2482,163 @@ fn a_knn_section_tells_of_the_shards_that_failed() {
         assert!(status == 400 && r.to_string().contains(why), "{r}");
     }
 }
+
+/// `_analyze` reads `normalizer`, the normalizer of a keyword field, and refuses what it does not know.
+#[test]
+fn analyze_runs_normalizers() {
+    let s = crate::oracle::server();
+    let body = r#"{"settings":{"analysis":{"normalizer":{"f":{"type":"custom","filter":["asciifolding","lowercase"]}}}},
+        "mappings":{"properties":{"k":{"type":"keyword","normalizer":"f"},"n":{"type":"long"}}}}"#;
+    good(&s, "PUT /an", body);
+    let ask = |path: &str, body: &str| call(&s, &format!("POST {path}"), body);
+    for body in [
+        r#"{"normalizer":"f","text":["Größe Й","B 😀"]}"#,
+        r#"{"field":"k","text":["Größe Й","B 😀"]}"#,
+    ] {
+        let (_, r) = ask("/an/_analyze", body);
+        assert_eq!(
+            r["tokens"],
+            json!([
+                {"token": "grosse й", "start_offset": 0, "end_offset": 7, "type": "word", "position": 0},
+                {"token": "b 😀", "start_offset": 8, "end_offset": 12, "type": "word", "position": 1},
+            ]),
+            "{body}"
+        );
+    }
+    let (_, r) = ask("/an/_analyze", r#"{"field":"nope","text":"A b"}"#);
+    assert_eq!(r["tokens"].as_array().unwrap().len(), 2);
+    for (path, body) in [
+        ("/an/_analyze", r#"{"normalizer":"zz","text":"a"}"#),
+        ("/an/_analyze", r#"{"normalizer":"f","analyzer":"standard","text":"a"}"#),
+        ("/an/_analyze", r#"{"field":"n","text":"1"}"#),
+        ("/_analyze", r#"{"normalizer":"lowercase","text":"a"}"#),
+        ("/_analyze", r#"{"text":"a","foo":1}"#),
+        ("/_analyze", r#"{"text":"a","explain":true}"#),
+        ("/_analyze", r#"{"text":[]}"#),
+    ] {
+        assert_eq!(ask(path, body).0, 400, "{body}");
+    }
+}
+
+/// Documents join within their index, whatever the window of clients is, and as many as a list may have.
+#[test]
+fn joins_stay_within_an_index() {
+    let s = crate::oracle::server();
+    for i in ["ja", "jb", "jc"] {
+        let (field, window) = if i == "jc" { ("other", 10_000) } else { ("j", 2) };
+        let body = json!({"settings": {"index.max_result_window": window, "number_of_shards": 1}, "mappings": {"properties": {
+            field: {"type": "join", "relations": {"q": "a"}}, "t": {"type": "text"}, "n": {"type": "integer"}}}});
+        good(&s, &format!("PUT /{i}"), &body.to_string());
+        for q in ["1", "2"] {
+            good(
+                &s,
+                &format!("PUT /{i}/_doc/{q}"),
+                &json!({field: "q", "t": "question"}).to_string(),
+            );
+        }
+    }
+    let child = |i: &str, field: &str, id: &str, parent: &str, n: usize| {
+        let doc = json!({field: {"name": "a", "parent": parent}, "t": "answer", "n": n});
+        good(&s, &format!("PUT /{i}/_doc/{id}?routing={parent}"), &doc.to_string());
+    };
+    (0..4).for_each(|n| child("ja", "j", &format!("a{n}"), "1", n));
+    child("jb", "j", "b0", "2", 7);
+    child("jc", "other", "c0", "2", 9);
+    good(&s, "POST /_refresh", "");
+    let ids = |r: &J| {
+        let hits = r["hits"]["hits"].as_array().unwrap().iter();
+        let mut l: Vec<String> = hits
+            .map(|h| format!("{}/{}", h["_index"].as_str().unwrap(), h["_id"].as_str().unwrap()))
+            .collect();
+        l.sort();
+        l
+    };
+    let search = |body: J| good(&s, "POST /ja,jb,jc/_search?size=2", &body.to_string());
+    let ask = |q: J| {
+        good(
+            &s,
+            "POST /ja,jb,jc/_search?size=2",
+            &json!({"query": q, "sort": ["_index"]}).to_string(),
+        )
+    };
+    let has = |mode: &str| {
+        json!({"has_child": {"type": "a", "query": {"match": {"t": "answer"}}, "score_mode": mode,
+        "inner_hits": {"size": 2, "sort": [{"n": "desc"}], "_source": ["n"]}}})
+    };
+    for mode in ["none", "sum"] {
+        let r = ask(has(mode));
+        assert_eq!(r["hits"]["total"]["value"], 3, "{mode}: {r}");
+        assert_eq!(ids(&r), ["ja/1", "jb/2"]);
+        let inner = &r["hits"]["hits"][0]["inner_hits"]["a"]["hits"];
+        assert_eq!(inner["total"]["value"], 4);
+        assert_eq!(inner["hits"][0]["_source"], json!({"n": 3}));
+        assert_eq!(inner["hits"][0]["sort"], json!([3]));
+        assert!(inner["hits"][0].get("fields").is_none() && inner["hits"].as_array().unwrap().len() == 2);
+    }
+    let r = ask(json!({"has_parent": {"parent_type": "q", "query": {"ids": {"values": ["2"]}}, "inner_hits": {}}}));
+    assert_eq!(ids(&r), ["jb/b0", "jc/c0"]);
+    assert_eq!(
+        r["hits"]["hits"][1]["inner_hits"]["q"]["hits"]["hits"][0]["_id"], "2",
+        "{r}"
+    );
+    assert_eq!(
+        ids(&ask(json!({"parent_id": {"type": "a", "id": "2"}}))),
+        ["jb/b0", "jc/c0"]
+    );
+    let r = search(
+        json!({"size": 0, "aggs": {"i": {"filter": {"terms": {"_index": ["jb", "jc"]}}, "aggs": {
+        "c": {"children": {"type": "a"}, "aggs": {"n": {"sum": {"field": "n"}}}}}}}}),
+    );
+    assert_eq!(
+        r["aggregations"]["i"]["c"],
+        json!({"doc_count": 2, "n": {"value": 16.0}}),
+        "{r}"
+    );
+}
+
+/// Each index reads the documents with its own mapping, templates do not touch the temporary one, and more queries
+/// may match than a `bool` has clauses.
+#[test]
+fn percolate_reads_documents_as_each_index_does() {
+    let s = crate::oracle::server();
+    let index = |name: &str, analyzer: &str| {
+        let body = json!({"mappings": {"properties": {"q": {"type": "percolator"}, "t": {"type": "text", "analyzer": analyzer}}}});
+        good(&s, &format!("PUT /{name}"), &body.to_string());
+    };
+    index("pa", "standard");
+    index("pb", "english");
+    good(&s, "PUT /pc", r#"{"mappings":{"properties":{"t":{"type":"text"}}}}"#);
+    let mut bulk = String::new();
+    for i in 0..2_100 {
+        bulk += &format!(
+            "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"q\":{{\"match\":{{\"t\":{{\"query\":\"run\",\"boost\":{}}}}}}}}}\n",
+            i + 1
+        );
+    }
+    good(&s, "POST /pb/_bulk", &bulk);
+    good(&s, "PUT /pa/_doc/a?refresh=true", r#"{"q":{"match":{"t":"run"}}}"#);
+    good(&s, "POST /_refresh", "");
+    let t = r#"{"index_patterns":["*"],"template":{"aliases":{"all":{}},"settings":{"index.default_pipeline":"none-such"},
+        "mappings":{"properties":{"t":{"type":"keyword"}}}}}"#;
+    good(&s, "PUT /_index_template/t", t);
+    let ask = |target: &str, name: J| {
+        let mut p = json!({"field": "q", "documents": [{"t": "running"}, {"t": "x"}, {"t": "runs"}], "boost": 3});
+        p["name"] = name;
+        good(
+            &s,
+            &format!("POST /{target}/_search"),
+            &json!({"size": 2, "query": {"percolate": p}}).to_string(),
+        )
+    };
+    let r = ask("pa,pb,pc", json!("n"));
+    assert_eq!(r["hits"]["total"]["value"], 2_100, "{r}");
+    assert_eq!(r["hits"]["hits"][0]["_id"], "2099");
+    assert_eq!(
+        r["hits"]["hits"][0]["fields"],
+        json!({"_percolator_document_slot": [0, 2]})
+    );
+    assert_eq!(ask("pa", J::Null)["hits"]["total"]["value"], 0);
+    let q = r#"{"query":{"percolate":{"field":"q","document":{"t":"a"}}}}"#;
+    assert_eq!(call(&s, "POST /pc/_search", q).0, 400);
+    assert_eq!(call(&s, "GET /_alias/all", "").0, 404);
+}

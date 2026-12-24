@@ -2613,7 +2613,7 @@ impl TopK {
 /// Looks at the clock of the search once in a while ([`crate::util::in_time`]): `i` - the number of the vector.
 #[inline]
 fn look(i: usize) {
-    if i % 1024 == 0 {
+    if i.is_multiple_of(1024) {
         crate::util::in_time();
     }
 }

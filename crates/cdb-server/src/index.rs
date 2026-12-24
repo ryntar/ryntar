@@ -3225,7 +3225,7 @@ impl Index {
                 .clone();
             let mut copy = now.clone();
             copy.update(body)?;
-            copy.resolve(&settings.analysis)?;
+            copy.resolve(&settings.analysis, settings.analysis_version)?;
             check_analyzers(&copy, &self.analyzers)?;
             crate::nested::check_fields_limit(&copy, &settings)?;
             Ok(copy)
@@ -3307,7 +3307,7 @@ impl Index {
         storage: Arc<dyn Storage>,
         cache: Arc<BlockCache>,
     ) -> EsResult<Index> {
-        mapping.resolve(&settings.analysis)?;
+        mapping.resolve(&settings.analysis, settings.analysis_version)?;
         let analyzers = Registry::new(&settings.analysis, settings.analysis_version, &settings.analysis_files)?;
         // all mapping analyzers must exist
         for f in mapping.fields.values() {

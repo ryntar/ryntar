@@ -681,6 +681,8 @@ pub(crate) fn shard_error_in(e: EsError, first: Option<(&str, &str)>) -> EsError
 /// The window rule: `from + size` for a plain or `search_after` request, the batch size for a scroll
 /// (a scroll does not page with `from`).
 pub(crate) fn enforce_result_window(max: usize, req: &SearchReq, scroll: bool) -> EsResult<()> {
+    // (what a request needs to be answered has limits of its own)
+    let max = max.max(crate::join::own_window());
     if scroll {
         if req.from > 0 {
             return Err(EsError::new(
@@ -1414,7 +1416,7 @@ impl Server {
             ("GET", ["_cluster", "pending_tasks"]) => crate::admin::pending_tasks(),
             ("GET", ["_tasks"]) => crate::tasks::list(self, req),
             ("GET", ["_tasks", id]) => crate::tasks::get(id),
-            ("GET" | "POST", ["_cluster", "allocation", "explain"]) => crate::admin::allocation_explain(self, req),
+            ("GET" | "POST", ["_cluster", "allocation", "explain"]) => crate::layout::allocation_explain(self, req),
             ("GET", ["_license"]) => crate::admin::license(self),
             ("GET", ["_xpack"]) => crate::admin::xpack(self),
             ("GET", ["_resolve", "index", expr]) => crate::admin::resolve_index(self, expr),
@@ -1424,10 +1426,10 @@ impl Server {
             ("GET", [idx, "_stats", metric]) => crate::admin::stats(self, req, Some(idx), Some(metric)),
             ("GET", ["_segments"]) => crate::admin::segments(self, None),
             ("GET", [idx, "_segments"]) => crate::admin::segments(self, Some(idx)),
-            ("GET", ["_recovery"]) => crate::admin::recovery(self, None),
-            ("GET", [idx, "_recovery"]) => crate::admin::recovery(self, Some(idx)),
-            ("GET" | "POST", ["_search_shards"]) => crate::admin::search_shards(self, None),
-            ("GET" | "POST", [idx, "_search_shards"]) => crate::admin::search_shards(self, Some(idx)),
+            ("GET", ["_recovery"]) => crate::layout::recovery(self, req, None),
+            ("GET", [idx, "_recovery"]) => crate::layout::recovery(self, req, Some(idx)),
+            ("GET" | "POST", ["_search_shards"]) => crate::layout::search_shards(self, None),
+            ("GET" | "POST", [idx, "_search_shards"]) => crate::layout::search_shards(self, Some(idx)),
             (_, ["_snapshot" | "_slm", ..]) => crate::snapshot::route(self, req, &parts)
                 .unwrap_or_else(|| Err(EsError::unsupported(format!("[{m} {}]", req.path)))),
             ("GET" | "POST", ["_flush"]) => {
@@ -1555,8 +1557,7 @@ impl Server {
             (_, ["_component_template", name]) => self.template_api(req, crate::templates::Kind::Component, Some(name)),
             (_, ["_template"]) => self.template_api(req, crate::templates::Kind::Legacy, None),
             (_, ["_template", name]) => self.template_api(req, crate::templates::Kind::Legacy, Some(name)),
-            ("GET", ["_nodes", "stats", ..] | ["_nodes", _, "stats", ..]) => crate::admin::nodes_stats(self),
-            ("GET", ["_nodes"] | ["_nodes", ..]) => crate::admin::nodes_info(self, req),
+            ("GET", ["_nodes", rest @ ..]) => crate::layout::nodes(self, req, rest),
             ("GET", [idx, "_ryntar", "termstats"]) => self.term_stats(req, idx),
             ("PUT", [idx]) => self.create_index(req, idx),
             ("DELETE", [idx]) if req.flag("ignore_unavailable") => {
@@ -1675,72 +1676,6 @@ impl Server {
         ))
     }
 
-    pub(crate) fn cat_table(req: &Request, cols: &[&str], rows: Vec<Vec<String>>) -> EsResult<Response> {
-        Self::cat_aligned(req, cols, cols.len(), rows)
-    }
-
-    /// `cat_table` whose columns from `right` on are aligned to the right.
-    pub(crate) fn cat_aligned(
-        req: &Request,
-        cols: &[&str],
-        right: usize,
-        rows: Vec<Vec<String>>,
-    ) -> EsResult<Response> {
-        let wanted: Vec<&str> = match req.param("h") {
-            Some(h) => h.split(',').collect(),
-            None => cols.to_vec(),
-        };
-        let idx: Vec<usize> = wanted.iter().filter_map(|w| cols.iter().position(|c| c == w)).collect();
-        if crate::http::wants_json(req) {
-            let arr: Vec<J> = rows
-                .iter()
-                .map(|r| {
-                    J::Object(
-                        idx.iter()
-                            .map(|&i| (cols[i].to_string(), J::String(r[i].clone())))
-                            .collect(),
-                    )
-                })
-                .collect();
-            return ok(J::Array(arr));
-        }
-        let mut s = String::new();
-        let verbose = req.flag("v");
-        let widths: Vec<usize> = idx
-            .iter()
-            .map(|&i| {
-                rows.iter()
-                    .map(|r| r[i].len())
-                    .max()
-                    .unwrap_or(0)
-                    .max(if verbose { cols[i].len() } else { 0 })
-            })
-            .collect();
-        let mut line = |cells: Vec<&str>| {
-            let l: Vec<String> = cells
-                .iter()
-                .zip(&widths)
-                .zip(&idx)
-                .map(|((c, w), i)| {
-                    if *i < right {
-                        format!("{c:<w$}")
-                    } else {
-                        format!("{c:>w$}")
-                    }
-                })
-                .collect();
-            s.push_str(l.join(" ").trim_end());
-            s.push('\n');
-        };
-        if verbose {
-            line(idx.iter().map(|&i| cols[i]).collect());
-        }
-        for r in &rows {
-            line(idx.iter().map(|&i| r[i].as_str()).collect());
-        }
-        Ok(Response::text(200, s))
-    }
-
     fn cat_indices(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let cat = self.cat();
         let list = match idx {
@@ -1753,22 +1688,23 @@ impl Server {
             let numbers = crate::admin::shard_numbers(&i);
             let bytes: u64 = numbers.iter().map(|n| n.bytes).sum();
             let deleted: u64 = numbers.iter().map(|n| n.deleted).sum();
+            let size = crate::cat::size(bytes);
             rows.push(vec![
                 i.health().into(),
                 "open".into(),
-                i.name.clone(),
-                i.uuid.clone(),
-                i.shard_count().to_string(),
-                reps.to_string(),
-                i.doc_count().to_string(),
-                deleted.to_string(),
-                format_bytes(bytes),
-                format_bytes(bytes),
-                format_bytes(bytes),
+                i.name.clone().into(),
+                i.uuid.clone().into(),
+                i.shard_count().to_string().into(),
+                reps.to_string().into(),
+                i.doc_count().to_string().into(),
+                deleted.to_string().into(),
+                size.clone(),
+                size.clone(),
+                size,
             ]);
         }
         rows.sort_by(|a, b| a[2].cmp(&b[2]));
-        Self::cat_table(
+        crate::admin::table(
             req,
             &[
                 "health",
@@ -1805,7 +1741,7 @@ impl Server {
                 ]);
             }
         }
-        Self::cat_table(
+        crate::admin::table(
             req,
             &[
                 "alias",
@@ -2423,7 +2359,13 @@ impl Server {
     ) -> EsResult<Arc<Index>> {
         valid_index_name(name)?;
         // index templates contribute settings, mappings and aliases; the request goes on top
-        let body = &guarded_reading(|| Ok(self.templates().apply(name, body)))?;
+        let body = &guarded_reading(|| {
+            // (the index of a `percolate` query has the mapping it was given, whatever patterns there are)
+            Ok(match crate::percolate::is_live(name) {
+                true => body.clone(),
+                false => self.templates().apply(name, body),
+            })
+        })?;
         let aliases = body.get("aliases").and_then(|x| x.as_object());
         check_read_block(&body["settings"])?;
         let settings_probe = body.get("settings").and_then(|s| {
@@ -5078,8 +5020,48 @@ impl Server {
         })
     }
 
+    /// `_analyze` with a normalizer, by name or as the one of a keyword field: every text is one token.
+    fn analyze_normalized(&self, body: &J, idx: Option<&&str>, texts: &[String]) -> EsResult<Option<Response>> {
+        let (Some(i), named, field) = (idx, body["normalizer"].as_str(), body["field"].as_str()) else {
+            return Ok(None);
+        };
+        let given = |name: &str| !body[name].is_null();
+        if named.is_none() && (field.is_none() || given("tokenizer") || given("filter") || given("char_filter")) {
+            return Ok(None);
+        }
+        let index = self.cat().resolve(i, false)?.into_iter().next();
+        let index = index.ok_or_else(|| EsError::index_not_found(i))?;
+        let def = match (named, field) {
+            (Some(name), _) => {
+                let settings = index.settings.read().map_err(|_| EsError::illegal("settings"))?;
+                if name != "lowercase" && settings.analysis["normalizer"].get(name).is_none() {
+                    return Err(EsError::illegal(format!("failed to find normalizer under [{name}]")));
+                }
+                let mut one = crate::mapping::Mapping::from_json(
+                    &json!({"properties": {"k": {"type": "keyword", "normalizer": name}}}),
+                )?;
+                one.resolve(&settings.analysis, settings.analysis_version)?;
+                one.get("k").cloned()
+            }
+            (None, Some(f)) => index.mapping().get(f).filter(|d| !d.norm_ops.is_empty()).cloned(),
+            _ => None,
+        };
+        let Some(def) = def else { return Ok(None) };
+        let mut from = 0;
+        let tokens = texts.iter().enumerate().map(|(i, t)| {
+            crate::analysis::charge(t.len() * 2);
+            let start = from;
+            let end = start + t.encode_utf16().count();
+            from = end + 1;
+            json!({"token": def.normalize(t), "start_offset": start, "end_offset": end, "type": "word", "position": i})
+        });
+        let tokens: Vec<J> = tokens.collect();
+        ok(util::object([("tokens", tokens.into())])).map(Some)
+    }
+
     fn analyze_within(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let body = body_json(req)?;
+        check_analyze(&body, idx.is_some())?;
         let limit = match idx {
             None => None,
             Some(i) => {
@@ -5091,7 +5073,7 @@ impl Server {
         .unwrap_or(10_000) as usize;
         let texts: Vec<String> = match body.get("text") {
             Some(J::String(s)) => vec![s.clone()],
-            Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+            Some(J::Array(a)) if !a.is_empty() => a.iter().map(crate::mapping::json_word).collect(),
             _ => {
                 return Err(EsError::new(
                     400,
@@ -5100,6 +5082,9 @@ impl Server {
                 ))
             }
         };
+        if let Some(answer) = self.analyze_normalized(&body, idx, &texts)? {
+            return Ok(answer);
+        }
         let adhoc = self.adhoc_analyzer(&body, idx)?;
         let an = match (
             idx,
@@ -5114,18 +5099,29 @@ impl Server {
                     .into_iter()
                     .next()
                     .ok_or_else(|| EsError::index_not_found(i))?;
-                let fd = index
-                    .mapping()
-                    .get(f)
-                    .cloned()
-                    .ok_or_else(|| EsError::illegal(format!("field [{f}] not found")))?;
-                let name = match &fd.ty {
-                    crate::mapping::FType::Text { analyzer, .. }
-                    | crate::mapping::FType::SearchAsYouType { analyzer } => analyzer.clone(),
-                    _ => "keyword".into(),
-                };
-                let a = index.analyzers.get(&name)?;
-                (a, fd.shingle)
+                let mapping = index.mapping();
+                use crate::mapping::FType;
+                match mapping.get(f) {
+                    // (a field that is not there: the analyzer a new text field would have)
+                    None => (
+                        index
+                            .analyzers
+                            .get("default")
+                            .or_else(|_| index.analyzers.get("standard"))?,
+                        0,
+                    ),
+                    Some(fd) => match &fd.ty {
+                        FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => {
+                            (index.analyzers.get(analyzer)?, fd.shingle)
+                        }
+                        FType::Keyword { .. } => (index.analyzers.get("keyword")?, 0),
+                        _ => {
+                            return Err(EsError::illegal(format!(
+                                "Can't process field [{f}], Analysis requests are only supported on tokenized fields"
+                            )))
+                        }
+                    },
+                }
             }
             (Some(i), Some(a), _) => {
                 let index = self
@@ -5199,6 +5195,69 @@ impl Server {
         }
         ok(util::object([("tokens", tokens.into())]))
     }
+}
+
+/// The keys of an `_analyze` request, and which go together.
+fn check_analyze(body: &J, index: bool) -> EsResult<()> {
+    let kinds: [(&str, fn(&J) -> bool); 9] = [
+        ("text", |v| {
+            let one = |t: &J| t.is_string() || t.is_number() || t.is_boolean();
+            v.is_string() || v.as_array().is_some_and(|a| a.iter().all(one))
+        }),
+        ("analyzer", J::is_string),
+        ("normalizer", J::is_string),
+        ("field", J::is_string),
+        ("tokenizer", |v| v.is_string() || v.is_object()),
+        ("filter", |v| v.is_array() || v.is_object()),
+        ("char_filter", |v| v.is_array() || v.is_object()),
+        ("explain", |v| {
+            v.is_boolean() || matches!(v.as_str(), Some("true" | "false"))
+        }),
+        ("attributes", |v| v.is_string() || v.is_array()),
+    ];
+    let malformed = |why: String| EsError::new(400, "x_content_parse_exception", format!("[analyze_request] {why}"));
+    for (key, v) in body.as_object().into_iter().flatten() {
+        match kinds.iter().find(|k| k.0 == key) {
+            None => return Err(malformed(format!("unknown field [{key}]"))),
+            Some((_, fits)) if !fits(v) => {
+                return Err(malformed(format!(
+                    "{key} doesn't support values of type: {}",
+                    crate::docapi::token_name(v)
+                )))
+            }
+            Some(_) => {}
+        }
+    }
+    let given = |name: &str| body.get(name).is_some_and(|v| !v.is_null());
+    if given("normalizer") {
+        let mut wrong = Vec::new();
+        if !index {
+            wrong.push("index is required if normalizer is specified");
+        }
+        if given("tokenizer") || given("analyzer") {
+            wrong.push("tokenizer/analyze should be null if normalizer is specified");
+        }
+        let some = |name: &str| body[name].as_array().is_some_and(|a| !a.is_empty());
+        if given("tokenizer") || some("filter") || some("char_filter") {
+            wrong.push("cannot define extra components on a named normalizer");
+        }
+        if !wrong.is_empty() {
+            let all: String = wrong
+                .iter()
+                .enumerate()
+                .map(|(i, w)| format!("{}: {w};", i + 1))
+                .collect();
+            return Err(EsError::new(
+                400,
+                "action_request_validation_exception",
+                format!("Validation Failed: {all}"),
+            ));
+        }
+    }
+    if matches!(&body["explain"], J::Bool(true)) || body["explain"] == "true" || given("attributes") {
+        return Err(EsError::unsupported("[explain] and [attributes] of _analyze"));
+    }
+    Ok(())
 }
 
 /// The answer of `_reload_search_analyzers`: the analyzers reloaded, by index.
@@ -5408,18 +5467,7 @@ impl Update {
     }
 }
 
-pub(crate) fn format_bytes(b: u64) -> String {
-    let f = b as f64;
-    if f >= 1e9 {
-        format!("{:.1}gb", f / (1u64 << 30) as f64)
-    } else if f >= 1e6 {
-        format!("{:.1}mb", f / (1u64 << 20) as f64)
-    } else if f >= 1e3 {
-        format!("{:.1}kb", f / 1024.0)
-    } else {
-        format!("{b}b")
-    }
-}
+pub(crate) use crate::cat::shown_bytes as format_bytes;
 
 /// Filtering the response by `filter_path` (as XContent filtering in ES): dot-separated paths, `*` — any key at a level,
 /// `**` — any number of levels, `-path` — exclusion; arrays are transparent; empty objects are not emitted.
@@ -6505,7 +6553,8 @@ mod server_tests {
     fn filters_that_copy_long_terms_are_stopped() {
         let (s, dir) = server();
         let analyze = |filter: J, text: String| {
-            let b = json!({"tokenizer": "whitespace", "filter": filter, "text": text});
+            let split = json!({"type": "whitespace", "max_token_length": 100_000});
+            let b = json!({"tokenizer": split, "filter": filter, "text": text});
             let t = std::time::Instant::now();
             let (st, r) = call(&s, "POST", "/_analyze", &b.to_string());
             assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());

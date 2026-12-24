@@ -265,7 +265,7 @@ const MISSING: [(&str, &str); 3] = [
          remove_duplicates reverse russian_stem scandinavian_folding scandinavian_normalization \
          serbian_normalization sorani_normalization trim truncate type_as_synonym unique uppercase",
     ),
-    ("char_filter", "html_strip pattern_replace"),
+    ("char_filter", "html_strip pattern_replace icu_normalizer"),
 ];
 
 /// The error for a name in an `_analyze` request that is none of Elasticsearch's (`e` is what making the analyzer
@@ -310,8 +310,10 @@ impl DictAttr {
 
 /// The version of the analysis of new indices. Indices made before versions existed (0) keep what they were
 /// indexed with: synonyms as groups cut by the standard analyzer, character filters and the options of the
-/// built-in analyzer types not looked at, filters that read dictionary attributes applied before all others.
-pub const VERSION: u32 = 1;
+/// built-in analyzer types not looked at, filters that read dictionary attributes applied before all others. Those of
+/// version 1 fold letters and split at spaces by rules of their own, and leave the options of `edge_ngram`,
+/// `lowercase`, `whitespace` and the ICU filters out.
+pub const VERSION: u32 = 2;
 
 #[derive(Clone, Debug)]
 pub enum Tokenizer {
@@ -325,6 +327,8 @@ pub enum Tokenizer {
     /// `icu_analyzer` does: the dictionary then sees the normalized spelling.
     Icu {
         nfkc: bool,
+        /// of version 1
+        old: bool,
     },
     /// `smartcn_tokenizer`: Chinese words by dictionary and bigram statistics (see `smartcn`)
     SmartCn,
@@ -337,7 +341,12 @@ pub enum Tokenizer {
     /// dictionary entry of a word folded in.
     Nori(crate::nori::Options),
     Keyword,
-    Whitespace,
+    /// `whitespace` of version 1
+    OldWhitespace,
+    /// `whitespace`: runs between the spaces of Java, cut at `max_len` UTF-16 units
+    Whitespace {
+        max_len: usize,
+    },
     /// `letter`: runs of letters (Lucene's `LetterTokenizer`), cut at `max_len` UTF-16 units
     Letter {
         max_len: usize,
@@ -346,19 +355,40 @@ pub enum Tokenizer {
     EdgeNgram {
         min: usize,
         max: usize,
-        classes: Vec<String>,
+        classes: Classes,
     },
+}
+
+/// `token_chars`
+#[derive(Clone, Debug)]
+pub enum Classes {
+    /// of version 1
+    Old(Vec<String>),
+    Of(Arc<crate::folding::Classes>),
 }
 
 #[derive(Clone, Debug)]
 pub enum Filter {
     Lowercase,
     TurkishLowercase,
-    /// NFKC + case folding (icu_normalizer, nfkc_cf).
+    /// `lowercase` with `language: greek`: without accents, one small sigma
+    GreekLowercase,
+    /// `lowercase` with `language: irish`: a prefixed n or t gets a hyphen
+    IrishLowercase,
+    /// `icu_normalizer` of version 1
     IcuNormalizer,
-    /// icu_folding: case and diacritics folding.
+    /// `icu_folding` of version 1
     IcuFolding,
+    /// `asciifolding` of version 1
     AsciiFolding,
+    /// `icu_normalizer`
+    IcuForm(crate::folding::Form),
+    /// `icu_folding`
+    IcuFold,
+    /// `asciifolding`; `both`: with `preserve_original`
+    Ascii {
+        both: bool,
+    },
     Stop(Arc<std::collections::HashSet<String>>),
     Porter,
     /// `kstem`
@@ -384,6 +414,10 @@ pub enum Filter {
     EdgeNgram {
         min: usize,
         max: usize,
+        /// `side: back`: the ends of words
+        back: bool,
+        /// `preserve_original`: a word that is none of its n-grams stays, too
+        original: bool,
     },
     /// `shingle`: word n-grams of `min..=max` tokens (`unigrams` — the single tokens too)
     Shingle(Arc<ShingleOpts>),
@@ -552,6 +586,9 @@ fn multiplies(a: &Analyzer) -> bool {
         matches!(
             f,
             Filter::AsciiFolding
+                | Filter::Ascii { both: false }
+                | Filter::IcuFold
+                | Filter::IcuForm(_)
                 | Filter::IcuNormalizer
                 | Filter::IcuFolding
                 | Filter::CjkWidth
@@ -571,20 +608,21 @@ fn grown(a: &Analyzer, but: impl Fn(&Filter) -> bool, no_tokenizer: bool) -> usi
     let tokenizer = match &a.tokenizer {
         Tokenizer::EdgeNgram { min, max, .. } => max.saturating_sub(*min) + 1,
         Tokenizer::Kuromoji(o) => o.user.as_ref().map_or(3, |u| 3 + u.longest_reading()),
-        Tokenizer::Icu { nfkc: true } => NORMALIZED,
+        Tokenizer::Icu { nfkc: true, .. } => NORMALIZED,
         Tokenizer::Standard { .. }
         | Tokenizer::StandardZwnj
-        | Tokenizer::Icu { nfkc: false }
+        | Tokenizer::Icu { nfkc: false, .. }
         | Tokenizer::SmartCn
         | Tokenizer::Thai
         | Tokenizer::Nori(_)
         | Tokenizer::Keyword
-        | Tokenizer::Whitespace
+        | Tokenizer::OldWhitespace
+        | Tokenizer::Whitespace { .. }
         | Tokenizer::Letter { .. } => 1,
     };
     let tokenizer = if no_tokenizer { 1 } else { tokenizer };
     let filters = a.filters.iter().filter(|f| !but(f)).map(|f| match f {
-        Filter::EdgeNgram { min, max } => max.saturating_sub(*min) + 1,
+        Filter::EdgeNgram { min, max, original, .. } => max.saturating_sub(*min) + 1 + usize::from(*original),
         Filter::Shingle(o) => (o.max.saturating_sub(o.min) + 2)
             .saturating_mul(o.max.max(1))
             .saturating_mul(1 + o.sep.len().max(o.filler.len())),
@@ -597,15 +635,18 @@ fn grown(a: &Analyzer, but: impl Fn(&Filter) -> bool, no_tokenizer: bool) -> usi
         // (a word of 36 bytes has 4,096 spellings)
         Filter::JapaneseCompletion(_) => 10_000,
         Filter::Decompound(_) => 10,
-        Filter::AsciiFoldingBoth => 5,
-        Filter::AsciiFolding => 4,
+        Filter::AsciiFoldingBoth | Filter::Ascii { both: true } => 5,
+        Filter::AsciiFolding | Filter::Ascii { both: false } => 4,
         Filter::StemOverride(stems) => 1 + stems.values().map(|s| s.len()).max().unwrap_or(0),
-        Filter::IcuNormalizer | Filter::IcuFolding => NORMALIZED,
+        Filter::IcuNormalizer | Filter::IcuFolding | Filter::IcuFold | Filter::IcuForm(_) => NORMALIZED,
+        // (a hyphen)
+        Filter::IrishLowercase => 2,
         // (the nodes of the graph)
         Filter::FlattenGraph => 4,
         Filter::JapaneseReading(_) | Filter::CjkWidth => 3,
         Filter::Lowercase
         | Filter::TurkishLowercase
+        | Filter::GreekLowercase
         | Filter::Stop(_)
         | Filter::Porter
         | Filter::Krovetz
@@ -682,7 +723,7 @@ pub fn lower(s: &str) -> String {
 }
 
 /// Characters NFKC_Casefold removes (Default_Ignorable_Code_Point).
-fn default_ignorable(c: char) -> bool {
+pub(crate) fn default_ignorable(c: char) -> bool {
     matches!(c as u32,
         0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F | 0x200B..=0x200F
         | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFF8
@@ -692,7 +733,7 @@ fn default_ignorable(c: char) -> bool {
 /// NFKC_Casefold of a text (the `icu_normalizer` character filter), and for every byte offset of the result
 /// (and its end) the byte offset in the source it corresponds to: the start of the source character whose
 /// normalized form begins at or contains that offset.
-fn nfkc_casefold(text: &str) -> (String, Vec<u32>) {
+fn nfkc_casefold(text: &str, old: bool) -> (String, Vec<u32>) {
     let mut norm = String::with_capacity(text.len());
     let mut source: Vec<u32> = Vec::with_capacity(text.len() + 1);
     // a base character is normalized together with the combining marks that follow it
@@ -708,9 +749,10 @@ fn nfkc_casefold(text: &str) -> (String, Vec<u32>) {
             if default_ignorable(c) {
                 continue;
             }
-            for l in c.to_lowercase() {
-                // lowercasing may leave a compatibility form behind
-                norm.extend(std::iter::once(l).nfkc());
+            // lowercasing may leave a compatibility form behind
+            match old {
+                true => c.to_lowercase().for_each(|l| norm.extend(std::iter::once(l).nfkc())),
+                false => crate::folding::fold_case(c, |l| norm.extend(std::iter::once(l).nfkc())),
             }
         }
         // (one character may become eighteen; a list that grows is there twice)
@@ -722,7 +764,7 @@ fn nfkc_casefold(text: &str) -> (String, Vec<u32>) {
 }
 
 /// The ASCII digit of a decimal digit of any script.
-fn ascii_digit(c: char) -> Option<char> {
+pub(crate) fn ascii_digit(c: char) -> Option<char> {
     use unicode_general_category::{get_general_category as gc, GeneralCategory as G};
     if c.is_ascii() || gc(c) != G::DecimalNumber {
         return None;
@@ -803,6 +845,10 @@ fn icu_tokens(text: &str, max_len: usize, out: &mut Vec<Token>) {
             .chars()
             .all(|c| is_ideo(c) || is_hiragana(c) || is_katakana(c) || unicode_mark(c));
         if is_cj {
+            // (the words before it come first)
+            if let Some((s, e)) = sa_start.take() {
+                cut(s, e, out, &mut push);
+            }
             cj = Some(match cj {
                 Some((s, _)) => (s, end),
                 None => (off, end),
@@ -885,17 +931,47 @@ fn char_class_ok(c: char, classes: &[String]) -> bool {
     })
 }
 
+/// `CharTokenizer` of Lucene: the runs of characters that are `part` of a word, cut at `max_len` UTF-16 units.
+fn runs(text: &str, max_len: usize, part: impl Fn(char) -> bool, out: &mut Vec<Token>) {
+    let mut pos = 0;
+    // start of the current token and its length in UTF-16 units
+    let mut start: Option<usize> = None;
+    let mut units = 0;
+    let mut emit = |s: usize, e: usize, out: &mut Vec<Token>| {
+        out.push(Token::word(text[s..e].to_string(), pos, s, e));
+        pos += 1;
+    };
+    for (i, c) in text.char_indices() {
+        if part(c) {
+            let s = *start.get_or_insert(i);
+            units += c.len_utf16();
+            // the token is cut once it has reached the limit (a pair may take it one over)
+            if units >= max_len {
+                emit(s, i + c.len_utf8(), out);
+                start = None;
+                units = 0;
+            }
+        } else if let Some(s) = start.take() {
+            emit(s, i, out);
+            units = 0;
+        }
+    }
+    if let Some(s) = start {
+        emit(s, text.len(), out);
+    }
+}
+
 impl Tokenizer {
     pub fn tokenize(&self, text: &str, out: &mut Vec<Token>) {
         match self {
             Tokenizer::Standard { max_len } => crate::uax29::tokenize(text, *max_len, out),
             // (U+2000 is a space of the same length in UTF-8 and UTF-16, so offsets stay)
             Tokenizer::StandardZwnj => crate::uax29::tokenize(&text.replace('\u{200c}', "\u{2000}"), 255, out),
-            Tokenizer::Icu { nfkc: false } => icu_tokens(text, 255, out),
-            Tokenizer::Icu { nfkc: true } => {
+            Tokenizer::Icu { nfkc: false, .. } => icu_tokens(text, 255, out),
+            Tokenizer::Icu { nfkc: true, old } => {
                 // the character filter of icu_analyzer: tokens are cut from the normalized text and carry
                 // the offsets of the source characters they came from
-                let (norm, source) = nfkc_casefold(text);
+                let (norm, source) = nfkc_casefold(text, *old);
                 let first = out.len();
                 icu_tokens(&norm, 255, out);
                 for t in &mut out[first..] {
@@ -907,38 +983,12 @@ impl Tokenizer {
             Tokenizer::Thai => crate::thai::tokenize(text, out),
             Tokenizer::Kuromoji(options) => crate::kuromoji::tokenize(text, options, out),
             Tokenizer::Nori(options) => crate::nori::tokenize(text, options, out),
-            Tokenizer::Letter { max_len } => {
-                let mut pos = 0;
-                // start of the current token and its length in UTF-16 units
-                let mut start: Option<usize> = None;
-                let mut units = 0;
-                let mut emit = |s: usize, e: usize, out: &mut Vec<Token>| {
-                    out.push(Token::word(text[s..e].to_string(), pos, s, e));
-                    pos += 1;
-                };
-                for (i, c) in text.char_indices() {
-                    if is_letter(c) {
-                        let s = *start.get_or_insert(i);
-                        units += c.len_utf16();
-                        // the token is cut once it has reached the limit (a pair may take it one over)
-                        if units >= *max_len {
-                            emit(s, i + c.len_utf8(), out);
-                            start = None;
-                            units = 0;
-                        }
-                    } else if let Some(s) = start.take() {
-                        emit(s, i, out);
-                        units = 0;
-                    }
-                }
-                if let Some(s) = start {
-                    emit(s, text.len(), out);
-                }
-            }
+            Tokenizer::Letter { max_len } => runs(text, *max_len, is_letter, out),
+            Tokenizer::Whitespace { max_len } => runs(text, *max_len, |c| !crate::folding::is_space(c), out),
             Tokenizer::Keyword => {
                 out.push(Token::word(text.to_string(), 0, 0, text.len()));
             }
-            Tokenizer::Whitespace => {
+            Tokenizer::OldWhitespace => {
                 let mut pos = 0;
                 let mut start = None;
                 for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
@@ -968,8 +1018,12 @@ impl Tokenizer {
                     }
                     run.clear();
                 };
+                let ok = |c: char| match classes {
+                    Classes::Old(names) => char_class_ok(c, names),
+                    Classes::Of(of) => of.has(c),
+                };
                 for (i, c) in text.char_indices() {
-                    if char_class_ok(c, classes) {
+                    if ok(c) {
                         run.push((i, c));
                     } else {
                         flush(&mut run, &mut pos, out);
@@ -981,7 +1035,36 @@ impl Tokenizer {
     }
 }
 
-/// ICU folding (UTR #30, as `icu_folding` in ES): NFKC + case + diacritics removal and letter substitutions.
+/// `GreekLowerCaseFilter`: small letters without tonos and dialytika, and one sigma.
+fn greek_lower(c: char) -> char {
+    match c {
+        'ς' => 'σ',
+        'Ά' | 'ά' => 'α',
+        'Έ' | 'έ' => 'ε',
+        'Ή' | 'ή' => 'η',
+        'Ί' | 'Ϊ' | 'ί' | 'ϊ' | 'ΐ' => 'ι',
+        'Ύ' | 'Ϋ' | 'ύ' | 'ϋ' | 'ΰ' => 'υ',
+        'Ό' | 'ό' => 'ο',
+        'Ώ' | 'ώ' => 'ω',
+        c => lower_char(c),
+    }
+}
+
+/// `IrishLowerCaseFilter`: `nAthair` is `n-athair`.
+fn irish_lower(s: &str) -> String {
+    let mut chars = s.chars();
+    let prefixed = matches!(chars.next(), Some('n' | 't'))
+        && matches!(
+            chars.next(),
+            Some('A' | 'E' | 'I' | 'O' | 'U' | 'Á' | 'É' | 'Í' | 'Ó' | 'Ú')
+        );
+    match prefixed {
+        true => format!("{}-{}", &s[..1], lower(&s[1..])),
+        false => lower(s),
+    }
+}
+
+/// The folding of `icu_folding` in indices of version 1 (UTR #30, as `icu_folding` in ES): NFKC + case + diacritics removal and letter substitutions.
 /// The rule set was checked against ES 9.5.7 via _analyze on Latin, Cyrillic, kana, Arabic, Hebrew, Thai and Indic scripts.
 fn icu_fold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -1037,6 +1120,7 @@ impl Filter {
             | Filter::WordDelimiterGraph(_)
             | Filter::Decompound(_)
             | Filter::AsciiFoldingBoth
+            | Filter::Ascii { both: true }
             | Filter::JapaneseCompletion(_)
             | Filter::EdgeNgram { .. } => true,
             Filter::Shingle(o) => o.unigrams || o.min != o.max,
@@ -1050,6 +1134,11 @@ impl Filter {
             self,
             Filter::Lowercase
                 | Filter::TurkishLowercase
+                | Filter::GreekLowercase
+                | Filter::IrishLowercase
+                | Filter::IcuFold
+                | Filter::IcuForm(_)
+                | Filter::Ascii { both: false }
                 | Filter::IcuNormalizer
                 | Filter::IcuFolding
                 | Filter::CjkWidth
@@ -1131,6 +1220,19 @@ impl Filter {
                     })
                     .collect()
             }),
+            Filter::GreekLowercase => map(toks, &|s| s.chars().map(greek_lower).collect()),
+            Filter::IrishLowercase => map(toks, &irish_lower),
+            Filter::IcuFold => map(toks, &crate::folding::icu),
+            Filter::IcuForm(form) => map(toks, &|s| crate::folding::normalized(s, *form)),
+            Filter::Ascii { both: false } => {
+                let mut toks = toks;
+                for t in toks.iter_mut().filter(|t| !t.term.is_ascii()) {
+                    let new = crate::folding::ascii(&t.term);
+                    charge(new.len().saturating_sub(t.term.len()));
+                    t.term = new;
+                }
+                toks
+            }
             Filter::IcuNormalizer => map(toks, &|s| {
                 s.nfkc()
                     .flat_map(|c| c.to_lowercase())
@@ -1210,18 +1312,31 @@ impl Filter {
                 }
                 s.to_string()
             }),
-            Filter::EdgeNgram { min, max } => {
+            Filter::EdgeNgram {
+                min,
+                max,
+                back,
+                original,
+            } => {
                 let mut out = Vec::new();
                 for t in toks {
-                    let chars: Vec<(usize, char)> = t.term.char_indices().collect();
-                    for len in (*min).max(1)..=(*max).min(chars.len()) {
-                        let e = chars[len - 1].0 + chars[len - 1].1.len_utf8();
-                        charge(std::mem::size_of::<Token>() + e);
+                    // where the characters begin, and the end
+                    let at: Vec<usize> = t.term.char_indices().map(|c| c.0).chain([t.term.len()]).collect();
+                    let n = at.len() - 1;
+                    for len in (*min).max(1)..=(*max).min(n) {
+                        let gram = match back {
+                            true => &t.term[at[n - len]..],
+                            false => &t.term[..at[len]],
+                        };
+                        charge(std::mem::size_of::<Token>() + gram.len());
                         out.push(Token {
-                            term: t.term[..e].to_string(),
+                            term: gram.to_string(),
                             attr: None,
                             ..t
                         });
+                    }
+                    if *original && !(*min..=*max).contains(&n) {
+                        out.push(t);
                     }
                 }
                 out
@@ -1268,10 +1383,13 @@ impl Filter {
                     t
                 })
                 .collect(),
-            Filter::AsciiFoldingBoth => {
+            Filter::AsciiFoldingBoth | Filter::Ascii { both: true } => {
                 let mut out = Vec::with_capacity(toks.len());
                 for t in toks {
-                    let folded: String = fold_diacritics(&t.term).nfc().collect();
+                    let folded: String = match self {
+                        Filter::AsciiFoldingBoth => fold_diacritics(&t.term).nfc().collect(),
+                        _ => crate::folding::ascii(&t.term),
+                    };
                     if folded != t.term {
                         charge(std::mem::size_of::<Token>() + folded.len());
                         out.push(Token {
@@ -1628,15 +1746,11 @@ fn cjk_bigram(toks: Vec<Token>) -> Vec<Token> {
             let n = t.term.chars().count();
             let same_len = t.end - t.start == t.term.len() as u32;
             let mut at = t.start;
-            for (k, c) in t.term.chars().enumerate() {
+            for c in t.term.chars() {
                 // (offsets per character when the token covers its text as is; else the token's own)
-                let (s, e) = if same_len {
-                    (at, at + c.len_utf8() as u32)
-                } else {
-                    (
-                        if k == 0 { t.start } else { t.end },
-                        if k + 1 == n { t.end } else { t.start },
-                    )
+                let (s, e) = match same_len {
+                    true => (at, at + c.len_utf8() as u32),
+                    false => (t.start, t.end),
                 };
                 at += c.len_utf8() as u32;
                 chars.push((c, s as usize, e as usize));
@@ -1722,7 +1836,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
         },
         "whitespace" => Analyzer {
             name: name.into(),
-            tokenizer: Tokenizer::Whitespace,
+            tokenizer: Tokenizer::Whitespace { max_len: 255 },
             filters: vec![],
             approximate: false,
             char_filters: vec![],
@@ -2043,8 +2157,8 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
         // ES: icu_normalizer (char filter) + icu_tokenizer + icu_folding
         "icu_analyzer" => Analyzer {
             name: name.into(),
-            tokenizer: Tokenizer::Icu { nfkc: true },
-            filters: vec![Filter::IcuFolding],
+            tokenizer: Tokenizer::Icu { nfkc: true, old: false },
+            filters: vec![Filter::IcuFold],
             approximate: false,
             char_filters: vec![],
             graph: false,
@@ -2639,6 +2753,56 @@ fn filter_step(spec: &J, defs: &J, cx: Cx, before: &Before) -> EsResult<Step> {
                 ))
             }
         },
+        "asciifolding" if cx.version > 1 => {
+            let both = strict_flag(d, "preserve_original")?;
+            if both {
+                synonyms = ForSynonyms::Instead(Filter::Ascii { both: false });
+            }
+            Filter::Ascii { both }
+        }
+        "lowercase" if cx.version > 1 => match d.get("language").filter(|l| !l.is_null()) {
+            None => Filter::Lowercase,
+            Some(l) => match l.as_str().map(str::to_lowercase).as_deref() {
+                Some("greek") => Filter::GreekLowercase,
+                Some("irish") => Filter::IrishLowercase,
+                Some("turkish") => Filter::TurkishLowercase,
+                _ => {
+                    let l = l.as_str().map_or_else(|| l.to_string(), str::to_lowercase);
+                    return Err(EsError::illegal(format!("language [{l}] not support for lower case")));
+                }
+            },
+        },
+        "icu_folding" if cx.version > 1 => {
+            reject_settings(d, "the [icu_folding] token filter", &["unicode_set_filter"])?;
+            Filter::IcuFold
+        }
+        "icu_normalizer" if cx.version > 1 => {
+            let what = "the [icu_normalizer] token filter";
+            reject_settings(d, what, &["unicode_set_filter"])?;
+            // (`mode` changes nothing in Elasticsearch either)
+            use crate::folding::Form;
+            Filter::IcuForm(match d.get("name").and_then(|n| n.as_str()).unwrap_or("nfkc_cf") {
+                "nfkc_cf" => Form::NfkcCf,
+                "nfkc" => Form::Nfkc,
+                "nfc" => Form::Nfc,
+                other => return Err(EsError::unsupported(format!("[name: {other}] of {what}"))),
+            })
+        }
+        "edge_ngram" | "edgeNGram" if cx.version > 1 => {
+            synonyms = ForSynonyms::Refused;
+            let (min, max) = gram_bounds(d)?;
+            let back = match d.get("side").and_then(|s| s.as_str()) {
+                None | Some("front") => false,
+                Some("back") => true,
+                Some(other) => return Err(EsError::illegal(format!("invalid side: {other}"))),
+            };
+            Filter::EdgeNgram {
+                min,
+                max,
+                back,
+                original: strict_flag(d, "preserve_original")?,
+            }
+        }
         "asciifolding" if flag(d, "preserve_original", false) => {
             synonyms = ForSynonyms::Instead(Filter::AsciiFolding);
             Filter::AsciiFoldingBoth
@@ -2671,6 +2835,22 @@ fn filter_step(spec: &J, defs: &J, cx: Cx, before: &Before) -> EsResult<Step> {
         synonyms,
         search_only,
     })
+}
+
+/// A switch that is off unless the settings say `true`; anything else but `false` is an error.
+fn strict_flag(d: &J, name: &str) -> EsResult<bool> {
+    let shown = match d.get(name) {
+        None | Some(J::Null) => return Ok(false),
+        Some(J::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    };
+    match shown.as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(EsError::illegal(format!(
+            "Failed to parse value [{shown}] as only [true] or [false] are allowed."
+        ))),
+    }
 }
 
 fn no_position_increments(d: &J) -> EsResult<()> {
@@ -2801,10 +2981,28 @@ fn assemble(name: &str, char_filters: Vec<CharFilter>, mut tokenizer: Tokenizer,
     a
 }
 
+/// A built-in analyzer as indices of version 1 have it.
+fn of_version_1(mut a: Analyzer) -> Analyzer {
+    match &mut a.tokenizer {
+        Tokenizer::Icu { old, .. } => *old = true,
+        t @ Tokenizer::Whitespace { .. } => *t = Tokenizer::OldWhitespace,
+        _ => {}
+    }
+    for f in &mut a.filters {
+        if matches!(f, Filter::IcuFold) {
+            *f = Filter::IcuFolding;
+        }
+    }
+    a
+}
+
 /// A built-in analyzer with options of its own (`{"type": "german", "stopwords": […]}`).
 fn configured(name: &str, t: &str, d: &J, cx: Cx) -> EsResult<Analyzer> {
     let mut a = builtin(t).ok_or_else(|| EsError::illegal(format!("Unknown analyzer type [{t}] for [{name}]")))?;
     a.name = name.to_string();
+    if cx.version < 2 {
+        a = of_version_1(a);
+    }
     if cx.version == 0 {
         return Ok(a);
     }
@@ -2928,7 +3126,12 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
         }
         "edge_ngram" | "edgeNGram" => {
             let (min, max) = gram_bounds(d)?;
-            vec![Filter::EdgeNgram { min, max }]
+            vec![Filter::EdgeNgram {
+                min,
+                max,
+                back: false,
+                original: false,
+            }]
         }
         "shingle" => {
             let int = |k: &str, def: usize| -> EsResult<usize> {
@@ -3194,7 +3397,15 @@ fn tokenizer_of(t: &str, d: &J, cx: Cx) -> EsResult<Tokenizer> {
         "edge_ngram" | "edgeNGram" => Tokenizer::EdgeNgram {
             min: gram_bounds(d)?.0,
             max: gram_bounds(d)?.1,
-            classes: string_list(d, "token_chars").unwrap_or_default(),
+            classes: match cx.version {
+                0 | 1 => Classes::Old(string_list(d, "token_chars").unwrap_or_default()),
+                _ => {
+                    let names = cx.list(d, "token_chars").unwrap_or_default();
+                    let custom = d.get("custom_token_chars").and_then(|c| c.as_str());
+                    let classes = crate::folding::Classes::new(&names, custom).map_err(EsError::illegal)?;
+                    Classes::Of(Arc::new(classes))
+                }
+            },
         },
         "standard" => Tokenizer::Standard {
             max_len: match d
@@ -3214,13 +3425,38 @@ fn tokenizer_of(t: &str, d: &J, cx: Cx) -> EsResult<Tokenizer> {
                         "maxTokenLength must be greater than 0, got {n}"
                     )))
                 }
-                Some(None) => return Err(EsError::illegal("Failed to parse value for setting [max_token_length]")),
+                Some(None) => {
+                    return Err(EsError::illegal(format!(
+                        "Failed to parse int setting [max_token_length] with value [{}]",
+                        crate::mapping::json_word(&d["max_token_length"])
+                    )))
+                }
             },
         },
         "keyword" => Tokenizer::Keyword,
-        "whitespace" => Tokenizer::Whitespace,
+        "whitespace" if cx.version < 2 => Tokenizer::OldWhitespace,
+        "whitespace" => {
+            let n = match d.get("max_token_length").filter(|x| !x.is_null()) {
+                None => 255,
+                Some(x) => x.as_i64().or_else(|| x.as_str()?.trim().parse().ok()).ok_or_else(|| {
+                    EsError::illegal(format!(
+                        "Failed to parse int setting [max_token_length] with value [{}]",
+                        x.as_str().map_or_else(|| x.to_string(), String::from)
+                    ))
+                })?,
+            };
+            if !(1..=1_048_576).contains(&n) {
+                return Err(EsError::illegal(format!(
+                    "maxTokenLen must be greater than 0 and less than 1048576 passed: {n}"
+                )));
+            }
+            Tokenizer::Whitespace { max_len: n as usize }
+        }
         "letter" => Tokenizer::Letter { max_len: 255 },
-        "icu_tokenizer" => Tokenizer::Icu { nfkc: false },
+        "icu_tokenizer" => Tokenizer::Icu {
+            nfkc: false,
+            old: false,
+        },
         "thai" => Tokenizer::Thai,
         "smartcn_tokenizer" => Tokenizer::SmartCn,
         "kuromoji_tokenizer" => {
@@ -3714,6 +3950,13 @@ impl Registry {
             grows |= a.growth > 1 || a.steps > 0;
             analyzers.insert(name.clone(), Arc::new(a));
         }
+        if version < 2 {
+            for name in ["whitespace", "icu_analyzer"] {
+                if let (Some(a), false) = (builtin(name), analyzers.contains_key(name)) {
+                    analyzers.insert(name.into(), Arc::new(of_version_1(a)));
+                }
+            }
+        }
         Ok(Registry {
             custom: cdb_common::sync::RwLock::new(analyzers),
             grows: grows.into(),
@@ -3817,7 +4060,7 @@ mod tests {
         let e = Tokenizer::EdgeNgram {
             min: 1,
             max: 3,
-            classes: vec!["letter".into(), "digit".into()],
+            classes: Classes::Old(vec!["letter".into(), "digit".into()]),
         };
         let mut t = Vec::new();
         e.tokenize("ab cd", &mut t);
@@ -3898,12 +4141,17 @@ mod tests {
         let e = Tokenizer::EdgeNgram {
             min: 0,
             max: 2,
-            classes: vec!["letter".into()],
+            classes: Classes::Old(vec!["letter".into()]),
         };
         let mut t = Vec::new();
         e.tokenize("ab", &mut t);
         assert_eq!(t.iter().map(|x| x.term.as_str()).collect::<Vec<_>>(), vec!["a", "ab"]);
-        let f = Filter::EdgeNgram { min: 0, max: 2 };
+        let f = Filter::EdgeNgram {
+            min: 0,
+            max: 2,
+            back: false,
+            original: false,
+        };
         let out = f.apply(vec![Token::word("xy".into(), 0, 0, 2)], "xy");
         assert_eq!(out.iter().map(|x| x.term.as_str()).collect::<Vec<_>>(), vec!["x", "xy"]);
     }
@@ -4134,6 +4382,104 @@ mod tests {
     }
 
     /// An index made before versions existed reads its settings as it did.
+    /// (each answer is one of Elasticsearch 9.5.7)
+    #[test]
+    fn options_of_filters_and_tokenizers_are_read() {
+        let terms = |tokenizer: J, filter: J, text: &str| {
+            let s = serde_json::json!({"analyzer": {"a": {"tokenizer": tokenizer, "filter": [filter]}}});
+            Registry::from_settings(&s)
+                .and_then(|r| r.get("a"))
+                .map(|a| a.terms(text).join(" "))
+                .map_err(|e| e.reason)
+        };
+        let f = |filter: J, text: &str| terms("whitespace".into(), filter, text);
+        use serde_json::json;
+        let edge = |more: J| {
+            let mut d = json!({"type": "edge_ngram", "min_gram": 2, "max_gram": 3});
+            d.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            d
+        };
+        assert_eq!(
+            f(edge(json!({"preserve_original": true})), "quick a abc").unwrap(),
+            "qu qui quick a ab abc"
+        );
+        assert_eq!(f(edge(json!({"side": "back"})), "quick a").unwrap(), "ck ick");
+        assert!(f(edge(json!({"side": "x"})), "a")
+            .unwrap_err()
+            .contains("invalid side: x"));
+        assert!(f(edge(json!({"preserve_original": "x"})), "a").is_err());
+        let lower = |l: &str| json!({"type": "lowercase", "language": l});
+        assert_eq!(f(lower("greek"), "ΛΌΓΟΣ Άς").unwrap(), "λογοσ ασ");
+        assert_eq!(
+            f(lower("Irish"), "nAthair tAthair hAthair").unwrap(),
+            "n-athair t-athair hathair"
+        );
+        assert_eq!(f(lower("turkish"), "ISPARTA İi").unwrap(), "ısparta ii");
+        assert_eq!(
+            f(lower("xx"), "a").unwrap_err(),
+            "language [xx] not support for lower case"
+        );
+        let icu = |name: &str| json!({"type": "icu_normalizer", "name": name});
+        assert_eq!(f(icu("nfkc_cf"), "Straße λόγος ﬁn").unwrap(), "strasse λόγοσ fin");
+        assert_eq!(f(icu("nfkc"), "Straße ﬁn").unwrap(), "Straße fin");
+        assert!(f(icu("nfd"), "a").is_err());
+        assert!(f(json!({"type": "icu_folding", "unicode_set_filter": "[^å]"}), "a").is_err());
+        assert_eq!(f("asciifolding".into(), "Größe й ĳ").unwrap(), "Grosse й ij");
+        assert_eq!(f("icu_folding".into(), "ΛΌΓΟΣ λόγος").unwrap(), "λογοσ λογοσ");
+
+        let t = |tokenizer: J, text: &str| terms(tokenizer, "lowercase".into(), text);
+        let grams = |chars: J| json!({"type": "edge_ngram", "min_gram": 1, "max_gram": 3, "token_chars": chars});
+        assert_eq!(t(grams("letter, digit".into()), "ab1+c").unwrap(), "a ab ab1 c");
+        assert!(t(grams(json!(["foo"])), "a")
+            .unwrap_err()
+            .starts_with("Unknown token type: 'foo'"));
+        assert!(t(grams(json!(["custom"])), "a").is_err());
+        let space = json!({"type": "whitespace", "max_token_length": 3});
+        assert_eq!(
+            t(space, "abcdefg a\u{a0}b c\u{2003}d").unwrap(),
+            "abc def g a\u{a0}b c d"
+        );
+        assert!(t(json!({"type": "whitespace", "max_token_length": 0}), "a").is_err());
+        let long = "a".repeat(600);
+        assert_eq!(
+            t("whitespace".into(), &long)
+                .unwrap()
+                .split(' ')
+                .map(str::len)
+                .collect::<Vec<_>>(),
+            [255, 255, 90]
+        );
+
+        let tokens = |a: &str, text: &str| {
+            let all = builtin(a).unwrap().analyze(text).into_iter();
+            all.map(|t| (t.term, t.start, t.end, t.pos)).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            tokens("cjk", "ｶﾞｷﾞｸﾞ"),
+            [("ガギ".to_string(), 0, 18, 0), ("ギグ".to_string(), 0, 18, 1)]
+        );
+        // words of two scripts come in the order of the text
+        let mixed = tokens("icu_analyzer", "สวัสดี中国人");
+        assert!(
+            mixed.windows(2).all(|w| w[0].1 < w[1].1 && w[0].3 < w[1].3),
+            "{mixed:?}"
+        );
+    }
+
+    /// What an index of version 1 has stored is found again with the same terms.
+    #[test]
+    fn analyzers_of_version_1_stay_as_they_were() {
+        let s = serde_json::json!({"analyzer": {
+            "a": {"tokenizer": "whitespace", "filter": ["asciifolding"]},
+            "f": {"tokenizer": "whitespace", "filter": ["icu_folding"]},
+        }});
+        let old = Registry::new(&s, 1, &Files::default()).unwrap();
+        assert_eq!(old.get("a").unwrap().terms("й"), ["и"]);
+        assert_eq!(old.get("f").unwrap().terms("λόγος"), ["λογος"]);
+        assert_eq!(old.get("whitespace").unwrap().terms(&"a".repeat(600)).len(), 1);
+        assert_eq!(old.get("icu_analyzer").unwrap().terms("λόγος"), ["λογος"]);
+    }
+
     #[test]
     fn analyzers_of_version_0_stay_as_they_were() {
         let settings = serde_json::json!({

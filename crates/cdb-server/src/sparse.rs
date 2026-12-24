@@ -69,7 +69,7 @@ fn number(v: &J) -> Option<f64> {
         .filter(|x| (*x as f32).is_finite())
 }
 
-fn boolean(v: &J) -> Option<bool> {
+pub(crate) fn boolean(v: &J) -> Option<bool> {
     v.as_bool().or(match v.as_str() {
         Some("true") => Some(true),
         Some("false") => Some(false),

@@ -356,6 +356,10 @@ pub fn source_fields_at(
                     continue;
                 }
             }
+            if let Some(parent) = crate::join::link_of(mapping, f, src).filter(|_| doc_values) {
+                out.insert(f.path.clone(), json!([parent]));
+                continue;
+            }
             let by_pattern = r.pattern.contains('*');
             if !crate::present::check(reader, f, r.format.as_deref(), doc_values, by_pattern)? {
                 continue;
@@ -841,6 +845,7 @@ pub fn describe(q: &Q) -> String {
         Q::MoreLikeThis(_) => "more_like_this".into(),
         Q::Positional(p, _) => format!("{}:positional", p.field),
         Q::Knn(knn) => format!("KnnVectorQuery:{}", knn.field),
+        Q::Listed(l) => format!("{}:(...)", l.field.as_deref().unwrap_or("_id")),
         Q::KnnDocs(_) => "within top k documents".into(),
         Q::Nested(n) => format!("ToParentBlockJoinQuery ({})", describe(&n.query)),
     }

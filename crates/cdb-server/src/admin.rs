@@ -2,6 +2,7 @@
 //! `_resolve/index`, cluster settings and the informational endpoints clients probe (`_license`, `_xpack`).
 //! Numbers come from the shards this node holds.
 use crate::api::{body_json, format_bytes, ok, Server};
+use crate::cat::{size, Cell};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use crate::index::Index;
@@ -9,7 +10,7 @@ use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 
 /// Process start, for uptimes.
-static STARTED: cdb_common::sync::LazyLock<(std::time::Instant, u128)> =
+pub(crate) static STARTED: cdb_common::sync::LazyLock<(std::time::Instant, u128)> =
     cdb_common::sync::LazyLock::new(|| (std::time::Instant::now(), crate::util::now_ms()));
 
 pub fn mark_started() {
@@ -22,7 +23,7 @@ pub(crate) struct IndexNumbers {
     pub(crate) docs: u64,
     pub(crate) deleted: u64,
     pub(crate) bytes: u64,
-    segments: u64,
+    pub(crate) segments: u64,
     /// shards merging now
     merging: u64,
 }
@@ -83,7 +84,7 @@ pub(crate) fn rollover_numbers_of(shards: &[IndexNumbers]) -> (u64, u64, u64) {
     (total, size, docs)
 }
 
-fn replicas(i: &Index) -> u32 {
+pub(crate) fn replicas(i: &Index) -> u32 {
     i.settings.read().map(|s| s.replicas).unwrap_or(0)
 }
 
@@ -414,54 +415,6 @@ pub fn segments(srv: &Server, expr: Option<&str>) -> EsResult<Response> {
     ok(json!({"_shards": shards_header(&list), "indices": indices}))
 }
 
-/// `GET /_recovery`, `/{index}/_recovery`: every shard of a single node is recovered from its own store.
-pub fn recovery(srv: &Server, expr: Option<&str>) -> EsResult<Response> {
-    let list = srv.cat().resolve(expr.unwrap_or("_all"), true)?;
-    let mut out = Map::new();
-    for i in &list {
-        let n = numbers(srv, i);
-        let shards: Vec<J> = i
-            .shards
-            .iter()
-            .map(|s| {
-                json!({
-                    "id": s.id, "type": "EXISTING_STORE", "stage": "DONE", "primary": true,
-                    "start_time_in_millis": STARTED.1 as u64, "stop_time_in_millis": STARTED.1 as u64,
-                    "total_time_in_millis": 0,
-                    "source": {"bootstrap_new_history_uuid": false},
-                    "target": {"id": crate::obs::node_id(), "host": "127.0.0.1", "name": srv.conf.node_name},
-                    "index": {
-                        "size": {"total_in_bytes": n.bytes, "reused_in_bytes": n.bytes, "recovered_in_bytes": 0, "percent": "100.0%"},
-                        "files": {"total": n.segments, "reused": n.segments, "recovered": 0, "percent": "100.0%"},
-                        "total_time_in_millis": 0, "source_throttle_time_in_millis": 0, "target_throttle_time_in_millis": 0
-                    },
-                    "translog": {"recovered": 0, "total": 0, "percent": "100.0%", "total_on_start": 0, "total_time_in_millis": 0},
-                    "verify_index": {"check_index_time_in_millis": 0, "total_time_in_millis": 0}
-                })
-            })
-            .collect();
-        out.insert(i.name.clone(), json!({ "shards": shards }));
-    }
-    ok(J::Object(out))
-}
-
-/// `GET|POST /{index}/_search_shards`.
-pub fn search_shards(srv: &Server, expr: Option<&str>) -> EsResult<Response> {
-    let list = srv.cat().resolve(expr.unwrap_or("_all"), true)?;
-    let mut shards = Vec::new();
-    let mut indices = Map::new();
-    for i in &list {
-        indices.insert(i.name.clone(), json!({}));
-        for s in &i.shards {
-            shards.push(json!([{
-                "state": "STARTED", "primary": true, "node": crate::obs::node_id(), "relocating_node": null,
-                "shard": s.id, "index": i.name, "allocation_id": {"id": format!("{}-{}", i.uuid, s.id)}
-            }]));
-        }
-    }
-    ok(json!({"nodes": {crate::obs::node_id(): node_brief(srv)}, "indices": indices, "shards": shards}))
-}
-
 fn node_brief(srv: &Server) -> J {
     json!({
         "name": srv.conf.node_name, "ephemeral_id": crate::obs::node_id(),
@@ -557,7 +510,7 @@ pub fn cluster_settings_get(srv: &Server, req: &Request) -> EsResult<Response> {
     ok(out)
 }
 
-fn nest(flat: &J) -> J {
+pub(crate) fn nest(flat: &J) -> J {
     crate::mapping::nest_settings(flat.as_object().into_iter().flatten())
 }
 
@@ -948,34 +901,24 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
     }))
 }
 
-/// `GET /_nodes[/...]`: description of this node.
-pub fn nodes_info(srv: &Server, req: &Request) -> EsResult<Response> {
-    let mut settings = json!({"cluster.name": srv.conf.cluster_name, "node.name": srv.conf.node_name});
-    if !req.flag("flat_settings") {
-        settings = nest(&settings);
-    }
+/// What `_nodes` tells of this node (name, address, roles and attributes are of the [`crate::layout`]).
+pub(crate) fn node_info(srv: &Server) -> J {
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    ok(json!({
-        "_nodes": {"total": 1, "successful": 1, "failed": 0},
-        "cluster_name": srv.conf.cluster_name,
-        "nodes": {crate::obs::node_id(): {
-            "name": srv.conf.node_name, "transport_address": "127.0.0.1:9300", "host": "127.0.0.1", "ip": "127.0.0.1",
-            "version": srv.conf.version, "build_flavor": "default", "build_type": "ryntar", "build_hash": "ryntar",
-            "roles": ROLES, "attributes": {},
-            "settings": settings,
-            "os": {"name": std::env::consts::OS, "arch": std::env::consts::ARCH, "available_processors": cpus, "allocated_processors": cpus},
-            "process": {"id": std::process::id(), "mlockall": false},
-            "jvm": {"pid": std::process::id(), "version": "n/a", "vm_name": "none (native)", "start_time_in_millis": STARTED.1 as u64, "mem": {"heap_max_in_bytes": srv.budget.limit()}},
-            "thread_pool": {"search": {"type": "fixed", "size": srv.pool.current_num_threads(), "queue_size": 1000}},
-            "transport": {"bound_address": ["127.0.0.1:9300"], "publish_address": "127.0.0.1:9300", "profiles": {}},
-            "http": {"bound_address": ["127.0.0.1:9200"], "publish_address": "127.0.0.1:9200", "max_content_length_in_bytes": 104857600},
-            "plugins": [], "modules": [], "ingest": {"processors": []}, "aggregations": {}
-        }}
-    }))
+    json!({
+        "version": srv.conf.version, "build_flavor": "default", "build_type": "ryntar", "build_hash": "ryntar",
+        "settings": {"cluster.name": srv.conf.cluster_name, "node.name": srv.conf.node_name},
+        "os": {"name": std::env::consts::OS, "arch": std::env::consts::ARCH, "available_processors": cpus, "allocated_processors": cpus},
+        "process": {"id": std::process::id(), "mlockall": false},
+        "jvm": {"pid": std::process::id(), "version": "n/a", "vm_name": "none (native)", "start_time_in_millis": STARTED.1 as u64, "mem": {"heap_max_in_bytes": srv.budget.limit()}},
+        "thread_pool": {"search": {"type": "fixed", "size": srv.pool.current_num_threads(), "queue_size": 1000}},
+        "transport": {"bound_address": ["127.0.0.1:9300"], "publish_address": "127.0.0.1:9300", "profiles": {}},
+        "http": {"bound_address": ["127.0.0.1:9200"], "publish_address": "127.0.0.1:9200", "max_content_length_in_bytes": 104857600},
+        "plugins": [], "modules": [], "ingest": {"processors": []}, "aggregations": {}
+    })
 }
 
-/// `GET /_nodes/stats[/...]`.
-pub fn nodes_stats(srv: &Server) -> EsResult<Response> {
+/// What `_nodes/stats` tells of this node.
+pub(crate) fn node_stats(srv: &Server) -> J {
     let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
     let mut total = IndexNumbers {
         docs: 0,
@@ -996,13 +939,8 @@ pub fn nodes_stats(srv: &Server) -> EsResult<Response> {
     let rss = crate::obs::process_rss().unwrap_or(0);
     let heap_max = srv.budget.limit();
     let used = srv.budget.used();
-    ok(json!({
-        "_nodes": {"total": 1, "successful": 1, "failed": 0},
-        "cluster_name": srv.conf.cluster_name,
-        "nodes": {crate::obs::node_id(): {
-            "timestamp": crate::util::now_ms() as u64, "name": srv.conf.node_name,
-            "transport_address": "127.0.0.1:9300", "host": "127.0.0.1", "ip": "127.0.0.1:9300", "roles": ROLES,
-            "attributes": {},
+    json!({
+            "timestamp": crate::util::now_ms() as u64,
             "indices": node_indices_stats(&total, shards),
             "os": {"timestamp": crate::util::now_ms() as u64, "cpu": {"percent": 0}, "mem": {"total_in_bytes": 0, "free_in_bytes": 0, "used_in_bytes": rss, "free_percent": 0, "used_percent": 0}},
             "process": {"timestamp": crate::util::now_ms() as u64, "open_file_descriptors": crate::obs::open_fds().unwrap_or(0), "max_file_descriptors": 0, "cpu": {"percent": 0, "total_in_millis": 0}, "mem": {"total_virtual_in_bytes": rss}},
@@ -1020,60 +958,12 @@ pub fn nodes_stats(srv: &Server) -> EsResult<Response> {
             "script": {"compilations": 0, "cache_evictions": 0, "compilation_limit_triggered": 0},
             "discovery": {"cluster_state_queue": {"total": 0, "pending": 0, "committed": 0}},
             "ingest": {"total": {"count": 0, "time_in_millis": 0, "current": 0, "failed": 0}, "pipelines": {}}
-        }}
-    }))
+    })
 }
 
 /// `GET /_cluster/pending_tasks`.
 pub fn pending_tasks() -> EsResult<Response> {
     ok(json!({"tasks": []}))
-}
-
-/// `GET|POST /_cluster/allocation/explain`: explains the first unassigned shard (a replica that has no second
-/// node to live on), or says that there is none.
-pub fn allocation_explain(srv: &Server, req: &Request) -> EsResult<Response> {
-    let body = body_json(req)?;
-    let cat = srv.cat();
-    let target = match body.get("index").and_then(|x| x.as_str()) {
-        Some(name) => {
-            let i = cat.indices.get(name).ok_or_else(|| EsError::index_not_found(name))?;
-            let primary = body.get("primary").and_then(|x| x.as_bool()).unwrap_or(false);
-            Some((
-                i.clone(),
-                body.get("shard").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
-                primary,
-            ))
-        }
-        None => cat
-            .indices
-            .values()
-            .find(|i| replicas(i) > 0)
-            .map(|i| (i.clone(), 0, false)),
-    };
-    let Some((i, shard, primary)) = target else {
-        return Err(EsError::illegal(
-            "There are no unassigned shards in this cluster. Specify an assigned shard in the request body to explain its allocation.",
-        ));
-    };
-    if primary || replicas(&i) == 0 {
-        return ok(json!({
-            "index": i.name, "shard": shard, "primary": true, "current_state": "started",
-            "current_node": {"id": crate::obs::node_id(), "name": srv.conf.node_name, "transport_address": "127.0.0.1:9300"},
-            "can_remain_on_current_node": "yes", "can_rebalance_cluster": "no", "can_rebalance_to_other_node": "no",
-            "rebalance_explanation": "Elasticsearch is not allowed to allocate or rebalance this shard to another node. If you expect this shard to be rebalanced to another node, find this node in the node-by-node explanation and address the reasons which prevent Elasticsearch from rebalancing this shard there."
-        }));
-    }
-    ok(json!({
-        "index": i.name, "shard": shard, "primary": false, "current_state": "unassigned",
-        "unassigned_info": {"reason": "INDEX_CREATED", "last_allocation_status": "no_attempt"},
-        "can_allocate": "no",
-        "allocate_explanation": "Elasticsearch isn't allowed to allocate this shard to any of the nodes in the cluster. Choose a node to which you expect this shard to be allocated, find this node in the node-by-node explanation, and address the reasons which prevent Elasticsearch from allocating this shard there.",
-        "node_allocation_decisions": [{
-            "node_id": crate::obs::node_id(), "node_name": srv.conf.node_name, "transport_address": "127.0.0.1:9300",
-            "node_decision": "no",
-            "deciders": [{"decider": "same_shard", "decision": "NO", "explanation": format!("a copy of this shard is already allocated to this node [[{}][{shard}], node[{}], [P], s[STARTED]]", i.name, crate::obs::node_id())}]
-        }]
-    }))
 }
 
 /// `GET /_license`, `/_xpack`: there is no licensing; clients that ask get the open tier.
@@ -1102,60 +992,18 @@ pub fn xpack(srv: &Server) -> EsResult<Response> {
 // ---------------------------------------------------------------------------------------------------------
 // _cat
 
-fn hms(epoch_s: u64) -> String {
+pub(crate) fn hms(epoch_s: u64) -> String {
     let d = epoch_s % 86_400;
     format!("{:02}:{:02}:{:02}", d / 3600, d % 3600 / 60, d % 60)
 }
 
-/// Sorts table rows by the `s` parameter (`column[:desc]`, comma-separated).
-fn sort_rows(req: &Request, cols: &[&str], rows: &mut [Vec<String>]) {
-    let Some(spec) = req.param("s") else { return };
-    let keys: Vec<(usize, bool)> = spec
-        .split(',')
-        .filter_map(|k| {
-            let (name, desc) = match k.rsplit_once(':') {
-                Some((n, o)) => (n, o == "desc"),
-                None => (k, false),
-            };
-            cols.iter().position(|c| *c == name).map(|i| (i, desc))
-        })
-        .collect();
-    rows.sort_by(|a, b| {
-        for (i, desc) in &keys {
-            let o = match (a[*i].parse::<f64>(), b[*i].parse::<f64>()) {
-                (Ok(x), Ok(y)) => x.total_cmp(&y),
-                (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-                (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-                _ => a[*i].cmp(&b[*i]),
-            };
-            let o = if *desc { o.reverse() } else { o };
-            if o != std::cmp::Ordering::Equal {
-                return o;
-            }
-        }
-        std::cmp::Ordering::Equal
-    });
-}
-
-pub(crate) fn table(req: &Request, cols: &[&str], rows: Vec<Vec<String>>) -> EsResult<Response> {
-    aligned(req, cols, cols.len(), rows)
-}
-
-/// A table whose columns from `right` on are aligned to the right.
-fn aligned(req: &Request, cols: &[&str], right: usize, mut rows: Vec<Vec<String>>) -> EsResult<Response> {
-    if req.flag("help") {
-        let width = cols.iter().map(|c| c.len()).max().unwrap_or(0);
-        let text: String = cols.iter().map(|c| format!("{c:<width$} | | {c}\n")).collect();
-        return Ok(Response::text(200, text));
-    }
-    sort_rows(req, cols, &mut rows);
-    Server::cat_aligned(req, cols, right, rows)
+pub(crate) fn table<C: Into<Cell>>(req: &Request, cols: &[&str], rows: Vec<Vec<C>>) -> EsResult<Response> {
+    crate::cat::table(req, cols, cols.len(), rows)
 }
 
 /// `GET /_cat` and the `_cat/*` tables that describe a single node.
 pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
     let now_s = (crate::util::now_ms() / 1000) as u64;
-    let node = crate::obs::node_id();
     let name = srv.conf.node_name.as_str();
     match parts {
         [] => {
@@ -1187,54 +1035,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             }
             Ok(Response::text(200, out))
         }
-        ["health"] => {
-            let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
-            let health = Index::health_of_all(&list);
-            let primaries: u64 = list.iter().map(|i| i.shard_count() as u64).sum();
-            let unassigned: u64 = list.iter().map(|i| i.shard_count() as u64 * replicas(i) as u64).sum();
-            let pct = if primaries + unassigned == 0 {
-                100.0
-            } else {
-                primaries as f64 * 100.0 / (primaries + unassigned) as f64
-            };
-            table(
-                req,
-                &[
-                    "epoch",
-                    "timestamp",
-                    "cluster",
-                    "status",
-                    "node.total",
-                    "node.data",
-                    "shards",
-                    "pri",
-                    "relo",
-                    "init",
-                    "unassign",
-                    "unassign.pri",
-                    "pending_tasks",
-                    "max_task_wait_time",
-                    "active_shards_percent",
-                ],
-                vec![vec![
-                    now_s.to_string(),
-                    hms(now_s),
-                    srv.conf.cluster_name.clone(),
-                    health.into(),
-                    "1".into(),
-                    "1".into(),
-                    primaries.to_string(),
-                    primaries.to_string(),
-                    "0".into(),
-                    "0".into(),
-                    unassigned.to_string(),
-                    "0".into(),
-                    "0".into(),
-                    "-".into(),
-                    format!("{pct:.1}%"),
-                ]],
-            )
-        }
+        ["health"] => crate::layout::cat_health(srv, req),
         ["count"] | ["count", _] => {
             // (a count as any other: through the filters of aliases, and from every node)
             let path = parts.get(1).map_or("/_count".to_string(), |i| {
@@ -1247,45 +1048,12 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
                 vec![vec![now_s.to_string(), hms(now_s), n.to_string()]],
             )
         }
-        ["master"] => table(
-            req,
-            &["id", "host", "ip", "node"],
-            vec![vec![node.into(), "127.0.0.1".into(), "127.0.0.1".into(), name.into()]],
-        ),
-        ["nodes"] => {
-            let heap_max = srv.budget.limit().max(1);
-            table(
-                req,
-                &[
-                    "ip",
-                    "heap.percent",
-                    "ram.percent",
-                    "cpu",
-                    "load_1m",
-                    "load_5m",
-                    "load_15m",
-                    "node.role",
-                    "master",
-                    "name",
-                ],
-                vec![vec![
-                    "127.0.0.1".into(),
-                    (srv.budget.used() * 100 / heap_max).to_string(),
-                    "0".into(),
-                    "0".into(),
-                    "0.00".into(),
-                    "0.00".into(),
-                    "0.00".into(),
-                    "dim".into(),
-                    "*".into(),
-                    name.into(),
-                ]],
-            )
-        }
-        ["nodeattrs"] => table(req, &["node", "host", "ip", "attr", "value"], vec![]),
-        ["plugins"] => table(req, &["name", "component", "version"], vec![]),
-        ["pending_tasks"] => table(req, &["insertOrder", "timeInQueue", "priority", "source"], vec![]),
-        ["tasks"] => table(
+        ["master"] => crate::layout::cat_master(srv, req),
+        ["nodes"] => crate::layout::cat_nodes(srv, req),
+        ["nodeattrs"] => table::<&str>(req, &["node", "host", "ip", "attr", "value"], vec![]),
+        ["plugins"] => table::<&str>(req, &["name", "component", "version"], vec![]),
+        ["pending_tasks"] => table::<&str>(req, &["insertOrder", "timeInQueue", "priority", "source"], vec![]),
+        ["tasks"] => table::<&str>(
             req,
             &[
                 "action",
@@ -1300,9 +1068,9 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             ],
             vec![],
         ),
-        ["fielddata"] | ["fielddata", _] => table(req, &["id", "host", "ip", "node", "field", "size"], vec![]),
-        ["repositories"] => aligned(req, &["id", "type"], 1, crate::snapshot::cat_repositories(srv)),
-        ["snapshots"] | ["snapshots", _] => aligned(
+        ["fielddata"] | ["fielddata", _] => table::<&str>(req, &["id", "host", "ip", "node", "field", "size"], vec![]),
+        ["repositories"] => crate::cat::table(req, &["id", "type"], 1, crate::snapshot::cat_repositories(srv)),
+        ["snapshots"] | ["snapshots", _] => crate::cat::table(
             req,
             &[
                 "id",
@@ -1324,97 +1092,10 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
         ["thread_pool"] | ["thread_pool", _] => table(
             req,
             &["node_name", "name", "active", "queue", "rejected"],
-            vec![
-                vec![name.into(), "search".into(), "0".into(), "0".into(), "0".into()],
-                vec![name.into(), "write".into(), "0".into(), "0".into(), "0".into()],
-            ],
+            vec![vec![name, "search", "0", "0", "0"], vec![name, "write", "0", "0", "0"]],
         ),
-        ["allocation"] | ["allocation", _] => {
-            let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
-            let shards: u64 = list.iter().map(|i| i.shard_count() as u64).sum();
-            let unassigned: u64 = list.iter().map(|i| i.shard_count() as u64 * replicas(i) as u64).sum();
-            let bytes: u64 = list.iter().map(|i| numbers(srv, i).bytes).sum();
-            let mut rows = vec![vec![
-                shards.to_string(),
-                "0".into(),
-                format_bytes(bytes),
-                format_bytes(bytes),
-                crate::obs::disk_used().map_or("".into(), format_bytes),
-                "".into(),
-                "".into(),
-                "".into(),
-                "127.0.0.1".into(),
-                "127.0.0.1".into(),
-                name.into(),
-                "dim".into(),
-            ]];
-            if unassigned > 0 {
-                let mut r = vec![String::new(); 12];
-                r[0] = unassigned.to_string();
-                r[10] = "UNASSIGNED".into();
-                rows.push(r);
-            }
-            table(
-                req,
-                &[
-                    "shards",
-                    "shards.undesired",
-                    "disk.indices.forecast",
-                    "disk.indices",
-                    "disk.used",
-                    "disk.avail",
-                    "disk.total",
-                    "disk.percent",
-                    "host",
-                    "ip",
-                    "node",
-                    "node.role",
-                ],
-                rows,
-            )
-        }
-        ["shards"] | ["shards", _] => {
-            let list = srv.cat().resolve(parts.get(1).copied().unwrap_or("_all"), true)?;
-            let mut rows = Vec::new();
-            let mut left = MAX_LISTED;
-            for i in &list {
-                for s in &i.shards {
-                    let snap = s.snapshot();
-                    let bytes = i.shard_store_bytes(s.id, &snap);
-                    rows.push(vec![
-                        i.name.clone(),
-                        s.id.to_string(),
-                        "p".into(),
-                        "STARTED".into(),
-                        snap.docs().to_string(),
-                        format_bytes(bytes),
-                        format_bytes(bytes),
-                        "127.0.0.1".into(),
-                        name.to_string(),
-                    ]);
-                    for _ in 0..list_some(&mut left, replicas(i) as usize) {
-                        rows.push(vec![
-                            i.name.clone(),
-                            s.id.to_string(),
-                            "r".into(),
-                            "UNASSIGNED".into(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                        ]);
-                    }
-                }
-            }
-            table(
-                req,
-                &[
-                    "index", "shard", "prirep", "state", "docs", "store", "dataset", "ip", "node",
-                ],
-                rows,
-            )
-        }
+        ["allocation"] | ["allocation", _] => crate::layout::cat_allocation(srv, req, parts.get(1).copied()),
+        ["shards"] | ["shards", _] => crate::layout::cat_shards(srv, req, parts.get(1).copied()),
         ["segments"] | ["segments", _] => {
             let list = srv.cat().resolve(parts.get(1).copied().unwrap_or("_all"), true)?;
             let mut rows = Vec::new();
@@ -1427,42 +1108,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             }
             segments_table(req, rows)
         }
-        ["recovery"] | ["recovery", _] => {
-            let list = srv.cat().resolve(parts.get(1).copied().unwrap_or("_all"), true)?;
-            let rows = list
-                .iter()
-                .flat_map(|i| {
-                    i.shards.iter().map(move |s| {
-                        vec![
-                            i.name.clone(),
-                            s.id.to_string(),
-                            "0s".into(),
-                            "existing_store".into(),
-                            "done".into(),
-                            "n/a".into(),
-                            "n/a".into(),
-                            "127.0.0.1".into(),
-                            name.to_string(),
-                        ]
-                    })
-                })
-                .collect();
-            table(
-                req,
-                &[
-                    "index",
-                    "shard",
-                    "time",
-                    "type",
-                    "stage",
-                    "source_host",
-                    "source_node",
-                    "target_host",
-                    "target_node",
-                ],
-                rows,
-            )
-        }
+        ["recovery"] | ["recovery", _] => crate::layout::cat_recovery(srv, req, parts.get(1).copied()),
         ["templates"] | ["templates", _] | ["component_templates"] | ["component_templates", _] => {
             let t = srv.templates();
             let pattern = parts.get(1).copied();
@@ -1573,18 +1219,18 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
 }
 
 /// A row of `_cat/segments` from one of `segment_rows`.
-pub(crate) fn segment_cat_row(index: &str, shard: usize, ip: &str, g: &J) -> Vec<String> {
+pub(crate) fn segment_cat_row(index: &str, shard: usize, ip: &str, g: &J) -> Vec<Cell> {
     let n = g["n"].as_u64().unwrap_or(0);
     vec![
-        index.to_string(),
-        shard.to_string(),
+        index.into(),
+        shard.to_string().into(),
         "p".into(),
-        ip.to_string(),
-        format!("_{n}"),
-        n.to_string(),
-        g["docs"].as_u64().unwrap_or(0).to_string(),
-        g["deleted"].as_u64().unwrap_or(0).to_string(),
-        format_bytes(g["bytes"].as_u64().unwrap_or(0)),
+        ip.into(),
+        format!("_{n}").into(),
+        n.to_string().into(),
+        g["docs"].as_u64().unwrap_or(0).to_string().into(),
+        g["deleted"].as_u64().unwrap_or(0).to_string().into(),
+        size(g["bytes"].as_u64().unwrap_or(0)),
         "0".into(),
         "true".into(),
         "true".into(),
@@ -1593,7 +1239,7 @@ pub(crate) fn segment_cat_row(index: &str, shard: usize, ip: &str, g: &J) -> Vec
     ]
 }
 
-pub(crate) fn segments_table(req: &Request, rows: Vec<Vec<String>>) -> EsResult<Response> {
+pub(crate) fn segments_table(req: &Request, rows: Vec<Vec<Cell>>) -> EsResult<Response> {
     table(
         req,
         &[

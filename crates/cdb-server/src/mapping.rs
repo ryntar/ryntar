@@ -127,6 +127,9 @@ pub struct FieldDef {
     pub normalizer: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub norm_ops: Vec<NormOp>,
+    /// `norm_ops` as Lucene does them (indices of analysis version 2)
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub norm_lucene: bool,
     /// `scaling_factor` of a `scaled_float`: values are rounded to a multiple of its reciprocal
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scaling: Option<f64>,
@@ -170,6 +173,10 @@ impl FieldDef {
         let mut out = s.to_string();
         for op in &self.norm_ops {
             out = match op {
+                NormOp::Lowercase if self.norm_lucene => crate::analysis::lower(&out),
+                NormOp::Uppercase if self.norm_lucene => out.chars().map(crate::folding::upper).collect(),
+                NormOp::Trim if self.norm_lucene => out.trim_matches(crate::folding::is_space).to_string(),
+                NormOp::AsciiFolding if self.norm_lucene => crate::folding::ascii(&out),
                 NormOp::Lowercase => out.to_lowercase(),
                 NormOp::Uppercase => out.to_uppercase(),
                 NormOp::Trim => out.trim().to_string(),
@@ -904,6 +911,7 @@ impl Mapping {
                 ignore_malformed: false,
                 normalizer: None,
                 norm_ops: Vec::new(),
+                norm_lucene: false,
                 scaling: None,
                 constant: None,
                 token_count: None,
@@ -1473,7 +1481,7 @@ impl Mapping {
 
     /// Links `copy_to` targets declared after their sources, and resolves normalizers against the analysis
     /// settings of the index. Called whenever the mapping or the settings change.
-    pub fn resolve(&mut self, analysis: &J) -> EsResult<()> {
+    pub fn resolve(&mut self, analysis: &J, version: u32) -> EsResult<()> {
         use std::collections::{HashMap, HashSet};
         let sources: Vec<(String, Vec<String>)> = self
             .fields
@@ -1532,6 +1540,7 @@ impl Mapping {
         for f in self.fields.values_mut() {
             let Some(name) = &f.normalizer else { continue };
             let def = analysis.get("normalizer").and_then(|n| n.get(name));
+            f.norm_lucene = version > 1;
             f.norm_ops = match (name.as_str(), def) {
                 ("lowercase", None) => vec![NormOp::Lowercase],
                 (_, Some(d)) => {

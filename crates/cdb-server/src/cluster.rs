@@ -3953,6 +3953,8 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("GET", ["_stats", metric]) => cluster_stats(n, req, None, Some(metric)),
         ("GET", [idx, "_stats"]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), None),
         ("GET", [idx, "_stats", metric]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), Some(metric)),
+        ("GET", ["_internal", "node", "info"]) => ok(crate::layout::tell(&n.server, crate::layout::Ask::Info)),
+        ("GET", ["_internal", "node", "stats"]) => ok(crate::layout::tell(&n.server, crate::layout::Ask::Stats)),
         ("POST", ["_internal", "shard", "numbers"]) => n.shard_numbers(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "segments"]) => n.shard_segments(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "textstats"]) => {
@@ -4142,13 +4144,10 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         (_, ["_cluster", "health"]) => health(n, req, None),
         (_, ["_cluster", "health", idx]) => health(n, req, Some(idx)),
         ("GET", ["_cluster", "state"]) => ok(shown_state(&n.sm.get())),
-        ("GET", ["_cat", "nodes"]) => cat_nodes(n),
         ("GET", ["_cat", "segments"]) => cat_segments(n, req, None),
         ("GET", ["_cat", "segments", idx]) => cat_segments(n, req, Some(idx)),
         ("GET", ["_segments"]) => segments_api(n, None),
         ("GET", [idx, "_segments"]) if !idx.starts_with('_') => segments_api(n, Some(idx)),
-        ("GET", ["_cat", "shards"]) => cat_shards(n, req, None),
-        ("GET", ["_cat", "shards", idx]) => cat_shards(n, req, Some(idx)),
         ("GET", ["_cluster", "stats"] | ["_cluster", "stats", "nodes", _]) => cluster_wide_stats(n),
         ("GET", ["_cat", "indices"]) => cat_indices(n, req, None),
         ("GET", ["_cat", "indices", idx]) => cat_indices(n, req, Some(idx)),
@@ -4306,6 +4305,10 @@ fn new_index_meta(n: &Node, name: &str, b: &J) -> EsResult<IndexMeta> {
     }
     // validation and parsing as on a single node
     let mut settings = Settings::parse(b.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
+    // (a node of an older version, which may get a copy, would read the settings as those of version 1)
+    if !n.masters_know(3) {
+        settings.analysis_version = 1;
+    }
     settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?;
     let mapping = match b.get("mappings") {
         Some(m) => Mapping::from_json(m)?,
@@ -4813,81 +4816,76 @@ fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     }
 }
 
-fn cat_nodes(n: &Node) -> EsResult<Response> {
+/// The nodes that are alive, for [`crate::layout`].
+pub(crate) fn members(n: &Node) -> Vec<crate::layout::Member> {
     let s = n.sm.get();
-    let leader = n.raft.as_ref().and_then(|r| r.leader()).map(|l| l.0).or_else(|| {
-        n.conf.masters.iter().find_map(|(_, a)| {
-            n.internal_get(&crate::tls::peer_url(a, "/_internal/raft/status"))
-                .call()
-                .ok()
-                .and_then(|r| serde_json::from_slice::<J>(&bytes_of(r).ok()?).ok())
-                .and_then(|v| v["leader"].as_str().map(String::from))
+    let alive = s.nodes.iter().filter(|(_, x)| x.alive);
+    alive
+        .map(|(id, x)| crate::layout::Member {
+            id: id.clone(),
+            name: id.clone(),
+            addr: x.addr.clone(),
+            zone: x.zone.clone(),
+            master: x.master,
+            data: x.data,
+            draining: x.draining,
         })
-    });
-    let mut out = String::new();
-    for (id, x) in &s.nodes {
-        let roles = format!("{}{}c", if x.master { "m" } else { "" }, if x.data { "d" } else { "" });
-        let star = if leader.as_deref() == Some(id.as_str()) {
-            "*"
-        } else {
-            "-"
-        };
-        out.push_str(&format!(
-            "{} {} {} {} {}{}\n",
-            x.addr,
-            roles,
-            star,
-            id,
-            x.zone,
-            if x.alive { "" } else { " DOWN" }
-        ));
-    }
-    Ok(Response::text(200, out))
+        .collect()
 }
 
-fn cat_shards(n: &Node, req: &Request, only: Option<&&str>) -> EsResult<Response> {
-    let s = n.sm.get();
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let wanted = match only {
-        Some(e) => Some(
-            n.server
-                .cat()
-                .resolve(e, true)?
-                .iter()
-                .map(|i| i.name.clone())
-                .collect::<Vec<String>>(),
-        ),
-        None => None,
+/// The elected master, which a node that is none asks the masters for.
+pub(crate) fn leader_of(n: &Node) -> Option<String> {
+    n.raft.as_ref().and_then(|r| r.leader()).map(|l| l.0).or_else(|| {
+        n.conf.masters.iter().find_map(|(_, a)| {
+            let v = ask_node(n, a, "/_internal/raft/status").ok()?;
+            v["leader"].as_str().map(String::from)
+        })
+    })
+}
+
+/// A GET of the internal protocol; a node that does not answer soon is one that failed.
+pub(crate) fn ask_node(n: &Node, addr: &str, path: &str) -> EsResult<J> {
+    let r = n.internal_get(&crate::tls::peer_url(addr, path));
+    answer_of(addr, r.timeout(Duration::from_secs(10)).call())
+}
+
+/// Where the copies of these indices are, with the numbers of their shards when they are asked for.
+pub(crate) fn shards_of(n: &Node, list: &[Arc<Index>], measured: bool) -> Vec<crate::layout::IndexOf> {
+    let mut numbers = match measured {
+        true => numbers_of(n, list.iter().map(|i| &**i)),
+        false => HashMap::new(),
     };
-    let mut left = crate::admin::MAX_LISTED;
-    for (name, im) in &s.indices {
-        if wanted.as_ref().is_some_and(|w: &Vec<String>| !w.contains(name)) {
-            continue;
-        }
-        for (sh, r) in im.routing.iter().enumerate() {
-            for c in r.copies() {
-                let p = if r.primary.as_deref() == Some(c.as_str()) {
-                    "p"
-                } else {
-                    "r"
-                };
-                let st = if r.is_started(&c) { "STARTED" } else { "INITIALIZING" };
-                rows.push(vec![name.clone(), sh.to_string(), p.into(), st.into(), c]);
+    let s = n.sm.get();
+    let alive = |id: &str| s.nodes.get(id).is_some_and(|x| x.alive);
+    let mut out = Vec::new();
+    for i in list {
+        let Some(im) = s.indices.get(&i.name) else { continue };
+        let mut numbers = numbers.remove(&im.uuid).unwrap_or_default().into_iter();
+        let shards = im.routing.iter().map(|r| {
+            let copies = r.copies();
+            // (the copy of a node that left is not there any more, whether its place is given to another or not yet)
+            let copies = copies.into_iter().enumerate().filter(|(_, c)| alive(c));
+            let copies: Vec<_> = copies
+                .map(|(k, c)| crate::layout::CopyOf {
+                    primary: k == 0 && r.primary.is_some(),
+                    started: r.is_started(&c),
+                    id: format!("{}-{}", im.uuid, r.alloc.get(&c).copied().unwrap_or(0)),
+                    node: c,
+                })
+                .collect();
+            let replicas = copies.iter().filter(|c| !c.primary).count();
+            crate::layout::ShardOf {
+                copies,
+                missing: (im.replicas as usize).saturating_sub(replicas),
+                numbers: numbers.next().flatten(),
             }
-            // (an index of an older version may ask for 2^31)
-            let missing = (im.replicas as usize).saturating_sub(r.replicas.len());
-            for _ in 0..crate::admin::list_some(&mut left, missing) {
-                rows.push(vec![
-                    name.clone(),
-                    sh.to_string(),
-                    "r".into(),
-                    "UNASSIGNED".into(),
-                    String::new(),
-                ]);
-            }
-        }
+        });
+        out.push(crate::layout::IndexOf {
+            name: i.name.clone(),
+            shards: shards.collect(),
+        });
     }
-    crate::admin::table(req, &["index", "shard", "prirep", "state", "node"], rows)
+    out
 }
 
 // ---- write
@@ -6883,21 +6881,21 @@ fn cat_indices(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response
             pri
         };
         rows.push(vec![
-            health.to_string(),
+            health.into(),
             "open".into(),
-            i.name.clone(),
-            im.uuid.clone(),
-            im.shards.to_string(),
-            im.replicas.to_string(),
-            shown(sum(|x| x.docs)),
-            shown(sum(|x| x.deleted)),
-            crate::api::format_bytes(total),
-            crate::api::format_bytes(pri),
-            crate::api::format_bytes(pri),
+            i.name.clone().into(),
+            im.uuid.clone().into(),
+            im.shards.to_string().into(),
+            im.replicas.to_string().into(),
+            shown(sum(|x| x.docs)).into(),
+            shown(sum(|x| x.deleted)).into(),
+            crate::cat::size(total),
+            crate::cat::size(pri),
+            crate::cat::size(pri),
         ]);
     }
     rows.sort_by(|a, b| a[2].cmp(&b[2]));
-    crate::api::Server::cat_table(
+    crate::admin::table(
         req,
         &[
             "health",

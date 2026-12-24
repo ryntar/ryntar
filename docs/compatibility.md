@@ -82,11 +82,11 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_aliases` (add / remove / remove_index, atomic), `/{index}/_alias/{name}`, `GET _alias` | yes, with filters and `routing` / `index_routing` / `search_routing` |
 | custom `routing` | a document with a routing lives on the shard of its routing (Elasticsearch's murmur3 placement); `GET` / `_update` / `DELETE` take `routing`; a search `routing` (or an alias's `search_routing`) searches only the shards it leads to (`scripts/compat/dfs.txt`). Indices made by versions before 2026-12-04 place every document by `_id` and refuse search routing over several shards |
 | `search_type` | `query_then_fetch`, `dfs_query_then_fetch` (term statistics of all shards; in cluster mode a DFS phase between nodes, also for a search with a `knn` section and a query) |
-| `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool`, `_cat/repositories`, `_cat/snapshots[/{repo}]` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`); `format=json`, `h=`, `v`, `s=`, `help` | yes |
+| `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool`, `_cat/repositories`, `_cat/snapshots[/{repo}]` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`); `format=json`, `h=` (names, short names, patterns), `v`, `s=`, `bytes=`, `help` | yes; every column of ES that this server does not know is left out of the answer, and refused in `s=` |
 | `_mget` (`docs` / `ids`, per-document `_source`, `routing`, `stored_fields`, `version`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `index_filter`, `include_unmapped`), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
 | `_stats` and `/{index}/_stats[/{metric}]` (`level=cluster\|indices\|shards`; a shard entry has `routing` and the statistics, without `commit`, `seq_no`, `retention_leases`, `shard_path`), `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
 | `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; cluster settings are stored and returned but do not change limits yet |
-| `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state`, `_cat/nodes` and `_cat/shards` print the cluster's own routing state |
+| `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state` prints the cluster's own routing state. `_cat/*`, `_nodes` (by names, roles, `_local`, `_master`; with the metrics asked for), `_recovery`, `_search_shards` and `_cluster/allocation/explain` describe every node and copy, whichever node is asked |
 | snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`, `s3`), `_verify`, `_cleanup`, create / list / `_status` / delete / `_restore` | yes, on a single node and in cluster mode; see "Snapshots" |
 | `_search` GET/POST, `_count`, `_msearch` | yes |
 | PIT: `POST /{index}/_pit?keep_alive`, search with `pit`, `DELETE /_pit` | yes |
@@ -335,6 +335,12 @@ error. Groups nest up to 256 levels.
 
 `has_child`, `has_parent`, `parent_id` (over a `join` field), `percolate` (over a `percolator` field) and
 `rank_feature` are served.
+
+* A `join` holds within an index: parents and children of other indices do not meet. An index without the `join` or
+  `percolator` field a query or an aggregation names has no hits, where ES reports its shards as failed. `parent_id` scores
+  by the children alone (in ES the parent's own document counts as one of them). A `has_child`
+  or `has_parent` whose inner query matches more than 10,000 documents is refused.
+* `percolate` reads the document as each index maps it. `boost` of the query has no effect, as in ES.
 
 Not supported — a "not supported" error: `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
 and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `semantic`,
@@ -684,17 +690,20 @@ thousands of words built from its own suffix tables (2,500 to 74,000 per languag
 `_analyze` over an array of texts numbers positions and offsets as Elasticsearch does (a position gap of 100,
 none for the plugin analyzers; one offset unit between values), reports the `type` the tokenizer or filter gives, and `positionLength` when it is
 not 1. It takes `tokenizer`, `filter` and `char_filter` by name or as inline definitions; without a tokenizer the
-text is one token (a normalizer). `explain` and `attributes` are not implemented.
+text is one token (a normalizer). `normalizer` names one of the index, `field` may be a keyword field with one.
+`explain` and `attributes` are refused.
 
-Tokenizers: `standard` (`max_token_length`), `letter`, `icu_tokenizer`, `keyword`, `whitespace`, `edge_ngram` (`token_chars` by Unicode general
-category, like `Character.isLetter`), `thai`, `smartcn_tokenizer`, `kuromoji_tokenizer` (`mode` normal / search /
+Tokenizers: `standard` (`max_token_length`), `letter`, `icu_tokenizer`, `keyword`, `whitespace` (`max_token_length`),
+`edge_ngram` (`token_chars`: the classes, names of Unicode general categories, `custom` with `custom_token_chars`), `thai`, `smartcn_tokenizer`, `kuromoji_tokenizer` (`mode` normal / search /
 extended, `discard_punctuation`, `discard_compound_token`), `nori_tokenizer` (`decompound_mode` none / discard /
 mixed, `discard_punctuation`).
 
-Filters: `lowercase`, `icu_normalizer`, `icu_folding` (checked against ES on 13 scripts), `asciifolding`, `stop`
+Filters: `lowercase` (`language`: greek, irish, turkish), `icu_normalizer` (`name`: nfkc_cf, nfkc, nfc),
+`icu_folding`, `asciifolding` (`preserve_original`) — each compared with ES on every character up to U+1FFFF; those of
+Unicode 17 differ, ES 9.5.7 does not know them; `unicode_set_filter` is refused —, `stop`
 (a named list, a list or a file; `ignore_case`), `porter_stem`, `kstem`, snowball stemmers, `decimal_digit`, `synonym`,
 `synonym_graph`, `flatten_graph`, `word_delimiter`, `word_delimiter_graph`, `dictionary_decompounder`,
-`keyword_marker`, `stemmer_override`, `keep`, `elision`, `edge_ngram`, `shingle`, `cjk_width`,
+`keyword_marker`, `stemmer_override`, `keep`, `elision`, `edge_ngram` (`side`, `preserve_original`), `shingle`, `cjk_width`,
 `kuromoji_baseform`, `kuromoji_part_of_speech` (`stoptags`), `kuromoji_stemmer` (`minimum_length`), `ja_stop`,
 `hiragana_uppercase`, `katakana_uppercase`, `kuromoji_readingform` (`use_romaji`), `kuromoji_number`,
 `kuromoji_completion` (`mode` index / query; at most 4,096 spellings of one token), `nori_part_of_speech`
@@ -790,7 +799,10 @@ directory of Elasticsearch). Without it these settings are refused.
 An index remembers the version its analysis settings were made with, and one made before this was introduced keeps
 its tokens: `synonym` / `synonym_graph` put all words of a group one after another, character filters and the options
 of the built-in analyzers are ignored, and filters that read dictionary attributes act in the tokenizer wherever
-they stand. Its queries do not follow token graphs either (synonym groups are phrases, as they were), except `intervals`. Only the types
+they stand. An index made before 1.3.2 keeps the older rules of `asciifolding`, `icu_folding`, `icu_normalizer` and
+`icu_analyzer` for the letters they treated otherwise (the final sigma of Greek, `й`), its `whitespace` does not cut
+at 255 characters, its keyword normalizers change case by the rules for whole words, and the options of
+`edge_ngram`, `lowercase`, `whitespace` and the ICU filters it was given are not read. Its queries do not follow token graphs either (synonym groups are phrases, as they were), except `intervals`. Only the types
 and position lengths `_analyze` shows are new. Reindexing brings the rest.
 
 Scores are computed the same way for all indexes; see "Scores" below for what changed in them.

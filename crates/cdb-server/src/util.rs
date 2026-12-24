@@ -916,7 +916,10 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
                     let _ = crate::util_fmt::to_writer(&mut *out, k);
                     out.byte(b':');
                     match x {
-                        J::String(s) if (k == "_source" || k == "text") && s.starts_with(mark) => {
+                        J::String(s)
+                            if (k == "_source" || k == "text" || k.starts_with(crate::percolate::SLOT))
+                                && s.starts_with(mark) =>
+                        {
                             out.bytes(&s.as_bytes()[mark.len()..])
                         }
                         other => walk(other, mark, out),

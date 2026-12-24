@@ -2305,3 +2305,85 @@ fn groups_and_failed_shards_in_a_cluster() {
         assert_eq!(c.try_call(node, "POST", "/t/_search", hl).unwrap().0, 400);
     }
 }
+
+/// What tells about nodes and shards tells about those of the whole cluster, whichever node is asked.
+#[test]
+fn every_node_and_copy_is_described() {
+    let c = Cluster::start("described");
+    let m = r#"{"settings":{"number_of_shards":2,"number_of_replicas":1,"refresh_interval":"-1"}}"#;
+    c.call(0, "PUT", "/d", m);
+    c.call(
+        0,
+        "PUT",
+        "/far",
+        r#"{"settings":{"number_of_shards":1,"number_of_replicas":5}}"#,
+    );
+    c.call(0, "PUT", "/d/_doc/1?refresh=true", r#"{"a":1}"#);
+    let green = "/_cluster/health/d?wait_for_status=green&timeout=30s";
+    assert_eq!(c.call(1, "GET", green, "")["timed_out"], false);
+    let count = |v: &J| v.as_array().map_or(0, Vec::len);
+    for n in 0..3 {
+        let nodes = c.call(n, "GET", "/_cat/nodes?format=json&h=name,master,heap.percent", "");
+        let masters = nodes.as_array().unwrap().iter().filter(|x| x["master"] == "*");
+        assert_eq!((count(&nodes), masters.count()), (3, 1), "{nodes}");
+        assert!(
+            nodes.as_array().unwrap().iter().all(|x| x["heap.percent"] != ""),
+            "{nodes}"
+        );
+        let h = c.call(n, "GET", "/_cat/health?format=json", "");
+        let of = |k: &str| h[0][k].as_str().unwrap().to_string();
+        assert_eq!(
+            (of("node.total"), of("node.data"), of("pri")),
+            ("3".into(), "3".into(), "3".into()),
+            "{h}"
+        );
+        assert_eq!(of("status"), "yellow", "{h}");
+        let master = c.call(n, "GET", "/_cat/master?format=json", "");
+        assert!(master[0]["id"].as_str().is_some_and(|x| x != "-"), "{master}");
+        for path in ["/_nodes", "/_nodes/stats"] {
+            let r = c.call(n, "GET", path, "");
+            assert_eq!(
+                r["_nodes"],
+                serde_json::json!({"total": 3, "successful": 3, "failed": 0}),
+                "{r}"
+            );
+            assert_eq!(r["nodes"].as_object().unwrap().len(), 3);
+        }
+        assert_eq!(c.call(n, "GET", "/_nodes/_master/os", "")["_nodes"]["total"], 1);
+        assert_eq!(c.call(n, "GET", "/_nodes/_local/stats/os", "")["_nodes"]["total"], 1);
+        let r = c.call(n, "GET", "/d/_recovery", "");
+        assert_eq!(count(&r["d"]["shards"]), 4, "{r}");
+        let peers = r["d"]["shards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["type"] == "PEER");
+        assert!(
+            peers.clone().all(|s| s["source"]["id"] != s["target"]["id"]) && peers.count() == 2,
+            "{r}"
+        );
+        assert_eq!(count(&c.call(n, "GET", "/_cat/recovery/d?format=json", "")), 4);
+        let r = c.call(n, "GET", "/d/_search_shards", "");
+        assert!(r["shards"].as_array().unwrap().iter().all(|s| count(s) == 2), "{r}");
+        let r = c.call(n, "GET", "/_cat/shards/d?format=json", "");
+        let docs = |x: &J| x["docs"].as_str().unwrap().parse::<u64>().unwrap();
+        assert_eq!(r.as_array().unwrap().iter().map(docs).sum::<u64>(), 2, "{r}");
+        let r = c.call(n, "GET", "/_cat/allocation?format=json", "");
+        let shards = |x: &J| x["shards"].as_str().unwrap().parse::<u64>().unwrap();
+        assert_eq!(
+            (count(&r), r.as_array().unwrap().iter().map(shards).sum::<u64>()),
+            (4, 10),
+            "{r}"
+        );
+        let r = c.call(n, "GET", "/_cluster/allocation/explain", "");
+        assert_eq!(
+            (r["index"].as_str(), r["primary"].as_bool()),
+            (Some("far"), Some(false)),
+            "{r}"
+        );
+        assert_eq!(count(&r["node_allocation_decisions"]), 3, "{r}");
+        let one = r#"{"index":"d","shard":1,"primary":true}"#;
+        let r = c.call(n, "GET", "/_cluster/allocation/explain", one);
+        assert_eq!(r["current_state"], "started", "{r}");
+    }
+}
