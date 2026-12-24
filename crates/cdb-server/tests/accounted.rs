@@ -644,7 +644,8 @@ fn ask(at: SocketAddr, request: &str) -> (u16, String) {
     let (method, path) = (words.next().expect("a method"), words.next().expect("a path"));
     let body = fill(words.next().unwrap_or(""));
     let mut c = TcpStream::connect(at).expect("connect");
-    c.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    // (a cluster makes a hundred indices of one bulk one after the other, each on its disk)
+    c.set_read_timeout(Some(Duration::from_secs(900))).unwrap();
     let kind = if path.contains("_bulk") {
         "application/x-ndjson"
     } else {
