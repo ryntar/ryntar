@@ -7,9 +7,9 @@
 use crate::error::{EsError, EsResult};
 use crate::query::Q;
 use crate::search::{Cand, SearchReq, ShardExec};
+use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 const DEFAULT_WINDOW: usize = 10;
 /// the default of `index.max_result_window`
@@ -379,6 +379,7 @@ impl Compound {
                 None => {
                     let mut r = r.clone();
                     r.deadline = outer.deadline;
+                    r.until = outer.until;
                     r.indices_boost = outer.indices_boost.clone();
                     let (_, page) = crate::search::search_with(exec, &r, pool, allow_partial)?;
                     let all = if r.knn.is_some() || r.min_score.is_some() {

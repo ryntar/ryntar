@@ -32,11 +32,7 @@ fn read<'c>(c: &'c mut Ctx, key: &[u8]) -> Result<Option<&'c Bytes>, Reply> {
 fn write<'c>(c: &'c mut Ctx, key: &[u8], maxbit: u64) -> Result<(&'c mut Bytes, bool), Reply> {
     let need = (maxbit >> 3) as usize + 1;
     let existed = c.str_of(key)?.map(|s| s.len());
-    c.grow(need.saturating_sub(existed.unwrap_or(0)))?;
-    let s = match c.str_mut(key, true)? {
-        Some(s) => s,
-        None => return Err(syntax()),
-    };
+    let s = c.str_grow(key, need)?;
     let grew = existed.is_none_or(|n| n < need);
     if s.len() < need {
         s.resize(need, 0);
@@ -66,7 +62,6 @@ pub fn setbit(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let old = (s[byte] >> bit) & 1;
     if grew || old != on {
         s[byte] = (s[byte] & !(1 << bit)) | (on << bit);
-        s.reserve(1);
         c.notify(note::STRING, "setbit", &a[1]);
     }
     Reply::Int(old as i64)
@@ -526,19 +521,13 @@ fn run_bitfield(c: &mut Ctx, a: &[Bytes], ro: bool) -> Reply {
     }
     // (a missing key is created even when every operation failed, as in Redis; a longer one is grown)
     if changes > 0 || grew || missing {
-        let len = c.str_of(&a[1]).ok().flatten().map_or(0, |s| s.len());
-        if let Err(e) = c.grow(need.saturating_sub(len)) {
-            return e;
-        }
-        match c.str_mut(&a[1], true) {
-            Ok(Some(d)) => {
+        match c.str_grow(&a[1], need) {
+            Ok(d) => {
                 if d.len() < need {
                     d.resize(need, 0);
                 }
                 d[from..from + buf.len()].copy_from_slice(&buf);
-                d.reserve(1);
             }
-            Ok(None) => return syntax(),
             Err(e) => return e,
         }
     }

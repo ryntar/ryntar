@@ -7,8 +7,8 @@
 //! (other queries, highlighting, ...) is refused rather than answered as if the field were unmapped.
 //! Aggregations and sorting read a column computed from `_source` for every segment (`RuntimeField::column`).
 
+use cdb_common::sync::Arc;
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use serde_json::{json, Map, Value as J};
 

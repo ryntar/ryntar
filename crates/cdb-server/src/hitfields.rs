@@ -5,8 +5,8 @@ use crate::index::{Dv, MultiCol, SegState};
 use crate::mapping::{FType, FieldDef, Mapping};
 use crate::query::{ShardCtx, Q};
 use crate::script::{DocView, Val};
+use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
-use std::sync::Arc;
 
 /// Columns of one segment bound to the fields a script reads: resolved once per segment, read per row.
 pub struct SegBinding {
@@ -552,22 +552,22 @@ impl HitFields {
 
     /// The values of the requested fields that the document had ignored (`ignore_above`, `ignore_malformed`),
     /// as they are in `_source`; `names`: its fields with such values.
-    pub fn read_ignored(&mut self, mapping: &Mapping, src: &J, names: &[String], fields: &[FieldReq]) {
+    pub fn read_ignored(&mut self, mapping: &Mapping, src: &J, names: &[Arc<str>], fields: &[FieldReq]) {
         for name in names {
             if !fields
                 .iter()
-                .any(|r| r.pattern == *name || crate::util::wildcard(&r.pattern, name))
+                .any(|r| r.pattern == **name || crate::util::wildcard(&r.pattern, name))
             {
                 continue;
             }
             let field = mapping.get(name);
             let mut found = Vec::new();
-            source_values(src, field.map_or(name.as_str(), source_path), &mut found);
+            source_values(src, field.map_or(&**name, source_path), &mut found);
             // (the other values of the field are among its `fields`)
             found.retain(|v| field.is_none_or(|f| typed_value(f, v, None).is_none()));
             if !found.is_empty() {
                 let found = found.into_iter().cloned().collect();
-                self.ignored.insert(name.clone(), J::Array(found));
+                self.ignored.insert(name.to_string(), J::Array(found));
             }
         }
     }

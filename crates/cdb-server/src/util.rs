@@ -1,10 +1,18 @@
 //! Small helpers: name patterns, murmur3 (routing as in ES), time, identifiers.
+use crate::error::{EsError, EsResult};
 
 /// Pattern with `*` (and `?`), as in ES index and field names.
 pub fn wildcard(pattern: &str, s: &str) -> bool {
-    let (p, t) = (pattern.as_bytes(), s.as_bytes());
+    compare(pattern.as_bytes(), s.as_bytes()).0
+}
+
+/// Whether the pattern `p` matches `t`, and the steps it took.
+#[inline]
+fn compare(p: &[u8], t: &[u8]) -> (bool, usize) {
+    let mut steps = 0;
     let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
     while ti < t.len() {
+        steps += 1;
         if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
@@ -17,15 +25,165 @@ pub fn wildcard(pattern: &str, s: &str) -> bool {
             mark += 1;
             ti = mark;
         } else {
-            return false;
+            return (false, steps);
         }
     }
     while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
-    pi == p.len()
+    (pi == p.len(), steps)
 }
 
+/// The steps that the patterns of one request may take together, each compared with many names: less than a second.
+const NAME_STEPS: usize = 200_000_000;
+
+/// What is left of [`NAME_STEPS`] for one request. (Those that a thread is done with serve another one.)
+type Steps = &'static std::sync::atomic::AtomicUsize;
+
+/// The counter of a thread for the requests it takes.
+struct OwnSteps(Steps);
+
+static FREE_STEPS: std::sync::Mutex<Vec<Steps>> = std::sync::Mutex::new(Vec::new());
+
+impl OwnSteps {
+    fn new() -> OwnSteps {
+        let free = FREE_STEPS.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        OwnSteps(free.unwrap_or_else(|| Box::leak(Box::default())))
+    }
+}
+
+impl Drop for OwnSteps {
+    fn drop(&mut self) {
+        FREE_STEPS.lock().unwrap_or_else(|p| p.into_inner()).push(self.0);
+    }
+}
+
+thread_local! {
+    static OWN_STEPS: OwnSteps = OwnSteps::new();
+    /// What is left for the request on this thread; `None`: it is none.
+    static STEPS: std::cell::Cell<Option<Steps>> = const { std::cell::Cell::new(None) };
+    /// The same of the request that this thread does a part of, see [`Clock`]. Only what [`names_of_all`] runs counts there:
+    /// a search looks at the fields of each segment, and of ten thousand segments that is no fault of the request.
+    static STEPS_OF: std::cell::Cell<Option<Steps>> = const { std::cell::Cell::new(None) };
+}
+
+/// A request begins (ends) on this thread, see [`named`].
+pub fn count_names(on: bool) {
+    STEPS.set(on.then(|| {
+        OWN_STEPS.with(|o| {
+            o.0.store(NAME_STEPS, std::sync::atomic::Ordering::Relaxed);
+            o.0
+        })
+    }));
+}
+
+/// Runs a part of a long request that is as much as a request itself: a batch of a reindex.
+pub fn names_anew<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Option<(Steps, usize)>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            if let Some((s, n)) = self.0 {
+                s.store(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    let _back = Back(
+        STEPS
+            .get()
+            .map(|s| (s, s.swap(NAME_STEPS, std::sync::atomic::Ordering::Relaxed))),
+    );
+    f()
+}
+
+/// Runs a part of a request, on whatever thread, whose comparisons of names count for it.
+pub fn names_of_all<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Steps>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            STEPS.set(self.0);
+        }
+    }
+    let _back = Back(STEPS.replace(STEPS.get().or(STEPS_OF.get())));
+    f()
+}
+
+/// Runs the part of a search that another node asked for: its names are counted here as for a request, those that count for
+/// all of it ([`names_of_all`]).
+pub fn names_of_part<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Steps>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            STEPS_OF.set(self.0);
+        }
+    }
+    let own = OWN_STEPS.with(|o| o.0);
+    own.store(NAME_STEPS, std::sync::atomic::Ordering::Relaxed);
+    let _back = Back(STEPS_OF.replace(Some(own)));
+    f()
+}
+
+/// Takes `n` of the steps that are left; how many there were.
+#[inline]
+fn take_steps(n: usize) -> Option<usize> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = STEPS.get()?;
+    // (threads of one request may take the same ones: it is a limit, no account)
+    let left = s.load(Relaxed);
+    s.store(left.saturating_sub(n), Relaxed);
+    Some(left)
+}
+
+/// `n` steps are taken for a pattern of the request or for what it names; the request ends here where all of them together
+/// are too many.
+pub fn name_steps(n: usize) {
+    let Some(left) = take_steps(n) else { return };
+    if left < n && crate::memgov::may_raise() {
+        crate::memgov::raise(EsError::illegal(
+            "the request has too many or too long patterns to compare with all names",
+        ));
+    }
+}
+
+/// [`name_steps`] where the error is returned: also where a request must not be ended from within.
+pub fn try_name_steps(n: usize) -> EsResult<()> {
+    let Some(left) = take_steps(n) else { return Ok(()) };
+    if left <= n {
+        return Err(EsError::illegal(
+            "the request has too many or too long patterns to compare with all names",
+        ));
+    }
+    Ok(())
+}
+
+/// [`wildcard`] of a pattern of the request with a name that is there: an index, an alias, a field. There may be a hundred
+/// thousand of both, and each comparison may take the product of their lengths, so all of a request are counted together,
+/// here, where they are made. (What is compared for each document or each value has a limit of its own.)
+pub fn named(pattern: &str, s: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), s.as_bytes());
+    if p == b"*" {
+        name_steps(1);
+        return true;
+    }
+    // (it differs before the first `*`: most do)
+    let fixed = p.iter().take_while(|b| !matches!(b, b'*' | b'?')).count();
+    if !t.starts_with(&p[..fixed]) {
+        name_steps(2 + fixed / 16);
+        return false;
+    }
+    if fixed == p.len() {
+        name_steps(2 + fixed / 16);
+        return fixed == t.len();
+    }
+    // (more letters than the name has never match, however they are looked at)
+    let letters = p.iter().filter(|b| **b != b'*').count();
+    if letters > t.len() {
+        name_steps(2 + p.len() / 4);
+        return false;
+    }
+    let (found, steps) = compare(p, t);
+    name_steps(2 + p.len() / 4 + steps);
+    found
+}
 /// MurmurHash3 x86 32-bit (seed 0), like `StringHelper.murmurhash3_x86_32` in Lucene.
 pub fn murmur3_x86_32(data: &[u8], seed: u32) -> i32 {
     let (c1, c2) = (0xcc9e2d51u32, 0x1b873593u32);
@@ -136,7 +294,7 @@ pub fn now_ms() -> u128 {
 pub fn new_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    static NODE: std::sync::OnceLock<[u8; 5]> = std::sync::OnceLock::new();
+    static NODE: cdb_common::sync::OnceLock<[u8; 5]> = cdb_common::sync::OnceLock::new();
     let node = NODE.get_or_init(|| {
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -175,20 +333,43 @@ thread_local! {
 
 struct Expired;
 
+/// When the work of a thread has to be over ([`finished_by`]), for the threads that do a part of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Clock(Option<std::time::Instant>, Option<Steps>);
+
+impl Clock {
+    pub fn current() -> Clock {
+        Clock(BY.with(std::cell::Cell::get), STEPS.get().or(STEPS_OF.get()))
+    }
+
+    /// Runs `f`, which is a part of that work.
+    pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        struct Back(Clock);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                BY.with(|u| u.set(self.0 .0));
+                STEPS_OF.set(self.0 .1);
+            }
+        }
+        let _back = Back(Clock(BY.with(|u| u.replace(self.0)), STEPS_OF.replace(self.1)));
+        f()
+    }
+}
+
 /// Runs `f`, whose long loops look at the clock ([`in_time`]); `None`: `end` came.
 pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<T> {
-    struct Back(Option<std::time::Instant>);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            BY.with(|u| u.set(self.0));
-        }
-    }
-    let _back = Back(BY.with(|u| u.replace(Some(end))));
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Clock(Some(end), Clock::current().1).run(f)
+    })) {
         Ok(v) => Some(v),
         Err(p) if p.is::<Expired>() => None,
         Err(p) => std::panic::resume_unwind(p),
     }
+}
+
+/// Runs `f`, which has no end of its own, whatever the thread was doing.
+pub fn without_end<T>(f: impl FnOnce() -> T) -> T {
+    Clock(None, Clock::current().1).run(f)
 }
 
 /// Ends the work of [`finished_by`] on this thread when its time is over.
@@ -200,7 +381,9 @@ pub fn in_time() {
 
 /// Compiled patterns by their text, up to [`Compiled::MOST`] bytes of them.
 pub struct Compiled<T> {
-    map: std::collections::HashMap<String, T>,
+    map: std::collections::HashMap<std::sync::Arc<str>, (T, usize)>,
+    /// the oldest first
+    order: std::collections::VecDeque<std::sync::Arc<str>>,
     bytes: usize,
 }
 
@@ -208,8 +391,27 @@ impl<T> Default for Compiled<T> {
     fn default() -> Self {
         Compiled {
             map: Default::default(),
+            order: Default::default(),
             bytes: 0,
         }
+    }
+}
+
+impl<T> Compiled<T> {
+    /// About what an expression that is searched with keeps beside its program: the automaton the library makes of it as
+    /// it goes, one for each thread, of up to some megabytes. Not known, so not counted against [`Compiled::MOST`].
+    const SEARCHED: usize = 256 << 10;
+
+    /// Forgets the oldest until about `bytes` are free or nothing is left; how many are.
+    pub fn shrink(&mut self, bytes: usize) -> usize {
+        let mut free = 0;
+        while free < bytes {
+            let Some(old) = self.order.pop_front() else { break };
+            let n = self.map.remove(&old).map_or(0, |v| v.1);
+            self.bytes -= n;
+            free += n + Self::SEARCHED;
+        }
+        free
     }
 }
 
@@ -217,23 +419,64 @@ impl<T: Clone> Compiled<T> {
     const MOST: usize = 32 << 20;
 
     pub fn get(&self, key: &str) -> Option<T> {
-        self.map.get(key).cloned()
+        self.map.get(key).map(|v| v.0.clone())
     }
 
+    /// `bytes`: what `v` keeps. The oldest patterns go for it.
     pub fn insert(&mut self, key: String, v: T, bytes: usize) {
+        let key: std::sync::Arc<str> = key.into();
         let bytes = bytes + key.len();
-        if self.bytes + bytes > Self::MOST {
-            self.map.clear();
-            self.bytes = 0;
+        while self.bytes + bytes > Self::MOST {
+            let Some(old) = self.order.pop_front() else { break };
+            self.bytes -= self.map.remove(&old).map_or(0, |v| v.1);
+        }
+        match self.map.insert(key.clone(), (v, bytes)) {
+            // (another thread was as fast)
+            Some(old) => self.bytes -= old.1,
+            None => self.order.push_back(key),
         }
         self.bytes += bytes;
-        self.map.insert(key, v);
+    }
+}
+
+/// A value put into a thread-local until this goes, also when the work between is ended: then the old one is back.
+pub struct Lent<T: 'static> {
+    place: &'static std::thread::LocalKey<std::cell::RefCell<T>>,
+    old: Option<T>,
+}
+
+pub fn lend<T>(place: &'static std::thread::LocalKey<std::cell::RefCell<T>>, value: T) -> Lent<T> {
+    let old = Some(place.replace(value));
+    Lent { place, old }
+}
+
+impl<T> Lent<T> {
+    /// Puts the old value back; what is there now.
+    pub fn end(mut self) -> Option<T> {
+        self.old.take().map(|old| self.place.replace(old))
+    }
+}
+
+impl<T> Drop for Lent<T> {
+    fn drop(&mut self) {
+        if let Some(old) = self.old.take() {
+            self.place.set(old);
+        }
     }
 }
 
 /// A regular expression and the bytes it takes at most: the smallest limit it compiles under (10 MB, the limit of the
 /// library, at last).
+///
+/// That limit is about the compiled program. The syntax tree before it has none, and holds some kilobytes for each
+/// class such as `\w`: a pattern whose tree would take too much is refused here, before it is read.
 pub fn regex_and_size(pattern: &str) -> Result<(regex::Regex, usize), regex::Error> {
+    const MOST: usize = 64 << 20;
+    let tree = tree_of_regex(pattern);
+    if tree > MOST {
+        return Err(regex::Error::CompiledTooBig(MOST));
+    }
+    crate::memgov::made(tree, "regex");
     for limit in [32 << 10, 256 << 10, 2 << 20] {
         match regex::RegexBuilder::new(pattern).size_limit(limit).build() {
             Ok(re) => return Ok((re, limit)),
@@ -242,6 +485,196 @@ pub fn regex_and_size(pattern: &str) -> Result<(regex::Regex, usize), regex::Err
         }
     }
     Ok((regex::Regex::new(pattern)?, 10 << 20))
+}
+
+/// What the syntax tree of a pattern may take: nodes for each character, a list of ranges for each class.
+fn tree_of_regex(pattern: &str) -> usize {
+    const NODE: usize = 256;
+    const CLASS: usize = 8 << 10;
+    let escapes = pattern.bytes().filter(|b| *b == b'\\').count();
+    // (without regard to case a single letter is a class, and a range of them has more parts)
+    let sets = pattern.bytes().filter(|b| *b == b'[').count();
+    pattern.len() * NODE + (escapes + sets) * CLASS
+}
+
+/// A regular expression a client wrote.
+///
+/// To search with it the library may keep the place of every group for every state of its program: tables that have
+/// nothing to do with the limit on the program, that are made whether the groups are asked for or not, and that stay
+/// with the expression for each thread that used it. So there is no way to it but [`Groups::get`], which counts them.
+#[derive(Debug)]
+pub struct Groups {
+    re: regex::Regex,
+    /// bytes it keeps: the program and the tables, of which those in [`SPARE`] are counted there
+    pub bytes: usize,
+    /// the bytes of the tables of one thread
+    table: usize,
+    /// copies that are not in use, with large tables
+    spare: cdb_common::sync::Mutex<Vec<regex::Regex>>,
+}
+
+/// Bytes of all the copies that are kept for the next search.
+static SPARE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// An expression with large tables of its own: some of those in use stay for the next search.
+pub struct Borrowed<'a> {
+    of: &'a Groups,
+    re: Option<regex::Regex>,
+}
+
+/// The library takes the tables of a search from a pool and gives them back when it is over, or when it is unwound: with
+/// half a state in them, for the next one that searches. So nothing ends a search; the memory is looked at before each,
+/// and it takes no more than the tables, which have a limit.
+fn search<T>(f: impl FnOnce() -> T) -> T {
+    crate::memgov::tick("regex");
+    cdb_common::sync::firm(f)
+}
+
+/// An iterator over the matches of an expression, each found by a [`search`].
+struct Searches<I>(std::mem::ManuallyDrop<I>);
+
+impl<I: Iterator> Searches<I> {
+    fn new(make: impl FnOnce() -> I) -> Searches<I> {
+        Searches(std::mem::ManuallyDrop::new(search(make)))
+    }
+}
+
+impl<I: Iterator> Iterator for Searches<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> {
+        search(|| self.0.next())
+    }
+}
+
+impl<I> Drop for Searches<I> {
+    fn drop(&mut self) {
+        // SAFETY: it is dropped here only, and not used after
+        cdb_common::sync::firm(|| unsafe { std::mem::ManuallyDrop::drop(&mut self.0) });
+    }
+}
+
+/// Whether `re`, which others search with too, matches (see [`search`]).
+#[inline]
+pub fn regex_matches(re: &regex::Regex, text: &str) -> bool {
+    search(|| re.is_match(text))
+}
+
+impl Borrowed<'_> {
+    fn re(&self) -> &regex::Regex {
+        self.re.as_ref().unwrap_or(&self.of.re)
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        regex_matches(self.re(), text)
+    }
+
+    pub fn captures<'t>(&self, text: &'t str) -> Option<regex::Captures<'t>> {
+        search(|| self.re().captures(text))
+    }
+
+    pub fn find_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> + 's {
+        Searches::new(move || self.re().find_iter(text))
+    }
+
+    pub fn captures_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Captures<'t>> + 's {
+        Searches::new(move || self.re().captures_iter(text))
+    }
+
+    pub fn split<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = &'t str> + 's {
+        Searches::new(move || self.re().split(text))
+    }
+
+    /// The text before the first match, and what follows it.
+    pub fn split_once<'t>(&self, text: &'t str) -> Option<(&'t str, &'t str)> {
+        let m = search(|| self.re().find(text))?;
+        Some((&text[..m.start()], &text[m.end()..]))
+    }
+}
+
+impl Drop for Borrowed<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(re) = self.re.take().filter(|_| !std::thread::panicking()) else {
+            return;
+        };
+        if SPARE.fetch_add(self.of.table, Relaxed) + self.of.table <= Groups::SPARES {
+            if let Ok(mut spare) = self.of.spare.lock() {
+                spare.push(re);
+                return;
+            }
+        }
+        SPARE.fetch_sub(self.of.table, Relaxed);
+    }
+}
+
+impl Drop for Groups {
+    fn drop(&mut self) {
+        let n = self.spare.get_mut().map_or(0, |s| s.len());
+        SPARE.fetch_sub(n * self.table, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Groups {
+    /// Tables of this size stay with the expression for every thread that used it.
+    const KEPT: usize = 32 << 10;
+    /// Larger ones are copies, as many as are in use at once. This much of them stays, of all expressions.
+    const SPARES: usize = 64 << 20;
+    /// Threads that are counted for them: more than that are seldom at one expression at once.
+    const THREADS: usize = 8;
+
+    pub fn new(pattern: &str) -> Result<Groups, regex::Error> {
+        const MOST: usize = 64 << 20;
+        let (re, bytes) = regex_and_size(pattern)?;
+        // (one table for the states at hand, one for the next)
+        let row = 2 * 2 * re.captures_len() * std::mem::size_of::<usize>();
+        // (a state takes 24 bytes and more; counted only where that estimate says much)
+        let mut table = bytes / 24 * row;
+        if table > Groups::KEPT {
+            use regex_automata::nfa::thompson::NFA;
+            let states = NFA::compiler().build(pattern).map_or(bytes / 24, |n| n.states().len());
+            table = states * row;
+        }
+        if table > MOST {
+            return Err(regex::Error::CompiledTooBig(MOST));
+        }
+        let kept = match table > Groups::KEPT {
+            true => 0,
+            false => table * Groups::THREADS,
+        };
+        Ok(Groups {
+            re,
+            bytes: bytes + kept,
+            table,
+            spare: Default::default(),
+        })
+    }
+
+    /// The expression, to search with.
+    pub fn get(&self) -> Borrowed<'_> {
+        let re = (self.table > Groups::KEPT).then(|| {
+            let spare = self.spare.lock().ok().and_then(|mut s| s.pop());
+            if spare.is_some() {
+                SPARE.fetch_sub(self.table, std::sync::atomic::Ordering::Relaxed);
+            }
+            spare.unwrap_or_else(|| {
+                crate::memgov::made(self.table, "regex");
+                crate::memgov::granted(self.table);
+                // (a clone has tables of its own)
+                cdb_common::sync::firm(|| self.re.clone())
+            })
+        });
+        Borrowed { of: self, re }
+    }
+
+    /// Whether the replacement may name the group.
+    pub fn has_group(&self, name: &str) -> bool {
+        self.re.capture_names().flatten().any(|n| n == name)
+    }
+
+    /// Groups it has, the whole match included.
+    pub fn groups(&self) -> usize {
+        self.re.captures_len()
+    }
 }
 
 /// Parse an ES duration ("1s", "500ms", "1m"); "-1" and garbage → None.
@@ -319,8 +752,8 @@ pub fn too_many_contexts(kind: &str, max: usize) -> crate::error::EsError {
 /// `action.destructive_requires_name` (default true, as in Elasticsearch 8+): deleting indices by wildcard
 /// or `_all` is refused. Set RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false to allow it.
 pub fn destructive_requires_name() -> bool {
-    static V: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("RYNTAR_DESTRUCTIVE_REQUIRES_NAME").as_deref() != Ok("false"));
+    static V: cdb_common::sync::LazyLock<bool> =
+        cdb_common::sync::LazyLock::new(|| std::env::var("RYNTAR_DESTRUCTIVE_REQUIRES_NAME").as_deref() != Ok("false"));
     *V
 }
 
@@ -349,7 +782,7 @@ pub fn check_destructive(expr: &str) -> crate::error::EsResult<()> {
 /// characters it carries 128 random bits drawn at process start. It never leaves the process — serialization
 /// strips it — so a document cannot contain it, and a string that merely looks similar is serialized as a string.
 pub fn raw_mark() -> &'static str {
-    static MARK: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    static MARK: cdb_common::sync::LazyLock<String> = cdb_common::sync::LazyLock::new(|| {
         use std::hash::{BuildHasher, Hasher};
         // RandomState is seeded from the OS entropy source; each instance yields independent keys
         let word = || std::collections::hash_map::RandomState::new().build_hasher().finish();
@@ -386,48 +819,99 @@ pub fn utf8_json(s: &str) -> serde_json::Value {
     raw_json(&out)
 }
 
+/// An object of these values. (`json!` copies the values it is given, a whole answer with all that is in it.)
+pub fn object<const N: usize>(fields: [(&str, serde_json::Value); N]) -> serde_json::Value {
+    serde_json::Value::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+/// Bytes that are looked at in the memory of the process each time they need more room: an answer is written while
+/// all it is written from is still there.
+#[derive(Default)]
+pub struct Counted(Vec<u8>);
+
+impl Counted {
+    /// Room for `n` more bytes.
+    pub fn room(&mut self, n: usize) {
+        let need = self.0.len() + n;
+        if need <= self.0.capacity() {
+            return;
+        }
+        let new = need.max(self.0.capacity() * 2).max(256);
+        // (the old bytes stay until they are copied)
+        if new > 1 << 20 {
+            crate::memgov::take(new, "<http_response>");
+        }
+        self.0.reserve_exact(new - self.0.len());
+    }
+
+    fn byte(&mut self, b: u8) {
+        self.room(1);
+        self.0.push(b);
+    }
+
+    pub fn bytes(&mut self, b: &[u8]) {
+        self.room(b.len());
+        self.0.extend_from_slice(b);
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl std::io::Write for Counted {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.bytes(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Response serialization: like serde_json (with the doubles of `util_fmt::java_double`), but a string carrying the [`raw_mark`] marker under the `_source` key
 /// (a stored document) or the `text` key (a suggestion, [`utf8_json`]) or as an element of an array (a hit serialized by `search::fetch_serialized`) is
 /// inserted as the bytes after the marker.
 pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
-    fn walk(v: &serde_json::Value, mark: &str, out: &mut Vec<u8>) {
+    fn walk(v: &serde_json::Value, mark: &str, out: &mut Counted) {
         use serde_json::Value as J;
         match v {
             J::Object(m) => {
-                out.push(b'{');
+                out.byte(b'{');
                 for (i, (k, x)) in m.iter().enumerate() {
                     if i > 0 {
-                        out.push(b',');
+                        out.byte(b',');
                     }
                     let _ = crate::util_fmt::to_writer(&mut *out, k);
-                    out.push(b':');
+                    out.byte(b':');
                     match x {
                         J::String(s) if (k == "_source" || k == "text") && s.starts_with(mark) => {
-                            out.extend_from_slice(&s.as_bytes()[mark.len()..])
+                            out.bytes(&s.as_bytes()[mark.len()..])
                         }
                         other => walk(other, mark, out),
                     }
                 }
-                out.push(b'}');
+                out.byte(b'}');
             }
             J::Array(a) => {
                 // (an array of serialized hits: their bytes are known)
                 if a.first()
                     .is_some_and(|x| matches!(x, J::String(s) if s.starts_with(mark)))
                 {
-                    out.reserve(a.iter().map(|x| x.as_str().map_or(0, |s| s.len() + 1)).sum());
+                    out.room(a.iter().map(|x| x.as_str().map_or(0, |s| s.len() + 1)).sum());
                 }
-                out.push(b'[');
+                out.byte(b'[');
                 for (i, x) in a.iter().enumerate() {
                     if i > 0 {
-                        out.push(b',');
+                        out.byte(b',');
                     }
                     match x {
-                        J::String(s) if s.starts_with(mark) => out.extend_from_slice(&s.as_bytes()[mark.len()..]),
+                        J::String(s) if s.starts_with(mark) => out.bytes(&s.as_bytes()[mark.len()..]),
                         other => walk(other, mark, out),
                     }
                 }
-                out.push(b']');
+                out.byte(b']');
             }
             // (a double as Elasticsearch prints it: `1.0E7`, not `10000000.0`)
             other => {
@@ -435,34 +919,56 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
             }
         }
     }
-    let mut out = Vec::with_capacity(1024);
+    let mut out = Counted(Vec::with_capacity(1024));
     walk(v, raw_mark(), &mut out);
-    out
+    out.into_vec()
 }
 
 /// Memory limit for concurrent indexing (analogous to ES indexing pressure): bytes of `_bulk` requests
 /// in flight. A request over the budget waits up to 30 s for room, then — 429 es_rejected_execution_exception.
 /// A single request larger than the budget is admitted if there are no others in flight.
 pub struct Pressure {
-    used: std::sync::Mutex<usize>,
-    cv: std::sync::Condvar,
+    used: cdb_common::sync::Mutex<usize>,
+    cv: cdb_common::sync::Condvar,
     pub limit: std::sync::atomic::AtomicUsize,
     pub rejected: std::sync::atomic::AtomicU64,
 }
 
-pub static PRESSURE: std::sync::LazyLock<Pressure> = std::sync::LazyLock::new(|| Pressure {
-    used: std::sync::Mutex::new(0),
-    cv: std::sync::Condvar::new(),
+pub static PRESSURE: cdb_common::sync::LazyLock<Pressure> = cdb_common::sync::LazyLock::new(|| Pressure {
+    used: cdb_common::sync::Mutex::new(0),
+    cv: cdb_common::sync::Condvar::new(),
     limit: std::sync::atomic::AtomicUsize::new(512 << 20),
     rejected: std::sync::atomic::AtomicU64::new(0),
 });
 
-pub struct PressureGuard(usize);
+/// Bytes counted for a request, and what its documents became longer by in pipelines ([`PressureGuard::longer`]).
+pub struct PressureGuard(usize, usize);
+
+impl PressureGuard {
+    /// Counts a document of `from` bytes that a pipeline made `to` bytes long. All documents of a request are there before
+    /// the first is written, and a pipeline can make each a thousand times as long: what has no room is refused, as the
+    /// operation it is, and may come again. It does not wait: this request has what others would wait for. As much as was
+    /// counted for the request itself is let in however little room there is: one that was let in though it is larger than
+    /// the limit has none, and a pipeline that adds a field to each document is no flood. (So has the first that grows,
+    /// or it would never have.)
+    pub fn longer(&mut self, from: usize, to: usize) -> Result<(), crate::error::EsError> {
+        let more = to.saturating_sub(from);
+        let mut u = PRESSURE.used.lock().unwrap_or_else(|p| p.into_inner());
+        let limit = PRESSURE.limit.load(std::sync::atomic::Ordering::Relaxed);
+        if more > 0 && self.1 > 0 && self.1 + more > self.0 && *u + more > limit {
+            drop(u);
+            return Err(PRESSURE.refused(more, limit));
+        }
+        *u += more;
+        self.1 += more;
+        Ok(())
+    }
+}
 
 impl Drop for PressureGuard {
     fn drop(&mut self) {
         let mut u = PRESSURE.used.lock().unwrap_or_else(|p| p.into_inner());
-        *u = u.saturating_sub(self.0);
+        *u = u.saturating_sub(self.0 + self.1);
         PRESSURE.cv.notify_all();
     }
 }
@@ -475,12 +981,9 @@ impl Pressure {
         while *u > 0 && *u + bytes > limit {
             let now = std::time::Instant::now();
             if now >= end {
-                self.rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Err(crate::error::EsError::new(
-                    429,
-                    "es_rejected_execution_exception",
-                    format!("rejected execution of coordinating operation [coordinating_and_primary_bytes={}, max_coordinating_and_primary_bytes={limit}]", *u + bytes),
-                ));
+                let all = *u + bytes;
+                drop(u);
+                return Err(self.refused(all, limit));
             }
             u = self
                 .cv
@@ -489,8 +992,18 @@ impl Pressure {
                 .unwrap_or_else(|p| p.into_inner().0);
         }
         *u += bytes;
-        Ok(PressureGuard(bytes))
+        Ok(PressureGuard(bytes, 0))
     }
+
+    fn refused(&self, bytes: usize, limit: usize) -> crate::error::EsError {
+        self.rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::error::EsError::new(
+            429,
+            "es_rejected_execution_exception",
+            format!("rejected execution of coordinating operation [coordinating_and_primary_bytes={bytes}, max_coordinating_and_primary_bytes={limit}]"),
+        )
+    }
+
     pub fn used(&self) -> usize {
         *self.used.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -552,6 +1065,92 @@ pub fn read_deep<T: serde::de::DeserializeOwned>(b: &[u8]) -> serde_json::Result
     Ok(v)
 }
 
+/// About how many bytes the tree of the JSON text `b` takes.
+pub fn tree_bytes(b: &[u8]) -> usize {
+    let mut t = TreeBytes::default();
+    t.add(b);
+    t.total()
+}
+
+/// [`tree_bytes`] of a text that comes in parts.
+#[derive(Default)]
+pub struct TreeBytes {
+    n: usize,
+    /// within a string, and behind a backslash there
+    text: bool,
+    escaped: bool,
+}
+
+impl TreeBytes {
+    pub fn add(&mut self, b: &[u8]) {
+        const ONE: usize = std::mem::size_of::<serde_json::Value>();
+        self.n += b.len();
+        let mut i = 0;
+        while i < b.len() {
+            if self.escaped {
+                self.escaped = false;
+            } else if self.text {
+                match b[i] {
+                    b'"' => self.text = false,
+                    b'\\' => self.escaped = true,
+                    _ => {}
+                }
+            } else {
+                match b[i] {
+                    b'"' => self.text = true,
+                    // (a value of an object has a name and its place in the table)
+                    b':' => self.n += ONE + 32,
+                    b',' | b'{' | b'[' => self.n += ONE,
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        self.n
+    }
+}
+
+/// How long all full names (`a.b.c`) of the JSON text `b` are together.
+pub fn names_bytes(b: &[u8]) -> usize {
+    // of every open object or array: the length of the name that leads to it, and whether it is an object
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    let (mut total, mut name, mut key, mut i) = (0usize, 0usize, false, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let start = i + 1;
+                i = start;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                if key {
+                    name = open.last().map_or(0, |o| o.0) + 1 + i.saturating_sub(start);
+                    total = total.saturating_add(name);
+                    key = false;
+                }
+            }
+            c @ (b'{' | b'[') => {
+                open.push((name, c == b'{'));
+                key = c == b'{';
+            }
+            b'}' | b']' => {
+                // (what follows is beside this object, not in it)
+                if let Some(o) = open.pop() {
+                    name = o.0;
+                }
+                key = false;
+            }
+            b',' => key = open.last().is_some_and(|o| o.1),
+            _ => {}
+        }
+        i += 1;
+    }
+    total
+}
+
 /// Whether the JSON text `b` has more than `most` levels of objects and arrays.
 pub fn deeper_than(b: &[u8], most: usize) -> bool {
     let (mut at, mut i) = (0usize, 0);
@@ -577,6 +1176,37 @@ pub fn deeper_than(b: &[u8], most: usize) -> bool {
     false
 }
 
+/// `s` as an error message shows it: a name may be megabytes long, and a message is copied several times.
+pub fn shortened(s: &str) -> std::borrow::Cow<'_, str> {
+    const MOST: usize = 256;
+    if s.len() <= MOST {
+        return s.into();
+    }
+    let end = (0..=MOST).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    format!("{}... ({} bytes)", &s[..end], s.len()).into()
+}
+
+/// The bytes of `s` as a string of JSON, without the quotes: a control character is six of them.
+pub fn escaped(s: &str) -> usize {
+    let more = |b: u8| match b {
+        b'"' | b'\\' => 1,
+        0..0x20 => 5,
+        _ => 0,
+    };
+    s.len() + s.bytes().map(more).sum::<usize>()
+}
+
+/// The bytes of `v` as JSON, or a few more.
+pub fn json_text(v: &serde_json::Value) -> usize {
+    use serde_json::Value as J;
+    match v {
+        J::String(s) => 2 + escaped(s),
+        J::Array(a) => 2 + a.iter().map(|x| 1 + json_text(x)).sum::<usize>(),
+        J::Object(o) => 2 + o.iter().map(|(k, x)| 4 + escaped(k) + json_text(x)).sum::<usize>(),
+        _ => 24,
+    }
+}
+
 /// About what `v` holds in memory besides itself.
 pub fn json_heap(v: &serde_json::Value) -> usize {
     use serde_json::Value as J;
@@ -592,6 +1222,162 @@ pub fn json_heap(v: &serde_json::Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_text_of_json_is_measured() {
+        let v = serde_json::json!({"a\u{1}\"\\\n": ["я\u{1f}", 1, null, true, {}, []], "b": -1.5});
+        assert_eq!(escaped("a\u{1}\"\\я"), 1 + 6 + 2 + 2 + 2);
+        assert!(json_text(&v) >= v.to_string().len(), "{v}");
+    }
+
+    #[test]
+    fn the_threads_of_a_request_compare_names_for_it() {
+        count_names(true);
+        let mode = Clock::current();
+        let all = |n: usize| {
+            cdb_common::thread::scope(|s| {
+                s.spawn(move || mode.run(|| names_of_all(|| try_name_steps(n)).is_ok()))
+                    .join()
+                    .unwrap()
+            })
+        };
+        assert!(all(NAME_STEPS / 4) && all(NAME_STEPS / 2) && all(NAME_STEPS / 4 - 1));
+        assert!(!all(1_000_000), "each thread has as much as the request");
+        assert!(try_name_steps(1_000_000).is_err());
+        // a batch of a long request is one of its own, and leaves the rest as it was
+        assert!(names_anew(|| try_name_steps(1_000_000).is_ok()));
+        assert!(try_name_steps(1_000_000).is_err());
+        count_names(false);
+        assert!(try_name_steps(NAME_STEPS * 2).is_ok());
+    }
+
+    #[test]
+    fn what_pipelines_add_to_a_bulk_has_a_limit() {
+        // (other tests write meanwhile: what is asked for is more than any limit)
+        let limit = PRESSURE.limit.load(std::sync::atomic::Ordering::Relaxed);
+        let mut press = PressureGuard(0, 0);
+        assert!(press.longer(10, 10).is_ok() && press.longer(10, 5).is_ok());
+        assert!(press.longer(10, limit).is_ok(), "the first always has room");
+        assert_eq!(press.longer(0, limit).unwrap_err().status, 429);
+        assert!(press.longer(limit, limit).is_ok(), "it is no longer than it was");
+        drop(press);
+        // a request above the limit, each document of which gets a field
+        let mut press = PressureGuard(limit * 2, 0);
+        *PRESSURE.used.lock().unwrap() += limit * 2;
+        for _ in 0..1000 {
+            assert!(press.longer(1000, 1100).is_ok());
+        }
+        assert_eq!(press.longer(0, limit * 2).unwrap_err().status, 429);
+        drop(press);
+        assert!(PRESSURE.used() < limit, "it is given back");
+    }
+
+    #[test]
+    fn a_field_is_compared_with_the_patterns_once_for_a_shard() {
+        use crate::query::{Named, ShardCtx};
+        let s = crate::oracle::server();
+        let fields: serde_json::Map<String, serde_json::Value> = (0..200)
+            .map(|i| (format!("f{i}_en"), serde_json::json!({"type": "text"})))
+            .chain([("other".to_string(), serde_json::json!({"type": "text"}))])
+            .collect();
+        let body = serde_json::json!({"mappings": {"properties": fields}});
+        assert_eq!(s.dispatch("PUT", "/i", vec![], &body).unwrap()["acknowledged"], true);
+        let index = s.cat().indices["i"].clone();
+        let (snap, mapping) = (index.shards[0].snapshot(), index.mapping());
+        let named: std::sync::Arc<Named> = Default::default();
+        let fields = std::sync::Arc::new(vec![("*_de".to_string(), 1.0), ("*_en".to_string(), 1.0)]);
+        count_names(true);
+        // (as many hits as a page has, a context for each)
+        for hit in 0..10_000 {
+            let ctx = ShardCtx::new(&index, &snap, &mapping, false).with_names(&named);
+            assert!(ctx.multi_match_names(&fields, &format!("f{}_en", hit % 200)));
+            assert!(!ctx.multi_match_names(&fields, "other"));
+        }
+        // (what the mapping does not have is compared, and a name is no pattern)
+        let ctx = ShardCtx::new(&index, &snap, &mapping, false).with_names(&named);
+        assert!(ctx.multi_match_names(&fields, "x_en") && !ctx.multi_match_names(&fields, "f1"));
+        let one = std::sync::Arc::new(vec![("other".to_string(), 1.0)]);
+        assert!(ctx.multi_match_names(&one, "other") && !ctx.multi_match_names(&one, "f1_en"));
+        let left = NAME_STEPS - 200 * 200;
+        assert!(try_name_steps(left).is_ok(), "counted for each hit");
+        count_names(false);
+    }
+
+    #[test]
+    fn names_are_compared_as_patterns_are() {
+        let names = ["", "a", "ab", "aab", "abab", "ba", "a*b", "xaybz"];
+        let patterns = [
+            "",
+            "*",
+            "**",
+            "a",
+            "a*",
+            "*b",
+            "a?b",
+            "*a*b*",
+            "?",
+            "a**b",
+            "*ab",
+            "abababab*",
+        ];
+        for p in patterns {
+            for n in names {
+                assert_eq!(named(p, n), wildcard(p, n), "{p} {n}");
+            }
+        }
+        // (outside of a request nothing is counted, and in it only this much)
+        assert!(try_name_steps(usize::MAX).is_ok());
+        count_names(true);
+        let (p, n) = (format!("*{}b", "a".repeat(100)), "a".repeat(250));
+        let mut times = 0;
+        while try_name_steps(0).is_ok() {
+            assert!(!named(&p, &n));
+            times += 1;
+        }
+        assert!((5_000..50_000).contains(&times), "{times}");
+        count_names(false);
+        assert!(try_name_steps(1).is_ok());
+    }
+
+    #[test]
+    fn the_parts_of_work_end_with_it() {
+        use rayon::prelude::*;
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let done = finished_by(end, || {
+            let mode = crate::exec::Mode::current();
+            (0..64).into_par_iter().for_each(|_| {
+                mode.run(|| {
+                    for _ in 0..500 {
+                        in_time();
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                })
+            })
+        });
+        assert!(done.is_none() && end.elapsed() < std::time::Duration::from_secs(3));
+        // (the threads have nothing of it left)
+        (0..64).into_par_iter().for_each(|_| in_time());
+    }
+
+    #[test]
+    fn full_names_of_a_text() {
+        // .a .a.bc .d .d.e .f
+        assert_eq!(
+            names_bytes(br#"{"a": {"bc": "x,{"}, "d": [1, {"e": "\"}"}], "f": 2}"#),
+            2 + 5 + 2 + 4 + 2
+        );
+        assert_eq!(names_bytes(b"[1, 2, \"abc\"]"), 0);
+        // (what follows an object is beside it, not in it)
+        let many = format!("[{}]", vec![r#"{"a":{"b":1}}"#; 100].join(","));
+        assert_eq!(names_bytes(many.as_bytes()), 100 * (2 + 4));
+        let deep = format!(
+            "{}1{}",
+            format!("{{\"{}\":", "k".repeat(1000)).repeat(100),
+            "}".repeat(100)
+        );
+        assert_eq!(names_bytes(deep.as_bytes()), (1..=100).map(|n| n * 1001).sum::<usize>());
+    }
+
     #[test]
     fn murmur_matches_reference() {
         // reference: Lucene StringHelper.murmurhash3_x86_32 for "hello" (seed 0) = 0x248bfa47

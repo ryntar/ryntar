@@ -1009,19 +1009,21 @@ impl Table {
     pub fn spawn_merger(self: &Arc<Self>, interval: Duration) -> MergerHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let (table, flag) = (Arc::downgrade(self), stop.clone());
-        let thread = std::thread::Builder::new().name("cdb-merge".into()).spawn(move || {
-            while !flag.load(Ordering::Relaxed) {
-                let Some(t) = table.upgrade() else { break };
-                if let Err(e) = t.maybe_compact() {
-                    log!(Module::Merge, Level::Warn, "background merge failed"; error = &e.to_string());
+        let thread = cdb_common::thread::Builder::new()
+            .name("cdb-merge".into())
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    let Some(t) = table.upgrade() else { break };
+                    if let Err(e) = t.maybe_compact() {
+                        log!(Module::Merge, Level::Warn, "background merge failed"; error = &e.to_string());
+                    }
+                    drop(t);
+                    let until = Instant::now() + interval;
+                    while Instant::now() < until && !flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(5).min(interval));
+                    }
                 }
-                drop(t);
-                let until = Instant::now() + interval;
-                while Instant::now() < until && !flag.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(5).min(interval));
-                }
-            }
-        });
+            });
         MergerHandle {
             stop,
             thread: thread.ok(),

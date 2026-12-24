@@ -7,9 +7,9 @@
 //! not its score.
 use crate::error::EsResult;
 use crate::query::{parse_msm, Fuzz, ShardCtx, Q};
+use cdb_common::sync::Arc;
 use serde_json::{json, Value as J};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// The boost of `q`; `None` for a kind that keeps none of its own.
 fn boost_mut(q: &mut Q) -> Option<&mut f32> {
@@ -357,7 +357,7 @@ fn merge(clauses: &mut Vec<Q>) -> bool {
     if clauses.len() < 2 {
         return false;
     }
-    let mut sums: std::collections::BTreeMap<usize, f64> = Default::default();
+    let mut sums: crate::btree::BTreeMap<usize, f64> = Default::default();
     let all = std::mem::take(clauses);
     let n = all.len();
     // (the places in `clauses` of those that may be the same: thousands of clauses are not compared in pairs)
@@ -585,14 +585,14 @@ impl ShardCtx<'_> {
         if !matches!(fuzz, Fuzz::None) {
             return Ok(None);
         }
-        let first = fields
-            .iter()
-            .flat_map(|(f, _)| self.mapping.matching(f))
-            .find(|f| f.ty.is_text());
-        let Some(f) = first else { return Ok(None) };
+        let texts = self.multi_match_texts(fields);
+        let Some(f) = texts.first().and_then(|(f, _)| self.mapping.get(f)) else {
+            return Ok(None);
+        };
         let an = self.search_analyzer(f, more.analyzer.as_deref())?;
         let words = an.terms(query);
         let n = words.len();
+        crate::query::limits::check_clauses(n)?;
         // (a word must stay itself when analyzed again)
         if n < 2 || *boost != 1.0 || words.iter().any(|w| an.terms(w) != std::slice::from_ref(w)) {
             return Ok(None);

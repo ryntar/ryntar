@@ -181,13 +181,14 @@ fn run(c: &mut Ctx, a: &[Bytes], read_only: bool) -> Reply {
         Some(dst) => {
             let n = out.len();
             // (journaled as what it wrote: BY and GET read keys of the client's database)
-            c.journal(vec![b"DEL".to_vec(), dst.clone()]);
+            let mut recs = vec![vec![b"DEL".to_vec(), dst.clone()]];
             for ch in out.chunks(256) {
                 let mut r = vec![b"RPUSH".to_vec(), dst.clone()];
                 r.extend(ch.iter().map(|x| x.clone().unwrap_or_default()));
-                c.journal(r);
+                recs.push(r);
             }
             if n == 0 {
+                c.journals(recs);
                 if c.del(dst) {
                     c.notify(note::GENERIC, "del", dst);
                 }
@@ -198,6 +199,7 @@ fn run(c: &mut Ctx, a: &[Bytes], read_only: bool) -> Reply {
                         .collect::<std::collections::VecDeque<_>>(),
                 );
                 l.reencode(true);
+                c.journals(recs);
                 c.del(dst);
                 c.put(dst, Value::List(l), 0);
                 c.notify(note::LIST, "sortstore", dst);

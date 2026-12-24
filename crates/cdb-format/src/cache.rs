@@ -2,10 +2,10 @@
 //! The cache holds encoded blocks, dictionary chunks and column metadata.
 use cdb_common::mem::{MemoryBudget, Pool};
 use cdb_common::metrics::METRICS;
+use cdb_common::sync::{Arc, Mutex};
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// Hasher for cache keys: the key is already well mixed (`hash_u64`), std's SipHash is superfluous here —
 /// it took a noticeable share of the time of random reads.
@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn concurrent() {
         let cache = BlockCache::unbounded(1 << 20);
-        std::thread::scope(|s| {
+        cdb_common::thread::scope(|s| {
             for t in 0..8u32 {
                 let c = &cache;
                 s.spawn(move || {

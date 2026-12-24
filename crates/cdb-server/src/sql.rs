@@ -771,7 +771,7 @@ fn is_integer(t: &str) -> bool {
 
 /// The fields of the target, with their SQL types: path → (type, field).
 struct Schema {
-    fields: std::collections::BTreeMap<String, (&'static str, FieldDef)>,
+    fields: crate::btree::BTreeMap<String, (&'static str, FieldDef)>,
 }
 
 impl Schema {
@@ -781,7 +781,7 @@ impl Schema {
         if indices.is_empty() {
             return Err(verification(vec![(at, format!("Unknown index [{from}]"))]));
         }
-        let mut fields = std::collections::BTreeMap::new();
+        let mut fields = crate::btree::BTreeMap::new();
         for i in indices {
             for (p, f) in &i.mapping().fields {
                 if f.hidden || f.alias_of.is_some() {
@@ -806,6 +806,8 @@ impl Schema {
                     .collect();
                 scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
                 let similar: Vec<&String> = scored.into_iter().map(|(_, k)| k).collect();
+                // (the names, as a list and in the texts made of it)
+                crate::memgov::made(4 * similar.iter().map(|k| k.len() + 2).sum::<usize>(), "<sql>");
                 let hint = match similar.as_slice() {
                     [] => String::new(),
                     [one] => format!(", did you mean [{one}]?"),
@@ -851,7 +853,11 @@ fn similarity(a: &str, b: &str) -> f64 {
     1.0 - prev[b.len()] as f64 / longer as f64
 }
 
+/// More problems of a statement than this are not looked for: each may name every field of the index.
+const MAX_PROBLEMS: usize = 1_000;
+
 pub(crate) fn verification(problems: Vec<((usize, usize), String)>) -> EsError {
+    crate::memgov::made(2 * problems.iter().map(|p| p.1.len() + 32).sum::<usize>(), "<sql>");
     let n = problems.len();
     let mut reason = format!("Found {n} problem{}", if n == 1 { "" } else { "s" });
     for ((l, c), p) in problems {
@@ -1102,6 +1108,12 @@ fn value_of(src: &J, path: &str) -> J {
     cur.clone()
 }
 
+/// A value of a row: a column may stand in the statement any number of times, each has a copy.
+fn counted(v: J) -> J {
+    crate::memgov::made(std::mem::size_of::<J>() + crate::util::json_heap(&v), "<sql>");
+    v
+}
+
 fn date_text(v: &J) -> J {
     match crate::index::parse_date(v) {
         Some(ms) => J::String(crate::util_fmt::date_string(ms)),
@@ -1259,6 +1271,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         }
     }
 
+    let not_grouped = |c: &str| {
+        crate::memgov::made(3 * groups.iter().map(|g| g.0.len() + 32).sum::<usize>(), "<sql>");
+        let names: Vec<&str> = groups.iter().map(|g| g.0.as_str()).collect();
+        format!("Cannot use non-grouped column [{c}], expected [{}]", names.join(", "))
+    };
+
     // typing of scalar expressions: aggregates inside them become hidden aggregations `x{j}`
     let hidden: std::cell::RefCell<Vec<(Expr, String, Option<String>, &'static str)>> = Default::default();
     let bad_at: std::cell::Cell<Option<(usize, usize)>> = Default::default();
@@ -1269,10 +1287,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         })?;
         if grouped && !groups.iter().any(|(g, _, _)| g == c) {
             bad_at.set(Some(at));
-            return Err(format!(
-                "Cannot use non-grouped column [{c}], expected [{}]",
-                groups.iter().map(|g| g.0.clone()).collect::<Vec<_>>().join(", ")
-            ));
+            return Err(not_grouped(c));
         }
         Ok(t)
     };
@@ -1296,16 +1311,21 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             }
         })
     };
-    let types = |x: &Expr| expr_type(x, &col_ty, &agg_ty, "").unwrap_or("null");
-
     // columns
     let mut columns = Vec::new();
     let mut problems = Vec::new();
     for item in &sel.items {
+        if problems.len() >= MAX_PROBLEMS {
+            break;
+        }
+        crate::memgov::made(std::mem::size_of::<Column>() + 2 * item.text.len() + 64, "<sql>");
+        crate::memgov::grow(&columns, 1, "<sql>");
         match &item.expr {
             Expr::Star if !grouped => {
                 for c in schema.star() {
+                    crate::memgov::made(std::mem::size_of::<Column>() + 3 * c.len() + 64, "<sql>");
                     let t = schema.fields[&c].0;
+                    crate::memgov::grow(&columns, 1, "<sql>");
                     columns.push(Column {
                         name: c.clone(),
                         typ: t,
@@ -1319,13 +1339,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                         match groups.iter().position(|(g, _, _)| g == c) {
                             Some(i) => Kind::Group(i),
                             None => {
-                                problems.push((
-                                    *at,
-                                    format!(
-                                        "Cannot use non-grouped column [{c}], expected [{}]",
-                                        groups.iter().map(|g| g.0.clone()).collect::<Vec<_>>().join(", ")
-                                    ),
-                                ));
+                                problems.push((*at, not_grouped(c)));
                                 continue;
                             }
                         }
@@ -1360,7 +1374,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             Expr::Star => return Err(EsError::unsupported("* in an aggregate query")),
             e => {
                 bad_at.set(None);
-                match expr_type(e, &col_ty, &agg_ty, &item.text) {
+                match expr_type(e, &col_ty, &agg_ty, &item.text, None) {
                     Ok(typ) => {
                         let name = match (&item.alias, e) {
                             (Some(a), _) => a.clone(),
@@ -1418,17 +1432,21 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         }
         let size = sel.limit.unwrap_or(fetch + 1).min(fetch + 1);
         let req = json!({"size": size, "query": query, "sort": sort, "track_total_hits": false});
-        let res = srv.dispatch(
+        let res = crate::join::whole(srv.dispatch(
             "POST",
             &format!("/{}/_search", crate::util::url_encode(&sel.from)),
             vec![],
             &req,
-        )?;
+        )?)?;
         let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
         if hits.len() > fetch && sel.limit.is_none_or(|l| l > fetch) {
             return Err(EsError::unsupported("SQL results larger than [fetch_size] (cursors)"));
         }
+        // (nothing of the expressions moves from here on)
+        let seen = Types::default();
+        let types = |x: &Expr| expr_type(x, &col_ty, &agg_ty, "", Some(&seen)).unwrap_or("null");
         for h in hits.iter().take(sel.limit.unwrap_or(usize::MAX)) {
+            crate::util::in_time();
             let src = match &h["_source"] {
                 J::String(s) if s.starts_with(crate::util::raw_mark()) => {
                     serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
@@ -1446,14 +1464,13 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             };
             for c in &columns {
                 match &c.kind {
-                    Kind::Field(f) => row.push(field(f, c.typ)?),
+                    Kind::Field(f) => row.push(counted(field(f, c.typ)?)),
                     Kind::Expr(e) => {
                         let get = |x: &Expr| match x {
                             Expr::Col(f, _) => field(f, types(x)).unwrap_or(J::Null),
                             _ => J::Null,
                         };
-                        crate::memgov::check_search("<sql>")?;
-                        row.push(eval_scalar(e, &get, &types)?);
+                        row.push(counted(eval_scalar(e, &get, &types)?));
                     }
                     _ => {}
                 }
@@ -1512,12 +1529,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
     let mut buckets: Vec<J> = Vec::new();
     if groups.is_empty() {
         let req = json!({"size": 0, "query": query, "track_total_hits": true, "aggs": aggs});
-        let res = srv.dispatch(
+        let res = crate::join::whole(srv.dispatch(
             "POST",
             &format!("/{}/_search", crate::util::url_encode(&sel.from)),
             vec![],
             &req,
-        )?;
+        )?)?;
         let mut b = res["aggregations"].clone();
         if !b.is_object() {
             b = json!({});
@@ -1537,12 +1554,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                 comp["after"] = a.clone();
             }
             let req = json!({"size": 0, "query": query, "aggs": {"g": {"composite": comp, "aggs": aggs}}});
-            let res = srv.dispatch(
+            let res = crate::join::whole(srv.dispatch(
                 "POST",
                 &format!("/{}/_search", crate::util::url_encode(&sel.from)),
                 vec![],
                 &req,
-            )?;
+            )?)?;
             let page = res["aggregations"]["g"]["buckets"]
                 .as_array()
                 .cloned()
@@ -1577,10 +1594,14 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             }
         }
     }
+    // (nothing of the expressions moves from here on)
+    let seen = Types::default();
+    let types = |x: &Expr| expr_type(x, &col_ty, &agg_ty, "", Some(&seen)).unwrap_or("null");
     for b in &buckets {
+        crate::util::in_time();
         let mut row = Vec::with_capacity(columns.len());
         for (i, c) in columns.iter().enumerate() {
-            row.push(match &c.kind {
+            row.push(counted(match &c.kind {
                 Kind::Group(g) => shape(b["key"][format!("g{g}")].clone(), c.typ, &c.name)?,
                 Kind::Expr(e) => {
                     let get = |x: &Expr| -> J {
@@ -1614,28 +1635,36 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                             }
                         }
                     };
-                    crate::memgov::check_search("<sql>")?;
                     eval_scalar(e, &get, &types)?
                 }
                 _ => agg_value(b, c, i),
-            });
+            }));
         }
         rows.push(row);
     }
-    if let Some(h) = &sel.having {
-        let mut kept = Vec::new();
-        for r in rows {
-            if having(h, &r, &columns, &sel.items)? {
-                kept.push(r);
-            }
+    let written: Vec<Expr> = match sel.having.is_some() || !sel.order.is_empty() {
+        true => sel.items.iter().map(|i| unplaced(&i.expr)).collect(),
+        false => vec![],
+    };
+    if let (Some(h), false) = (&sel.having, rows.is_empty()) {
+        let h = Having::new(h, &|e| column_index(e, &columns, &written))?;
+        let mut missing = None;
+        rows.retain(|r| {
+            missing.is_none()
+                && h.holds(r).unwrap_or_else(|e| {
+                    missing = Some(e);
+                    false
+                })
+        });
+        if let Some(e) = missing {
+            return Err(e);
         }
-        rows = kept;
     }
     // ordering: by output column (name, alias or the aggregate as written)
     if !sel.order.is_empty() {
         let mut keys = Vec::new();
         for (e, desc) in &sel.order {
-            let i = column_index(e, &columns, &sel.items)
+            let i = column_index(e, &columns, &written)
                 .ok_or_else(|| EsError::unsupported("ORDER BY a value that is not a column of the result"))?;
             keys.push((i, *desc));
         }
@@ -1672,8 +1701,8 @@ fn unplaced(e: &Expr) -> Expr {
     }
 }
 
-/// The result column an expression of ORDER BY / HAVING stands for.
-fn column_index(e: &Expr, columns: &[Column], items: &[Item]) -> Option<usize> {
+/// The result column an expression of ORDER BY / HAVING stands for; `written`: the select items, [`unplaced`].
+fn column_index(e: &Expr, columns: &[Column], written: &[Expr]) -> Option<usize> {
     if let Expr::Col(c, _) = e {
         if let Some(i) = columns.iter().position(|x| &x.name == c) {
             return Some(i);
@@ -1682,42 +1711,79 @@ fn column_index(e: &Expr, columns: &[Column], items: &[Item]) -> Option<usize> {
     }
     // the same aggregate as a select item
     let plain = unplaced(e);
-    items
-        .iter()
-        .position(|it| unplaced(&it.expr) == plain)
-        .filter(|i| *i < columns.len())
+    written.iter().position(|w| *w == plain).filter(|i| *i < columns.len())
 }
 
-fn having(e: &Expr, row: &[J], columns: &[Column], items: &[Item]) -> EsResult<bool> {
-    Ok(match e {
-        Expr::And(a, b) => having(a, row, columns, items)? && having(b, row, columns, items)?,
-        Expr::Or(a, b) => having(a, row, columns, items)? || having(b, row, columns, items)?,
-        Expr::Not(a) => !having(a, row, columns, items)?,
-        Expr::Cmp(op, l, r) => {
-            let value = |x: &Expr| -> EsResult<J> {
-                match literal(x) {
-                    Some(v) => Ok(v),
-                    None => column_index(x, columns, items)
-                        .map(|i| row[i].clone())
-                        .ok_or_else(|| EsError::unsupported("HAVING on a value that is not a column of the result")),
-                }
-            };
-            let (a, b) = (value(l)?, value(r)?);
-            if a.is_null() || b.is_null() {
-                return Ok(false);
-            }
-            let o = cmp_values(&a, &b);
-            match *op {
-                "=" => o == Ordering::Equal,
-                "!=" => o != Ordering::Equal,
-                "<" => o == Ordering::Less,
-                ">" => o == Ordering::Greater,
-                "<=" => o != Ordering::Greater,
-                _ => o != Ordering::Less,
-            }
+/// A HAVING condition whose values are places in the row: they are looked up once, not for every row.
+enum Having<'a> {
+    And(Box<Having<'a>>, Box<Having<'a>>),
+    Or(Box<Having<'a>>, Box<Having<'a>>),
+    Not(Box<Having<'a>>),
+    Cmp(&'a str, Side, Side),
+    /// One this server does not know: an error only where the condition comes to it.
+    Unknown,
+}
+
+enum Side {
+    Is(J),
+    At(usize),
+    /// Not a column of the result: an error only where the condition comes to it.
+    Missing,
+}
+
+impl Side {
+    fn of<'r>(&'r self, row: &'r [J]) -> EsResult<&'r J> {
+        match self {
+            Side::Is(v) => Ok(v),
+            Side::At(i) => Ok(&row[*i]),
+            Side::Missing => Err(EsError::unsupported(
+                "HAVING on a value that is not a column of the result",
+            )),
         }
-        _ => return Err(EsError::unsupported("this HAVING condition")),
-    })
+    }
+}
+
+impl<'a> Having<'a> {
+    fn new(e: &'a Expr, column: &dyn Fn(&Expr) -> Option<usize>) -> EsResult<Having<'a>> {
+        let of = |e| Having::new(e, column).map(Box::new);
+        Ok(match e {
+            Expr::And(a, b) => Having::And(of(a)?, of(b)?),
+            Expr::Or(a, b) => Having::Or(of(a)?, of(b)?),
+            Expr::Not(a) => Having::Not(of(a)?),
+            Expr::Cmp(op, l, r) => {
+                let side = |x: &Expr| match literal(x) {
+                    Some(v) => Side::Is(v),
+                    None => column(x).map_or(Side::Missing, Side::At),
+                };
+                Having::Cmp(op, side(l), side(r))
+            }
+            _ => Having::Unknown,
+        })
+    }
+
+    fn holds(&self, row: &[J]) -> EsResult<bool> {
+        Ok(match self {
+            Having::And(a, b) => a.holds(row)? && b.holds(row)?,
+            Having::Or(a, b) => a.holds(row)? || b.holds(row)?,
+            Having::Not(a) => !a.holds(row)?,
+            Having::Unknown => return Err(EsError::unsupported("this HAVING condition")),
+            Having::Cmp(op, l, r) => {
+                let (a, b) = (l.of(row)?, r.of(row)?);
+                if a.is_null() || b.is_null() {
+                    return Ok(false);
+                }
+                let o = cmp_values(a, b);
+                match *op {
+                    "=" => o == Ordering::Equal,
+                    "!=" => o != Ordering::Equal,
+                    "<" => o == Ordering::Less,
+                    ">" => o == Ordering::Greater,
+                    "<=" => o != Ordering::Greater,
+                    _ => o != Ordering::Less,
+                }
+            }
+        })
+    }
 }
 
 // ---------------------------------------------------------------- output
@@ -1794,6 +1860,7 @@ fn csv(columns: &[Column], rows: &[Vec<J>]) -> String {
             .iter()
             .map(|v| esc(if v.is_null() { String::new() } else { cell_text(v) }))
             .collect();
+        crate::memgov::made(4 * line.iter().map(|c| c.len() + 32).sum::<usize>(), "<sql>");
         out.push_str(&line.join(","));
         out.push_str("\r\n");
     }
@@ -1806,13 +1873,32 @@ pub fn handle(srv: &Server, body: &J, format: Option<&str>) -> EsResult<crate::h
     if !matches!(format, "json" | "txt" | "csv") {
         return Err(EsError::unsupported(format!("_sql format [{format}]")));
     }
-    let (columns, rows) = run(srv, body)?;
+    // (the default is that of Elasticsearch)
+    let given = body.get("request_timeout").and_then(J::as_str);
+    let time = given
+        .and_then(crate::util::parse_duration)
+        .unwrap_or(std::time::Duration::from_secs(90));
+    let end = std::time::Instant::now().checked_add(time);
+    let done = match end {
+        // (its searches end by then, too: with what they have, which is not all)
+        Some(end) => crate::util::finished_by(end, || crate::search::until(end, || run(srv, body)))
+            .filter(|_| std::time::Instant::now() < end),
+        None => Some(run(srv, body)),
+    };
+    let (columns, rows) = done.unwrap_or_else(|| {
+        let reason = format!("the query took longer than [request_timeout] [{}ms]", time.as_millis());
+        Err(EsError::new(429, "timeout_exception", reason))
+    })?;
     Ok(match format {
         "txt" => crate::http::Response::text(200, txt(&columns, &rows)),
         "csv" => crate::http::Response::text(200, csv(&columns, &rows)),
         _ => {
+            // (an object of two names and two texts)
+            crate::memgov::made(columns.iter().map(|c| c.name.len() + 512).sum(), "<sql>");
             let cols: Vec<J> = columns.iter().map(|c| json!({"name": c.name, "type": c.typ})).collect();
-            crate::http::Response::json(200, crate::util::to_json_bytes(&json!({"columns": cols, "rows": rows})))
+            let rows: Vec<J> = rows.into_iter().map(J::Array).collect();
+            let all = crate::util::object([("columns", cols.into()), ("rows", rows.into())]);
+            crate::http::Response::json(200, crate::util::to_json_bytes(&all))
         }
     })
 }
@@ -1920,6 +2006,9 @@ fn written(e: &Expr) -> String {
     }
 }
 
+/// The types of expressions that stay where they are, by their places: found once, not for each row.
+type Types = std::cell::RefCell<std::collections::HashMap<*const Expr, &'static str>>;
+
 /// The type of a scalar expression; `col` gives the type of a column (or a problem), `agg` that of an
 /// aggregate call (grouped queries).
 fn expr_type(
@@ -1927,8 +2016,26 @@ fn expr_type(
     col: &dyn Fn(&str, (usize, usize)) -> Result<&'static str, String>,
     agg: &dyn Fn(&Expr) -> Option<Result<&'static str, String>>,
     whole: &str,
+    seen: Option<&Types>,
 ) -> Result<&'static str, String> {
-    let ty = |x: &Expr| expr_type(x, col, agg, whole);
+    if let Some(t) = seen.and_then(|s| s.borrow().get(&(e as *const Expr)).copied()) {
+        return Ok(t);
+    }
+    let t = type_of(e, col, agg, whole, seen)?;
+    if let Some(s) = seen {
+        s.borrow_mut().insert(e, t);
+    }
+    Ok(t)
+}
+
+fn type_of(
+    e: &Expr,
+    col: &dyn Fn(&str, (usize, usize)) -> Result<&'static str, String>,
+    agg: &dyn Fn(&Expr) -> Option<Result<&'static str, String>>,
+    whole: &str,
+    seen: Option<&Types>,
+) -> Result<&'static str, String> {
+    let ty = |x: &Expr| expr_type(x, col, agg, whole, seen);
     Ok(match e {
         Expr::Col(c, at) => col(c, *at)?,
         Expr::Num(_, true) => "integer",

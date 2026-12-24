@@ -16,7 +16,7 @@ fn best<T>(n: usize, mut f: impl FnMut() -> T) -> f64 {
 
 fn par(threads: usize, f: impl Fn(usize) + Sync) -> f64 {
     let t = Instant::now();
-    std::thread::scope(|s| {
+    cdb_common::thread::scope(|s| {
         for i in 0..threads {
             let f = &f;
             s.spawn(move || f(i));

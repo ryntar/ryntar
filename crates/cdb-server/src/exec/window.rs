@@ -39,7 +39,7 @@ pub enum Count {
 /// up to the limit on its own. Every count a shard adds here it also reports in its own total, so the sum of
 /// the shards' totals is above the limit whenever a shard stopped for it. Not used where a shard's total
 /// outlives the request (the shard request cache): there a shard counts on its own.
-pub type SharedTotal = std::sync::Arc<std::sync::atomic::AtomicU64>;
+pub type SharedTotal = cdb_common::sync::Arc<std::sync::atomic::AtomicU64>;
 
 thread_local! {
     static TOTAL: std::cell::RefCell<Option<SharedTotal>> = const { std::cell::RefCell::new(None) };
@@ -342,7 +342,7 @@ mod shared_total_tests {
 
     #[test]
     fn a_panic_leaves_no_count_on_the_thread() {
-        let t: SharedTotal = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let t: SharedTotal = cdb_common::sync::Arc::new(std::sync::atomic::AtomicU64::new(7));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             with_total(Some(t), || -> () { panic!("a shard that fails") })
         }));

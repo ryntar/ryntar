@@ -1041,7 +1041,7 @@ fn composite_over_more_keys_than_a_shard_holds_keeps_its_page() {
     let value = |i: i64| (i * 7_919) % 69_000;
     let docs: Vec<J> = (0..n).map(|i| json!({"n": value(i), "v": 1})).collect();
     let s = index("cmany", 1, json!({"n": {"type": "long"}, "v": {"type": "long"}}), &docs);
-    let mut counts: std::collections::BTreeMap<i64, u64> = Default::default();
+    let mut counts: crate::btree::BTreeMap<i64, u64> = Default::default();
     for i in 0..n {
         *counts.entry(value(i)).or_default() += 1;
     }

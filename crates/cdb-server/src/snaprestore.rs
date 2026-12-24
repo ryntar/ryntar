@@ -10,10 +10,11 @@
 //! * cluster: an index enters the cluster state with its segments already in the object store. A note with a
 //!   heartbeat (`restoring/<id>.json`) lets any node remove what a dead one left ([`sweep_cluster`]).
 use crate::api::{body_json, ok, Server};
+use crate::btree::BTreeMap;
 use crate::cluster::{settings_for, IndexMeta, Node, Routing};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
-use crate::index::{AliasMeta, Index, SegFile};
+use crate::index::{AliasMeta, Index, Manifest, SegFile};
 use crate::objstore::ObjectStore;
 use crate::snaprepo::{self as repo, blob_name, validate_seg_file, Claim, Store};
 use crate::snapshot::{
@@ -21,11 +22,11 @@ use crate::snapshot::{
     param_bool, rate, valid_snapshot_name, warn, CopyFail, Pace, INVALID_FILENAME_CHARS, INVALID_FILENAME_TEXT,
 };
 use crate::util;
+use cdb_common::sync::Mutex;
 use serde_json::{json, Map, Value as J};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Sections of the cluster-wide documents that `include_global_state` covers, besides the index templates and
@@ -225,7 +226,7 @@ fn java_mistake(p: &[char]) -> Option<(String, isize)> {
 }
 
 /// The pattern compiled; what Java takes and the `regex` crate does not is refused as not supported.
-fn compile(p: &str) -> EsResult<regex::Regex> {
+fn compile(p: &str) -> EsResult<crate::util::Groups> {
     let chars: Vec<char> = p.chars().collect();
     if let Some((what, at)) = java_mistake(&chars) {
         let mut text = what;
@@ -238,16 +239,19 @@ fn compile(p: &str) -> EsResult<regex::Regex> {
         }
         return Err(EsError::new(400, "pattern_syntax_exception", text));
     }
-    regex::Regex::new(p).map_err(|_| {
+    crate::util::Groups::new(p).map_err(|_| {
         EsError::unsupported(format!(
             "[rename_pattern] [{p}]: not a regular expression, or one with look-around, backreferences or possessive quantifiers"
         ))
     })
 }
 
+/// No name is this long; it is not made any longer.
+const MAX_RENAMED: usize = 1024;
+
 /// `rename_pattern` and `rename_replacement`, with the meaning of Java's `String.replaceAll`.
 struct Rename {
-    re: regex::Regex,
+    re: crate::util::Groups,
     repl: String,
 }
 
@@ -269,6 +273,10 @@ impl Rename {
         let mut out = String::new();
         let mut it = self.repl.chars().peekable();
         while let Some(ch) = it.next() {
+            // (a group may be named any number of times; the caller refuses what is this long)
+            if out.len() > MAX_RENAMED {
+                break;
+            }
             match ch {
                 '\\' => out.push(
                     it.next()
@@ -277,7 +285,7 @@ impl Rename {
                 '$' if it.peek() == Some(&'{') => {
                     it.next();
                     let name: String = it.by_ref().take_while(|c| *c != '}').collect();
-                    if !self.re.capture_names().flatten().any(|n| n == name) {
+                    if !self.re.has_group(&name) {
                         return Err(EsError::illegal(format!("No group with name {{{name}}}")));
                     }
                     out.push_str(c.name(&name).map_or("", |m| m.as_str()));
@@ -288,7 +296,7 @@ impl Rename {
                         .and_then(|d| d.to_digit(10))
                         .ok_or_else(|| EsError::illegal("Illegal group reference"))?
                         as usize;
-                    if n >= self.re.captures_len() {
+                    if n >= self.re.groups() {
                         return Err(EsError::new(
                             500,
                             "index_out_of_bounds_exception",
@@ -298,7 +306,7 @@ impl Rename {
                     // further digits belong to the number as long as there is such a group
                     while let Some(d) = it.peek().and_then(|d| d.to_digit(10)) {
                         let more = n * 10 + d as usize;
-                        if more >= self.re.captures_len() {
+                        if more >= self.re.groups() {
                             break;
                         }
                         n = more;
@@ -315,13 +323,13 @@ impl Rename {
     fn apply(&self, name: &str) -> EsResult<String> {
         let mut out = String::new();
         let mut at = 0;
-        for c in self.re.captures_iter(name) {
+        for c in self.re.get().captures_iter(name) {
             let Some(m) = c.get(0) else { continue };
             out.push_str(&name[at..m.start()]);
             out.push_str(&self.expand(&c)?);
             at = m.end();
             // (a pattern may match before every character, and the replacement be of any length)
-            if out.len() > 1024 {
+            if out.len() > MAX_RENAMED {
                 return Err(EsError::illegal(format!(
                     "Invalid index name for [{name}], index name is too long, ({} > 255)",
                     out.len()
@@ -427,7 +435,7 @@ impl Changes {
                 }
             }
             flat.retain(|k, _| {
-                !util::wildcard(p, k)
+                !util::named(p, k)
                     || FINAL.contains(&k.as_str())
                     || k == "index.number_of_replicas"
                     || k == "index.auto_expand_replicas"
@@ -473,11 +481,11 @@ fn select(have: &[&str], pats: Option<&[String]>, ignore: bool) -> EsResult<Hash
                 if at == 0 {
                     out.extend(have.iter().map(|s| s.to_string()));
                 }
-                out.retain(|n| !util::wildcard(x, n));
+                out.retain(|n| !util::named(x, n));
             }
             None if p.contains('*') || p == "_all" => out.extend(
                 have.iter()
-                    .filter(|n| p == "_all" || util::wildcard(p, n))
+                    .filter(|n| p == "_all" || util::named(p, n))
                     .map(|s| s.to_string()),
             ),
             None if have.contains(&p.as_str()) => {
@@ -504,49 +512,66 @@ struct RestoreIndex {
     aliases: Vec<(String, AliasMeta)>,
     /// restored segment base (under the new index uuid) -> segment base recorded in the snapshot
     sources: HashMap<String, String>,
+    /// shards the snapshot does not have
+    failed: usize,
 }
 
 /// Parses and validates one index of a snapshot payload. The payload is repository content — external,
 /// possibly corrupt or forged — so every count is bounded and every name is checked here.
-fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
+fn plan_index(target: &str, text: &[u8]) -> EsResult<RestoreIndex> {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        meta: IndexMeta,
+        shards: Vec<StoredShard>,
+        #[serde(default)]
+        aliases: Map<String, J>,
+    }
+    #[derive(serde::Deserialize)]
+    struct StoredShard {
+        seq: u64,
+        #[serde(default)]
+        failed: bool,
+        segs: Vec<SegFile>,
+    }
     let bad = |why: String| restore_err(format!("[{target}] invalid snapshot metadata: {why}"));
-    // bounds are checked on the raw JSON first: nothing is allocated from untrusted counts
-    let n_shards = v["meta"]["shards"].as_u64().unwrap_or(0);
-    if n_shards == 0 || n_shards > MAX_SHARDS as u64 {
+    // (not as a tree of values: the mapping and the deleted rows would take many times their size)
+    let Stored {
+        mut meta,
+        shards: stored,
+        aliases: named,
+    } = util::read_deep(text).map_err(|e| bad(e.to_string()))?;
+    // nothing is allocated from these counts before they are checked
+    if meta.shards == 0 || meta.shards as u64 > MAX_SHARDS as u64 {
         return Err(bad(format!(
             "number of shards [{}] must be in 1..={MAX_SHARDS}",
-            v["meta"]["shards"]
+            meta.shards
         )));
     }
-    if v["meta"]["replicas"].as_u64().is_some_and(|r| r > MAX_REPLICAS as u64) {
+    if meta.replicas as u64 > MAX_REPLICAS as u64 {
         return Err(bad(format!(
             "number of replicas [{}] exceeds {MAX_REPLICAS}",
-            v["meta"]["replicas"]
+            meta.replicas
         )));
     }
-    let raw_shards = v["shards"]
-        .as_array()
-        .ok_or_else(|| bad("shards is not an array".into()))?;
-    if raw_shards.len() as u64 != n_shards {
-        return Err(bad(format!("{} shard entries for {n_shards} shards", raw_shards.len())));
+    if stored.len() != meta.shards as usize {
+        return Err(bad(format!(
+            "{} shard entries for {} shards",
+            stored.len(),
+            meta.shards
+        )));
     }
-    let mut meta: IndexMeta = serde_json::from_value(v["meta"].clone()).map_err(|e| bad(e.to_string()))?;
     meta.uuid = util::uuid();
     meta.routing = vec![Routing::default(); meta.shards as usize];
     if let Some(o) = meta.body.as_object_mut() {
         o.remove("aliases");
     }
-    let mut shards = Vec::with_capacity(raw_shards.len());
+    let failed = stored.iter().filter(|s| s.failed).count();
+    let mut shards = Vec::with_capacity(stored.len());
     let mut sources = HashMap::new();
-    for (sh, man) in raw_shards.iter().enumerate() {
-        let seq = man["seq"]
-            .as_u64()
-            .ok_or_else(|| bad(format!("shard {sh}: seq is not a number")))?;
-        if man["segs"].as_array().is_none_or(|a| a.len() > MAX_SEGS_PER_SHARD) {
-            return Err(bad(format!("shard {sh}: segs is missing or too long")));
+    for (sh, StoredShard { seq, mut segs, .. }) in stored.into_iter().enumerate() {
+        if segs.len() > MAX_SEGS_PER_SHARD {
+            return Err(bad(format!("shard {sh}: too many segments")));
         }
-        let mut segs: Vec<SegFile> =
-            serde_json::from_value(man["segs"].clone()).map_err(|e| bad(format!("shard {sh}: {e}")))?;
         for f in &mut segs {
             if f.files.is_empty() || f.files.len() > MAX_FILES_PER_SEG {
                 return Err(bad(format!(
@@ -577,10 +602,10 @@ fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
         shards.push((seq, segs));
     }
     let mut aliases = Vec::new();
-    for (a, m) in v["aliases"].as_object().into_iter().flatten() {
-        crate::api::valid_index_name(a).map_err(|_| bad(format!("invalid alias name [{}]", a.escape_debug())))?;
-        let m = serde_json::from_value(m.clone()).map_err(|e| bad(format!("alias [{a}]: {e}")))?;
-        aliases.push((a.clone(), m));
+    for (a, m) in named {
+        crate::api::valid_index_name(&a).map_err(|_| bad(format!("invalid alias name [{}]", a.escape_debug())))?;
+        let m = serde_json::from_value(m).map_err(|e| bad(format!("alias [{a}]: {e}")))?;
+        aliases.push((a, m));
     }
     Ok(RestoreIndex {
         target: target.to_string(),
@@ -588,6 +613,7 @@ fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
         shards,
         aliases,
         sources,
+        failed,
     })
 }
 
@@ -599,9 +625,13 @@ struct Plan {
     snap: String,
     indices: Vec<RestoreIndex>,
     /// data streams to register, with their new names
-    streams: Vec<(String, J)>,
+    streams: Vec<(String, cdb_common::sync::Arc<J>)>,
     global: Option<J>,
     failed_shards: usize,
+    /// what the rest of the restore takes when the indices are there and it is too late to refuse it
+    room: usize,
+    /// the kv keys, read before anything is changed
+    keys: Vec<crate::snapshot::TempFile>,
 }
 
 /// `/_restore` takes only what Elasticsearch takes.
@@ -622,7 +652,8 @@ const KEYS: [&str; 14] = [
     "quiet",
 ];
 
-fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult<Plan> {
+fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> EsResult<Plan> {
+    let info = &doc.head;
     let at = format!("[default:{rname}:{snap}/{}]", info["uuid"].as_str().unwrap_or("_na_"));
     let err = |why: String| restore_err(format!("{at} {why}"));
     let state = info["state"].as_str().unwrap_or("SUCCESS");
@@ -642,8 +673,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
     let changes = Changes::parse(b)?;
     let pats = body_indices(b)?;
 
-    let empty = Map::new();
-    let payload = info["payload"].as_object().unwrap_or(&empty);
+    let payload: HashMap<&str, &[u8]> = doc.indices().collect();
     let in_streams: HashSet<String> = info["streams"]
         .as_object()
         .into_iter()
@@ -656,11 +686,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
         .into_iter()
         .flat_map(|o| o.keys().map(String::as_str))
         .collect();
-    let have: Vec<&str> = payload
-        .keys()
-        .map(String::as_str)
-        .chain(stream_names.iter().copied())
-        .collect();
+    let have: Vec<&str> = doc.indices().map(|x| x.0).chain(stream_names.iter().copied()).collect();
     let mut picked = select(&have, pats.as_deref(), ignore)?;
     let rename = Rename::parse(b)?;
     let renamed = |n: &str| rename.as_ref().map_or_else(|| Ok(n.to_string()), |r| r.apply(n));
@@ -671,12 +697,12 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
         }
         let def = &info["streams"][*s];
         let backing = crate::datastream::indices_of(def);
-        picked.extend(backing.iter().filter(|i| payload.contains_key(*i)).cloned());
+        picked.extend(backing.iter().filter(|i| payload.contains_key(i.as_str())).cloned());
         let name = renamed(s)?;
         let mut new = def.clone();
         new["indices"] = json!(backing
             .iter()
-            .filter(|i| payload.contains_key(*i))
+            .filter(|i| payload.contains_key(i.as_str()))
             .map(|i| renamed(i))
             .collect::<EsResult<Vec<_>>>()?);
         if srv.meta("data_streams").contains_key(&name) {
@@ -684,17 +710,17 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
                 "cannot restore data stream [{name}] because a data stream with the same name already exists"
             )));
         }
-        streams.push((name, new));
+        streams.push((name, new.into()));
     }
     if !streams.is_empty() && srv.node.get().is_some() {
         return Err(EsError::unsupported("restoring data streams in cluster mode"));
     }
 
     let mut indices = Vec::new();
-    let mut from: HashMap<String, &String> = HashMap::new();
+    let mut from: HashMap<String, &str> = HashMap::new();
     let mut failed_shards = 0;
     let mut order = crate::jmap::JavaMap::default();
-    for name in payload.keys().filter(|n| picked.contains(*n)) {
+    for name in doc.indices().map(|x| x.0).filter(|n| picked.contains(*n)) {
         let target = renamed(name)?;
         order.put(&target);
         if let Some(prev) = from.insert(target.clone(), name) {
@@ -706,18 +732,11 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
     // (the order Elasticsearch restores, refuses and names them in)
     for target in order.keys() {
         let name = from[&target];
-        let v = &payload[name];
-        let failed = v["shards"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|s| s["failed"] == true)
-            .count();
-        if failed > 0 && !partial {
+        let mut p = plan_index(&target, payload[name])?;
+        if p.failed > 0 && !partial {
             return Err(err(format!("index [{name}] wasn't fully snapshotted - cannot restore")));
         }
-        failed_shards += failed;
-        let mut p = plan_index(&target, v)?;
+        failed_shards += p.failed;
         if !include_aliases || in_streams.contains(name) && !streams.is_empty() {
             p.aliases.clear();
         }
@@ -755,6 +774,8 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
         streams,
         global,
         failed_shards,
+        room: 0,
+        keys: Vec::new(),
     };
     check_conflicts(srv, &plan, &srv.cat())?;
     Ok(plan)
@@ -969,7 +990,7 @@ fn copy_files(
             return;
         }
     };
-    std::thread::scope(|s| {
+    cdb_common::thread::scope(|s| {
         for _ in 0..threads.min(jobs.len().max(1)) {
             s.spawn(work);
         }
@@ -1019,14 +1040,12 @@ struct StagedLocal<'a> {
 impl Drop for StagedLocal<'_> {
     fn drop(&mut self) {
         if !self.done {
-            for u in &self.uuids {
-                remove_local(self.srv, u);
-            }
+            crate::memgov::step(|| self.uuids.iter().for_each(|u| remove_local(self.srv, u)));
         }
     }
 }
 
-fn run_local(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> EsResult<()> {
+fn run_local(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job]) -> EsResult<()> {
     let storage = &srv.storage;
     let mut staged = StagedLocal {
         srv,
@@ -1038,7 +1057,7 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> Es
     }
     copy_files(srv, st, def, plan, jobs, &LocalStore(&**storage), &|| closing(srv))?;
     let mut open = Vec::new();
-    for p in &plan.indices {
+    for p in &mut plan.indices {
         for (sh, (seq, segs)) in p.shards.iter().enumerate() {
             let list: Vec<SegFile> = segs
                 .iter()
@@ -1047,15 +1066,17 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> Es
                     ..f.clone()
                 })
                 .collect();
-            storage.put_atomic(
-                &format!("{}/{sh}/manifest.json", p.meta.uuid),
-                json!({"seq": seq, "segs": list}).to_string().as_bytes(),
-            )?;
+            let manifest = Manifest {
+                seq: *seq,
+                segs: list,
+                ..Manifest::default()
+            };
+            crate::index::write_json(&**storage, &format!("{}/{sh}/manifest.json", p.meta.uuid), &manifest)?;
         }
         let index = Index::new(
             &p.target,
             settings_for(&p.meta)?,
-            p.meta.mapping.clone(),
+            std::mem::take(&mut p.meta.mapping),
             storage.clone(),
             srv.cache.clone(),
         )?
@@ -1068,6 +1089,18 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> Es
         })?;
         open.push(index);
     }
+    crate::memgov::reserve(plan.room);
+    // (what changes the catalog may be ended until it is put in place; nothing from there on)
+    crate::memgov::apart(|| register_local(srv, plan, open, &mut staged))
+}
+
+/// The restored indices get into the catalog.
+fn register_local(
+    srv: &Server,
+    plan: &Plan,
+    open: Vec<cdb_common::sync::Arc<Index>>,
+    staged: &mut StagedLocal,
+) -> EsResult<()> {
     {
         let mut cat = srv.cat_mut();
         check_conflicts(srv, plan, &cat)?;
@@ -1088,6 +1121,8 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> Es
             }
             cat.indices.insert(p.target.clone(), i);
         }
+        srv.cat().check_aliases(&cat.aliases)?;
+        cat.put();
     }
     // from here on the files belong to indices of the catalog
     staged.done = true;
@@ -1108,12 +1143,12 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job]) -> Es
                 m.remove(n);
             }
         }
-        drop(cat);
+        cat.put();
         staged.done = false;
         return Err(e);
     }
     for u in &staged.uuids {
-        let _ = storage.delete(&format!("{NOTES}/{u}"));
+        let _ = srv.storage.delete(&format!("{NOTES}/{u}"));
     }
     Ok(())
 }
@@ -1150,25 +1185,45 @@ fn run_cluster(
     jobs: &[Job],
     claim: Claim,
 ) -> EsResult<Claim> {
+    /// The command that makes an index, written from the plan without a copy of it.
+    #[derive(serde::Serialize)]
+    struct Create<'a> {
+        op: &'static str,
+        name: &'a str,
+        meta: &'a IndexMeta,
+    }
     let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
     let mut created: Vec<&RestoreIndex> = Vec::new();
-    let res = (|| {
+    let res = crate::memgov::guarded(|| {
         copy_files(srv, st, def, plan, jobs, &*n.store, &|| {
             closing(srv) || claim.check().is_err()
         })?;
         for p in &plan.indices {
             for (sh, (seq, segs)) in p.shards.iter().enumerate() {
-                let manifest = json!({"term": 0, "gen": 0, "seq": seq, "segs": segs});
+                let manifest = Manifest {
+                    term: Some(0),
+                    gen: Some(0),
+                    seq: *seq,
+                    segs: segs.clone(),
+                    heartbeat_ms: None,
+                };
+                let text = serde_json::to_vec(&manifest).map_err(|e| restore_err(e.to_string()))?;
                 let name = format!("idx/{}/{sh}/manifest-{:010}-{:016}.json", p.meta.uuid, 0, 0);
-                n.store.put(&name, manifest.to_string().as_bytes())?;
+                n.store.put(&name, &text)?;
             }
         }
         check_conflicts(srv, plan, &srv.cat())?;
+        crate::memgov::reserve(plan.room);
         for p in &plan.indices {
             claim.check()?;
             // (a proposal whose answer is lost may have been applied: the index is looked for on failure)
             created.push(p);
-            let r = n.propose_sync(json!({"op": "create_index", "name": p.target, "meta": p.meta}))?;
+            let create = Create {
+                op: "create_index",
+                name: &p.target,
+                meta: &p.meta,
+            };
+            let r = crate::memgov::apart(|| n.propose_sync(create))?;
             if crate::cluster::is_own(&r, &p.meta.uuid) {
                 continue;
             }
@@ -1189,11 +1244,12 @@ fn run_cluster(
                     all.entry(a.clone()).or_default().insert(p.target.clone(), m.clone());
                 }
             }
-            crate::cluster::change_aliases(n, &Default::default(), &all, &[])?;
+            crate::memgov::apart(|| crate::cluster::change_aliases(n, &Default::default(), &all, &[]))?;
         }
         Ok(())
-    })();
-    if let Err(e) = res {
+    });
+    let Err(e) = res else { return Ok(claim) };
+    crate::memgov::step(|| {
         // (a proposal that failed may still be applied later. The deletion of this very index comes after it: once
         // that one is in, the files can go. Otherwise they stay, with the note, for the sweep)
         let mut sure = true;
@@ -1206,9 +1262,8 @@ fn run_cluster(
             return Err(e);
         }
         remove_unused(n, &uuids)?;
-        return Err(e);
-    }
-    Ok(claim)
+        Err(e)
+    })
 }
 
 /// Removes the objects of those of these indices that the cluster does not have. The state machine is asked: its
@@ -1291,9 +1346,12 @@ fn kv_blobs(g: &J) -> Vec<(&str, Option<u64>, Option<u32>)> {
 }
 
 /// Reads the kv keys of a snapshot once: they are whole, before anything they would replace goes.
-fn check_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
-    if srv.node.get().is_none() && srv.kv.get().is_none() {
-        return Ok(());
+fn check_kv(srv: &Server, st: &Store, g: &J) -> EsResult<Vec<crate::snapshot::TempFile>> {
+    match (srv.node.get(), srv.kv.get()) {
+        (None, None) => return Ok(Vec::new()),
+        // (here they are loaded from what was read now; in a cluster every primary reads its own)
+        (None, Some(kv)) => return fetch_kv(st, kv, &kv_blobs(g)),
+        _ => {}
     }
     for (name, size, crc) in kv_blobs(g) {
         let Some((len, r)) = st.open(name)? else {
@@ -1310,31 +1368,55 @@ fn check_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
             return Err(restore_err(format!("blob [{name}] with the kv keys is damaged")));
         }
     }
-    Ok(())
+    Ok(Vec::new())
+}
+
+fn paths_of(files: &[crate::snapshot::TempFile]) -> Vec<std::path::PathBuf> {
+    files.iter().map(|t| t.0.clone()).collect()
+}
+
+fn keys_unread(e: std::io::Error) -> EsError {
+    restore_err(format!("restoring the kv keys failed: {e}"))
 }
 
 /// The keys of the kv module replace those there are, when the snapshot has them and the module is on.
-fn restore_kv(srv: &Server, st: &Store, g: &J) -> EsResult<()> {
+fn restore_kv(srv: &Server, st: &Store, g: &J, keys: &[crate::snapshot::TempFile]) -> EsResult<()> {
     let blobs: Vec<(&str, Option<u32>)> = kv_blobs(g).into_iter().map(|b| (b.0, b.2)).collect();
     if blobs.is_empty() {
         return Ok(());
     }
     match (srv.node.get(), srv.kv.get()) {
-        (Some(n), _) => crate::kvglue::restore_shards(n, st, &blobs),
-        (None, Some(kv)) => load_kv(st, kv, &blobs),
+        (Some(n), _) => crate::memgov::step(|| crate::kvglue::restore_shards(n, st, &blobs)),
+        (None, Some(kv)) => crate::memgov::apart(|| kv.restore(&paths_of(keys)))
+            .map(|_| ())
+            .map_err(keys_unread),
         (None, None) => Ok(()),
     }
 }
 
 /// Loads the keys of these objects into a kv module, in the place of its own.
 /// The CRC-32 of each, where it is known, is that of what was read here.
-pub(crate) fn load_kv(st: &Store, kv: &std::sync::Arc<cdb_kv::Kv>, names: &[(&str, Option<u32>)]) -> EsResult<()> {
-    let bad = |why: String| EsError::new(500, "snapshot_restore_exception", why);
-    let fail = |e: std::io::Error| bad(format!("restoring the kv keys failed: {e}"));
+pub(crate) fn load_kv(
+    st: &Store,
+    kv: &cdb_common::sync::Arc<cdb_kv::Kv>,
+    names: &[(&str, Option<u32>)],
+) -> EsResult<()> {
+    let names: Vec<(&str, Option<u64>, Option<u32>)> = names.iter().map(|(n, crc)| (*n, None, *crc)).collect();
+    let files = fetch_kv(st, kv, &names)?;
+    crate::memgov::apart(|| kv.restore(&paths_of(&files))).map_err(keys_unread)?;
+    Ok(())
+}
+
+/// Reads the objects with kv keys (each with its size and CRC-32, where they are known) into files of the module.
+fn fetch_kv(
+    st: &Store,
+    kv: &cdb_common::sync::Arc<cdb_kv::Kv>,
+    names: &[(&str, Option<u64>, Option<u32>)],
+) -> EsResult<Vec<crate::snapshot::TempFile>> {
     let mut files = Vec::new();
-    for (name, crc) in names {
-        let Some((_, r)) = st.open(name)? else {
-            return Err(bad(format!("the kv keys of the snapshot are missing: {name}")));
+    for (name, size, crc) in names {
+        let Some((len, r)) = st.open(name)? else {
+            return Err(restore_err(format!("missing blob [{name}] with the kv keys")));
         };
         let mut r = crate::objstore::CrcReader {
             inner: r,
@@ -1342,55 +1424,45 @@ pub(crate) fn load_kv(st: &Store, kv: &std::sync::Arc<cdb_kv::Kv>, names: &[(&st
             len: 0,
         };
         let tmp = crate::snapshot::TempFile::new(kv, "kv-restore");
-        let mut f = std::fs::File::create_new(&tmp.0).map_err(fail)?;
-        std::io::copy(&mut r, &mut f).map_err(fail)?;
-        if crc.is_some_and(|c| c != r.hasher.finalize()) {
-            return Err(bad(format!("the kv keys of the snapshot are damaged: {name}")));
+        let mut f = std::fs::File::create_new(&tmp.0).map_err(keys_unread)?;
+        std::io::copy(&mut r, &mut f).map_err(keys_unread)?;
+        if size.is_some_and(|s| s != len || s != r.len) || crc.is_some_and(|c| c != r.hasher.finalize()) {
+            return Err(restore_err(format!("blob [{name}] with the kv keys is damaged")));
         }
         files.push(tmp);
     }
-    let paths: Vec<std::path::PathBuf> = files.iter().map(|t| t.0.clone()).collect();
-    kv.restore(&paths).map_err(fail)?;
-    Ok(())
+    Ok(files)
 }
 
 /// Applies the cluster-wide part of a snapshot as Elasticsearch does: the persistent settings and each kind of
 /// document are replaced as a whole, legacy templates are added to those there are.
-fn restore_global(srv: &Server, g: &J) -> EsResult<()> {
+fn restore_global(srv: &Server, g: &mut J) -> EsResult<()> {
     for s in GLOBAL_SECTIONS {
-        let Some(new) = g[s].as_object() else { continue };
+        let J::Object(new) = g[s].take() else { continue };
         for old in srv.meta(s).keys().filter(|k| !new.contains_key(*k)) {
             srv.meta_delete(s, old)?;
         }
         for (k, v) in new {
-            srv.meta_put(s, k, v.clone())?;
+            srv.meta_put(s, &k, v)?;
         }
     }
-    let persistent = match &g["persistent_settings"] {
+    let persistent = match g["persistent_settings"].take() {
         J::Null => json!({}),
-        v => v.clone(),
+        v => v,
     };
     if persistent != json!({}) || srv.meta("cluster_settings").contains_key("persistent") {
         srv.meta_put("cluster_settings", "persistent", persistent)?;
     }
-    if let Ok(new) = serde_json::from_value::<crate::templates::Templates>(g["templates"].clone()) {
-        let merge = |cur: &crate::templates::Templates| {
-            let mut t = new.clone();
-            for (k, v) in &cur.legacy {
-                t.legacy.entry(k.clone()).or_insert_with(|| v.clone());
+    if let Ok(new) = serde_json::from_value::<crate::templates::Templates>(g["templates"].take()) {
+        // (over those there are by then)
+        srv.templates_update(|t| {
+            let mut all = new.clone();
+            for (k, v) in &t.legacy {
+                all.legacy.entry(k.clone()).or_insert_with(|| v.clone());
             }
-            t
-        };
-        match srv.node.get() {
-            Some(n) => {
-                let t = merge(&n.sm.get().templates);
-                n.propose_sync(json!({"op": "templates_set", "body": t}))?;
-            }
-            None => {
-                let mut cat = srv.cat_mut();
-                cat.templates = merge(&cat.templates);
-            }
-        }
+            *t = all;
+            Ok(())
+        })?;
     }
     if srv.node.get().is_none() {
         srv.save_catalog()?;
@@ -1483,7 +1555,7 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
     let missing = || restore_err(format!("[{rname}:{snap}] snapshot does not exist"));
     valid_snapshot_name(rname, snap).map_err(|_| missing())?;
     let info = match repo::read_doc(&*st, snap)? {
-        Some(Ok(v)) if repo::in_progress(&v) => return Err(missing()),
+        Some(Ok(v)) if repo::in_progress(&v.head) => return Err(missing()),
         Some(Ok(v)) => v,
         Some(Err(e)) => {
             return Err(EsError::new(
@@ -1494,9 +1566,10 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
         }
         None => return Err(missing()),
     };
-    let plan = make_plan(srv, rname, snap, &info, &b)?;
+    let mut plan = make_plan(srv, rname, snap, &info, &b)?;
     drop(info);
-    // (from here on the snapshot cannot be deleted)
+    // (from here on the snapshot cannot be deleted. All of it may be ended until the indices get into the catalog: what
+    // there is of them is removed)
     let mut reserved = Reserved::new(srv, rname, snap, &plan)?;
     let note = note(srv, &plan)?;
     let jobs = jobs(&*st, &plan)?;
@@ -1508,10 +1581,11 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
                  keys there are by those it has, or without [include_global_state]"
             )));
         }
-        check_kv(srv, &st, g)?;
+        plan.keys = check_kv(srv, &st, g)?;
     }
     if wait {
-        run(srv, &st, &def, &plan, &jobs, note)?;
+        run(srv, &st, &def, &mut plan, &jobs, note)?;
+        crate::memgov::commit();
         wait_started(srv, &plan);
         let names: Vec<&String> = plan.indices.iter().map(|p| &p.target).collect();
         let total: usize = plan.indices.iter().map(|p| p.shards.len()).sum();
@@ -1519,12 +1593,13 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
         return ok(json!({"snapshot": {"snapshot": snap, "indices": names,
             "shards": {"total": total, "failed": failed, "successful": total - failed}}}));
     }
+    crate::memgov::commit();
     reserved.moved = true;
     let id = reserved.id;
     drop(reserved);
     let job = move |srv: &Server| {
         let _reserved = Reserved { srv, id, moved: false };
-        if let Err(e) = run(srv, &st, &def, &plan, &jobs, note) {
+        if let Err(e) = crate::memgov::job(|| run(srv, &st, &def, &mut plan, &jobs, note)) {
             warn("a restore failed", &e);
         }
     };
@@ -1535,7 +1610,13 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
     ok(json!({"accepted": true}))
 }
 
-fn run(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job], note: Option<Claim>) -> EsResult<()> {
+fn run(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job], note: Option<Claim>) -> EsResult<()> {
+    let mut global = plan.global.take();
+    let keys = std::mem::take(&mut plan.keys);
+    plan.room = global.as_ref().map_or(0, crate::util::json_heap);
+    if let (Some(kv), false) = (srv.kv.get(), keys.is_empty()) {
+        plan.room += kv.restore_needs(&paths_of(&keys)).map_err(keys_unread)?;
+    }
     let _note = match (srv.node.get(), note) {
         (Some(n), Some(note)) => Some(run_cluster(srv, n, st, def, plan, jobs, note)?),
         _ => {
@@ -1543,9 +1624,9 @@ fn run(srv: &Server, st: &Store, def: &J, plan: &Plan, jobs: &[Job], note: Optio
             None
         }
     };
-    if let Some(g) = &plan.global {
-        restore_global(srv, g)?;
-        restore_kv(srv, st, g)?;
+    if let Some(g) = &mut global {
+        crate::memgov::step(|| restore_global(srv, g))?;
+        restore_kv(srv, st, g, &keys)?;
     }
     cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "snapshot restored"; snapshot = plan.at.as_str(), indices = plan.indices.len() as u64);
     Ok(())
@@ -1580,6 +1661,10 @@ mod tests {
         let p: Vec<char> = "[".repeat(1_000_000).chars().collect();
         assert!(java_mistake(&p).is_some());
         assert!(java_mistake(&"[a[b[c]]]+".chars().collect::<Vec<_>>()).is_none());
+    }
+
+    fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
+        super::plan_index(target, v.to_string().as_bytes())
     }
 
     fn index_payload(shards: u64, shard_entries: usize, base: &str, ext: &str) -> J {

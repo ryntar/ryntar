@@ -5,12 +5,13 @@ use crate::error::{EsError, EsResult};
 use crate::exec;
 use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
+use crate::masks::Masks;
 use crate::query::{self, ShardCtx, Q};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::cmp::Ordering;
-use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Search target: a shard of a specific index in a fixed snapshot.
 #[derive(Clone)]
@@ -123,10 +124,7 @@ pub struct Cand {
 pub enum SourceFilter {
     All,
     None,
-    Filter {
-        includes: Vec<String>,
-        excludes: Vec<String>,
-    },
+    Filter { includes: Masks, excludes: Masks },
 }
 
 #[derive(Clone, Debug)]
@@ -209,6 +207,9 @@ pub struct SearchReq {
     pub runtime: Vec<Arc<crate::runtime::RuntimeField>>,
     /// `timeout`: the instant after which shards stop and report what they have
     pub deadline: Option<Instant>,
+    /// the end of the work this search is a part of (see [`until`]). Unlike `timeout` it asks for no partial results,
+    /// so it takes no shortcut away ([`SearchReq::plain`])
+    pub until: Option<Instant>,
     /// the `knn` section: nearest-vector clauses whose documents join those of `query` (see `vectors`)
     pub knn: Option<Arc<crate::vectors::KnnSearch>>,
     /// a `retriever` that combines others (see `retrievers`)
@@ -222,7 +223,7 @@ pub struct SearchReq {
     /// term statistics of all shards from a DFS phase between nodes (cluster mode)
     pub dfs_stats: Option<Arc<crate::query::DfsStats>>,
     /// the DFS phase between nodes: where a shard records the statistics it looks up
-    pub dfs_collect: Option<Arc<std::sync::Mutex<crate::query::DfsStats>>>,
+    pub dfs_collect: Option<Arc<cdb_common::sync::Mutex<crate::query::DfsStats>>>,
     /// only the ranked page is wanted (the first pass of a `knn` section): [`search_with`] returns it without
     /// fetching the hits or building a response (never set from a request body)
     pub page_only: bool,
@@ -233,6 +234,8 @@ pub struct SearchReq {
     pub has_nested: bool,
     /// long `terms` lists of the query converted once for all shards (`exec::clause::terms_pred_cached`)
     pub term_lists: Arc<crate::query::TermLists>,
+    /// what the patterns of names of the request mean in each index
+    pub names: Arc<crate::query::Names>,
 }
 
 /// The segments of all shards of a request, by index uuid.
@@ -513,6 +516,14 @@ fn check_tags(opts: &J, path: &[&str]) -> EsResult<()> {
     Err(EsError::parsing(what).at_end(path))
 }
 
+impl SourceFilter {
+    /// Every filter that a request gives is made here.
+    pub(crate) fn of(includes: Vec<String>, excludes: Vec<String>) -> EsResult<SourceFilter> {
+        let (includes, excludes) = crate::masks::pair(includes, excludes)?;
+        Ok(SourceFilter::Filter { includes, excludes })
+    }
+}
+
 fn parse_source(v: Option<&J>) -> EsResult<SourceFilter> {
     let list = |x: Option<&J>| -> Vec<String> {
         match x {
@@ -524,14 +535,11 @@ fn parse_source(v: Option<&J>) -> EsResult<SourceFilter> {
     Ok(match v {
         None | Some(J::Bool(true)) => SourceFilter::All,
         Some(J::Bool(false)) => SourceFilter::None,
-        Some(J::String(_)) | Some(J::Array(_)) => SourceFilter::Filter {
-            includes: list(v),
-            excludes: vec![],
-        },
-        Some(J::Object(m)) => SourceFilter::Filter {
-            includes: list(m.get("includes").or(m.get("include"))),
-            excludes: list(m.get("excludes").or(m.get("exclude"))),
-        },
+        Some(J::String(_)) | Some(J::Array(_)) => SourceFilter::of(list(v), vec![])?,
+        Some(J::Object(m)) => SourceFilter::of(
+            list(m.get("includes").or(m.get("include"))),
+            list(m.get("excludes").or(m.get("exclude"))),
+        )?,
         Some(_) => return Err(EsError::parsing("[_source] malformed")),
     })
 }
@@ -868,7 +876,6 @@ impl SearchReq {
             }
             (None, None) => crate::query::limits::default_search_timeout().map(|d| Instant::now() + d),
         };
-        let deadline = [deadline, UNTIL.with(|u| u.get())].into_iter().flatten().min();
         let track_total = match o.get("track_total_hits") {
             Some(J::Bool(true)) => Some(u64::MAX),
             Some(J::Bool(false)) => None,
@@ -927,6 +934,7 @@ impl SearchReq {
             inner,
             has_nested,
             term_lists: Arc::default(),
+            names: Arc::default(),
             query,
             from,
             size,
@@ -961,6 +969,7 @@ impl SearchReq {
                 _ => Vec::new(),
             },
             deadline,
+            until: UNTIL.with(|u| u.get()),
             knn: match knn_def {
                 Some(k) => crate::vectors::parse_section(k, size, query_def.is_some())?,
                 None => None,
@@ -983,6 +992,11 @@ impl SearchReq {
             .iter()
             .find(|(p, _)| p == index || crate::util::wildcard(p, index))
             .map_or(1.0, |(_, b)| *b)
+    }
+
+    /// When the shards stop: at the `timeout`, or with the work the search is a part of.
+    fn end(&self) -> Option<Instant> {
+        self.deadline.into_iter().chain(self.until).min()
     }
 
     /// Whether the shard may take the shortcuts that assume a plain top-N query.
@@ -1215,7 +1229,7 @@ pub(crate) enum KeySrc {
     Script(
         crate::hitfields::SegBinding,
         Arc<ScriptSort>,
-        std::sync::Mutex<Option<EsError>>,
+        cdb_common::sync::Mutex<Option<EsError>>,
     ),
     Missing(SK),
     /// A field of nested objects: the key of every row, computed from its objects when the segment is
@@ -1332,9 +1346,9 @@ fn build_blocks(dv: &Dv) -> Option<Vec<Blk>> {
 
 /// Block bounds of the columns sorted on, by column. An entry is valid while its column is alive: the weak
 /// reference tells a column that was dropped and whose address was reused.
-static BLOCKS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, (std::sync::Weak<Dv>, Arc<Vec<Blk>>)>>,
-> = std::sync::LazyLock::new(Default::default);
+static BLOCKS: cdb_common::sync::LazyLock<
+    cdb_common::sync::Mutex<std::collections::HashMap<usize, (cdb_common::sync::Weak<Dv>, Arc<Vec<Blk>>)>>,
+> = cdb_common::sync::LazyLock::new(Default::default);
 
 fn blocks_of(dv: &Arc<Dv>) -> Option<Arc<Vec<Blk>>> {
     let key = Arc::as_ptr(dv) as usize;
@@ -1609,7 +1623,7 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
         SortField::Script(sc) => KeySrc::Script(
             crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?,
             sc.clone(),
-            std::sync::Mutex::new(None),
+            cdb_common::sync::Mutex::new(None),
         ),
         SortField::Nested(ns) => {
             let (keys, like, missing) = crate::nested::sort_keys(ctx, st, s, ns)?;
@@ -1888,6 +1902,7 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
 }
 
 pub(crate) fn make_keys(srcs: &[KeySrc], row: u32, score: f32, doc: i64, shard_doc: i64) -> Vec<SK> {
+    crate::memgov::made(srcs.len() * std::mem::size_of::<SK>() + 64, "<top_k>");
     srcs.iter().map(|k| make_key(k, row, score, doc, shard_doc)).collect()
 }
 
@@ -2187,7 +2202,8 @@ pub(crate) fn seg_map_for<T: Send>(
     };
     if rest.len() > 1 && large.is_some_and(worth) {
         use rayon::prelude::*;
-        let done: Vec<(usize, T)> = rest.par_iter().map(|&i| (i, f(i, &segs[i]))).collect();
+        let mode = crate::exec::Mode::current();
+        let done: Vec<(usize, T)> = rest.par_iter().map(|&i| (i, mode.run(|| f(i, &segs[i])))).collect();
         for (i, r) in done {
             out[i] = Some(r);
         }
@@ -2220,8 +2236,9 @@ pub fn run_shard(
     k: usize,
     after: Option<&Vec<SK>>,
 ) -> EsResult<ShardResult> {
-    let Some(end) = req.deadline else {
-        return search_shard(t, shard_idx, req, specs, k, after);
+    let Some(end) = req.end() else {
+        // (the thread may wait for the parts of another search, which has an end)
+        return crate::util::without_end(|| search_shard(t, shard_idx, req, specs, k, after));
     };
     if let Some(r) = crate::util::finished_by(end, || search_shard(t, shard_idx, req, specs, k, after)) {
         return r;
@@ -2246,16 +2263,20 @@ fn search_shard(
     k: usize,
     after: Option<&Vec<SK>>,
 ) -> EsResult<ShardResult> {
+    let _compiled = aggs::Compiled::new();
     // spans of level 2 (obs): the parts of this shard's work, per segment where the work is per segment
     let trace = crate::obs::current();
     let t_setup = crate::obs::clock(&trace);
     let seg_attrs = |st: &SegState| json!({"shard": t.shard, "seg": st.seg.id, "rows": st.seg.rows});
     let mapping = t.index.mapping();
     let need_scores = req.needs_scores();
-    let mut ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores);
+    let names = req.names.of(&t.index, &mapping);
+    let mut ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores).with_names(&names);
     ctx.knn.k = req.size;
     ctx.runtime = req.runtime.clone();
     ctx.term_lists = req.term_lists.clone();
+    ctx.until = req.until;
+    ctx.next_segment();
     if t.snap.segs.is_empty() {
         ctx.build_check(&req.query)?;
     }
@@ -2560,53 +2581,54 @@ fn search_shard(
                 let base = total;
                 #[cfg(test)]
                 PAR_COUNTS.fetch_add(1, Relaxed);
-                let slots: Vec<std::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = clauses[si..]
+                let slots: Vec<cdb_common::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = clauses[si..]
                     .iter_mut()
-                    .map(|c| std::sync::Mutex::new(c.take()))
+                    .map(|c| cdb_common::sync::Mutex::new(c.take()))
                     .collect();
-                let counts: Vec<EsResult<u64>> = (si..segs.len())
-                    .into_par_iter()
-                    .map(|i| -> EsResult<u64> {
-                        let st = &segs[i];
-                        let seen = exec::window::seen(shared.as_ref(), base + own.load(Relaxed));
-                        let count = exec::window::count_for(req.track_total, seen);
-                        // (the first segment is always compiled: it reports the errors every segment would give)
-                        if count == Count::Skip && i > 0 {
-                            #[cfg(test)]
-                            WINDOW_STOPS.fetch_add(1, Relaxed);
-                            return Ok(0);
-                        }
-                        let _t = crate::obs::timer(&trace, 2, "seg.window", || seg_attrs(st));
-                        let pre = slots[i - si].lock().unwrap_or_else(|p| p.into_inner()).take();
-                        let c = match pre {
-                            Some(c) => c?,
-                            None => compile_seg(st).unwrap_or_else(|| exec::compile(&ctx, &req.query, st, true))?,
-                        };
-                        let pf = match &req.post_filter {
-                            Some(q) => Some(exec::compile(&ctx, q, st, false)?),
-                            None => None,
-                        };
-                        if k > 0 {
-                            key_errors(&key_sources(specs, &ctx, st)?)?;
-                        }
-                        if count == Count::Skip {
-                            return Ok(0);
-                        }
-                        let mut cs: Vec<&dyn exec::Clause> = vec![&*c];
-                        if let Some(p) = &pf {
-                            cs.push(&**p);
-                        }
-                        let n = exec::window::Matches::new(cs, st)?.scan(0, 0, count)?.counted;
-                        own.fetch_add(n, Relaxed);
-                        exec::window::add_seen(shared.as_ref(), n);
-                        Ok(n)
-                    })
-                    .collect();
+                let mode = crate::exec::Mode::current();
+                let one = |i: usize| -> EsResult<u64> {
+                    let st = &segs[i];
+                    let seen = exec::window::seen(shared.as_ref(), base + own.load(Relaxed));
+                    let count = exec::window::count_for(req.track_total, seen);
+                    // (the first segment is always compiled: it reports the errors every segment would give)
+                    if count == Count::Skip && i > 0 {
+                        #[cfg(test)]
+                        WINDOW_STOPS.fetch_add(1, Relaxed);
+                        return Ok(0);
+                    }
+                    let _t = crate::obs::timer(&trace, 2, "seg.window", || seg_attrs(st));
+                    let pre = slots[i - si].lock().unwrap_or_else(|p| p.into_inner()).take();
+                    let c = match pre {
+                        Some(c) => c?,
+                        None => compile_seg(st).unwrap_or_else(|| exec::compile(&ctx, &req.query, st, true))?,
+                    };
+                    let pf = match &req.post_filter {
+                        Some(q) => Some(exec::compile(&ctx, q, st, false)?),
+                        None => None,
+                    };
+                    if k > 0 {
+                        key_errors(&key_sources(specs, &ctx, st)?)?;
+                    }
+                    if count == Count::Skip {
+                        return Ok(0);
+                    }
+                    let mut cs: Vec<&dyn exec::Clause> = vec![&*c];
+                    if let Some(p) = &pf {
+                        cs.push(&**p);
+                    }
+                    let n = exec::window::Matches::new(cs, st)?.scan(0, 0, count)?.counted;
+                    own.fetch_add(n, Relaxed);
+                    exec::window::add_seen(shared.as_ref(), n);
+                    Ok(n)
+                };
+                let counts: Vec<EsResult<u64>> =
+                    (si..segs.len()).into_par_iter().map(|i| mode.run(|| one(i))).collect();
                 for n in counts {
                     total += n?;
                 }
                 break;
             }
+            ctx.next_segment();
             let _t = crate::obs::timer(&trace, 2, "seg.window", || seg_attrs(st));
             if lazy && lazy_par && clauses[si].is_none() {
                 use rayon::prelude::*;
@@ -2617,7 +2639,9 @@ fn search_shard(
                 } else {
                     (si + rayon::current_num_threads().max(1)).min(segs.len())
                 };
-                let done: Vec<_> = (si..hi).into_par_iter().map(|i| (i, compile_seg(&segs[i]))).collect();
+                let mode = crate::exec::Mode::current();
+                let one = |i: usize| (i, mode.run(|| compile_seg(&segs[i])));
+                let done: Vec<_> = (si..hi).into_par_iter().map(one).collect();
                 for (i, c) in done {
                     clauses[i] = c;
                 }
@@ -2697,6 +2721,7 @@ fn search_shard(
     // the matches (and scores) of every segment, in parallel when the whole shard is read
     let scored = uni_score.is_none();
     let match_seg = |c: Option<EsResult<Box<dyn exec::Clause>>>, st: &SegState| -> EsResult<query::Res> {
+        ctx.next_segment();
         let _t = crate::obs::timer(&trace, 2, "seg.match", || seg_attrs(st));
         let Some(c) = c else {
             let mut res = ctx.eval(&req.query, st, scored)?;
@@ -2771,9 +2796,9 @@ fn search_shard(
         }
     }
     let mut pre: Vec<Option<EsResult<query::Res>>> = if !windowed && on_clauses && plain && segs.len() > 1 {
-        let cs: Vec<std::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = std::mem::take(&mut clauses)
+        let cs: Vec<cdb_common::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = std::mem::take(&mut clauses)
             .into_iter()
-            .map(std::sync::Mutex::new)
+            .map(cdb_common::sync::Mutex::new)
             .collect();
         // (a segment whose clause the parallel compile above left out compiles here)
         let take = |i: usize, st: &SegState| cs[i].lock().ok().and_then(|mut c| c.take()).or_else(|| compile_seg(st));
@@ -2818,6 +2843,7 @@ fn search_shard(
             doc_base += st.seg.rows as i64;
             continue;
         }
+        ctx.next_segment();
         if !plain {
             if terminated {
                 break;
@@ -2847,9 +2873,10 @@ fn search_shard(
                         use rayon::prelude::*;
                         adapt = false;
                         pre = (0..segs.len()).map(|_| None).collect();
+                        let mode = crate::exec::Mode::current();
                         let done: Vec<(usize, EsResult<query::Res>)> = (si + 1..segs.len())
                             .into_par_iter()
-                            .map(|i| (i, match_seg(None, &segs[i])))
+                            .map(|i| (i, mode.run(|| match_seg(None, &segs[i]))))
                             .collect();
                         for (i, r) in done {
                             pre[i] = Some(r);
@@ -3346,15 +3373,9 @@ pub fn filter_source(src: &J, f: &SourceFilter) -> Option<J> {
     }
 }
 
-/// Whether `path` lies under `parent` (`a.b.c` under `a.b`).
-#[inline]
-fn under(path: &str, parent: &str) -> bool {
-    path.len() > parent.len() && path.as_bytes()[parent.len()] == b'.' && path.starts_with(parent)
-}
-
 /// The members of an object that the masks keep. `path` is the dotted path of the object (a buffer the
 /// member names are appended to, so that no string is built per member); an empty `inc` keeps everything.
-fn filter_obj(v: &J, path: &mut String, inc: &[String], exc: &[String]) -> J {
+fn filter_obj(v: &J, path: &mut String, inc: &Masks, exc: &Masks) -> J {
     let J::Object(m) = v else { return v.clone() };
     let mut out = Map::new();
     let base = path.len();
@@ -3373,21 +3394,21 @@ fn filter_obj(v: &J, path: &mut String, inc: &[String], exc: &[String]) -> J {
 }
 
 /// One member at `path`: its value as filtered, or `None` when the masks drop it.
-fn filter_member(x: &J, path: &mut String, inc: &[String], exc: &[String]) -> Option<J> {
-    if exc.iter().any(|e| crate::util::wildcard(e, path)) {
+fn filter_member(x: &J, path: &mut String, inc: &Masks, exc: &Masks) -> Option<J> {
+    if exc.meet(path) {
         return None;
     }
-    let full = inc.is_empty() || inc.iter().any(|i| crate::util::wildcard(i, path) || under(path, i));
+    let full = inc.is_empty() || inc.meet(path) || inc.above(path);
     if full {
         // everything below is included; only the excludes can still remove something
         return Some(match x {
             _ if exc.is_empty() => x.clone(),
-            J::Object(_) => filter_obj(x, path, &[], exc),
+            J::Object(_) => filter_obj(x, path, &Masks::default(), exc),
             J::Array(a) => J::Array(
                 a.iter()
                     .map(|e| {
                         if e.is_object() {
-                            filter_obj(e, path, &[], exc)
+                            filter_obj(e, path, &Masks::default(), exc)
                         } else {
                             e.clone()
                         }
@@ -3399,10 +3420,10 @@ fn filter_member(x: &J, path: &mut String, inc: &[String], exc: &[String]) -> Op
     }
     // an include may name something below this member: `a.b` under `a`, or a pattern that can match there
     let len = path.len();
-    let mut deeper = inc.iter().any(|i| under(i, path));
-    if !deeper && inc.iter().any(|i| i.contains('*')) {
+    let mut deeper = inc.below(path);
+    if !deeper && inc.any_wild() {
         path.push_str(".x");
-        deeper = inc.iter().any(|i| i.contains('*') && crate::util::wildcard(i, path));
+        deeper = inc.wild(path);
         path.truncate(len);
     }
     if !deeper {
@@ -3498,25 +3519,24 @@ mod source_filter_tests {
                 for e in std::iter::once(None).chain(masks.iter().map(Some)) {
                     let inc = vec![masks[i].to_string(), masks[j].to_string()];
                     let exc: Vec<String> = e.iter().map(|x| x.to_string()).collect();
-                    let got = filter_source(
-                        &doc,
-                        &SourceFilter::Filter {
-                            includes: inc.clone(),
-                            excludes: exc.clone(),
-                        },
-                    );
+                    let got = filter_source(&doc, &SourceFilter::of(inc.clone(), exc.clone()).unwrap());
                     assert_eq!(
                         got,
                         Some(reference(&doc, "", &inc, &exc)),
                         "includes {inc:?} excludes {exc:?}"
                     );
+                    let SourceFilter::Filter { includes, excludes } =
+                        SourceFilter::of(inc.clone(), exc.clone()).unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    let (many, no) = (includes.as_many(), excludes.as_many());
+                    let same = filter_obj(&doc, &mut String::new(), &many, &no);
+                    assert_eq!(got, Some(same), "as many: includes {inc:?} excludes {exc:?}");
                 }
             }
         }
-        let only_exc = SourceFilter::Filter {
-            includes: vec![],
-            excludes: vec!["ab.cd".into(), "*.a".into()],
-        };
+        let only_exc = SourceFilter::of(vec![], vec!["ab.cd".into(), "*.a".into()]).unwrap();
         assert_eq!(
             filter_source(&doc, &only_exc),
             Some(reference(&doc, "", &[], &["ab.cd".into(), "*.a".into()]))
@@ -3529,10 +3549,11 @@ mod source_filter_tests {
         let filter = |inc: &[&str], exc: &[&str]| {
             filter_source(
                 &doc,
-                &SourceFilter::Filter {
-                    includes: inc.iter().map(|s| s.to_string()).collect(),
-                    excludes: exc.iter().map(|s| s.to_string()).collect(),
-                },
+                &SourceFilter::of(
+                    inc.iter().map(|s| s.to_string()).collect(),
+                    exc.iter().map(|s| s.to_string()).collect(),
+                )
+                .unwrap(),
             )
             .unwrap()
         };
@@ -3638,6 +3659,10 @@ pub fn score_json(s: f32) -> J {
     if s.is_nan() {
         return J::Null;
     }
+    // (a sum of many large ones)
+    if s.is_infinite() {
+        return J::String(if s > 0.0 { "Infinity" } else { "-Infinity" }.into());
+    }
     // a float prints with its fraction, as Java does: `1.0`, not `1`
     if s.fract() == 0.0 && s.abs() < 1e15 {
         return serde_json::Number::from_f64(s as f64).map_or(J::Null, J::Number);
@@ -3717,17 +3742,18 @@ pub struct ReqCache {
     pub evictions: u64,
 }
 
-pub static REQ_CACHE: std::sync::LazyLock<std::sync::Mutex<ReqCache>> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(ReqCache {
-        map: Default::default(),
-        bytes: 0,
-        cap: 64 << 20,
-        tick: 0,
-        hits: 0,
-        misses: 0,
-        evictions: 0,
-    })
-});
+pub static REQ_CACHE: cdb_common::sync::LazyLock<cdb_common::sync::Mutex<ReqCache>> =
+    cdb_common::sync::LazyLock::new(|| {
+        cdb_common::sync::Mutex::new(ReqCache {
+            map: Default::default(),
+            bytes: 0,
+            cap: 64 << 20,
+            tick: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        })
+    });
 
 impl ReqCache {
     pub fn get(&mut self, k: &str) -> Option<Arc<Vec<u8>>> {
@@ -3745,8 +3771,12 @@ impl ReqCache {
             }
         }
     }
+    /// Bytes an entry may have at most.
+    pub fn largest(&self) -> usize {
+        self.cap / 8
+    }
     pub fn put(&mut self, k: String, v: Vec<u8>) {
-        if v.len() > self.cap / 8 {
+        if v.len() > self.largest() {
             return;
         }
         self.tick += 1;
@@ -3823,7 +3853,7 @@ impl ShardExec for Local<'_> {
         }
         let r = run_shard(t, i, req, specs, k, after)?;
         // (a result too large for the cache is not serialized to its end)
-        let largest = REQ_CACHE.lock().map_or(0, |c| c.cap / 8);
+        let largest = REQ_CACHE.lock().map_or(0, |c| c.largest());
         let mut b = AtMost(Vec::new(), largest);
         if !r.timed_out && bincode::serialize_into(&mut b, &r).is_ok() {
             if let Ok(mut c) = REQ_CACHE.lock() {
@@ -3989,8 +4019,8 @@ pub fn search_with(
     let n = exec.shards();
     let shard_nanos: Vec<std::sync::atomic::AtomicU64> = (0..n).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
     // shards — as tasks in arrival order (FIFO): tasks of earlier requests are not displaced by new ones
-    let slots: Vec<std::sync::Mutex<Option<EsResult<ShardResult>>>> =
-        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let slots: Vec<cdb_common::sync::Mutex<Option<EsResult<ShardResult>>>> =
+        (0..n).map(|_| cdb_common::sync::Mutex::new(None)).collect();
     let trace = crate::obs::current();
     // stage `query`: all shards, until the last one is done (a span of level 1 per shard)
     let t_query = crate::obs::clock(&trace);
@@ -4000,10 +4030,9 @@ pub fn search_with(
     let timed_shard = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
         let t0 = Instant::now();
         // the trace is visible in the pool thread (the remote executor passes traceparent to the shard's node)
-        let prev = crate::obs::current();
-        crate::obs::set_current(trace.clone());
-        let r = exec.query(i, req, specs, k, after);
-        crate::obs::set_current(prev);
+        crate::memgov::begin_other();
+        // (a shard that is ended for want of memory is a failed shard, as one that says so itself)
+        let r = crate::memgov::guarded(|| crate::obs::with_current(&trace, || exec.query(i, req, specs, k, after)));
         let (index, shard, node) = exec.describe(i);
         let sh = shard.to_string();
         crate::obs::observe(
@@ -4204,7 +4233,7 @@ pub fn search_with(
     let show_max = req.size > 0 && (!req.explicit_sort || req.track_scores);
     hits_obj.insert(
         "max_score".into(),
-        if show_max && max_score.is_finite() {
+        if show_max && has_max(max_score) {
             score_json(max_score)
         } else {
             J::Null
@@ -4212,6 +4241,7 @@ pub fn search_with(
     );
     hits_obj.insert("hits".into(), J::Array(hits));
     let mut out = Map::new();
+    // (its place: the time may end while the aggregations are put together)
     out.insert("timed_out".into(), J::Bool(timed_out));
     if req.terminate_after > 0 {
         out.insert("terminated_early".into(), J::Bool(terminated));
@@ -4231,7 +4261,20 @@ pub fn search_with(
     crate::obs::stage(&trace, 0, "response", t_resp, || J::Null);
     if let Some(a) = &req.aggs {
         let t_red = Instant::now();
-        out.insert("aggregations".into(), aggs::reduce(a, shard_aggs)?);
+        // (the shards may have used all of the time: what they found has its answer, which takes a moment as a rule)
+        const REDUCE: Duration = Duration::from_secs(10);
+        let reduced = match req.end().map(|end| end.max(t_red + REDUCE)) {
+            None => aggs::reduce(a, shard_aggs)?,
+            Some(end) => match crate::util::finished_by(end, || aggs::reduce(a, shard_aggs)) {
+                Some(r) => r?,
+                // (as of shards whose time ended: nothing was found)
+                None => {
+                    out.insert("timed_out".into(), J::Bool(true));
+                    aggs::reduce(a, Vec::new())?
+                }
+            },
+        };
+        out.insert("aggregations".into(), reduced);
         crate::obs::observe("search_stage_seconds", &[("stage", "reduce")], t_red.elapsed());
         if let Some(t) = &trace {
             t.span("aggs.reduce", t_red, json!({}));
@@ -4390,6 +4433,7 @@ fn collapse_inner_hits(
         msm: None,
         boost: 1.0,
     };
+    inner.names = req.names.clone();
     inner.min_score = req.min_score;
     inner.indices_boost = req.indices_boost.clone();
     let (out, _) = search_with(exec, &inner, pool, true)?;
@@ -4597,6 +4641,13 @@ fn fetch_part(
         .into_iter()
         .chain(req.post_filter.iter().flat_map(|q| q.named()))
         .collect();
+    // (each hit has a context of its own; what names mean is found once for an index, what queries stand for once for a
+    // shard)
+    let found: Vec<Arc<crate::query::Named>> = targets
+        .iter()
+        .map(|t| req.names.of(t.index, &t.index.mapping()))
+        .collect();
+    let likes: Vec<crate::query::Expanded> = targets.iter().map(|_| Default::default()).collect();
     let mut named_rows: std::collections::HashMap<(usize, usize, usize), RoaringBitmap> =
         std::collections::HashMap::new();
     // per target: which sort positions hold `ip` keys (resolved on the first hit of the target; only sorts
@@ -4780,7 +4831,7 @@ fn fetch_part(
                 };
                 match nest {
                     Some(level) => at(level.ctx)?,
-                    None => at(&ShardCtx::new(t.index, t.snap, &mapping, true))?,
+                    None => at(&ShardCtx::new(t.index, t.snap, &mapping, true).with_names(&found[c.shard_idx]))?,
                 }
             }
         }
@@ -4809,7 +4860,9 @@ fn fetch_part(
             };
             match nest {
                 Some(level) => at(level.ctx)?,
-                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false))?,
+                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false)
+                    .with_names(&found[c.shard_idx])
+                    .with_expanded(&likes[c.shard_idx]))?,
             }
             if !matched.is_empty() {
                 h.insert("matched_queries".into(), J::Array(matched));
@@ -4831,7 +4884,9 @@ fn fetch_part(
             };
             match nest {
                 Some(level) => at(level.ctx)?,
-                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false))?,
+                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false)
+                    .with_names(&found[c.shard_idx])
+                    .with_expanded(&likes[c.shard_idx]))?,
             }
             if !hm.is_empty() {
                 let order = hm.keys().collect();
@@ -4859,7 +4914,7 @@ fn fetch_part(
                 Some(level) => crate::nested::inner_hits(level.ctx, t.shard, st, c.row, &req.inner, inner_cache)?,
                 None => {
                     let mapping = t.index.mapping();
-                    let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true);
+                    let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true).with_names(&found[c.shard_idx]);
                     if let Some(dfs) = &req.dfs {
                         ctx.stat_segs = dfs.0.get(&t.index.uuid).cloned();
                     }
@@ -4970,13 +5025,16 @@ pub(crate) fn fetch_serialized(
     use rayon::prelude::*;
     let parts = rayon::current_num_threads().max(1);
     let size = page.len().div_ceil(parts).max(PAR_FETCH / 2);
+    let mode = crate::exec::Mode::current();
     let trace = crate::obs::current();
     let done: Vec<EsResult<Vec<J>>> = page
         .par_chunks(size)
         .enumerate()
         .map(|(i, part)| {
             let reads = reads.slice(i * size, part.len());
-            crate::obs::with_current(&trace, || serialized_part(targets, part, req, specs, reads))
+            crate::obs::with_current(&trace, || {
+                mode.run(|| serialized_part(targets, part, req, specs, reads))
+            })
         })
         .collect();
     let mut hits = Vec::with_capacity(page.len());
@@ -5176,11 +5234,17 @@ pub(crate) fn nested_page(
     };
     let hits = fetch_in(&[target], &page, req, &specs, Some(&level), cache)?;
     let show_max = req.size > 0 && (!req.explicit_sort || req.track_scores);
-    Ok(json!({"hits": {
-        "total": {"value": total, "relation": "eq"},
-        "max_score": if show_max && max_score.is_finite() { score_json(max_score) } else { J::Null },
-        "hits": hits,
-    }}))
+    let max_score = if show_max && has_max(max_score) {
+        score_json(max_score)
+    } else {
+        J::Null
+    };
+    let hits = crate::util::object([
+        ("total", json!({"value": total, "relation": "eq"})),
+        ("max_score", max_score),
+        ("hits", hits.into()),
+    ]);
+    Ok(crate::util::object([("hits", hits)]))
 }
 
 fn highlight_field(
@@ -5280,6 +5344,11 @@ fn highlight_field(
     let post = highlight_tag(opts, "post_tags").unwrap_or(&hl.post);
     let mut out = Vec::new();
     for (ps, pe, ms) in passages {
+        // (the tags come from the request, and stand around every match)
+        crate::memgov::made(
+            (pe - ps) + ms.len().saturating_mul(pre.len() + post.len()),
+            "<highlight>",
+        );
         let mut sn = String::new();
         let mut pos = ps;
         for (a, b) in ms {
@@ -5965,9 +6034,9 @@ mod shard_claim_tests {
 mod serialized_hits_tests {
     use crate::api::Server;
     use crate::http::Request;
+    use cdb_common::sync::Arc;
     use serde_json::{json, Value as J};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     thread_local! {
         /// Searches on this thread build the JSON tree of the hits.
@@ -6252,8 +6321,8 @@ mod serialized_hits_tests {
 mod fetch_bench {
     use crate::api::Server;
     use crate::http::Request;
+    use cdb_common::sync::Arc;
     use serde_json::json;
-    use std::sync::Arc;
     use std::time::Instant;
 
     fn call(s: &Server, method: &str, path: &str, query: &[(&str, &str)], body: &str) -> (u16, Vec<u8>) {
@@ -6361,7 +6430,7 @@ mod fetch_bench {
         }
         eprintln!("scroll: {:?}/iter (25 pages, {} bytes)", t.elapsed() / n, sample.len());
         // per-span sums over traced scrolls
-        let mut sums: std::collections::BTreeMap<(u8, String), u64> = Default::default();
+        let mut sums: crate::btree::BTreeMap<(u8, String), u64> = Default::default();
         for _ in 0..n {
             let tr = crate::obs::Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")).unwrap();
             crate::obs::set_current(Some(tr.clone()));
@@ -6396,7 +6465,12 @@ thread_local! {
     static UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// Runs `f`: the searches it makes on this thread stop at `end` (as with a `timeout`).
+/// Whether there is a highest score: negative infinity is that of no hits. (An infinite one is written, see `score_json`.)
+fn has_max(max_score: f32) -> bool {
+    max_score > f32::NEG_INFINITY
+}
+
+/// Runs `f`: the searches it makes on this thread stop at `end`, or before it where the work around this one ends.
 pub(crate) fn until<T>(end: Instant, f: impl FnOnce() -> T) -> T {
     struct Back(Option<Instant>);
     impl Drop for Back {
@@ -6404,6 +6478,6 @@ pub(crate) fn until<T>(end: Instant, f: impl FnOnce() -> T) -> T {
             UNTIL.with(|u| u.set(self.0));
         }
     }
-    let _back = Back(UNTIL.with(|u| u.replace(Some(end))));
+    let _back = Back(UNTIL.with(|u| u.replace(Some(u.get().map_or(end, |around| around.min(end))))));
     f()
 }

@@ -7,14 +7,20 @@ use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use crate::settings::{Config, Error, KvConfig, Memory};
 use crate::snaprepo::Store;
+use crate::util::object;
 use cdb_common::log::{Level, Module};
+use cdb_common::sync::{Arc, Mutex, Weak};
 use cdb_kv::ctx::HashChange;
 use cdb_kv::resp::Reply;
 use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// The keys of the kv module cannot be captured for a snapshot.
+pub(crate) fn no_capture(why: String) -> EsError {
+    EsError::new(429, "circuit_breaking_exception", format!("the keys of kv: {why}"))
+}
 
 /// Gives the kv module its memory. With `maxmemory` set, it comes off the server's limit and, in proportion, off
 /// the parts of it that were set. Without, the module and the search share the limit: see [`balance`].
@@ -119,6 +125,16 @@ impl Running {
     }
 }
 
+/// Changes the entry `key` of the kv module, which is made from the state `s`, if it is still what it is there; whether
+/// it was changed. The leader that read `s` may have stood still since, and another one has chosen another primary:
+/// written over that, the old one would be the primary again, and what the new one had accepted would be lost.
+fn change(node: &crate::cluster::Node, s: &crate::cluster::CState, key: &str, to: Option<J>) -> bool {
+    let seen = s.meta.get("kv").and_then(|m| m.get(key));
+    node.server
+        .meta_replace("kv", key, seen.map(|e| &**e), to)
+        .unwrap_or(false)
+}
+
 /// Before this node leaves the cluster: it takes no more writes, and waits until a replica has the last of them. The
 /// state then says that its shard may go to another node at once. A node that just left could still take writes for
 /// the rest of its lease, while the next primary took others.
@@ -140,10 +156,10 @@ pub(crate) fn leave(kv: &cdb_kv::Kv, node: &crate::cluster::Node) {
     let (count, members) = layout(&s);
     let shard = members.get(&node.conf.id).copied().unwrap_or(0);
     let key = primary_key(count, shard);
-    let entry = s.meta.get("kv").and_then(|m| m.get(&key)).cloned();
+    let entry = s.meta.get("kv").and_then(|m| m.get(&key)).map(|e| (**e).clone());
     if let Some(mut e) = entry.filter(|e| e["node"] == json!(node.conf.id)) {
         e["left"] = json!(true);
-        let _ = node.server.meta_put("kv", &key, e);
+        change(node, &s, &key, Some(e));
     }
 }
 
@@ -185,35 +201,111 @@ fn auth_fn(secret: Option<String>) -> Option<Arc<cdb_kv::AuthFn>> {
 }
 
 /// Hash changes go to a thread that indexes them in batches (a command does not wait for the index). The queue holds
-/// each key once, however often it changed; its fields are read when it is indexed.
+/// each key once, however often it changed; its fields are read when it is indexed. It has a limit ([`Pending::most`]):
+/// beyond it only the time is noted, and the hashes, and the documents without one, are looked for later.
 #[derive(Default)]
 struct Pending {
     q: Mutex<Queue>,
-    more: std::sync::Condvar,
+    more: cdb_common::sync::Condvar,
 }
 
 #[derive(Default)]
 struct Queue {
-    order: std::collections::VecDeque<(String, Vec<u8>)>,
-    changes: std::collections::HashMap<(String, Vec<u8>), HashChange>,
+    order: std::collections::VecDeque<Arc<Change>>,
+    known: std::collections::HashSet<Arc<Change>>,
+    /// about what the changes take
+    bytes: usize,
+    /// when the first one came that was not taken in, in ms: the look for them begins there, however long the queue was
+    /// full
+    behind: Option<u64>,
+}
+
+/// A change in the queue: told from others by its index and its key.
+struct Change(HashChange);
+
+impl Change {
+    fn bytes(&self) -> usize {
+        self.0.key.capacity() + 160
+    }
+
+    /// Whether [`stale_docs`] would find the document of this one: it knows the documents of an index by the prefix.
+    fn is_found(&self) -> bool {
+        let key = std::str::from_utf8(&self.0.key);
+        !self.0.gone || key.is_ok_and(|k| !k.contains(char::REPLACEMENT_CHARACTER))
+    }
+}
+
+impl PartialEq for Change {
+    fn eq(&self, o: &Change) -> bool {
+        self.0.key == o.0.key && self.0.index == o.0.index
+    }
+}
+
+impl Eq for Change {}
+
+impl std::hash::Hash for Change {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        (&self.0.index, &self.0.key).hash(h);
+    }
 }
 
 impl Pending {
-    /// `again`: changes that were not indexed; a newer one of the same key stays.
-    fn add(&self, changes: Vec<HashChange>, again: bool) {
+    /// How many bytes of changes may wait.
+    fn most() -> usize {
+        match crate::memgov::GOV.ceiling() {
+            0 => 64 << 20,
+            c => (c / 32).clamp(1 << 20, 64 << 20),
+        }
+    }
+
+    /// `again`: changes that were not indexed. `all`: the prefixes of all indices tell their documents.
+    fn add(&self, changes: Vec<HashChange>, again: bool, all: bool) {
+        // (without the memory for them they are looked for later, like those that are too many)
+        let bytes = 3 * changes.iter().map(|c| c.key.capacity() + 160).sum::<usize>();
+        let most = match crate::memgov::left() > bytes {
+            true => Pending::most(),
+            false => 0,
+        };
+        crate::memgov::granted(bytes);
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
         for c in changes {
-            let k = (c.index.clone(), c.key.clone());
-            match q.changes.get_mut(&k) {
-                Some(_) if again => {}
-                Some(x) => *x = c,
-                None => {
-                    q.order.push_back(k.clone());
-                    q.changes.insert(k, c);
-                }
+            let c = Arc::new(Change(c));
+            if q.known.contains(&c) {
+                continue;
             }
+            if !again && q.bytes >= most && (!c.0.gone || all && c.is_found()) {
+                q.behind.get_or_insert_with(|| crate::util::now_ms() as u64);
+                continue;
+            }
+            q.bytes += c.bytes();
+            q.order.push_back(c.clone());
+            q.known.insert(c);
         }
         self.more.notify_one();
+    }
+
+    /// Whether there are so many that no more may come: those that nothing would find later.
+    fn is_crowded(&self) -> bool {
+        self.q.lock().unwrap_or_else(|p| p.into_inner()).bytes > 2 * Pending::most()
+    }
+
+    /// No change waits, or is still to be looked for.
+    fn is_done(&self) -> bool {
+        let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        q.order.is_empty() && q.behind.is_none()
+    }
+
+    fn is_idle(&self) -> bool {
+        self.q.lock().unwrap_or_else(|p| p.into_inner()).order.is_empty()
+    }
+
+    /// Since when changes were not taken in, once none waits: from now on they are.
+    fn was_behind(&self) -> Option<u64> {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        match q.order.is_empty() {
+            true => q.behind.take(),
+            false => None,
+        }
     }
 
     /// Up to `n` changes, the oldest first; waits a little for one.
@@ -224,16 +316,28 @@ impl Pending {
             .wait_timeout_while(q, Duration::from_millis(200), |q| q.order.is_empty())
             .unwrap_or_else(|p| p.into_inner());
         let n = n.min(q.order.len());
-        let keys: Vec<_> = q.order.drain(..n).collect();
-        keys.iter().filter_map(|k| q.changes.remove(k)).collect()
+        let part: Vec<Arc<Change>> = q.order.drain(..n).collect();
+        for c in &part {
+            q.known.remove(c);
+            q.bytes -= c.bytes();
+        }
+        if q.order.is_empty() {
+            (q.order, q.known) = Default::default();
+        }
+        part.into_iter()
+            .filter_map(|c| Arc::into_inner(c).map(|c| c.0))
+            .collect()
     }
 }
 
-struct Indexer(Arc<Pending>);
+struct Indexer(Arc<Pending>, Weak<cdb_kv::Kv>);
 
 impl cdb_kv::Hooks for Indexer {
-    fn hashes(&self, changes: Vec<HashChange>) {
-        self.0.add(changes, false);
+    fn hashes(&self, changes: Vec<HashChange>) -> bool {
+        let kv = self.1.upgrade();
+        let all = kv.is_some_and(|kv| kv.indices().iter().all(|(_, p)| !p.is_empty()));
+        self.0.add(changes, false, all);
+        self.0.is_crowded()
     }
 }
 
@@ -252,9 +356,12 @@ fn ask(core: &Core, method: &str, path: &str, query: &[(&str, &str)], body: Vec<
         body,
     };
     let r = core.execute(&req);
-    match serde_json::from_slice(&r.body) {
-        Ok(v) => (r.status, v),
-        Err(e) => (r.status.max(500), json!(e.to_string())),
+    let tree = crate::api::guarded_reading(|| Ok(serde_json::from_slice(&r.body).map_err(|e| e.to_string())));
+    match tree {
+        Ok(Ok(v)) => (r.status, v),
+        Ok(Err(e)) => (r.status.max(500), json!(e)),
+        // (it is done, but nobody can tell how: whoever asked does it again)
+        Err(e) => (e.status, json!(e.reason)),
     }
 }
 
@@ -270,43 +377,88 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// [`text`] of bytes nobody else needs.
+fn own(b: Vec<u8>) -> String {
+    String::from_utf8(b).unwrap_or_else(|e| text(e.as_bytes()))
+}
+
 /// About the bytes one `_bulk` request of this module may have.
 const BATCH: usize = 8 << 20;
 
-/// The bulk lines of the first hash changes, and how many those are: each key as it is now, whatever the change was.
-fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> (Vec<u8>, usize) {
-    let mut out = Vec::new();
-    for (i, c) in changes.iter().enumerate() {
-        if out.len() >= BATCH {
-            return (out, i);
-        }
-        let now = kv.hash_doc(&c.key);
-        let meta = json!({"_index": c.index, "_id": text(&c.key)});
-        let action = if now.is_some() { "index" } else { "delete" };
-        out.extend(serde_json::to_vec(&json!({ action: meta })).unwrap_or_default());
-        out.push(b'\n');
-        if let Some((f, _)) = now {
-            let doc: serde_json::Map<String, J> = f.iter().map(|(k, v)| (text(k), J::String(text(v)))).collect();
-            out.extend(serde_json::to_vec(&J::Object(doc)).unwrap_or_default());
+/// The bulk lines of the first hash changes, and how many those are: each key as it is now, whatever the change was. An
+/// error when there is no memory for them: a hash is held some times over while its line is made.
+fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> EsResult<(Vec<u8>, usize)> {
+    crate::api::guarded_reading(|| {
+        let mut out = Vec::new();
+        let line = |out: &mut Vec<u8>, v: &J| {
+            let _ = serde_json::to_writer(&mut *out, v);
             out.push(b'\n');
+        };
+        for (i, c) in changes.iter().enumerate() {
+            // (the answer has an item for each)
+            if out.len() >= BATCH || i >= 1000 {
+                return Ok((out, i));
+            }
+            let now = kv.hash_doc(&c.key);
+            let meta = json!({"_index": *c.index, "_id": text(&c.key)});
+            let action = if now.is_some() { "index" } else { "delete" };
+            line(&mut out, &object([(action, meta)]));
+            if let Some((f, _)) = now {
+                line(
+                    &mut out,
+                    &J::Object(f.into_iter().map(|(k, v)| (own(k), J::String(own(v)))).collect()),
+                );
+            }
         }
-    }
-    (out, changes.len())
+        Ok((out, changes.len()))
+    })
 }
+
+/// The body of a request as a tree; `null`: it is none.
+fn body_tree(req: &Request) -> EsResult<J> {
+    crate::api::guarded_reading(|| Ok(serde_json::from_slice(&req.body).unwrap_or(J::Null)))
+}
+
+/// The type of the error of a request that takes more memory than there is, unlike one that found the server short of it.
+const TOO_MUCH: &str = "circuit_breaking_exception";
 
 /// Held from reading hashes until they are indexed: `_bulk` knows no order of its own, and one that read a hash
 /// earlier must not write it later.
-static INDEXING: Mutex<()> = Mutex::new(());
+static INDEXING: cdb_common::sync::Turn = cdb_common::sync::Turn::new();
 
-/// Indexes hash changes: those to try again (the index is busy or away), and the errors of those it will never take.
-fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<HashChange>, Vec<String>) {
-    let _one = INDEXING.lock().unwrap_or_else(|p| p.into_inner());
-    let (mut again, mut refused) = (Vec::new(), Vec::new());
+/// Hashes that an index will never take: how many, and why it does not take the first of them.
+#[derive(Default)]
+struct Refused {
+    n: usize,
+    why: Vec<String>,
+}
+
+impl Refused {
+    fn push(&mut self, c: &HashChange, why: impl FnOnce() -> String) {
+        self.n += 1;
+        if self.why.len() < 10 {
+            let why = why();
+            let why = crate::util::shortened(&why);
+            self.why.push(format!("{}/{}: {why}", c.index, text(&c.key)));
+        }
+    }
+
+    fn append(&mut self, o: Refused) {
+        self.n += o.n;
+        let more = 10usize.saturating_sub(self.why.len());
+        self.why.extend(o.why.into_iter().take(more));
+    }
+}
+
+/// Indexes hash changes: those to try again (the index is busy or away), and those it will never take.
+fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<HashChange>, Refused) {
+    let _one = INDEXING.wait();
+    let (mut again, mut refused) = (Vec::new(), Refused::default());
     // (a node that is no primary any more leaves its changes to the one that is; an index may be gone meanwhile)
     if kv.repl.replica.load(Ordering::Relaxed) {
         return (again, refused);
     }
-    let declared: std::collections::HashSet<String> = kv.indices().into_iter().map(|(n, _)| n).collect();
+    let declared: std::collections::HashSet<Arc<str>> = kv.indices().into_iter().map(|(n, _)| n).collect();
     let mut mine = Vec::new();
     for c in changes.into_iter().filter(|c| declared.contains(&c.index)) {
         match kv.place(&c.key) {
@@ -317,11 +469,27 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
         }
     }
     let mut parts = vec![mine];
+    // (so many requests are made smaller: a server that has no memory at all is not asked for each hash)
+    let mut halves = 16;
     while let Some(mut part) = parts.pop() {
         if part.is_empty() {
             continue;
         }
-        let (lines, n) = hash_lines(kv, &part);
+        let (lines, n) = match hash_lines(kv, &part) {
+            Ok(x) => x,
+            Err(_) if part.len() > 1 && halves > 0 => {
+                halves -= 1;
+                let rest = part.split_off(part.len() / 2);
+                parts.push(rest);
+                parts.push(part);
+                continue;
+            }
+            Err(e) => {
+                cdb_common::log!(Module::Ingest, Level::Warn, "kv: indexing hashes failed, it is tried again"; error = e.reason.as_str(), first = text(&part[0].key).as_str());
+                again.append(&mut part);
+                continue;
+            }
+        };
         // (large hashes go in more than one request)
         if n < part.len() {
             parts.push(part.split_off(n));
@@ -335,13 +503,23 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
                     parts.push(rest);
                     parts.push(part);
                 } else {
-                    refused.push(format!("{}/{}: {e}", part[0].index, text(&part[0].key)));
+                    refused.push(&part[0], || e);
                 }
+                continue;
+            }
+            // (too much at once: the halves may fit)
+            Err((429, e)) if part.len() > 1 && halves > 0 && e.contains(TOO_MUCH) => {
+                halves -= 1;
+                let rest = part.split_off(part.len() / 2);
+                parts.push(rest);
+                parts.push(part);
                 continue;
             }
             Err((_, e)) => {
                 cdb_common::log!(Module::Ingest, Level::Warn, "kv: indexing hashes failed, it is tried again"; error = e.as_str());
                 again.append(&mut part);
+                // (memory is short whatever is asked for, and that took half a minute to find out: the rest waits, too)
+                again.extend(parts.drain(..).flatten());
                 continue;
             }
         };
@@ -354,7 +532,7 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
                 // (404: nothing to delete)
                 0..=299 | 404 if item["error"].is_null() => {}
                 429 | 500.. => again.push(c),
-                _ => refused.push(format!("{}/{}: {}", c.index, text(&c.key), item["error"])),
+                _ => refused.push(&c, || item["error"].to_string()),
             }
         }
     }
@@ -384,6 +562,7 @@ fn stale_docs(core: &Core, kv: &cdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
                 whole &= st == 404;
                 break;
             }
+            whole &= v["_shards"]["failed"].as_u64().unwrap_or(0) == 0;
             let hits = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
             if hits.is_empty() || over() {
                 break;
@@ -391,16 +570,12 @@ fn stale_docs(core: &Core, kv: &cdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
             let gone = hits.iter().filter_map(|h| h["_id"].as_str()).filter(|id| {
                 let k = id.as_bytes();
                 // (a key that is not UTF-8 has another text as its id: it is not known here)
-                k.starts_with(&prefix)
-                    && !id.contains(char::REPLACEMENT_CHARACTER)
-                    && kv.holds(k)
-                    && kv.hash_doc(k).is_none()
+                k.starts_with(&prefix) && !id.contains(char::REPLACEMENT_CHARACTER) && kv.holds(k) && !kv.has_hash(k)
             });
             let gone: Vec<HashChange> = gone
                 .map(|id| HashChange {
                     index: index.clone(),
                     key: id.as_bytes().to_vec(),
-                    ver: 0,
                     gone: true,
                 })
                 .collect();
@@ -427,14 +602,25 @@ fn stale_docs(core: &Core, kv: &cdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
 /// The mark of a data directory whose hashes were all indexed when it was closed.
 const INDEXED: &str = "indexed";
 
+/// Before hashes that were not taken are sent again.
+const PAUSE: Duration = Duration::from_millis(500);
+
 fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<AtomicBool>) {
     let mark = kv.cfg.dir.as_ref().map(|d| d.join(INDEXED));
     // (after a crash nobody knows what was still to be indexed: every hash goes again, those that are in are refused
     // by their version)
     let clean = mark.as_ref().is_none_or(|m| std::fs::remove_file(m).is_ok());
+    // (the hashes to send again, from which version on, and the place that is reached: a part each time nothing else
+    // waits)
+    let mut walk: Option<(u64, usize)> = None;
     if !clean && !kv.repl.replica.load(Ordering::Relaxed) {
-        p.add(kv.hashes_since(0), true);
+        walk = Some((0, 0));
     }
+    let before = |ms: u64| ms.saturating_sub(600_000) * 1000;
+    let since = |walk: Option<(u64, usize)>| {
+        let t = before(crate::util::now_ms() as u64);
+        Some((walk.map_or(t, |w| w.0.min(t)), 0))
+    };
     // (when to look for documents without a hash; after a change of the primary once more a little later: what the
     // former one had sent may still arrive)
     let mut look: Vec<std::time::Instant> = Vec::new();
@@ -444,6 +630,7 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
     let mut replica = kv.repl.replica.load(Ordering::Relaxed);
     let mut until: Option<std::time::Instant> = None;
     let mut lost = 0u64;
+    let mut pause = PAUSE;
     loop {
         if stop.load(Ordering::Relaxed) {
             // (what is left gets a few seconds)
@@ -455,8 +642,7 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
         // (a new primary: the last changes of the former one may not have reached the index. Versions are times)
         let was = std::mem::replace(&mut replica, kv.repl.replica.load(Ordering::Relaxed));
         if was && !replica {
-            let since = (crate::util::now_ms() as u64).saturating_sub(600_000) * 1000;
-            p.add(kv.hashes_since(since), true);
+            walk = since(walk);
             let now = std::time::Instant::now();
             look = vec![now, now + Duration::from_secs(30)];
         }
@@ -464,16 +650,41 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
             let Some(core) = core.upgrade() else { return };
             look.remove(0);
             let over = || stop.load(Ordering::Relaxed) || kv.repl.replica.load(Ordering::Relaxed);
-            let since = (crate::util::now_ms() as u64).saturating_sub(600_000) * 1000;
-            p.add(kv.hashes_since(since), true);
-            if !stale_docs(&core, &kv, &over, &mut |gone| p.add(gone, true)) && !over() {
+            walk = since(walk);
+            // (this thread is no request: what it reads is refused like that of one, and read again later. There may be
+            // as many as documents: they go as they are found)
+            let mut each = |gone| p.add(index_hashes(&core, &kv, gone).0, true, true);
+            let whole = || Ok(stale_docs(&core, &kv, &over, &mut each));
+            if !crate::api::guarded_reading(whole).unwrap_or(false) && !over() {
                 look.push(std::time::Instant::now() + Duration::from_secs(10));
             }
         }
+        // (more changed than the queue holds: one look at all of them after the other, however many come meanwhile)
+        if !replica && walk.is_none() && look.is_empty() {
+            if let Some(first) = p.was_behind() {
+                walk = since(Some((before(first), 0)));
+                let now = std::time::Instant::now();
+                look = vec![now, now + Duration::from_secs(30)];
+                continue;
+            }
+        }
+        if let Some((from, at)) = walk.filter(|_| p.is_idle()) {
+            match crate::api::guarded_reading(|| Ok(kv.hashes(None, from, at))) {
+                Ok(part) => {
+                    walk = part.next.map(|at| (from, at));
+                    p.add(part.found, true, true);
+                }
+                Err(_) => std::thread::sleep(PAUSE),
+            }
+        }
         let batch = p.take(1000);
+        kv.crowded.store(p.is_crowded(), Ordering::Relaxed);
         if batch.is_empty() {
+            if walk.is_some() {
+                continue;
+            }
             if stop.load(Ordering::Relaxed) {
-                if let Some(m) = mark.filter(|_| !replica && look.is_empty()) {
+                if let Some(m) = mark.filter(|_| !replica && look.is_empty() && p.is_done()) {
                     let _ = std::fs::write(m, b"");
                 }
                 return;
@@ -481,15 +692,25 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
             continue;
         }
         let Some(core) = core.upgrade() else { return };
+        let n = batch.len();
         let (again, refused) = index_hashes(&core, &kv, batch);
         drop(core);
-        if let Some(e) = refused.first() {
-            lost += refused.len() as u64;
-            cdb_common::log!(Module::Ingest, Level::Warn, "kv: the index refuses hashes"; hashes = refused.len() as u64, since_start = lost, first = e.chars().take(300).collect::<String>().as_str());
+        if let Some(e) = refused.why.first() {
+            lost += refused.n as u64;
+            cdb_common::log!(Module::Ingest, Level::Warn, "kv: the index refuses hashes"; hashes = refused.n as u64, since_start = lost, first = e.chars().take(300).collect::<String>().as_str());
         }
         if !again.is_empty() {
-            p.add(again, true);
-            std::thread::sleep(Duration::from_millis(500));
+            // (nothing went in: what fills the memory each time must not do so all the time)
+            pause = if again.len() < n {
+                PAUSE
+            } else {
+                (pause * 2).min(20 * PAUSE)
+            };
+            p.add(again, true, true);
+            let end = std::time::Instant::now() + pause;
+            while std::time::Instant::now() < end && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 }
@@ -613,27 +834,35 @@ fn sink_part(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
     if entries.is_empty() {
         return Ok(0);
     }
-    let mut body = Vec::new();
-    let mut ids = Vec::new();
-    // (the entries of `body`, in its order)
-    let mut sent = Vec::new();
-    for e in entries {
-        let Reply::Array(p) = e else { continue };
-        let (Some(Reply::Bulk(id)), Some(f)) = (p.first(), p.get(1)) else {
-            continue;
-        };
-        ids.push(id.clone());
-        // (an entry deleted from the stream while pending has no fields: nothing to index)
-        if let Reply::Array(fields) = f {
-            sent.push((id, fields));
-            body.extend(
-                serde_json::to_vec(&json!({"index": {"_index": s.index, "_id": text(id)}})).unwrap_or_default(),
-            );
-            body.push(b'\n');
-            body.extend(serde_json::to_vec(&entry_doc(fields)).unwrap_or_default());
-            body.push(b'\n');
+    let (mut ids, mut sent) = (Vec::new(), Vec::new());
+    let made = crate::api::guarded_reading(|| {
+        let mut body = Vec::new();
+        for e in entries {
+            let Reply::Array(p) = e else { continue };
+            let (Some(Reply::Bulk(id)), Some(f)) = (p.first(), p.get(1)) else {
+                continue;
+            };
+            ids.push(id.clone());
+            // (an entry deleted from the stream while pending has no fields: nothing to index)
+            if let Reply::Array(fields) = f {
+                // (the entries of `body`, in its order)
+                sent.push((id, fields));
+                let _ = serde_json::to_writer(&mut body, &json!({"index": {"_index": s.index, "_id": text(id)}}));
+                body.push(b'\n');
+                let _ = serde_json::to_writer(&mut body, &entry_doc(fields));
+                body.push(b'\n');
+            }
         }
-    }
+        Ok(body)
+    });
+    let body = match made {
+        Ok(b) => b,
+        Err(_) if entries.len() > 1 => {
+            let (a, b) = entries.split_at(entries.len() / 2);
+            return Ok(sink_part(kv, core, s, g, a)? + sink_part(kv, core, s, g, b)?);
+        }
+        Err(e) => return Err(e.reason),
+    };
     if !body.is_empty() {
         let r = match bulk(core, body) {
             Ok(r) => r,
@@ -702,11 +931,37 @@ fn sink_part(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
     }
 }
 
+/// The most sinks, and declared indexes, and the longest name of a stream or prefix of one. All of them are copied each time
+/// the thread of the sinks, or a write to a hash, looks at them.
+const MOST_DECLARED: usize = 1_000;
+const LONGEST_NAME: usize = 4_096;
+
+/// Why one more of `there` cannot be declared under `name`, for the keys `keys`.
+fn declared<'a>(name: &str, what: &str, keys: &str, mut there: impl ExactSizeIterator<Item = &'a str>) -> EsResult<()> {
+    if name.len() > 255 {
+        return Err(EsError::illegal(format!(
+            "a name of {} bytes is longer than 255",
+            name.len()
+        )));
+    }
+    if keys.len() > LONGEST_NAME {
+        return Err(EsError::illegal(format!(
+            "[{what}] is {} bytes, more than {LONGEST_NAME}",
+            keys.len()
+        )));
+    }
+    if there.len() >= MOST_DECLARED && !there.any(|n| n == name) {
+        return Err(EsError::illegal(format!(
+            "there are {MOST_DECLARED} of them, the most there can be"
+        )));
+    }
+    Ok(())
+}
+
 fn sinks_of(kv: &cdb_kv::Kv) -> Vec<Sink> {
-    kv.meta()
+    kv.meta_of("sink:")
         .into_iter()
-        .filter_map(|(k, v)| {
-            let name = k.strip_prefix("sink:")?.to_string();
+        .filter_map(|(name, v)| {
             let j: J = serde_json::from_str(&v).ok()?;
             Some(Sink {
                 name,
@@ -720,7 +975,7 @@ fn sinks_of(kv: &cdb_kv::Kv) -> Vec<Sink> {
 fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
     let mut started: Vec<String> = Vec::new();
     // (a sink that failed waits by itself, the others go on)
-    let mut waits: std::collections::HashMap<String, std::time::Instant> = Default::default();
+    let mut waits: std::collections::HashMap<String, (std::time::Instant, u32)> = Default::default();
     while !stop.load(Ordering::Relaxed) {
         let Some(c) = core.upgrade() else { return };
         // (sinks run on the primary: a replica follows its groups)
@@ -731,17 +986,24 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
             continue;
         }
         let mut moved = 0;
-        for s in sinks_of(&kv) {
-            if waits
-                .get(&s.name)
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
-            {
+        // (as all of its work: where there is no memory for it, it comes later)
+        let Ok(all) = crate::memgov::job(|| Ok(sinks_of(&kv))) else {
+            drop(c);
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        };
+        for s in all {
+            // (twice as long each time, up to half a minute)
+            let failed = waits.get(&s.name).copied();
+            if failed.is_some_and(|(t, n)| t.elapsed() < Duration::from_millis(500 << n)) {
                 continue;
             }
-            waits.remove(&s.name);
             let first = !started.contains(&s.name);
-            match sink_step(&kv, &c, &s, first) {
+            // (what was read and is not indexed stays pending, and comes first the next time)
+            let step = || sink_step(&kv, &c, &s, first).map_err(|e| EsError::new(500, "exception", e));
+            match crate::memgov::job(step).map_err(|e| e.reason) {
                 Ok(n) => {
+                    waits.remove(&s.name);
                     moved += n;
                     if first && n == 0 {
                         started.push(s.name.clone());
@@ -751,7 +1013,10 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
                     cdb_common::log!(Module::Ingest, Level::Warn, "kv: stream sink failed"; sink = s.name.as_str(), error = e.as_str());
                     // (what is pending comes before what is new)
                     started.retain(|n| *n != s.name);
-                    waits.insert(s.name.clone(), std::time::Instant::now());
+                    let n = failed.map_or(0, |f| (f.1 + 1).min(6));
+                    waits.insert(s.name.clone(), (std::time::Instant::now(), n));
+                    // (whatever it was, it may have been too much at once)
+                    SINK_COUNT.set((SINK_COUNT.get() / 2).max(1));
                 }
             }
         }
@@ -773,6 +1038,13 @@ struct Records {
     before: Option<String>,
     /// It follows another node (one chosen as the primary has a new history once it does so no more).
     replica: bool,
+}
+
+impl Records {
+    /// Whether it has the records of `history`: as those of its own, or it went on from them since.
+    fn has(&self, history: &str) -> bool {
+        !history.is_empty() && (self.id == history || self.before.as_deref() == Some(history))
+    }
 }
 
 /// None when the module at `addr` does not answer.
@@ -839,14 +1111,32 @@ fn others_off(
         .iter()
         .filter(|(name, n)| *name != me && n.alive && !n.kv.is_empty())
         .filter(|(name, _)| count == 1 || members.get(*name).copied() == shard)
-        .filter_map(|(_, n)| records_of(&n.kv, auth).filter(|r| r.id == history))
+        .filter_map(|(_, n)| records_of(&n.kv, auth).filter(|r| r.has(history)))
         .map(|r| r.off)
         .max()
 }
 
+/// Whether the entry of a primary names a node that was chosen for the records of `history` it had, and has not said yet
+/// that it leads.
+fn chosen_for(entry: &J) -> bool {
+    entry["chosen"] == json!(true) && entry["history"].as_str().is_some_and(|h| !h.is_empty())
+}
+
+/// Whether the node this entry has chosen is no `replica` that becomes the primary, but still one of that very history.
+fn leads_again(entry: &J, replica: bool, id: &str) -> bool {
+    !replica && chosen_for(entry) && entry["history"] == json!(id)
+}
+
+/// Whether a node that was chosen for the records of `history` becomes the primary: `id` is the history of what it has now
+/// that it follows nobody any more. Without them it waits for a node that has them (`others`: there is one; the leader
+/// chooses that) or gets them back, the former primary, until `waited` is too long.
+fn takes_over(history: &str, id: &str, others: impl FnOnce() -> bool, waited: Duration) -> bool {
+    id == history || waited >= COME_BACK && !others()
+}
+
 /// Shards of kv in the cluster state (`kv` → `shards`): their number, and the shard of each node that holds
 /// keys. One shard (no entry): every kv node holds all keys, as before shards.
-fn layout(s: &crate::cluster::CState) -> (usize, std::collections::BTreeMap<String, usize>) {
+fn layout(s: &crate::cluster::CState) -> (usize, crate::btree::BTreeMap<String, usize>) {
     let Some(l) = s.meta.get("kv").and_then(|m| m.get("shards")) else {
         return (1, Default::default());
     };
@@ -948,6 +1238,7 @@ fn next_move(
     count: usize,
     target: usize,
     table: &[(u16, u16, usize)],
+    waits: &dyn Fn(u16) -> bool,
 ) -> Option<(u16, u16, usize, String, String)> {
     let now = owners(table);
     let want = owners(&even_table(target));
@@ -969,7 +1260,7 @@ fn next_move(
         while y + 1 < now.len() && y + 1 - x < 256 && now[y + 1] == from && want[y + 1] == to {
             y += 1;
         }
-        if let (Some(a), Some(b)) = (addr(from), addr(to)) {
+        if let (Some(a), Some(b), false) = (addr(from), addr(to), waits(x as u16)) {
             return Some((x as u16, y as u16, to, a, b));
         }
         x = y + 1;
@@ -1000,13 +1291,19 @@ fn apply_wanted(node: &crate::cluster::Node) -> bool {
         } else {
             json!({"count": want, "members": members, "slots": slots})
         };
-        if node.server.meta_put("kv", "shards", l).is_err() {
+        if !change(node, &s, "shards", Some(l)) {
             return true;
         }
     }
-    let _ = node.server.meta_delete("kv", "want_shards");
+    change(node, &s, "want_shards", None);
     true
 }
+
+/// The ranges whose copy failed, by their first slot: when each is tried again, and how long it waited. A key that does
+/// not fit in the memory of its new shard would block the writes to its slots nearly all the time otherwise, and keep
+/// the other ranges from moving.
+static FAILED: Mutex<crate::btree::BTreeMap<u16, (std::time::Instant, Duration)>> =
+    Mutex::new(crate::btree::BTreeMap::new());
 
 /// One step of a resharding, on the leader: copies a range to its new shard, gives it to that shard in the
 /// state, and has the old shard delete its keys. False when there is nothing to move (or it failed: the
@@ -1016,7 +1313,9 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
     let (count, _) = layout(&s);
     let table = slot_table(&s, count);
     let target = target_of(&s, count);
-    let Some((from, to, shard, src, dst)) = next_move(&s, count, target, &table) else {
+    let failed = || FAILED.lock().unwrap_or_else(|p| p.into_inner());
+    let waits = |x: u16| failed().get(&x).is_some_and(|f| std::time::Instant::now() < f.0);
+    let Some((from, to, shard, src, dst)) = next_move(&s, count, target, &table, &waits) else {
         if target < count && owners(&table) == owners(&even_table(target)) {
             // (the shards being removed hold no slot: they go, their nodes join the others as replicas)
             let _entry = SHARDS.lock().unwrap_or_else(|p| p.into_inner());
@@ -1026,14 +1325,8 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
                 return false;
             }
             let slots: Vec<J> = table.iter().map(|&(a, b, i)| json!([a, b, i])).collect();
-            let done = node
-                .server
-                .meta_put(
-                    "kv",
-                    "shards",
-                    json!({"count": target, "members": members, "slots": slots}),
-                )
-                .is_ok();
+            let l = json!({"count": target, "members": members, "slots": slots});
+            let done = change(node, &s, "shards", Some(l));
             if done {
                 cdb_common::log!(Module::Core, Level::Info, "kv shards removed"; count = target as u64, previous = count as u64);
             }
@@ -1052,9 +1345,14 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
         r => {
             cdb_common::log!(Module::Core, Level::Warn, "kv slots not copied"; from = from as u64, to = to as u64, reply = r.unwrap_or_default().as_str());
             let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t, &token]);
+            let mut failed = failed();
+            let wait = failed.get(&from).map_or(Duration::from_millis(500), |f| 2 * f.1);
+            let wait = wait.min(Duration::from_secs(60));
+            failed.insert(from, (std::time::Instant::now() + wait, wait));
             return false;
         }
     }
+    failed().remove(&from);
     {
         // (the entry as it is now: the copy took a while)
         let _entry = SHARDS.lock().unwrap_or_else(|p| p.into_inner());
@@ -1065,7 +1363,7 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
         let sides = [(o[from as usize], &src), (shard, &dst)].into_iter().all(|(i, a)| {
             primary_of(&s, &primary_key(now, i)).is_some_and(|p| s.nodes.get(&p).is_some_and(|n| n.kv == *a))
         });
-        let leads = node.raft.as_ref().is_some_and(|r| r.is_leader());
+        let leads = node.raft.as_ref().is_some_and(|r| r.leads_now());
         if !leads || !same || !sides || shard >= target_of(&s, now) {
             let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t, &token]);
             return false;
@@ -1078,7 +1376,7 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
         if target_of(&s, now) < now {
             l["target"] = json!(target_of(&s, now));
         }
-        if node.server.meta_put("kv", "shards", l).is_err() {
+        if !change(node, &s, "shards", Some(l)) {
             // (it may still come true: the source ends the block itself when it sees who has the slots,
             // `Kv::settle_moves`)
             return false;
@@ -1348,7 +1646,8 @@ pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> 
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        let (keys, _, crc) = crate::snapshot::put_kv(&node.store, kv, name, &kv.dump())?;
+        let all = kv.dump().map_err(no_capture)?;
+        let (keys, _, crc) = crate::snapshot::put_kv(&node.store, kv, name, &all)?;
         return Ok(json!({"keys": keys, "crc32": crc}));
     }
     let crc = |i: usize| b["crc32"][i].as_u64().and_then(|c| u32::try_from(c).ok());
@@ -1373,15 +1672,35 @@ const TAKE_OVER: Duration = Duration::from_secs(9);
 /// that moves with its disk) before the shard goes on without them on a node that has none.
 const COME_BACK: Duration = Duration::from_secs(600);
 
+/// The leader was asked for the right to write by a primary whose history the cluster state does not have yet.
+static UNKNOWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the node of this entry may write records of `history` (None: a version that does not say it). The state has to
+/// have that history first: should the node go, the next primary is looked for by it, and one that has not these records
+/// would be taken for one that has them all.
+fn may_write(entry: &J, id: &str, history: Option<&str>) -> bool {
+    entry["node"] == json!(id) && !chosen_for(entry) && history.is_none_or(|h| entry["history"] == json!(h))
+}
+
 /// Whether kv node `id` may take writes: asked of the leader, which has to see the node alive and the primary of a
 /// shard.
-pub(crate) fn may_lead(node: &crate::cluster::Node, id: &str) -> bool {
+pub(crate) fn may_lead(node: &crate::cluster::Node, id: &str, history: Option<&str>) -> bool {
     if !node.raft.as_ref().is_some_and(|r| r.leads_now()) {
         return false;
     }
     let s = node.sm.get();
     let (count, _) = layout(&s);
-    let leads = |key: &str| primary_of(&s, key).as_deref() == Some(id);
+    let leads = |key: &str| {
+        if primary_of(&s, key).as_deref() != Some(id) {
+            return false;
+        }
+        let entry = s.meta.get("kv").and_then(|m| m.get(key));
+        let may = entry.is_some_and(|e| may_write(e, id, history));
+        if !may {
+            UNKNOWN.store(true, Ordering::Relaxed);
+        }
+        may
+    };
     s.nodes.get(id).is_some_and(|n| n.alive)
         && if count == 1 {
             leads("primary")
@@ -1409,12 +1728,14 @@ fn lease(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
         }
         let me = &node.conf.id;
         let (t, ms) = now();
-        let granted = may_lead(&node, me)
+        let history = kv.repl.id();
+        let granted = may_lead(&node, me, Some(&history))
             || node.conf.masters.iter().filter(|(id, _)| id != me).any(|(_, addr)| {
                 let url = crate::tls::peer_url(addr, "/_internal/kv/lease");
                 match node
                     .internal_get(&url)
                     .query("node", me)
+                    .query("history", &history)
                     .timeout(Duration::from_millis(800))
                     .call()
                 {
@@ -1427,7 +1748,7 @@ fn lease(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
                     Err(_) => false,
                 }
             });
-        if granted {
+        if granted && kv.repl.id() == history {
             kv.grant(t, ms, LEASE);
         }
     }
@@ -1466,14 +1787,23 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
     // (since when no live node has the records of a shard)
     let mut away_since: std::collections::HashMap<usize, std::time::Instant> = Default::default();
     let mut moving: Option<JoinHandle<()>> = None;
+    let mut term = None;
     while !node.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(500));
-        if !node.raft.as_ref().is_some_and(|r| r.is_leader()) {
+        // (one that stood still may find out only later that another leads: what it decides then does not count)
+        let led = node.raft.as_ref().and_then(|r| r.lead());
+        if led.is_none() || term != crate::raft::Led::term() {
+            // (what an earlier term saw may have changed under the leaders in between)
             unsure_since.clear();
             gone_since.clear();
             away_since.clear();
-            continue;
+            known.clear();
         }
+        let Some(_led) = led else {
+            term = None;
+            continue;
+        };
+        term = crate::raft::Led::term();
         let entry = SHARDS.lock().unwrap_or_else(|p| p.into_inner());
         if apply_wanted(&node) {
             continue;
@@ -1536,15 +1866,15 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     .meta
                     .get("kv")
                     .and_then(|m| m.get("shards"))
-                    .cloned()
-                    .unwrap_or(json!({}));
+                    .map_or_else(|| json!({}), |l| (**l).clone());
                 l["count"] = json!(count);
                 l["members"] = json!(members);
-                let _ = node.server.meta_put("kv", "shards", l);
+                change(&node, &s, "shards", Some(l));
                 continue;
             }
         }
         drop(entry);
+        let unknown = UNKNOWN.swap(false, Ordering::Relaxed);
         for shard in 0..count {
             let key = primary_key(count, shard);
             let in_shard = |name: &String| count == 1 || members.get(name) == Some(&shard);
@@ -1561,16 +1891,26 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 gone_since.remove(&shard);
                 away_since.remove(&shard);
                 // (the history of its records is kept: only nodes that have it can follow the primary)
-                if history.is_empty() || known.get(&shard).is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                // (and until the state has it, the primary takes no writes)
+                if unknown
+                    || history.is_empty()
+                    || known.get(&shard).is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+                {
                     known.insert(shard, std::time::Instant::now());
                     let p = primary.as_deref().unwrap_or("");
                     let now = s.nodes.get(p).and_then(|n| records_of(&n.kv, auth.as_ref()));
                     // (one that restarted without the end of its journal waits until it is chosen again, or another
                     // node that has more of the same records)
-                    // (nor does one that restarted with none of them)
+                    // (nor does one that restarted with none of them. One that was just chosen had the most of all: it
+                    // becomes the primary at any moment, and goes only if it has none any more. Looked at twice: in the
+                    // middle of that it may show a part of either)
+                    let chosen = stored.is_some_and(|e| chosen_for(e));
                     if let Some(r) = now.as_ref().filter(|r| r.replica && !history.is_empty()) {
-                        lost = others_off(&s, Some(shard), p, &history, auth.as_ref())
-                            .is_some_and(|o| r.id != history || o > r.off);
+                        let none = |r: &Records| r.replica && !r.has(&history);
+                        let again = || s.nodes.get(p).and_then(|n| records_of(&n.kv, auth.as_ref()));
+                        lost = (!chosen || none(r) && again().is_some_and(|r| none(&r)))
+                            && others_off(&s, Some(shard), p, &history, auth.as_ref())
+                                .is_some_and(|o| r.id != history || o > r.off);
                     }
                     if let Some(r) = now.filter(|r| r.id != history && !r.id.is_empty() && !r.replica) {
                         // (a primary without a journal that restarted has none of the records: a replica that has
@@ -1579,7 +1919,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                             && r.before.as_ref().is_some_and(|b| *b != history)
                             && others_off(&s, Some(shard), p, &history, auth.as_ref()).is_some();
                         if !lost {
-                            let _ = node.server.meta_put("kv", &key, json!({"node": p, "history": r.id}));
+                            change(&node, &s, &key, Some(json!({"node": p, "history": r.id})));
                         }
                     }
                 }
@@ -1615,10 +1955,11 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 }
             }
             unsure_since.remove(&shard);
-            // (offsets compare within one history; a node with another one comes only when there is no other)
+            // (offsets compare within one history and the one that goes on from it; a node with another one comes only when
+            // there is no other)
             let best = live
                 .into_iter()
-                .filter_map(|(name, o)| o.map(|r| (!history.is_empty() && r.id == history, r.off, name)))
+                .filter_map(|(name, o)| o.map(|r| (r.has(&history), r.off, name, r.id)))
                 .max_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(b.2.cmp(&a.2)));
             // (the former primary may come back with the records: a node without them would drop them all. One that
             // is in another shard by now has them no more)
@@ -1639,22 +1980,30 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
             if best.is_none() && history.is_empty() {
                 away_since.entry(shard).or_insert_with(std::time::Instant::now);
             }
-            if let Some((same, off, name)) = best {
+            if let Some((same, off, name, has)) = best {
                 away_since.remove(&shard);
                 if !same && !history.is_empty() {
                     cdb_common::log!(Module::Core, Level::Warn, "kv: no node has the records of the former primary"; shard = shard as u64);
                 }
-                cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), shard = shard as u64, offset = off, previous = primary.as_deref().unwrap_or(""));
-                let _ = node.server.meta_put("kv", &key, json!({"node": name}));
+                // (it is chosen for these records: it has to have them still when it becomes the primary)
+                let entry = match same {
+                    true => json!({"node": name, "history": has, "chosen": true}),
+                    false => json!({"node": name}),
+                };
+                if change(&node, &s, &key, Some(entry)) {
+                    cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), shard = shard as u64, offset = off, previous = primary.as_deref().unwrap_or(""));
+                }
             }
         }
         // (one range at a time; a resharding goes on until the even split of `count` is reached. In a thread of its
         // own: a copy may take long, and shards may lose their primaries meanwhile)
         if count > 1 && moving.as_ref().is_none_or(|t| t.is_finished()) {
             let (n, a) = (node.clone(), auth.clone());
-            moving = std::thread::Builder::new()
+            moving = cdb_common::thread::Builder::new()
                 .name("kv-reshard".into())
+                .stack_size(cdb_kv::STACK)
                 .spawn(move || {
+                    let _led = term.map(crate::raft::Led::of);
                     reshard_step(&n, a.as_ref());
                 })
                 .ok();
@@ -1679,7 +2028,7 @@ fn views(
     s: &crate::cluster::CState,
     me: &str,
     count: usize,
-    members: &std::collections::BTreeMap<String, usize>,
+    members: &crate::btree::BTreeMap<String, usize>,
     sentinel_name: &str,
 ) -> (Option<cdb_kv::cluster::View>, Option<cdb_kv::sentinel::View>) {
     let live = |name: &String| s.nodes.get(name).filter(|n| n.alive && !n.kv.is_empty());
@@ -1765,6 +2114,8 @@ fn cluster(
     // (the shard of this node: one that moves to another shard starts it empty)
     let mut my_shard: Option<usize> = None;
     let mut behind: Option<std::time::Instant> = None;
+    // (that it was chosen for records it has no more)
+    let mut told = false;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(300));
         let Some(c) = core.upgrade() else { break };
@@ -1829,20 +2180,40 @@ fn cluster(
         match primary {
             Some(p) if p == me => {
                 kv.settle_moves();
+                // (it was the primary before the one after it went, and never heard of that one: a new history says that
+                // it leads again, or it would have no right to write, see `may_write`)
+                let key = primary_key(count, members.get(&me).copied().unwrap_or(0));
+                let entry = s.meta.get("kv").and_then(|m| m.get(&key));
+                if entry.is_some_and(|e| leads_again(e, kv.repl.replica.load(Ordering::Relaxed), &kv.repl.id())) {
+                    kv.grant(std::time::Instant::now(), crate::util::now_ms() as u64, Duration::ZERO);
+                    kv.promote();
+                    cdb_common::log!(Module::Core, Level::Info, "kv primary on this node again"; offset = kv.repl.end());
+                }
                 if kv.repl.replica.load(Ordering::Relaxed) {
                     let shard = members.get(&me).copied();
-                    let history = s
+                    let entry = s
                         .meta
                         .get("kv")
-                        .and_then(|m| m.get(&primary_key(count, shard.unwrap_or(0))))
-                        .and_then(|v| v["history"].as_str())
-                        .unwrap_or("");
+                        .and_then(|m| m.get(&primary_key(count, shard.unwrap_or(0))));
+                    let history = entry.and_then(|v| v["history"].as_str()).unwrap_or("");
                     // (it restarted without a journal and has nothing: a replica that has the records is chosen
                     // instead, and would lose them if it followed this one)
                     // (or without the last part of it: the same, but only for a while. A leader of an older version
                     // does not choose again)
                     let since = *behind.get_or_insert_with(std::time::Instant::now);
-                    if !history.is_empty() {
+                    if entry.is_some_and(|e| chosen_for(e)) {
+                        // (first: what it was still taking in may be too much for it, and then it has no records)
+                        end(&mut follow);
+                        let id = kv.repl.id();
+                        let others = || others_off(&s, shard, &me, history, auth.as_ref()).is_some();
+                        if !takes_over(history, &id, others, since.elapsed()) {
+                            if !told {
+                                told = true;
+                                cdb_common::log!(Module::Core, Level::Warn, "kv: chosen as the primary, this node has no records any more; it waits for another that has them"; seconds = COME_BACK.as_secs());
+                            }
+                            continue;
+                        }
+                    } else if !history.is_empty() {
                         let others = others_off(&s, shard, &me, history, auth.as_ref());
                         let same = kv.repl.id() == history;
                         let wait = match others {
@@ -1854,13 +2225,16 @@ fn cluster(
                             continue;
                         }
                     }
-                    behind = None;
+                    (behind, told) = (None, false);
                     end(&mut follow);
+                    // (what was left of an earlier lease is not for the history that begins)
+                    kv.grant(std::time::Instant::now(), crate::util::now_ms() as u64, Duration::ZERO);
                     kv.promote();
                     cdb_common::log!(Module::Core, Level::Info, "kv primary on this node"; offset = kv.repl.end());
                 }
             }
             Some(p) => {
+                (behind, told) = (None, false);
                 let Some(addr) = s.nodes.get(&p).map(|n| n.kv.clone()).filter(|a| !a.is_empty()) else {
                     continue;
                 };
@@ -1870,8 +2244,9 @@ fn cluster(
                 end(&mut follow);
                 let (k2, a2, au, flag) = (kv.clone(), addr.clone(), auth.clone(), Arc::new(AtomicBool::new(false)));
                 let f2 = flag.clone();
-                if let Ok(h) = std::thread::Builder::new()
+                if let Ok(h) = cdb_common::thread::Builder::new()
                     .name("kv-replica".into())
+                    .stack_size(cdb_kv::STACK)
                     .spawn(move || k2.replicate(a2, au, f2))
                 {
                     follow = Some((addr, flag, h));
@@ -1901,6 +2276,25 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         ..Default::default()
     };
     // (the memory of the process, as `carve_memory` divided it)
+    cdb_kv::refuse::set(cdb_kv::refuse::Refuser {
+        begin: crate::memgov::begin,
+        run: crate::memgov::command,
+        commit: crate::memgov::commit,
+        room: crate::memgov::reserve,
+        taken: crate::memgov::unreserve,
+        asks: crate::memgov::asks,
+        left: crate::memgov::left,
+        takes: crate::memgov::takes,
+        found: crate::memgov::granted,
+        inner: |f| crate::memgov::inner(f),
+        short: |n| {
+            // (who asks goes by the answer: a message in two forms, and its copy)
+            crate::memgov::granted(3 * n);
+            crate::memgov::left() < n.saturating_add(1 << 20)
+        },
+        accepted: |f| crate::memgov::accepted(f),
+        whole: |f| crate::memgov::unstoppable(f),
+    });
     cdb_kv::cmd::limit_replies(match SHARED.load(Ordering::Relaxed) {
         0 => Memory::of(cfg)?.limit + k.maxmemory.unwrap_or(0),
         full => full,
@@ -1912,19 +2306,21 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     }
     let stop = Arc::new(AtomicBool::new(false));
     let pending = Arc::new(Pending::default());
-    kv.set_hooks(Arc::new(Indexer(pending.clone())));
+    kv.set_hooks(Arc::new(Indexer(pending.clone(), Arc::downgrade(&kv))));
     let mut threads = Vec::new();
     let (k2, w, st) = (kv.clone(), Arc::downgrade(core), stop.clone());
     threads.push(
-        std::thread::Builder::new()
+        cdb_common::thread::Builder::new()
             .name("kv-indexer".into())
+            .stack_size(cdb_kv::STACK)
             .spawn(move || indexer(w, k2, pending, st))
             .map_err(|e| Error::Start(e.to_string()))?,
     );
     let (k2, w, st) = (kv.clone(), Arc::downgrade(core), stop.clone());
     threads.push(
-        std::thread::Builder::new()
+        cdb_common::thread::Builder::new()
             .name("kv-sinks".into())
+            .stack_size(cdb_kv::STACK)
             .spawn(move || sinks(k2, w, st))
             .map_err(|e| Error::Start(e.to_string()))?,
     );
@@ -1938,14 +2334,16 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
             .flatten();
         let (k3, w3, st3) = (kv.clone(), w.clone(), stop.clone());
         threads.push(
-            std::thread::Builder::new()
+            cdb_common::thread::Builder::new()
                 .name("kv-lease".into())
+                .stack_size(cdb_kv::STACK)
                 .spawn(move || lease(k3, w3, st3))
                 .map_err(|e| Error::Start(e.to_string()))?,
         );
         threads.push(
-            std::thread::Builder::new()
+            cdb_common::thread::Builder::new()
                 .name("kv-cluster".into())
+                .stack_size(cdb_kv::STACK)
                 .spawn(move || cluster(k2, w, port, auth, shards, sname, st))
                 .map_err(|e| Error::Start(e.to_string()))?,
         );
@@ -1954,8 +2352,9 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     if full > 0 {
         let (k2, w, st) = (kv.clone(), Arc::downgrade(core), stop.clone());
         threads.push(
-            std::thread::Builder::new()
+            cdb_common::thread::Builder::new()
                 .name("kv-memory".into())
+                .stack_size(cdb_kv::STACK)
                 .spawn(move || balance(k2, w, full, st))
                 .map_err(|e| Error::Start(e.to_string()))?,
         );
@@ -1972,20 +2371,20 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
 // --- HTTP ---
 
 /// A reply as JSON: strings for bulk strings (lossy UTF-8), numbers, arrays, objects for maps, null.
-pub fn reply_json(r: &Reply) -> J {
+pub fn reply_json(r: Reply) -> J {
     match r {
         Reply::Ok => json!("OK"),
-        Reply::Simple(s) | Reply::Verbatim(s) => json!(s),
-        Reply::Err(e) => json!({ "error": e }),
+        Reply::Simple(s) | Reply::Verbatim(s) => J::String(s),
+        Reply::Err(e) => object([("error", J::String(e))]),
         Reply::Int(i) => json!(i),
-        Reply::Bulk(b) => json!(text(b)),
+        Reply::Bulk(b) => J::String(own(b)),
         Reply::Nil | Reply::NilArray => J::Null,
-        Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => J::Array(a.iter().map(reply_json).collect()),
+        Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => J::Array(a.into_iter().map(reply_json).collect()),
         Reply::Map(m) => J::Object(
-            m.iter()
+            m.into_iter()
                 .map(|(k, v)| {
                     let k = match k {
-                        Reply::Bulk(b) => text(b),
+                        Reply::Bulk(b) => own(b),
                         o => reply_json(o).to_string(),
                     };
                     (k, reply_json(v))
@@ -1993,7 +2392,10 @@ pub fn reply_json(r: &Reply) -> J {
                 .collect(),
         ),
         Reply::Double(d) => json!(d),
-        Reply::DoubleText(t) => t.parse::<f64>().map_or_else(|_| json!(t), |d| json!(d)),
+        Reply::DoubleText(t) => match t.parse::<f64>() {
+            Ok(d) => json!(d),
+            Err(_) => J::String(t),
+        },
     }
 }
 
@@ -2008,7 +2410,20 @@ fn err(status: u16, typ: &str, reason: impl Into<String>) -> Response {
 fn kv_reply(r: Reply) -> Response {
     match r {
         Reply::Err(e) => err(400, "kv_exception", e),
-        r => out(200, json!({ "result": reply_json(&r) })),
+        r => {
+            // (the text may be six times the reply, for which there was room)
+            let done = crate::api::guarded_reading(|| {
+                let v = object([("result", reply_json(r))]);
+                Ok(Response::json(200, crate::util::to_json_bytes(&v)))
+            });
+            done.unwrap_or_else(|e| {
+                err(
+                    e.status,
+                    &e.typ,
+                    format!("the command was run, its reply is too large: {}", e.reason),
+                )
+            })
+        }
     }
 }
 
@@ -2065,20 +2480,25 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
     }
     Some(match (m, parts.as_slice()) {
         ("POST", ["_kv", "_command"]) => {
-            let Ok(J::Array(a)) = serde_json::from_slice::<J>(&req.body) else {
-                return Some(err(
-                    400,
-                    "parse_exception",
-                    "the body must be a JSON array of strings: [\"SET\", \"key\", \"value\"]",
-                ));
+            let argv: EsResult<Vec<Vec<u8>>> = crate::api::guarded_reading(|| {
+                let Ok(J::Array(a)) = serde_json::from_slice::<J>(&req.body) else {
+                    return Err(EsError::new(
+                        400,
+                        "parse_exception",
+                        "the body must be a JSON array of strings: [\"SET\", \"key\", \"value\"]",
+                    ));
+                };
+                Ok(a.into_iter()
+                    .map(|x| match x {
+                        J::String(s) => s.into_bytes(),
+                        o => o.to_string().into_bytes(),
+                    })
+                    .collect())
+            });
+            let argv = match argv {
+                Ok(a) => a,
+                Err(e) => return Some(err(e.status, &e.typ, e.reason)),
             };
-            let argv: Vec<Vec<u8>> = a
-                .iter()
-                .map(|x| match x {
-                    J::String(s) => s.as_bytes().to_vec(),
-                    o => o.to_string().into_bytes(),
-                })
-                .collect();
             if argv.is_empty() {
                 return Some(err(400, "parse_exception", "empty command"));
             }
@@ -2094,11 +2514,14 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             json!(kv
                 .indices()
                 .into_iter()
-                .map(|(n, p)| json!({"name": n, "prefix": text(&p)}))
+                .map(|(n, p)| json!({"name": *n, "prefix": text(&p)}))
                 .collect::<Vec<_>>()),
         ),
         ("PUT", ["_kv", "_index", name]) => {
-            let body: J = serde_json::from_slice(&req.body).unwrap_or(J::Null);
+            let body = match body_tree(req) {
+                Ok(b) => b,
+                Err(e) => return Some(err(e.status, &e.typ, e.reason)),
+            };
             let Some(prefix) = body["prefix"].as_str() else {
                 return Some(err(
                     400,
@@ -2112,19 +2535,44 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     crate::http::error_body(e.status, &e.typ, &e.reason),
                 ));
             }
-            let now = kv.declare_index(name, prefix.as_bytes());
-            let mut n = now.len();
-            let mut errors = Vec::new();
-            for chunk in now.chunks(1000) {
-                let (mut left, mut refused) = index_hashes(core, &kv, chunk.to_vec());
+            let there = kv.indices();
+            if let Err(e) = declared(name, "prefix", prefix, there.iter().map(|(n, _)| &**n)) {
+                return Some(err(e.status, &e.typ, e.reason));
+            }
+            drop(there);
+            kv.declare_index(name, prefix.as_bytes());
+            let mut n = 0;
+            let mut lost = Refused::default();
+            let mut at = Some(0);
+            while let Some(from) = at {
+                // (it is declared by now; what it reads can be refused all the same, and the request sent again)
+                let part = match crate::api::guarded_reading(|| Ok(kv.hashes(Some(name), 0, from))) {
+                    Ok(p) => p,
+                    Err(e) => return Some(err(e.status, &e.typ, e.reason)),
+                };
+                at = part.next;
+                n += part.found.len();
+                let most = cdb_kv::LONGEST_ID;
+                let long = part.long.1.into_iter();
+                lost.append(Refused {
+                    n: part.long.0,
+                    why: long
+                        .map(|k| {
+                            format!(
+                                "{name}/{k}...: the key is longer than {most} bytes, no document may have such an id"
+                            )
+                        })
+                        .collect(),
+                });
+                let (mut left, mut refused) = index_hashes(core, &kv, part.found);
                 for _ in 0..20 {
                     if left.is_empty() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(250));
-                    let (l, mut r) = index_hashes(core, &kv, left);
+                    let (l, r) = index_hashes(core, &kv, left);
                     left = l;
-                    refused.append(&mut r);
+                    refused.append(r);
                 }
                 if !left.is_empty() {
                     return Some(err(
@@ -2133,14 +2581,13 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                         format!("[{}] hashes cannot be indexed now: send the request again", left.len()),
                     ));
                 }
-                n -= refused.len();
-                errors.append(&mut refused);
+                n -= refused.n;
+                lost.append(refused);
             }
             let mut r = json!({"acknowledged": true, "indexed": n});
-            if !errors.is_empty() {
-                r["refused"] = json!(errors.len());
-                errors.truncate(10);
-                r["errors"] = json!(errors);
+            if lost.n > 0 {
+                r["refused"] = json!(lost.n);
+                r["errors"] = json!(lost.why);
             }
             out(200, r)
         }
@@ -2156,7 +2603,10 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                 .collect::<Vec<_>>()),
         ),
         ("PUT", ["_kv", "_sink", name]) => {
-            let body: J = serde_json::from_slice(&req.body).unwrap_or(J::Null);
+            let body = match body_tree(req) {
+                Ok(b) => b,
+                Err(e) => return Some(err(e.status, &e.typ, e.reason)),
+            };
             let (Some(stream), Some(index)) = (body["stream"].as_str(), body["index"].as_str()) else {
                 return Some(err(
                     400,
@@ -2164,6 +2614,13 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     "[stream] and [index] are required",
                 ));
             };
+            let there = kv.meta_of("sink:");
+            let checked = crate::api::valid_index_name(index)
+                .and_then(|()| declared(name, "stream", stream, there.iter().map(|(n, _)| n.as_str())));
+            if let Err(e) = checked {
+                return Some(err(e.status, &e.typ, e.reason));
+            }
+            drop(there);
             if !kv.holds(stream.as_bytes()) {
                 return Some(err(
                     400,
@@ -2334,5 +2791,95 @@ mod memory_tests {
         assert_eq!(search_room(full, 0), full);
         assert_eq!(search_room(full, 300 << 20), 700 << 20);
         assert_eq!(search_room(full, full), search_floor(full));
+    }
+}
+
+#[cfg(test)]
+mod chosen_tests {
+    use super::*;
+
+    #[test]
+    fn a_former_primary_that_is_chosen_leads_again() {
+        let chosen = json!({"node": "a", "history": "h", "chosen": true});
+        assert!(leads_again(&chosen, false, "h"));
+        assert!(!leads_again(&chosen, true, "h"), "a replica takes over in its own way");
+        assert!(!leads_again(&chosen, false, "new"), "it has begun a history already");
+        assert!(!leads_again(&json!({"node": "a", "history": "h"}), false, "h"));
+        assert!(!leads_again(
+            &json!({"node": "a", "history": "", "chosen": true}),
+            false,
+            ""
+        ));
+    }
+
+    #[test]
+    fn a_node_leads_only_with_the_records_it_was_chosen_for() {
+        assert!(chosen_for(&json!({"node": "a", "history": "h", "chosen": true})));
+        // (one that leads already; one that was taken without the records; a word of an older version)
+        for e in [
+            json!({"node": "a", "history": "h"}),
+            json!({"node": "a"}),
+            json!({"node": "a", "history": "", "chosen": true}),
+        ] {
+            assert!(!chosen_for(&e), "{e}");
+        }
+        // it writes only what the state knows the history of
+        let e = json!({"node": "a", "history": "n"});
+        assert!(may_write(&e, "a", Some("n")) && may_write(&e, "a", None));
+        assert!(!may_write(&e, "a", Some("h")) && !may_write(&e, "b", Some("n")));
+        assert!(!may_write(&json!({"node": "a"}), "a", Some("n")));
+        assert!(!may_write(
+            &json!({"node": "a", "history": "n", "chosen": true}),
+            "a",
+            Some("n")
+        ));
+        // (one that went on with the new primary before the state knew of it has the records)
+        let r = |id: &str, before: Option<&str>| Records {
+            id: id.into(),
+            off: 1,
+            before: before.map(String::from),
+            replica: true,
+        };
+        assert!(r("h", None).has("h") && r("n", Some("h")).has("h"));
+        assert!(!r("n", Some("")).has("") && !r("n", Some("x")).has("h"));
+        let (soon, late) = (Duration::ZERO, COME_BACK);
+        assert!(takes_over("h", "h", || panic!("asked for nothing"), soon));
+        // (it gave its copy up: another has the records, or the former primary may bring them back)
+        for id in ["", "other"] {
+            assert!(!takes_over("h", id, || false, soon));
+            assert!(!takes_over("h", id, || true, late));
+            assert!(takes_over("h", id, || false, late));
+        }
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+
+    /// A queue that stays full: what it did not take is looked for from the first of them on, not from the last.
+    #[test]
+    fn what_a_full_queue_drops_is_looked_for_from_the_first_on() {
+        let p = Pending::default();
+        let change = |k: usize| HashChange {
+            index: "i".into(),
+            key: format!("{k:0>4000}").into_bytes(),
+            gone: false,
+        };
+        let mut k = 0;
+        while p.q.lock().unwrap().behind.is_none() {
+            p.add((k..k + 1000).map(change).collect(), false, true);
+            k += 1000;
+            assert!(k < 100_000, "the queue has no limit");
+        }
+        let first = p.q.lock().unwrap().behind;
+        std::thread::sleep(Duration::from_millis(20));
+        p.add(vec![change(k)], false, true);
+        assert!(!p.is_done());
+        assert_eq!(p.was_behind(), None, "changes wait");
+        while !p.take(1000).is_empty() {}
+        assert_eq!(p.was_behind(), first);
+        assert_eq!(p.was_behind(), None);
+        assert!(p.is_done());
     }
 }

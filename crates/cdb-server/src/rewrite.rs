@@ -75,6 +75,7 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
         }
     }
     let _forget = Forget;
+    let _work = OneRequest::new();
     if let Some(q) = body.get_mut("query") {
         percolate(srv, q, default_index, &mut out.slots, 0)?;
     }
@@ -204,7 +205,7 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
                 }) =>
         {
             let x = o.values().next().cloned().unwrap_or(J::Null);
-            *v = crate::qrules::rewrite(srv, &x)?;
+            *v = RULES.with(|w| crate::qrules::rewrite(srv, &x, &mut w.borrow_mut()))?;
             query(srv, v, default_index, depth + 1)?;
         }
         J::Object(o) => {
@@ -231,6 +232,8 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
 thread_local! {
     /// The last document [`fetched`]: a request may name one any number of times.
     static LAST: std::cell::RefCell<Option<(String, std::rc::Rc<Option<J>>)>> = const { std::cell::RefCell::new(None) };
+    /// What the `rule` queries of the request may still take, all together.
+    static RULES: std::cell::RefCell<crate::qrules::Work> = Default::default();
 }
 
 /// [`fetch`] for one of many lookups of a request ([`forget`] ends it).
@@ -247,6 +250,35 @@ fn fetched(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResu
 
 fn forget() {
     LAST.with(|l| *l.borrow_mut() = None);
+}
+
+/// The searches on this thread are parts of one request while it lives, as those of an `_msearch` and those within a
+/// query are: what their `rule` queries may take is counted together.
+pub struct OneRequest(std::marker::PhantomData<*const ()>);
+
+thread_local! {
+    static REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl OneRequest {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> OneRequest {
+        if REQUESTS.get() == 0 {
+            crate::util::count_names(true);
+        }
+        REQUESTS.set(REQUESTS.get() + 1);
+        OneRequest(std::marker::PhantomData)
+    }
+}
+
+impl Drop for OneRequest {
+    fn drop(&mut self) {
+        REQUESTS.set(REQUESTS.get() - 1);
+        if REQUESTS.get() == 0 {
+            RULES.with(|w| *w.borrow_mut() = Default::default());
+            crate::util::count_names(false);
+        }
+    }
 }
 
 /// Values of a document at a dotted path, flattened.

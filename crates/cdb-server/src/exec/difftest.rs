@@ -10,16 +10,16 @@
 //! segments lose their value indexes (`.vx` files) to exercise the fallbacks.
 
 use super::*;
+use crate::btree::BTreeMap;
 use crate::col::Col;
 use crate::index::{Index, SegState, TEST_BLOCK_ROWS};
 use crate::multival::MvVals;
 use crate::oracle::{self, Gen};
 use crate::query::{parse, ShardCtx, Q};
 use crate::vix::f64_key;
+use cdb_common::sync::Arc;
 use cdb_format::ColType;
 use roaring::RoaringBitmap;
-use std::collections::BTreeMap;
-use std::sync::Arc;
 
 struct R(u64);
 impl R {

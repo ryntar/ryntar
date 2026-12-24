@@ -107,7 +107,11 @@ impl Up {
         let mut tmp = [0u8; 16 << 10];
         while out.len() < n {
             if let Some(l) = self.scan.end(&self.buf) {
-                out.push(self.buf.drain(..l).collect());
+                // (a long one is not there twice)
+                out.push(match l == self.buf.len() {
+                    true => std::mem::take(&mut self.buf),
+                    false => self.buf.drain(..l).collect(),
+                });
                 continue;
             }
             let r = match self.s.read(&mut tmp) {
@@ -248,11 +252,14 @@ impl Upstreams {
         };
         let r = (|| {
             let up = self.conn(kv, addr, v3)?;
-            let mut b = Vec::new();
+            // (long ones are not in memory once more)
+            let bytes: u64 = cmds.iter().map(|c| crate::repl::encoded_len(c)).sum();
+            let mut w = io::BufWriter::with_capacity(bytes.min(64 << 10) as usize, &mut up.s);
             for c in cmds {
-                crate::resp::encode_cmd(&mut b, c);
+                crate::resp::write_cmd(&mut w, c)?;
             }
-            up.s.write_all(&b)?;
+            w.flush()?;
+            drop(w);
             up.read_values(cmds.len(), &|| {
                 gone() || kv.stop.load(std::sync::atomic::Ordering::Relaxed) || away()
             })
@@ -264,11 +271,11 @@ impl Upstreams {
         r
     }
 
-    /// `UNWATCH` on every connection there is.
-    pub fn unwatch(&mut self, kv: &crate::Kv) {
+    /// `UNWATCH` on every connection there is, unless the client is `gone`.
+    pub fn unwatch(&mut self, kv: &crate::Kv, gone: &dyn Fn() -> bool) {
         let addrs: Vec<String> = self.conns.keys().cloned().collect();
         for a in addrs {
-            let _ = self.call(kv, &a, self.v3, &[vec![b"UNWATCH".to_vec()]]);
+            let _ = self.call_for(kv, &a, self.v3, &[vec![b"UNWATCH".to_vec()]], gone);
         }
     }
 }

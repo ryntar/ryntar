@@ -7,13 +7,14 @@
 //! beyond what it says; a privilege that has no counterpart gives nothing. Security of documents and fields is refused.
 use crate::api::{body_json, Server};
 use crate::auth::{self, Credential, Role};
+use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
+use cdb_common::sync::{Mutex, OnceLock};
 use serde_json::{json, Map, Value as J};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::{Mutex, OnceLock};
 
 const ROLES: &str = "security_roles";
 const USERS: &str = "security_users";
@@ -273,7 +274,7 @@ fn random() -> String {
 /// One of the derivations that run at once: half of the processors, so that wrong passwords do not take them all.
 struct Turn;
 
-static TURNS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+static TURNS: (Mutex<usize>, cdb_common::sync::Condvar) = (Mutex::new(0), cdb_common::sync::Condvar::new());
 
 impl Turn {
     fn take() -> Turn {
@@ -366,7 +367,7 @@ pub fn sign_in(srv: &Server, name: &[u8], secret: &[u8]) -> Option<&'static Cred
     // what the credential was made of: the stamps of the roles
     let mut made_of = format!("{name}\0{}", user["stamp"]);
     srv.with_meta(ROLES, |m| {
-        for r in strings(&user["roles"]) {
+        for r in roles_of(&user) {
             let stamp = m.and_then(|m| m.get(r)).map_or(&J::Null, |r| &r["stamp"]);
             made_of.push_str(&format!("\0{r}\0{stamp}"));
         }
@@ -375,33 +376,47 @@ pub fn sign_in(srv: &Server, name: &[u8], secret: &[u8]) -> Option<&'static Cred
     // user or a role of the user changed.
     static MADE: OnceLock<Mutex<HashMap<String, (String, &'static Credential)>>> = OnceLock::new();
     let made = MADE.get_or_init(Default::default);
-    let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((of, c)) = made.get(name) {
-        if *of == made_of {
-            return Some(c);
-        }
+    let known = |made: &HashMap<String, (String, &'static Credential)>| {
+        made.get(name).filter(|(of, _)| *of == made_of).map(|(_, c)| *c)
+    };
+    if let Some(c) = known(&made.lock().unwrap_or_else(|e| e.into_inner())) {
+        return Some(c);
     }
+    // (made outside of the lock, of the roles where they are)
+    let roles = srv.with_meta(ROLES, |m| {
+        let of = |r: &str| match r == SUPERUSER {
+            true => Some((Role::Admin, Vec::new())),
+            false => m.and_then(|m| m.get(r)).map(|r| granted(&r["role"])),
+        };
+        roles_of(&user).into_iter().filter_map(of).collect::<Vec<_>>()
+    });
     let mut cred = Credential::new(name, "", Role::None);
-    for r in descriptors(srv, &user) {
-        if r["metadata"]["_reserved"] == J::Bool(true) {
-            cred.role = Role::Admin;
-            continue;
-        }
-        let (everywhere, on) = granted(&r);
+    for (everywhere, on) in roles {
         cred.role = cred.role.max(everywhere);
         for (role, names) in on {
             cred = cred.on(role, names);
         }
+    }
+    let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
+    // (another request of the user was faster)
+    if let Some(c) = known(&made) {
+        return Some(c);
     }
     let cred: &'static Credential = Box::leak(Box::new(cred));
     made.insert(name.to_string(), (made_of, cred));
     Some(cred)
 }
 
+/// The names of the roles of a user, each once however often the user has it.
+fn roles_of(user: &J) -> crate::btree::BTreeSet<&str> {
+    strings(&user["roles"]).collect()
+}
+
 /// The roles of a user that exist (a user may name others: they give nothing).
 fn descriptors(srv: &Server, user: &J) -> Vec<J> {
     srv.with_meta(ROLES, |m| {
-        strings(&user["roles"])
+        roles_of(user)
+            .into_iter()
             .filter_map(|r| {
                 if r == SUPERUSER {
                     return Some(superuser());
@@ -611,7 +626,7 @@ fn put_user(srv: &Server, name: &str, body: &J) -> EsResult<J> {
 
 /// The user record `name`, changed by `f`.
 fn change(srv: &Server, name: &str, f: impl FnOnce(&mut J) -> EsResult<()>) -> EsResult<J> {
-    let old = srv.with_meta(USERS, |m| m.and_then(|m| m.get(name)).cloned());
+    let old = srv.meta_doc(USERS, name).map(|u| (*u).clone());
     let mut user = old.ok_or_else(|| validation("user must exist in order to change password"))?;
     f(&mut user)?;
     user["stamp"] = crate::util::uuid().into();
@@ -673,7 +688,7 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResult<Resp
         }),
         ("GET", ["role", names @ ..]) if names.len() < 2 => {
             let mut all = srv.meta(ROLES);
-            all.insert(SUPERUSER.into(), json!({ "role": superuser() }));
+            all.insert(SUPERUSER.into(), json!({ "role": superuser() }).into());
             picked(all.into_iter().map(|(n, r)| (n, r["role"].clone())), names.first())
         }
         ("GET", ["user", names @ ..]) if names.len() < 2 => picked(

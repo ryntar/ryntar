@@ -311,9 +311,14 @@ pub fn swapdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
             })
             .collect();
     let mut moved = Vec::with_capacity(ks.len());
-    for k in &ks {
-        if let Some(e) = c.take(k) {
-            moved.push((k.clone(), e));
+    // (each key is noted twice where it was and twice where it goes, and is copied into its entry)
+    let bytes: usize = ks.iter().map(Vec::len).sum();
+    for _ in 0..3 {
+        crate::refuse::copies(ks.len(), bytes);
+    }
+    for k in ks {
+        if let Some(e) = c.take(&k) {
+            moved.push((k, e));
         }
     }
     for (k, e) in moved {

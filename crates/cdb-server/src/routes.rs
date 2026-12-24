@@ -7,7 +7,7 @@ use crate::auth::{self, Credential, Role};
 use crate::embed::Core;
 use crate::http;
 use crate::settings::Error;
-use std::sync::Arc;
+use cdb_common::sync::Arc;
 
 /// First path segments the API serves (`route_local` in `api.rs`, `route` in `cluster.rs` and `snapshot.rs`, and
 /// the probes, metrics and node-to-node endpoints). A test compares the list with the sources.
@@ -443,13 +443,20 @@ impl Database {
     /// the node-to-node endpoints and the routes of the program are not reachable. It runs on the calling thread,
     /// and within a route its stages are part of the trace and the slow log line of the route's request.
     pub fn request(&self, method: &str, target: &str, body: impl Into<Vec<u8>>) -> Response {
-        let (path, query) = http::parse_target(target);
-        let req = http::Request {
-            method: method.to_ascii_uppercase(),
-            path,
-            query,
-            headers: Vec::new(),
-            body: body.into(),
+        // (the caller may be in work of which nothing is refused, and nothing but its own memory limits a target)
+        let made = crate::api::guarded_reading(|| {
+            let (path, query) = http::parse_target(target);
+            Ok(http::Request {
+                method: method.to_ascii_uppercase(),
+                path,
+                query,
+                headers: Vec::new(),
+                body: body.into(),
+            })
+        });
+        let req = match made {
+            Ok(req) => req,
+            Err(e) => return Response::from_http(http::refusal(&e)),
         };
         let name = self.caller.map_or("embedding program", |c| c.name.as_str());
         let by_index = self.caller.is_some_and(Credential::limited);
@@ -485,7 +492,7 @@ mod tests {
     #[test]
     fn api_roots_cover_the_router() {
         let pattern = regex::Regex::new(r#"\[\s*"(_[a-z_]+)""#).unwrap();
-        let mut found = std::collections::BTreeSet::new();
+        let mut found = crate::btree::BTreeSet::new();
         for source in [
             include_str!("api.rs"),
             include_str!("cluster.rs"),

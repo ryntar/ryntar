@@ -135,31 +135,81 @@ pub fn randomkey(c: &mut Ctx, _a: &[Bytes]) -> Reply {
     Reply::Nil
 }
 
+/// The hash of this key leaves its index. What went made room for less than a copy of its key takes, where the keys are
+/// long: so it is the key that was in the entry, or in its record.
+///
+/// `now`: nothing can undo it, and the indexes are told a part at a time: a list of all of them would be one more copy.
+fn gone(kv: &crate::Kv, hashes: &mut Vec<crate::ctx::HashChange>, key: Bytes, now: bool) {
+    // (a replica tells no index, see `tell_hashes`)
+    if kv.repl.replica.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if let Some(index) = kv.index_of(&key) {
+        hashes.push(crate::ctx::HashChange { index, key, gone: true });
+        if now && hashes.len() >= 1000 {
+            kv.tell_hashes(std::mem::take(hashes));
+        }
+    }
+}
+
 pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match a.len() {
         1 => {}
         2 if eq(&a[1], "async") || eq(&a[1], "sync") => {}
         _ => return syntax(),
     }
-    if dbs::used() && eq(&a[0], "flushdb") {
+    let one = dbs::used() && eq(&a[0], "flushdb");
+    if one && !c.alone {
+        // (the records of all of it wait for the end of the transaction, and are copied for the journal and the replicas)
+        let db = c.db;
+        let of = |e: &&crate::db::Entry| dbs::of(&e.key) == db;
+        let bytes = c.lk.shards().flat_map(|g| g.all().filter(of).map(|e| e.key.len() + 32));
+        let bytes: usize = bytes.sum();
+        crate::refuse::room(bytes.saturating_mul(4));
+    }
+    // (it makes room: it is not refused for want of it)
+    crate::refuse::commit();
+    if one {
         // one database: its keys go one by one, journaled as DEL
         let db = c.db;
-        let ks: Vec<Bytes> =
-            c.lk.shards()
-                .flat_map(|g| {
-                    g.all()
-                        .filter(|e| dbs::of(&e.key) == db)
-                        .map(|e| e.key.clone())
-                        .collect::<Vec<_>>()
-                })
+        // (the records take the keys out of the entries that go: there is no copy of them beside the values)
+        let mut rec = vec![b"DEL".to_vec()];
+        // (what goes to the journal at once goes to its file and is not kept, see `Aof::append`)
+        const PART: usize = 5 << 20;
+        let (mut bytes, mut waits) = (0, 0);
+        for g in c.lk.shards() {
+            let hs: Vec<u64> = g
+                .from(0)
+                .filter(|(_, e)| dbs::of(&e.key) == db)
+                .map(|(h, _)| h)
                 .collect();
-        for ch in ks.chunks(256) {
-            for k in ch {
-                c.del(k);
+            for h in hs {
+                while let Some(e) = g.remove_any(h, |k| dbs::of(k) == db) {
+                    bytes += e.key.len();
+                    waits += e.key.len() + 16;
+                    rec.push(e.key);
+                    if rec.len() > 256 || bytes > PART {
+                        c.fx.journal.push(std::mem::replace(&mut rec, vec![b"DEL".to_vec()]));
+                        bytes = 0;
+                    }
+                    if c.alone && waits > PART && bytes == 0 {
+                        // (the last ones are written by whoever ran the command, and waited for)
+                        c.kv.journal(&c.fx.journal);
+                        for key in c.fx.journal.drain(..).flat_map(|rec| rec.into_iter().skip(1)) {
+                            gone(c.kv, &mut c.fx.hashes, key, true);
+                        }
+                        waits = 0;
+                    }
+                }
             }
-            let mut rec = vec![b"DEL".to_vec()];
-            rec.extend(ch.iter().cloned());
-            c.journal(rec);
+        }
+        if rec.len() > 1 {
+            c.fx.journal.push(rec);
+        }
+        if c.kv.has_indices() {
+            for key in c.fx.journal.iter().flat_map(|rec| rec.iter().skip(1)) {
+                gone(c.kv, &mut c.fx.hashes, key.clone(), c.alone);
+            }
         }
         c.custom_journal = true;
         c.kv.db.epoch.fetch_add(1, Ordering::Relaxed);
@@ -170,22 +220,16 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     c.fx.flushed = true;
     crate::cmd::search::drop_all(c);
-    let mut gone = Vec::new();
-    let indexed = c.kv.has_indices();
+    let any = c.kv.has_indices();
     for g in c.lk.shards() {
-        if indexed {
-            gone.extend(g.all().map(|e| e.key.clone()));
-        }
-        g.clear();
-    }
-    for k in gone {
-        if let Some(ix) = c.kv.index_of(&k) {
-            c.fx.hashes.push(crate::ctx::HashChange {
-                index: ix,
-                key: k,
-                ver: c.kv.db.next_ver(),
-                gone: true,
+        if any {
+            g.clear_into(|e| {
+                if matches!(&*e.val, crate::types::Value::Hash(_)) {
+                    gone(c.kv, &mut c.fx.hashes, e.key, c.alone);
+                }
             });
+        } else {
+            g.clear();
         }
     }
     c.kv.db.epoch.fetch_add(1, Ordering::Relaxed);

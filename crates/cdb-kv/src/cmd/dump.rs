@@ -180,6 +180,7 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
         (t, true) => t,
         (t, false) => c.now.saturating_add(t),
     };
+    crate::refuse::records(&recs);
     c.custom_journal = true;
     // (put back when the payload turns out to be bad)
     let old = c.peek(key).cloned();
@@ -192,23 +193,38 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         return Reply::Ok;
     }
-    let base = c.fx.journal.len();
-    let mut ok = true;
+    let (base, notes) = (c.fx.journal.len(), c.fx.notes.len());
+    let (mut ok, mut short) = (true, None);
     for r in &recs {
         let Some(spec) = super::lookup(&r[0]) else {
             ok = false;
             break;
         };
-        if (spec.f)(c, r).is_err() {
-            ok = false;
+        // (it may take many times the bytes of its record: refused, the old value is put back)
+        let done = c.step(|c| {
+            // (a command asks for what it copies before it runs, and this is one)
+            crate::refuse::copies(r.len(), r.iter().map(Vec::len).sum());
+            (spec.f)(c, r)
+        });
+        // (nobody is told of these: the key is restored)
+        c.fx.journal.truncate(base);
+        c.fx.notes.truncate(notes);
+        match done {
+            Ok(r) if !r.is_err() => {}
+            Ok(_) => ok = false,
+            Err(e) => short = Some(e),
+        }
+        if !ok || short.is_some() {
             break;
         }
     }
-    c.fx.journal.truncate(base);
-    if !ok || !c.exists(key) {
+    if !ok || short.is_some() || !c.exists(key) {
         c.del(key);
         if let Some(e) = old {
             c.put_entry(key, e);
+        }
+        if let Some(e) = short {
+            return e;
         }
         return Reply::err("ERR Bad data format");
     }

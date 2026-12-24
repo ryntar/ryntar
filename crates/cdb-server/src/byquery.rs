@@ -28,7 +28,12 @@ struct Stats {
     noops: u64,
     batches: u64,
     version_conflicts: u64,
+    retries: u64,
     failures: Vec<J>,
+    /// a batch was done
+    written: bool,
+    /// the answer to the last batch could not be read
+    unread: bool,
 }
 
 struct Options {
@@ -102,7 +107,7 @@ fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
         "batches": s.batches,
         "version_conflicts": s.version_conflicts,
         "noops": s.noops,
-        "retries": {"bulk": 0, "search": 0},
+        "retries": {"bulk": s.retries, "search": 0},
         "throttled_millis": 0,
         "requests_per_second": -1.0,
         "throttled_until_millis": 0,
@@ -169,7 +174,11 @@ pub(crate) fn scan(
     search["sort"] = json!(["_doc"]);
     search["seq_no_primary_term"] = json!(true);
     search["track_total_hits"] = json!(true);
-    let first = srv.dispatch(
+    // (nobody else knows this scroll: that it goes on changes nothing for the request)
+    let ask = |method: &str, path: &str, query: Vec<(String, String)>, body: &J| {
+        crate::memgov::apart(|| crate::util::names_anew(|| srv.dispatch(method, path, query, body)))
+    };
+    let first = ask(
         "POST",
         &format!("/{}/_search", crate::util::url_encode(index)),
         [
@@ -183,7 +192,8 @@ pub(crate) fn scan(
     )?;
     let mut scroll_id = first["_scroll_id"].as_str().map(String::from);
     let mut page = first;
-    let result = (|| loop {
+    // (whatever ends the loop, the scroll is given back below)
+    let result = crate::memgov::guarded(|| loop {
         check_whole(&page)?;
         crate::memgov::check_search("<by_query>")?;
         let hits = match page["hits"]["hits"].take() {
@@ -194,7 +204,7 @@ pub(crate) fn scan(
             return Ok(());
         }
         let Some(id) = &scroll_id else { return Ok(()) };
-        page = srv.dispatch(
+        page = ask(
             "POST",
             "/_search/scroll",
             vec![],
@@ -203,27 +213,87 @@ pub(crate) fn scan(
         if let Some(next) = page["_scroll_id"].as_str() {
             scroll_id = Some(next.to_string());
         }
-    })();
+    });
     if let Some(id) = scroll_id {
-        let _ = srv.dispatch("DELETE", "/_search/scroll", vec![], &json!({"scroll_id": id}));
+        let _ = ask("DELETE", "/_search/scroll", vec![], &json!({"scroll_id": id}));
     }
     result
 }
 
 /// Sends one bulk request and folds its items into the statistics. Returns `false` when the request must
-/// stop: a failure, or a version conflict without `conflicts=proceed`.
-fn bulk(srv: &Server, lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool> {
+/// stop: a failure, or a version conflict without `conflicts=proceed`. The operations that found no memory are sent
+/// again for a while, as Elasticsearch does.
+fn bulk(srv: &Server, lines: String, s: &mut Stats, o: &Options) -> EsResult<bool> {
+    let mut lines = lines.into_bytes();
+    s.batches += 1;
+    for wait in [500, 1000, 2000, 4000, 8000, 8000, 8000, 8000] {
+        let (go_on, full, sent) = bulk_once(srv, lines, s, o)?;
+        if full.is_empty() {
+            return Ok(go_on);
+        }
+        if !go_on {
+            s.failures.extend(full.into_iter().map(|(_, f)| f));
+            return Ok(false);
+        }
+        lines = operations(&sent, full.iter().map(|(i, _)| *i));
+        drop((sent, full));
+        s.retries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        crate::memgov::check_search("<by_query>")?;
+    }
+    let (go_on, full, _) = bulk_once(srv, lines, s, o)?;
+    let whole = full.is_empty();
+    s.failures.extend(full.into_iter().map(|(_, f)| f));
+    Ok(go_on && whole)
+}
+
+/// Those operations of a bulk, which are in their order.
+fn operations(body: &[u8], which: impl Iterator<Item = usize>) -> Vec<u8> {
+    let mut lines = body.split_inclusive(|b| *b == b'\n');
+    let (mut at, mut out) = (0, Vec::new());
+    for i in which {
+        while let Some(action) = lines.next() {
+            let source = match action.starts_with(b"{\"delete\"") {
+                true => &[][..],
+                false => lines.next().unwrap_or_default(),
+            };
+            at += 1;
+            if at > i {
+                out.extend_from_slice(action);
+                out.extend_from_slice(source);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The operations of a bulk that found no memory, by their places in it, with what is said of them.
+type Full = Vec<(usize, J)>;
+
+fn bulk_once(srv: &Server, lines: Vec<u8>, s: &mut Stats, o: &Options) -> EsResult<(bool, Full, Vec<u8>)> {
     let req = Request {
         method: "POST".into(),
         path: "/_bulk".into(),
         query: o.pipeline.iter().map(|p| ("pipeline".to_string(), p.clone())).collect(),
         headers: vec![],
-        body: lines.as_bytes().to_vec(),
+        body: lines,
     };
-    let v = srv.dispatch_raw(&req)?;
-    s.batches += 1;
-    let mut go_on = true;
-    for item in v["items"].as_array().into_iter().flatten() {
+    // (the batches after it can be refused again: the request then ends with what was done, as with a failure)
+    let v = crate::memgov::apart(|| {
+        let resp = crate::util::names_anew(|| srv.route_own(&req))?;
+        // (done, whether its answer can be read or not)
+        if resp.status < 400 {
+            s.written = true;
+            s.unread = true;
+        }
+        srv.answer_of(resp)
+    });
+    crate::memgov::note_change();
+    let v = v?;
+    s.unread = false;
+    let (mut go_on, mut full) = (true, Vec::new());
+    for (i, item) in v["items"].as_array().into_iter().flatten().enumerate() {
         let Some((_, it)) = item.as_object().and_then(|o| o.iter().next()) else {
             continue;
         };
@@ -244,26 +314,45 @@ fn bulk(srv: &Server, lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool>
                     go_on = false;
                 }
             }
+            (429, _) => full.push((i, failure(it, 429))),
             (status, _) => {
                 s.failures.push(failure(it, status));
                 go_on = false;
             }
         }
     }
-    Ok(go_on)
+    Ok((go_on, full, req.body))
 }
 
 /// [`bulk`] of changes to `hits`: they are addressed by the index they are in, where the request may have named an
 /// alias.
-fn bulk_of(srv: &Server, hits: &[J], lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool> {
+fn bulk_of(srv: &Server, hits: &[J], lines: String, s: &mut Stats, o: &Options) -> EsResult<bool> {
     if !crate::scope::is_limited() {
         return bulk(srv, lines, s, o);
     }
-    let names: std::collections::BTreeSet<String> = hits
+    let names: crate::btree::BTreeSet<String> = hits
         .iter()
         .filter_map(|h| h["_index"].as_str().map(String::from))
         .collect();
     crate::scope::with_names(names, || bulk(srv, lines, s, o))
+}
+
+/// A request that ends for want of memory after its first batches is answered with what they did, and why it ended.
+fn tell(ended: EsResult<()>, s: &mut Stats) -> EsResult<()> {
+    match ended {
+        Err(e) if e.status == 429 && s.written => {
+            s.failures.push(crate::memgov::unstoppable(|| {
+                let unread = if s.unread {
+                    "; the last batch was written, but its documents are not counted here"
+                } else {
+                    ""
+                };
+                json!({"reason": {"type": e.typ, "reason": format!("{}{unread}", e.reason)}, "status": e.status})
+            }));
+            Ok(())
+        }
+        r => r,
+    }
 }
 
 fn failure(item: &J, status: u64) -> J {
@@ -322,7 +411,7 @@ fn refresh(srv: &Server, index: &str, o: &Options) {
         // (the search has judged the names: one it left out must not keep the others from being refreshed)
         let lenient = vec![("ignore_unavailable".to_string(), "true".to_string())];
         let path = format!("/{}/_refresh", crate::util::url_encode(index));
-        let _ = srv.dispatch("POST", &path, lenient, &J::Null);
+        let _ = crate::memgov::unstoppable(|| srv.dispatch("POST", &path, lenient, &J::Null));
     }
 }
 
@@ -341,7 +430,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
     let o = Options::parse(req, &body, None)?;
     let mut s = Stats::default();
     let mut seen = 0u64;
-    scan(
+    let ended = scan(
         srv,
         index,
         &which(req),
@@ -351,16 +440,21 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
             let n = take(hits, &o, seen);
             seen += n as u64;
             s.total += n as u64;
-            let mut lines = String::with_capacity(n * 96);
-            for h in &hits[..n] {
-                lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
-            }
-            let go_on = n == 0 || bulk_of(srv, &hits[..n], &lines, &mut s, &o)?;
+            // (what is made of a page changes nothing yet)
+            let lines = crate::api::guarded_reading(|| {
+                let mut lines = String::with_capacity(n * 96);
+                for h in &hits[..n] {
+                    lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
+                }
+                Ok(lines)
+            })?;
+            let go_on = n == 0 || bulk_of(srv, &hits[..n], lines, &mut s, &o)?;
             Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
         },
-    )?;
+    );
+    tell(ended, &mut s)?;
     refresh(srv, index, &o);
-    response(t0, s, "delete")
+    crate::memgov::unstoppable(|| response(t0, s, "delete"))
 }
 
 pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Response> {
@@ -374,47 +468,51 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
     let mut s = Stats::default();
     let mut seen = 0u64;
     // without a script every document is indexed again as it is: it picks up mapping changes
-    scan(srv, index, &which(req), json!({ "query": query }), o.batch, |hits| {
+    let ended = scan(srv, index, &which(req), json!({ "query": query }), o.batch, |hits| {
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;
-        let mut lines = String::new();
-        for h in &hits[..n] {
-            let source = match &script {
-                None => Some(h["_source"].clone()),
-                Some(def) => {
-                    let meta = [
-                        ("_index", h["_index"].clone()),
-                        ("_id", h["_id"].clone()),
-                        ("_version", h["_version"].clone()),
-                    ];
-                    match crate::painless::run_update(def, h["_source"].clone(), &meta, "index")?.0 {
-                        crate::painless::Outcome::Index(src) => Some(src),
-                        crate::painless::Outcome::Delete => {
-                            lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
-                            None
-                        }
-                        crate::painless::Outcome::Noop => {
-                            s.noops += 1;
-                            None
+        let lines = crate::api::guarded_reading(|| {
+            let mut lines = String::new();
+            for h in &hits[..n] {
+                let source = match &script {
+                    None => Some(h["_source"].clone()),
+                    Some(def) => {
+                        let meta = [
+                            ("_index", h["_index"].clone()),
+                            ("_id", h["_id"].clone()),
+                            ("_version", h["_version"].clone()),
+                        ];
+                        match crate::painless::run_update(def, h["_source"].clone(), &meta, "index")?.0 {
+                            crate::painless::Outcome::Index(src) => Some(src),
+                            crate::painless::Outcome::Delete => {
+                                lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
+                                None
+                            }
+                            crate::painless::Outcome::Noop => {
+                                s.noops += 1;
+                                None
+                            }
                         }
                     }
+                };
+                if let Some(source) = source {
+                    lines.push_str(&meta_line("index", &h["_index"], &h["_id"], &condition(h)));
+                    lines.push_str(&source.to_string());
+                    lines.push('\n');
                 }
-            };
-            if let Some(source) = source {
-                lines.push_str(&meta_line("index", &h["_index"], &h["_id"], &condition(h)));
-                lines.push_str(&source.to_string());
-                lines.push('\n');
             }
-        }
+            Ok(lines)
+        })?;
         if lines.is_empty() {
             return Ok(o.max_docs.is_none_or(|m| seen < m));
         }
-        let go_on = n == 0 || bulk_of(srv, &hits[..n], &lines, &mut s, &o)?;
+        let go_on = n == 0 || bulk_of(srv, &hits[..n], lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
-    })?;
+    });
+    tell(ended, &mut s)?;
     refresh(srv, index, &o);
-    response(t0, s, "update")
+    crate::memgov::unstoppable(|| response(t0, s, "update"))
 }
 
 pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
@@ -496,51 +594,75 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     let to_json = json!(to);
     let mut s = Stats::default();
     let mut seen = 0u64;
-    scan(srv, &from, &[], search, o.batch, |hits| {
+    let ended = scan(srv, &from, &[], search, o.batch, |hits| {
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;
-        let mut lines = String::new();
-        for h in &hits[..n] {
-            let Some(def) = &script else {
-                lines.push_str(&meta_line(action, &to_json, &h["_id"], &extra(&to_routing(h))));
-                lines.push_str(&h["_source"].to_string());
-                lines.push('\n');
-                continue;
-            };
-            // the script sees the document as it will be written: it may change the destination and the id
-            let meta = [
-                ("_index", to_json.clone()),
-                ("_id", h["_id"].clone()),
-                ("_routing", to_routing(h)),
-                ("_version", h["_version"].clone()),
-            ];
-            let (outcome, ctx) = crate::painless::run_update(def, h["_source"].clone(), &meta, action)?;
-            let (dest, id, routing) = (&ctx["_index"], &ctx["_id"], extra(&ctx["_routing"]));
-            if !dest.is_string() || !(id.is_string() || id.is_null()) {
-                return Err(EsError::illegal(
-                    "ctx._index must be a string and ctx._id a string or null",
-                ));
-            }
-            match outcome {
-                crate::painless::Outcome::Index(src) => {
-                    if id.is_null() {
-                        // no id: the destination assigns one
-                        let sep = if routing.is_empty() { "" } else { "," };
-                        lines.push_str(&format!("{{\"{action}\":{{\"_index\":{dest}{sep}{routing}}}}}\n"));
-                    } else {
-                        lines.push_str(&meta_line(action, dest, id, &routing));
-                    }
-                    lines.push_str(&src.to_string());
+        let lines = crate::api::guarded_reading(|| {
+            let mut lines = String::new();
+            for h in &hits[..n] {
+                let Some(def) = &script else {
+                    lines.push_str(&meta_line(action, &to_json, &h["_id"], &extra(&to_routing(h))));
+                    lines.push_str(&h["_source"].to_string());
                     lines.push('\n');
+                    continue;
+                };
+                // the script sees the document as it will be written: it may change the destination and the id
+                let meta = [
+                    ("_index", to_json.clone()),
+                    ("_id", h["_id"].clone()),
+                    ("_routing", to_routing(h)),
+                    ("_version", h["_version"].clone()),
+                ];
+                let (outcome, ctx) = crate::painless::run_update(def, h["_source"].clone(), &meta, action)?;
+                let (dest, id, routing) = (&ctx["_index"], &ctx["_id"], extra(&ctx["_routing"]));
+                if !dest.is_string() || !(id.is_string() || id.is_null()) {
+                    return Err(EsError::illegal(
+                        "ctx._index must be a string and ctx._id a string or null",
+                    ));
                 }
-                crate::painless::Outcome::Delete => lines.push_str(&meta_line("delete", dest, id, &routing)),
-                crate::painless::Outcome::Noop => s.noops += 1,
+                match outcome {
+                    crate::painless::Outcome::Index(src) => {
+                        if id.is_null() {
+                            // no id: the destination assigns one
+                            let sep = if routing.is_empty() { "" } else { "," };
+                            lines.push_str(&format!("{{\"{action}\":{{\"_index\":{dest}{sep}{routing}}}}}\n"));
+                        } else {
+                            lines.push_str(&meta_line(action, dest, id, &routing));
+                        }
+                        lines.push_str(&src.to_string());
+                        lines.push('\n');
+                    }
+                    crate::painless::Outcome::Delete => lines.push_str(&meta_line("delete", dest, id, &routing)),
+                    crate::painless::Outcome::Noop => s.noops += 1,
+                }
             }
-        }
-        let go_on = lines.is_empty() || bulk(srv, &lines, &mut s, &o)?;
+            Ok(lines)
+        })?;
+        let go_on = lines.is_empty() || bulk(srv, lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
-    })?;
+    });
+    tell(ended, &mut s)?;
     refresh(srv, to, &o);
-    response(t0, s, "reindex")
+    crate::memgov::unstoppable(|| response(t0, s, "reindex"))
+}
+
+#[cfg(test)]
+mod again_tests {
+    use super::operations;
+
+    #[test]
+    fn the_operations_that_found_no_memory_are_sent_again() {
+        let (a, b) = (
+            "{\"delete\":{\"_id\":\"1\"}}\n",
+            "{\"index\":{\"_id\":\"2\"}}\n{\"delete\":1}\n",
+        );
+        let (c, d) = ("{\"create\":{}}\n{}\n", "{\"delete\":{\"_id\":\"4\"}}\n");
+        let all = [a, b, c, d].concat();
+        let some = |which: &[usize]| String::from_utf8(operations(all.as_bytes(), which.iter().copied())).unwrap();
+        assert_eq!(some(&[0, 1, 2, 3]), all);
+        assert_eq!(some(&[1, 3]), [b, d].concat());
+        assert_eq!(some(&[2]), c);
+        assert_eq!(some(&[]), "");
+    }
 }

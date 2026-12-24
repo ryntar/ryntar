@@ -1,44 +1,13 @@
 //! ryntar-server: the server of the `cdb_server` library as a program. What belongs to a process rather than to a
 //! library is here: the allocator, the limit of open files, the log settings, signals and exit codes.
 use cdb_common::log::{Level, Module};
-use cdb_server::{allocated, Config, Error, Server};
+use cdb_server::{Allocator, Config, Error, Server};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The allocator, with what it gives out counted for the memory governor.
-struct Counted(mimalloc::MiMalloc);
-
-// SAFETY: every call goes on to the allocator inside as it is; the count takes no memory
-unsafe impl std::alloc::GlobalAlloc for Counted {
-    #[inline]
-    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
-        allocated(l.size() as isize);
-        // SAFETY: the caller's contract
-        unsafe { self.0.alloc(l) }
-    }
-    #[inline]
-    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
-        allocated(l.size() as isize);
-        // SAFETY: the caller's contract
-        unsafe { self.0.alloc_zeroed(l) }
-    }
-    #[inline]
-    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
-        allocated(-(l.size() as isize));
-        // SAFETY: the caller's contract
-        unsafe { self.0.dealloc(p, l) }
-    }
-    #[inline]
-    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, size: usize) -> *mut u8 {
-        allocated(size as isize - l.size() as isize);
-        // SAFETY: the caller's contract
-        unsafe { self.0.realloc(p, l, size) }
-    }
-}
-
 #[global_allocator]
-static GLOBAL: Counted = Counted(mimalloc::MiMalloc);
+static GLOBAL: Allocator<mimalloc::MiMalloc> = Allocator(mimalloc::MiMalloc);
 
 /// Keeps freed memory for a second before returning it to the system (mimalloc's default is 10 ms). A
 /// request every half second otherwise faulted in its score columns afresh each time: the 90th percentile of a
@@ -62,15 +31,16 @@ fn small_memory() -> bool {
     cdb_common::sysinfo::total_memory() < 2 << 30
 }
 
-/// Huge pages off in a small container: the kernel charges a huge page whole while any part of it is in use, also
-/// after the allocator gave the rest back (90 to 170 MB of a 512 MB container after a load). To be called before
-/// threads start and anything large is allocated.
+/// Huge pages off: the kernel charges a huge page whole while any part of it is in use. Each thread has regions of its
+/// own in the allocator, so a connection that held 256 KB took 4 MB, which no counter saw: 1,500 of them ended a server
+/// with 2.5 GB. (90 to 170 MB of a 512 MB container after a load, too.) To be called before threads start and anything
+/// large is allocated.
 fn tune_huge_pages() {
     #[cfg(target_os = "linux")]
-    if small_memory() {
-        // SAFETY: sets an attribute of the process, no pointers involved
-        unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
-    }
+    // SAFETY: sets an attribute of the process, no pointers involved
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0)
+    };
 }
 
 /// Returns the freed memory the allocator keeps to the system.
@@ -170,7 +140,7 @@ fn main() {
     }
     let server = Server::builder(config).start().unwrap_or_else(|e| fail(e));
     let stop = server.stop_handle();
-    std::thread::spawn(move || {
+    cdb_common::thread::spawn(move || {
         while !term.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
         }

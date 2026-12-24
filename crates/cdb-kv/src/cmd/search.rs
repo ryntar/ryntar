@@ -8,8 +8,9 @@ use crate::ctx::Ctx;
 use crate::json::{self, Path, J};
 use crate::resp::Reply;
 use crate::types::{Bytes, Value};
+use cdb_common::btree::{BTreeMap, BTreeSet};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const META_PREFIX: &str = "ft.index:";
@@ -26,32 +27,46 @@ const MAX_FIELDS: usize = 1024;
 const MAX_LOOKUPS: usize = 1024;
 const MAX_TOKENS: usize = 50_000;
 /// How long a query may take: no command that writes runs beside it.
-const QUERY_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const QUERY_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `?` for a command: its error is its reply.
+macro_rules! tryr {
+    ($e:expr) => {
+        match $e {
+            Ok(x) => x,
+            Err(e) => return e,
+        }
+    };
+}
 
 fn too_many_fields() -> Reply {
     Reply::err(format!("Schema is limited to {MAX_FIELDS} fields"))
 }
 
 /// When a query has to be done, looked at every so many steps.
-struct Until {
+pub(crate) struct Until {
     at: std::time::Instant,
     steps: std::cell::Cell<usize>,
 }
 
 impl Until {
     fn new() -> Until {
+        Until::after(QUERY_TIME)
+    }
+
+    fn after(time: std::time::Duration) -> Until {
         Until {
-            at: std::time::Instant::now() + QUERY_TIME,
+            at: std::time::Instant::now() + time,
             steps: std::cell::Cell::new(0),
         }
     }
 
     /// `n` more small steps.
     fn step(&self, n: usize) -> Result<(), Reply> {
-        let all = self.steps.get() + n;
+        let all = self.steps.get().saturating_add(n);
         self.steps.set(all % 4096);
         if all >= 4096 && (std::time::Instant::now() > self.at || crate::time_is_up()) {
-            return Err(Reply::err("Timeout limit was reached"));
+            return Err(timeout());
         }
         Ok(())
     }
@@ -86,7 +101,7 @@ pub struct Index {
     pub json: bool,
     pub prefixes: Vec<Bytes>,
     pub fields: Vec<Field>,
-    pub stopwords: Vec<String>,
+    pub stopwords: Arc<HashSet<String>>,
     pub score: f64,
     pub score_field: String,
     /// The arguments it was created with, then those of each `FT.ALTER` (kept in the metadata).
@@ -98,12 +113,89 @@ pub struct Index {
 #[derive(Default)]
 pub struct Ft {
     pub idx: indexmap::IndexMap<String, Index>,
-    ids: HashMap<Bytes, u64>,
+    ids: Ids,
     next: u64,
     /// How many ids make [`tidy`] look for those of keys that are gone.
     tidy_at: usize,
     /// The documents of each index as last built, brought up to date by each query.
     cache: HashMap<String, Cache>,
+    recent: Recent,
+    /// The index that is built for a command now ([`ahead`]): that is memory of the command, as its reply is, and no cache.
+    /// It is not in [`Ft::mem`], and stays when the caches go: a query is answered also where there is no room to keep it.
+    building: Option<String>,
+    line: Line,
+}
+
+/// The keys written or expired last, once for all indexes, by the ids they got then: each [`Cache`] knows how far it has
+/// come. (A list for each index would be as many copies of a key as there are indexes, made after the command that wrote
+/// it can be refused.)
+#[derive(Default)]
+struct Recent {
+    keys: std::collections::VecDeque<(u64, Bytes)>,
+    bytes: usize,
+    /// With so many of them [`Ft::trim`] looks for what nobody needs.
+    look_at: usize,
+}
+
+impl Recent {
+    const FEW: usize = 1000;
+    const BYTES: usize = 1 << 20;
+
+    fn mem(k: &[u8]) -> usize {
+        64 + k.len()
+    }
+
+    fn push(&mut self, id: u64, k: Bytes) {
+        self.bytes += Self::mem(&k);
+        self.keys.push_back((id, k));
+    }
+
+    /// Those that came after `seen`.
+    fn after(&self, seen: u64) -> impl ExactSizeIterator<Item = &(u64, Bytes)> {
+        self.keys.range(self.keys.partition_point(|(id, _)| *id <= seen)..)
+    }
+
+    fn last(&self) -> u64 {
+        self.keys.back().map_or(0, |(id, _)| *id)
+    }
+}
+
+/// The id of each key, in many small tables: one grows at a time, by little, and is gone through by itself.
+#[derive(Default)]
+struct Ids {
+    parts: Vec<HashMap<Bytes, u64>>,
+    how: std::hash::RandomState,
+    len: usize,
+}
+
+impl Ids {
+    const PARTS: usize = 1024;
+
+    fn part(&self, k: &[u8]) -> usize {
+        use std::hash::BuildHasher;
+        self.how.hash_one(k) as usize % Self::PARTS
+    }
+
+    fn get(&self, k: &[u8]) -> Option<u64> {
+        self.parts.get(self.part(k))?.get(k).copied()
+    }
+
+    fn insert(&mut self, k: Bytes, id: u64) {
+        if self.parts.is_empty() {
+            self.parts.resize_with(Self::PARTS, HashMap::new);
+        }
+        let i = self.part(&k);
+        if self.parts[i].insert(k, id).is_none() {
+            self.len += 1;
+        }
+    }
+
+    fn remove(&mut self, k: &[u8]) {
+        let i = self.part(k);
+        if self.parts.get_mut(i).is_some_and(|p| p.remove(k).is_some()) {
+            self.len -= 1;
+        }
+    }
 }
 
 /// Built documents of an index, each with the version of its key (`Entry::ver`, new with every change), so
@@ -113,12 +205,24 @@ struct Cache {
     keys: FxHashMap<Bytes, Cached>,
     by_id: BTreeMap<u64, Arc<Doc>>,
     st: Stats,
-    /// Keys written or expired since the last query.
+    /// The keys in [`Ft::recent`] up to this id are looked at.
+    seen: u64,
+    /// What a transaction wrote that asked in the middle of it.
     dirty: HashSet<Bytes>,
     /// Keys with an expiry, by when: they leave at their time without a write.
     volatile: BTreeSet<(i64, Bytes)>,
     /// About how many bytes all this takes.
     mem: usize,
+    /// The keys that were there when it was begun and are not looked at yet, with their ids: the lowest id is the last of
+    /// them, so that the lists of terms grow at their ends. None: not begun.
+    todo: Option<Vec<(u64, Bytes)>>,
+    /// All of them have been looked at once.
+    built: bool,
+}
+
+/// About what a key in [`Cache::todo`] takes.
+fn todo_mem(k: &[u8]) -> usize {
+    64 + k.len()
 }
 
 struct Cached {
@@ -128,11 +232,16 @@ struct Cached {
     doc: Option<Arc<Doc>>,
 }
 
-/// About how many bytes a key takes in a [`Cache`]: its document, and its places in the lists of terms and values.
+/// About how many bytes a key takes in a [`Cache`]: its document, and its places in the lists of terms and values. What
+/// those lists take for a term or value of their own is counted where it comes in and goes ([`Cache::add`]).
 fn entry_mem(key: &[u8], d: Option<&Doc>) -> usize {
     let mut n = 200 + 2 * key.len();
     if let Some(d) = d {
-        n += 300 + d.terms.keys().map(|t| t.len() + 100).sum::<usize>();
+        n += 300
+            + d.terms
+                .iter()
+                .map(|(t, e)| t.len() + 200 + 4 * e.pos.capacity())
+                .sum::<usize>();
         n += d.tags.iter().flatten().map(|t| t.len() + 60).sum::<usize>();
         n += d.nums.iter().map(|v| 24 + 40 * v.len()).sum::<usize>();
         n += d
@@ -144,6 +253,9 @@ fn entry_mem(key: &[u8], d: Option<&Doc>) -> usize {
     }
     n
 }
+
+/// About what the lists of a [`Cache`] take for one term or value, beside its text.
+const VALUE_MEM: usize = 160;
 
 impl Cache {
     /// Puts what the key holds now (None: no key) in place of what was built for it.
@@ -158,7 +270,7 @@ impl Cache {
             if o.exp != 0 {
                 self.volatile.remove(&(o.exp, key.to_vec()));
             }
-            self.mem -= entry_mem(key, o.doc.as_deref());
+            self.mem = self.mem.saturating_sub(entry_mem(key, o.doc.as_deref()));
             if let Some(d) = o.doc {
                 self.sub(ix, &d);
                 self.by_id.remove(&d.id);
@@ -171,7 +283,8 @@ impl Cache {
             self.by_id.insert(d.id, d.clone());
         }
         if e.exp != 0 {
-            self.volatile.insert((e.exp, key.to_vec()));
+            let k = (e.exp, key.to_vec());
+            self.volatile.insert(k);
         }
         self.mem += entry_mem(key, doc.as_deref());
         self.keys.insert(
@@ -190,18 +303,25 @@ impl Cache {
             if matches!(f.kind, Kind::Numeric) {
                 for x in &d.nums[fi] {
                     let m = self.st.num_post.entry(fi).or_default();
-                    post_add(m.entry(num_key(*x)).or_default(), d.id);
+                    let ids = m.entry(num_key(*x)).or_default();
+                    self.mem += if ids.ids.is_empty() { VALUE_MEM } else { 0 };
+                    ids.add(d.id);
                 }
             }
         }
         for t in d.terms.keys() {
-            *self.st.df.entry(t.clone()).or_default() += 1;
-            post_add(self.st.post.entry(t.clone()).or_default(), d.id);
+            let k = t.clone();
+            let n = self.st.df.entry(k).or_default();
+            self.mem += if *n == 0 { VALUE_MEM + 2 * t.len() } else { 0 };
+            *n += 1;
+            self.st.post.entry(t.clone()).or_default().add(d.id);
         }
         for (fi, ts) in d.tags.iter().enumerate() {
             for t in ts {
-                *self.st.tag_df.entry((fi, t.clone())).or_default() += 1;
-                post_add(self.st.tag_post.entry((fi, t.clone())).or_default(), d.id);
+                let n = self.st.tag_df.entry((fi, t.clone())).or_default();
+                self.mem += if *n == 0 { VALUE_MEM + 2 * t.len() } else { 0 };
+                *n += 1;
+                self.st.tag_post.entry((fi, t.clone())).or_default().add(d.id);
             }
         }
     }
@@ -212,8 +332,9 @@ impl Cache {
                 if let Some(m) = self.st.num_post.get_mut(&fi) {
                     for x in &d.nums[fi] {
                         let k = num_key(*x);
-                        if m.get_mut(&k).is_some_and(|v| post_sub(v, d.id)) {
+                        if m.get_mut(&k).is_some_and(|v| v.sub(d.id, &self.by_id)) {
                             m.remove(&k);
+                            self.mem = self.mem.saturating_sub(VALUE_MEM);
                         }
                     }
                 }
@@ -224,9 +345,10 @@ impl Cache {
                 *n -= 1;
                 if *n == 0 {
                     self.st.df.remove(t);
+                    self.mem = self.mem.saturating_sub(VALUE_MEM + 2 * t.len());
                 }
             }
-            if self.st.post.get_mut(t).is_some_and(|v| post_sub(v, d.id)) {
+            if self.st.post.get_mut(t).is_some_and(|v| v.sub(d.id, &self.by_id)) {
                 self.st.post.remove(t);
             }
         }
@@ -237,9 +359,10 @@ impl Cache {
                     *n -= 1;
                     if *n == 0 {
                         self.st.tag_df.remove(&k);
+                        self.mem = self.mem.saturating_sub(VALUE_MEM + 2 * t.len());
                     }
                 }
-                if self.st.tag_post.get_mut(&k).is_some_and(|v| post_sub(v, d.id)) {
+                if self.st.tag_post.get_mut(&k).is_some_and(|v| v.sub(d.id, &self.by_id)) {
                     self.st.tag_post.remove(&k);
                 }
             }
@@ -253,25 +376,69 @@ impl Ft {
             if self.idx.values().any(|i| i.prefixes.iter().any(|p| k.starts_with(p))) {
                 self.next += 1;
                 self.ids.insert(k.clone(), self.next);
-                for (name, c) in self.cache.iter_mut() {
-                    if self
-                        .idx
-                        .get(name)
-                        .is_some_and(|i| i.prefixes.iter().any(|p| k.starts_with(p)))
-                    {
-                        c.dirty.insert(k.clone());
-                    }
+                if !self.cache.is_empty() {
+                    self.recent.push(self.next, k.clone());
                 }
             }
         }
-        // (an index nobody asks while its keys are written is built again when asked)
-        self.cache
-            .retain(|_, c| c.dirty.len() < 100_000 || c.dirty.len() < c.keys.len());
+        if self.recent.keys.len() >= self.recent.look_at.max(Recent::FEW) || self.recent.bytes >= Recent::BYTES {
+            self.trim();
+        }
     }
 
-    /// What is built takes this many bytes.
+    /// Forgets the recent keys that every index has looked at, and those that were written again since.
+    fn trim(&mut self) {
+        let r = &mut self.recent;
+        let seen = |cache: &HashMap<String, Cache>| cache.values().map(|c| c.seen).min().unwrap_or(u64::MAX);
+        let forget = |r: &mut Recent, to: u64| {
+            while let Some((_, k)) = r.keys.pop_front_if(|(id, _)| *id <= to) {
+                r.bytes -= Recent::mem(&k);
+            }
+        };
+        forget(r, seen(&self.cache));
+        if r.keys.len() >= r.look_at.max(Recent::FEW) {
+            let (ids, bytes) = (&self.ids, &mut r.bytes);
+            r.keys.retain(|(id, k)| {
+                let last = ids.get(k).is_none_or(|i| i == *id);
+                *bytes -= if last { 0 } else { Recent::mem(k) };
+                last
+            });
+            // (an index nobody asks while its keys are written is built again when asked)
+            let building = self.building.as_ref();
+            self.cache.retain(|n, c| {
+                let behind = r.after(c.seen).len();
+                behind < 100_000 || behind < c.keys.len() || building == Some(n)
+            });
+            forget(r, seen(&self.cache));
+            r.look_at = 2 * r.keys.len();
+        }
+        if r.keys.capacity() > 4 * r.keys.len().max(Recent::FEW) {
+            r.keys.shrink_to_fit();
+        }
+    }
+
+    /// What is kept of the indexes takes this many bytes.
     pub(crate) fn mem(&self) -> usize {
-        self.cache.values().map(|c| c.mem).sum()
+        self.cache
+            .iter()
+            .filter(|(n, _)| self.building.as_ref() != Some(*n))
+            .map(|(_, c)| c.mem)
+            .sum::<usize>()
+            + self.recent.bytes
+    }
+
+    /// Forgets what is kept of the indexes; the next query builds it again.
+    fn drop_kept(&mut self, kv: &crate::Kv) -> Vec<Cache> {
+        let kept: Vec<String> = self
+            .cache
+            .keys()
+            .filter(|n| self.building.as_ref() != Some(*n))
+            .cloned()
+            .collect();
+        let old = kept.iter().filter_map(|n| self.cache.remove(n)).collect();
+        self.trim();
+        kv.ft_mem.store(self.mem(), std::sync::atomic::Ordering::Relaxed);
+        old
     }
 
     /// A key was evicted: what was built for it goes at once, else memory would stay over its limit.
@@ -287,6 +454,7 @@ impl Ft {
     /// Forgets what was built for an index (made, changed or dropped).
     pub fn forget(&mut self, name: &str) {
         self.cache.remove(name);
+        self.trim();
     }
 }
 
@@ -294,8 +462,7 @@ impl Ft {
 pub(crate) fn drop_caches(kv: &crate::Kv) {
     let old = {
         let mut ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
-        kv.ft_mem.store(0, std::sync::atomic::Ordering::Relaxed);
-        std::mem::take(&mut ft.cache)
+        ft.drop_kept(kv)
     };
     drop(old);
 }
@@ -303,37 +470,44 @@ pub(crate) fn drop_caches(kv: &crate::Kv) {
 /// Forgets the ids of keys that are gone: every write gives its key one, the last one too.
 pub(crate) fn tidy(kv: &crate::Kv) {
     let lock = || kv.ft.lock().unwrap_or_else(|p| p.into_inner());
-    let ids: Vec<(Bytes, u64)> = {
+    {
         let mut ft = lock();
         if ft.idx.is_empty() {
-            ft.ids = HashMap::new();
+            ft.ids = Ids::default();
+            ft.recent = Recent::default();
         }
         kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
-        if ft.ids.len() <= ft.tidy_at.max(1000) {
+        if ft.ids.len <= ft.tidy_at.max(1000) {
             return;
         }
-        ft.ids.iter().map(|(k, i)| (k.clone(), *i)).collect()
-    };
-    // (the locks of the keys come before that of the indexes everywhere)
-    let gone: Vec<(Bytes, u64)> = ids
-        .into_iter()
-        .filter(|(k, _)| {
-            let h = kv.db.hash(k);
-            kv.db.shard(crate::db::Db::shard_of(h)).get(h, k).is_none()
-        })
-        .collect();
-    let mut ft = lock();
-    for (k, i) in gone {
-        if ft.ids.get(&k) == Some(&i) {
-            ft.ids.remove(&k);
+    }
+    for part in 0..Ids::PARTS {
+        let ids: Vec<(Bytes, u64)> = match lock().ids.parts.get(part) {
+            Some(p) => p.iter().map(|(k, i)| (k.clone(), *i)).collect(),
+            None => return,
+        };
+        // (the locks of the keys come before that of the indexes everywhere)
+        let gone: Vec<(Bytes, u64)> = ids
+            .into_iter()
+            .filter(|(k, _)| {
+                let h = kv.db.hash(k);
+                kv.db.shard(crate::db::Db::shard_of(h)).get(h, k).is_none()
+            })
+            .collect();
+        let mut ft = lock();
+        for (k, i) in gone {
+            if ft.ids.get(&k) == Some(i) {
+                ft.ids.remove(&k);
+            }
         }
     }
-    ft.tidy_at = 2 * ft.ids.len();
+    let mut ft = lock();
+    ft.tidy_at = 2 * ft.ids.len;
 }
 
-fn doc_id(ids: &mut HashMap<Bytes, u64>, next: &mut u64, k: &[u8]) -> u64 {
+fn doc_id(ids: &mut Ids, next: &mut u64, k: &[u8]) -> u64 {
     if let Some(i) = ids.get(k) {
-        return *i;
+        return i;
     }
     *next += 1;
     ids.insert(k.to_vec(), *next);
@@ -356,7 +530,7 @@ fn parse_create(name: &str, a: &[Bytes]) -> Result<Index, Reply> {
         json: false,
         prefixes: Vec::new(),
         fields: Vec::new(),
-        stopwords: STOPWORDS.iter().map(|s| s.to_string()).collect(),
+        stopwords: Arc::new(STOPWORDS.iter().map(|s| s.to_string()).collect()),
         score: 1.0,
         score_field: "__score".into(),
         args: vec![a.to_vec()],
@@ -396,7 +570,7 @@ fn parse_create(name: &str, a: &[Bytes]) -> Result<Index, Reply> {
                     "Bad arguments for STOPWORDS: Expected an argument, but none provided",
                 ));
             }
-            ix.stopwords = a[i + 2..i + 2 + n].iter().map(|x| s(x).to_lowercase()).collect();
+            ix.stopwords = Arc::new(a[i + 2..i + 2 + n].iter().map(|x| s(x).to_lowercase()).collect());
             i += 2 + n;
         } else if eq(w, "score") {
             ix.score = cmd::float(need(i + 1, "SCORE")?)?;
@@ -550,7 +724,7 @@ fn is_sep(c: u8) -> bool {
 }
 
 /// The tokens of a text, as RediSearch's simple tokenizer gives them: lower case, without stopwords.
-fn tokenize(s: &str, stop: &[String]) -> Vec<String> {
+fn tokenize(s: &str, stop: &HashSet<String>) -> Vec<String> {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
@@ -601,8 +775,22 @@ fn fmt_num(x: f64) -> String {
     crate::num::fmt_f64(x)
 }
 
-/// The values of a field in a document: (text values, numbers or None when one is not a number).
-fn field_values(ix: &Index, f: &Field, v: &Value) -> Vec<String> {
+/// The values of a path in a document that is indexed: those of one that takes too much are not, and the command that
+/// wrote the document is none the worse for it.
+fn found(p: &Path, root: &J) -> Vec<Vec<json::Step>> {
+    let mut paths = p.find(root);
+    json::too_many();
+    // (a value named twice says no more than once)
+    let mut seen = HashSet::new();
+    let once: Vec<bool> = paths.iter().map(|q| seen.insert(q)).collect();
+    let mut once = once.into_iter();
+    paths.retain(|_| once.next().unwrap_or(true));
+    paths
+}
+
+/// The values of a field in a document as texts, none when they take more than `room`: a path may name one value again
+/// and again (`$['a','a','a']`), and values that are in one another.
+fn field_values(ix: &Index, f: &Field, v: &Value, room: &mut usize) -> Vec<String> {
     match v {
         Value::Hash(h) if !ix.json => h
             .map()
@@ -614,8 +802,16 @@ fn field_values(ix: &Index, f: &Field, v: &Value) -> Vec<String> {
                 return Vec::new();
             };
             let mut out = Vec::new();
-            for q in p.find(root) {
-                match json::at(root, &q) {
+            for q in found(&p, root) {
+                let v = json::at(root, &q);
+                match room.checked_sub(32 + v.map_or(0, J::held)) {
+                    Some(left) => *room = left,
+                    None => {
+                        *room = 0;
+                        return Vec::new();
+                    }
+                }
+                match v {
                     Some(J::Str(s)) => out.push(s.clone()),
                     Some(J::Arr(a)) => {
                         for x in a {
@@ -663,8 +859,14 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
         _ => return None,
     }
     let mut pos = 0u32;
+    // (what all fields read of a JSON document together, and the work of their paths)
+    json::work_anew();
+    let mut room = match v {
+        Value::Json(root) => (8 * root.held() + (1 << 20)).min(super::max_reply()),
+        _ => 0,
+    };
     for (fi, f) in ix.fields.iter().enumerate() {
-        let vals = field_values(ix, f, v);
+        let vals = field_values(ix, f, v, &mut room);
         if vals.is_empty() {
             continue;
         }
@@ -672,7 +874,7 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
             Value::Json(root) => {
                 // (RETURN of a JSON field: a string as it is, any other value as JSON)
                 let p = Path::parse(f.path.as_bytes()).ok();
-                let found = p.as_ref().map(|p| p.find(root)).unwrap_or_default();
+                let found = p.as_ref().map(|p| found(p, root)).unwrap_or_default();
                 match found.first().and_then(|q| json::at(root, q)) {
                     Some(J::Str(s)) => s.clone(),
                     Some(x) => x.to_text(),
@@ -754,64 +956,356 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
     Some(d)
 }
 
-/// The documents of the index now, in the order of their ids, and the counts to score with: the cache of
-/// the index brought up to date with the keys as they are (the keys are locked by the command).
-fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>, &Stats) -> T) -> T {
+/// Brings what is built of an index up to date with the keys as they are (they are locked by the caller), and leaves it
+/// in its place. False: the time is up, and the next call goes on from there. An error when what is built for all indexes
+/// takes more than the server has for it.
+fn update(c: &mut Ctx, ix: &Index, ft: &mut Ft, until: &Until) -> Result<bool, Reply> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let most = if c.loading { usize::MAX } else { super::max_index() };
     let now = c.now;
+    let kv = c.kv;
+    // (out of its place while it changes: a command that is ended here leaves no cache that is half up to date, but none)
+    let had = ft.cache.remove(&ix.name);
+    let mut others: usize = ft.cache.values().map(|c| c.mem).sum();
+    kv.ft_mem.store(ft.mem(), Relaxed);
+    let building = ft.building.as_ref();
+    let (ids, next, caches, recent) = (&mut ft.ids, &mut ft.next, &mut ft.cache, &ft.recent);
+    let mine = |k: &[u8]| ix.prefixes.iter().any(|p| k.starts_with(p)) && crate::dbs::is_of(0, k);
+    let mut fits = |cache: &Cache| {
+        if cache.mem.saturating_add(others) > most && others > 0 {
+            // (what was built for the other indexes can be built again; the one that is being built would never be done)
+            caches.retain(|n, _| building == Some(n));
+            others = 0;
+        }
+        cache.mem <= most
+    };
+    // (a look at the clock with every document: one may be long)
+    let goes_on = || c.loading || until.step(4096).is_ok();
+    let mut cache = had.unwrap_or_default();
+    let (mut whole, mut done) = (true, true);
+    if cache.todo.is_none() {
+        let mut todo = Vec::new();
+        for sh in c.lk.shards() {
+            for e in sh.all() {
+                if !e.expired(now) && mine(&e.key) {
+                    todo.push((doc_id(ids, next, &e.key), e.key.clone()));
+                }
+            }
+        }
+        todo.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
+        cache.mem += todo.iter().map(|(_, k)| todo_mem(k)).sum::<usize>();
+        cache.todo = Some(todo);
+        cache.seen = recent.last();
+    }
+    loop {
+        while let Some((id, k)) = cache.todo.as_mut().and_then(Vec::pop) {
+            cache.mem = cache.mem.saturating_sub(todo_mem(&k));
+            // (one that was written since has a new id, and is with those. One that has none was written and is gone)
+            if ids.get(&k).is_none_or(|i| i == id) {
+                let h = kv.db.hash(&k);
+                let e = c.lk.shard(h).get(h, &k).filter(|e| !e.expired(now) && mine(&e.key));
+                cache.set(ix, &k, e, false, || doc_id(ids, next, &k));
+                whole = fits(&cache);
+            }
+            if !whole {
+                break;
+            }
+            done = goes_on();
+            if !done {
+                break;
+            }
+        }
+        if !whole || !done || cache.dirty.is_empty() && recent.last() <= cache.seen {
+            break;
+        }
+        // (the keys written since the last query, or since this one began with them: they are put in order once,
+        // however many parts it takes)
+        let mut todo: Vec<(u64, Bytes)> = std::mem::take(&mut cache.dirty)
+            .into_iter()
+            .map(|k| (ids.get(&k).unwrap_or(0), k))
+            .collect();
+        let new = recent
+            .after(cache.seen)
+            .filter(|(id, k)| mine(k) && ids.get(k).is_none_or(|i| i == *id));
+        todo.extend(new.cloned());
+        cache.seen = recent.last();
+        todo.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
+        cache.mem += todo.iter().map(|(_, k)| todo_mem(k)).sum::<usize>();
+        cache.todo = Some(todo);
+    }
+    // (keys whose time passed)
+    while whole && done {
+        match cache.volatile.first().cloned() {
+            Some((exp, k)) if exp <= now => cache.set(ix, &k, None, false, || 0),
+            _ => break,
+        }
+        done = goes_on();
+    }
+    if whole && done {
+        let pending: Vec<Bytes> = c.pending().iter().filter(|k| mine(k)).cloned().collect();
+        // (what this very transaction wrote: all of it, or the query is not run)
+        for k in &pending {
+            if !whole || !done {
+                break;
+            }
+            let h = kv.db.hash(k);
+            let e = c.lk.shard(h).get(h, k).filter(|e| !e.expired(now) && mine(&e.key));
+            cache.set(ix, k, e, true, || doc_id(ids, next, k));
+            whole = fits(&cache);
+            done = goes_on();
+            if !done {
+                // (some of them are as they are now, and not as they will be when their versions change)
+                cache.dirty.extend(pending.iter().cloned());
+            }
+        }
+    }
+    if !(whole && fits(&cache)) {
+        // (some of its documents are missing now)
+        drop(cache);
+        kv.ft_mem.store(ft.mem(), Relaxed);
+        return Err(Reply::err(format!(
+            "OOM the documents of the index take more than {}MB",
+            most >> 20
+        )));
+    }
+    cache.built |= done;
+    ft.cache.insert(ix.name.clone(), cache);
+    kv.ft_mem.store(ft.mem(), Relaxed);
+    Ok(done)
+}
+
+/// The documents of the index now, in the order of their ids, and the counts to score with: see [`update`].
+///
+/// `ix` is of the indexes as they are with the locks that `c` has.
+fn with_docs<T>(c: &mut Ctx, ix: &Index, f: impl FnOnce(&BTreeMap<u64, Arc<Doc>>, &Stats) -> T) -> Result<T, Reply> {
     let kv = c.kv;
     let mut g = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
     let ft = &mut *g;
-    let (ids, next) = (&mut ft.ids, &mut ft.next);
-    let mine = |k: &[u8]| ix.prefixes.iter().any(|p| k.starts_with(p)) && crate::dbs::is_of(0, k);
-    let cache = match ft.cache.entry(ix.name.clone()) {
-        std::collections::hash_map::Entry::Occupied(o) => {
-            let cache = o.into_mut();
-            // (keys whose time passed, then keys written since the last query)
-            while let Some((exp, k)) = cache.volatile.first().cloned() {
-                if exp > now {
-                    break;
-                }
-                cache.set(ix, &k, None, false, || 0);
-            }
-            let pending: Vec<Bytes> = c.pending().iter().filter(|k| mine(k)).cloned().collect();
-            let dirty = std::mem::take(&mut cache.dirty);
-            for (k, force) in dirty
-                .into_iter()
-                .map(|k| (k, false))
-                .chain(pending.into_iter().map(|k| (k, true)))
-            {
-                let h = kv.db.hash(&k);
-                let sh = c.lk.shard(h);
-                let e = sh.get(h, &k).filter(|e| !e.expired(now) && mine(&e.key));
-                cache.set(ix, &k, e, force, || doc_id(ids, next, &k));
-            }
-            cache
-        }
-        std::collections::hash_map::Entry::Vacant(v) => {
-            let cache = v.insert(Cache::default());
-            for sh in c.lk.shards() {
-                for e in sh.all() {
-                    if !e.expired(now) && mine(&e.key) {
-                        cache.set(ix, &e.key, Some(e), false, || doc_id(ids, next, &e.key));
-                    }
-                }
-            }
-            cache
-        }
+    // (all the keys are locked: the commands of one transaction or script have one time together to build indexes)
+    let begins = !ft.cache.get(&ix.name).is_some_and(|c| c.built);
+    if begins && c.ft_left.is_zero() {
+        return Err(timeout());
+    }
+    let t0 = std::time::Instant::now();
+    let until = if begins { Until::after(c.ft_left) } else { Until::new() };
+    let done = update(c, ix, ft, &until);
+    if begins {
+        c.ft_left = c.ft_left.saturating_sub(t0.elapsed());
+    }
+    let done = done?;
+    let r = match ft.cache.get(&ix.name) {
+        Some(cache) if done => Ok(f(&cache.by_id, &cache.st)),
+        // (the next command goes on with it, if there is room to keep it)
+        _ => Err(timeout()),
     };
-    let r = f(&cache.by_id, &cache.st);
-    kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
     // (there is no room to keep it: a query must not make writes fail, or push keys out)
     if kv.over_limit() {
-        ft.cache.clear();
-        kv.ft_mem.store(0, std::sync::atomic::Ordering::Relaxed);
+        drop(ft.drop_kept(kv));
+        if !done {
+            c.ft_left = std::time::Duration::ZERO;
+            return Err(crate::oom());
+        }
     }
     r
 }
 
-/// The documents of the index now, in the order of their ids.
-fn docs(c: &mut Ctx, ix: &Index) -> Vec<Arc<Doc>> {
-    with_docs(c, ix, |ds, _| ds.values().cloned().collect())
+/// Those that wait to build an index, in the order they came: a client that asks for a small one again and again would
+/// keep a long one from its turn.
+#[derive(Default)]
+struct Line {
+    next: u64,
+    waiting: std::collections::VecDeque<(u64, String)>,
+    /// Commands that use [`Ft::building`].
+    users: usize,
+    /// Counts what is done meanwhile: whoever waits sees that it goes on.
+    moved: u64,
+}
+
+/// A place in the [`Line`] of a command that needs an index that is not there, then its turn: what is built stays until
+/// all have run that came for it ([`Ft::building`]).
+pub(crate) struct Turn<'a> {
+    kv: &'a crate::Kv,
+    place: u64,
+    mine: bool,
+}
+
+impl<'a> Turn<'a> {
+    fn wait(kv: &'a crate::Kv, ft: &mut Ft, name: &str) -> Turn<'a> {
+        let place = ft.line.next;
+        ft.line.waiting.push_back((place, name.to_string()));
+        ft.line.next += 1;
+        Turn { kv, place, mine: false }
+    }
+
+    /// Whether it is its turn now: to build the index `name`, or to use it if it is `ready`.
+    fn come(&mut self, ft: &mut Ft, name: &str, ready: bool) -> bool {
+        if self.mine {
+            return true;
+        }
+        let first = match &ft.building {
+            // (whoever waits for another one is not passed)
+            Some(b) => {
+                let before = ft.line.waiting.iter().take_while(|w| w.0 != self.place);
+                ready && b == name && before.into_iter().all(|w| w.1 == name)
+            }
+            None => ft.line.waiting.front().is_some_and(|w| w.0 == self.place),
+        };
+        if !first {
+            return false;
+        }
+        if ft.building.is_none() {
+            ft.building = Some(name.to_string());
+            self.kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+        }
+        ft.line.waiting.retain(|w| w.0 != self.place);
+        ft.line.users += 1;
+        ft.line.moved += 1;
+        self.mine = true;
+        true
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut ft = self.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.mine {
+            ft.line.waiting.retain(|w| w.0 != self.place);
+            return;
+        }
+        ft.line.moved += 1;
+        ft.line.users -= 1;
+        if ft.line.users > 0 {
+            return;
+        }
+        ft.building = None;
+        self.kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
+        // (it is kept where there is room)
+        let old = self.kv.over_limit().then(|| ft.drop_kept(self.kv));
+        drop(ft);
+        drop(old);
+    }
+}
+
+pub(crate) type Built<'a> = Option<Turn<'a>>;
+
+/// The index that the command `a` reads.
+fn read_by(a: &[Bytes]) -> Option<String> {
+    let reads = ["ft.search", "ft.aggregate", "ft.info", "ft.tagvals"];
+    let name = a.get(1).filter(|_| reads.iter().any(|r| eq(&a[0], r)))?;
+    Some(String::from_utf8_lossy(name).to_string())
+}
+
+/// Whether the command `a` finds its index built ([`ahead`] did that, but others may have dropped it since).
+pub(crate) fn is_built(kv: &crate::Kv, a: &[Bytes]) -> bool {
+    let Some(name) = read_by(a) else { return true };
+    let ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+    !ft.idx.contains_key(&name) || ft.cache.get(&name).is_some_and(|c| c.built)
+}
+
+/// Before a command that reads an index, with nothing locked: builds what is missing of it part by part, so that the
+/// other commands go on meanwhile. (Within a transaction or a script the command does it itself, and has a limit of time.)
+pub(crate) fn ahead<'a>(kv: &'a crate::Kv, a: &[Bytes]) -> Result<Built<'a>, Reply> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
+    const PART: Duration = Duration::from_millis(50);
+    // (fewer changes than this are no work)
+    const FEW: usize = 256;
+    enum Now {
+        Done,
+        Work,
+        /// and what is [`Line::moved`]
+        Wait(u64),
+    }
+    let Some(name) = read_by(a) else { return Ok(None) };
+    // (one after the other: two that do not fit together would each begin anew when the other has gone on)
+    let mut built: Built = None;
+    // (what is waited for is progress, however long the whole takes)
+    let mut moved = (0, Instant::now());
+    let mut spent = Duration::ZERO;
+    loop {
+        let now = {
+            let mut ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+            let ft = &mut *ft;
+            let cache = ft.cache.get(&name);
+            // (what is there needs only its changes)
+            let known = cache.is_some_and(|c| c.built);
+            // (the time of a part may end with its last document: the next one sees that there is nothing left)
+            let recent = &ft.recent;
+            let no_work = |c: &Cache| {
+                c.todo.as_ref().is_some_and(Vec::is_empty) && c.dirty.len() + recent.after(c.seen).len() < FEW
+            };
+            let ready = known && cache.is_some_and(no_work);
+            if !ft.idx.contains_key(&name) || ready && ft.building.as_ref() != Some(&name) {
+                Now::Done
+            } else if known && !ready {
+                Now::Work
+            } else if built
+                .get_or_insert_with(|| Turn::wait(kv, ft, &name))
+                .come(ft, &name, ready)
+            {
+                if ready {
+                    Now::Done
+                } else {
+                    Now::Work
+                }
+            } else {
+                Now::Wait(ft.line.moved)
+            }
+        };
+        if crate::time_is_up() || kv.stop.load(Relaxed) {
+            return Err(timeout());
+        }
+        match now {
+            Now::Done => return Ok(built.filter(|t| t.mine)),
+            Now::Work => {}
+            Now::Wait(n) => {
+                if n != moved.0 {
+                    moved = (n, Instant::now());
+                }
+                // (a query has that much time itself)
+                if moved.1.elapsed() > 2 * QUERY_TIME {
+                    return Err(timeout());
+                }
+                std::thread::sleep(PART / 10);
+                continue;
+            }
+        }
+        let mine = built.as_ref().is_some_and(|t| t.mine);
+        let mut old = Vec::new();
+        let mut c = Ctx::new(kv, kv.db.lock_all(), crate::now_ms());
+        let done = crate::refuse::run(|| {
+            let mut ft = kv.ft.lock().unwrap_or_else(|p| p.into_inner());
+            // (as it is now that nothing changes: it may have been made anew since the last part)
+            let Some(ix) = ft.idx.get(&name).cloned() else {
+                return Ok(true);
+            };
+            let t0 = Instant::now();
+            let done = update(&mut c, &ix, &mut ft, &Until::after(PART))?;
+            ft.line.moved += 1;
+            spent += t0.elapsed();
+            // (one that is not kept is built for each query anew: that has a limit of time. The others go before it)
+            let bytes = ft.cache.get(&name).map_or(0, |c| c.mem);
+            if !done && mine && spent > QUERY_TIME && kv.over_limit_with(bytes) {
+                old = ft.drop_kept(kv);
+                if kv.over_limit_with(bytes) {
+                    return Err(crate::oom());
+                }
+            }
+            Ok(done)
+        })??;
+        drop(c);
+        drop(old);
+        if done {
+            // (what changed since is little, and the command does it: while others write without a pause something always has)
+            return Ok(built.filter(|t| t.mine));
+        }
+        // (those that wait for a lock get it)
+        std::thread::sleep(PART / 10);
+    }
+}
+
+fn timeout() -> Reply {
+    Reply::err("Timeout limit was reached")
 }
 
 // ---- queries ----
@@ -906,7 +1400,7 @@ enum Tok {
     Percent,
 }
 
-fn lex(q: &str, stop: &[String]) -> Result<Vec<Tok>, Reply> {
+fn lex(q: &str, stop: &HashSet<String>) -> Result<Vec<Tok>, Reply> {
     let b = q.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -1554,12 +2048,25 @@ impl R<'_> {
         }
     }
 
-    fn offsets(&self, out: &mut Vec<u32>) {
+    /// The lists of positions of its words.
+    fn lists<'b>(&'b self, out: &mut Vec<&'b [u32]>) {
         match self {
-            R::Term { pos, .. } => out.extend_from_slice(pos),
-            R::Agg { kids } => kids.iter().for_each(|k| k.offsets(out)),
+            R::Term { pos, .. } => out.push(pos),
+            R::Agg { kids } => kids.iter().for_each(|k| k.lists(out)),
             R::Virt { .. } => {}
         }
+    }
+
+    /// The positions of its words in rising order. A word the query repeats has one list, taken once: only how near
+    /// the words are to each other is asked.
+    fn offsets(&self) -> Vec<u32> {
+        let mut lists = Vec::new();
+        self.lists(&mut lists);
+        lists.sort_unstable_by_key(|l| l.as_ptr());
+        lists.dedup_by_key(|l| l.as_ptr());
+        let mut v = lists.concat();
+        v.sort_unstable();
+        v
     }
 
     /// Whether one of the words is at `p`.
@@ -1580,21 +2087,16 @@ impl R<'_> {
     }
 
     /// RediSearch's `IndexResult_MinOffsetDelta`.
-    fn slop(&self) -> f64 {
-        let R::Agg { kids } = self else { return 1.0 };
+    fn slop(&self, cost: &Until) -> Result<f64, Reply> {
+        let R::Agg { kids } = self else { return Ok(1.0) };
         if kids.len() <= 1 {
-            return 1.0;
+            return Ok(1.0);
         }
         // (a term's positions are in rising order already: they are taken as they are; no list is made)
         fn offs<'b>(k: &'b R<'_>) -> std::borrow::Cow<'b, [u32]> {
             match k {
                 R::Term { pos, .. } => std::borrow::Cow::Borrowed(*pos),
-                _ => {
-                    let mut v = Vec::new();
-                    k.offsets(&mut v);
-                    v.sort_unstable();
-                    std::borrow::Cow::Owned(v)
-                }
+                _ => std::borrow::Cow::Owned(k.offsets()),
             }
         }
         let mut dist: i64 = 0;
@@ -1603,6 +2105,7 @@ impl R<'_> {
             let cur = offs(k);
             if let Some(a) = &prev {
                 let b = &cur;
+                cost.step((a.len() + b.len()) / 8 + 1)?;
                 let (mut i, mut j) = (0, 0);
                 let mut cd = (b[0] as i64 - a[0] as i64).abs();
                 while cd > 1 && i < a.len() && j < b.len() {
@@ -1618,11 +2121,11 @@ impl R<'_> {
             prev = Some(cur);
         }
         // (an int in RediSearch: the root is truncated)
-        if dist != 0 {
+        Ok(if dist != 0 {
             (dist as f64).sqrt().floor()
         } else {
             (kids.len() - 1) as f64
-        }
+        })
     }
 }
 
@@ -1633,10 +2136,20 @@ struct Stats {
     df: BTreeMap<String, usize>,
     tag_df: FxHashMap<(usize, String), usize>,
     /// The documents of each term and tag value, ids in rising order: what a query has to look at.
-    post: FxHashMap<String, Vec<u64>>,
-    tag_post: FxHashMap<(usize, String), Vec<u64>>,
+    post: FxHashMap<String, Post>,
+    tag_post: FxHashMap<(usize, String), Post>,
     /// Per NUMERIC field: the documents of each value, in the order of the values.
-    num_post: HashMap<usize, BTreeMap<i64, Vec<u64>>>,
+    num_post: HashMap<usize, BTreeMap<i64, Post>>,
+}
+
+/// The documents of a term or value, ids in rising order. Those of a long list that are gone stay in it until there are as
+/// many of them as of the others (half a million documents that leave one after the other would each move all that
+/// are behind it), so a query looks at the documents themselves: [`eval`].
+#[derive(Default)]
+struct Post {
+    ids: Vec<u64>,
+    /// How many of them may be gone.
+    gone: usize,
 }
 
 /// A key that orders numbers as they compare (negative ones below positive ones).
@@ -1650,23 +2163,39 @@ fn num_key(x: f64) -> i64 {
     }
 }
 
-fn post_add(v: &mut Vec<u64>, id: u64) {
-    match v.last() {
-        Some(&l) if l >= id => {
-            if let Err(i) = v.binary_search(&id) {
-                v.insert(i, id);
+impl Post {
+    /// The length from which on ids are not taken out one by one.
+    const LONG: usize = 256;
+
+    fn add(&mut self, id: u64) {
+        match self.ids.last() {
+            Some(&l) if l >= id => {
+                if let Err(i) = self.ids.binary_search(&id) {
+                    self.ids.insert(i, id);
+                }
+            }
+            _ => self.ids.push(id),
+        }
+    }
+
+    /// Takes `id` out; true when none are left. `there`: the documents there are, with this one or without.
+    fn sub(&mut self, id: u64, there: &BTreeMap<u64, Arc<Doc>>) -> bool {
+        if self.ids.len() < Post::LONG && self.gone == 0 {
+            if let Ok(i) = self.ids.binary_search(&id) {
+                self.ids.remove(i);
+            }
+        } else {
+            self.gone += 1;
+            if self.gone * 2 >= self.ids.len() || self.ids.len() < Post::LONG {
+                self.ids.retain(|x| *x != id && there.contains_key(x));
+                self.gone = 0;
+                if self.ids.capacity() > 4 * self.ids.len() {
+                    self.ids.shrink_to_fit();
+                }
             }
         }
-        _ => v.push(id),
+        self.ids.is_empty()
     }
-}
-
-/// Takes `id` out; true when none are left.
-fn post_sub(v: &mut Vec<u64>, id: u64) -> bool {
-    if let Ok(i) = v.binary_search(&id) {
-        v.remove(i);
-    }
-    v.is_empty()
 }
 
 fn idf(n: usize, df: usize) -> f64 {
@@ -1715,7 +2244,7 @@ fn term<'a>(d: &'a Doc, st: &Stats, t: &str, mask: u64) -> Option<R<'a>> {
     }
     Some(R::Term {
         freq: e.freq,
-        idf: idf(st.n, st.post.get(t).map_or(1, Vec::len)),
+        idf: idf(st.n, st.df.get(t).copied().unwrap_or(1)),
         pos: &e.pos,
     })
 }
@@ -1747,8 +2276,7 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'
             }
             if *exact {
                 // (the places of the first word only: a word may be in the phrase, and in the text, very often)
-                let mut first = Vec::new();
-                m[0].offsets(&mut first);
+                let first = m[0].offsets();
                 let mut ok = false;
                 for &p in &first {
                     cost.step(1 + m.len() / 8)?;
@@ -1831,8 +2359,8 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'
 }
 
 fn parse_query(q: &str, ix: &Index, verbatim: bool, stop: bool) -> Result<Option<Node>, Reply> {
-    let stopwords: Vec<String> = if stop { ix.stopwords.clone() } else { Vec::new() };
-    let toks = lex(q, &stopwords)?;
+    let none = HashSet::new();
+    let toks = lex(q, if stop { &ix.stopwords } else { &none })?;
     if toks.is_empty() {
         return Ok(None);
     }
@@ -1874,17 +2402,19 @@ fn run_query(
     verbatim: bool,
     stop: bool,
     mask: Option<u64>,
+    cost: &std::cell::OnceCell<Until>,
 ) -> Result<Vec<(Arc<Doc>, f64)>, Reply> {
     let node = parse_query(q, ix, verbatim, stop)?;
     let Some(mut node) = node else {
         // (the documents are still brought up to date: ids follow writes)
-        with_docs(c, ix, |_, _| ());
+        with_docs(c, ix, |_, _| ())?;
         return Ok(Vec::new());
     };
     if let Some(m) = mask {
         node.set_mask(m);
     }
-    with_docs(c, ix, |ds, st| scored(&node, ds, st))
+    // (its time begins when the documents are there)
+    with_docs(c, ix, |ds, st| scored(&node, ds, st, cost.get_or_init(Until::new)))?
 }
 
 /// The union of two rising lists of ids.
@@ -1920,22 +2450,12 @@ fn merge(a: &[u64], b: &[u64]) -> Vec<u64> {
 fn candidates(n: &Node, st: &Stats, cost: &Until) -> Result<Option<Vec<u64>>, Reply> {
     cost.step(1)?;
     let found = match n {
-        Node::Token { t, .. } => Some(st.post.get(t).cloned().unwrap_or_default()),
-        Node::Terms { list, .. } => {
-            let mut all: Vec<u64> = Vec::new();
-            for p in list.iter().filter_map(|t| st.post.get(&**t)) {
-                cost.step(p.len() / 16)?;
-                all.extend_from_slice(p);
-                // (documents have many of the terms)
-                if all.len() > 2 * st.n + 4096 {
-                    all.sort_unstable();
-                    all.dedup();
-                }
-            }
-            all.sort_unstable();
-            all.dedup();
-            Some(all)
-        }
+        Node::Token { t, .. } => Some(st.post.get(t).map(|p| p.ids.clone()).unwrap_or_default()),
+        Node::Terms { list, .. } => Some(union(
+            list.iter().filter_map(|t| st.post.get(&**t)).map(|p| &p.ids[..]),
+            st.n,
+            cost,
+        )?),
         Node::Union(kids) => {
             let mut all: Vec<u64> = Vec::new();
             for k in kids {
@@ -1972,37 +2492,49 @@ fn candidates(n: &Node, st: &Stats, cost: &Until) -> Result<Option<Vec<u64>>, Re
             }
             let mut all: Vec<u64> = m
                 .range(num_key(*lo)..=num_key(*hi))
-                .flat_map(|(_, v)| v.iter().copied())
+                .flat_map(|(_, v)| v.ids.iter().copied())
                 .collect();
             all.sort_unstable();
             all.dedup();
             Some(all)
         }
         Node::Tag { field, vals } if vals.iter().all(|(_, prefix)| !prefix) => {
-            let mut all = Vec::new();
-            for (v, _) in vals {
-                if let Some(p) = st.tag_post.get(&(*field, v.clone())) {
-                    all.extend_from_slice(p);
-                }
-            }
-            all.sort_unstable();
-            all.dedup();
-            Some(all)
+            let lists = vals.iter().filter_map(|(v, _)| st.tag_post.get(&(*field, v.clone())));
+            Some(union(lists.map(|p| &p.ids[..]), st.n, cost)?)
         }
         _ => None,
     };
     Ok(found)
 }
 
+/// The documents of any of the lists, in order, of `n` documents in all. A document may be in many of the lists: no more
+/// than a few times all documents are held.
+fn union<'a>(lists: impl Iterator<Item = &'a [u64]>, n: usize, cost: &Until) -> Result<Vec<u64>, Reply> {
+    let mut all: Vec<u64> = Vec::new();
+    let mut most = 2 * n + 4096;
+    for p in lists {
+        cost.step(1 + p.len() / 16)?;
+        all.extend_from_slice(p);
+        if all.len() > most {
+            all.sort_unstable();
+            all.dedup();
+            // (some are of documents that are gone)
+            most = most.max(2 * all.len());
+        }
+    }
+    all.sort_unstable();
+    all.dedup();
+    Ok(all)
+}
+
 /// A matching document and its score.
 type Hit = (Arc<Doc>, f64);
 
-fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats) -> Result<Vec<Hit>, Reply> {
-    let cost = Until::new();
+fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats, cost: &Until) -> Result<Vec<Hit>, Reply> {
     let mut out = Vec::new();
     let some: Vec<&Arc<Doc>>;
-    let node = &resolve(node, st, &cost, &mut FxHashMap::default())?;
-    let docs: Box<dyn Iterator<Item = &Arc<Doc>>> = match candidates(node, st, &cost)? {
+    let node = &resolve(node, st, cost, &mut FxHashMap::default())?;
+    let docs: Box<dyn Iterator<Item = &Arc<Doc>>> = match candidates(node, st, cost)? {
         // (most of the documents: going through all of them is cheaper than looking each up)
         Some(ids) if ids.len() < ds.len() / 4 => {
             some = ids.iter().filter_map(|id| ds.get(id)).collect();
@@ -2011,12 +2543,12 @@ fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats) -> Result<Vec<H
         _ => Box::new(ds.values()),
     };
     for d in docs {
-        if let Some(r) = eval(node, d, st, &cost)? {
+        if let Some(r) = eval(node, d, st, cost)? {
             let raw = r.tfidf();
             let score = if d.score == 0.0 || d.max_freq == 0 {
                 0.0
             } else {
-                d.score * raw / d.max_freq as f64 / r.slop()
+                d.score * raw / d.max_freq as f64 / r.slop(cost)?
             };
             out.push((d.clone(), score));
         }
@@ -2190,14 +2722,6 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
             a.get(i + k)
                 .ok_or_else(|| Reply::err(format!("Missing argument for {}", s(w).to_uppercase())))
         };
-        macro_rules! tryr {
-            ($e:expr) => {
-                match $e {
-                    Ok(x) => x,
-                    Err(e) => return e,
-                }
-            };
-        }
         if eq(w, "nocontent") {
             nocontent = true;
         } else if eq(w, "withscores") {
@@ -2322,15 +2846,16 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     // (INFIELDS: text terms only match in these fields; the documents are kept for all queries of the index)
     let mask = infields.as_ref().map(|fs| fields_mask(&ix, fs));
-    let mut hits = match run_query(c, &ix, &q, verbatim, stop, mask) {
-        Ok(h) => h,
-        Err(e) => return e,
-    };
+    let cost = std::cell::OnceCell::new();
+    let mut hits = tryr!(run_query(c, &ix, &q, verbatim, stop, mask, &cost));
+    // (all that is done with them is a part of the query, and of its time)
+    let cost = cost.get_or_init(Until::new);
     if let Some(ks) = &inkeys {
         let ks: HashSet<&Bytes> = ks.iter().collect();
         hits.retain(|(d, _)| ks.contains(&d.key));
     }
     for (fi, lo, le, hi, he) in &filters {
+        tryr!(cost.step(1 + hits.len()));
         hits.retain(|(d, _)| {
             d.nums[*fi]
                 .iter()
@@ -2356,6 +2881,12 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
         None => top(&mut hits, &|(x, sx), (y, sy)| cmp_num(*sy, *sx).then(x.id.cmp(&y.id))),
     }
     let mut out = vec![Reply::Int(total as i64)];
+    // (the names of RETURN: the first field that has it as its name or path)
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for (fi, f) in ix.fields.iter().enumerate() {
+        named.entry(&f.name).or_insert(fi);
+        named.entry(&f.path).or_insert(fi);
+    }
     // (a field may be asked for many times)
     let mut room = super::Room::new();
     for (d, score) in hits.into_iter().skip(off).take(num) {
@@ -2403,8 +2934,9 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
             Some(rs) => {
                 let mut v = Vec::new();
                 for (f, alias) in rs {
-                    let val = match ix.fields.iter().position(|x| &x.name == f || &x.path == f) {
-                        Some(fi) => d.text[fi].clone(),
+                    tryr!(cost.step(4 + d.content.len()));
+                    let val = match named.get(f.as_str()) {
+                        Some(&fi) => d.text[fi].clone(),
                         None if !ix.json => d
                             .content
                             .iter()
@@ -2451,7 +2983,6 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(i) => i,
         Err(e) => return e,
     };
-    save(c, &ix);
     // (the documents there now get their ids in the order the keys are found)
     let now = c.now;
     let mut keys: Vec<Bytes> = Vec::new();
@@ -2462,6 +2993,10 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
         }
     }
+    crate::refuse::room(keys.len() * 200);
+    if let Err(e) = save(c, &ix) {
+        return e;
+    }
     let mut ft = c.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
     let ft = &mut *ft;
     for k in keys {
@@ -2471,7 +3006,7 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 /// Keeps the definition in the metadata (journal, snapshots, replicas) and in memory.
-fn save(c: &mut Ctx, ix: &Index) {
+fn save(c: &mut Ctx, ix: &Index) -> Result<(), Reply> {
     let v = J::Arr(
         ix.args
             .iter()
@@ -2486,8 +3021,16 @@ fn save(c: &mut Ctx, ix: &Index) {
     )
     .to_text();
     let k = format!("{META_PREFIX}{}", ix.name);
-    c.kv.meta_local(&k, Some(v.clone()));
+    // (it stays, here and in the metadata, and is no key that counts. A small one is not refused by itself)
+    if !c.loading {
+        // (and it is read back from there as a tree)
+        let n = ix.args.iter().map(Vec::len).sum::<usize>();
+        crate::refuse::kept(6 * v.len() + 300 * n + 1000)?;
+    }
+    crate::refuse::commit();
+    c.kv.meta_local(&k, Some(v.as_str().into()));
     c.journal(vec![b"RYNTAR.META".to_vec(), k.into_bytes(), v.into_bytes()]);
+    Ok(())
 }
 
 /// An index from its metadata (`load` of the journal and snapshots).
@@ -2535,13 +3078,26 @@ pub fn dropindex(c: &mut Ctx, a: &[Bytes]) -> Reply {
         _ => return cmd::syntax(),
     };
     if dd {
-        let ds = docs(c, &ix);
-        for d in ds {
-            c.del(&d.key);
-            c.journal(vec![b"DEL".to_vec(), d.key.clone()]);
+        // (looked at one by one: what is built for a search may not fit)
+        let now = c.now;
+        let mut recs = Vec::new();
+        for g in c.lk.shards() {
+            for e in g.all() {
+                let mine =
+                    !e.expired(now) && crate::dbs::is_of(0, &e.key) && ix.prefixes.iter().any(|p| e.key.starts_with(p));
+                if mine && build_doc(&ix, &e.key, &e.val, 0).is_some() {
+                    recs.push(vec![b"DEL".to_vec(), e.key.clone()]);
+                }
+            }
+        }
+        let keys: Vec<Bytes> = recs.iter().map(|r| r[1].clone()).collect();
+        c.journals(recs);
+        for k in &keys {
+            c.del(k);
         }
     }
     let k = format!("{META_PREFIX}{}", ix.name);
+    crate::refuse::commit();
     c.kv.meta_local(&k, None);
     c.journal(vec![b"RYNTAR.UNMETA".to_vec(), k.into_bytes()]);
     Reply::Ok
@@ -2595,7 +3151,9 @@ pub fn alter(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return too_many_fields();
     }
     ix.args.push(add.to_vec());
-    save(c, &ix);
+    if let Err(e) = save(c, &ix) {
+        return e;
+    }
     Reply::Ok
 }
 
@@ -2611,10 +3169,21 @@ pub fn tagvals(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if !matches!(ix.fields[fi].kind, Kind::Tag { .. }) {
         return Reply::err(format!("Field `{f}` is not a tag field"));
     }
-    let mut vals = BTreeSet::new();
-    for d in docs(c, &ix) {
-        vals.extend(d.tags[fi].iter().cloned());
-    }
+    // (the keys of `tag_df` are the values, each once)
+    let vals = with_docs(c, &ix, |_, st| {
+        let mut vals: Vec<String> = Vec::new();
+        for (f, t) in st.tag_df.keys() {
+            if *f == fi {
+                vals.push(t.clone());
+            }
+        }
+        vals.sort_unstable();
+        vals
+    });
+    let vals = match vals {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     Reply::Set(vals.into_iter().map(|v| Reply::Bulk(v.into_bytes())).collect())
 }
 
@@ -2622,13 +3191,17 @@ pub fn info(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Ok(ix) = index_of(c, a) else {
         return Reply::err("Unknown index name");
     };
-    let (ndocs, nterms, records, with_max_id) = with_docs(c, &ix, |ds, st| {
+    let counts = with_docs(c, &ix, |ds, st| {
         let records: usize = ds
             .values()
             .map(|d| d.terms.values().map(|t| t.pos.len()).sum::<usize>())
             .sum();
         (ds.len(), st.df.len(), records, ds.keys().next_back().copied())
     });
+    let (ndocs, nterms, records, with_max_id) = match counts {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
     let b = |s: &str| Reply::Simple(s.to_string());
     let bv = |s: &str| Reply::Bulk(s.as_bytes().to_vec());
     let mut attrs = Vec::new();
@@ -2797,6 +3370,75 @@ fn fmt_g12(x: f64) -> String {
     }
 }
 
+/// The rows in the order of the fields `by` (each rising or not), equal ones as they were. Field by field, each among the
+/// rows that are equal so far: there may be a hundred thousand of both, and the clock is looked at between them.
+fn sorted(rows: Vec<Row>, by: &[(String, bool)], cost: &Until) -> Result<Vec<Row>, Reply> {
+    enum Key {
+        None,
+        Num(f64),
+        Text(String),
+    }
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    // (the rows from one to the other are equal so far)
+    let mut runs = vec![(0, rows.len())];
+    let mut seen = HashSet::new();
+    for (f, asc) in by {
+        runs.retain(|(from, to)| to - from > 1);
+        if runs.is_empty() {
+            break;
+        }
+        cost.step(rows.len())?;
+        // (one named again orders nothing more)
+        if !seen.insert(f) {
+            continue;
+        }
+        let there = |r: &&Row| r.get(f).is_some_and(|v| *v != AV::Nil);
+        // (a column is one of numbers or one of texts: pairs compared either way would have no order)
+        let numbers = rows.iter().filter(there).all(|r| r.get(f).and_then(AV::num).is_some());
+        let key = |i: usize| match rows[i].get(f).filter(|v| **v != AV::Nil) {
+            None => Key::None,
+            Some(v) => match v.num().filter(|_| numbers) {
+                Some(x) => Key::Num(x),
+                None => Key::Text(v.key()),
+            },
+        };
+        let cmp = |a: &Key, b: &Key| {
+            let o = match (a, b) {
+                (Key::Num(a), Key::Num(b)) => cmp_num(*a, *b),
+                (Key::Text(a), Key::Text(b)) => a.cmp(b),
+                (Key::None, Key::None) => std::cmp::Ordering::Equal,
+                (Key::None, _) => std::cmp::Ordering::Less,
+                (_, Key::None) => std::cmp::Ordering::Greater,
+                (Key::Num(_), _) => std::cmp::Ordering::Less,
+                (_, Key::Num(_)) => std::cmp::Ordering::Greater,
+            };
+            if *asc {
+                o
+            } else {
+                o.reverse()
+            }
+        };
+        let mut next = Vec::new();
+        for (from, to) in runs {
+            let n = to - from;
+            cost.step(4 * n * (1 + n.ilog2() as usize))?;
+            let mut part: Vec<(Key, usize)> = order[from..to].iter().map(|&i| (key(i), i)).collect();
+            part.sort_by(|a, b| cmp(&a.0, &b.0));
+            let mut at = from;
+            for same in part.chunk_by(|a, b| cmp(&a.0, &b.0).is_eq()) {
+                next.push((at, at + same.len()));
+                at += same.len();
+            }
+            for (to, (_, i)) in order[from..to].iter_mut().zip(&part) {
+                *to = *i;
+            }
+        }
+        runs = next;
+    }
+    let mut rows: Vec<Option<Row>> = rows.into_iter().map(Some).collect();
+    Ok(order.into_iter().filter_map(|i| rows[i].take()).collect())
+}
+
 fn reducer_default_name(f: &str, args: &[String]) -> String {
     let mut n = format!("__generated_alias{}", f.to_lowercase());
     for a in args {
@@ -2815,7 +3457,7 @@ fn reduce(f: &str, args: &[String], rows: &[Row]) -> Result<AV, Reply> {
     Ok(match f.to_lowercase().as_str() {
         "count" => AV::N(rows.len() as f64),
         "count_distinct" | "count_distinctish" => {
-            let s: BTreeSet<String> = vals().filter(|v| *v != AV::Nil).map(|v| v.key()).collect();
+            let s: HashSet<String> = vals().filter(|v| *v != AV::Nil).map(|v| v.key()).collect();
             AV::N(s.len() as f64)
         }
         "sum" => AV::N(nums().iter().sum()),
@@ -2867,14 +3509,6 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
             .ok_or_else(|| Reply::err("Bad arguments: Expected an argument, but none provided"))
             .and_then(|b| cmd::count(b))
     };
-    macro_rules! tryr {
-        ($e:expr) => {
-            match $e {
-                Ok(x) => x,
-                Err(e) => return e,
-            }
-        };
-    }
     while i < a.len() {
         let w = &a[i];
         if eq(w, "verbatim") {
@@ -2920,8 +3554,11 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 }
                 reducers.push((f, args, name));
             }
+            // (a property named again changes neither the groups nor what is shown of them)
+            let mut seen = HashSet::new();
+            let by = by.iter().map(|b| b.trim_start_matches('@').to_string());
             steps.push(Step::Group {
-                by: by.iter().map(|b| b.trim_start_matches('@').to_string()).collect(),
+                by: by.filter(|b| seen.insert(b.clone())).collect(),
                 reducers,
             });
         } else if eq(w, "sortby") {
@@ -2980,6 +3617,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
     // (fields the steps name are read from the documents; sort keys are shown with the loaded fields)
     let mut refs: Vec<String> = Vec::new();
     let mut shown_extra: Vec<String> = Vec::new();
+    let mut known: HashSet<String> = load.iter().cloned().collect();
     for st in &steps {
         match st {
             Step::Group { by, reducers } => {
@@ -2995,7 +3633,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
             Step::Sort { by, .. } => {
                 for (f, _) in by {
                     refs.push(f.clone());
-                    if !load.contains(f) && !shown_extra.contains(f) {
+                    if known.insert(f.clone()) {
                         shown_extra.push(f.clone());
                     }
                 }
@@ -3003,10 +3641,10 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
             Step::Limit(..) => {}
         }
     }
-    let hits = match run_query(c, &ix, &q, verbatim, true, None) {
-        Ok(h) => h,
-        Err(e) => return e,
-    };
+    let cost = std::cell::OnceCell::new();
+    let hits = tryr!(run_query(c, &ix, &q, verbatim, true, None, &cost));
+    // (all that is done with them is a part of the query, and of its time)
+    let cost = cost.get_or_init(Until::new);
     let mut rows: Vec<Row> = Vec::new();
     // (the rows are copies of the documents)
     let mut room = super::Room::new();
@@ -3014,17 +3652,18 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
         let mut seen = HashSet::new();
         load.into_iter().filter(|l| seen.insert(l.clone())).collect()
     };
+    // (sortable fields are there without LOAD; LOAD adds the others)
+    let loaded: HashSet<&str> = load.iter().map(String::as_str).collect();
+    let refs: HashSet<String> = refs.into_iter().collect();
+    let wanted = |f: &Field| load_all || loaded.contains(f.name.as_str()) || f.sortable || refs.contains(&f.name);
+    let fields: Vec<(usize, &Field)> = ix.fields.iter().enumerate().filter(|(_, f)| wanted(f)).collect();
     for (d, _) in &hits {
         let mut r = Row::new();
-        // (sortable fields are there without LOAD; LOAD adds the others)
-        for (fi, f) in ix.fields.iter().enumerate() {
-            let wanted = load_all || load.contains(&f.name) || f.sortable || refs.contains(&f.name);
-            if !wanted {
-                continue;
-            }
+        tryr!(cost.step(fields.len() + load.len() * (1 + d.content.len())));
+        for &(fi, f) in &fields {
             if let Some(t) = &d.text[fi] {
                 let v = match (&f.kind, d.nums[fi].first()) {
-                    (Kind::Numeric, Some(x)) if !load.contains(&f.name) => AV::N(*x),
+                    (Kind::Numeric, Some(x)) if !loaded.contains(f.name.as_str()) => AV::N(*x),
                     _ => AV::S(t.clone()),
                 };
                 r.insert(f.name.clone(), v);
@@ -3068,6 +3707,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 grouped = true;
                 let mut groups: indexmap::IndexMap<Vec<String>, (Vec<AV>, Vec<Row>)> = indexmap::IndexMap::new();
                 for r in rows.drain(..) {
+                    tryr!(cost.step(4 * (1 + by.len())));
                     let vals: Vec<AV> = by.iter().map(|b| r.get(b).cloned().unwrap_or(AV::Nil)).collect();
                     // (twice: the values and the key made of them, held for each group)
                     let size = vals.iter().map(|v| 64 + 2 * v.held()).sum::<usize>();
@@ -3084,6 +3724,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                         r.insert(b.clone(), v);
                     }
                     for (f, args, name) in reducers {
+                        tryr!(cost.step(4 * (1 + members.len())));
                         let v = tryr!(reduce(f, args, &members));
                         tryr!(room.take(96 + name.len() + v.held()));
                         r.insert(name.clone(), v);
@@ -3092,34 +3733,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 }
             }
             Step::Sort { by, max } => {
-                // (a column is one of numbers or one of texts: pairs compared either way would have no order)
-                let numbers: Vec<bool> = by
-                    .iter()
-                    .map(|(f, _)| {
-                        let there = |r: &&Row| r.get(f).is_some_and(|v| *v != AV::Nil);
-                        rows.iter().filter(there).all(|r| r.get(f).and_then(AV::num).is_some())
-                    })
-                    .collect();
-                rows.sort_by(|x, y| {
-                    for ((f, asc), numbers) in by.iter().zip(&numbers) {
-                        let (p, q) = (x.get(f), y.get(f));
-                        let num = |v: Option<&AV>| v.filter(|_| *numbers).and_then(AV::num);
-                        let o = match (num(p), num(q)) {
-                            (Some(a), Some(b)) => cmp_num(a, b),
-                            _ => match (p.filter(|v| **v != AV::Nil), q.filter(|v| **v != AV::Nil)) {
-                                (None, None) => std::cmp::Ordering::Equal,
-                                (None, _) => std::cmp::Ordering::Less,
-                                (_, None) => std::cmp::Ordering::Greater,
-                                (Some(a), Some(b)) => a.key().cmp(&b.key()),
-                            },
-                        };
-                        let o = if *asc { o } else { o.reverse() };
-                        if o != std::cmp::Ordering::Equal {
-                            return o;
-                        }
-                    }
-                    std::cmp::Ordering::Equal
-                });
+                rows = tryr!(sorted(rows, by, cost));
                 if let Some(m) = max {
                     rows.truncate(*m);
                 }
@@ -3133,6 +3747,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut shown_room = super::Room::new();
     let mut out = vec![Reply::Int(total as i64)];
     for r in rows {
+        tryr!(cost.step(1 + shown.as_ref().map_or(0, Vec::len)));
         let mut v = Vec::new();
         match (&shown, grouped) {
             (Some(sh), false) => {
@@ -3161,7 +3776,7 @@ mod tests {
 
     #[test]
     fn tokens_and_numbers() {
-        let stop: Vec<String> = STOPWORDS.iter().map(|s| s.to_string()).collect();
+        let stop: HashSet<String> = STOPWORDS.iter().map(|s| s.to_string()).collect();
         assert_eq!(
             tokenize("The Running-dogs, x\\-ray", &stop),
             vec!["running", "dogs", "x-ray"]
@@ -3170,5 +3785,42 @@ mod tests {
         assert_eq!(idf(3, 2), 1.0);
         assert_eq!(fmt_g12(7.0 / 3.0), "2.33333333333");
         assert_eq!(fmt_g12(15.0), "15");
+    }
+
+    #[test]
+    fn rows_are_in_the_order_of_all_fields() {
+        let row = |a: AV, b: AV, i: usize| {
+            let mut r = Row::new();
+            r.insert("a".into(), a);
+            if b != AV::Nil {
+                r.insert("b".into(), b);
+            }
+            r.insert("i".into(), AV::N(i as f64));
+            r
+        };
+        let rows: Vec<Row> = (0..200usize)
+            .map(|i| {
+                let b = if i % 7 == 0 {
+                    AV::Nil
+                } else {
+                    AV::S(format!("t{}", i % 5))
+                };
+                row(AV::N((i % 3) as f64), b, i)
+            })
+            .collect();
+        let by = [
+            ("a".to_string(), false),
+            ("a".to_string(), true),
+            ("b".to_string(), true),
+        ];
+        let got: Vec<usize> = sorted(rows, &by, &Until::new())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| r.get("i")?.num())
+            .map(|x| x as usize)
+            .collect();
+        let mut want: Vec<usize> = (0..200).collect();
+        want.sort_by_key(|i| (std::cmp::Reverse(i % 3), (i % 7 != 0).then_some(i % 5)));
+        assert_eq!(got, want);
     }
 }

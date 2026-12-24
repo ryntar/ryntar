@@ -10,9 +10,9 @@ use crate::index::{Dv, SegState, STRUCTS};
 use crate::mapping::{FType, FieldDef, Mapping, Settings};
 use crate::query::ShardCtx;
 use crate::util::{murmur3_x64_128, murmur3_x86_32};
+use cdb_common::sync::Arc;
 use serde_json::{Map, Value as J};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 pub const DEFAULT_SIZE: usize = 10_000;
 
@@ -163,21 +163,22 @@ pub fn column(ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Arc<Dv>> {
             };
             codes.push(code);
         }
-        let mut texts: Vec<(Arc<str>, u32)> = first
+        let texts: EsResult<Vec<(Arc<str>, u32)>> = first
             .iter()
             .enumerate()
             .map(|(code, &row)| {
                 if code % 1024 == 0 {
-                    crate::memgov::tick("<fielddata>");
+                    crate::memgov::check_search("<fielddata>")?;
                 }
                 let values: Vec<(&str, Vec<u8>, J)> = dims
                     .iter()
                     .zip(&cols)
                     .filter_map(|(f, dv)| dimension_value(f, dv, row).map(|(b, j)| (f.path.as_str(), b, j)))
                     .collect();
-                (Arc::from(series_text(&values)), code as u32)
+                Ok((Arc::from(series_text(&values)), code as u32))
             })
             .collect();
+        let mut texts = texts?;
         texts.sort_unstable();
         let mut place = vec![0u32; texts.len()];
         for (i, (_, code)) in texts.iter().enumerate() {

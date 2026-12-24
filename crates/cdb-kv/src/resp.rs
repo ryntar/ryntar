@@ -27,6 +27,31 @@ pub enum Reply {
 }
 
 impl Reply {
+    /// Whether it takes less than `most` bytes to send; looks at no more of it than that.
+    pub fn is_below(&self, most: usize) -> bool {
+        fn all<'a>(mut i: impl Iterator<Item = &'a Reply>, left: &mut usize) -> bool {
+            i.all(|r| one(r, left))
+        }
+        fn one(r: &Reply, left: &mut usize) -> bool {
+            let own = 32
+                + match r {
+                    Reply::Simple(s) | Reply::Err(s) | Reply::DoubleText(s) | Reply::Verbatim(s) => s.len(),
+                    Reply::Bulk(b) => b.len(),
+                    _ => 0,
+                };
+            if own >= *left {
+                return false;
+            }
+            *left -= own;
+            match r {
+                Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => all(a.iter(), left),
+                Reply::Map(m) => all(m.iter().flat_map(|(k, v)| [k, v]), left),
+                _ => true,
+            }
+        }
+        one(self, &mut { most })
+    }
+
     /// About the bytes it takes in memory.
     pub fn mem(&self) -> usize {
         std::mem::size_of::<Reply>()
@@ -62,13 +87,20 @@ impl Reply {
     }
 }
 
-fn line(out: &mut Vec<u8>, c: u8, s: &[u8]) {
+fn one_line(b: u8) -> u8 {
+    match b {
+        b'\r' | b'\n' => b' ',
+        b => b,
+    }
+}
+
+pub(crate) fn line(out: &mut Vec<u8>, c: u8, s: &[u8]) {
     out.push(c);
     out.extend_from_slice(s);
     out.extend_from_slice(b"\r\n");
 }
 
-fn bulk(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn bulk(out: &mut Vec<u8>, b: &[u8]) {
     line(out, b'$', b.len().to_string().as_bytes());
     out.extend_from_slice(b);
     out.extend_from_slice(b"\r\n");
@@ -81,11 +113,9 @@ pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
         Reply::Simple(s) => line(out, b'+', s.as_bytes()),
         Reply::Err(s) => {
             // (a line break would end the error early and desynchronize the client)
-            let s: String = s
-                .chars()
-                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-                .collect();
-            line(out, b'-', s.as_bytes())
+            out.push(b'-');
+            out.extend(s.bytes().map(one_line));
+            out.extend_from_slice(b"\r\n");
         }
         Reply::Int(i) => line(out, b':', i.to_string().as_bytes()),
         Reply::Bulk(b) => bulk(out, b),
@@ -148,6 +178,80 @@ pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
     }
 }
 
+/// Writes a long reply as it is made: `put` gets one piece after another, and the memory it takes is that of a piece,
+/// whatever the reply. `false`: it could not be written.
+pub fn write_long(r: &Reply, v3: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    const PIECE: usize = 64 << 10;
+    // (what it is made of stays as long as it goes out)
+    fn text(out: &mut Vec<u8>, s: &str, clean: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        let done = s.as_bytes().chunks(PIECE).all(|c| {
+            match clean {
+                true => out.extend(c.iter().map(|b| one_line(*b))),
+                false => out.extend_from_slice(c),
+            }
+            let done = put(out);
+            out.clear();
+            done
+        });
+        out.extend_from_slice(b"\r\n");
+        done
+    }
+    fn part(out: &mut Vec<u8>, r: &Reply, v3: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        let whole = match r {
+            Reply::Err(s) if s.len() >= PIECE => {
+                out.push(b'-');
+                text(out, s, true, put)
+            }
+            Reply::Simple(s) if s.len() >= PIECE => {
+                out.push(b'+');
+                text(out, s, false, put)
+            }
+            Reply::Verbatim(s) if s.len() >= PIECE => {
+                if v3 {
+                    line(out, b'=', (s.len() + 4).to_string().as_bytes());
+                    out.extend_from_slice(b"txt:");
+                } else {
+                    line(out, b'$', s.len().to_string().as_bytes());
+                }
+                text(out, s, false, put)
+            }
+            Reply::Bulk(b) if b.len() >= PIECE => {
+                line(out, b'$', b.len().to_string().as_bytes());
+                let done = put(out) && put(b);
+                out.clear();
+                out.extend_from_slice(b"\r\n");
+                done
+            }
+            Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => {
+                let sign = match r {
+                    Reply::Set(_) if v3 => b'~',
+                    Reply::Push(_) if v3 => b'>',
+                    _ => b'*',
+                };
+                line(out, sign, a.len().to_string().as_bytes());
+                a.iter().all(|x| part(out, x, v3, put))
+            }
+            Reply::Map(m) => {
+                let (sign, n) = if v3 { (b'%', m.len()) } else { (b'*', m.len() * 2) };
+                line(out, sign, n.to_string().as_bytes());
+                m.iter().all(|(k, v)| part(out, k, v3, put) && part(out, v, v3, put))
+            }
+            _ => {
+                write(out, r, v3);
+                true
+            }
+        };
+        if whole && out.len() >= PIECE {
+            let done = put(out);
+            out.clear();
+            return done;
+        }
+        whole
+    }
+    let mut out = Vec::new();
+    part(&mut out, r, v3, put) && put(&out)
+}
+
 /// The largest bulk argument (`proto-max-bulk-len` of Redis).
 pub const MAX_BULK: usize = 512 << 20;
 /// The most arguments of one command.
@@ -199,14 +303,46 @@ pub struct Reader {
     /// arguments still to come (0: between commands)
     left: usize,
     bytes: usize,
+    /// what this server wrote itself is read, see [`MAX_RECORD_BULK`]
+    records: bool,
 }
 
 impl Reader {
+    /// A reader of what another server of the cluster sends.
+    pub fn of_records() -> Reader {
+        Reader {
+            records: true,
+            ..Reader::default()
+        }
+    }
+
+    /// The bytes of the command that has not come whole yet.
+    pub fn held(&self) -> usize {
+        match self.left {
+            0 => 0,
+            _ => self.bytes + self.args.capacity() * std::mem::size_of::<Vec<u8>>(),
+        }
+    }
+
+    /// Whether the next byte is the first of a command.
+    pub fn is_between(&self) -> bool {
+        self.left == 0
+    }
+
+    /// Whether the command being read is one that takes memory to speak of.
+    pub fn is_long(&self) -> bool {
+        self.bytes > 64 << 10
+    }
+
     /// The next command of `b`, and how many bytes of `b` were used (also when more are needed). A client that has
     /// not signed in may send 10 arguments of 16 KB, as with Redis.
     pub fn next(&mut self, b: &[u8], authed: bool) -> (Parsed, usize) {
         let mut at = 0;
         let error = |e: &str| (Parsed::Error(format!("ERR Protocol error: {e}")), 0);
+        let (most, bulk, command) = match self.records {
+            true => (i32::MAX as i64, MAX_RECORD_BULK, usize::MAX),
+            false => (MAX_ARGS as i64, MAX_BULK as i64, MAX_COMMAND),
+        };
         if self.left == 0 {
             if b.first() != Some(&b'*') {
                 let r = parse(b);
@@ -223,7 +359,7 @@ impl Reader {
                     (Parsed::Incomplete, 0)
                 };
             };
-            let Some(n) = num(&b[1..e]).filter(|&n| n <= MAX_ARGS as i64) else {
+            let Some(n) = num(&b[1..e]).filter(|&n| n <= most) else {
                 return error("invalid multibulk length");
             };
             if n > 10 && !authed {
@@ -251,14 +387,14 @@ impl Reader {
                     (Parsed::Incomplete, at)
                 };
             };
-            let Some(len) = num(&b[at + 1..e]).filter(|&l| (0..=MAX_BULK as i64).contains(&l)) else {
+            let Some(len) = num(&b[at + 1..e]).filter(|l| (0..=bulk).contains(l)) else {
                 return error("invalid bulk length");
             };
             let len = len as usize;
             if len > 16 << 10 && !authed {
                 return error("unauthenticated bulk length");
             }
-            if self.bytes + len > MAX_COMMAND {
+            if self.bytes.saturating_add(len) > command {
                 return error("the command is too big");
             }
             let (start, end) = (e + 2, e + 2 + len);
@@ -280,12 +416,7 @@ pub fn parse(b: &[u8]) -> Parsed {
 }
 
 /// The largest argument of a record: many commands may have made the JSON document in it.
-const MAX_RECORD_BULK: i64 = 64 << 30;
-
-/// [`parse`] for what this server wrote itself (journals, replication): `SPOP` of many members is one record.
-pub fn parse_record(b: &[u8]) -> Parsed {
-    parse_up_to(b, i32::MAX as i64, MAX_RECORD_BULK)
-}
+pub const MAX_RECORD_BULK: i64 = 64 << 30;
 
 fn parse_up_to(b: &[u8], max: i64, bulk: i64) -> Parsed {
     if b.is_empty() {
@@ -454,11 +585,67 @@ pub fn split_args(l: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(out)
 }
 
+/// An argument of a record that is written straight from the value it is of.
+pub enum Part<'a> {
+    Bytes(&'a [u8]),
+    Own(Vec<u8>),
+    /// (its text)
+    Json(&'a crate::json::J),
+    /// (as many arguments as there are items in the packed fields of an entry)
+    Packed(&'a [u8]),
+}
+
+impl Part<'_> {
+    /// The arguments it is.
+    pub fn to_args(&self, out: &mut Vec<Vec<u8>>) {
+        match self {
+            Part::Bytes(b) => out.push(b.to_vec()),
+            Part::Own(b) => out.push(b.clone()),
+            Part::Json(j) => out.push(j.to_text().into_bytes()),
+            Part::Packed(b) => out.extend(crate::stream::items(b).map(<[u8]>::to_vec)),
+        }
+    }
+}
+
+/// Writes a record as [`encode_cmd`] encodes it.
+pub fn write_parts(w: &mut dyn std::io::Write, parts: &[Part]) -> std::io::Result<()> {
+    let args = |p: &Part| match p {
+        Part::Packed(b) => crate::stream::items(b).count(),
+        _ => 1,
+    };
+    write!(w, "*{}\r\n", parts.iter().map(args).sum::<usize>())?;
+    for p in parts {
+        match p {
+            Part::Bytes(b) => write_bulk(w, b)?,
+            Part::Own(b) => write_bulk(w, b)?,
+            Part::Json(j) => {
+                write!(w, "${}\r\n", j.text_len())?;
+                j.text_to(w)?;
+                w.write_all(b"\r\n")?;
+            }
+            Part::Packed(b) => crate::stream::items(b).try_for_each(|x| write_bulk(w, x))?,
+        }
+    }
+    Ok(())
+}
+
+/// [`encode_cmd`] to a file, or a queue.
+pub fn write_cmd(w: &mut dyn std::io::Write, args: &[Vec<u8>]) -> std::io::Result<()> {
+    write!(w, "*{}\r\n", args.len())?;
+    args.iter().try_for_each(|a| write_bulk(w, a))
+}
+
+fn write_bulk(w: &mut dyn std::io::Write, b: &[u8]) -> std::io::Result<()> {
+    write!(w, "${}\r\n", b.len())?;
+    w.write_all(b)?;
+    w.write_all(b"\r\n")
+}
+
 /// A command as RESP multibulk (the journal stores commands so).
-pub fn encode_cmd(out: &mut Vec<u8>, args: &[Vec<u8>]) {
+pub fn encode_cmd<A: AsRef<[u8]>>(out: &mut Vec<u8>, args: &[A]) {
     line(out, b'*', args.len().to_string().as_bytes());
     for a in args {
-        bulk(out, a);
+        bulk(out, a.as_ref());
     }
 }
 

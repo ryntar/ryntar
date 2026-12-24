@@ -37,13 +37,13 @@
 //! Segments written before this file existed carry the same data, as [`LegacyMultiCol`], in their meta file;
 //! they are converted once at open into an owned buffer in this layout and read through the same accessors.
 use crate::error::{EsError, EsResult};
+use cdb_common::sync::Arc;
 use cdb_engine::scan::Pred;
 use cdb_format::storage::{Mapped, Storage};
 use cdb_format::view;
 use roaring::RoaringBitmap;
 use std::marker::PhantomData;
 use std::ops::Range;
-use std::sync::Arc;
 
 const MAGIC: u32 = 0x3156_4D52; // "RMV1"
 const VERSION: u32 = 1;
@@ -1006,11 +1006,11 @@ mod tests {
 #[cfg(test)]
 mod server_tests {
     use crate::api::{Server, ServerConf};
+    use crate::btree::{BTreeMap, BTreeSet};
     use crate::oracle::http;
+    use cdb_common::sync::Arc;
     use cdb_format::storage::{MemStorage, Storage};
     use serde_json::{json, Value as J};
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::Arc;
 
     fn server(storage: Arc<dyn Storage>) -> Server {
         let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);

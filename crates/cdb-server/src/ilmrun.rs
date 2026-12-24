@@ -9,9 +9,10 @@
 //!
 //! The state of each index is kept as a cluster-wide document of the section `ilm_state`, by index name.
 
+use cdb_common::sync::{Arc, Mutex};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value as J};
@@ -20,8 +21,88 @@ use crate::api::Server;
 use crate::error::{EsError, EsResult};
 use crate::index::Index;
 
-const STATE: &str = "ilm_state";
-const STATUS: &str = "ilm_status";
+pub(crate) const STATE: &str = "ilm_state";
+
+/// Definitions of phases that are too long to be in the state of every index that is in them, by their hash. An index
+/// keeps the one it entered the phase with, whatever becomes of the policy.
+pub(crate) const DEFS: &str = "ilm_phases";
+
+/// The longest definition (as text) that is in the state of the index itself, where versions before 1.3.1 look for it.
+const SHORT_DEF: usize = 2 << 10;
+
+/// Puts the definition of the phase an index enters into its state. (Before the state itself is kept: one that names a
+/// definition finds it.)
+fn enter_phase(srv: &Server, st: &mut Map<String, J>, policy: &str, stored: &J, def: &J) -> EsResult<()> {
+    let mut run = json!({
+        "policy": policy, "version": stored["version"], "modified_date_in_millis": stored["modified_date"]
+    });
+    let text = def.to_string();
+    // (a master of a version before would not find it elsewhere, and leave out what is still to be done in the phase)
+    let all_know = srv.node.get().is_none_or(|n| n.masters_know(2));
+    if text.len() <= SHORT_DEF || !all_know {
+        run["phase_definition"] = shown_phase(def);
+        st.insert("phase_def".into(), def.clone());
+        st.remove("phase_ref");
+    } else {
+        let id = def_id(&text);
+        drop(text);
+        // (one that no index is in may be about to go, so it is put again then: else it stays as it is, for a thousand
+        // indices that enter the phase at the same time)
+        let used = |st: &Map<String, J>| st.get("phase_ref").and_then(J::as_str) == Some(id.as_str());
+        let there = srv.meta_doc(DEFS, &id).is_some()
+            && (used(st) || srv.meta(STATE).values().filter_map(|s| s.as_object()).any(used));
+        if !there {
+            srv.meta_put(DEFS, &id, def.clone())?;
+        }
+        st.insert("phase_ref".into(), json!(id));
+        st.remove("phase_def");
+    }
+    st.insert("phase_execution".into(), run);
+    Ok(())
+}
+
+fn def_id(text: &str) -> String {
+    let hash = <sha1::Sha1 as sha1::Digest>::digest(text.as_bytes());
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Keeps the state of an index. The definition it names is there: if the last other index left the phase just before, it
+/// may have gone since [`enter_phase`] looked, and it goes no more now that the state names it.
+///
+/// `seen`: the state the step was made from. If there is another one by now (`_ilm/move`, `_ilm/retry`, another policy),
+/// that one is what was asked for, and it stays.
+fn keep_state(srv: &Server, index: &str, seen: Option<&J>, st: Map<String, J>) -> EsResult<bool> {
+    let of = st.get("phase_ref").and_then(J::as_str).map(String::from);
+    if !srv.meta_replace(STATE, index, seen, Some(J::Object(st.clone())))? {
+        return Ok(false);
+    }
+    if let Some(id) = of.filter(|id| srv.meta_doc(DEFS, id).is_none()) {
+        let def = phase_def(srv, &st);
+        if def_id(&def.to_string()) == id {
+            srv.meta_put(DEFS, &id, (*def).clone())?;
+        }
+    }
+    Ok(true)
+}
+
+/// The definition of the phase an index is in.
+fn phase_def(srv: &Server, st: &Map<String, J>) -> Arc<J> {
+    let null = || Arc::new(J::Null);
+    // (beside a reference it is of a later phase, which a version before 1.3.1 has entered: that leaves the reference)
+    if let Some(def) = st.get("phase_def") {
+        return Arc::new(def.clone());
+    }
+    let Some(id) = st.get("phase_ref").and_then(|r| r.as_str()) else {
+        return null();
+    };
+    srv.meta_doc(DEFS, id).unwrap_or_else(|| {
+        // (as the policy has it now)
+        let policy = srv.meta_doc("ilm_policies", get_str(st, "policy"));
+        let def = policy.and_then(|p| p["policy"]["phases"].get(get_str(st, "phase")).cloned());
+        def.map_or_else(null, Arc::new)
+    })
+}
+pub(crate) const STATUS: &str = "ilm_status";
 const PHASES: [&str; 5] = ["hot", "warm", "cold", "frozen", "delete"];
 
 /// Whether the loop runs in this process (an index can be put under a policy only then).
@@ -46,7 +127,7 @@ pub const SETTINGS: [&str; 6] = [
 ];
 
 /// Checks the `index.lifecycle.*` settings of an index definition or settings change.
-pub fn check_settings(flat: &std::collections::BTreeMap<String, J>) -> EsResult<()> {
+pub fn check_settings(flat: &crate::btree::BTreeMap<String, J>) -> EsResult<()> {
     for (k, v) in flat {
         if !k.starts_with("index.lifecycle.") {
             continue;
@@ -104,7 +185,7 @@ fn flag(i: &Index, key: &str) -> bool {
     setting_str(i, key).as_deref() == Some("true")
 }
 
-fn update(srv: &Server, i: &Index, v: J) -> EsResult<()> {
+fn update(srv: &Server, i: &Arc<Index>, v: J) -> EsResult<()> {
     srv.update_settings_shared(i, &v)
 }
 
@@ -131,13 +212,10 @@ pub fn human(ms: u64) -> String {
 
 /// The actions of a phase in the order they run (with the `migrate` Elasticsearch adds to warm and cold
 /// phases), each with its parameters.
-fn actions_of(phase: &str, def: &J) -> Vec<(String, J)> {
-    let acts = def
-        .get("actions")
-        .and_then(|a| a.as_object())
-        .cloned()
-        .unwrap_or_default();
-    let order: &[&str] = match phase {
+fn actions_of<'a>(phase: &str, def: &'a J) -> Vec<(&'static str, Cow<'a, J>)> {
+    let acts = def.get("actions").and_then(|a| a.as_object());
+    let get = |a: &str| acts.and_then(|acts| acts.get(a));
+    let order: &[&'static str] = match phase {
         "hot" => &[
             "set_priority",
             "unfollow",
@@ -178,14 +256,14 @@ fn actions_of(phase: &str, def: &J) -> Vec<(String, J)> {
             .any(|k| a.get(*k).is_some_and(|x| x.as_object().is_some_and(|o| !o.is_empty())))
     };
     let implicit_migrate = matches!(phase, "warm" | "cold")
-        && !acts.contains_key("migrate")
-        && !acts.contains_key("searchable_snapshot")
-        && !acts.get("allocate").is_some_and(routes);
+        && get("migrate").is_none()
+        && get("searchable_snapshot").is_none()
+        && !get("allocate").is_some_and(routes);
     order
         .iter()
-        .filter_map(|a| match acts.get(*a) {
-            Some(p) => Some((a.to_string(), p.clone())),
-            None if *a == "migrate" && implicit_migrate => Some(("migrate".into(), json!({"enabled": true}))),
+        .filter_map(|a| match get(a) {
+            Some(p) => Some((*a, Cow::Borrowed(p))),
+            None if *a == "migrate" && implicit_migrate => Some((*a, Cow::Owned(json!({"enabled": true})))),
             None => None,
         })
         .collect()
@@ -272,16 +350,21 @@ fn run_action(
             Ok(Outcome::Done)
         }
         "allocate" => {
+            // (one change, as in Elasticsearch: each is written by every master, and there may be thousands of attributes)
+            let mut all = Map::new();
             if let Some(n) = p.get("number_of_replicas").filter(|n| !n.is_null()) {
-                update(srv, i, json!({"index.number_of_replicas": n}))?;
+                all.insert("index.number_of_replicas".into(), n.clone());
             }
             if let Some(n) = p.get("total_shards_per_node").filter(|n| !n.is_null()) {
-                update(srv, i, json!({"index.routing.allocation.total_shards_per_node": n}))?;
+                all.insert("index.routing.allocation.total_shards_per_node".into(), n.clone());
             }
             for kind in ["include", "exclude", "require"] {
                 for (k, v) in p.get(kind).and_then(|x| x.as_object()).into_iter().flatten() {
-                    update(srv, i, json!({ format!("index.routing.allocation.{kind}.{k}"): v }))?;
+                    all.insert(format!("index.routing.allocation.{kind}.{k}"), v.clone());
                 }
+            }
+            if !all.is_empty() {
+                update(srv, i, J::Object(all))?;
             }
             Ok(Outcome::Done)
         }
@@ -473,13 +556,39 @@ fn set_step(st: &mut Map<String, J>, action: Option<&str>, step: &str) {
 }
 
 /// Moves one index as far as it can go now.
+#[cfg(test)]
 pub(crate) fn advance(srv: &Server, i: &Arc<Index>) -> EsResult<()> {
+    while advance_some(srv, i)? {}
+    Ok(())
+}
+
+/// Keeps the state of an index after a step of it. One that changed the index is not to be done again because its state
+/// could not be kept for want of memory: that is waited for.
+fn keep(srv: &Server, i: &Index, seen: Option<&J>, st: Map<String, J>) -> EsResult<()> {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        match keep_state(srv, &i.name, seen, st.clone()) {
+            Err(e) if e.status == 429 && crate::memgov::has_changed() && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(250))
+            }
+            r => return r.map(|_| ()),
+        }
+    }
+}
+
+/// Moves one index on until a step has changed something: `true` then, and it goes on from the state kept. What a step
+/// takes for itself, such as the definition of the next phase, may be refused until then ([`crate::memgov::job`]).
+fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
     let Some(policy) = setting_str(i, "index.lifecycle.name") else {
-        return Ok(());
+        return Ok(false);
     };
+    let seen = srv.meta_doc(STATE, &i.name);
+    let seen = seen.as_deref();
     let mut st = load(srv, i, &policy);
     if flag(i, "index.lifecycle.skip") {
-        return srv.meta_put(STATE, &i.name, J::Object(st));
+        return srv
+            .meta_replace(STATE, &i.name, seen, Some(J::Object(st)))
+            .map(|_| false);
     }
     let Some(stored) = srv.meta("ilm_policies").get(&policy).cloned() else {
         st.insert("step".into(), json!("ERROR"));
@@ -488,7 +597,9 @@ pub(crate) fn advance(srv: &Server, i: &Arc<Index>) -> EsResult<()> {
             "step_info".into(),
             json!({"type": "illegal_argument_exception", "reason": format!("policy [{policy}] does not exist")}),
         );
-        return srv.meta_put(STATE, &i.name, J::Object(st));
+        return srv
+            .meta_replace(STATE, &i.name, seen, Some(J::Object(st)))
+            .map(|_| false);
     };
     if st.remove("missing_policy").is_some() {
         st.insert("step".into(), json!("complete"));
@@ -498,16 +609,22 @@ pub(crate) fn advance(srv: &Server, i: &Arc<Index>) -> EsResult<()> {
         if get_str(&st, "step") == "ERROR" {
             break;
         }
+        if crate::memgov::has_changed() {
+            keep(srv, i, seen, st)?;
+            return Ok(true);
+        }
         let phase = get_str(&st, "phase").to_string();
         let action = get_str(&st, "action").to_string();
         if action == "complete" || phase == "new" {
             // the next phase of the policy, once the index is old enough
-            let phases = stored["policy"]["phases"].as_object().cloned().unwrap_or_default();
+            let Some(phases) = stored["policy"]["phases"].as_object() else {
+                break;
+            };
             let at = PHASES.iter().position(|p| *p == phase).map_or(0, |x| x + 1);
             let next = PHASES[at.min(PHASES.len())..].iter().find(|p| phases.contains_key(**p));
             // (after the last phase the index stays where it is)
             let Some(next) = next else { break };
-            let def = phases[*next].clone();
+            let def = &phases[*next];
             // (an unparsable min_age never makes a phase due)
             let min_age = match def.get("min_age").and_then(|m| m.as_str()).map(str::trim) {
                 None | Some("0") => 0,
@@ -519,25 +636,20 @@ pub(crate) fn advance(srv: &Server, i: &Arc<Index>) -> EsResult<()> {
             if now().saturating_sub(lifecycle_date(i, &st)) < min_age {
                 break;
             }
+            enter_phase(srv, &mut st, &policy, &stored, def)?;
             st.insert("phase".into(), json!(next));
             st.insert("phase_time".into(), json!(now()));
-            st.insert(
-                "phase_execution".into(),
-                json!({
-                    "policy": policy, "phase_definition": shown_phase(&def),
-                    "version": stored["version"], "modified_date_in_millis": stored["modified_date"]
-                }),
-            );
-            st.insert("phase_def".into(), def.clone());
-            match actions_of(next, &def).first() {
+            match actions_of(next, def).first() {
                 Some((a, _)) => set_step(&mut st, Some(a), first_step(a)),
                 None => set_step(&mut st, Some("complete"), "complete"),
             }
             continue;
         }
-        let def = st.get("phase_def").cloned().unwrap_or(J::Null);
+        // (what the state takes once more when it is kept)
+        crate::memgov::reserve(3 * st.values().map(crate::util::json_heap).sum::<usize>());
+        let def = phase_def(srv, &st);
         let actions = actions_of(&phase, &def);
-        let Some(k) = actions.iter().position(|(a, _)| *a == action) else {
+        let Some(k) = actions.iter().position(|(a, _)| *a == action.as_str()) else {
             set_step(&mut st, Some("complete"), "complete");
             continue;
         };
@@ -558,7 +670,15 @@ pub(crate) fn advance(srv: &Server, i: &Arc<Index>) -> EsResult<()> {
             }
             Ok(Outcome::Deleted) => {
                 srv.meta_delete(STATE, &i.name)?;
-                return Ok(());
+                return Ok(false);
+            }
+            // (there is no memory for it now: the same step at the next look)
+            Err(e) if e.status == 429 => {
+                if !crate::memgov::has_changed() {
+                    return Err(e);
+                }
+                st.insert("step_info".into(), json!({"type": e.typ, "reason": e.reason}));
+                break;
             }
             Err(e) => {
                 let failed = get_str(&st, "step").to_string();
@@ -569,7 +689,8 @@ pub(crate) fn advance(srv: &Server, i: &Arc<Index>) -> EsResult<()> {
             }
         }
     }
-    srv.meta_put(STATE, &i.name, J::Object(st))
+    keep(srv, i, seen, st)?;
+    Ok(false)
 }
 
 fn poll_interval(srv: &Server) -> Duration {
@@ -590,6 +711,8 @@ fn poll_interval(srv: &Server) -> Duration {
 pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
     RUNNER.store(true, Ordering::Relaxed);
     let mut checked: HashMap<String, Instant> = HashMap::new();
+    // (definitions that no index was in a minute ago)
+    let mut idle: HashMap<String, Instant> = HashMap::new();
     while !stop.load(Ordering::Relaxed) {
         // (one second, in pieces: a server being shut down does not wait for it)
         for _ in 0..10 {
@@ -599,13 +722,15 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             }
         }
         // (in a cluster the leader runs the policies, for every index)
-        if !srv.runs_cluster_work() {
+        let Some(_led) = srv.lead() else {
+            idle.clear();
             continue;
-        }
+        };
         let m = mode(&srv);
         if m != "RUNNING" {
             if m == "STOPPING" {
-                let _ = srv.meta_put(STATUS, "mode", json!("STOPPED"));
+                // (it may have been started again since)
+                let _ = srv.meta_replace(STATUS, "mode", Some(&json!("STOPPING")), Some(json!("STOPPED")));
             }
             continue;
         }
@@ -615,7 +740,10 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
         let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
         let names: HashSet<String> = list.iter().map(|i| i.name.clone()).collect();
         for i in list {
-            // (the steps of those before may have taken long)
+            // (the steps of those before may have taken long, and another may lead by now)
+            if !srv.runs_cluster_work() {
+                break;
+            }
             if srv.cat().indices.get(&i.name).is_none_or(|now| now.uuid != i.uuid) {
                 continue;
             }
@@ -629,7 +757,12 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             let late = checked.get(&i.name).is_none_or(|t| t.elapsed() >= poll);
             if fresh || late || due.contains(&i.name) {
                 checked.insert(i.name.clone(), Instant::now());
-                if let Err(e) = crate::embed::unpanicked(|| advance(&srv, &i)) {
+                let go = || crate::embed::unpanicked(|| advance_some(&srv, &i));
+                let mut more = go();
+                while !stop.load(Ordering::Relaxed) && srv.runs_cluster_work() && more.as_ref().is_ok_and(|m| *m) {
+                    more = go();
+                }
+                if let Err(e) = more {
                     cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "ILM step failed"; index = i.name.as_str(), error = e.reason.as_str());
                 }
             }
@@ -639,6 +772,21 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             let _ = srv.meta_delete(STATE, n);
         }
         checked.retain(|n, _| names.contains(n));
+        // definitions of phases that no index is in any more (one is kept a moment before the state that names it)
+        let defs = srv.meta(DEFS);
+        if !defs.is_empty() || !idle.is_empty() {
+            let states = srv.meta(STATE);
+            let used: HashSet<&str> = states.values().filter_map(|s| s["phase_ref"].as_str()).collect();
+            idle.retain(|d, _| defs.contains_key(d) && !used.contains(d.as_str()));
+            for d in defs.keys().filter(|d| !used.contains(d.as_str())) {
+                let old = idle.entry(d.clone()).or_insert_with(Instant::now).elapsed() > Duration::from_secs(60);
+                // (an index may have entered the phase since)
+                let now = || srv.meta(STATE).values().any(|s| s["phase_ref"].as_str() == Some(d));
+                if old && !now() {
+                    let _ = srv.meta_delete(DEFS, d);
+                }
+            }
+        }
     }
 }
 
@@ -698,7 +846,11 @@ pub fn explain(srv: &Server, target: &str, only_managed: bool, only_errors: bool
                     e.insert("step_info".into(), v.clone());
                 }
                 if let Some(v) = st.get("phase_execution") {
-                    e.insert("phase_execution".into(), v.clone());
+                    let mut v = v.clone();
+                    if st.contains_key("phase_ref") {
+                        v["phase_definition"] = shown_phase(&phase_def(srv, &st));
+                    }
+                    e.insert("phase_execution".into(), v);
                 }
             }
         }
@@ -795,20 +947,16 @@ pub fn move_to(srv: &Server, index: &str, body: &J) -> EsResult<J> {
         .get("action")
         .and_then(|v| v.as_str())
         .map(String::from)
-        .or_else(|| actions.first().map(|a| a.0.clone()))
+        .or_else(|| actions.first().map(|a| a.0.to_string()))
         .unwrap_or_else(|| "complete".into());
-    if action != "complete" && !actions.iter().any(|(a, _)| *a == action) {
+    if action != "complete" && !actions.iter().any(|(a, _)| *a == action.as_str()) {
         return Err(EsError::illegal(format!(
             "step [{{\"phase\":\"{phase}\",\"action\":\"{action}\"}}] for index [{index}] with policy [{policy}] does not exist"
         )));
     }
+    enter_phase(srv, &mut st, &policy, &stored, &def)?;
     st.insert("phase".into(), json!(phase));
     st.insert("phase_time".into(), json!(now()));
-    st.insert("phase_def".into(), def.clone());
-    st.insert(
-        "phase_execution".into(),
-        json!({"policy": policy, "phase_definition": shown_phase(&def), "version": stored["version"], "modified_date_in_millis": stored["modified_date"]}),
-    );
     st.remove("failed_step");
     let step = next
         .get("name")
@@ -816,7 +964,18 @@ pub fn move_to(srv: &Server, index: &str, body: &J) -> EsResult<J> {
         .map(String::from)
         .unwrap_or_else(|| first_step(&action).to_string());
     set_step(&mut st, Some(&action), &step);
-    srv.meta_put(STATE, index, J::Object(st))?;
+    // (whatever a step under way made of it meanwhile)
+    let mut left = 50;
+    while !keep_state(srv, index, srv.meta_doc(STATE, index).as_deref(), st.clone())? {
+        left -= 1;
+        if left == 0 {
+            return Err(EsError::new(
+                503,
+                "process_cluster_event_timeout_exception",
+                format!("the lifecycle state of [{index}] changes all the time"),
+            ));
+        }
+    }
     mark_due(index);
     Ok(json!({"acknowledged": true}))
 }
@@ -842,7 +1001,7 @@ pub fn template_users(srv: &Server, policy: &str) -> (Vec<String>, Vec<String>) 
         .index
         .iter()
         .filter(|(_, body)| {
-            let mut flat = std::collections::BTreeMap::new();
+            let mut flat = crate::btree::BTreeMap::new();
             crate::mapping::flatten_settings("", body.pointer("/template/settings").unwrap_or(&J::Null), &mut flat);
             flat.get("index.lifecycle.name").and_then(|v| v.as_str()) == Some(policy)
         })

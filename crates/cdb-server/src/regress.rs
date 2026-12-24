@@ -216,7 +216,7 @@ fn privileges_to_check_are_counted() {
 }
 
 /// The files of a server that was killed: what was written, without the last save of the catalog.
-fn restarted(storage: &std::sync::Arc<dyn cdb_format::storage::Storage>) -> Server {
+fn restarted(storage: &cdb_common::sync::Arc<dyn cdb_format::storage::Storage>) -> Server {
     let s = crate::oracle::server_on(storage.clone());
     s.load_catalog().unwrap();
     s
@@ -226,8 +226,8 @@ fn restarted(storage: &std::sync::Arc<dyn cdb_format::storage::Storage>) -> Serv
 /// name, and the next new field got the column of the old one.
 #[test]
 fn a_crash_keeps_the_columns_of_new_fields() {
-    let storage: std::sync::Arc<dyn cdb_format::storage::Storage> =
-        std::sync::Arc::new(cdb_format::storage::MemStorage::default());
+    let storage: cdb_common::sync::Arc<dyn cdb_format::storage::Storage> =
+        cdb_common::sync::Arc::new(cdb_format::storage::MemStorage::default());
     let s = crate::oracle::server_on(storage.clone());
     good(&s, "PUT /a/_doc/1?refresh=true", r#"{"first":1}"#);
     good(&s, "PUT /a/_doc/2?refresh=true", r#"{"second":"x","third":[1.5,2.5]}"#);
@@ -687,4 +687,108 @@ fn scripts_over_whole_segments_score_as_row_by_row() {
     let q = json!({"query": {"function_score": {"query": {"match_all": {}},
         "script_score": {"script": "doc['m'].value"}}}});
     assert_eq!(call("POST", "/s/_search", &q.to_string()).0, 400);
+}
+
+/// A list of no `knn` sections stood in for the query, and the filter of the alias went nowhere.
+#[test]
+fn an_empty_knn_section_keeps_the_filter_of_an_alias() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /i", r#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#);
+    for n in 0..3 {
+        good(
+            &s,
+            &format!("PUT /i/_doc/{n}?refresh=true"),
+            &json!({ "n": n }).to_string(),
+        );
+    }
+    let alias = r#"{"actions":[{"add":{"index":"i","alias":"a","filter":{"term":{"n":1}}}}]}"#;
+    good(&s, "POST /_aliases", alias);
+    for body in [
+        r#"{}"#,
+        r#"{"knn":[]}"#,
+        r#"{"knn":null}"#,
+        r#"{"knn":[],"query":{"match_all":{}}}"#,
+        r#"{"knn":[null]}"#,
+        r#"{"knn":{}}"#,
+        r#"{"knn":"x"}"#,
+        r#"{"retriever":{}}"#,
+        r#"{"retriever":null}"#,
+        r#"{"retriever":[]}"#,
+    ] {
+        let (status, v) = call(&s, "POST /a/_search", body);
+        let hits = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
+        assert!(status >= 400 || hits.iter().all(|h| h["_id"] == "1"), "{body}: {v}");
+        assert!(status >= 400 || v["hits"]["total"]["value"] == 1, "{body}: {v}");
+    }
+}
+
+/// `gsub`, `split` and `join` count what they make as they make it, with the results they had.
+#[test]
+fn processors_give_what_they_gave_piece_by_piece() {
+    let s = crate::oracle::server();
+    let run = |p: J, doc: J| {
+        let body = json!({"pipeline": {"processors": [p]}, "docs": [{"_source": doc}]});
+        good(&s, "POST /_ingest/pipeline/_simulate", &body.to_string())["docs"][0]["doc"]["_source"].clone()
+    };
+    let gsub = |p: &str, r: &str, s: &str| {
+        run(
+            json!({"gsub": {"field": "a", "pattern": p, "replacement": r}}),
+            json!({ "a": s }),
+        )["a"]
+            .clone()
+    };
+    assert_eq!(gsub("x", "yy", "axbxc"), "ayybyyc");
+    assert_eq!(gsub("x*", "-", "axb"), "-a-b-");
+    assert_eq!(gsub("(b)(c)?", "[$1$2]", "abcb"), "a[bc][b]");
+    assert_eq!(gsub("q", "$1", "abc"), "abc");
+    assert_eq!(gsub("é", "e", "éaé"), "eae");
+    let split = |k: bool| {
+        let p = json!({"split": {"field": "a", "separator": ",", "preserve_trailing": k}});
+        run(p, json!({"a": "1,,2,,"}))["a"].clone()
+    };
+    assert_eq!(split(true), json!(["1", "", "2", "", ""]));
+    assert_eq!(split(false), json!(["1", "", "2"]));
+    let join = run(
+        json!({"join": {"field": "a", "separator": "-"}}),
+        json!({"a": [1, "b", true]}),
+    );
+    assert_eq!(join["a"], "1-b-true");
+}
+
+/// The fifth audit: what one document brings to the mapping, and how long its routing and its text may be.
+#[test]
+fn documents_that_are_large_in_one_place() {
+    let srv = crate::oracle::server();
+    let call = |m: &str, p: &str, b: &str| call(&srv, &format!("{m} {p}"), b);
+
+    // a field that a dynamic template makes `binary` is no column, and is in the mapping all the same
+    let index = json!({"mappings": {"dynamic_templates": [{"b": {"match": "b_*", "mapping": {"type": "binary"}}}]}});
+    assert_eq!(call("PUT", "/d", &index.to_string()).0, 200);
+    assert_eq!(call("PUT", "/d/_doc/1?refresh=true", r#"{"b_x": "aGVsbG8="}"#).0, 201);
+    let r = call("GET", "/d/_mapping", "").1;
+    assert_eq!(r["d"]["mappings"]["properties"]["b_x"]["type"], "binary", "{r}");
+
+    // a routing is a term
+    let long = "r".repeat(32_767);
+    let (status, r) = call("PUT", &format!("/d/_doc/2?routing={long}"), "{}");
+    assert_eq!(status, 400, "{r}");
+    let why = r["error"]["reason"].as_str().unwrap_or_default();
+    assert!(
+        why.starts_with("Document contains at least one immense term in field=\"_routing\""),
+        "{r}"
+    );
+    assert_eq!(call("PUT", &format!("/d/_doc/2?routing={}", &long[1..]), "{}").0, 201);
+    assert_eq!(call("POST", "/d/_forcemerge", "").0, 200);
+    assert_eq!(call("GET", &format!("/d/_doc/2?routing={}", &long[1..]), "").0, 200);
+
+    // some megabytes of words are indexed whole by a filter that could make a character longer
+    let index = json!({"settings": {"analysis": {"analyzer": {
+            "a": {"tokenizer": "standard", "filter": ["lowercase", "asciifolding"]}}}},
+        "mappings": {"properties": {"t": {"type": "text", "analyzer": "a"}}}});
+    assert_eq!(call("PUT", "/a", &index.to_string()).0, 200);
+    let text = format!("{}last", "caf\u{e9} noir ".repeat(500_000));
+    let (status, r) = call("PUT", "/a/_doc/1?refresh=true", &json!({ "t": text }).to_string());
+    assert_eq!(status, 201, "{r}");
+    let r = call("GET", "/a/_count?q=t:last", "").1;
+    assert_eq!(r["count"], 1, "{r}");
 }

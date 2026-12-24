@@ -943,7 +943,7 @@ mod tests {
 /// Merges the two neighbours whose centroids are nearest (the first such pair) until `target` ranges are left.
 /// A range: start, end, centroid, documents.
 fn merge_nearest(ranges: &mut Vec<(usize, usize, f64, u64)>, target: usize) {
-    use std::collections::BTreeSet;
+    use crate::btree::BTreeSet;
     // (non-negative distances order as their bits; a NaN is never the smallest)
     let key = |a: f64, b: f64| match b - a {
         d if d.is_nan() || d == f64::INFINITY => u64::MAX,

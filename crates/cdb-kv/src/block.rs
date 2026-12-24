@@ -49,6 +49,21 @@ struct St {
 }
 
 impl St {
+    /// What the tables take when they grow for `n` more keys.
+    fn grows(&self, n: usize, nokey: bool) -> usize {
+        // (a power of two of places, an eighth of them free)
+        let grown = |len: usize, room: usize, one: usize| match len + n > room {
+            true => ((len + n) * 8 / 7 + 1).next_power_of_two() * (one + 1),
+            false => 0,
+        };
+        let (q, k) = (&self.queues, &self.nokey);
+        let queues = grown(q.len(), q.capacity(), size_of::<(Bytes, VecDeque<u64>)>());
+        match nokey {
+            true => queues + grown(k.len(), k.capacity(), size_of::<(Bytes, usize)>()),
+            false => queues,
+        }
+    }
+
     /// The writers for whom this thread wakes clients.
     fn writers(&self) -> Vec<u64> {
         match self.clients.get(&TRYING.with(Cell::get)) {
@@ -118,9 +133,24 @@ impl Waiters {
         }
     }
 
-    /// `client` waits for `keys` now. It has to try once more after this: a write before it woke nobody.
-    pub fn register(&self, keys: &[Bytes], client: u64, nokey: bool) {
-        let mut st = self.lock();
+    /// `client` waits for `keys` now. Nothing the queues take can be refused where it is made: the error is that there is no
+    /// room for it.
+    pub fn register(&self, keys: &[Bytes], client: u64, nokey: bool) -> Result<(), String> {
+        let long: usize = keys.iter().map(Vec::len).sum();
+        let mut st = loop {
+            let grows = self.lock().grows(keys.len(), nokey);
+            crate::refuse::fits((long + keys.len() * 100) * (1 + nokey as usize) + grows)?;
+            // (others come in meanwhile, and the tables are those of all)
+            let st = self.lock();
+            if st.grows(keys.len(), nokey) <= grows {
+                break st;
+            }
+        };
+        // (at once: step by step it would take more)
+        st.queues.reserve(keys.len());
+        if nokey {
+            st.nokey.reserve(keys.len());
+        }
         for k in keys {
             let d = st.queues.entry(k.clone()).or_default();
             if !d.contains(&client) {
@@ -132,6 +162,7 @@ impl Waiters {
         }
         st.clients.insert(client, Client::default());
         self.count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn unregister(&self, keys: &[Bytes], client: u64, nokey: bool) {
@@ -149,6 +180,13 @@ impl Waiters {
                     st.nokey.remove(k);
                 }
             }
+        }
+        // (as large as it was for the most keys)
+        if st.queues.is_empty() && st.queues.capacity() > 1 << 12 {
+            st.queues = HashMap::new();
+        }
+        if st.nokey.is_empty() && st.nokey.capacity() > 1 << 12 {
+            st.nokey = HashMap::new();
         }
         let by = match st.clients.remove(&client) {
             Some(c) => {
@@ -273,10 +311,12 @@ mod tests {
     fn a_writer_waits_for_its_own_clients() {
         let w = Arc::new(Waiters::default());
         let key = |k: &str| vec![k.as_bytes().to_vec()];
-        w.register(&key("a"), 1, false);
-        w.register(&key("b"), 2, false);
+        w.register(&key("a"), 1, false).unwrap();
+        w.register(&key("b"), 2, false).unwrap();
         let other = w.clone();
-        std::thread::spawn(move || other.wake(&[b"a".to_vec()])).join().unwrap();
+        cdb_common::thread::spawn(move || other.wake(&[b"a".to_vec()]))
+            .join()
+            .unwrap();
         let t = Instant::now();
         w.wake(&key("nobody"));
         w.settle();
@@ -284,7 +324,7 @@ mod tests {
         // client 1 tries, and wakes client 2; this thread woke 1 as well
         w.wake(&key("a"));
         let c = w.clone();
-        let both = std::thread::spawn(move || {
+        let both = cdb_common::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             let seen = c.asked(1);
             c.wake(&[b"b".to_vec()]);

@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "std::thread::spawn", reason = "use cdb_common::thread::spawn: the stack of the standard one is too small" },
+    { path = "std::thread::scope", reason = "use cdb_common::thread::scope: the stack of the standard one is too small" },
+    { path = "std::thread::Builder::new", reason = "use cdb_common::thread::Builder: the stack of the standard one is too small" },
+]

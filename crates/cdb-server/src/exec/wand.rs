@@ -39,8 +39,8 @@ use crate::scoreform::both;
 use crate::search::{Cand, SearchReq, SK};
 use crate::text::{idf, Bm25, TextField};
 use crate::textfmt::{TermInfo, NO_MORE};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
-use std::sync::Arc;
 
 /// A segment's matches of a query in row order, with their scores. `next`/`advance` cannot fail: a read
 /// error ends the iteration and is reported by `status`.
@@ -1921,7 +1921,7 @@ struct TextClause {
     rows: u32,
     est: super::clause::Est,
     /// every match, once something asked for all of them
-    all: std::sync::OnceLock<RoaringBitmap>,
+    all: cdb_common::sync::OnceLock<RoaringBitmap>,
 }
 
 impl TextClause {
@@ -2443,6 +2443,7 @@ fn scored_topk_run(
     // only once the shard is ranked here (a shard that leaves the plan for the legacy path counts again there)
     let shared = super::window::current_total();
     for (si, st) in segs.iter().enumerate() {
+        ctx.next_segment();
         let _t = crate::obs::timer(
             &trace,
             2,

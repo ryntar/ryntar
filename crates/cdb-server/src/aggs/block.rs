@@ -421,7 +421,7 @@ const LIST_SHARE: u64 = 8;
 /// The selected rows of a segment, shared by the root aggregations over them.
 pub(super) struct Rows<'a> {
     docs: &'a RoaringBitmap,
-    listed: std::sync::OnceLock<Listed>,
+    listed: cdb_common::sync::OnceLock<Listed>,
 }
 
 /// The selected rows block by block: (block, where its rows are in `rows`), the rows as offsets in their block.
@@ -2138,6 +2138,7 @@ impl Table {
                 // keys met as they come: grow the tables
                 let n = k.ords();
                 if n > cnt.len() {
+                    crate::memgov::made((n - cnt.len()).saturating_mul(8 + 48 * accs.len()), "<agg>");
                     cnt.resize(n, 0);
                     accs.iter_mut().for_each(|a| a.size(n));
                 }

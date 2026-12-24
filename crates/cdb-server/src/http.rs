@@ -5,10 +5,10 @@
 //! an async runtime would only add context switches here. One thread per connection, bounded by `max_connections`.
 use crate::tls::{self, Tls};
 use cdb_common::log::{Level, Module};
+use cdb_common::sync::{Arc, Condvar, Mutex, RwLock};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -107,6 +107,7 @@ struct SentGuard {
 
 impl Drop for SentGuard {
     fn drop(&mut self) {
+        let _firm = cdb_common::sync::Firm::new();
         if std::thread::panicking() {
             return;
         }
@@ -290,15 +291,33 @@ impl Gate {
         }
         s.1 += 1;
         let deadline = Instant::now() + self.limits.queue_timeout;
+        let mut slim = false;
         while s.0 >= self.limits.max_inflight {
             let now = Instant::now();
             if now >= deadline {
                 s.1 -= 1;
                 return Admit::Rejected;
             }
-            match self.cv.wait_timeout(s, deadline - now) {
+            // (one that is ended for what it holds does not wait for its turn, nor one whose client is gone)
+            if cdb_common::holders::is_over() {
+                s.1 -= 1;
+                return Admit::Rejected;
+            }
+            match self
+                .cv
+                .wait_timeout(s, (deadline - now).min(Duration::from_millis(250)))
+            {
                 Ok((g, _)) => s = g,
                 Err(_) => return Admit::Rejected,
+            }
+            if !slim && s.0 >= self.limits.max_inflight {
+                slim = true;
+                drop(s);
+                cdb_common::thread::shed_stack(WAITS_WITH);
+                match self.state.lock() {
+                    Ok(g) => s = g,
+                    Err(_) => return Admit::Rejected,
+                }
             }
             if self.is_closed() {
                 s.1 -= 1;
@@ -400,10 +419,141 @@ struct Timed<S> {
     deadline: Option<Instant>,
     /// The request deadline passed (as opposed to the connection being idle or broken).
     expired: bool,
+    /// Bytes that came for the request, as long as nothing else has counted them.
+    taken: Option<usize>,
+    /// They were more than one of many connections may hold while memory is short ([`cdb_common::holders`]).
+    refused: bool,
+    /// The reader of the request has been told so.
+    told: bool,
+    /// It has waited for this request, or for more of it, so long that its buffers are given back.
+    slim: bool,
 }
 
-impl<S: Read> Read for Timed<S> {
+/// The stack a connection keeps where it waits, whatever the requests before used of it: nobody counts it, and there may be
+/// thousands of them. All waits of HTTP give it back: for bytes ([`Timed`]), for the client to take some ([`Sock`]), for a
+/// turn ([`Gate::enter`]), for the health of the cluster.
+pub(crate) const WAITS_WITH: usize = 32 << 10;
+
+/// What a connection reads into. (Long bodies are read right to where they stay.)
+const BUFFER: usize = 16 << 10;
+
+/// A connection that can give back what it has only to read into.
+pub trait Slim {
+    fn slim(&mut self) {}
+
+    /// The client is told that nothing follows; a read waits for it no longer than `wait` from now on.
+    fn last(&mut self, wait: Duration);
+}
+
+impl<S: Slim> Timed<S> {
+    /// Before it waits for a request or the rest of one: the memory a connection does not need for that is given back, at
+    /// once where memory is short, else after the first [`TICK`]. There may be thousands of them, for as long as they like.
+    /// (`buf` is to be read into: nothing is in it.)
+    fn rest(&mut self, buf: &mut [u8], waited: bool) {
+        if !self.slim && (waited || crate::memgov::is_short()) {
+            self.slim = true;
+            cdb_common::thread::shed(buf);
+            self.s.slim();
+            cdb_common::thread::shed_stack(WAITS_WITH);
+        }
+    }
+}
+
+/// The socket of a client, which another thread may close.
+#[derive(Clone)]
+pub struct Sock(Arc<TcpStream>);
+
+impl Sock {
+    /// Whether the client has closed it, also when there is something from it that nobody has read.
+    #[cfg(target_os = "linux")]
+    fn is_closed(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut p = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: one entry, that of `p`; the socket is open as long as `self`
+        let n = unsafe { libc::poll(&mut p, 1, 0) };
+        n > 0 && p.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    }
+
+    /// Whether the client has closed it. (Not where it has sent something that nobody has read.)
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn is_closed(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut b = 0u8;
+        let how = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+        // SAFETY: writes at most the one byte there is room for; the socket is open as long as `self`
+        let n = unsafe { libc::recv(self.0.as_raw_fd(), (&raw mut b).cast(), 1, how) };
+        let waits = || std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
+        n == 0 || (n < 0 && !waits())
+    }
+
+    #[cfg(not(unix))]
+    fn is_closed(&self) -> bool {
+        false
+    }
+}
+
+impl std::ops::Deref for Sock {
+    type Target = TcpStream;
+    fn deref(&self) -> &TcpStream {
+        &self.0
+    }
+}
+
+impl Read for Sock {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Slim for Sock {
+    fn last(&mut self, wait: Duration) {
+        let _ = self.0.set_read_timeout(Some(wait));
+        let _ = self.0.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+impl Write for Sock {
+    /// (whether the client keeps it waiting is seen where it does)
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the bytes of a slice are read for as long as the call lasts, and the socket is open
+            let n = unsafe {
+                libc::send(
+                    self.0.as_raw_fd(),
+                    buf.as_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(e);
+            }
+            cdb_common::thread::shed_stack(WAITS_WITH);
+        }
+        (&*self.0).write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<S: Read + Slim> Read for Timed<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.refused && !self.told {
+            self.told = true;
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        self.rest(buf, false);
         loop {
             match self.s.read(buf) {
                 Ok(n) => {
@@ -411,6 +561,15 @@ impl<S: Read> Read for Timed<S> {
                         if n > 0 && Instant::now() > d {
                             self.expired = true;
                             return Err(std::io::ErrorKind::TimedOut.into());
+                        }
+                    }
+                    // (the one place where a connection takes something in: whatever it waits for later, the rest of the
+                    // request or its turn, it has that much meanwhile)
+                    if let Some(t) = &mut self.taken {
+                        *t += n;
+                        if !cdb_common::holders::fits(*t, crate::memgov::is_short) {
+                            // (these came and are given on: what is still to come is counted by them)
+                            (self.refused, self.taken) = (true, None);
                         }
                     }
                     return Ok(n);
@@ -421,6 +580,7 @@ impl<S: Read> Read for Timed<S> {
                         self.expired = self.deadline.is_some();
                         return Err(e);
                     }
+                    self.rest(buf, true);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
@@ -431,8 +591,10 @@ impl<S: Read> Read for Timed<S> {
 
 type Reader<S> = BufReader<Timed<S>>;
 
-fn io_err<S: Read>(r: &Reader<S>) -> ReadErr {
-    if r.get_ref().expired {
+fn io_err<S: Read + Slim>(r: &Reader<S>) -> ReadErr {
+    if r.get_ref().refused {
+        ReadErr::Busy(Box::new(crate::memgov::too_much_held(0)))
+    } else if r.get_ref().expired {
         ReadErr::Timeout
     } else {
         ReadErr::Closed
@@ -441,7 +603,7 @@ fn io_err<S: Read>(r: &Reader<S>) -> ReadErr {
 
 /// Reads one line including its `\n` into `out` (cleared first); at most `max` bytes are ever buffered.
 /// `Ok(false)` — clean end of stream before any byte of the line.
-fn read_line<S: Read>(r: &mut Reader<S>, out: &mut Vec<u8>, max: usize, too_long: u16) -> Result<bool, ReadErr> {
+fn read_line<S: Read + Slim>(r: &mut Reader<S>, out: &mut Vec<u8>, max: usize, too_long: u16) -> Result<bool, ReadErr> {
     out.clear();
     loop {
         let buf = match r.fill_buf() {
@@ -490,7 +652,7 @@ fn too_large(limits: &Limits) -> ReadErr {
 }
 
 /// Appends exactly `n` body bytes to `body`. Memory is committed as bytes arrive, not up front.
-fn read_body<S: Read>(r: &mut Reader<S>, body: &mut Vec<u8>, n: usize) -> Result<(), ReadErr> {
+fn read_body<S: Read + Slim>(r: &mut Reader<S>, body: &mut Vec<u8>, n: usize) -> Result<(), ReadErr> {
     body.reserve(n.min(BODY_RESERVE));
     let want = body.len() + n;
     match r.by_ref().take(n as u64).read_to_end(body) {
@@ -502,6 +664,9 @@ fn read_body<S: Read>(r: &mut Reader<S>, body: &mut Vec<u8>, n: usize) -> Result
 
 /// The bytes of a body that are read before its deadline is looked at again.
 const BODY_PIECE: usize = 64 << 10;
+/// So long, and so many bytes, a client that has been refused is listened to.
+const LINGER: Duration = Duration::from_secs(1);
+const LINGER_BYTES: u64 = 4 << 20;
 
 /// The time a body has: from its first byte, and how long it waited for memory (which is not the client's).
 struct Clock {
@@ -535,7 +700,7 @@ impl Clock {
 
 /// Reads the next `n` bytes of a body. What is announced counts for nothing: the room and the time a body has grow with
 /// the bytes that came. `room`: none for a body that needs none.
-fn receive<S: Read>(
+fn receive<S: Read + Slim>(
     r: &mut Reader<S>,
     body: &mut Vec<u8>,
     n: usize,
@@ -544,6 +709,7 @@ fn receive<S: Read>(
     limits: &Limits,
 ) -> Result<(), ReadErr> {
     let end = body.len() + n;
+    let mut counted = false;
     while body.len() < end {
         let piece = (end - body.len()).min(BODY_PIECE);
         if let Some(room) = room.as_deref_mut() {
@@ -551,6 +717,12 @@ fn receive<S: Read>(
             let r = room.grow(body.len() + piece, limits.max_body);
             clock.wait(t.elapsed());
             r?;
+            if room.held.is_some() {
+                counted = true;
+            }
+        }
+        if counted {
+            r.get_mut().taken = None;
         }
         r.get_mut().deadline = Some(clock.deadline(body.len(), limits));
         read_body(r, body, piece)?;
@@ -560,7 +732,7 @@ fn receive<S: Read>(
 
 /// Reads the rest of a chunked body and drops it, `left` bytes of the chunk it stands in first: at most as much as a
 /// body may have.
-fn skip_chunks<S: Read + Write>(r: &mut Reader<S>, mut left: usize, limits: &Limits) {
+fn skip_chunks<S: Read + Write + Slim>(r: &mut Reader<S>, mut left: usize, limits: &Limits) {
     let (start, mut got, mut line) = (Instant::now(), 0usize, Vec::new());
     loop {
         // (the end of the line after the chunk goes with it)
@@ -608,13 +780,23 @@ fn chunk_size(line: &[u8]) -> Option<usize> {
 /// Reads one request. Framing is strict where leniency enables request smuggling behind a proxy
 /// (RFC 9112 §6): a header name with whitespace, obsolete line folding, Transfer-Encoding other than `chunked`,
 /// Transfer-Encoding together with Content-Length, and conflicting Content-Length values are all rejected.
-fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<Read1, ReadErr> {
+fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> Result<Read1, ReadErr> {
     // idle phase: wait (up to idle_timeout) for the first byte of the next request
     {
         let t = r.get_mut();
         t.deadline = None;
         t.expired = false;
         t.idle_until = Instant::now() + limits.idle_timeout;
+        (t.refused, t.told, t.slim) = (false, false, false);
+        t.taken = Some(0);
+        cdb_common::holders::is(0);
+        // (a thread keeps the pages its stack once had, and thousands of them wait here)
+        let keep = if crate::memgov::is_short() {
+            WAITS_WITH
+        } else {
+            256 << 10
+        };
+        cdb_common::thread::shed_stack(keep);
     }
     match r.fill_buf() {
         Ok([]) | Err(_) => return Err(ReadErr::Closed),
@@ -682,6 +864,18 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             .filter(move |(k, _)| k.eq_ignore_ascii_case(n))
             .map(|(_, v)| v.as_str())
     };
+    // (a write of another node was admitted there: refused here, the primary would give the replica up. And a state that is
+    // too long for the masters that follow would leave the cluster without one)
+    let node = target.starts_with("/_internal/")
+        && all(crate::auth::CLUSTER_HEADER)
+            .next()
+            .is_some_and(crate::auth::is_cluster_secret);
+    if node {
+        cdb_common::holders::keep();
+        // (what came with its first bytes was counted before it was known whose they are)
+        let t = r.get_mut();
+        (t.taken, t.refused, t.told) = (None, false, false);
+    }
     let chunked = match all("transfer-encoding").collect::<Vec<_>>().as_slice() {
         [] => false,
         [v] if v.eq_ignore_ascii_case("chunked") => true,
@@ -779,15 +973,29 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
             }
         }
     } else if let Some(n) = content_length {
-        if n > limits.max_body {
+        if n > limits.max_body && !node {
             // the body would have to be read to the end to keep the connection; it is closed instead
             return Err(too_large(limits));
         }
-        // (a write of another node was admitted there: refused here, the primary would give the replica up)
-        let node = target.starts_with("/_internal/")
-            && all(crate::auth::CLUSTER_HEADER)
-                .next()
-                .is_some_and(crate::auth::is_cluster_secret);
+        // (a message of the masters is the heartbeat, too: without it the follower would stand for election)
+        let masters = ["/_internal/raft/append", "/_internal/raft/vote"].contains(&target.as_str());
+        if node && n >= crate::memgov::BODY_COUNTED && !masters {
+            // (it does not wait for the room of bodies, only for memory there is none of. A command for the leader is
+            // read into one of its own beside the body)
+            let n = if target == "/_internal/raft/propose" { 2 * n } else { n };
+            if let Err(e) = crate::memgov::check_room(n, "<http_request>") {
+                let n = content_length.unwrap_or(0);
+                std::io::copy(&mut r.by_ref().take(n as u64), &mut std::io::sink()).map_err(|_| ReadErr::Closed)?;
+                return Err(ReadErr::Busy(Box::new(e)));
+            }
+        }
+        if node {
+            // (what the masters send is limited where it is sent)
+            let copies = if target == "/_internal/raft/propose" { 2 } else { 1 };
+            crate::memgov::granted(copies * n);
+            // (at once: it is there several times while it grows. The other node has the secret, and says how long it is)
+            body.reserve_exact(n);
+        }
         let held = if node { None } else { Some(&mut room) };
         if let Err(e) = receive(r, &mut body, n, held, &mut clock, limits) {
             if let ReadErr::Busy(_) = e {
@@ -825,8 +1033,24 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
                 return Err(too_large(limits));
             }
             room.grow(body.len() + out.len(), 2 * limits.max_body)?;
+            if room.held.is_none()
+                && !node
+                && !cdb_common::holders::fits(body.len() + out.len(), crate::memgov::is_short)
+            {
+                return Err(ReadErr::Busy(Box::new(crate::memgov::too_much_held(out.len()))));
+            }
         }
         body = out;
+    }
+    // (from here on it waits for its turn, or for the cluster, with all of this. What it is taken apart into may be many
+    // times the bytes that came: it is counted before it is made)
+    let size = weight(&target, &headers) + body.capacity();
+    if !node {
+        cdb_common::holders::is(size);
+        let refused = r.get_ref().refused || !cdb_common::holders::fits(size, crate::memgov::is_short);
+        if refused && room.held.is_none() {
+            return Err(ReadErr::Busy(Box::new(crate::memgov::too_much_held(size))));
+        }
     }
     let (path, query) = parse_target(&target);
     Ok(Read1 {
@@ -848,6 +1072,8 @@ fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<R
 struct Room {
     held: Option<crate::memgov::BodyRoom>,
     bytes: usize,
+    /// (bodies have a limit of their own together: those let in are not ended)
+    _busy: Option<cdb_common::holders::Busy>,
 }
 
 impl Room {
@@ -858,23 +1084,36 @@ impl Room {
         }
         let want = total.max(self.bytes * 2).min(max.max(total));
         self.held = None;
-        self.held = crate::memgov::admit_body(want).map_err(|e| ReadErr::Busy(Box::new(e)))?;
+        // (what is here already is held while it waits for more, in no room any more: it may be ended for that)
+        let waits = cdb_common::holders::waits(self.bytes.min(total));
+        let held = crate::memgov::admit_body(want).map_err(|e| ReadErr::Busy(Box::new(e)));
+        drop(waits);
+        self.held = held?;
+        crate::memgov::granted(want);
+        self._busy.get_or_insert_with(cdb_common::holders::busy);
         self.bytes = want;
         Ok(())
     }
 }
 
+/// The memory the parts of a request take, its body aside.
+fn weight(target: &str, headers: &[(String, String)]) -> usize {
+    // (two strings, each a piece of memory of its own of 16 bytes at least)
+    const PAIR: usize = std::mem::size_of::<(String, String)>() + 32;
+    let params = target.split_once('?').map_or(0, |(_, q)| 1 + q.matches('&').count());
+    let text: usize = headers.iter().map(|(k, v)| k.len() + v.len()).sum();
+    (params + headers.len()) * PAIR + 2 * target.len() + text
+}
+
 /// The path and the query parameters of a request target, decoded as [`Request`] has them.
 pub fn parse_target(target: &str) -> (String, Vec<(String, String)>) {
     let (p, q) = target.split_once('?').unwrap_or((target, ""));
-    let query = q
-        .split('&')
-        .filter(|s| !s.is_empty())
-        .map(|kv| match kv.split_once('=') {
-            Some((k, v)) => (decode_pct(k, true), decode_pct(v, true)),
-            None => (decode_pct(kv, true), String::new()),
-        })
-        .collect();
+    let all = || q.split('&').filter(|s| !s.is_empty());
+    let mut query = Vec::with_capacity(all().count());
+    query.extend(all().map(|kv| match kv.split_once('=') {
+        Some((k, v)) => (decode_pct(k, true), decode_pct(v, true)),
+        None => (decode_pct(kv, true), String::new()),
+    }));
     (decode_path(p), query)
 }
 
@@ -934,7 +1173,7 @@ const GZIP_PART_MIN: usize = 32 << 10;
 /// a raw deflate stream ended by a sync flush (byte-aligned, not final) except the last, so that their
 /// concatenation is one deflate stream; the CRC of the parts is combined. The decompressed bytes are `body`.
 /// `None`: a part failed (the caller compresses the usual way).
-fn gzip_parallel(body: &[u8]) -> Option<Vec<u8>> {
+fn gzip_parallel(body: &[u8]) -> Option<Vec<Vec<u8>>> {
     let pool = GZIP_POOL.read().unwrap_or_else(|p| p.into_inner()).clone();
     gzip_parts(body, pool.as_deref())
 }
@@ -1019,12 +1258,12 @@ fn deflate_part(data: &[u8], last: bool) -> Option<(Vec<u8>, flate2::Crc)> {
 }
 
 /// `body` as one gzip member, compressed on this thread.
-fn gzip_one(body: &[u8]) -> Option<Vec<u8>> {
+fn gzip_one(body: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(gzip_member(vec![deflate_part(body, true)?], body.len()))
 }
 
 /// [`gzip_parallel`] on `pool`, or on scoped threads.
-fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> {
+fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<Vec<u8>>> {
     use flate2::Crc;
     let part = deflate_part;
     if let Some(pool) = pool {
@@ -1043,7 +1282,14 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> 
         pool.in_place_scope(|sc| {
             for (i, p) in parts.iter().enumerate().skip(1) {
                 let slot = &done[i];
-                sc.spawn(move |_| *slot.lock().unwrap_or_else(|e| e.into_inner()) = part(p, i + 1 == n));
+                sc.spawn(move |_| {
+                    let done = crate::memgov::unstoppable(|| {
+                        // (there was room for all parts, and a few compressors are kept)
+                        crate::memgov::granted(p.len() / 2 * 3 + (1 << 20));
+                        part(p, i + 1 == n)
+                    });
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = done;
+                });
             }
             if let Some(p) = parts.first() {
                 *done[0].lock().unwrap_or_else(|e| e.into_inner()) = part(p, n == 1);
@@ -1065,7 +1311,7 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> 
         .clamp(1, 8)
         .min(parts.len());
     let per = parts.len().div_ceil(threads);
-    let done: Vec<Option<Vec<(Vec<u8>, Crc)>>> = std::thread::scope(|sc| {
+    let done: Vec<Option<Vec<(Vec<u8>, Crc)>>> = cdb_common::thread::scope(|sc| {
         let hs: Vec<_> = parts
             .chunks(per)
             .enumerate()
@@ -1088,17 +1334,19 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> 
     Some(gzip_member(all, body.len()))
 }
 
-/// A gzip member of compressed parts (see [`gzip_parallel`]) of a body of `len` bytes.
-fn gzip_member(parts: Vec<(Vec<u8>, flate2::Crc)>, len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum::<usize>() + 18);
-    out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
+/// A gzip member of compressed parts (see [`gzip_parallel`]) of a body of `len` bytes, in pieces: together they would be
+/// a second copy.
+fn gzip_member(parts: Vec<(Vec<u8>, flate2::Crc)>, len: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(parts.len() + 2);
+    out.push(vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
     let mut crc = flate2::Crc::new();
-    for (bytes, c) in &parts {
-        out.extend_from_slice(bytes);
-        crc.combine(c);
+    for (bytes, c) in parts {
+        crc.combine(&c);
+        out.push(bytes);
     }
-    out.extend_from_slice(&crc.sum().to_le_bytes());
-    out.extend_from_slice(&(len as u32).to_le_bytes());
+    let mut end = crc.sum().to_le_bytes().to_vec();
+    end.extend_from_slice(&(len as u32).to_le_bytes());
+    out.push(end);
     out
 }
 
@@ -1121,20 +1369,24 @@ const WRITE_WHOLE: usize = 64 << 10;
 /// What a client has to read of a large answer in a second, after the first minute: the answer is in memory until then.
 const MIN_READ_RATE: usize = 16 << 10;
 
-/// Writes the body of a large answer to a client that keeps reading.
-fn write_paced(w: &mut impl Write, body: &[u8]) -> std::io::Result<()> {
+/// Writes the body of a large answer to a client that keeps reading; a piece is freed once it is written.
+fn write_paced(w: &mut impl Write, body: Vec<Vec<u8>>) -> std::io::Result<()> {
     let start = Instant::now();
-    let mut at = 0;
-    while at < body.len() {
-        match w.write(&body[at..body.len().min(at + (1 << 20))]) {
-            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-            Ok(n) => at += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+    let mut before = 0;
+    for body in body {
+        let mut at = 0;
+        while at < body.len() {
+            match w.write(&body[at..body.len().min(at + (1 << 20))]) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => at += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+            if start.elapsed() > Duration::from_secs(60 + ((before + at) / MIN_READ_RATE) as u64) {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
         }
-        if start.elapsed() > Duration::from_secs(60 + (at / MIN_READ_RATE) as u64) {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
+        before += at;
     }
     Ok(())
 }
@@ -1148,7 +1400,9 @@ fn write_framed(
     mut resp: Response,
     keep_alive: bool,
 ) -> std::io::Result<()> {
-    let mut body = std::mem::take(&mut resp.body);
+    let whole = std::mem::take(&mut resp.body);
+    let len = whole.len();
+    let mut body = vec![whole];
     // (traced requests only: an untraced response takes no clock reads)
     let mut sent = resp.on_sent.take().map(|f| SentGuard {
         f: Some(f),
@@ -1159,15 +1413,19 @@ fn write_framed(
         ok: false,
     });
     let mut gz = false;
-    if accept_gzip && body.len() > 256 {
-        if body.len() >= GZIP_PAR_MIN {
-            if let Some(c) = gzip_parallel(&body) {
+    // (the answer is there already, and may have filled the memory: without room for what a text that does not compress
+    // takes, it goes out as it is)
+    let room = len < GZIP_PAR_MIN || crate::memgov::fits(len / 2 * 3);
+    if accept_gzip && len > 256 && room {
+        crate::memgov::granted(len / 2 * 3);
+        if len >= GZIP_PAR_MIN {
+            if let Some(c) = gzip_parallel(&body[0]) {
                 body = c;
                 gz = true;
             }
         }
         if !gz {
-            if let Some(c) = gzip_one(&body) {
+            if let Some(c) = gzip_one(&body[0]) {
                 body = c;
                 gz = true;
             }
@@ -1183,7 +1441,7 @@ fn write_framed(
         resp.status,
         status_text(resp.status),
         ctype,
-        body.len()
+        body.iter().map(Vec::len).sum::<usize>()
     );
     if gz {
         head.push_str("content-encoding: gzip\r\n");
@@ -1202,16 +1460,22 @@ fn write_framed(
         body = Vec::new();
     }
     // (one write for a small answer; a large one is not copied)
-    if body.len() <= WRITE_WHOLE {
-        out.extend_from_slice(&std::mem::take(&mut body));
+    let mut sum = out.len();
+    let fits = |b: &&Vec<u8>| {
+        sum += b.len();
+        sum <= 2 * WRITE_WHOLE
+    };
+    let small = body.iter().take_while(fits).count();
+    for b in body.drain(..small) {
+        out.extend_from_slice(&b);
     }
     if let Some(g) = &mut sent {
         g.encoded = Some(Instant::now());
         g.gzip = gz;
-        g.bytes = out.len() + body.len();
+        g.bytes = out.len() + body.iter().map(Vec::len).sum::<usize>();
     }
     w.write_all(&out)?;
-    write_paced(w, &body)?;
+    write_paced(w, body)?;
     w.flush()?;
     if let Some(g) = &mut sent {
         g.ok = true;
@@ -1227,10 +1491,20 @@ pub fn error_body(status: u16, typ: &str, reason: &str) -> Vec<u8> {
     )
 }
 
+/// The answer that tells of `e`. Its text may quote what was sent, and its causes quote it once more each: where there is
+/// no room for that, the answer says so.
+pub fn refusal(e: &crate::error::EsError) -> Response {
+    let body = |e: &crate::error::EsError| Ok(crate::util_fmt::to_vec(&e.to_json()));
+    match crate::api::guarded_reading(|| body(e)) {
+        Ok(b) => Response::json(e.status, b),
+        Err(short) => Response::json(short.status, body(&short).unwrap_or_default()),
+    }
+}
+
 /// The answer to a request whose handler panicked, or was ended by [`crate::memgov::raise`].
 pub fn panicked(p: Box<dyn std::any::Any + Send>) -> Response {
     if let Ok(e) = crate::memgov::raised(p) {
-        return Response::json(e.status, crate::util_fmt::to_vec(&e.to_json()));
+        return refusal(&e);
     }
     Response::json(
         500,
@@ -1247,7 +1521,7 @@ fn connection_has(req: &Request, option: &str) -> bool {
 /// How long a connection sleeps in a read at most before it looks at the clock and at [`Gate::close`].
 const TICK: Duration = Duration::from_secs(5);
 
-fn handle_conn(stream: TcpStream, tls: Option<&Tls>, handler: Handler, gate: Arc<Gate>, limits: Limits) {
+fn handle_conn(stream: Sock, tls: Option<&Tls>, handler: Handler, gate: Arc<Gate>, limits: Limits) {
     let _ = stream.set_nodelay(true);
     // deadlines are enforced by `Timed` on every wake-up; the socket timeout is only its clock granularity
     let tick = limits
@@ -1270,19 +1544,35 @@ fn handle_conn(stream: TcpStream, tls: Option<&Tls>, handler: Handler, gate: Arc
     }
 }
 
+/// After an answer that ends the connection: closed while the client is still sending, it would be reset, and the answer
+/// lost.
+fn linger<S: Read + Slim>(r: &mut Reader<S>) {
+    let t = r.get_mut();
+    t.deadline = Some(Instant::now() + LINGER);
+    t.taken = None;
+    t.s.last(LINGER);
+    let _ = std::io::copy(&mut r.by_ref().take(LINGER_BYTES), &mut std::io::sink());
+}
+
 /// Serves the requests of a connection until it ends.
-fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: Limits) {
+fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, limits: Limits) {
     let mut r = BufReader::with_capacity(
-        64 * 1024,
+        BUFFER,
         Timed {
             s: stream,
             gate: gate.clone(),
             idle_until: Instant::now() + limits.idle_timeout,
             deadline: None,
             expired: false,
+            taken: None,
+            refused: false,
+            told: false,
+            slim: false,
         },
     );
     loop {
+        // (what follows on a connection of another node is of any client)
+        crate::memgov::begin_other();
         let Read1 { req, http10, _room, .. } = match read_request(&mut r, &limits) {
             Ok(q) => {
                 READ_START.with(|c| c.set(Some(q.started)));
@@ -1299,6 +1589,7 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
                     Response::json(e.status, body),
                     false,
                 );
+                linger(&mut r);
                 return;
             }
             Err(e) => {
@@ -1320,6 +1611,7 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
                     Response::json(code, error_body(code, typ, &msg)),
                     false,
                 );
+                linger(&mut r);
                 return;
             }
         };
@@ -1359,6 +1651,7 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
             }
             Admit::Ok => {
                 let h = handler.clone();
+                let _busy = counted.then(cdb_common::holders::busy);
                 let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req))).unwrap_or_else(panicked);
                 if counted {
                     gate.leave();
@@ -1366,8 +1659,12 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
                 resp
             }
         };
+        // (the client may take the answer as slowly as it likes: only that is held meanwhile)
+        let method = req.method;
+        drop((req.path, req.query, req.headers, req.body, _room));
+        cdb_common::holders::is(resp.body.len());
         let w = &mut r.get_mut().s;
-        if write_response(w, &req.method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive {
+        if write_response(w, &method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive {
             return;
         }
     }
@@ -1389,40 +1686,25 @@ impl Drop for ConnSlot {
     }
 }
 
-/// Waits until a connection can be accepted or `ms` pass. A sleeping poll loop made every new connection wait
-/// up to a few milliseconds; the waiting stays bounded so that `stop` is still seen.
-fn wait_readable(listener: &TcpListener, ms: i32) {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let mut p = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd for the duration of the call
-        unsafe {
-            libc::poll(&mut p, 1, ms);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = listener;
-        std::thread::sleep(Duration::from_millis(ms.min(2) as u64));
-    }
-}
-
 /// Accepts and serves connections on `listener` (a non-blocking one); returns when `stop` becomes true. The
 /// connections open then are served on until `gate` is closed. With `tls` they speak TLS; the handshake is made on the
 /// thread of the connection, which holds its slot from the accept on.
 pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gate: Arc<Gate>, stop: Arc<AtomicBool>) {
     let limits = gate.limits.clone();
     let conns = Arc::new(AtomicUsize::new(0));
+    let mut new = cdb_common::holders::Newcomers::default();
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                if conns.load(Ordering::Relaxed) >= limits.max_connections {
+                let stream = Sock(Arc::new(stream));
+                let (s, peer) = (stream.clone(), stream.clone());
+                let end = move || {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                };
+                let holder = cdb_common::holders::Holder::of(end, move || peer.is_closed());
+                let open = conns.load(Ordering::Relaxed);
+                if open >= limits.max_connections || !new.let_in(&holder, open, crate::memgov::is_short) {
                     if tls.is_some() {
                         // (an answer would need a handshake, which is what there is no room for)
                         continue;
@@ -1445,15 +1727,16 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
                 // and when the thread could not be spawned (the closure, with the guard in it, is dropped)
                 let slot = ConnSlot::take(&conns);
                 let (h, g, l, t) = (handler.clone(), gate.clone(), limits.clone(), tls.clone());
-                let _ = std::thread::Builder::new()
+                let _ = cdb_common::thread::Builder::new()
                     .name("http-conn".into())
                     .stack_size(8 << 20)
                     .spawn(move || {
                         let _slot = slot;
+                        let _holds = holder.serve();
                         handle_conn(stream, t.as_deref(), h, g, l);
                     });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_readable(&listener, 100),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => cdb_common::thread::wait_to_accept(&listener, 100),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -1462,6 +1745,77 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One that is refused and says no more sees the end of the answer at once, and is let go soon.
+    #[test]
+    fn a_refused_client_sees_the_end() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let addr = l.local_addr().unwrap();
+        let handler: Handler = Arc::new(|_| Response::json(200, b"{}".to_vec()));
+        let (gate, stop) = (Gate::new(Limits::default()), Arc::new(AtomicBool::new(false)));
+        let (g, s) = (gate.clone(), stop.clone());
+        let t = cdb_common::thread::spawn(move || serve(l, None, handler, g, s));
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c.write_all(b"POST /a HTTP/1.1\r\nContent-Length: 99999999999999\r\n\r\n")
+            .unwrap();
+        let (start, mut said) = (Instant::now(), String::new());
+        c.read_to_string(&mut said).unwrap();
+        assert!(said.starts_with("HTTP/1.1 413"), "{said}");
+        assert!(start.elapsed() < Duration::from_millis(900), "{:?}", start.elapsed());
+        // (the client has not closed: the server does)
+        while start.elapsed() < Duration::from_secs(4) && c.write_all(b"x").is_ok() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(start.elapsed() < Duration::from_secs(4), "still open");
+        stop.store(true, Ordering::SeqCst);
+        drop(c);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_wait_ends_with_its_client() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let addr = l.local_addr().unwrap();
+        let handler: Handler = Arc::new(|_| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < end && !cdb_common::holders::is_over() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Response::json(200, b"{}".to_vec())
+        });
+        let (gate, stop) = (Gate::new(Limits::default()), Arc::new(AtomicBool::new(false)));
+        let (g, s) = (gate.clone(), stop.clone());
+        let t = cdb_common::thread::spawn(move || serve(l, None, handler, g, s));
+        let until = |busy: usize| {
+            let start = Instant::now();
+            while gate.busy() != busy {
+                assert!(start.elapsed() < Duration::from_secs(10), "{} busy", gate.busy());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let mut open: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        for c in &mut open {
+            c.write_all(b"GET /a HTTP/1.1\r\n\r\n").unwrap();
+        }
+        // (what one sends after it says that it is there)
+        open[0].write_all(b"GET /b HTTP/1.1\r\n\r\n").unwrap();
+        until(2);
+        open.pop();
+        until(1);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(gate.busy(), 1);
+        open.clear();
+        // (elsewhere what it sent hides that it is gone)
+        if cfg!(target_os = "linux") {
+            until(0);
+        }
+        stop.store(true, Ordering::Relaxed);
+        gate.close();
+        t.join().unwrap();
+    }
 
     #[test]
     fn probes_and_nodes_do_not_wait_for_clients() {
@@ -1486,9 +1840,9 @@ mod tests {
         let handler: Handler =
             Arc::new(|req: &Request| Response::text(200, format!("{} {} {}", req.method, req.path, req.body.len())));
         let gate = Gate::new(limits.clone());
-        std::thread::spawn(move || {
+        cdb_common::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            handle_conn(s, None, handler, gate, limits);
+            handle_conn(Sock(Arc::new(s)), None, handler, gate, limits);
         });
         let c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1523,7 +1877,7 @@ mod tests {
     fn on_sent_after_write() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel::<(bool, bool, usize, bool)>();
+        let (tx, rx) = cdb_common::sync::mpsc::channel::<(bool, bool, usize, bool)>();
         let handler: Handler = Arc::new(move |_req: &Request| {
             let started = read_start();
             let mut r = Response::json(200, vec![b' '; 1000]);
@@ -1536,9 +1890,9 @@ mod tests {
         });
         let limits = fast();
         let gate = Gate::new(limits.clone());
-        std::thread::spawn(move || {
+        cdb_common::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            handle_conn(s, None, handler, gate, limits);
+            handle_conn(Sock(Arc::new(s)), None, handler, gate, limits);
         });
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1560,7 +1914,7 @@ mod tests {
         let (mut srv, _) = listener.accept().unwrap();
         drop(client);
         std::thread::sleep(Duration::from_millis(50));
-        let (tx, rx) = std::sync::mpsc::channel::<(bool, bool, usize)>();
+        let (tx, rx) = cdb_common::sync::mpsc::channel::<(bool, bool, usize)>();
         // larger than any socket buffer: the peer's reset fails the write
         let mut r = Response::json(200, vec![b' '; 32 << 20]);
         r.on_sent = Some(Box::new(move |s: Sent| {
@@ -1766,7 +2120,7 @@ mod tests {
         let conns = Arc::new(AtomicUsize::new(0));
         let slot = ConnSlot::take(&conns);
         assert_eq!(conns.load(Ordering::Relaxed), 1);
-        let _ = std::thread::spawn(move || {
+        let _ = cdb_common::thread::spawn(move || {
             let _slot = slot;
             panic!("connection thread died");
         })
@@ -1797,7 +2151,7 @@ mod gzip_tests {
         ] {
             let body: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8 ^ (i / 997) as u8).collect();
             for p in [None, Some(&pool), Some(&wide)] {
-                let gz = gzip_parts(&body, p).expect("compressed");
+                let gz = gzip_parts(&body, p).expect("compressed").concat();
                 let mut d = flate2::read::GzDecoder::new(&gz[..]);
                 let mut back = Vec::new();
                 d.read_to_end(&mut back).expect("valid gzip");
@@ -1814,8 +2168,8 @@ mod gzip_tests {
         for round in 0..20usize {
             let len = [300usize, 5000, 70_000, 250_000][round % 4] + round;
             let body: Vec<u8> = (0..len).map(|i| (i * 13 % 241) as u8 ^ (round as u8)).collect();
-            let one = super::gzip_one(&body).expect("compressed");
-            let par = gzip_parts(&body, Some(&pool)).expect("compressed");
+            let one = super::gzip_one(&body).expect("compressed").concat();
+            let par = gzip_parts(&body, Some(&pool)).expect("compressed").concat();
             for gz in [one, par] {
                 let mut back = Vec::new();
                 flate2::read::GzDecoder::new(&gz[..])
@@ -1842,10 +2196,10 @@ mod gzip_tests {
                     .expect("deflate");
                 out
             };
-            let one = super::gzip_one(&body).expect("compressed");
+            let one = super::gzip_one(&body).expect("compressed").concat();
             // (the deflate stream of one part: between the 10-byte header and the 8-byte trailer)
             assert_eq!(&one[10..one.len() - 8], &fresh[..], "round {round}");
-            let par = gzip_parts(&body, Some(&pool)).expect("compressed");
+            let par = gzip_parts(&body, Some(&pool)).expect("compressed").concat();
             for gz in [one, par] {
                 let mut back = Vec::new();
                 flate2::read::GzDecoder::new(&gz[..])
@@ -1871,12 +2225,12 @@ mod gzip_tests {
             let t = Instant::now();
             let mut sz = 0;
             for _ in 0..n {
-                sz = super::gzip_one(&body).unwrap().len();
+                sz = super::gzip_one(&body).unwrap().concat().len();
             }
             eprintln!("{name} one: {:?}/iter, {} -> {sz}", t.elapsed() / n as u32, body.len());
             let t = Instant::now();
             for _ in 0..n {
-                sz = gzip_parts(&body, Some(&pool)).unwrap().len();
+                sz = gzip_parts(&body, Some(&pool)).unwrap().concat().len();
             }
             eprintln!("{name} par2: {:?}/iter -> {sz}", t.elapsed() / n as u32);
             let t = Instant::now();

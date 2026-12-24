@@ -1,8 +1,8 @@
 //! Index mapping in the Elasticsearch style: field types, multi-fields, nested objects (dotted paths),
 //! dynamic mapping and dynamic_templates. Every indexable field gets a core column number.
+use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use serde_json::{json, Map, Value as J};
-use std::collections::BTreeMap;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum FType {
@@ -85,6 +85,11 @@ impl FType {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+/// (What has its default is not written: there may be a hundred thousand of them, with little beside a path.)
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct FieldDef {
     pub path: String,
@@ -100,50 +105,50 @@ pub struct FieldDef {
     pub index: bool,
     /// The type as declared when it is stored as another one (`scaled_float` as a double, `wildcard` as a
     /// keyword, ...): `_mapping` prints the declared name.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<String>,
     /// Parameters that are printed back in `_mapping` as given.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, J>,
     /// `null_value`: what an explicit `null` is indexed as
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub null_value: Option<J>,
     /// `copy_to`: fields that also receive the values of this one
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy_to: Vec<String>,
     /// Source paths whose values are copied into this field (the other side of `copy_to`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copy_from: Vec<String>,
     /// `ignore_malformed`: a value that does not parse is skipped (and the field listed in `_ignored`)
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub ignore_malformed: bool,
     /// `normalizer` of a keyword field, by name, and the operations it stands for
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normalizer: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub norm_ops: Vec<NormOp>,
     /// `scaling_factor` of a `scaled_float`: values are rounded to a multiple of its reciprocal
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scaling: Option<f64>,
     /// `constant_keyword`: the value every document has
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constant: Option<String>,
     /// `token_count`: the analyzer whose tokens are counted
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_count: Option<String>,
     /// A field alias: the path it stands for. The definition is a copy of the target's.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_of: Option<String>,
     /// An internal field (a key of a `flattened` object): not printed, not matched by patterns.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub hidden: bool,
     /// The innermost `nested` object the field is in: its values are stored per nested object, in the table
     /// of that path (see `nested`), and not with the document.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested: Option<String>,
     /// The enclosing levels that hold the values too (`include_in_parent`, `include_in_root`): paths of
     /// nested objects, the empty string for the document itself.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<String>,
 }
 
@@ -209,11 +214,11 @@ fn vector_dims(f: &FieldDef) -> Option<u32> {
 }
 
 thread_local! {
-    static FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FIXED: std::cell::Cell<Fix> = const { std::cell::Cell::new(Fix::Nothing) };
 }
 
 /// While it lives, documents parsed on this thread do not extend a mapping (see [`fix`]).
-pub struct Fixed(bool);
+pub struct Fixed(Fix);
 
 impl Drop for Fixed {
     fn drop(&mut self) {
@@ -224,16 +229,33 @@ impl Drop for Fixed {
 /// In a cluster the masters give new fields their columns. A write that would add one to the mapping of this node
 /// alone fails with [`not_agreed`] from here on; the caller agrees the field and tries again.
 pub fn fix() -> Fixed {
-    Fixed(FIXED.with(|f| f.replace(true)))
+    Fixed(FIXED.with(|f| f.replace(Fix::All)))
 }
 
-/// The opposite for a while: a copy of the mapping is to learn from documents.
-pub fn unfix() -> Fixed {
-    Fixed(FIXED.with(|f| f.replace(false)))
+/// [`fix`], but fields without a column (see [`Mapping::adds_quiet`]) need no agreement: for a replica, whose documents
+/// the primary has taken, and while there are masters that do not know how to take such fields.
+pub fn fix_columns() -> Fixed {
+    Fixed(FIXED.with(|f| f.replace(Fix::Columns)))
+}
+
+/// Within [`fix`]: what a document would add is looked at, with the limits of new fields.
+pub fn unfixed() -> Fixed {
+    Fixed(FIXED.with(|f| f.replace(Fix::Nothing)))
 }
 
 pub fn is_fixed() -> bool {
-    FIXED.with(|f| f.get())
+    FIXED.with(|f| f.get()) != Fix::Nothing
+}
+
+pub fn is_fixed_but_quiet() -> bool {
+    FIXED.with(|f| f.get()) == Fix::Columns
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fix {
+    Nothing,
+    Columns,
+    All,
 }
 
 const NOT_AGREED: &str = "mapping_not_agreed_exception";
@@ -255,7 +277,7 @@ pub struct Mapping {
     /// Flat list of fields by path.
     pub fields: BTreeMap<String, FieldDef>,
     /// Object paths (for `_mapping` and field lookup by pattern).
-    pub objects: std::collections::BTreeSet<String>,
+    pub objects: crate::btree::BTreeSet<String>,
     pub dynamic: Dynamic,
     pub dynamic_templates: Vec<(String, J)>,
     next_col: u32,
@@ -265,10 +287,10 @@ pub struct Mapping {
     pub declared: BTreeMap<String, J>,
     /// Objects whose content is not indexed (`enabled: false`) and `binary` fields.
     #[serde(default)]
-    pub disabled: std::collections::BTreeSet<String>,
+    pub disabled: crate::btree::BTreeSet<String>,
     /// `flattened` fields: every leaf below is a keyword
     #[serde(default)]
-    pub flattened: std::collections::BTreeSet<String>,
+    pub flattened: crate::btree::BTreeSet<String>,
     /// `_meta` of the mapping
     #[serde(default)]
     pub meta: Option<J>,
@@ -291,6 +313,73 @@ pub struct Mapping {
     /// root `dynamic_date_formats`
     #[serde(default)]
     pub dynamic_date_formats: Option<Vec<String>>,
+    /// about how many bytes all this takes (see [`Mapping::weigh`])
+    #[serde(skip)]
+    weight: usize,
+}
+
+/// Checks the `meta` of a field as Elasticsearch does.
+fn check_meta(path: &str, v: &J) -> EsResult<()> {
+    let bad = |what: String| Err(EsError::mapper_parsing(format!("Failed to parse mapping: {what}")));
+    let kind = |v: &J| match v {
+        J::Bool(_) => "Boolean",
+        J::Number(n) if n.is_f64() => "Double",
+        J::Number(n) if n.as_i64().is_some_and(|n| i32::try_from(n).is_ok()) => "Integer",
+        J::Number(_) => "Long",
+        J::Array(_) => "ArrayList",
+        J::Object(_) => "LinkedHashMap",
+        _ => "String",
+    };
+    let J::Object(o) = v else {
+        return bad(format!(
+            "[meta] must be an object, got {}[{v}] for field [{path}]",
+            kind(v)
+        ));
+    };
+    if o.len() > 5 {
+        return bad(format!(
+            "[meta] can't have more than 5 entries, but got {} on field [{path}]",
+            o.len()
+        ));
+    }
+    for (k, x) in o {
+        if k.encode_utf16().count() > 20 {
+            return bad(format!(
+                "[meta] keys can't be longer than 20 chars, but got [{k}] for field [{path}]"
+            ));
+        }
+        match x {
+            J::String(s) if s.encode_utf16().count() <= 50 => {}
+            J::String(s) => {
+                return bad(format!(
+                    "[meta] values can't be longer than 50 chars, but got [{s}] for field [{path}]"
+                ))
+            }
+            J::Null => return bad(format!("[meta] values can't be null (field [{path}])")),
+            x => {
+                return bad(format!(
+                    "[meta] values can only be strings, but got {}[{x}] for field [{path}]",
+                    kind(x)
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What the definition of a field takes, its names in the maps included.
+fn def_bytes(f: &FieldDef) -> usize {
+    let list = |l: &[String]| l.iter().map(|s| 24 + s.len()).sum::<usize>();
+    let extra = f.extra.iter().map(|(k, v)| 128 + k.len() + crate::util::json_heap(v));
+    2 * f.path.len()
+        + std::mem::size_of::<FieldDef>()
+        + f.source_path.len()
+        + extra.sum::<usize>()
+        + f.null_value.as_ref().map_or(0, crate::util::json_heap)
+        + list(&f.copy_to)
+        + list(&f.copy_from)
+        + list(&f.also)
+        + f.nested.as_ref().map_or(0, |n| n.len())
 }
 
 /// ES's default `dynamic_date_formats`.
@@ -326,7 +415,7 @@ fn check_dynamic_template(name: &str, t: &J) -> EsResult<()> {
                 Some("regex") => {
                     for key in ["match", "unmatch"] {
                         for p in template_patterns(o.get(key)).unwrap_or_default() {
-                            regex::Regex::new(&p).map_err(|e| {
+                            crate::ingest::cached_regex(&p).map_err(|e| {
                                 bad(format!("Pattern [{p}] of type [regex] is invalid. Cannot create dynamic template [{name}]: {e}"))
                             })?;
                         }
@@ -351,12 +440,28 @@ fn check_dynamic_template(name: &str, t: &J) -> EsResult<()> {
     Ok(())
 }
 
+fn too_heavy(most: usize) -> EsError {
+    EsError::illegal(format!(
+        "Limit of [{most}] bytes of field definitions has been exceeded"
+    ))
+}
+
+/// Bytes the names of the fields of an index may take, and those of its flattened keys: a mapping stays in memory, a
+/// path of it some twenty times, so what it may take does not depend on what is free just now.
+pub fn most_path_bytes() -> usize {
+    const MOST: usize = 32 << 20;
+    match crate::memgov::GOV.ceiling() {
+        0 => MOST,
+        c => (c / 64).clamp(4 << 20, MOST),
+    }
+}
+
 /// Whether a dynamic template matches a new field.
 fn template_matches(t: &J, name: &str, path: &str, mtype: &str) -> bool {
     let regex = t.get("match_pattern").and_then(|x| x.as_str()) == Some("regex");
     let name_like = |p: &str| {
         if regex {
-            regex::Regex::new(p).is_ok_and(|r| r.is_match(name))
+            crate::ingest::cached_regex(p).is_ok_and(|r| r.get().is_match(name))
         } else {
             crate::util::wildcard(p, name)
         }
@@ -441,11 +546,13 @@ impl Mapping {
 
     /// Add fields that are missing (order — by columns of `other`), allocating columns here. Deterministic:
     /// this is how the master merges dynamic fields from different primary copies into a single cluster mapping.
-    pub fn merge_new_fields(&mut self, other: &Mapping) -> bool {
+    /// `all`: every master runs a version that does what those before 1.4 did not: a field that is only kept stays so
+    /// whatever another copy made of its path, and the dimensions of vectors are taken.
+    pub fn merge_new_fields(&mut self, other: &Mapping, all: bool) -> bool {
         let mut add: Vec<&FieldDef> = other
             .fields
             .values()
-            .filter(|f| !self.fields.contains_key(&f.path))
+            .filter(|f| !self.fields.contains_key(&f.path) && !(all && self.disabled.contains(&f.path)))
             .collect();
         add.sort_by_key(|f| f.col);
         let changed = !add.is_empty()
@@ -456,7 +563,9 @@ impl Mapping {
             d.col = self.alloc(Self::cols_for(&d.ty));
             self.fields.insert(d.path.clone(), d);
         }
-        self.take_dims(other);
+        if all {
+            self.take_dims(other);
+        }
         for o in &other.objects {
             self.objects.insert(o.clone());
         }
@@ -555,13 +664,70 @@ impl Mapping {
         }
     }
 
+    /// What has no column of a mapping made from this one, after [`Mapping::merge_new_fields`]: fields that are only
+    /// kept (`binary`, `enabled: false`), and which fields are `flattened`.
+    pub fn merge_quiet(&mut self, other: &Mapping) {
+        // (two copies may have made different things of one path: the first one that came has it)
+        let ours = |path: &String| match (self.fields.get(path), other.fields.get(path)) {
+            (None, _) => true,
+            (Some(a), Some(b)) => a.declared == b.declared && a.ty.name() == b.ty.name(),
+            (Some(_), None) => false,
+        };
+        let new = |theirs: &crate::btree::BTreeSet<String>, own: &crate::btree::BTreeSet<String>| {
+            let new = theirs.iter().filter(|p| !own.contains(*p) && ours(p));
+            new.cloned().collect::<Vec<_>>()
+        };
+        let disabled = new(&other.disabled, &self.disabled);
+        let flattened = new(&other.flattened, &self.flattened);
+        let declared = other
+            .declared
+            .iter()
+            .filter(|(p, _)| !self.declared.contains_key(*p) && ours(p));
+        let declared: Vec<_> = declared.map(|(p, d)| (p.clone(), d.clone())).collect();
+        for path in disabled {
+            self.disabled.insert(path);
+        }
+        for path in flattened {
+            self.flattened.insert(path);
+        }
+        self.declared.extend(declared);
+    }
+
+    /// Whether the field that a value at `path` would get is one that is only kept ([`Mapping::merge_quiet`]).
+    pub fn adds_quiet(&self, path: &str, v: &J) -> bool {
+        let mut alone = Mapping {
+            dynamic_templates: self.dynamic_templates.clone(),
+            dynamic_date_formats: self.dynamic_date_formats.clone(),
+            date_detection: self.date_detection,
+            numeric_detection: self.numeric_detection,
+            ..Mapping::default()
+        };
+        matches!(self.dynamic_at(path).0, Dynamic::True)
+            && matches!(alone.dynamic_field(path, v), Ok(Some(())))
+            && alone.fields.is_empty()
+            && alone.objects.is_empty()
+            && !alone.disabled.is_empty()
+    }
+
     /// Whether this mapping knows something from documents that `base` does not.
     pub fn learned_over(&self, base: &Mapping) -> bool {
+        self.columns_over(base) || self.quiet_over(base)
+    }
+
+    /// [`Mapping::learned_over`] of what [`Mapping::merge_new_fields`] takes over.
+    pub fn columns_over(&self, base: &Mapping) -> bool {
         self.fields.iter().any(|(path, f)| match base.fields.get(path) {
             None => true,
             Some(b) => vector_dims(b) == Some(0) && vector_dims(f) != Some(0),
         }) || self.objects.iter().any(|o| !base.objects.contains(o))
             || self.nested.keys().any(|n| !base.nested.contains_key(n))
+    }
+
+    /// [`Mapping::learned_over`] of what [`Mapping::merge_quiet`] takes over.
+    pub fn quiet_over(&self, base: &Mapping) -> bool {
+        self.disabled.iter().any(|n| !base.disabled.contains(n))
+            || self.flattened.iter().any(|n| !base.flattened.contains(n))
+            || self.declared.keys().any(|n| !base.declared.contains_key(n))
     }
 
     /// Add a field (or check an existing one). Redeclaring with a different type is an error, as in ES.
@@ -865,6 +1031,8 @@ impl Mapping {
                 format!("{prefix}.{name}")
             };
             check_levels(&path, MAX_LEVELS)?;
+            // (a long name of an object is copied for each field in it)
+            crate::memgov::try_made(6 * path.len() + 1024, "mapping")?;
             // (an empty list stands for an empty map, for clients that cannot write one, as in Elasticsearch)
             if v.as_array().is_some_and(|a| a.is_empty()) {
                 continue;
@@ -997,6 +1165,9 @@ impl Mapping {
     fn apply_options(&mut self, path: &str, v: &J) -> EsResult<()> {
         let Some(o) = v.as_object() else { return Ok(()) };
         let declared = o.get("type").and_then(|t| t.as_str()).unwrap_or("object");
+        if let Some(meta) = o.get("meta") {
+            check_meta(path, meta)?;
+        }
         let mut copy_to: Vec<String> = Vec::new();
         {
             let Some(def) = self.fields.get_mut(path) else {
@@ -1036,6 +1207,9 @@ impl Mapping {
                                 )))
                             }
                         };
+                        // (a target named twice still gets a value once)
+                        let mut seen = std::collections::HashSet::new();
+                        copy_to.retain(|t| seen.insert(t.clone()));
                         def.extra.insert(k.clone(), x.clone());
                     }
                     "ignore_malformed" => {
@@ -1132,10 +1306,9 @@ impl Mapping {
         // the targets learn where their values come from (text targets read them from `_source`)
         let source = self.fields.get(path).map(|d| d.source_path.clone()).unwrap_or_default();
         for target in copy_to {
+            // (one that was there already is taken out by `resolve`)
             if let Some(t) = self.fields.get_mut(&target) {
-                if !t.copy_from.contains(&source) {
-                    t.copy_from.push(source.clone());
-                }
+                t.copy_from.push(source.clone());
             }
         }
         Ok(())
@@ -1144,16 +1317,21 @@ impl Mapping {
     /// Links `copy_to` targets declared after their sources, and resolves normalizers against the analysis
     /// settings of the index. Called whenever the mapping or the settings change.
     pub fn resolve(&mut self, analysis: &J) -> EsResult<()> {
-        let links: Vec<(String, String)> = self
+        use std::collections::{HashMap, HashSet};
+        let sources: Vec<(String, Vec<String>)> = self
             .fields
             .values()
-            .flat_map(|f| f.copy_to.iter().map(|t| (f.source_path.clone(), t.clone())))
+            .filter(|f| !f.copy_to.is_empty())
+            .map(|f| (f.source_path.clone(), f.copy_to.clone()))
             .collect();
-        for (source, target) in links {
+        // (a source is written down at each of its targets: long names by many targets are more than the request)
+        let mut known: HashMap<&str, HashSet<String>> = HashMap::new();
+        let mut bytes = 0;
+        for (source, target) in sources.iter().flat_map(|(s, ts)| ts.iter().map(move |t| (s, t))) {
             // a value may be copied to the nested object it is in or to an enclosing level, nowhere else
             if !self.nested.is_empty() {
-                let to = self.fields.get(&target).and_then(|t| t.nested.as_deref());
-                let from = self.fields.get(&source).and_then(|s| s.nested.as_deref());
+                let to = self.fields.get(target).and_then(|t| t.nested.as_deref());
+                let from = self.fields.get(source).and_then(|s| s.nested.as_deref());
                 let inside = |inner: &str, outer: &str| {
                     inner == outer || inner.strip_prefix(outer).is_some_and(|r| r.starts_with('.'))
                 };
@@ -1167,12 +1345,26 @@ impl Mapping {
                 }
             }
             // (a target that is not mapped yet is mapped by the first value it receives)
-            if let Some(t) = self.fields.get_mut(&target) {
-                if !t.copy_from.contains(&source) {
-                    t.copy_from.push(source);
+            if let Some(t) = self.fields.get_mut(target) {
+                let seen = known.entry(target).or_insert_with(|| {
+                    let mut seen = HashSet::new();
+                    t.copy_from.retain(|s| seen.insert(s.clone()));
+                    bytes += t.copy_from.iter().map(|s| s.len()).sum::<usize>();
+                    seen
+                });
+                if seen.insert(source.clone()) {
+                    bytes += source.len();
+                    let most = most_path_bytes();
+                    if bytes > most {
+                        return Err(EsError::illegal(format!(
+                            "Limit of [{most}] bytes of field names in [copy_to] has been exceeded"
+                        )));
+                    }
+                    t.copy_from.push(source.clone());
                 }
             }
         }
+        self.set_weight();
         self.constants = self
             .fields
             .values()
@@ -1223,7 +1415,11 @@ impl Mapping {
             .fields
             .get(root)
             .filter(|r| r.declared.as_deref() == Some("rank_features"))
-            .map(|r| r.extra.clone());
+            .map(|r| {
+                // (the only option a feature is indexed and searched by)
+                let impact = r.extra.get_key_value("positive_score_impact");
+                impact.map(|(k, v)| (k.clone(), v.clone())).into_iter().collect()
+            });
         let ty = match features {
             Some(_) => FType::Float,
             None => FType::Keyword { ignore_above: None },
@@ -1235,6 +1431,7 @@ impl Mapping {
                 f.declared = Some("rank_feature".into());
                 f.extra = extra;
             }
+            self.weight += def_bytes(f);
         }
         Ok(())
     }
@@ -1325,15 +1522,111 @@ impl Mapping {
             self.meta = Some(meta.clone()).filter(|x| !x.is_null());
         }
         if let Some(p) = m.get("properties").and_then(|p| p.as_object()) {
+            let before = (self.path_bytes(), self.hidden_bytes());
             self.merge_properties("", p)?;
+            // (the relations of a join field are hidden fields)
+            let hidden = self.hidden_bytes();
+            let more = (self.path_bytes() + hidden).saturating_sub(before.0 + before.1);
+            self.check_paths(0, more)?;
+            if hidden > before.1 && hidden > most_path_bytes() {
+                return Err(too_heavy(most_path_bytes()));
+            }
         }
+        let weight = self.weigh();
+        self.check_weight(weight, self.weight)?;
+        self.weight = weight;
+        Ok(())
+    }
+
+    /// About how many bytes the mapping takes.
+    fn weigh(&self) -> usize {
+        use crate::util::json_heap;
+        let named = |k: &String, v: &J| 128 + 2 * k.len() + json_heap(v);
+        self.fields.values().map(def_bytes).sum::<usize>()
+            + self.objects.iter().map(|o| 48 + o.len()).sum::<usize>()
+            + self.dynamic_templates.iter().map(|(k, v)| named(k, v)).sum::<usize>()
+            + self.declared.iter().map(|(k, v)| named(k, v)).sum::<usize>()
+            + self.meta.as_ref().map_or(0, json_heap)
+    }
+
+    /// Whether the definitions may take `weight` bytes, `before` until now. A mapping is copied while it is changed, for
+    /// every node of a cluster and for the catalog, and most of that cannot be refused.
+    fn check_weight(&self, weight: usize, before: usize) -> EsResult<()> {
+        const SMALL: usize = 4 << 10;
+        let most = 4 * most_path_bytes();
+        if weight <= most.max(before)
+            // (many plain fields are limited by their number, which the user has raised)
+            || weight <= self.fields.len() * SMALL
+            || crate::memgov::is_acknowledged()
+            || is_fixed()
+        {
+            return Ok(());
+        }
+        Err(too_heavy(most))
+    }
+
+    pub(crate) fn set_weight(&mut self) {
+        self.weight = self.weigh();
+    }
+
+    /// Before the mapping is copied where the work cannot be ended.
+    pub fn check_copy(&self) -> EsResult<()> {
+        if self.weight < 1 << 20 {
+            return Ok(());
+        }
+        crate::memgov::check_room(2 * self.weight, "mapping")?;
+        crate::memgov::granted(2 * self.weight);
         Ok(())
     }
 
     /// Type for a new field from a document value (dynamic: true), taking dynamic_templates into account.
     /// Whether new fields at `path` are left out (`dynamic: false`).
-    pub fn adds_nothing(&self, path: &str) -> bool {
-        self.dynamic_at(path).0 == Dynamic::False
+    pub fn adds_nothing(&self, path: &str, v: &J) -> bool {
+        match self.dynamic_at(path).0 {
+            Dynamic::False => true,
+            Dynamic::True => matches!(v, J::Array(_) | J::Null),
+            Dynamic::Strict => false,
+        }
+    }
+
+    /// Whether an index may have what documents added to `before`.
+    pub fn check_learned(&self, before: &Mapping) -> EsResult<()> {
+        self.check_paths(0, self.path_bytes().saturating_sub(before.path_bytes()))?;
+        self.check_weight(self.weigh(), before.weight)
+    }
+
+    /// Whether an index may have `new` bytes of paths more, and whether there is memory for them and the `more` that are
+    /// there just now. An index keeps a path some
+    /// twenty times: in the definition of its field, by name in the maps of the index and of the cluster state, in the
+    /// file of the catalog while that is written.
+    pub fn check_paths(&self, new: usize, more: usize) -> EsResult<()> {
+        const COPIES: usize = 24;
+        /// Fields with paths this short are limited by their number.
+        const SHORT: usize = 256;
+        if (new < SHORT && more == 0) || crate::memgov::is_acknowledged() || is_fixed() {
+            return Ok(());
+        }
+        let (all, most) = (self.path_bytes() + new, most_path_bytes());
+        if all > most && all > self.fields.len() * SHORT {
+            return Err(EsError::illegal(format!(
+                "Limit of [{most}] bytes of field names has been exceeded: [{all}]"
+            )));
+        }
+        if (new + more) * COPIES < 1 << 20 {
+            return Ok(());
+        }
+        crate::memgov::check_room((new + more) * COPIES, "mapping")
+    }
+
+    /// Bytes of the paths of all fields (keys of flattened fields have a limit of their own).
+    fn path_bytes(&self) -> usize {
+        let fields = self.fields.values().filter(|f| !f.hidden).map(|f| f.path.len());
+        fields.sum::<usize>() + self.objects.iter().map(|p| p.len()).sum::<usize>()
+    }
+
+    fn hidden_bytes(&self) -> usize {
+        let hidden = self.fields.values().filter(|f| f.hidden);
+        hidden.map(|f| f.path.len()).sum()
     }
 
     pub fn dynamic_field(&mut self, path: &str, v: &J) -> EsResult<Option<()>> {
@@ -1396,10 +1689,14 @@ impl Mapping {
             _ => return Ok(None),
         };
         let name = path.rsplit('.').next().unwrap_or(path);
-        for (_, t) in self.dynamic_templates.clone() {
-            if template_matches(&t, name, path, mtype) {
-                if let Some(m) = t.get("mapping") {
-                    let mut m = m.clone();
+        let found = self.dynamic_templates.iter().find_map(|(_, t)| {
+            let m = t.get("mapping")?;
+            template_matches(t, name, path, mtype).then_some(m)
+        });
+        let found = found.cloned();
+        {
+            {
+                if let Some(mut m) = found {
                     if let Some(o) = m.as_object_mut() {
                         if o.get("type").is_none_or(|t| t.is_null()) {
                             // (the type the value has: without one it would be an object)
@@ -1494,7 +1791,7 @@ impl Mapping {
         }
         self.fields
             .values()
-            .filter(|f| !f.hidden && crate::util::wildcard(pattern, &f.path))
+            .filter(|f| !f.hidden && crate::util::named(pattern, &f.path))
             .collect()
     }
 

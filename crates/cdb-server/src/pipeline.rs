@@ -396,6 +396,12 @@ fn num(v: f64) -> J {
     }
 }
 
+/// Puts what a pipeline computed into a bucket. Pipelines and buckets multiply: each value is counted.
+pub(crate) fn put(b: &mut Map<String, J>, name: &str, v: J) {
+    crate::memgov::made(2 * name.len() + crate::util::json_heap(&v) + 256, "<reduce_aggs>");
+    b.insert(name.to_string(), v);
+}
+
 /// Applies a parent pipeline to the buckets of its aggregation. `value_of(bucket, path)` reads a metric.
 pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> EsResult<()> {
     if let Op::Selector(prog, script) = &p.op {
@@ -440,7 +446,7 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
             let card = crate::aggs::kept_card(b, &p.path)?;
             let u = union.get_or_insert_with(|| crate::aggs::CardUnion::new(&card));
             u.add(card);
-            b.insert(name.to_string(), json!({ "value": u.estimate() }));
+            put(b, name, json!({ "value": u.estimate() }));
         }
         return Ok(());
     }
@@ -453,7 +459,7 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
     let values: Vec<Option<f64>> = buckets.iter().map(|b| gap.value(b, &p.path)).collect();
     let keys: Vec<Option<f64>> = buckets.iter().map(|b| b.get("key").and_then(|k| k.as_f64())).collect();
     let mut set = |i: usize, v: J| {
-        buckets[i].insert(name.to_string(), v);
+        put(&mut buckets[i], name, v);
     };
     let present = |v: &Option<f64>| v.filter(|v| !v.is_nan());
     match &p.op {
@@ -493,6 +499,7 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
             let at = |i: i64| i.clamp(0, all.len() as i64) as usize;
             let with_value = (0..values.len()).filter(|i| present(&values[*i]).is_some());
             for (n, i) in with_value.enumerate() {
+                crate::util::in_time();
                 // it ends just before the bucket, moved right by `shift`
                 let end = (n as i64).saturating_add(*shift);
                 let start = end.saturating_sub((*window).try_into().unwrap_or(i64::MAX));
@@ -596,6 +603,10 @@ fn sibling_values(siblings: &Map<String, J>, path: &str, gap: Gap) -> EsResult<V
         Some(J::Array(a)) => a
             .iter()
             .filter_map(|b| b.as_object())
+            .inspect(|b| {
+                let len = |k: &str| b.get(k).and_then(|k| k.as_str()).map_or(0, str::len);
+                crate::memgov::made(len("key") + len("key_as_string") + 64, "<reduce_aggs>");
+            })
             .map(|b| {
                 let key = match (b.get("key_as_string"), b.get("key")) {
                     (Some(J::String(s)), _) | (None, Some(J::String(s))) => s.clone(),
@@ -608,6 +619,7 @@ fn sibling_values(siblings: &Map<String, J>, path: &str, gap: Gap) -> EsResult<V
             .collect(),
         Some(J::Object(m)) => m
             .iter()
+            .inspect(|(k, _)| crate::memgov::made(k.len() + 64, "<reduce_aggs>"))
             .filter_map(|(k, b)| b.as_object().map(|b| (k.clone(), b)))
             .collect(),
         _ => {

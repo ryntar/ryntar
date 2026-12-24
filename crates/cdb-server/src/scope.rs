@@ -454,7 +454,7 @@ fn expand(
             if !gone.insert(not) {
                 continue;
             }
-            out.retain(|n| n != not && !util::wildcard(not, n));
+            out.retain(|n| n != not && !util::named(not, n));
             *there.borrow_mut() = out.iter().cloned().collect();
             seen.clear();
             continue;
@@ -474,21 +474,21 @@ fn expand(
         }
         if matches!(names, Names::Any | Names::Listed | Names::Indices) {
             for n in cat.indices.keys() {
-                if !n.starts_with('.') && util::wildcard(part, n) && ok(n) {
+                if !n.starts_with('.') && util::named(part, n) && ok(n) {
                     add(n, &mut out);
                 }
             }
         }
         if matches!(names, Names::Any | Names::Listed | Names::Aliases) {
             for n in cat.aliases.keys() {
-                if util::wildcard(part, n) && ok(n) {
+                if util::named(part, n) && ok(n) {
                     add(n, &mut out);
                 }
             }
         }
         if matches!(names, Names::Any | Names::Listed | Names::Streams) {
             for n in cat.meta.get("data_streams").into_iter().flat_map(|d| d.keys()) {
-                if util::wildcard(part, n) && ok(n) {
+                if util::named(part, n) && ok(n) {
                     add(n, &mut out);
                 }
             }
@@ -567,20 +567,34 @@ pub(crate) fn check_write(srv: &Server, name: &str) -> EsResult<()> {
     }
 }
 
+/// The indices that the caller reaches only through the filter of the alias `name`.
+fn hidden_behind(srv: &Server, cred: &Credential, name: &str) -> Vec<String> {
+    let cat = srv.cat();
+    if !cat.aliases.contains_key(name) {
+        return Vec::new();
+    }
+    let hides = |i: &str| !permitted(&cat, cred, Role::Read, i);
+    let filtered = cat.alias_filters(name).into_iter().filter(|(_, f)| f.is_some());
+    filtered.map(|(i, _)| i).filter(|i| hides(i)).collect()
+}
+
 /// Refuses a caller who reaches the document `id` only through an alias whose filter hides it. The index behind the
 /// alias is not theirs, so the filter holds for reads and writes by id as well as for searches. (Elasticsearch
 /// ignores the filter here; it has document level security instead.) A document that does not exist is no secret.
-pub(crate) fn check_doc(srv: &Server, name: &str, id: &str, routing: Option<&str>) -> EsResult<()> {
+///
+/// `last`: what is behind the name of the call before, for the many documents of one request.
+pub(crate) fn check_doc(
+    srv: &Server,
+    name: &str,
+    id: &str,
+    routing: Option<&str>,
+    last: &mut Option<(String, Vec<String>)>,
+) -> EsResult<()> {
     let Some(cred) = limited() else { return Ok(()) };
-    let behind: Vec<String> = {
-        let cat = srv.cat();
-        if !cat.aliases.contains_key(name) {
-            return Ok(());
-        }
-        let hides = |i: &str| !permitted(&cat, cred, Role::Read, i);
-        let filtered = cat.alias_filters(name).into_iter().filter(|(_, f)| f.is_some());
-        filtered.map(|(i, _)| i).filter(|i| hides(i)).collect()
-    };
+    if last.as_ref().is_none_or(|(n, _)| n != name) {
+        *last = Some((name.to_string(), hidden_behind(srv, cred, name)));
+    }
+    let behind = last.as_ref().map_or(&[][..], |(_, b)| b);
     if behind.is_empty() {
         return Ok(());
     }
@@ -588,7 +602,7 @@ pub(crate) fn check_doc(srv: &Server, name: &str, id: &str, routing: Option<&str
         .write_routing(name, routing)
         .unwrap_or_else(|_| routing.map(String::from));
     for index in behind {
-        let own = util::url_encode(&index);
+        let own = util::url_encode(index);
         let seen = || {
             let mut query = vec![("_source".to_string(), "false".to_string())];
             query.extend(routing.iter().map(|r| ("routing".to_string(), r.clone())));
@@ -735,7 +749,7 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
                 return Err(denied(cred, STATE, &[]));
             }
             if let [name, "_doc" | "_source" | "_create" | "_update" | "_termvectors", id, ..] = parts.as_slice() {
-                check_doc(srv, name, id, req.param("routing"))?;
+                check_doc(srv, name, id, req.param("routing"), &mut None)?;
             }
             if let (Place::Path([(i, _), (a, Names::Aliases)]), true) = (place, act.0 == "indices:admin/aliases") {
                 // a wildcard among aliases means those of the indices
@@ -1298,6 +1312,33 @@ mod tests {
         good(&s, m, "GET /_tasks", "");
         refused(&s, m, "GET /_search", "");
         refused(&s, m, "GET /_cat/indices", "");
+    }
+
+    #[test]
+    fn a_limited_caller_may_name_all_it_may_read() {
+        let s = seeded();
+        let names: Vec<String> = (0..300).map(|i| format!("open-many-{i:04}")).collect();
+        for n in &names {
+            good(
+                &s,
+                None,
+                &format!("PUT /{n}"),
+                &format!(r#"{{"aliases":{{"al-{n}":{{}}}}}}"#),
+            );
+        }
+        let a = cred(Credential::new("a", "x", Role::None).on(Role::Write, ["open*", "al-*"]));
+        // (what the client names is all there is)
+        let ix = json!({ "index": names }).to_string();
+        let start = std::time::Instant::now();
+        let r = good(&s, a, "POST /_msearch", &format!("{ix}\n{{\"size\":0}}\n").repeat(20));
+        for one in r["responses"].as_array().unwrap() {
+            assert_eq!(one["status"], 200, "{one}");
+        }
+        eprintln!("20 searches of 300 indices: {:?}", start.elapsed());
+        let ops: String = (0..3000)
+            .map(|i| format!("{{\"index\":{{\"_index\":\"al-{}\"}}}}\n{{\"n\":1}}\n", names[i % 300]))
+            .collect();
+        assert_eq!(good(&s, a, "POST /_bulk", &ops)["errors"], false);
     }
 
     #[test]

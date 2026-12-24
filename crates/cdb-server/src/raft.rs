@@ -4,25 +4,95 @@
 //! directory fsync) before any RPC reply that depends on it and before the leader counts its own log entry.
 //! A node that cannot persist never acknowledges: it answers "not granted" / "retry" and a leader steps down.
 use crate::error::{EsError, EsResult};
+use cdb_common::sync::{Arc, Condvar, Mutex};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value as J};
+use serde_json::{json, value::RawValue, Value as J};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// State machine: commands are applied strictly in log order.
 pub trait StateMachine: Send + Sync {
-    fn apply(&self, cmd: &J) -> J;
-    fn snapshot(&self) -> J;
-    fn restore(&self, snap: &J);
+    fn apply(&self, cmd: J) -> J;
+    /// Whether the state has room for what the command adds: asked of the leader, before the log gets it.
+    fn admit(&self, _cmd: &RawValue) -> EsResult<()> {
+        Ok(())
+    }
+    /// (a JSON text)
+    fn snapshot(&self) -> Box<RawValue>;
+    /// [`StateMachine::snapshot`] into a file, without the text in memory.
+    fn write_snapshot(&self, w: &mut dyn std::io::Write) -> serde_json::Result<()> {
+        serde_json::to_writer(w, &self.snapshot())
+    }
+    fn restore(&self, snap: &str);
 }
 
+/// A command in the log. It is a text there, shared by all who send, write or apply it: as a tree it takes many times
+/// that, and none of them can refuse it any more.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Entry {
     pub term: u64,
-    pub cmd: J,
+    pub cmd: Arc<RawValue>,
+}
+
+impl Entry {
+    /// The entry a new leader begins its term with.
+    fn noop(term: u64) -> Entry {
+        let cmd = text_of(&json!({"noop": true})).into();
+        Entry { term, cmd }
+    }
+
+    fn is_noop(&self) -> bool {
+        self.cmd.get().len() < 32 && self.cmd.get().contains("\"noop\"")
+    }
+}
+
+pub fn text_of<T: Serialize>(v: &T) -> Box<RawValue> {
+    let null = || RawValue::from_string("null".into()).unwrap_or_default();
+    // (its length first: a buffer that grows is there twice, and the state is long)
+    struct Len(usize);
+    impl std::io::Write for Len {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = Len(0);
+    if serde_json::to_writer(&mut n, v).is_err() {
+        return null();
+    }
+    let mut text = Vec::with_capacity(n.0);
+    let made = serde_json::to_writer(&mut text, v).ok();
+    made.and_then(|()| String::from_utf8(text).ok())
+        .and_then(|t| RawValue::from_string(t).ok())
+        .unwrap_or_else(null)
+}
+
+/// What a leader sends: a part of its log, or its snapshot.
+#[derive(Serialize, Deserialize)]
+struct Append {
+    term: u64,
+    leader: String,
+    commit: u64,
+    #[serde(default)]
+    prev_index: u64,
+    #[serde(default)]
+    prev_term: u64,
+    #[serde(default)]
+    entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot: Option<Snapshot>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    index: u64,
+    term: u64,
+    state: Arc<RawValue>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -32,14 +102,28 @@ pub enum Role {
     Leader,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+/// (written by [`Raft::write_with`])
+#[derive(Deserialize)]
 struct Persist {
     term: u64,
     voted_for: Option<String>,
     snap_index: u64,
     snap_term: u64,
-    snap: J,
+    snap: Arc<RawValue>,
     log: Vec<Entry>,
+}
+
+impl Default for Persist {
+    fn default() -> Persist {
+        Persist {
+            term: 0,
+            voted_for: None,
+            snap_index: 0,
+            snap_term: 0,
+            snap: text_of(&J::Null).into(),
+            log: Vec::new(),
+        }
+    }
 }
 
 struct Inner {
@@ -108,9 +192,75 @@ pub struct Raft {
 /// elsewhere.
 const LEADERLESS: Duration = Duration::from_secs(3);
 const HEARTBEAT: Duration = Duration::from_millis(150);
+/// A message of so many bytes may take longer to arrive than a follower waits for its leader.
+const LONG: usize = 1 << 20;
+
+/// How long a message of `bytes` bytes and its answer may take.
+fn time_for(bytes: usize) -> Duration {
+    Duration::from_secs(3 + (bytes >> 20) as u64)
+}
 const COMPACT_EVERY: usize = 64;
-/// Entries per AppendEntries RPC.
+/// Bytes of commands after which the log is compacted, too: it is written and read as a whole.
+const COMPACT_BYTES: usize = 8 << 20;
+/// Entries per AppendEntries RPC, and bytes after which no further one goes with it.
 const BATCH: usize = 256;
+const BATCH_BYTES: usize = 4 << 20;
+/// The longest command: masters of 1.3.0 and before take no message over 100 MB, and one that was in the log and could
+/// not be sent would end the cluster.
+const MOST_BYTES: usize = 90 << 20;
+
+/// Refuses a command that is too long for the masters.
+pub fn check_size(cmd: &RawValue) -> EsResult<()> {
+    let n = cmd.get().len();
+    if n <= MOST_BYTES {
+        return Ok(());
+    }
+    Err(EsError::new(
+        413,
+        "content_too_large_exception",
+        format!("the change of the cluster state takes {n} bytes, more than the limit of [{MOST_BYTES}]"),
+    ))
+}
+
+/// The follower answered what was asked at `at`: answers to what was asked earlier may come later.
+fn heard(all: &mut HashMap<String, Instant>, pid: &str, at: Instant) {
+    let last = all.entry(pid.to_string()).or_insert(at);
+    *last = at.max(*last);
+}
+
+thread_local! {
+    /// The term in which this thread decides for the cluster.
+    static LED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// While it lives, what this thread proposes is a decision of the leader of one term. It is made from the state that node
+/// has, and holds only as long as that is the state there is: a process may stand still between the two (a paused machine),
+/// and go on when another leads, who has decided otherwise. So it is proposed in that term or not at all, and never handed
+/// on to another leader as the request of a client is.
+pub struct Led(Option<u64>);
+
+impl Led {
+    /// Of a server without a cluster.
+    pub fn alone() -> Led {
+        Led(LED.get())
+    }
+
+    /// For a thread that goes on with a decision of the term.
+    pub fn of(term: u64) -> Led {
+        Led(LED.replace(Some(term)))
+    }
+
+    /// The term this thread decides in.
+    pub fn term() -> Option<u64> {
+        LED.get()
+    }
+}
+
+impl Drop for Led {
+    fn drop(&mut self) {
+        LED.set(self.0);
+    }
+}
 
 fn election_timeout() -> Duration {
     // 1.0–2.0 s: with headroom for scheduler delays in containers
@@ -135,7 +285,7 @@ impl Raft {
     ) -> EsResult<Arc<Raft>> {
         let r = Arc::new(Self::open(id, peers, dir, sm, stop)?);
         let rr = r.clone();
-        std::thread::Builder::new()
+        cdb_common::thread::Builder::new()
             .name("raft".into())
             .spawn(move || rr.run())
             .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
@@ -161,7 +311,7 @@ impl Raft {
             Err(e) => return Err(fail(e.to_string())),
         };
         if p.snap_index > 0 {
-            sm.restore(&p.snap);
+            sm.restore(p.snap.get());
         }
         let applied = p.snap_index;
         let agent = crate::tls::peer_agent(ureq::AgentBuilder::new())
@@ -196,22 +346,43 @@ impl Raft {
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+    fn lock(&self) -> cdb_common::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Durably replace the state file: temp file + fsync, atomic rename, fsync of the directory.
     fn write(&self, p: &Persist) -> Result<(), String> {
+        self.write_with(p, &|w| serde_json::to_writer(w, &*p.snap))
+    }
+
+    /// [`Raft::write`] with the snapshot that `snap` writes in the place of the one in `p`.
+    fn write_with(
+        &self,
+        p: &Persist,
+        snap: &dyn Fn(&mut dyn std::io::Write) -> serde_json::Result<()>,
+    ) -> Result<(), String> {
         #[cfg(test)]
         if self.fail_persist.load(Ordering::Relaxed) {
             return Err("injected persistence failure".into());
         }
         use std::io::Write;
         let io = |e: std::io::Error| e.to_string();
-        let b = serde_json::to_vec(p).map_err(|e| e.to_string())?;
         let tmp = self.path.with_extension("tmp");
-        let mut f = std::fs::File::create(&tmp).map_err(io)?;
-        f.write_all(&b).map_err(io)?;
+        let mut f = std::io::BufWriter::with_capacity(64 << 10, std::fs::File::create(&tmp).map_err(io)?);
+        let json = |e: serde_json::Error| e.to_string();
+        let vote = serde_json::to_string(&p.voted_for).map_err(json)?;
+        write!(
+            f,
+            "{{\"term\":{},\"voted_for\":{vote},\"snap_index\":{},\"snap_term\":{},\"snap\":",
+            p.term, p.snap_index, p.snap_term
+        )
+        .map_err(io)?;
+        snap(&mut f).map_err(json)?;
+        f.write_all(b",\"log\":").map_err(io)?;
+        serde_json::to_writer(&mut f, &p.log).map_err(json)?;
+        f.write_all(b"}").map_err(io)?;
+        f.flush().map_err(io)?;
+        let f = f.into_inner().map_err(|e| e.to_string())?;
         f.sync_all().map_err(io)?;
         drop(f);
         std::fs::rename(&tmp, &self.path).map_err(io)?;
@@ -268,11 +439,25 @@ impl Raft {
         self.lock().role == Role::Leader
     }
 
+    /// Whether this node leads `i` for sure, and knows all that was decided before: with the first entry of its own term it
+    /// has applied what the leaders before it committed. Until then the state is an older one.
+    fn decides(&self, i: &Inner) -> bool {
+        i.role == Role::Leader && self.answered(i) >= self.quorum() && i.term_at(i.applied) == Some(i.p.term)
+    }
+
     /// Whether it is the leader for sure: a majority answered what it asked within the last [`LEADERLESS`]. One whose
     /// process stood still finds out only later that there is another.
     pub fn leads_now(&self) -> bool {
-        let i = self.lock();
-        i.role == Role::Leader && self.answered(&i) >= self.quorum()
+        self.decides(&self.lock())
+    }
+
+    /// This thread decides for the cluster from here on, if this node leads for sure.
+    pub fn lead(&self) -> Option<Led> {
+        let term = {
+            let i = self.lock();
+            self.decides(&i).then_some(i.p.term)
+        };
+        term.map(Led::of)
     }
 
     fn answered(&self, i: &Inner) -> usize {
@@ -313,13 +498,13 @@ impl Raft {
             (i.p.term, li, i.term_at(li).unwrap_or(0))
         };
         let req = json!({"term": term, "candidate": self.id, "last_index": li, "last_term": lt});
-        let (tx, votes) = std::sync::mpsc::channel();
+        let (tx, votes) = cdb_common::sync::mpsc::channel();
         for (_, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
             let addr = addr.clone();
             let me = self.clone();
             let req = req.clone();
             let tx = tx.clone();
-            std::thread::spawn(move || {
+            cdb_common::thread::spawn(move || {
                 let mut granted = false;
                 if let Some(r) = me.rpc(&addr, "vote", &req) {
                     let rt = r["term"].as_u64().unwrap_or(0);
@@ -340,7 +525,7 @@ impl Raft {
         while n < self.quorum() && Instant::now() < end {
             match votes.recv_timeout(Duration::from_millis(50)) {
                 Ok(granted) => n += usize::from(granted),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(cdb_common::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 // (another node won meanwhile: there is nothing to wait for)
                 Err(_) if self.lock().role != Role::Candidate => break,
                 Err(_) => {}
@@ -350,10 +535,7 @@ impl Raft {
         let mut i = self.lock();
         if won && i.role == Role::Candidate && i.p.term == term {
             // an empty entry of the current term: commits entries of previous terms (Raft §5.4.2)
-            i.p.log.push(Entry {
-                term,
-                cmd: json!({"noop": true}),
-            });
+            i.p.log.push(Entry::noop(term));
             i.dirty = true;
             if self.persist(&mut i).is_err() {
                 // cannot lead without a durable log: give the entry up and let another node win
@@ -383,7 +565,7 @@ impl Raft {
 
     fn broadcast(self: &Arc<Self>) {
         let start = Instant::now();
-        let (tx, answers) = std::sync::mpsc::channel();
+        let (tx, answers) = cdb_common::sync::mpsc::channel();
         for (pid, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
             // (one that hangs is not sent more, and the others get their heartbeats without waiting for it)
             if !self.sending().insert(pid.clone()) {
@@ -392,7 +574,7 @@ impl Raft {
             let (pid, addr) = (pid.clone(), addr.clone());
             let me = self.clone();
             let tx = tx.clone();
-            std::thread::spawn(move || {
+            cdb_common::thread::spawn(move || {
                 struct Done(Arc<Raft>, String);
                 impl Drop for Done {
                     fn drop(&mut self) {
@@ -414,7 +596,7 @@ impl Raft {
         std::thread::sleep(HEARTBEAT.saturating_sub(Duration::from_millis(50)));
     }
 
-    fn sending(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn sending(&self) -> cdb_common::sync::MutexGuard<'_, HashSet<String>> {
         self.sending.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -439,20 +621,58 @@ impl Raft {
                 return;
             }
             let next = (*i.next.get(pid).unwrap_or(&(i.last_index() + 1))).min(i.last_index() + 1);
-            let req = if next <= i.p.snap_index {
-                json!({"term": i.p.term, "leader": self.id, "snapshot": {"index": i.p.snap_index, "term": i.p.snap_term, "state": i.p.snap}, "commit": i.commit})
-            } else {
-                let prev = next - 1;
-                let entries: Vec<&Entry> = i.p.log.iter().skip(i.pos(next)).take(BATCH).collect();
-                json!({"term": i.p.term, "leader": self.id, "prev_index": prev, "prev_term": i.term_at(prev).unwrap_or(0), "entries": entries, "commit": i.commit})
+            let mut req = Append {
+                term: i.p.term,
+                leader: self.id.clone(),
+                commit: i.commit,
+                prev_index: 0,
+                prev_term: 0,
+                entries: Vec::new(),
+                snapshot: None,
             };
+            if next <= i.p.snap_index {
+                req.snapshot = Some(Snapshot {
+                    index: i.p.snap_index,
+                    term: i.p.snap_term,
+                    state: i.p.snap.clone(),
+                });
+            } else {
+                req.prev_index = next - 1;
+                req.prev_term = i.term_at(next - 1).unwrap_or(0);
+                let mut bytes = 0;
+                let few = |e: &&Entry| {
+                    let first = bytes == 0;
+                    bytes += e.cmd.get().len();
+                    first || bytes <= BATCH_BYTES
+                };
+                let from = i.p.log.iter().skip(i.pos(next)).take(BATCH);
+                req.entries = from.take_while(few).cloned().collect();
+            }
             (i.p.term, req)
         };
         // (the answer tells how it was when this was asked: it may be read long after)
         let asked = Instant::now();
-        let Some(r) = self.rpc(addr, "append", &req) else {
-            return;
+        let long = match &req.snapshot {
+            Some(s) => s.state.get().len(),
+            None => req.entries.iter().map(|e| e.cmd.get().len()).sum(),
         };
+        let r = match long < LONG {
+            true => self.rpc_append(addr, req),
+            // (a follower hears the leader when a message has come whole: until then it is told that there is one)
+            false => cdb_common::thread::scope(|s| {
+                let (done, over) = cdb_common::sync::mpsc::channel::<()>();
+                s.spawn(move || {
+                    use cdb_common::sync::mpsc::RecvTimeoutError::Timeout;
+                    while matches!(over.recv_timeout(HEARTBEAT), Err(Timeout)) {
+                        self.beat(pid, addr, term);
+                    }
+                });
+                let r = self.rpc_append(addr, req);
+                drop(done);
+                r
+            }),
+        };
+        let Some(r) = r else { return };
         let mut i = self.lock();
         let rt = r["term"].as_u64().unwrap_or(0);
         if rt > i.p.term {
@@ -463,7 +683,7 @@ impl Raft {
         if i.role != Role::Leader || i.p.term != term {
             return;
         }
-        i.heard.insert(pid.to_string(), asked);
+        heard(&mut i.heard, pid, asked);
         let m = r["match"].as_u64().unwrap_or(0).min(i.last_index());
         if r["ok"].as_bool() == Some(true) {
             // replies may arrive out of order: the match index only grows
@@ -474,6 +694,35 @@ impl Raft {
             // log mismatch: back off, using the follower's hint to skip ahead
             let n = i.next.get(pid).copied().unwrap_or(1);
             i.next.insert(pid.to_string(), (m + 1).min(n.saturating_sub(1)).max(1));
+        }
+    }
+
+    /// A heartbeat beside a long message: it says nothing of the log.
+    fn beat(&self, pid: &str, addr: &str, term: u64) {
+        let req = Append {
+            term,
+            leader: self.id.clone(),
+            commit: 0,
+            prev_index: 0,
+            prev_term: 0,
+            entries: Vec::new(),
+            snapshot: None,
+        };
+        // (it may be long that the message beside this was begun)
+        let leads = |i: &Inner| i.role == Role::Leader && i.p.term == term;
+        if !leads(&self.lock()) {
+            return;
+        }
+        let asked = Instant::now();
+        let Some(r) = self.rpc(addr, "append", &req) else {
+            return;
+        };
+        let mut i = self.lock();
+        let rt = r["term"].as_u64().unwrap_or(0);
+        if rt > i.p.term {
+            self.step_down(&mut i, rt);
+        } else if i.role == Role::Leader && i.p.term == term {
+            heard(&mut i.heard, pid, asked);
         }
     }
 
@@ -499,10 +748,14 @@ impl Raft {
             let Some(e) = i.p.log.get(i.pos(idx)).cloned() else {
                 break;
             };
-            let res = if e.cmd.get("noop").is_some() {
+            let res = if e.is_noop() {
                 J::Null
             } else {
-                self.sm.apply(&e.cmd)
+                match crate::util::read_deep(e.cmd.get().as_bytes()) {
+                    Ok(cmd) => self.sm.apply(cmd),
+                    // (it was read as JSON before: no master gets here)
+                    Err(why) => json!({"error": why.to_string()}),
+                }
             };
             i.applied = idx;
             if i.waiting.remove(&idx) {
@@ -510,20 +763,24 @@ impl Raft {
             }
         }
         // log compaction by snapshot
-        if i.p.log.len() > COMPACT_EVERY && i.applied > i.p.snap_index {
+        let bytes = || i.p.log.iter().map(|e| e.cmd.get().len()).sum::<usize>();
+        if i.applied > i.p.snap_index && (i.p.log.len() > COMPACT_EVERY || bytes() > COMPACT_BYTES) {
             let upto = i.applied;
             let np = Persist {
                 term: i.p.term,
                 voted_for: i.p.voted_for.clone(),
                 snap_index: upto,
                 snap_term: i.term_at(upto).unwrap_or(0),
-                snap: self.sm.snapshot(),
+                snap: text_of(&J::Null).into(),
                 log: i.p.log[i.pos(upto) + 1..].to_vec(),
             };
             // swap only after the compacted state is durable; on error keep the longer log and retry later
-            if self.write(&np).is_ok() {
+            // (the state goes into the file as it is, and its text is made when the one before is gone: this thread cannot
+            // be refused, and has the tree and one text at the most. The lock is held, nothing changes it meanwhile)
+            if self.write_with(&np, &|w| self.sm.write_snapshot(w)).is_ok() {
                 i.p = np;
                 i.dirty = false;
+                i.p.snap = self.sm.snapshot().into();
             }
         }
         self.cv.notify_all();
@@ -538,8 +795,39 @@ impl Raft {
         .set("content-type", "application/json")
     }
 
-    fn rpc(&self, addr: &str, what: &str, body: &J) -> Option<J> {
-        let r = self.request(addr, what).send_string(&body.to_string()).ok()?;
+    fn rpc(&self, addr: &str, what: &str, body: &impl Serialize) -> Option<J> {
+        let body = serde_json::to_string(body).ok()?;
+        let r = self
+            .request(addr, what)
+            .timeout(time_for(body.len()))
+            .send_string(&body)
+            .ok()?;
+        serde_json::from_str(&r.into_string().ok()?).ok()
+    }
+
+    /// Sends an [`Append`]. The text of a snapshot goes out as it is: one for each master, beside the one that is kept,
+    /// would not fit in the memory there is.
+    fn rpc_append(&self, addr: &str, req: Append) -> Option<J> {
+        use std::io::Read;
+        let Some(s) = req.snapshot else {
+            return self.rpc(addr, "append", &req);
+        };
+        let head = format!(
+            "{{\"term\":{},\"leader\":{},\"commit\":{},\"snapshot\":{{\"index\":{},\"term\":{},\"state\":",
+            req.term,
+            J::from(req.leader),
+            req.commit,
+            s.index,
+            s.term
+        );
+        let (state, tail) = (s.state.get().as_bytes(), "}}");
+        let len = head.len() + state.len() + tail.len();
+        let r = self
+            .request(addr, "append")
+            .timeout(time_for(len))
+            .set("content-length", &len.to_string())
+            .send(head.as_bytes().chain(state).chain(tail.as_bytes()))
+            .ok()?;
         serde_json::from_str(&r.into_string().ok()?).ok()
     }
 
@@ -578,8 +866,19 @@ impl Raft {
         json!({"term": i.p.term, "granted": granted})
     }
 
-    pub fn on_append(&self, req: &J) -> J {
-        let term = req["term"].as_u64().unwrap_or(0);
+    #[cfg(test)]
+    fn on_append(&self, req: &J) -> J {
+        self.append(req.to_string().as_bytes()).unwrap()
+    }
+
+    /// `body`: an [`Append`]. It cannot be refused: a follower that does not answer looks for another leader.
+    pub fn append(&self, body: &[u8]) -> EsResult<J> {
+        let req = crate::util::read_deep(body).map_err(|e| EsError::x_content(e.to_string()))?;
+        Ok(self.appended(req))
+    }
+
+    fn appended(&self, req: Append) -> J {
+        let term = req.term;
         let mut i = self.lock();
         if term < i.p.term {
             return json!({"term": i.p.term, "ok": false, "match": i.last_index()});
@@ -589,14 +888,13 @@ impl Raft {
         }
         // same term: a candidate (or a deposed leader) recognises the leader; its vote of this term stays
         i.role = Role::Follower;
-        i.leader = req["leader"].as_str().map(String::from);
+        i.leader = Some(req.leader);
         i.deadline = Instant::now() + election_timeout();
         // "could not persist": nothing is acknowledged and the leader keeps its position for this node
         let retry = |i: &Inner| json!({"term": i.p.term, "ok": false, "retry": true, "match": i.commit});
 
-        if let Some(s) = req.get("snapshot") {
-            let si = s["index"].as_u64().unwrap_or(0);
-            let st = s["term"].as_u64().unwrap_or(0);
+        if let Some(s) = req.snapshot {
+            let (si, st) = (s.index, s.term);
             if si > i.p.snap_index {
                 // Raft §7: if the log has the snapshot's last entry, keep what follows it; otherwise the whole
                 // log is superseded. The new state is written first and swapped in only when durable.
@@ -606,7 +904,7 @@ impl Raft {
                     voted_for: i.p.voted_for.clone(),
                     snap_index: si,
                     snap_term: st,
-                    snap: s["state"].clone(),
+                    snap: s.state,
                     log: if keep {
                         i.p.log[i.pos(si) + 1..].to_vec()
                     } else {
@@ -619,9 +917,11 @@ impl Raft {
                 i.p = np;
                 i.dirty = false;
                 if !keep || i.applied < si {
-                    self.sm.restore(&i.p.snap);
+                    self.sm.restore(i.p.snap.get());
                     i.applied = si;
                 }
+                // (that may have taken longer than the leader has to be heard: nobody could tell of it meanwhile)
+                i.deadline = Instant::now() + election_timeout();
                 i.commit = if keep { i.commit.max(si) } else { si };
             } else if self.persist(&mut i).is_err() {
                 return retry(&i);
@@ -630,11 +930,7 @@ impl Raft {
             return json!({"term": i.p.term, "ok": true, "match": si.max(i.p.snap_index)});
         }
 
-        let prev = req["prev_index"].as_u64().unwrap_or(0);
-        let prev_term = req["prev_term"].as_u64().unwrap_or(0);
-        let Ok(entries) = serde_json::from_value::<Vec<Entry>>(req["entries"].clone()) else {
-            return retry(&i);
-        };
+        let (prev, prev_term, entries) = (req.prev_index, req.prev_term, req.entries);
         // Consistency check (Raft §5.3). Below the snapshot index there is nothing to compare, and no need to:
         // those entries are committed, and the leader of a term >= ours holds every committed entry.
         let mismatch = prev > i.last_index() || (prev >= i.p.snap_index && i.term_at(prev) != Some(prev_term));
@@ -671,11 +967,13 @@ impl Raft {
             }
         }
         // new entries must be durable before they are acknowledged (one fsync per RPC, none for a heartbeat)
-        if self.persist(&mut i).is_err() {
+        let durable = self.persist(&mut i);
+        i.deadline = Instant::now() + election_timeout();
+        if durable.is_err() {
             return retry(&i);
         }
         // commit index: never beyond what this RPC verified, never backwards
-        let c = req["commit"].as_u64().unwrap_or(0).min(last_new);
+        let c = req.commit.min(last_new);
         if c > i.commit {
             i.commit = c;
             self.cv.notify_all();
@@ -684,11 +982,35 @@ impl Raft {
     }
 
     /// Propose a command. On the leader — append and wait for it to be applied; otherwise — forward to the leader.
-    pub fn propose(&self, cmd: J) -> EsResult<J> {
+    /// It is refused before it is appended, or not at all: every master has to hold and apply it then.
+    pub fn propose(&self, cmd: Arc<RawValue>) -> EsResult<J> {
+        check_size(&cmd)?;
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut admitted = false;
+        let led = LED.get();
         loop {
             let mut i = self.lock();
+            if led.is_some_and(|t| i.role != Role::Leader || i.p.term != t) {
+                return Err(unavailable("this node does not lead the masters any longer"));
+            }
             if i.role == Role::Leader {
+                if !admitted {
+                    drop(i);
+                    self.sm.admit(&cmd)?;
+                    admitted = true;
+                    continue;
+                }
+                let text = cmd.get();
+                if text.len() > 64 << 10 {
+                    // (a text for each master, and the tree that is applied and what stays of it)
+                    let bytes = self.peers.len() * text.len() + 2 * crate::util::tree_bytes(text.as_bytes());
+                    drop(i);
+                    crate::memgov::check_room(bytes, "<cluster_state>")?;
+                    i = self.lock();
+                    if i.role != Role::Leader || led.is_some_and(|t| i.p.term != t) {
+                        continue;
+                    }
+                }
                 let t = i.p.term;
                 i.p.log.push(Entry { term: t, cmd });
                 i.dirty = true;
@@ -726,7 +1048,7 @@ impl Raft {
                 match self
                     .request(&addr, "propose")
                     .timeout(Duration::from_secs(20))
-                    .send_string(&cmd.to_string())
+                    .send_string(cmd.get())
                 {
                     Ok(r) => {
                         let v: J = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(J::Null);
@@ -775,15 +1097,15 @@ mod tests {
     #[derive(Default)]
     struct Sm(Mutex<Vec<J>>);
     impl StateMachine for Sm {
-        fn apply(&self, cmd: &J) -> J {
-            self.0.lock().unwrap().push(cmd.clone());
+        fn apply(&self, cmd: J) -> J {
+            self.0.lock().unwrap().push(cmd);
             J::Null
         }
-        fn snapshot(&self) -> J {
-            json!(*self.0.lock().unwrap())
+        fn snapshot(&self) -> Box<RawValue> {
+            text_of(&*self.0.lock().unwrap())
         }
-        fn restore(&self, snap: &J) {
-            *self.0.lock().unwrap() = snap.as_array().cloned().unwrap_or_default();
+        fn restore(&self, snap: &str) {
+            *self.0.lock().unwrap() = serde_json::from_str(snap).unwrap();
         }
     }
 
@@ -835,12 +1157,44 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_decision_of_an_earlier_term_is_not_proposed() {
+        let (r, _, dir) = node("led");
+        assert!(r.lead().is_none() && Led::term().is_none());
+        let lead = |term: u64| {
+            let mut i = r.lock();
+            i.role = Role::Leader;
+            i.p.term = term;
+        };
+        let propose = || r.propose(text_of(&json!({"v": 7})).into()).map_err(|e| e.reason);
+        lead(5);
+        {
+            let _led = Led::of(5);
+            // another led meanwhile, and this node leads again
+            lead(7);
+            let start = Instant::now();
+            assert!(propose().unwrap_err().contains("does not lead"));
+            r.lock().role = Role::Follower;
+            assert!(propose().unwrap_err().contains("does not lead"));
+            assert!(start.elapsed() < Duration::from_secs(1), "it is not handed on");
+            assert_eq!(r.lock().last_index(), 0);
+        }
+        assert_eq!(Led::term(), None);
+        drop(r);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn log_vals(r: &Raft) -> Vec<(u64, u64)> {
         r.lock()
             .p
             .log
             .iter()
-            .map(|e| (e.term, e.cmd["v"].as_u64().unwrap()))
+            .map(|e| {
+                (
+                    e.term,
+                    serde_json::from_str::<J>(e.cmd.get()).unwrap()["v"].as_u64().unwrap(),
+                )
+            })
             .collect()
     }
 
@@ -950,7 +1304,10 @@ mod tests {
         assert_eq!(r.lock().commit, 8);
         assert_eq!(log_vals(&r).len(), 3);
         r.apply_committed();
-        assert_eq!(sm.snapshot(), json!([{"v": 1}, {"v": 6}, {"v": 7}, {"v": 8}]));
+        assert_eq!(
+            sm.snapshot().get(),
+            json!([{"v": 1}, {"v": 6}, {"v": 7}, {"v": 8}]).to_string()
+        );
     }
 
     #[test]
@@ -1016,7 +1373,7 @@ mod tests {
             i.role = Role::Leader;
         }
         let n = r.lock().p.log.len();
-        assert!(r.propose(json!({"v": 7})).is_err());
+        assert!(r.propose(text_of(&json!({"v": 7})).into()).is_err());
         let (len, role) = {
             let i = r.lock();
             (i.p.log.len(), i.role)
@@ -1069,7 +1426,7 @@ mod tests {
             (i.applied, i.commit)
         };
         assert_eq!((log_vals(&r), applied, commit), (vec![], 9, 9));
-        assert_eq!(sm.snapshot(), json!([{"v": 90}]));
+        assert_eq!(sm.snapshot().get(), json!([{"v": 90}]).to_string());
     }
 
     /// A peer whose connections are taken and never answered, as those of a frozen process.
@@ -1083,7 +1440,7 @@ mod tests {
     fn voter() -> String {
         use std::io::{Read, Write};
         let (l, a) = frozen();
-        std::thread::spawn(move || {
+        cdb_common::thread::spawn(move || {
             for s in l.incoming() {
                 let Ok(mut s) = s else { return };
                 // (the whole request: what is left unread at the close resets the connection)
@@ -1129,6 +1486,13 @@ mod tests {
         let r = Arc::new(r);
         r.campaign();
         assert!(r.is_leader());
+        // (it decides nothing before it has applied an entry of its own term: what others committed may be missing)
+        {
+            let mut i = r.lock();
+            let was = std::mem::replace(&mut i.applied, 0);
+            assert!(!r.decides(&i));
+            i.applied = was;
+        }
         for t in r.lock().heard.values_mut() {
             *t = Instant::now().checked_sub(LEADERLESS).unwrap();
         }

@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn concurrent_never_exceeds() {
         let b = MemoryBudget::new(10_000, 10_000, 10_000, 10_000);
-        std::thread::scope(|s| {
+        crate::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {
                     for _ in 0..20_000 {

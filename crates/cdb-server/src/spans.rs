@@ -5,9 +5,9 @@ use crate::index::SegState;
 use crate::multiterm::TermMatcher;
 use crate::query::{Res, ShardCtx};
 use crate::text::{idf, Postings, TextField};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{Map, Value as J};
-use std::sync::Arc;
 
 /// No limit on the distance between the parts (`max_gaps: -1`).
 pub const UNBOUNDED: u32 = u32::MAX;
@@ -836,7 +836,7 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
     }
     let mut terms = Vec::new();
     let of_index = |m: &TermMatcher| -> EsResult<Vec<String>> {
-        let mut out = std::collections::BTreeSet::new();
+        let mut out = crate::btree::BTreeSet::new();
         for st in ctx.snap.segs.iter().filter(|_| need) {
             let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
             let dict = tf.terms()?;

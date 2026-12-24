@@ -459,7 +459,7 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
     .start()
     .unwrap();
     assert_eq!(call(&server, None, "POST", "/app/slow", &"x".repeat(1001)).0, 413);
-    std::thread::scope(|sc| {
+    cdb_common::thread::scope(|sc| {
         let slow = sc.spawn(|| call(&server, None, "POST", "/app/slow", "").0);
         std::thread::sleep(Duration::from_millis(250));
         assert_eq!(call(&server, None, "GET", "/", "").0, 429);
@@ -470,7 +470,7 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
     let slow = r#"ryntar_slow_requests_total{endpoint="app"} 1"#;
     assert!(metrics.lines().any(|l| l == slow), "{metrics}");
     let addr = server.addr();
-    let slow = std::thread::spawn(move || {
+    let slow = cdb_common::thread::spawn(move || {
         let mut c = std::net::TcpStream::connect(addr).unwrap();
         c.write_all(b"POST /app/slow HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             .unwrap();
@@ -720,6 +720,12 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
     resp(&mut c, &["HSET", "user:1", "city", "Oslo"]);
     resp(&mut c, &["HSET", "user:3", "name", "Cid"]);
     resp(&mut c, &["DEL", "user:3"]);
+    // (a hash that gives its place to a value of another type is no document any more)
+    resp(&mut c, &["HSET", "user:4", "city", "Oslo"]);
+    resp(&mut c, &["SET", "user:4", "x"]);
+    resp(&mut c, &["HSET", "user:5", "city", "Oslo"]);
+    resp(&mut c, &["SET", "text", "x"]);
+    assert_eq!(resp(&mut c, &["RENAME", "text", "user:5"]), "+OK\r\n");
     // a stream feeds an index
     let (st, _) = call(
         &server,
@@ -851,7 +857,7 @@ fn bulks_and_refreshes_side_by_side() {
         }
     };
     let t0 = Instant::now();
-    std::thread::scope(|s| {
+    cdb_common::thread::scope(|s| {
         for w in 0..2 {
             s.spawn(move || {
                 for n in 0..300 {

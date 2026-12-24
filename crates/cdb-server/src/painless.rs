@@ -88,6 +88,7 @@ thread_local! {
 
 impl<T: Holds> Drop for Shared<T> {
     fn drop(&mut self) {
+        let _firm = cdb_common::sync::Firm::new();
         let Some(inner) = Rc::get_mut(&mut self.0) else { return };
         let mut inner = inner.get_mut().take_inner();
         if inner.is_empty() {
@@ -273,7 +274,7 @@ impl V {
             }
             V::Str(s) => {
                 work(1 + s.len() / PIECE);
-                left.spend(s.len() + 2, s.len())
+                left.spend(printed(s), s.len())
             }
             V::List(l) => {
                 enter(Rc::as_ptr(l) as *const (), path)?;
@@ -291,7 +292,7 @@ impl V {
                 let m = m.borrow();
                 work(1);
                 for (k, v) in m.iter() {
-                    left.spend(k.len() + 4, 2 * NODE + k.len())?;
+                    left.spend(printed(k) + 2, 2 * NODE + k.len())?;
                     v.check_in(path, left)?;
                 }
                 path.pop();
@@ -371,8 +372,13 @@ impl V {
         Ok(())
     }
 
+    /// A new string. Whatever made it, it is counted and looked at here: a list in one statement may hold any number
+    /// of them. (The error goes up to [`Program::run`].)
     fn str(s: impl AsRef<str>) -> V {
-        made(s.as_ref().len());
+        made(s.as_ref().len() + 32);
+        if let Err(e) = check_made() {
+            crate::memgov::raise(e);
+        }
         V::Str(Rc::from(s.as_ref()))
     }
 
@@ -404,7 +410,11 @@ impl V {
             V::List(_) | V::Map(_) => {
                 let j = self.json_within(MAX_STRING_LEN)?;
                 work_checked(0)?;
-                j.to_string()
+                let s = j.to_string();
+                check_len(s.len())?;
+                made(s.len());
+                check_made()?;
+                s
             }
             other => other.to_json().to_string(),
         })
@@ -417,6 +427,16 @@ impl V {
             _ => 0,
         }
     }
+}
+
+/// The bytes of a string as JSON: a control character takes six, a quote two.
+fn printed(s: &str) -> usize {
+    let more = |b: u8| match b {
+        b'"' | b'\\' | 8 | 9 | 10 | 12 | 13 => 1,
+        0..=31 => 5,
+        _ => 0,
+    };
+    s.len() + 2 + s.bytes().map(more).sum::<usize>()
 }
 
 /// What a value may still take as JSON.
@@ -459,6 +479,16 @@ fn joined<'v>(items: impl Iterator<Item = &'v V>, sep: &str) -> EsResult<V> {
 
 fn err(reason: impl Into<String>) -> EsError {
     EsError::new(400, "script_exception", format!("runtime error: {}", reason.into()))
+}
+
+/// The limits on the depth say how tall a script is; whether the stack of the thread holds that is looked at.
+#[inline]
+fn stack() -> EsResult<()> {
+    const SPARE: usize = 512 << 10;
+    if cdb_common::thread::stack_left() < SPARE {
+        return Err(compile_err("the script is nested too deeply"));
+    }
+    Ok(())
 }
 
 fn compile_err(reason: impl Into<String>) -> EsError {
@@ -704,6 +734,7 @@ impl Parser {
         }
     }
     fn deeper(&mut self) -> EsResult<()> {
+        stack()?;
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err(compile_err("the script is nested too deeply"));
@@ -1380,6 +1411,14 @@ fn dropped(n: usize) {
     });
 }
 
+/// Bytes counted beforehand are counted anew where they are kept.
+fn dropped_bytes(bytes: usize) {
+    MADE.with(|m| {
+        let (large, all) = m.get();
+        m.set((large.saturating_sub(bytes), all));
+    });
+}
+
 /// An error once the script made too much, or the process is short of memory.
 fn check_made() -> EsResult<()> {
     let (large, all) = MADE.with(|m| m.get());
@@ -1483,6 +1522,7 @@ impl Run {
     }
 
     fn stmt(&mut self, s: &Stmt) -> EsResult<Flow> {
+        stack()?;
         self.tick()?;
         Ok(match s {
             Stmt::Expr(e) => {
@@ -1641,6 +1681,7 @@ impl Run {
     }
 
     fn eval(&mut self, e: &Expr) -> EsResult<V> {
+        stack()?;
         work(1);
         Ok(match e {
             Expr::Lit(l) => match l {
@@ -2107,8 +2148,21 @@ impl Run {
                 match name {
                     "length" => V::Int(s.chars().count() as i64),
                     "isEmpty" => V::Bool(s.is_empty()),
-                    "toLowerCase" => V::str(s.to_lowercase()),
-                    "toUpperCase" => V::str(s.to_uppercase()),
+                    "toLowerCase" | "toUpperCase" => {
+                        made(s.len());
+                        check_made()?;
+                        let new = if name == "toLowerCase" {
+                            s.to_lowercase()
+                        } else {
+                            s.to_uppercase()
+                        };
+                        // (a character may become three; the text of a document may be longer than a script makes one)
+                        if new.len() > s.len() {
+                            check_len(new.len())?;
+                        }
+                        dropped_bytes(s.len());
+                        V::str(new)
+                    }
                     "trim" | "strip" => V::str(s.trim()),
                     "contains" => V::Bool(s.contains(text(0)?.as_str())),
                     "startsWith" => V::Bool(s.starts_with(text(0)?.as_str())),
@@ -2300,6 +2354,11 @@ impl Program {
     /// Runs the script with the given variables (`ctx`, `params`, ...) and returns what it returned. The
     /// variables are shared with the caller: changes the script makes to `ctx` are seen in the map passed in.
     pub fn run(&self, vars: Vec<(&str, V)>) -> EsResult<V> {
+        // (an error where a value is made: see `V::str`)
+        crate::api::guarded_reading(|| self.run_with(vars))
+    }
+
+    fn run_with(&self, vars: Vec<(&str, V)>) -> EsResult<V> {
         WORK.with(|w| w.set(0));
         MADE.with(|m| m.set((0, 0)));
         // (a script may put something else in the variable: what the caller holds is looked at all the same)
@@ -2370,10 +2429,10 @@ pub fn run_update(def: &J, source: J, meta: &[(&str, J)], op: &str) -> EsResult<
     ctx.insert("_now".into(), J::from(crate::util::now_ms() as i64));
     let ctx = V::from_json(&J::Object(ctx));
     program.run(vec![("ctx", ctx.clone()), ("params", V::from_json(&params))])?;
-    let after = ctx.to_json();
+    let mut after = ctx.to_json();
     let outcome = match after["op"].as_str() {
-        Some("index" | "create") => match &after["_source"] {
-            src @ J::Object(_) => Outcome::Index(src.clone()),
+        Some("index" | "create") => match after["_source"].take() {
+            src @ J::Object(_) => Outcome::Index(src),
             _ => return Err(err("ctx._source must stay an object")),
         },
         Some("delete") => Outcome::Delete,
@@ -2602,4 +2661,33 @@ fn work_inside_one_step_counts() {
     // (what a script does in earnest)
     let ok = "def l = []; for (int i = 0; i < 2000; i++) { if (!l.contains(i)) { l.add(i) } } return l.size()";
     assert_eq!(run(ok).expect("in the limits").to_json(), serde_json::json!(2000));
+}
+
+/// The tallest expressions there may be, and calls within them, fit on the stack of a thread.
+#[test]
+fn the_deepest_script_has_the_stack() {
+    let chain = |x: &str, n: usize| format!("{x}{}", " + 1".repeat(n));
+    let deep = |x: String, n: usize| format!("{}{x}{}", "(".repeat(n), ")".repeat(n));
+    let nested = |ops: usize, levels: usize| (0..levels).fold("1".to_string(), |x, _| deep(chain(&x, ops), 1));
+    let lambdas = (0..40).fold("true".to_string(), |x, i| format!("l.anyMatch(x{i} -> {x})"));
+    let scripts = [
+        format!("return {}", chain("1", 190)),
+        format!("return {}", nested(180, 5)),
+        format!("return {}", nested(10, 90)),
+        format!("return {}1{}.size()", "[".repeat(90), "]".repeat(90)),
+        format!("def l = [1]; return {lambdas}"),
+        format!(
+            "def f = null; {}return 1;{}",
+            "if (f == null) {".repeat(190),
+            "}".repeat(190)
+        ),
+    ];
+    for s in scripts {
+        let t = cdb_common::thread::spawn(move || {
+            let p = compile(&s).unwrap_or_else(|e| panic!("{}: {s}", e.reason));
+            p.run(vec![]).map(|v| v.to_json()).map_err(|e| e.reason)
+        });
+        // (an answer or an error: a stack that ends ends the process)
+        println!("{:?}", t.join().expect("no panic"));
+    }
 }

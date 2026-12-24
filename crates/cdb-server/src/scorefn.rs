@@ -6,9 +6,9 @@ use crate::index::{Dv, SegState};
 use crate::mapping::FType;
 use crate::query::{Res, ShardCtx, Q};
 use crate::script::{Script, Val};
+use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
@@ -854,7 +854,11 @@ fn arithmetic_only(
         }
         Some(())
     };
-    scores.par_chunks_mut(PART).enumerate().try_for_each(part)?;
+    let mode = crate::exec::Mode::current();
+    scores
+        .par_chunks_mut(PART)
+        .enumerate()
+        .try_for_each(|p| mode.run(|| part(p)))?;
     Some(scores)
 }
 
@@ -911,10 +915,13 @@ fn geo_decay_only(
     let mut scores = vec![0f32; rows];
     const PART: usize = 1 << 14;
     if docs.len() == rows as u64 {
+        let mode = crate::exec::Mode::current();
         scores.par_chunks_mut(PART).enumerate().for_each(|(p, out)| {
-            for (i, s) in out.iter_mut().enumerate() {
-                *s = one(p * PART + i);
-            }
+            mode.run(|| {
+                for (i, s) in out.iter_mut().enumerate() {
+                    *s = one(p * PART + i);
+                }
+            })
         });
     } else {
         for row in docs {
@@ -952,6 +959,7 @@ pub fn eval_script_score(
         Some(f) if docs.len() >= PAR_ROWS => {
             use rayon::prelude::*;
             let all: Vec<u32> = docs.iter().collect();
+            let mode = crate::exec::Mode::current();
             let pre = all
                 .par_chunks(4096)
                 .flat_map_iter(|rows| {
@@ -959,7 +967,7 @@ pub fn eval_script_score(
                         .iter()
                         .map(|r| base.scores.as_ref().map_or(0.0, |s| s[*r as usize]) as f64)
                         .collect();
-                    f.eval_many(rows, &qs)
+                    mode.run(|| f.eval_many(rows, &qs))
                 })
                 .collect();
             (all, pre)

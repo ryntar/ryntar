@@ -49,27 +49,27 @@ fn pop(c: &mut Ctx, a: &[Bytes], left: bool) -> Reply {
         },
         _ => return super::wrong_args(if left { "lpop" } else { "rpop" }),
     };
-    match c.list_of(&a[1]) {
+    let len = match c.list_of(&a[1]) {
         Ok(None) => return if n.is_some() { Reply::NilArray } else { Reply::Nil },
         Err(e) => return e,
-        _ => {}
-    }
+        Ok(Some(l)) => l.len(),
+    };
+    let k = n.unwrap_or(1).min(len);
+    let mut out = Vec::with_capacity(k);
     let Ok(Some(l)) = c.list_mut(&a[1], false) else {
         return Reply::Nil;
     };
-    let k = n.unwrap_or(1).min(l.len());
-    let mut out = Vec::with_capacity(k);
     for _ in 0..k {
         if let Some(v) = l.pop(left) {
-            out.push(v);
+            out.push(Reply::Bulk(v));
         }
     }
     if !out.is_empty() {
         c.notify(note::LIST, if left { "lpop" } else { "rpop" }, &a[1]);
     }
     match n {
-        None => Reply::opt(out.pop()),
-        Some(_) => Reply::bulks(out),
+        None => out.pop().unwrap_or(Reply::Nil),
+        Some(_) => Reply::Array(out),
     }
 }
 
@@ -204,7 +204,7 @@ pub fn linsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let Some(p) = pos else { return Reply::Int(-1) };
-    let Ok(Some(l)) = c.list_mut(&a[1], false) else {
+    let Ok(Some(l)) = c.list_mut(&a[1], true) else {
         return Reply::Int(0);
     };
     l.insert(if before { p } else { p + 1 }, a[4].clone());
@@ -311,6 +311,13 @@ fn move_one(c: &mut Ctx, src: &Bytes, dst: &Bytes, from_left: bool, to_left: boo
     if let Some(false) = c.peek(dst).map(|e| matches!(&*e.val, Value::List(_))) {
         return Err(wrongtype());
     }
+    // (the element is copied for the reply)
+    let len = c
+        .list_of(src)?
+        .and_then(|l| if from_left { l.front() } else { l.back() })
+        .map_or(0, Vec::len);
+    crate::refuse::room(len);
+    c.prepare(dst);
     let v = match c.list_mut(src, false)? {
         Some(l) => l.pop(from_left),
         None => None,

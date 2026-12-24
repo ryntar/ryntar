@@ -41,6 +41,7 @@ use crate::mapping::FieldDef;
 use crate::multival::{MultiCol, MvVals};
 use crate::segparts::{BuildCx, MergeCx, PartOut, Rebuild, RebuildCx, RowMap, SegPart};
 use crate::vix::{f64_key, KeyCounts, ValueIndex, VxCursor, VxKind, VxWriter};
+use cdb_common::sync::{Arc, Mutex};
 use cdb_format::storage::{Mapped, Storage};
 use cdb_format::{ColType, SegmentReader};
 use roaring::RoaringBitmap;
@@ -49,7 +50,6 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 
 /// The value indexes a segment has opened, by column (`None`: the segment has no index of that column).
 pub type VixCache = Mutex<HashMap<u32, Option<Arc<ValueIndex>>>>;
@@ -918,11 +918,11 @@ impl SegPart for VixPart {
 mod tests {
     use super::*;
     use crate::api::{Server, ServerConf};
+    use crate::btree::BTreeSet;
     use crate::index::{Dv, Index};
     use crate::oracle::http;
     use cdb_format::storage::MemStorage;
     use serde_json::{json, Map, Value as J};
-    use std::collections::BTreeSet;
 
     fn server(storage: Arc<dyn Storage>) -> Server {
         let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);

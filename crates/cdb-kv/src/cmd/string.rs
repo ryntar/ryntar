@@ -97,15 +97,15 @@ pub fn set(c: &mut Ctx, a: &[Bytes]) -> Reply {
             return reply;
         }
         Exp::At(t) => {
-            c.put(key, Value::Str(val.clone()), t);
+            c.put(key, own(val), t);
             c.journal(vec![b"SET".to_vec(), key.clone(), val.clone(), b"PXAT".to_vec(), ms(t)]);
         }
         Exp::Keep => {
-            c.put_keep_ttl(key, Value::Str(val.clone()));
+            c.put_keep_ttl(key, own(val));
             c.journal(vec![b"SET".to_vec(), key.clone(), val.clone(), b"KEEPTTL".to_vec()]);
         }
         _ => {
-            c.put(key, Value::Str(val.clone()), 0);
+            c.put(key, own(val), 0);
             c.journal(vec![b"SET".to_vec(), key.clone(), val.clone()]);
         }
     }
@@ -116,11 +116,17 @@ pub fn set(c: &mut Ctx, a: &[Bytes]) -> Reply {
     reply
 }
 
+/// The value of a command as that of a key. (There was room for it, see [`Ctx::begin`]: it is taken here, before the change.)
+fn own(x: &Bytes) -> Value {
+    crate::refuse::taken(x.len());
+    Value::Str(x.clone())
+}
+
 pub fn setnx(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if c.exists(&a[1]) {
         return Reply::Int(0);
     }
-    c.put(&a[1], Value::Str(a[2].clone()), 0);
+    c.put(&a[1], own(&a[2]), 0);
     c.notify(note::STRING, "set", &a[1]);
     Reply::Int(1)
 }
@@ -130,7 +136,7 @@ fn setex_generic(c: &mut Ctx, a: &[Bytes], unit: &str, name: &str) -> Reply {
         Ok(t) => t,
         Err(e) => return e,
     };
-    c.put(&a[1], Value::Str(a[3].clone()), t);
+    c.put(&a[1], own(&a[3]), t);
     c.journal(vec![
         b"SET".to_vec(),
         a[1].clone(),
@@ -156,7 +162,7 @@ pub fn getset(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(v) => v,
         Err(e) => return e,
     };
-    c.put(&a[1], Value::Str(a[2].clone()), 0);
+    c.put(&a[1], own(&a[2]), 0);
     c.journal(vec![b"SET".to_vec(), a[1].clone(), a[2].clone()]);
     c.notify(note::STRING, "set", &a[1]);
     Reply::opt(old)
@@ -237,7 +243,7 @@ pub fn mset(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return super::wrong_args("mset");
     }
     for p in a[1..].chunks(2) {
-        c.put(&p[0], Value::Str(p[1].clone()), 0);
+        c.put(&p[0], own(&p[1]), 0);
         c.notify(note::STRING, "set", &p[0]);
     }
     Reply::Ok
@@ -251,7 +257,7 @@ pub fn msetnx(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::Int(0);
     }
     for p in a[1..].chunks(2) {
-        c.put(&p[0], Value::Str(p[1].clone()), 0);
+        c.put(&p[0], own(&p[1]), 0);
         c.notify(note::STRING, "set", &p[0]);
     }
     Reply::Int(1)
@@ -263,18 +269,17 @@ pub fn append(c: &mut Ctx, a: &[Bytes]) -> Reply {
             return Reply::err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
         }
     }
-    if let Err(e) = c.grow(a[2].len()) {
-        return e;
-    }
-    match c.str_mut(&a[1], true) {
-        Ok(Some(s)) => {
+    let len = match c.peek(&a[1]).map(|e| &*e.val) {
+        Some(Value::Str(s)) => s.len(),
+        _ => 0,
+    };
+    match c.str_grow(&a[1], len + a[2].len()) {
+        Ok(s) => {
             s.extend_from_slice(&a[2]);
-            s.reserve(1);
             let n = s.len();
             c.notify(note::STRING, "append", &a[1]);
             Reply::Int(n as i64)
         }
-        Ok(None) => Reply::Int(0),
         Err(e) => e,
     }
 }
@@ -393,19 +398,14 @@ pub fn setrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if off + a[3].len() > MAX_BULK {
         return Reply::err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
     }
-    let more = (off + a[3].len()).saturating_sub(c.str_of(&a[1]).ok().flatten().map_or(0, |s| s.len()));
-    if let Err(e) = c.grow(more) {
-        return e;
-    }
-    let Ok(Some(s)) = c.str_mut(&a[1], true) else {
-        return syntax();
+    let s = match c.str_grow(&a[1], off + a[3].len()) {
+        Ok(s) => s,
+        Err(e) => return e,
     };
     if s.len() < off + a[3].len() {
         s.resize(off + a[3].len(), 0);
     }
     s[off..off + a[3].len()].copy_from_slice(&a[3]);
-    // (raw, as Redis leaves a string it changed in place: see Value::encoding)
-    s.reserve(1);
     let n = s.len();
     c.notify(note::STRING, "setrange", &a[1]);
     Reply::Int(n as i64)

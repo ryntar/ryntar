@@ -2,11 +2,11 @@
 //! snapshot repositories only).
 //! Failures: timeouts, retries with exponential backoff; errors — `EsError` 503 `storage_exception`.
 use crate::error::{EsError, EsResult};
+use cdb_common::sync::{Arc, Mutex, RwLock};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub trait ObjectStore: Send + Sync {
@@ -145,7 +145,7 @@ pub struct StoreStats {
     pub healthy: AtomicBool,
 }
 
-pub static STATS: std::sync::LazyLock<StoreStats> = std::sync::LazyLock::new(|| {
+pub static STATS: cdb_common::sync::LazyLock<StoreStats> = cdb_common::sync::LazyLock::new(|| {
     let s = StoreStats::default();
     s.healthy.store(true, Ordering::Relaxed);
     s
@@ -385,7 +385,7 @@ impl ObjectStore for FsStore {
     /// pass. A marker is replaced at most three times in a row (a heartbeat, the last one, the description), and
     /// then not for a whole heartbeat, so one of five passes sees it.
     fn list_replaced(&self, prefix: &str) -> EsResult<Vec<String>> {
-        let mut all = std::collections::BTreeSet::new();
+        let mut all = crate::btree::BTreeSet::new();
         for _ in 0..5 {
             all.extend(self.list(prefix)?);
         }
@@ -1509,7 +1509,7 @@ mod tests {
             s.put(&format!("snap-{i}.json"), b"x").unwrap();
         }
         let stop = AtomicBool::new(false);
-        std::thread::scope(|sc| {
+        cdb_common::thread::scope(|sc| {
             sc.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
                     for _ in 0..3 {
@@ -1533,7 +1533,7 @@ mod tests {
     fn put_if_absent_creates_exactly_once() {
         let d = tmp("excl");
         let s = Arc::new(FsStore::new(&d).unwrap());
-        let wins: usize = std::thread::scope(|sc| {
+        let wins: usize = cdb_common::thread::scope(|sc| {
             let hs: Vec<_> = (0..8u8)
                 .map(|i| {
                     let s = s.clone();

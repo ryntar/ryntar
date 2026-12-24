@@ -4,7 +4,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::{Dv, MultiCol, MvData, SegState, STRUCTS};
 use crate::mapping::FieldDef;
 use crate::query::ShardCtx;
-use std::sync::Arc;
+use cdb_common::sync::Arc;
 
 pub type Column = (Arc<Dv>, Arc<MultiCol>);
 

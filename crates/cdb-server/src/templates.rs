@@ -9,9 +9,11 @@
 //!   create request on top;
 //! * legacy templates apply only when no composable template matches: all matching ones, merged by
 //!   ascending `order`.
+use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
+use crate::index::Docs;
+use cdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -23,12 +25,37 @@ pub enum Kind {
 /// All templates of the cluster. Stored in the catalog (single node) or in the cluster state.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Templates {
+    // (shared bodies: a copy is made to read them without the lock)
     #[serde(default)]
-    pub index: BTreeMap<String, J>,
+    pub index: Docs,
     #[serde(default)]
-    pub component: BTreeMap<String, J>,
+    pub component: Docs,
     #[serde(default)]
-    pub legacy: BTreeMap<String, J>,
+    pub legacy: Docs,
+}
+
+impl Templates {
+    /// Stands for all of them, the same on every node.
+    pub fn digest(&self) -> String {
+        struct Into(sha1::Sha1);
+        impl std::io::Write for Into {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                sha1::Digest::update(&mut self.0, b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // (the text itself is as large as all of them)
+        let mut to = std::io::BufWriter::new(Into(sha1::Digest::new()));
+        let _ = serde_json::to_writer(&mut to, self);
+        let hash = match to.into_inner() {
+            Ok(to) => sha1::Digest::finalize(to.0),
+            Err(_) => Default::default(),
+        };
+        hash.iter().map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 fn patterns(body: &J) -> Vec<String> {
@@ -68,6 +95,29 @@ fn check_priority(body: &J) -> EsResult<()> {
     }
 }
 
+/// [`any_intersect`] of one change takes no more steps than this (less than a second).
+const MOST_STEPS: usize = 200_000_000;
+
+/// Whether one of `a` and one of `b` match the same name; None: it would take more than `steps`.
+fn any_intersect(a: &[String], b: &[String], steps: &mut usize) -> Option<bool> {
+    let fixed = |p: &str| p.find('*').unwrap_or(p.len());
+    for x in a {
+        for y in b {
+            // (most differ before their first `*`)
+            let n = fixed(x).min(fixed(y));
+            *steps = steps.checked_sub(8 + n)?;
+            if x.as_bytes()[..n] != y.as_bytes()[..n] {
+                continue;
+            }
+            *steps = steps.checked_sub((x.len() + 1) * (y.len() + 1))?;
+            if globs_intersect(x, y) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
 /// Whether some string matches both wildcard patterns (only `*` is special in index patterns).
 /// (dynamic programming over suffix pairs: O(len(a) * len(b)), no recursion)
 fn globs_intersect(a: &str, b: &str) -> bool {
@@ -97,6 +147,11 @@ mod glob_tests {
     fn intersect() {
         assert!(super::globs_intersect("logs-*", "*-2024"));
         assert!(!super::globs_intersect("a*", "b*"));
+        let of = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let any = |a: &[&str], b: &[&str]| super::any_intersect(&of(a), &of(b), &mut 1000);
+        assert_eq!(any(&["x", "logs-*"], &["y", "*-2024"]), Some(true));
+        assert_eq!(any(&["logs-a", "logs"], &["logs-b*", "log"]), Some(false));
+        assert_eq!(any(&["*a"; 100], &["*b"; 100]), None);
         assert!(super::globs_intersect("abc", "a*c"));
         let long = "*a".repeat(200) + "b";
         assert!(!super::globs_intersect(&long, &("*a".repeat(200) + "c")));
@@ -192,7 +247,7 @@ pub fn flat(kind: Kind, mut answer: J) -> J {
 }
 
 impl Templates {
-    fn map(&self, kind: Kind) -> &BTreeMap<String, J> {
+    fn map(&self, kind: Kind) -> &Docs {
         match kind {
             Kind::Index => &self.index,
             Kind::Component => &self.component,
@@ -200,7 +255,7 @@ impl Templates {
         }
     }
 
-    fn map_mut(&mut self, kind: Kind) -> &mut BTreeMap<String, J> {
+    fn map_mut(&mut self, kind: Kind) -> &mut Docs {
         match kind {
             Kind::Index => &mut self.index,
             Kind::Component => &mut self.component,
@@ -208,16 +263,27 @@ impl Templates {
         }
     }
 
+    /// The templates that are kept under the name `field`.
+    pub(crate) fn of(&mut self, field: &str) -> Option<&mut Docs> {
+        match field {
+            "index" => Some(&mut self.index),
+            "component" => Some(&mut self.component),
+            "legacy" => Some(&mut self.legacy),
+            _ => None,
+        }
+    }
+
     /// Names matching a comma-separated expression with wildcards.
     fn matching(&self, kind: Kind, expr: &str) -> Vec<String> {
         self.map(kind)
             .keys()
-            .filter(|n| expr.split(',').any(|p| crate::util::wildcard(p, n)))
+            .filter(|n| expr.split(',').any(|p| crate::util::named(p, n)))
             .cloned()
             .collect()
     }
 
-    pub fn put(&mut self, kind: Kind, name: &str, body: J, create: bool) -> EsResult<()> {
+    pub fn put(&mut self, kind: Kind, name: &str, body: impl Into<Arc<J>>, create: bool) -> EsResult<()> {
+        let body: Arc<J> = body.into();
         let invalid = |what: String| EsError::new(400, "invalid_index_template_exception", what);
         if name.is_empty() || name.contains([' ', ',', '#', '*']) || name.starts_with('_') {
             return Err(invalid(format!("index_template [{name}] invalid, cause [name must not contain a space, a comma, '#', '*' or start with '_']")));
@@ -292,10 +358,17 @@ impl Templates {
             }
             // two templates of equal priority must not be able to match the same index name
             let mine = patterns(&body);
+            // (each with each, while nothing else changes the catalog)
+            let mut steps = MOST_STEPS;
             for (other, ob) in &self.index {
                 if other != name
                     && priority(ob) == priority(&body)
-                    && patterns(ob).iter().any(|p| mine.iter().any(|m| globs_intersect(p, m)))
+                    && any_intersect(&patterns(ob), &mine, &mut steps).ok_or_else(|| {
+                        invalid(format!(
+                            "index_template [{name}] invalid, cause [there are too many index patterns of the priority [{}] to compare them]",
+                            priority(&body)
+                        ))
+                    })?
                 {
                     return Err(EsError::illegal(format!(
                         "index template [{name}] has index patterns [{}] matching patterns from existing templates [{other}] with patterns ({other} => [{}]) that have the same priority [{}], multiple index templates may not match during index creation, please use a different priority",
@@ -378,7 +451,7 @@ impl Templates {
                 ),
             });
         }
-        let get = |n: &String| self.map(kind).get(n).cloned().unwrap_or(J::Null);
+        let get = |n: &String| self.map(kind).get(n).map_or(J::Null, |t| (**t).clone());
         Ok(match kind {
             Kind::Index => json!({
                 "index_templates": names.iter().map(|n| json!({"name": n, "index_template": get(n)})).collect::<Vec<_>>()
@@ -391,7 +464,7 @@ impl Templates {
     }
 
     /// The composable template that applies to an index name: the matching one of the highest priority.
-    fn winner(&self, index: &str) -> Option<(&String, &J)> {
+    fn winner(&self, index: &str) -> Option<(&String, &Arc<J>)> {
         self.index
             .iter()
             .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
@@ -425,7 +498,7 @@ impl Templates {
             }
             return (settings, mappings, aliases, Some(name.clone()));
         }
-        let mut legacy: Vec<(&String, &J)> = self
+        let mut legacy: Vec<(&String, &Arc<J>)> = self
             .legacy
             .iter()
             .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
@@ -452,7 +525,7 @@ impl Templates {
             .values()
             .chain(self.component.values())
             .chain(self.legacy.values())
-            .any(has)
+            .any(|t| has(t))
     }
 
     /// The body an index of this name is created with: the templates, then the request on top.
@@ -528,7 +601,7 @@ mod tests {
     fn mentions_pipeline_finds_every_spelling() {
         let with = |b: J| {
             Templates {
-                index: [("t".to_string(), b)].into(),
+                index: [("t".to_string(), Arc::new(b))].into(),
                 ..Default::default()
             }
             .mentions_pipeline()

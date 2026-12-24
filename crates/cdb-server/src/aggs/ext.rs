@@ -7,9 +7,9 @@
 //! and collect their sub-aggregations in [`replay_all`], after the last segment — in document order, as
 //! Elasticsearch replays its deferred collections.
 use super::*;
+use crate::btree::BTreeSet;
 use crate::search::{SegKeys, SortField, SortSpec, SK};
 use std::cell::Cell;
-use std::collections::BTreeSet;
 
 thread_local! {
     /// The position in the shard of the segment being collected (set by [`enter_segment`]).

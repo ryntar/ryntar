@@ -36,14 +36,14 @@ where
 }
 
 pub fn cj() -> Option<&'static Dict> {
-    static D: std::sync::LazyLock<Option<Dict>> =
-        std::sync::LazyLock::new(|| load::<SegmenterDictionaryAutoV2>("cjdict"));
+    static D: cdb_common::sync::LazyLock<Option<Dict>> =
+        cdb_common::sync::LazyLock::new(|| load::<SegmenterDictionaryAutoV2>("cjdict"));
     D.as_ref()
 }
 
 pub fn thai() -> Option<&'static Dict> {
-    static D: std::sync::LazyLock<Option<Dict>> =
-        std::sync::LazyLock::new(|| load::<SegmenterDictionaryExtendedV2>("thaidict"));
+    static D: cdb_common::sync::LazyLock<Option<Dict>> =
+        cdb_common::sync::LazyLock::new(|| load::<SegmenterDictionaryExtendedV2>("thaidict"));
     D.as_ref()
 }
 

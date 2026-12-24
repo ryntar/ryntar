@@ -46,9 +46,9 @@ use crate::index::SegState;
 use crate::query::ShardCtx;
 use crate::search::ColKind;
 use crate::vix::f64_key;
+use cdb_common::sync::{Arc, Mutex};
 use roaring::RoaringBitmap;
 use std::cmp::Ordering;
-use std::sync::{Arc, Mutex};
 
 /// How often each path ran (tests: the oracle prints them to show what it covered).
 #[cfg(test)]
@@ -134,10 +134,8 @@ thread_local! {
 
 /// Runs `f` (a shard's query phase) with the request's shared bound visible to it.
 pub fn with_bound<R>(b: Option<Arc<SharedBound>>, f: impl FnOnce() -> R) -> R {
-    let prev = BOUND.with(|x| x.replace(b));
-    let r = f();
-    BOUND.with(|x| *x.borrow_mut() = prev);
-    r
+    let _back = crate::util::lend(&BOUND, b);
+    f()
 }
 
 fn current_bound() -> Option<Arc<SharedBound>> {
@@ -842,6 +840,7 @@ pub(crate) fn sorted_shard(
     // the first key of every segment, and the best key it can hold
     let mut plan: Vec<(usize, Option<ColKey>, Option<SK>)> = Vec::with_capacity(segs.len());
     for (si, st) in segs.iter().enumerate() {
+        ctx.next_segment();
         let Ok(KeyIx::Col(ck)) = KeyIx::of(spec0, ctx, st) else {
             bump!(SORTED_FALLBACK);
             return Ok(None);
@@ -889,6 +888,7 @@ pub(crate) fn sorted_shard(
     // the doc of the candidate that set `local` (the k-th then)
     let mut local_doc = i64::MAX;
     for (si, ck, best) in plan.iter_mut() {
+        ctx.next_segment();
         let si = *si;
         let st = &segs[si];
         let _t = crate::obs::timer(

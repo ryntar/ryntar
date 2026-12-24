@@ -67,9 +67,26 @@ impl J {
             + match self {
                 J::Str(s) => 16 + s.len(),
                 J::Arr(a) => 16 + a.iter().map(J::held).sum::<usize>(),
-                J::Obj(o) => 16 + o.iter().map(|(k, v)| 56 + k.len() + v.held()).sum::<usize>(),
+                J::Obj(o) => {
+                    let below = |(k, v): (&String, &J)| 16 + k.len() + v.held() - std::mem::size_of::<J>();
+                    J::table(o.len()) + o.iter().map(below).sum::<usize>()
+                }
                 _ => 0,
             }
+    }
+
+    /// What the table of an object with `n` keys takes: places for as many as its index has room for, and the smallest one
+    /// has it for three.
+    pub fn table(n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let slots = match n {
+            1..=3 => 4,
+            4..=7 => 8,
+            n => (n * 8 / 7 + 1).next_power_of_two(),
+        };
+        (slots * 7).div_ceil(8) * (std::mem::size_of::<J>() + 32) + slots * 9 + 32
     }
 
     /// `mem` from a few elements of each large array and object: what a write recomputes, so a write into
@@ -119,7 +136,7 @@ impl J {
         o
     }
 
-    pub fn write(&self, o: &mut String, f: &Fmt, depth: usize) {
+    pub fn write(&self, o: &mut impl Out, f: &Fmt, depth: usize) {
         match self {
             J::Null => o.push_str("null"),
             J::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
@@ -162,6 +179,63 @@ impl J {
     }
 }
 
+/// Where a text of JSON goes.
+pub trait Out {
+    fn push(&mut self, c: char);
+    fn push_str(&mut self, s: &str);
+}
+
+impl Out for String {
+    fn push(&mut self, c: char) {
+        String::push(self, c);
+    }
+    fn push_str(&mut self, s: &str) {
+        String::push_str(self, s);
+    }
+}
+
+/// The length of a text.
+struct Count(usize);
+
+impl Out for Count {
+    fn push(&mut self, c: char) {
+        self.0 += c.len_utf8();
+    }
+    fn push_str(&mut self, s: &str) {
+        self.0 += s.len();
+    }
+}
+
+/// A text that is written as it is made; the first error ends it.
+struct Through<'a>(&'a mut dyn std::io::Write, std::io::Result<()>);
+
+impl Out for Through<'_> {
+    fn push(&mut self, c: char) {
+        self.push_str(c.encode_utf8(&mut [0; 4]));
+    }
+    fn push_str(&mut self, s: &str) {
+        if self.1.is_ok() {
+            self.1 = self.0.write_all(s.as_bytes());
+        }
+    }
+}
+
+impl J {
+    /// The length of [`J::to_text`].
+    pub fn text_len(&self) -> usize {
+        let mut n = Count(0);
+        self.write(&mut n, &Fmt::default(), 0);
+        n.0
+    }
+
+    /// Writes [`J::to_text`] without holding it.
+    pub fn text_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let mut t = Through(w, Ok(()));
+        self.write(&mut t, &Fmt::default(), 0);
+        t.1
+    }
+}
+
 /// `JSON.GET` formatting: INDENT, NEWLINE, SPACE.
 #[derive(Default)]
 pub struct Fmt {
@@ -194,7 +268,7 @@ impl Fmt {
         }
     }
 
-    fn line(&self, o: &mut String, depth: usize) {
+    fn line(&self, o: &mut impl Out, depth: usize) {
         o.push_str(&self.newline);
         for _ in 0..depth {
             o.push_str(&self.indent);
@@ -212,7 +286,7 @@ pub fn fmt_float(x: f64) -> String {
     s
 }
 
-fn quote(o: &mut String, s: &str) {
+fn quote(o: &mut impl Out, s: &str) {
     o.push('"');
     for c in s.chars() {
         match c {
@@ -520,7 +594,7 @@ impl P<'_> {
 // ---- paths ----
 
 /// A step from a value to one of its children.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Step {
     Key(String),
     Idx(usize),
@@ -616,7 +690,7 @@ impl Path {
     /// command may use: see [`too_many`].
     pub fn find(&self, root: &J) -> Vec<Vec<Step>> {
         let mut out = Vec::new();
-        LEFT.set(WORK);
+        FOUND.set(0);
         let max = if self.legacy { 1 } else { usize::MAX };
         walk(root, root, &self.segs, &mut Vec::new(), &mut out, max);
         if LEFT.get() == 0 {
@@ -667,17 +741,65 @@ pub fn at_mut<'a>(root: &'a mut J, p: &[Step]) -> Option<&'a mut J> {
     Some(v)
 }
 
-/// The work one path may take: values looked at, and four for each step of the paths it gives.
+/// The work the paths of one command may take together: values looked at, and four for each step of the paths they give.
 const WORK: usize = 1 << 26;
 
 thread_local! {
     static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(WORK) };
+    /// bytes of the paths found so far
+    static FOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// how deep [`walk`] is in itself
+    static LEVELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOO_MANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`limit_paths`].
+    static MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// How many bytes of paths one path of this thread may give from now on: what fits the memory of the server, and without
+/// a limit where a command is run that another server or this one, before it was started again, has answered.
+pub fn limit_paths(most: usize) {
+    MOST.set(most);
+    LEFT.set(if most == usize::MAX { usize::MAX } else { WORK });
+}
+
+/// The work begins anew: for a document that is indexed.
+pub fn work_anew() {
+    LEFT.set(WORK);
+}
+
+/// Whether the command has done all the work it may.
+pub fn spent() -> bool {
+    LEFT.get() == 0
+}
+
+/// Whether what a path of this command selected was too much: it is not all there.
+pub fn over() -> bool {
+    TOO_MANY.get() || spent()
+}
+
+/// Work of `n` steps beside that of the paths.
+pub fn takes(n: usize) {
+    work(n);
+}
+
+/// A value that the command goes through once more, or moves: a path may select it a hundred thousand times.
+pub fn again(v: &J) {
+    let size = match v {
+        J::Str(s) => s.len() / 64,
+        _ => 0,
+    };
+    if work(1 + size) {
+        match v {
+            J::Arr(a) => a.iter().take_while(|_| !spent()).for_each(again),
+            J::Obj(m) => m.values().take_while(|_| !spent()).for_each(again),
+            _ => {}
+        }
+    }
 }
 
 /// Whether a path of this thread selected too much since the last call (`$..*..*..*`).
 pub fn too_many() -> bool {
-    TOO_MANY.replace(false)
+    TOO_MANY.replace(false) || spent()
 }
 
 pub fn too_many_error() -> crate::resp::Reply {
@@ -714,11 +836,34 @@ fn same(a: &J, b: &J) -> bool {
     }
 }
 
+/// The most levels of [`walk`] in one another. A filter in a path walks from the value it is at or from the root again,
+/// and has filters of its own: the levels of all of them are on the stack at once.
+const MAX_LEVELS: usize = 512;
+
 /// Stops at `max` paths.
 fn walk(root: &J, v: &J, segs: &[Seg], cur: &mut Vec<Step>, out: &mut Vec<Vec<Step>>, max: usize) {
+    struct Level;
+    impl Drop for Level {
+        fn drop(&mut self) {
+            LEVELS.set(LEVELS.get() - 1);
+        }
+    }
+    LEVELS.set(LEVELS.get() + 1);
+    let _level = Level;
+    if LEVELS.get() > MAX_LEVELS {
+        // (as after too much work: the path is refused)
+        LEFT.set(0);
+        return;
+    }
     let Some((seg, rest)) = segs.split_first() else {
         // (the names in it are copied too)
         let names: usize = cur.iter().map(key_len).sum();
+        // (a list of them grows by being copied into one twice as large)
+        FOUND.set(FOUND.get() + 48 + cur.len() * std::mem::size_of::<Step>() + names);
+        if FOUND.get() > MOST.get() {
+            LEFT.set(0);
+            return;
+        }
         if work(4 * (cur.len() + 1) + names / 4) {
             out.push(cur.clone());
         }
@@ -815,7 +960,10 @@ fn operand<'a>(root: &'a J, cur: &'a J, o: &'a Operand) -> Option<std::borrow::C
         Operand::Rel(segs) | Operand::Abs(segs) => {
             let base = if matches!(o, Operand::Rel(_)) { cur } else { root };
             let mut out = Vec::new();
+            // (this path goes at once, and there is one for each value the filter looks at)
+            let found = FOUND.get();
             walk(root, base, segs, &mut Vec::new(), &mut out, 1);
+            FOUND.set(found);
             let p = out.into_iter().next()?;
             at(base, &p).map(std::borrow::Cow::Borrowed)
         }
@@ -837,7 +985,7 @@ fn eval(root: &J, cur: &J, e: &Expr) -> bool {
             let ord = match (x.num(), y.num()) {
                 (Some(p), Some(q)) => p.partial_cmp(&q),
                 _ => match (&*x, &*y) {
-                    (J::Str(p), J::Str(q)) => Some(p.cmp(q)),
+                    (J::Str(p), J::Str(q)) => work(p.len().min(q.len()) / 64).then(|| p.cmp(q)),
                     (p, q) if same(p, q) => Some(std::cmp::Ordering::Equal),
                     _ => None,
                 },

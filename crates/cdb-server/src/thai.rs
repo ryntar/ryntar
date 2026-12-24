@@ -239,7 +239,7 @@ struct Data {
 }
 
 fn data() -> &'static Data {
-    static D: std::sync::LazyLock<Data> = std::sync::LazyLock::new(|| Data {
+    static D: cdb_common::sync::LazyLock<Data> = cdb_common::sync::LazyLock::new(|| Data {
         sentence: Rules::read(SENTENCE_RULES),
         word: Rules::read(WORD_RULES),
         dictionary: Dictionary::read(DICTIONARY),

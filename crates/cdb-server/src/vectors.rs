@@ -14,17 +14,19 @@
 //!
 //! `cosine` float vectors are stored normalised with their length, as Elasticsearch does, and read back as
 //! the product of the two — which is also what `fields` and a rehydrated `_source` print.
+use crate::btree::BTreeSet;
 use crate::error::{EsError, EsResult};
 use crate::hnsw;
 use crate::index::{Index, ParsedDoc, SegState, Val};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{Res, ShardCtx, Q};
 use crate::search::{SearchReq, ShardExec, SourceFilter};
+use cdb_common::sync::{Arc, Mutex};
 use cdb_format::storage::Storage;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Largest `dims` of a float or byte vector, and of a bit vector.
 const MAX_DIMS: u32 = 4096;
@@ -403,8 +405,8 @@ fn check_options_dims(ty: &str, dims: u32) -> Result<(), String> {
 }
 
 /// The parameters of a definition as `_mapping` prints them.
-fn printed(path: &str, spec: &VecSpec, o: &Map<String, J>) -> EsResult<std::collections::BTreeMap<String, J>> {
-    let mut extra = std::collections::BTreeMap::new();
+fn printed(path: &str, spec: &VecSpec, o: &Map<String, J>) -> EsResult<crate::btree::BTreeMap<String, J>> {
+    let mut extra = crate::btree::BTreeMap::new();
     for (k, x) in o {
         match k.as_str() {
             "type" | "dims" | "element_type" | "index" | "similarity" | "index_options" => {}
@@ -790,20 +792,8 @@ pub fn index_value(index: &Index, f: &FieldDef, spec: &VecSpec, v: &J, out: &mut
     if spec.dims == 0 {
         // the first vector of the field decides its dimensions
         let bits = if spec.elem == Elem::Bit { 8 } else { 1 };
-        let mut m = index
-            .mapping
-            .write()
-            .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
-        if let Some(def) = m.fields.get_mut(&f.path) {
-            if matches!(&def.ty, FType::DenseVector(s) if s.dims == 0) {
-                if crate::mapping::is_fixed() {
-                    return Err(crate::mapping::not_agreed(&f.path));
-                }
-                set_dims(def, (raw.len() * bits) as u32)?;
-            }
-            if let FType::DenseVector(s) = &def.ty {
-                spec = std::borrow::Cow::Owned(s.clone());
-            }
+        if let Some(known) = index.first_dims(&f.path, |def| set_dims(def, (raw.len() * bits) as u32))? {
+            spec = std::borrow::Cow::Owned(known);
         }
     }
     let val = stored_form(&spec, raw, |got| {
@@ -967,14 +957,12 @@ pub fn hit_source(index: &Index, raw: &[u8], filter: &SourceFilter, exclude: Opt
         return Ok(None);
     }
     let mut src: J = serde_json::from_slice(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-    let includes: &[String] = match filter {
+    let includes = match filter {
         SourceFilter::Filter { includes, .. } => includes,
-        _ => &[],
+        _ => &crate::masks::Masks::default(),
     };
     for (f, spec) in fields {
-        let named = includes
-            .iter()
-            .any(|p| crate::util::wildcard(p, &f.path) || f.path.starts_with(&format!("{p}.")));
+        let named = includes.meet(&f.path) || includes.above(&f.path);
         let strip = exclude.unwrap_or(true) && !named;
         // a vector that is not indexed, or of an index that keeps vectors, is in `_source` as written
         let as_written = kept_in_source || spec.is_some_and(|s| s.sim.is_none());
@@ -1236,9 +1224,9 @@ pub fn source_wants_vectors(index: &Index, filter: &SourceFilter, exclude: Optio
     if exclude == Some(false) {
         return true;
     }
-    let includes: &[String] = match filter {
+    let includes = match filter {
         SourceFilter::Filter { includes, .. } => includes,
-        _ => &[],
+        _ => &crate::masks::Masks::default(),
     };
     if includes.is_empty() {
         return false;
@@ -1246,9 +1234,7 @@ pub fn source_wants_vectors(index: &Index, filter: &SourceFilter, exclude: Optio
     let mapping = index.mapping();
     mapping.fields.values().any(|f| {
         (matches!(f.ty, FType::DenseVector(_)) || crate::sparse::is_sparse(f))
-            && includes
-                .iter()
-                .any(|p| crate::util::wildcard(p, &f.path) || f.path.starts_with(&format!("{p}.")))
+            && (includes.meet(&f.path) || includes.above(&f.path))
     })
 }
 
@@ -1310,6 +1296,19 @@ impl VecCol {
     #[inline]
     fn mag(&self, ord: usize) -> f32 {
         self.mags.as_ref().map_or(1.0, |m| m[ord])
+    }
+
+    /// The vectors as they were before they were written, for a graph of them.
+    fn into_buf(self, d: &VecDir) -> FieldBuf {
+        let mut buf = FieldBuf::new(d.col, d.elem, self.width);
+        buf.rows = self.rows.unwrap_or_else(|| (0..self.count as u32).collect());
+        buf.mags = self.mags.unwrap_or_default();
+        match self.data {
+            VecData::F32(v) => buf.floats = v,
+            VecData::I8(v) => buf.bytes = v.into_iter().map(|x| x as u8).collect(),
+            VecData::Bits(v) => buf.bytes = v,
+        }
+        buf
     }
 
     /// Memory the column occupies (its weight in the cache).
@@ -1498,30 +1497,154 @@ fn graph_built(
     Some((bytes, quant))
 }
 
-/// The graphs of a new segment, built after it: (storage, base path, per field its vectors, graph parameters
-/// and similarity).
-type GraphJob = (
-    Arc<dyn Storage>,
-    String,
-    Vec<(FieldBuf, Option<hnsw::Params>, Option<Sim>)>,
-);
+/// The vectors of a field that is to have a graph.
+enum Source {
+    /// as they were written with the segment
+    Buf(FieldBuf),
+    /// to be read from the file of the segment
+    File(VecDir),
+}
+
+/// The graphs of a segment, built after it.
+struct GraphJob {
+    storage: Arc<dyn Storage>,
+    base: String,
+    fields: Vec<(Source, Option<hnsw::Params>, Option<Sim>)>,
+}
+
+impl GraphJob {
+    /// (the same path is there in the storage of every server in the process)
+    fn key(&self) -> (usize, String) {
+        (Arc::as_ptr(&self.storage).cast::<()>() as usize, self.base.clone())
+    }
+
+    /// Keeps where the vectors are, and not the vectors.
+    fn without_vectors(&mut self, dirs: &[VecDir]) {
+        for (source, ..) in &mut self.fields {
+            if let Source::Buf(b) = source {
+                if let Some(d) = dirs.iter().find(|d| d.col == b.col) {
+                    *source = Source::File(d.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The jobs that are queued, being built, or wait for memory: a segment has one.
+static GRAPHS_KNOWN: Mutex<BTreeSet<(usize, String)>> = Mutex::new(BTreeSet::new());
+
+/// How long after it was refused for want of memory a graph is tried again.
+const GRAPH_AGAIN: Duration = Duration::from_secs(20);
+
+fn queue_graphs(job: GraphJob, dirs: Vec<VecDir>) {
+    let known = || GRAPHS_KNOWN.lock().unwrap_or_else(|p| p.into_inner());
+    let key = job.key();
+    if !known().insert(key.clone()) {
+        return;
+    }
+    GRAPHS_PENDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sent = GRAPH_JOBS.lock().is_ok_and(|tx| tx.send((job, dirs)).is_ok());
+    if !sent {
+        GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        known().remove(&key);
+    }
+}
+
+/// Queues the graphs a segment that is opened should have and has not: the server ended before they were built.
+pub fn queue_missing(seg: &crate::index::Seg, mapping: &crate::mapping::Mapping) {
+    let fields: Vec<_> = seg
+        .vectors
+        .iter()
+        .filter(|d| graph_expected(d))
+        .filter_map(|d| {
+            let def = mapping.fields.values().find(|f| f.col == d.col)?;
+            let FType::DenseVector(spec) = &def.ty else { return None };
+            Some((Source::File(d.clone()), Some(graph_params(def)?), Some(spec.sim?)))
+        })
+        .collect();
+    let base = seg.vec_base();
+    // (one that cannot be looked for is not missing)
+    if fields.is_empty() || seg.storage().exists(&format!("{base}vgr")).unwrap_or(true) {
+        return;
+    }
+    let job = GraphJob {
+        storage: seg.storage().clone(),
+        base,
+        fields,
+    };
+    queue_graphs(job, seg.vectors.clone());
+}
 
 /// Graphs of flushed segments are built by one background thread, oldest first, and appear as `{base}.vgr`
 /// when done: a flush (and a refresh waiting for it) does not wait for them, and until then the segment is
-/// scanned exactly. A segment merged away in the meantime is skipped (its vector file is gone).
-static GRAPH_JOBS: std::sync::LazyLock<Mutex<std::sync::mpsc::Sender<GraphJob>>> = std::sync::LazyLock::new(|| {
-    let (tx, rx) = std::sync::mpsc::channel::<GraphJob>();
-    let _ = std::thread::Builder::new().name("vector-graphs".into()).spawn(move || {
-        for (storage, base, fields) in rx {
-            // while kNN searches run, graphs of new segments are built behind them (the searches scan those
-            // segments meanwhile); otherwise (a load) at the thread's own class, keeping pace with the writes
-            hnsw::set_utility_qos(searched_lately());
-            build_later(&*storage, &base, &fields);
-            GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        }
+/// scanned exactly. A segment merged away in the meantime is skipped (its vector file is gone). One that is refused for
+/// want of memory is tried again later.
+static GRAPH_JOBS: cdb_common::sync::LazyLock<Mutex<cdb_common::sync::mpsc::Sender<(GraphJob, Vec<VecDir>)>>> =
+    cdb_common::sync::LazyLock::new(|| {
+        let (tx, rx) = cdb_common::sync::mpsc::channel::<(GraphJob, Vec<VecDir>)>();
+        let _ = cdb_common::thread::Builder::new()
+            .name("vector-graphs".into())
+            .spawn(move || {
+                let mut again: std::collections::VecDeque<(Instant, GraphJob, usize)> = Default::default();
+                loop {
+                    let wait = again.front().map(|(at, ..)| at.saturating_duration_since(Instant::now()));
+                    let server = || SERVERS.load(std::sync::atomic::Ordering::SeqCst);
+                    let (mut job, dirs, of) = match rx.recv_timeout(wait.unwrap_or(Duration::from_secs(3600))) {
+                        Ok((job, dirs)) => (job, Some(dirs), server()),
+                        Err(cdb_common::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(_) => match again.pop_front() {
+                            Some((_, job, of)) => {
+                                // (counted before the look at the server: that waits for those that are counted)
+                                GRAPHS_PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let gone = of != server();
+                                if gone || crate::memgov::GOV.writes_wait() {
+                                    match gone {
+                                        true => {
+                                            GRAPHS_KNOWN
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .remove(&job.key());
+                                        }
+                                        false => again.push_back((Instant::now() + GRAPH_AGAIN, job, of)),
+                                    }
+                                    GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                    continue;
+                                }
+                                (job, None, of)
+                            }
+                            None => continue,
+                        },
+                    };
+                    // while kNN searches run, graphs of new segments are built behind them (the searches scan those
+                    // segments meanwhile); otherwise (a load) at the thread's own class, keeping pace with the writes
+                    hnsw::set_utility_qos(searched_lately());
+                    let built = crate::memgov::job(|| {
+                        build_later(&job);
+                        Ok(())
+                    });
+                    match built {
+                        // (without the memory for it the segment is scanned meanwhile)
+                        Err(e) => {
+                            let _ = job.storage.delete(&format!("{}vgr.tmp", job.base));
+                            if let Some(dirs) = &dirs {
+                                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a segment has no graph of its vectors yet"; segment = job.base.as_str(), error = e.reason.as_str());
+                                job.without_vectors(dirs);
+                            }
+                            again.push_back((Instant::now() + GRAPH_AGAIN, job, of));
+                        }
+                        Ok(()) => {
+                            GRAPHS_KNOWN
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&job.key());
+                        }
+                    }
+                    // (those that wait for memory hold nothing up)
+                    GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        Mutex::new(tx)
     });
-    Mutex::new(tx)
-});
 
 /// Segments whose graphs are queued or being built.
 static GRAPHS_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1532,15 +1655,27 @@ pub fn graphs_pending() -> usize {
 }
 
 /// One job of [`GRAPH_JOBS`].
-fn build_later(storage: &dyn Storage, base: &str, fields: &[(FieldBuf, Option<hnsw::Params>, Option<Sim>)]) {
+fn build_later(job: &GraphJob) {
+    let (storage, base) = (&*job.storage, job.base.as_str());
     let vec = format!("{base}vec");
-    if !storage.exists(&vec).unwrap_or(false) {
+    // (the graph is there where only what comes after it was refused)
+    if !storage.exists(&vec).unwrap_or(false) || storage.exists(&format!("{base}vgr")).unwrap_or(false) {
         return;
     }
-    let built: Vec<(u32, Vec<u8>, Option<(f32, Vec<i8>)>)> = fields
-        .iter()
-        .filter_map(|(buf, params, sim)| graph_built(buf, *params, *sim, FLUSH_THREADS).map(|(g, q)| (buf.col, g, q)))
-        .collect();
+    let one = |buf: &FieldBuf, params: &Option<hnsw::Params>, sim: &Option<Sim>| {
+        graph_built(buf, *params, *sim, FLUSH_THREADS).map(|(g, q)| (buf.col, g, q))
+    };
+    let mut built: Vec<(u32, Vec<u8>, Option<(f32, Vec<i8>)>)> = Vec::new();
+    for (source, params, sim) in &job.fields {
+        match source {
+            Source::Buf(buf) => built.extend(one(buf, params, sim)),
+            Source::File(d) => match read_col(storage, base, d) {
+                Ok(c) => built.extend(one(&c.into_buf(d), params, sim)),
+                // (a search tells of it)
+                Err(_) => return,
+            },
+        }
+    }
     if built.is_empty() {
         return;
     }
@@ -1561,18 +1696,30 @@ fn build_later(storage: &dyn Storage, base: &str, fields: &[(FieldBuf, Option<hn
     if !searched_lately() {
         return;
     }
-    for (col, bytes, quant) in built {
-        if let Some(graph) = bytes.get(4..).and_then(hnsw::Graph::decode) {
-            stage_fresh(
-                base,
-                col,
-                VecGraph {
-                    graph: Some(graph),
-                    quant,
-                },
-            );
+    // (without the memory for it that search reads the file)
+    let _ = crate::memgov::guarded(|| {
+        for (col, bytes, quant) in built {
+            if let Some(graph) = bytes.get(4..).and_then(hnsw::Graph::decode) {
+                stage_fresh(
+                    base,
+                    col,
+                    VecGraph {
+                        graph: Some(graph),
+                        quant,
+                    },
+                );
+            }
         }
-    }
+        Ok(())
+    });
+}
+
+/// Counts the servers this process has had: the jobs that wait for memory are of one of them.
+static SERVERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The server closes: a graph that waits for memory is not built behind it. (The next start builds it.)
+pub fn forget_waiting() {
+    SERVERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Graphs of flushed segments just built, with their int8 forms, waiting for the first search of their
@@ -1683,17 +1830,17 @@ pub fn write_built(
         w.add(&buf, rows)?;
         let params = graph_params(def);
         if params.is_some() && buf.rows.len() >= GRAPH_MIN {
-            later.push((buf, params, spec.sim));
+            later.push((Source::Buf(buf), params, spec.sim));
         }
     }
     let dirs = w.finish()?;
     if !later.is_empty() {
-        if let Ok(tx) = GRAPH_JOBS.lock() {
-            GRAPHS_PENDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if tx.send((storage.clone(), base.to_string(), later)).is_err() {
-                GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        let job = GraphJob {
+            storage: storage.clone(),
+            base: base.to_string(),
+            fields: later,
+        };
+        queue_graphs(job, dirs.clone());
     }
     Ok(dirs)
 }
@@ -1801,6 +1948,13 @@ pub fn read_col(storage: &dyn Storage, base: &str, d: &VecDir) -> EsResult<VecCo
 }
 
 // ------------------------------------------------------------------ graphs
+
+/// About the bytes the links of a vector take while the graph of the field is built.
+pub fn link_bytes(def: Option<&FieldDef>) -> u64 {
+    // (200 with the 16 links there are if nothing is said)
+    def.and_then(graph_params)
+        .map_or(200, |p| 200 * p.m.max(16) as u64 / 16)
+}
 
 /// Graph parameters of a field, `None` — the field gets no graph (not indexed, or a `flat` type).
 fn graph_params(def: &FieldDef) -> Option<hnsw::Params> {
@@ -3002,7 +3156,10 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         match segs.len() > 1 && !segs.iter().all(|st| st.seg.vector_col_cached(f.col)) {
             true => {
                 use rayon::prelude::*;
-                segs.par_iter().map(load).collect::<EsResult<_>>()?
+                let mode = crate::exec::Mode::current();
+                segs.par_iter()
+                    .map(|st| mode.run(|| load(st)))
+                    .collect::<EsResult<_>>()?
             }
             false => segs.iter().map(load).collect::<EsResult<_>>()?,
         };
@@ -3126,9 +3283,11 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
                 *slot = Some(done);
             }
         };
+        // (the filters of the clause look at the clock of this search, and not at that of one whose thread helps)
+        let mode = crate::exec::Mode::current();
         rayon::scope(|s| {
             for _ in 1..jobs.len().min(rayon::current_num_threads()) {
-                s.spawn(|_| work());
+                s.spawn(|_| mode.run(work));
             }
             work();
         });
@@ -3301,7 +3460,7 @@ fn nearest_objects(
     let threshold = q.similarity.map(|s| score_threshold(spec, sim, s));
     // the level the objects are gathered to, and where filters on what encloses them are evaluated
     let up = ctx.scope.as_ref().and_then(|s| s.up.as_deref());
-    let documents = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, false);
+    let documents = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, false).with_names(ctx.names());
     let own: Vec<bool> = q.filter.iter().map(|q| about_objects(q, path, ctx.mapping)).collect();
     let mut base = 0i64;
     let jobs: Vec<(usize, i64)> = segs
@@ -3437,7 +3596,8 @@ fn nearest_objects(
     };
     let parts: Vec<Vec<Worst>> = {
         use rayon::prelude::*;
-        jobs.par_iter().map(one).collect::<EsResult<_>>()?
+        let mode = crate::exec::Mode::current();
+        jobs.par_iter().map(|j| mode.run(|| one(j))).collect::<EsResult<_>>()?
     };
     let mut top = TopK {
         k,
@@ -3709,6 +3869,7 @@ pub fn search(
         // (the first pass's response is read only when profiling)
         first.page_only = !req.profile;
         first.deadline = req.deadline;
+        first.until = req.until;
         first.indices_boost = req.indices_boost.clone();
         let trace = crate::obs::current();
         let t_first = crate::obs::clock(&trace);

@@ -19,10 +19,20 @@
 //! by that count the process is measured anew: freed memory that is used again was counted twice. Where a function
 //! that returns no error takes the memory, [`tick`] ends the request ([`guarded`]).
 //!
+//! These looks stand where much memory is expected. What a request makes of its own text (lists of copies, trees of
+//! JSON, strings that double) comes from anywhere, so the last word is with the [`Allocator`]: within [`stoppable`]
+//! work an allocation that does not fit is refused, and that ends the request with the same error, as an exception of
+//! ClickHouse's `operator new` or an error of PostgreSQL's `palloc` does. Every request of a client is such work
+//! ([`request`]) until it begins to change what others see ([`commit`], called where indices, the catalog and the state
+//! of the cluster are changed), as a transaction of PostgreSQL is until its critical section. Parts of it that change
+//! nothing may be stoppable after that too (the next document of a bulk). Critical sections ([`cdb_common::sync`]) and
+//! [`acknowledged`] work never are. Code within stoppable work may be left at any allocation: what it has to put back
+//! it puts back in a `Drop`.
+//!
 //! On systems without `/proc` nothing is measured, only the sizes apply.
 use crate::error::{EsError, EsResult};
+use cdb_common::sync::{Condvar, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// The memory limit from which on buffers and parallelism have their full sizes.
@@ -133,11 +143,35 @@ pub fn sizes() -> Sizes {
 /// Bytes the allocator gave out less those given back, without what the threads still hold in [`DELTA`].
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 
-/// A thread adds its sum to [`LIVE`] once it is this far from zero.
+/// A thread adds its sum to [`LIVE`] once it is this far from zero: no more than [`DELTA_MAX`], and the less the more
+/// threads there are. With ten thousand connections the rest of each would be more memory than there is.
+#[inline]
+fn share() -> isize {
+    cdb_common::thread::share() as isize
+}
+
 const DELTA_MAX: isize = 256 << 10;
 
 thread_local! {
     static DELTA: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`DELTA`] of a thread whose work is done: it is this far from zero with everything, and counts each at once.
+const ENDED: isize = isize::MIN / 2;
+
+/// A thread ends: what it has not counted yet would be missing for good, one way or the other. A server that had ten
+/// thousand connections would seem to use a gigabyte that it does not have, or to have one that it uses.
+fn thread_ends() {
+    let _ = DELTA.try_with(|d| LIVE.fetch_add(uncounted(d.replace(ENDED)), Ordering::Relaxed));
+}
+
+/// What [`DELTA`] says.
+fn uncounted(delta: isize) -> isize {
+    if delta == ENDED {
+        0
+    } else {
+        delta
+    }
 }
 
 /// For the allocator of the program: `n` bytes were taken (given back: less than zero).
@@ -146,13 +180,598 @@ pub fn allocated(n: isize) {
     // (a thread that ends may still free memory: that is not counted)
     let _ = DELTA.try_with(|d| {
         let sum = d.get() + n;
-        if sum.unsigned_abs() < DELTA_MAX as usize {
+        if sum.unsigned_abs() < share() as usize {
             d.set(sum);
+        } else if d.get() == ENDED {
+            LIVE.fetch_add(n, Ordering::Relaxed);
         } else {
             d.set(0);
+            if n < 0 {
+                meter(sum);
+            }
             LIVE.fetch_add(sum, Ordering::Relaxed);
+            cdb_common::holders::took(sum);
         }
     });
+}
+
+/// [`allocated`] before `n` bytes are taken, `more` of them in addition to what is given back for them; `false`: they
+/// are refused and not counted.
+#[inline]
+fn admitted(n: usize, more: isize) -> bool {
+    if n == 0 {
+        // (it gets smaller)
+        allocated(more);
+        return true;
+    }
+    let near = DELTA.try_with(|d| {
+        let sum = d.get() + more;
+        let step = share() as usize;
+        let near = n < step && sum.unsigned_abs() < step;
+        if near {
+            d.set(sum);
+        }
+        near
+    });
+    // (a thread that ends counts no more)
+    if near.unwrap_or(true) {
+        return true;
+    }
+    if must_stop(n) {
+        return false;
+    }
+    if STOPPABLE.get() && cdb_common::sync::is_firm() {
+        // (it is only put off: the first allocation after the critical section is looked at)
+        let _ = DELTA.try_with(|d| {
+            let most = share() - 1;
+            let sum = uncounted(d.get()) + more - most;
+            LIVE.fetch_add(sum, Ordering::Relaxed);
+            cdb_common::holders::took(sum);
+            d.set(most);
+        });
+        meter(more);
+        return true;
+    }
+    meter(DELTA.try_with(|d| uncounted(d.get())).unwrap_or(0) + more);
+    allocated(more);
+    true
+}
+
+/// See [`watch_unstoppable`].
+static WATCH: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Bytes the thread took since it could last be ended.
+    static TAKEN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// For tests: work that cannot be ended and takes more than `most` bytes is told on the standard error output, with
+/// where it is ([`UNSTOPPABLE`]). A request that is refused nowhere is one that may end the server.
+pub fn watch_unstoppable(most: usize) {
+    WATCH.store(most, Ordering::Relaxed);
+}
+
+/// Whether [`watch_unstoppable`] is on.
+pub fn is_watched() -> bool {
+    WATCH.load(Ordering::Relaxed) != 0
+}
+
+/// What the report of [`watch_unstoppable`] begins with.
+pub const UNSTOPPABLE: &str = "UNSTOPPABLE";
+
+/// `n` more bytes are taken by a thread, those before counted in pieces of [`DELTA_MAX`].
+#[inline]
+fn meter(n: isize) {
+    if WATCH.load(Ordering::Relaxed) != 0 {
+        metered(n);
+    }
+}
+
+#[cold]
+fn metered(n: isize) {
+    if INNER.get() {
+        return;
+    }
+    if STOPPABLE.get() && may_end() {
+        TAKEN.set(TAKEN.get().min(0));
+        return;
+    }
+    // (accepted data, and segments built of it: what a document may become is limited where it comes in; what the
+    // masters have decided: a command is refused before it is proposed; and the client of the tests)
+    if must() {
+        return;
+    }
+    // (less than zero: what there is room for already, see `granted`)
+    let had = TAKEN.get();
+    let sum = (had + n).max(had.min(0));
+    TAKEN.set(sum);
+    if sum > WATCH.load(Ordering::Relaxed) as isize {
+        // (once for each place it is passed at; the report allocates too)
+        TAKEN.set(isize::MIN / 2);
+        let known = std::thread::current().name().is_some_and(|n| {
+            ["build-", "raft", "state-sync", "no_request"]
+                .iter()
+                .any(|p| n.starts_with(p))
+        });
+        if known {
+            TAKEN.set(0);
+            return;
+        }
+        let soon = STOPPABLE.get();
+        with_stop(false, || {
+            eprintln!(
+                "{UNSTOPPABLE} {} bytes on `{}`{}{}{}\n{}",
+                sum,
+                std::thread::current().name().unwrap_or(""),
+                if must() { ", acknowledged" } else { "" },
+                if soon { ", stoppable" } else { "" },
+                if cdb_common::sync::is_firm() { ", firm" } else { "" },
+                std::backtrace::Backtrace::force_capture()
+            )
+        });
+        TAKEN.set(0);
+    }
+}
+
+/// There is no memory at all, or none for work that must not be ended: the process ends, and says where. That takes
+/// memory, too, and locks: if there is none for it either it ends without, instead of waiting for itself.
+#[cold]
+fn last_words() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static SAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if SAYS.get() {
+        std::process::abort();
+    }
+    if SAID.swap(true, Ordering::Relaxed) {
+        // (another thread has begun)
+        std::thread::sleep(Duration::from_secs(5));
+        std::process::abort();
+    }
+    SAYS.set(true);
+}
+
+/// The next of the parts of a request that each have a limit: what the ones before it made is counted elsewhere.
+pub fn next_part() {
+    TAKEN.set(TAKEN.get().min(0));
+}
+
+/// The longest document that can be written out again once it is accepted, in bytes: it is there as it came, in a block
+/// and compressed, and beside it what its fields are.
+pub fn longest_doc() -> usize {
+    match GOV.ceiling() {
+        0 => usize::MAX,
+        c => c / 100 * REFUSE / 5,
+    }
+}
+
+/// Room for `bytes` was found: they are not told of when they are taken.
+pub fn granted(bytes: usize) {
+    if WATCH.load(Ordering::Relaxed) != 0 {
+        TAKEN.set(TAKEN.get() - bytes as isize);
+    }
+}
+
+thread_local! {
+    /// Whether a [`command`] runs.
+    static IN_COMMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`inner`].
+    static INNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`stoppable`].
+    static STOPPABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the [`request`] of the thread has asked for with [`reserve`].
+    static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What the requests around this one have asked for: a command of a script, or a step of a command, that finds room
+    /// must not find that.
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// See [`request`].
+    static PHASE: std::cell::Cell<Phase> = const { std::cell::Cell::new(Phase::None) };
+    /// how often a [`request`] of the thread came to a [`commit`]
+    static COMMITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// See [`note_change`].
+    static NOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// An allocation of the thread was refused just now.
+    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether an allocation that fails ends only the request (see [`end_requests`]).
+static HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// From now on a refused allocation ends the request that asked for it, where the program has an [`Allocator`] and is
+/// built with the permission `cdb-alloc` needs; otherwise the log says that a request may end the server.
+pub fn end_requests() {
+    let hooked = cdb_alloc::on_failure(|| {
+        if !REFUSED.get() {
+            last_words();
+        }
+        // (what the error itself takes is not refused: that would end in here again)
+        let e = with_stop(false, || {
+            let refused = REFUSED.replace(false);
+            if !refused {
+                // (the process ends: say where)
+                eprintln!(
+                    "{} bytes in use of {}, within a part of a request that cannot be ended{}{}\n{}",
+                    GOV.used(),
+                    GOV.ceiling(),
+                    if must() { ", acknowledged" } else { "" },
+                    if cdb_common::sync::is_firm() { ", firm" } else { "" },
+                    std::backtrace::Backtrace::force_capture()
+                );
+            }
+            refused.then(|| GOV.search_error("<request>"))
+        });
+        if let Some(e) = e {
+            raise(e);
+        }
+    });
+    cdb_common::thread::at_end(thread_ends);
+    // (an allocation this large is counted at once)
+    let probe = std::hint::black_box(vec![1u8; 2 * DELTA_MAX as usize]);
+    let ours = LIVE.load(Ordering::Relaxed) != 0;
+    drop(probe);
+    let missing = match (ours, hooked) {
+        (true, true) => None,
+        (false, _) => Some("the global allocator of the program is not a cdb_server::Allocator"),
+        (_, false) => Some("built without RUSTC_BOOTSTRAP=cdb_alloc (see .cargo/config.toml)"),
+    };
+    if let Some(why) = missing {
+        cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn,
+            "a request that takes more memory than there is may end the server"; reason = why);
+    }
+    HOOKED.store(hooked, Ordering::Relaxed);
+}
+
+/// Whether an allocation of `n` bytes that would be made now has to be refused.
+#[cold]
+fn must_stop(n: usize) -> bool {
+    if !STOPPABLE.get() || !HOOKED.load(Ordering::Relaxed) || !may_end() {
+        return false;
+    }
+    // (looking takes a little memory, too)
+    STOPPABLE.set(false);
+    // (what follows the commit has its room: a copy made before it must not use that up)
+    let kept = if PHASE.get() == Phase::Open { ASKED.get() } else { 0 };
+    let fits = has_room(n.saturating_add(kept).saturating_add(HELD.get()));
+    STOPPABLE.set(true);
+    REFUSED.set(!fits);
+    !fits
+}
+
+/// Whether an error may be sent up from here ([`raise`]).
+#[inline]
+pub(crate) fn may_raise() -> bool {
+    STOPPABLE.get() && may_end()
+}
+
+/// Whether the work of this thread may be ended where it is, if it is stoppable.
+#[inline]
+fn may_end() -> bool {
+    // (an unwinding out of a `Drop` that runs in another one ends the process)
+    !must() && !cdb_common::sync::is_firm() && !std::thread::panicking()
+}
+
+/// Runs work that may be ended at any allocation (see the module documentation); the error arrives at [`guarded`].
+pub fn stoppable<T>(f: impl FnOnce() -> T) -> T {
+    with_stop(true, f)
+}
+
+/// Runs work that must not be ended within [`stoppable`] work.
+pub fn unstoppable<T>(f: impl FnOnce() -> T) -> T {
+    with_stop(false, f)
+}
+
+/// Whether the thread works on a request, and how far that is.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    None,
+    /// a thread of a pool that runs nothing but reading work (see [`always_stoppable`])
+    Reads,
+    /// it has changed nothing yet
+    Open,
+    Changed,
+}
+
+/// Runs a request: it may be ended at any allocation until it calls [`commit`]. The error arrives at [`guarded`].
+pub fn request<T>(f: impl FnOnce() -> T) -> T {
+    struct Back {
+        phase: Phase,
+        stoppable: bool,
+        asked: usize,
+        held: usize,
+        taken: isize,
+        inner: bool,
+    }
+    impl Drop for Back {
+        fn drop(&mut self) {
+            INNER.set(self.inner);
+            let changed = has_changed();
+            PHASE.set(self.phase);
+            ASKED.set(self.asked);
+            HELD.set(self.held);
+            // (what the one around it has room for it still has, but for what this one took of it)
+            TAKEN.set(match self.phase {
+                Phase::None => 0,
+                _ => TAKEN.get().max(self.taken),
+            });
+            STOPPABLE.set(self.stoppable);
+            // (a request within another one: what it changed, that one has changed)
+            if changed && matches!(self.phase, Phase::Open | Phase::Changed) {
+                commit();
+            }
+        }
+    }
+    let (asked, held) = (ASKED.replace(0), HELD.get());
+    HELD.set(held.saturating_add(asked));
+    let _back = Back {
+        phase: PHASE.replace(Phase::Open),
+        stoppable: STOPPABLE.replace(true),
+        asked,
+        held,
+        taken: TAKEN.get(),
+        inner: INNER.replace(false),
+    };
+    TAKEN.set(match _back.phase {
+        Phase::None => 0,
+        _ => _back.taken.min(0),
+    });
+    // (those of the request before)
+    WAITS.set(None);
+    VAIN.set(None);
+    NOTED.set(false);
+    f()
+}
+
+/// How many bytes more fit now. (No limit is known before the governor is set.)
+pub fn left() -> usize {
+    match GOV.ceiling() {
+        0 => usize::MAX,
+        c => (c / 100 * REFUSE).saturating_sub(GOV.used()),
+    }
+}
+
+/// Whether memory is so short that a connection may hold no more than it needs to go on.
+pub fn is_short() -> bool {
+    left() < 1 << 20
+}
+
+/// What a client is told that would hold too much beside the others.
+pub fn too_much_held(bytes: usize) -> EsError {
+    GOV.write_error(bytes)
+}
+
+/// Whether `bytes` more fit, for work that has a cheaper way.
+pub fn fits(bytes: usize) -> bool {
+    with_stop(false, || has_room(bytes))
+}
+
+/// Before the [`commit`] of a [`request`]: what follows it will take about `bytes`, and could not be refused then. The
+/// request ends here if there is no room for them.
+pub fn reserve(bytes: usize) {
+    if PHASE.get() != Phase::Open || !may_raise() {
+        return;
+    }
+    // (what was asked for before is not taken yet)
+    let all = ASKED.get().saturating_add(bytes);
+    if let Err(e) = with_stop(false, || check_room(all.saturating_add(HELD.get()), "request")) {
+        raise(e);
+    }
+    ASKED.set(all);
+    granted(bytes);
+}
+
+/// `bytes` of what was [`reserve`]d are taken now, before the [`commit`].
+pub fn unreserve(bytes: usize) {
+    ASKED.set(ASKED.get().saturating_sub(bytes));
+}
+
+/// The [`request`] of this thread begins to change what others see: from here on it is not ended half way, but for parts
+/// that are [`stoppable`] on their own. Everything that changes an index, the catalog or the state of the cluster calls
+/// it first.
+#[inline]
+pub fn commit() {
+    match PHASE.get() {
+        Phase::Reads => return,
+        Phase::None => {}
+        Phase::Open | Phase::Changed => {
+            PHASE.set(Phase::Changed);
+            COMMITS.set(COMMITS.get().wrapping_add(1));
+        }
+    }
+    // (outside of a request: until the end of the [`stoppable`] part this is in)
+    STOPPABLE.set(false);
+}
+
+/// Runs a step that changes something within a larger piece of work, which goes on as it was before: what follows may
+/// be ended again. Who calls it takes care that the change is told, whatever becomes of the rest.
+pub fn apart<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Phase, bool, u32);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            PHASE.set(self.0);
+            STOPPABLE.set(self.1);
+            COMMITS.set(self.2);
+        }
+    }
+    let _back = Back(PHASE.replace(Phase::None), STOPPABLE.get(), COMMITS.get());
+    f()
+}
+
+/// Runs a change that is only made where things are as they were seen; `false`: they are not, and nothing was changed.
+/// The request then tries again, and may be ended as before.
+pub fn if_unchanged(f: impl FnOnce() -> EsResult<bool>) -> EsResult<bool> {
+    let r = apart(f);
+    if !matches!(r, Ok(false)) {
+        commit();
+    }
+    r
+}
+
+/// Runs a short last step of a long job, one that must not be left half way, and then the job goes on as before: it may
+/// be ended again. A job that takes long (a snapshot, a restore) is made of work that may be ended anywhere, because
+/// what it has done so far is taken back when it is dropped, and of such steps.
+pub fn step<T>(f: impl FnOnce() -> T) -> T {
+    apart(|| {
+        commit();
+        with_stop(false, f)
+    })
+}
+
+/// Runs a job on a thread of its own: like a [`request`], and its error is here.
+pub fn job<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
+    guarded(|| request(f))
+}
+
+/// Whether the request of this thread has begun to change something ([`commit`], [`note_change`]).
+pub fn has_changed() -> bool {
+    PHASE.get() == Phase::Changed || NOTED.get()
+}
+
+/// The request has changed something in a step [`apart`]: it can still be ended, but its answer has to say so.
+pub fn note_change() {
+    NOTED.set(true);
+}
+
+/// Runs a command of the kv module as a [`request`]; why it was ended, if it was. One that takes little never is, however
+/// short memory is: the keys can be read, and removed.
+pub fn command(f: &mut dyn FnMut()) -> Option<String> {
+    let _ = DELTA.try_with(|d| {
+        // (what the thread took before this one is counted before it)
+        if d.get() > share() / 2 {
+            LIVE.fetch_add(d.replace(0), Ordering::Relaxed);
+        }
+    });
+    // (the command runs in no other: a script or a transaction is one, too)
+    struct Outermost(bool, bool);
+    impl Drop for Outermost {
+        fn drop(&mut self) {
+            IN_COMMAND.set(!self.0);
+            INNER.set(self.1);
+        }
+    }
+    let outermost = Outermost(!IN_COMMAND.replace(true), INNER.replace(false));
+    let before = TAKEN.get();
+    let mut left = 0;
+    let vain = VAIN.get();
+    let done = guarded(|| {
+        request(|| {
+            VAIN.set(vain);
+            // (a script or a transaction runs many, with the keys locked: each does not wait anew. See `begin`)
+            WAITS.set(WAITED.get());
+            f();
+            left = TAKEN.get();
+        });
+        Ok(())
+    });
+    // (the journal and the replicas get what it did after this: a part of what it takes. Of a script they get what all
+    // its commands did: the last one that asked asked for that, too)
+    if outermost.0 {
+        TAKEN.set(if outermost.1 && left >= 0 { before + left } else { left });
+    }
+    done.err().map(|e| e.reason)
+}
+
+/// Whether there is room for `bytes` that work outside of a [`command`], or around one, takes now; why there is not. What
+/// it has room for already stays.
+pub fn asks(bytes: usize) -> Option<String> {
+    let before = TAKEN.get();
+    let no = command(&mut || reserve(bytes));
+    TAKEN.set(before);
+    if no.is_none() {
+        granted(bytes);
+    }
+    no
+}
+
+/// Runs an interpreter: what it takes has a limit of its own and is not told of ([`watch_unstoppable`]), but for what the
+/// commands it calls take.
+pub fn inner<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            INNER.set(self.0);
+        }
+    }
+    let _back = Back(INNER.replace(true));
+    f()
+}
+
+/// `new` bytes are taken from another allocator than that of the program, for `old` that were taken there before. False:
+/// they are refused.
+pub fn takes(new: usize, old: usize) -> bool {
+    let grows = if new > old { new } else { 0 };
+    admitted(grows, new as isize - old as isize)
+}
+
+fn with_stop<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Back(bool, u32);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            // (a part that has begun to change things leaves a request that must not be ended; one that has changed
+            // nothing itself leaves what is around it as it was, also after a change before that)
+            STOPPABLE.set(self.0 && COMMITS.get() == self.1);
+        }
+    }
+    let _back = Back(STOPPABLE.replace(on), COMMITS.get());
+    f()
+}
+
+/// For the threads of a pool that runs nothing but stoppable work.
+pub fn always_stoppable() {
+    PHASE.set(Phase::Reads);
+    STOPPABLE.set(true);
+}
+
+/// Whether this thread is within [`stoppable`] work.
+pub fn is_stoppable() -> bool {
+    STOPPABLE.get()
+}
+
+/// Work for another thread that is as [`stoppable`] there as it is here.
+pub fn along<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let on = STOPPABLE.get();
+    move || with_stop(on, f)
+}
+
+/// The allocator of the program around `A`: counts for the governor what it gives out and refuses what a
+/// [`stoppable`] request must not have.
+pub struct Allocator<A>(pub A);
+
+// SAFETY: every call goes on to the allocator inside as it is or fails; counting takes no memory, and looking at the
+// memory asks this allocator again only outside of stoppable work, which ends the recursion
+unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Allocator<A> {
+    #[inline]
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        if !admitted(l.size(), l.size() as isize) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller's contract
+        unsafe { self.0.alloc(l) }
+    }
+    #[inline]
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if !admitted(l.size(), l.size() as isize) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller's contract
+        unsafe { self.0.alloc_zeroed(l) }
+    }
+    #[inline]
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        allocated(-(l.size() as isize));
+        // SAFETY: the caller's contract
+        unsafe { self.0.dealloc(p, l) }
+    }
+    #[inline]
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, size: usize) -> *mut u8 {
+        // (what grows is copied: both are there meanwhile)
+        let new = if size > l.size() { size } else { 0 };
+        if !admitted(new, size as isize - l.size() as isize) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller's contract
+        unsafe { self.0.realloc(p, l, size) }
+    }
 }
 
 /// The measured memory against its ceiling, and who waits for it.
@@ -197,10 +816,15 @@ impl Gov {
         self.used.load(Ordering::Relaxed).saturating_add(since.max(0) as usize)
     }
 
+    /// Whether writes wait for memory now.
+    pub fn writes_wait(&self) -> bool {
+        self.over(WAIT)
+    }
+
     /// Whether a search has to end: over [`REFUSE`], also by a measurement made now.
     #[inline]
     fn short(&self) -> bool {
-        self.over(REFUSE) && self.looked()
+        self.over(REFUSE) && !must() && self.looked()
     }
 
     #[cold]
@@ -282,11 +906,21 @@ impl Gov {
     /// there is gets in when there is no other.
     fn body(&'static self, bytes: usize, room: usize, limit: Duration) -> Option<BodyRoom> {
         let end = Instant::now() + limit;
+        let mut waits = false;
         let mut g = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
         while self.over(WAIT) || (*g > 0 && g.saturating_add(bytes) > room) {
             let now = Instant::now();
-            if now >= end {
+            // (one that was ended for the memory it holds gives it back now, and one whose client is gone)
+            if now >= end || cdb_common::holders::is_over() {
                 return None;
+            }
+            if !waits {
+                // (as before every wait of a connection)
+                waits = true;
+                drop(g);
+                cdb_common::thread::shed_stack(crate::http::WAITS_WITH);
+                g = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
+                continue;
             }
             g = self
                 .cv
@@ -343,11 +977,71 @@ pub fn settle() {
     GOV.wait(Duration::from_secs(5));
 }
 
+/// [`settle`] between the parts of a request, which has memory itself: where none comes free its other parts are refused.
+/// (To go on, waiting before each, would keep what it has for minutes, and all others from theirs: one that has waited
+/// in vain asks with no `patience`.)
+pub fn settled(bytes: usize, patience: Duration) -> EsResult<()> {
+    if must() || GOV.wait(patience) {
+        Ok(())
+    } else {
+        Err(GOV.write_error(bytes))
+    }
+}
+
+thread_local! {
+    static ACKNOWLEDGED: std::cell::Cell<Kept> = const { std::cell::Cell::new(Kept::New) };
+}
+
+/// Work on writes that were acknowledged before, such as the replay of a journal: an error would lose them, so no
+/// check of this module ends it (on this thread), as in the critical sections of PostgreSQL. It takes no more than
+/// the request did that brought the write.
+pub fn acknowledged<T>(f: impl FnOnce() -> T) -> T {
+    kept(Kept::Must, f)
+}
+
+/// Runs work on what was accepted elsewhere: no limit applies to it, but where there is no memory it may be refused,
+/// because who sent it knows what to do then (the primary copy gives up a replica, which is made anew).
+pub fn accepted<T>(f: impl FnOnce() -> T) -> T {
+    kept(ACKNOWLEDGED.get().max(Kept::Whole), f)
+}
+
+fn kept<T>(how: Kept, f: impl FnOnce() -> T) -> T {
+    struct Back(Kept);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ACKNOWLEDGED.set(self.0);
+        }
+    }
+    let _back = Back(ACKNOWLEDGED.replace(how));
+    f()
+}
+
+/// How the data that the thread works on is to be taken.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kept {
+    /// as what a client sends
+    New,
+    /// see [`accepted`]
+    Whole,
+    /// see [`acknowledged`]
+    Must,
+}
+
+/// Whether the thread is within [`acknowledged`] or [`accepted`]: the limits for new data do not apply.
+pub fn is_acknowledged() -> bool {
+    ACKNOWLEDGED.get() != Kept::New
+}
+
+/// Whether the thread is within [`acknowledged`]: nothing is refused.
+pub fn must() -> bool {
+    ACKNOWLEDGED.get() == Kept::Must
+}
+
 /// At the steps of a search that take memory as they go (buckets, decoded columns): an error like the one of
 /// Elasticsearch's parent circuit breaker once the process is close to its ceiling.
 #[inline]
 pub fn check_search(what: &str) -> EsResult<()> {
-    if GOV.short() {
+    if GOV.short() && !must() {
         return Err(GOV.search_error(what));
     }
     Ok(())
@@ -359,7 +1053,7 @@ struct Raised(EsError);
 /// [`check_search`] where no error can be returned: the request ends here ([`guarded`]).
 #[inline]
 pub fn tick(what: &str) {
-    if GOV.short() {
+    if GOV.short() && may_raise() {
         raise(GOV.search_error(what));
     }
 }
@@ -368,8 +1062,75 @@ pub fn tick(what: &str) {
 #[inline]
 pub fn take(bytes: usize, what: &str) {
     let c = GOV.ceiling();
-    if c != 0 && GOV.used().saturating_add(bytes) > c / 100 * REFUSE {
+    if c != 0 && GOV.used().saturating_add(bytes) > c / 100 * REFUSE && may_raise() {
         if let Err(e) = check_room(bytes, what) {
+            raise(e);
+        }
+        // (only what was asked for: work that cannot be refused takes what it takes)
+    }
+}
+
+/// What is made once and stays (a dictionary): [`take`] for the about `bytes` of it before the first use, and where it is
+/// made nothing is refused.
+pub fn once<T>(it: &'static cdb_common::sync::LazyLock<T>, there: &AtomicBool, bytes: usize, what: &str) -> &'static T {
+    if !there.load(Ordering::Relaxed) {
+        take(bytes, what);
+        granted(bytes);
+        let _ = &**it;
+        there.store(true, Ordering::Relaxed);
+    }
+    it
+}
+
+thread_local! {
+    /// What the thread made in small pieces since the memory was looked at (see [`made`]).
+    static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`take`] for the many small things of a list that may get long: the memory is looked at once a megabyte of them
+/// was counted. It stands where the thing is made, with its size: a count of things says little when their size comes
+/// from the request.
+#[inline]
+pub fn made(bytes: usize, what: &str) {
+    const LOOK: usize = 1 << 20;
+    let n = MADE.get().saturating_add(bytes);
+    MADE.set(if n < LOOK { n } else { 0 });
+    if n >= LOOK {
+        take(bytes, what);
+    }
+}
+
+/// [`made`] where the error is returned.
+#[inline]
+pub fn try_made(bytes: usize, what: &str) -> EsResult<()> {
+    const LOOK: usize = 1 << 20;
+    let n = MADE.get().saturating_add(bytes);
+    MADE.set(if n < LOOK { n } else { 0 });
+    if n < LOOK {
+        return Ok(());
+    }
+    check_room(bytes, what)
+}
+
+/// Before `n` more items go into a list. A full list is copied into one of twice its size and both are there
+/// meanwhile, so a list of 300 MB asks for 600 MB more at one item: too much for a look at each megabyte.
+pub fn check_growth<T>(list: &Vec<T>, n: usize, what: &str) -> EsResult<()> {
+    let need = list.len() + n;
+    if need <= list.capacity() {
+        return Ok(());
+    }
+    let bytes = need.max(2 * list.capacity()).saturating_mul(std::mem::size_of::<T>());
+    if bytes < 1 << 20 {
+        return Ok(());
+    }
+    check_room(bytes, what)
+}
+
+/// [`check_growth`] where no error can be returned.
+#[inline]
+pub fn grow<T>(list: &Vec<T>, n: usize, what: &str) {
+    if list.len() + n > list.capacity() && may_raise() {
+        if let Err(e) = check_growth(list, n, what) {
             raise(e);
         }
     }
@@ -378,7 +1139,11 @@ pub fn take(bytes: usize, what: &str) {
 /// Ends the request with `e` from a function that returns no error.
 #[cold]
 pub fn raise(e: EsError) -> ! {
-    std::panic::resume_unwind(Box::new(Raised(e)))
+    // (nothing is refused on the way out, see `may_end`, and this box must not be either)
+    let e = with_stop(false, || Box::new(Raised(e)));
+    // (what comes next is other work)
+    WAITS.set(None);
+    std::panic::resume_unwind(e)
 }
 
 /// Runs a request or a part of it: what [`raise`] sent up is its error.
@@ -400,25 +1165,109 @@ pub fn raised(p: Box<dyn std::any::Any + Send>) -> Result<EsError, Box<dyn std::
 /// Before `bytes` are allocated at once for a search (a decoded column): an error when they do not fit under
 /// the ceiling.
 pub fn check_room(bytes: usize, what: &str) -> EsResult<()> {
-    let c = GOV.ceiling();
-    if c == 0 || GOV.used().saturating_add(bytes) <= c / 100 * REFUSE {
+    if must() || has_room(bytes) {
         return Ok(());
     }
+    // (the work that asked ends)
+    WAITS.set(None);
+    GOV.refused_searches.fetch_add(1, Ordering::Relaxed);
+    Err(crate::qmem::parent_error(
+        what,
+        GOV.used().saturating_add(bytes),
+        GOV.ceiling() / 100 * REFUSE,
+    ))
+}
+
+/// The thread begins with other work: the waits of what it did before are not counted against that.
+pub fn begin() {
+    WAITS.set(None);
+    WAITED.set(None);
+}
+
+/// [`begin`] with the work of somebody else (a thread of a pool, a connection of another node): it finds out for itself
+/// that there is no room.
+pub fn begin_other() {
+    begin();
+    VAIN.set(None);
+}
+
+/// The waits of a thread in [`has_room`] that follow each other closely.
+#[derive(Clone, Copy)]
+struct Waits {
+    first: Instant,
+    last: Instant,
+    waited: Duration,
+}
+
+impl Waits {
+    /// The wait from `start` to `end`, after those `before`.
+    fn after(before: Option<Waits>, start: Instant, end: Instant) -> Waits {
+        let near = before.filter(|w| start.saturating_duration_since(w.last) < Duration::from_secs(1));
+        Waits {
+            first: near.map_or(start, |w| w.first),
+            last: end,
+            waited: near.map_or(Duration::ZERO, |w| w.waited) + (end - start),
+        }
+    }
+
+    /// Whether the work does little else but wait. At the very ceiling there is a little room after every wait, so each
+    /// alone goes well, and a search that takes ten milliseconds goes on for hours with all the memory in its hands: a
+    /// JVM ends such work as well ("GC overhead limit exceeded").
+    fn too_much(&self) -> bool {
+        self.waited >= Duration::from_secs(1) && self.waited * 2 > self.last - self.first
+    }
+}
+
+thread_local! {
+    static WAITS: std::cell::Cell<Option<Waits>> = const { std::cell::Cell::new(None) };
+    /// The last [`WAITS`] of the thread, whatever became of the work: see [`command`].
+    static WAITED: std::cell::Cell<Option<Waits>> = const { std::cell::Cell::new(None) };
+    /// When the thread waited for memory last and none came free, and for how much. A client of the kv module may have sent thousands of
+    /// commands at once: each that is refused would wait anew, and the connection keep for an hour what it holds.
+    static VAIN: std::cell::Cell<Option<(Instant, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `bytes` more fit under the ceiling; waits a moment for the caches to give way.
+fn has_room(bytes: usize) -> bool {
+    let c = GOV.ceiling();
+    if c == 0 {
+        return true;
+    }
+    let start = Instant::now();
+    // (a refusal may be taken for a hint: a hash table that is not given twice its size asks for one more entry, for
+    // each entry anew. The waits before the refusals count, until the work ends)
+    let near = |w: &Waits| start.saturating_duration_since(w.last) < Duration::from_secs(1);
+    if GOV.used().saturating_add(bytes) <= c / 100 * REFUSE {
+        return true;
+    }
+    if WAITS.get().is_some_and(|w| w.too_much() && near(&w)) {
+        return false;
+    }
+    if VAIN
+        .get()
+        .is_some_and(|(at, n)| bytes >= n && start.saturating_duration_since(at) < Duration::from_secs(1))
+    {
+        return false;
+    }
+    let came = came_free(bytes, c);
+    VAIN.set((!came).then(|| (Instant::now(), bytes)));
+    let waits = Waits::after(WAITS.get(), start, Instant::now());
+    WAITS.set(Some(waits));
+    WAITED.set(Some(waits));
+    came && !waits.too_much()
+}
+
+fn came_free(bytes: usize, c: usize) -> bool {
     // (caches give way first: ask for it and look again shortly)
     WANTED.fetch_max(bytes, Ordering::Relaxed);
     let end = Instant::now() + Duration::from_millis(300);
     while Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));
         if GOV.used().saturating_add(bytes) <= c / 100 * REFUSE {
-            return Ok(());
+            return true;
         }
     }
-    GOV.refused_searches.fetch_add(1, Ordering::Relaxed);
-    Err(crate::qmem::parent_error(
-        what,
-        GOV.used().saturating_add(bytes),
-        c / 100 * REFUSE,
-    ))
+    false
 }
 
 /// Bytes a search waits for ([`check_room`]): the next round of the governor makes room for them.
@@ -438,6 +1287,23 @@ pub fn gauges() -> Vec<(&'static str, Vec<(&'static str, String)>, f64)> {
 
 /// Sets the sizes for `limit` and says so when the memory is less than the server can keep within.
 pub fn init(limit: usize, total: usize) -> Sizes {
+    cdb_common::btree::looks_with(|bytes| match bytes {
+        0 => {
+            let looks = may_raise();
+            tick("<map>");
+            if looks && is_watched() {
+                TAKEN.set(TAKEN.get().min(0));
+            }
+        }
+        n => {
+            // (it is a critical section of the map that takes them)
+            let looks = may_raise();
+            made(n, "<map>");
+            if looks {
+                granted(n);
+            }
+        }
+    });
     let s = Sizes::of(limit, total);
     *SIZES.write().unwrap_or_else(|p| p.into_inner()) = s;
     if total < REACHABLE_TOTAL {
@@ -475,16 +1341,29 @@ impl Governor {
     pub fn run(&mut self, relief: &impl Relief, end: &AtomicBool) {
         let live = LIVE.load(Ordering::Relaxed);
         GOV.measured(self.probe.used(), live);
-        GOV.ceiling
-            .store(ceiling(cdb_common::sysinfo::total_memory() as usize), Ordering::Relaxed);
+        GOV.ceiling.store(ceiling(total_memory()), Ordering::Relaxed);
         let mut purged = Instant::now();
         let mut flushed = Instant::now();
+        // (since when what gives way first has not been enough)
+        let mut short: Option<Instant> = None;
         while !end.load(Ordering::Relaxed) {
             let live = LIVE.load(Ordering::Relaxed);
             let used = self.probe.used();
             GOV.measured(used, live);
             let wanted = WANTED.swap(0, Ordering::Relaxed);
             let c = GOV.ceiling();
+            if c == 0 || !GOV.over(REFUSE) {
+                short = None;
+            } else if short.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(100) {
+                // (what they had has to be given back before the next look)
+                short = Some(Instant::now() + Duration::from_millis(100));
+                let n = cdb_common::holders::end_largest(used.saturating_sub(c / 100 * (REFUSE - 4)));
+                if n > 0 {
+                    crate::obs::count("connections_ended_for_memory_total", &[], n as u64);
+                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn,
+                        "memory is short: connections that held the most were closed"; connections = n);
+                }
+            }
             if wanted == 0 && !GOV.over(PURGE) {
                 // far from the ceiling a process cannot grow past it between two looks
                 let far = used < c / 2;
@@ -514,6 +1393,23 @@ impl Governor {
     }
 }
 
+/// The memory a test gives the server, 0: none (see [`pretend`]).
+static PRETENDED: AtomicUsize = AtomicUsize::new(0);
+
+/// For tests, before a server starts: it has `total` bytes of memory and uses what the allocator counts
+/// ([`allocated`]), whatever the machine has and whatever else runs in the same process.
+pub fn pretend(total: usize) {
+    PRETENDED.store(total, Ordering::Relaxed);
+}
+
+/// The memory of the container or machine.
+fn total_memory() -> usize {
+    match PRETENDED.load(Ordering::Relaxed) {
+        0 => cdb_common::sysinfo::total_memory() as usize,
+        n => n,
+    }
+}
+
 /// Reads what the process uses.
 struct Probe {
     page: usize,
@@ -533,11 +1429,15 @@ impl Probe {
 
     #[cfg(not(target_os = "linux"))]
     fn new() -> Option<Probe> {
-        None
+        // (only a test measures there)
+        (PRETENDED.load(Ordering::Relaxed) != 0).then_some(Probe { page: 1, cgroup: false })
     }
 
     /// Anonymous memory of the process or what its cgroup is charged without the page cache, whichever is more.
     fn used(&mut self) -> usize {
+        if PRETENDED.load(Ordering::Relaxed) != 0 {
+            return LIVE.load(Ordering::Relaxed).max(0) as usize;
+        }
         let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
         let own = anon_of_statm(&read("/proc/self/statm")).unwrap_or(0) * self.page;
         if !self.cgroup {
@@ -573,6 +1473,24 @@ mod tests {
     const MB: usize = 1 << 20;
 
     #[test]
+    fn what_a_thread_took_is_counted_when_it_ends() {
+        cdb_common::thread::at_end(thread_ends);
+        // (each less than it counts at once)
+        let part = share() / 2;
+        let run = |n: isize| {
+            let before = LIVE.load(Ordering::Relaxed);
+            for _ in 0..200 {
+                cdb_common::thread::spawn(move || allocated(n)).join().unwrap();
+            }
+            LIVE.load(Ordering::Relaxed) - before
+        };
+        // (other tests run beside it)
+        let (more, less) = (run(part), run(-part));
+        assert!(more > 15 << 20, "{more}");
+        assert!(less < -(15 << 20), "{less}");
+    }
+
+    #[test]
     fn sizes_are_full_at_normal_memory_and_shrink_below() {
         // the setting the server is measured with: everything as it was before there were sizes
         let s = Sizes::of(1500 * MB, 2560 * MB);
@@ -597,6 +1515,62 @@ mod tests {
     }
 
     #[test]
+    fn parts_and_requests_within_each_other() {
+        request(|| {
+            stoppable(|| unstoppable(|| assert!(!STOPPABLE.get())));
+            assert!(STOPPABLE.get());
+            commit();
+            assert!(!STOPPABLE.get());
+            stoppable(|| {
+                // (a part that changes nothing leaves the one around it as it was, though something changed before)
+                stoppable(|| ());
+                unstoppable(|| ());
+                assert!(STOPPABLE.get());
+                stoppable(commit);
+                assert!(!STOPPABLE.get());
+            });
+            assert!(!STOPPABLE.get());
+        });
+        assert!(!STOPPABLE.get());
+        request(|| {
+            request(|| ());
+            assert!(STOPPABLE.get() && !has_changed());
+            apart(|| request(commit));
+            assert!(STOPPABLE.get() && !has_changed());
+            stoppable(|| {
+                request(commit);
+                assert!(!STOPPABLE.get());
+            });
+            assert!(!STOPPABLE.get() && has_changed());
+        });
+        assert!(!STOPPABLE.get() && PHASE.get() == Phase::None);
+    }
+
+    #[test]
+    fn work_that_only_waits_for_memory_ends() {
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        // a wait of 10 ms and 1 ms of work, again and again
+        let mut w = None;
+        let mut n = 0;
+        while !w.is_some_and(|w: Waits| w.too_much()) {
+            let start = t + ms(11) * n;
+            w = Some(Waits::after(w, start, start + ms(10)));
+            n += 1;
+        }
+        assert_eq!(n, 100);
+        // work that gets on, and waits now and then
+        let mut w = None;
+        for n in 0..1000 {
+            let start = t + ms(40) * n;
+            w = Some(Waits::after(w, start, start + ms(10)));
+            assert!(!w.is_some_and(|w| w.too_much()));
+        }
+        // (long ago does not count)
+        let w = Waits::after(w, t + ms(90_000), t + ms(90_300));
+        assert_eq!(w.waited, ms(300));
+    }
+
+    #[test]
     fn the_ceiling_leaves_room() {
         assert_eq!(ceiling(256 * MB), 224 * MB);
         assert!(ceiling(512 * MB) < 462 * MB);
@@ -616,7 +1590,7 @@ mod tests {
         let e = G.write_error(10);
         assert_eq!((e.status, e.typ.as_str()), (429, "es_rejected_execution_exception"));
         assert_eq!(G.refused_writes.load(Ordering::Relaxed), 1);
-        std::thread::scope(|s| {
+        cdb_common::thread::scope(|s| {
             let h = s.spawn(|| G.wait(Duration::from_secs(20)));
             std::thread::sleep(Duration::from_millis(20));
             assert!(!h.is_finished());
@@ -636,7 +1610,7 @@ mod tests {
         let a = G.body(6 * MB, 10 * MB, soon).unwrap();
         let _b = G.body(4 * MB, 10 * MB, soon).unwrap();
         assert!(G.body(MB, 10 * MB, soon).is_none());
-        std::thread::scope(|s| {
+        cdb_common::thread::scope(|s| {
             let h = s.spawn(|| G.body(5 * MB, 10 * MB, Duration::from_secs(20)).is_some());
             std::thread::sleep(Duration::from_millis(20));
             drop(a);

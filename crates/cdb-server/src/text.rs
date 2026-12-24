@@ -1,9 +1,10 @@
 //! Segment full-text index: term dictionary, postings with frequencies and positions, length norms (as in Lucene)
 //! and BM25 with the same float arithmetic as Lucene (`BM25Similarity`, k1 = 1.2, b = 0.75).
 use crate::analysis::Registry;
-use crate::error::EsResult;
+use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef};
 use crate::textfmt::{encode_positions, PostingsCursor, TermInfo, TextFile, TextWriter};
+use cdb_common::sync::Arc;
 use std::collections::HashMap;
 
 /// Term → postings while an index is built (FxHash: the terms are not chosen by an adversary that could
@@ -39,7 +40,7 @@ impl Postings {
 
 /// Length norms of a field by row, in the mapped index file.
 pub struct Norms {
-    map: std::sync::Arc<dyn cdb_format::storage::Mapped>,
+    map: cdb_common::sync::Arc<dyn cdb_format::storage::Mapped>,
     off: usize,
     len: usize,
 }
@@ -58,9 +59,9 @@ pub struct TextField {
     file: TextFile,
     /// postings decoded so far, by term number. Entries are only added, never replaced or removed, so a
     /// reference to a boxed `Postings` stays valid while the index lives.
-    postings: std::sync::Mutex<HashMap<u32, Box<Postings>>>,
+    postings: cdb_common::sync::Mutex<HashMap<u32, Box<Postings>>>,
     /// the key of the index in [`crate::index::STRUCTS`], which is told of the postings decoded later
-    pub cache_key: std::sync::OnceLock<(u64, u8, u32)>,
+    pub cache_key: cdb_common::sync::OnceLock<(u64, u8, u32)>,
     /// encoded length norm per row (0 — no field)
     pub norms: Norms,
     pub doc_count: u64,
@@ -98,13 +99,31 @@ impl Acc {
             positions: Vec::new(),
         }
     }
-    /// Appends the postings of later rows.
+    /// Appends the postings of later rows; the first of them may be the rest of the last row here.
     fn append(&mut self, o: Acc) {
         let base = self.positions.len() as u32;
-        self.docs.extend(o.docs);
-        self.freqs.extend(o.freqs);
-        self.pos_start.extend(o.pos_start[1..].iter().map(|p| p + base));
         self.positions.extend(o.positions);
+        let same = o.docs.first().is_some_and(|d| self.docs.last() == Some(d)) as usize;
+        if same == 1 {
+            if let (Some(n), Some(f)) = (self.freqs.last_mut(), o.freqs.first()) {
+                *n += f;
+            }
+            self.pos_start.pop();
+            self.pos_start.push(base + o.pos_start[1]);
+            self.sort_last();
+        }
+        self.docs.extend_from_slice(&o.docs[same..]);
+        self.freqs.extend_from_slice(&o.freqs[same..]);
+        self.pos_start.extend(o.pos_start[1 + same..].iter().map(|p| p + base));
+    }
+    /// Puts the positions of the last complete row in order.
+    fn sort_last(&mut self) {
+        if let [.., from, to] = self.pos_start[..] {
+            let row = &mut self.positions[from as usize..to as usize];
+            if !row.is_sorted() {
+                row.sort_unstable();
+            }
+        }
     }
 }
 
@@ -136,7 +155,9 @@ fn sorted_terms(maps: &mut [TermMap<Acc>]) -> Vec<(String, Acc)> {
 
 /// What one range of rows contributes to an index being built.
 struct Part {
-    /// the terms of the range with their postings, by partition ([`part_of`]); each term once
+    /// the postings of its first rows, written out as runs because they were many (paths, in row order)
+    runs: Vec<String>,
+    /// the terms of the other rows with their postings, by partition ([`part_of`]); each term once
     maps: Vec<Vec<(String, Acc)>>,
     norms: Vec<(u32, u8)>,
     present: Vec<u32>,
@@ -144,7 +165,7 @@ struct Part {
     sum_ttf: u64,
 }
 
-fn analyzer_of(f: &FieldDef, reg: &Registry) -> EsResult<std::sync::Arc<crate::analysis::Analyzer>> {
+fn analyzer_of(f: &FieldDef, reg: &Registry) -> EsResult<cdb_common::sync::Arc<crate::analysis::Analyzer>> {
     match &f.ty {
         FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => reg.get(analyzer),
         _ => reg.get("keyword"),
@@ -203,6 +224,7 @@ impl Stats {
 impl Part {
     fn new() -> Part {
         Part {
+            runs: Vec::new(),
             maps: (0..PARTS).map(|_| Vec::new()).collect(),
             norms: Vec::new(),
             present: Vec::new(),
@@ -215,10 +237,7 @@ impl Part {
 /// The terms and positions of `shingle_for(shingle, an.analyze(text))`. The standard tokenizer with at most a
 /// lowercase filter (the default analyzer) does not build the tokens: the terms go to `f` from one buffer.
 fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mut dyn FnMut(&str, u32)) {
-    use crate::analysis::{Filter, Tokenizer};
-    if let (0, [], Tokenizer::Standard { max_len }, [] | [Filter::Lowercase]) =
-        (shingle, &an.char_filters[..], &an.tokenizer, &an.filters[..])
-    {
+    if let (0, true, crate::analysis::Tokenizer::Standard { max_len }) = (shingle, an.streams(), &an.tokenizer) {
         let lower = !an.filters.is_empty();
         let mut buf = String::new();
         crate::uax29::scan(text, *max_len, |start, end, pos| {
@@ -240,25 +259,97 @@ fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mu
         });
         return;
     }
-    for t in shingle_for(shingle, an.analyze_all(text)) {
-        f(&t.term, t.pos);
+    an.analyze_stored(text, |toks| match toks {
+        Some(toks) => shingles(shingle, &toks, |term, w| f(term, w[0].pos)),
+        // (a text that was there before the field, which Elasticsearch does not index at all, or that came with more
+        // memory than there is now)
+        None => cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a text is left out of the index: its analyzer makes too much of it"; analyzer = an.name.as_str(), text_bytes = text.len() as u64),
+    });
+}
+
+/// The postings of the rows of a range as they come.
+struct Collected {
+    slots: TermMap<u32>,
+    accs: Vec<Acc>,
+    /// the slots of the row's terms
+    touched: Vec<u32>,
+    /// bytes, about
+    made: usize,
+}
+
+impl Collected {
+    fn new() -> Collected {
+        Collected {
+            slots: TermMap::default(),
+            accs: Vec::new(),
+            touched: Vec::new(),
+            made: 0,
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, row: u32, term: &str, pos: u32) {
+        let slot = match self.slots.get(term) {
+            Some(&s) => s,
+            None => {
+                let s = self.accs.len() as u32;
+                self.made += term.len() + 160;
+                self.slots.insert(term.to_string(), s);
+                self.accs.push(Acc::new());
+                s
+            }
+        };
+        let acc = &mut self.accs[slot as usize];
+        if acc.docs.last() != Some(&row) {
+            acc.docs.push(row);
+            acc.freqs.push(0);
+            self.made += 12;
+            self.touched.push(slot);
+        }
+        acc.positions.push(pos);
+        self.made += 4;
+        if let Some(f) = acc.freqs.last_mut() {
+            *f += 1;
+        }
+    }
+
+    /// The row at hand is complete, or goes on in another run.
+    fn end_row(&mut self) {
+        for &s in &self.touched {
+            let acc = &mut self.accs[s as usize];
+            acc.pos_start.push(acc.positions.len() as u32);
+            acc.sort_last();
+        }
+        self.touched.clear();
+    }
+
+    /// All terms with their postings.
+    fn take(&mut self) -> impl Iterator<Item = (String, Acc)> + '_ {
+        self.made = 0;
+        let mut accs = std::mem::take(&mut self.accs);
+        self.slots
+            .drain()
+            .map(move |(t, s)| (t, std::mem::replace(&mut accs[s as usize], Acc::empty())))
     }
 }
 
-/// Analyses rows `a..b` (their values come from `get`). Each distinct term of the range gets a slot once; a
-/// row adds its positions to the slots of its terms.
+/// Analyses rows `a..b` (their values come from `get`, which is asked for each once). Each distinct term of the range
+/// gets a slot once; a row adds its positions to the slots of its terms.
+///
+/// An analyzer may make far more than the text, and one row may be a book: whenever the postings take more than `room`
+/// bytes, also in the middle of a row, they go to `spill`, which writes them as a run.
 fn analyze_range(
     an: &crate::analysis::Analyzer,
     shingle: u8,
     a: u32,
     b: u32,
-    get: &(dyn Fn(u32) -> EsResult<Option<Vec<String>>> + Sync),
+    room: usize,
+    get: &(dyn Fn(u32) -> EsResult<Option<Vec<Arc<str>>>> + Sync),
+    spill: &(dyn Fn(usize, Vec<(String, Acc)>) -> EsResult<String> + Sync),
 ) -> EsResult<Part> {
     let mut part = Part::new();
-    let mut slots: TermMap<u32> = TermMap::default();
-    let mut accs: Vec<Acc> = Vec::new();
-    // the slots of the row's terms
-    let mut touched: Vec<u32> = Vec::new();
+    let mut held = Collected::new();
+    let mut failed: Option<EsError> = None;
     for row in a..b {
         let Some(values) = get(row)? else { continue };
         part.present.push(row);
@@ -275,48 +366,30 @@ fn analyze_range(
                 }
                 prev_pos = Some(pos);
                 last = last.max(pos);
-                let slot = match slots.get(term) {
-                    Some(&s) => s,
-                    None => {
-                        let s = accs.len() as u32;
-                        slots.insert(term.to_string(), s);
-                        accs.push(Acc::new());
-                        s
-                    }
-                };
-                let acc = &mut accs[slot as usize];
-                if acc.docs.last() != Some(&row) {
-                    acc.docs.push(row);
-                    acc.freqs.push(0);
-                    touched.push(slot);
-                }
-                acc.positions.push(base + pos);
-                if let Some(f) = acc.freqs.last_mut() {
-                    *f += 1;
-                }
+                held.add(row, term, base + pos);
                 ttf += 1;
+                if held.made > room && failed.is_none() {
+                    held.end_row();
+                    match spill(part.runs.len(), held.take().collect()) {
+                        Ok(run) => part.runs.push(run),
+                        Err(e) => failed = Some(e),
+                    }
+                }
             });
+            if let Some(e) = failed.take() {
+                return Err(e);
+            }
             base += last + 1 + POSITION_GAP;
         }
-        if touched.is_empty() {
+        if ttf == 0 {
             continue;
         }
         part.doc_count += 1;
         part.sum_ttf += ttf;
         part.norms.push((row, int_to_byte4(len)));
-        for &s in &touched {
-            let acc = &mut accs[s as usize];
-            let from = acc.pos_start.last().copied().unwrap_or(0) as usize;
-            let doc = &mut acc.positions[from..];
-            if !doc.is_sorted() {
-                doc.sort_unstable();
-            }
-            acc.pos_start.push(acc.positions.len() as u32);
-        }
-        touched.clear();
+        held.end_row();
     }
-    for (t, s) in slots {
-        let acc = std::mem::replace(&mut accs[s as usize], Acc::empty());
+    for (t, acc) in held.take() {
         part.maps[part_of(&t)].push((t, acc));
     }
     Ok(part)
@@ -329,15 +402,8 @@ fn wr_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-/// Writes the collected postings, sorted by term, as a run file; returns its path.
-fn spill(
-    storage: &dyn cdb_format::storage::Storage,
-    path: &str,
-    k: usize,
-    maps: &mut [TermMap<Acc>],
-) -> EsResult<String> {
-    let p = format!("{path}.r{k}.tmp");
-    let list = sorted_terms(maps);
+/// Writes postings, sorted by term, as the run file `p`.
+fn write_run(storage: &dyn cdb_format::storage::Storage, p: String, list: Vec<(String, Acc)>) -> EsResult<String> {
     // (a run is read back by the same build and deleted)
     let mut w = storage.create_scratch(&p)?;
     let mut buf = Vec::with_capacity(1 << 20);
@@ -373,10 +439,12 @@ struct Run<'a> {
     off: u64,
     buf: Vec<u8>,
     at: usize,
+    /// bytes read at a time
+    piece: usize,
 }
 
 impl<'a> Run<'a> {
-    fn open(storage: &'a dyn cdb_format::storage::Storage, path: String) -> EsResult<Run<'a>> {
+    fn open(storage: &'a dyn cdb_format::storage::Storage, path: String, piece: usize) -> EsResult<Run<'a>> {
         let size = storage.size(&path)?;
         Ok(Run {
             storage,
@@ -385,12 +453,13 @@ impl<'a> Run<'a> {
             off: 0,
             buf: Vec::new(),
             at: 0,
+            piece,
         })
     }
     fn take(&mut self, n: usize) -> EsResult<&[u8]> {
         if self.buf.len() - self.at < n {
             let mut rest = self.buf.split_off(self.at);
-            let want = (n - rest.len()).max(1 << 20).min((self.size - self.off) as usize);
+            let want = (n - rest.len()).max(self.piece).min((self.size - self.off) as usize);
             if rest.len() + want < n {
                 return Err(crate::error::EsError::new(
                     500,
@@ -454,8 +523,8 @@ impl TextField {
         f: &FieldDef,
         reg: &Registry,
         rows: u32,
-        get: &(dyn Fn(u32) -> EsResult<Option<Vec<String>>> + Sync),
-        storage: &std::sync::Arc<dyn cdb_format::storage::Storage>,
+        get: &(dyn Fn(u32) -> EsResult<Option<Vec<Arc<str>>>> + Sync),
+        storage: &cdb_common::sync::Arc<dyn cdb_format::storage::Storage>,
         path: &str,
     ) -> EsResult<()> {
         Self::build_to_with(
@@ -475,8 +544,8 @@ impl TextField {
         f: &FieldDef,
         reg: &Registry,
         rows: u32,
-        get: &(dyn Fn(u32) -> EsResult<Option<Vec<String>>> + Sync),
-        storage: &std::sync::Arc<dyn cdb_format::storage::Storage>,
+        get: &(dyn Fn(u32) -> EsResult<Option<Vec<Arc<str>>>> + Sync),
+        storage: &cdb_common::sync::Arc<dyn cdb_format::storage::Storage>,
         path: &str,
         run_bytes: usize,
         window: u32,
@@ -488,7 +557,15 @@ impl TextField {
         let mut maps = new_maps();
         let mut held = 0usize;
         let mut runs: Vec<String> = Vec::new();
+        // every run file of the build, also of one that fails
+        let written: cdb_common::sync::Mutex<Vec<String>> = Default::default();
+        let write = |name: String, list: Vec<(String, Acc)>| -> EsResult<String> {
+            let p = format!("{path}.{name}.tmp");
+            written.lock().unwrap_or_else(|p| p.into_inner()).push(p.clone());
+            write_run(&**storage, p, list)
+        };
         let threads = rayon::current_num_threads().max(1) as u32;
+        let room = run_bytes.saturating_mul(2) / threads as usize;
         let mut a = 0u32;
         let res = (|| -> EsResult<()> {
             while a < rows {
@@ -497,46 +574,62 @@ impl TextField {
                 let ranges: Vec<(u32, u32)> = (a..b).step_by(step as usize).map(|x| (x, (x + step).min(b))).collect();
                 let parts: Vec<Part> = ranges
                     .par_iter()
-                    .map(|&(x, y)| analyze_range(&an, f.shingle, x, y, get))
-                    .collect::<EsResult<_>>()?;
-                // the partitions side by side, each taking the parts in row order
-                let mut by_part: Vec<Vec<Vec<(String, Acc)>>> =
-                    (0..PARTS).map(|_| Vec::with_capacity(parts.len())).collect();
-                for mut part in parts {
-                    st.add(&part);
-                    for (p, m) in part.maps.drain(..).enumerate() {
-                        by_part[p].push(m);
-                    }
-                }
-                held += maps
-                    .par_iter_mut()
-                    .zip(by_part)
-                    .map(|(map, srcs)| {
-                        let mut h = 0;
-                        for src in srcs {
-                            for (t, acc) in src {
-                                h += join(map, t, acc);
-                            }
-                        }
-                        h
+                    .map(|&(x, y)| {
+                        // (sorted on this thread: a wait for others here would start more ranges on top of this one)
+                        analyze_range(&an, f.shingle, x, y, room, get, &|k, mut list| {
+                            list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                            write(format!("r{x}-{k}"), list)
+                        })
                     })
-                    .sum::<usize>();
+                    .collect::<EsResult<_>>()?;
+                let mut parts = parts.into_iter().peekable();
+                while parts.peek().is_some() {
+                    // the partitions side by side, each taking the parts in row order; the runs of a part come before
+                    // its other rows and after all earlier ones
+                    let mut by_part: Vec<Vec<Vec<(String, Acc)>>> = (0..PARTS).map(|_| Vec::new()).collect();
+                    if let Some(p) = parts.peek_mut().filter(|p| !p.runs.is_empty()) {
+                        if maps.iter().any(|m| !m.is_empty()) {
+                            runs.push(write(format!("r{}", runs.len()), sorted_terms(&mut maps))?);
+                            held = 0;
+                        }
+                        runs.append(&mut p.runs);
+                    }
+                    while let Some(mut part) = parts.next_if(|p| p.runs.is_empty()) {
+                        st.add(&part);
+                        for (p, m) in part.maps.drain(..).enumerate() {
+                            by_part[p].push(m);
+                        }
+                    }
+                    held += maps
+                        .par_iter_mut()
+                        .zip(by_part)
+                        .map(|(map, srcs)| {
+                            let mut h = 0;
+                            for src in srcs {
+                                for (t, acc) in src {
+                                    h += join(map, t, acc);
+                                }
+                            }
+                            h
+                        })
+                        .sum::<usize>();
+                }
                 // (after the last window a run would not lower the peak, which is already held: the postings in
                 // memory go to the file as they are, unless earlier runs have to be merged with them)
                 if held > run_bytes && b < rows {
-                    runs.push(spill(&**storage, path, runs.len(), &mut maps)?);
+                    runs.push(write(format!("r{}", runs.len()), sorted_terms(&mut maps))?);
                     held = 0;
                 }
                 a = b;
             }
             if !runs.is_empty() && maps.iter().any(|m| !m.is_empty()) {
-                runs.push(spill(&**storage, path, runs.len(), &mut maps)?);
+                runs.push(write(format!("r{}", runs.len()), sorted_terms(&mut maps))?);
             }
             Ok(())
         })();
         let out = res.and_then(|_| write_index(storage, path, an.approximate, st, maps, &runs));
-        for r in &runs {
-            let _ = storage.delete(r);
+        for r in written.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            let _ = storage.delete(&r);
         }
         out
     }
@@ -544,7 +637,7 @@ impl TextField {
 
 /// Writes the index file from the postings in memory (`map`) or, when there are runs, by merging the runs.
 fn write_index(
-    storage: &std::sync::Arc<dyn cdb_format::storage::Storage>,
+    storage: &cdb_common::sync::Arc<dyn cdb_format::storage::Storage>,
     path: &str,
     approximate: bool,
     st: Stats,
@@ -576,7 +669,14 @@ fn write_index(
         use std::cmp::Reverse;
         let mut readers: Vec<Run> = runs
             .iter()
-            .map(|p| Run::open(&**storage, p.clone()))
+            // (all of them are read side by side)
+            .map(|p| {
+                Run::open(
+                    &**storage,
+                    p.clone(),
+                    ((64 << 20) / runs.len()).clamp(64 << 10, 1 << 20),
+                )
+            })
             .collect::<EsResult<_>>()?;
         // the head of every run; the heap orders them by (term bytes, run), so the postings of a term are
         // joined in run (= row) order
@@ -626,6 +726,8 @@ fn fields_in_scope(index: &crate::index::Index, scope: Option<&str>) -> Vec<Fiel
     v
 }
 
+/// (A text that goes to several fields is one string for all of them: `copy_to` and sub-fields may be hundreds.)
+///
 /// The values of the text fields of a build taken from `_source` without parsing all of it into a
 /// `serde_json::Value`: the keys on the way to a field's path are followed, everything else is skipped unparsed,
 /// and the value at a path is parsed and taken as `text_values_in` takes it. Equal to `text_values_in` for every
@@ -693,9 +795,9 @@ impl TextPicker {
     }
 
     /// The values of the fields in `src`, as `text_values_in` gives them for each; `None`: not answered here.
-    pub(crate) fn pick(&self, src: &[u8]) -> Option<Vec<Option<Vec<String>>>> {
+    pub(crate) fn pick(&self, src: &[u8]) -> Option<Vec<Option<Vec<Arc<str>>>>> {
         use serde::de::DeserializeSeed;
-        let mut vals: Vec<Vec<String>> = (0..self.paths).map(|_| Vec::new()).collect();
+        let mut vals: Vec<Vec<Arc<str>>> = (0..self.paths).map(|_| Vec::new()).collect();
         let mut de = serde_json::Deserializer::from_slice(src);
         let mut path = String::new();
         let seed = PickSeed {
@@ -706,7 +808,7 @@ impl TextPicker {
         };
         seed.deserialize(&mut de).ok()?;
         de.end().ok()?;
-        let mut taken: Vec<Option<Vec<String>>> = vals.into_iter().map(|v| (!v.is_empty()).then_some(v)).collect();
+        let mut taken: Vec<Option<Vec<Arc<str>>>> = vals.into_iter().map(|v| (!v.is_empty()).then_some(v)).collect();
         // a path several fields take from goes to the last of them as it is, cloned for the others
         let mut uses = vec![0usize; self.paths];
         for f in &self.fields {
@@ -716,7 +818,7 @@ impl TextPicker {
         }
         let mut out = Vec::with_capacity(self.fields.len());
         for f in &self.fields {
-            let mut values: Option<Vec<String>> = None;
+            let mut values: Option<Vec<Arc<str>>> = None;
             for (k, i) in f.iter().enumerate() {
                 let Some(i) = *i else { continue };
                 uses[i] -= 1;
@@ -740,17 +842,17 @@ impl TextPicker {
 
 /// The value at a path, taken as `collect_path` takes the value it reaches (strings and other scalars, arrays
 /// flattened; objects and nulls give nothing).
-fn take_values(v: serde_json::Value, out: &mut Vec<String>) {
+fn take_values(v: serde_json::Value, out: &mut Vec<Arc<str>>) {
     use serde_json::Value as J;
     match v {
         J::Null | J::Object(_) => {}
-        J::String(s) => out.push(s),
+        J::String(s) => out.push(s.into()),
         J::Array(a) => {
             for x in a {
                 take_values(x, out);
             }
         }
-        other => out.push(other.to_string()),
+        other => out.push(other.to_string().into()),
     }
 }
 
@@ -759,7 +861,7 @@ fn take_values(v: serde_json::Value, out: &mut Vec<String>) {
 struct PickSeed<'a> {
     p: &'a TextPicker,
     path: &'a mut String,
-    vals: &'a mut Vec<Vec<String>>,
+    vals: &'a mut Vec<Vec<Arc<str>>>,
     /// the document itself: only an object is answered here
     object_only: bool,
 }
@@ -910,21 +1012,33 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
     // values of a field by row, in chunks of `CHUNK` rows behind a lock each; the build takes each value once (no
     // copy of the text), so it is released as the rows are analysed
     const CHUNK: usize = 64;
-    type Chunk = std::sync::Mutex<Vec<Option<Vec<String>>>>;
+    type Chunk = cdb_common::sync::Mutex<Vec<Option<Vec<Arc<str>>>>>;
     let picker = TextPicker::new(cx.child, &fields);
-    let rows: Vec<Vec<Option<Vec<String>>>> = (0..n)
+    let rows: Vec<Vec<Option<Vec<Arc<str>>>>> = (0..n)
         .into_par_iter()
         .with_min_len(256)
-        .map(|r| -> EsResult<Vec<Option<Vec<String>>>> {
+        .map(|r| -> EsResult<Vec<Option<Vec<Arc<str>>>>> {
             let src = &cx.docs[cx.order[r]].source;
             if let Some(vals) = picker.as_ref().and_then(|p| p.pick(src)) {
                 return Ok(vals);
             }
             let v: serde_json::Value =
                 serde_json::from_slice(src).map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
+            let mut one: HashMap<Arc<str>, ()> = HashMap::new();
             Ok(fields
                 .iter()
-                .map(|f| crate::index::text_values_in(cx.child, f, &v))
+                .map(|f| {
+                    let mut values = crate::index::text_values_in(cx.child, f, &v);
+                    for t in values.iter_mut().flatten() {
+                        match one.get_key_value(t) {
+                            Some((had, _)) => *t = had.clone(),
+                            None => {
+                                one.insert(t.clone(), ());
+                            }
+                        }
+                    }
+                    values
+                })
                 .collect())
         })
         .collect::<EsResult<_>>()?;
@@ -946,7 +1060,7 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
         .map(|(k, f)| -> EsResult<()> {
             let path = cx.file(&format!("tx{}c", f.col));
             // (`build_to` asks for every row once)
-            let get = |r: u32| -> EsResult<Option<Vec<String>>> {
+            let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> {
                 let r = r as usize;
                 Ok(values[k][r / CHUNK]
                     .lock()
@@ -1107,7 +1221,7 @@ const POSITION_GAP: u32 = 100;
 /// for a search over many terms at once ([`crate::multiterm::TermMatcher::codes`]).
 #[derive(Default)]
 pub struct PackedTerms {
-    chunks: Vec<std::sync::Arc<cdb_format::StrVec>>,
+    chunks: Vec<cdb_common::sync::Arc<cdb_format::StrVec>>,
     /// the chunk being filled
     open: cdb_format::StrVec,
     n: usize,
@@ -1138,10 +1252,11 @@ impl PackedTerms {
     fn seal(&mut self) {
         let c = std::mem::take(&mut self.open);
         let (offsets, bytes) = c.arrow_buffers();
-        self.chunks.push(std::sync::Arc::new(cdb_format::StrVec::from_parts(
-            offsets.to_vec(),
-            bytes.to_vec(),
-        )));
+        self.chunks
+            .push(cdb_common::sync::Arc::new(cdb_format::StrVec::from_parts(
+                offsets.to_vec(),
+                bytes.to_vec(),
+            )));
     }
 
     fn finish(&mut self) {
@@ -1213,7 +1328,7 @@ impl TextField {
     }
 
     /// Opens an index file (an error for a file of an older format, which the caller rebuilds).
-    pub fn open(storage: std::sync::Arc<dyn cdb_format::storage::Storage>, path: &str) -> EsResult<TextField> {
+    pub fn open(storage: cdb_common::sync::Arc<dyn cdb_format::storage::Storage>, path: &str) -> EsResult<TextField> {
         let file = TextFile::open(&*storage, path)?.ok_or_else(|| {
             crate::error::EsError::new(
                 500,
@@ -1228,8 +1343,8 @@ impl TextField {
             sum_ttf: file.sum_ttf,
             present: file.present()?,
             file,
-            postings: std::sync::Mutex::new(HashMap::new()),
-            cache_key: std::sync::OnceLock::new(),
+            postings: cdb_common::sync::Mutex::new(HashMap::new()),
+            cache_key: cdb_common::sync::OnceLock::new(),
         })
     }
 
@@ -1266,11 +1381,12 @@ impl TextField {
     /// All terms in dictionary order, for queries that look at the whole dictionary (fuzzy, wildcard, regexp,
     /// statistics). Read on first use and kept in the cache next to the index, under its own key, so the
     /// cache can drop it alone.
-    pub fn terms(&self) -> EsResult<std::sync::Arc<PackedTerms>> {
+    pub fn terms(&self) -> EsResult<cdb_common::sync::Arc<PackedTerms>> {
         let read = || -> EsResult<(PackedTerms, usize)> {
             let mut out = PackedTerms::default();
             let mut it = self.file.all_terms();
             while it.next()? {
+                crate::memgov::try_made(it.term().len() + 8, "<terms>")?;
                 out.push(&String::from_utf8_lossy(it.term()));
             }
             out.finish();
@@ -1279,13 +1395,13 @@ impl TextField {
         };
         match self.cache_key.get() {
             Some(k) => crate::index::STRUCTS.get_or_build((k.0, 12, k.2), read),
-            None => read().map(|x| std::sync::Arc::new(x.0)),
+            None => read().map(|x| cdb_common::sync::Arc::new(x.0)),
         }
     }
 
     /// The characters of every one of `terms` ([`TextField::terms`]) as sets ([`crate::multiterm::letters`]), for fuzzy
     /// searches; built on first use and kept like the terms.
-    pub fn letters(&self, terms: &PackedTerms) -> EsResult<std::sync::Arc<crate::multiterm::LetterSets>> {
+    pub fn letters(&self, terms: &PackedTerms) -> EsResult<cdb_common::sync::Arc<crate::multiterm::LetterSets>> {
         let build = || -> EsResult<(crate::multiterm::LetterSets, usize)> {
             let sets = crate::multiterm::LetterSets::of(terms.iter(), terms.n);
             let w = sets.heap_bytes();
@@ -1293,7 +1409,7 @@ impl TextField {
         };
         match self.cache_key.get() {
             Some(k) => crate::index::STRUCTS.get_or_build((k.0, 18, k.2), build),
-            None => build().map(|x| std::sync::Arc::new(x.0)),
+            None => build().map(|x| cdb_common::sync::Arc::new(x.0)),
         }
     }
 
@@ -1405,43 +1521,40 @@ impl TextField {
 
 /// Shingles for search_as_you_type subfields (._2gram, ._3gram) and the prefix field.
 pub fn shingle_for(shingle: u8, toks: Vec<crate::analysis::Token>) -> Vec<crate::analysis::Token> {
-    use crate::analysis::Token;
+    if shingle == 0 {
+        return toks;
+    }
+    let mut out = Vec::new();
+    shingles(shingle, &toks, |term, w| {
+        out.push(crate::analysis::Token::word(
+            term.to_string(),
+            w[0].pos,
+            w[0].start as usize,
+            w[w.len() - 1].end as usize,
+        ))
+    });
+    out
+}
+
+/// The terms [`shingle_for`] makes, each with the tokens it is of, one after another: there are 39 for a word in an
+/// `_index_prefix`.
+fn shingles(shingle: u8, toks: &[crate::analysis::Token], mut f: impl FnMut(&str, &[crate::analysis::Token])) {
+    let join = |w: &[crate::analysis::Token]| w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(" ");
     match shingle {
-        0 => toks,
+        0 => toks.iter().for_each(|t| f(&t.term, std::slice::from_ref(t))),
         255 => {
             // _index_prefix: shingles of 1..=3 words, then edge n-grams of 1..=20 characters of each shingle
-            let mut out = Vec::new();
             for i in 0..toks.len() {
                 for n in 1..=3usize.min(toks.len() - i) {
                     let w = &toks[i..i + n];
-                    let term = w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(" ");
-                    let chars: Vec<(usize, char)> = term.char_indices().collect();
-                    for len in 1..=20usize.min(chars.len()) {
-                        let e = chars[len - 1].0 + chars[len - 1].1.len_utf8();
-                        out.push(Token::word(
-                            term[..e].to_string(),
-                            toks[i].pos,
-                            w[0].start as usize,
-                            w[n - 1].end as usize,
-                        ));
+                    let term = join(w);
+                    for (at, c) in term.char_indices().take(20) {
+                        f(&term[..at + c.len_utf8()], w);
                     }
                 }
             }
-            out
         }
-        n => {
-            let n = n as usize;
-            toks.windows(n)
-                .map(|w| {
-                    Token::word(
-                        w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(" "),
-                        w[0].pos,
-                        w[0].start as usize,
-                        w[n - 1].end as usize,
-                    )
-                })
-                .collect()
-        }
+        n => toks.windows(n as usize).for_each(|w| f(&join(w), w)),
     }
 }
 
@@ -1596,7 +1709,7 @@ mod tests {
         let mut answered = 0;
         for d in docs {
             let v: serde_json::Value = serde_json::from_slice(d.as_bytes()).unwrap();
-            let want: Vec<Option<Vec<String>>> = fields
+            let want: Vec<Option<Vec<Arc<str>>>> = fields
                 .iter()
                 .map(|f| crate::index::text_values_in(None, f, &v))
                 .collect();
@@ -1616,7 +1729,7 @@ mod tests {
         let picker = TextPicker::new(Some(&child), &inner).unwrap();
         for d in [r#"{"t": "nested one"}"#, r#"{"t": ["a", 2]}"#, r#"{"u": "x"}"#] {
             let v: serde_json::Value = serde_json::from_slice(d.as_bytes()).unwrap();
-            let want: Vec<Option<Vec<String>>> = inner
+            let want: Vec<Option<Vec<Arc<str>>>> = inner
                 .iter()
                 .map(|f| crate::index::text_values_in(Some(&child), f, &v))
                 .collect();
@@ -1654,7 +1767,7 @@ mod tests {
         }
     }
 
-    fn sample_rows(n: u32) -> Vec<Option<Vec<String>>> {
+    fn sample_rows(n: u32) -> Vec<Option<Vec<Arc<str>>>> {
         let words = ["alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta"];
         (0..n)
             .map(|r| {
@@ -1670,7 +1783,7 @@ mod tests {
                     if r % 13 == 0 {
                         v.push(String::new());
                     }
-                    v
+                    v.into_iter().map(Arc::from).collect()
                 })
             })
             .collect()
@@ -1714,13 +1827,17 @@ mod tests {
             })
             .collect();
         let bytes: usize = rows.iter().map(String::len).sum();
-        let get = |r: u32| Ok(rows.get(r as usize).map(|v| vec![v.clone()]));
+        let get = |r: u32| Ok(rows.get(r as usize).map(|v| vec![v.as_str().into()]));
         for name in ["standard", "stemmed", "folded", "nori", "kuromoji"] {
             let an = reg.get(name).unwrap();
             let mut best = f64::MAX;
             for _ in 0..15 {
                 let t = std::time::Instant::now();
-                std::hint::black_box(analyze_range(&an, 0, 0, rows.len() as u32, &get).unwrap().sum_ttf);
+                std::hint::black_box(
+                    analyze_range(&an, 0, 0, rows.len() as u32, usize::MAX, &get, &|_, _| unreachable!())
+                        .unwrap()
+                        .sum_ttf,
+                );
                 best = best.min(t.elapsed().as_secs_f64());
             }
             println!("{name}: {:.1} MB/s", bytes as f64 / best / 1e6);
@@ -1739,14 +1856,14 @@ mod tests {
         let rows = sample_rows(n);
         // the reference: term -> doc -> positions, by analysing every row
         let an = analyzer_of(&f, &reg).unwrap();
-        let mut want: std::collections::BTreeMap<Vec<u8>, Vec<(u32, Vec<u32>)>> = Default::default();
+        let mut want: crate::btree::BTreeMap<Vec<u8>, Vec<(u32, Vec<u32>)>> = Default::default();
         let mut norms = vec![0u8; n as usize];
         let mut present = roaring::RoaringBitmap::new();
         let (mut dc, mut ttf) = (0u64, 0u64);
         for (r, v) in rows.iter().enumerate() {
             let Some(v) = v else { continue };
             present.insert(r as u32);
-            let mut per: std::collections::BTreeMap<Vec<u8>, Vec<u32>> = Default::default();
+            let mut per: crate::btree::BTreeMap<Vec<u8>, Vec<u32>> = Default::default();
             let (mut base, mut len) = (0u32, 0u32);
             for s in v {
                 let toks = an.analyze(s);
@@ -1768,11 +1885,18 @@ mod tests {
                 want.entry(t).or_default().push((r as u32, p));
             }
         }
-        let st: std::sync::Arc<dyn cdb_format::storage::Storage> =
-            std::sync::Arc::new(cdb_format::storage::MemStorage::new());
-        let get = |r: u32| -> EsResult<Option<Vec<String>>> { Ok(rows[r as usize].clone()) };
+        let st: cdb_common::sync::Arc<dyn cdb_format::storage::Storage> =
+            cdb_common::sync::Arc::new(cdb_format::storage::MemStorage::new());
         let mut files = Vec::new();
         for (run, window, name) in [(usize::MAX, 4096, "a"), (2000, 100, "b"), (1, 7, "c"), (1, 4096, "d")] {
+            // (as the flush does: each row is given out once)
+            let left: Vec<cdb_common::sync::Mutex<_>> = rows
+                .iter()
+                .map(|r| cdb_common::sync::Mutex::new(Some(r.clone())))
+                .collect();
+            let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> {
+                Ok(left[r as usize].lock().unwrap().take().expect("a row asked for twice"))
+            };
             TextField::build_to_with(&f, &reg, n, &get, &st, name, run, window).unwrap();
             files.push(st.read_all(name).unwrap());
             let disk = TextField::open(st.clone(), name).unwrap();
@@ -1836,8 +1960,8 @@ mod tests {
     /// Long postings (several blocks, frequencies above one, rows near the end) survive the block encoding.
     #[test]
     fn long_postings_roundtrip() {
-        let st: std::sync::Arc<dyn cdb_format::storage::Storage> =
-            std::sync::Arc::new(cdb_format::storage::MemStorage::new());
+        let st: cdb_common::sync::Arc<dyn cdb_format::storage::Storage> =
+            cdb_common::sync::Arc::new(cdb_format::storage::MemStorage::new());
         let rows = 1_000_003u32;
         let norms: Vec<u8> = (0..rows).map(|r| (r % 200) as u8 + 1).collect();
         let present: roaring::RoaringBitmap = (0..rows).collect();

@@ -8,12 +8,12 @@ use crate::index::{parse_date, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef, Mapping};
 use crate::phrasematch::{Repeats, Sloppy};
 use crate::text::{idf, Bm25, TextField};
+use cdb_common::sync::Arc;
 use cdb_engine::scan::Pred;
 use cdb_engine::schema::Value;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// Request limits with the Elasticsearch defaults. Everything a client can scale a single request with
 /// (clauses, nesting, terms, buckets) is bounded here, in one place.
@@ -125,7 +125,7 @@ pub enum Q {
     },
     /// a query on `_index`: every document of a matching index, none of the others
     IndexName {
-        names: Vec<String>,
+        names: Arc<IndexNames>,
         pattern: Option<Arc<crate::multiterm::TermMatcher>>,
         boost: f32,
     },
@@ -244,7 +244,8 @@ pub enum Q {
         boost: f32,
     },
     MultiMatch {
-        fields: Vec<(String, f32)>,
+        /// (shared by the queries made of this one, a query for each word)
+        fields: Arc<Vec<(String, f32)>>,
         query: String,
         typ: String,
         and: bool,
@@ -977,24 +978,24 @@ pub fn feature_value(x: f32) -> f32 {
 fn index_name_query(q: Q) -> Q {
     match q {
         Q::Term { field, value, boost } if field == "_index" => Q::IndexName {
-            names: vec![value_text(&value)],
+            names: IndexNames::new(std::iter::once(value_text(&value))),
             pattern: None,
             boost,
         },
         Q::Terms { field, values, boost } if field == "_index" => Q::IndexName {
-            names: values.iter().map(value_text).collect(),
+            names: IndexNames::new(values.iter().map(value_text)),
             pattern: None,
             boost,
         },
         Q::Prefix { field, value, boost } if field == "_index" => Q::IndexName {
-            names: vec![],
+            names: Arc::default(),
             pattern: Some(Arc::new(crate::multiterm::TermMatcher::prefix(&value, false))),
             boost,
         },
         Q::MultiTerm {
             field, matcher, boost, ..
         } if field == "_index" => Q::IndexName {
-            names: vec![],
+            names: Arc::default(),
             pattern: Some(matcher),
             boost,
         },
@@ -1002,17 +1003,229 @@ fn index_name_query(q: Q) -> Q {
     }
 }
 
-impl Q {
-    /// Whether a query on `_index` takes the documents of `index`.
-    pub fn index_name_matches(
-        names: &[String],
-        pattern: &Option<Arc<crate::multiterm::TermMatcher>>,
-        index: &crate::index::Index,
-    ) -> bool {
-        names.iter().any(|n| index.goes_by(n))
+/// The names a query on `_index` gives. Those the server writes itself, for an alias with a filter, are as many as the
+/// indices behind it, so what has no wildcard is looked up and costs a request nothing.
+#[derive(Debug, Default)]
+pub struct IndexNames {
+    exact: std::collections::HashSet<String>,
+    patterns: Vec<String>,
+}
+
+impl IndexNames {
+    fn new(names: impl Iterator<Item = String>) -> Arc<IndexNames> {
+        let (patterns, exact): (Vec<String>, Vec<String>) = names.partition(|n| n.contains(['*', '?']));
+        Arc::new(IndexNames {
+            exact: exact.into_iter().collect(),
+            patterns,
+        })
+    }
+
+    fn mean(&self, index: &crate::index::Index) -> bool {
+        let names = index.names();
+        let mut all = std::iter::once(&index.name).chain(names.iter());
+        if !self.exact.is_empty() && all.any(|n| self.exact.contains(n)) {
+            return true;
+        }
+        self.patterns.iter().any(|p| {
+            crate::util::in_time();
+            index.goes_by(p)
+        })
+    }
+}
+
+/// What is found once for a shard, by the address of what in the query asked for it, which is kept with it: the same
+/// address is the same thing as long as this lives.
+type Once<K, A, T> = cdb_common::sync::Mutex<HashMap<K, (A, T)>>;
+type IndexPattern = Option<Arc<crate::multiterm::TermMatcher>>;
+type Fields = Arc<Vec<(String, f32)>>;
+
+/// What is asked of the fields a query names.
+#[derive(PartialEq, Eq, Hash)]
+enum Asked {
+    /// the text fields among them
+    Texts,
+    /// those that are searched, whatever the text of the query is; None: that depends on it
+    Any,
+    /// those that are searched for this text
+    For(String),
+}
+
+/// See [`ShardCtx::index_named`], [`ShardCtx::multi_match_resolve`] and [`ShardCtx::query_string`]. One for all contexts of
+/// a shard that serve a request one after another, a context for each hit: the comparisons of names count for the
+/// request, and they are the same for each of those.
+#[derive(Default)]
+pub struct Named {
+    index: Once<(usize, usize), (Arc<IndexNames>, IndexPattern), bool>,
+    fields: Once<(usize, Asked), Fields, Option<Fields>>,
+    /// The fields of the mapping that a `multi_match` names, a bit for each: there may be thousands of both.
+    named: Once<usize, Fields, Arc<Meant>>,
+    /// The bit of each field.
+    bits: std::sync::OnceLock<HashMap<String, usize>>,
+    /// Query strings expanded against this index's mapping, by the address of the parsed syntax tree.
+    expanded: Once<usize, Option<Arc<crate::querystring::Node>>, Kept>,
+    /// What the queries in `expanded` take, of all indices of the request.
+    kept: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// An expanded query string: one that takes little is kept for the request, of others only while a shard uses it.
+enum Kept {
+    For(Arc<Q>),
+    While(std::sync::Weak<Q>),
+}
+
+/// The most bytes of expanded query strings that a request keeps.
+const MOST_KEPT: usize = 16 << 20;
+
+/// What a `multi_match` names.
+struct Meant {
+    /// the fields of the mapping, a bit for each
+    set: Vec<u64>,
+    /// as they stand there, and those with a wildcard: for a field that came to the mapping since
+    exact: std::collections::HashSet<String>,
+    patterns: Vec<String>,
+}
+
+/// The [`Named`] of each index a request searches, for all its shards and the searches it makes itself (the groups of
+/// `collapse`): what a pattern means there is the same for each of them.
+#[derive(Default)]
+pub struct Names(
+    cdb_common::sync::Mutex<HashMap<usize, (Arc<Mapping>, String, Arc<Named>)>>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
+
+impl Names {
+    pub(crate) fn of(&self, index: &Index, mapping: &Arc<Mapping>) -> Arc<Named> {
+        let key = Arc::as_ptr(mapping) as usize;
+        let mut m = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let new = || (mapping.clone(), index.uuid.clone(), self.apart());
+        let (_, uuid, named) = m.entry(key).or_insert_with(new);
+        match *uuid == index.uuid {
+            true => named.clone(),
+            // (two indices of one mapping have two names)
+            false => self.apart(),
+        }
+    }
+
+    fn apart(&self) -> Arc<Named> {
+        Arc::new(Named {
+            kept: self.1.clone(),
+            ..Named::default()
+        })
+    }
+}
+
+impl std::fmt::Debug for Names {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Names")
+    }
+}
+
+/// Queries that stand for others on a shard (`ShardCtx::expand_once`), by the address of their definitions.
+pub(crate) type Expanded = Arc<cdb_common::sync::Mutex<HashMap<usize, Arc<Q>>>>;
+
+impl ShardCtx<'_> {
+    /// Whether a query on `_index` takes the documents of the index of this shard: the same for each segment, so found
+    /// once. (Compared for each, the names would be counted for each.)
+    pub(crate) fn index_named(&self, names: &Arc<IndexNames>, pattern: &IndexPattern) -> bool {
+        let key = (
+            Arc::as_ptr(names) as usize,
+            pattern.as_ref().map_or(0, |p| Arc::as_ptr(p) as usize),
+        );
+        let known = |m: &HashMap<_, (_, bool)>| m.get(&key).map(|x| x.1);
+        if let Some(is) = known(&self.named.index.lock().unwrap_or_else(|p| p.into_inner())) {
+            return is;
+        }
+        let index = self.index;
+        let is = crate::util::names_of_all(|| names.mean(index))
             || pattern
                 .as_ref()
-                .is_some_and(|p| p.is_match(&index.name) || index.names().iter().any(|n| p.is_match(n)))
+                .is_some_and(|p| p.is_match(&index.name) || index.names().iter().any(|n| p.is_match(n)));
+        let mut m = self.named.index.lock().unwrap_or_else(|p| p.into_inner());
+        m.insert(key, ((names.clone(), pattern.clone()), is));
+        is
+    }
+
+    /// `build` of the fields a query names, once for the shard, its comparisons of names counted for the request.
+    fn fields_once(
+        &self,
+        fields: &Fields,
+        asked: Asked,
+        build: impl FnOnce() -> Option<Vec<(String, f32)>>,
+    ) -> Option<Fields> {
+        let key = (Arc::as_ptr(fields) as usize, asked);
+        if let Some((_, f)) = self.named.fields.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return f.clone();
+        }
+        let found = crate::util::names_of_all(build).map(Arc::new);
+        let mut m = self.named.fields.lock().unwrap_or_else(|p| p.into_inner());
+        m.insert(key, (fields.clone(), found.clone()));
+        found
+    }
+
+    /// The text fields a `multi_match` names, in their order.
+    pub(crate) fn multi_match_texts(&self, fields: &Fields) -> Fields {
+        let texts = || {
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for (p, _) in fields.iter() {
+                crate::util::in_time();
+                for f in self.mapping.matching(p) {
+                    if f.ty.is_text() && seen.insert(f.path.as_str()) {
+                        out.push((f.path.clone(), 1.0));
+                    }
+                }
+            }
+            Some(out)
+        };
+        self.fields_once(fields, Asked::Texts, texts).unwrap_or_default()
+    }
+
+    /// Whether the fields a `multi_match` names, by themselves or by a pattern, have `field` among them.
+    pub(crate) fn multi_match_names(&self, fields: &Fields, field: &str) -> bool {
+        crate::util::in_time();
+        let names = || self.mapping.fields.keys().cloned().zip(0..).collect();
+        let bits = self.named.bits.get_or_init(names);
+        // (this is asked for each hit and each of its fields: the names of the clause are gone through once)
+        let has = |m: &Meant| match bits.get(field) {
+            Some(bit) => m.set[bit / 64] >> (bit % 64) & 1 == 1,
+            // (the mapping may grow while the request runs: a field that has no bit is compared)
+            None => {
+                m.exact.contains(field)
+                    || crate::util::names_of_all(|| m.patterns.iter().any(|p| crate::util::named(p, field)))
+            }
+        };
+        let key = Arc::as_ptr(fields) as usize;
+        let known = {
+            let m = self.named.named.lock().unwrap_or_else(|p| p.into_inner());
+            m.get(&key).map(|x| x.1.clone())
+        };
+        if let Some(m) = known {
+            return has(&m);
+        }
+        let all = fields.iter().map(|(p, _)| p.clone());
+        let (patterns, exact): (Vec<_>, Vec<_>) = all.partition(|p| p.contains(['*', '?']));
+        let mut set = vec![0u64; bits.len().div_ceil(64)];
+        for i in exact.iter().filter_map(|f| bits.get(f)) {
+            set[i / 64] |= 1 << (i % 64);
+        }
+        if !patterns.is_empty() {
+            crate::util::names_of_all(|| {
+                for (f, i) in bits {
+                    if patterns.iter().any(|p| crate::util::named(p, f)) {
+                        set[i / 64] |= 1 << (i % 64);
+                    }
+                }
+            });
+        }
+        let meant = Arc::new(Meant {
+            set,
+            exact: exact.into_iter().collect(),
+            patterns,
+        });
+        let is = has(&meant);
+        let mut m = self.named.named.lock().unwrap_or_else(|p| p.into_inner());
+        m.insert(key, (fields.clone(), meant));
+        is
     }
 }
 
@@ -1535,7 +1748,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             }
             let sums = matches!(typ.as_str(), "most_fields" | "bool_prefix");
             let q = Q::MultiMatch {
-                fields,
+                fields: Arc::new(fields),
                 query,
                 typ,
                 and: body
@@ -2088,20 +2301,23 @@ pub struct ShardCtx<'a> {
     pub scores: bool,
     /// (column, value) → (doc frequency, docs with the field, values of the field) of a keyword term over
     /// the whole shard: computed once per request, not once per segment
-    kw_stats: std::sync::Mutex<HashMap<(u32, Box<str>), (u64, u64, u64)>>,
+    kw_stats: cdb_common::sync::Mutex<HashMap<(u32, Box<str>), (u64, u64, u64)>>,
     /// (segment file id, column) → the segment's text index of the field, as the structure cache gave it:
     /// the BM25 statistics and the scorers of one request ask for it several times per segment, and the
     /// structure cache is shared by every thread of the server
-    text_fields: std::sync::Mutex<HashMap<(u64, u32), Arc<TextField>>>,
+    text_fields: cdb_common::sync::Mutex<HashMap<(u64, u32), Arc<TextField>>>,
     /// Expansions of fuzzy and prefix terms over the shard dictionary, by a key describing the expansion:
     /// (term, weight) list and the blended document frequency. Built once per request — every segment of the
     /// shard reuses it.
-    expansions: std::sync::Mutex<HashMap<String, Arc<Expansion>>>,
-    /// Query strings expanded against this index's mapping, by the address of the parsed syntax tree:
-    /// expanded once per request, evaluated on every segment.
-    expanded: std::sync::Mutex<HashMap<usize, Arc<Q>>>,
+    expansions: cdb_common::sync::Mutex<HashMap<String, Arc<Expansion>>>,
+    /// The queries this one stands for ([`ShardCtx::stands_for`]), by the address of its definition.
+    expanded: Expanded,
+    named: Arc<Named>,
+    /// When the work this search is a part of ends (see [`crate::search::until`]): what it found then is of no use, so it
+    /// is left at the next segment.
+    pub(crate) until: Option<std::time::Instant>,
     /// The tokens left of a pruned `sparse_vector` query, by the address of the query: statistics of all segments.
-    sparse_kept: std::sync::Mutex<HashMap<String, SparseTokens>>,
+    sparse_kept: cdb_common::sync::Mutex<HashMap<String, SparseTokens>>,
     /// `knn` queries: the default `k` and the clauses already evaluated on this shard
     pub knn: crate::vectors::KnnCtx,
     /// The segments term statistics are taken over when not those of the shard: all shards of the index
@@ -2110,11 +2326,11 @@ pub struct ShardCtx<'a> {
     /// statistics of all shards from a DFS phase between nodes (they win over `stat_segs`)
     pub dfs_stats: Option<Arc<DfsStats>>,
     /// the DFS phase itself: the statistics this shard looks up are recorded here
-    pub dfs_collect: Option<Arc<std::sync::Mutex<DfsStats>>>,
+    pub dfs_collect: Option<Arc<cdb_common::sync::Mutex<DfsStats>>>,
     /// set when the segments of the context are the tables of a nested path (see `nested`)
     pub(crate) scope: Option<crate::nested::Scope<'a>>,
     /// the contexts of the nested paths evaluated from this one
-    pub(crate) kids: std::sync::Mutex<Vec<(String, Arc<ShardCtx<'a>>)>>,
+    pub(crate) kids: cdb_common::sync::Mutex<Vec<(String, Arc<ShardCtx<'a>>)>>,
     /// runtime fields of the request read by aggregations and sorting
     pub runtime: Vec<Arc<crate::runtime::RuntimeField>>,
     /// queries and filters run on the clause executor (`exec`), not on `eval`: fixed when the context is made
@@ -2125,10 +2341,10 @@ pub struct ShardCtx<'a> {
     pub(crate) term_lists: Arc<TermLists>,
     /// core predicates of `range` queries (bounds and date options as the key), converted once per request
     /// instead of once per segment (see `exec::clause::range_pred_cached`)
-    pub(crate) range_preds: std::sync::Mutex<RangePreds>,
+    pub(crate) range_preds: cdb_common::sync::Mutex<RangePreds>,
     /// the documents of the filters of aggregations, by the address of the query and the segment: kept while
     /// aggregations are collected for one bucket after another (`aggs::ext::replay`), `None` otherwise
-    pub(crate) agg_filters: std::sync::Mutex<Option<AggFilters>>,
+    pub(crate) agg_filters: cdb_common::sync::Mutex<Option<AggFilters>>,
     /// what this shard's part of the request holds in the query memory pool (`qmem`): given back when the
     /// context is dropped
     pub(crate) mem: crate::qmem::QueryMem,
@@ -2409,9 +2625,9 @@ pub(crate) fn const_scores(docs: &RoaringBitmap, rows: u32, v: f32) -> Vec<f32> 
 /// address cannot be reused by another list while the entry exists. Each entry is converted once: a shard that
 /// asks while another converts it waits for that result.
 #[derive(Default)]
-pub struct TermLists(std::sync::Mutex<HashMap<(usize, String, u32), Arc<TermList>>>);
+pub struct TermLists(cdb_common::sync::Mutex<HashMap<(usize, String, u32), Arc<TermList>>>);
 
-pub(crate) type TermList = (Arc<Vec<J>>, std::sync::Mutex<Option<crate::exec::TermsPred>>);
+pub(crate) type TermList = (Arc<Vec<J>>, cdb_common::sync::Mutex<Option<crate::exec::TermsPred>>);
 
 impl TermLists {
     /// The entry of `values` in `index` over column `col` (made empty when new).
@@ -2419,7 +2635,7 @@ impl TermLists {
         let key = (Arc::as_ptr(values) as usize, index.to_string(), col);
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         m.entry(key)
-            .or_insert_with(|| Arc::new((values.clone(), std::sync::Mutex::new(None))))
+            .or_insert_with(|| Arc::new((values.clone(), cdb_common::sync::Mutex::new(None))))
             .clone()
     }
 }
@@ -2437,23 +2653,50 @@ impl<'a> ShardCtx<'a> {
             snap,
             mapping,
             scores,
-            kw_stats: std::sync::Mutex::new(HashMap::new()),
-            text_fields: std::sync::Mutex::new(HashMap::new()),
-            expansions: std::sync::Mutex::new(HashMap::new()),
-            expanded: std::sync::Mutex::new(HashMap::new()),
+            kw_stats: cdb_common::sync::Mutex::new(HashMap::new()),
+            text_fields: cdb_common::sync::Mutex::new(HashMap::new()),
+            expansions: cdb_common::sync::Mutex::new(HashMap::new()),
+            expanded: Default::default(),
+            named: Default::default(),
+            until: None,
             sparse_kept: Default::default(),
             knn: Default::default(),
             stat_segs: None,
             dfs_stats: None,
             dfs_collect: None,
             scope: None,
-            kids: std::sync::Mutex::new(Vec::new()),
+            kids: cdb_common::sync::Mutex::new(Vec::new()),
             runtime: Vec::new(),
             new_exec: !crate::exec::legacy_enabled(),
             term_lists: Arc::default(),
-            range_preds: std::sync::Mutex::new(Vec::new()),
-            agg_filters: std::sync::Mutex::new(None),
+            range_preds: cdb_common::sync::Mutex::new(Vec::new()),
+            agg_filters: cdb_common::sync::Mutex::new(None),
             mem: crate::qmem::QueryMem::new(index.query_budget()),
+        }
+    }
+
+    pub(crate) fn names(&self) -> &Arc<Named> {
+        &self.named
+    }
+
+    /// With what was found of names by another context of this shard for the same request.
+    pub(crate) fn with_names(mut self, named: &Arc<Named>) -> Self {
+        self.named = named.clone();
+        self
+    }
+
+    /// With what queries were found to stand for by another context of this shard.
+    pub(crate) fn with_expanded(mut self, e: &Expanded) -> Self {
+        self.expanded = e.clone();
+        self
+    }
+
+    /// Before a segment is looked at, whichever way that is done. (The time the client gave is another thing: what was
+    /// found until then is the answer.)
+    #[inline]
+    pub(crate) fn next_segment(&self) {
+        if self.until.is_some_and(|t| std::time::Instant::now() >= t) {
+            crate::util::in_time();
         }
     }
 
@@ -2538,9 +2781,7 @@ impl<'a> ShardCtx<'a> {
         Ok(match q {
             Q::Nested(n) => return self.eval_nested(n, st, need),
             Q::MatchAll(b) => filt(all_rows(st), *b),
-            Q::IndexName { names, pattern, boost } if Q::index_name_matches(names, pattern, self.index) => {
-                filt(all_rows(st), *boost)
-            }
+            Q::IndexName { names, pattern, boost } if self.index_named(names, pattern) => filt(all_rows(st), *boost),
             Q::Sparse(s) => crate::sparse::eval(self, st, s, need)?,
             Q::RankFeature { field, func, boost } => self.eval_rank_feature(st, field, *func, *boost, need)?,
             Q::Runtime { field, pred, boost } => {
@@ -2917,7 +3158,7 @@ impl<'a> ShardCtx<'a> {
                     };
                     return self.eval(&q, st, scored);
                 }
-                let q = Self::multi_match_fields(resolved, query, typ, *and, fuzz, *prefix_length, *tie, *boost, more);
+                let q = Self::multi_match_fields(&resolved, query, typ, *and, fuzz, *prefix_length, *tie, *boost, more);
                 self.eval(&q, st, scored)?
             }
             Q::GeoBox {
@@ -3286,7 +3527,7 @@ impl<'a> ShardCtx<'a> {
         let rows = st.seg.rows;
         let select = |keep: &dyn Fn(&str) -> bool| {
             let mut docs = RoaringBitmap::new();
-            for (row, fields) in &st.seg.ignored {
+            for (row, fields) in st.seg.ignored.iter() {
                 if st.live(*row) && fields.iter().any(|f| keep(f)) {
                     docs.insert(*row);
                 }
@@ -3306,7 +3547,7 @@ impl<'a> ShardCtx<'a> {
                     for fields in s.seg.ignored.values() {
                         n_docs += 1;
                         entries += fields.len() as u64;
-                        df += u64::from(fields.contains(&term));
+                        df += u64::from(fields.iter().any(|f| **f == *term));
                     }
                 }
                 let idf = (1.0 + (n_docs as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln() as f32;
@@ -4228,7 +4469,17 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// The fields a `multi_match` searches, with their boosts: the patterns resolved in the mapping.
-    fn multi_match_resolve(&self, fields: &[(String, f32)], query: &str) -> Vec<(String, f32)> {
+    fn multi_match_resolve(&self, fields: &Fields, query: &str) -> Fields {
+        self.fields_once(fields, Asked::Any, || self.multi_match_find(fields, None))
+            .or_else(|| {
+                let of = || self.multi_match_find(fields, Some(query));
+                self.fields_once(fields, Asked::For(query.into()), of)
+            })
+            .unwrap_or_default()
+    }
+
+    /// None: without the text of the query it cannot be told.
+    fn multi_match_find(&self, fields: &[(String, f32)], query: Option<&str>) -> Option<Vec<(String, f32)>> {
         let mut resolved: Vec<(String, f32)> = Vec::new();
         let mut known: std::collections::HashMap<String, usize> = Default::default();
         // (named by several patterns: once, with the boosts multiplied)
@@ -4240,11 +4491,16 @@ impl<'a> ShardCtx<'a> {
             }
         };
         for (f, b) in fields {
+            crate::util::in_time();
             for d in self.mapping.matching(f) {
+                let in_range = match d.ty {
+                    FType::Range(_) if d.shingle == 0 => self.range_in_fields(d, f, query?),
+                    _ => false,
+                };
                 if d.shingle == 0
                     && (d.ty.is_text()
                         || d.ty.is_keyword_column()
-                        || (matches!(d.ty, FType::Range(_)) && self.range_in_fields(d, f, query))
+                        || in_range
                         // (a vector field that is named is searched, and refuses)
                         || (matches!(d.ty, FType::DenseVector(_)) && !f.contains('*')))
                 {
@@ -4263,8 +4519,7 @@ impl<'a> ShardCtx<'a> {
                 resolved.len()
             )));
         }
-        crate::memgov::take(resolved.len().saturating_mul(query.len()), "multi_match");
-        resolved
+        Some(resolved)
     }
 
     /// A field-centric `multi_match` (every type but `cross_fields` and `combined_fields`) over the fields it
@@ -4293,7 +4548,7 @@ impl<'a> ShardCtx<'a> {
             return None;
         }
         Some(Self::multi_match_fields(
-            resolved,
+            &resolved,
             query,
             typ,
             *and,
@@ -4308,7 +4563,7 @@ impl<'a> ShardCtx<'a> {
     /// [`ShardCtx::multi_match_expand`] over resolved fields.
     #[allow(clippy::too_many_arguments)]
     fn multi_match_fields(
-        resolved: Vec<(String, f32)>,
+        resolved: &[(String, f32)],
         query: &str,
         typ: &str,
         and: bool,
@@ -4318,8 +4573,10 @@ impl<'a> ShardCtx<'a> {
         boost: f32,
         more: &MultiMatchMore,
     ) -> Q {
+        crate::memgov::take(resolved.len().saturating_mul(query.len()), "multi_match");
         let parts: Vec<Q> = resolved
-            .into_iter()
+            .iter()
+            .map(|(f, b)| (f.clone(), *b))
             .map(|(f, b)| match typ {
                 "bool_prefix" => Q::BoolPrefix {
                     field: f,
@@ -4399,18 +4656,13 @@ impl<'a> ShardCtx<'a> {
             Q::MultiMatch {
                 fields, query, more, ..
             } => {
-                let mut any = false;
-                for (pat, _) in fields {
-                    for f in self.mapping.matching(pat) {
-                        if f.ty.is_text() {
-                            any = true;
-                            if !empty(&f.path, query, more.analyzer.as_deref())? {
-                                return Ok(false);
-                            }
-                        }
+                let texts = self.multi_match_texts(fields);
+                for (f, _) in texts.iter() {
+                    if !empty(f, query, more.analyzer.as_deref())? {
+                        return Ok(false);
                     }
                 }
-                Ok(any)
+                Ok(!texts.is_empty())
             }
             Q::Named { query, .. } => self.analyzes_to_nothing(query),
             _ => Ok(false),
@@ -4459,17 +4711,47 @@ impl<'a> ShardCtx<'a> {
         opts: &crate::querystring::Opts,
     ) -> EsResult<Arc<Q>> {
         let key = Arc::as_ptr(ast) as usize;
-        if let Some(q) = self.expanded.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        // (by the contexts of this shard as long as one of them is there. What is in this map by the address of the text is
+        // in the other one, too, which keeps the text)
+        if let Some(q) = self.expanded.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return Ok(q.clone());
+        }
+        let known = {
+            let m = self.named.expanded.lock().unwrap_or_else(|p| p.into_inner());
+            m.get(&key).and_then(|(_, k)| match k {
+                Kept::For(q) => Some(q.clone()),
+                Kept::While(q) => q.upgrade(),
+            })
+        };
+        let hold = |q: &Arc<Q>| {
+            let mut m = self.expanded.lock().unwrap_or_else(|p| p.into_inner());
+            m.insert(key, q.clone());
+        };
+        if let Some(q) = known {
+            hold(&q);
             return Ok(q);
         }
-        let q = crate::querystring::expand(ast, opts, self.mapping)?;
+        let q = crate::util::names_of_all(|| crate::querystring::expand(ast, opts, self.mapping))?;
         // the limits of hand-written queries apply to what the string expands to
         let mut clauses = 0usize;
         check_limits(&q, 0, &mut clauses)?;
         let q = Arc::new(q);
-        if let Ok(mut m) = self.expanded.lock() {
-            m.insert(key, q.clone());
-        }
+        // (each clause has a part of the text, or all of it)
+        let takes = clauses.saturating_mul(400 + ast.bytes());
+        let before = self.named.kept.fetch_add(takes, std::sync::atomic::Ordering::Relaxed);
+        let kept = match before.saturating_add(takes) <= MOST_KEPT {
+            true => Kept::For(q.clone()),
+            false => {
+                self.named.kept.fetch_sub(takes, std::sync::atomic::Ordering::Relaxed);
+                Kept::While(Arc::downgrade(&q))
+            }
+        };
+        let old = {
+            let mut m = self.named.expanded.lock().unwrap_or_else(|p| p.into_inner());
+            m.insert(key, (Some(ast.clone()), kept))
+        };
+        drop(old);
+        hold(&q);
         Ok(q)
     }
 
@@ -6304,33 +6586,30 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             fuzz,
             prefix_length,
             ..
-        } => {
-            for (pat, _) in fields {
-                if crate::util::wildcard(pat, field) || pat == field {
-                    let sub = if typ == "bool_prefix" {
-                        Q::BoolPrefix {
-                            field: field.into(),
-                            query: query.clone(),
-                            boost: 1.0,
-                            more: crate::scoreform::PrefixMore::none(),
-                        }
-                    } else {
-                        Q::Match {
-                            field: field.into(),
-                            query: query.clone(),
-                            and: false,
-                            fuzz: fuzz.clone(),
-                            prefix_length: *prefix_length,
-                            max_expansions: 50,
-                            msm: None,
-                            boost: 1.0,
-                            analyzer: None,
-                            split_synonyms: false,
-                        }
-                    };
-                    highlight_terms(&sub, field, ctx, out)?;
+        } if ctx.multi_match_names(fields, field) => {
+            // (a field that several patterns name has its terms once)
+            let sub = if typ == "bool_prefix" {
+                Q::BoolPrefix {
+                    field: field.into(),
+                    query: query.clone(),
+                    boost: 1.0,
+                    more: crate::scoreform::PrefixMore::none(),
                 }
-            }
+            } else {
+                Q::Match {
+                    field: field.into(),
+                    query: query.clone(),
+                    and: false,
+                    fuzz: fuzz.clone(),
+                    prefix_length: *prefix_length,
+                    max_expansions: 50,
+                    msm: None,
+                    boost: 1.0,
+                    analyzer: None,
+                    split_synonyms: false,
+                }
+            };
+            highlight_terms(&sub, field, ctx, out)?;
         }
         Q::BoolPrefix { field: f, .. } if f == field => {
             out.extend(match_words(q, field, ctx)?.0.into_iter().flatten());

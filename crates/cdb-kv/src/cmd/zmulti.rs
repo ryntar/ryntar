@@ -433,13 +433,15 @@ fn zpop_first(
             Ok(_) => continue,
             Err(e) => return Err(e),
         }
-        let Ok(Some(z)) = c.zset_mut(k, false) else { continue };
+        let Ok(Some(z)) = c.zset_of(k) else { continue };
         let k2 = n.min(z.len());
         let picked: Vec<(Bytes, f64)> = if max {
             z.iter().rev().take(k2).map(|(m, s)| (m.clone(), s)).collect()
         } else {
             z.iter().take(k2).map(|(m, s)| (m.clone(), s)).collect()
         };
+        crate::refuse::room(picked.len() * 200);
+        let Ok(Some(z)) = c.zset_mut(k, false) else { continue };
         for (m, _) in &picked {
             z.remove(m);
         }
@@ -466,9 +468,11 @@ fn lpop_first(
             Ok(_) => continue,
             Err(e) => return Err(e),
         }
-        let Ok(Some(l)) = c.list_mut(k, false) else { continue };
-        let k2 = n.min(l.len());
+        let k2 = n.min(c.list_of(k).ok().flatten().map_or(0, |l| l.len()));
         let mut out = Vec::with_capacity(k2);
+        // (and the reply, which is made of them)
+        crate::refuse::room(k2 * 64);
+        let Ok(Some(l)) = c.list_mut(k, false) else { continue };
         for _ in 0..k2 {
             if let Some(v) = l.pop(left) {
                 out.push(v);

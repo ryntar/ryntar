@@ -569,23 +569,26 @@ fn pop(c: &mut Ctx, a: &[Bytes], max: bool) -> Reply {
         _ => return syntax(),
     };
     let v3 = c.v3;
-    let items: Vec<(Bytes, f64)> = match c.zset_mut(&a[1], false) {
+    let items: Vec<(Bytes, f64)> = match c.zset_of(&a[1]) {
         Ok(Some(z)) => {
             let k = n.unwrap_or(1).min(z.len());
-            let picked: Vec<(Bytes, f64)> = if max {
+            if max {
                 z.iter().rev().take(k).map(|(m, s)| (m.clone(), s)).collect()
             } else {
                 z.iter().take(k).map(|(m, s)| (m.clone(), s)).collect()
-            };
-            for (m, _) in &picked {
-                z.remove(m);
             }
-            picked
         }
         Ok(None) => vec![],
         Err(e) => return e,
     };
     if !items.is_empty() {
+        // (the reply, which is made of them)
+        crate::refuse::room(items.len() * 200);
+        if let Ok(Some(z)) = c.zset_mut(&a[1], false) {
+            for (m, _) in &items {
+                z.remove(m);
+            }
+        }
         c.notify(note::ZSET, if max { "zpopmax" } else { "zpopmin" }, &a[1]);
     }
     match n {
