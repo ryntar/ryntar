@@ -218,6 +218,23 @@ pub fn bitpos(c: &mut Ctx, a: &[Bytes]) -> Reply {
     Reply::Int(if pos == -1 { -1 } else { pos + (from as i64) * 8 })
 }
 
+/// Every key once, in the order they are first named: the same source again changes nothing, but that two of them are none
+/// for XOR. (There only the length of a source counts then: `x ^ x ^ x` is `x`, and `x ^ x` zeros as long as `x`.)
+fn distinct(keys: &[Bytes], xor: bool) -> Vec<&Bytes> {
+    let mut times = std::collections::HashMap::with_capacity(keys.len());
+    keys.iter().for_each(|k| *times.entry(k).or_insert(0usize) += 1);
+    let mut out = Vec::with_capacity(times.len());
+    for k in keys {
+        if let Some(n) = times.remove(k) {
+            out.push(k);
+            if xor && n % 2 == 0 {
+                out.push(k);
+            }
+        }
+    }
+    out
+}
+
 pub fn bitop(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let op = String::from_utf8_lossy(&a[1]).to_ascii_lowercase();
     if !matches!(op.as_str(), "and" | "or" | "xor" | "not") {
@@ -228,7 +245,7 @@ pub fn bitop(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     // (one source at a time, none is copied; a shorter one goes on with zero bytes)
     let mut out: Bytes = Vec::new();
-    for (i, k) in a[3..].iter().enumerate() {
+    for (i, k) in distinct(&a[3..], op == "xor").into_iter().enumerate() {
         let src: &[u8] = match read(c, k) {
             Ok(v) => v.map_or(&[], |v| v.as_slice()),
             Err(e) => return e,

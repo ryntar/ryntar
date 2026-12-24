@@ -183,6 +183,7 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 - A value, the result of a script and the matches of a JSON path take at most 512 MB each, and so does a reply: a
   quarter of the memory of the server when that is less. The replies of one `EXEC` share this limit. `XREAD`,
   `XREADGROUP` and `XAUTOCLAIM` return the entries that fit, one at least, as with a smaller `COUNT`.
+- A proxy refuses `CLIENT TRACKING`, and commands over all keys (`DBSIZE`, `KEYS`, `FLUSHALL`) inside `MULTI`.
 - An index of `FT.CREATE` has at most 1024 fields, 1024 prefixes and 65,536 stopwords; `FT.SEARCH` takes 1024 `FILTER`s. A query takes at most 5 seconds (`Timeout limit was reached`),
   1024 words with `*` or `%` and 50,000 words in all.
 - In scripts `unpack` gives fewer than 8000 values, `cmsgpack.unpack` at most 4000, and a pattern (`string.find` and

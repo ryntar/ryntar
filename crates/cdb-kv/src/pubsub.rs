@@ -138,6 +138,15 @@ impl Conn {
         true
     }
 
+    /// Writes `b` and calls `then` such that what others send from then on comes after `b`.
+    pub fn send_then(&self, b: &[u8], then: impl FnOnce()) -> bool {
+        self.send_pieces(|put| {
+            // (whoever has a message meanwhile finds the connection taken, and leaves it in the queue)
+            then();
+            put(b)
+        })
+    }
+
     pub fn kill(&self) {
         self.dead.store(true, Ordering::Relaxed);
         if let Some(s) = &self.s {

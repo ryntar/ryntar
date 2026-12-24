@@ -259,10 +259,7 @@ pub fn hrandfield(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::opt(pick(crate::rand_below(n)).map(|(k, _)| k));
     };
     let mut idx: Vec<usize> = if count >= 0 {
-        let mut all: Vec<usize> = (0..n).collect();
-        crate::shuffle(&mut all);
-        all.truncate(count as usize);
-        all
+        crate::sample(n, count as usize)
     } else {
         let one = || {
             let i = crate::rand_below(n);

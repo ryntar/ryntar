@@ -187,7 +187,7 @@ pub fn migrate(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
     if !kv.block(from, to, token) {
         return Reply::err("ERR some of the slots are being moved already");
     }
-    let r = copy(kv, &addr, (from, to), token);
+    let r = copy(kv, &addr, (from, to), token).map_or_else(|e| e, Reply::Int);
     let mut done = false;
     if !r.is_err() {
         if let Some(m) = kv.moves_mut().iter_mut().find(|m| m.is(from, to, token)) {
@@ -208,7 +208,7 @@ pub fn migrate(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
     }
 }
 
-fn copy(kv: &Arc<Kv>, addr: &str, (from, to): (u16, u16), token: &[u8]) -> Reply {
+fn copy(kv: &Arc<Kv>, addr: &str, (from, to): (u16, u16), token: &[u8]) -> Result<i64, Reply> {
     let mut ups = crate::proxy::Upstreams::default();
     // (what an earlier copy that failed left there: keys deleted here since would come back)
     let clear = vec![
@@ -218,8 +218,13 @@ fn copy(kv: &Arc<Kv>, addr: &str, (from, to): (u16, u16), token: &[u8]) -> Reply
     ];
     match ups.call(kv, addr, false, &[clear]) {
         Ok(r) if r[0].first() != Some(&b'-') => {}
-        Ok(r) => return Reply::err(format!("ERR copy to {addr}: {}", String::from_utf8_lossy(&r[0]).trim())),
-        Err(e) => return Reply::err(format!("ERR copy to {addr}: {e}")),
+        Ok(r) => {
+            return Err(Reply::err(format!(
+                "ERR copy to {addr}: {}",
+                String::from_utf8_lossy(&r[0]).trim()
+            )))
+        }
+        Err(e) => return Err(Reply::err(format!("ERR copy to {addr}: {e}"))),
     }
     // (the shard that takes the keys does not own their slots yet)
     let first = || vec![vec![b"RYNTAR.IMPORTING".to_vec()]];
@@ -229,7 +234,7 @@ fn copy(kv: &Arc<Kv>, addr: &str, (from, to): (u16, u16), token: &[u8]) -> Reply
                 "ERR copy to {addr}: {}",
                 String::from_utf8_lossy(e).trim()
             ))),
-            None => Ok(cmds.len() as i64 - 1),
+            None => Ok(()),
         },
         Err(e) => Err(Reply::err(format!("ERR copy to {addr}: {e}"))),
     };
@@ -238,65 +243,65 @@ fn copy(kv: &Arc<Kv>, addr: &str, (from, to): (u16, u16), token: &[u8]) -> Reply
     for part in 0..crate::db::SHARDS {
         for k in kv.keys_in_slots(part, from, to) {
             if cmds.len() == 1 && !kv.goes_on(from, to, token) {
-                return Reply::err("ERR the move was called off");
+                return Err(Reply::err("ERR the move was called off"));
             }
-            match record(kv, &k) {
-                Ok(Some(r)) => {
-                    bytes += r.iter().map(Vec::len).sum::<usize>();
-                    cmds.push(r);
-                }
-                Ok(None) => continue,
-                Err(e) => return e,
-            }
+            // (a key that was not read for want of memory, say, is an error of the move: not copied, it would be deleted
+            // here after it)
+            let Some(e) = entry(kv, &k) else { continue };
+            let exp = e.exp;
+            let mut part = 0;
+            crate::refuse::run(|| {
+                crate::cmd::dump::payloads(&e, PART_BYTES, &mut |p, last| {
+                    // (the value is whole before it may expire)
+                    let ttl = if last && exp != 0 {
+                        (exp - crate::now_ms()).max(1)
+                    } else {
+                        0
+                    };
+                    let how: &[u8] = if part == 0 {
+                        b"REPLACE"
+                    } else {
+                        crate::cmd::dump::MORE.as_bytes()
+                    };
+                    part += 1;
+                    bytes += p.len();
+                    cmds.push(vec![
+                        b"RESTORE".to_vec(),
+                        k.clone(),
+                        ttl.to_string().into_bytes(),
+                        p,
+                        how.to_vec(),
+                    ]);
+                    if !last {
+                        send(&cmds)?;
+                        (cmds, bytes) = (first(), 0);
+                    }
+                    Ok(())
+                })
+            })??;
+            n += 1;
             // (what waits is in memory a second time)
             if cmds.len() > PART_KEYS || bytes >= PART_BYTES {
-                match send(&cmds) {
-                    Ok(sent) => n += sent,
-                    Err(e) => return e,
-                }
+                send(&cmds)?;
                 (cmds, bytes) = (first(), 0);
             }
         }
     }
     if cmds.len() > 1 {
-        match send(&cmds) {
-            Ok(sent) => n += sent,
-            Err(e) => return e,
-        }
+        send(&cmds)?;
     }
-    Reply::Int(n)
+    Ok(n)
 }
 
 /// How much is sent to the other shard at once.
 const PART_KEYS: usize = 256;
 const PART_BYTES: usize = 4 << 20;
 
-/// The command that makes the key on the other shard; None when it is gone meanwhile (expired). An error, for want of
-/// memory say, is one of the move: a key that was not read is not copied, and would be deleted here after it.
-fn record(kv: &Arc<Kv>, k: &Bytes) -> Result<Option<Vec<Bytes>>, Reply> {
-    let failed = |what: &str, r: Reply| match r {
-        Reply::Err(e) => Reply::err(format!("ERR a key cannot be copied: {what}: {e}")),
-        _ => Reply::err(format!("ERR a key cannot be copied: {what}")),
-    };
-    let payload = match run(kv, vec![b"DUMP".to_vec(), k.clone()]) {
-        Reply::Bulk(p) => p,
-        Reply::Nil => return Ok(None),
-        r => return Err(failed("DUMP", r)),
-    };
-    let ttl = match run(kv, vec![b"PTTL".to_vec(), k.clone()]) {
-        Reply::Int(-2) => return Ok(None),
-        Reply::Int(-1) => 0,
-        // (0 would keep it for good)
-        Reply::Int(t) => t.max(1),
-        r => return Err(failed("PTTL", r)),
-    };
-    Ok(Some(vec![
-        b"RESTORE".to_vec(),
-        k.clone(),
-        ttl.to_string().into_bytes(),
-        payload,
-        b"REPLACE".to_vec(),
-    ]))
+/// The value of a key as it is now, shared with it; None when it is gone meanwhile (expired).
+fn entry(kv: &Arc<Kv>, k: &Bytes) -> Option<crate::db::Entry> {
+    let now = crate::now_ms();
+    let mut c = crate::ctx::Ctx::new(kv, kv.db.lock(std::iter::once(k.as_slice())), now);
+    c.peek(k).filter(|e| e.exp == 0 || e.exp > now).cloned()
 }
 
 fn delete(kv: &Arc<Kv>, from: u16, to: u16) -> Result<i64, Reply> {

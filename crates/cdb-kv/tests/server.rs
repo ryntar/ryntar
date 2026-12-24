@@ -2723,3 +2723,170 @@ fn a_path_of_nested_filters_ends_on_the_stack_there_is() {
     assert_eq!(c.cmd(&["PING"]), V::S("PONG".into()));
     s.stop();
 }
+
+/// What a client says about its replies, its watches and its connection holds where a proxy passes the commands on.
+#[test]
+fn a_proxy_keeps_to_what_the_client_asked_for() {
+    let (sa, sb, p, _) = proxied();
+    let mut c = Cli::new(p.addr);
+    let ok = || V::S("OK".into());
+    // no reply to one command, and to none
+    c.send(&["CLIENT", "REPLY", "SKIP"]);
+    c.send(&["SET", "bar", "1"]);
+    assert_eq!(c.cmd(&["PING"]), V::S("PONG".into()));
+    c.send(&["CLIENT", "REPLY", "OFF"]);
+    c.send(&["SET", "bar", "2"]);
+    c.send(&["GET", "foo"]);
+    assert_eq!(c.cmd(&["CLIENT", "REPLY", "ON"]), ok());
+    assert_eq!(c.cmd(&["GET", "bar"]), b("2"));
+    // another version of the protocol means another connection to the shard, which watches nothing
+    let mut o = Cli::new(p.addr);
+    assert_eq!(c.cmd(&["WATCH", "bar"]), ok());
+    c.cmd(&["HELLO", "3"]);
+    o.cmd(&["SET", "bar", "3"]);
+    c.cmd(&["MULTI"]);
+    c.cmd(&["SET", "bar", "4"]);
+    assert_eq!(c.cmd(&["EXEC"]), V::Nil);
+    assert_eq!(o.cmd(&["GET", "bar"]), b("3"));
+    assert!(matches!(c.cmd(&["CLIENT", "TRACKING", "ON"]), V::E(e) if e.contains("proxy")));
+    // the replies before a command that waits
+    let mut w = Cli::new(p.addr);
+    w.send(&["SET", "bar", "5"]);
+    w.send(&["BLPOP", "foo", "0"]);
+    assert_eq!(w.read(), ok());
+    assert_eq!(o.cmd(&["RPUSH", "foo", "x"]), V::I(1));
+    assert_eq!(w.read(), arr(&["foo", "x"]));
+    // the keys of all shards are not those of the proxy
+    o.cmd(&["MULTI"]);
+    assert!(matches!(o.cmd(&["DBSIZE"]), V::E(_)));
+    assert!(matches!(o.cmd(&["EXEC"]), V::E(e) if e.starts_with("EXECABORT")));
+    let V::B(sha) = o.cmd(&["SCRIPT", "LOAD", "return 7"]) else {
+        panic!("no digest")
+    };
+    o.cmd(&["MULTI"]);
+    o.cmd(&["EVALSHA", &String::from_utf8(sha).unwrap(), "0"]);
+    assert_eq!(o.cmd(&["EXEC"]), V::A(vec![V::I(7)]));
+    // keys in very many slots
+    let names: Vec<String> = (0..1000).map(|i| format!("k{i}")).collect();
+    let mut set = vec!["MSET"];
+    names.iter().for_each(|n| set.extend([n.as_str(), n.as_str()]));
+    assert_eq!(o.cmd(&set), ok());
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(o.cmd(&[&["MGET"][..], &names].concat()), arr(&names));
+    assert_eq!(o.cmd(&[&["DEL"][..], &names].concat()), V::I(1000));
+    for s in [sa, sb, p] {
+        s.stop();
+    }
+}
+
+/// A value longer than one payload goes to the other shard in several, and is the same there.
+#[test]
+fn a_long_value_moves_in_parts() {
+    let (sa, sb, p, view) = proxied();
+    let mut c = Cli::new(sa.addr);
+    let long = "x".repeat(20_000);
+    for i in 0..700 {
+        c.cmd(&["RPUSH", "bar", &format!("{i}{long}")]);
+    }
+    c.cmd(&["PEXPIRE", "bar", "600000"]);
+    let to = sb.addr.to_string();
+    assert_eq!(c.cmd(&["RYNTAR.MIGRATE", &to, "5000", "8191", "t"]), V::I(1));
+    let was = c.cmd(&["LRANGE", "bar", "0", "-1"]);
+    for (s, me) in [(&sa, "a"), (&sb, "b"), (&p, "p")] {
+        s.kv.set_cluster(Some(view(me, 4999)));
+    }
+    let mut d = Cli::new(sb.addr);
+    assert!(d.cmd(&["LRANGE", "bar", "0", "-1"]) == was);
+    assert!(matches!(d.cmd(&["PTTL", "bar"]), V::I(t) if t > 500_000 && t <= 600_000));
+    for s in [sa, sb, p] {
+        s.stop();
+    }
+}
+
+/// The records of one command are all in the journal, or none is.
+#[test]
+fn a_command_of_several_records_is_journaled_as_one() {
+    let dir = tmpdir("together");
+    let s = start(Some(dir.clone()));
+    let mut c = Cli::new(s.addr);
+    for i in 0..200 {
+        c.cmd(&["RPUSH", "l", &i.to_string()]);
+    }
+    assert_eq!(c.cmd(&["SORT", "l", "BY", "nosort", "STORE", "m"]), V::I(200));
+    s.stop();
+    fn files(d: &std::path::Path, out: &mut Vec<u8>) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            match e.path().is_dir() {
+                true => files(&e.path(), out),
+                false => out.extend(std::fs::read(e.path()).unwrap()),
+            }
+        }
+    }
+    let mut all = Vec::new();
+    files(&dir, &mut all);
+    let all = String::from_utf8_lossy(&all).into_owned();
+    let first = all.find("MULTI").expect("a transaction");
+    assert!(all[first..].contains("EXEC"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_integers_random_members_and_sources_named_twice() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&[
+        "JSON.SET",
+        "j",
+        "$",
+        r#"{"a":[{"id":9007199254740993},{"id":9007199254740992}]}"#,
+    ]);
+    assert_eq!(
+        c.cmd(&["JSON.GET", "j", "$.a[?(@.id==9007199254740993)].id"]),
+        b("[9007199254740993]")
+    );
+    let names: Vec<String> = (0..1000).map(|i| i.to_string()).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    c.cmd(&[&["SADD", "s"][..], &names].concat());
+    for n in ["1", "10", "900", "5000"] {
+        let V::A(v) = c.cmd(&["SRANDMEMBER", "s", n]) else {
+            panic!("no array")
+        };
+        let mut seen: Vec<String> = v.iter().map(|x| format!("{x:?}")).collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), n.parse::<usize>().unwrap().min(1000));
+    }
+    c.cmd(&["SET", "x", "ab"]);
+    c.cmd(&["SET", "y", "c"]);
+    for (op, keys, is) in [
+        ("XOR", &["x", "x"][..], "\0\0"),
+        ("XOR", &["x", "x", "x"], "ab"),
+        ("XOR", &["y", "x", "x"], "c\0"),
+        ("AND", &["x", "x"], "ab"),
+        ("OR", &["x", "y", "x"], "cb"),
+    ] {
+        assert_eq!(c.cmd(&[&["BITOP", op, "z"][..], keys].concat()), V::I(2));
+        assert_eq!(c.cmd(&["GET", "z"]), b(is), "{op} {keys:?}");
+    }
+    c.cmd(&["RPUSH", "l", "x"]);
+    c.cmd(&["SET", "w_x", &format!("1{}", " ".repeat(5000))]);
+    assert!(matches!(c.cmd(&["SORT", "l", "BY", "w_*"]), V::E(_)));
+    s.stop();
+}
+
+/// A client that waits, has sent more, and goes away takes nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_waiting_client_that_went_away_takes_nothing() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.send(&["BLPOP", "q", "0"]);
+    c.send(&["PING"]);
+    std::thread::sleep(Duration::from_millis(300));
+    drop(c);
+    std::thread::sleep(Duration::from_secs(2));
+    let mut o = Cli::new(s.addr);
+    assert_eq!(o.cmd(&["RPUSH", "q", "x"]), V::I(1));
+    assert_eq!(o.cmd(&["LLEN", "q"]), V::I(1));
+    s.stop();
+}
