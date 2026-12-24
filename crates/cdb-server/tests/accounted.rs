@@ -345,7 +345,7 @@ const CASES: &[&str] = &[
     "JSON.MERGE members $ <{|N*\"k#\":{\"b\":2},|\"z\":1}>",
     "JSON.MERGE members $ <{|N*\"n#\":{\"b\":2},|\"z\":1}>",
     "FT.CREATE x SCHEMA <a-name-of|4000000*x> TEXT",
-    "FT.CREATE x PREFIX 40000 {p#}! SCHEMA t TEXT",
+    "FT.CREATE x STOPWORDS 40000 {p#}! SCHEMA t TEXT",
     "FT.ALTER i0 SCHEMA ADD u TEXT",
     "FT.DROPINDEX i0",
     "FT.DROPINDEX i0 DD",

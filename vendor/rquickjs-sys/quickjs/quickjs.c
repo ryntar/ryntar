@@ -13963,8 +13963,14 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
             js_limb_t radix_base, v;
             radix_base = js_radix_base_table[radix - 2];
             len = r->len;
-            js_work(ctx, 8 * (uint64_t)len * len);
             for(;;) {
+                /* ryntar: a number of a million bits takes seconds */
+                js_work(ctx, 16 * (uint64_t)len);
+                if (js_poll_interrupts(ctx)) {
+                    js_free(ctx, buf);
+                    js_free(ctx, tmp);
+                    return JS_EXCEPTION;
+                }
                 /* remove leading zero limbs */
                 while (len > 1 && r->tab[len - 1] == 0)
                     len--;

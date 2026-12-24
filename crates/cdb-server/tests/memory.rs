@@ -424,7 +424,10 @@ impl Target {
         }
         if closed {
             // (the server has to say that it was for want of memory)
-            println!("{CLOSED}");
+            // (to the client, or in its log)
+            if !text.trim_end().ends_with(NOT_WHOLE) {
+                println!("{CLOSED}");
+            }
             return text;
         }
         let refused = text.ends_with("\r\n") && text.trim_end().lines().last().is_some_and(|l| l.contains("-OOM "));
@@ -5479,6 +5482,8 @@ const END: &str = "--- its end";
 const KILLED: &str = "--- killed ";
 /// The server has closed a connection it had answers for.
 const CLOSED: &str = "--- closed";
+/// The last a client hears whose commands do not fit.
+const NOT_WHOLE: &str = "-OOM too many commands are not sent whole";
 
 /// The answers to the requests of an attack: how many of each status.
 fn answers(text: &str) -> String {
