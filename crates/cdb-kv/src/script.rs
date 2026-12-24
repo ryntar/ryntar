@@ -75,10 +75,9 @@ pub(crate) struct Engine {
     fn_tab: Table,
     libs: BTreeMap<String, Lib>,
     run: Function,
-    /// The globals scripts see (read-only), the real `redis` table under it, and the switch of the globals
-    /// a library's code sees while it loads.
+    /// The globals scripts see (read-only); `loading` in `mode` is true while they are those of a library's code.
     env: Table,
-    set_loading: Function,
+    mode: Table,
 }
 
 thread_local! {
@@ -1177,6 +1176,16 @@ for _, name in ripairs({"find", "match", "gmatch", "gsub"}) do
   end
 end
 if string.gfind then string.gfind = string.gmatch end
+-- (these write past the metatable of a proxy, which lives as long as the interpreter)
+for _, name in ripairs({"insert", "remove", "sort", "setn"}) do
+  local f = table[name]
+  if f then
+    table[name] = function(t, ...)
+      if ro[t] then error("Attempt to modify a readonly table", 2) end
+      return f(t, ...)
+    end
+  end
+end
 local redis = realG.redis
 redis.call = function(...)
   local ok, v, line = rcall(select('#', ...), {...})
@@ -1189,7 +1198,7 @@ redis.pcall = function(...)
   return {err = v}
 end
 -- (the code of a library, while it loads, sees only the API that registers its functions)
-local loading = false
+local mode = {loading = false}
 local function missing(t, k)
   error("Script attempted to access nonexistent global variable '" .. tostring(k) .. "'", 2)
 end
@@ -1202,7 +1211,7 @@ redis.register_function = nil
 local loadG = {redis = readonly(loadRedis, function(t, k) return loadRedis[k] or missing(t, k) end)}
 local env = readonly(realG, function(t, k)
   local v
-  if loading then v = loadG[k] else v = realG[k] end
+  if mode.loading then v = loadG[k] else v = realG[k] end
   if v == nil then
     error("Script attempted to access nonexistent global variable '" .. tostring(k) .. "'", 2)
   end
@@ -1238,7 +1247,7 @@ for _, k in ripairs({"error", "assert", "type", "pairs", "ipairs", "next", "sele
   loadG[k] = realG[k]
 end
 local run = function(f, ...) return pcall(f, ...) end
-return run, env, function(b) loading = b end
+return run, env, mode
 "#;
 
 impl Engine {
@@ -1566,7 +1575,7 @@ impl Engine {
             })?,
         )?;
         install_hook(&lua, 10_000)?;
-        let (run, env, set_loading): (Function, Table, Function) = lua.load(PRELUDE).set_name("@prelude").eval()?;
+        let (run, env, mode): (Function, Table, Table) = lua.load(PRELUDE).set_name("@prelude").eval()?;
         let (script_fns, fn_tab) = (lua.create_table()?, lua.create_table()?);
         Ok(Engine {
             lua,
@@ -1580,7 +1589,7 @@ impl Engine {
             libs: BTreeMap::new(),
             run,
             env,
-            set_loading,
+            mode,
         })
     }
 
@@ -1645,12 +1654,21 @@ impl Engine {
             .into_function()
             .map_err(|e| format!("ERR Error compiling function: {}", err_text(&e)))?;
         REG.with(|r| *r.borrow_mut() = Some((name.as_str().into(), Vec::new(), most_told(code.len()))));
+        /// Scripts see their globals again, whatever the library did. (No code of Lua does that: the hook would end it
+        /// once the time of the library is over.)
+        struct Loading<'a>(&'a Engine);
+        impl Drop for Loading<'_> {
+            fn drop(&mut self) {
+                LOAD_UNTIL.with(|d| d.set(None));
+                let _ = install_hook(&self.0.lua, 10_000);
+                let _ = self.0.mode.raw_set("loading", false);
+            }
+        }
+        let loading = Loading(self);
         LOAD_UNTIL.with(|d| d.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(500))));
-        let _ = self.set_loading.call::<()>(true);
+        self.mode.raw_set("loading", true).map_err(|e| format!("ERR {e}"))?;
         let r = self.run.call::<(bool, Value)>(chunk);
-        let _ = self.set_loading.call::<()>(false);
-        LOAD_UNTIL.with(|d| d.set(None));
-        let _ = install_hook(&self.lua, 10_000);
+        drop(loading);
         let found = REG.with(|r| r.borrow_mut().take()).map(|x| x.1).unwrap_or_default();
         match r {
             Ok((true, _)) => {}

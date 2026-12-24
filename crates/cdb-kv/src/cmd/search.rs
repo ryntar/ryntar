@@ -23,6 +23,11 @@ const STOPWORDS: [&str; 33] = [
 const MAX_EXPANSIONS: usize = 200;
 /// The most fields of an index, as in RediSearch.
 const MAX_FIELDS: usize = 1024;
+/// Each key that is written is compared with all of them.
+const MAX_PREFIXES: usize = 1024;
+const MAX_STOPWORDS: usize = 1 << 16;
+/// The `FILTER`s of one `FT.SEARCH`: each goes through what the ones before it left.
+const MAX_FILTERS: usize = 1024;
 /// The most words with `*` or typos in a query (each is looked for in the whole dictionary), and the most words.
 const MAX_LOOKUPS: usize = 1024;
 const MAX_TOKENS: usize = 50_000;
@@ -112,7 +117,7 @@ pub struct Index {
 /// score are in the order of the ids).
 #[derive(Default)]
 pub struct Ft {
-    pub idx: indexmap::IndexMap<String, Index>,
+    pub idx: indexmap::IndexMap<String, Arc<Index>>,
     ids: Ids,
     next: u64,
     /// How many ids make [`tidy`] look for those of keys that are gone.
@@ -679,6 +684,9 @@ fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
             }
             i += 1;
         }
+        if ix.fields.len() >= MAX_FIELDS {
+            return Err(too_many_fields());
+        }
         if matches!(kind, Kind::Numeric | Kind::Geo) && sortable {
             unf = true;
         }
@@ -913,9 +921,9 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
                 }
             }
             Kind::Tag { sep, case } => {
+                // (a document may have a hundred thousand of them)
+                let mut seen: FxHashSet<String> = FxHashSet::default();
                 for s in &vals {
-                    // (a document may have a hundred thousand of them)
-                    let mut seen: FxHashSet<String> = d.tags[fi].iter().cloned().collect();
                     let parts: Vec<&str> = if ix.json {
                         vec![s.as_str()]
                     } else {
@@ -2059,14 +2067,15 @@ impl R<'_> {
 
     /// The positions of its words in rising order. A word the query repeats has one list, taken once: only how near
     /// the words are to each other is asked.
-    fn offsets(&self) -> Vec<u32> {
+    fn offsets(&self, cost: &Until) -> Result<Vec<u32>, Reply> {
         let mut lists = Vec::new();
         self.lists(&mut lists);
+        cost.step(1 + lists.len() + lists.iter().map(|l| l.len()).sum::<usize>())?;
         lists.sort_unstable_by_key(|l| l.as_ptr());
         lists.dedup_by_key(|l| l.as_ptr());
         let mut v = lists.concat();
         v.sort_unstable();
-        v
+        Ok(v)
     }
 
     /// Whether one of the words is at `p`.
@@ -2093,16 +2102,16 @@ impl R<'_> {
             return Ok(1.0);
         }
         // (a term's positions are in rising order already: they are taken as they are; no list is made)
-        fn offs<'b>(k: &'b R<'_>) -> std::borrow::Cow<'b, [u32]> {
-            match k {
+        fn offs<'b>(k: &'b R<'_>, cost: &Until) -> Result<std::borrow::Cow<'b, [u32]>, Reply> {
+            Ok(match k {
                 R::Term { pos, .. } => std::borrow::Cow::Borrowed(*pos),
-                _ => std::borrow::Cow::Owned(k.offsets()),
-            }
+                _ => std::borrow::Cow::Owned(k.offsets(cost)?),
+            })
         }
         let mut dist: i64 = 0;
         let mut prev: Option<std::borrow::Cow<'_, [u32]>> = None;
         for k in kids.iter().filter(|k| k.has_offsets()) {
-            let cur = offs(k);
+            let cur = offs(k, cost)?;
             if let Some(a) = &prev {
                 let b = &cur;
                 cost.step((a.len() + b.len()) / 8 + 1)?;
@@ -2276,7 +2285,7 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'
             }
             if *exact {
                 // (the places of the first word only: a word may be in the phrase, and in the text, very often)
-                let first = m[0].offsets();
+                let first = m[0].offsets(cost)?;
                 let mut ok = false;
                 for &p in &first {
                     cost.step(1 + m.len() / 8)?;
@@ -2391,7 +2400,10 @@ fn fields_mask(ix: &Index, names: &[String]) -> u64 {
             .iter()
             .position(|f| f.name == *n && matches!(f.kind, Kind::Text { .. }))
     };
-    names.iter().filter_map(text).fold(0, |m, i| m | 1u64 << i.min(63))
+    // (the list may be much longer than the schema)
+    let mut seen = HashSet::new();
+    let once = names.iter().filter(|n| seen.insert(n.as_str()));
+    once.filter_map(text).fold(0, |m, i| m | 1u64 << i.min(63))
 }
 
 /// The documents a query matches, with their scores, in the order of their ids.
@@ -2556,7 +2568,7 @@ fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats, cost: &Until) -
     Ok(out)
 }
 
-fn index_of(c: &Ctx, a: &[Bytes]) -> Result<Index, Reply> {
+fn index_of(c: &Ctx, a: &[Bytes]) -> Result<Arc<Index>, Reply> {
     let name = String::from_utf8_lossy(&a[1]).to_string();
     let ft = c.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
     ft.idx.get(&name).cloned().ok_or_else(unknown_index)
@@ -2809,6 +2821,9 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
             let (lo, le) = tryr!(b(tryr!(arg(2))));
             let (hi, he) = tryr!(b(tryr!(arg(3))));
             filters.push((fi, lo, le, hi, he));
+            if filters.len() > MAX_FILTERS {
+                return Reply::err("The query is too complex");
+            }
             i += 3;
         } else if eq(w, "params") {
             let n = tryr!(cmd::count(tryr!(arg(1))));
@@ -2855,30 +2870,47 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
         hits.retain(|(d, _)| ks.contains(&d.key));
     }
     for (fi, lo, le, hi, he) in &filters {
-        tryr!(cost.step(1 + hits.len()));
-        hits.retain(|(d, _)| {
-            d.nums[*fi]
+        let mut left = Vec::new();
+        for hit in hits {
+            let nums = &hit.0.nums[*fi];
+            tryr!(cost.step(1 + nums.len()));
+            if nums
                 .iter()
                 .any(|&x| (if *le { x > *lo } else { x >= *lo }) && (if *he { x < *hi } else { x <= *hi }))
-        });
+            {
+                left.push(hit);
+            }
+        }
+        hits = left;
     }
     let total = hits.len();
     // (only the page is put in order: the ids make the order total)
-    let top = |hits: &mut Vec<Hit>, cmp: &dyn Fn(&Hit, &Hit) -> std::cmp::Ordering| {
-        let k = off.saturating_add(num);
+    fn top<T>(hits: &mut Vec<T>, k: usize, cmp: &dyn Fn(&T, &T) -> std::cmp::Ordering) {
         if k < hits.len() {
             hits.select_nth_unstable_by(k, cmp);
             hits.truncate(k);
         }
         hits.sort_by(cmp);
-    };
+    }
+    let last = off.saturating_add(num);
     match sortby {
-        Some((fi, asc)) => top(&mut hits, &|(x, _), (y, _)| {
-            let o = cmp_opt(&sort_value(x, &ix, fi), &sort_value(y, &ix, fi));
-            let o = if asc { o } else { o.reverse() };
-            o.then(x.id.cmp(&y.id))
+        Some((fi, asc)) => {
+            // (a text is brought to lower case once, not for each pair)
+            let mut by = Vec::with_capacity(hits.len());
+            for hit in hits {
+                tryr!(cost.step(1 + hit.0.text[fi].as_ref().map_or(0, String::len) / 16));
+                by.push((sort_value(&hit.0, &ix, fi), hit));
+            }
+            top(&mut by, last, &|(a, (x, _)), (b, (y, _))| {
+                let o = cmp_opt(a, b);
+                let o = if asc { o } else { o.reverse() };
+                o.then(x.id.cmp(&y.id))
+            });
+            hits = by.into_iter().map(|(_, hit)| hit).collect();
+        }
+        None => top(&mut hits, last, &|(x, sx), (y, sy)| {
+            cmp_num(*sy, *sx).then(x.id.cmp(&y.id))
         }),
-        None => top(&mut hits, &|(x, sx), (y, sy)| cmp_num(*sy, *sx).then(x.id.cmp(&y.id))),
     }
     let mut out = vec![Reply::Int(total as i64)];
     // (the names of RETURN: the first field that has it as its name or path)
@@ -2979,7 +3011,12 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::err("Index already exists");
     }
     let ix = match parse_create(&name, &a[2..]) {
-        Ok(i) if i.fields.len() > MAX_FIELDS => return too_many_fields(),
+        Ok(i) if i.prefixes.len() > MAX_PREFIXES => {
+            return Reply::err(format!("An index is limited to {MAX_PREFIXES} prefixes"))
+        }
+        Ok(i) if i.stopwords.len() > MAX_STOPWORDS => {
+            return Reply::err(format!("An index is limited to {MAX_STOPWORDS} stopwords"))
+        }
         Ok(i) => i,
         Err(e) => return e,
     };
@@ -3063,7 +3100,7 @@ pub fn load(ft: &mut Ft, name: &str, v: Option<&str>) {
         }
     }
     if let Some(i) = ix {
-        ft.idx.insert(name.to_string(), i);
+        ft.idx.insert(name.to_string(), Arc::new(i));
     }
 }
 
@@ -3130,7 +3167,7 @@ pub fn list(c: &mut Ctx, _a: &[Bytes]) -> Reply {
 
 pub fn alter(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut ix = match index_of(c, a) {
-        Ok(i) => i,
+        Ok(i) => (*i).clone(),
         Err(e) => return e,
     };
     let mut i = 2;
@@ -3146,9 +3183,6 @@ pub fn alter(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     if let Err(e) = add_fields(&mut ix, add) {
         return e;
-    }
-    if ix.fields.len() > MAX_FIELDS {
-        return too_many_fields();
     }
     ix.args.push(add.to_vec());
     if let Err(e) = save(c, &ix) {

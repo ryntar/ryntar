@@ -53,10 +53,7 @@ pub(crate) enum Pred {
         lon_band: f64,
     },
     /// inside the shape's bounding box and `geo::point_in_shape`
-    Shape {
-        rings: Arc<Rings>,
-        bbox: (f64, f64, f64, f64),
-    },
+    Shape(Arc<geo::Outline>),
     /// `GridCell::holds(rect, ..)`
     Rect((i64, i64, i64, i64)),
     /// the H3 cell of the doc-value coordinates at the cell's resolution
@@ -83,11 +80,7 @@ impl Pred {
     }
 
     pub(crate) fn shape(rings: Rings) -> Pred {
-        let bbox = geo::bbox(&rings);
-        Pred::Shape {
-            rings: Arc::new(rings),
-            bbox,
-        }
+        Pred::Shape(Arc::new(geo::Outline::new(&rings)))
     }
 
     #[inline]
@@ -113,10 +106,7 @@ impl Pred {
                     })
                     && geo::haversine_m(*lat, *lon, y, x) <= *meters
             }
-            Pred::Shape {
-                rings,
-                bbox: (a, b, c, d),
-            } => y >= *a && y <= *b && x >= *c && x <= *d && geo::point_in_shape(y, x, rings),
+            Pred::Shape(o) => o.holds(y, x),
             Pred::Rect(r) => geo::GridCell::holds(r, y, x),
             Pred::Hex(cell) => {
                 let (y, x) = geo::quantize(y, x);
@@ -136,7 +126,7 @@ impl Pred {
             Pred::Circle {
                 lat, lon, meters, band, ..
             } => Box::new(CircleRegion::new(*lat, *lon, *meters, *band)),
-            Pred::Shape { rings, .. } => Box::new(PolyRegion::new(rings)),
+            Pred::Shape(o) => Box::new(PolyRegion::new(o.clone())),
             Pred::Rect(r) => Box::new(BoxRegion::rect(*r)),
             Pred::Hex(c) => Box::new(HexRegion::new(*c)),
         }

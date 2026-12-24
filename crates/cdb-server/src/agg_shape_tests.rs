@@ -1076,3 +1076,47 @@ fn composite_over_more_keys_than_a_shard_holds_keeps_its_page() {
         assert_eq!(got, want, "{order} {after:?}");
     }
 }
+
+/// A field named twice the same way is highlighted once; no request has fields without end.
+#[test]
+fn highlight_fields_named_again() {
+    let s = server();
+    add(&s, "hr", 1, json!({"a": {"type": "text"}}), &[json!({"a": "a fox"})]);
+    let ask = |fields: Vec<J>| {
+        let body = json!({"query": {"match": {"a": "fox"}}, "highlight": {"fields": fields}});
+        search(&s, "hr", body)
+    };
+    let (st, r) = ask(vec![json!({"a": {}}); 10_000]);
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["hits"]["hits"][0]["highlight"], json!({"a": ["a <em>fox</em>"]}));
+    let (st, r) = ask((0..5000).map(|i| json!({"a": {"fragment_size": i + 20}})).collect());
+    assert_eq!(st, 400, "{r}");
+}
+
+/// Sub-aggregations of the buckets a shard sends are finished, in whatever order the buckets are.
+#[test]
+fn scripts_of_the_buckets_that_stay() {
+    let s = server();
+    let docs: Vec<J> = (0..200).map(|i| json!({"k": i % 40, "v": i})).collect();
+    add(
+        &s,
+        "sb",
+        1,
+        json!({"k": {"type": "long"}, "v": {"type": "long"}}),
+        &docs,
+    );
+    let sum = json!({"scripted_metric": {
+        "init_script": "state.n = 0L", "map_script": "state.n += doc['v'].value",
+        "combine_script": "return state.n", "reduce_script": "long n = 0; for (s in states) { n += s } return n"}});
+    for (order, first) in [(json!({"_key": "asc"}), 0), (json!({"m": "desc"}), 39)] {
+        let body = json!({"size": 0, "aggs": {"t": {"terms": {"field": "k", "size": 2, "shard_size": 3, "order": order},
+            "aggs": {"m": {"max": {"field": "v"}}, "s": sum}}}});
+        let (st, r) = search(&s, "sb", body);
+        assert_eq!(st, 200, "{r}");
+        let b = &r["aggregations"]["t"]["buckets"];
+        assert_eq!(b[0]["key"], first, "{r}");
+        let want: i64 = (0..5).map(|i| first + 40 * i).sum();
+        assert_eq!(b[0]["s"]["value"], want, "{r}");
+        assert_eq!(b.as_array().map(Vec::len), Some(2));
+    }
+}

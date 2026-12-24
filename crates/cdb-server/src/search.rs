@@ -165,6 +165,9 @@ impl Cursor {
     }
 }
 
+/// Fields of a `highlight`: each has the text analyzed again.
+const MAX_HIGHLIGHTS: usize = 4096;
+
 #[derive(Clone, Debug)]
 pub struct SearchReq {
     pub query: Q,
@@ -893,7 +896,7 @@ impl SearchReq {
         let highlight = match o.get("highlight") {
             None => None,
             Some(h) => {
-                let fields: Vec<(String, J)> = match h.get("fields") {
+                let mut fields: Vec<(String, J)> = match h.get("fields") {
                     Some(J::Object(m)) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                     Some(J::Array(a)) => a
                         .iter()
@@ -902,6 +905,15 @@ impl SearchReq {
                         .collect(),
                     _ => vec![],
                 };
+                // (a field named again the same way has the same fragments, and the text is analyzed for each)
+                let mut seen = std::collections::HashSet::new();
+                fields.retain(|(k, v)| seen.insert((k.clone(), v.to_string())));
+                if fields.len() > MAX_HIGHLIGHTS {
+                    return Err(EsError::illegal(format!(
+                        "[highlight] has [{}] fields, the most is [{MAX_HIGHLIGHTS}]",
+                        fields.len()
+                    )));
+                }
                 // (the options of a field are checked as they are read, before the global ones)
                 for (name, opts) in &fields {
                     check_tags(opts, &["highlight", "fields", name]).map_err(|e| {
@@ -995,7 +1007,7 @@ impl SearchReq {
     }
 
     /// When the shards stop: at the `timeout`, or with the work the search is a part of.
-    fn end(&self) -> Option<Instant> {
+    pub(crate) fn end(&self) -> Option<Instant> {
         self.deadline.into_iter().chain(self.until).min()
     }
 
@@ -4621,6 +4633,9 @@ fn fetch_part(
     legacy: bool,
     reads: IdReads<'_>,
 ) -> EsResult<Vec<J>> {
+    /// The highlights of a page may take this long after the time of the search is over.
+    const HIGHLIGHT: Duration = Duration::from_secs(10);
+    let began = Instant::now();
     let mut hits = Vec::with_capacity(page.len());
     let IdReads { ids, vers } = reads;
     // the decoded `_source` block last used, and the segment it belongs to
@@ -4875,6 +4890,7 @@ fn fetch_part(
             let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
                 for (pat, opts) in &hl.fields {
                     for f in mapping.matching(pat) {
+                        crate::util::in_time();
                         if let Some(frags) = highlight_field(ctx, st, c.row, f, req, hl, opts)? {
                             hm.insert(f.path.clone(), J::Array(frags.into_iter().map(J::String).collect()));
                         }
@@ -4882,11 +4898,22 @@ fn fetch_part(
                 }
                 Ok(())
             };
-            match nest {
-                Some(level) => at(level.ctx)?,
+            let mut all = || match nest {
+                Some(level) => at(level.ctx),
                 None => at(&ShardCtx::new(t.index, t.snap, &mapping, false)
                     .with_names(&found[c.shard_idx])
-                    .with_expanded(&likes[c.shard_idx]))?,
+                    .with_expanded(&likes[c.shard_idx])),
+            };
+            // (the shards may have used all of the time: the page has its fragments, which take a moment as a rule)
+            match req.end().map(|end| end.max(began + HIGHLIGHT)) {
+                None => all()?,
+                Some(end) => crate::util::finished_by(end, all).unwrap_or_else(|| {
+                    Err(EsError::new(
+                        429,
+                        "timeout_exception",
+                        "the highlights of the hits took longer than the [timeout] of the search",
+                    ))
+                })?,
             }
             if !hm.is_empty() {
                 let order = hm.keys().collect();

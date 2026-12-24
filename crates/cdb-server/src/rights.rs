@@ -298,14 +298,18 @@ impl Drop for Turn {
 /// PBKDF2 with HMAC-SHA256, one block.
 fn derive(password: &[u8], salt: &str) -> String {
     // (HMAC takes the digest of a key longer than its block, here once and not on each of the passes)
-    let short;
-    let password = match password.len() > 64 {
-        true => {
-            short = digest(&[password]);
-            &short[..]
-        }
-        false => password,
-    };
+    match password.len() > 64 {
+        true => derive_short(&Sha256::digest(password), salt),
+        false => derive_short(password, salt),
+    }
+}
+
+/// [`derive`] for a password over 64 bytes as 1.3.0 and 1.3.1 stored it.
+fn derive_as_1_3(password: &[u8], salt: &str) -> Option<String> {
+    (password.len() > 64).then(|| derive_short(&digest(&[password]), salt))
+}
+
+fn derive_short(password: &[u8], salt: &str) -> String {
     let _turn = Turn::take();
     let mut first = salt.as_bytes().to_vec();
     first.extend(1u32.to_be_bytes());
@@ -335,7 +339,8 @@ fn right_password(user: &J, secret: &[u8]) -> bool {
     if lock().get(hash).is_some_and(|d| auth::ct_eq(d, &mine)) {
         return true;
     }
-    if hash.is_empty() || !auth::ct_eq(derive(secret, salt).as_bytes(), hash.as_bytes()) {
+    let is = |d: String| auth::ct_eq(d.as_bytes(), hash.as_bytes());
+    if hash.is_empty() || !is(derive(secret, salt)) && !derive_as_1_3(secret, salt).is_some_and(is) {
         return false;
     }
     let mut known = lock();
@@ -721,6 +726,25 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResult<Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A password longer than a block of SHA-256 is one of PBKDF2 like any other, and as 1.3.0 stored it.
+    #[test]
+    fn long_passwords_are_those_of_pbkdf2() {
+        let (at, over) = ([b'p'; 64], [b'p'; 65]);
+        assert_eq!(
+            derive(&at, "salt"),
+            "4b1323e453e520305338ae9df55b23f5fc76dafda267619e83f715a996d5010a"
+        );
+        assert_eq!(
+            derive(&over, "salt"),
+            "b988716e542b1c5a1ec69b0ee40f72b34a386fc39f4a065e07d6bbad323b4707"
+        );
+        let user = |hash: String| json!({"salt": "salt", "hash": hash});
+        assert!(right_password(&user(derive(&over, "salt")), &over));
+        let old = user(derive_as_1_3(&over, "salt").unwrap());
+        assert!(right_password(&old, &over));
+        assert!(!right_password(&old, &[b'p'; 66]) && !right_password(&old, &at));
+    }
 
     #[test]
     fn a_stored_role_is_not_the_superuser() {

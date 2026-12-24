@@ -30,6 +30,13 @@ struct Scanner<'a> {
     bytes: &'a [u8],
 }
 
+/// See [`Scanner::emoji_element`].
+#[derive(Default)]
+struct Joiners {
+    ends: std::collections::HashMap<usize, usize>,
+    taken: std::collections::HashSet<usize>,
+}
+
 impl Scanner<'_> {
     /// The class of the character at `i` and the offset after it; `None` at the end.
     #[inline]
@@ -191,19 +198,28 @@ impl Scanner<'_> {
 
     /// Where one element of an emoji sequence that starts at `i` may end: joiners, then an emoji with an
     /// optional emoji presentation selector, or a modifier (after an optional modifier base).
-    fn emoji_element(&self, i: usize, ends: &mut Vec<usize>) {
-        let mut starts = vec![i];
+    /// `known`: where runs of joiners end, by the places in them that were asked for, and the elements that were
+    /// taken from there (each is the same from every place of a run).
+    fn emoji_element(&self, i: usize, ends: &mut Vec<usize>, known: &mut Joiners) {
         let mut at = i;
         while let Some((class, next)) = self.at(at) {
             if class & WORD_BREAK != ZWJ {
                 break;
             }
+            if let Some(end) = known.ends.get(&at) {
+                at = *end;
+                break;
+            }
             at = next;
-            starts.push(at);
+        }
+        if at > i {
+            known.ends.insert(i, at);
+            if !known.taken.insert(at) {
+                return;
+            }
         }
         let mut after = Vec::new();
-        for start in starts {
-            let Some((class, next)) = self.at(start) else { continue };
+        if let Some((class, next)) = self.at(at) {
             if class & EMOJI_CHAR != 0 {
                 after.clear();
                 self.extend_ends(next, &mut after);
@@ -241,7 +257,8 @@ impl Scanner<'_> {
         let mut reach = |end: usize| best = Some(best.map_or(end, |b: usize| b.max(end)));
         // elements joined by zero-width joiners
         let mut first = Vec::new();
-        self.emoji_element(i, &mut first);
+        let mut known = Joiners::default();
+        self.emoji_element(i, &mut first, &mut known);
         let mut frontier = first.clone();
         let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
         while let Some(end) = frontier.pop() {
@@ -251,18 +268,24 @@ impl Scanner<'_> {
             reach(end);
             if let Some((class, next)) = self.at(end) {
                 if class & WORD_BREAK == ZWJ {
-                    self.emoji_element(next, &mut frontier);
+                    self.emoji_element(next, &mut frontier, &mut known);
                 }
             }
         }
         // one element and a tag sequence (the flags of regions)
+        first.sort_unstable();
+        // (the tags are marks too, so that there may be an end after each of them: the run is walked once)
+        let mut walked = 0;
         for &end in &first {
-            let mut at = end;
+            let mut at = end.max(walked);
             while self
                 .char_at(at)
                 .is_some_and(|c| ('\u{E0020}'..='\u{E007E}').contains(&c))
             {
                 at += 4;
+            }
+            if at > end {
+                walked = at;
             }
             if at > end && self.char_at(at) == Some('\u{E007F}') {
                 reach(at + 4);
@@ -272,10 +295,16 @@ impl Scanner<'_> {
         if matches!(self.bytes.get(i), Some(b'0'..=b'9' | b'#' | b'*')) {
             let mut ends = Vec::new();
             self.extend_ends(i + 1, &mut ends);
+            // (the marks after a keycap end where those after the first one do)
+            let mut plain = false;
             for &j in &ends {
                 let with_selector = (self.char_at(j) == Some(SELECTOR_EMOJI)).then(|| j + SELECTOR_EMOJI.len_utf8());
-                for k in [Some(j), with_selector].into_iter().flatten() {
+                for (k, bare) in [(Some(j), true), (with_selector, false)] {
+                    let Some(k) = k.filter(|_| !(bare && plain)) else {
+                        continue;
+                    };
                     if self.char_at(k) == Some(KEYCAP) {
+                        plain |= bare;
                         // marks after the keycap, up to a presentation selector
                         let mut after = Vec::new();
                         self.extend_ends(k + KEYCAP.len_utf8(), &mut after);
@@ -295,6 +324,60 @@ impl Scanner<'_> {
             }
         }
         best
+    }
+
+    /// Where to look for a token next when none starts at `i`, in a run of connectors (each with its marks) or of
+    /// joiners that is a token only with what follows it: each of them would walk the rest of the run again.
+    /// `known`: the end of the last run of connectors and the first place in it where one may be a token.
+    fn after_run(&self, i: usize, kind: u16, max_len: usize, known: &mut (usize, usize)) -> usize {
+        if kind != EXTENDNUMLET {
+            let end = self.run_of(i, ZWJ);
+            return match self.at(end) {
+                Some((c, _)) if c & (EMOJI_CHAR | EMOJI_MODIFIER | EMOJI_MODIFIER_BASE) != 0 => {
+                    self.last_units(i, end, max_len)
+                }
+                _ => end,
+            };
+        }
+        if i >= known.0 {
+            let end = self.connectors(i);
+            let to = match self.core(end) {
+                Some(_) => self.last_units(i, end, max_len),
+                None => end,
+            };
+            *known = (end, to);
+        }
+        // (among the marks may be what an emoji begins with)
+        let mut at = i;
+        while let Some((class, next)) = self.at(at).filter(|_| at < known.1) {
+            let emoji = class & WORD_BREAK == ZWJ || class & (EMOJI_CHAR | EMOJI_MODIFIER | EMOJI_MODIFIER_BASE) != 0;
+            if emoji && at > i {
+                break;
+            }
+            at = next;
+        }
+        at
+    }
+
+    /// The first place in `i..end` from which `end` and one more unit fit into the buffer of the scanner.
+    fn last_units(&self, i: usize, end: usize, max_len: usize) -> usize {
+        let (mut at, mut room) = (end, max_len);
+        for (k, c) in self.text[i..end].char_indices().rev() {
+            if c.len_utf16() >= room {
+                break;
+            }
+            room -= c.len_utf16();
+            at = i + k;
+        }
+        at
+    }
+
+    /// The end of the run of characters of the class `kind` at `i`.
+    fn run_of(&self, mut i: usize, kind: u16) -> usize {
+        while let Some((_, next)) = self.at(i).filter(|(c, _)| c & WORD_BREAK == kind) {
+            i = next;
+        }
+        i
     }
 
     /// The end of the longest token that starts at `i` (whose character has class `class`), if any does.
@@ -395,18 +478,24 @@ fn ends_ascii_word(last: u8, next: u8) -> bool {
 
 /// `scan`; `quick`: ASCII letters and digits up to a space, a line break, a character that ends a word whatever
 /// follows ([`ends_ascii_word`]) or the end of the text are taken as one token without the scanner (what the
-/// grammar makes of them: a word, which nothing extends across such a character).
+/// grammar makes of them: a word, which nothing extends across such a character), and places in long runs where no token
+/// can start are not tried ([`Scanner::after_run`]).
 fn scan_with(text: &str, max_len: usize, quick: bool, mut emit: impl FnMut(usize, usize, u32)) {
     let scanner = Scanner {
         text,
         bytes: text.as_bytes(),
     };
     let max_len = max_len.max(1);
-    let mut pos = 0u32;
-    let mut i = 0;
     // a buffer of one unit cannot hold a character outside the basic plane: the scanner reads nothing more
     // and the text ends there
     let tiny = max_len < 2;
+    let mut run = (0, 0);
+    let mut after = |i: usize, next: usize, class: u16| match class & WORD_BREAK {
+        kind @ (EXTENDNUMLET | ZWJ) if quick && !tiny => scanner.after_run(i, kind, max_len, &mut run).max(next),
+        _ => next,
+    };
+    let mut pos = 0u32;
+    let mut i = 0;
     let bytes = text.as_bytes();
     while let Some((class, next)) = scanner.at(i) {
         if quick && bytes[i].is_ascii_alphanumeric() {
@@ -439,20 +528,7 @@ fn scan_with(text: &str, max_len: usize, quick: bool, mut emit: impl FnMut(usize
             bytes: &text.as_bytes()[..lim],
         };
         let Some(mut end) = bounded.token(i, class) else {
-            i = next;
-            // No token starts in a run of connectors or joiners either when its end was in sight: each would walk the
-            // rest of it again.
-            let kind = class & WORD_BREAK;
-            if matches!(kind, EXTENDNUMLET | ZWJ) {
-                let mut to = next;
-                while let Some((c, n)) = bounded.at(to).filter(|(c, _)| c & WORD_BREAK == kind) {
-                    let _ = c;
-                    to = n;
-                }
-                if to + 64 <= lim || lim == text.len() {
-                    i = to;
-                }
-            }
+            i = after(i, next, class);
             continue;
         };
         // a character takes at least as many bytes as UTF-16 units, so a short token needs no counting
@@ -477,7 +553,7 @@ fn scan_with(text: &str, max_len: usize, quick: bool, mut emit: impl FnMut(usize
             match part.token(i, class) {
                 Some(e) => end = e,
                 None => {
-                    i = next;
+                    i = after(i, next, class);
                     continue;
                 }
             }
@@ -549,7 +625,7 @@ mod tests {
         );
     }
 
-    /// The quick path for ASCII words gives what the scanner gives.
+    /// The quick path for ASCII words, and what is left out of runs, give what the scanner gives.
     #[test]
     fn quick_ascii_words_equal_the_scanner() {
         let pieces = [
@@ -559,6 +635,33 @@ mod tests {
             "\u{1f}", "\u{7f}", "\u{85}", "\u{a0}", "\u{ad}", "\u{2060}", "a,1", "1,2", "1;2", "a;b", "9,a", "x-1",
             "4/5", "#",
         ];
+        let all = [
+            "_",
+            "\u{200d}",
+            "\u{301}",
+            "\u{fe0f}",
+            "\u{20e3}",
+            "1",
+            "#",
+            "a",
+            "🏥",
+            "👩",
+            "🏽",
+            "⚕",
+            "🇺",
+            "🇸",
+            "\u{e0061}",
+            "\u{e007f}",
+            " ",
+            "日",
+            "カ",
+            "ב",
+            "'",
+            ".",
+            "©",
+            "\u{203f}",
+            "ก",
+        ];
         let mut seed = 0x2545F4914F6CDD1Du64;
         let mut next = || {
             seed ^= seed << 13;
@@ -567,11 +670,19 @@ mod tests {
             seed
         };
         for round in 0..100_000 {
-            let n = 1 + (next() % 12) as usize;
-            let text: String = (0..n)
-                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
-                .collect();
-            for max_len in [1, 2, 3, 255] {
+            let n = 1 + (next() % if round % 2 == 0 { 12 } else { 24 }) as usize;
+            // (every other text is of a few of them: it has runs)
+            let few = if round % 2 == 0 {
+                pieces.len()
+            } else {
+                2 + (next() % 5) as usize
+            };
+            let some: Vec<&str> = match round % 2 {
+                0 => pieces.to_vec(),
+                _ => (0..few).map(|_| all[(next() % all.len() as u64) as usize]).collect(),
+            };
+            let text: String = (0..n).map(|_| some[(next() % few as u64) as usize]).collect();
+            for max_len in [1, 2, 3, 5, 255] {
                 let (mut a, mut b) = (Vec::new(), Vec::new());
                 scan_with(&text, max_len, true, |s, e, p| a.push((s, e, p)));
                 scan_with(&text, max_len, false, |s, e, p| b.push((s, e, p)));
@@ -587,6 +698,31 @@ mod tests {
         tokenize(&long, 255, &mut out);
         assert_eq!(out.iter().map(|t| t.term.len()).collect::<Vec<_>>(), [255, 255, 90]);
         assert_eq!(out.iter().map(|t| t.pos).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+}
+
+/// Runs that are a token only with what follows them, or none at all, are walked once.
+#[test]
+fn long_runs_of_connectors_joiners_and_marks_are_read_once() {
+    const N: usize = 200_000;
+    let flag = format!("🏴{}", "\u{e0061}".repeat(N));
+    for (text, max_len) in [
+        ("_".repeat(N), 255),
+        ("_\u{301}".repeat(N), 255),
+        ("_🏽".repeat(N), 255),
+        (format!("{}a", "_🏽".repeat(N)), 255),
+        (format!("{}a", "_".repeat(N)), 255),
+        ("\u{200d}".repeat(N), 255),
+        (format!("{}🏥", "\u{200d}".repeat(N)), 255),
+        (format!("🏥{}🏥", "\u{200d}".repeat(N)), 255),
+        (format!("🏥{}", "\u{200d}🏥".repeat(N)), N * 4),
+        (format!("1{}\u{20e3}", "\u{fe0f}".repeat(N)), 255),
+        ("1\u{fe0f}\u{20e3}".repeat(N), 255),
+        (flag, 255),
+    ] {
+        let t = std::time::Instant::now();
+        scan_with(&text, max_len, true, |_, _, _| ());
+        assert!(t.elapsed().as_secs() < 10, "{:?} {:.20}", t.elapsed(), text);
     }
 }
 

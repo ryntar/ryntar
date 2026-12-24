@@ -285,20 +285,6 @@ const PRELUDE: &str = r#"
     ? g.es("POST", "/" + encodeURIComponent(index) + "/_doc", doc)
     : g.es("PUT", "/" + encodeURIComponent(index) + "/_doc/" + encodeURIComponent(id), doc);
   g.redis = (...args) => host(redis0(held(stringify(args.map((x) => S(x))))));
-  // (the interpreter does not look at the clock inside these, and an array may be long and empty)
-  for (const k of Object.getOwnPropertyNames(Array.prototype)) {
-    const f = Array.prototype[k];
-    if (typeof f !== "function" || k === "constructor") continue;
-    const apply = Reflect.apply, limit = 1e7;
-    const w = { [k](...a) {
-      if (this !== null && this !== undefined && this.length > limit) throw new RangeError("the array is too long");
-      return apply(f, this, a);
-    } }[k];
-    Object.defineProperty(w, "length", { value: f.length, configurable: true });
-    Object.defineProperty(Array.prototype, k, { value: w, writable: true, configurable: true, enumerable: false });
-  }
-  Object.defineProperty(Array.prototype, Symbol.iterator,
-    { value: Array.prototype.values, writable: true, configurable: true, enumerable: false });
   g.console = { log: (...a) => log0(cut(S(a.map((x) => typeof x === "string" ? x : stringify(x)).join(" ")), 65536)) };
   return {
     result: (v) => {

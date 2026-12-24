@@ -1466,13 +1466,18 @@ impl Mapping {
         if let Some(t) = m.get("dynamic_templates").and_then(|t| t.as_array()) {
             // ES merges by name: a template with a known name replaces it in place, new names are appended
             let mut list = self.dynamic_templates.clone();
+            let mut at: std::collections::HashMap<String, usize> =
+                list.iter().enumerate().map(|(i, (n, _))| (n.clone(), i)).collect();
             for e in t {
                 if let Some(o) = e.as_object() {
                     for (k, v) in o {
                         check_dynamic_template(k, v)?;
-                        match list.iter_mut().find(|(n, _)| n == k) {
-                            Some(slot) => slot.1 = v.clone(),
-                            None => list.push((k.clone(), v.clone())),
+                        match at.get(k) {
+                            Some(i) => list[*i].1 = v.clone(),
+                            None => {
+                                at.insert(k.clone(), list.len());
+                                list.push((k.clone(), v.clone()));
+                            }
                         }
                     }
                 }

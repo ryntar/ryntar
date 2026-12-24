@@ -280,7 +280,8 @@ Search: `from`, `size`, `sort` (field asc/desc, `missing`, `mode` min / max / su
 type number or string, multiple keys),
 `_source` (true/false/includes/excludes; masks reach into arrays of objects), `track_total_hits` (bool/number), `track_scores`, `search_after` (values of another JSON type are converted to the
 sort field's type),
-`post_filter`, `highlight` (unified: `fields`, `pre_tags`/`post_tags`, `fragment_size`, `number_of_fragments`),
+`post_filter`, `highlight` (unified: `fields`, at most 4096 of them, `pre_tags`/`post_tags`, `fragment_size`, `number_of_fragments`;
+it ends with the `timeout` of the search, after 10 s at the least, with 429),
 `min_score` (applies to hits, the total and aggregations), `terminate_after` (`terminated_early` in the response),
 `timeout` (checked between segments; `timed_out: true` with the partial result), `explain` (`_explanation` with the
 BM25 breakdown of term scores in Lucene's wording; other queries are explained by their score and description),
@@ -913,6 +914,8 @@ time, error rate, store size and segment count are real.
 * `dynamic` set on a plain object (not only on a `nested` one) governs the new fields under it.
 
 ### EQL notes (2026-12-05)
+
+* An EQL search ends after 90 s, an ES|QL query after 10 minutes, with 429 `timeout_exception`.
 
 * Functions `startsWith`, `endsWith`, `stringContains`, `concat`, `length`, `between` and their `~` forms. A
   condition with functions is evaluated on the `_source` of the events a wider query finds, at most 10,000 of

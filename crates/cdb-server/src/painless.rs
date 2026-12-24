@@ -1383,6 +1383,13 @@ const PIECE: usize = 16;
 thread_local! {
     /// Work of the script under way that its steps do not show.
     static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Statements of all scripts this thread ran.
+    static DONE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many statements the scripts this thread ran so far had: what a request ran is the difference of two of them.
+pub fn statements() -> u64 {
+    DONE.with(|d| d.get())
 }
 
 /// Bytes of strings, lists and maps one run may make (it may keep them all).
@@ -1745,7 +1752,10 @@ impl Run {
                                 MAX_EMITTED + 1
                             )))
                         }
-                        [v] => out.borrow_mut().push(v.clone()),
+                        [v] => {
+                            v.not_in(Rc::as_ptr(&out) as *const (), false)?;
+                            out.borrow_mut().push(v.clone())
+                        }
                         _ => return Err(err("[emit] takes one value")),
                     }
                     return Ok(V::Null);
@@ -2371,6 +2381,30 @@ impl Program {
             scopes: vec![vars.into_iter().map(|(k, v)| (k.to_string(), v)).collect()],
             steps: 0,
         };
+        let last = self.body_of(&mut run);
+        DONE.with(|d| {
+            let work = WORK.with(|w| w.get()) / WORK_PER_STEP;
+            d.set(d.get().saturating_add(run.steps + work))
+        });
+        let last = last?;
+        // what the caller reads back must be serializable: no self-references, bounded depth and size
+        for v in &given {
+            v.check(MAX_VALUE_BYTES)?;
+        }
+        for v in run.scopes[0].values().chain(std::iter::once(&last)) {
+            let same = |g: &V| match (g, v) {
+                (V::List(a), V::List(b)) => Rc::ptr_eq(a, b),
+                (V::Map(a), V::Map(b)) => Rc::ptr_eq(a, b),
+                _ => false,
+            };
+            if matches!(v, V::List(_) | V::Map(_)) && !given.iter().any(same) {
+                v.check(MAX_VALUE_BYTES)?;
+            }
+        }
+        Ok(last)
+    }
+
+    fn body_of(&self, run: &mut Run) -> EsResult<V> {
         let mut last = V::Null;
         for (i, s) in self.body.iter().enumerate() {
             // a script that is a single expression returns its value
@@ -2386,20 +2420,6 @@ impl Program {
                 }
                 Flow::Break | Flow::Continue => return Err(err("break or continue outside of a loop")),
                 Flow::Next => {}
-            }
-        }
-        // what the caller reads back must be serializable: no self-references, bounded depth and size
-        for v in &given {
-            v.check(MAX_VALUE_BYTES)?;
-        }
-        for v in run.scopes[0].values().chain(std::iter::once(&last)) {
-            let same = |g: &V| match (g, v) {
-                (V::List(a), V::List(b)) => Rc::ptr_eq(a, b),
-                (V::Map(a), V::Map(b)) => Rc::ptr_eq(a, b),
-                _ => false,
-            };
-            if matches!(v, V::List(_) | V::Map(_)) && !given.iter().any(same) {
-                v.check(MAX_VALUE_BYTES)?;
             }
         }
         Ok(last)

@@ -34,6 +34,14 @@ impl CharFilter {
         }
     }
 
+    /// What it counts for a unit of the text at worst: the longest rule may go on from each.
+    pub fn steps(&self) -> usize {
+        match self {
+            CharFilter::Mapping(m) => 8 * m.rules.keys().map(Vec::len).max().unwrap_or(0),
+            CharFilter::IterationMark { .. } => 0,
+        }
+    }
+
     pub fn apply(&self, text: &str) -> Filtered {
         match self {
             CharFilter::Mapping(m) => m.apply(text),

@@ -493,18 +493,22 @@ impl Kv {
             ..Default::default()
         };
         // the history of replication and its offset: from the snapshot, then the bytes of each record after it
-        let (mut rid, mut roff, mut counting) = (kv.repl.id(), 0u64, false);
+        let (mut rid, mut roff, mut counting) = (None, 0u64, false);
+        let mut prev = (String::new(), 0u64);
+        let number = |b: &[u8]| std::str::from_utf8(b).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         let mut apply = |r: Vec<Bytes>| {
             if r[0] == b"RYNTAR.JOURNAL" {
                 counting = true;
                 return;
             }
             if r[0] == b"RYNTAR.REPL" && r.len() == 3 {
-                rid = String::from_utf8_lossy(&r[1]).into_owned();
-                roff = std::str::from_utf8(&r[2])
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
+                rid = Some(String::from_utf8_lossy(&r[1]).into_owned());
+                roff = number(&r[2]);
+                prev = Default::default();
+                return;
+            }
+            if r[0] == b"RYNTAR.PREV" && r.len() == 3 {
+                prev = (String::from_utf8_lossy(&r[1]).into_owned(), number(&r[2]));
                 return;
             }
             if counting {
@@ -544,7 +548,11 @@ impl Kv {
         if let Some(r) = replay {
             r.each(&mut apply)?;
         }
-        kv.repl.load(&rid, roff);
+        kv.repl.load(&rid.clone().unwrap_or_else(|| kv.repl.id()), roff);
+        kv.repl.load_prev(&prev.0, prev.1);
+        if rid.is_none() {
+            kv.note_history();
+        }
         kv.db.recount();
         Ok(kv)
     }
@@ -1605,15 +1613,10 @@ impl Kv {
             let mut lk = self.db.lock_all();
             let v = capture(&mut lk).map_err(|e| format!("ERR there is no memory for a snapshot now: {e}"))?;
             let old = aof.rotate().map_err(failed)?;
-            let r = vec![
-                b"RYNTAR.REPL".to_vec(),
-                self.repl.id().into_bytes(),
-                self.repl.end().to_string().into_bytes(),
-            ];
-            (old, v, r)
+            (old, v, self.repl.history())
         };
         let gen = old.settle().map_err(failed)?;
-        let mut meta = vec![MetaRec::Own(repl_rec)];
+        let mut meta: Vec<MetaRec> = repl_rec.into_iter().map(MetaRec::Own).collect();
         meta.extend(self.meta_records());
         let me = self.clone();
         let job = move || {

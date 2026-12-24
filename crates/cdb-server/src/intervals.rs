@@ -83,7 +83,7 @@ impl PartialEq for Source {
             (Term(a), Term(b)) => a == b,
             (Multi(a), Multi(b)) => Arc::ptr_eq(a, b) || format!("{a:?}") == format!("{b:?}"),
             // (a set)
-            (Or(a), Or(b)) => a.len() == b.len() && a.iter().all(|x| b.contains(x)),
+            (Or(a), Or(b)) => a.len() == b.len() && self.key() == other.key(),
             (Block(a), Block(b)) | (Ordered(a), Ordered(b)) | (Unordered(a), Unordered(b)) => a == b,
             (Repeated(a, n), Repeated(b, m)) => a == b && n == m,
             (MaxGaps(a, n), MaxGaps(b, m)) => a == b && n == m,
@@ -202,11 +202,15 @@ fn block(mut parts: Vec<Source>) -> EsResult<Source> {
 
 fn ordered(parts: Vec<Source>) -> Source {
     let mut runs: Vec<(Source, usize)> = Vec::new();
+    // (sources of many parts are compared by their digests, that of the last one taken once)
+    let mut last: Option<[u8; 32]> = None;
     for p in parts {
+        let key = (!matches!(p, Source::Term(_))).then(|| p.key());
         match runs.last_mut() {
-            Some((s, n)) if *s == p => *n += 1,
+            Some((s, n)) if key == last && (key.is_some() || *s == p) => *n += 1,
             _ => runs.push((p, 1)),
         }
+        last = key;
     }
     let mut parts: Vec<Source> = runs.into_iter().map(|(s, n)| repeated(s, n)).collect();
     if parts.len() == 1 {

@@ -552,8 +552,11 @@ fn mentions(v: &J, names: &std::collections::HashSet<&str>) -> Option<String> {
     }
 }
 
+/// Statements the runtime fields of the hits of one request may take together: some seconds of them.
+const MAX_STATEMENTS: u64 = 100_000_000;
+
 /// Adds the requested runtime fields to the `fields` of every hit, computed from its `_source`; drops
-/// `_source` again when the request did not want it.
+/// `_source` again when the request did not want it. Looks at the clock ([`crate::util::in_time`]).
 pub fn fill_hits(
     out: &mut J,
     req: &Requested,
@@ -567,7 +570,9 @@ pub fn fill_hits(
         return Ok(());
     };
     let compiled: Vec<Compiled> = req.fields.iter().map(|f| f.compile()).collect::<EsResult<_>>()?;
+    let before = crate::painless::statements();
     for h in hits {
+        crate::util::in_time();
         let src = match h.get("_source") {
             // (a source passed through unparsed: see `util::raw_mark`)
             Some(J::String(t)) if t.starts_with(crate::util::raw_mark()) => {
@@ -581,6 +586,11 @@ pub fn fill_hits(
         let mapping = mapping.as_deref().unwrap_or(&empty);
         for (rf, c) in req.fields.iter().zip(&compiled) {
             let vals = rf.values(c, &src, mapping)?;
+            if crate::painless::statements() - before > MAX_STATEMENTS {
+                return Err(EsError::illegal(format!(
+                    "the scripts of the runtime fields of the hits take more than [{MAX_STATEMENTS}] statements: ask for fewer hits or fields"
+                )));
+            }
             if vals.is_empty() {
                 continue;
             }
@@ -598,6 +608,14 @@ pub fn fill_hits(
         }
     }
     Ok(())
+}
+
+/// Takes the `_source` out of all hits.
+pub fn drop_sources(out: &mut J) {
+    let hits = out.pointer_mut("/hits/hits").and_then(|h| h.as_array_mut());
+    for o in hits.into_iter().flatten().filter_map(|h| h.as_object_mut()) {
+        o.remove("_source");
+    }
 }
 
 /// What a script takes of a document: the fields it reads as `doc['f']` (`None`: it may read any), and whether it can

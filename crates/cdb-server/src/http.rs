@@ -271,9 +271,14 @@ impl Gate {
     /// requests would wait for each other. The places of the clients bound them.
     /// A request that waits for the health of the cluster does nothing meanwhile: 64 of them would shut out all others.
     fn counts(req: &Request) -> bool {
-        let path = req.path.as_str();
-        let waits = path.starts_with("/_cluster/health") && req.query.iter().any(|(k, _)| k == "wait_for_status");
-        !(waits || path.starts_with("/_internal/") || matches!(path, "/_health/live" | "/_health/ready"))
+        // (as the routes see it: `//_cluster/health` is the same request)
+        let path = req.segments();
+        let path: Vec<&str> = path.iter().map(String::as_str).collect();
+        match path[..] {
+            ["_cluster", "health", ..] => !req.query.iter().any(|(k, _)| k == "wait_for_status"),
+            ["_internal", ..] | ["_health", "live" | "ready"] => false,
+            _ => true,
+        }
     }
     fn enter(&self) -> Admit {
         let Ok(mut s) = self.state.lock() else {
@@ -1830,7 +1835,9 @@ mod tests {
         };
         assert!(counts("/idx/_search", &[]) && counts("/_internals", &[]) && counts("/_cluster/health", &[]));
         assert!(!counts("/_health/live", &[]) && !counts("/_internal/raft/vote", &[]));
-        assert!(!counts("/_cluster/health/i", &[("wait_for_status", "green")]));
+        for p in ["/_cluster/health/i", "//_cluster/health", "/_cluster//health/"] {
+            assert!(!counts(p, &[("wait_for_status", "green")]), "{p}");
+        }
     }
 
     /// Starts one connection handler on a loopback socket and returns the client end.

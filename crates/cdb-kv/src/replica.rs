@@ -44,7 +44,17 @@ impl Kv {
     /// This replica takes writes from now on.
     pub fn promote(&self) {
         self.db.renew_versions();
-        self.repl.promote();
+        // (no write comes between the new history and the record of it)
+        let _all = self.db.lock_all();
+        self.repl.promote(|| self.note_history());
+    }
+
+    /// Writes into the journal whose records it has and up to where: after a restart this store is known by that. (To be
+    /// called where nothing else writes to the journal.)
+    pub(crate) fn note_history(&self) {
+        if let Some(a) = &self.aof {
+            a.append(&self.repl.history());
+        }
     }
 
     /// Throws away all keys and the history they came from: this store joins another shard as a replica of it.
@@ -203,7 +213,9 @@ impl Kv {
         let mut off = match head.as_slice() {
             ["+CONTINUE", id, o] => {
                 let o: u64 = o.parse().map_err(|_| "a bad offset".to_string())?;
-                self.repl.continue_as(id);
+                if self.repl.continue_as(id) {
+                    self.note_history();
+                }
                 o
             }
             ["+FULL", id, o] => {

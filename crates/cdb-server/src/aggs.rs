@@ -4651,6 +4651,9 @@ fn collect_rare(
     Ok(())
 }
 
+/// So many combinations of the values of its sources a document may have for a `composite`: some seconds of work.
+const MAX_COMBINATIONS: usize = 100_000_000;
+
 /// A row of a composite or `multi_terms` aggregation in a segment where a source may hold several values:
 /// the document is counted once in the bucket of every combination of the distinct keys of its sources.
 #[allow(clippy::too_many_arguments)]
@@ -4683,9 +4686,22 @@ fn collect_combos(
         }
         keys.push(of_source);
     }
+    let all = keys.iter().fold(1usize, |n, k| n.saturating_mul(k.len()));
+    if all > MAX_COMBINATIONS {
+        return Err(EsError::illegal(format!(
+            "a document has more than [{MAX_COMBINATIONS}] combinations of the values of the sources of [{}]",
+            d.name
+        )));
+    }
     // every combination, the last source varying fastest
     let mut at = vec![0usize; keys.len()];
+    let mut turn = 0u32;
     loop {
+        turn += 1;
+        if turn.is_multiple_of(4096) {
+            crate::util::in_time();
+            crate::memgov::tick("<agg>");
+        }
         crate::memgov::made(of_key, "<agg>");
         let key: Vec<Option<TKey>> = at.iter().zip(&keys).map(|(i, k)| k[*i].clone()).collect();
         if size == usize::MAX && map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
@@ -6219,8 +6235,13 @@ impl ShardAggs {
                         if let Some(f) = filter {
                             buckets.retain(|k, _| f.accepts(k));
                         }
-                        for b in buckets.values_mut() {
-                            walk(&d.subs, &mut b.subs, single);
+                        // (the subs of a bucket may take long, a script of each: those of the buckets that stay, unless the
+                        // order needs them all)
+                        let by_sub = order.iter().any(|(k, _)| matches!(k, OrderKey::Path(_)));
+                        if by_sub {
+                            for b in buckets.values_mut() {
+                                walk(&d.subs, &mut b.subs, single);
+                            }
                         }
                         let ssz = shard_keep(order, *size, *shard_size);
                         *ss = ssz;
@@ -6233,6 +6254,11 @@ impl ShardAggs {
                         *other = total - kept;
                         let min = list.iter().map(|(_, b)| b.count).min().unwrap_or(0);
                         *error = shard_error(order, list.len(), ssz, single, min);
+                        if !by_sub {
+                            for (_, b) in list.iter_mut() {
+                                walk(&d.subs, &mut b.subs, single);
+                            }
+                        }
                         *buckets = list.into_iter().collect();
                     }
                     (

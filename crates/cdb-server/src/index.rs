@@ -4571,8 +4571,12 @@ impl Index {
                                 ignored_above = true;
                                 return Ok(None);
                             }
-                            if def.index && s.len() > MAX_TERM {
-                                return Err(fail(immense_term(&def.path, &s)));
+                            if s.len() > MAX_TERM && !crate::memgov::is_acknowledged() {
+                                if def.index || def.extra.get("doc_values") != Some(&J::Bool(false)) {
+                                    return Err(fail(immense_term(&def.path, &s)));
+                                }
+                                // (it is in the source, and nothing asks for a column of it)
+                                return Ok(None);
                             }
                             Val::S(s)
                         }
@@ -6616,7 +6620,10 @@ impl Index {
         crate::memgov::check_room(bytes, "<merge>")?;
         crate::memgov::granted(bytes);
         let source_ids: std::collections::HashSet<u64> = sources.iter().map(|s| s.seg.id).collect();
+        let merged = merged.map(Arc::new);
         let mut deletes = RoaringBitmap::new();
+        // (where rows went that are queued to be deleted)
+        let mut moved: HashMap<(u64, u32), u32> = HashMap::new();
         if let Some(seg) = &merged {
             // rows deleted in the sources after the merge read them, published or not, by (segment, row)
             let mut gone: Vec<(&SegState, u32, bool)> = Vec::new();
@@ -6637,19 +6644,37 @@ impl Index {
                     }
                 }
             }
-            let mut moved: HashMap<(u64, u32), u32> = HashMap::new();
-            if !gone.is_empty() {
-                for (s, row, published) in gone {
-                    let new_row = seg.idt.row_of(&s.seg.idt.id(row)).ok_or_else(|| {
-                        EsError::new(500, "exception", "merge: a deleted row is not in the merged segment")
-                    })?;
-                    if published {
-                        deletes.insert(new_row);
-                    } else {
-                        moved.insert((s.seg.id, row), new_row);
-                    }
+            for (s, row, published) in gone {
+                let new_row = seg.idt.row_of(&s.seg.idt.id(row)).ok_or_else(|| {
+                    EsError::new(500, "exception", "merge: a deleted row is not in the merged segment")
+                })?;
+                if published {
+                    deletes.insert(new_row);
+                } else {
+                    moved.insert((s.seg.id, row), new_row);
                 }
             }
+        }
+        // the merged segment stands where the first of its sources stood
+        let mut there = merged
+            .clone()
+            .filter(|seg| deletes.len() < seg.rows as u64)
+            .map(|seg| SegState {
+                seg,
+                deletes: (!deletes.is_empty()).then(|| Arc::new(deletes)),
+            });
+        let mut segs = Vec::with_capacity(cur.segs.len());
+        for s in &cur.segs {
+            if source_ids.contains(&s.seg.id) {
+                segs.extend(there.take());
+            } else {
+                segs.push(s.clone());
+            }
+        }
+        // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it. And before
+        // the buffer is changed: without the manifest there is no merge, and what is queued means the sources still
+        self.write_local_manifest(shard.id, &segs, w.published_seq)?;
+        if let Some(seg) = &merged {
             let wr = &mut *w;
             for d in wr.pending_deletes.iter_mut() {
                 if let Some(new_row) = moved.get(d) {
@@ -6666,23 +6691,6 @@ impl Index {
                 }
             }
         }
-        // the merged segment stands where the first of its sources stood
-        let mut merged = merged
-            .filter(|seg| deletes.len() < seg.rows as u64)
-            .map(|seg| SegState {
-                seg: Arc::new(seg),
-                deletes: (!deletes.is_empty()).then(|| Arc::new(deletes)),
-            });
-        let mut segs = Vec::with_capacity(cur.segs.len());
-        for s in &cur.segs {
-            if source_ids.contains(&s.seg.id) {
-                segs.extend(merged.take());
-            } else {
-                segs.push(s.clone());
-            }
-        }
-        // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
-        self.write_local_manifest(shard.id, &segs, w.published_seq)?;
         *shard
             .snap
             .write()
@@ -7953,6 +7961,34 @@ mod tests {
         }
     }
 
+    /// The manifest of a merge, or of what a primary published, cannot be written: the shard is as it was, what is
+    /// queued in it too.
+    #[test]
+    fn a_manifest_that_is_not_written_changes_nothing() {
+        let (index, dir) = plain_index("nomanifest");
+        for id in ["a", "b", "c"] {
+            put_k(&index, id, "x");
+            index.refresh().expect("refresh");
+        }
+        index.delete_doc_cas("a", None, None).expect("delete");
+        put_k(&index, "d", "x");
+        let path = format!("{}/0/manifest.json", index.uuid);
+        let file = dir.join(&path);
+        let kept = std::fs::read(&file).expect("manifest");
+        std::fs::remove_file(&file).expect("remove");
+        std::fs::create_dir_all(file.join("x")).expect("directory");
+        assert!(index.merge_with_writes_between(0, &[0, 1, 2], || ()).is_err());
+        assert!(index.install_shared_segments(0, Vec::new(), 1000).is_err());
+        std::fs::remove_dir_all(&file).expect("remove");
+        std::fs::write(&file, kept).expect("write");
+        index.refresh().expect("refresh");
+        assert_eq!(index.doc_count(), 3);
+        index.force_merge(1).expect("merge");
+        assert_eq!(index.doc_count(), 3);
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An explicit refresh publishes what was acknowledged before it while other threads keep bulking (some
     /// batch of the shard is being written out all the time): it used to wait for the stream to pause.
     #[test]
@@ -8654,7 +8690,9 @@ impl Index {
             .filter(|(_, e)| e.loc.is_none() && e.seq_no > upto)
             .map(|(k, e)| (k.clone(), *e))
             .collect();
-        // (nothing fails between here and where what is kept is back in the buffer)
+        // (first the manifest: if it cannot be written, this copy stays as it is, with its buffer and its segments)
+        self.write_local_manifest(shard, &states, upto)?;
+        // (nothing fails from here on)
         // buffer operations newer than the manifest remain (the promoted copy will replay them)
         let keep: Vec<PendingDoc> = std::mem::take(&mut w.pending)
             .into_iter()
@@ -8709,7 +8747,6 @@ impl Index {
         w.dirty = !(w.pending.is_empty() && w.pending_deletes.is_empty());
         self.seg_ids.after(max_id);
         let ver = sh.snapshot().version + 1;
-        self.write_local_manifest(shard, &states, upto.min(w.next_seq.saturating_sub(1)))?;
         *sh.snap
             .write()
             .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot::new(states, ver));

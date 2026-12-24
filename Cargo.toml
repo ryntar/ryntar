@@ -1,9 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+exclude = ["vendor"]
 
 [workspace.package]
-version = "1.3.1"
+version = "1.3.2"
 edition = "2021"
 license = "AGPL-3.0-only"
 
@@ -65,3 +66,7 @@ neg_cmp_op_on_partial_ord = "allow"
 chunks_exact_to_as_chunks = "allow"
 # Expr::add/sub/... and StrVec::from_iter are named constructors, not trait implementations
 should_implement_trait = "allow"
+
+# QuickJS that looks at the clock in its long loops too: see vendor/rquickjs-sys/ryntar.patch
+[patch.crates-io]
+rquickjs-sys = { path = "vendor/rquickjs-sys" }

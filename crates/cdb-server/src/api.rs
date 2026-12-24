@@ -441,7 +441,7 @@ pub(crate) fn window_error(e: EsError, index: &str) -> EsError {
 }
 
 /// An alias filter must be a valid query.
-fn check_alias_filter(alias: &str, f: &J) -> EsResult<()> {
+pub(crate) fn check_alias_filter(alias: &str, f: &J) -> EsResult<()> {
     SearchReq::parse(&json!({ "query": f }), &[])
         .map(|_| ())
         .map_err(|mut e| {
@@ -1215,7 +1215,7 @@ impl Server {
             (_, ["_scripts", id]) | (_, ["_scripts", id, _]) => self.stored_script(req, id),
             (_, ["_ingest", "pipeline", rest @ ..]) => crate::ingest::route(self, req, rest),
             ("POST", ["_index_template", "_simulate_index", name]) => ok(self.templates().simulate(name)),
-            ("POST" | "GET", [target, "_eql", "search"]) => ok(crate::eql::search(self, target, &body_json(req)?)?),
+            ("POST" | "GET", [target, "_eql", "search"]) => ok(crate::eql::in_time(self, target, &body_json(req)?)?),
             ("POST" | "GET", ["_query"]) => crate::esql::handle(self, req),
             ("POST" | "GET", ["_sql"]) => crate::sql::handle(self, &body_json(req)?, req.param("format")),
             (_, ["_sql", other]) => Err(EsError::unsupported(format!("_sql/{other}"))),
@@ -2006,11 +2006,16 @@ impl Server {
             crate::datastream::check_no_write_index(&cat, &gone)?;
             crate::snapshot::check_not_in_snapshot(self, &gone)?;
             cat.aliases = aliases;
-            for i in gone {
+            for i in &gone {
                 cat.indices.remove(&i.name);
                 crate::datastream::forget(&mut cat.meta, &i.name);
             }
             cat.put();
+            // (first the catalog, then the files, which go with the last user of `gone`)
+            if !gone.is_empty() {
+                self.keep_catalog();
+            }
+            drop(gone);
             return Ok(());
         };
         let (before, after, gone) = {
@@ -4073,7 +4078,20 @@ impl Server {
         .map_err(|e| shard_error(e, &targets))?;
         let c = crate::obs::clock(&trace);
         let mapping_of = |name: &str| targets.iter().find(|t| t.index.name == name).map(|t| t.index.mapping());
-        crate::runtime::fill_hits(&mut out, &runtime, &mapping_of, keep_source)?;
+        let mut fill = || crate::runtime::fill_hits(&mut out, &runtime, &mapping_of, keep_source);
+        match sreq.end() {
+            None => fill()?,
+            Some(end) => match util::finished_by(end, fill) {
+                Some(done) => done?,
+                // (the hits after the one that took too long are without these fields)
+                None => {
+                    out["timed_out"] = json!(true);
+                    if !keep_source {
+                        crate::runtime::drop_sources(&mut out);
+                    }
+                }
+            },
+        }
         crate::percolate::fill_hits(&mut out, &rewritten.slots);
         crate::joinagg::fill(self, idx.copied().unwrap_or("_all"), &mut out, &joins)?;
         crate::join::fill_inner_hits(self, idx.copied().unwrap_or("_all"), &mut out, &inner)?;

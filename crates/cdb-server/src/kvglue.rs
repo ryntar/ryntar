@@ -145,7 +145,9 @@ pub(crate) fn leave(kv: &cdb_kv::Kv, node: &crate::cluster::Node) {
     }
     // (writes that had passed the check)
     std::thread::sleep(Duration::from_millis(100));
-    if kv.repl.wait(kv.repl.end(), 1, Some(Duration::from_secs(5))) == 0 && !kv.repl.replicas().is_empty() {
+    let end = kv.repl.end();
+    let followed = kv.repl.wait(end, 1, Some(Duration::from_secs(5))) > 0;
+    if !followed {
         cdb_common::log!(
             Module::Core,
             Level::Warn,
@@ -158,7 +160,11 @@ pub(crate) fn leave(kv: &cdb_kv::Kv, node: &crate::cluster::Node) {
     let key = primary_key(count, shard);
     let entry = s.meta.get("kv").and_then(|m| m.get(&key)).map(|e| (**e).clone());
     if let Some(mut e) = entry.filter(|e| e["node"] == json!(node.conf.id)) {
-        e["left"] = json!(true);
+        // (a node behind this takes the shard only when this one does not come back)
+        e["off"] = json!(end);
+        if followed {
+            e["left"] = json!(true);
+        }
         change(node, &s, &key, Some(e));
     }
 }
@@ -1127,11 +1133,11 @@ fn leads_again(entry: &J, replica: bool, id: &str) -> bool {
     !replica && chosen_for(entry) && entry["history"] == json!(id)
 }
 
-/// Whether a node that was chosen for the records of `history` becomes the primary: `id` is the history of what it has now
-/// that it follows nobody any more. Without them it waits for a node that has them (`others`: there is one; the leader
+/// Whether a node that was chosen for the records of a history becomes the primary: `has` them, now that it follows nobody
+/// any more. Without them it waits for a node that has them (`others`: there is one; the leader
 /// chooses that) or gets them back, the former primary, until `waited` is too long.
-fn takes_over(history: &str, id: &str, others: impl FnOnce() -> bool, waited: Duration) -> bool {
-    id == history || waited >= COME_BACK && !others()
+fn takes_over(has: bool, others: impl FnOnce() -> bool, waited: Duration) -> bool {
+    has || waited >= COME_BACK && !others()
 }
 
 /// Shards of kv in the cluster state (`kv` → `shards`): their number, and the shard of each node that holds
@@ -1889,7 +1895,6 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
             if ok {
                 unsure_since.remove(&shard);
                 gone_since.remove(&shard);
-                away_since.remove(&shard);
                 // (the history of its records is kept: only nodes that have it can follow the primary)
                 // (and until the state has it, the primary takes no writes)
                 if unknown
@@ -1910,7 +1915,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                         let again = || s.nodes.get(p).and_then(|n| records_of(&n.kv, auth.as_ref()));
                         lost = (!chosen || none(r) && again().is_some_and(|r| none(&r)))
                             && others_off(&s, Some(shard), p, &history, auth.as_ref())
-                                .is_some_and(|o| r.id != history || o > r.off);
+                                .is_some_and(|o| !r.has(&history) || o > r.off);
                     }
                     if let Some(r) = now.filter(|r| r.id != history && !r.id.is_empty() && !r.replica) {
                         // (a primary without a journal that restarted has none of the records: a replica that has
@@ -1924,6 +1929,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     }
                 }
                 if !lost {
+                    away_since.remove(&shard);
                     continue;
                 }
             }
@@ -1955,6 +1961,8 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 }
             }
             unsure_since.remove(&shard);
+            // (what the former primary has it says itself, once it is back)
+            let back = live.iter().any(|(n, o)| Some(n) == primary.as_ref() && o.is_some());
             // (offsets compare within one history and the one that goes on from it; a node with another one comes only when
             // there is no other)
             let best = live
@@ -1964,9 +1972,14 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
             // (the former primary may come back with the records: a node without them would drop them all. One that
             // is in another shard by now has them no more)
             let may_return = primary.as_ref().is_some_and(|p| {
-                members.get(p) == Some(&shard) || count == 1 && !s.nodes.get(p).is_some_and(|n| n.alive)
+                // (one that has just started is in the cluster before its kv port is)
+                members.get(p) == Some(&shard)
+                    || count == 1 && !s.nodes.get(p).is_some_and(|n| n.alive && !n.kv.is_empty())
             });
-            if !best.as_ref().is_some_and(|b| b.0) && !history.is_empty() && (may_return || lost) {
+            // (the primary said how far its records went when it left: one that has fewer lacks acknowledged writes)
+            let end = stored.and_then(|e| e["off"].as_u64()).unwrap_or(0);
+            let whole = best.as_ref().is_some_and(|b| b.0 && (b.1 >= end || back));
+            if !whole && !history.is_empty() && (may_return || lost) {
                 let first = !away_since.contains_key(&shard);
                 let t = *away_since.entry(shard).or_insert_with(std::time::Instant::now);
                 if first {
@@ -2204,9 +2217,10 @@ fn cluster(
                     if entry.is_some_and(|e| chosen_for(e)) {
                         // (first: what it was still taking in may be too much for it, and then it has no records)
                         end(&mut follow);
-                        let id = kv.repl.id();
+                        // (it may have followed one that went on from that history since)
+                        let has = kv.repl.id() == history || !history.is_empty() && kv.repl.id2() == history;
                         let others = || others_off(&s, shard, &me, history, auth.as_ref()).is_some();
-                        if !takes_over(history, &id, others, since.elapsed()) {
+                        if !takes_over(has, others, since.elapsed()) {
                             if !told {
                                 told = true;
                                 cdb_common::log!(Module::Core, Level::Warn, "kv: chosen as the primary, this node has no records any more; it waits for another that has them"; seconds = COME_BACK.as_secs());
@@ -2215,7 +2229,7 @@ fn cluster(
                         }
                     } else if !history.is_empty() {
                         let others = others_off(&s, shard, &me, history, auth.as_ref());
-                        let same = kv.repl.id() == history;
+                        let same = kv.repl.id() == history || kv.repl.id2() == history;
                         let wait = match others {
                             Some(o) if same => o > kv.repl.end() && since.elapsed() < Duration::from_secs(30),
                             Some(_) => true,
@@ -2269,7 +2283,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         policy,
         dir: k.persist.then(|| cfg.data_dir.join("kv")),
         fsync,
-        auth: auth_fn(cfg.cluster_secret.clone()),
+        auth: auth_fn(auth::cluster_secret()),
         maxclients: k.maxclients,
         // (in a cluster a write in `always` is acknowledged once a replica has it too)
         min_replicas: usize::from(cfg.cluster.is_some() && fsync == cdb_kv::aof::Fsync::Always),
@@ -2330,7 +2344,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         let (k2, w, st, port) = (kv.clone(), Arc::downgrade(core), stop.clone(), server.addr.port());
         let (shards, sname) = (k.shards, k.sentinel_name.clone());
         let auth = auth::clients_enabled()
-            .then(|| cfg.cluster_secret.clone().map(|s| cluster_login(s, cfg.tls.is_some())))
+            .then(|| auth::cluster_secret().map(|s| cluster_login(s, cfg.tls.is_some())))
             .flatten();
         let (k3, w3, st3) = (kv.clone(), w.clone(), stop.clone());
         threads.push(
@@ -2843,13 +2857,11 @@ mod chosen_tests {
         assert!(r("h", None).has("h") && r("n", Some("h")).has("h"));
         assert!(!r("n", Some("")).has("") && !r("n", Some("x")).has("h"));
         let (soon, late) = (Duration::ZERO, COME_BACK);
-        assert!(takes_over("h", "h", || panic!("asked for nothing"), soon));
+        assert!(takes_over(true, || panic!("asked for nothing"), soon));
         // (it gave its copy up: another has the records, or the former primary may bring them back)
-        for id in ["", "other"] {
-            assert!(!takes_over("h", id, || false, soon));
-            assert!(!takes_over("h", id, || true, late));
-            assert!(takes_over("h", id, || false, late));
-        }
+        assert!(!takes_over(false, || false, soon));
+        assert!(!takes_over(false, || true, late));
+        assert!(takes_over(false, || false, late));
     }
 }
 

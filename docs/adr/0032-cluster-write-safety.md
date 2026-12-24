@@ -76,6 +76,9 @@ the cluster recovered. The causes found:
     (term, seq) order. GC deletes journals covered by the oldest retained manifest. With `RYNTAR_WAL=off`, a primary
     without a started replica holding the operations publishes synchronously before acknowledging (survives losing
     the primary, not losing every copy at once).
+    The first operations a primary acknowledges in a term above the first one are published with a manifest of that
+    term: a former primary that is cut off from the masters may still publish what it could not replicate, under
+    numbers this term gives to other operations, and a recovery would take that manifest for all of them.
 14. Node-wide indexing-buffer budget (10% of the server limit; a shard over the budget flushes at ≥ 4 MiB); structure
     cache 30% of the limit in cluster mode (45% single-node); segment upload as a stream with the checksum computed
     on the way and cached per segment.

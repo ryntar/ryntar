@@ -1,0 +1,237 @@
+--- a/quickjs/quickjs.c
++++ b/quickjs/quickjs.c
+@@ -1452,6 +1452,9 @@
+                              JSValueConst getter, JSValueConst setter,
+                              int flags);
+ static int js_string_memcmp(JSString *p1, JSString *p2, int len);
++/* ryntar: work that takes long without a poll brings the next poll nearer */
++static inline void js_work(JSContext *ctx, uint64_t n);
++static no_inline __exception int __js_poll_interrupts(JSContext *ctx);
+ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref);
+ static bool is_valid_weakref_target(JSValueConst val);
+ static void insert_weakref_record(JSValueConst target,
+@@ -2667,6 +2670,7 @@
+ static JSString *js_alloc_string(JSContext *ctx, int max_len, int is_wide_char)
+ {
+     JSString *p;
++    js_work(ctx, max_len);
+     p = js_alloc_string_rt(ctx->rt, max_len, is_wide_char);
+     if (unlikely(!p)) {
+         JS_ThrowOutOfMemory(ctx);
+@@ -8896,6 +8900,15 @@
+     JS_SetUncatchableError(ctx, ctx->rt->current_exception);
+ }
+ 
++static inline void js_work(JSContext *ctx, uint64_t n)
++{
++    n >>= 6;
++    if (n >= (uint64_t)ctx->interrupt_counter)
++        ctx->interrupt_counter = 0;
++    else
++        ctx->interrupt_counter -= (int)n;
++}
++
+ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
+ {
+     JSRuntime *rt = ctx->rt;
+@@ -10340,6 +10353,10 @@
+     }
+     val = JS_EXCEPTION;
+     present = -1;
++    if (js_poll_interrupts(ctx)) {
++        *pval = val;
++        return present;
++    }
+     prop = JS_NewAtomInt64(ctx, idx);
+     if (likely(prop != JS_ATOM_NULL)) {
+         present = JS_HasProperty(ctx, obj, prop);
+@@ -10368,6 +10385,8 @@
+         if (js_get_fast_array_element(ctx, p, idx, &val))
+             return val;
+     }
++    if (js_poll_interrupts(ctx))
++        return JS_EXCEPTION;
+     prop = JS_NewAtomInt64(ctx, idx);
+     if (prop == JS_ATOM_NULL)
+         return JS_EXCEPTION;
+@@ -12200,6 +12219,9 @@
+     JSAtom prop;
+     int res;
+ 
++    if (js_poll_interrupts(ctx))
++        return -1;
++
+     if ((uint64_t)idx <= JS_ATOM_MAX_INT) {
+         /* fast path for fast arrays */
+         return JS_DeleteProperty(ctx, obj, __JS_AtomFromUInt32(idx), flags);
+@@ -13152,6 +13174,7 @@
+ {
+     JSBigInt *r;
+ 
++    js_work(ctx, 8 * (uint64_t)a->len * b->len);
+     r = js_bigint_new(ctx, a->len + b->len);
+     if (!r)
+         return NULL;
+@@ -13179,6 +13202,7 @@
+         return NULL;
+     }
+ 
++    js_work(ctx, 8 * (uint64_t)a->len * b->len);
+     a_sign = js_bigint_sign(a);
+     b_sign = js_bigint_sign(b);
+     na = a->len;
+@@ -13755,6 +13779,7 @@
+         return NULL;
+     if (radix == 10) {
+         int digits_per_limb = JS_LIMB_DIGITS;
++        js_work(ctx, 4 * (uint64_t)n_limbs * n_limbs);
+         len = 1;
+         r->tab[0] = 0;
+         for(;;) {
+@@ -13939,6 +13964,13 @@
+             radix_base = js_radix_base_table[radix - 2];
+             len = r->len;
+             for(;;) {
++                /* ryntar: a number of a million bits takes seconds */
++                js_work(ctx, 16 * (uint64_t)len);
++                if (js_poll_interrupts(ctx)) {
++                    js_free(ctx, buf);
++                    js_free(ctx, tmp);
++                    return JS_EXCEPTION;
++                }
+                 /* remove leading zero limbs */
+                 while (len > 1 && r->tab[len - 1] == 0)
+                     len--;
+@@ -16225,7 +16257,10 @@
+         if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
+             res = js_string_compare(JS_VALUE_GET_STRING(op1),
+                                     JS_VALUE_GET_STRING(op2));
++            js_work(ctx, min_int(JS_VALUE_GET_STRING(op1)->len,
++                                 JS_VALUE_GET_STRING(op2)->len));
+         } else {
++            js_work(ctx, 1 << 20);
+             res = js_string_rope_compare(op1, op2, false);
+         }
+         switch(op) {
+@@ -16529,7 +16564,10 @@
+             } else if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
+                 res = js_string_eq(JS_VALUE_GET_STRING(op1),
+                                    JS_VALUE_GET_STRING(op2));
++                js_work(ctx, min_int(JS_VALUE_GET_STRING(op1)->len,
++                                     JS_VALUE_GET_STRING(op2)->len));
+             } else {
++                js_work(ctx, 1 << 20);
+                 res = (js_string_rope_compare(op1, op2, true) == 0);
+             }
+         }
+@@ -17245,6 +17283,8 @@
+ {
+     JSValue obj;
+ 
++    if (js_poll_interrupts(ctx))
++        goto fail;
+     /* fast path for the built-in iterators (avoid creating the
+        intermediate result object) */
+     if (JS_IsObject(method)) {
+@@ -45229,6 +45269,9 @@
+             bp->str = JS_VALUE_GET_STRING(str);
+         }
+         cmp = js_string_compare(ap->str, bp->str);
++        js_work(ctx, min_int(ap->str->len, bp->str->len));
++        if (js_poll_interrupts(ctx))
++            goto exception;
+     }
+     if (cmp != 0)
+         return cmp;
+@@ -47772,7 +47815,8 @@
+     return -1;
+ }
+ 
+-static int string_indexof(JSString *p1, JSString *p2, int from)
++/* -2: interrupted */
++static int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
+ {
+     /* assuming 0 <= from <= p1->len */
+     int c, i, j, len1 = p1->len, len2 = p2->len;
+@@ -47784,7 +47828,11 @@
+             break;
+         if (!string_cmp(p1, p2, j + 1, 1, len2 - 1))
+             return j;
++        js_work(ctx, (uint64_t)(j - i) + len2);
++        if (js_poll_interrupts(ctx))
++            return -2;
+     }
++    js_work(ctx, len1 - from);
+     return -1;
+ }
+ 
+@@ -47922,7 +47970,9 @@
+     ret = -1;
+     if (inc > 0) {
+         if (len >= v_len && start <= stop)
+-            ret = string_indexof(p, p1, start);
++            ret = string_indexof(ctx, p, p1, start);
++        if (ret == -2)
++            goto fail;
+     } else if (len >= v_len && inc * (stop - start) >= 0) {
+         for (i = start;; i += inc) {
+             if (!string_cmp(p, p1, i, 0, v_len)) {
+@@ -47931,6 +47981,9 @@
+             }
+             if (i == stop)
+                 break;
++            js_work(ctx, v_len);
++            if (js_poll_interrupts(ctx))
++                goto fail;
+         }
+     }
+     JS_FreeValue(ctx, str);
+@@ -47990,9 +48043,12 @@
+         start = stop = pos;
+     }
+     if (start >= 0 && start <= stop) {
+-        if (magic == 0)
+-            ret = string_indexof(p, p1, start) >= 0;
+-        else
++        if (magic == 0) {
++            ret = string_indexof(ctx, p, p1, start);
++            if (ret == -2)
++                goto fail;
++            ret = ret >= 0;
++        } else
+             ret = !string_cmp(p, p1, start, 0, v_len);
+     }
+  done:
+@@ -48256,7 +48312,9 @@
+             else
+                 pos = endOfLastMatch + 1;
+         } else {
+-            pos = string_indexof(sp, searchp, endOfLastMatch);
++            pos = string_indexof(ctx, sp, searchp, endOfLastMatch);
++            if (pos == -2)
++                goto exception;
+         }
+         if (pos < 0) {
+             if (is_first) {
+@@ -48367,7 +48425,9 @@
+     }
+     q = p;
+     for (q = p; (q += !r) <= s - r - !r; q = p = e + r) {
+-        e = string_indexof(sp, rp, q);
++        e = string_indexof(ctx, sp, rp, q);
++        if (e == -2)
++            goto exception;
+         if (e < 0)
+             break;
+         T = js_sub_string(ctx, sp, p, e);
+--- a/build.rs
++++ b/build.rs
+@@ -119,6 +119,8 @@
+     println!("cargo:rerun-if-env-changed=CARGO_CFG_SANITIZE");
+ 
+     let src_dir = Path::new("quickjs");
++    println!("cargo:rerun-if-changed=quickjs");
++    println!("cargo:rerun-if-changed=src");
+ 
+     let out_dir = env::var("OUT_DIR").expect("No OUT_DIR env var is set by cargo");
+     let out_dir = Path::new(&out_dir);

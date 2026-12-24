@@ -366,11 +366,40 @@ fn long_streams_move_to_segment_files() {
         panic!()
     };
     assert_eq!(all, (100..=n).map(entry).collect::<Vec<_>>());
-    assert!(files() > 1);
+    assert!(files() > 1, "no segment files after the restart");
     c.cmd(&["DEL", "st"]);
     assert_eq!(files(), 0);
     s.stop();
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The masters know a node by the history of its records: a restart changes nothing about it, whether or not a snapshot
+/// was written since it began.
+#[test]
+fn the_history_of_the_records_survives_a_restart() {
+    let d = tmpdir("history");
+    let known = |s: &Server| (s.kv.repl.id(), s.kv.repl.id2(), s.kv.repl.end());
+    let mut was = None;
+    for step in 0..4 {
+        let s = start(Some(d.clone()));
+        if let Some(was) = was {
+            assert_eq!(known(&s), was, "step {step}");
+        }
+        let mut c = Cli::new(s.addr);
+        c.cmd(&["INCR", "n"]);
+        if step == 1 {
+            s.kv.promote();
+            c.cmd(&["INCR", "n"]);
+        }
+        if step == 2 {
+            s.kv.rewrite(true).unwrap();
+            c.cmd(&["INCR", "n"]);
+        }
+        was = Some(known(&s));
+        s.stop();
+    }
+    assert!(was.is_some_and(|w| !w.1.is_empty() && w.0 != w.1));
+    let _ = std::fs::remove_dir_all(d);
 }
 
 #[test]
@@ -535,7 +564,7 @@ fn a_replica_follows_its_primary_and_takes_over() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     t.join().unwrap();
     p.stop();
-    r.kv.repl.promote();
+    r.kv.promote();
     assert_eq!(cr.cmd(&["INCR", "n"]), V::I(201));
     // and keeps them over a restart, with the offset of replication
     let offset = |c: &mut Cli| {
@@ -1436,6 +1465,27 @@ fn hostile_scripts_get_errors() {
         c.cmd(&["EVAL", "local n = 0 for i = 1, 100000 do n = n + 1 end return n", "0"]),
         V::I(100_000)
     );
+    // (scripts see their own globals after it)
+    let all = "redis.call('SET', KEYS[1], ARGV[1]) return string.len(cjson.encode({1})) + math.floor(1.5)";
+    assert_eq!(c.cmd(&["EVAL", all, "1", "k", "v"]), V::I(4));
+    // nothing is put into a table that outlives the script
+    for t in ["_G", "redis", "string", "table", "cjson", "server"] {
+        for f in [
+            "table.insert(%, 'x')",
+            "table.insert(%, 1, 'x')",
+            "table.remove(%)",
+            "table.sort(%)",
+        ] {
+            let r = c.cmd(&["EVAL", &format!("{} return 1", f.replace('%', t)), "0"]);
+            assert!(matches!(&r, V::E(e) if e.contains("readonly")), "{f} {t}: {r:?}");
+        }
+        let r = c.cmd(&["EVAL", &format!("return rawget({t}, 1) == nil"), "0"]);
+        assert_eq!(r, V::I(1), "{t}");
+    }
+    let own =
+        "local t = {3, 1} table.insert(t, 2) table.insert(t, 1, 9) table.sort(t, function(a, b) return a > b end) \
+        return table.concat(t, ',') .. table.remove(t) .. #t";
+    assert_eq!(c.cmd(&["EVAL", own, "0"]), V::B(b"9,3,2,113".to_vec()));
     s.stop();
 }
 
@@ -1497,6 +1547,43 @@ fn hostile_searches_get_errors() {
     }
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
     assert!(matches!(c.cmd(&a), V::E(e) if e.contains("1024")));
+    // lists of a command that are gone through for every key or document
+    let long = |head: &[&str], one: &dyn Fn(usize) -> Vec<String>, n: usize, tail: &[&str]| -> Vec<String> {
+        let mut a: Vec<String> = head.iter().map(|x| x.to_string()).collect();
+        a.extend((0..n).flat_map(one));
+        a.extend(tail.iter().map(|x| x.to_string()));
+        a
+    };
+    let mut run = |a: Vec<String>| c.cmd(&a.iter().map(String::as_str).collect::<Vec<_>>());
+    let schema = ["SCHEMA", "t", "TEXT"];
+    let word = |i: usize| vec![format!("w{i}")];
+    for (list, n) in [("PREFIX", 2000), ("STOPWORDS", 70_000)] {
+        let a = long(&["FT.CREATE", "w", list, &n.to_string()], &word, n, &schema);
+        assert!(matches!(run(a), V::E(e) if e.contains("limited")), "{list}");
+    }
+    let n = 200_000;
+    let a = long(&["FT.SEARCH", "i", "hello", "INFIELDS", &n.to_string()], &word, n, &[]);
+    assert_eq!(run(a), V::A(vec![V::I(0)]));
+    let range = |_| ["FILTER", "n", "0", "9"].map(String::from).to_vec();
+    assert!(matches!(run(long(&["FT.SEARCH", "i", "hello"], &range, 5000, &[])), V::E(e) if e.contains("too complex")));
+    assert!(matches!(run(long(&["FT.SEARCH", "i", "hello", "NOCONTENT"], &range, 3, &[])), V::A(a) if a.len() == 3));
+    // names a path asks for, long and not there, of many values
+    c.cmd(&["JSON.SET", "j", "$", &format!("[{}]", vec!["{}"; 100_000].join(","))]);
+    let name = "n".repeat(100_000);
+    let t0 = Instant::now();
+    assert!(
+        matches!(c.cmd(&["JSON.GET", "j", &format!("$[*]['{name}','{name}x']")]), V::E(e) if e.contains("too many"))
+    );
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    // a text is sorted by its lower case
+    c.cmd(&["FT.CREATE", "s", "PREFIX", "1", "s:", "SCHEMA", "t", "TAG", "SORTABLE"]);
+    for (k, t) in [("s:1", "b"), ("s:2", "A"), ("s:3", "C"), ("s:4", "a")] {
+        c.cmd(&["HSET", k, "t", t]);
+    }
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "s", "*", "NOCONTENT", "SORTBY", "t", "LIMIT", "0", "3"]),
+        V::A(vec![V::I(4), b("s:2"), b("s:4"), b("s:1")])
+    );
     s.stop();
 }
 

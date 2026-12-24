@@ -108,6 +108,45 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
     Ok(out)
 }
 
+/// Whether a query of this name holds fields, texts or parameters and no queries: what is in it may be called as a query
+/// is (`{"term": {"parent_id": "a"}}`).
+fn is_leaf(query: &str) -> bool {
+    matches!(
+        query,
+        "term"
+            | "terms_set"
+            | "range"
+            | "prefix"
+            | "wildcard"
+            | "regexp"
+            | "fuzzy"
+            | "exists"
+            | "ids"
+            | "match"
+            | "match_phrase"
+            | "match_phrase_prefix"
+            | "match_bool_prefix"
+            | "match_all"
+            | "match_none"
+            | "multi_match"
+            | "combined_fields"
+            | "query_string"
+            | "simple_query_string"
+            | "intervals"
+            | "span_term"
+            | "geo_distance"
+            | "geo_bounding_box"
+            | "geo_polygon"
+            | "geo_grid"
+            | "shape"
+            | "distance_feature"
+            | "rank_feature"
+            | "sparse_vector"
+            | "semantic"
+            | "script"
+    )
+}
+
 /// `percolate` queries anywhere in a query tree.
 fn percolate(
     srv: &Server,
@@ -125,8 +164,10 @@ fn percolate(
             *v = crate::percolate::rewrite(srv, default_index.unwrap_or("_all"), &x, slots)?;
         }
         J::Object(o) => {
-            for x in o.values_mut() {
-                percolate(srv, x, default_index, slots, depth + 1)?;
+            for (k, x) in o.iter_mut() {
+                if !is_leaf(k) && k != "terms" && k != "geo_shape" {
+                    percolate(srv, x, default_index, slots, depth + 1)?;
+                }
             }
         }
         J::Array(a) => {
@@ -220,6 +261,7 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
                         }
                     }
                     "geo_shape" => indexed_shape(srv, x)?,
+                    k if is_leaf(k) => {}
                     _ => query(srv, x, default_index, depth + 1)?,
                 }
             }
@@ -230,26 +272,55 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
 }
 
 thread_local! {
-    /// The last document [`fetched`]: a request may name one any number of times.
-    static LAST: std::cell::RefCell<Option<(String, std::rc::Rc<Option<J>>)>> = const { std::cell::RefCell::new(None) };
+    /// The documents [`fetched`] so far: a request may name one any number of times.
+    static FETCHED: std::cell::RefCell<Fetched> = Default::default();
     /// What the `rule` queries of the request may still take, all together.
     static RULES: std::cell::RefCell<crate::qrules::Work> = Default::default();
 }
 
+#[derive(Default)]
+struct Fetched {
+    docs: std::collections::HashMap<String, std::rc::Rc<Looked>>,
+    bytes: usize,
+    lookups: usize,
+}
+
+/// A document of a lookup (`None`: there is none), and about the memory it takes.
+struct Looked {
+    doc: Option<J>,
+    bytes: usize,
+}
+
 /// [`fetch`] for one of many lookups of a request ([`forget`] ends it).
-fn fetched(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResult<std::rc::Rc<Option<J>>> {
+fn fetched(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResult<std::rc::Rc<Looked>> {
+    /// Documents kept for the lookups that follow.
+    const KEPT: usize = 32 << 20;
     let key = json!([index, id, routing]).to_string();
-    let last = LAST.with(|l| l.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, d)| d.clone()));
-    if let Some(d) = last {
+    let (known, lookups) = FETCHED.with_borrow_mut(|f| {
+        f.lookups += 1;
+        (f.docs.get(&key).cloned(), f.lookups)
+    });
+    // (each is a clause at least)
+    crate::query::limits::check_clauses(lookups)?;
+    if let Some(d) = known {
         return Ok(d);
     }
-    let d = std::rc::Rc::new(fetch(srv, index, id, routing)?);
-    LAST.with(|l| *l.borrow_mut() = Some((key, d.clone())));
+    let doc = fetch(srv, index, id, routing)?;
+    let bytes = doc.as_ref().map_or(0, crate::util::json_heap);
+    let d = std::rc::Rc::new(Looked { doc, bytes });
+    FETCHED.with_borrow_mut(|f| {
+        if f.bytes + bytes > KEPT {
+            f.docs.clear();
+            f.bytes = 0;
+        }
+        f.bytes += bytes + key.len() + 128;
+        f.docs.insert(key, d.clone());
+    });
     Ok(d)
 }
 
 fn forget() {
-    LAST.with(|l| *l.borrow_mut() = None);
+    FETCHED.take();
 }
 
 /// The searches on this thread are parts of one request while it lives, as those of an `_msearch` and those within a
@@ -302,9 +373,10 @@ fn terms_lookup(srv: &Server, terms: &mut J) -> EsResult<()> {
         };
         let (index, id, path) = (get("index")?, get("id")?, get("path")?);
         let routing = s.get("routing").and_then(|x| x.as_str());
-        let values = match &*fetched(srv, index, id, routing)? {
+        let found = fetched(srv, index, id, routing)?;
+        let values = match &found.doc {
             Some(src) => {
-                crate::memgov::take(crate::util::json_heap(src), "terms");
+                crate::memgov::take(found.bytes, "terms");
                 values_at(src, path)
             }
             None => vec![],
@@ -343,8 +415,8 @@ fn like_docs(srv: &Server, items: &mut J, default_index: Option<&str>) -> EsResu
             .map(String::from);
         match fetched(srv, &index, &id, routing.as_deref()) {
             Ok(doc) => {
-                if let Some(src) = &*doc {
-                    crate::memgov::take(crate::util::json_heap(src), "more_like_this");
+                if let Some(src) = &doc.doc {
+                    crate::memgov::take(doc.bytes, "more_like_this");
                     o.insert("doc".into(), src.clone());
                 }
             }
@@ -378,9 +450,12 @@ fn indexed_shape(srv: &Server, geo_shape: &mut J) -> EsResult<()> {
             ));
         };
         let path = get("path").unwrap_or("shape");
-        let src = fetch(srv, index, id, get("routing"))?
+        let found = fetched(srv, index, id, get("routing"))?;
+        let mut cur = found
+            .doc
+            .as_ref()
             .ok_or_else(|| EsError::illegal(format!("Shape with ID [{id}] not found")))?;
-        let mut cur = &src;
+        crate::memgov::take(found.bytes, "geo_shape");
         for part in path.split('.') {
             cur = cur.get(part).unwrap_or(&J::Null);
         }
