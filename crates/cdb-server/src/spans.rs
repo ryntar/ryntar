@@ -58,6 +58,21 @@ pub enum SpanQ {
     },
 }
 
+impl SpanQ {
+    /// The clauses it has at its ends: each has spans of its own.
+    pub fn leaves(&self) -> usize {
+        let all = |l: &[SpanQ]| l.iter().map(SpanQ::leaves).sum::<usize>();
+        match self {
+            SpanQ::Term { .. } | SpanQ::Multi { .. } | SpanQ::Text { .. } => 1,
+            SpanQ::Near { clauses, .. } | SpanQ::Or(clauses) => all(clauses),
+            SpanQ::Adjacent(clauses) => clauses.iter().map(|(_, c)| c.leaves()).sum(),
+            SpanQ::Not { include, exclude, .. } => include.leaves() + exclude.leaves(),
+            SpanQ::First { inner, .. } => inner.leaves(),
+            SpanQ::Filter { a, b, .. } => a.leaves() + b.leaves(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Rel {
     /// `a` contains `b`
@@ -558,6 +573,7 @@ pub(crate) fn postings_docs(p: &Postings) -> RoaringBitmap {
 impl Node<'_> {
     /// Documents that can have a span (a superset: positions are checked per document).
     fn candidates(&self) -> RoaringBitmap {
+        crate::util::in_time();
         match self {
             Node::Empty => RoaringBitmap::new(),
             Node::Terms(lists) => {
@@ -869,6 +885,7 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
         None
     };
     for doc in candidates {
+        crate::util::in_time();
         let spans = node.spans(doc);
         if spans.is_empty() {
             continue;
@@ -938,6 +955,13 @@ mod tests {
             vec![sp(2, 5)]
         );
         assert!(ordered(&[(0, l(&[(0, 1)])), (0, Vec::new())], 0).is_empty());
+    }
+
+    #[test]
+    fn a_span_query_counts_its_leaves() {
+        let or = json!({"span_or": {"clauses": vec![json!({"span_term": {"t": "a"}}); 5]}});
+        let q = json!({"include": or, "exclude": {"span_near": {"clauses": [or, or], "slop": 1}}});
+        assert_eq!(parse_span("span_not", &q).unwrap().1.leaves(), 15);
     }
 
     #[test]

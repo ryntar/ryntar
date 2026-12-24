@@ -163,6 +163,11 @@ fn next_pass(toks: &[Token], in_place: bool) {
 /// Runs an analysis that may make `bytes` of text and tokens, and take 32 steps for each; `None`: it was about to
 /// go over. Filters of a request multiply: twelve small ones make 10^12 characters of one.
 pub(crate) fn within<T>(bytes: usize, f: impl FnOnce() -> T) -> Option<T> {
+    within_steps(bytes, bytes.saturating_mul(32), f)
+}
+
+/// [`within`] with a number of steps of its own.
+fn within_steps<T>(bytes: usize, steps: usize, f: impl FnOnce() -> T) -> Option<T> {
     struct Back(usize, usize);
     impl Drop for Back {
         fn drop(&mut self) {
@@ -170,10 +175,7 @@ pub(crate) fn within<T>(bytes: usize, f: impl FnOnce() -> T) -> Option<T> {
             STEPS.with(|l| l.set(self.1));
         }
     }
-    let _back = Back(
-        LEFT.with(|l| l.replace(bytes)),
-        STEPS.with(|l| l.replace(bytes.saturating_mul(32))),
-    );
+    let _back = Back(LEFT.with(|l| l.replace(bytes)), STEPS.with(|l| l.replace(steps)));
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => Some(v),
         Err(e) if e.is::<TooMuch>() => None,
@@ -444,18 +446,29 @@ pub enum DictionaryStep {
 pub struct WordSet {
     words: Arc<std::collections::HashSet<String>>,
     ignore_case: bool,
+    /// the lengths of the words in UTF-16 units, the shortest first
+    lengths: Arc<Vec<usize>>,
 }
 
 impl WordSet {
-    fn new(words: impl IntoIterator<Item = String>, ignore_case: bool) -> WordSet {
+    pub(crate) fn new(words: impl IntoIterator<Item = String>, ignore_case: bool) -> WordSet {
         let words = words.into_iter();
+        let words: std::collections::HashSet<String> = match ignore_case {
+            true => words.map(|w| lower(&w)).collect(),
+            false => words.collect(),
+        };
+        let lengths: crate::btree::BTreeSet<usize> = words.iter().map(|w| w.encode_utf16().count()).collect();
         WordSet {
-            words: Arc::new(match ignore_case {
-                true => words.map(|w| lower(&w)).collect(),
-                false => words.collect(),
-            }),
+            words: Arc::new(words),
             ignore_case,
+            lengths: Arc::new(lengths.into_iter().collect()),
         }
+    }
+    /// The lengths a word of the set may have, in UTF-16 units. (Those of a set that ignores case are of the lower
+    /// case, which is as long but for a few letters: not to be used for it.)
+    pub fn lengths(&self) -> &[usize] {
+        debug_assert!(!self.ignore_case);
+        &self.lengths
     }
     pub fn contains(&self, w: &str) -> bool {
         match self.ignore_case {
@@ -487,6 +500,25 @@ pub struct Analyzer {
     pub search_only: Vec<String>,
     /// About how many times as much as the text it may make at worst (see [`Analyzer::check`]).
     pub growth: usize,
+    /// About how many steps it may take for each unit of the text at worst, see [`steps`].
+    pub steps: usize,
+}
+
+/// The steps a text may take where the analyzer may take many for each unit of it: some seconds, and more only for a text
+/// that is itself long.
+fn most_steps(text: usize) -> usize {
+    (1usize << 32).max(text.saturating_mul(512))
+}
+
+/// What [`Analyzer::analyze_all`] counts with [`work`] for a unit of the text: rules and words of a list that are as long
+/// as the settings are allowed to be, and are compared at every place.
+fn steps(a: &Analyzer) -> usize {
+    let chars = a.char_filters.iter().map(CharFilter::steps);
+    let filters = a.filters.iter().map(|f| match f {
+        Filter::Decompound(o) => o.steps(),
+        _ => 0,
+    });
+    chars.chain(filters).fold(0, usize::saturating_add)
 }
 
 /// What the analysis of one text may make: a quarter of the memory there is, at most 1 GB.
@@ -1455,13 +1487,15 @@ impl Analyzer {
             false => most_made().max(text.len().saturating_mul(160)),
         };
         let _back = Back(PASS.replace(most));
-        within(most, || self.analyze_all(text))
+        within_steps(most, most_steps(text.len()), || self.analyze_all(text))
     }
 
     /// Whether the text may make so much that a limit is needed ([`within`] of the caller goes first).
     fn may_grow(&self, text: &str) -> bool {
         // (what makes no more than the text is of its size, and the memory of the process decides: see `look`)
-        self.growth > 1 && text.len().saturating_mul(self.growth) > unchecked() && LEFT.get() == usize::MAX
+        let much = self.growth > 1 && text.len().saturating_mul(self.growth) > unchecked()
+            || text.len().saturating_mul(self.steps) > most_steps(text.len());
+        much && LEFT.get() == usize::MAX
     }
 
     /// Whether an index reads the text through [`crate::uax29::scan`], word by word, without a list of tokens.
@@ -1648,6 +1682,7 @@ fn std_analyzer(name: &str, filters: Vec<Filter>) -> Analyzer {
         graph: false,
         search_only: vec![],
         growth: 1,
+        steps: 0,
     }
 }
 
@@ -1671,6 +1706,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
+            steps: 0,
         },
         // the `simple` analyzer followed by the English stop words
         "stop" => Analyzer {
@@ -1682,6 +1718,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
+            steps: 0,
         },
         "whitespace" => Analyzer {
             name: name.into(),
@@ -1692,6 +1729,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
+            steps: 0,
         },
         "keyword" => Analyzer {
             name: name.into(),
@@ -1702,6 +1740,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
+            steps: 0,
         },
         "english" => std_analyzer(
             name,
@@ -1950,6 +1989,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
+            steps: 0,
         },
         "bengali" => std_analyzer(
             name,
@@ -2010,6 +2050,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
+            steps: 0,
         },
         // dictionary analyzers (Thai, Chinese, Japanese, Korean) are not reproduced: approximation
         "thai" => Analyzer {
@@ -2025,6 +2066,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
+            steps: 0,
         },
         // HMMChineseTokenizer, Porter stemming of the Latin words, then the punctuation stop list
         "smartcn" => Analyzer {
@@ -2039,6 +2081,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
+            steps: 0,
         },
         // JapaneseTokenizer (search mode) → base forms → part-of-speech stop tags → width → stop words →
         // katakana stemming → lowercase
@@ -2063,6 +2106,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
+            steps: 0,
         },
         "nori" => Analyzer {
             name: name.into(),
@@ -2077,6 +2121,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
+            steps: 0,
         },
         "cjk" => std_analyzer(
             name,
@@ -2742,6 +2787,7 @@ fn assemble(name: &str, char_filters: Vec<CharFilter>, mut tokenizer: Tokenizer,
     }
     let mut a = Analyzer {
         growth: 1,
+        steps: 0,
         name: name.to_string(),
         char_filters,
         tokenizer,
@@ -3586,6 +3632,7 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
             graph: false,
             search_only: vec![],
             growth: 1,
+            steps: 0,
         });
     }
     let char_filters = listed("char_filter")
@@ -3636,7 +3683,7 @@ impl Registry {
         if crate::memgov::is_acknowledged() || LEFT.with(|l| l.get()) != usize::MAX {
             return Registry::read(analysis, version, files);
         }
-        within(MADE, || Registry::read(analysis, version, files)).unwrap_or_else(|| {
+        within_steps(MADE, 1 << 32, || Registry::read(analysis, version, files)).unwrap_or_else(|| {
             Err(EsError::illegal(
                 "the rules of the char filters, tokenizers and token filters of the analyzers make too much",
             ))
@@ -3661,9 +3708,10 @@ impl Registry {
             };
             let a = Analyzer {
                 growth: growth(&a),
+                steps: steps(&a),
                 ..a
             };
-            grows |= a.growth > 1;
+            grows |= a.growth > 1 || a.steps > 0;
             analyzers.insert(name.clone(), Arc::new(a));
         }
         Ok(Registry {

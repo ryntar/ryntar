@@ -2123,6 +2123,7 @@ fn douglas_peucker(pts: &[(f64, f64)], tol: f64) -> Vec<(f64, f64)> {
     keep[pts.len() - 1] = true;
     let mut stack = vec![(0, pts.len() - 1)];
     while let Some((i, j)) = stack.pop() {
+        crate::util::paced(j - i);
         let ((x0, y0), (x1, y1)) = (pts[i], pts[j]);
         let (dx, dy) = (x1 - x0, y1 - y0);
         let len2 = dx * dx + dy * dy;
@@ -3536,6 +3537,15 @@ fn now_ms() -> i64 {
 }
 
 pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Response> {
+    /// What looks at the clock is work on a few values that may be very large (shapes of many points), not on many rows.
+    const MOST: std::time::Duration = std::time::Duration::from_secs(600);
+    crate::util::finished_by(std::time::Instant::now() + MOST, || answer(srv, req)).unwrap_or_else(|| {
+        let reason = format!("the query took longer than [{}s]", MOST.as_secs());
+        Err(EsError::new(429, "timeout_exception", reason))
+    })
+}
+
+fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Response> {
     if let Some(f) = req.param("format") {
         if f != "json" {
             return Err(unsupported(format!(

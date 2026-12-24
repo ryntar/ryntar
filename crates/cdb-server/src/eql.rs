@@ -8,6 +8,7 @@
 //! evaluated on the `_source` of the events a wider query finds. Samples and the other pipes are refused.
 
 use serde_json::{json, Value as J};
+use std::borrow::Cow;
 
 use crate::api::Server;
 use crate::error::{EsError, EsResult};
@@ -191,72 +192,88 @@ impl Cond {
             Cond::Not(_) => json!({"match_all": {}}),
         }
     }
-    fn leaves<'a>(&'a self, out: &mut Vec<&'a J>) {
+    /// The condition as it is checked for one event after another; the query leaves are put into `out`.
+    fn check<'a>(&'a self, out: &mut Vec<&'a J>, functions: &mut usize) -> Check<'a> {
+        let mut all = |v: &'a [Cond]| v.iter().map(|c| c.check(out, functions)).collect();
         match self {
-            Cond::Q(q) => out.push(q),
-            Cond::F(_) => {}
-            Cond::And(v) | Cond::Or(v) => v.iter().for_each(|c| c.leaves(out)),
-            Cond::Not(c) => c.leaves(out),
+            Cond::Q(q) => {
+                out.push(q);
+                Check::Found(out.len() - 1)
+            }
+            Cond::F(e) => {
+                *functions += 1;
+                Check::F(e)
+            }
+            Cond::And(v) => Check::And(all(v)),
+            Cond::Or(v) => Check::Or(all(v)),
+            Cond::Not(c) => Check::Not(Box::new(c.check(out, functions))),
         }
     }
-    /// Whether an event matches; `sets` are the events each query leaf matches, in the order of `leaves`.
-    fn eval(&self, src: &J, key: &DocKey, sets: &[std::collections::HashSet<DocKey>], next: &mut usize) -> bool {
+}
+
+/// See [`Cond::check`].
+enum Check<'a> {
+    /// a query leaf, by its number
+    Found(usize),
+    F(&'a Ex),
+    And(Vec<Check<'a>>),
+    Or(Vec<Check<'a>>),
+    Not(Box<Check<'a>>),
+}
+
+impl Check<'_> {
+    /// Whether an event matches; `sets` are the events each query leaf matches.
+    fn holds(&self, src: &J, key: &DocKey, sets: &[std::collections::HashSet<DocKey>]) -> bool {
         match self {
-            Cond::Q(_) => {
-                let hit = sets[*next].contains(key);
-                *next += 1;
-                hit
+            Check::Found(i) => sets[*i].contains(key),
+            Check::F(e) => {
+                crate::util::in_time();
+                *e.eval(src) == J::Bool(true)
             }
-            Cond::F(e) => e.eval(src) == J::Bool(true),
-            // (every part is evaluated: the leaves are counted in order)
-            Cond::And(v) => {
-                let hits: Vec<bool> = v.iter().map(|c| c.eval(src, key, sets, next)).collect();
-                hits.into_iter().all(|b| b)
-            }
-            Cond::Or(v) => {
-                let hits: Vec<bool> = v.iter().map(|c| c.eval(src, key, sets, next)).collect();
-                hits.into_iter().any(|b| b)
-            }
-            Cond::Not(c) => !c.eval(src, key, sets, next),
+            Check::And(v) => v.iter().all(|c| c.holds(src, key, sets)),
+            Check::Or(v) => v.iter().any(|c| c.holds(src, key, sets)),
+            Check::Not(c) => !c.holds(src, key, sets),
         }
     }
 }
 
 /// A value as EQL makes text of it.
-fn eql_text(v: &J) -> Option<String> {
+fn eql_text(v: &J) -> Option<Cow<'_, str>> {
     match v {
-        J::String(s) => Some(s.clone()),
+        J::String(s) => Some(s.as_str().into()),
         J::Number(n) => Some(match n.as_i64() {
-            Some(i) => i.to_string(),
-            None => n.to_string(),
+            Some(i) => i.to_string().into(),
+            None => n.to_string().into(),
         }),
-        J::Bool(b) => Some(b.to_string()),
+        J::Bool(b) => Some(if *b { "true" } else { "false" }.into()),
         _ => None,
     }
 }
 
 impl Ex {
-    fn eval(&self, src: &J) -> J {
-        match self {
-            Ex::Field(f) => match value_at(src, f) {
-                // (one value of an array: the first)
-                J::Array(a) => a.first().cloned().unwrap_or(J::Null),
-                v => v,
-            },
-            Ex::Lit(v) => v.clone(),
+    fn eval<'a>(&'a self, src: &'a J) -> Cow<'a, J> {
+        Cow::Owned(match self {
+            Ex::Field(f) => {
+                return Cow::Borrowed(match value_at(src, f) {
+                    // (one value of an array: the first)
+                    J::Array(a) => a.first().unwrap_or(&J::Null),
+                    v => v,
+                });
+            }
+            Ex::Lit(v) => return Cow::Borrowed(v),
             Ex::Cmp(op, a, b) => {
                 let (x, y) = (a.eval(src), b.eval(src));
                 if x.is_null() || y.is_null() {
-                    return J::Null;
+                    return Cow::Owned(J::Null);
                 }
                 let ord = match (x.as_f64(), y.as_f64()) {
                     (Some(p), Some(q)) => p.partial_cmp(&q),
-                    _ => match (&x, &y) {
+                    _ => match (&*x, &*y) {
                         (J::Bool(p), J::Bool(q)) => Some(p.cmp(q)),
                         _ => eql_text(&x).zip(eql_text(&y)).map(|(p, q)| p.cmp(&q)),
                     },
                 };
-                let Some(o) = ord else { return J::Null };
+                let Some(o) = ord else { return Cow::Owned(J::Null) };
                 use std::cmp::Ordering::*;
                 J::Bool(match *op {
                     "==" | ":" => o == Equal,
@@ -273,7 +290,7 @@ impl Ex {
                 for a in args {
                     match eql_text(&a.eval(src)) {
                         Some(t) => out.push_str(&t),
-                        None => return J::Null,
+                        None => return Cow::Owned(J::Null),
                     }
                     if out.len() > MAX_MADE {
                         crate::memgov::raise(EsError::illegal(format!(
@@ -285,37 +302,37 @@ impl Ex {
                 J::String(out)
             }
             Ex::Call(name, args, ci) => {
-                let vals: Vec<J> = args.iter().map(|a| a.eval(src)).collect();
-                let text = |i: usize| -> Option<String> {
+                let vals: Vec<Cow<J>> = args.iter().map(|a| a.eval(src)).collect();
+                let text = |i: usize| -> Option<Cow<str>> {
                     let t = eql_text(vals.get(i)?)?;
-                    Some(if *ci { t.to_lowercase() } else { t })
+                    Some(if *ci { t.to_lowercase().into() } else { t })
                 };
                 match name.as_str() {
                     "startswith" | "endswith" | "stringcontains" => match (text(0), text(1)) {
                         (Some(a), Some(b)) => J::Bool(match name.as_str() {
-                            "startswith" => a.starts_with(&b),
-                            "endswith" => a.ends_with(&b),
-                            _ => a.contains(&b),
+                            "startswith" => a.starts_with(&*b),
+                            "endswith" => a.ends_with(&*b),
+                            _ => a.contains(&*b),
                         }),
                         _ => J::Null,
                     },
-                    "length" => match vals.first().and_then(eql_text) {
+                    "length" => match vals.first().and_then(|v| eql_text(v)) {
                         Some(t) => json!(t.chars().count()),
                         None => J::Null,
                     },
                     // between(source, left, right[, greedy])
                     _ => {
                         let (Some(src_t), Some(l), Some(r)) = (text(0), text(1), text(2)) else {
-                            return J::Null;
+                            return Cow::Owned(J::Null);
                         };
-                        let greedy = vals.get(3) == Some(&J::Bool(true));
+                        let greedy = vals.get(3).is_some_and(|v| **v == J::Bool(true));
                         let orig = eql_text(&vals[0]).unwrap_or_default();
-                        let Some(i) = src_t.find(&l) else {
-                            return J::String(String::new());
+                        let Some(i) = src_t.find(&*l) else {
+                            return Cow::Owned(J::String(String::new()));
                         };
                         let start = i + l.len();
                         let rest = &src_t[start..];
-                        let end = if greedy { rest.rfind(&r) } else { rest.find(&r) };
+                        let end = if greedy { rest.rfind(&*r) } else { rest.find(&*r) };
                         match end {
                             Some(e) => J::String(lowered_part(&orig, &src_t, start, start + e)),
                             None => J::String(String::new()),
@@ -323,7 +340,7 @@ impl Ex {
                     }
                 }
             }
-        }
+        })
     }
 }
 
@@ -342,8 +359,10 @@ fn post_filter(srv: &Server, target: &str, cond: &Cond, events: Vec<J>) -> EsRes
     if cond.exact() || events.is_empty() {
         return Ok(events);
     }
-    let mut leaves = Vec::new();
-    cond.leaves(&mut leaves);
+    let (mut leaves, mut functions) = (Vec::new(), 0);
+    let check = cond.check(&mut leaves, &mut functions);
+    // (each is a clause of the query in Elasticsearch)
+    crate::query::limits::check_clauses(functions)?;
     let ids: Vec<&J> = events.iter().map(|e| &e["_id"]).collect();
     let mut sets = Vec::with_capacity(leaves.len());
     for q in leaves {
@@ -380,7 +399,7 @@ fn post_filter(srv: &Server, target: &str, cond: &Cond, events: Vec<J>) -> EsRes
                 e["_index"].as_str().unwrap_or_default().to_string(),
                 e["_id"].as_str().unwrap_or_default().to_string(),
             );
-            cond.eval(&e["_source"], &key, &sets, &mut 0)
+            check.holds(&e["_source"], &key, &sets)
         })
         .collect())
 }
@@ -679,6 +698,16 @@ impl Parser<'_> {
     }
 }
 
+/// [`search`], whose functions may take some time over the events, but not any.
+pub fn in_time(srv: &Server, target: &str, body: &J) -> EsResult<J> {
+    /// As long as the default `request_timeout` of `_sql`.
+    const MOST: std::time::Duration = std::time::Duration::from_secs(90);
+    crate::util::finished_by(std::time::Instant::now() + MOST, || search(srv, target, body)).unwrap_or_else(|| {
+        let reason = format!("the functions of the query took longer than [{}s]", MOST.as_secs());
+        Err(EsError::new(429, "timeout_exception", reason))
+    })
+}
+
 /// `GET|POST <target>/_eql/search`.
 pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     let started = std::time::Instant::now();
@@ -825,7 +854,7 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     if tail {
         events.reverse();
     } else {
-        let time = |e: &J| crate::index::parse_date(&value_at(&e["_source"], ts)).unwrap_or(i64::MIN);
+        let time = |e: &J| crate::index::parse_date(value_at(&e["_source"], ts)).unwrap_or(i64::MIN);
         events.sort_by_key(time);
     }
     Ok(json!({
@@ -1078,7 +1107,7 @@ fn sequence(
                     }
                     v => v.clone(),
                 };
-                let t = crate::index::parse_date(&value_at(&src, ts)).unwrap_or(i64::MIN);
+                let t = crate::index::parse_date(value_at(&src, ts)).unwrap_or(i64::MIN);
                 (
                     t,
                     order,
@@ -1097,7 +1126,7 @@ fn sequence(
             .iter()
             .map(|(f, optional)| {
                 let v = value_at(src, f);
-                (!v.is_null() || *optional).then_some(v)
+                (!v.is_null() || *optional).then(|| v.clone())
             })
             .collect()
     };
@@ -1178,18 +1207,18 @@ fn sequence(
 }
 
 /// The value at a dotted path of a document.
-fn value_at(src: &J, path: &str) -> J {
+fn value_at<'a>(src: &'a J, path: &str) -> &'a J {
     if let Some(v) = src.get(path) {
-        return v.clone();
+        return v;
     }
     let mut cur = src;
     for part in path.split('.') {
         match cur.get(part) {
             Some(v) => cur = v,
-            None => return J::Null,
+            None => return &J::Null,
         }
     }
-    cur.clone()
+    cur
 }
 
 /// The part of `orig` that `low[from..to]` was made of; `low`: `orig`, or its lower case, whose letters may take

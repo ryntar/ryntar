@@ -1531,31 +1531,37 @@ fn idn_unicode(s: &str) -> String {
 /// `PublicSuffixMatcher.getDomainRoot(domain)` (any type of rule): the registered domain of a host name.
 /// A private rule (such as `github.io`) is itself the root; an ICANN one is the suffix below it.
 fn domain_root(domain: &str) -> Option<String> {
+    // (no rule is nearly as long, in either way to write it: a longer name is only cut)
+    const LONGEST: usize = 1024;
     if domain.starts_with('.') {
         return None;
     }
     let p = psl();
     let lower = domain.to_lowercase();
-    let mut root: Option<String> = None;
+    let mut root: Option<&str> = None;
     let mut segment = Some(lower.as_str());
     while let Some(seg) = segment {
+        if seg.len() > LONGEST {
+            (root, segment) = (Some(seg), seg.find('.').map(|i| &seg[i + 1..]));
+            continue;
+        }
         let key = idn_unicode(seg);
         if p.exceptions.contains_key(&key) {
             return Some(seg.to_string());
         }
         if let Some(private) = p.rules.get(&key) {
-            return if *private { Some(seg.to_string()) } else { root };
+            return if *private { Some(seg) } else { root }.map(String::from);
         }
         let next = seg.find('.').map(|i| &seg[i + 1..]);
         if let Some(n) = next {
             if let Some(private) = p.rules.get(&format!("*.{}", idn_unicode(n))) {
-                return if *private { Some(seg.to_string()) } else { root };
+                return if *private { Some(seg) } else { root }.map(String::from);
             }
         }
-        root = Some(seg.to_string());
+        root = Some(seg);
         segment = next;
     }
-    root
+    root.map(String::from)
 }
 
 /// `RegisteredDomain.parseRegisteredDomainInfo`: the parts of a host name, in the order ES writes them.

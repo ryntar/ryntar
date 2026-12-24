@@ -6235,8 +6235,13 @@ impl ShardAggs {
                         if let Some(f) = filter {
                             buckets.retain(|k, _| f.accepts(k));
                         }
-                        for b in buckets.values_mut() {
-                            walk(&d.subs, &mut b.subs, single);
+                        // (the subs of a bucket may take long, a script of each: those of the buckets that stay, unless the
+                        // order needs them all)
+                        let by_sub = order.iter().any(|(k, _)| matches!(k, OrderKey::Path(_)));
+                        if by_sub {
+                            for b in buckets.values_mut() {
+                                walk(&d.subs, &mut b.subs, single);
+                            }
                         }
                         let ssz = shard_keep(order, *size, *shard_size);
                         *ss = ssz;
@@ -6249,6 +6254,11 @@ impl ShardAggs {
                         *other = total - kept;
                         let min = list.iter().map(|(_, b)| b.count).min().unwrap_or(0);
                         *error = shard_error(order, list.len(), ssz, single, min);
+                        if !by_sub {
+                            for (_, b) in list.iter_mut() {
+                                walk(&d.subs, &mut b.subs, single);
+                            }
+                        }
                         *buckets = list.into_iter().collect();
                     }
                     (

@@ -379,6 +379,34 @@ pub fn in_time() {
     }
 }
 
+/// Counts the steps of work done in small pieces on this thread, and looks at the clock ([`in_time`]) once in a while.
+#[inline]
+pub fn paced(n: usize) {
+    thread_local! {
+        static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let n = STEPS.get().saturating_add(n);
+    STEPS.set(if n < 1 << 14 { n } else { 0 });
+    if n >= 1 << 14 {
+        in_time();
+    }
+}
+
+/// Counts the steps of a loop that looks at the clock ([`in_time`]) once in a while.
+#[derive(Default)]
+pub struct Pace(usize);
+
+impl Pace {
+    #[inline]
+    pub fn step(&mut self, n: usize) {
+        self.0 += n;
+        if self.0 >= 1 << 14 {
+            self.0 = 0;
+            in_time();
+        }
+    }
+}
+
 /// Compiled patterns by their text, up to [`Compiled::MOST`] bytes of them.
 pub struct Compiled<T> {
     map: std::collections::HashMap<std::sync::Arc<str>, (T, usize)>,

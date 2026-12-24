@@ -18,8 +18,11 @@ pub struct Spill {
     pub dir: Option<PathBuf>,
     /// Bytes of fields a stream keeps in memory before the oldest half goes to a file; 0: never.
     pub hot_max: AtomicUsize,
-    seq: AtomicU64,
 }
+
+/// The number of the next segment file, of all servers of this process: one that was stopped removes its files when the
+/// last of its threads goes, and by then another one may have files in the directory.
+static NEXT: AtomicU64 = AtomicU64::new(0);
 
 impl Spill {
     /// Spills into `dir`, which is made and emptied of the files of an earlier run.
@@ -36,7 +39,6 @@ impl Spill {
         Ok(Spill {
             dir,
             hot_max: AtomicUsize::new(hot_max),
-            ..Default::default()
         })
     }
 }
@@ -748,7 +750,7 @@ impl Log {
             }
             self.hot.push(Arc::default());
         }
-        let path = dir.join(format!("{:016x}.seg", sp.seq.fetch_add(1, Relaxed)));
+        let path = dir.join(format!("{:016x}.seg", NEXT.fetch_add(1, Relaxed)));
         let file = match File::options().read(true).write(true).create_new(true).open(&path) {
             Ok(f) => f,
             Err(e) => {

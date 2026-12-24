@@ -1,6 +1,10 @@
 //! Phrases with a slop whose words repeat, and where a phrase with a slop stands: Lucene's `SloppyPhraseMatcher`
 //! (Apache License 2.0). Two slots of the phrase with the same word must not stand on the same token of the text.
 
+use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
+use std::collections::{BinaryHeap, HashMap};
+
 /// The slots of a phrase that share words, as groups of at least two, each in the order of the slots.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Repeats {
@@ -43,7 +47,9 @@ impl Repeats {
     fn of_sets<T: PartialEq>(slots: &[&[T]]) -> Repeats {
         let mut out = Repeats::default();
         let mut group: Vec<Option<usize>> = vec![None; slots.len()];
+        let mut pace = crate::util::Pace::default();
         for i in 1..slots.len() {
+            pace.step(i * slots[i].len());
             for k in 0..i {
                 if !slots[i].iter().any(|t| slots[k].contains(t)) {
                     continue;
@@ -92,7 +98,23 @@ pub(crate) struct Sloppy<'a> {
     positioned: bool,
     /// the slot advanced last and its token before that
     lead: (usize, usize),
+    /// of a phrase of many words
+    long: Option<Long>,
+    pace: crate::util::Pace,
 }
+
+/// What a long phrase looks up instead of going over its slots at every step.
+struct Long {
+    /// the slots that wait, by place; one that moved since is there with its new place too
+    queue: BinaryHeap<Reverse<(i64, u32, usize)>>,
+    /// the group of each slot
+    group: Vec<Option<usize>>,
+    /// by group, when its slots have one word each: which one stands on a token
+    taken: Vec<HashMap<u32, usize>>,
+}
+
+/// A phrase of more slots is a long one.
+const MANY_SLOTS: usize = 16;
 
 impl<'a> Sloppy<'a> {
     pub(crate) fn new(pos: &'a [&'a [u32]], offs: &'a [u32], slop: u32, repeats: &'a Repeats) -> Sloppy<'a> {
@@ -106,10 +128,32 @@ impl<'a> Sloppy<'a> {
             end: i64::MIN,
             positioned: false,
             lead: (0, 0),
+            long: None,
+            pace: Default::default(),
         };
         m.positioned = m.part_repeats();
         m.end = (0..pos.len()).map(|k| m.place(k)).max().unwrap_or(0);
+        if pos.len() > MANY_SLOTS && m.positioned {
+            m.long = Some(m.longer());
+        }
         m
+    }
+
+    fn longer(&self) -> Long {
+        let mut group = vec![None; self.pos.len()];
+        let mut taken = Vec::new();
+        for (i, g) in self.repeats.groups.iter().enumerate() {
+            g.iter().for_each(|k| group[*k] = Some(i));
+            if !self.repeats.several {
+                taken.push(g.iter().map(|k| (self.token(*k), *k)).collect());
+            }
+        }
+        let queue = (0..self.pos.len()).map(|k| Reverse((self.place(k), self.offs[k], k)));
+        Long {
+            queue: queue.collect(),
+            group,
+            taken,
+        }
     }
 
     /// Where the phrase would start for the token of slot `k`.
@@ -125,8 +169,22 @@ impl<'a> Sloppy<'a> {
         if self.at[k] + 1 >= self.pos[k].len() {
             return false;
         }
+        let from = self.token(k);
         self.at[k] += 1;
-        self.end = self.end.max(self.place(k));
+        let place = self.place(k);
+        self.end = self.end.max(place);
+        self.pace.step(1);
+        if let Some(l) = &mut self.long {
+            if let Some(t) = l.group[k].and_then(|g| l.taken.get_mut(g)) {
+                // (it may stand on the token of another slot for a moment, see `part`)
+                if t.get(&from) == Some(&k) {
+                    t.remove(&from);
+                }
+            }
+            if self.queued[k] {
+                l.queue.push(Reverse((place, self.offs[k], k)));
+            }
+        }
         true
     }
 
@@ -179,9 +237,39 @@ impl<'a> Sloppy<'a> {
     /// After slot `k` moved: moves the slots of its group until no two stand on the same token.
     fn part(&mut self, mut k: usize) -> bool {
         let repeats = self.repeats;
-        let Some(g) = repeats.groups.iter().find(|g| g.contains(&k)) else {
-            return true;
+        let g = match &self.long {
+            Some(l) => l.group[k].map(|g| &repeats.groups[g]),
+            None => repeats.groups.iter().find(|g| g.contains(&k)),
         };
+        let Some(g) = g else { return true };
+        if !repeats.several {
+            // (no two of the others stand on one token)
+            while let Some(l) = &mut self.long {
+                let at = self.pos[k][self.at[k]];
+                let Some(taken) = l.group[k].and_then(|g| l.taken.get_mut(g)) else {
+                    break;
+                };
+                let o = match taken.entry(at) {
+                    Entry::Vacant(e) => {
+                        e.insert(k);
+                        return true;
+                    }
+                    Entry::Occupied(e) => *e.get(),
+                };
+                let low = self.lesser(k, o);
+                if low == o {
+                    // (the token is that of `k` now)
+                    if let Some(t) = self.long.as_mut().and_then(|l| l.taken.get_mut(l.group[k]?)) {
+                        t.insert(at, k);
+                    }
+                }
+                k = low;
+                if !self.advance(k) {
+                    return false;
+                }
+            }
+        }
+        self.pace.step(g.len());
         while let Some(o) = self.collide(g, k) {
             k = self.lesser(k, g[o]);
             if !self.advance(k) {
@@ -191,7 +279,16 @@ impl<'a> Sloppy<'a> {
         true
     }
 
-    fn top(&self) -> Option<usize> {
+    fn top(&mut self) -> Option<usize> {
+        if let Some(l) = &mut self.long {
+            while let Some(Reverse((place, off, k))) = l.queue.peek().copied() {
+                if self.queued[k] && i64::from(self.pos[k][self.at[k]]) - i64::from(off) == place {
+                    return Some(k);
+                }
+                l.queue.pop();
+            }
+            return None;
+        }
         (0..self.pos.len())
             .filter(|k| self.queued[*k])
             .min_by_key(|k| (self.place(*k), self.offs[*k], *k))
@@ -215,6 +312,10 @@ impl<'a> Sloppy<'a> {
         while self.advance(k) && self.part(k) {
             if self.place(k) > next {
                 self.queued[k] = true;
+                let place = self.place(k);
+                if let Some(l) = &mut self.long {
+                    l.queue.push(Reverse((place, self.offs[k], k)));
+                }
                 if len <= self.slop {
                     return Some(len as u32);
                 }
@@ -264,6 +365,41 @@ mod tests {
                 .collect();
             let slots: Vec<&[u32]> = words.iter().map(|w| &w[..]).collect();
             assert_eq!(Repeats::of_words(&slots), Repeats::of_sets(&slots), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn long_phrases_match_as_short_ones() {
+        let mut x = 11u32;
+        let mut any = |n: u32| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (x >> 16) % n
+        };
+        for n in 0..300 {
+            let (slots, of) = (17 + any(9), 1 + any(12));
+            let words: Vec<[u32; 1]> = (0..slots).map(|_| [any(of)]).collect();
+            let text: Vec<u32> = (0..200).map(|_| any(of)).collect();
+            let places: Vec<Vec<u32>> = (0..of)
+                .map(|w| (0..200).filter(|p| text[*p as usize] == w).collect())
+                .collect();
+            let pos: Vec<&[u32]> = words.iter().map(|w| &places[w[0] as usize][..]).collect();
+            if pos.iter().any(|p| p.is_empty()) {
+                continue;
+            }
+            let offs: Vec<u32> = (0..slots).collect();
+            let repeats = Repeats::of(&words.iter().map(|w| &w[..]).collect::<Vec<_>>());
+            let all = |short: bool| {
+                let mut m = Sloppy::new(&pos, &offs, 40 + n, &repeats);
+                if short {
+                    m.long = None;
+                }
+                let mut out = Vec::new();
+                while let Some(l) = m.next() {
+                    out.push((l, m.tokens().collect::<Vec<_>>()));
+                }
+                out
+            };
+            assert_eq!(all(false), all(true), "{words:?}");
         }
     }
 

@@ -1215,7 +1215,7 @@ impl Server {
             (_, ["_scripts", id]) | (_, ["_scripts", id, _]) => self.stored_script(req, id),
             (_, ["_ingest", "pipeline", rest @ ..]) => crate::ingest::route(self, req, rest),
             ("POST", ["_index_template", "_simulate_index", name]) => ok(self.templates().simulate(name)),
-            ("POST" | "GET", [target, "_eql", "search"]) => ok(crate::eql::search(self, target, &body_json(req)?)?),
+            ("POST" | "GET", [target, "_eql", "search"]) => ok(crate::eql::in_time(self, target, &body_json(req)?)?),
             ("POST" | "GET", ["_query"]) => crate::esql::handle(self, req),
             ("POST" | "GET", ["_sql"]) => crate::sql::handle(self, &body_json(req)?, req.param("format")),
             (_, ["_sql", other]) => Err(EsError::unsupported(format!("_sql/{other}"))),

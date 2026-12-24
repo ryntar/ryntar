@@ -174,6 +174,7 @@ fn segs_intersect(p1: (f64, f64), p2: (f64, f64), q1: (f64, f64), q2: (f64, f64)
 /// Whether `meet` holds for an edge of `a` and one of `b`; it holds only for edges that touch. Many edges go in the
 /// order of their lowest points, so that only those at one height are compared.
 fn any_pair(a: &[(f64, f64)], b: &[(f64, f64)], meet: impl Fn(&[(f64, f64)], &[(f64, f64)]) -> bool) -> bool {
+    crate::util::paced(a.len() + b.len() + 1);
     if a.len().saturating_mul(b.len()) <= 1 << 12 {
         return a.windows(2).any(|x| b.windows(2).any(|y| meet(x, y)));
     }
@@ -219,8 +220,22 @@ fn any_pair(a: &[(f64, f64)], b: &[(f64, f64)], meet: impl Fn(&[(f64, f64)], &[(
 }
 
 fn polys_intersect(a: &[Rings], b: &[Rings]) -> bool {
-    for pa in a {
-        for pb in b {
+    // (parts whose bounds are apart have nothing in common)
+    let bounds = |l: &[Rings]| l.iter().map(|p| bbox(std::slice::from_ref(p))).collect::<Vec<_>>();
+    let many = a.len().saturating_mul(b.len()) > 16;
+    let (in_a, in_b) = if many {
+        (bounds(a), bounds(b))
+    } else {
+        Default::default()
+    };
+    for (i, pa) in a.iter().enumerate() {
+        for (j, pb) in b.iter().enumerate() {
+            crate::util::paced(1);
+            if let (Some(x), Some(y)) = (in_a.get(i), in_b.get(j)) {
+                if x.1 < y.0 || x.0 > y.1 || x.3 < y.2 || x.2 > y.3 {
+                    continue;
+                }
+            }
             // a vertex of one lies inside the other
             if pa.first().and_then(|r| r.first()).is_some_and(|&(x, y)| {
                 point_in_poly(x, y, pb) || pb.first().is_some_and(|r| r.len() == 1 && r[0] == (x, y))
@@ -279,17 +294,147 @@ pub fn point_in_shape(lat: f64, lon: f64, shape: &[Rings]) -> bool {
         .any(|p| point_in_poly(lon, lat, p) || p.iter().any(|r| r.contains(&(lon, lat))))
 }
 
+/// A shape that many points are looked up in: the edges by latitude, so that only those near a point are gone through.
+/// It answers as [`point_in_shape`] does.
+pub struct Outline {
+    /// (min_lat, max_lat, min_lon, max_lon)
+    pub bbox: (f64, f64, f64, f64),
+    edges: Vec<Edge>,
+    /// by ring: its part, whether it is a hole, whether it has an inside
+    rings: Vec<(u32, bool, bool)>,
+    /// the edges of each band of latitude, by [`Outline::band`]
+    bands: Vec<Vec<u32>>,
+    /// edges across many bands
+    tall: Vec<u32>,
+    /// in order
+    vertices: Vec<(u64, u64)>,
+}
+
+/// An edge ((lon, lat), (lon, lat)) of a ring; a ring of one point is an edge of length 0.
+struct Edge {
+    a: (f64, f64),
+    b: (f64, f64),
+    ring: u32,
+}
+
+impl Outline {
+    pub fn new(shape: &[Rings]) -> Outline {
+        let mut o = Outline {
+            bbox: bbox(shape),
+            edges: Vec::new(),
+            rings: Vec::new(),
+            bands: Vec::new(),
+            tall: Vec::new(),
+            vertices: Default::default(),
+        };
+        for (part, p) in shape.iter().enumerate() {
+            let line = is_line(p);
+            for (i, r) in p.iter().enumerate() {
+                let ring = o.rings.len() as u32;
+                o.rings
+                    .push((part as u32, i > 0, !line && r.len() >= 3 && r.first() == r.last()));
+                if let [p] = r[..] {
+                    o.edges.push(Edge { a: p, b: p, ring });
+                }
+                for e in r.windows(2) {
+                    o.edges.push(Edge { a: e[0], b: e[1], ring });
+                }
+                o.vertices.extend(r.iter().map(|p| bits(*p)));
+            }
+        }
+        o.vertices.sort_unstable();
+        o.vertices.dedup();
+        /// An edge that spans more bands is looked at for every point.
+        const MANY: usize = 16;
+        o.bands = vec![Vec::new(); (o.edges.len() / 4).clamp(1, 1 << 14)];
+        for (i, e) in o.edges.iter().enumerate() {
+            let (from, to) = (o.band(e.a.1.min(e.b.1)), o.band(e.a.1.max(e.b.1)));
+            if to - from > MANY {
+                o.tall.push(i as u32);
+            } else {
+                o.bands[from..=to].iter_mut().for_each(|b| b.push(i as u32));
+            }
+        }
+        o
+    }
+
+    fn band(&self, lat: f64) -> usize {
+        let (lo, hi, ..) = self.bbox;
+        let at = (lat - lo) / (hi - lo) * self.bands.len() as f64;
+        // (NaN, of a shape without a height, is 0)
+        (at.max(0.0) as usize).min(self.bands.len() - 1)
+    }
+
+    /// The edges that may reach a latitude of `south..=north` (one may come several times).
+    fn near(&self, south: f64, north: f64) -> impl Iterator<Item = &Edge> {
+        let bands = &self.bands[self.band(south)..=self.band(north)];
+        crate::util::paced(self.tall.len() + bands.iter().map(Vec::len).sum::<usize>() + 1);
+        let all = self.tall.iter().chain(bands.iter().flatten());
+        all.map(|i| &self.edges[*i as usize])
+    }
+
+    /// Whether `f` holds for an edge that may reach a latitude of `south..=north`.
+    pub fn any_near(&self, south: f64, north: f64, f: impl Fn((f64, f64), (f64, f64)) -> bool) -> bool {
+        self.near(south, north).any(|e| f(e.a, e.b))
+    }
+
+    /// [`point_in_shape`].
+    pub fn holds(&self, lat: f64, lon: f64) -> bool {
+        let (a, b, c, d) = self.bbox;
+        if !(lat >= a && lat <= b && lon >= c && lon <= d) {
+            return false;
+        }
+        if self.vertices.binary_search(&bits((lon, lat))).is_ok() {
+            return true;
+        }
+        // (the rings the point is in, as `point_in_ring` finds it: an odd number of edges beside it)
+        let mut odd: Vec<u32> = Vec::new();
+        for e in self.near(lat, lat) {
+            let ((xj, yj), (xi, yi)) = (e.a, e.b);
+            if (yi > lat) != (yj > lat)
+                && self.rings[e.ring as usize].2
+                && lon < (xj - xi) * (lat - yi) / (yj - yi) + xi
+            {
+                match odd.iter().position(|r| *r == e.ring) {
+                    Some(at) => {
+                        odd.swap_remove(at);
+                    }
+                    None => odd.push(e.ring),
+                }
+            }
+        }
+        let of = |r: &u32| self.rings[*r as usize];
+        odd.iter().any(|r| {
+            let (part, hole, _) = of(r);
+            !hole && !odd.iter().any(|h| of(h).0 == part && of(h).1)
+        })
+    }
+}
+
+/// A vertex by its value (there are two zeros).
+fn bits(p: (f64, f64)) -> (u64, u64) {
+    ((p.0 + 0.0).to_bits(), (p.1 + 0.0).to_bits())
+}
+
 /// Whether `inner` lies entirely within `outer`: every vertex of it is inside and no edge leaves.
 pub fn shape_within(inner: &[Rings], outer: &[Rings]) -> bool {
+    let count = |s: &[Rings]| s.iter().flatten().map(Vec::len).sum::<usize>();
+    let outline = (count(inner).saturating_mul(count(outer)) > 1 << 12).then(|| Outline::new(outer));
+    shape_within_of(inner, outer, outline.as_ref())
+}
+
+/// [`shape_within`] with the outline of `outer`, for one that is compared with many.
+pub fn shape_within_of(inner: &[Rings], outer: &[Rings], outline: Option<&Outline>) -> bool {
     let mut any = false;
     for pi in inner {
         for ring in pi {
             for &(x, y) in ring {
                 any = true;
-                if !outer
-                    .iter()
-                    .any(|po| point_in_poly(x, y, po) || po.iter().any(|r| r.contains(&(x, y))))
-                {
+                let inside = match outline {
+                    Some(o) => o.holds(y, x),
+                    None => point_in_shape(y, x, outer),
+                };
+                if !inside {
                     return false;
                 }
             }
@@ -663,6 +808,39 @@ pub fn geohash_bounds(hash: &str) -> Option<(f64, f64, f64, f64)> {
 #[cfg(test)]
 mod distance_tests {
     use super::*;
+
+    #[test]
+    fn an_outline_answers_as_the_shape() {
+        let mut x = 5u32;
+        let mut any = |n: u32| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            f64::from((x >> 16) % n)
+        };
+        for n in 0..40 {
+            // parts with holes, lines and points, on a small grid so that much of it touches
+            let mut ring = |close: bool| {
+                let mut r: Vec<(f64, f64)> = (0..4 + n).map(|_| (any(30) - 15.0, any(20) - 10.0)).collect();
+                if close {
+                    r.push(r[0]);
+                }
+                r
+            };
+            let shape = vec![
+                vec![ring(true), ring(true)],
+                vec![ring(false)],
+                vec![ring(true)],
+                line_part(ring(true)),
+                vec![vec![(3.0, 4.0)]],
+            ];
+            let o = Outline::new(&shape);
+            for lat in -22..=22 {
+                for lon in -32..=32 {
+                    let (lat, lon) = (f64::from(lat) / 2.0, f64::from(lon) / 2.0);
+                    assert_eq!(o.holds(lat, lon), point_in_shape(lat, lon, &shape), "{n}: {lat} {lon}");
+                }
+            }
+        }
+    }
     use serde_json::json;
 
     /// The encodings without the division give the integers of `(x / step).floor()` everywhere: random

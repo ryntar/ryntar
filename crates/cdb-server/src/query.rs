@@ -676,7 +676,10 @@ pub(crate) fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult
                     limits::MAX_TERMS_COUNT
                 )));
             }
-            *clauses += 1;
+            *clauses += match leaf {
+                Q::Positional(p, _) => p.query.leaves(),
+                _ => 1,
+            };
             limits::check_clauses(*clauses)?;
             // (the filters of a `knn` clause and the like)
             let inner = leaf.children();
@@ -3111,13 +3114,13 @@ impl<'a> ShardCtx<'a> {
                         Some(f) => self.search_analyzer(f, more.analyzer.as_deref())?.terms(query),
                         None => vec![query.clone()],
                     };
+                    // (a clause for every word in every field)
+                    limits::check_clauses(terms.len())?;
                     if typ == "cross_fields" && need {
                         if let Some(r) = self.cross_fields_blended(st, &resolved, &terms, *tie, *boost, *and, more)? {
                             return Ok(r);
                         }
                     }
-                    // (a clause for every word in every field)
-                    limits::check_clauses(terms.len())?;
                     let size = std::mem::size_of::<Q>() + 64;
                     let clauses = terms.len().saturating_mul(resolved.len());
                     crate::memgov::take(clauses.saturating_mul(size), "multi_match");
@@ -3405,6 +3408,7 @@ impl<'a> ShardCtx<'a> {
                 let (a, b, c, d) = crate::geo::bbox(rings);
                 // per document: does its geometry relate to the query shape (before `disjoint` inverts it)
                 let disjoint = relation == "disjoint";
+                let outline = crate::geo::Outline::new(rings);
                 match f.ty {
                     FType::GeoPoint => {
                         // a point intersects a shape when it lies in it, and is then within it too; a point
@@ -3415,9 +3419,7 @@ impl<'a> ShardCtx<'a> {
                             [poly] if poly.len() == 1 && poly[0].len() == 1 => Some(poly[0][0]),
                             _ => None,
                         };
-                        let in_shape = |lat: f64, lon: f64| {
-                            lat >= a && lat <= b && lon >= c && lon <= d && crate::geo::point_in_shape(lat, lon, rings)
-                        };
+                        let in_shape = |lat: f64, lon: f64| outline.holds(lat, lon);
                         for r in 0..rows {
                             if !st.live(r) || pts.first(r).is_none() {
                                 continue;
@@ -3440,7 +3442,7 @@ impl<'a> ShardCtx<'a> {
                                 }
                                 if let Some(Some(x)) = sh.get(r as usize) {
                                     let hit = match relation.as_str() {
-                                        "within" => crate::geo::shape_within(x, rings),
+                                        "within" => crate::geo::shape_within_of(x, rings, Some(&outline)),
                                         "contains" => crate::geo::shape_within(rings, x),
                                         _ => crate::geo::shapes_intersect(x, rings, (a, b, c, d)),
                                     };
@@ -4183,20 +4185,42 @@ impl<'a> ShardCtx<'a> {
         } else {
             Repeats::default()
         };
+        // (each list once, however often its word is in the phrase, with the tokens the phrase needs of it at least)
+        let mut known: HashMap<&[T], usize> = HashMap::new();
+        let list_of: Vec<usize> = words
+            .iter()
+            .map(|w| {
+                let next = known.len();
+                *known.entry(w).or_insert(next)
+            })
+            .collect();
+        let mut places: Vec<(usize, u32)> = list_of.iter().copied().zip(offs.iter().copied()).collect();
+        places.sort_unstable();
+        places.dedup();
+        let mut distinct: Vec<(&crate::text::Postings, usize)> = Vec::with_capacity(known.len());
+        for (k, l) in list_of.iter().enumerate() {
+            if *l == distinct.len() {
+                distinct.push((lists[k], 0));
+            }
+        }
+        places.iter().for_each(|(l, _)| distinct[*l].1 += 1);
+        let lists = distinct;
+        let mut pace = crate::util::Pace::default();
         // intersection of documents
         let mut idx = vec![0usize; lists.len()];
         let mut docs = RoaringBitmap::new();
         let mut freqs: Vec<(u32, f32)> = Vec::new();
         'outer: loop {
+            pace.step(lists.len());
             let mut target = 0u32;
-            for (k, l) in lists.iter().enumerate() {
+            for (k, (l, _)) in lists.iter().enumerate() {
                 if idx[k] >= l.docs.len() {
                     break 'outer;
                 }
                 target = target.max(l.docs[idx[k]]);
             }
             let mut all = true;
-            for (k, l) in lists.iter().enumerate() {
+            for (k, (l, _)) in lists.iter().enumerate() {
                 while idx[k] < l.docs.len() && l.docs[idx[k]] < target {
                     idx[k] += 1;
                 }
@@ -4210,8 +4234,10 @@ impl<'a> ShardCtx<'a> {
             if !all {
                 continue;
             }
-            if st.live(target) {
-                let pos: Vec<&[u32]> = lists.iter().enumerate().map(|(k, l)| l.positions_of(idx[k])).collect();
+            let enough = |(k, (l, n)): (usize, &(&crate::text::Postings, usize))| l.positions_of(idx[k]).len() >= *n;
+            if st.live(target) && lists.iter().enumerate().all(enough) {
+                pace.step(list_of.len());
+                let pos: Vec<&[u32]> = list_of.iter().map(|l| lists[*l].0.positions_of(idx[*l])).collect();
                 let fr = phrase_freq(&pos, offs, slop, &repeats);
                 if fr > 0.0 {
                     docs.insert(target);
@@ -4434,6 +4460,7 @@ impl<'a> ShardCtx<'a> {
             .collect::<EsResult<_>>()?;
         let mut parts = Combiner::new(rows, true);
         for t in terms {
+            crate::util::in_time();
             let dfs: Vec<u64> = fields
                 .iter()
                 .map(|(f, _)| self.doc_freq(f, t))
@@ -5918,7 +5945,8 @@ pub(crate) fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32, repeats: &Rep
     if pos.iter().any(|p| p.is_empty()) {
         return 0.0;
     }
-    if !repeats.is_empty() {
+    // (and not of so many words that a queue made anew at every step takes long)
+    if !repeats.is_empty() || n > 16 {
         return Sloppy::new(pos, offs, slop, repeats).freq();
     }
     let mut idx = vec![0usize; n];

@@ -896,7 +896,8 @@ fn children(root: &J, v: &J, sel: &Sel, rest: &[Seg], cur: &mut Vec<Step>, out: 
     }
     // (what a list of names or places looks up, whether it is there or not)
     let tried = match sel {
-        Sel::Names(ns) => ns.len(),
+        Sel::Name(n) => n.len() / 16,
+        Sel::Names(ns) => ns.iter().map(|n| 1 + n.len() / 4).sum(),
         Sel::Indices(is) => is.len(),
         _ => 0,
     };

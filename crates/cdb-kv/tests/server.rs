@@ -366,7 +366,7 @@ fn long_streams_move_to_segment_files() {
         panic!()
     };
     assert_eq!(all, (100..=n).map(entry).collect::<Vec<_>>());
-    until("the files of the stream", || files() > 1);
+    assert!(files() > 1, "no segment files after the restart");
     c.cmd(&["DEL", "st"]);
     assert_eq!(files(), 0);
     s.stop();
@@ -1547,6 +1547,43 @@ fn hostile_searches_get_errors() {
     }
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
     assert!(matches!(c.cmd(&a), V::E(e) if e.contains("1024")));
+    // lists of a command that are gone through for every key or document
+    let long = |head: &[&str], one: &dyn Fn(usize) -> Vec<String>, n: usize, tail: &[&str]| -> Vec<String> {
+        let mut a: Vec<String> = head.iter().map(|x| x.to_string()).collect();
+        a.extend((0..n).flat_map(one));
+        a.extend(tail.iter().map(|x| x.to_string()));
+        a
+    };
+    let mut run = |a: Vec<String>| c.cmd(&a.iter().map(String::as_str).collect::<Vec<_>>());
+    let schema = ["SCHEMA", "t", "TEXT"];
+    let word = |i: usize| vec![format!("w{i}")];
+    for (list, n) in [("PREFIX", 2000), ("STOPWORDS", 70_000)] {
+        let a = long(&["FT.CREATE", "w", list, &n.to_string()], &word, n, &schema);
+        assert!(matches!(run(a), V::E(e) if e.contains("limited")), "{list}");
+    }
+    let n = 200_000;
+    let a = long(&["FT.SEARCH", "i", "hello", "INFIELDS", &n.to_string()], &word, n, &[]);
+    assert_eq!(run(a), V::A(vec![V::I(0)]));
+    let range = |_| ["FILTER", "n", "0", "9"].map(String::from).to_vec();
+    assert!(matches!(run(long(&["FT.SEARCH", "i", "hello"], &range, 5000, &[])), V::E(e) if e.contains("too complex")));
+    assert!(matches!(run(long(&["FT.SEARCH", "i", "hello", "NOCONTENT"], &range, 3, &[])), V::A(a) if a.len() == 3));
+    // names a path asks for, long and not there, of many values
+    c.cmd(&["JSON.SET", "j", "$", &format!("[{}]", vec!["{}"; 100_000].join(","))]);
+    let name = "n".repeat(100_000);
+    let t0 = Instant::now();
+    assert!(
+        matches!(c.cmd(&["JSON.GET", "j", &format!("$[*]['{name}','{name}x']")]), V::E(e) if e.contains("too many"))
+    );
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    // a text is sorted by its lower case
+    c.cmd(&["FT.CREATE", "s", "PREFIX", "1", "s:", "SCHEMA", "t", "TAG", "SORTABLE"]);
+    for (k, t) in [("s:1", "b"), ("s:2", "A"), ("s:3", "C"), ("s:4", "a")] {
+        c.cmd(&["HSET", k, "t", t]);
+    }
+    assert_eq!(
+        c.cmd(&["FT.SEARCH", "s", "*", "NOCONTENT", "SORTBY", "t", "LIMIT", "0", "3"]),
+        V::A(vec![V::I(4), b("s:2"), b("s:4"), b("s:1")])
+    );
     s.stop();
 }
 

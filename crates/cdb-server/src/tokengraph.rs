@@ -1200,10 +1200,28 @@ pub struct Decompounder {
     pub max_subword: usize,
 }
 
+impl Decompounder {
+    /// The lengths of the words that may be found, in units.
+    fn lengths(&self) -> &[usize] {
+        let all = self.words.lengths();
+        let (from, to) = (
+            all.partition_point(|n| *n < self.min_subword),
+            all.partition_point(|n| *n <= self.max_subword),
+        );
+        all.get(from..to).unwrap_or_default()
+    }
+
+    /// What it counts for a unit of the text at worst.
+    pub fn steps(&self) -> usize {
+        self.lengths().iter().sum()
+    }
+}
+
 /// Lucene's `DictionaryCompoundWordTokenFilter` as Elasticsearch sets it up: after a word, the longest word of the
 /// list at each place of it, not looking inside a word found.
 pub fn decompound(o: &Decompounder, toks: Vec<Token>) -> Vec<Token> {
     let mut out = Vec::with_capacity(toks.len());
+    let lengths = o.lengths();
     for t in toks {
         let units: Vec<u16> = t.term.encode_utf16().collect();
         let mut parts = Vec::new();
@@ -1211,7 +1229,7 @@ pub fn decompound(o: &Decompounder, toks: Vec<Token>) -> Vec<Token> {
             let mut i = 0;
             while i + o.min_subword <= units.len() {
                 let mut best = None;
-                for n in o.min_subword..=o.max_subword.min(units.len() - i) {
+                for &n in lengths.iter().take_while(|n| **n <= units.len() - i) {
                     crate::analysis::work(n);
                     if let Ok(w) = String::from_utf16(&units[i..i + n]) {
                         if o.words.contains(&w) {
@@ -1258,4 +1276,17 @@ fn offsets_of_all_units_are_those_of_each() {
             assert_eq!(*at, offset_after(src, 0, u), "{src} {u}");
         }
     }
+}
+
+/// Only lengths that a word of the list has are tried.
+#[test]
+fn a_decompounder_takes_steps_by_its_words() {
+    let of = |max| Decompounder {
+        words: WordSet::new(["ab", "cde", "a"].map(String::from), false),
+        min_word: 1,
+        min_subword: 2,
+        max_subword: max,
+    };
+    assert_eq!(of(usize::MAX).steps(), 5);
+    assert_eq!(of(2).steps(), 2);
 }

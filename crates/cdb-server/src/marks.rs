@@ -348,8 +348,18 @@ impl Marker<'_, '_> {
             }
             let fits = |k: usize, t: &Token| words[k].iter().any(|w| w.fits(&t.term));
             let mut lists: Vec<Vec<u32>> = Vec::with_capacity(distinct.len());
+            // (for many words: where each term is, instead of a pass over the text for every word)
+            let mut terms: std::collections::HashMap<&str, Vec<u32>> = Default::default();
+            if distinct.len() > 8 {
+                crate::memgov::take(toks.len() * 64, "highlight");
+                toks.iter().for_each(|t| terms.entry(&t.term).or_default().push(t.pos));
+            }
             for &k in &distinct {
-                let mut p: Vec<u32> = toks.iter().filter(|t| fits(k, t)).map(|t| t.pos).collect();
+                crate::util::in_time();
+                let mut p: Vec<u32> = match words[k] {
+                    [Word::Is(w)] if !terms.is_empty() => terms.get(w.as_str()).cloned().unwrap_or_default(),
+                    _ => toks.iter().filter(|t| fits(k, t)).map(|t| t.pos).collect(),
+                };
                 p.dedup();
                 if p.is_empty() {
                     break;

@@ -640,6 +640,8 @@ pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
         return;
     }
     let mapped = script_init(def, state, init).and_then(|_| run_map(def, state, waiting));
+    // (there is one state for each bucket, and a script may run long for each)
+    crate::util::in_time();
     // (no fault of the script: it is the server that has no memory)
     let busy = |e: &EsError| e.status == 429;
     let out = mapped.and_then(|_| {

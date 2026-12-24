@@ -190,9 +190,9 @@ impl<'a> PhraseScorer<'a> {
         Ok(s)
     }
 
-    /// Moves to the first match.
-    pub(crate) fn start(mut self) -> PhraseScorer<'a> {
-        self.doc = self.find(0);
+    /// Moves to the first match from row `from` on.
+    pub(crate) fn start(mut self, from: u32) -> PhraseScorer<'a> {
+        self.doc = self.find(from);
         self
     }
 
@@ -244,6 +244,7 @@ impl<'a> PhraseScorer<'a> {
     /// The first document `>= target` where every term is and the positions form the phrase.
     fn find(&mut self, mut target: u32) -> u32 {
         'outer: loop {
+            crate::util::paced(1 + self.word.len());
             if target == NO_MORE {
                 return NO_MORE;
             }
