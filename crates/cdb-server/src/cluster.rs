@@ -1775,12 +1775,7 @@ impl Node {
             }
             let list: Vec<Arc<Index>> = self.server.cat().indices.values().cloned().collect();
             for i in &list {
-                let iv = i
-                    .settings
-                    .read()
-                    .ok()
-                    .map(|s| s.refresh_interval.clone().unwrap_or_else(|| "1s".into()))
-                    .and_then(|x| util::parse_duration(&x));
+                let iv = i.settings.read().ok().and_then(|s| s.refresh_every());
                 let Some(iv) = iv else { continue };
                 let t = last.entry(i.uuid.clone()).or_insert_with(Instant::now);
                 if t.elapsed() < iv {
@@ -4329,6 +4324,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
     };
     crate::api::check_create_body(&b)?;
     crate::api::valid_index_name(name)?;
+    let b = crate::ixsettings::of_index(b)?;
     if n.server.cat().aliases.contains_key(name) {
         return Err(EsError::new(
             400,
@@ -4529,7 +4525,9 @@ fn merge_mappings(n: &Node, list: &[Arc<Index>], b: &J) -> EsResult<bool> {
 fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let b = crate::api::body_json(req)?;
     let list = n.server.cat().resolve(expr, false)?;
-    crate::api::check_settings_change(&list, crate::api::settings_to_update(&b)?)?;
+    let s = crate::api::settings_to_update(&b)?;
+    crate::ixsettings::change(s, req.flag("reopen"), &list)?;
+    crate::api::check_settings_change(&list, s)?;
     // all of them, or none: validated on the local copies, and against the limit of shards together
     for i in &list {
         let mut s = Settings::clone(&*i.settings.read().map_err(err500)?);

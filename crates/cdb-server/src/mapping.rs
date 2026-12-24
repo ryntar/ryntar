@@ -456,6 +456,23 @@ pub fn most_path_bytes() -> usize {
     }
 }
 
+/// The definition of a dynamic template for the field `name`, whose value is of the type `own`: both have a place in it.
+fn placed(v: &J, name: &str, own: &str) -> J {
+    let put = |s: &String| match s.contains('{') {
+        true => s
+            .replace("{name}", name)
+            .replace("{dynamic_type}", own)
+            .replace("{dynamicType}", own),
+        false => s.clone(),
+    };
+    match v {
+        J::String(s) => J::String(put(s)),
+        J::Array(a) => J::Array(a.iter().map(|x| placed(x, name, own)).collect()),
+        J::Object(o) => J::Object(o.iter().map(|(k, x)| (put(k), placed(x, name, own))).collect()),
+        other => other.clone(),
+    }
+}
+
 /// Whether a dynamic template matches a new field.
 fn template_matches(t: &J, name: &str, path: &str, mtype: &str) -> bool {
     let regex = t.get("match_pattern").and_then(|x| x.as_str()) == Some("regex");
@@ -609,6 +626,94 @@ impl Mapping {
         changed
     }
 
+    /// Brings the definitions of the aliases to those of the fields they stand for.
+    pub fn sync_aliases(&mut self) {
+        let of = |f: &FieldDef| Some((f.path.clone(), f.alias_of.clone()?));
+        let aliases: Vec<(String, String)> = self.fields.values().filter_map(of).collect();
+        for (alias, target) in aliases {
+            let Some(mut def) = self.fields.get(&target).cloned() else {
+                continue;
+            };
+            def.path = alias.clone();
+            def.alias_of = Some(target);
+            def.copy_to.clear();
+            self.fields.insert(alias, def);
+        }
+    }
+
+    /// Whether `path` is an object (of a mapping or made by the fields in it), not a field.
+    fn is_object(&self, path: &str) -> bool {
+        if self.fields.contains_key(path) || self.is_binary(path) {
+            return false;
+        }
+        let below = format!("{path}.");
+        self.objects.contains(path)
+            || self.nested.contains_key(path)
+            || self
+                .fields
+                .range(below.clone()..)
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(&below))
+    }
+
+    /// A `binary` field has no column: it is only in the definitions.
+    fn is_binary(&self, path: &str) -> bool {
+        self.declared
+            .get(path)
+            .is_some_and(|d| d.get("type").and_then(|t| t.as_str()) == Some("binary"))
+    }
+
+    /// Refuses a definition that makes a field of an object, or an object of a field. `declared`: the type of it.
+    fn check_kind(&self, name: &str, path: &str, declared: &str, v: &J) -> EsResult<()> {
+        let object = matches!(declared, "object" | "nested");
+        let mixed = |path: &str| {
+            Err(EsError::illegal(format!(
+                "can't merge a non object mapping [{path}] with an object mapping"
+            )))
+        };
+        // (a name with dots goes through the objects it names)
+        let start = path.len() - name.len();
+        for (i, _) in name.match_indices('.') {
+            let parent = &path[..start + i];
+            if self.fields.contains_key(parent) || self.is_binary(parent) {
+                return mixed(parent);
+            }
+        }
+        let old = self.fields.get(path);
+        if old.is_some_and(|f| f.alias_of.is_some()) {
+            if declared == "alias" {
+                return Ok(());
+            }
+            return Err(EsError::illegal(format!(
+                "Cannot merge a field alias mapping [{path}] with a mapping that is not for a field alias."
+            )));
+        }
+        let was = old.map(|f| f.type_name()).or(self.is_binary(path).then_some("binary"));
+        match was {
+            Some(_) if declared == "nested" => Err(EsError::illegal(format!(
+                "can't merge a non-nested mapping [{path}] with a nested mapping"
+            ))),
+            Some(_) if object => mixed(path),
+            Some(was) if was != declared => Err(EsError::illegal(format!(
+                "mapper [{path}] cannot be changed from type [{was}] to [{declared}]"
+            ))),
+            None if !object && self.is_object(path) => mixed(path),
+            None if declared == "object"
+                && matches!(v.get("enabled"), Some(J::Bool(false)))
+                && !self.disabled.contains(path)
+                && self.is_object(path)
+                && !self.nested.contains_key(path) =>
+            {
+                Err(EsError::new(
+                    500,
+                    "mapper_exception",
+                    format!("the [enabled] parameter can't be updated for the object mapping [{path}]"),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn alloc(&mut self, n: u32) -> u32 {
         let c = self.next_col;
         self.next_col += n;
@@ -755,6 +860,11 @@ impl Mapping {
                     old.ty.name(),
                     ty.name()
                 )));
+            }
+            if let (Some(FieldDef { ty: old, .. }), FType::Keyword { .. }) = (self.fields.get_mut(path), &ty) {
+                // (what is too long for the index from now on)
+                *old = ty;
+                return Ok(());
             }
             // (how a text is searched may change, unlike how it was indexed)
             if let (
@@ -1059,7 +1169,9 @@ impl Mapping {
                 )));
             }
             let declared_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("object");
-            match Self::parse_type(&path, v)? {
+            let ty = Self::parse_type(&path, v)?;
+            self.check_kind(name, &path, declared_type, v)?;
+            match ty {
                 None if declared_type == "alias" => {
                     let target = v.get("path").and_then(|x| x.as_str()).ok_or_else(|| {
                         EsError::mapper_parsing(format!("Field [path] is required on field alias [{path}]"))
@@ -1112,6 +1224,7 @@ impl Mapping {
                     };
                     if let Some(old) = self.fields.get(&path) {
                         unchanged(&path, old, declared_type, &ty, v)?;
+                        self.forget_options(&path, v);
                     }
                     self.add_field(&path, ty, &path, 0)?;
                     self.apply_options(&path, v)?;
@@ -1165,6 +1278,7 @@ impl Mapping {
                                 if let Some(old) = self.fields.get(&sp) {
                                     let of = sv.get("type").and_then(|t| t.as_str()).unwrap_or("object");
                                     unchanged(&sp, old, of, &st, sv)?;
+                                    self.forget_options(&sp, sv);
                                 }
                                 self.add_field(&sp, st, &path, 0)?;
                                 self.apply_options(&sp, sv)?;
@@ -1175,6 +1289,33 @@ impl Mapping {
             }
         }
         Ok(())
+    }
+
+    /// A definition stands for the whole field: of what it had and may lose, only what `v` names stays.
+    fn forget_options(&mut self, path: &str, v: &J) {
+        let Some(def) = self.fields.get_mut(path) else { return };
+        for name in [
+            "copy_to",
+            "coerce",
+            "ignore_malformed",
+            "ignore_z_value",
+            "meta",
+            "eager_global_ordinals",
+            "split_queries_on_whitespace",
+            "fielddata",
+            "search_quote_analyzer",
+        ] {
+            if v.get(name).is_none() {
+                def.extra.remove(name);
+            }
+        }
+        def.ignore_malformed = false;
+        let source = def.source_path.clone();
+        for target in std::mem::take(&mut def.copy_to) {
+            if let Some(t) = self.fields.get_mut(&target) {
+                t.copy_from.retain(|s| *s != source);
+            }
+        }
     }
 
     /// Records the options of a field definition that change how values are indexed or printed.
@@ -1380,6 +1521,7 @@ impl Mapping {
                 }
             }
         }
+        self.sync_aliases();
         self.set_weight();
         self.constants = self
             .fields
@@ -1746,39 +1888,22 @@ impl Mapping {
             let m = t.get("mapping")?;
             template_matches(t, name, path, mtype).then_some(m)
         });
-        let found = found.cloned();
-        {
-            {
-                if let Some(mut m) = found {
-                    if let Some(o) = m.as_object_mut() {
-                        if o.get("type").is_none_or(|t| t.is_null()) {
-                            // (the type the value has: without one it would be an object)
-                            let own = match mtype {
-                                "string" => "text",
-                                "double" => "float",
-                                t => t,
-                            };
-                            o.insert("type".into(), own.into());
-                        } else if o.get("type").and_then(|x| x.as_str()) == Some("{dynamic_type}") {
-                            o.insert(
-                                "type".into(),
-                                J::String(if mtype == "string" {
-                                    "keyword".into()
-                                } else if mtype == "double" {
-                                    "float".into()
-                                } else {
-                                    mtype.into()
-                                }),
-                            );
-                        }
-                    }
-                    let mut props = Map::new();
-                    props.insert(path.to_string(), m);
-                    // the whole path as a single name: ancestor objects are already registered by the caller
-                    self.merge_flat(path, props.get(path).cloned().unwrap_or(J::Null))?;
-                    return Ok(Some(()));
+        if let Some(m) = found {
+            // (the type the value has: without one it would be an object)
+            let own = match mtype {
+                "string" => "text",
+                "double" => "float",
+                t => t,
+            };
+            let mut m = placed(m, name, own);
+            if let Some(o) = m.as_object_mut() {
+                if o.get("type").is_none_or(|t| t.is_null()) {
+                    o.insert("type".into(), own.into());
                 }
             }
+            // the whole path as a single name: ancestor objects are already registered by the caller
+            self.merge_flat(path, m)?;
+            return Ok(Some(()));
         }
         match mtype {
             "string" => {
@@ -1831,6 +1956,9 @@ impl Mapping {
             match self.get(field).map(|f| &f.ty) {
                 Some(FType::Range(_)) => return Err(crate::ranges::no_sort(field)),
                 Some(FType::DenseVector(_)) => return Err(crate::vectors::no_sort(field)),
+                None if !field.starts_with('_') => {
+                    return Err(EsError::illegal(format!("unknown index sort field:[{field}]")))
+                }
                 _ => {}
             }
         }
@@ -2146,6 +2274,48 @@ fn object_dynamic(name: &str, d: &J) -> EsResult<()> {
     Err(e)
 }
 
+/// The parameters that cannot change, for what is indexed was made by them, with their defaults.
+fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
+    if matches!(ty, FType::DenseVector(_)) {
+        return Ok(());
+    }
+    let mut why = String::new();
+    let mut differs = |name: &str, was: &str, now: &str| {
+        if was != now {
+            why.push_str(&format!("\n\tCannot update parameter [{name}] from [{was}] to [{now}]"));
+        }
+    };
+    for (name, default) in [
+        ("index", "true"),
+        ("store", "false"),
+        ("doc_values", "true"),
+        ("null_value", "null"),
+        ("normalizer", "null"),
+        ("similarity", "null"),
+        ("term_vector", "no"),
+        ("position_increment_gap", "100"),
+        ("index_phrases", "false"),
+        ("index_prefixes", "null"),
+        ("time_series_metric", "null"),
+        ("index_options", "positions"),
+    ] {
+        if name == "index_options" && !ty.is_text() {
+            continue;
+        }
+        let word = |v: Option<&J>| v.map_or_else(|| default.to_string(), json_word);
+        differs(name, &word(old.extra.get(name)), &word(v.get(name)));
+    }
+    if let (FType::Date { format: was }, FType::Date { format: now }) = (&old.ty, ty) {
+        differs("format", was, now);
+    }
+    if why.is_empty() {
+        return Ok(());
+    }
+    Err(EsError::illegal(format!(
+        "Mapper for [{path}] conflicts with existing mapper:{why}"
+    )))
+}
+
 /// Declared again, a field keeps its type and its analyzer: what is indexed was made by them.
 fn unchanged(path: &str, old: &FieldDef, declared: &str, ty: &FType, v: &J) -> EsResult<()> {
     let was = old.type_name();
@@ -2154,6 +2324,7 @@ fn unchanged(path: &str, old: &FieldDef, declared: &str, ty: &FType, v: &J) -> E
             "mapper [{path}] cannot be changed from type [{was}] to [{declared}]"
         )));
     }
+    check_fixed(path, old, ty, v)?;
     if let (Some(was), Some(now)) = (old.scaling, v.get("scaling_factor").and_then(|f| f.as_f64())) {
         if was != now {
             return Err(EsError::illegal(format!(
@@ -2257,8 +2428,8 @@ impl Settings {
             replicas: int_setting(&flat, "index.number_of_replicas")?.unwrap_or(1),
             refresh_interval: flat
                 .get("index.refresh_interval")
-                .and_then(|x| x.as_str())
-                .map(String::from),
+                .filter(|x| !x.is_null())
+                .map(json_word),
             max_result_window: int_setting(&flat, "index.max_result_window")?.unwrap_or(10_000) as usize,
             total_fields_limit: whole_setting(&flat, "index.mapping.total_fields.limit", i64::MAX)?.unwrap_or(1000)
                 as usize,
@@ -2279,6 +2450,19 @@ impl Settings {
     pub fn update(&mut self, v: &J) -> EsResult<()> {
         let mut flat = BTreeMap::new();
         flatten_settings("", v, &mut flat);
+        // (a name with `*` stands for those that are set, to remove them)
+        let many = |(k, v): &(&String, &J)| k.contains('*') && v.is_null();
+        for pattern in flat.iter().filter(many).map(|(k, _)| k.clone()).collect::<Vec<_>>() {
+            flat.remove(&pattern);
+            let set = self.raw.as_object().into_iter().flatten();
+            let fixed = |k: &str| {
+                let of = ["index.number_of_", "index.analysis", "index.sort."];
+                of.iter().any(|f| k.starts_with(f))
+            };
+            let these = set.filter(|(k, _)| crate::util::named(&pattern, k) && !fixed(k));
+            let these: Vec<String> = these.map(|(k, _)| k.clone()).collect();
+            flat.extend(these.into_iter().map(|k| (k, J::Null)));
+        }
         lifecycle_check(&flat)?;
         // (all of them before the first change)
         let replicas = int_setting(&flat, "index.number_of_replicas")?;
@@ -2291,7 +2475,7 @@ impl Settings {
                         "final index setting [index.number_of_shards], not updateable",
                     ))
                 }
-                "index.refresh_interval" => self.refresh_interval = x.as_str().map(String::from),
+                "index.refresh_interval" => self.refresh_interval = Some(x).filter(|x| !x.is_null()).map(json_word),
                 "index.requests.cache.enable" => {
                     self.request_cache = !(x == &J::Bool(false) || x.as_str() == Some("false"))
                 }
@@ -2309,6 +2493,18 @@ impl Settings {
             }
         }
         Ok(())
+    }
+
+    /// How often what was written becomes visible to searches; `None`: only when it is asked for.
+    pub fn refresh_every(&self) -> Option<std::time::Duration> {
+        const DEFAULT: std::time::Duration = std::time::Duration::from_secs(1);
+        match &self.refresh_interval {
+            None => Some(DEFAULT),
+            // (one that no version should have taken is none)
+            Some(text) => crate::ixsettings::time("index.refresh_interval", text)
+                .unwrap_or(Some(DEFAULT))
+                .filter(|every| !every.is_zero()),
+        }
     }
 
     /// The settings as `GET _settings` shows them; `flat`: with dotted names (`flat_settings=true`).

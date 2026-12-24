@@ -112,6 +112,7 @@ mod ingest;
 mod ingestcheck;
 mod intervals;
 mod ip;
+mod ixsettings;
 mod jmap;
 mod join;
 mod joinagg;

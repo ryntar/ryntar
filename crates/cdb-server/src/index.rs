@@ -2655,6 +2655,7 @@ impl std::ops::Deref for MappingWrite<'_> {
 impl MappingWrite<'_> {
     /// Puts `m` in place of the mapping, of which no copy is made.
     pub fn replace(&mut self, mut m: Mapping) {
+        m.sync_aliases();
         m.set_weight();
         self.1.fetch_add(1, Ordering::AcqRel);
         *self.0 = Arc::new(m);
@@ -4003,6 +4004,7 @@ impl Index {
             if let Some(def) = m.fields.get_mut(path) {
                 set(def)?;
             }
+            m.sync_aliases();
             Ok(spec(m.get(path)))
         };
         if self.learns {

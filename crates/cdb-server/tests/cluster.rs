@@ -1990,6 +1990,22 @@ fn a_cluster_reads_requests_as_one_node_does() {
     let more = br#"{"properties":{"z":{"type":"long"}}}"#;
     let limit = "Limit of total fields [4] has been exceeded";
     refused(2, "PUT /r/_mapping", more, 400, limit);
+    // a document that would bring one more, too: it is not said that the masters are late
+    refused(1, "PUT /r/_doc/7", br#"{"zz":1}"#, 400, "Limit of total fields [4]");
+    refused(
+        1,
+        "PUT /r/_settings",
+        br#"{"nosuch":1}"#,
+        400,
+        "unknown setting [index.nosuch]",
+    );
+    refused(
+        1,
+        "PUT /r/_settings",
+        br#"{"index.codec":"default"}"#,
+        400,
+        "non dynamic",
+    );
     // a body that is no JSON is not taken for none
     let eof = "EOF while parsing";
     for (line, body) in [

@@ -171,9 +171,18 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 * not supported — rejected at mapping time: the Cartesian `point`, `semantic_text`;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
   `dynamic: runtime` is refused, for objects too; a field keeps its type and its analyzer once it is mapped (400, as in ES);
-  `dynamic_templates` (`match`, `path_match`, `match_mapping_type`);
+  `dynamic_templates` (`match`, `path_match`, `match_mapping_type`), with `{name}` and `{dynamic_type}` anywhere in them;
+* a change of a mapping is refused as in ES when it makes an object of a field or a field of an object, or changes a
+  parameter the index was made by (`index`, `store`, `doc_values`, `null_value`, `normalizer`, `format`, `similarity`,
+  `index_options` …); `ignore_above`, `copy_to`, `ignore_malformed`, `coerce`, `meta`, `search_analyzer` may change, and
+  one that is left out goes back to its default. A parameter a type does not have is not refused;
 * settings: `number_of_shards`, `number_of_replicas`, `refresh_interval` (including `-1` and `null`), `max_result_window`,
   `mapping.total_fields.limit`, `index.sort.*`, `analysis` (custom analyzers, tokenizers, filters);
+* index settings are checked by the list of those ES 9.5.7 has, in `PUT /{index}`, templates and `PUT _settings`: unknown,
+  private and ill-typed ones are 400, and so are those an open index cannot change (`?reopen=true` allows the static ones,
+  but not `analysis` and `similarity`). A setting that is taken and has no effect here is still possible. Not
+  supported, 400: a `similarity` other than BM25 with its default parameters, `char_filter` of a normalizer.
+  `preserve_existing` is not read;
 * sharding: `_id` → shard via murmur3 as in ES 9.5.7; results do not depend on the number of shards where they do not
   in ES either (exact aggregations); where ES does depend (terms estimates with `shard_size`, BM25 from shard statistics) —
   the same dependence is reproduced.

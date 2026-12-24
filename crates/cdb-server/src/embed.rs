@@ -835,7 +835,7 @@ impl Server {
                 for i in server.indices() {
                     // (without a refresh of its own an index is written out all the same: what is acknowledged is in the
                     // memory only until then)
-                    let every = i.settings.read().ok().map(|s| s.refresh_interval.clone().unwrap_or_else(|| "1s".into())).and_then(|x| util::parse_duration(&x));
+                    let every = i.settings.read().ok().and_then(|s| s.refresh_every());
                     let iv = every.unwrap_or(index::WRITTEN_OUT).min(index::WRITTEN_OUT);
                     let t = last.entry(i.name.clone()).or_insert_with(Instant::now);
                     if t.elapsed() >= iv {

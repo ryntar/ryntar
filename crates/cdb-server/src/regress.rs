@@ -1254,3 +1254,207 @@ fn a_document_goes_through_the_final_pipeline_of_its_new_index() {
         "{r}"
     );
 }
+
+/// The fifth audit: what a change of a mapping took and lost, or took and should not have.
+#[test]
+fn a_mapping_keeps_its_kinds_and_its_parameters() {
+    let s = crate::oracle::server();
+    let k = json!({"type": "keyword"});
+    let object = json!({"properties": {"b": k}});
+    let put = |of: &J, then: &J| {
+        call(&s, "DELETE /m", "");
+        good(
+            &s,
+            "PUT /m",
+            &json!({"mappings": {"properties": {"k": k, "a": of}}}).to_string(),
+        );
+        let (status, r) = call(&s, "PUT /m/_mapping", &json!({"properties": {"a": then}}).to_string());
+        (status, r["error"]["reason"].as_str().unwrap_or("").to_string())
+    };
+    let mixed = "can't merge a non object mapping [a] with an object mapping";
+    let alias = json!({"type": "alias", "path": "k"});
+    for (of, then, why) in [
+        (&k, &object, mixed),
+        (&object, &k, mixed),
+        (&json!({"type": "object"}), &k, mixed),
+        (&json!({"type": "binary"}), &object, mixed),
+        (&object, &json!({"type": "binary"}), mixed),
+        (
+            &json!({"type": "binary"}),
+            &k,
+            "mapper [a] cannot be changed from type [binary] to [keyword]",
+        ),
+        (&json!({"type": "nested"}), &k, mixed),
+        (&alias, &k, "Cannot merge a field alias mapping [a]"),
+        (
+            &k,
+            &json!({"type": "keyword", "index": false}),
+            "Cannot update parameter [index]",
+        ),
+        (
+            &k,
+            &json!({"type": "keyword", "normalizer": "lowercase"}),
+            "Cannot update parameter [normalizer]",
+        ),
+        (
+            &json!({"type": "date"}),
+            &json!({"type": "date", "format": "yyyy"}),
+            "Cannot update parameter [format]",
+        ),
+    ] {
+        let (status, r) = put(of, then);
+        assert!(status == 400 && r.contains(why), "{of} {then}: {status} {r}");
+    }
+    assert_eq!(put(&object, &object).0, 200);
+    // (an object that only documents made)
+    call(&s, "DELETE /m", "");
+    good(&s, "PUT /m/_doc/1?refresh=true", r#"{"a":{"b":1}}"#);
+    let (status, _) = call(&s, "PUT /m/_mapping", r#"{"properties":{"a":{"type":"keyword"}}}"#);
+    assert_eq!(status, 400);
+    good(&s, "PUT /m/_mapping", r#"{"properties":{"c":{"type":"keyword"}}}"#);
+    let (status, _) = call(&s, "PUT /m/_mapping", r#"{"properties":{"c.d":{"type":"keyword"}}}"#);
+    assert_eq!(status, 400);
+    // what may change does, and what is not named any more is gone
+    let long = json!({"type": "keyword", "ignore_above": 3, "copy_to": "k", "meta": {"x": "y"}});
+    assert_eq!(put(&long, &json!({"type": "keyword", "ignore_above": 10})).0, 200);
+    let m = good(&s, "GET /m/_mapping", "")["m"]["mappings"]["properties"]["a"].clone();
+    assert_eq!(m, json!({"type": "keyword", "ignore_above": 10}));
+    good(&s, "PUT /m/_doc/1?refresh=true", r#"{"a":"abcde"}"#);
+    let hits = |q: J| good(&s, "POST /m/_search", &json!({ "query": q }).to_string())["hits"]["total"]["value"].clone();
+    assert_eq!(hits(json!({"term": {"a": "abcde"}})), 1);
+    assert_eq!(hits(json!({"term": {"k": "abcde"}})), 0);
+}
+
+/// An alias of a field has the definition its target has now.
+#[test]
+fn an_alias_follows_its_target() {
+    let s = crate::oracle::server();
+    let m = json!({"mappings": {"properties": {"t": {"type": "text"}, "at": {"type": "alias", "path": "t"},
+        "v": {"type": "dense_vector"}, "av": {"type": "alias", "path": "v"}}}});
+    good(&s, "PUT /m", &m.to_string());
+    good(&s, "PUT /m/_doc/1?refresh=true", r#"{"t":"Foo bar","v":[1,2,3]}"#);
+    for f in ["v", "av"] {
+        let q = json!({"knn": {"field": f, "query_vector": [1, 2, 3], "k": 1, "num_candidates": 5}});
+        let r = good(&s, "POST /m/_search", &q.to_string());
+        assert_eq!(r["hits"]["hits"][0]["_id"], "1", "{f}: {r}");
+    }
+    let now = r#"{"properties":{"t":{"type":"text","search_analyzer":"keyword"}}}"#;
+    good(&s, "PUT /m/_mapping", now);
+    for f in ["t", "at"] {
+        let r = good(
+            &s,
+            "POST /m/_search",
+            &json!({"query": {"match": {f: "Foo bar"}}}).to_string(),
+        );
+        assert_eq!(r["hits"]["total"]["value"], 0, "{f}");
+    }
+}
+
+/// `{name}` and `{dynamic_type}` stand anywhere in the definition of a dynamic template.
+#[test]
+fn placeholders_of_dynamic_templates() {
+    let s = crate::oracle::server();
+    let t = json!({"mappings": {"dynamic_templates": [
+        {"all": {"match": "*_x", "mapping": {"type": "{dynamic_type}", "meta": {"{name}": "{dynamic_type}"}}}},
+        {"copy": {"match": "c", "mapping": {"type": "keyword", "copy_to": "{name}_all"}}},
+        {"lang": {"match": "english", "mapping": {"type": "text", "analyzer": "{name}", "fields": {"{name}_k": {"type": "keyword"}}}}}
+    ]}});
+    good(&s, "PUT /m", &t.to_string());
+    good(
+        &s,
+        "PUT /m/_doc/1?refresh=true",
+        r#"{"s_x":"a","n_x":1.5,"c":"v","english":"running"}"#,
+    );
+    let p = good(&s, "GET /m/_mapping", "")["m"]["mappings"]["properties"].clone();
+    assert_eq!(p["s_x"], json!({"type": "text", "meta": {"s_x": "text"}}));
+    assert_eq!(p["n_x"], json!({"type": "float", "meta": {"n_x": "float"}}));
+    assert_eq!(p["c"]["copy_to"], "c_all");
+    assert_eq!(p["english"]["analyzer"], "english");
+    assert_eq!(p["english"]["fields"], json!({"english_k": {"type": "keyword"}}));
+}
+
+/// Settings of an index: dotted analysis settings are used, normalizers are what they say, the rest is refused.
+#[test]
+fn settings_are_taken_or_refused() {
+    let s = crate::oracle::server();
+    let i = json!({"settings": {
+            "index.analysis.analyzer.my.type": "custom", "index.analysis.analyzer.my.tokenizer": "whitespace",
+            "analysis.normalizer": {"low": {"type": "custom", "filter": "lowercase"}}, "refresh_interval": -1},
+        "mappings": {"properties": {"t": {"type": "text", "analyzer": "my"}, "k": {"type": "keyword", "normalizer": "low"}}}});
+    good(&s, "PUT /i", &i.to_string());
+    good(&s, "PUT /i/_doc/1?refresh=true", r#"{"t":"A-b C","k":"ABC"}"#);
+    for q in [json!({"term": {"t": "A-b"}}), json!({"term": {"k": "abc"}})] {
+        let r = good(&s, "POST /i/_search", &json!({ "query": q }).to_string());
+        assert_eq!(r["hits"]["total"]["value"], 1, "{q}");
+    }
+    let refused = |line: &str, body: &str, why: &str| {
+        let (status, r) = call(&s, line, body);
+        assert!(
+            status == 400 && r.to_string().contains(why),
+            "{line} {body}: {status} {r}"
+        );
+    };
+    refused(
+        "PUT /j",
+        r#"{"settings":{"refresh_intervall":"1s"}}"#,
+        "did you mean [index.refresh_interval]",
+    );
+    refused(
+        "PUT /j",
+        r#"{"settings":{"refresh_interval":"soon"}}"#,
+        "as a time value",
+    );
+    refused(
+        "PUT /j",
+        r#"{"settings":{"sort.field":"nope"}}"#,
+        "unknown index sort field",
+    );
+    let n = r#"{"settings":{"analysis":{"normalizer":{"n":{"type":"custom","char_filter":["x"]}}}}}"#;
+    refused("PUT /j", n, "char_filter");
+    refused(
+        "PUT /i/_settings",
+        r#"{"index.codec":"best_compression"}"#,
+        "non dynamic",
+    );
+    refused("PUT /i/_settings", r#"{"index.sort.field":"k"}"#, "cannot be modified");
+    refused(
+        "PUT /i/_settings",
+        r#"{"index.number_of_shards":3}"#,
+        "cannot be modified",
+    );
+    refused(
+        "PUT /i/_settings",
+        r#"{"index.analysis.analyzer.my.type":"simple"}"#,
+        "non dynamic",
+    );
+    refused(
+        "PUT /i/_settings",
+        r#"{"foo":1,"refresh_interval":"1s"}"#,
+        "unknown setting [index.foo]",
+    );
+    let t = r#"{"index_patterns":["z*"],"template":{"settings":{"foo":1}}}"#;
+    refused("PUT /_index_template/t", t, "unknown setting [index.foo]");
+    good(
+        &s,
+        "PUT /i/_settings",
+        r#"{"refresh_interval":"30 s","index.max_terms_count":5}"#,
+    );
+    good(&s, "PUT /i/_settings", r#"{"index.max_t*":null}"#);
+    let r = good(&s, "GET /i/_settings", "");
+    let i = &r["i"]["settings"]["index"];
+    assert_eq!(
+        (&i["refresh_interval"], &i["max_terms_count"]),
+        (&json!("30 s"), &J::Null)
+    );
+    // the analysis of two templates is one
+    let c =
+        |a: &str| json!({"template": {"settings": {"analysis": {"analyzer": {a: {"type": "simple"}}}}}}).to_string();
+    good(&s, "PUT /_component_template/c1", &c("one"));
+    good(&s, "PUT /_component_template/c2", &c("two"));
+    let t = r#"{"index_patterns":["y*"],"composed_of":["c1","c2"]}"#;
+    good(&s, "PUT /_index_template/y", t);
+    good(&s, "PUT /y1", "");
+    let r = good(&s, "GET /y1/_settings", "");
+    let a = &r["y1"]["settings"]["index"]["analysis"]["analyzer"];
+    assert!(a["one"].is_object() && a["two"].is_object(), "{r}");
+}

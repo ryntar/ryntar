@@ -2037,7 +2037,7 @@ impl Server {
             }
             "PUT" | "POST" => {
                 let name = name.ok_or_else(missing_name)?;
-                let body = Arc::new(body_json(req)?);
+                let body = Arc::new(crate::ixsettings::of_template(kind, name, body_json(req)?)?);
                 let create = req.flag("create");
                 self.templates_update(|t| t.put(kind, name, body.clone(), create))
             }
@@ -2447,6 +2447,7 @@ impl Server {
     fn create_index(&self, req: &Request, name: &str) -> EsResult<Response> {
         let body = body_json(req)?;
         check_create_body(&body)?;
+        let body = crate::ixsettings::of_index(body)?;
         if let Some(t) = self.templates().data_stream_template(name) {
             return Err(EsError::illegal(format!(
                 "cannot create index with name [{name}], because it matches with template [{t}] that creates data streams only, use create data stream api instead"
@@ -2458,7 +2459,7 @@ impl Server {
 
     /// `POST <target>/_rollover[/<new_index>]` of a data stream or an alias.
     fn rollover(&self, req: &Request, target: &str, new: Option<&str>) -> EsResult<Response> {
-        let body = body_json(req)?;
+        let body = crate::ixsettings::of_index(body_json(req)?)?;
         let conditions = crate::datastream::parse_conditions(&body)?;
         if crate::datastream::get(self, target).is_some() {
             if new.is_some() {
@@ -2662,6 +2663,7 @@ impl Server {
         let body = body_json(req)?;
         let s = settings_to_update(&body)?;
         let list = self.cat().resolve(expr, false)?;
+        crate::ixsettings::change(s, req.flag("reopen"), &list)?;
         check_settings_change(&list, s)?;
         check_copies(s, list.len())?;
         Index::change_settings(&list, s)?;

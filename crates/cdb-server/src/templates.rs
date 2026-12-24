@@ -158,35 +158,18 @@ mod glob_tests {
     }
 }
 
-/// Settings in the one shape they are merged in: flat keys with the `index.` prefix.
+/// Settings in the one shape they are merged in: flat keys with the `index.` prefix, those of the analysis as one
+/// object under `index.analysis`, as an index keeps them.
 fn flat_settings(v: &J) -> Map<String, J> {
-    fn walk(prefix: &str, v: &J, out: &mut Map<String, J>) {
-        match v {
-            J::Object(o) if !o.is_empty() => {
-                for (k, x) in o {
-                    let key = if prefix.is_empty() {
-                        k.clone()
-                    } else {
-                        format!("{prefix}.{k}")
-                    };
-                    walk(&key, x, out);
-                }
-            }
-            x => {
-                let key = if prefix.starts_with("index.") {
-                    prefix.to_string()
-                } else {
-                    format!("index.{prefix}")
-                };
-                out.insert(key, x.clone());
-            }
+    let mut out = BTreeMap::new();
+    if v.is_object() {
+        crate::mapping::flatten_settings("", v, &mut out);
+        // (a template of an older version may have them by their dotted names)
+        if let Err(e) = crate::ixsettings::gather_analysis(&mut out) {
+            eprintln!("analysis settings of a template: {}", e.reason);
         }
     }
-    let mut out = Map::new();
-    if v.is_object() {
-        walk("", v, &mut out);
-    }
-    out
+    out.into_iter().collect()
 }
 
 /// Deep merge of JSON objects: `over` wins on conflicts, objects are merged key by key.
@@ -210,7 +193,13 @@ fn merge(base: &mut J, over: &J) {
 fn layer(settings: &mut Map<String, J>, mappings: &mut J, aliases: &mut J, part: &J) {
     if let Some(s) = part.get("settings") {
         for (k, v) in flat_settings(s) {
-            settings.insert(k, v);
+            match settings.get_mut(&k).filter(|_| k == "index.analysis") {
+                // (each option of the analysis is a setting of its own)
+                Some(before) => merge(before, &v),
+                None => {
+                    settings.insert(k, v);
+                }
+            }
         }
     }
     if let Some(m) = part.get("mappings").filter(|m| m.is_object()) {
