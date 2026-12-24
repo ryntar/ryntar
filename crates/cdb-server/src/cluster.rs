@@ -1015,6 +1015,8 @@ struct Copy {
     recovering: bool,
     /// shard snapshot version at the last publication
     published: u64,
+    /// the term of the last manifest it published
+    fenced: u64,
     /// allocation id of this copy in the routing
     alloc: u64,
 }
@@ -1873,6 +1875,7 @@ impl Node {
                                 base: None,
                                 recovering: true,
                                 published: 0,
+                                fenced: 0,
                                 alloc: aid,
                             },
                         );
@@ -2290,6 +2293,10 @@ impl Node {
             }
             keep.extend(v.segs.into_iter().map(|s| s.base));
         }
+        // (nothing goes once this node is not the primary any more)
+        if !self.is_local_primary(&index.uuid, shard) || !self.leads_shard(&index.name, &index.uuid, shard) {
+            return;
+        }
         let mut deleted = 0u64;
         #[derive(Deserialize)]
         struct Seq {
@@ -2365,13 +2372,16 @@ impl Node {
         let t_pub = Instant::now();
         let seq = index.refresh_shard_id(shard)?;
         let ver = index.shards[shard as usize].snapshot().version;
-        let (term, published) = self
+        let (term, published, fenced) = self
             .copies
             .lock()
             .ok()
-            .and_then(|c| c.get(&(index.uuid.clone(), shard)).map(|c| (c.term, c.published)))
-            .unwrap_or((0, 0));
-        if published == ver && ver > 0 {
+            .and_then(|c| {
+                c.get(&(index.uuid.clone(), shard))
+                    .map(|c| (c.term, c.published, c.fenced))
+            })
+            .unwrap_or((0, 0, 0));
+        if published == ver && ver > 0 && (fenced == term || term <= 1) {
             return Ok(seq);
         }
         let mut files = Vec::new();
@@ -2474,6 +2484,7 @@ impl Node {
         if let Ok(mut c) = self.copies.lock() {
             if let Some(x) = c.get_mut(&(index.uuid.clone(), shard)) {
                 x.published = ver;
+                x.fenced = term;
             }
         }
         let s0 = self.sm.get();
@@ -2539,6 +2550,12 @@ impl Node {
                     .get(shard as usize)
                     .is_some_and(|r| r.primary.as_deref() == Some(self.conf.id.as_str()))
         })
+    }
+
+    /// Whether this node has published a manifest of the term `term` of the shard.
+    fn fenced(&self, uuid: &str, shard: u32, term: u64) -> bool {
+        let copies = self.copies.lock();
+        copies.is_ok_and(|c| c.get(&(uuid.to_string(), shard)).is_some_and(|c| c.fenced == term))
     }
 
     fn is_local_primary(&self, uuid: &str, shard: u32) -> bool {
@@ -5058,6 +5075,13 @@ impl<'a> Replicas<'a> {
             })?;
             crate::obs::count("wal_writes_total", &[("index", &index.name)], 1);
         } else if started_acked == 0 {
+            self.publish = true;
+        }
+        // a former primary that is cut off from the masters, but not from the store, may still publish what it could not
+        // replicate, under the same numbers as the operations of this term: a recovery would take its manifest and leave
+        // out the journals up to there. The first operations of a term are acknowledged with a manifest of the term,
+        // which comes after all of the terms before it (ADR-0032)
+        if r.term > 1 && !n.fenced(uuid, sh, r.term) {
             self.publish = true;
         }
         Ok(())

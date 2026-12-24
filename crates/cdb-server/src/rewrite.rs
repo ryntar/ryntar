@@ -108,6 +108,45 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
     Ok(out)
 }
 
+/// Whether a query of this name holds fields, texts or parameters and no queries: what is in it may be called as a query
+/// is (`{"term": {"parent_id": "a"}}`).
+fn is_leaf(query: &str) -> bool {
+    matches!(
+        query,
+        "term"
+            | "terms_set"
+            | "range"
+            | "prefix"
+            | "wildcard"
+            | "regexp"
+            | "fuzzy"
+            | "exists"
+            | "ids"
+            | "match"
+            | "match_phrase"
+            | "match_phrase_prefix"
+            | "match_bool_prefix"
+            | "match_all"
+            | "match_none"
+            | "multi_match"
+            | "combined_fields"
+            | "query_string"
+            | "simple_query_string"
+            | "intervals"
+            | "span_term"
+            | "geo_distance"
+            | "geo_bounding_box"
+            | "geo_polygon"
+            | "geo_grid"
+            | "shape"
+            | "distance_feature"
+            | "rank_feature"
+            | "sparse_vector"
+            | "semantic"
+            | "script"
+    )
+}
+
 /// `percolate` queries anywhere in a query tree.
 fn percolate(
     srv: &Server,
@@ -125,8 +164,10 @@ fn percolate(
             *v = crate::percolate::rewrite(srv, default_index.unwrap_or("_all"), &x, slots)?;
         }
         J::Object(o) => {
-            for x in o.values_mut() {
-                percolate(srv, x, default_index, slots, depth + 1)?;
+            for (k, x) in o.iter_mut() {
+                if !is_leaf(k) && k != "terms" && k != "geo_shape" {
+                    percolate(srv, x, default_index, slots, depth + 1)?;
+                }
             }
         }
         J::Array(a) => {
@@ -220,6 +261,7 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
                         }
                     }
                     "geo_shape" => indexed_shape(srv, x)?,
+                    k if is_leaf(k) => {}
                     _ => query(srv, x, default_index, depth + 1)?,
                 }
             }

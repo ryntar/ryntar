@@ -440,7 +440,12 @@ fn snapshot_api_on_a_single_node() {
         (Some("two"), Some(0))
     );
     assert!(page["next"].is_null());
-    let st = good(&s, "GET", "/_snapshot/r/two/_status", J::Null);
+    // (it is in the repository a moment before it is no longer one that runs)
+    let mut st = good(&s, "GET", "/_snapshot/r/two/_status", J::Null);
+    while st["snapshots"][0]["state"] == "STARTED" {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        st = good(&s, "GET", "/_snapshot/r/two/_status", J::Null);
+    }
     let st = &st["snapshots"][0];
     assert_eq!(
         (st["state"].as_str(), st["shards_stats"]["done"].as_u64()),

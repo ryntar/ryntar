@@ -547,7 +547,8 @@ fn values_rows_and_ties_have_limits() {
     let index = json!({"mappings": {
         "dynamic_templates": [{"all": {"match": "auto_*", "mapping": {"store": false}}}],
         "properties": {"k": {"type": "keyword"}, "short": {"type": "keyword", "ignore_above": 10},
-            "off": {"type": "keyword", "index": false}, "n": {"type": "long"}}}});
+            "off": {"type": "keyword", "index": false}, "n": {"type": "long"},
+            "bare": {"type": "keyword", "index": false, "doc_values": false}}}});
     assert_eq!(call("PUT", "/v", &index.to_string()).0, 200);
 
     // a term has at most 32,766 bytes
@@ -559,7 +560,14 @@ fn values_rows_and_ties_have_limits() {
         why.starts_with("Document contains at least one immense term in field=\"k\""),
         "{why}"
     );
-    for d in [json!({"short": long}), json!({"off": long}), json!({"k": &long[1..]})] {
+    // (nor has a doc value: `off` has these)
+    assert_eq!(call("PUT", "/v/_doc/1", &json!({"off": long}).to_string()).0, 400);
+    for d in [
+        json!({"short": long}),
+        json!({"bare": long}),
+        json!({"off": &long[1..]}),
+        json!({"k": &long[1..]}),
+    ] {
         assert_eq!(
             call("PUT", "/v/_doc/1?refresh=true", &d.to_string()).0,
             201 - (d != json!({"short": long})) as u16
@@ -791,4 +799,114 @@ fn documents_that_are_large_in_one_place() {
     assert_eq!(status, 201, "{r}");
     let r = call("GET", "/a/_count?q=t:last", "").1;
     assert_eq!(r["count"], 1, "{r}");
+}
+
+/// A field may be called as a query is (as Elasticsearch 9.5.7 answers these).
+#[test]
+fn fields_named_like_queries() {
+    let srv = crate::oracle::server();
+    let call = |m: &str, p: &str, b: &str| call(&srv, &format!("{m} {p}"), b);
+    let names = ["parent_id", "has_child", "has_parent", "percolate", "rule", "terms"];
+    let props: serde_json::Map<String, J> = names
+        .iter()
+        .map(|n| (n.to_string(), json!({"type": "keyword"})))
+        .collect();
+    let index = json!({"mappings": {"properties": props}});
+    assert_eq!(call("PUT", "/q", &index.to_string()).0, 200);
+    let doc: serde_json::Map<String, J> = names.iter().map(|n| (n.to_string(), json!("a"))).collect();
+    assert_eq!(
+        call("PUT", "/q/_doc/1?refresh=true", &J::Object(doc).to_string()).0,
+        201
+    );
+    for f in names {
+        for q in [
+            json!({"term": {f: "a"}}),
+            json!({"term": {f: {"value": "a"}}}),
+            json!({"match": {f: "a"}}),
+            json!({"terms": {f: ["a"]}}),
+            json!({"prefix": {f: "a"}}),
+            json!({"range": {f: {"gte": "a"}}}),
+            json!({"bool": {"filter": {"term": {f: "a"}}}}),
+            json!({"constant_score": {"filter": {"bool": {"must": [{"wildcard": {f: "a*"}}]}}}}),
+        ] {
+            let (status, r) = call("POST", "/q/_search", &json!({ "query": q }).to_string());
+            assert_eq!((status, &r["hits"]["total"]["value"]), (200, &json!(1)), "{q}: {r}");
+        }
+    }
+}
+
+/// Work that nothing bounded: it ends at the `timeout`, or with an error.
+#[test]
+fn work_without_an_end_ends() {
+    let srv = crate::oracle::server();
+    let call = |m: &str, p: &str, b: &J| call(&srv, &format!("{m} {p}"), &b.to_string());
+    let quick = |t: std::time::Instant| assert!(t.elapsed().as_secs() < 40, "{:?}", t.elapsed());
+    let now = std::time::Instant::now;
+
+    // the runtime fields of the hits
+    for i in 0..200 {
+        assert_eq!(
+            call("PUT", &format!("/w/_doc/{i}"), &json!({"n": [1, 2, 3], "i": i})).0,
+            201
+        );
+    }
+    assert_eq!(call("POST", "/w/_refresh", &json!({})).0, 200);
+    let slow = json!({"size": 200, "_source": false, "fields": ["r"], "runtime_mappings": {"r": {"type": "long",
+        "script": "long s = 0; for (int i = 0; i < 300000; ++i) { s += i } emit(s)"}}});
+    let t = now();
+    let (status, r) = call("POST", "/w/_search?timeout=1s", &slow);
+    assert_eq!((status, &r["timed_out"]), (200, &json!(true)));
+    assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+    let hits = r["hits"]["hits"].as_array().unwrap();
+    assert!(
+        hits.len() == 200 && hits.iter().all(|h| h.get("_source").is_none()),
+        "{}",
+        hits[199]
+    );
+    let t = now();
+    let (status, r) = call("POST", "/w/_search", &slow);
+    assert_eq!(status, 400, "{r}");
+    quick(t);
+    let few = json!({"size": 2, "fields": ["r"], "runtime_mappings": {"r": {"type": "long", "script": "emit(7)"}}});
+    let r = call("POST", "/w/_search", &few).1;
+    assert_eq!(r["hits"]["hits"][1]["fields"]["r"], json!([7]), "{r}");
+    // a list of emitted values in itself
+    let cycle = json!({"runtime_mappings": {"r": {"type": "long", "script": "emit(__emitted)"}}, "fields": ["r"]});
+    assert_eq!(call("POST", "/w/_search", &cycle).0, 400);
+
+    // the combinations of a composite
+    let many: Vec<u32> = (0..1000).collect();
+    assert_eq!(call("PUT", "/c/_doc/1?refresh=true", &json!({ "n": many })).0, 201);
+    let composite = |sources: usize| {
+        let s: Vec<J> = (0..sources)
+            .map(|i| json!({format!("s{i}"): {"terms": {"field": "n"}}}))
+            .collect();
+        json!({"size": 0, "aggs": {"c": {"composite": {"size": 3, "sources": s}}}})
+    };
+    let t = now();
+    let (status, r) = call("POST", "/c/_search", &composite(6));
+    assert_eq!(status, 400, "{r}");
+    quick(t);
+    let (status, r) = call("POST", "/c/_search", &composite(2));
+    let page = r["aggregations"]["c"]["buckets"].as_array().map(Vec::len);
+    assert_eq!((status, page), (200, Some(3)), "{r}");
+
+    // a pipeline
+    let inner = json!({"foreach": {"field": "b", "processor": {"gsub": {"field": "t", "pattern": "[xy]z", "replacement": ""}}}});
+    let p = json!({"processors": [{"foreach": {"field": "a", "ignore_failure": true, "processor": inner}}]});
+    let doc = json!({"a": vec![1; 1000], "b": vec![1; 1000], "t": "x".repeat(1 << 20)});
+    let t = now();
+    let body = json!({"pipeline": p, "docs": [{ "_source": doc }]});
+    let (status, r) = call("POST", "/_ingest/pipeline/_simulate", &body);
+    assert_eq!(status, 200);
+    assert_eq!(
+        r["docs"][0]["error"]["type"], "timeout_exception",
+        "{}",
+        r["docs"][0]["error"]
+    );
+    quick(t);
+    assert_eq!(call("PUT", "/_ingest/pipeline/p", &p).0, 200);
+    let t = now();
+    assert!(call("PUT", "/w/_doc/x?pipeline=p", &doc).0 >= 400);
+    quick(t);
 }

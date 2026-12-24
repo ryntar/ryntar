@@ -4651,6 +4651,9 @@ fn collect_rare(
     Ok(())
 }
 
+/// So many combinations of the values of its sources a document may have for a `composite`: some seconds of work.
+const MAX_COMBINATIONS: usize = 100_000_000;
+
 /// A row of a composite or `multi_terms` aggregation in a segment where a source may hold several values:
 /// the document is counted once in the bucket of every combination of the distinct keys of its sources.
 #[allow(clippy::too_many_arguments)]
@@ -4683,9 +4686,22 @@ fn collect_combos(
         }
         keys.push(of_source);
     }
+    let all = keys.iter().fold(1usize, |n, k| n.saturating_mul(k.len()));
+    if all > MAX_COMBINATIONS {
+        return Err(EsError::illegal(format!(
+            "a document has more than [{MAX_COMBINATIONS}] combinations of the values of the sources of [{}]",
+            d.name
+        )));
+    }
     // every combination, the last source varying fastest
     let mut at = vec![0usize; keys.len()];
+    let mut turn = 0u32;
     loop {
+        turn += 1;
+        if turn.is_multiple_of(4096) {
+            crate::util::in_time();
+            crate::memgov::tick("<agg>");
+        }
         crate::memgov::made(of_key, "<agg>");
         let key: Vec<Option<TKey>> = at.iter().zip(&keys).map(|(i, k)| k[*i].clone()).collect();
         if size == usize::MAX && map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {

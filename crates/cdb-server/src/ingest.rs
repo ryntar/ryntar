@@ -246,7 +246,29 @@ struct Cx<'a> {
     nested: &'a std::cell::Cell<usize>,
     /// processors this document (of a simulation: the request) went through
     ran: &'a std::cell::Cell<usize>,
+    /// when its time is over
+    until: std::time::Instant,
 }
+
+/// The time a document (of a simulation: the request) may take in its pipelines. Nothing of what they do takes that
+/// long but on purpose, or by mistake.
+const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+
+/// An error once the time of [`Cx::until`] is over.
+fn on_time(until: std::time::Instant) -> EsResult<()> {
+    if std::time::Instant::now() < until {
+        return Ok(());
+    }
+    let mut e = bad(format!(
+        "the document took more than [{}s] in its pipelines",
+        MAX_TIME.as_secs()
+    ));
+    e.typ = OUT_OF_TIME.into();
+    Err(e)
+}
+
+/// The type of the error of [`on_time`]: no `ignore_failure` or `on_failure` goes on after it.
+const OUT_OF_TIME: &str = "timeout_exception";
 
 /// More processors for one document are refused: `foreach` in `foreach` multiplies the lengths of lists.
 const MAX_RUN: usize = 5_000_000;
@@ -603,6 +625,7 @@ fn run_list(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 "the document went through more than [{MAX_RUN}] processors"
             )));
         }
+        on_time(cx.until)?;
         // (a processor may double what the one before made)
         crate::memgov::check_search("<ingest>")?;
         let (kind, cfg) = p
@@ -619,7 +642,7 @@ fn run_list(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             Ok(Step::Terminate) => return Ok(Step::Terminate),
             Ok(Step::Reroute) => return Ok(Step::Reroute),
             Ok(Step::Next) => {}
-            Err(e) if out_of_memory(&e) => return Err(e),
+            Err(e) if out_of_memory(&e) || e.typ == OUT_OF_TIME => return Err(e),
             Err(e) => {
                 if flag(cfg, "ignore_failure", false) {
                     continue;
@@ -899,6 +922,9 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             };
             let allow_duplicates = flag(cfg, "allow_duplicates", true);
             for v in add {
+                if !allow_duplicates {
+                    on_time(cx.until)?;
+                }
                 if allow_duplicates || !list.contains(&v) {
                     list.push(v);
                 }
@@ -982,6 +1008,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     let inner = Cx {
                         nested: cx.nested,
                         ran: cx.ran,
+                        until: cx.until,
                         srv: cx.srv,
                         depth: cx.depth + 1,
                     };
@@ -2457,6 +2484,7 @@ fn run(srv: &Server, requested: Option<&str>, index: &str, id: Option<&str>, sou
         depth: 0,
         nested: &nested,
         ran: &ran,
+        until: std::time::Instant::now() + MAX_TIME,
     };
     let mut seen = vec![index.to_string()];
     let mut queue: std::collections::VecDeque<String> = names.into();
@@ -2638,6 +2666,7 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
         depth: 0,
         nested: &nested,
         ran: &ran,
+        until: std::time::Instant::now() + MAX_TIME,
     };
     let mut out = Vec::with_capacity(docs.len());
     for d in docs {

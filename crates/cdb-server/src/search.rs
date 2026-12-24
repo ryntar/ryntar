@@ -995,7 +995,7 @@ impl SearchReq {
     }
 
     /// When the shards stop: at the `timeout`, or with the work the search is a part of.
-    fn end(&self) -> Option<Instant> {
+    pub(crate) fn end(&self) -> Option<Instant> {
         self.deadline.into_iter().chain(self.until).min()
     }
 
