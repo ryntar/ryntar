@@ -1026,6 +1026,47 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
     );
     let (err, _) = mcp_run(&server, root, "const a = []; for (;;) a.push('x'.repeat(1000))");
     assert!(err);
+    // nor does a built-in function run on when the time is over: not over a length with nothing behind it, not over
+    // long strings and numbers
+    let every = |of: &str| {
+        format!(
+            "const names = Object.getOwnPropertyNames(Array.prototype).filter(k => k !== 'constructor' && \
+             typeof Array.prototype[k] === 'function'); const k = names[N]; if (k === undefined) return 'no more'; \
+             let turn = 0; const long = {of}; let r = Array.prototype[k].call(long, (a) => a, 0); \
+             if (r && r.next) for (const x of r) {{}} return k;"
+        )
+    };
+    let mut codes = vec![
+        "return [].concat({length: 2**53-1, [Symbol.isConcatSpreadable]: true}).length".to_string(),
+        "const a = []; a.length = 4e9; return [a].flat().length".into(),
+        "const a = []; a.length = 4e9; return new Set(a).size".into(),
+        "const a = []; a.length = 4e9; return JSON.stringify(1, a)".into(),
+        "const a = []; a.length = 4e9; a.splice(0, 4e9); return 1".into(),
+        "return 'a'.repeat(1e7).indexOf('a'.repeat(5e6) + 'b')".into(),
+        "return 'a'.repeat(1e7).lastIndexOf('b' + 'a'.repeat(5e6))".into(),
+        "return 'a'.repeat(1e7).includes('a'.repeat(5e6) + 'b')".into(),
+        "return 'a'.repeat(1e7).split('a'.repeat(5e6) + 'b').length".into(),
+        "return 'a'.repeat(1e7).replaceAll('a'.repeat(5e6) + 'b', '').length".into(),
+        "const a = 'a'.repeat(5e6) + 'b', b = 'a'.repeat(5e6) + 'b'; for (;;) if (a !== b) return 1".into(),
+        "const a = 'a'.repeat(5e6), l = []; for (let i = 0; i < 1e5; i++) l.push(i % 2 ? a : a + 'b'); l.sort()".into(),
+        "const n = (1n << 1000000n) - 1n; let x = 0n; for (;;) x = n * n % 7n".into(),
+        "const n = (1n << 1000000n) - 1n; for (;;) String(n)".into(),
+    ];
+    for i in 0..45 {
+        for of in [
+            "{get length() { return turn++ ? 2**53-1 : 0 }}",
+            "{length: 2**53-1}",
+            "[]; long.length = 4e9",
+        ] {
+            codes.push(every(of).replace('N', &i.to_string()));
+        }
+    }
+    for code in codes {
+        let t = Instant::now();
+        let (_, text) = mcp_run(&server, root, &code);
+        let took = t.elapsed();
+        assert!(took < Duration::from_secs(4), "{code}: {took:?}: {text}");
+    }
     let (err, text) = mcp_run(&server, root, "return 1 + 1");
     assert_eq!((err, text.as_str()), (false, "2"));
     // the server still answers
