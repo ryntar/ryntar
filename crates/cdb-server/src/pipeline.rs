@@ -192,15 +192,18 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
             }
         }
         "derivative" => Op::Derivative {
-            unit_ms: match v.get("unit").and_then(|x| x.as_str()) {
+            unit_ms: match v.get("unit") {
                 None => None,
-                Some(u) => Some(
-                    crate::util::parse_duration(u)
-                        .or_else(|| crate::util::parse_duration(&format!("1{u}")))
-                        .map(|d| d.as_millis() as f64)
-                        .filter(|ms| *ms > 0.0)
-                        .ok_or_else(|| EsError::illegal(format!("failed to parse [unit] of [derivative]: [{u}]")))?,
+                Some(J::String(u)) => Some(
+                    crate::aggs::calendar_unit(u)
+                        .or_else(|| crate::util::parse_duration(u).map(|d| d.as_millis() as f64))
+                        .ok_or_else(|| {
+                            EsError::illegal(format!(
+                                "failed to parse setting [DerivativePipelineAggregationBuilder.unit] with value [{u}] as a time value: unit is missing or unrecognized"
+                            ))
+                        })?,
                 ),
+                Some(_) => return Err(EsError::parsing("[derivative] unexpected value of [unit]").at_value("unit")),
             },
         },
         "serial_diff" => {

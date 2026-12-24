@@ -267,7 +267,85 @@ pub(crate) fn check_create_body(body: &J) -> EsResult<()> {
             _ => return bad(format!("unknown key [{k}] for create index")),
         }
     }
+    check_mapping_body(&body["mappings"])
+}
+
+/// Whether an index can be made of `body`, with everything that comes from its templates; the error, and whether it is
+/// one of the mapping.
+pub(crate) fn check_index_body(body: &J) -> Result<(), (bool, Box<EsError>)> {
+    let other = |e: EsError| (false, Box::new(e));
+    let of_mapping = |e: EsError| (true, Box::new(e));
+    check_read_block(&body["settings"]).map_err(other)?;
+    let settings = Settings::parse(&body["settings"], util::uuid(), util::now_ms()).map_err(other)?;
+    let files = crate::analysis_files::collect(&settings.analysis).map_err(other)?;
+    let analyzers =
+        crate::analysis::Registry::new(&settings.analysis, settings.analysis_version, &files).map_err(other)?;
+    check_mapping_body(&body["mappings"]).map_err(of_mapping)?;
+    let mapping = Mapping::from_json(&body["mappings"]).map_err(of_mapping)?;
+    crate::nested::check_fields_limit(&mapping, &settings).map_err(of_mapping)?;
+    crate::index::check_analyzers(&mapping, &analyzers).map_err(of_mapping)?;
+    for (alias, def) in body["aliases"].as_object().into_iter().flatten() {
+        if let Some(f) = def.get("filter") {
+            check_alias_filter(alias, f).map_err(other)?;
+        }
+    }
     Ok(())
+}
+
+/// Refuses a mapping of a request with something on its first level that is none of a mapping, or that is not done.
+pub(crate) fn check_mapping_body(m: &J) -> EsResult<()> {
+    let failed = |why: String| {
+        let mut e = EsError::mapper_parsing(format!("Failed to parse mapping: {why}"));
+        e.extra
+            .push(("caused_by".into(), J::Object(EsError::mapper_parsing(why).cause())));
+        Err(e)
+    };
+    let Some(o) = m.as_object() else { return Ok(()) };
+    let mut unknown = Vec::new();
+    for (k, v) in o {
+        match k.as_str() {
+            "properties" => {
+                if !v.is_object() && v.as_array().is_none_or(|a| !a.is_empty()) {
+                    return failed("properties must be a map type".into());
+                }
+            }
+            "dynamic_templates" => {
+                if !v.is_array() {
+                    return failed("Dynamic template syntax error. An array of named objects is expected.".into());
+                }
+            }
+            "runtime" => {
+                if v.as_object().is_none_or(|r| !r.is_empty()) {
+                    return Err(EsError::unsupported(
+                        "[runtime] fields of a mapping (they can be defined in a search, as [runtime_mappings])",
+                    ));
+                }
+            }
+            "dynamic"
+            | "date_detection"
+            | "numeric_detection"
+            | "dynamic_date_formats"
+            | "_meta"
+            | "_source"
+            | "_routing"
+            | "_field_names"
+            | "_data_stream_timestamp"
+            | "subobjects"
+            | "enabled"
+            | "_size" => {}
+            _ => unknown.push(format!(
+                "[{k} : {}]",
+                v.as_str().map_or_else(|| v.to_string(), String::from)
+            )),
+        }
+    }
+    match unknown.is_empty() {
+        true => Ok(()),
+        false => failed(format!(
+            "Root mapping definition has unsupported parameters:  {}",
+            unknown.join(" ")
+        )),
+    }
 }
 
 /// The answer of `GET /{index}/_doc/{id}` for a document: (source, sequence number, version, routing).
@@ -367,7 +445,9 @@ pub(crate) fn mapping_body(req: &Request) -> EsResult<J> {
     if req.body.is_empty() {
         return Err(EsError::new(400, "parse_exception", "request body is required"));
     }
-    body_json(req)
+    let body = body_json(req)?;
+    check_mapping_body(&body)?;
+    Ok(body)
 }
 
 /// What Elasticsearch requires of the body of `_bulk` before it reads a line: there is one, and it ends with a newline.
@@ -2040,13 +2120,38 @@ impl Server {
             }
             "PUT" | "POST" => {
                 let name = name.ok_or_else(missing_name)?;
-                let body = Arc::new(crate::ixsettings::of_template(kind, name, body_json(req)?)?);
+                let body = crate::templates::read(kind, body_json(req)?)?;
+                let body = Arc::new(crate::ixsettings::of_template(kind, name, body)?);
                 let create = req.flag("create");
-                self.templates_update(|t| t.put(kind, name, body.clone(), create))
+                // (made outside of the lock of the catalog: the analysis of a template may take long)
+                let seen = self.templates();
+                let streams: Vec<String> = self.meta(crate::datastream::SECTION).into_keys().collect();
+                guarded_reading(|| {
+                    let mut new = seen.clone();
+                    new.put(kind, name, body.clone(), create)?;
+                    seen.check(kind, name, &body)?;
+                    new.check_streams(&seen, &streams, |left| {
+                        format!("composable template [{name}] would cause data streams [{left}] to no longer match a data stream template")
+                    })
+                })?;
+                self.templates_update(|t| {
+                    // (one it is composed with may have changed meanwhile)
+                    if t.component != seen.component || t.index != seen.index {
+                        t.check(kind, name, &body)?;
+                    }
+                    t.put(kind, name, body.clone(), create)
+                })
             }
             "DELETE" => {
                 let name = name.ok_or_else(missing_name)?;
-                self.templates_update(|t| t.delete(kind, name))
+                let streams: Vec<String> = self.meta(crate::datastream::SECTION).into_keys().collect();
+                self.templates_update(|t| {
+                    let before = t.clone();
+                    t.delete(kind, name)?;
+                    t.check_streams(&before, &streams, |left| {
+                        format!("unable to remove composable templates [{name}] as they are in use by a data streams [{left}]")
+                    })
+                })
             }
             m => Err(EsError::new(
                 405,
@@ -2387,6 +2492,11 @@ impl Server {
                     format!("Invalid index name [{name}], already exists as alias"),
                 ));
             }
+            if crate::datastream::is_in(&cat.meta, name) {
+                return Err(crate::datastream::name_taken(&format!(
+                    "data stream [{name}] conflicts with index"
+                )));
+            }
             check_own_aliases(name, aliases.into_iter().flatten().map(|a| a.0))?;
             for a in aliases.into_iter().flatten() {
                 check_alias_name(cat, a.0)?;
@@ -2457,7 +2567,7 @@ impl Server {
         let body = body_json(req)?;
         check_create_body(&body)?;
         let body = crate::ixsettings::of_index(body)?;
-        if let Some(t) = self.templates().data_stream_template(name) {
+        if let Some(t) = self.with_templates(|t| t.data_stream_template(name)) {
             return Err(EsError::illegal(format!(
                 "cannot create index with name [{name}], because it matches with template [{t}] that creates data streams only, use create data stream api instead"
             )));
@@ -2858,6 +2968,7 @@ impl Server {
         if let Some(i) = self.cat().write_index(name)? {
             return Ok(i);
         }
+        self.with_templates(|t| t.check_auto_create(name))?;
         match self.create_index_inner(name, &J::Null) {
             Ok(i) => Ok(i),
             Err(e) if e.typ == "resource_already_exists_exception" => self

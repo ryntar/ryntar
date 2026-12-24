@@ -338,7 +338,8 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
         // (these methods only: another one of the same path would be a user of that name)
         return match (method, parts) {
             ("GET" | "HEAD", ["_security", "_authenticate"])
-            | ("GET" | "POST", ["_security", "user", "_has_privileges"]) => Role::None,
+            | ("GET" | "POST", ["_security", "user", "_has_privileges"])
+            | ("PUT" | "POST", ["_security", "user", "_password"]) => Role::None,
             _ => Role::Admin,
         };
     }

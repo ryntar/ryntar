@@ -66,13 +66,60 @@ pub fn inputs(v: &J) -> Result<Vec<(String, i64)>, String> {
     })
 }
 
-/// Values at a dotted path of a source document.
-fn at<'a>(v: &'a J, path: &str) -> Option<&'a J> {
-    if let Some(x) = v.get(path) {
-        return Some(x);
+/// A completion field of an index: where in a document its values are.
+struct Inputs {
+    paths: Vec<String>,
+}
+
+impl Inputs {
+    /// Those of `field`, which may be an alias.
+    fn of(m: &crate::mapping::Mapping, field: &str) -> EsResult<Inputs> {
+        let f = m
+            .get(field)
+            .filter(|f| !f.hidden)
+            .ok_or_else(|| EsError::illegal(format!("no mapping found for field [{field}]")))?;
+        let f = f.alias_of.as_deref().and_then(|t| m.get(t)).unwrap_or(f);
+        if f.declared.as_deref() != Some("completion") {
+            return Err(EsError::illegal(format!(
+                "Field [{field}] is not a completion suggest field"
+            )));
+        }
+        if f.nested.is_some() {
+            return Err(EsError::unsupported(format!(
+                "completion suggestions on [{field}], a field of nested objects"
+            )));
+        }
+        let paths = [&f.source_path].into_iter().chain(&f.copy_from).cloned().collect();
+        Ok(Inputs { paths })
     }
-    let (head, rest) = path.split_once('.')?;
-    at(v.get(head)?, rest)
+
+    fn read(&self, source: &J) -> Vec<(String, i64)> {
+        let mut found = Vec::new();
+        for p in &self.paths {
+            crate::hitfields::source_values(source, p, &mut found);
+        }
+        found.into_iter().flat_map(|v| inputs(v).unwrap_or_default()).collect()
+    }
+}
+
+/// A number of an option that counts something.
+fn count(o: &Map<String, J>, key: &str, default: usize) -> EsResult<usize> {
+    let n = match o.get(key) {
+        None => return Ok(default),
+        Some(J::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Some(J::String(s)) => s.trim().parse().ok(),
+        Some(_) => None,
+    };
+    match n {
+        Some(n) if n > i32::MAX as i64 => Err(EsError::x_content(format!(
+            "[{{pos}}] Numeric value ({n}) out of range of int (-2147483648 - 2147483647)"
+        ))
+        .at_value(key)),
+        Some(n) if n > 0 => Ok(n as usize),
+        Some(n) if key == "shard_size" => Err(EsError::illegal(format!("ShardSize must be positive but was: {n}"))),
+        Some(_) => Err(EsError::illegal(format!("{key} must be positive"))),
+        None => Err(EsError::parsing(format!("suggester parsing failed on [{key}]")).at_value(key)),
+    }
 }
 
 /// Runs the suggesters of `suggest` over `index` and returns the `suggest` section of the response.
@@ -131,7 +178,22 @@ fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) 
     }) {
         return Err(EsError::unsupported(format!("completion suggestion option [{k}]")));
     }
-    let size = c.get("size").and_then(|x| x.as_u64()).unwrap_or(5) as usize;
+    let none = Map::new();
+    let size = count(c.as_object().unwrap_or(&none), "size", 5)?;
+    // (an index without the field has no options; it is an error when none has it)
+    let mut fields: std::collections::HashMap<String, Inputs> = Default::default();
+    let mut wrong = None;
+    for i in crate::join::indices_of(srv, index)? {
+        match Inputs::of(&i.mapping(), field) {
+            Ok(f) => {
+                fields.insert(i.name.clone(), f);
+            }
+            Err(e) => wrong = wrong.or(Some(e)),
+        }
+    }
+    if let Some(e) = wrong.filter(|_| fields.is_empty()) {
+        return Err(e);
+    }
     let skip_dups = c.get("skip_duplicates").and_then(|x| x.as_bool()).unwrap_or(false);
     let prefix = analyze(text);
     let found = crate::join::search_in(
@@ -172,9 +234,11 @@ fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) 
             }
             v => v.clone(),
         };
-        let Some(v) = at(&src, field) else { continue };
-        let best = inputs(v)
-            .unwrap_or_default()
+        let Some(f) = h["_index"].as_str().and_then(|i| fields.get(i)) else {
+            continue;
+        };
+        let best = f
+            .read(&src)
             .into_iter()
             .filter(|(i, _)| analyze(i).starts_with(&prefix))
             .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)));
@@ -311,7 +375,8 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
         .and_then(|x| x.as_str())
         .ok_or_else(|| EsError::illegal("[field] is a required option for a term suggestion"))?;
     let num = |k: &str, d: f64| o.get(k).and_then(|x| x.as_f64()).unwrap_or(d);
-    let size = num("size", 5.0) as usize;
+    let size = count(o, "size", 5)?;
+    count(o, "shard_size", size)?;
     let max_edits = num("max_edits", 2.0) as usize;
     if !(1..=2).contains(&max_edits) {
         return Err(EsError::illegal("Illegal max_edits value: must be 1 or 2"));
@@ -484,16 +549,21 @@ pub fn reduce(defs: &J, parts: Vec<J>) -> J {
         };
         let size = kind.get("size").and_then(|x| x.as_u64()).unwrap_or(5) as usize;
         let mut entries: Vec<J> = Vec::new();
+        // (where the option of a text is, by entry)
+        let mut places: Vec<std::collections::HashMap<&str, usize>> = Vec::new();
         for p in &parts {
             for (i, e) in p[name].as_array().into_iter().flatten().enumerate() {
                 if entries.len() <= i {
                     let mut e = e.clone();
                     e["options"] = json!([]);
                     entries.push(e);
+                    places.push(Default::default());
                 }
                 let opts = entries[i]["options"].as_array_mut().expect("options");
                 for o in e["options"].as_array().into_iter().flatten() {
-                    match opts.iter_mut().find(|x| x["text"] == o["text"]) {
+                    crate::util::paced(1);
+                    let text = o["text"].as_str().unwrap_or_default();
+                    match places[i].get(text).map(|at| &mut opts[*at]) {
                         Some(x) => {
                             if let (Some(a), Some(b)) = (x["freq"].as_u64(), o["freq"].as_u64()) {
                                 x["freq"] = json!(a + b);
@@ -502,7 +572,10 @@ pub fn reduce(defs: &J, parts: Vec<J>) -> J {
                                 x["score"] = o["score"].clone();
                             }
                         }
-                        None => opts.push(o.clone()),
+                        None => {
+                            places[i].insert(text, opts.len());
+                            opts.push(o.clone());
+                        }
                     }
                 }
             }

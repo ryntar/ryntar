@@ -14,7 +14,7 @@ use crate::api::Server;
 use crate::error::{EsError, EsResult};
 use crate::index::Index;
 
-const SECTION: &str = "data_streams";
+pub(crate) const SECTION: &str = "data_streams";
 /// By index: when it was rolled over, by the stream or alias it was the write index of. The age of an index in its
 /// lifecycle counts from there.
 pub(crate) const ROLLOVERS: &str = "rollovers";
@@ -152,6 +152,39 @@ fn add_backing(srv: &Server, name: &str, index: &str, doc: J, old: Option<&str>)
     told.map(|()| made)
 }
 
+fn valid_stream_name(name: &str) -> EsResult<()> {
+    const BAD: [char; 11] = [' ', '"', '*', ',', '/', '<', '>', '?', '\\', '|', '#'];
+    if name.chars().any(char::is_uppercase) {
+        return Err(EsError::illegal(format!("data_stream [{name}] must be lowercase")));
+    }
+    if name.contains(BAD) {
+        return Err(EsError::illegal(format!(
+            "data_stream [{name}] must not contain the following characters [' ','\"','*',',','/','<','>','?','\\','|']"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses the name of a stream that an index or an alias has: writes would go to one of them and searches to the other.
+pub(crate) fn name_is_free(cat: &crate::index::Catalog, name: &str) -> EsResult<()> {
+    let what = match () {
+        _ if cat.indices.contains_key(name) => format!("data stream [{name}] conflicts with index"),
+        _ if cat.aliases.contains_key(name) => format!("{name} (alias) conflicts with data stream"),
+        _ => return Ok(()),
+    };
+    Err(name_taken(&what))
+}
+
+pub(crate) fn name_taken(what: &str) -> EsError {
+    EsError::new(
+        400,
+        "illegal_state_exception",
+        format!(
+            "index, alias and data stream names need to be unique, but the following duplicates were found [{what}]"
+        ),
+    )
+}
+
 /// Creates the stream `name`; its template must exist and declare `data_stream`.
 pub fn create(srv: &Server, name: &str) -> EsResult<Arc<Index>> {
     if get(srv, name).is_some() {
@@ -161,14 +194,24 @@ pub fn create(srv: &Server, name: &str) -> EsResult<Arc<Index>> {
             format!("data_stream [{name}] already exists"),
         ));
     }
-    let Some(template) = srv.templates().data_stream_template(name) else {
+    let Some(template) = srv.with_templates(|t| t.data_stream_template(name)) else {
         return Err(EsError::illegal(format!(
             "no matching index template found for data stream [{name}]"
         )));
     };
+    valid_stream_name(name)?;
+    name_is_free(&srv.cat(), name)?;
     let backing = backing_name(name, 1);
     let doc = json!({"template": template, "generation": 1, "indices": [backing]});
-    add_backing(srv, name, &backing, doc, None)
+    let made = add_backing(srv, name, &backing, doc.clone(), None)?;
+    // (an index or an alias made meanwhile; one made from here on is refused for the stream. The masters look at both
+    // at once)
+    let taken = name_is_free(&srv.cat(), name);
+    if taken.is_err() && srv.meta_replace(SECTION, name, Some(&doc), None)? {
+        srv.delete_this_index(&made)?;
+        return taken.map(|()| made);
+    }
+    Ok(made)
 }
 
 /// The index a write to `name` goes to when `name` is a data stream (or would become one): `None` when it is
@@ -178,22 +221,28 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
     if existing.is_none() && (srv.cat().indices.contains_key(name) || srv.cat().aliases.contains_key(name)) {
         return Ok(None);
     }
-    if existing.is_none() && srv.templates().data_stream_template(name).is_none() {
+    if existing.is_none() && srv.with_templates(|t| t.data_stream_template(name)).is_none() {
         return Ok(None);
     }
     check_doc(name, create_op, source)?;
     let ds = match existing {
         Some(ds) => ds,
-        None => match create(srv, name) {
-            Ok(_) => get(srv, name).unwrap_or_default(),
-            Err(e) if e.typ == "resource_already_exists_exception" => get(srv, name).unwrap_or_default(),
-            Err(e) => return Err(e),
-        },
+        None => {
+            srv.with_templates(|t| t.check_auto_create(name))?;
+            match create(srv, name) {
+                Ok(_) => get(srv, name).unwrap_or_default(),
+                Err(e) if e.typ == "resource_already_exists_exception" => get(srv, name).unwrap_or_default(),
+                Err(e) => return Err(e),
+            }
+        }
     };
-    let last = indices_of(&ds).pop().unwrap_or_default();
+    let last = ds["indices"]
+        .as_array()
+        .and_then(|a| a.last()?.as_str())
+        .unwrap_or_default();
     srv.cat()
         .indices
-        .get(&last)
+        .get(last)
         .cloned()
         .map(Some)
         .ok_or_else(|| EsError::index_not_found(name))
@@ -294,7 +343,7 @@ impl Failed {
 
     /// Creates the stream `name` for the first of its documents that it takes (`docs`: the action and the source).
     pub fn create<'a>(&mut self, srv: &Server, name: &str, mut docs: impl Iterator<Item = (bool, Option<&'a [u8]>)>) {
-        if get(srv, name).is_some() || srv.templates().data_stream_template(name).is_none() {
+        if get(srv, name).is_some() || srv.with_templates(|t| t.data_stream_template(name)).is_none() {
             return;
         }
         if docs.any(|(create_op, source)| check_doc(name, create_op, source).is_ok()) {
@@ -526,14 +575,15 @@ pub fn write_of(srv: &Server, alias: &str) -> EsResult<(String, bool)> {
             format!("rollover target [{alias}] does not exist"),
         )
     })?;
-    let write = members
+    let write = members.iter().find(|(_, m)| m.is_write == Some(true));
+    // (the only member is written to unless the alias says that it is not)
+    let mut only = members
         .iter()
-        .find(|(_, m)| m.is_write == Some(true))
-        .map(|(i, _)| i.clone());
-    match write {
-        Some(w) => Ok((w, true)),
-        None if members.len() == 1 => Ok((members.keys().next().cloned().unwrap_or_default(), false)),
-        None => Err(EsError::illegal(format!(
+        .filter(|(_, m)| members.len() == 1 && m.is_write.is_none());
+    match (write, only.next()) {
+        (Some((w, _)), _) => Ok((w.clone(), true)),
+        (None, Some((w, _))) => Ok((w.clone(), false)),
+        (None, None) => Err(EsError::illegal(format!(
             "rollover target [{alias}] does not point to a write index"
         ))),
     }

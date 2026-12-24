@@ -2992,3 +2992,286 @@ fn runtime_fields_read_what_is_there() {
     assert_eq!(a["f"]["doc_count"], 2);
     assert_eq!(a["g"]["buckets"], json!({"a": {"doc_count": 1}, "b": {"doc_count": 2}}));
 }
+
+/// The layers of a template are joined as Elasticsearch joins them: a field is replaced, an object keeps its fields,
+/// dynamic templates are joined by their names, an alias is defined as a whole.
+#[test]
+fn layers_of_a_template() {
+    let s = crate::oracle::server();
+    let made = |a: J, b: J| {
+        for i in ["DELETE /tp-1", "DELETE /_index_template/t"] {
+            call(&s, i, "");
+        }
+        good(&s, "PUT /_component_template/a", &json!({"template": a}).to_string());
+        good(&s, "PUT /_component_template/b", &json!({"template": b}).to_string());
+        good(
+            &s,
+            "PUT /_index_template/t",
+            r#"{"index_patterns":"tp-*","composed_of":["a","b"]}"#,
+        );
+        good(&s, "PUT /tp-1", "");
+        good(&s, "GET /tp-1", "")["tp-1"].take()
+    };
+    let fields = |a: J, b: J| {
+        made(
+            json!({"mappings": {"properties": a}}),
+            json!({"mappings": {"properties": b}}),
+        )["mappings"]["properties"]
+            .take()
+    };
+    let long = || json!({"type": "long"});
+    let keyword = || json!({"type": "keyword"});
+    assert_eq!(
+        fields(
+            json!({"m": {"type": "date", "format": "yyyy"}}),
+            json!({"m": keyword()})
+        ),
+        json!({"m": keyword()})
+    );
+    assert_eq!(
+        fields(json!({"m": keyword()}), json!({"m": {"properties": {"a": long()}}})),
+        json!({"m": {"properties": {"a": long()}}})
+    );
+    assert_eq!(
+        fields(
+            json!({"m": {"properties": {"a": long(), "b": long()}}}),
+            json!({"m.a": keyword()})
+        ),
+        json!({"m": {"properties": {"a": keyword(), "b": long()}}})
+    );
+    assert_eq!(
+        fields(
+            json!({"m": {"type": "nested", "properties": {"a": long()}}}),
+            json!({"m": {"properties": {"b": long()}}})
+        ),
+        json!({"m": {"properties": {"a": long(), "b": long()}}})
+    );
+    let dynamic = |l: J| json!({"mappings": {"dynamic_templates": l}});
+    let of = |to: &str, m: J| json!({"match": to, "mapping": m});
+    let got = made(
+        dynamic(json!([{"x": of("a*", keyword())}, {"y": of("b*", long())}])),
+        dynamic(json!([{"z": of("c*", long())}, {"x": of("d*", long())}])),
+    );
+    assert_eq!(
+        got["mappings"]["dynamic_templates"],
+        json!([{"x": of("d*", long())}, {"y": of("b*", long())}, {"z": of("c*", long())}])
+    );
+    let got = made(
+        json!({"aliases": {"al": {"filter": {"term": {"a": 1}}, "routing": "1"}}, "settings": {"refresh_interval": "5s"}}),
+        json!({"aliases": {"al": {}}, "settings": {"refresh_interval": null}}),
+    );
+    assert_eq!(got["aliases"], json!({"al": {}}));
+    assert!(got["settings"]["index"].get("refresh_interval").is_none(), "{got}");
+}
+
+/// What no index can be made of is refused when the template is put, not at the first document months later.
+#[test]
+fn templates_are_checked_when_they_are_put() {
+    let s = crate::oracle::server();
+    let status = |line: &str, b: J| call(&s, line, &b.to_string()).0;
+    for t in [
+        json!({"mappings": {"properties": {"a": {"type": "nosuch"}}}}),
+        json!({"mappings": {"foo": 1}}),
+        json!({"mappings": {"properties": [1]}}),
+        json!({"mappings": {"properties": {"a": {"type": "text", "analyzer": "zz"}}}}),
+        json!({"settings": {"analysis": {"analyzer": {"x": {"type": "custom", "tokenizer": "nope"}}}}}),
+        json!({"settings": {"index.mapping.total_fields.limit": 1},
+            "mappings": {"properties": {"a": {"type": "long"}, "b": {"type": "long"}}}}),
+        json!({"aliases": {"al": {"filter": {"nosuch": {}}}}}),
+        json!({"mappings": {"runtime": {"r": {"type": "long"}}}}),
+    ] {
+        let mut legacy = t.clone();
+        legacy["index_patterns"] = json!(["q-*"]);
+        assert_eq!(status("PUT /_template/t", legacy), 400, "{t}");
+        assert_eq!(status("PUT /_component_template/t", json!({"template": t})), 400, "{t}");
+        let whole = json!({"index_patterns": ["q-*"], "template": t});
+        assert_eq!(status("PUT /_index_template/t", whole), 400, "{t}");
+    }
+    for b in [
+        json!({"index_patterns": ["q", null]}),
+        json!({"index_patterns": ["q"], "composed_of": {"a": 1}}),
+        json!({"index_patterns": ["q"], "composed_of": "zz"}),
+        json!({"index_patterns": ["q"], "foo": 1}),
+        json!({"index_patterns": ["q"], "template": 3}),
+        json!({"index_patterns": ["q"], "version": "x"}),
+        json!({"index_patterns": ["q"], "data_stream": {}, "template": {"lifecycle": {"data_retention": "7d"}}}),
+    ] {
+        assert_eq!(status("PUT /_index_template/t", b.clone()), 400, "{b}");
+    }
+    // a component that would break a template it is a part of
+    let of = |t: J| json!({"template": {"mappings": {"properties": t}}});
+    let analyzer = json!({"template": {"settings": {"analysis": {"analyzer": {"y": {"type": "standard"}}}}}});
+    good(&s, "PUT /_component_template/c", &analyzer.to_string());
+    let mut t = of(json!({"b": {"type": "text", "analyzer": "y"}}));
+    t["index_patterns"] = json!("q-*");
+    t["composed_of"] = json!("c");
+    good(&s, "PUT /_index_template/t", &t.to_string());
+    let (status, r) = call(&s, "PUT /_component_template/c", r#"{"template":{}}"#);
+    assert_eq!(status, 400);
+    let why = r["error"]["reason"].as_str().unwrap();
+    assert!(
+        why.starts_with("updating component template [c] results in invalid composable template [t]"),
+        "{why}"
+    );
+    // one that may be missing; no index of a write alone
+    good(
+        &s,
+        "PUT /_index_template/w",
+        r#"{"index_patterns":["w-*"],"composed_of":["zz"],"ignore_missing_component_templates":["zz"],"allow_auto_create":false}"#,
+    );
+    assert_eq!(call(&s, "PUT /w-1/_doc/1", r#"{"a":1}"#).0, 404);
+    good(&s, "PUT /w-1", "");
+    good(&s, "PUT /w-1/_doc/1", r#"{"a":1}"#);
+}
+
+/// The name of a data stream is that of nothing else, and it keeps its template.
+#[test]
+fn names_of_data_streams() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /ds-a", "");
+    good(&s, "PUT /x", r#"{"aliases":{"ds-b":{}}}"#);
+    good(
+        &s,
+        "PUT /_index_template/t",
+        r#"{"index_patterns":["ds-*"],"data_stream":{}}"#,
+    );
+    for n in ["ds-a", "ds-b", "ds-A", "ds-a,b"] {
+        assert_eq!(call(&s, &format!("PUT /_data_stream/{n}"), "").0, 400, "{n}");
+    }
+    good(&s, "PUT /_data_stream/ds-c", "");
+    assert_eq!(
+        call(&s, "PUT /_index_template/t", r#"{"index_patterns":["ds-*"]}"#).0,
+        400
+    );
+    assert_eq!(call(&s, "DELETE /_index_template/t", "").0, 400);
+    assert!(s.create_index_inner("ds-c", &J::Null).is_err());
+    good(&s, "DELETE /_data_stream/ds-c", "");
+    good(&s, "DELETE /_index_template/t", "");
+}
+
+/// An alias that says its only index is not written to has nothing to roll over.
+#[test]
+fn rollover_needs_a_write_index() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /r-000001", r#"{"aliases":{"r":{"is_write_index":false}}}"#);
+    assert_eq!(call(&s, "POST /r/_rollover", "").0, 400);
+    assert!(good(&s, "GET /_alias/r", "")["r-000001"].is_object());
+}
+
+/// Lookups are resolved wherever a query may stand, and a missing index is an error.
+#[test]
+fn lookups_in_every_query() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /x",
+        r#"{"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"},"b":{"type":"text"},
+        "v":{"type":"dense_vector","dims":2},"o":{"type":"nested","properties":{"k":{"type":"keyword"},"n":{"type":"long"}}}}}}"#,
+    );
+    good(&s, "PUT /l/_doc/1?refresh=true", r#"{"ks":["a","b"]}"#);
+    for (i, k) in ["a", "b", "c"].iter().enumerate() {
+        let d =
+            json!({"k": k, "n": i, "b": format!("red {k}"), "v": [1, i], "o": [{"k": k, "n": i}, {"k": "z", "n": 9}]});
+        good(&s, &format!("PUT /x/_doc/{i}?refresh=true"), &d.to_string());
+    }
+    let run = |index: &str| {
+        let of = json!({"index": index, "id": 1, "path": "ks"});
+        let q = json!({"terms": {"k": of}});
+        let mut deep = q.clone();
+        for _ in 0..29 {
+            deep = json!({"bool": {"filter": [deep]}});
+        }
+        let knn = json!({"field": "v", "query_vector": [1, 2], "k": 3, "num_candidates": 10, "filter": q});
+        [
+            json!({"query": deep}),
+            json!({"knn": knn}),
+            json!({"knn": [knn]}),
+            json!({"size": 0, "aggs": {"a": {"adjacency_matrix": {"filters": {"f": q}}}}}),
+            json!({"size": 0, "aggs": {"a": {"significant_terms": {"field": "k", "min_doc_count": 1, "background_filter": q}}}}),
+            json!({"query": {"match": {"b": "red"}}, "highlight": {"fields": {"b": {"highlight_query": {"bool": {
+                "should": [{"match": {"b": "a"}}], "filter": q}}}}}}),
+            json!({"sort": [{"o.n": {"nested": {"path": "o", "filter": {"terms": {"o.k": of}}}}}]}),
+        ]
+        .map(|b| (call(&s, "POST /x/_search", &b.to_string()), b))
+    };
+    let missing = json!(i64::MAX);
+    for (i, ((status, r), b)) in run("l").into_iter().enumerate() {
+        assert_eq!(status, 200, "{b}: {r}");
+        match i {
+            0..=2 => assert_eq!(r["hits"]["hits"].as_array().unwrap().len(), 2, "{b}: {r}"),
+            3 => assert_eq!(r["aggregations"]["a"]["buckets"][0]["doc_count"], 2, "{r}"),
+            6 => assert_eq!(r["hits"]["hits"][2]["sort"][0], missing, "{r}"),
+            _ => {}
+        }
+    }
+    for ((status, r), b) in run("nope") {
+        assert_eq!(
+            (status, &r["error"]["type"]),
+            (404, &json!("index_not_found_exception")),
+            "{b}: {r}"
+        );
+    }
+    let q = r#"{"query":{"terms":{"k":{"index":"l","id":"1","path":"ks"}}}}"#;
+    assert_eq!(good(&s, "POST /x/_validate/query", q)["valid"], true);
+    let q = r#"{"query":{"terms":{"k":{"index":"l","id":"1","path":"ks","foo":1}}}}"#;
+    assert_eq!(call(&s, "POST /x/_search", q).0, 400);
+}
+
+/// The suggester reads the values of a field where the mapping says they are.
+#[test]
+fn completion_of_every_field() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /x",
+        r#"{"mappings":{"properties":{"name":{"type":"text","fields":{"s":{"type":"completion"}}},"t":{"type":"text","copy_to":"c"},
+        "c":{"type":"completion"},"al":{"type":"alias","path":"c"},"k":{"type":"keyword"},"o":{"properties":{"s":{"type":"completion"}}}}}}"#,
+    );
+    good(
+        &s,
+        "PUT /x/_doc/1?refresh=true",
+        r#"{"name":["blue","Red fox"],"t":"red copy","o":[{"s":"x"},{"s":{"input":["red in","reed"],"weight":3}}]}"#,
+    );
+    let ask = |f: &str| {
+        let q = json!({"suggest": {"s": {"prefix": "re", "completion": {"field": f}}}});
+        call(&s, "POST /x/_search", &q.to_string())
+    };
+    for (f, want) in [
+        ("name.s", "Red fox"),
+        ("c", "red copy"),
+        ("al", "red copy"),
+        ("o.s", "red in"),
+    ] {
+        assert_eq!(ask(f).1["suggest"]["s"][0]["options"][0]["text"], want, "{f}");
+    }
+    assert_eq!((ask("k").0, ask("nope").0), (400, 400));
+}
+
+/// A unit of the calendar in `derivative` is as long as it is on average.
+#[test]
+fn derivative_by_calendar_units() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /x", r#"{"mappings":{"properties":{"t":{"type":"date"}}}}"#);
+    for (i, d) in ["2024-01-05", "2024-02-05", "2024-02-06"].iter().enumerate() {
+        good(
+            &s,
+            &format!("PUT /x/_doc/{i}?refresh=true"),
+            &json!({"t": d}).to_string(),
+        );
+    }
+    let ask = |unit: J| {
+        let q = json!({"size": 0, "aggs": {"h": {"date_histogram": {"field": "t", "calendar_interval": "month"},
+            "aggs": {"d": {"derivative": {"buckets_path": "_count", "unit": unit}}}}}});
+        call(&s, "POST /x/_search", &q.to_string())
+    };
+    for (unit, want) in [
+        ("day", 1.0 / 31.0),
+        ("1w", 7.0 / 31.0),
+        ("month", 30.436875 / 31.0),
+        ("1y", 365.2425 / 31.0),
+    ] {
+        let got = ask(json!(unit)).1["aggregations"]["h"]["buckets"][1]["d"]["normalized_value"].as_f64();
+        assert!((got.unwrap() - want).abs() < 1e-12, "{unit}: {got:?}");
+    }
+    assert_eq!((ask(json!("x")).0, ask(json!(5)).0), (400, 400));
+}

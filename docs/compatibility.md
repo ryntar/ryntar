@@ -95,7 +95,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `preference=_shards:N` | yes |
 | `?q=` with `df`, `default_operator`, `analyzer`, `lenient` on `_search` and `_count` (replaces the query of the body) | yes |
 | `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `slice` by `_id`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); any other key, `sort` among them, is refused; `wait_for_completion=false` and remote sources — no |
-| index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes, including data streams (a template with `data_stream`, then `PUT _data_stream/{name}` or a first write) |
+| index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes, including data streams (a template with `data_stream`, then `PUT _data_stream/{name}` or a first write), `allow_auto_create`, `ignore_missing_component_templates`; layers are joined and templates checked when they are put as in ES. Refused: `data_retention` and other options of `lifecycle` and `data_stream_options`, `runtime` fields of a mapping. `_source` and `_routing` of a mapping are accepted without effect: the source is kept whole, a routing is never required |
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
 | tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` | yes, for the one operation that can run in the background: `_forcemerge?wait_for_completion=false`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_cat/tasks` answers an empty table; `_tasks/_cancel` and `wait_for_completion=false` of `_reindex` / `_update_by_query` / `_delete_by_query` — no |
@@ -300,7 +300,7 @@ the parsing of the field — date formats, normalizer, scaling, `copy_to` — an
 numeric fields, and beyond Elasticsearch `boolean`, dates, `scaled_float`, `constant_keyword` and `wildcard`; `inner_hits` with a second
 `collapse`, not on runtime fields), `rescore` (query rescorer: `window_size`, weights, `score_mode`), `indices_boost`,
 `profile` (one entry per shard with the query-phase time; no per-clause breakdown; with a `knn` section also `dfs.knn` per clause), `stats` and `ext` (accepted).
-The `knn` section: see "Vectors and kNN search". `runtime_mappings`: see `docs/stopped-tasks.md`. `suggest`: `completion`, `term`, `phrase` (see `docs/stopped-tasks.md`). Not supported: highlighter types other than `unified`, `matched_fields` of other fields.
+The `knn` section: see "Vectors and kNN search". `runtime_mappings`: see `docs/stopped-tasks.md`. `suggest`: `completion`, `term`, `phrase` (see `docs/stopped-tasks.md`). A `completion` field of nested objects is not supported; options obey the filter of the alias that is searched (ES shows those of the whole index). Not supported: highlighter types other than `unified`, `matched_fields` of other fields.
 A request that some shards refuse (a field their index does not map, or maps as something else) gives the hits of the others, with
 `_shards.failures`; it is an error when all shards fail, or with `allow_partial_search_results=false`.
 

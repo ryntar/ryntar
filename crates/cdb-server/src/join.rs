@@ -172,17 +172,22 @@ pub struct Joined {
     pub relations: Vec<(String, String)>,
 }
 
-/// The join fields of the target, and how many indices it has.
-pub fn join_fields(srv: &Server, target: &str) -> EsResult<(Vec<Joined>, usize)> {
+/// The indices of a target that the caller may search.
+pub(crate) fn indices_of(srv: &Server, target: &str) -> EsResult<Vec<cdb_common::sync::Arc<crate::index::Index>>> {
     let named = match target.starts_with(PIT) {
         true => None,
         false => crate::scope::narrow(srv, "POST", "_search", Some(target))?,
     };
     let target = named.as_deref().unwrap_or(target);
-    let indices = match target.strip_prefix(PIT) {
-        Some(id) => srv.pit_indices(id)?,
-        None => srv.cat().resolve(target, true)?,
-    };
+    match target.strip_prefix(PIT) {
+        Some(id) => srv.pit_indices(id),
+        None => srv.cat().resolve(target, true),
+    }
+}
+
+/// The join fields of the target, and how many indices it has.
+pub fn join_fields(srv: &Server, target: &str) -> EsResult<(Vec<Joined>, usize)> {
+    let indices = indices_of(srv, target)?;
     let mut out: Vec<Joined> = Vec::new();
     for i in &indices {
         let m = i.mapping();

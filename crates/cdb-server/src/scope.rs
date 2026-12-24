@@ -192,6 +192,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_application", ..] | ["_query_rules", ..] => cluster,
         ["_security", "_authenticate"] if matches!(method, "GET" | "HEAD") => Open,
         ["_security", "user", "_has_privileges"] if matches!(method, "GET" | "POST") => Open,
+        ["_security", "user", "_password"] if matches!(method, "PUT" | "POST") => Open,
         ["_security", ..] => Cluster(Role::Admin),
         ["_render", "template"] | ["_render", "template", _] => cluster,
         ["_search", "template"] => Insert(0, Any),

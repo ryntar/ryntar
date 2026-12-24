@@ -370,7 +370,14 @@ pub fn validate(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Re
         Some(q) if !q.is_object() => return unread(EsError::parsing("query malformed, must start with start_object")),
         Some(q) => q.clone(),
     };
-    let parsed = match crate::query::parse(&query) {
+    // (parsed as a search parses it: with what other documents give it)
+    let mut whole = json!({"query": query.clone()});
+    let within = index.unwrap_or("_all");
+    match crate::join::with_inner(|| crate::rewrite::rewrite(srv, &mut whole, Some(within))).0 {
+        Err(e) if e.status == 400 => return unread(e),
+        done => done.map(drop)?,
+    }
+    let parsed = match crate::query::parse(&whole["query"]) {
         Ok(q) => q,
         Err(e) => return unread(e),
     };

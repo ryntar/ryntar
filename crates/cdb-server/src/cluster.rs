@@ -358,8 +358,12 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
             J::Bool(true)
         }
         "create_index" => {
+            // (`unique`: from masters that all look at it)
+            let taken = (c["unique"] == true).then(|| name_taken(s, &name, &c["aliases"]));
             if s.indices.contains_key(&name) {
                 json!({"error": "exists", "uuid": s.indices[&name].uuid})
+            } else if let Some(what) = taken.flatten() {
+                json!({"error": "taken", "reason": what})
             } else {
                 match serde_json::from_value::<IndexMeta>(take(&mut c, "meta")) {
                     Ok(m) if shard_limit_exceeded(s, &m).is_some() => {
@@ -4248,8 +4252,35 @@ fn created(name: &str, r: &J) -> EsResult<bool> {
         None => Ok(true),
         Some("exists") => Ok(false),
         Some("shard_limit") => Err(shard_limit_error(r["reason"].as_str().unwrap_or("shard limit reached"))),
+        Some("taken") => Err(crate::datastream::name_taken(r["reason"].as_str().unwrap_or(name))),
         Some(other) => Err(EsError::illegal(format!("cannot create index [{name}]: {other}"))),
     }
+}
+
+/// What has the name of the index `index` already, or that of a data stream or an alias made with it (`changes`).
+fn name_taken(s: &CState, index: &str, changes: &J) -> Option<String> {
+    let alias = |n: &str| s.aliases.get(n).is_some_and(|m| !m.is_empty());
+    let stream = |n: &str| crate::datastream::is_in(&s.meta, n);
+    if alias(index) {
+        return Some(format!("{index} (alias) conflicts with index"));
+    }
+    if stream(index) {
+        return Some(format!("data stream [{index}] conflicts with index"));
+    }
+    let list = |k: &str| changes[k].as_array().into_iter().flatten();
+    for x in list("meta").filter(|x| x[0] == crate::datastream::SECTION && x[3].is_null()) {
+        let n = x[1].as_str().unwrap_or_default();
+        if s.indices.contains_key(n) {
+            return Some(format!("data stream [{n}] conflicts with index"));
+        }
+        if alias(n) {
+            return Some(format!("{n} (alias) conflicts with data stream"));
+        }
+    }
+    let made = list("set").filter_map(|x| x[0].as_str());
+    made.filter(|a| s.indices.contains_key(*a) || stream(a))
+        .map(|a| format!("{a} (alias of [{index}]) conflicts with index or data stream"))
+        .next()
 }
 
 fn create_index_cmd(n: &Node, name: &str, b: &J, moves: Option<J>) -> EsResult<J> {
@@ -4259,7 +4290,11 @@ fn create_index_cmd(n: &Node, name: &str, b: &J, moves: Option<J>) -> EsResult<J
         let moves = with_aliases_of(name, &meta.body, moves)?;
         Ok((meta, moves))
     })?;
-    let r = n.propose_sync(json!({"op": "create_index", "name": name, "meta": meta, "aliases": moves}))?;
+    let mut c = json!({"op": "create_index", "name": name, "meta": meta, "aliases": moves});
+    if n.masters_know(3) {
+        c["unique"] = true.into();
+    }
+    let r = n.propose_sync(c)?;
     Ok(if is_own(&r, &meta.uuid) { J::Bool(true) } else { r })
 }
 
@@ -4971,6 +5006,7 @@ fn write_index_unchecked(n: &Node, name: &str, create: bool, source: Option<&[u8
     }
     // auto-creation, as with action.auto_create_index
     crate::api::valid_index_name(name)?;
+    n.server.with_templates(|t| t.check_auto_create(name))?;
     // losing the race to a concurrent creation of the same index is fine; hitting the shard limit is an error
     created(name, &create_index_cmd(n, name, &J::Null, None)?)?;
     wait_primaries(n, name, Duration::from_secs(30));

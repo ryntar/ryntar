@@ -577,14 +577,32 @@ fn valid_name(name: &str, what: &str) -> EsResult<()> {
     Ok(())
 }
 
-fn set_password(user: &mut J, password: &str) -> EsResult<()> {
+/// What is kept of a password.
+struct Key {
+    salt: String,
+    hash: String,
+}
+
+fn new_key(password: &str) -> EsResult<Key> {
     if password.chars().count() < 6 {
         return Err(validation("passwords must be at least [6] characters long"));
     }
     let salt = random();
-    user["hash"] = derive(password.as_bytes(), &salt).into();
-    user["salt"] = salt.into();
-    Ok(())
+    let hash = derive(password.as_bytes(), &salt);
+    Ok(Key { salt, hash })
+}
+
+impl Key {
+    fn put(&self, user: &mut J) {
+        user["hash"] = self.hash.as_str().into();
+        user["salt"] = self.salt.as_str().into();
+    }
+}
+
+fn set_password(srv: &Server, name: &str, body: &J) -> EsResult<J> {
+    let p = body.get("password").and_then(|p| p.as_str());
+    let key = new_key(p.ok_or_else(|| validation("password cannot be null"))?)?;
+    change(srv, name, |u| key.put(u))
 }
 
 fn put_user(srv: &Server, name: &str, body: &J) -> EsResult<J> {
@@ -605,37 +623,65 @@ fn put_user(srv: &Server, name: &str, body: &J) -> EsResult<J> {
     }) {
         return Err(EsError::unsupported(format!("[{k}] of a user")));
     }
-    let old = srv.with_meta(USERS, |m| m.and_then(|m| m.get(name)).cloned());
-    let created = old.is_none();
-    let mut user = json!({
+    // (the key is made once and before the record is read: it takes long)
+    let key = match o.get("password").and_then(|p| p.as_str()) {
+        Some(p) => Some(new_key(p)?),
+        None => None,
+    };
+    let user = json!({
         "roles": o.get("roles").map(|r| strings(r).collect::<Vec<_>>()).unwrap_or_default(),
         "full_name": o.get("full_name").cloned(), "email": o.get("email").cloned(),
         "metadata": o.get("metadata").cloned().unwrap_or_else(|| json!({})),
         "enabled": o.get("enabled") != Some(&J::Bool(false)), "stamp": crate::util::uuid(),
     });
-    match (o.get("password").and_then(|p| p.as_str()), old) {
-        (Some(p), _) => set_password(&mut user, p)?,
-        (None, Some(old)) => {
-            user["salt"] = old["salt"].clone();
-            user["hash"] = old["hash"].clone();
+    let created = std::cell::Cell::new(false);
+    replaced(srv, name, |old| {
+        created.set(old.is_none());
+        let mut user = user.clone();
+        match (&key, old) {
+            (Some(k), _) => k.put(&mut user),
+            (None, Some(old)) => {
+                user["salt"] = old["salt"].clone();
+                user["hash"] = old["hash"].clone();
+            }
+            (None, None) => {
+                return Err(validation(
+                    "password must be specified unless you are updating an existing user",
+                ))
+            }
         }
-        (None, None) => {
-            return Err(validation(
-                "password must be specified unless you are updating an existing user",
-            ))
+        Ok(user)
+    })?;
+    Ok(json!({ "created": created.get() }))
+}
+
+/// Puts what `f` makes of the record of the user `name`. Another request that changes it meanwhile is not undone: the
+/// record is made again, of what that one left.
+fn replaced(srv: &Server, name: &str, f: impl Fn(Option<&J>) -> EsResult<J>) -> EsResult<()> {
+    for _ in 0..50 {
+        let old = srv.meta_doc(USERS, name);
+        let mut user = f(old.as_deref())?;
+        user["stamp"] = crate::util::uuid().into();
+        if srv.meta_replace(USERS, name, old.as_deref(), Some(user))? {
+            return Ok(());
         }
     }
-    srv.meta_put(USERS, name, user)?;
-    Ok(json!({ "created": created }))
+    Err(EsError::new(
+        503,
+        "process_cluster_event_timeout_exception",
+        format!("the user [{name}] is changed all the time"),
+    ))
 }
 
 /// The user record `name`, changed by `f`.
-fn change(srv: &Server, name: &str, f: impl FnOnce(&mut J) -> EsResult<()>) -> EsResult<J> {
-    let old = srv.meta_doc(USERS, name).map(|u| (*u).clone());
-    let mut user = old.ok_or_else(|| validation("user must exist in order to change password"))?;
-    f(&mut user)?;
-    user["stamp"] = crate::util::uuid().into();
-    srv.meta_put(USERS, name, user)?;
+fn change(srv: &Server, name: &str, f: impl Fn(&mut J)) -> EsResult<J> {
+    replaced(srv, name, |old| {
+        let mut user = old
+            .cloned()
+            .ok_or_else(|| validation("user must exist in order to change password"))?;
+        f(&mut user);
+        Ok(user)
+    })?;
     Ok(json!({}))
 }
 
@@ -706,17 +752,22 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResult<Resp
         ("DELETE", [what @ ("role" | "user"), name]) => srv
             .meta_delete(if *what == "role" { ROLES } else { USERS }, name)
             .and_then(|found| answer(if found { 200 } else { 404 }, &json!({ "found": found }))),
-        ("PUT" | "POST", ["user", name]) => run(&|| put_user(srv, name, &body_json(req)?)),
-        ("PUT" | "POST", ["user", name, "_password"]) => run(&|| {
-            let body = body_json(req)?;
-            let p = body.get("password").and_then(|p| p.as_str());
-            let p = p.ok_or_else(|| validation("password cannot be null"))?;
-            change(srv, name, |u| set_password(u, p))
+        // (of the caller)
+        ("PUT" | "POST", ["user", "_password"]) => run(&|| {
+            let c = crate::scope::current().ok_or_else(|| EsError::illegal("no user"))?;
+            if auth::in_file(&c.name) {
+                return Err(EsError::illegal(format!(
+                    "[{}] is a user of the auth file: it is changed there",
+                    c.name
+                )));
+            }
+            set_password(srv, &c.name, &body_json(req)?)
         }),
+        ("PUT" | "POST", ["user", name]) => run(&|| put_user(srv, name, &body_json(req)?)),
+        ("PUT" | "POST", ["user", name, "_password"]) => run(&|| set_password(srv, name, &body_json(req)?)),
         ("PUT" | "POST", ["user", name, what @ ("_enable" | "_disable")]) => run(&|| {
             change(srv, name, |u| {
                 u["enabled"] = (*what == "_enable").into();
-                Ok(())
             })
         }),
         _ => return None,
@@ -726,6 +777,30 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResult<Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two changes of a user at the same time are both made: a disabled user stays so when the password changes.
+    #[test]
+    fn changes_of_a_user_do_not_undo_one_another() {
+        let s = crate::oracle::server();
+        let body = json!({"password": "secret1", "roles": ["r"]});
+        put_user(&s, "u", &body).unwrap();
+        let other = std::cell::Cell::new(true);
+        let key = new_key("secret2").unwrap();
+        change(&s, "u", |u| {
+            if other.replace(false) {
+                change(&s, "u", |u| u["enabled"] = false.into()).unwrap();
+            }
+            key.put(u);
+        })
+        .unwrap();
+        let u = s.meta_doc(USERS, "u").unwrap();
+        assert_eq!((&u["enabled"], &u["hash"]), (&json!(false), &json!(key.hash)));
+        // (without a password it is the one there is by then)
+        put_user(&s, "u", &json!({"roles": ["q"]})).unwrap();
+        let u = s.meta_doc(USERS, "u").unwrap();
+        assert_eq!((&u["roles"], &u["hash"]), (&json!(["q"]), &json!(key.hash)));
+        assert!(change(&s, "nobody", |_| ()).is_err());
+    }
 
     /// A password longer than a block of SHA-256 is one of PBKDF2 like any other, and as 1.3.0 stored it.
     #[test]

@@ -1410,6 +1410,23 @@ fn range_bound(r: &J, key: &str) -> EsResult<Option<f64>> {
     }
 }
 
+/// How long a unit of the calendar usually is, in milliseconds.
+pub fn calendar_unit(u: &str) -> Option<f64> {
+    const DAY: f64 = 86_400_000.0;
+    Some(match u {
+        "second" | "1s" => 1000.0,
+        "minute" | "1m" => 60_000.0,
+        "hour" | "1h" => 3_600_000.0,
+        "day" | "1d" => DAY,
+        "week" | "1w" => 7.0 * DAY,
+        // (of the mean year, 365.2425 days)
+        "month" | "1M" => 30.436875 * DAY,
+        "quarter" | "1q" => 91.310625 * DAY,
+        "year" | "1y" => 365.2425 * DAY,
+        _ => return None,
+    })
+}
+
 /// Fixed or calendar interval of a date histogram: (interval in ms, calendar months, offset of the week grid).
 fn date_interval(v: &J) -> EsResult<(f64, u32, f64)> {
     if let Some(c) = v.get("calendar_interval").and_then(|x| x.as_str()) {
