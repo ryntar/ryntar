@@ -3442,8 +3442,8 @@ impl<'a> ShardCtx<'a> {
                                 }
                                 if let Some(Some(x)) = sh.get(r as usize) {
                                     let hit = match relation.as_str() {
-                                        "within" => crate::geo::shape_within_of(x, rings, Some(&outline)),
-                                        "contains" => crate::geo::shape_within(rings, x),
+                                        "within" => crate::geo::shape_within_of(x, rings, Some(&outline), true),
+                                        "contains" => crate::geo::shape_within(rings, x, false),
                                         _ => crate::geo::shapes_intersect(x, rings, (a, b, c, d)),
                                     };
                                     if hit != disjoint {

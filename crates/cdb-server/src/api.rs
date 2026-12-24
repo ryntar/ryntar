@@ -1245,7 +1245,10 @@ impl Server {
         let idx = Index::new(&n, settings, mapping, self.storage.clone(), self.cache.clone())?
             .with_generation(generation)
             .into_shared();
-        idx.load_local()?;
+        // (an index that cannot be opened answers so itself, and the others are there)
+        if let Err(e) = idx.load_local() {
+            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Error, "an index cannot be opened: it is not available until its files are back, or it is deleted and restored"; index = n.as_str(), uuid = idx.uuid.as_str(), error = e.reason.as_str());
+        }
         cat.indices.insert(n, idx);
         Ok(())
     }
@@ -1528,7 +1531,7 @@ impl Server {
             .iter()
             .map(|i| i.shard_count() as u64 * i.settings.read().map(|s| s.replicas as u64).unwrap_or(0))
             .sum();
-        let status = if unassigned > 0 { "yellow" } else { "green" };
+        let status = Index::health_of_all(&list);
         let rank = |s: &str| match s {
             "green" => 0,
             "yellow" => 1,
@@ -1627,7 +1630,7 @@ impl Server {
             let reps = i.settings.read().map(|s| s.replicas).unwrap_or(0);
             let bytes: u64 = i.shards.iter().map(|s| i.shard_store_bytes(s.id, &s.snapshot())).sum();
             rows.push(vec![
-                if reps > 0 { "yellow".into() } else { "green".into() },
+                i.health().into(),
                 "open".into(),
                 i.name.clone(),
                 i.uuid.clone(),
@@ -4170,6 +4173,7 @@ impl Server {
             });
         let mut out = Vec::new();
         for i in list {
+            i.check_whole()?;
             i.note_search();
             for s in &i.shards {
                 if only.as_ref().is_some_and(|o| !o.contains(&s.id)) {

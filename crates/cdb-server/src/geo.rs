@@ -1,5 +1,7 @@
 //! Geometry for geo_bounding_box and geo_shape (intersects). Points are quantized as in Lucene (`GeoEncodingUtils`),
 //! so that rectangle boundaries match Elasticsearch.
+use std::collections::HashMap;
+
 type Rings = Vec<Vec<(f64, f64)>>;
 
 const LAT_DECODE: f64 = 180.0 / 4294967296.0;
@@ -130,6 +132,125 @@ pub fn line_part(r: Vec<(f64, f64)>) -> Rings {
     }
 }
 
+/// The corners of an envelope as parts of a shape: one that ends west of where it begins goes over the date line.
+pub fn envelope(west: f64, north: f64, east: f64, south: f64) -> Vec<Rings> {
+    let part = |w: f64, e: f64| vec![vec![(w, north), (e, north), (e, south), (w, south), (w, north)]];
+    if west <= east {
+        vec![part(west, east)]
+    } else {
+        vec![part(west, 180.0), part(-180.0, east)]
+    }
+}
+
+/// A polygon as parts of a shape. One that is wider than half of the earth and goes round the wrong way (clockwise,
+/// unless `left` says that this is the right one) is taken as the narrow one over the date line, as in Elasticsearch
+/// (`GeoPolygonDecomposer`): its western and its eastern part.
+pub fn polygon(mut p: Rings, left: bool) -> Vec<Rings> {
+    let Some(shell) = p.first().filter(|r| r.len() >= 4 && r.first() == r.last()) else {
+        return vec![p];
+    };
+    let west = shell.iter().fold(f64::INFINITY, |m, c| m.min(c.0));
+    let east = shell.iter().fold(f64::NEG_INFINITY, |m, c| m.max(c.0));
+    let twice: f64 = shell.windows(2).map(|w| w[0].0 * w[1].1 - w[1].0 * w[0].1).sum();
+    if east - west <= 180.0 || east - west == 360.0 || twice == 0.0 || (twice < 0.0) == left {
+        return vec![p];
+    }
+    for c in p.iter_mut().flatten().filter(|c| c.0 < 0.0) {
+        c.0 += 360.0;
+    }
+    let mut parts = beside(&p, 180.0, false);
+    let mut over = beside(&p, 180.0, true);
+    for c in over.iter_mut().flatten().flatten() {
+        c.0 -= 360.0;
+    }
+    parts.append(&mut over);
+    parts
+}
+
+/// The parts of a polygon on one side of the meridian `x` (`east` of it, or not).
+fn beside(p: &Rings, x: f64, east: bool) -> Vec<Rings> {
+    let here = |c: &(f64, f64)| (c.0 > x) == east;
+    // the pieces of the rings on this side, which begin and end on the meridian, and the rings that lie on it whole
+    let mut pieces: Vec<Vec<(f64, f64)>> = Vec::new();
+    let (mut shells, mut holes) = (Vec::new(), Vec::new());
+    for (n, ring) in p.iter().enumerate() {
+        let open = &ring[..ring.len().saturating_sub(1)];
+        let Some(first) = (0..open.len()).find(|i| here(&open[*i]) && !here(&open[(i + open.len() - 1) % open.len()]))
+        else {
+            if open.first().is_some_and(here) {
+                if n == 0 { &mut shells } else { &mut holes }.push(ring.clone());
+            }
+            continue;
+        };
+        let cut = |a: (f64, f64), b: (f64, f64)| (x, a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0));
+        let mut piece: Vec<(f64, f64)> = Vec::new();
+        for i in 0..open.len() {
+            let (was, now) = (
+                open[(first + i + open.len() - 1) % open.len()],
+                open[(first + i) % open.len()],
+            );
+            match (here(&was), here(&now)) {
+                (false, true) => piece = vec![cut(was, now), now],
+                (true, true) => piece.push(now),
+                (true, false) => {
+                    piece.push(cut(was, now));
+                    pieces.push(std::mem::take(&mut piece));
+                }
+                (false, false) => {}
+            }
+        }
+        if !piece.is_empty() {
+            piece.push(cut(open[(first + open.len() - 1) % open.len()], open[first]));
+            pieces.push(piece);
+        }
+    }
+    // along the meridian the inside lies between the first and the second of the ends, the third and the fourth, ...
+    let mut ends: Vec<(f64, usize, bool)> = Vec::new();
+    for (i, c) in pieces.iter().enumerate() {
+        ends.push((c[0].1, i, true));
+        ends.push((c[c.len() - 1].1, i, false));
+    }
+    ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut other: HashMap<(usize, bool), (usize, bool)> = HashMap::new();
+    for pair in ends.chunks_exact(2) {
+        let (a, b) = ((pair[0].1, pair[0].2), (pair[1].1, pair[1].2));
+        other.insert(a, b);
+        other.insert(b, a);
+    }
+    let mut left = vec![true; pieces.len()];
+    for begin in 0..pieces.len() {
+        let mut ring: Vec<(f64, f64)> = Vec::new();
+        let mut at = (begin, true);
+        while std::mem::take(&mut left[at.0]) {
+            let c = &pieces[at.0];
+            if at.1 {
+                ring.extend(c);
+            } else {
+                ring.extend(c.iter().rev());
+            }
+            match other.get(&(at.0, !at.1)) {
+                Some(next) => at = *next,
+                None => break,
+            }
+        }
+        ring.dedup();
+        if ring.len() >= 3 {
+            ring.push(ring[0]);
+            shells.push(ring);
+        }
+    }
+    let mut parts: Vec<Rings> = shells.into_iter().map(|s| vec![s]).collect();
+    for h in holes {
+        let of = parts
+            .iter()
+            .position(|s| h.iter().any(|c| point_in_ring(c.0, c.1, &s[0])));
+        if let Some(i) = of {
+            parts[i].push(h);
+        }
+    }
+    parts
+}
+
 /// Whether a part of a shape is a line.
 pub fn is_line(p: &Rings) -> bool {
     match p.as_slice() {
@@ -258,7 +379,15 @@ fn polys_intersect(a: &[Rings], b: &[Rings]) -> bool {
                             }
                         }
                     }
-                    if ra.len() == 1 && rb.len() == 1 && ra[0] == rb[0] {
+                    // (a point on the border of a shape, or two at the same place)
+                    let meets = |p: &Vec<(f64, f64)>, of: &Vec<(f64, f64)>| match (p.as_slice(), of.as_slice()) {
+                        ([p], [q]) => p == q,
+                        ([p], r) => r
+                            .windows(2)
+                            .any(|w| orient(w[0], w[1], *p) == 0.0 && on_seg(w[0], w[1], *p)),
+                        _ => false,
+                    };
+                    if meets(ra, rb) || meets(rb, ra) {
                         return true;
                     }
                 }
@@ -426,26 +555,47 @@ fn bits(p: (f64, f64)) -> (u64, u64) {
 }
 
 /// Whether `inner` lies entirely within `outer`: every vertex of it is inside and no edge leaves.
-pub fn shape_within(inner: &[Rings], outer: &[Rings]) -> bool {
+/// Whether `outer` holds all of `inner`; `border`: see [`shape_within_of`].
+pub fn shape_within(inner: &[Rings], outer: &[Rings], border: bool) -> bool {
     let count = |s: &[Rings]| s.iter().flatten().map(Vec::len).sum::<usize>();
     let outline = (count(inner).saturating_mul(count(outer)) > 1 << 12).then(|| Outline::new(outer));
-    shape_within_of(inner, outer, outline.as_ref())
+    shape_within_of(inner, outer, outline.as_ref(), border)
 }
 
-/// [`shape_within`] with the outline of `outer`, for one that is compared with many.
-pub fn shape_within_of(inner: &[Rings], outer: &[Rings], outline: Option<&Outline>) -> bool {
+/// [`shape_within`] with the outline of `outer`, for one that is compared with many. `border`: whether the border of
+/// `outer` belongs to it. (To Lucene it does for what is within a shape, and not for a line or a polygon that a shape is
+/// to contain.)
+pub fn shape_within_of(inner: &[Rings], outer: &[Rings], outline: Option<&Outline>, border: bool) -> bool {
     let mut any = false;
+    let holds = |(x, y): (f64, f64)| match outline {
+        Some(o) => o.holds(y, x),
+        None => point_in_shape(y, x, outer),
+    };
+    let on_border = |p: (f64, f64)| {
+        let on = |a: (f64, f64), b: (f64, f64)| orient(a, b, p) == 0.0 && on_seg(a, b, p);
+        match outline {
+            Some(o) => o.any_near(p.1, p.1, on),
+            None => outer.iter().flatten().any(|r| r.windows(2).any(|w| on(w[0], w[1]))),
+        }
+    };
     for pi in inner {
         for ring in pi {
-            for &(x, y) in ring {
+            let mut was = None;
+            for &p in ring {
                 any = true;
-                let inside = match outline {
-                    Some(o) => o.holds(y, x),
-                    None => point_in_shape(y, x, outer),
-                };
-                if !inside {
+                let at = on_border(p);
+                if at && !(border || ring.len() == 1) || !at && !holds(p) {
                     return false;
                 }
+                // (between two points of the border a line may be outside)
+                if let Some(q) = was.filter(|_| at) {
+                    let q: (f64, f64) = q;
+                    let half = ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0);
+                    if !on_border(half) && !holds(half) {
+                        return false;
+                    }
+                }
+                was = at.then_some(p);
             }
             // an edge that properly crosses the boundary of `outer` leaves it
             let crosses = |e: &[(f64, f64)], eo: &[(f64, f64)]| {
@@ -955,10 +1105,12 @@ mod distance_tests {
         let big = square(0.0, 0.0, 10.0, 10.0);
         assert!(point_in_shape(5.0, 5.0, &big));
         assert!(!point_in_shape(11.0, 5.0, &big));
-        assert!(shape_within(&square(2.0, 2.0, 4.0, 4.0), &big));
-        assert!(!shape_within(&square(8.0, 8.0, 12.0, 12.0), &big));
-        assert!(!shape_within(&big, &square(2.0, 2.0, 4.0, 4.0)));
-        assert!(!shape_within(&square(20.0, 20.0, 21.0, 21.0), &big));
+        assert!(shape_within(&square(2.0, 2.0, 4.0, 4.0), &big, true));
+        assert!(!shape_within(&square(8.0, 8.0, 12.0, 12.0), &big, true));
+        assert!(!shape_within(&big, &square(2.0, 2.0, 4.0, 4.0), true));
+        assert!(!shape_within(&square(20.0, 20.0, 21.0, 21.0), &big, true));
+        // (the border belongs to it, or not)
+        assert!(shape_within(&big, &big, true) && !shape_within(&big, &big, false));
     }
 
     #[test]
@@ -1448,6 +1600,6 @@ mod pair_tests {
         // (ten thousand million pairs)
         let (a, b) = (ring(100_000, 0.0, 0.0, 10.0, 1), ring(100_000, 0.0, 0.0, 1.0, 2));
         assert!(!any_pair(&a, &b, meet));
-        assert!(shape_within(&[vec![b]], &[vec![ring(1000, 0.0, 0.0, 10.0, 1)]]));
+        assert!(shape_within(&[vec![b]], &[vec![ring(1000, 0.0, 0.0, 10.0, 1)]], true));
     }
 }

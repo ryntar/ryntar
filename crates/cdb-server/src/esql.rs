@@ -939,7 +939,13 @@ impl Shape {
     fn rings(&self) -> Vec<Rings> {
         match *self {
             Shape::Point(lat, lon) => vec![vec![vec![(lon, lat)]]],
-            Shape::Polys(ref r) => r.clone(),
+            Shape::Polys(ref r) => r
+                .iter()
+                .flat_map(|p| match crate::geo::is_line(p) {
+                    true => vec![p.clone()],
+                    false => crate::geo::polygon(p.clone(), false),
+                })
+                .collect(),
             Shape::BBox(minx, maxx, maxy, miny) => vec![vec![vec![
                 (minx, maxy),
                 (maxx, maxy),
@@ -2190,7 +2196,7 @@ fn relate(rel: Rel, a: &V, b: &V) -> Option<bool> {
                     .flatten()
                     .all(|&(lo, la)| intersects(&Shape::Point(la, lo), &sb))
             }
-            (x, y) => crate::geo::shape_within(&x.rings(), &y.rings()),
+            (x, y) => crate::geo::shape_within(&x.rings(), &y.rings(), true),
         },
         Rel::Contains => match (&sa, &sb) {
             (s, Shape::Point(lat, lon)) => point_in(*lat, *lon, s),
@@ -2201,7 +2207,7 @@ fn relate(rel: Rel, a: &V, b: &V) -> Option<bool> {
                     .flatten()
                     .all(|&(lo, la)| intersects(&sa, &Shape::Point(la, lo)))
             }
-            (x, y) => crate::geo::shape_within(&y.rings(), &x.rings()),
+            (x, y) => crate::geo::shape_within(&y.rings(), &x.rings(), false),
         },
     })
 }

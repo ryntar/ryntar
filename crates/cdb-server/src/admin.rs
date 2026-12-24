@@ -99,11 +99,7 @@ pub(crate) fn list_some(left: &mut usize, n: usize) -> usize {
 
 /// Health of an index on a single node: replicas have nowhere to go, so an index that asks for them is yellow.
 fn health_of(i: &Index) -> &'static str {
-    if replicas(i) > 0 {
-        "yellow"
-    } else {
-        "green"
-    }
+    i.health()
 }
 
 pub(crate) fn shards_header(list: &[Arc<Index>]) -> J {
@@ -886,7 +882,7 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
         merging: 0,
     };
     let mut shards = 0u64;
-    let mut yellow = false;
+    let health = Index::health_of_all(&list);
     for i in &list {
         let n = match &c {
             Some(c) => {
@@ -901,10 +897,9 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
         total.bytes += n.bytes;
         total.segments += n.segments;
         shards += i.shard_count() as u64;
-        yellow |= replicas(i) > 0;
     }
     let mem = crate::obs::process_rss().unwrap_or(0);
-    let status = c.as_ref().map_or(if yellow { "yellow" } else { "green" }, |c| c.status);
+    let status = c.as_ref().map_or(health, |c| c.status);
     let (all_shards, primaries) = c.as_ref().map_or((shards, shards), |c| c.shards);
     let (nodes, data, master, coord) = c.as_ref().map_or((1, 1, 1, 0), |c| c.nodes);
     let replication = if primaries == 0 {
@@ -1194,6 +1189,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
         }
         ["health"] => {
             let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
+            let health = Index::health_of_all(&list);
             let primaries: u64 = list.iter().map(|i| i.shard_count() as u64).sum();
             let unassigned: u64 = list.iter().map(|i| i.shard_count() as u64 * replicas(i) as u64).sum();
             let pct = if primaries + unassigned == 0 {
@@ -1224,11 +1220,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
                     now_s.to_string(),
                     hms(now_s),
                     srv.conf.cluster_name.clone(),
-                    if unassigned > 0 {
-                        "yellow".into()
-                    } else {
-                        "green".into()
-                    },
+                    health.into(),
                     "1".into(),
                     "1".into(),
                     primaries.to_string(),

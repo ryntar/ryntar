@@ -57,6 +57,55 @@ impl Zone {
         jiff::tz::TimeZone::get(z).ok().map(|tz| Zone::Named(Arc::from(z), tz))
     }
 
+    /// A zone at the end of a date in ISO 8601, as Java reads one: `Z`, `+03`, `+03:00`, `-053015`, `GMT+2`,
+    /// `Europe/Paris`.
+    pub fn written(z: &str) -> Option<Zone> {
+        if z == "Z" {
+            return Some(Zone::UTC);
+        }
+        for name in ["UTC", "GMT", "UT"] {
+            match z.strip_prefix(name) {
+                Some("") => return Some(Zone::UTC),
+                Some(rest) if rest.starts_with(['+', '-']) => {
+                    // (here the hours may have one digit)
+                    let one = rest.len() == 2 || rest.as_bytes().get(2) == Some(&b':');
+                    let rest = if one {
+                        format!("{}0{}", &rest[..1], &rest[1..])
+                    } else {
+                        rest.to_string()
+                    };
+                    return Zone::written(&rest);
+                }
+                _ => {}
+            }
+        }
+        if z.starts_with(['+', '-']) {
+            let sign = if z.starts_with('-') { -1 } else { 1 };
+            let b = z.as_bytes();
+            // hours, then all of the others with colons or none
+            let colons = b.get(3) == Some(&b':');
+            let digits: String = z[1..].chars().filter(|c| *c != ':').collect();
+            let fits = match digits.len() {
+                2 => z.len() == 3,
+                4 => z.len() == 5 + usize::from(colons),
+                6 => z.len() == 7 + 2 * usize::from(colons) && (!colons || b[6] == b':'),
+                _ => false,
+            };
+            if !fits || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let n = |i: usize| digits.get(i..i + 2).map_or(Some(0), |d| d.parse::<i64>().ok());
+            let (h, m, s) = (n(0)?, n(2)?, n(4)?);
+            let ms = h * HOUR + m * MINUTE + s * 1000;
+            return (m < 60 && s < 60 && ms <= 18 * HOUR).then_some(Zone::Fixed(sign * ms));
+        }
+        // (the short names of old are none for Java; every other has a region)
+        if !z.contains('/') {
+            return None;
+        }
+        jiff::tz::TimeZone::get(z).ok().map(|tz| Zone::Named(Arc::from(z), tz))
+    }
+
     /// A zone written inside a date (`Z`, `+03:00`): never a name.
     pub fn parse_fixed(z: &str) -> Option<i64> {
         if matches!(z, "Z" | "z") {

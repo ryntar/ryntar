@@ -897,12 +897,20 @@ time, error rate, store size and segment count are real.
 9. **`version` fields**: pre-release versions in which one identifier continues another with a hyphen
    (`1.0.0-a.b` and `1.0.0-a-b`) sort the other way round.
 10. **Durability**: data persists across restarts (catalog and shard manifests, ADR-0027); in cluster mode every
-   acknowledged bulk is journaled in the object store before the response (ADR-0032).
+   acknowledged bulk is journaled in the object store before the response (ADR-0032). A single node has no such journal:
+   it writes documents to the disk with the refresh of their index, every second while the index is searched and at
+   least every 30 seconds otherwise, also with `refresh_interval: -1` (they are then visible, too). A crash of the
+   process loses what came after the last refresh; `POST /_refresh` or `?refresh=true` writes at once, and an orderly
+   stop loses nothing.
+
+11. **Dates with a space** (`2024-05-06 10:00:00`) are taken by a `date` field of the default format, which
+   Elasticsearch refuses; dynamic mapping makes no date field of them, as in Elasticsearch.
 
 ### Mapping and `geo_shape` notes (2026-12-05)
 
 * A field alias may point to a field declared after it in the same mapping.
-* `geo_shape` values may be WKT strings (`POINT`, `POLYGON`, `MULTIPOLYGON`, `BBOX`); other WKT types are refused.
+* `geo_shape` values may be GeoJSON or WKT of every type but `CIRCLE`, and arrays of them. A shape over the date line is
+  split there as in Elasticsearch.
 * `geo_grid` queries and the `geohash_grid` / `geotile_grid` / `geohex_grid` aggregations run on `geo_shape`
   fields: a shape counts in every cell it intersects (at most 65,536 cells per shape, otherwise an error).
   ES needs a paid licence for the aggregations on shapes.

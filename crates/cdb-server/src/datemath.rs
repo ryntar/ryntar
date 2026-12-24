@@ -195,14 +195,46 @@ fn int(s: &str, at: &mut usize, len: usize) -> Option<i64> {
     part.parse().ok()
 }
 
-/// `strict_date_optional_time`: `yyyy[-MM[-dd['T'HH[:mm[:ss[.SSS]]]][zone]]]`.
+/// A text in the default format of `date` fields.
+pub fn parse_default(s: &str) -> Option<i64> {
+    let p = parse_iso(s).or_else(|| parse_epoch(s, 1))?;
+    Some(p.local - p.offset.unwrap_or(0))
+}
+
+/// `epoch_millis`, or `epoch_second` (`scale` 1000): with a fraction, too.
+fn parse_epoch(s: &str, scale: i64) -> Option<Parsed> {
+    let (whole, part) = s.split_once('.').unwrap_or((s, ""));
+    if !part.bytes().all(|c| c.is_ascii_digit()) || whole.starts_with('+') {
+        return None;
+    }
+    let less = whole.starts_with('-');
+    let digits = format!("{part:0<9}");
+    let below = digits[..9].parse::<i64>().ok()? * scale;
+    let (ms, rest) = (below / 1_000_000_000, below % 1_000_000_000);
+    let whole = whole.parse::<i64>().ok()?.checked_mul(scale)?;
+    let local = match less {
+        false => whole.checked_add(ms)?,
+        // (rounded down)
+        true => whole.checked_sub(ms + i64::from(rest > 0))?,
+    };
+    Some(Parsed {
+        local,
+        offset: Some(0),
+        unit: Unit::Milli,
+    })
+}
+
+/// `strict_date_optional_time`: `yyyy[-MM[-dd['T'[HH[:mm[:ss[.SSS]]]][zone]]]]`. (A space in the place of the `T` is
+/// taken as well: documents have come that way.)
 fn parse_iso(s: &str) -> Option<Parsed> {
     let b = s.as_bytes();
     let mut at = 0;
-    let y = int(s, &mut at, 4)?;
+    let before = b.first() == Some(&b'-');
+    at += usize::from(before);
+    let y = int(s, &mut at, 4)? * if before { -1 } else { 1 };
     let (mut mo, mut d, mut h, mut mi, mut sec, mut ms) = (1, 1, 0, 0, 0, 0);
     let mut unit = Unit::Year;
-    let mut offset = None;
+    let mut zone = None;
     if b.get(at) == Some(&b'-') {
         at += 1;
         mo = int(s, &mut at, 2)?;
@@ -213,8 +245,10 @@ fn parse_iso(s: &str) -> Option<Parsed> {
             unit = Unit::Day;
             if matches!(b.get(at), Some(b'T' | b' ')) {
                 at += 1;
-                h = int(s, &mut at, 2)?;
-                unit = Unit::Hour;
+                if at < b.len() {
+                    h = int(s, &mut at, 2)?;
+                    unit = Unit::Hour;
+                }
                 if b.get(at) == Some(&b':') {
                     at += 1;
                     mi = int(s, &mut at, 2)?;
@@ -230,7 +264,7 @@ fn parse_iso(s: &str) -> Option<Parsed> {
                                 at += 1;
                             }
                             let frac = &s[start..at];
-                            if frac.is_empty() {
+                            if frac.is_empty() || frac.len() > 9 {
                                 return None;
                             }
                             ms = format!("{:0<3}", &frac[..frac.len().min(3)]).parse().ok()?;
@@ -239,7 +273,7 @@ fn parse_iso(s: &str) -> Option<Parsed> {
                     }
                 }
                 if at < b.len() {
-                    offset = Some(parse_zone(&s[at..])?);
+                    zone = Some(crate::tz::Zone::written(&s[at..])?);
                     at = b.len();
                 }
             }
@@ -248,9 +282,10 @@ fn parse_iso(s: &str) -> Option<Parsed> {
     if at != b.len() || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || h > 23 || mi > 59 || sec > 59 {
         return None;
     }
+    let local = days_from_civil(y, mo, d) * DAY + h * HOUR + mi * MINUTE + sec * SECOND + ms;
     Some(Parsed {
-        local: days_from_civil(y, mo, d) * DAY + h * HOUR + mi * MINUTE + sec * SECOND + ms,
-        offset,
+        local,
+        offset: zone.map(|z| local - z.to_utc(local)),
         unit,
     })
 }
@@ -344,17 +379,9 @@ fn parse_pattern(pattern: &str, s: &str) -> Option<Parsed> {
 
 /// One format name or pattern against a text. `Ok(None)` — the text is not in this format.
 fn parse_with(format: &str, s: &str) -> Result<Option<Parsed>, String> {
-    let epoch = |scale: i64| {
-        let v = s.parse::<i64>().ok()?;
-        Some(Parsed {
-            local: v.checked_mul(scale)?,
-            offset: Some(0),
-            unit: Unit::Milli,
-        })
-    };
     Ok(match format {
-        "epoch_millis" => epoch(1),
-        "epoch_second" => epoch(1000),
+        "epoch_millis" => parse_epoch(s, 1),
+        "epoch_second" => parse_epoch(s, 1000),
         "strict_date_optional_time"
         | "date_optional_time"
         | "strict_date_optional_time_nanos"
@@ -382,10 +409,12 @@ fn parse_with(format: &str, s: &str) -> Result<Option<Parsed>, String> {
 
 /// Dynamic mapping's `date_detection`: the first of `formats` (each may be `a||b`) that parses `s`.
 pub fn detect_date_format<'a>(formats: &'a [String], s: &str) -> Option<&'a str> {
-    formats
-        .iter()
-        .map(String::as_str)
-        .find(|f| f.split("||").any(|p| matches!(parse_with(p.trim(), s), Ok(Some(_)))))
+    formats.iter().map(String::as_str).find(|f| {
+        f.split("||").any(|p| {
+            // (a text with a space in it is no date for Elasticsearch)
+            !(p.trim().contains("optional_time") && s.contains(' ')) && matches!(parse_with(p.trim(), s), Ok(Some(_)))
+        })
+    })
 }
 
 fn parse_absolute(s: &str, o: &DateOpts) -> Result<Parsed, String> {

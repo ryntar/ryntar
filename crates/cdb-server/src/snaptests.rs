@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------ servers and stores
 
-struct Dir(PathBuf);
+pub(crate) struct Dir(pub(crate) PathBuf);
 impl Dir {
-    fn new(tag: &str) -> Dir {
+    pub(crate) fn new(tag: &str) -> Dir {
         let d = std::env::temp_dir().join(format!("snapt-{tag}-{}", util::new_id()));
         std::fs::create_dir_all(&d).unwrap();
         Dir(d)
@@ -50,7 +50,7 @@ fn server_with(dir: &Path, ingest: usize) -> Arc<Server> {
     s
 }
 
-fn server(dir: &Path) -> Arc<Server> {
+pub(crate) fn server(dir: &Path) -> Arc<Server> {
     server_with(dir, 256 << 20)
 }
 

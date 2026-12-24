@@ -47,7 +47,11 @@ impl Val {
         match self {
             Val::I(_) | Val::F(_) | Val::Geo(..) => 0,
             Val::S(s) => s.len(),
-            Val::Shape(_, rings) => rings.iter().flatten().map(|r| 24 + r.len() * 16).sum(),
+            // (a point is a part of its own, with three allocations)
+            Val::Shape(_, parts) => parts
+                .iter()
+                .map(|p| 48 + p.iter().map(|r| 40 + r.len() * 16).sum::<usize>())
+                .sum(),
             Val::Range(b) => 96 + b[0].heap() + b[1].heap(),
             Val::Vector(v) => match &**v {
                 crate::vectors::VecVal::F32 { v, .. } => 48 + v.len() * 4,
@@ -75,6 +79,8 @@ pub struct ParsedDoc {
     /// a column received values from several places (`copy_to`, the keys of a flattened object): the values
     /// have to be regrouped before the document is stored
     mixed: bool,
+    /// a key had a dot in it: the document may have the same field a second time, as an object
+    dotted: bool,
     /// the objects of `nested` arrays directly inside this document (or nested object), in source order;
     /// each is a row of the table of its path (see `nested`)
     pub nested: Vec<NestedDoc>,
@@ -210,22 +216,32 @@ impl ParsedDoc {
         Ok(())
     }
 
+    /// Whether a column has got a value twice.
+    fn repeats(&self) -> bool {
+        let mut cols: Vec<u32> = self.vals.iter().map(|(c, _)| *c).collect();
+        cols.sort_unstable();
+        cols.windows(2).any(|w| w[0] == w[1])
+    }
+
     /// Restores "one value per column in `vals`, the further ones ascending in `extra`" after several objects
     /// of an array contributed values to the same columns.
     fn regroup(&mut self) -> EsResult<()> {
         let mut all: Vec<(u32, Val)> = std::mem::take(&mut self.vals);
         all.append(&mut self.extra);
-        // stable: shapes of one column keep their order (they are not comparable and must stay single)
+        // stable: shapes of one column keep their order
         all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| Val::cmp_scalar(&a.1, &b.1)));
         let mut prev: Option<(u32, Val)> = None;
         for (col, v) in all {
             match &prev {
                 Some((c, p)) if *c == col => {
                     match (&v, p) {
-                        (Val::Shape(..), _) => {
-                            return Err(EsError::document_parsing(
-                                "[1:1] failed to parse: several geo values for one field inside an array of objects are not supported by this server",
-                            ))
+                        // (they are parts of one)
+                        (Val::Shape(..), Val::Shape(..)) => {
+                            if let Some((_, one)) = self.vals.last_mut() {
+                                let whole = std::mem::replace(one, Val::I(0)).joined(v);
+                                *one = whole;
+                            }
+                            continue;
                         }
                         // keywords form a set
                         (Val::S(a), Val::S(b)) if a == b => continue,
@@ -242,6 +258,21 @@ impl ParsedDoc {
 }
 
 impl Val {
+    /// Two shapes of a field as one (the first of two other values).
+    fn joined(self, other: Val) -> Val {
+        match (self, other) {
+            (Val::Shape(a, x), Val::Shape(b, y)) => {
+                let mut parts = Arc::unwrap_or_clone(x);
+                parts.append(&mut Arc::unwrap_or_clone(y));
+                Val::Shape(
+                    [a[0].min(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].max(b[3])],
+                    Arc::new(parts),
+                )
+            }
+            (a, _) => a,
+        }
+    }
+
     /// Order of scalar values of one column (the doc-values order).
     fn cmp_scalar(a: &Val, b: &Val) -> std::cmp::Ordering {
         match (a, b) {
@@ -2187,6 +2218,8 @@ fn inflight_bytes_room(inflight: usize, budget: usize) -> bool {
 }
 /// An index not searched for this long is search-idle (`Index::search_idle`): 30 s, as in Elasticsearch.
 const SEARCH_IDLE_MS: u64 = 30_000;
+/// How long a write on a single node is in the memory only, whatever `refresh_interval` says.
+pub const WRITTEN_OUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// A refresh writes a buffer of less than this under the shard lock (see `refresh_shard`).
 const REFRESH_LOCKED_BYTES: usize = 4 << 20;
 
@@ -2650,6 +2683,10 @@ pub struct Index {
     pub last_refresh: Mutex<std::time::Instant>,
     /// when the index was last searched (or created), in milliseconds since the epoch: see `search_idle`
     last_search: AtomicU64,
+    /// held by the search that refreshes an idle index: see `note_search`
+    waking: Mutex<()>,
+    /// why the index cannot be used: see `load_local`
+    broken: cdb_common::sync::OnceLock<String>,
     /// The index has, or has had, a `dense_vector` field with values: `_source` is then looked at for
     /// vectors before it is returned (see `vectors::hit_source`). Never reset.
     pub has_vectors: Arc<std::sync::atomic::AtomicBool>,
@@ -2792,11 +2829,12 @@ fn json_f64(v: &J) -> Option<f64> {
 }
 
 /// Date → epoch milliseconds. ISO-8601 (date, date-time, zone) and epoch_millis are supported.
+/// A date of a document that was accepted.
 pub fn parse_date(v: &J) -> Option<i64> {
     match v {
         J::Number(n) => n
             .as_i64()
-            .or_else(|| n.as_f64().filter(|f| f.abs() < 9.2e18).map(|f| f as i64)),
+            .or_else(|| n.as_f64().filter(|f| f.abs() < 9.2e18).map(|f| f.floor() as i64)),
         J::String(s) => parse_date_str(s),
         _ => None,
     }
@@ -2806,7 +2844,11 @@ pub fn parse_date(v: &J) -> Option<i64> {
 /// milliseconds; another one takes exactly what it describes.
 pub fn parse_date_as(v: &J, format: &str) -> Option<i64> {
     if format == "strict_date_optional_time||epoch_millis" || format.is_empty() {
-        return parse_date(v);
+        return match v {
+            // (what an older version took is there to stay)
+            J::String(s) if !crate::memgov::is_acknowledged() => crate::datemath::parse_default(s),
+            _ => parse_date(v),
+        };
     }
     let formats: Vec<&str> = format.split("||").map(str::trim).collect();
     match v {
@@ -2840,6 +2882,11 @@ pub fn parse_date_as(v: &J, format: &str) -> Option<i64> {
 }
 
 pub fn parse_date_str(s: &str) -> Option<i64> {
+    crate::datemath::parse_default(s).or_else(|| parse_date_loosely(s))
+}
+
+/// A date as versions before 1.3.2 read it: whatever came after what they knew was left out.
+fn parse_date_loosely(s: &str) -> Option<i64> {
     let s = s.trim();
     if !s.is_ascii() {
         return None; // (the fixed byte offsets below need ASCII; no date format takes other characters)
@@ -2904,10 +2951,56 @@ pub fn parse_date_str(s: &str) -> Option<i64> {
 
 type Rings = Vec<Vec<(f64, f64)>>;
 
+/// The parts of a WKT text that is not one of [`crate::esql::wkt_geojson`]: several points, or several shapes.
+fn wkt_parts(s: &str, level: usize) -> Option<Vec<Rings>> {
+    let s = s.trim();
+    let open = s.find('(')?;
+    let inner = s[open..].strip_prefix('(')?.strip_suffix(')')?;
+    let mut parts = vec![0];
+    let mut deep = 0i32;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '(' => deep += 1,
+            ')' => deep -= 1,
+            ',' if deep == 0 => parts.push(i + 1),
+            _ => {}
+        }
+    }
+    parts.push(inner.len() + 1);
+    let of = parts.windows(2).map(|w| inner[w[0]..w[1] - 1].trim());
+    let all: Vec<Vec<Rings>> = match s[..open].trim().to_ascii_uppercase().as_str() {
+        "MULTIPOINT" => of
+            .map(|p| {
+                let p = p.strip_prefix('(').and_then(|p| p.strip_suffix(')')).unwrap_or(p);
+                parse_shape(&J::String(format!("POINT ({p})")))
+            })
+            .collect::<Option<_>>()?,
+        "GEOMETRYCOLLECTION" if level < 20 => of
+            .map(|p| match crate::esql::wkt_geojson(p) {
+                Some(g) => parse_shape(&g),
+                None => wkt_parts(p, level + 1),
+            })
+            .collect::<Option<_>>()?,
+        _ => return None,
+    };
+    Some(all.concat())
+}
+
+/// The parts of a shape: polygons, lines ([`crate::geo::line_part`]) and points. An array of shapes is one of all
+/// their parts.
 pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
-    // a WKT string (`POINT`, `POLYGON`, `MULTIPOLYGON`, `BBOX`)
     if let J::String(s) = v {
-        return parse_shape(&crate::esql::wkt_geojson(s)?);
+        return match crate::esql::wkt_geojson(s) {
+            Some(g) => parse_shape(&g),
+            None => wkt_parts(s, 0),
+        };
+    }
+    let all = |of: &J| -> Option<Vec<Rings>> {
+        let each: Option<Vec<Vec<Rings>>> = of.as_array()?.iter().map(parse_shape).collect();
+        each.map(|e| e.concat())
+    };
+    if v.is_array() {
+        return all(v);
     }
     let t = v.get("type")?.as_str()?.to_ascii_lowercase();
     let pt = |p: &J| -> Option<(f64, f64)> {
@@ -2915,23 +3008,25 @@ pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
         Some((json_f64(a.first()?)?, json_f64(a.get(1)?)?))
     };
     let ring = |r: &J| -> Option<Vec<(f64, f64)>> { r.as_array()?.iter().map(pt).collect() };
-    let poly = |p: &J| -> Option<Rings> { p.as_array()?.iter().map(ring).collect() };
+    let left = match v.get("orientation").and_then(|o| o.as_str()) {
+        Some(o) => matches!(o.to_ascii_lowercase().as_str(), "left" | "cw" | "clockwise"),
+        None => false,
+    };
+    let poly = |p: &J| -> Option<Vec<Rings>> {
+        let rings: Rings = p.as_array()?.iter().map(ring).collect::<Option<_>>()?;
+        Some(crate::geo::polygon(rings, left))
+    };
     let c = v.get("coordinates");
     Some(match t.as_str() {
-        "polygon" => vec![poly(c?)?],
-        "multipolygon" => c?.as_array()?.iter().map(poly).collect::<Option<Vec<_>>>()?,
+        "polygon" => poly(c?)?,
+        "multipolygon" => c?.as_array()?.iter().map(poly).collect::<Option<Vec<_>>>()?.concat(),
         "point" => vec![vec![vec![pt(c?)?]]],
         "envelope" => {
             let a = c?.as_array()?;
             let (p1, p2) = (pt(a.first()?)?, pt(a.get(1)?)?);
-            vec![vec![vec![
-                (p1.0, p1.1),
-                (p2.0, p1.1),
-                (p2.0, p2.1),
-                (p1.0, p2.1),
-                (p1.0, p1.1),
-            ]]]
+            crate::geo::envelope(p1.0, p1.1, p2.0, p2.1)
         }
+        "geometrycollection" => all(v.get("geometries")?)?,
         "linestring" => vec![crate::geo::line_part(ring(c?)?)],
         "multipoint" => c?
             .as_array()?
@@ -3003,6 +3098,7 @@ impl Index {
 
     /// Writes of documents are refused under a write or read-only block.
     pub fn check_write_block(&self) -> EsResult<()> {
+        self.check_whole()?;
         self.check_blocks(&["write", "read_only", "read_only_allow_delete"])
     }
 
@@ -3018,6 +3114,7 @@ impl Index {
 
     /// Changes of mappings and settings are refused under a read-only or metadata block.
     pub fn check_metadata_block(&self) -> EsResult<()> {
+        self.check_whole()?;
         self.check_blocks(&["read_only", "read_only_allow_delete", "metadata"])
     }
 
@@ -3201,6 +3298,8 @@ impl Index {
             cache,
             last_refresh: Mutex::new(std::time::Instant::now()),
             last_search: AtomicU64::new(crate::util::now_ms() as u64),
+            waking: Mutex::new(()),
+            broken: Default::default(),
             has_vectors: Arc::new(std::sync::atomic::AtomicBool::new(has_vectors)),
             names: Default::default(),
             mapping_kept: Mutex::new(None),
@@ -3225,6 +3324,8 @@ impl Index {
             cache: self.cache.clone(),
             last_refresh: Mutex::new(std::time::Instant::now()),
             last_search: AtomicU64::new(0),
+            waking: Mutex::new(()),
+            broken: Default::default(),
             has_vectors: self.has_vectors.clone(),
             names: Default::default(),
             mapping_kept: Mutex::new(None),
@@ -3485,6 +3586,7 @@ impl Index {
         while let Some(next) = stack.pop() {
             let prefix = next.path();
             for (k, v) in next.obj {
+                out.dotted |= k.contains('.');
                 let path: &str = if prefix.is_empty() {
                     k
                 } else {
@@ -3558,18 +3660,19 @@ impl Index {
                 {
                     return Ok(false);
                 }
-                if let J::Object(o) = v {
-                    if !matches!(f.ty, FType::GeoPoint | FType::GeoShape | FType::Ip)
+                // (a multi-field has no name of its own in a document, and few fields are written as objects)
+                let object = |v: &J| v.is_object() || matches!(v, J::Array(a) if a.iter().any(|x| x.is_object()));
+                if !f.source_path.is_empty() && f.source_path != path
+                    || !matches!(f.ty, FType::GeoPoint | FType::GeoShape | FType::Ip)
                         && f.declared.as_deref() != Some("completion")
-                    {
-                        stack.push(Waiting::below(&prefix, k, o));
-                        continue;
-                    }
+                        && object(v)
+                {
+                    return Ok(false);
                 }
                 // as in `index_value_from`
                 let null = f.null_value.as_ref();
                 let values: Vec<&J> = match v {
-                    J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_some_and(|x| !x.is_number()) => a
+                    J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_none_or(|x| !x.is_number()) => a
                         .iter()
                         .filter_map(|x| if x.is_null() { null } else { Some(x) })
                         .collect(),
@@ -3620,6 +3723,7 @@ impl Index {
                     (has_disabled, has_flattened, has_nested) = has();
                 }
                 path_length(prefix.len() + 1 + k.len())?;
+                out.dotted |= k.contains('.');
                 let path = if prefix.is_empty() {
                     k.clone()
                 } else {
@@ -3739,6 +3843,28 @@ impl Index {
                         self.index_flattened(&path, v, out)?;
                         continue;
                     }
+                }
+                let multi = {
+                    let m = self.mapping_brief();
+                    let sub = m
+                        .get(&path)
+                        .filter(|f| !f.source_path.is_empty() && f.source_path != path && !f.hidden);
+                    sub.and_then(|f| m.get(&f.source_path).cloned())
+                };
+                // (a multi-field is written with its field; a name of its own puts an object in the place of that)
+                if let Some(f) = multi {
+                    let inner = path.strip_prefix(&format!("{}.", f.path)).unwrap_or(&path);
+                    let typ = f.declared.clone().unwrap_or_else(|| f.ty.name().to_string());
+                    let found = EsError::illegal(format!(
+                        "Expected text at {} but found START_OBJECT",
+                        crate::error::DOC_START
+                    ));
+                    return Err(EsError::doc_field(
+                        &f.path,
+                        &typ,
+                        &serde_json::json!({ inner: v }),
+                        found,
+                    ));
                 }
                 if let J::Object(o) = v {
                     // an object in place of a declared field (geo_point/geo_shape are parsed below)
@@ -3912,7 +4038,7 @@ impl Index {
                 }
             }
         }
-        if out.mixed {
+        if out.mixed || out.dotted && out.repeats() {
             out.regroup()?;
         }
         if out.ranges {
@@ -4279,7 +4405,7 @@ impl Index {
         if (!follow || f.copy_to.is_empty()) && !matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
             let null = f.null_value.as_ref();
             let values: Vec<&J> = match v {
-                J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_some_and(|x| !x.is_number()) => a
+                J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_none_or(|x| !x.is_number()) => a
                     .iter()
                     .filter_map(|x| if x.is_null() { null } else { Some(x) })
                     .collect(),
@@ -4324,7 +4450,7 @@ impl Index {
         // an explicit null is indexed as the field's `null_value`, if it has one
         let null = f.null_value.as_ref();
         let values: Vec<&J> = match v {
-            J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_some_and(|x| !x.is_number()) => a
+            J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_none_or(|x| !x.is_number()) => a
                 .iter()
                 .filter_map(|x| if x.is_null() { null } else { Some(x) })
                 .collect(),
@@ -4421,6 +4547,14 @@ impl Index {
             .sum();
         for def in defs {
             if def.ty.is_text() {
+                if let Some(o) = values.iter().find(|x| x.is_object()) {
+                    let typ = def.declared.as_deref().unwrap_or_else(|| def.ty.name());
+                    let found = EsError::illegal(format!(
+                        "Expected text at {} but found START_OBJECT",
+                        crate::error::DOC_START
+                    ));
+                    return Err(EsError::doc_field(&def.path, typ, o, found));
+                }
                 // text is indexed lazily from _source (see Seg::text_field)
                 self.check_analysis(def, values)?;
                 continue;
@@ -4438,18 +4572,13 @@ impl Index {
             } else {
                 values
             };
-            let take = if matches!(def.ty, FType::GeoShape) {
-                1
-            } else {
-                values.len()
-            };
             if def.declared.as_deref() == Some("rank_feature") {
-                rank_feature_check(def, &values[..take])?;
+                rank_feature_check(def, values)?;
             }
             if def.declared.as_deref() == Some("completion") {
                 // the inputs, analyzed, are the terms of the field (see `suggest`)
                 let mut keys: Vec<Val> = Vec::new();
-                for v in &values[..take] {
+                for v in values {
                     for (input, _) in crate::suggest::inputs(v).map_err(|why| {
                         let mut e =
                             EsError::document_parsing(format!("[{}] failed to parse: {why}", crate::error::DOC_POS));
@@ -4476,8 +4605,8 @@ impl Index {
                 }
                 continue;
             }
-            let mut got: Vec<Val> = Vec::with_capacity(take);
-            for &x in &values[..take] {
+            let mut got: Vec<Val> = Vec::with_capacity(values.len());
+            for &x in values {
                 // an empty string is a null for a number (the coercion of Elasticsearch)
                 let x = if matches!(x, J::String(s) if s.is_empty())
                     && (def.ty.is_float() || def.ty.is_integer())
@@ -4602,7 +4731,9 @@ impl Index {
                                 ignored_above = true;
                                 return Ok(None);
                             }
-                            if s.len() > MAX_TERM && !crate::memgov::is_acknowledged() {
+                            // (a wildcard field is there for texts of any length)
+                            let long = s.len() > MAX_TERM && def.declared.as_deref() != Some("wildcard");
+                            if long && !crate::memgov::is_acknowledged() {
                                 if def.index || def.extra.get("doc_values") != Some(&J::Bool(false)) {
                                     return Err(fail(immense_term(&def.path, &s)));
                                 }
@@ -4787,18 +4918,11 @@ impl Index {
                         }
                         FType::GeoShape => {
                             let polys = parse_shape(x).ok_or_else(|| bad("geo_shape"))?;
-                            let (mut a, mut b, mut c, mut d) =
-                                (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-                            for p in &polys {
-                                for r in p {
-                                    for (lon, lat) in r {
-                                        a = a.min(*lat);
-                                        b = b.max(*lat);
-                                        c = c.min(*lon);
-                                        d = d.max(*lon);
-                                    }
-                                }
+                            // (an empty collection is no value)
+                            if polys.is_empty() {
+                                return Ok(None);
                             }
+                            let (a, b, c, d) = crate::geo::bbox(&polys);
                             Val::Shape([a, b, c, d], Arc::new(polys))
                         }
                         _ => return Ok(None),
@@ -4822,6 +4946,10 @@ impl Index {
                     Err(_) if def.ignore_malformed => out.ignore(&def.path)?,
                     Err(e) => return Err(e),
                 }
+            }
+            if got.len() > 1 && matches!(def.ty, FType::GeoShape) {
+                // the shapes of a document are parts of one
+                got = got.into_iter().reduce(Val::joined).into_iter().collect();
             }
             if got.len() > 1 {
                 // doc-values order, as in Lucene: keywords are a sorted set, numbers a sorted list with repeats
@@ -5137,6 +5265,7 @@ impl Index {
     }
 
     pub fn get_doc(&self, id: &str, routing: Option<&str>, realtime: bool) -> EsResult<Option<(Arc<[u8]>, u64, u64)>> {
+        self.check_whole()?;
         let sh = self.shard_of(id, routing);
         let shard = &self.shards[sh as usize];
         if realtime {
@@ -5196,15 +5325,27 @@ impl Index {
             && self.settings.read().is_ok_and(|s| s.refresh_interval.is_none())
     }
 
+    /// As if nobody had searched the index for long.
+    #[cfg(test)]
+    pub(crate) fn sleep(&self) {
+        self.last_search.store(0, Ordering::Relaxed);
+    }
+
     /// A search is about to read the index: an index that was search-idle is refreshed first.
     pub fn note_search(&self) {
-        let idle = self.search_idle();
-        self.last_search.store(crate::util::now_ms() as u64, Ordering::Relaxed);
-        if idle {
-            if let Err(e) = self.refresh() {
-                cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "refresh of a search-idle index failed"; index = self.name.as_str(), error = e.reason.as_str());
+        let seen = || self.last_search.store(crate::util::now_ms() as u64, Ordering::Relaxed);
+        if self.search_idle() {
+            // (every search that comes meanwhile waits for the same refresh)
+            let _one = self.waking.lock().unwrap_or_else(|p| p.into_inner());
+            if self.search_idle() {
+                if let Err(e) = self.refresh() {
+                    cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "refresh of a search-idle index failed"; index = self.name.as_str(), error = e.reason.as_str());
+                }
+                seen();
             }
+            return;
         }
+        seen();
     }
 
     /// The refresh of the `refresh_interval` timer. A search-idle index only publishes the segments its shards
@@ -7383,81 +7524,74 @@ impl Catalog {
 
     /// Resolve a name expression (`a,b`, wildcards, aliases) into a list of indices. `allow_missing` — like ignore_unavailable.
     pub fn resolve(&self, expr: &str, allow_no_indices: bool) -> EsResult<Vec<Arc<Index>>> {
-        let mut out: Vec<Arc<Index>> = Vec::new();
-        let mut seen: std::collections::HashSet<*const Index> = Default::default();
-        let mut push = |i: &Arc<Index>, out: &mut Vec<Arc<Index>>| {
-            if seen.insert(Arc::as_ptr(i)) {
-                out.push(i.clone());
+        let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
+        let backing = |ds: &J| -> Vec<String> {
+            util::name_steps(behind(ds));
+            let of = ds["indices"].as_array().into_iter().flatten();
+            of.filter_map(|x| x.as_str()).map(String::from).collect()
+        };
+        // the indices a pattern stands for, by their names, their aliases and their data streams
+        let matching = |pattern: &str, hidden: bool, each: &mut dyn FnMut(&str)| {
+            for n in self.indices.keys() {
+                if (hidden || !n.starts_with('.')) && util::named(pattern, n) {
+                    each(n);
+                }
+            }
+            for (a, members) in &self.aliases {
+                if util::named(pattern, a) {
+                    util::name_steps(4 * members.len());
+                    members.keys().for_each(|m| each(m));
+                }
+            }
+            for (n, ds) in self.meta.get("data_streams").into_iter().flatten() {
+                if util::named(pattern, n) {
+                    backing(ds).iter().for_each(|b| each(b));
+                }
             }
         };
-        let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
-        let mut excluded: Vec<String> = Vec::new();
+        // One part after another, as Elasticsearch does: a part that begins with `-` takes away what those before it
+        // have named. A pattern stands for its indices; an alias or a stream that is named stays one name, which only
+        // the same name takes away.
+        let mut named: std::collections::HashSet<String> = Default::default();
         for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             util::name_steps(4);
-            if let Some(ex) = part.strip_prefix('-') {
-                excluded.push(ex.to_string());
-                continue;
-            }
-            if part.contains('*') {
-                for (n, i) in &self.indices {
-                    if !n.starts_with('.') && util::named(part, n) {
-                        push(i, &mut out);
-                    }
+            match part.strip_prefix('-') {
+                Some(ex) if ex.contains('*') => matching(ex, true, &mut |n| {
+                    named.remove(n);
+                }),
+                Some(ex) => {
+                    named.remove(ex);
                 }
-                for (a, members) in &self.aliases {
-                    if util::named(part, a) {
-                        util::name_steps(4 * members.len());
-                        for m in members.keys() {
-                            if let Some(i) = self.indices.get(m) {
-                                push(i, &mut out);
-                            }
-                        }
+                None if part.contains('*') => matching(part, false, &mut |n| {
+                    if !named.contains(n) {
+                        named.insert(n.to_string());
                     }
-                }
-                for (n, ds) in self.meta.get("data_streams").into_iter().flatten() {
-                    if util::named(part, n) {
-                        util::name_steps(behind(ds));
-                        for b in ds["indices"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|x| x.as_str())
-                        {
-                            if let Some(i) = self.indices.get(b) {
-                                push(i, &mut out);
-                            }
-                        }
+                }),
+                None => {
+                    let streams = self.meta.get("data_streams");
+                    if !self.indices.contains_key(part)
+                        && !self.aliases.contains_key(part)
+                        && !streams.is_some_and(|d| d.contains_key(part))
+                    {
+                        return Err(EsError::index_not_found(part));
                     }
+                    named.insert(part.to_string());
                 }
-                continue;
-            }
-            if let Some(i) = self.indices.get(part) {
-                push(i, &mut out);
-            } else if let Some(ds) = self.meta.get("data_streams").and_then(|d| d.get(part)) {
-                // a data stream reads from all its backing indices
-                util::name_steps(behind(ds));
-                for b in ds["indices"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|x| x.as_str())
-                {
-                    if let Some(i) = self.indices.get(b) {
-                        push(i, &mut out);
-                    }
-                }
-            } else if let Some(members) = self.aliases.get(part) {
-                util::name_steps(4 * members.len());
-                for m in members.keys() {
-                    if let Some(i) = self.indices.get(m) {
-                        push(i, &mut out);
-                    }
-                }
-            } else {
-                return Err(EsError::index_not_found(part));
             }
         }
-        out.retain(|i| !excluded.iter().any(|e| util::named(e, &i.name)));
+        let mut all: std::collections::HashSet<String> = Default::default();
+        for n in named {
+            if self.indices.contains_key(&n) {
+                all.insert(n);
+            } else if let Some(ds) = self.meta.get("data_streams").and_then(|d| d.get(&n)) {
+                // a data stream reads from all its backing indices
+                all.extend(backing(ds));
+            } else if let Some(members) = self.aliases.get(&n) {
+                util::name_steps(4 * members.len());
+                all.extend(members.keys().cloned());
+            }
+        }
+        let mut out: Vec<Arc<Index>> = all.iter().filter_map(|n| self.indices.get(n).cloned()).collect();
         if out.is_empty() && !allow_no_indices && !expr.contains('*') {
             return Err(EsError::index_not_found(expr));
         }
@@ -8717,12 +8851,16 @@ impl Index {
             .collect();
         let mut revived: Vec<PendingDoc> = Vec::new();
         for seg in &local {
-            for (r, id) in seg.idt.all_ids()?.iter().enumerate() {
-                let live = matches!(sh.lookup(&w, id), Some(IdEntry { loc: Some(Loc::Seg(s, rr)), seq_no, .. }) if s == seg.id && rr == r as u32 && seq_no > upto);
+            // (of a segment that was merged away on the primary there is none: its ids are not looked at)
+            for (r, &(version, seq_no)) in seg.idt.all_vers()?.iter().enumerate() {
+                if seq_no <= upto {
+                    continue;
+                }
+                let id = &seg.idt.id(r as u32);
+                let live = matches!(sh.lookup(&w, id), Some(IdEntry { loc: Some(Loc::Seg(s, rr)), .. }) if s == seg.id && rr == r as u32);
                 if !live || in_keep.contains(id.as_ref()) {
                     continue;
                 }
-                let (version, seq_no) = seg.idt.ver(r as u32);
                 let source = seg.source(r as u32)?;
                 let v: J = serde_json::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
                 let mut doc = self.parse_stored(&v)?;
@@ -8795,8 +8933,10 @@ impl Index {
                     loc: Some(Loc::Pending(i)),
                 },
             );
+            w.pending_bytes += PendingDoc::held(&p.id, &p.source, &p.doc);
             w.pending.push(p);
         }
+        w.sync_pending();
         w.dirty = !(w.pending.is_empty() && w.pending_deletes.is_empty());
         self.seg_ids.after(max_id);
         let ver = sh.snapshot().version + 1;
@@ -8948,9 +9088,74 @@ impl Index {
         )
     }
 
+    /// Removes the files of segments that never got into the manifest of a shard: they were written, or merged, just
+    /// before the process ended.
+    fn sweep(&self, shard: u32, segs: &[(Arc<Seg>, Option<RoaringBitmap>)]) {
+        let dir = format!("{}/{shard}", self.uuid);
+        let known: std::collections::HashSet<&str> = segs.iter().map(|(s, _)| s.base.as_str()).collect();
+        for f in self.storage.list(&dir).unwrap_or_default() {
+            let Some(name) = f.strip_prefix(&dir).and_then(|n| n.strip_prefix('/')) else {
+                continue;
+            };
+            let of_segment = name.strip_prefix("seg-").is_some_and(|n| n.contains('.')) && !name.contains('/');
+            let base = &f[..f.len() - name.len() + name.find('.').unwrap_or(name.len())];
+            if of_segment && !known.contains(base) {
+                if let Err(e) = self.storage.delete(&f) {
+                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a file of an unfinished segment stays"; file = f.as_str(), error = e.to_string().as_str());
+                }
+            }
+        }
+    }
+
     /// Open shards from local manifests (single-node mode after a restart).
+    ///
+    /// A shard that cannot be opened makes the index unavailable, and nothing is written over what is there of it: the
+    /// others open.
     pub fn load_local(&self) -> EsResult<()> {
         for sh in 0..self.shard_count() {
+            self.load_shard(sh).inspect_err(|e| {
+                let _ = self.broken.set(format!("shard [{sh}]: {}", e.reason));
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Why the index cannot be used, if so: see [`Self::load_local`].
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.get().map(String::as_str)
+    }
+
+    /// The health of the index on a single node: replicas have nowhere to go, so one that asks for them is yellow.
+    pub fn health(&self) -> &'static str {
+        if self.broken().is_some() {
+            "red"
+        } else if self.settings.read().is_ok_and(|s| s.replicas > 0) {
+            "yellow"
+        } else {
+            "green"
+        }
+    }
+
+    /// The health of all of them: that of the worst.
+    pub fn health_of_all<'a>(all: impl IntoIterator<Item = &'a Arc<Index>>) -> &'static str {
+        let rank = |s: &&str| ["green", "yellow", "red"].iter().position(|x| x == s);
+        all.into_iter().map(|i| i.health()).max_by_key(rank).unwrap_or("green")
+    }
+
+    /// Before anything reads or writes the index.
+    pub fn check_whole(&self) -> EsResult<()> {
+        match self.broken() {
+            None => Ok(()),
+            Some(why) => Err(EsError::new(
+                503,
+                "no_shard_available_action_exception",
+                format!("index [{}] cannot be opened: {why}", self.name),
+            )),
+        }
+    }
+
+    fn load_shard(&self, sh: u32) -> EsResult<()> {
+        {
             let path = format!("{}/{sh}/manifest.json", self.uuid);
             // (only a manifest that is not there means an empty shard)
             let there = match self.storage.size(&path) {
@@ -8959,7 +9164,7 @@ impl Index {
                 Err(e) => return Err(e.into()),
             };
             if !there {
-                continue;
+                return Ok(());
             }
             let m: Manifest = StoredFile::json(&*self.storage, &path)?;
             let mut segs = Vec::new();
@@ -8973,6 +9178,7 @@ impl Index {
                 };
                 segs.push((Arc::new(self.open_segment(f.id, &f.base)?), del));
             }
+            self.sweep(sh, &segs);
             self.install_shared_segments(sh, segs, m.seq)?;
         }
         Ok(())
