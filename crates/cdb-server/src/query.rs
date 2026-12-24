@@ -102,7 +102,11 @@ pub mod limits {
 pub enum Fuzz {
     None,
     Fixed(u32),
-    Auto,
+    Auto(u32, u32),
+}
+
+impl Fuzz {
+    pub const AUTO: Fuzz = Fuzz::Auto(3, 6);
 }
 
 #[derive(Clone, Debug)]
@@ -586,7 +590,8 @@ pub(crate) fn parse_fuzz(v: Option<&J>) -> EsResult<Fuzz> {
     };
     match v {
         None => Ok(Fuzz::None),
-        Some(J::String(s)) if s.to_ascii_uppercase().starts_with("AUTO") => Ok(Fuzz::Auto),
+        Some(J::String(s)) if s.eq_ignore_ascii_case("AUTO") => Ok(Fuzz::AUTO),
+        Some(J::String(s)) if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("AUTO:")) => auto_fuzz(s),
         Some(J::String(s)) => {
             let x: f64 = s
                 .trim()
@@ -613,6 +618,23 @@ fn each_once(fields: Vec<(String, f32)>) -> Vec<(String, f32)> {
         }
     }
     out
+}
+
+fn auto_fuzz(s: &str) -> EsResult<Fuzz> {
+    let bad = |why: String| EsError::new(400, "parse_exception", why);
+    let limits = s[5..].trim_end_matches(',');
+    let Some((low, high)) = limits.split_once(',').filter(|(_, high)| !high.contains(',')) else {
+        return Err(bad("failed to find low and high distance values".into()));
+    };
+    let (Ok(low), Ok(high)) = (low.parse::<i32>(), high.parse::<i32>()) else {
+        return Err(bad(format!("failed to parse [{s}] as a \"auto:int,int\"")));
+    };
+    if low < 0 || high < 0 || low > high {
+        return Err(EsError::illegal(
+            "fuzziness wrongly configured, must be: lowDistance > 0, highDistance > 0 and lowDistance <= highDistance",
+        ));
+    }
+    Ok(Fuzz::Auto(low as u32, high as u32))
 }
 
 /// Parse a query and validate it against the request limits (clause count, nesting depth, terms count).
@@ -1513,7 +1535,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             };
             // a fuzzy query without `fuzziness` means AUTO (unlike `match`, where it means exact)
             let fuzz = match p.get("fuzziness") {
-                None => Fuzz::Auto,
+                None => Fuzz::AUTO,
                 f => parse_fuzz(f)?,
             };
             Q::Fuzzy {
@@ -5726,6 +5748,23 @@ pub(crate) fn parse_msm(v: &J, n: i64) -> EsResult<i64> {
         J::String(s) => s.trim().to_string(),
         _ => return Err(EsError::parsing("minimum_should_match malformed")),
     };
+    if !s.contains('<') {
+        return msm_count(&s, n);
+    }
+    let rules = s.split('<').map(str::trim).collect::<Vec<_>>().join("<");
+    let mut count = n;
+    for rule in rules.split_whitespace() {
+        let invalid = || EsError::parsing(format!("invalid minimum_should_match [{s}]"));
+        let (bound, spec) = rule.split_once('<').ok_or_else(invalid)?;
+        if n <= bound.parse::<i64>().map_err(|_| invalid())? {
+            break;
+        }
+        count = msm_count(spec, n)?;
+    }
+    Ok(count)
+}
+
+fn msm_count(s: &str, n: i64) -> EsResult<i64> {
     let r = if let Some(p) = s.strip_suffix('%') {
         let p: f64 = p
             .parse()
@@ -6005,14 +6044,13 @@ pub(crate) fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32, repeats: &Rep
 /// Damerau–Levenshtein distance (optimal string alignment), with cutoff by `max`.
 /// Edits a fuzzy term is allowed: the explicit number or AUTO by the length of the term.
 pub(crate) fn fuzz_edits(fuzz: &Fuzz, term: &str) -> u32 {
-    match fuzz {
-        Fuzz::Fixed(n) => *n,
-        _ => match term.chars().count() {
-            0..=2 => 0,
-            3..=5 => 1,
-            _ => 2,
-        },
-    }
+    let (low, high) = match fuzz {
+        Fuzz::Fixed(n) => return *n,
+        Fuzz::None => return 0,
+        Fuzz::Auto(low, high) => (*low as usize, *high as usize),
+    };
+    let length = term.chars().count();
+    u32::from(length >= low) + u32::from(length >= high)
 }
 
 /// What [`EditWalk::feed`] learned about a term.
@@ -6850,8 +6888,22 @@ mod limit_tests {
     #[test]
     fn fuzziness_is_auto_or_at_most_two_edits() {
         let fuzz = |v: J| parse_fuzz(Some(&v));
-        assert!(matches!(fuzz(json!("AUTO")), Ok(Fuzz::Auto)));
-        assert!(matches!(fuzz(json!("auto:3,6")), Ok(Fuzz::Auto)));
+        assert_eq!(fuzz(json!("AUTO")).unwrap(), Fuzz::Auto(3, 6));
+        let auto = fuzz(json!("auto:5,9")).unwrap();
+        assert_eq!(
+            ["мпз1", "abcde", "abcdefgh", "abcdefghi"].map(|term| fuzz_edits(&auto, term)),
+            [0, 1, 1, 2]
+        );
+        for (bad, typ) in [
+            ("AUTO:5", "parse_exception"),
+            ("AUTO:5,", "parse_exception"),
+            ("AUTO:a,9", "parse_exception"),
+            ("AUTO:9,5", "illegal_argument_exception"),
+            ("AUTO5", "illegal_argument_exception"),
+        ] {
+            let e = fuzz(json!(bad)).unwrap_err();
+            assert_eq!((e.status, e.typ.as_str()), (400, typ), "{bad}");
+        }
         assert!(matches!(fuzz(json!(0)), Ok(Fuzz::Fixed(0))));
         assert!(matches!(fuzz(json!(2)), Ok(Fuzz::Fixed(2))));
         assert!(matches!(fuzz(json!("2")), Ok(Fuzz::Fixed(2))));
@@ -6991,6 +7043,27 @@ mod limit_tests {
         let f = c.finish(false, None).unwrap();
         assert_eq!(f.docs.len(), 2);
         assert!(f.scores.is_none());
+    }
+}
+
+#[cfg(test)]
+mod msm_tests {
+    use super::*;
+
+    #[test]
+    fn conditional_specs() {
+        let min = |spec: &str, n: i64| parse_msm(&serde_json::json!(spec), n).ok();
+        for (spec, counts) in [
+            ("2<50%", [1, 2, 1, 2, 5]),
+            ("2 < -25%", [1, 2, 3, 3, 8]),
+            ("2<-1 5<80%", [1, 2, 2, 3, 8]),
+        ] {
+            for (n, count) in [1, 2, 3, 4, 10].into_iter().zip(counts) {
+                assert_eq!(min(spec, n), Some(count), "{spec} of {n}");
+            }
+        }
+        assert_eq!(min("2<", 3), None);
+        assert_eq!(min("2<1 3", 3), None);
     }
 }
 

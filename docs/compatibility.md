@@ -569,7 +569,8 @@ A single expression: numbers, strings, `true/false/null`, arithmetic `+ - * / %`
 comparisons, `&& || !`, ternary operator, `params.x` / `params['x']`, `doc['f'].value` / `doc.f.value` (numbers,
 booleans, keywords; a date is its epoch milliseconds, also as `.value.millis`), `doc['f'].size()`, `doc['f'].empty`,
 `doc.containsKey('f')`, `_score`, `bucket_script` path variables,
-`Math.abs/min/max/round/floor/ceil/sqrt/pow/log/log10/exp`, the first value of a field as `doc['f'][0]`,
+`Math.abs/min/max/round/floor/ceil/sqrt/cbrt/pow/log/log10/log1p/exp/expm1/sin/cos/tan/asin/acos/atan/sinh/cosh/tanh/toRadians/toDegrees`,
+`Math.PI`, `Math.E`, the first value of a field as `doc['f'][0]`,
 `doc['f'].get(0)` or `((List)doc.f).get(0)` (another index is refused), `doc['f'].lat` / `.lon` of a `geo_point`
 (also after `.value`), `decayGeoGauss(origin, scale, offset, decay, doc['f'].value)`, the vector functions (see
 "Vectors and kNN search"; a parameter may be a list of numbers).

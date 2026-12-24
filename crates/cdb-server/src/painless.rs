@@ -2289,6 +2289,9 @@ fn static_call(class: &str, name: &str, a: &[V]) -> EsResult<V> {
             .ok_or_else(|| err(format!("{class}.{name} takes numbers")))
     };
     let both_int = matches!((a.first(), a.get(1)), (Some(V::Int(_)), Some(V::Int(_))));
+    if let ("Math", Some(f)) = (class, crate::script::unary_math(name)) {
+        return Ok(V::Num(f(num(0)?)));
+    }
     Ok(match (class, name) {
         ("Math", "max") if both_int => V::Int(num(0)?.max(num(1)?) as i64),
         ("Math", "min") if both_int => V::Int(num(0)?.min(num(1)?) as i64),
