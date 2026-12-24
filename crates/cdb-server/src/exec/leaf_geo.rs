@@ -32,8 +32,6 @@ use cdb_common::sync::{Arc, OnceLock};
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-type Rings = Vec<Vec<Vec<(f64, f64)>>>;
-
 /// The legacy per-point predicate of a geo query.
 pub(crate) enum Pred {
     /// `geo::point_in_box(.., top, left, bottom, right)`
@@ -79,8 +77,8 @@ impl Pred {
         }
     }
 
-    pub(crate) fn shape(rings: Rings) -> Pred {
-        Pred::Shape(Arc::new(geo::Outline::new(&rings)))
+    pub(crate) fn shape(shape: &geo::QueryShape) -> Pred {
+        Pred::Shape(shape.outline().clone())
     }
 
     #[inline]
@@ -106,7 +104,10 @@ impl Pred {
                     })
                     && geo::haversine_m(*lat, *lon, y, x) <= *meters
             }
-            Pred::Shape(o) => o.holds(y, x),
+            Pred::Shape(o) => {
+                let (y, x) = geo::quantize(y, x);
+                o.holds(y, x)
+            }
             Pred::Rect(r) => geo::GridCell::holds(r, y, x),
             Pred::Hex(cell) => {
                 let (y, x) = geo::quantize(y, x);
@@ -846,14 +847,13 @@ pub(crate) fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
         } => match ctx.mapping.get(field) {
             None => Ok(None),
             Some(_) => match point_field(field) {
-                Some(_) if relation == "contains" => {
-                    // only a query that is one point can be contained by points
-                    match rings.as_slice() {
-                        [poly] if poly.len() == 1 && poly[0].len() == 1 => Ok(None),
-                        _ => none(1.0),
-                    }
-                }
-                Some(f) => leaf(f.col, Pred::shape(rings.clone()), mode_of(relation), 1.0),
+                Some(_) if rings.is_unsupported(relation) => Ok(None),
+                // only a query that is one point can be contained by points
+                Some(_) if relation == "contains" => match rings.point() {
+                    Some(_) => Ok(None),
+                    None => none(1.0),
+                },
+                Some(f) => leaf(f.col, Pred::shape(rings), mode_of(relation), 1.0),
                 None => Ok(None),
             },
         },

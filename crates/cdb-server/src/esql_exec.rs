@@ -257,7 +257,7 @@ enum GeoShape {
         bottom: f64,
         right: f64,
     },
-    Rings(Arc<Vec<super::Rings>>),
+    Rings(crate::geo::QueryShape),
 }
 
 /// A bound on `ST_DISTANCE(field, point)` (`field_first`) or `ST_DISTANCE(point, field)`: the distance from
@@ -360,14 +360,14 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
                         bottom: miny,
                         right: maxx,
                     },
-                    ref s => GeoShape::Rings(Arc::new(s.rings())),
+                    ref s => GeoShape::Rings(crate::geo::QueryShape::new(s.rings())),
                 };
                 let mut v = vec![Exact::Geo { field, shape, mode }];
                 if let Some(r) = &query_rings {
-                    if !matches!(&v[0], Exact::Geo { shape: GeoShape::Rings(x), .. } if **x == *r) {
+                    if !matches!(&v[0], Exact::Geo { shape: GeoShape::Rings(x), .. } if x[..] == r[..]) {
                         v.push(Exact::Geo {
                             field,
-                            shape: GeoShape::Rings(Arc::new(r.clone())),
+                            shape: GeoShape::Rings(r.clone()),
                             mode,
                         });
                     }
@@ -708,7 +708,7 @@ fn geo_leaf(st: &SegState, col: u32, shape: &GeoShape, mode: Mode) -> EsResult<G
             bottom: *bottom,
             right: *right,
         },
-        GeoShape::Rings(r) => Pred::shape((**r).clone()),
+        GeoShape::Rings(r) => Pred::shape(r),
     };
     GeoLeaf::new(st, col, pred, mode, None)
 }

@@ -983,6 +983,10 @@ time, error rate, store size and segment count are real.
 * A field alias may point to a field declared after it in the same mapping.
 * `geo_shape` values may be GeoJSON or WKT of every type but `CIRCLE`, and arrays of them. A shape over the date line is
   split there as in Elasticsearch.
+* Coordinates of documents and of `geo_shape` queries are rounded to the lattice of Lucene. A point on any border of a
+  polygon belongs to it, one on the border of a hole does not; a shape around a hole is not `within` the polygon; `within`
+  a line is refused. Lucene cuts polygons into triangles, and for shapes that only touch at a corner, or run along an
+  edge of a concave polygon, its answer may depend on the cut: there ryntar may answer otherwise.
 * `geo_grid` queries and the `geohash_grid` / `geotile_grid` / `geohex_grid` aggregations run on `geo_shape`
   fields: a shape counts in every cell it intersects (at most 65,536 cells per shape, otherwise an error).
   ES needs a paid licence for the aggregations on shapes.

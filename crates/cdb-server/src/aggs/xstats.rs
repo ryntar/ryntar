@@ -23,19 +23,36 @@ pub enum SDef {
 /// at the end of the shard), reduced over the shards' results.
 #[derive(Debug)]
 pub struct ScriptDef {
+    /// another for each definition that was read
+    id: u64,
     init: Option<J>,
     map: J,
     combine: J,
     reduce: J,
     /// `params` of the aggregation, given to every script as `params`
     params: J,
-    /// the fields the map script reads through `doc`
-    fields: Vec<String>,
+    /// the fields the map script may read through `doc`
+    fields: Arc<[String]>,
+}
+
+/// A script of a `scripted_metric`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Which {
+    Init,
+    Map,
+    Combine,
+    Reduce,
+}
+
+/// A script ready to run: compiled, and its parameters, as long as no run changed them.
+struct Ready {
+    prog: crate::painless::Program,
+    params: std::cell::RefCell<Option<crate::painless::Watch>>,
 }
 
 thread_local! {
     /// Compiled scripts by their definition, while a [`Compiled`] lives on the thread.
-    static SCRIPTS: std::cell::RefCell<HashMap<String, std::rc::Rc<(crate::painless::Program, J)>>> =
+    static SCRIPTS: std::cell::RefCell<HashMap<(u64, Which), std::rc::Rc<Ready>>> =
         std::cell::RefCell::new(HashMap::new());
     /// How many of those there are.
     static KEEPERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -62,129 +79,132 @@ impl Drop for Compiled {
     }
 }
 
-/// Runs the script `def` with the variables `vars` (its own `params` over the aggregation's).
-fn run_script(def: &J, agg_params: &J, vars: Vec<(&str, crate::painless::V)>) -> EsResult<crate::painless::V> {
-    let (prog, params) = script_of(def, agg_params)?;
-    run_with(&prog.0, crate::painless::V::from_json(&params), vars)
-}
-
-fn run_with(
-    prog: &crate::painless::Program,
-    params: crate::painless::V,
-    mut vars: Vec<(&str, crate::painless::V)>,
-) -> EsResult<crate::painless::V> {
-    vars.push(("params", params));
-    prog.run(vars)
-}
-
-type Script = std::rc::Rc<(crate::painless::Program, J)>;
-
-/// The compiled script and its parameters.
-fn script_of(def: &J, agg_params: &J) -> EsResult<(Script, J)> {
-    // (once for each bucket, with the parameters copied)
-    crate::util::in_time();
-    let key = def.to_string();
-    let compiled = SCRIPTS.with(|c| c.borrow().get(&key).cloned());
-    let compiled = match compiled {
-        Some(p) => p,
-        None => {
-            let p = std::rc::Rc::new(crate::painless::parse(def)?);
-            if KEEPERS.get() > 0 {
-                SCRIPTS.with(|c| c.borrow_mut().insert(key, p.clone()));
-            }
-            p
-        }
-    };
-    let mut params = agg_params.clone();
-    if let (Some(o), Some(own)) = (params.as_object_mut(), compiled.1.as_object()) {
-        for (k, v) in own {
-            o.insert(k.clone(), v.clone());
+impl ScriptDef {
+    fn script(&self, which: Which) -> &J {
+        match which {
+            Which::Init => self.init.as_ref().unwrap_or(&J::Null),
+            Which::Map => &self.map,
+            Which::Combine => &self.combine,
+            Which::Reduce => &self.reduce,
         }
     }
-    Ok((compiled, params))
+
+    /// The compiled script (every bucket runs it, and there may be a great many).
+    fn ready(&self, which: Which) -> EsResult<std::rc::Rc<Ready>> {
+        crate::util::in_time();
+        if let Some(r) = SCRIPTS.with_borrow(|c| c.get(&(self.id, which)).cloned()) {
+            return Ok(r);
+        }
+        let r = std::rc::Rc::new(Ready {
+            prog: crate::painless::parse(self.script(which))?.0,
+            params: std::cell::RefCell::new(None),
+        });
+        if KEEPERS.get() > 0 {
+            SCRIPTS.with_borrow_mut(|c| c.insert((self.id, which), r.clone()));
+        }
+        Ok(r)
+    }
+
+    /// Its own `params` over the aggregation's.
+    fn params_of(&self, which: Which) -> J {
+        let mut params = self.params.clone();
+        let own = self.script(which).get("params").and_then(|p| p.as_object());
+        if let (Some(o), Some(own)) = (params.as_object_mut(), own) {
+            o.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        params
+    }
+
+    /// Runs `f` with a script and its parameters, which are as the request gave them.
+    fn with<R>(
+        &self,
+        which: Which,
+        f: impl FnOnce(&crate::painless::Program, &crate::painless::V) -> EsResult<R>,
+    ) -> EsResult<R> {
+        use crate::painless::{Watch, V};
+        let ready = self.ready(which)?;
+        let kept = ready.params.borrow_mut().take();
+        let mut params = kept.unwrap_or_else(|| Watch::new(V::from_json(&self.params_of(which))));
+        let (out, same) = params.during(|p| f(&ready.prog, p));
+        if same {
+            *ready.params.borrow_mut() = Some(params);
+        }
+        out
+    }
+
+    /// Runs a script with one variable besides `params`.
+    fn run(&self, which: Which, name: &str, v: crate::painless::V) -> EsResult<crate::painless::V> {
+        self.with(which, |prog, params| {
+            prog.run(vec![(name, v), ("params", params.clone())])
+        })
+    }
 }
 
-/// Runs the map script on the rows that wait. The state is converted once for all of them: it grows with the rows, and
-/// converted for each one it would cost their number squared.
+/// Runs the map script on the rows that wait. The state is converted once for all of them, and looked at once: it grows
+/// with the rows, and for each one it would cost their number squared.
 fn run_map(def: &ScriptDef, state: &mut J, waiting: &mut Vec<MapRow>) -> EsResult<()> {
     use crate::painless::V;
     if waiting.is_empty() {
         return Ok(());
     }
-    let (prog, params) = script_of(&def.map, &def.params)?;
     // (every bucket has a state of its own, and each run looks at the size of the one it changed)
     crate::memgov::check_search("scripted_metric")?;
-    crate::util::in_time();
     let sv = V::from_json(state);
     // (the documents of a segment share the parameters, as in Elasticsearch)
-    let params = V::from_json(&params);
-    for (n, (vals, score)) in waiting.drain(..).enumerate() {
-        if n % 16 == 15 {
-            crate::memgov::check_search("scripted_metric")?;
-            crate::util::in_time();
-        }
-        let mut doc = indexmap::IndexMap::new();
-        for (i, vals) in vals {
-            let vals = vals.into_iter().map(|c| match c {
-                Cell::B(b) => V::Bool(b),
-                Cell::I(n) => V::Int(n),
-                Cell::F(x) => V::Num(x),
-                Cell::S(s) => V::Str(std::rc::Rc::from(s.as_str())),
-            });
-            doc.insert(def.fields[i as usize].clone(), V::list(vals.collect()));
-        }
-        run_with(
-            &prog.0,
-            params.clone(),
-            vec![
+    def.with(Which::Map, |prog, params| {
+        for (n, (vals, score)) in waiting.drain(..).enumerate() {
+            if n % 16 == 15 {
+                crate::memgov::check_search("scripted_metric")?;
+                crate::util::in_time();
+            }
+            let mut doc = indexmap::IndexMap::new();
+            for (i, vals) in vals {
+                let vals = vals.into_iter().map(|c| match c {
+                    Cell::B(b) => V::Bool(b),
+                    Cell::I(n) => V::Int(n),
+                    Cell::F(x) => V::Num(x),
+                    Cell::S(s) => V::Str(std::rc::Rc::from(s.as_str())),
+                });
+                doc.insert(def.fields[i as usize].clone(), V::list(vals.collect()));
+            }
+            let vars = vec![
                 ("state", sv.clone()),
                 ("doc", V::map(doc)),
                 ("_score", V::Num(score as f64)),
-            ],
-        )?;
-    }
+                ("params", params.clone()),
+            ];
+            prog.run_on(vars, &def.fields)?;
+        }
+        Ok(())
+    })?;
     *state = sv.checked_json()?;
     Ok(())
 }
 
-/// The fields a script reads as `doc['f']`, `doc["f"]` or `doc.f` (with every dotted prefix of `doc.a.b`).
-fn doc_fields(src: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let b = src.as_bytes();
-    let mut i = 0;
-    while let Some(off) = src[i..].find("doc") {
-        let at = i + off;
-        i = at + 3;
-        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_' || b[at - 1] == b'.') {
-            continue;
-        }
-        let rest = src[i..].trim_start();
-        if let Some(r) = rest.strip_prefix('[') {
-            let r = r.trim_start();
-            if let Some(q) = r.chars().next().filter(|c| *c == '\'' || *c == '"') {
-                if let Some(end) = r[1..].find(q) {
-                    out.push(r[1..1 + end].to_string());
+/// The fields a map script may read. A name it makes while it runs is one of its texts or of its parameters', or else
+/// the script is refused there ([`crate::painless::Program::run_on`]).
+fn doc_fields(map: &J, agg_params: &J) -> EsResult<Vec<String>> {
+    let (prog, own) = crate::painless::parse(map)?;
+    let reads = prog.doc_reads();
+    let mut out = reads.fields;
+    if reads.others {
+        out.extend(reads.texts);
+        let mut next = vec![&own, agg_params];
+        while let Some(v) = next.pop() {
+            match v {
+                J::String(s) => out.push(s.clone()),
+                J::Array(a) => next.extend(a),
+                J::Object(o) => {
+                    out.extend(o.keys().cloned());
+                    next.extend(o.values());
                 }
-            }
-        } else if let Some(r) = rest.strip_prefix('.') {
-            let name: String = r
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
-                .collect();
-            let mut acc = String::new();
-            // (no field lies deeper)
-            for part in name.split('.').filter(|p| !p.is_empty()).take(50) {
-                if !acc.is_empty() {
-                    acc.push('.');
-                }
-                acc.push_str(part);
-                out.push(acc.clone());
+                _ => {}
             }
         }
     }
-    out.sort();
+    out.sort_unstable();
     out.dedup();
-    out
+    Ok(out)
 }
 
 /// `mode` of a `matrix_stats`: how a field of several values counts.
@@ -294,6 +314,9 @@ pub enum SSt {
         /// rows collected
         #[serde(skip)]
         rows: usize,
+        /// bytes of those that wait
+        #[serde(skip)]
+        bytes: usize,
     },
 }
 
@@ -506,17 +529,15 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 Some(p @ J::Object(_)) => p.clone(),
                 Some(_) => return Err(EsError::parsing(format!("[{name}] params must be an object"))),
             };
-            let src = match &map {
-                J::String(s) => s.clone(),
-                o => o.get("source").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            };
+            static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             SDef::Scripted(ScriptDef {
+                id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                fields: doc_fields(&map, &params)?.into(),
                 init,
                 map,
                 combine,
                 reduce,
                 params,
-                fields: doc_fields(&src),
             })
         }
         _ => return Ok(None),
@@ -597,6 +618,7 @@ pub(super) fn new_state(x: &SDef) -> SSt {
             error: None,
             waiting: Vec::new(),
             rows: 0,
+            bytes: 0,
         },
     }
 }
@@ -607,9 +629,9 @@ fn script_init(def: &ScriptDef, state: &mut J, init: &mut bool) -> EsResult<()> 
         return Ok(());
     }
     *init = true;
-    if let Some(i) = &def.init {
+    if def.init.is_some() {
         let sv = crate::painless::V::from_json(state);
-        run_script(i, &def.params, vec![("state", sv.clone())])?;
+        def.run(Which::Init, "state", sv.clone())?;
         *state = sv.checked_json()?;
     }
     Ok(())
@@ -646,7 +668,7 @@ pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
     let busy = |e: &EsError| e.status == 429;
     let out = mapped.and_then(|_| {
         let sv = crate::painless::V::from_json(state);
-        run_script(&def.combine, &def.params, vec![("state", sv)])?.checked_json()
+        def.run(Which::Combine, "state", sv)?.checked_json()
     });
     match out {
         Ok(v) => parts.push(v),
@@ -671,7 +693,7 @@ pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
         });
     }
     let states = crate::painless::V::from_json(&J::Array(parts));
-    let v = run_script(&def.reduce, &def.params, vec![("states", states)])?.checked_json()?;
+    let v = def.run(Which::Reduce, "states", states)?.checked_json()?;
     Ok(json!({ "value": v }))
 }
 
@@ -781,6 +803,9 @@ fn numbers(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<f64
 
 type Col = (Arc<Dv>, Option<Arc<crate::index::MultiCol>>);
 
+/// Bytes of the values of a bucket that wait for its map script.
+const WAITING: usize = 4 << 20;
+
 /// One row.
 pub(super) fn collect(
     x: &SDef,
@@ -798,6 +823,7 @@ pub(super) fn collect(
             error,
             waiting,
             rows,
+            bytes,
             ..
         },
     ) = (x, &mut *s)
@@ -816,12 +842,18 @@ pub(super) fn collect(
                 TKey::F(b) => Cell::F(f64::from_bits(b)),
                 TKey::S(s) => Cell::S(s.to_string()),
             });
-            vals.push((i as u32, of.collect()));
+            let of: Vec<Cell> = of.collect();
+            let texts = of.iter().map(|c| if let Cell::S(s) = c { s.capacity() } else { 0 });
+            let size = 64 + texts.sum::<usize>() + of.capacity() * std::mem::size_of::<Cell>();
+            crate::memgov::try_made(size, "scripted_metric")?;
+            *bytes += size;
+            vals.push((i as u32, of));
         }
         waiting.push((vals, score));
         *rows += 1;
         // (the first rows at once: a mistake in the script shows on them)
-        if waiting.len() >= (*rows / 2).clamp(1, 4096) || *rows <= 32 {
+        if waiting.len() >= (*rows / 2).clamp(1, 4096) || *rows <= 32 || *bytes > WAITING {
+            *bytes = 0;
             run_map(def, state, waiting)?;
         }
         return Ok(());

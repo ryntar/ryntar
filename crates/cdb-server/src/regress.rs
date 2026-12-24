@@ -2642,3 +2642,182 @@ fn percolate_reads_documents_as_each_index_does() {
     assert_eq!(call(&s, "POST /pc/_search", q).0, 400);
     assert_eq!(call(&s, "GET /_alias/all", "").0, 404);
 }
+
+/// `scripted_metric`: fields named while the script runs, a field that is not there, parameters shared by the buckets.
+#[test]
+fn a_map_script_names_its_fields_as_it_runs() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /m",
+        r#"{"mappings":{"properties":{"n":{"type":"long"},"k":{"type":"keyword"},"t":{"type":"text"}}}}"#,
+    );
+    for i in 0..3 {
+        good(
+            &s,
+            &format!("PUT /m/_doc/{i}?refresh=true"),
+            &format!(r#"{{"n":{i},"k":"k{i}","t":"x"}}"#),
+        );
+    }
+    let ask = |map: &str| {
+        let a = json!({"scripted_metric": {"params": {"f": "n", "all": ["n", "k"], "no": "none"}, "init_script": "state.l = []",
+            "map_script": map, "combine_script": "return state.l", "reduce_script": "return states"}});
+        let body = json!({"size": 0, "aggs": {"a": a, "k": {"terms": {"field": "k"}, "aggs": {"a": a}}}});
+        call(&s, "POST /m/_search", &body.to_string())
+    };
+    for (map, want) in [
+        ("state.l.add(doc[params.f].value)", json!([0, 1, 2])),
+        ("def f = 'k'; state.l.add(doc[f].value)", json!(["k0", "k1", "k2"])),
+        ("def d = doc; state.l.add(d.get('n').size())", json!([1, 1, 1])),
+        (
+            "for (def f : params.all) { state.l.add(doc[f].size()) }",
+            json!([1, 1, 1, 1, 1, 1]),
+        ),
+        ("state.l.add(doc.containsKey(params.no))", json!([false, false, false])),
+        (
+            "def f = 't'; state.l.add(doc.containsKey(f))",
+            json!([true, true, true]),
+        ),
+    ] {
+        let (st, r) = ask(map);
+        assert_eq!(
+            (st, &r["aggregations"]["a"]["value"]),
+            (200, &json!([want])),
+            "{map}: {r}"
+        );
+    }
+    for (map, why) in [
+        ("state.l.add(doc['none'].value)", "No field found for [none] in mapping"),
+        ("state.l.add(doc['' + 'n'].value)", ""),
+        ("state.l.add(doc['n' + 'n'].value)", "neither in the script"),
+        ("state.me = state", "self-referencing"),
+    ] {
+        let (st, r) = ask(map);
+        let ok = why.is_empty();
+        assert_eq!(st, if ok { 200 } else { 400 }, "{map}: {r}");
+        assert!(ok || r.to_string().contains(why), "{map}: {r}");
+    }
+    // what one bucket does to the parameters, the next does not see
+    let r = ask("params.all.add('q'); state.l.add(params.all.size())").1;
+    for b in r["aggregations"]["k"]["buckets"].as_array().unwrap() {
+        assert_eq!(b["a"]["value"], json!([[3]]), "{r}");
+    }
+}
+
+/// A map script that adds to a list looks at what it adds, not at the whole list each time.
+#[test]
+fn a_map_script_does_not_walk_its_state_for_every_row() {
+    let p = crate::painless::compile("state.l.add(1)").unwrap();
+    let state = crate::painless::V::from_json(&json!({"l": vec![0; 300_000]}));
+    let t = std::time::Instant::now();
+    for _ in 0..20_000 {
+        p.run_on(vec![("state", state.clone())], &Vec::new().into()).unwrap();
+    }
+    assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+}
+
+/// `geo_shape` on borders, answers taken from Elasticsearch 9.5.7.
+#[test]
+fn shapes_meet_and_lie_within_as_in_lucene() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /g",
+        r#"{"mappings":{"properties":{"s":{"type":"geo_shape"}}}}"#,
+    );
+    for (id, wkt) in [
+        ("square", "POLYGON((0 0,10 0,10 10,0 10,0 0))"),
+        ("part", "POLYGON((0 0,5 0,5 5,0 5,0 0))"),
+        ("corner", "POINT(0 0)"),
+        ("top", "POINT(5 10)"),
+        ("diagonal", "LINESTRING(0 0,10 10)"),
+        ("notch", "LINESTRING(2 10,8 10)"),
+        ("inhole", "POINT(25 25)"),
+        ("holeborder", "POINT(22 25)"),
+        ("ring", "POLYGON((20 20,30 20,30 30,20 30,20 20))"),
+    ] {
+        good(
+            &s,
+            &format!("PUT /g/_doc/{id}?refresh=true"),
+            &json!({ "s": wkt }).to_string(),
+        );
+    }
+    let ask = |relation: &str, wkt: &str| {
+        let q =
+            json!({"size": 20, "_source": false, "query": {"geo_shape": {"s": {"relation": relation, "shape": wkt}}}});
+        let (st, r) = call(&s, "POST /g/_search", &q.to_string());
+        let mut ids: Vec<String> = (r["hits"]["hits"].as_array().into_iter().flatten())
+            .map(|h| h["_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        (st, ids.join(" "), r)
+    };
+    let notched = "POLYGON((0 0,10 0,10 10,8 10,5 5,2 10,0 10,0 0))";
+    let holed = "POLYGON((20 20,30 20,30 30,20 30,20 20),(22 22,22 28,28 28,28 22,22 22))";
+    assert_eq!(ask("within", notched).1, "corner diagonal notch part");
+    assert_eq!(ask("intersects", "POINT(5 10)").1, "notch square top");
+    assert_eq!(ask("intersects", holed).1, "ring");
+    assert_eq!(ask("within", holed).1, "");
+    let (st, _, r) = ask("within", "LINESTRING(0 0,10 10)");
+    assert_eq!(st, 400);
+    assert!(r.to_string().contains("found an unsupported shape Line"), "{r}");
+}
+
+/// Two long borders that go along each other: only edges near each other are compared, by whichever axis they go.
+#[test]
+fn long_borders_are_compared_where_they_are_near() {
+    for turned in [false, true] {
+        let comb = |shift: f64| -> Vec<(f64, f64)> {
+            let n = 60_000;
+            (0..=n)
+                .map(|i| {
+                    let along = -170.0 + 340.0 * i as f64 / n as f64;
+                    let p = (along, shift + if i % 2 == 0 { 0.0 } else { 40.0 });
+                    if turned {
+                        (p.1, p.0 / 2.0)
+                    } else {
+                        p
+                    }
+                })
+                .collect()
+        };
+        let line = |r: Vec<(f64, f64)>| vec![vec![r]];
+        let (a, b) = (line(comb(0.0)), line(comb(40.5)));
+        let t = std::time::Instant::now();
+        assert!(!crate::geo::shapes_intersect(&a, &b, crate::geo::bbox(&b)));
+        assert!(t.elapsed().as_secs() < 10, "{turned} {:?}", t.elapsed());
+    }
+}
+
+/// The bounds of `geo_distance` may be texts; ranges that overlap, have a hole between them or are empty count right.
+#[test]
+fn distance_ranges_count_by_stretches() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /g",
+        r#"{"mappings":{"properties":{"p":{"type":"geo_point"}}}}"#,
+    );
+    for i in 0..10 {
+        good(
+            &s,
+            &format!("PUT /g/_doc/{i}?refresh=true"),
+            &json!({"p": {"lat": i, "lon": 0}}).to_string(),
+        );
+    }
+    let q = json!({"size": 0, "aggs": {"d": {"geo_distance": {"field": "p", "origin": "0,0", "unit": "km", "ranges": [
+        {"to": "150"}, {"from": "100", "to": 500}, {"from": 300}, {"from": 700, "to": 700}, {"from": "0", "to": "2000"}]}}}});
+    let r = good(&s, "POST /g/_search", &q.to_string());
+    let mut got: Vec<(String, i64)> = (r["aggregations"]["d"]["buckets"].as_array().unwrap().iter())
+        .map(|b| (b["key"].as_str().unwrap().to_string(), b["doc_count"].as_i64().unwrap()))
+        .collect();
+    got.sort();
+    let want = [
+        ("*-150.0", 2),
+        ("*-2000.0", 10),
+        ("100.0-500.0", 4),
+        ("300.0-*", 7),
+        ("700.0-700.0", 0),
+    ];
+    assert_eq!(got, want.map(|(k, n)| (k.to_string(), n)), "{r}");
+}

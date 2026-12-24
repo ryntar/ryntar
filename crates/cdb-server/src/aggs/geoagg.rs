@@ -50,9 +50,9 @@ impl DistDef {
         };
         let mut ranges = Vec::new();
         for r in v.get("ranges").and_then(|r| r.as_array()).into_iter().flatten() {
-            let bound = |k: &str| r.get(k).and_then(|x| x.as_f64());
             let key = r.get("key").and_then(|k| k.as_str()).map(str::to_string);
-            ranges.push((key, bound("from").unwrap_or(0.0), bound("to")));
+            let (from, to) = (super::range_bound(r, "from")?, super::range_bound(r, "to")?);
+            ranges.push((key, from.unwrap_or(0.0), to));
         }
         super::fits_buckets(ranges.len())?;
         ranges.sort_by(|a, b| {
@@ -74,6 +74,19 @@ impl DistDef {
             keyed: v.get("keyed").and_then(|k| k.as_bool()).unwrap_or(false),
             ranges,
         })
+    }
+
+    /// The bounds of the ranges in order, each once, and for every range the stretches between them that it takes in:
+    /// those from the first to the second, without it. (Stretch `k` has `k` bounds below or at its beginning.)
+    pub(super) fn stretches(&self) -> (Vec<f64>, Vec<(usize, usize)>) {
+        let mut at: Vec<f64> = self.ranges.iter().flat_map(|r| [Some(r.1), r.2]).flatten().collect();
+        at.sort_by(f64::total_cmp);
+        at.dedup();
+        let upto = |x: f64| at.partition_point(|b| *b <= x);
+        let all = self.ranges.iter();
+        let of = all.map(|(_, from, to)| (upto(*from), to.map_or(at.len() + 1, upto)));
+        let of = of.collect();
+        (at, of)
     }
 
     /// The distance of a point to the origin, in the unit of the ranges.
@@ -348,6 +361,13 @@ impl GridDef {
                 }
             }
         }
+        // (what every cell is compared with is made once)
+        let outline = geo::Outline::new(shape);
+        let bounds: Vec<_> = shape.iter().map(|p| geo::bbox(std::slice::from_ref(p))).collect();
+        let meets = |cell: &[Vec<Vec<(f64, f64)>>]| {
+            crate::util::paced(64);
+            geo::shapes_intersect_of(cell, shape, &bounds, &outline)
+        };
         let too_many = || {
             crate::error::EsError::illegal(format!(
                 "a [geo_shape] polygon covers more than {MAX_SHAPE_CELLS} cells of the grid; this server counts \
@@ -375,7 +395,7 @@ impl GridDef {
                 let mut ring: Vec<(f64, f64)> = c.boundary().iter().map(|p| (p.lng(), p.lat())).collect();
                 ring.push(ring[0]);
                 let r = vec![vec![ring]];
-                if !geo::shapes_intersect(shape, &r, geo::bbox(&r)) {
+                if !meets(&r) {
                     continue;
                 }
                 let centre = h3o::LatLng::from(c);
@@ -406,7 +426,7 @@ impl GridDef {
         // (cells are tested by their centres: the cell keeps its bounds filter)
         let take = |s: f64, n: f64, w: f64, e: f64, out: &mut Vec<i64>| {
             let r = rect(s, n, w, e);
-            if geo::shapes_intersect(shape, &r, geo::bbox(&r)) {
+            if meets(&r) {
                 if let Some(c) = self.cell((s + n) / 2.0, (w + e) / 2.0) {
                     out.push(c);
                 }

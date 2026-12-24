@@ -285,7 +285,7 @@ pub enum Q {
     },
     GeoShape {
         field: String,
-        rings: Vec<Vec<Vec<(f64, f64)>>>,
+        rings: crate::geo::QueryShape,
         relation: String,
         ignore_unmapped: bool,
     },
@@ -2169,7 +2169,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 crate::index::parse_shape(shape).ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
             Q::GeoShape {
                 field,
-                rings,
+                rings: crate::geo::QueryShape::new(rings),
                 relation,
                 ignore_unmapped: ignores_unmapped(body)?,
             }
@@ -2226,7 +2226,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             }
             Q::GeoShape {
                 field,
-                rings: vec![vec![ring]],
+                rings: crate::geo::QueryShape::new(vec![vec![ring]]),
                 relation: "intersects".into(),
                 ignore_unmapped: ignores_unmapped(body)?,
             }
@@ -3865,7 +3865,7 @@ impl<'a> ShardCtx<'a> {
                 ignore_unmapped,
             } => {
                 let mut docs = RoaringBitmap::new();
-                let Some(f) = self.mapped_for(field, *ignore_unmapped, "shape")? else {
+                let Some(f) = self.shape_field(field, *ignore_unmapped, rings, relation)? else {
                     return Ok(filt(docs, 1.0));
                 };
                 let bounds: Vec<_> = rings
@@ -3874,24 +3874,26 @@ impl<'a> ShardCtx<'a> {
                     .collect();
                 // per document: does its geometry relate to the query shape (before `disjoint` inverts it)
                 let disjoint = relation == "disjoint";
-                let outline = crate::geo::Outline::new(rings);
+                let outline = rings.outline();
                 match f.ty {
                     FType::GeoPoint => {
                         // a point intersects a shape when it lies in it, and is then within it too; a point
                         // contains only the query that is this very point
                         // (several points: within when all are in the shape, intersecting when some is)
                         let pts = crate::index::GeoPts::open(&st.seg, f.col)?;
-                        let query_point = match rings.as_slice() {
-                            [poly] if poly.len() == 1 && poly[0].len() == 1 => Some(poly[0][0]),
-                            _ => None,
+                        let query_point = rings.point();
+                        let in_shape = |lat: f64, lon: f64| {
+                            let (lat, lon) = crate::geo::quantize(lat, lon);
+                            outline.holds(lat, lon)
                         };
-                        let in_shape = |lat: f64, lon: f64| outline.holds(lat, lon);
                         for r in 0..rows {
                             if !st.live(r) || pts.first(r).is_none() {
                                 continue;
                             }
                             let hit = match relation.as_str() {
-                                "contains" => pts.any(r, |lat, lon| query_point == Some((lon, lat))),
+                                "contains" => pts.any(r, |lat, lon| {
+                                    query_point.is_some_and(|p| p == crate::geo::quantize(lat, lon))
+                                }),
                                 "within" => pts.all(r, in_shape),
                                 _ => pts.any(r, in_shape),
                             };
@@ -3909,9 +3911,9 @@ impl<'a> ShardCtx<'a> {
                                 crate::util::paced(16);
                                 if let Some(Some(x)) = sh.get(r as usize) {
                                     let hit = match relation.as_str() {
-                                        "within" => crate::geo::shape_within_of(x, rings, Some(&outline), true),
+                                        "within" => crate::geo::shape_within_of(x, rings, Some(outline), true),
                                         "contains" => crate::geo::shape_within(rings, x, false),
-                                        _ => crate::geo::shapes_intersect_of(x, rings, &bounds, &outline),
+                                        _ => crate::geo::shapes_intersect_of(x, rings, &bounds, outline),
                                     };
                                     if hit != disjoint {
                                         docs.insert(r);
@@ -5350,9 +5352,14 @@ impl<'a> ShardCtx<'a> {
                 self.geo_field(field, *ignore_unmapped)?;
             }
             Q::GeoShape {
-                field, ignore_unmapped, ..
+                field,
+                ignore_unmapped,
+                rings,
+                relation,
+            } => {
+                self.shape_field(field, *ignore_unmapped, rings, relation)?;
             }
-            | Q::GeoCircle {
+            Q::GeoCircle {
                 field, ignore_unmapped, ..
             } => {
                 self.mapped_for(field, *ignore_unmapped, "shape")?;
@@ -5411,6 +5418,31 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Reads a value as the field does, for its errors only.
+    /// The field of a `geo_shape` query. Nothing is within a line.
+    fn shape_field(
+        &self,
+        field: &str,
+        ignore_unmapped: bool,
+        shape: &crate::geo::QueryShape,
+        relation: &str,
+    ) -> EsResult<Option<&FieldDef>> {
+        let f = self.mapped_for(field, ignore_unmapped, "shape")?;
+        if f.is_some() && shape.is_unsupported(relation) {
+            let why = "found an unsupported shape Line";
+            let mut e = EsError::new(
+                400,
+                "query_shard_exception",
+                format!("Exception creating query on Field [{field}] {why}"),
+            );
+            e.extra = vec![(
+                "caused_by".into(),
+                serde_json::json!({"type": "illegal_argument_exception", "reason": why}),
+            )];
+            return Err(e);
+        }
+        Ok(f)
+    }
+
     fn value_check(&self, field: &str, value: &J, query: &str) -> EsResult<()> {
         match self.field(field) {
             Some(f) if matches!(f.ty, FType::DenseVector(_)) => Err(crate::vectors::no_query(f, query)),

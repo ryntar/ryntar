@@ -390,12 +390,17 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
             let near = Near::new(def);
             let dist = def.origin_terms();
             let mut counts = vec![0u64; def.ranges.len()];
+            // (points by the stretches between the bounds, summed up for each range: rows of one point do not go
+            // through all of them)
+            let (at, stretches) = def.stretches();
+            let mut by_stretch = vec![0u64; at.len() + 1];
             p.dense_for(docs)?;
             by_tasks(
                 &p,
                 docs,
                 |blocks| {
                     let mut counts = vec![0u64; def.ranges.len()];
+                    let mut by_stretch = vec![0u64; at.len() + 1];
                     let mut ds: Vec<f64> = Vec::new();
                     rows_in(&p, docs, blocks, |row, first| {
                         ds.clear();
@@ -410,9 +415,14 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                             push(a, b);
                         }
                         more_of(&p, row, &mut push);
-                        if ds.is_empty() {
+                        crate::util::paced(1);
+                        if let [] | [_] = ds[..] {
+                            for d in &ds {
+                                by_stretch[at.partition_point(|b| b <= d)] += 1;
+                            }
                             return;
                         }
+                        crate::util::paced(def.ranges.len() * ds.len());
                         let far = ds.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                         for (i, (_, from, to)) in def.ranges.iter().enumerate() {
                             // (in the order of `from`)
@@ -424,10 +434,22 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                             }
                         }
                     })?;
-                    Ok(counts)
+                    Ok((counts, by_stretch))
                 },
-                |c| counts.iter_mut().zip(c).for_each(|(x, y)| *x += y),
+                |(c, s)| {
+                    counts.iter_mut().zip(c).for_each(|(x, y)| *x += y);
+                    by_stretch.iter_mut().zip(s).for_each(|(x, y)| *x += y);
+                },
             )?;
+            // (how many are in the stretches before each)
+            let mut before = vec![0u64];
+            before.extend(by_stretch.iter().scan(0, |sum, n| {
+                *sum += n;
+                Some(*sum)
+            }));
+            for (c, (from, to)) in counts.iter_mut().zip(&stretches) {
+                *c += before[*to.max(from)] - before[*from];
+            }
             for (i, c) in counts.into_iter().enumerate() {
                 if c > 0 {
                     let b = map.entry(super::TKey::I(i as i64)).or_insert_with(|| Bucket {

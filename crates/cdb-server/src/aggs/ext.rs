@@ -1186,6 +1186,7 @@ pub(super) fn collect(
                 .into_iter()
                 .map(|(a, b)| def.distance(a, b))
                 .collect();
+            crate::util::paced(def.ranges.len() * distances.len());
             for (i, (_, from, to)) in def.ranges.iter().enumerate() {
                 if !distances.iter().any(|d| *d >= *from && to.is_none_or(|to| *d < to)) {
                     continue;

@@ -81,6 +81,70 @@ impl<T: Holds> std::ops::Deref for Shared<T> {
     }
 }
 
+impl<T: Holds> Shared<T> {
+    /// To change it (in place of the method of the cell): see [`Watch`].
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, T> {
+        WATCHED.with_borrow_mut(|w| {
+            if let Some((all, changed)) = w {
+                *changed = *changed || all.contains(&(Rc::as_ptr(&self.0) as *const () as usize));
+            }
+        });
+        self.0.borrow_mut()
+    }
+}
+
+thread_local! {
+    /// The containers of a value that is watched, and whether one was changed.
+    static WATCHED: RefCell<Option<(rustc_hash::FxHashSet<usize>, bool)>> = const { RefCell::new(None) };
+}
+
+/// A value several runs of a script are given, with the lists and maps in it: they may share it as long as none changes
+/// it.
+pub struct Watch {
+    of: V,
+    all: rustc_hash::FxHashSet<usize>,
+}
+
+impl Watch {
+    pub fn new(of: V) -> Watch {
+        let mut all = rustc_hash::FxHashSet::default();
+        let mut next = vec![of.clone()];
+        while let Some(v) = next.pop() {
+            match &v {
+                V::List(l) => {
+                    all.insert(Rc::as_ptr(l) as *const () as usize);
+                    next.extend(l.borrow().iter().filter(|v| v.is_container()).cloned());
+                }
+                V::Map(m) => {
+                    all.insert(Rc::as_ptr(m) as *const () as usize);
+                    next.extend(m.borrow().values().filter(|v| v.is_container()).cloned());
+                }
+                _ => {}
+            }
+        }
+        Watch { of, all }
+    }
+
+    /// What `f` makes of the value, and whether the value is still as it was.
+    pub fn during<R>(&mut self, f: impl FnOnce(&V) -> R) -> (R, bool) {
+        /// (also when `f` ends by a panic)
+        struct End;
+        impl Drop for End {
+            fn drop(&mut self) {
+                WATCHED.with_borrow_mut(|w| *w = None);
+            }
+        }
+        let all = std::mem::take(&mut self.all);
+        WATCHED.with_borrow_mut(|w| *w = Some((all, false)));
+        let end = End;
+        let out = f(&self.of);
+        let (all, changed) = WATCHED.with_borrow_mut(Option::take).unwrap_or_default();
+        drop(end);
+        self.all = all;
+        (out, !changed)
+    }
+}
+
 thread_local! {
     /// The lists and maps that wait to be freed, while some are.
     static GRAVE: RefCell<Option<Vec<V>>> = const { RefCell::new(None) };
@@ -1235,6 +1299,96 @@ enum Flow {
 struct Run {
     scopes: Vec<HashMap<String, V>>,
     steps: u64,
+    /// `doc`, which has a field of the mapping or refuses it
+    doc: Option<V>,
+    /// see [`Program::run_on`]
+    asked: Option<std::sync::Arc<[String]>>,
+}
+
+/// What a script reads through `doc`, see [`Program::doc_reads`].
+#[derive(Debug, Default, PartialEq)]
+pub struct DocReads {
+    /// the fields named in place: `doc['f']`, `doc.f`, `doc.get('f')`, `doc.containsKey('f')`
+    pub fields: Vec<String>,
+    /// there are others, whose names are made while the script runs
+    pub others: bool,
+    /// every text of the script
+    pub texts: Vec<String>,
+}
+
+impl DocReads {
+    fn stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Expr(e) => self.expr(e),
+            Stmt::Decl(l) => l.iter().filter_map(|(_, e)| e.as_ref()).for_each(|e| self.expr(e)),
+            Stmt::If(c, a, b) => {
+                self.expr(c);
+                self.stmt(a);
+                b.iter().for_each(|b| self.stmt(b));
+            }
+            Stmt::While(c, b) | Stmt::ForIn(_, c, b) => {
+                self.expr(c);
+                self.stmt(b);
+            }
+            Stmt::For(a, c, n, b) => {
+                a.iter().for_each(|a| self.stmt(a));
+                c.iter().chain(n).for_each(|e| self.expr(e));
+                self.stmt(b);
+            }
+            Stmt::Block(l) => l.iter().for_each(|s| self.stmt(s)),
+            Stmt::Return(e) => e.iter().for_each(|e| self.expr(e)),
+            Stmt::Break | Stmt::Continue => {}
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        let doc = |e: &Expr| matches!(e, Expr::Var(n) if n == "doc");
+        match e {
+            Expr::Lit(Lit::Str(s)) => self.texts.push(s.to_string()),
+            Expr::Lit(_) => {}
+            Expr::Var(_) => self.others |= doc(e),
+            Expr::Field(of, name, _) if doc(of) => self.fields.push(name.clone()),
+            Expr::Index(of, name) if doc(of) => match &**name {
+                Expr::Lit(Lit::Str(s)) => self.fields.push(s.to_string()),
+                name => {
+                    self.others = true;
+                    self.expr(name);
+                }
+            },
+            Expr::Call(of, _, args, _) if doc(of) => match &args[..] {
+                [Expr::Lit(Lit::Str(s))] => self.fields.push(s.to_string()),
+                args => {
+                    self.others = true;
+                    args.iter().for_each(|a| self.expr(a));
+                }
+            },
+            Expr::Field(a, ..)
+            | Expr::Lambda(_, a)
+            | Expr::Neg(a)
+            | Expr::Not(a)
+            | Expr::Step(a, ..)
+            | Expr::Cast(_, a)
+            | Expr::InstanceOf(a, _) => self.expr(a),
+            Expr::Index(a, b) | Expr::Bin(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Elvis(a, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            Expr::Assign(a, _, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            Expr::Tern(a, b, c) => [a, b, c].into_iter().for_each(|e| self.expr(e)),
+            Expr::Call(of, _, args, _) => {
+                self.expr(of);
+                args.iter().for_each(|a| self.expr(a));
+            }
+            Expr::Static(_, _, l) | Expr::New(_, l) | Expr::ListLit(l) => l.iter().for_each(|e| self.expr(e)),
+            Expr::MapLit(l) => l.iter().for_each(|(k, v)| {
+                self.expr(k);
+                self.expr(v);
+            }),
+        }
+    }
 }
 
 fn truthy(v: &V) -> EsResult<bool> {
@@ -1495,6 +1649,32 @@ impl Run {
         Ok(())
     }
 
+    /// `name` is not in the map `m`: an error where the map is `doc`, which has every field of the mapping. `asks`: the
+    /// script only asks whether the field is there.
+    fn no_field(&self, m: &Shared<indexmap::IndexMap<String, V>>, name: &str, asks: bool) -> EsResult<()> {
+        if !matches!(&self.doc, Some(V::Map(d)) if Rc::ptr_eq(d, m)) {
+            return Ok(());
+        }
+        if self.asked.as_ref().is_some_and(|l| !l.iter().any(|f| f == name)) {
+            return Err(EsError::unsupported(format!(
+                "reading the field [{name}] through [doc] by a name that is neither in the script nor in its parameters"
+            )));
+        }
+        match asks {
+            true => Ok(()),
+            false => Err(err(format!("No field found for [{name}] in mapping"))),
+        }
+    }
+
+    /// The value of `name` in the map `m`.
+    fn entry(&self, m: &Shared<indexmap::IndexMap<String, V>>, name: &str) -> EsResult<V> {
+        if let Some(v) = m.borrow().get(name) {
+            return Ok(v.clone());
+        }
+        self.no_field(m, name, false)?;
+        Ok(V::Null)
+    }
+
     fn lookup(&self, name: &str) -> Option<V> {
         self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
     }
@@ -1703,7 +1883,7 @@ impl Run {
                 .ok_or_else(|| err(format!("variable [{name}] is not defined")))?,
             Expr::Field(obj, name, safe) => match self.eval(obj)? {
                 V::Null if *safe => V::Null,
-                V::Map(m) => m.borrow().get(name).cloned().unwrap_or(V::Null),
+                V::Map(m) => self.entry(&m, name)?,
                 V::List(l) if name == "length" => V::Int(l.borrow().len() as i64),
                 // the doc values of a field (`doc['f'].value`)
                 V::List(l) if name == "value" => l.borrow().first().cloned().ok_or_else(|| {
@@ -1715,7 +1895,7 @@ impl Run {
             Expr::Index(obj, index) => {
                 let key = self.eval(index)?;
                 match self.eval(obj)? {
-                    V::Map(m) => m.borrow().get(key.text()?.as_str()).cloned().unwrap_or(V::Null),
+                    V::Map(m) => self.entry(&m, &key.text()?)?,
                     V::List(l) => {
                         let l = l.borrow();
                         l[as_index(&key, l.len())?].clone()
@@ -2094,7 +2274,7 @@ impl Run {
             },
             V::Rng(r) => r.call(name, &a)?.ok_or_else(unknown)?,
             V::Map(m) => match name {
-                "get" => m.borrow().get(arg(0)?.text()?.as_str()).cloned().unwrap_or(V::Null),
+                "get" => self.entry(m, &arg(0)?.text()?)?,
                 "getOrDefault" => m
                     .borrow()
                     .get(arg(0)?.text()?.as_str())
@@ -2114,7 +2294,14 @@ impl Run {
                     _ => return Err(err("[putAll] takes a map")),
                 },
                 "remove" => m.borrow_mut().shift_remove(arg(0)?.text()?.as_str()).unwrap_or(V::Null),
-                "containsKey" => V::Bool(m.borrow().contains_key(arg(0)?.text()?.as_str())),
+                "containsKey" => {
+                    let k = arg(0)?.text()?;
+                    let there = m.borrow().contains_key(k.as_str());
+                    if !there {
+                        self.no_field(m, &k, true)?;
+                    }
+                    V::Bool(there)
+                }
                 "containsValue" => {
                     let x0 = arg(0)?;
                     V::Bool(place(m.borrow().values(), x0)?.is_some())
@@ -2368,19 +2555,38 @@ impl Program {
     /// variables are shared with the caller: changes the script makes to `ctx` are seen in the map passed in.
     pub fn run(&self, vars: Vec<(&str, V)>) -> EsResult<V> {
         // (an error where a value is made: see `V::str`)
-        crate::api::guarded_reading(|| self.run_with(vars))
+        crate::api::guarded_reading(|| self.run_with(vars, None, true))
     }
 
-    fn run_with(&self, vars: Vec<(&str, V)>) -> EsResult<V> {
+    /// [`Program::run`] for one document of many. `doc` has those of the fields `asked` that are in the mapping. What the
+    /// runs change together grows with them, so the caller looks at it once for all (see [`V::checked_json`]).
+    pub fn run_on(&self, vars: Vec<(&str, V)>, asked: &std::sync::Arc<[String]>) -> EsResult<()> {
+        crate::api::guarded_reading(|| self.run_with(vars, Some(asked.clone()), false)).map(drop)
+    }
+
+    pub fn doc_reads(&self) -> DocReads {
+        let mut out = DocReads::default();
+        self.body.iter().for_each(|s| out.stmt(s));
+        for l in [&mut out.fields, &mut out.texts] {
+            l.sort_unstable();
+            l.dedup();
+        }
+        out
+    }
+
+    fn run_with(&self, vars: Vec<(&str, V)>, asked: Option<std::sync::Arc<[String]>>, look: bool) -> EsResult<V> {
         WORK.with(|w| w.set(0));
         MADE.with(|m| m.set((0, 0)));
         // (a script may put something else in the variable: what the caller holds is looked at all the same)
         let given: Vec<V> = vars
             .iter()
-            .filter(|(_, v)| matches!(v, V::List(_) | V::Map(_)))
+            .filter(|(_, v)| look && matches!(v, V::List(_) | V::Map(_)))
             .map(|(_, v)| v.clone())
             .collect();
+        let doc = vars.iter().find(|(k, _)| *k == "doc").map(|(_, v)| v.clone());
         let mut run = Run {
+            doc,
+            asked,
             scopes: vec![vars.into_iter().map(|(k, v)| (k.to_string(), v)).collect()],
             steps: 0,
         };
@@ -2390,6 +2596,9 @@ impl Program {
             d.set(d.get().saturating_add(run.steps + work))
         });
         let last = last?;
+        if !look {
+            return Ok(last);
+        }
         // what the caller reads back must be serializable: no self-references, bounded depth and size
         for v in &given {
             v.check(MAX_VALUE_BYTES)?;

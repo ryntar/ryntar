@@ -7349,7 +7349,7 @@ mod server_tests {
         );
         assert_eq!(
             v["aggregations"]["c"]["location"],
-            json!({"lat": 1.0, "lon": 1.0}),
+            json!({"lat": 0.9999999823048714, "lon": 0.9999999823048714}),
             "{v}"
         );
         assert_eq!(

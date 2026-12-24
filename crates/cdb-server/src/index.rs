@@ -4988,11 +4988,12 @@ impl Index {
                             Val::Geo(lat, lon)
                         }
                         FType::GeoShape => {
-                            let polys = parse_shape(x).ok_or_else(|| bad("geo_shape"))?;
+                            let mut polys = parse_shape(x).ok_or_else(|| bad("geo_shape"))?;
                             // (an empty collection is no value)
                             if polys.is_empty() {
                                 return Ok(None);
                             }
+                            crate::geo::quantize_shape(&mut polys);
                             let (a, b, c, d) = crate::geo::bbox(&polys);
                             Val::Shape([a, b, c, d], Arc::new(polys))
                         }
@@ -8741,6 +8742,17 @@ pub struct SegMeta {
     pub shapes: Arc<Shapes>,
 }
 
+/// Segments of older versions have the vertices as the documents gave them.
+fn on_lattice(mut shapes: Arc<Shapes>) -> Arc<Shapes> {
+    let fields = Arc::get_mut(&mut shapes).into_iter().flat_map(|s| s.values_mut());
+    for shape in fields.filter_map(Arc::get_mut).flatten().flatten() {
+        if let Some(s) = Arc::get_mut(shape) {
+            crate::geo::quantize_shape(s);
+        }
+    }
+    shapes
+}
+
 /// Segment description in the shard manifest.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct SegFile {
@@ -8848,7 +8860,7 @@ impl Index {
             src_path,
             ignored: m.ignored,
             routing,
-            shapes: m.shapes,
+            shapes: on_lattice(m.shapes),
             multi,
             vectors,
             nested,

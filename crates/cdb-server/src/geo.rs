@@ -260,12 +260,25 @@ pub fn is_line(p: &Rings) -> bool {
     }
 }
 
-fn point_in_poly(x: f64, y: f64, poly: &Rings) -> bool {
-    if is_line(poly) {
-        return false;
+/// Whether a point is on a line, or is the point itself.
+fn on_ring(x: f64, y: f64, ring: &[(f64, f64)]) -> bool {
+    let p = (x, y);
+    match ring {
+        [q] => p == *q,
+        _ => ring.windows(2).any(|w| on_edge(w[0], w[1], p)),
     }
+}
+
+fn on_edge(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> bool {
+    on_seg(a, b, p) && orient(a, b, p) == 0.0
+}
+
+/// Whether a part of a shape holds a point: with its border, and without that of its holes, as in Lucene.
+fn point_in_poly(x: f64, y: f64, poly: &Rings) -> bool {
+    let holds = |r: &Vec<(f64, f64)>| on_ring(x, y, r) || point_in_ring(x, y, r);
     match poly.split_first() {
-        Some((outer, holes)) => point_in_ring(x, y, outer) && !holes.iter().any(|h| point_in_ring(x, y, h)),
+        Some((outer, _)) if is_line(poly) => on_ring(x, y, outer),
+        Some((outer, holes)) => holds(outer) && !holes.iter().any(holds),
         None => false,
     }
 }
@@ -293,33 +306,46 @@ fn segs_intersect(p1: (f64, f64), p2: (f64, f64), q1: (f64, f64), q2: (f64, f64)
 }
 
 /// Whether `meet` holds for an edge of `a` and one of `b`; it holds only for edges that touch. Many edges go in the
-/// order of their lowest points, so that only those at one height are compared.
+/// order of their lowest points, or of the westernmost, so that only those at one height, or at one longitude, are
+/// compared.
 fn any_pair(a: &[(f64, f64)], b: &[(f64, f64)], meet: impl Fn(&[(f64, f64)], &[(f64, f64)]) -> bool) -> bool {
     crate::util::paced(a.len() + b.len() + 1);
     if a.len().saturating_mul(b.len()) <= 1 << 12 {
         return a.windows(2).any(|x| b.windows(2).any(|y| meet(x, y)));
     }
+    // the part of its extent that an edge takes on average, by latitude and by longitude
+    let share = |at: fn(&(f64, f64)) -> f64| {
+        let of = |r: &[(f64, f64)]| {
+            let (lo, hi) = r
+                .iter()
+                .map(at)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |m, x| (m.0.min(x), m.1.max(x)));
+            r.windows(2).map(|e| (at(&e[0]) - at(&e[1])).abs()).sum::<f64>() / (hi - lo).max(f64::MIN_POSITIVE)
+        };
+        of(a) + of(b)
+    };
+    let at: fn(&(f64, f64)) -> f64 = if share(|p| p.1) <= share(|p| p.0) {
+        |p| p.1
+    } else {
+        |p| p.0
+    };
     let edges = |r: &[(f64, f64)]| {
         let mut v: Vec<(f64, f64, u32)> = (r.windows(2).enumerate())
-            .map(|(i, e)| (e[0].1.min(e[1].1), e[0].1.max(e[1].1), i as u32))
+            .map(|(i, e)| (at(&e[0]).min(at(&e[1])), at(&e[0]).max(at(&e[1])), i as u32))
             .collect();
         v.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
         v
     };
     let (ea, eb) = (edges(a), edges(b));
     let (mut i, mut j) = (0, 0);
-    // (edges that began and may still reach the height of the next one)
+    // (edges that began and may still reach the next one)
     let (mut on_a, mut on_b): (Vec<(f64, u32)>, Vec<(f64, u32)>) = Default::default();
-    let mut n = 0usize;
     while i < ea.len() || j < eb.len() {
-        n += 1;
-        if n.is_multiple_of(1024) {
-            crate::util::in_time();
-        }
         let from_a = j >= eb.len() || (i < ea.len() && ea[i].0 <= eb[j].0);
         if from_a {
             let (lo, hi, k) = ea[i];
             i += 1;
+            crate::util::paced(on_b.len() + 1);
             on_b.retain(|(top, _)| *top >= lo);
             let e = &a[k as usize..k as usize + 2];
             if on_b.iter().any(|(_, m)| meet(e, &b[*m as usize..*m as usize + 2])) {
@@ -329,6 +355,7 @@ fn any_pair(a: &[(f64, f64)], b: &[(f64, f64)], meet: impl Fn(&[(f64, f64)], &[(
         } else {
             let (lo, hi, k) = eb[j];
             j += 1;
+            crate::util::paced(on_a.len() + 1);
             on_a.retain(|(top, _)| *top >= lo);
             let e = &b[k as usize..k as usize + 2];
             if on_a.iter().any(|(_, m)| meet(&a[*m as usize..*m as usize + 2], e)) {
@@ -340,6 +367,21 @@ fn any_pair(a: &[(f64, f64)], b: &[(f64, f64)], meet: impl Fn(&[(f64, f64)], &[(
     false
 }
 
+/// Whether a part lies in a hole of `of`, which it may touch: to Lucene they have nothing in common then.
+fn in_hole(part: &Rings, of: &Rings) -> bool {
+    if of.len() < 2 || is_line(of) {
+        return false;
+    }
+    let part = std::slice::from_ref(part);
+    let pb = bbox(part);
+    of[1..].iter().any(|h| {
+        let hole = [vec![h.clone()]];
+        let hb = bbox(&hole);
+        pb.0 >= hb.0 && pb.1 <= hb.1 && pb.2 >= hb.2 && pb.3 <= hb.3 && shape_within(part, &hole, true)
+    })
+}
+
+/// Whether a shape of a document and that of a query have something in common.
 fn polys_intersect(a: &[Rings], b: &[Rings]) -> bool {
     // (parts whose bounds are apart have nothing in common)
     let bounds = |l: &[Rings]| l.iter().map(|p| bbox(std::slice::from_ref(p))).collect::<Vec<_>>();
@@ -358,10 +400,16 @@ fn polys_intersect(a: &[Rings], b: &[Rings]) -> bool {
                 }
             }
             // a vertex of one lies inside the other
-            if pa.first().and_then(|r| r.first()).is_some_and(|&(x, y)| {
-                point_in_poly(x, y, pb) || pb.first().is_some_and(|r| r.len() == 1 && r[0] == (x, y))
-            }) {
+            if pa
+                .first()
+                .and_then(|r| r.first())
+                .is_some_and(|&(x, y)| point_in_poly(x, y, pb))
+            {
                 return true;
+            }
+            // (a point has no more to it: on the border of a hole of the query it is outside)
+            if matches!(&pa[..], [r] if r.len() == 1) {
+                continue;
             }
             if pb
                 .first()
@@ -370,27 +418,14 @@ fn polys_intersect(a: &[Rings], b: &[Rings]) -> bool {
             {
                 return true;
             }
-            for ra in pa {
-                for rb in pb {
-                    {
-                        {
-                            if any_pair(ra, rb, |ea, eb| segs_intersect(ea[0], ea[1], eb[0], eb[1])) {
-                                return true;
-                            }
-                        }
-                    }
-                    // (a point on the border of a shape, or two at the same place)
-                    let meets = |p: &Vec<(f64, f64)>, of: &Vec<(f64, f64)>| match (p.as_slice(), of.as_slice()) {
-                        ([p], [q]) => p == q,
-                        ([p], r) => r
-                            .windows(2)
-                            .any(|w| orient(w[0], w[1], *p) == 0.0 && on_seg(w[0], w[1], *p)),
-                        _ => false,
-                    };
-                    if meets(ra, rb) || meets(rb, ra) {
-                        return true;
-                    }
-                }
+            let mut rings = pa.iter().flat_map(|ra| pb.iter().map(move |rb| (ra, rb)));
+            let touch = rings.any(|(ra, rb)| {
+                any_pair(ra, rb, |ea, eb| segs_intersect(ea[0], ea[1], eb[0], eb[1]))
+                    // (a point on the border of a shape, that of a hole included)
+                    || matches!(rb[..], [(x, y)] if on_ring(x, y, ra))
+            });
+            if touch && !in_hole(pa, pb) {
+                return true;
             }
         }
     }
@@ -416,11 +451,9 @@ pub fn shape_intersects_box(shape: &[Rings], top: f64, left: f64, bottom: f64, r
     }
 }
 
-/// Whether a point lies in (or on a vertex of) a shape.
+/// Whether a point lies in a shape or on its border.
 pub fn point_in_shape(lat: f64, lon: f64, shape: &[Rings]) -> bool {
-    shape
-        .iter()
-        .any(|p| point_in_poly(lon, lat, p) || p.iter().any(|r| r.contains(&(lon, lat))))
+    shape.iter().any(|p| point_in_poly(lon, lat, p))
 }
 
 /// A shape that many points are looked up in: the edges by latitude, so that only those near a point are gone through.
@@ -437,8 +470,6 @@ pub struct Outline {
     bands: Vec<Vec<u32>>,
     /// edges across many bands
     tall: Vec<u32>,
-    /// in order
-    vertices: Vec<(u64, u64)>,
 }
 
 /// An edge ((lon, lat), (lon, lat)) of a ring; a ring of one point is an edge of length 0.
@@ -446,6 +477,52 @@ struct Edge {
     a: (f64, f64),
     b: (f64, f64),
     ring: u32,
+}
+
+/// The shape of a query, as Lucene takes it: its vertices on the lattice. All that search with it share one, and its
+/// outline, which is made when it is first asked for.
+#[derive(Clone)]
+pub struct QueryShape(std::sync::Arc<(Vec<Rings>, cdb_common::sync::OnceLock<std::sync::Arc<Outline>>)>);
+
+impl QueryShape {
+    pub fn new(mut shape: Vec<Rings>) -> QueryShape {
+        quantize_shape(&mut shape);
+        QueryShape(std::sync::Arc::new((shape, Default::default())))
+    }
+
+    /// The point (latitude, longitude) that it is, if it is no more than one.
+    pub fn point(&self) -> Option<(f64, f64)> {
+        let all = || {
+            self.iter().map(|p| match &p[..] {
+                [r] if r.len() == 1 => Some((r[0].1, r[0].0)),
+                _ => None,
+            })
+        };
+        let first = all().next()??;
+        all().all(|p| p == Some(first)).then_some(first)
+    }
+
+    /// Whether Lucene refuses to look for this relation.
+    pub fn is_unsupported(&self, relation: &str) -> bool {
+        relation == "within" && self.iter().any(is_line)
+    }
+
+    pub fn outline(&self) -> &std::sync::Arc<Outline> {
+        self.0 .1.get_or_init(|| std::sync::Arc::new(Outline::new(&self.0 .0)))
+    }
+}
+
+impl std::ops::Deref for QueryShape {
+    type Target = [Rings];
+    fn deref(&self) -> &[Rings] {
+        &self.0 .0
+    }
+}
+
+impl std::fmt::Debug for QueryShape {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.0 .0.fmt(f)
+    }
 }
 
 /// The vertices of a shape of which all edges are gone through.
@@ -460,7 +537,6 @@ impl Outline {
             rings: Vec::new(),
             bands: Vec::new(),
             tall: Vec::new(),
-            vertices: Default::default(),
         };
         for (part, p) in shape.iter().enumerate() {
             let line = is_line(p);
@@ -474,11 +550,8 @@ impl Outline {
                 for e in r.windows(2) {
                     o.edges.push(Edge { a: e[0], b: e[1], ring });
                 }
-                o.vertices.extend(r.iter().map(|p| bits(*p)));
             }
         }
-        o.vertices.sort_unstable();
-        o.vertices.dedup();
         /// An edge that spans more bands is looked at for every point.
         const MANY: usize = 16;
         o.bands = vec![Vec::new(); (o.edges.len() / 4).clamp(1, 1 << 14)];
@@ -522,13 +595,14 @@ impl Outline {
         if let Some(shape) = &self.few {
             return point_in_shape(lat, lon, shape);
         }
-        if self.vertices.binary_search(&bits((lon, lat))).is_ok() {
-            return true;
-        }
-        // (the rings the point is in, as `point_in_ring` finds it: an odd number of edges beside it)
+        // the rings the point is on, and those it is in, as `point_in_ring` finds it: an odd number of edges beside it
         let mut odd: Vec<u32> = Vec::new();
+        let mut on: Vec<u32> = Vec::new();
         for e in self.near(lat, lat) {
             let ((xj, yj), (xi, yi)) = (e.a, e.b);
+            if on_edge(e.a, e.b, (lon, lat)) {
+                on.push(e.ring);
+            }
             if (yi > lat) != (yj > lat)
                 && self.rings[e.ring as usize].2
                 && lon < (xj - xi) * (lat - yi) / (yj - yi) + xi
@@ -542,19 +616,14 @@ impl Outline {
             }
         }
         let of = |r: &u32| self.rings[*r as usize];
-        odd.iter().any(|r| {
+        let held = || odd.iter().chain(&on);
+        held().any(|r| {
             let (part, hole, _) = of(r);
-            !hole && !odd.iter().any(|h| of(h).0 == part && of(h).1)
+            !hole && !held().any(|h| of(h).0 == part && of(h).1)
         })
     }
 }
 
-/// A vertex by its value (there are two zeros).
-fn bits(p: (f64, f64)) -> (u64, u64) {
-    ((p.0 + 0.0).to_bits(), (p.1 + 0.0).to_bits())
-}
-
-/// Whether `inner` lies entirely within `outer`: every vertex of it is inside and no edge leaves.
 /// Whether `outer` holds all of `inner`; `border`: see [`shape_within_of`].
 pub fn shape_within(inner: &[Rings], outer: &[Rings], border: bool) -> bool {
     let count = |s: &[Rings]| s.iter().flatten().map(Vec::len).sum::<usize>();
@@ -566,6 +635,12 @@ pub fn shape_within(inner: &[Rings], outer: &[Rings], border: bool) -> bool {
 /// `outer` belongs to it. (To Lucene it does for what is within a shape, and not for a line or a polygon that a shape is
 /// to contain.)
 pub fn shape_within_of(inner: &[Rings], outer: &[Rings], outline: Option<&Outline>, border: bool) -> bool {
+    let (ib, ob) = (bbox(inner), outline.map_or_else(|| bbox(outer), |o| o.bbox));
+    // (what reaches beyond the bounds is outside; NaN, of a shape without a point, is within nothing)
+    let inside = ib.0 >= ob.0 && ib.1 <= ob.1 && ib.2 >= ob.2 && ib.3 <= ob.3;
+    if !inside {
+        return false;
+    }
     let mut any = false;
     let holds = |(x, y): (f64, f64)| match outline {
         Some(o) => o.holds(y, x),
@@ -579,36 +654,82 @@ pub fn shape_within_of(inner: &[Rings], outer: &[Rings], outline: Option<&Outlin
         }
     };
     for pi in inner {
-        for ring in pi {
-            let mut was = None;
+        let line = is_line(pi);
+        for ring in pi.iter().filter(|r| !r.is_empty()) {
+            let mut was: Option<(f64, f64)> = None;
             for &p in ring {
                 any = true;
                 let at = on_border(p);
                 if at && !(border || ring.len() == 1) || !at && !holds(p) {
                     return false;
                 }
-                // (between two points of the border a line may be outside)
-                if let Some(q) = was.filter(|_| at) {
-                    let q: (f64, f64) = q;
-                    let half = ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0);
-                    if !on_border(half) && !holds(half) {
+                // (between two points of the border an edge may be outside; Lucene does not mind for a line)
+                if let Some(q) = was.filter(|_| at && !(border && line)) {
+                    // (from one of its vertices on the edge to the next)
+                    let mut stops: Vec<(f64, f64)> = vec![q, p];
+                    let mut add = |a: (f64, f64), _: (f64, f64)| {
+                        if on_edge(q, p, a) {
+                            stops.push(a);
+                        }
+                    };
+                    match outline {
+                        Some(o) => o.near(p.1.min(q.1), p.1.max(q.1)).for_each(|e| add(e.a, e.b)),
+                        None => outer
+                            .iter()
+                            .flatten()
+                            .flat_map(|r| r.windows(2))
+                            .for_each(|w| add(w[0], w[1])),
+                    }
+                    stops.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                    stops.dedup();
+                    let outside = stops.windows(2).any(|w| {
+                        let half = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
+                        !on_border(half) && !holds(half)
+                    });
+                    if outside {
                         return false;
                     }
                 }
                 was = at.then_some(p);
             }
-            // an edge that properly crosses the boundary of `outer` leaves it
+            // an edge that properly crosses the boundary of `outer` leaves it, and what is within a polygon does not
+            // even touch a hole of it
             let crosses = |e: &[(f64, f64)], eo: &[(f64, f64)]| {
                 let (d1, d2) = (orient(eo[0], eo[1], e[0]), orient(eo[0], eo[1], e[1]));
                 let (d3, d4) = (orient(e[0], e[1], eo[0]), orient(e[0], e[1], eo[1]));
                 ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
             };
-            if outer.iter().flatten().any(|ro| any_pair(ring, ro, crosses)) {
+            let touches = |e: &[(f64, f64)], h: &[(f64, f64)]| segs_intersect(e[0], e[1], h[0], h[1]);
+            let leaves = |e: &[(f64, f64)], eo: &[(f64, f64)], hole: bool| match hole && border {
+                true => touches(e, eo),
+                false => crosses(e, eo),
+            };
+            // (a point as an edge of no length)
+            let alone = [ring[0], ring[0]];
+            let ring = if ring.len() == 1 { &alone[..] } else { &ring[..] };
+            let out = match outline {
+                Some(o) => ring.windows(2).any(|e| {
+                    let mut near = o.near(e[0].1.min(e[1].1), e[0].1.max(e[1].1));
+                    near.any(|x| leaves(e, &[x.a, x.b], o.rings[x.ring as usize].1))
+                }),
+                None => outer.iter().any(|p| {
+                    let mut rings = p.iter().enumerate();
+                    rings.any(|(n, r)| any_pair(ring, r, |e, eo| leaves(e, eo, n > 0)))
+                }),
+            };
+            if out {
                 return false;
             }
         }
     }
-    any
+    // a hole of `outer` that lies in `inner` whole
+    let mut holes = outer.iter().filter(|p| !is_line(p)).flat_map(|p| p.iter().skip(1));
+    let area = inner.iter().any(|p| !is_line(p) && p[0].len() > 1);
+    any && !(area
+        && holes.any(|h| {
+            crate::util::paced(inner.iter().flatten().map(Vec::len).sum());
+            h.first().is_some_and(|&(x, y)| point_in_shape(y, x, inner))
+        }))
 }
 
 /// The centroid of a shape as weighted sums: (dimension, weight, latitude × weight, longitude × weight).
@@ -707,6 +828,9 @@ pub fn shapes_intersect_of(
         {
             return true;
         }
+        if matches!(&p[..], [r] if r.len() == 1) {
+            continue;
+        }
         let pb = bbox(std::slice::from_ref(p));
         crate::util::paced(query.len());
         for (part, b) in query.iter().zip(bounds) {
@@ -727,7 +851,12 @@ pub fn shapes_intersect_of(
                 outline.any_near(a.1.min(b.1), a.1.max(b.1), |c, d| segs_intersect(a, b, c, d))
             };
             if r.windows(2).any(|e| meets(e[0], e[1])) || matches!(r[..], [p] if meets(p, p)) {
-                return true;
+                // (it may lie in a hole of the one and meet another)
+                match query.iter().any(|q| in_hole(p, q)) {
+                    true if polys_intersect(std::slice::from_ref(p), query) => return true,
+                    true => break,
+                    false => return true,
+                }
             }
         }
     }
@@ -1202,6 +1331,14 @@ pub fn doc_value(lat: f64, lon: f64) -> i64 {
 #[inline]
 pub fn quantize(lat: f64, lon: f64) -> (f64, f64) {
     (enc_lat(lat) as f64 * LAT_DECODE, enc_lon(lon) as f64 * LON_DECODE)
+}
+
+/// The vertices of a shape as Lucene indexes them ([`quantize`]).
+pub fn quantize_shape(shape: &mut [Rings]) {
+    for p in shape.iter_mut().flatten().flatten() {
+        let (lat, lon) = quantize(p.1, p.0);
+        *p = (lon, lat);
+    }
 }
 
 /// The geohash cell of `len` characters a point lies in, as the number its characters spell (5 bits each).
