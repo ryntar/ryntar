@@ -246,7 +246,7 @@ have to leave their indexes, try again later.`
 **A stream into an index.** A sink reads a stream with a consumer group and bulk-indexes its entries; an
 entry is acknowledged once its document is in, so a crash between the two sends it again under the same id.
 An entry the index will never take goes to the stream `<stream>:failed:<sink>` (the last 10,000 or so) with `sink`,
-`id`, `error` and its fields, and the sink goes on; while the index is busy or away the entries wait.
+`id`, `error` and its fields, and the sink goes on; while the index is busy, away, closed or blocked for writes the entries wait.
 An entry with a single field `doc` holding a JSON object becomes that object; otherwise the fields are the
 document.
 
@@ -256,8 +256,12 @@ curl -XPUT localhost:9200/_kv/_sink/events -H 'content-type: application/json' \
 redis-cli XADD events '*' doc '{"type":"click","user":1}'
 ```
 
-Declarations of indices and sinks are kept in the journal and outlive restarts. `GET /_kv/_index`,
-`GET /_kv/_sink`, `DELETE /_kv/_index/{name}`, `DELETE /_kv/_sink/{name}`.
+The `_id` of the document is the id of the entry. Two streams may have entries of the same id: a sink into an index that
+another sink writes to from another stream puts the name of its stream before it, `clicks:1766570000000-0`.
+
+Declarations of indices and sinks are kept in the journal and outlive restarts. With several shards the cluster keeps
+them: any node takes the request, each shard indexes the hashes and runs the sinks of its slots, and the answer to a
+declaration does not wait for the hashes there are. `GET /_kv/_index`, `GET /_kv/_sink`, `DELETE /_kv/_index/{name}`, `DELETE /_kv/_sink/{name}`.
 
 **HTTP, for places where a second port is unwelcome.**
 

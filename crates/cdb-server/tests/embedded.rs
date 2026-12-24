@@ -748,6 +748,33 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
         assert!(t0.elapsed() < Duration::from_secs(20), "{u} {e} {all}");
         std::thread::sleep(Duration::from_millis(100));
     }
+    // while the index takes no writes the changes wait, and none is lost
+    let block = |on: bool| {
+        let b = format!(r#"{{"index.blocks.write":{on}}}"#);
+        assert_eq!(call(&server, Some("root"), "PUT", "/users,events/_settings", &b).0, 200);
+    };
+    block(true);
+    resp(&mut c, &["HSET", "user:6", "city", "Oslo"]);
+    assert!(resp(&mut c, &["XADD", "events", "*", "type", "late"]).starts_with('$'));
+    // a second stream into the same index: its entries have ids of their own
+    let sink = r#"{"stream":"other","index":"events"}"#;
+    assert_eq!(call(&server, Some("root"), "PUT", "/_kv/_sink/ev2", sink).0, 200);
+    assert!(resp(&mut c, &["XADD", "other", "5-5", "type", "o"]).starts_with('$'));
+    std::thread::sleep(Duration::from_millis(1500));
+    block(false);
+    let t0 = Instant::now();
+    loop {
+        call(&server, Some("root"), "POST", "/users,events/_refresh", "");
+        let (_, u) = call(&server, Some("root"), "GET", "/users/_count", "");
+        let (_, e) = call(&server, Some("root"), "GET", "/events/_count", "");
+        if u["count"] == json!(3) && e["count"] == json!(3) {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(40), "{u} {e}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(call(&server, Some("root"), "GET", "/events/_doc/other:5-5", "").0, 200);
+    assert_eq!(call(&server, Some("root"), "DELETE", "/_kv/_sink/ev2", "").0, 200);
     // HTTP: raw values, queues, commands, roles
     let (st, head, _) = raw(&server, Some("writer"), "PUT", "/_kv/greet?ttl=1m", "hello");
     assert_eq!(st, 200, "{head}");
