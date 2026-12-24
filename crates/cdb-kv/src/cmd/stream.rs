@@ -580,6 +580,8 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                     !out.is_empty(),
                     ids.iter().map(|id| entry(*id, st.entries.get(id).as_deref())),
                 );
+                // (no entries at all say that nothing is pending any more: a stream that did not fit is left out)
+                let cut = v.is_empty() && !ids.is_empty();
                 ids.truncate(v.len());
                 let mut moved = None;
                 if want.is_some() {
@@ -589,7 +591,9 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                             pending_record(&mut recs, [k, &g, &cons], *id, now, p.count + 1);
                         }
                     }
-                    out.push((k.clone(), v));
+                    if !cut {
+                        out.push((k.clone(), v));
+                    }
                 } else if !v.is_empty() {
                     let mut at = Group {
                         last: grp.last,
@@ -735,6 +739,13 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             "ERR unknown subcommand or wrong number of arguments for '{}'. Try XGROUP HELP.",
             String::from_utf8_lossy(&a[1])
         ));
+    }
+    if matches!(sub.as_str(), "create" | "createconsumer")
+        && !c.loading
+        && c.kv.policy() == crate::Policy::NoEviction
+        && c.kv.over_limit()
+    {
+        return crate::oom();
     }
     let (key, g) = (&a[2], &a[3]);
     let now = c.now;
@@ -901,7 +912,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 for id in &pending {
                     grp.pel.remove(id);
                 }
-                grp.consumers.shift_remove(cons);
+                grp.remove_consumer(cons);
                 c.notify(note::STREAM, "xgroup-delconsumer", key);
                 Reply::Int(pending.len() as i64)
             }

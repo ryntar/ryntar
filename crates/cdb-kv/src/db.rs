@@ -58,6 +58,8 @@ pub struct Shard {
     pub volatile: usize,
     pub count: usize,
     pub mem: usize,
+    /// The keys of the databases other than 0, and those of them with an expiry; from the first such key on.
+    others: Option<Box<[(usize, usize); crate::dbs::COUNT as usize]>>,
     /// Where the expiry sweep goes on.
     pub sweep: u64,
     /// The versions of the keys removed last, by their hash; from the first `WATCH` of a key of this shard on.
@@ -83,8 +85,12 @@ impl Shard {
     /// Puts `e` in place of the entry of its key; returns the old one.
     pub fn insert(&mut self, h: u64, e: Entry) -> Option<Entry> {
         // (every key comes in here, those of the journal, a snapshot or a primary too)
-        if crate::dbs::of(&e.key) != 0 {
+        let db = crate::dbs::of(&e.key);
+        if db != 0 {
             crate::dbs::mark_used();
+            let n = &mut self.others.get_or_insert_with(Default::default)[db as usize];
+            n.0 += 1;
+            n.1 += usize::from(e.exp != 0);
         }
         self.count += 1;
         self.mem += e.mem;
@@ -139,6 +145,30 @@ impl Shard {
         if o.exp != 0 {
             self.volatile -= 1;
         }
+        if let Some(n) = self.other(&o.key) {
+            n.0 -= 1;
+            n.1 -= usize::from(o.exp != 0);
+        }
+    }
+    /// The counters of the database of `key`, if it is not 0.
+    fn other(&mut self, key: &[u8]) -> Option<&mut (usize, usize)> {
+        let all = self.others.as_mut()?;
+        match crate::dbs::of(key) {
+            0 => None,
+            db => Some(&mut all[db as usize]),
+        }
+    }
+    /// The keys of database `db`, and those of them with an expiry.
+    pub fn keys_of(&self, db: u32) -> (usize, usize) {
+        let Some(all) = &self.others else {
+            return if db == 0 { (self.count, self.volatile) } else { (0, 0) };
+        };
+        match db {
+            0 => all
+                .iter()
+                .fold((self.count, self.volatile), |n, x| (n.0 - x.0, n.1 - x.1)),
+            db => all[db as usize],
+        }
     }
     /// Removes an entry of the hash `h` whose key is one of `which`.
     pub fn remove_any(&mut self, h: u64, which: impl Fn(&[u8]) -> bool) -> Option<Entry> {
@@ -180,12 +210,17 @@ impl Shard {
         out
     }
     /// Updates the counters after an entry changed in place (expiry set or cleared, size changed).
-    pub fn account(&mut self, old_mem: usize, new_mem: usize, old_exp: i64, new_exp: i64) {
+    pub fn account(&mut self, key: &[u8], old_mem: usize, new_mem: usize, old_exp: i64, new_exp: i64) {
         self.mem = self.mem.saturating_sub(old_mem) + new_mem;
         if old_exp != 0 && new_exp == 0 {
             self.volatile -= 1;
         } else if old_exp == 0 && new_exp != 0 {
             self.volatile += 1;
+        }
+        if (old_exp != 0) != (new_exp != 0) {
+            if let Some(n) = self.other(key) {
+                n.1 = if new_exp != 0 { n.1 + 1 } else { n.1 - 1 };
+            }
         }
     }
     /// Entries from hash `h` on, in hash order; each bucket whole.
@@ -205,6 +240,7 @@ impl Shard {
         self.count = 0;
         self.mem = 0;
         self.volatile = 0;
+        self.others = None;
         // (a large keyspace is freed on another thread, as FLUSHALL ASYNC does)
         let old = std::mem::take(&mut self.map);
         if let Some(g) = &mut self.gone {
@@ -226,6 +262,7 @@ impl Shard {
         self.count = 0;
         self.mem = 0;
         self.volatile = 0;
+        self.others = None;
         for (h, b) in std::mem::take(&mut self.map) {
             let v = match b {
                 Bucket::One(e) => vec![e],
@@ -236,6 +273,19 @@ impl Shard {
             }
             v.into_iter().for_each(&mut each);
         }
+    }
+    /// Every entry once, from a random place on.
+    pub fn from_random(&self, r: u64) -> impl Iterator<Item = &Entry> {
+        // (hashes of one shard have the same first bits)
+        let h = self
+            .map
+            .keys()
+            .next()
+            .map_or(0, |h| h >> (64 - SHARD_BITS) << (64 - SHARD_BITS))
+            | r >> SHARD_BITS;
+        self.from(h)
+            .chain(self.from(0).take_while(move |(x, _)| *x < h))
+            .map(|(_, e)| e)
     }
     /// The first entry at or after `h`, wrapping around: a random pick when `h` is random.
     pub fn at_or_after(&self, h: u64) -> Option<&Entry> {

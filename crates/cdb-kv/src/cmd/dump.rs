@@ -61,10 +61,46 @@ pub fn dump(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     let mut e = e.clone();
     e.exp = 0;
-    let recs = records_of(&e);
+    Reply::Bulk(payload(&records_of(&e)))
+}
+
+/// Gives the payloads that make the value of `e` again, each of about `most` bytes, to `f`: RESTORE of the first, and
+/// [`MORE`] of the others. (A payload may not be longer than an argument, and a value may.) With each, whether it is the last.
+pub(crate) fn payloads(
+    e: &crate::db::Entry,
+    most: usize,
+    f: &mut dyn FnMut(Bytes, bool) -> Result<(), Reply>,
+) -> Result<(), Reply> {
+    let mut e = e.clone();
+    e.exp = 0;
+    let (mut recs, mut bytes, mut failed) = (Vec::new(), 0, None);
+    let _ = crate::aof::each_record_of(&e, &mut |r| {
+        if bytes >= most {
+            if let Err(e) = f(payload(&std::mem::take(&mut recs)), false) {
+                failed = Some(e);
+                return Err(std::io::ErrorKind::Other.into());
+            }
+            bytes = 0;
+        }
+        let mut args = Vec::with_capacity(r.len());
+        r.iter().for_each(|p| p.to_args(&mut args));
+        bytes += args.iter().map(Vec::len).sum::<usize>();
+        recs.push(args);
+        Ok(())
+    });
+    match failed {
+        Some(e) => Err(e),
+        None => f(payload(&recs), true),
+    }
+}
+
+/// The option of RESTORE between the shards of a cluster: the payload goes on with the value that is there.
+pub(crate) const MORE: &str = "ryntar.more";
+
+fn payload(recs: &[Vec<Bytes>]) -> Bytes {
     let mut o = MAGIC.to_vec();
     o.extend_from_slice(&(recs.len() as u32).to_le_bytes());
-    for r in &recs {
+    for r in recs {
         let p = key_pos(r);
         o.extend_from_slice(&(r.len() as u32).to_le_bytes());
         o.extend_from_slice(&(p as u32).to_le_bytes());
@@ -77,7 +113,7 @@ pub fn dump(c: &mut Ctx, a: &[Bytes]) -> Reply {
     o.extend_from_slice(&VERSION.to_le_bytes());
     let crc = crc64(0, &o);
     o.extend_from_slice(&crc.to_le_bytes());
-    Reply::Bulk(o)
+    o
 }
 
 /// The records of a payload, with `key` in them; Err with the reply when the payload is not good.
@@ -138,12 +174,14 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Some(ttl) = parse_i64(&a[2]) else {
         return super::not_int();
     };
-    let (mut replace, mut absttl) = (false, false);
+    let (mut replace, mut absttl, mut more) = (false, false, false);
     let (mut idle, mut freq): (Option<i64>, Option<i64>) = (None, None);
     let mut i = 4;
     while i < a.len() {
         if eq(&a[i], "replace") {
             replace = true;
+        } else if eq(&a[i], MORE) {
+            more = true;
         } else if eq(&a[i], "absttl") {
             absttl = true;
         } else if eq(&a[i], "idletime") && i + 1 < a.len() && freq.is_none() {
@@ -165,7 +203,10 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         i += 1;
     }
-    if !replace && c.exists(key) {
+    if more && !c.exists(key) {
+        return Reply::err("ERR the value to go on with is gone");
+    }
+    if !replace && !more && c.exists(key) {
         return Reply::err("BUSYKEY Target key name already exists.");
     }
     if ttl < 0 {
@@ -183,8 +224,9 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
     crate::refuse::records(&recs);
     c.custom_journal = true;
     // (put back when the payload turns out to be bad)
-    let old = c.peek(key).cloned();
-    let existed = c.del(key);
+    // (a part of a value is not: what it goes on with is worth nothing without it, and a copy would be kept for each)
+    let old = c.peek(key).filter(|_| !more).cloned();
+    let existed = !more && c.del(key);
     if exp != 0 && exp <= c.now && !c.loading {
         // (already expired: not stored; an existing key that REPLACE named goes)
         if existed {
@@ -243,7 +285,9 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
             e.freq = f as u8;
         }
     }
-    c.journal(vec![b"DEL".to_vec(), key.clone()]);
+    if !more {
+        c.journal(vec![b"DEL".to_vec(), key.clone()]);
+    }
     for r in recs {
         c.journal(r);
     }

@@ -1472,13 +1472,35 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
         "+OK"
     );
     // (hashes that are documents too, whatever shard has them)
-    for n in 0..3 {
-        c.try_call(n, "PUT", "/_kv/_index/users", r#"{"prefix":"user:"}"#);
+    assert_eq!(redis_routed(c.kv[0], &["HSET", "user:0", "f", "v"]).unwrap(), ":1");
+    assert_eq!(redis_routed(c.kv[0], &["HSET", "user:1", "f", "v"]).unwrap(), ":1");
+    c.call(1, "PUT", "/_kv/_index/users", r#"{"prefix":"user:"}"#);
+    assert_eq!(c.call(2, "GET", "/_kv/_index", "")[0]["prefix"], json!("user:"));
+    // (and streams of any shard, two of them into one index)
+    for (n, stream) in [(0, "events"), (1, "clicks")] {
+        let sink = json!({"stream": stream, "index": "log"}).to_string();
+        c.call(n, "PUT", &format!("/_kv/_sink/{stream}"), &sink);
+        let add = ["XADD", stream, "1-1", "from", stream];
+        assert_eq!(redis_routed(c.kv[0], &add).unwrap(), "1-1");
     }
     for i in 0..200 {
         let k = format!("user:{i}");
-        assert_eq!(redis_routed(c.kv[0], &["HSET", &k, "f", "v"]).unwrap(), ":1");
+        let n = redis_routed(c.kv[0], &["HSET", &k, "f", "v"]).unwrap();
+        assert_eq!(n, if i < 2 { ":0" } else { ":1" });
     }
+    let logged = |n: u64| {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            c.try_call(0, "POST", "/log/_refresh", "");
+            let r = c.try_call(0, "GET", "/log/_count", "");
+            if r.as_ref().is_some_and(|r| r.1["count"] == json!(n)) {
+                break;
+            }
+            assert!(Instant::now() < end, "{n} entries: {r:?}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    logged(2);
     let documents = |what: &str| {
         let end = Instant::now() + Duration::from_secs(30);
         loop {
@@ -1542,6 +1564,11 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
     // (every node knows the new owners)
     std::thread::sleep(Duration::from_secs(2));
     documents("after the move");
+    for stream in ["events", "clicks"] {
+        let add = ["XADD", stream, "1-2", "from", stream];
+        assert_eq!(redis_routed(c.kv[0], &add).unwrap(), "1-2");
+    }
+    logged(4);
     for i in 0..300 {
         for n in 0..3 {
             assert_eq!(

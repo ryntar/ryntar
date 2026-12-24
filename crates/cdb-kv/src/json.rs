@@ -983,7 +983,14 @@ fn eval(root: &J, cur: &J, e: &Expr) -> bool {
             let (Some(x), Some(y)) = (operand(root, cur, a), operand(root, cur, b)) else {
                 return *op == "!=";
             };
+            let whole = |j: &J| match j {
+                J::Int(i) => Some(i128::from(*i)),
+                J::UInt(u) => Some(i128::from(*u)),
+                _ => None,
+            };
             let ord = match (x.num(), y.num()) {
+                // (as doubles two large ones may be equal that are not)
+                (Some(_), Some(_)) if whole(&x).is_some() && whole(&y).is_some() => whole(&x).partial_cmp(&whole(&y)),
                 (Some(p), Some(q)) => p.partial_cmp(&q),
                 _ => match (&*x, &*y) {
                     (J::Str(p), J::Str(q)) => work(1 + p.len().min(q.len()) / 64).then(|| p.cmp(q)),

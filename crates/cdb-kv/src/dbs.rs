@@ -111,18 +111,14 @@ pub fn unmap(name: &str, r: Reply) -> Reply {
 
 /// Keys and keys with an expiry of every database that has keys (`INFO keyspace`).
 pub fn counts(kv: &crate::Kv) -> Vec<(u32, usize, usize)> {
-    if !used() {
-        let n = kv.db.len();
-        return if n > 0 { vec![(0, n, kv.db.volatile())] } else { vec![] };
-    }
     let mut c = [(0usize, 0usize); COUNT as usize];
-    let mut lk = kv.db.lock_all();
-    for g in lk.shards() {
-        for e in g.all() {
-            let d = &mut c[of(&e.key) as usize];
-            d.0 += 1;
-            if e.exp != 0 {
-                d.1 += 1;
+    for i in 0..crate::db::SHARDS {
+        let g = kv.db.shard(i);
+        for (db, n) in c.iter_mut().enumerate() {
+            let x = g.keys_of(db as u32);
+            (n.0, n.1) = (n.0 + x.0, n.1 + x.1);
+            if !used() {
+                break;
             }
         }
     }

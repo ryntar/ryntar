@@ -220,8 +220,9 @@ impl Upstreams {
     }
 
     /// The number of the connection to `addr`, if there is one.
-    pub fn conn_id(&self, addr: &str) -> Option<u64> {
-        self.conns.get(addr).map(|u| u.id)
+    /// (None as well where the next command makes a new one, as the client speaks another version of the protocol now)
+    pub fn conn_id(&self, addr: &str, v3: bool) -> Option<u64> {
+        self.conns.get(addr).filter(|_| self.v3 == v3).map(|u| u.id)
     }
 
     /// Sends `cmds` to `addr` and returns their replies, as they came.

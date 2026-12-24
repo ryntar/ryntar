@@ -1016,7 +1016,7 @@ pub struct IndexNames {
 
 impl IndexNames {
     fn new(names: impl Iterator<Item = String>) -> Arc<IndexNames> {
-        let (patterns, exact): (Vec<String>, Vec<String>) = names.partition(|n| n.contains(['*', '?']));
+        let (patterns, exact): (Vec<String>, Vec<String>) = names.partition(|n| n.contains('*'));
         Arc::new(IndexNames {
             exact: exact.into_iter().collect(),
             patterns,
@@ -1206,7 +1206,7 @@ impl ShardCtx<'_> {
             return has(&m);
         }
         let all = fields.iter().map(|(p, _)| p.clone());
-        let (patterns, exact): (Vec<_>, Vec<_>) = all.partition(|p| p.contains(['*', '?']));
+        let (patterns, exact): (Vec<_>, Vec<_>) = all.partition(|p| p.contains('*'));
         let mut set = vec![0u64; bits.len().div_ceil(64)];
         for i in exact.iter().filter_map(|f| bits.get(f)) {
             set[i / 64] |= 1 << (i % 64);
@@ -3442,8 +3442,8 @@ impl<'a> ShardCtx<'a> {
                                 }
                                 if let Some(Some(x)) = sh.get(r as usize) {
                                     let hit = match relation.as_str() {
-                                        "within" => crate::geo::shape_within_of(x, rings, Some(&outline)),
-                                        "contains" => crate::geo::shape_within(rings, x),
+                                        "within" => crate::geo::shape_within_of(x, rings, Some(&outline), true),
+                                        "contains" => crate::geo::shape_within(rings, x, false),
                                         _ => crate::geo::shapes_intersect(x, rings, (a, b, c, d)),
                                     };
                                     if hit != disjoint {

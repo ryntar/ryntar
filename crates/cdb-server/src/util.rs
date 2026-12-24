@@ -1,19 +1,19 @@
 //! Small helpers: name patterns, murmur3 (routing as in ES), time, identifiers.
 use crate::error::{EsError, EsResult};
 
-/// Pattern with `*` (and `?`), as in ES index and field names.
+/// Pattern with `*` (and `?`).
 pub fn wildcard(pattern: &str, s: &str) -> bool {
-    compare(pattern.as_bytes(), s.as_bytes()).0
+    compare::<true>(pattern.as_bytes(), s.as_bytes()).0
 }
 
-/// Whether the pattern `p` matches `t`, and the steps it took.
+/// Whether the pattern `p` matches `t`, and the steps it took; `ONE`: a `?` stands for any byte.
 #[inline]
-fn compare(p: &[u8], t: &[u8]) -> (bool, usize) {
+fn compare<const ONE: bool>(p: &[u8], t: &[u8]) -> (bool, usize) {
     let mut steps = 0;
     let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
     while ti < t.len() {
         steps += 1;
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+        if pi < p.len() && (ONE && p[pi] == b'?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == b'*' {
@@ -157,7 +157,7 @@ pub fn try_name_steps(n: usize) -> EsResult<()> {
 
 /// [`wildcard`] of a pattern of the request with a name that is there: an index, an alias, a field. There may be a hundred
 /// thousand of both, and each comparison may take the product of their lengths, so all of a request are counted together,
-/// here, where they are made. (What is compared for each document or each value has a limit of its own.)
+/// here, where they are made. Only `*` is a wildcard in the names of Elasticsearch: a `?` is a letter no name has. (What is compared for each document or each value has a limit of its own.)
 pub fn named(pattern: &str, s: &str) -> bool {
     let (p, t) = (pattern.as_bytes(), s.as_bytes());
     if p == b"*" {
@@ -165,7 +165,7 @@ pub fn named(pattern: &str, s: &str) -> bool {
         return true;
     }
     // (it differs before the first `*`: most do)
-    let fixed = p.iter().take_while(|b| !matches!(b, b'*' | b'?')).count();
+    let fixed = p.iter().take_while(|b| **b != b'*').count();
     if !t.starts_with(&p[..fixed]) {
         name_steps(2 + fixed / 16);
         return false;
@@ -180,7 +180,7 @@ pub fn named(pattern: &str, s: &str) -> bool {
         name_steps(2 + p.len() / 4);
         return false;
     }
-    let (found, steps) = compare(p, t);
+    let (found, steps) = compare::<false>(p, t);
     name_steps(2 + p.len() / 4 + steps);
     found
 }
@@ -1350,9 +1350,11 @@ mod tests {
         ];
         for p in patterns {
             for n in names {
-                assert_eq!(named(p, n), wildcard(p, n), "{p} {n}");
+                // (a `?` in the pattern of a name is a letter)
+                assert_eq!(named(p, n), !p.contains('?') && wildcard(p, n), "{p} {n}");
             }
         }
+        assert!(named("a?*", "a?b"));
         // (outside of a request nothing is counted, and in it only this much)
         assert!(try_name_steps(usize::MAX).is_ok());
         count_names(true);

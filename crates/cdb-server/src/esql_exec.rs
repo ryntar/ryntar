@@ -151,6 +151,10 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
     }
     let mut shards = Vec::new();
     for i in &indices {
+        // (a search says what is wrong with it)
+        if i.broken().is_some() {
+            return None;
+        }
         let m = i.mapping();
         if m.declared
             .get("_source")

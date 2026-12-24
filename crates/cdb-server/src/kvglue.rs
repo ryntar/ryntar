@@ -211,6 +211,8 @@ fn auth_fn(secret: Option<String>) -> Option<Arc<cdb_kv::AuthFn>> {
 /// beyond it only the time is noted, and the hashes, and the documents without one, are looked for later.
 #[derive(Default)]
 struct Pending {
+    /// an index was declared here by another node: every hash is looked at
+    declared: AtomicBool,
     q: Mutex<Queue>,
     more: cdb_common::sync::Condvar,
 }
@@ -405,15 +407,27 @@ fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> EsResult<(Vec<u8>, usi
             if out.len() >= BATCH || i >= 1000 {
                 return Ok((out, i));
             }
-            let now = kv.hash_doc(&c.key);
             let meta = json!({"_index": *c.index, "_id": text(&c.key)});
-            let action = if now.is_some() { "index" } else { "delete" };
-            line(&mut out, &object([(action, meta)]));
-            if let Some((f, _)) = now {
-                line(
-                    &mut out,
-                    &J::Object(f.into_iter().map(|(k, v)| (own(k), J::String(own(v)))).collect()),
-                );
+            let at = out.len();
+            line(&mut out, &json!({"index": meta}));
+            // (written from the hash itself: it may be most of the memory. Two names that are no UTF-8 can become one)
+            let mut names = std::collections::HashSet::new();
+            let mut sep = b'{';
+            let there = kv.hash_fields(&c.key, |k, v| {
+                let k = String::from_utf8_lossy(k);
+                if matches!(k, std::borrow::Cow::Owned(_)) && !names.insert(k.to_string()) {
+                    return;
+                }
+                out.push(std::mem::replace(&mut sep, b','));
+                let _ = serde_json::to_writer(&mut out, &k);
+                out.push(b':');
+                let _ = serde_json::to_writer(&mut out, &String::from_utf8_lossy(v));
+            });
+            if there {
+                out.extend_from_slice(b"}\n");
+            } else {
+                out.truncate(at);
+                line(&mut out, &json!({"delete": meta}));
             }
         }
         Ok((out, changes.len()))
@@ -454,6 +468,14 @@ impl Refused {
         let more = 10usize.saturating_sub(self.why.len());
         self.why.extend(o.why.into_iter().take(more));
     }
+}
+
+/// Whether an item was refused because of the state its index is in, which ends: a write block, or it is closed.
+fn is_shut(error: &J) -> bool {
+    matches!(
+        error["type"].as_str(),
+        Some("cluster_block_exception" | "index_closed_exception")
+    )
 }
 
 /// Indexes hash changes: those to try again (the index is busy or away), and those it will never take.
@@ -538,6 +560,7 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
                 // (404: nothing to delete)
                 0..=299 | 404 if item["error"].is_null() => {}
                 429 | 500.. => again.push(c),
+                _ if is_shut(&item["error"]) => again.push(c),
                 _ => refused.push(&c, || item["error"].to_string()),
             }
         }
@@ -665,6 +688,9 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
                 look.push(std::time::Instant::now() + Duration::from_secs(10));
             }
         }
+        if !replica && p.declared.swap(false, Ordering::Relaxed) {
+            walk = Some((0, 0));
+        }
         // (more changed than the queue holds: one look at all of them after the other, however many come meanwhile)
         if !replica && walk.is_none() && look.is_empty() {
             if let Some(first) = p.was_behind() {
@@ -728,6 +754,41 @@ pub struct Sink {
     pub name: String,
     pub stream: String,
     pub index: String,
+    /// The ids of its documents have the name of the stream before that of the entry: another sink writes to the same
+    /// index, and entries of two streams may have the same id.
+    pub named: bool,
+}
+
+impl Sink {
+    fn of(name: String, j: &J) -> Option<Sink> {
+        Some(Sink {
+            name,
+            stream: j["stream"].as_str()?.to_string(),
+            index: j["index"].as_str()?.to_string(),
+            named: j["ids"] == "stream",
+        })
+    }
+
+    fn declaration(&self) -> J {
+        let mut j = json!({"stream": self.stream, "index": self.index});
+        if self.named {
+            j["ids"] = json!("stream");
+        }
+        j
+    }
+
+    fn id_of(&self, entry: &[u8]) -> String {
+        match self.named {
+            false => text(entry),
+            // (an id has at most 512 bytes)
+            true if self.stream.len() > 400 => format!(
+                "{:016x}:{}",
+                cdb_kv::cmd::dump::crc64(0, self.stream.as_bytes()),
+                text(entry)
+            ),
+            true => format!("{}:{}", self.stream, text(entry)),
+        }
+    }
 }
 
 /// Where entries go that the index refuses for good (a field of the wrong type): with the name of the sink, the
@@ -853,7 +914,7 @@ fn sink_part(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
             if let Reply::Array(fields) = f {
                 // (the entries of `body`, in its order)
                 sent.push((id, fields));
-                let _ = serde_json::to_writer(&mut body, &json!({"index": {"_index": s.index, "_id": text(id)}}));
+                let _ = serde_json::to_writer(&mut body, &json!({"index": {"_index": s.index, "_id": s.id_of(id)}}));
                 body.push(b'\n');
                 let _ = serde_json::to_writer(&mut body, &entry_doc(fields));
                 body.push(b'\n');
@@ -889,7 +950,7 @@ fn sink_part(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
                 match item["status"].as_u64().unwrap_or(500) {
                     0..=299 => {}
                     // (the index is busy or away: the entry stays pending and comes again)
-                    429 | 500.. => {
+                    st if matches!(st, 429 | 500..) || is_shut(&item["error"]) => {
                         later = Some(item["error"].to_string());
                         ids.retain(|x| x != *id);
                     }
@@ -969,13 +1030,66 @@ fn sinks_of(kv: &cdb_kv::Kv) -> Vec<Sink> {
         .into_iter()
         .filter_map(|(name, v)| {
             let j: J = serde_json::from_str(&v).ok()?;
-            Some(Sink {
-                name,
-                stream: j["stream"].as_str()?.to_string(),
-                index: j["index"].as_str()?.to_string(),
-            })
+            Sink::of(name, &j)
         })
         .collect()
+}
+
+/// What is declared in a cluster whose kv has shards: in its state, for the hashes and streams of all of them.
+/// `what`: `index:` or `sink:`.
+fn shared(s: &crate::cluster::CState, what: &str) -> Vec<(String, J)> {
+    let all = s.meta.get("kv").into_iter().flat_map(|m| m.iter());
+    all.filter_map(|(k, v)| Some((k.strip_prefix(what)?.to_string(), (**v).clone())))
+        .collect()
+}
+
+/// The declarations of the cluster on the primary of a shard, whose replicas follow it. True: an index is new here.
+fn take_shared(kv: &cdb_kv::Kv, node: &crate::cluster::Node, s: &crate::cluster::CState) -> bool {
+    /// This shard gave those it had by itself (older versions kept them so) to the cluster.
+    const GIVEN: &str = "declared:shared";
+    let (indices, sinks) = (shared(s, "index:"), shared(s, "sink:"));
+    let here = kv.indices();
+    if kv.meta_of(GIVEN).is_empty() {
+        let mut all = true;
+        for (n, p) in &here {
+            if !indices.iter().any(|(x, _)| **x == **n) {
+                all = false;
+                change(node, s, &format!("index:{n}"), Some(json!({"prefix": text(p)})));
+            }
+        }
+        for x in sinks_of(kv) {
+            if !sinks.iter().any(|(n, _)| *n == x.name) {
+                all = false;
+                change(node, s, &format!("sink:{}", x.name), Some(x.declaration()));
+            }
+        }
+        if !all {
+            return false;
+        }
+        kv.set_meta(GIVEN, "1");
+    }
+    let mut new = false;
+    for (n, j) in &indices {
+        let p = j["prefix"].as_str().unwrap_or("").as_bytes();
+        if !here.iter().any(|(x, q)| **x == **n && q == p) {
+            kv.declare_index(n, p);
+            new = true;
+        }
+    }
+    for (n, _) in here.iter().filter(|(n, _)| !indices.iter().any(|(x, _)| **x == **n)) {
+        kv.drop_index(n);
+    }
+    let there = sinks_of(kv);
+    for (n, j) in &sinks {
+        let Some(x) = Sink::of(n.clone(), j) else { continue };
+        if !there.contains(&x) {
+            kv.set_meta(&format!("sink:{n}"), &j.to_string());
+        }
+    }
+    for x in there.iter().filter(|x| !sinks.iter().any(|(n, _)| *n == x.name)) {
+        kv.del_meta(&format!("sink:{}", x.name));
+    }
+    new
 }
 
 fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
@@ -999,6 +1113,11 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
             continue;
         };
         for s in all {
+            // (with shards: the one that has the stream runs it, and begins with what is pending there)
+            if !kv.holds(s.stream.as_bytes()) {
+                started.retain(|n| *n != s.name);
+                continue;
+            }
             // (twice as long each time, up to half a minute)
             let failed = waits.get(&s.name).copied();
             if failed.is_some_and(|(t, n)| t.elapsed() < Duration::from_millis(500 << n)) {
@@ -2106,6 +2225,7 @@ fn views(
 
 /// The kv module of a cluster node: the primary the cluster chose for its shard takes writes, the others of
 /// the shard replicate from it; a node without data (a coordinator) is, with several shards, a proxy to them.
+#[allow(clippy::too_many_arguments)]
 fn cluster(
     kv: Arc<cdb_kv::Kv>,
     core: Weak<Core>,
@@ -2113,6 +2233,7 @@ fn cluster(
     auth: Option<(String, String)>,
     want_shards: usize,
     sentinel_name: String,
+    pending: Arc<Pending>,
     stop: Arc<AtomicBool>,
 ) {
     let mut follow: Option<(String, Arc<AtomicBool>, JoinHandle<()>)> = None;
@@ -2201,6 +2322,9 @@ fn cluster(
                     kv.grant(std::time::Instant::now(), crate::util::now_ms() as u64, Duration::ZERO);
                     kv.promote();
                     cdb_common::log!(Module::Core, Level::Info, "kv primary on this node again"; offset = kv.repl.end());
+                }
+                if count > 1 && !kv.repl.replica.load(Ordering::Relaxed) && take_shared(&kv, &node, &s) {
+                    pending.declared.store(true, Ordering::Relaxed);
                 }
                 if kv.repl.replica.load(Ordering::Relaxed) {
                     let shard = members.get(&me).copied();
@@ -2320,6 +2444,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     }
     let stop = Arc::new(AtomicBool::new(false));
     let pending = Arc::new(Pending::default());
+    let told = pending.clone();
     kv.set_hooks(Arc::new(Indexer(pending.clone(), Arc::downgrade(&kv))));
     let mut threads = Vec::new();
     let (k2, w, st) = (kv.clone(), Arc::downgrade(core), stop.clone());
@@ -2358,7 +2483,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
             cdb_common::thread::Builder::new()
                 .name("kv-cluster".into())
                 .stack_size(cdb_kv::STACK)
-                .spawn(move || cluster(k2, w, port, auth, shards, sname, st))
+                .spawn(move || cluster(k2, w, port, auth, shards, sname, told, st))
                 .map_err(|e| Error::Start(e.to_string()))?,
         );
     }
@@ -2451,6 +2576,79 @@ pub fn is_kv_path(path: &str) -> bool {
     first == "_kv" || first == "_queue"
 }
 
+/// The sink `name` beside those there are.
+fn new_sink(name: &str, stream: &str, index: &str, there: &[Sink]) -> EsResult<Sink> {
+    crate::api::valid_index_name(index)?;
+    declared(name, "stream", stream, there.iter().map(|s| s.name.as_str()))?;
+    let was = there
+        .iter()
+        .find(|s| s.name == name && s.stream == stream && s.index == index);
+    let beside = || {
+        there
+            .iter()
+            .any(|s| s.name != name && s.index == index && s.stream != stream)
+    };
+    Ok(Sink {
+        name: name.to_string(),
+        stream: stream.into(),
+        index: index.into(),
+        named: was.map_or_else(beside, |s| s.named),
+    })
+}
+
+/// `/_kv/_index` and `/_kv/_sink` where kv has shards: each of them looks at the declarations of the cluster, and indexes
+/// what it has.
+fn shared_api(
+    node: &crate::cluster::Node,
+    m: &str,
+    what: &str,
+    name: Option<&str>,
+    req: &Request,
+) -> EsResult<Response> {
+    let s = node.sm.get();
+    let kind = if what == "_index" { "index:" } else { "sink:" };
+    let there = shared(&s, kind);
+    let done = || Ok(out(200, json!({"acknowledged": true})));
+    let missing = |what: &str| Err(EsError::illegal(what.to_string()));
+    match (m, name) {
+        ("GET", None) => {
+            let named = |(n, mut j): (String, J)| {
+                j["name"] = json!(n);
+                j
+            };
+            Ok(out(200, J::Array(there.into_iter().map(named).collect())))
+        }
+        ("PUT", Some(name)) => {
+            let body = body_tree(req)?;
+            let new = if what == "_index" {
+                let Some(prefix) = body["prefix"].as_str() else {
+                    return missing("[prefix] is required: the key prefix of the hashes of the index");
+                };
+                crate::api::valid_index_name(name)?;
+                declared(name, "prefix", prefix, there.iter().map(|(n, _)| n.as_str()))?;
+                json!({ "prefix": prefix })
+            } else {
+                let (Some(stream), Some(index)) = (body["stream"].as_str(), body["index"].as_str()) else {
+                    return missing("[stream] and [index] are required");
+                };
+                let sinks: Vec<Sink> = there.iter().filter_map(|(n, j)| Sink::of(n.clone(), j)).collect();
+                new_sink(name, stream, index, &sinks)?.declaration()
+            };
+            node.server.meta_put("kv", &format!("{kind}{name}"), new)?;
+            done()
+        }
+        ("DELETE", Some(name)) => {
+            node.server.meta_delete("kv", &format!("{kind}{name}"))?;
+            done()
+        }
+        _ => Err(EsError::new(
+            405,
+            "illegal_argument_exception",
+            format!("no kv endpoint for [{m} {}]", req.path),
+        )),
+    }
+}
+
 /// `/_kv` and `/_queue`; None when the path is neither.
 pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
     let seg = req.segments();
@@ -2481,6 +2679,13 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
         ));
     }
     let parts: Vec<&str> = seg.iter().map(|s| s.as_str()).collect();
+    // (with shards the cluster keeps the declarations, whatever node is asked)
+    let node = core.api().node.get().filter(|n| layout(&n.sm.get()).0 > 1);
+    if let (Some(node), ["_kv", what @ ("_index" | "_sink"), ..]) = (node, parts.as_slice()) {
+        return Some(
+            shared_api(node, m, what, parts.get(2).copied(), req).unwrap_or_else(|e| err(e.status, &e.typ, e.reason)),
+        );
+    }
     // (what a replica declared would reach no other node)
     if matches!(parts.as_slice(), ["_kv", "_index" | "_sink", _])
         && matches!(m, "PUT" | "DELETE")
@@ -2628,12 +2833,11 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     "[stream] and [index] are required",
                 ));
             };
-            let there = kv.meta_of("sink:");
-            let checked = crate::api::valid_index_name(index)
-                .and_then(|()| declared(name, "stream", stream, there.iter().map(|(n, _)| n.as_str())));
-            if let Err(e) = checked {
-                return Some(err(e.status, &e.typ, e.reason));
-            }
+            let there = sinks_of(&kv);
+            let s = match new_sink(name, stream, index, &there) {
+                Ok(s) => s,
+                Err(e) => return Some(err(e.status, &e.typ, e.reason)),
+            };
             drop(there);
             if !kv.holds(stream.as_bytes()) {
                 return Some(err(
@@ -2642,11 +2846,6 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     format!("the stream [{stream}] is on another kv shard: send this to a node that holds its slot (GET /_kv/_shards)"),
                 ));
             }
-            let s = Sink {
-                name: name.to_string(),
-                stream: stream.into(),
-                index: index.into(),
-            };
             let made = kv.call_here(vec![
                 b("XGROUP"),
                 b("CREATE"),
@@ -2660,10 +2859,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     return Some(err(400, "kv_exception", e));
                 }
             }
-            kv.set_meta(
-                &format!("sink:{name}"),
-                &json!({"stream": stream, "index": index}).to_string(),
-            );
+            kv.set_meta(&format!("sink:{name}"), &s.declaration().to_string());
             out(200, json!({"acknowledged": true}))
         }
         ("DELETE", ["_kv", "_sink", name]) => {

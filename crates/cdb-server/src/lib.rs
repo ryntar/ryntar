@@ -120,6 +120,8 @@ mod mapping;
 mod marks;
 mod masks;
 mod mcp;
+#[cfg(test)]
+mod medium_tests;
 mod memgov;
 mod merge_policy;
 mod mlt;

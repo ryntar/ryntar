@@ -3492,10 +3492,11 @@ impl Node {
                     .collect()
             });
         let s = self.sm.get();
+        let routes = self.server.search_routes(expr, req)?;
         let mut out = Vec::new();
         for i in list {
             let Some(im) = s.indices.get(&i.name) else { continue };
-            let routed = self.server.routing_shards(expr, req, &i)?;
+            let routed = routes.shards(&i)?;
             for (sh, r) in im.routing.iter().enumerate() {
                 if only.as_ref().is_some_and(|o| !o.contains(&(sh as u32))) {
                     continue;
@@ -3940,7 +3941,9 @@ fn with_aliases_of(name: &str, body: &J, moves: Option<J>) -> EsResult<Option<J>
 fn new_index_meta(n: &Node, name: &str, b: &J) -> EsResult<IndexMeta> {
     // index templates contribute settings, mappings and aliases; the request goes on top
     let b = &n.sm.get().templates.apply(name, b);
+    crate::api::check_read_block(&b["settings"])?;
     if let Some(a) = b.get("aliases").and_then(|x| x.as_object()) {
+        crate::api::check_own_aliases(name, a.keys())?;
         let cat = n.server.cat();
         // (an index that is there already gets the error of its own)
         for a in a.keys().filter(|_| !cat.indices.contains_key(name)) {
@@ -4832,7 +4835,7 @@ fn shard_bulk(n: &Node, b: &ShardBulk) -> EsResult<J> {
                     let body: J = crate::api::guarded_reading(|| {
                         serde_json::from_slice(src).map_err(|e| EsError::x_content(e.to_string()))
                     })?;
-                    let out = srv.do_update(&index, id, routing, &body, o.retry)?;
+                    let out = srv.do_update(&index, id, routing, &body, o.retry, cas)?;
                     let st = if matches!(out.result, crate::index::OpResult::Created) {
                         201
                     } else {
@@ -4877,6 +4880,16 @@ fn shard_bulk(n: &Node, b: &ShardBulk) -> EsResult<J> {
                         seq_no: out.seq_no,
                         version: out.version,
                     }),
+                    // (its version keeps older writes away on every copy)
+                    crate::index::OpResult::NotFound
+                        if matches!(cas, Some((_, crate::index::EXTERNAL | crate::index::EXTERNAL_GTE))) =>
+                    {
+                        rops.push(ReplicaOp::Delete {
+                            id: id.clone(),
+                            seq_no: out.seq_no,
+                            version: out.version,
+                        })
+                    }
                     crate::index::OpResult::NotFound | crate::index::OpResult::Noop => {}
                     _ => {
                         // (it was done: the replicas get it, or are told to go)
@@ -5306,16 +5319,41 @@ fn parse_bulk(
                     "Validation Failed: 1: index is missing;",
                 )
             })?;
-        idx = crate::dmname::resolve(&idx)?;
+        // (what is wrong with one action is the answer to that one)
+        let mut early = None;
+        idx = crate::dmname::resolve(&idx).unwrap_or_else(|e| {
+            early = Some(e);
+            idx
+        });
         let mut id = m
             .get("_id")
+            .filter(|x| !x.is_null())
             .map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string()));
         let mut src = match action.as_str() {
             "index" | "create" | "update" => lines.next().ok_or_else(|| EsError::illegal("The bulk request must be terminated by a newline [\\n]"))?.to_vec(),
             "delete" => vec![],
             other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", pos + 1))),
         };
-        if let Some(e) = &full {
+        crate::api::Server::check_id(id.as_deref())?;
+        let cas = crate::api::Server::cas_meta(m, action, id.as_deref())?;
+        let retry = util::retries(m.get("retry_on_conflict"))?;
+        if id.as_deref() == Some("") {
+            early.get_or_insert_with(|| EsError::illegal("if _id is specified it must not be empty"));
+        }
+        if early.is_none() {
+            let asked = crate::api::Server::required(req, m);
+            early = n.server.check_required(&idx, asked).err();
+        }
+        let given = m
+            .get("routing")
+            .or(m.get("_routing"))
+            .map(|r| r.as_str().map(String::from).unwrap_or_else(|| r.to_string()))
+            .or_else(|| req.param("routing").map(String::from));
+        let routing = n.server.write_routing(&idx, given.as_deref()).unwrap_or_else(|e| {
+            early.get_or_insert(e);
+            None
+        });
+        if let Some(e) = full.as_ref().or(early.as_ref()) {
             let e = kept.keep(e.clone());
             let it = crate::api::Server::item_err(&idx, id.as_deref().unwrap_or(""), &e);
             errs.push((pos, action.clone(), it));
@@ -5379,6 +5417,12 @@ fn parse_bulk(
                     .inspect_err(|e| failed.note(&n.server, &idx, create, Some(&src), e))
             }
             Some(r) => r.clone(),
+            // (a delete makes no index, unless its version has to be kept. Another action may make it: it is not noted)
+            None if action == "delete"
+                && !matches!(cas, Some((_, crate::index::EXTERNAL | crate::index::EXTERNAL_GTE))) =>
+            {
+                crate::scope::check_write(&n.server, &idx).and_then(|()| there_to_delete(n, &idx))
+            }
             None => {
                 let r = write_index(n, &idx, action == "create", None);
                 resolved.insert(idx.clone(), r.clone());
@@ -5412,16 +5456,9 @@ fn parse_bulk(
                     action: action.clone(),
                     id,
                     src: text_of(src),
-                    retry: util::retries(m.get("retry_on_conflict"))?,
-                    cas: crate::api::Server::cas_meta(m)?,
-                    routing: n.server.write_routing(
-                        &idx,
-                        m.get("routing")
-                            .or(m.get("_routing"))
-                            .map(|r| r.as_str().map(String::from).unwrap_or_else(|| r.to_string()))
-                            .or_else(|| req.param("routing").map(String::from))
-                            .as_deref(),
-                    )?,
+                    retry,
+                    cas,
+                    routing,
                 };
                 ops.push(WOp { pos, index, op });
             }
@@ -5466,6 +5503,15 @@ fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Respo
 }
 
 fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
+    let create = create || req.param("op_type") == Some("create");
+    crate::api::Server::check_id(id.copied())?;
+    let cas = crate::api::Server::cas_param(
+        req,
+        if create || id.is_none() { "create" } else { "index" },
+        id.copied(),
+    )?;
+    n.server
+        .check_required(idx, crate::api::Server::required(req, &J::Null))?;
     // an ingest pipeline may rewrite the document, send it elsewhere or drop it
     let mut target = (idx.to_string(), id.map(|s| s.to_string()));
     let mut src = req.body.clone();
@@ -5484,7 +5530,6 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
             }
         }
     }
-    let create = create || req.param("op_type") == Some("create");
     let index = write_index(n, &target.0, create, Some(&src))?;
     let id = target.1.unwrap_or_else(util::new_id);
     let op = ShardOp {
@@ -5492,7 +5537,7 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
         id,
         src: text_of(src),
         retry: 0,
-        cas: crate::api::Server::cas_param(req)?,
+        cas,
         routing: n.server.write_routing(idx, req.param("routing"))?,
     };
     single_result(send_ops(
@@ -5503,19 +5548,28 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
     )?)
 }
 
-fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
-    let index = n
-        .server
-        .cat()
-        .write_index(idx)?
-        .ok_or_else(|| EsError::index_not_found(idx))?;
+/// The index a delete goes to: none is made for it.
+fn there_to_delete(n: &Node, name: &str) -> EsResult<Arc<Index>> {
+    let index = n.server.cat().write_index(name)?;
+    let index = index.ok_or_else(|| EsError::index_not_found(name))?;
     index.check_write_block()?;
+    Ok(index)
+}
+
+fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+    crate::api::Server::check_id(Some(id))?;
+    let cas = crate::api::Server::cas_param(req, "delete", Some(id))?;
+    let index = match cas {
+        // (the version of a document that is not there is kept, too)
+        Some((_, crate::index::EXTERNAL | crate::index::EXTERNAL_GTE)) => write_index(n, idx, false, None)?,
+        _ => there_to_delete(n, idx)?,
+    };
     let op = ShardOp {
         action: "delete".into(),
         id: id.to_string(),
         src: String::new(),
         retry: 0,
-        cas: crate::api::Server::cas_param(req)?,
+        cas,
         routing: n.server.write_routing(idx, req.param("routing"))?,
     };
     single_result(send_ops(
@@ -5527,13 +5581,17 @@ fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
 }
 
 fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+    crate::api::Server::check_id(Some(id))?;
+    let cas = crate::api::Server::cas_param(req, "update", Some(id))?;
+    n.server
+        .check_required(idx, crate::api::Server::required(req, &J::Null))?;
     let index = write_index(n, idx, false, None)?;
     let op = ShardOp {
         action: "update".into(),
         id: id.to_string(),
         src: text_of(req.body.clone()),
         retry: util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?,
-        cas: None,
+        cas,
         routing: n.server.write_routing(idx, req.param("routing"))?,
     };
     single_result(send_ops(
@@ -5715,7 +5773,10 @@ fn forcemerge(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
     let mut b = n.server.search_body(req)?;
-    let (rewritten, inner) = crate::join::with_inner(|| crate::rewrite::rewrite(&n.server, &mut b, idx.copied()));
+    // (where the searches inside this one look)
+    let within = crate::join::target_of(idx.copied(), &b);
+    let (rewritten, inner) =
+        crate::join::with_inner(|| crate::rewrite::rewrite(&n.server, &mut b, Some(within.as_str())));
     let rewritten = rewritten?;
     let pit_context = match b.get("pit") {
         Some(p) if idx.is_none() => Some(decode_pit(p["id"].as_str().unwrap_or(""))?),
@@ -5764,6 +5825,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
                     "Validation Failed: 1: [indices] cannot be used with point in time;",
                 ));
             }
+            crate::api::check_pit_params(req)?;
             match pit_context {
                 Some((shards, _)) => shards,
                 None => decode_pit(p["id"].as_str().unwrap_or(""))?.0,
@@ -5819,7 +5881,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         }
         let o = search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?.0;
         match &suggest {
-            Some(sg) => with_suggestions(n, &exec, idx.copied().unwrap_or("_all"), sg, &b, o)?,
+            Some(sg) => with_suggestions(n, &exec, &within, sg, &b, o)?,
             None => o,
         }
     };
@@ -5827,7 +5889,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         out["pit_id"] = p["id"].clone();
     }
     crate::percolate::fill_hits(&mut out, &rewritten.slots);
-    crate::join::fill_inner_hits(&n.server, idx.copied().unwrap_or("_all"), &mut out, &inner)?;
+    crate::join::fill_inner_hits(&n.server, &within, &mut out, &inner)?;
     let answer = ok(crate::api::with_took_first(out, t0))?;
     if let Some(p) = opened {
         p.keep();
@@ -6175,6 +6237,13 @@ fn decode_pit(id: &str) -> EsResult<(Vec<RShard>, Option<J>)> {
     })
 }
 
+/// The indices a point in time was opened over.
+pub(crate) fn pit_indices(id: &str) -> EsResult<Vec<String>> {
+    let mut names: Vec<String> = decode_pit(id)?.0.into_iter().map(|s| s.index).collect();
+    names.dedup();
+    Ok(names)
+}
+
 /// Contexts opened on the nodes for a request: they are closed when it ends before their id is on its way.
 struct Pinned<'a> {
     node: &'a Node,
@@ -6313,7 +6382,7 @@ fn count(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
         .or_else(|| b.get("query").cloned())
         .unwrap_or(json!({"match_all": {}}));
     let mut body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
-    crate::rewrite::rewrite(&n.server, &mut body, Some(idx))?;
+    crate::join::with_inner(|| crate::rewrite::rewrite(&n.server, &mut body, Some(idx))).0?;
     n.server.cat().apply_alias_filters(idx, &mut body);
     let sreq = SearchReq::parse(&body, &[])?;
     let shards = n.rshards(idx, req)?;

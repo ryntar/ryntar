@@ -294,6 +294,8 @@ pub struct Kv {
     /// Held while an index is built part by part.
     /// What this node answers as a Sentinel.
     sentinel_view: RwLock<Option<sentinel::View>>,
+    /// The last primary of a view of [`Kv::sentinel`] that had one.
+    last_primary: Mutex<Option<sentinel::Addr>>,
     sentinel_on: AtomicBool,
     pub(crate) pub_fwd: std::sync::Once,
     script_kill: AtomicBool,
@@ -346,10 +348,38 @@ pub fn rand_f64() -> f64 {
     (rand_u64() >> 11) as f64 / (1u64 << 53) as f64
 }
 
-pub fn shuffle<T>(v: &mut [T]) {
-    for i in (1..v.len()).rev() {
-        v.swap(i, rand_below(i + 1));
+/// `n` different numbers below `len` at random, in random order; all of them when `n` is not less.
+pub fn sample(len: usize, n: usize) -> Vec<usize> {
+    if n < len / 4 {
+        let mut seen = std::collections::HashSet::with_capacity(n);
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let i = rand_below(len);
+            if seen.insert(i) {
+                out.push(i);
+            }
+        }
+        return out;
     }
+    let mut v: Vec<usize> = (0..len).collect();
+    let n = n.min(len);
+    for i in 0..n {
+        v.swap(i, i + rand_below(len - i));
+    }
+    v.truncate(n);
+    v
+}
+
+/// The records of one command, such that a journal that is cut, or a replica, has all of them or none.
+fn together(mut recs: Vec<Vec<Bytes>>) -> Vec<Vec<Bytes>> {
+    // (what a consumer was given is written down entry by entry: each record is true by itself, and they are counted by
+    // their kind)
+    let of_group = |r: &Vec<Bytes>| matches!(r[0].as_slice(), b"RYNTAR.XPEL" | b"XGROUP");
+    if recs.len() > 1 && !recs.iter().any(of_group) {
+        recs.insert(0, vec![b"MULTI".to_vec()]);
+        recs.push(vec![b"EXEC".to_vec()]);
+    }
+    recs
 }
 
 /// How a command is run.
@@ -478,6 +508,7 @@ impl Kv {
             slots_gen: AtomicU64::new(0),
             ft_mem: AtomicUsize::new(0),
             sentinel_view: RwLock::new(None),
+            last_primary: Mutex::new(None),
             sentinel_on: AtomicBool::new(false),
             pub_fwd: std::sync::Once::new(),
             script_kill: AtomicBool::new(false),
@@ -745,14 +776,16 @@ impl Kv {
         }
     }
 
-    /// The hash under `key` now, and its version.
-    pub fn hash_doc(&self, key: &[u8]) -> Option<(Vec<(Bytes, Bytes)>, u64)> {
+    /// Gives `each` the fields of the hash under `key` as they are now, without a copy of them. False: there is none.
+    pub fn hash_fields(&self, key: &[u8], mut each: impl FnMut(&[u8], &[u8])) -> bool {
         let h = self.db.hash(key);
         let sh = self.db.shard(Db::shard_of(h));
-        let e = sh.get(h, key)?;
-        match &*e.val {
-            types::Value::Hash(x) => Some((x.map().iter().map(|(k, v)| (k.clone(), v.clone())).collect(), e.ver)),
-            _ => None,
+        match sh.get(h, key).map(|e| &*e.val) {
+            Some(types::Value::Hash(x)) => {
+                x.map().iter().for_each(|(k, v)| each(k, v));
+                true
+            }
+            _ => false,
         }
     }
 
@@ -875,7 +908,7 @@ impl Kv {
             Some(_) if !noted => 0,
             Some(r) => self.journal_fed(r, true),
             None if o.loading => 0,
-            None => self.journal(&c.fx.journal),
+            None => self.journal(&together(std::mem::take(&mut c.fx.journal))),
         };
         let fx = std::mem::take(&mut c.fx);
         let (would_block, retry_as) = (c.would_block, c.retry_as.take());
@@ -1129,7 +1162,8 @@ impl Kv {
         let n = if xpel > 0 && recs.iter().all(|r| r[0] == b"RYNTAR.XPEL" || r[0] == b"XGROUP") {
             (recs.len() - xpel).min(1)
         } else {
-            recs.len()
+            let around = |r: &&Vec<Bytes>| matches!(r[0].as_slice(), b"MULTI" | b"EXEC");
+            recs.len() - recs.iter().filter(around).count()
         };
         self.stats.dirty.fetch_add(n as u64, Ordering::Relaxed);
         if feed {
@@ -1264,6 +1298,10 @@ impl Kv {
         // (what a search built can be built again: it goes before any key, and before a write is refused)
         if self.over_limit() && self.ft_mem.load(Ordering::Relaxed) > 0 {
             cmd::search::drop_caches(self);
+        }
+        // (what takes no writes evicts nothing: a replica would have fewer keys than its primary)
+        if self.no_role().is_some() {
+            return Ok(());
         }
         let t0 = std::time::Instant::now();
         let mut n = 0u32;
@@ -1776,6 +1814,40 @@ impl Kv {
                     first.get_or_insert(r);
                 }
                 return first.unwrap_or_else(|| Reply::err("CLUSTERDOWN no shard has a primary"));
+            }
+            // (these read all the keys, or change them: those of every shard, as on the Redis port of a proxy)
+            if forward && matches!(name.as_str(), "flushall" | "flushdb" | "dbsize" | "keys") {
+                let me = v.mine().and_then(|s| s.primary.as_ref()).filter(|p| p.id == v.me);
+                let me = me.map(|p| p.addr());
+                let (mut told, mut n, mut left): (Option<Reply>, i64, _) = (None, 0, cmd::max_reply());
+                for a in proxy::primaries(&v) {
+                    let r = match me.as_ref() == Some(&a) {
+                        true => self.call_as(argv.clone(), &o),
+                        false => there(&a, argv.clone()),
+                    };
+                    left = match left.checked_sub(r.mem()) {
+                        Some(l) => l,
+                        None => return cmd::too_large(),
+                    };
+                    told = Some(match (told, r) {
+                        (_, Reply::Err(e)) => return Reply::Err(e),
+                        (_, Reply::Int(i)) => {
+                            n += i;
+                            Reply::Int(n)
+                        }
+                        (Some(Reply::Array(mut all)), Reply::Array(more)) => {
+                            all.extend(more);
+                            Reply::Array(all)
+                        }
+                        (_, r) => r,
+                    });
+                }
+                return told.unwrap_or_else(|| Reply::err("CLUSTERDOWN no shard has a primary"));
+            }
+            if forward && (matches!(name.as_str(), "scan" | "randomkey") || name.starts_with("ft.")) {
+                return Reply::err(format!(
+                    "ERR '{name}' is not served over HTTP where kv has shards: use a Redis Cluster client, or a node of a shard"
+                ));
             }
             let (keys, write) = match (session::script_keys(&name, &argv), cmd::lookup(first)) {
                 (Some(k), _) => (k, !name.ends_with("_ro")),

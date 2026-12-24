@@ -138,6 +138,15 @@ impl Conn {
         true
     }
 
+    /// Writes `b` and calls `then` such that what others send from then on comes after `b`.
+    pub fn send_then(&self, b: &[u8], then: impl FnOnce()) -> bool {
+        self.send_pieces(|put| {
+            // (whoever has a message meanwhile finds the connection taken, and leaves it in the queue)
+            then();
+            put(b)
+        })
+    }
+
     pub fn kill(&self) {
         self.dead.store(true, Ordering::Relaxed);
         if let Some(s) = &self.s {
@@ -292,10 +301,33 @@ fn write_now(s: &TcpStream, m: &[u8]) -> std::io::Result<usize> {
 const PER_THREAD: usize = 512;
 
 /// Writes `m` (RESP2, RESP3) to every connection, in parallel for many.
-fn send_all(conns: &[Arc<Conn>], m: &[Message; 2]) {
+/// `items` as a message for RESP2 and one for RESP3: those that `conns` need.
+fn frames<'a>(items: &[&[u8]], conns: impl Iterator<Item = &'a Arc<Conn>>) -> [Option<Message>; 2] {
+    let mut speak = [false; 2];
+    conns.for_each(|c| speak[c.v3() as usize] = true);
+    let bytes = items.iter().map(|x| x.len() + 32).sum::<usize>() + 16;
+    [(speak[0], b'*'), (speak[1], b'>')].map(|(any, head)| {
+        any.then(|| {
+            let mut o = Vec::with_capacity(bytes);
+            resp::line(&mut o, head, items.len().to_string().as_bytes());
+            items.iter().for_each(|x| resp::bulk(&mut o, x));
+            Arc::new(o)
+        })
+    })
+}
+
+fn post(c: &Arc<Conn>, m: &[Option<Message>; 2]) {
+    let v3 = c.v3() as usize;
+    // (one that changed its protocol this moment gets what it spoke before)
+    if let Some(m) = m[v3].as_ref().or(m[1 - v3].as_ref()) {
+        c.post(m);
+    }
+}
+
+fn send_all(conns: &[Arc<Conn>], m: &[Option<Message>; 2]) {
     if conns.len() <= PER_THREAD {
         for c in conns {
-            c.post(&m[c.v3() as usize]);
+            post(c, m);
         }
         return;
     }
@@ -309,7 +341,7 @@ fn send_all(conns: &[Arc<Conn>], m: &[Message; 2]) {
         for part in conns.chunks(chunk) {
             sc.spawn(move || {
                 for c in part {
-                    c.post(&m[c.v3() as usize]);
+                    post(c, m);
                 }
             });
         }
@@ -385,35 +417,23 @@ impl PubSub {
             v.iter().filter(|(p, _)| glob::matches(p, ch)).cloned().collect()
         };
         let n = (direct.len() + pats.len()) as i64;
-        // the message is encoded once for each protocol, not once per subscriber
-        let enc = |items: Vec<Reply>| {
-            let (mut two, mut three) = (Vec::new(), Vec::new());
-            resp::write(&mut two, &Reply::Push(items.clone()), false);
-            resp::write(&mut three, &Reply::Push(items), true);
-            [Arc::new(two), Arc::new(three)]
-        };
-        let m = enc(vec![
-            Reply::str("message"),
-            Reply::bulk(ch.to_vec()),
-            Reply::bulk(msg.to_vec()),
-        ]);
-        // (a message per pattern, however many have subscribed to it)
-        let mut of: HashMap<&Bytes, [Message; 2]> = HashMap::new();
+        if n == 0 {
+            return 0;
+        }
+        // (a message is encoded once for each protocol that its subscribers speak, not once for each of them)
+        let m = frames(&[b"message", ch, msg], direct.iter());
+        let mut of: HashMap<&Bytes, [Option<Message>; 2]> = HashMap::new();
         for (p, _) in &pats {
             of.entry(p).or_insert_with(|| {
-                enc(vec![
-                    Reply::str("pmessage"),
-                    Reply::Bulk(p.clone()),
-                    Reply::bulk(ch.to_vec()),
-                    Reply::bulk(msg.to_vec()),
-                ])
+                let all = pats.iter().filter(|x| x.0 == *p).map(|x| &x.1);
+                frames(&[b"pmessage", p, ch, msg], all)
             });
         }
         // (a message that was begun has to be ended)
         crate::refuse::commit();
         send_all(&direct, &m);
         for (p, c) in &pats {
-            c.post(&of[p][c.v3() as usize]);
+            post(c, &of[p]);
         }
         n
     }

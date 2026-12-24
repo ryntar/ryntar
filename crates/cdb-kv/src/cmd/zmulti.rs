@@ -397,9 +397,7 @@ pub fn zrandmember(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match n {
         None => Reply::opt(pick(crate::rand_below(len)).map(|x| x.0)),
         Some(n) if n >= 0 => {
-            let mut idx: Vec<usize> = (0..len).collect();
-            crate::shuffle(&mut idx);
-            idx.truncate(n as usize);
+            let idx = crate::sample(len, n as usize);
             pairs(idx.into_iter().filter_map(pick).collect(), withscores, v3)
         }
         Some(n) => {
