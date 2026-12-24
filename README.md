@@ -10,7 +10,7 @@
 
 [![Release](https://img.shields.io/github/v/release/ryntar/ryntar?color=1f9d68)](https://github.com/ryntar/ryntar/releases)
 [![Docker pulls](https://img.shields.io/docker/pulls/ryntar/ryntar?color=1f9d68)](https://hub.docker.com/r/ryntar/ryntar)
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-1f9d68)](LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-1f9d68)](LICENSE)
 
 </div>
 
@@ -87,14 +87,13 @@ Elasticsearch: [open an issue](https://github.com/ryntar/ryntar/issues). A secur
 
 ## License
 
-Ryntar is licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). You may use,
-modify and redistribute it; if you distribute a modified version or run it as a network service, you must make
-your changes available under the same license. Commercial licenses under other terms are available from the
-author.
+Ryntar is licensed under the [Apache License 2.0](LICENSE). You may use it, change it, sell it and build it into
+closed products; keep the license and the notices. Releases up to 1.3.1 were published under the AGPL-3.0.
+Contributions are accepted under the same license.
 
 Third-party material and its terms: [NOTICE](NOTICE), [THIRD-PARTY.md](THIRD-PARTY.md).
 
-**Name.** "Ryntar" is the name of this project. Forks and modified versions must use a different name and must
-not suggest that they are the original project or endorsed by it.
+**Name.** "Ryntar" is the name of this project, and the license gives no right to it. Please distribute modified
+versions under a different name.
 
 Elasticsearch is a trademark of Elasticsearch B.V., registered in the U.S. and in other countries. Ryntar is not affiliated with or endorsed by Elastic.
