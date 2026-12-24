@@ -3871,7 +3871,7 @@ fn field_value(r: &crate::present::Reader<'_>, name: &str, ty: Ty, src: &J) -> E
     let whole = |v: &J| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()));
     Ok(match (ty, vals.pop()) {
         (_, None | Some(J::Null)) => V::Null,
-        (Ty::Boolean, Some(v)) => V::B(v == J::Bool(true) || v == J::from(1) || v == J::from("true")),
+        (Ty::Boolean, Some(v)) => V::B(v == J::Bool(true) || v == 1 || v == "true"),
         (Ty::Double, Some(v)) => v.as_f64().map_or(V::Null, V::D),
         (Ty::Ip, Some(J::String(s))) => ip_of(&s).map_or(V::Null, V::S),
         (Ty::Version, Some(J::String(s))) => V::S(crate::version::key(&s)),
@@ -3956,7 +3956,7 @@ fn written(ty: Ty) -> Option<fn(&V) -> String> {
         Ty::Datetime => |v| date(v, "strict_date_optional_time"),
         Ty::DateNanos => |v| date(v, "strict_date_optional_time_nanos"),
         Ty::Ip => |v| text(v, crate::ip::key_text),
-        Ty::Version => |v| text(v, |k| crate::version::text(k)),
+        Ty::Version => |v| text(v, crate::version::text),
         _ => return None,
     })
 }

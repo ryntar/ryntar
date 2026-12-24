@@ -418,9 +418,13 @@ pub(crate) fn fragments(
     if !touched && opts.no_match == 0 {
         return Ok(None);
     }
-    let Some(vals) = st.seg.text_values(&f.source_path, row)? else {
+    let Some(mut vals) = st.seg.text_values(&f.source_path, row)? else {
         return Ok(None);
     };
+    // (as the index has them)
+    if !f.norm_ops.is_empty() {
+        vals = vals.iter().map(|v| f.normalize(v).into_owned()).collect();
+    }
     // the values joined via U+2029 (like MULTIVAL_SEP_CHAR in ES), matches in byte offsets
     crate::memgov::made(vals.iter().map(|v| v.len() + 3).sum(), "<highlight>");
     let mut content = String::new();

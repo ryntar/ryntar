@@ -489,10 +489,12 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
         Pred::range(f.col, Some((str_value(p), true)), hi)
     };
     match q {
-        Q::Prefix { value, .. } => leaf(Some(prefix(value.as_bytes()))),
+        Q::Prefix { value, .. } => leaf(Some(prefix(f.normalize(value).as_bytes()))),
         // the keyword analyzer (and the field's normalizer) gives one token: a prefix query (`eval_bool_prefix`)
         Q::BoolPrefix { query, .. } => leaf(Some(prefix(f.normalize(query).as_bytes()))),
         Q::MultiTerm { matcher, .. } => {
+            let own = ctx.normalized(f, matcher)?;
+            let matcher = own.as_ref().unwrap_or(matcher);
             let reader = &st.seg.reader;
             let Some(meta) = reader.column(f.col)? else {
                 return leaf(None);

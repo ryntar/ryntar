@@ -2261,3 +2261,224 @@ fn eql_functions_are_a_condition_of_the_search() {
     let q = format!("any where length(u) == 6 and ({})", any.join(" or "));
     assert_eq!(eql(&s, "m", &q, 3).unwrap(), json!([10967, 10978, 10989]));
 }
+
+/// `prefix`, `wildcard`, `regexp` and `fuzzy` compared what they look for as it was written with the terms the
+/// normalizer of the field had made; a highlight showed the value as it was before it.
+#[test]
+fn patterns_go_through_the_normalizer_of_the_field() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /n",
+        r#"{"settings":{"analysis":{"normalizer":{"up":{"type":"custom","filter":["trim","uppercase"]}}}},
+            "mappings":{"properties":{"k":{"type":"keyword","normalizer":"up"},"w":{"type":"keyword"}}}}"#,
+    );
+    for (i, v) in ["abc", "abd", "x*y", "a b", "zed"].iter().enumerate() {
+        good(&s, &format!("PUT /n/_doc/{i}"), &json!({"k": v, "w": v}).to_string());
+    }
+    good(&s, "POST /n/_refresh", "");
+    // (as a whole query and as a part of another: they are evaluated in different places)
+    let found = |q: J| {
+        let ids = |q: &J| {
+            let r = good(&s, "POST /n/_search", &json!({"query": q, "sort": "w"}).to_string());
+            let hits = r["hits"]["hits"].as_array().unwrap().clone();
+            let mut ids: Vec<String> = hits.iter().map(|h| h["_id"].as_str().unwrap().to_string()).collect();
+            ids.sort();
+            ids.join(" ")
+        };
+        let one = ids(&q);
+        assert_eq!(
+            one,
+            ids(&json!({"bool": {"must_not": {"bool": {"must_not": q}}}})),
+            "{q}"
+        );
+        one
+    };
+    for (q, want) in [
+        (json!({"prefix": {"k": "ab"}}), "0 1"),
+        (
+            json!({"prefix": {"k": {"value": "Ab", "case_insensitive": true}}}),
+            "0 1",
+        ),
+        (json!({"wildcard": {"k": "a?C"}}), "0"),
+        (json!({"wildcard": {"k": "x\\*y"}}), "2"),
+        (json!({"wildcard": {"k": "*d"}}), "1 4"),
+        (json!({"regexp": {"k": "ab(c|d)"}}), "0 1"),
+        (json!({"fuzzy": {"k": "abc"}}), "0 1"),
+        (json!({"query_string": {"query": "k:ab* k:zEd~"}}), "0 1 4"),
+        (json!({"query_string": {"query": "k:/z.d/"}}), "4"),
+        (
+            json!({"simple_query_string": {"query": "ab* | zod~1", "fields": ["k"]}}),
+            "0 1 4",
+        ),
+        (json!({"prefix": {"w": "AB"}}), ""),
+    ] {
+        assert_eq!(found(q.clone()), want, "{q}");
+    }
+    for q in [
+        json!({"prefix": {"k": "aBc"}}),
+        json!({"wildcard": {"k": "a*C"}}),
+        json!({"fuzzy": {"k": {"value": "abc", "fuzziness": 0}}}),
+    ] {
+        let body = json!({"query": q, "highlight": {"fields": {"k": {}}}});
+        let r = good(&s, "POST /n/_search", &body.to_string());
+        assert_eq!(r["hits"]["hits"][0]["highlight"]["k"], json!(["<em>ABC</em>"]), "{q}");
+    }
+}
+
+/// Parameters `query_string` does not have were taken in silence, and a pattern of fields hid those its value does
+/// not fit.
+#[test]
+fn query_strings_read_fields_and_parameters_as_elasticsearch() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /q",
+        r#"{"mappings":{"properties":{"t":{"type":"text"},"i":{"type":"integer"},"o":{"properties":{"x":{"type":"keyword"}}}}}}"#,
+    );
+    good(&s, "PUT /q/_doc/1", r#"{"t":"red fox","i":3}"#);
+    good(&s, "PUT /q/_doc/2?refresh", r#"{"t":"red cat","o":{"x":"y"}}"#);
+    let run = |kind: &str, body: J| {
+        let (status, r) = call(&s, "POST /q/_search", &json!({"query": {kind: body}}).to_string());
+        match status {
+            200 => r["hits"]["total"]["value"].to_string(),
+            _ => r["error"]["root_cause"][0]["reason"].as_str().unwrap_or("").to_string(),
+        }
+    };
+    let q = |text: &str| run("query_string", json!({"query": text, "default_field": "t"}));
+    assert_eq!(q("_id:1"), "1");
+    assert_eq!(q("_id:*"), "2");
+    assert_eq!(q("_index:q*"), "2");
+    assert_eq!(q("_index:z"), "0");
+    assert_eq!(q("_exists_:o"), "1");
+    assert_eq!(q("_exists_:i*"), "0");
+    assert_eq!(q("  "), "0");
+    assert_eq!(q("*:a"), "failed to create query: For input string: \"a\"");
+    assert!(q("i:3*").starts_with("Can only use prefix queries on keyword, text and wildcard fields"));
+    let of = |fields: J, text: &str| run("query_string", json!({"query": text, "fields": fields}));
+    assert_eq!(of(json!(["*"]), "red"), "2");
+    assert!(of(json!(["i*"]), "red").contains("For input string"));
+    let more = |key: &str, v: &str| run("query_string", json!({"query": "red", key: v}));
+    assert_eq!(more("analyzer", "zz"), "[query_string] analyzer [zz] not found");
+    assert_eq!(more("lokale", "en"), "[query_string] query does not support [lokale]");
+    assert_eq!(
+        run(
+            "simple_query_string",
+            json!({"query": "red", "fields": ["t"], "tie_breaker": 1})
+        ),
+        "[simple_query_string] unsupported field [tie_breaker]"
+    );
+}
+
+/// A vector whose length does not fit into a float was kept as zeros, and its scores were no numbers; one of a document
+/// that was refused gave its field its dimensions.
+#[test]
+fn vectors_of_infinite_length_are_refused() {
+    let s = crate::oracle::server();
+    let field = |sim: &str| json!({"type": "dense_vector", "dims": 2, "similarity": sim});
+    let map = json!({"mappings": {"properties": {
+        "c": field("cosine"), "l": field("l2_norm"), "m": field("max_inner_product"),
+        "n": {"type": "dense_vector", "dims": 2, "index": false}, "u": {"type": "dense_vector"}, "i": {"type": "integer"}
+    }}});
+    good(&s, "PUT /v", &map.to_string());
+    let long = "NaN or Infinite magnitude detected";
+    for f in ["c", "l", "m", "n"] {
+        let (status, r) = call(&s, "PUT /v/_doc/1", &json!({f: [1e20, 1e20]}).to_string());
+        let shown = "Preview of invalid vector: [1.0E20, 1.0E20]";
+        assert!(
+            status == 400 && r.to_string().contains(long) && r.to_string().contains(shown),
+            "{f}: {r}"
+        );
+        good(&s, "PUT /v/_doc/2?refresh=true", &json!({f: [1e19, 1e19]}).to_string());
+    }
+    let q = json!({"query": {"knn": {"field": "l", "query_vector": [3e38, 3e38]}}});
+    let (status, r) = call(&s, "POST /v/_search", &q.to_string());
+    assert!(status == 400 && r.to_string().contains(long), "{r}");
+    let dims = || good(&s, "GET /v/_mapping", "")["v"]["mappings"]["properties"]["u"]["dims"].clone();
+    for body in [
+        r#"{"u":[0,0,0]}"#,
+        r#"{"u":[1,2,3],"i":"x"}"#,
+        r#"{"i":"x","u":[1,2,3]}"#,
+    ] {
+        assert_eq!((call(&s, "PUT /v/_doc/3", body).0, dims()), (400, J::Null), "{body}");
+    }
+    good(&s, "PUT /v/_doc/3", r#"{"u":[1,2,3,4]}"#);
+    assert_eq!(dims(), 4);
+}
+
+/// The first pass of a `knn` section, which finds the nearest documents, lost the shards that failed in it and those
+/// that had no time; the vectors were not looked at for the time at all, nor the filters for the limits of a query.
+#[test]
+fn a_knn_section_tells_of_the_shards_that_failed() {
+    let storage: std::sync::Arc<dyn cdb_format::storage::Storage> =
+        std::sync::Arc::new(cdb_format::storage::MemStorage::new());
+    let s = crate::oracle::server_on(storage.clone());
+    let map = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"v":{"type":"dense_vector","dims":2,
+        "similarity":"l2_norm","index_options":{"type":"flat"}},"k":{"type":"keyword"}}}}"#;
+    for i in ["a", "b"] {
+        good(&s, &format!("PUT /{i}"), map);
+        let docs: String = (0..3000)
+            .map(|n| format!("{{\"index\":{{\"_id\":\"{n}\"}}}}\n{{\"v\":[{n},1],\"k\":\"{i}\"}}\n"))
+            .collect();
+        good(&s, &format!("POST /{i}/_bulk?refresh=true"), &docs);
+    }
+    let section = json!({"field": "v", "query_vector": [7, 1], "k": 3, "num_candidates": 5});
+    let bodies = [
+        json!({"knn": section}),
+        json!({"knn": section, "query": {"term": {"k": "a"}}}),
+        json!({"retriever": {"rrf": {"retrievers": [{"knn": section}, {"standard": {"query": {"term": {"k": "a"}}}}]}}}),
+    ];
+    // the fast way: all are counted, a page is kept
+    let q = json!({"query": {"knn": {"field": "v", "query_vector": [7, 1]}}, "size": 3, "track_total_hits": true});
+    let r = good(&s, "POST /a/_search", &q.to_string());
+    let ids: Vec<&str> = r["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["_id"].as_str().unwrap())
+        .collect();
+    assert_eq!((ids, &r["hits"]["total"]["value"]), (vec!["7", "6", "8"], &json!(3000)));
+    for body in &bodies {
+        let mut late = body.clone();
+        late["timeout"] = json!("1nanos");
+        let r = good(&s, "POST /a/_search", &late.to_string());
+        assert_eq!(r["timed_out"], true, "{late}: {r}");
+    }
+    let uuid = good(&s, "GET /b/_settings", "")["b"]["settings"]["index"]["uuid"].clone();
+    let files = storage.list("").unwrap();
+    let of_b = |f: &&String| f.contains(uuid.as_str().unwrap()) && f.ends_with("vec");
+    let gone: Vec<&String> = files.iter().filter(of_b).collect();
+    assert!(!gone.is_empty(), "{files:?}");
+    for f in gone {
+        storage.delete(f).unwrap();
+    }
+    // (what was read before is still in the memory)
+    good(&s, "POST /_cache/clear", "");
+    for body in &bodies {
+        let r = good(&s, "POST /a,b/_search", &body.to_string());
+        assert_eq!(
+            (&r["_shards"]["failed"], &r["_shards"]["successful"]),
+            (&json!(1), &json!(1)),
+            "{r}"
+        );
+        assert_eq!(r["_shards"]["failures"][0]["index"], "b", "{r}");
+        assert_eq!(r["hits"]["hits"][0]["_index"], "a", "{r}");
+    }
+    let (status, r) = call(
+        &s,
+        "POST /a,b/_search?allow_partial_search_results=false",
+        &bodies[0].to_string(),
+    );
+    assert_eq!(status, 503, "{r}");
+    let many: Vec<J> = (0..5000).map(|n| json!({"term": {"k": n.to_string()}})).collect();
+    let values: Vec<String> = (0..70000).map(|n| n.to_string()).collect();
+    for (filter, why) in [
+        (json!({"bool": {"should": many}}), "too many nested clauses"),
+        (json!({"terms": {"k": values}}), "The number of terms [70000]"),
+    ] {
+        let mut body = bodies[0].clone();
+        body["knn"]["filter"] = filter;
+        let (status, r) = call(&s, "POST /a/_search", &body.to_string());
+        assert!(status == 400 && r.to_string().contains(why), "{r}");
+    }
+}

@@ -280,7 +280,7 @@ impl Marker<'_, '_> {
             }
             Q::Term { .. } | Q::Synonyms { .. } | Q::Prefix { .. } => self.terms_of(q)?,
             Q::Fuzzy { .. } if self.is_text() => self.terms_of(q)?,
-            _ if has_words(ctx, self.field) => match self.by_test(q) {
+            _ if has_words(ctx, self.field) => match self.by_test(q)? {
                 Some(any) => any,
                 None => known || self.matches_row(q)?,
             },
@@ -332,7 +332,7 @@ impl Marker<'_, '_> {
             _ => match q.searched_field() {
                 Some(f) if !self.how.any_field && f != self.field => Ok(()),
                 Some(f) if !has_words(ctx, f) => Ok(()),
-                Some(f) => match self.by_test(q) {
+                Some(f) => match self.by_test(q)? {
                     Some(_) => Ok(()),
                     None => self.words_of(q, f),
                 },
@@ -396,9 +396,17 @@ impl Marker<'_, '_> {
     }
 
     /// Marks the words that pass the test the query is, if it is one; whether there are any.
-    fn by_test(&mut self, q: &Q) -> Option<bool> {
-        Some(match q {
-            Q::MultiTerm { matcher, .. } => self.tokens(|t| matcher.is_match(&t.term)),
+    fn by_test(&mut self, q: &Q) -> EsResult<Option<bool>> {
+        let field = self.ctx.mapping.get(self.field);
+        Ok(Some(match q {
+            Q::MultiTerm { matcher, .. } => {
+                let own = match field {
+                    Some(f) => self.ctx.normalized(f, matcher)?,
+                    None => None,
+                };
+                let matcher = own.as_ref().unwrap_or(matcher);
+                self.tokens(|t| matcher.is_match(&t.term))
+            }
             Q::Terms { values, .. } => {
                 let words: std::collections::HashSet<String> = values.iter().map(crate::mapping::json_word).collect();
                 self.tokens(|t| words.contains(&t.term))
@@ -422,11 +430,12 @@ impl Marker<'_, '_> {
                 transpositions,
                 ..
             } => {
+                let value = &*field.map_or(std::borrow::Cow::Borrowed(value.as_str()), |f| f.normalize(value));
                 let near = crate::query::Near::of(value, fuzz, *prefix_length, *transpositions);
                 self.tokens(|t| near.is(&t.term))
             }
-            _ => return None,
-        })
+            _ => return Ok(None),
+        }))
     }
 
     /// Marks the terms of a query, wherever they stand.

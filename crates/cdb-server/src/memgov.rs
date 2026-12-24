@@ -1228,7 +1228,7 @@ thread_local! {
 }
 
 /// Whether `bytes` more fit under the ceiling; waits a moment for the caches to give way.
-fn has_room(bytes: usize) -> bool {
+pub fn has_room(bytes: usize) -> bool {
     let c = GOV.ceiling();
     if c == 0 {
         return true;

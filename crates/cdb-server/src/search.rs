@@ -219,6 +219,8 @@ pub struct SearchReq {
     /// only the ranked page is wanted (the first pass of a `knn` section): [`search_with`] returns it without
     /// fetching the hits or building a response (never set from a request body)
     pub page_only: bool,
+    /// what the passes of a search of several (a `knn` section, a compound retriever) share
+    pub passes: Option<Arc<Passes>>,
     /// the nested queries of `query` and `post_filter` that ask for `inner_hits` (empty for most requests)
     pub inner: Vec<Arc<crate::nested::NestedQ>>,
     /// `query` or `post_filter` has a nested query: its paths are checked on every shard, with or without
@@ -970,6 +972,7 @@ impl SearchReq {
             dfs_stats: None,
             dfs_collect: None,
             page_only: false,
+            passes: None,
         })
     }
 
@@ -2343,7 +2346,7 @@ fn search_shard(
     {
         let knn = {
             let _t = crate::obs::timer(&trace, 2, "shard.knn", || json!({"shard": t.shard}));
-            crate::vectors::knn_topk(&ctx, &t.snap.segs, shard_idx, req)?
+            crate::vectors::knn_topk(&ctx, &t.snap.segs, shard_idx, req, k)?
         };
         let ranked = match knn {
             Some(r) => Some(r),
@@ -4035,6 +4038,20 @@ impl<'a> ShardClaim<'a> {
 
 /// Search via an executor. `allow_partial` — like allow_partial_search_results in ES: if some shards fail,
 /// a response with `_shards.failed` and `failures`, otherwise an error.
+/// Shards that failed in one pass of a search, or had no time: the answer, which the last pass gives, tells of them.
+/// A shard that failed is not asked again, as in Elasticsearch.
+#[derive(Debug, Default)]
+pub struct Passes {
+    failed: cdb_common::sync::Mutex<std::collections::HashMap<usize, EsError>>,
+    timed_out: std::sync::atomic::AtomicBool,
+}
+
+impl Passes {
+    fn failed(&self) -> cdb_common::sync::MutexGuard<'_, std::collections::HashMap<usize, EsError>> {
+        self.failed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 pub fn search_with(
     exec: &dyn ShardExec,
     req: &SearchReq,
@@ -4071,6 +4088,9 @@ pub fn search_with(
     // the executor choice travels with the shard tasks
     let mode = crate::exec::Mode::current();
     let timed_shard = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
+        if let Some(e) = req.passes.as_ref().and_then(|p| p.failed().get(&i).cloned()) {
+            return Err(e);
+        }
         let t0 = Instant::now();
         // the trace is visible in the pool thread (the remote executor passes traceparent to the shard's node)
         crate::memgov::begin_other();
@@ -4167,6 +4187,9 @@ pub fn search_with(
         let r = match r {
             Ok(r) => r,
             Err(e) => {
+                if let Some(p) = &req.passes {
+                    p.failed().entry(i).or_insert_with(|| e.clone());
+                }
                 let (index, shard, node) = exec.describe(i);
                 failed += 1;
                 add_failure(&mut failures, &e, &index, shard, &node);
@@ -4183,6 +4206,9 @@ pub fn search_with(
         if let Some(a) = r.aggs {
             shard_aggs.push(a);
         }
+    }
+    if let Some(p) = &req.passes {
+        timed_out |= p.timed_out.fetch_or(timed_out, std::sync::atomic::Ordering::Relaxed);
     }
     let mut all: Vec<Cand> = if new_exec && req.collapse.is_none() {
         // the lists are sorted: a k-way merge of the page (exec::reduce)

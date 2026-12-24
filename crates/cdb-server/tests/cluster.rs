@@ -1984,7 +1984,7 @@ fn a_cluster_reads_requests_as_one_node_does() {
     // the limit of fields: of an index, and of a change of its mapping
     let few = br#"{"settings":{"index.mapping.total_fields.limit":2},"mappings":{"properties":{"a":{"type":"long"},"b":{"type":"long"},"c":{"type":"long"}}}}"#;
     refused(1, "PUT /few", few, 400, "Limit of total fields [2] has been exceeded");
-    let m = r#"{"settings":{"number_of_shards":2,"number_of_replicas":0,"index.mapping.total_fields.limit":4},"mappings":{"properties":{"a":{"type":"long"},"o":{"properties":{"x":{"type":"long"},"y":{"type":"long"}}}}}}"#;
+    let m = r#"{"settings":{"number_of_shards":2,"number_of_replicas":0,"refresh_interval":"-1","index.mapping.total_fields.limit":4},"mappings":{"properties":{"a":{"type":"long"},"o":{"properties":{"x":{"type":"long"},"y":{"type":"long"}}}}}}"#;
     c.call(0, "PUT", "/r", m);
     c.call(0, "PUT", "/r/_alias/w", "");
     let more = br#"{"properties":{"z":{"type":"long"}}}"#;

@@ -1244,6 +1244,20 @@ impl std::fmt::Debug for Names {
 /// Queries that stand for others on a shard (`ShardCtx::expand_once`), by the address of their definitions.
 pub(crate) type Expanded = Arc<cdb_common::sync::Mutex<HashMap<usize, Arc<Q>>>>;
 
+impl crate::querystring::Words for ShardCtx<'_> {
+    fn graph(&self, f: &FieldDef, text: &str, analyzer: Option<&str>) -> EsResult<Vec<Vec<Vec<String>>>> {
+        Ok(self.query_graph(&*self.search_analyzer(f, analyzer)?, text))
+    }
+
+    fn analyzer<'x>(&self, f: &'x FieldDef) -> std::borrow::Cow<'x, str> {
+        analyzer_name(&f.ty).into()
+    }
+
+    fn knows(&self, analyzer: &str) -> bool {
+        self.index.analyzers.get(analyzer).is_ok()
+    }
+}
+
 impl ShardCtx<'_> {
     /// Whether a query on `_index` takes the documents of the index of this shard: the same for each segment, so found
     /// once. (Compared for each, the names would be counted for each.)
@@ -2480,6 +2494,8 @@ pub struct ShardCtx<'a> {
     /// (term, weight) list and the blended document frequency. Built once per request — every segment of the
     /// shard reuses it.
     expansions: cdb_common::sync::Mutex<HashMap<String, Arc<Expansion>>>,
+    /// patterns as the normalizers of the fields make them
+    patterns: cdb_common::sync::Mutex<HashMap<(String, crate::multiterm::Source), Arc<crate::multiterm::TermMatcher>>>,
     /// The queries this one stands for ([`ShardCtx::stands_for`]), by the address of its definition.
     expanded: Expanded,
     named: Arc<Named>,
@@ -3029,6 +3045,7 @@ impl<'a> ShardCtx<'a> {
             kw_stats: cdb_common::sync::Mutex::new(HashMap::new()),
             text_fields: cdb_common::sync::Mutex::new(HashMap::new()),
             expansions: cdb_common::sync::Mutex::new(HashMap::new()),
+            patterns: cdb_common::sync::Mutex::new(HashMap::new()),
             expanded: Default::default(),
             named: Default::default(),
             until: None,
@@ -5390,7 +5407,7 @@ impl<'a> ShardCtx<'a> {
             hold(&q);
             return Ok(q);
         }
-        let q = crate::util::names_of_all(|| crate::querystring::expand(ast, opts, self.mapping))?;
+        let q = crate::util::names_of_all(|| crate::querystring::expand(ast, opts, self.mapping, self))?;
         // the limits of hand-written queries apply to what the string expands to
         let mut clauses = 0usize;
         check_limits(&q, 0, &mut clauses)?;
@@ -5746,6 +5763,26 @@ impl<'a> ShardCtx<'a> {
         }
     }
 
+    /// A pattern as the normalizer of a keyword field makes it: the terms of the field went through it. `None` —
+    /// the field has none.
+    pub(crate) fn normalized(
+        &self,
+        f: &FieldDef,
+        m: &crate::multiterm::TermMatcher,
+    ) -> EsResult<Option<Arc<crate::multiterm::TermMatcher>>> {
+        if f.norm_ops.is_empty() || !matches!(f.ty, FType::Keyword { .. }) {
+            return Ok(None);
+        }
+        let key = (f.path.clone(), m.source().clone());
+        if let Some(known) = self.patterns.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return Ok(Some(known.clone()));
+        }
+        let made = Arc::new(m.source().normalized(f).matcher()?);
+        let mut all = self.patterns.lock().unwrap_or_else(|p| p.into_inner());
+        all.insert(key, made.clone());
+        Ok(Some(made))
+    }
+
     /// `prefix`, `wildcard`, `regexp`: documents with a term matching the pattern. Constant score, as the
     /// default rewrite of these queries in Elasticsearch.
     fn multi_term(
@@ -5770,6 +5807,8 @@ impl<'a> ShardCtx<'a> {
             return Ok(docs);
         }
         if matches!(f.ty, FType::Keyword { .. }) {
+            let own = self.normalized(f, m)?;
+            let m = own.as_deref().unwrap_or(m);
             return self.keyword_rows(st, f, |dict| m.matches(dict).map(|c| c as u32).collect());
         }
         if matches!(f.ty, FType::Version) {
@@ -5951,6 +5990,8 @@ impl<'a> ShardCtx<'a> {
         need: bool,
     ) -> EsResult<Option<(RoaringBitmap, Vec<(u32, f32)>)>> {
         use crate::index::Dv;
+        // (the terms of the field went through its normalizer)
+        let value = &*f.normalize(value);
         let edits = fuzz_edits(fuzz, value);
         let key = format!(
             "fk\u{1}{}\u{1}{value}\u{1}{edits}\u{1}{prefix_length}\u{1}{max_exp}\u{1}{transpositions}\u{1}{need}",
@@ -7383,7 +7424,10 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
         Q::BoolPrefix { field: f, .. } if f == field => {
             out.extend(match_words(q, field, ctx)?.0.into_iter().flatten());
         }
-        Q::Prefix { field: f, value, .. } if f == field => out.push(format!("{value}*")),
+        Q::Prefix { field: f, value, .. } if f == field => out.push(match ctx.mapping.get(field) {
+            Some(f) => format!("{}*", f.normalize(value)),
+            None => format!("{value}*"),
+        }),
         Q::QueryString { ast, opts } => highlight_terms(&*ctx.query_string(ast, opts)?, field, ctx, out)?,
         Q::Named { query, .. } | Q::ScriptScore { query, .. } | Q::Tolerant { query, .. } => {
             highlight_terms(query, field, ctx, out)?

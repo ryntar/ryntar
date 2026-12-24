@@ -41,8 +41,66 @@ enum Kind {
 
 type LazyDfa = regex_automata::hybrid::dfa::DFA;
 
+/// What a pattern was made of.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Source {
+    kind: Syntax,
+    text: std::sync::Arc<str>,
+    case_insensitive: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Syntax {
+    Prefix,
+    Wildcard,
+    Regexp,
+}
+
+impl Source {
+    pub fn matcher(&self) -> EsResult<TermMatcher> {
+        let ci = self.case_insensitive;
+        Ok(match self.kind {
+            Syntax::Prefix => TermMatcher::prefix(&self.text, ci),
+            Syntax::Wildcard => TermMatcher::wildcard(&self.text, ci),
+            Syntax::Regexp => TermMatcher::regexp(&self.text, ci)?,
+        })
+    }
+
+    /// The pattern with its text as the normalizer of the field makes it. As in Elasticsearch: a regular
+    /// expression goes through it whole, the operators and escaped characters of a wildcard pattern stay.
+    pub fn normalized(&self, f: &crate::mapping::FieldDef) -> Source {
+        let text = match self.kind {
+            Syntax::Prefix | Syntax::Regexp => f.normalize(&self.text).into_owned(),
+            Syntax::Wildcard => {
+                let mut out = String::with_capacity(self.text.len());
+                let mut from = 0;
+                let mut it = self.text.char_indices();
+                while let Some((at, c)) = it.next() {
+                    if !matches!(c, '*' | '?' | '\\') {
+                        continue;
+                    }
+                    let end = match c {
+                        '\\' => it.next().map_or(self.text.len(), |(i, c)| i + c.len_utf8()),
+                        _ => at + 1,
+                    };
+                    out.push_str(&f.normalize(&self.text[from..at]));
+                    out.push_str(&self.text[at..end]);
+                    from = end;
+                }
+                out.push_str(&f.normalize(&self.text[from..]));
+                out
+            }
+        };
+        Source {
+            text: text.into(),
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TermMatcher {
+    source: Source,
     /// literal start of every matching term (empty when the pattern does not start with literal text or
     /// ignores case)
     prefix: String,
@@ -237,10 +295,16 @@ fn glob<const FOLD: bool>(toks: &[Tok], s: &[u8]) -> bool {
 
 impl TermMatcher {
     pub fn prefix(value: &str, case_insensitive: bool) -> TermMatcher {
+        let source = Source {
+            kind: Syntax::Prefix,
+            text: value.into(),
+            case_insensitive,
+        };
         if case_insensitive {
             let mut toks = vec![lit(value.to_lowercase().into_bytes())];
             toks.push(Tok::Many);
             return TermMatcher {
+                source,
                 prefix: String::new(),
                 need: Need::of(&toks, true),
                 kind: Kind::Glob(toks),
@@ -248,6 +312,7 @@ impl TermMatcher {
             };
         }
         TermMatcher {
+            source,
             prefix: value.to_string(),
             kind: Kind::Prefix,
             fold: false,
@@ -257,6 +322,11 @@ impl TermMatcher {
 
     /// `*` — any sequence, `?` — one character, `\` escapes the next character.
     pub fn wildcard(pattern: &str, case_insensitive: bool) -> TermMatcher {
+        let source = Source {
+            kind: Syntax::Wildcard,
+            text: pattern.into(),
+            case_insensitive,
+        };
         let pattern = if case_insensitive {
             pattern.to_lowercase()
         } else {
@@ -295,6 +365,7 @@ impl TermMatcher {
             _ => String::new(),
         };
         TermMatcher {
+            source,
             prefix,
             need: Need::of(&toks, case_insensitive),
             kind: Kind::Glob(toks),
@@ -311,6 +382,11 @@ impl TermMatcher {
     /// any sequence as `*` is, both anchored at the two ends), whose literal search after a star is faster than
     /// the automaton on patterns that start with `.*`.
     fn regexp_with(pattern: &str, case_insensitive: bool, as_glob: bool) -> EsResult<TermMatcher> {
+        let source = Source {
+            kind: Syntax::Regexp,
+            text: pattern.into(),
+            case_insensitive,
+        };
         if pattern.len() > MAX_REGEX_LENGTH {
             return Err(EsError::illegal(format!(
                 "The length of regex [{}] used in the Regexp Query request has exceeded the allowed maximum of [{MAX_REGEX_LENGTH}]. This maximum can be set by changing the [index.max_regex_length] index level setting.",
@@ -329,6 +405,7 @@ impl TermMatcher {
                     _ => String::new(),
                 };
                 return Ok(TermMatcher {
+                    source,
                     prefix,
                     need: Need::of(&toks, false),
                     kind: Kind::Glob(toks),
@@ -338,11 +415,11 @@ impl TermMatcher {
         }
         // (up to three automata of [`REGEX_SIZE_LIMIT`] each, for as many patterns as the request has)
         crate::memgov::check_search("regexp")?;
-        let mut source = String::with_capacity(pattern.len() + 16);
-        source.push_str("^(?:");
-        ast.emit(&mut source);
-        source.push_str(")$");
-        let re = regex::RegexBuilder::new(&source)
+        let mut anchored = String::with_capacity(pattern.len() + 16);
+        anchored.push_str("^(?:");
+        ast.emit(&mut anchored);
+        anchored.push_str(")$");
+        let re = regex::RegexBuilder::new(&anchored)
             .case_insensitive(case_insensitive)
             .dot_matches_new_line(true)
             .size_limit(REGEX_SIZE_LIMIT)
@@ -367,15 +444,21 @@ impl TermMatcher {
                     .dot_matches_new_line(true),
             )
             .thompson(regex_automata::nfa::thompson::Config::new().nfa_size_limit(Some(REGEX_SIZE_LIMIT)))
-            .build(&source)
+            .build(&anchored)
             .ok()
             .map(Box::new);
         Ok(TermMatcher {
+            source,
             prefix,
             kind: Kind::Regex(re, dfa),
             fold: false,
             need: None,
         })
+    }
+
+    /// What it was made of.
+    pub fn source(&self) -> &Source {
+        &self.source
     }
 
     /// Literal start of every matching term (empty when there is none).

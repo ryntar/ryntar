@@ -380,6 +380,7 @@ impl Compound {
                     let mut r = r.clone();
                     r.deadline = outer.deadline;
                     r.until = outer.until;
+                    r.passes = outer.passes.clone();
                     r.indices_boost = outer.indices_boost.clone();
                     let (_, page) = crate::search::search_with(exec, &r, pool, allow_partial)?;
                     let all = if r.knn.is_some() || r.min_score.is_some() {
@@ -475,8 +476,9 @@ pub fn search(
             "a retriever over other retrievers in cluster mode",
         ));
     }
-    let Found { page, all } = rank.run(exec, req, pool, allow_partial)?;
     let mut second = req.clone();
+    second.passes.get_or_insert_default();
+    let Found { page, all } = rank.run(exec, &second, pool, allow_partial)?;
     second.rank = None;
     let mut docs = Q::KnnDocs(Arc::new(crate::vectors::docs_of(exec, &page)?));
     if let Some(name) = &rank.name {

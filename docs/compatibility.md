@@ -319,17 +319,22 @@ to 1000 characters (`index.max_regex_length`).
 `query_string`: boolean operators (`AND OR NOT && || !`, `+ -`) combined by Lucene's clause rule, `field:value`,
 `field:(group)`, field patterns, phrases with `~slop`, wildcards, `/regex/`, `term~N`, ranges (`[a TO b]`,
 `{a TO b}`, `field:>=10`; spaces may follow the colon), `^boost`, `_exists_:field`, escaping; parameters `default_field`, `fields` (with boosts),
-`default_operator`, `analyzer`, `lenient`, `minimum_should_match`, `tie_breaker`, `type` (`best_fields`,
-`most_fields`, `phrase`), `phrase_slop`, `fuzziness`, `fuzzy_prefix_length`, `fuzzy_max_expansions`,
-`fuzzy_transpositions`, `allow_leading_wildcard`, `time_zone`, `boost`. Without a default field a word is searched
-in every field it can be a value of. A syntax error is 400 `query_shard_exception`.
+`default_operator`, `analyzer`, `quote_analyzer`, `quote_field_suffix`, `lenient`, `minimum_should_match`,
+`tie_breaker`, `type` (`best_fields`, `most_fields`, `phrase`), `phrase_slop`, `fuzziness`, `fuzzy_prefix_length`,
+`fuzzy_max_expansions`, `fuzzy_transpositions`, `allow_leading_wildcard`, `escape`, `time_zone`, `boost`; an unknown
+one is refused. Without a default field a word is searched in every field it can be a value of; a pattern of some
+fields (`price*`) is an error for a value that one of them cannot hold, unless the query is `lenient`. A word the
+analyzer drops is no clause. A syntax error is 400 `query_shard_exception`. `analyze_wildcard`, `rewrite` and
+`fuzzy_rewrite` are taken and change nothing: the words of a pattern are lower-cased (text) or go through the
+normalizer (keyword), they are not analyzed.
 
-`simple_query_string`: `+ | -`, `"phrase"`, `prefix*`, `( )`, `term~N`, `"phrase"~N`; `fields`,
-`default_operator`, `analyzer`, `lenient`, `minimum_should_match`; never a syntax error.
+`simple_query_string`: `+ | -`, `"phrase"`, `prefix*`, `( )`, `term~N`, `"phrase"~N`, read as Lucene's
+`SimpleQueryParser` reads them; `fields`, `default_operator`, `analyzer`, `flags`, `lenient`, `minimum_should_match`,
+`quote_field_suffix`, `fuzzy_prefix_length`, `fuzzy_max_expansions`, `fuzzy_transpositions`, `boost`; never a syntax
+error. Groups nest up to 256 levels.
 
 `has_child`, `has_parent`, `parent_id` (over a `join` field), `percolate` (over a `percolator` field) and
-`rank_feature` are served. `simple_query_string` accepts `flags` and `quote_field_suffix`; whether they change the
-result as in Elasticsearch has not been compared.
+`rank_feature` are served.
 
 Not supported — a "not supported" error: `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
 and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `semantic`,
