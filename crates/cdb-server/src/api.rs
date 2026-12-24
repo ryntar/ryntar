@@ -1,7 +1,7 @@
 //! REST API in the Elasticsearch style: routing and handlers.
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
-use crate::index::{AliasMeta, Catalog, Index, OpResult};
+use crate::index::{AliasMeta, Catalog, Forced, Index, OpResult};
 use crate::mapping::{Mapping, Settings};
 use crate::search::{self, SearchReq, Target};
 use crate::util;
@@ -268,6 +268,61 @@ pub(crate) fn check_create_body(body: &J) -> EsResult<()> {
         }
     }
     Ok(())
+}
+
+/// The answer of `GET /{index}/_doc/{id}` for a document: (source, sequence number, version, routing).
+pub(crate) fn found_doc(
+    req: &Request,
+    index: &Index,
+    id: &str,
+    (src, seq, ver, routing): (&[u8], u64, u64, Option<&str>),
+) -> EsResult<Response> {
+    let source: J = serde_json::from_slice(src).unwrap_or(J::Null);
+    let list = |s: &str| s.split(',').map(String::from).collect::<Vec<_>>();
+    let filter = match (
+        req.param("_source"),
+        req.param("_source_includes"),
+        req.param("_source_excludes"),
+    ) {
+        (Some("false"), _, _) => search::SourceFilter::None,
+        (Some(s), _, _) if s != "true" => search::SourceFilter::of(list(s), vec![])?,
+        (_, None, None) => search::SourceFilter::All,
+        (_, i, e) => search::SourceFilter::of(i.map(list).unwrap_or_default(), e.map(list).unwrap_or_default())?,
+    };
+    let mut b = json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1});
+    // (without `_source` Elasticsearch loads no stored metadata fields)
+    let routing = match filter {
+        search::SourceFilter::None => None,
+        _ => routing,
+    };
+    if let Some(r) = routing {
+        b["_routing"] = J::String(r.to_string());
+    }
+    b["found"] = J::Bool(true);
+    // an index with vector fields returns `_source` without them, or with them read back
+    let vectors = if index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
+        let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
+        crate::vectors::hit_source(index, src, &filter, exclude)?
+    } else {
+        None
+    };
+    // (the whole `_source` goes out as it was sent in)
+    let whole = || match (&filter, std::str::from_utf8(src)) {
+        (search::SourceFilter::All, Ok(t)) => Some(util::raw_json(t.trim())),
+        _ => search::filter_source(&source, &filter),
+    };
+    if let Some(s) = vectors.or_else(whole) {
+        b["_source"] = s;
+    }
+    ok(b)
+}
+
+/// The body of a mapping request, which has to have one.
+pub(crate) fn mapping_body(req: &Request) -> EsResult<J> {
+    if req.body.is_empty() {
+        return Err(EsError::new(400, "parse_exception", "request body is required"));
+    }
+    body_json(req)
 }
 
 /// What Elasticsearch requires of the body of `_bulk` before it reads a line: there is one, and it ends with a newline.
@@ -1628,7 +1683,9 @@ impl Server {
         let mut rows = Vec::new();
         for i in list {
             let reps = i.settings.read().map(|s| s.replicas).unwrap_or(0);
-            let bytes: u64 = i.shards.iter().map(|s| i.shard_store_bytes(s.id, &s.snapshot())).sum();
+            let numbers = crate::admin::shard_numbers(&i);
+            let bytes: u64 = numbers.iter().map(|n| n.bytes).sum();
+            let deleted: u64 = numbers.iter().map(|n| n.deleted).sum();
             rows.push(vec![
                 i.health().into(),
                 "open".into(),
@@ -1637,7 +1694,7 @@ impl Server {
                 i.shard_count().to_string(),
                 reps.to_string(),
                 i.doc_count().to_string(),
-                "0".into(),
+                deleted.to_string(),
                 format_bytes(bytes),
                 format_bytes(bytes),
                 format_bytes(bytes),
@@ -2350,12 +2407,6 @@ impl Server {
             };
             mapping.check_index_sort(&settings.sort)?;
             crate::nested::check_fields_limit(&mapping, &settings)?;
-            if mapping.fields.len() > settings.total_fields_limit {
-                return Err(EsError::illegal(format!(
-                    "Limit of total fields [{}] has been exceeded",
-                    settings.total_fields_limit
-                )));
-            }
             let idx = Index::new(name, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
             crate::index::check_analyzers(&idx.mapping(), &idx.analyzers)?;
             for (an, f) in aliases
@@ -2573,7 +2624,7 @@ impl Server {
     }
 
     fn put_mapping(&self, expr: &str, req: &Request) -> EsResult<Response> {
-        let body = body_json(req)?;
+        let body = mapping_body(req)?;
         let list = self.cat().resolve(expr, false)?;
         for i in &list {
             i.check_metadata_block()?;
@@ -2682,17 +2733,13 @@ impl Server {
     }
 
     fn forcemerge(&self, expr: Option<&&str>, req: &Request) -> EsResult<Response> {
-        // without max_num_segments ES merges only what its merge policy asks for, not down to one segment
-        let max: Option<usize> = req.param("max_num_segments").and_then(|x| x.parse().ok());
+        let how = Forced::of(req)?;
         let list = self.cat().resolve(expr.copied().unwrap_or("_all"), true)?;
         let n: usize = list.iter().map(|i| i.shard_count() as usize).sum();
         let merge = move || -> EsResult<J> {
             // one index at a time: a merge materializes the whole shard, parallelism would multiply peak memory
             for i in &list {
-                match max {
-                    Some(m) => i.force_merge(m)?,
-                    None => i.merge_as_needed()?,
-                }
+                i.forcemerge(how)?;
             }
             Ok(json!({"_shards": {"total": n * 2, "successful": n, "failed": 0}}))
         };
@@ -2701,8 +2748,12 @@ impl Server {
             Some("false") => {
                 let names = expr.copied().unwrap_or("_all");
                 let description = format!(
-                    "Force-merge indices [{names}], maxSegments[{}], onlyExpungeDeletes[false], flush[true]",
-                    max.map_or(-1, |m| m as i64)
+                    "Force-merge indices [{names}], maxSegments[{}], onlyExpungeDeletes[{}], flush[true]",
+                    match how {
+                        Forced::To(m) => m as i64,
+                        _ => -1,
+                    },
+                    how == Forced::Expunge
                 );
                 ok(json!({"task": crate::tasks::spawn("indices:admin/forcemerge", description, merge)?}))
             }
@@ -4081,47 +4132,8 @@ impl Server {
         let realtime = req.param("realtime") != Some("false");
         for index in &list {
             if let Some((src, seq, ver)) = index.get_doc(id, req.param("routing"), realtime)? {
-                let source: J = serde_json::from_slice(&src).unwrap_or(J::Null);
-                let list = |s: &str| s.split(',').map(String::from).collect::<Vec<_>>();
-                let filter = match (
-                    req.param("_source"),
-                    req.param("_source_includes"),
-                    req.param("_source_excludes"),
-                ) {
-                    (Some("false"), _, _) => search::SourceFilter::None,
-                    (Some(s), _, _) if s != "true" => search::SourceFilter::of(list(s), vec![])?,
-                    (_, None, None) => search::SourceFilter::All,
-                    (_, i, e) => {
-                        search::SourceFilter::of(i.map(list).unwrap_or_default(), e.map(list).unwrap_or_default())?
-                    }
-                };
-                let mut b =
-                    json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1});
-                // (without `_source` Elasticsearch loads no stored metadata fields)
-                let routing = match filter {
-                    search::SourceFilter::None => None,
-                    _ => index.get_routing(id, req.param("routing")),
-                };
-                if let Some(r) = routing {
-                    b["_routing"] = J::String(r.to_string());
-                }
-                b["found"] = J::Bool(true);
-                // an index with vector fields returns `_source` without them, or with them read back
-                let vectors = if index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
-                    let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
-                    crate::vectors::hit_source(index, &src, &filter, exclude)?
-                } else {
-                    None
-                };
-                // (the whole `_source` goes out as it was sent in)
-                let whole = || match (&filter, std::str::from_utf8(&src)) {
-                    (search::SourceFilter::All, Ok(t)) => Some(util::raw_json(t.trim())),
-                    _ => search::filter_source(&source, &filter),
-                };
-                if let Some(s) = vectors.or_else(whole) {
-                    b["_source"] = s;
-                }
-                return ok(b);
+                let routing = index.get_routing(id, req.param("routing"));
+                return found_doc(req, index, id, (&src, seq, ver, routing.as_deref()));
             }
         }
         let name = list.first().map(|i| i.name.clone()).unwrap_or_else(|| idx.to_string());
@@ -6509,6 +6521,40 @@ mod server_tests {
             assert!(s.cat().indices.contains_key(&i.name), "{}", i.name);
         }
         drop(old);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_step_of_a_policy_that_failed_is_done_again_at_every_look() {
+        let (s, dir) = server();
+        crate::ilmrun::RUNNER.store(true, std::sync::atomic::Ordering::Relaxed);
+        let p = r#"{"policy":{"phases":{"hot":{"actions":{"rollover":{"max_docs":1}}}}}}"#;
+        assert_eq!(call(&s, "PUT", "/_ilm/policy/p", p).0, 200);
+        let a = r#"{"settings":{"index.lifecycle.name":"p","index.lifecycle.rollover_alias":"al"}}"#;
+        assert_eq!(call(&s, "PUT", "/al-000001", a).0, 200);
+        assert_eq!(call(&s, "PUT", "/al-000001/_doc/1?refresh=true", "{}").0, 201);
+        let i = s.cat().indices["al-000001"].clone();
+        let look = || {
+            crate::ilmrun::advance(&s, &i).unwrap();
+            let e = call(&s, "GET", "/al-000001/_ilm/explain", "").1["indices"]["al-000001"].clone();
+            let of = |k: &str| e[k].clone();
+            (
+                of("step"),
+                of("failed_step"),
+                of("is_auto_retryable_error"),
+                of("failed_step_retry_count"),
+            )
+        };
+        let failed = |n: J| (json!("ERROR"), json!("check-rollover-ready"), json!(true), n);
+        assert_eq!(look(), failed(J::Null));
+        assert_eq!(look(), failed(json!(1)));
+        assert_eq!(look(), failed(json!(2)));
+        let alias = r#"{"actions":[{"add":{"index":"al-000001","alias":"al","is_write_index":true}}]}"#;
+        assert_eq!(call(&s, "POST", "/_aliases", alias).0, 200);
+        assert_eq!(look(), (json!("complete"), J::Null, J::Null, J::Null));
+        assert!(s.cat().indices.contains_key("al-000002"));
+        drop(i);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

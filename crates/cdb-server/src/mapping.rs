@@ -544,6 +544,22 @@ impl Mapping {
         } // column 0 — _id
     }
 
+    /// The fields that `index.mapping.total_fields.limit` counts: objects, multi-fields and those that are only kept are
+    /// fields too, the hidden ones for the keys of a `flattened` field are not.
+    pub fn total_fields(&self) -> usize {
+        let kept = self.disabled.iter().filter(|p| !self.fields.contains_key(*p));
+        let nested = self.nested.keys().filter(|p| !self.objects.contains(*p));
+        let shown = self.fields.values().filter(|f| !f.hidden);
+        shown.count() + self.objects.len() + kept.count() + nested.count()
+    }
+
+    /// Whether there are more fields than `limit` ([`Mapping::total_fields`]).
+    pub fn is_over(&self, limit: usize) -> bool {
+        // (they are counted only when there may be)
+        self.fields.len() + self.objects.len() + self.disabled.len() + self.nested.len() > limit
+            && self.total_fields() > limit
+    }
+
     /// Add fields that are missing (order — by columns of `other`), allocating columns here. Deterministic:
     /// this is how the master merges dynamic fields from different primary copies into a single cluster mapping.
     /// `all`: every master runs a version that does what those before 1.4 did not: a field that is only kept stays so
@@ -1592,6 +1608,38 @@ impl Mapping {
             Dynamic::True => matches!(v, J::Array(_) | J::Null),
             Dynamic::Strict => false,
         }
+    }
+
+    /// Whether a document (`path`: an object of it) can be told at a glance to bring nothing the mapping has not: names of
+    /// known fields and of objects with such.
+    pub fn knows_all_of(&self, path: &str, o: &serde_json::Map<String, J>) -> bool {
+        let known_field = |f: &FieldDef| {
+            // (dimensions and constants are learned from values, and values are copied to other fields)
+            let learns = matches!(f.ty, FType::DenseVector(_)) || f.declared.as_deref() == Some("constant_keyword");
+            !learns && f.copy_to.is_empty() && !self.flattened.contains(&f.path)
+        };
+        o.iter().all(|(k, v)| {
+            if k.contains('.') {
+                return false;
+            }
+            let p = match path {
+                "" => std::borrow::Cow::Borrowed(k.as_str()),
+                path => format!("{path}.{k}").into(),
+            };
+            if let Some(f) = self.fields.get(&*p) {
+                return known_field(f);
+            }
+            let object = |v: &J| match v {
+                J::Object(o) => self.objects.contains(&*p) && self.knows_all_of(&p, o),
+                J::Null => true,
+                _ => false,
+            };
+            match v {
+                _ if self.disabled.contains(&*p) => true,
+                J::Array(a) => a.iter().all(object),
+                v => object(v),
+            }
+        })
     }
 
     /// Whether an index may have what documents added to `before`.

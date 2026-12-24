@@ -1938,13 +1938,14 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
                 }
             }
             Kind::Range {
-                field, missing, fill, ..
+                field,
+                missing: Some(m),
+                fill,
+                ..
             } => {
-                if let Some(m) = missing {
-                    let t = ty(field).filter(|t| !matches!(t, FType::Range(_)));
-                    let date = matches!(t, Some(FType::Date { .. })).then_some((d.format.as_deref(), None));
-                    *fill = missing_number(m, t.as_ref(), date)?.as_f64();
-                }
+                let t = ty(field).filter(|t| !matches!(t, FType::Range(_)));
+                let date = matches!(t, Some(FType::Date { .. })).then_some((d.format.as_deref(), None));
+                *fill = missing_number(m, t.as_ref(), date)?.as_f64();
             }
             Kind::Histogram {
                 field,

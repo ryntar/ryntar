@@ -52,6 +52,12 @@ pub fn check_fields_limit(mapping: &Mapping, settings: &Settings) -> EsResult<()
             crate::mapping::check_levels(&format!("{path}."), levels)?;
         }
     }
+    if mapping.is_over(settings.total_fields_limit) {
+        return Err(EsError::illegal(format!(
+            "Limit of total fields [{}] has been exceeded",
+            settings.total_fields_limit
+        )));
+    }
     if mapping.nested.is_empty() {
         return Ok(());
     }

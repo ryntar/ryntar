@@ -3066,6 +3066,66 @@ fn block_set(raw: &J, key: &str) -> bool {
     }
 }
 
+/// What a `_forcemerge` asks of each shard.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Forced {
+    /// what the merge policy asks for (no parameters, as in Elasticsearch)
+    Needed,
+    /// at most so many segments (`max_num_segments`)
+    To(usize),
+    /// segments with many deleted documents are written again (`only_expunge_deletes`)
+    Expunge,
+}
+
+impl Forced {
+    pub fn of(req: &crate::http::Request) -> EsResult<Forced> {
+        let expunge = match req.param("only_expunge_deletes") {
+            None | Some("false") => false,
+            Some("" | "true") => true,
+            Some(other) => {
+                return Err(EsError::illegal(format!(
+                    "Failed to parse value [{other}] as only [true] or [false] are allowed."
+                )))
+            }
+        };
+        let max = req.param("max_num_segments").map(|x| {
+            x.parse::<i32>().map_err(|_| {
+                EsError::illegal(format!(
+                    "Failed to parse int parameter [max_num_segments] with value [{x}]"
+                ))
+            })
+        });
+        match max.transpose()?.filter(|m| *m != -1) {
+            Some(_) if expunge => Err(EsError::new(
+                400,
+                "action_request_validation_exception",
+                "Validation Failed: 1: cannot set only_expunge_deletes and max_num_segments at the same time, those two \
+                 parameters are mutually exclusive;",
+            )),
+            Some(m) if m >= 0 => Ok(Forced::To(m.max(1) as usize)),
+            _ if expunge => Ok(Forced::Expunge),
+            _ => Ok(Forced::Needed),
+        }
+    }
+
+    /// As one node asks another (one of before 1.3.2 knows `max` alone).
+    pub fn shown(self) -> J {
+        match self {
+            Forced::Needed => serde_json::json!({"needed": true}),
+            Forced::To(max) => serde_json::json!({ "max": max }),
+            Forced::Expunge => serde_json::json!({"expunge": true}),
+        }
+    }
+
+    pub fn read(v: &J) -> Forced {
+        match v {
+            _ if v["needed"] == J::Bool(true) => Forced::Needed,
+            _ if v["expunge"] == J::Bool(true) => Forced::Expunge,
+            _ => Forced::To(v["max"].as_u64().unwrap_or(1) as usize),
+        }
+    }
+}
+
 impl Index {
     /// The memory budget of the node, where requests reserve what they materialize (`qmem`).
     pub(crate) fn query_budget(&self) -> Arc<cdb_common::mem::MemoryBudget> {
@@ -3145,26 +3205,31 @@ impl Index {
     }
 
     /// The mapping with the `body` of a mapping request, and the number of the one it was made of.
-    fn updated_mapping(&self, body: &J) -> EsResult<(u64, Mapping)> {
+    pub fn updated_mapping(&self, body: &J) -> EsResult<(u64, Mapping)> {
+        let (generation, now) = self.mapping.stamped();
+        Ok((generation, self.mapping_over(&now, body)?))
+    }
+
+    /// `now`, a mapping of this index, with the `body` of a mapping request.
+    pub fn mapping_over(&self, now: &Mapping, body: &J) -> EsResult<Mapping> {
         crate::api::guarded_reading(|| {
-            let (generation, now) = self.mapping.stamped();
             let settings = self
                 .settings
                 .read()
                 .map_err(|_| EsError::new(500, "exception", "settings lock"))?
                 .clone();
-            let mut copy = (*now).clone();
+            let mut copy = now.clone();
             copy.update(body)?;
             copy.resolve(&settings.analysis)?;
             check_analyzers(&copy, &self.analyzers)?;
             crate::nested::check_fields_limit(&copy, &settings)?;
-            Ok((generation, copy))
+            Ok(copy)
         })
     }
 
     /// The mappings of several indices with the `body` of a mapping request, each with the number of the one it was made
     /// of: all of them, before the first is changed.
-    pub fn updated_mappings(list: &[Arc<Index>], body: &J) -> EsResult<Vec<(u64, Mapping)>> {
+    fn updated_mappings(list: &[Arc<Index>], body: &J) -> EsResult<Vec<(u64, Mapping)>> {
         list.iter().map(|i| i.updated_mapping(body)).collect()
     }
 
@@ -3990,11 +4055,11 @@ impl Index {
         }
         let limit = self.settings.read().map(|s| s.total_fields_limit).unwrap_or(1000);
         self.change_own(|m| {
-            let before = (m.fields.len(), m.objects.len());
+            let count = |m: &Mapping| (m.fields.len(), m.objects.len(), m.disabled.len());
+            let before = count(m);
             let added = m.dynamic_field(path, probe)?;
             // (an index over the limit already, which was lowered, still takes documents without new fields)
-            let grew = m.fields.len() > before.0 || m.objects.len() > before.1;
-            if grew && (m.fields.len() > limit || m.objects.len() > limit) {
+            if count(m) != before && m.is_over(limit) {
                 return Err(EsError::illegal(format!(
                     "Limit of total fields [{limit}] has been exceeded while adding new fields [1]"
                 )));
@@ -6566,12 +6631,37 @@ impl Index {
 
     /// Merge the segments of each shard into at most `max` (documents are rebuilt from `_source`).
     pub fn force_merge(&self, max: usize) -> EsResult<()> {
+        self.forcemerge(Forced::To(max))
+    }
+
+    /// `_forcemerge` of all shards.
+    pub fn forcemerge(&self, how: Forced) -> EsResult<()> {
         crate::memgov::commit();
-        self.force_merge_shards(max, &|_| true)
+        match how {
+            Forced::Needed => self.merge_as_needed(),
+            how => self.force_merge_shards(how, &|_| true),
+        }
+    }
+
+    /// [`Index::forcemerge`] of one shard (in a cluster: of a primary copy of this node).
+    pub fn forcemerge_shard(&self, shard_id: u32, how: Forced) -> EsResult<()> {
+        crate::memgov::commit();
+        if how != Forced::Needed {
+            return self.force_merge_shards(how, &|x| x == shard_id);
+        }
+        self.refresh_shard_id(shard_id)?;
+        self.merge_shard_as_needed(shard_id, MAX_MERGES_AT_ONCE)
+    }
+
+    /// Merges a shard until the merge policy asks for nothing more. (A merge that lost its sources to one in the
+    /// background returns false, too.)
+    fn merge_shard_as_needed(&self, shard_id: u32, width: usize) -> EsResult<()> {
+        while self.merge_some(shard_id, &|| true, width, true)? || self.merge_wanted(shard_id, true) {}
+        Ok(())
     }
 
     /// `_forcemerge` without `max_num_segments`: publishes the buffers, then merges what the merge policy asks for.
-    pub fn merge_as_needed(&self) -> EsResult<()> {
+    fn merge_as_needed(&self) -> EsResult<()> {
         self.refresh()?;
         // shards side by side, a few at a time (each merge holds its inputs of a few columns decoded)
         let shards_at_once = crate::merge_policy::SHARDS_AT_ONCE.min(crate::memgov::sizes().merge_shards);
@@ -6584,9 +6674,7 @@ impl Index {
                 let Some(shard) = self.shards.get(next.fetch_add(1, Ordering::SeqCst)) else {
                     return Ok(());
                 };
-                // a merge that lost its sources to a background merge returns false too: done only once the
-                // policy asks for nothing more
-                while self.merge_some(shard.id, &|| true, width, true)? || self.merge_wanted(shard.id, true) {}
+                self.merge_shard_as_needed(shard.id, width)?;
             }
         };
         cdb_common::thread::scope(|sc| {
@@ -6653,7 +6741,14 @@ impl Index {
     /// The segments a `_forcemerge` to `max` merges next; `None`: done. All of them, unless they are more than
     /// [`FORCED_SOURCES_MAX`](crate::merge_policy::FORCED_SOURCES_MAX) or more than the memory of the node can
     /// hold: then the smallest ones, as many as fit at a time; memory may leave more than `max` segments.
-    fn forced_pick(&self, segs: &[SegState], max: usize) -> Option<Vec<usize>> {
+    fn forced_pick(&self, segs: &[SegState], how: Forced) -> Option<Vec<usize>> {
+        let max = match how {
+            Forced::To(max) => max,
+            Forced::Needed => return None,
+            Forced::Expunge => {
+                return crate::merge_policy::pick_expunged(&Self::merge_sizes(segs), self.merge_rows_max(segs))
+            }
+        };
         let need = segs.len() > max.max(1) || segs.iter().any(|s| s.deletes.is_some()) && max == 1;
         if !need || segs.is_empty() {
             return None;
@@ -6682,7 +6777,7 @@ impl Index {
     }
 
     /// Merge of selected shards only (in a cluster — the primary copies of this node).
-    pub fn force_merge_shards(&self, max: usize, only: &dyn Fn(u32) -> bool) -> EsResult<()> {
+    fn force_merge_shards(&self, how: Forced, only: &dyn Fn(u32) -> bool) -> EsResult<()> {
         for shard in &self.shards {
             if only(shard.id) {
                 self.refresh_shard(shard)?;
@@ -6700,7 +6795,7 @@ impl Index {
             let _merging = shard.merging.lock().unwrap_or_else(|p| p.into_inner());
             loop {
                 let cur = shard.snapshot();
-                let Some(picked) = self.forced_pick(&cur.segs, max) else {
+                let Some(picked) = self.forced_pick(&cur.segs, how) else {
                     break;
                 };
                 // (one merge of all is the last; a part of them leaves more to do)

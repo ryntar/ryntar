@@ -20,8 +20,8 @@ pub fn mark_started() {
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(crate) struct IndexNumbers {
     pub(crate) docs: u64,
-    deleted: u64,
-    bytes: u64,
+    pub(crate) deleted: u64,
+    pub(crate) bytes: u64,
     segments: u64,
     /// shards merging now
     merging: u64,

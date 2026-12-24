@@ -92,8 +92,19 @@ impl Cluster {
 
     /// Starts node `i` (again, after a kill: with the same data directory).
     fn spawn(&self, i: usize) -> Child {
+        self.spawn_as(i, None)
+    }
+
+    /// Starts node `i`, which is no master; the first of its masters is what listens at `first`.
+    fn spawn_data_node(&self, i: usize, first: u16) -> Child {
+        self.spawn_as(i, Some(first))
+    }
+
+    fn spawn_as(&self, i: usize, first: Option<u16>) -> Child {
         let (dir, ports, kv) = (&self.dir, &self.ports, &self.kv);
-        let masters: Vec<String> = (0..3).map(|i| format!("n{i}=127.0.0.1:{}", ports[i])).collect();
+        let masters = (0..3).map(|i| format!("n{i}=127.0.0.1:{}", ports[i]));
+        let first_of = first.map(|p| format!("a=127.0.0.1:{p}"));
+        let masters: Vec<String> = first_of.into_iter().chain(masters).collect();
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -106,6 +117,9 @@ impl Cluster {
                 cmd.args(["--kv-appendfsync", "always"]);
             }
             cmd.args(&self.kv_args);
+        }
+        if first.is_some() {
+            cmd.args(["--roles", "data,coordinator"]);
         }
         cmd.args(["--http-addr", &format!("127.0.0.1:{}", ports[i])])
             .args(["--advertise", &format!("127.0.0.1:{}", ports[i])])
@@ -125,11 +139,15 @@ impl Cluster {
     }
 
     fn try_call(&self, node: usize, method: &str, path: &str, body: &str) -> Option<(u16, J)> {
+        self.try_send(node, method, path, body.as_bytes())
+    }
+
+    fn try_send(&self, node: usize, method: &str, path: &str, body: &[u8]) -> Option<(u16, J)> {
         let r = ureq::request(method, &format!("http://127.0.0.1:{}{path}", self.ports[node]))
             .set("content-type", "application/json")
             .set("authorization", self.auth.unwrap_or("none"))
             .timeout(Duration::from_secs(60));
-        let r = match if body.is_empty() { r.call() } else { r.send_string(body) } {
+        let r = match if body.is_empty() { r.call() } else { r.send_bytes(body) } {
             Ok(r) | Err(ureq::Error::Status(_, r)) => r,
             Err(_) => return None,
         };
@@ -1952,4 +1970,277 @@ fn a_late_manifest_of_an_older_term_hides_no_writes() {
     c.call(0, "POST", "/f/_refresh", "");
     let n = c.call(0, "GET", "/f/_count", "");
     assert_eq!(n["count"], 10, "{:?}", manifests(""));
+}
+
+/// What one node refuses a cluster refuses with the same words, and what it understands a cluster does, too.
+#[test]
+fn a_cluster_reads_requests_as_one_node_does() {
+    let c = Cluster::start("requests");
+    let refused = |n: usize, line: &str, body: &[u8], status: u16, what: &str| {
+        let (method, path) = line.split_once(' ').unwrap();
+        let (st, r) = c.try_send(n, method, path, body).unwrap();
+        assert!(st == status && r.to_string().contains(what), "{line}: {st} {r}");
+    };
+    // the limit of fields: of an index, and of a change of its mapping
+    let few = br#"{"settings":{"index.mapping.total_fields.limit":2},"mappings":{"properties":{"a":{"type":"long"},"b":{"type":"long"},"c":{"type":"long"}}}}"#;
+    refused(1, "PUT /few", few, 400, "Limit of total fields [2] has been exceeded");
+    let m = r#"{"settings":{"number_of_shards":2,"number_of_replicas":0,"index.mapping.total_fields.limit":4},"mappings":{"properties":{"a":{"type":"long"},"o":{"properties":{"x":{"type":"long"},"y":{"type":"long"}}}}}}"#;
+    c.call(0, "PUT", "/r", m);
+    c.call(0, "PUT", "/r/_alias/w", "");
+    let more = br#"{"properties":{"z":{"type":"long"}}}"#;
+    let limit = "Limit of total fields [4] has been exceeded";
+    refused(2, "PUT /r/_mapping", more, 400, limit);
+    // a body that is no JSON is not taken for none
+    let eof = "EOF while parsing";
+    for (line, body) in [
+        ("POST /w/_rollover", r#"{"conditions":{"max_docs":1000000}"#),
+        ("POST /r/_count", r#"{"query":{"term":{"a":1}}"#),
+        ("PUT /r/_mapping", r#"{"properties":{"#),
+        ("PUT /r/_settings", r#"{"index":{"#),
+        ("DELETE /_pit", r#"{"id":"#),
+    ] {
+        refused(1, line, body.as_bytes(), 400, eof);
+    }
+    refused(1, "PUT /r/_mapping", b"", 400, "request body is required");
+    let r = c.call(0, "GET", "/_alias/w", "");
+    assert_eq!(r.as_object().unwrap().keys().collect::<Vec<_>>(), ["r"]);
+    // documents of bytes that are no text
+    let bad = b"{\"a\":1,\"o\":{\"x\":\"\xff\xfe\"}}";
+    refused(1, "PUT /r/_doc/1", bad, 400, "document_parsing_exception");
+    let mut bulk = b"{\"index\":{\"_index\":\"r\",\"_id\":\"1\"}}\n".to_vec();
+    bulk.extend(bad);
+    bulk.extend(b"\n{\"index\":{\"_index\":\"r\",\"_id\":\"2\"}}\n{\"a\":2,\"o\":{\"x\":1,\"y\":2}}\n");
+    let (st, r) = c.try_send(2, "POST", "/_bulk", &bulk).unwrap();
+    let of = |i: usize| r["items"][i]["index"]["status"].clone();
+    assert_eq!((st, of(0), of(1)), (200, json!(400), json!(201)), "{r}");
+    // a document as it was asked for
+    for n in 0..3 {
+        let r = c.call(n, "GET", "/r/_doc/2?_source_includes=o&_source_excludes=o.y", "");
+        assert_eq!(r["_source"], json!({"o": {"x": 1}}), "{r}");
+        let r = c.call(n, "GET", "/r/_doc/2?_source=a", "");
+        assert_eq!(r["_source"], json!({"a": 2}), "{r}");
+        let r = c.call(n, "GET", "/r/_doc/2?_source=false", "");
+        assert!(r.get("_source").is_none() && r["found"] == true, "{r}");
+        let (st, r) = c.try_call(n, "GET", "/r/_doc/2?realtime=false", "").unwrap();
+        assert_eq!((st, &r["found"]), (404, &json!(false)), "{r}");
+    }
+    // an update of a document that has changed
+    let at = c.call(0, "GET", "/r/_doc/2", "");
+    let cas = format!("if_seq_no={}&if_primary_term={}", at["_seq_no"], at["_primary_term"]);
+    let up = r#"{"doc":{"a":3}}"#;
+    c.call(1, "POST", &format!("/r/_update/2?{cas}"), up);
+    refused(
+        2,
+        &format!("POST /r/_update/2?{cas}"),
+        up.as_bytes(),
+        409,
+        "version_conflict",
+    );
+    let line = json!({"update": {"_index": "r", "_id": "2", "if_seq_no": at["_seq_no"], "if_primary_term": at["_primary_term"]}});
+    let r = c.call(0, "POST", "/_bulk", &format!("{line}\n{up}\n"));
+    assert_eq!(r["items"][0]["update"]["status"], 409, "{r}");
+    // segments: without a number as many as the policy leaves
+    let count = |n: usize| {
+        let r = c.call(n, "GET", "/_cat/segments/seg?format=json", "");
+        r.as_array().unwrap().len()
+    };
+    c.call(0, "PUT", "/seg", r#"{"settings":{"number_of_replicas":1}}"#);
+    for i in 0..4 {
+        c.call(i % 3, "PUT", &format!("/seg/_doc/{i}?refresh=true"), r#"{"a":1}"#);
+    }
+    c.call(1, "POST", "/seg/_forcemerge", "");
+    let before = count(0);
+    assert!(before > 1, "{before}");
+    let what = "Failed to parse int parameter [max_num_segments] with value [x]";
+    refused(1, "POST /seg/_forcemerge?max_num_segments=x", b"", 400, what);
+    let both = "POST /seg/_forcemerge?max_num_segments=1&only_expunge_deletes=true";
+    refused(1, both, b"", 400, "mutually exclusive");
+    c.call(1, "DELETE", "/seg/_doc/0?refresh=true", "");
+    c.call(1, "POST", "/seg/_forcemerge?only_expunge_deletes=true", "");
+    let r = c.call(2, "GET", "/_cat/indices/seg?format=json", "");
+    assert_eq!(
+        (&r[0]["docs.count"], &r[0]["docs.deleted"]),
+        (&json!("3"), &json!("0")),
+        "{r}"
+    );
+    c.call(1, "POST", "/seg/_forcemerge?max_num_segments=1", "");
+    assert_eq!(count(2), 1);
+}
+
+/// The time of a scroll or a point in time is that of the last request, and a search for neighbours in a point in time
+/// stays in it.
+#[test]
+fn contexts_live_as_long_as_the_last_request_says() {
+    let c = Cluster::start("contexts");
+    let m = r#"{"settings":{"number_of_shards":2,"number_of_replicas":1},"mappings":{"properties":{"v":{"type":"dense_vector","dims":2}}}}"#;
+    for index in ["in", "out"] {
+        c.call(0, "PUT", &format!("/{index}"), m);
+        let docs: String = (0..6)
+            .map(|i| format!("{{\"index\":{{}}}}\n{{\"v\":[{i},1],\"n\":{i}}}\n"))
+            .collect();
+        c.call(1, "POST", &format!("/{index}/_bulk?refresh=true"), &docs);
+    }
+    let pit = c.call(0, "POST", "/in/_pit?keep_alive=2s", "")["id"].clone();
+    let scroll = c.call(0, "POST", "/in/_search?scroll=2s&size=1", "")["_scroll_id"].clone();
+    let near = json!({"pit": {"id": pit, "keep_alive": "5m"},
+        "knn": {"field": "v", "query_vector": [1, 1], "k": 12, "num_candidates": 50}, "size": 20});
+    let r = c.call(1, "POST", "/_search", &near.to_string());
+    assert_eq!(hits(&r).count(), 6, "{r}");
+    assert!(hits(&r).all(|h| h["_index"] == "in"), "{r}");
+    let next = json!({"scroll_id": scroll, "scroll": "5m"}).to_string();
+    c.call(2, "POST", "/_search/scroll", &next);
+    std::thread::sleep(Duration::from_millis(3500));
+    let r = c.call(2, "POST", "/_search", &json!({"pit": {"id": pit}}).to_string());
+    assert_eq!(hits(&r).count(), 6, "{r}");
+    assert_eq!(hits(&c.call(0, "POST", "/_search/scroll", &next)).count(), 1);
+    for (path, body) in [
+        ("/_search", json!({"pit": {"id": pit, "keep_alive": "x"}})),
+        ("/_search/scroll", json!({"scroll_id": scroll, "scroll": "30d"})),
+    ] {
+        let (st, r) = c.try_call(1, "POST", path, &body.to_string()).unwrap();
+        assert_eq!(st, 400, "{r}");
+    }
+}
+
+/// A write whose way to the store fails is sent again until it is safe, and is done once.
+#[cfg(unix)]
+#[test]
+fn a_write_the_store_does_not_take_at_first_is_done_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let c = Cluster::start("once");
+    let m = r#"{"settings":{"number_of_shards":1,"number_of_replicas":0,"refresh_interval":"-1"}}"#;
+    c.call(0, "PUT", "/o", m);
+    for i in 0..3 {
+        c.call(0, "PUT", &format!("/o/_doc/{i}"), r#"{"n":0}"#);
+    }
+    let of = c.dir.join("store/idx");
+    let uuid = std::fs::read_dir(&of).unwrap().next().unwrap().unwrap().path();
+    let mode = |m: u32| std::fs::set_permissions(uuid.join("0"), std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    cdb_common::thread::scope(|s| {
+        for n in 0..3 {
+            let c = &c;
+            s.spawn(move || {
+                let up = r#"{"script":"ctx._source.n += 1"}"#;
+                c.call(n, "POST", &format!("/o/_update/{n}"), up);
+            });
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        mode(0o700);
+    });
+    for i in 0..3 {
+        let r = c.call(i, "GET", &format!("/o/_doc/{i}"), "");
+        assert_eq!((&r["_source"]["n"], &r["_version"]), (&json!(1), &json!(2)), "{r}");
+    }
+}
+
+/// Mappings changed from every node at once, while documents bring fields of their own: nothing is lost, and every field
+/// has its own column.
+#[test]
+fn mappings_changed_at_once_keep_every_field_and_its_column() {
+    let c = Cluster::start("columns");
+    let m = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"mappings":{"properties":{"k":{"type":"keyword"}}}}"#;
+    c.call(0, "PUT", "/m", m);
+    const EACH: usize = 6;
+    cdb_common::thread::scope(|s| {
+        for n in 0..3 {
+            let c = &c;
+            s.spawn(move || {
+                for i in 0..EACH {
+                    let f = json!({"properties": {format!("put{n}_{i}"): {"type": "keyword"}}, "_meta": {"last": i}});
+                    c.call(n, "PUT", "/m/_mapping", &f.to_string());
+                }
+            });
+            s.spawn(move || {
+                for i in 0..EACH {
+                    let d = json!({format!("dyn{n}_{i}"): 1000 * n + i});
+                    c.call((n + 1) % 3, "PUT", &format!("/m/_doc/{n}_{i}"), &d.to_string());
+                }
+            });
+        }
+    });
+    let all: String = (0..3)
+        .flat_map(|n| (0..EACH).map(move |i| (n, i)))
+        .map(|(n, i)| {
+            let d = json!({format!("put{n}_{i}"): format!("p{n}{i}")});
+            format!("{{\"index\":{{\"_id\":\"p{n}_{i}\"}}}}\n{d}\n")
+        })
+        .collect();
+    let r = c.call(1, "POST", "/m/_bulk?refresh=true", &all);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    for node in 0..3 {
+        let m = c.call(node, "GET", "/m/_mapping", "");
+        let props = &m["m"]["mappings"]["properties"];
+        for (n, i) in (0..3).flat_map(|n| (0..EACH).map(move |i| (n, i))) {
+            assert_eq!(props[format!("put{n}_{i}")]["type"], "keyword", "{node}: {props}");
+            assert_eq!(props[format!("dyn{n}_{i}")]["type"], "long", "{node}: {props}");
+            let q = json!({"size": 10, "query": {"bool": {"should": [
+                {"term": {format!("put{n}_{i}"): format!("p{n}{i}")}},
+                {"range": {format!("dyn{n}_{i}"): {"gte": 1000 * n + i, "lte": 1000 * n + i}}}]}}});
+            let r = c.call(node, "POST", "/m/_search", &q.to_string());
+            let mut ids: Vec<&str> = hits(&r).filter_map(|h| h["_id"].as_str()).collect();
+            ids.sort();
+            assert_eq!(ids, [format!("{n}_{i}"), format!("p{n}_{i}")], "{node}: {r}");
+        }
+    }
+}
+
+/// A node that is no master follows the cluster also when the first of its masters answers with an old state for ever.
+#[test]
+fn a_data_node_does_not_stay_with_a_master_that_stands_still() {
+    use std::io::{Read, Write};
+    let mut c = Cluster::start("standing");
+    let stub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = stub.local_addr().unwrap().port();
+    cdb_common::thread::spawn(move || {
+        for s in stub.incoming().flatten() {
+            cdb_common::thread::spawn(move || {
+                let mut s = s;
+                let mut b = [0u8; 4096];
+                while let Some(n) = s.read(&mut b).ok().filter(|n| *n > 0) {
+                    // (it knows no leader, and has the state of long ago)
+                    let (status, text) = match String::from_utf8_lossy(&b[..n]) {
+                        r if r.contains("/state?since") => (
+                            "200 OK",
+                            r#"{"version":0,"nodes":{},"indices":{},"aliases":{},"repos":{}}"#,
+                        ),
+                        r if r.contains("/state/") => ("200 OK", "3"),
+                        _ => (
+                            "503 Service Unavailable",
+                            r#"{"error":{"type":"master_not_discovered_exception","reason":"no elected master"},"status":503}"#,
+                        ),
+                    };
+                    let head = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n", text.len());
+                    let _ = s.write_all((head + text).as_bytes());
+                }
+            });
+        }
+    });
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    c.ports.push(port);
+    let node = c.spawn_data_node(3, at);
+    c.nodes.push(node);
+    let end = Instant::now() + Duration::from_secs(40);
+    let seen = |c: &Cluster| {
+        c.try_call(3, "GET", "/_cluster/health", "")
+            .is_some_and(|(_, h)| h["number_of_data_nodes"] == 4)
+    };
+    while !seen(&c) {
+        let log = || std::fs::read_to_string(c.dir.join("n3.log")).unwrap_or_default();
+        let known = || c.call(0, "GET", "/_cat/nodes", "");
+        assert!(
+            Instant::now() < end,
+            "the node does not know the cluster: {:?}\n{}",
+            known(),
+            log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    c.call(0, "PUT", "/seen", "");
+    c.call(3, "PUT", "/seen/_doc/1?refresh=true", "{}");
+    assert_eq!(c.call(3, "GET", "/seen/_count", "")["count"], 1);
 }

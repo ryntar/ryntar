@@ -225,6 +225,14 @@ pub fn pick_forced(segs: &[SegSize], max: usize, max_rows: u64, clean: bool) -> 
         .map(|i| vec![i])
 }
 
+/// The next segment a `_forcemerge` with `only_expunge_deletes` writes again: one with more deleted rows than the merge
+/// policy leaves in peace.
+pub fn pick_expunged(segs: &[SegSize], max_rows: u64) -> Option<Vec<usize>> {
+    (0..segs.len())
+        .find(|i| segs[*i].deleted_fraction() > REWRITE_DELETED_FRACTION && segs[*i].live <= max_rows)
+        .map(|i| vec![i])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
