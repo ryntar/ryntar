@@ -2225,6 +2225,7 @@ fn views(
 
 /// The kv module of a cluster node: the primary the cluster chose for its shard takes writes, the others of
 /// the shard replicate from it; a node without data (a coordinator) is, with several shards, a proxy to them.
+#[allow(clippy::too_many_arguments)]
 fn cluster(
     kv: Arc<cdb_kv::Kv>,
     core: Weak<Core>,

@@ -2730,7 +2730,11 @@ impl Server {
             .any(|m| m.values().any(|x| x.search_routing.is_some()));
         Ok(SearchRoutes {
             asked: req.param("routing").map(values),
-            of: any.then(|| cat.alias_routings(expr)).unwrap_or_default(),
+            of: if any {
+                cat.alias_routings(expr)
+            } else {
+                Default::default()
+            },
         })
     }
 
