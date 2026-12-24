@@ -381,10 +381,8 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
             ))
         }
     };
-    let (wild, exact): (std::collections::HashSet<&str>, std::collections::HashSet<&str>) = patterns
-        .iter()
-        .map(String::as_str)
-        .partition(|p| p.contains(['*', '?']));
+    let (wild, exact): (std::collections::HashSet<&str>, std::collections::HashSet<&str>) =
+        patterns.iter().map(String::as_str).partition(|p| p.contains('*'));
     if wild.len() > MAX_PATTERNS {
         return Err(EsError::illegal(format!(
             "[fields] has [{}] patterns, the most is [{MAX_PATTERNS}]",

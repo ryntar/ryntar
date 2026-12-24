@@ -148,12 +148,7 @@ fn fill_node(srv: &Server, target: &str, v: &mut J, list: &[JoinAgg], depth: usi
                 if let Some(s) = &j.subs {
                     req["aggs"] = s.clone();
                 }
-                let res = crate::join::whole(srv.dispatch(
-                    "POST",
-                    &format!("/{}/_search", crate::util::url_encode(target)),
-                    vec![],
-                    &req,
-                )?)?;
+                let res = crate::join::search_in(srv, target, req)?;
                 let mut node = Map::new();
                 if let Some(m) = &j.meta {
                     node.insert("meta".into(), m.clone());

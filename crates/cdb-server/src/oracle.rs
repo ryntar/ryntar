@@ -3543,6 +3543,18 @@ fn pit_round(s: &Server, g: &mut Gen, req: &J, fail: &dyn Fn(&J, String) -> Stri
     let _ = http(s, "DELETE", "/_pit", json!({"id": id}).to_string().as_bytes());
 }
 
+/// Two servers create their indexes apart, so an error naming the index carries different uuids.
+fn drop_uuids(v: &mut J) {
+    match v {
+        J::Object(o) => {
+            o.shift_remove("index_uuid");
+            o.values_mut().for_each(drop_uuids);
+        }
+        J::Array(a) => a.iter_mut().for_each(drop_uuids),
+        _ => {}
+    }
+}
+
 /// `_delete_by_query` and `_update_by_query` on two servers loaded alike, one per executor: the responses must
 /// be equal, and so must the indexes after them (searched both ways on each server).
 fn by_query_round(
@@ -3555,18 +3567,6 @@ fn by_query_round(
     let (a, b) = (server(), server());
     load(&a, schema, steps);
     load(&b, schema, steps);
-    // The two servers create their indexes apart, so an error naming the index
-    // carries different uuids.
-    fn drop_uuids(v: &mut J) {
-        match v {
-            J::Object(o) => {
-                o.shift_remove("index_uuid");
-                o.values_mut().for_each(drop_uuids);
-            }
-            J::Array(a) => a.iter_mut().for_each(drop_uuids),
-            _ => {}
-        }
-    }
     let strip = |mut r: (u16, J)| {
         if let Some(o) = r.1.as_object_mut() {
             o.shift_remove("took");
@@ -3810,8 +3810,10 @@ mod tests {
         };
         let routing = |i: u64| i.is_multiple_of(5).then(|| format!("r{}", i % 3));
         let both = |old: &Server, new: &Server, m: &str, p: &str, b: &[u8]| {
-            let a = http(old, m, p, b);
-            let c = http(new, m, p, b);
+            let mut a = http(old, m, p, b);
+            let mut c = http(new, m, p, b);
+            drop_uuids(&mut a.1);
+            drop_uuids(&mut c.1);
             assert!(a.0 < 300 || p.contains("if_seq_no"), "{p}: {}", a.1);
             assert_same(&a, &c).unwrap_or_else(|d| panic!("{m} {p}: {d}"));
         };

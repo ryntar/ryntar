@@ -298,6 +298,15 @@ impl Templates {
                 "index_template [{name}] invalid, cause [index pattern [{start}...] is longer than 255 bytes]"
             )));
         }
+        let made = if kind == Kind::Legacy {
+            &*body
+        } else {
+            &body["template"]
+        };
+        crate::api::check_read_block(&made["settings"])?;
+        for a in made["aliases"].as_object().into_iter().flatten() {
+            crate::api::valid_alias_name(a.0)?;
+        }
         if create && self.map(kind).contains_key(name) {
             return Err(EsError::illegal(format!(
                 "{} [{name}] already exists",

@@ -160,9 +160,15 @@ pub fn join_field_of(srv: &Server, target: &str) -> EsResult<Option<(String, Vec
 }
 
 fn join_field(srv: &Server, target: &str) -> EsResult<Option<(String, Vec<(String, String)>)>> {
-    let named = crate::scope::narrow(srv, "POST", "_search", Some(target))?;
+    let named = match target.starts_with(PIT) {
+        true => None,
+        false => crate::scope::narrow(srv, "POST", "_search", Some(target))?,
+    };
     let target = named.as_deref().unwrap_or(target);
-    let indices = srv.cat().resolve(target, true)?;
+    let indices = match target.strip_prefix(PIT) {
+        Some(id) => srv.pit_indices(id)?,
+        None => srv.cat().resolve(target, true)?,
+    };
     for i in indices {
         let m = i.mapping();
         if let Some(f) = m.fields.values().find(|f| f.declared.as_deref() == Some("join")) {
@@ -170,6 +176,31 @@ fn join_field(srv: &Server, target: &str) -> EsResult<Option<(String, Vec<(Strin
         }
     }
     Ok(None)
+}
+
+/// Before the id of a point in time where a search has it in the place of index names: what is searched for the request
+/// inside it goes to the same shards, through the same filters.
+pub(crate) const PIT: &str = "\u{0}pit:";
+
+/// What a request without index names searches: the point in time of its body, or everything.
+pub(crate) fn target_of(idx: Option<&str>, body: &J) -> String {
+    match (idx, body["pit"]["id"].as_str()) {
+        (Some(i), _) => i.to_string(),
+        (None, Some(id)) => format!("{PIT}{id}"),
+        (None, None) => "_all".to_string(),
+    }
+}
+
+/// A search of `target` for the request it belongs to: an index expression, or a point in time ([`PIT`]).
+pub(crate) fn search_in(srv: &Server, target: &str, mut body: J) -> EsResult<J> {
+    let path = match target.strip_prefix(PIT) {
+        Some(id) => {
+            body["pit"] = json!({ "id": id });
+            "/_search".to_string()
+        }
+        None => format!("/{}/_search", crate::util::url_encode(target)),
+    };
+    whole(srv.dispatch("POST", &path, vec![], &body)?)
 }
 
 /// The answer of a search inside another one: with a part of its hits the outer one would be wrong without a sign.
@@ -221,12 +252,7 @@ fn matches(srv: &Server, target: &str, query: J, scores: bool) -> EsResult<Vec<(
         "sort": if scores { json!(["_score"]) } else { json!(["_doc"]) },
         "track_scores": scores
     });
-    let res = whole(srv.dispatch(
-        "POST",
-        &format!("/{}/_search", crate::util::url_encode(target)),
-        vec![],
-        &req,
-    )?)?;
+    let res = search_in(srv, target, req)?;
     let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
     if res["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_MATCHES as u64 {
         return Err(EsError::unsupported(format!(
@@ -407,12 +433,15 @@ pub fn fill_inner_hits(srv: &Server, target: &str, out: &mut J, specs: &[InnerSp
                     req[k] = v.clone();
                 }
             }
-            let res = whole(srv.dispatch(
-                "POST",
-                &format!("/{}/_search", crate::util::url_encode(&index)),
-                vec![],
-                &req,
-            )?)?;
+            // (at the same point in time, of the same index)
+            let res = if target.starts_with(PIT) {
+                if let Some(J::Array(f)) = req.pointer_mut("/query/bool/filter") {
+                    f.push(json!({"term": {"_index": index}}));
+                }
+                search_in(srv, target, req)?
+            } else {
+                search_in(srv, &index, req)?
+            };
             all.insert(s.name.clone(), json!({"hits": res["hits"].clone()}));
         }
         h["inner_hits"] = J::Object(all);

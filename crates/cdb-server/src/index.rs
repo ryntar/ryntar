@@ -680,10 +680,41 @@ pub struct IdEntry {
 /// The primary term reported for every operation of a single node (cluster mode reports the routing term).
 pub const PRIMARY_TERM: u64 = 1;
 
+/// In the place of a primary term: the other number is a version the client gives (`version_type=external`), and the
+/// document must have a lower one. (No document has this term: a node of an older version refuses the write.)
+pub const EXTERNAL: u64 = u64::MAX;
+/// The same of `version_type=external_gte`: a lower one or this one.
+pub const EXTERNAL_GTE: u64 = u64::MAX - 1;
+
+/// The version a write gives the document: the one of the client, or the next.
+fn version_of(prev: Option<&IdEntry>, want: Option<(u64, u64)>) -> u64 {
+    match want {
+        Some((v, EXTERNAL | EXTERNAL_GTE)) => v,
+        _ => prev.map_or(1, |p| p.version + 1),
+    }
+}
+
 /// Optimistic concurrency control (`if_seq_no` + `if_primary_term`): the write goes through only if the
-/// document is still the version the client read.
+/// document is still the version the client read, or one below the version it gives.
 fn check_cas(id: &str, current: Option<&IdEntry>, want: Option<(u64, u64)>) -> EsResult<()> {
     let Some((seq, term)) = want else { return Ok(()) };
+    if let (EXTERNAL | EXTERNAL_GTE, Some(c)) = (term, current) {
+        let (refused, how) = match term {
+            EXTERNAL => (c.version >= seq, "higher or equal to"),
+            _ => (c.version > seq, "higher than"),
+        };
+        if refused {
+            let v = c.version;
+            return Err(EsError::new(
+                409,
+                "version_conflict_engine_exception",
+                format!("[{id}]: version conflict, current version [{v}] is {how} the one provided [{seq}]"),
+            ));
+        }
+    }
+    if matches!(term, EXTERNAL | EXTERNAL_GTE) {
+        return Ok(());
+    }
     match current.filter(|c| c.loc.is_some()) {
         Some(c) if c.seq_no == seq && term == PRIMARY_TERM => Ok(()),
         Some(c) => Err(EsError::new(
@@ -704,7 +735,7 @@ fn check_cas(id: &str, current: Option<&IdEntry>, want: Option<(u64, u64)>) -> E
 
 /// `if_seq_no` / `if_primary_term` of a request: both or neither.
 pub fn cas_of(seq: Option<u64>, term: Option<u64>) -> EsResult<Option<(u64, u64)>> {
-    match (seq, term) {
+    match (seq, term.map(|t| t.min(i64::MAX as u64))) {
         (None, None) => Ok(None),
         (Some(s), Some(t)) => Ok(Some((s, t))),
         (Some(_), None) => Err(EsError::new(
@@ -4931,6 +4962,15 @@ impl Index {
         Ok(())
     }
 
+    /// What an error of a shard says of where it was.
+    pub(crate) fn of_shard(&self, sh: u32) -> Vec<(String, J)> {
+        vec![
+            ("index_uuid".into(), J::String(self.uuid.clone())),
+            ("shard".into(), J::String(sh.to_string())),
+            ("index".into(), J::String(self.name.clone())),
+        ]
+    }
+
     /// The part of `index_doc` done under the shard lock.
     #[allow(clippy::too_many_arguments)]
     fn index_locked<'g>(
@@ -4964,7 +5004,8 @@ impl Index {
         } else {
             self.shards[sh as usize].lookup(&w, id.as_str())
         };
-        if let Err(e) = check_cas(&id, prev.as_ref(), if_seq) {
+        if let Err(mut e) = check_cas(&id, prev.as_ref(), if_seq) {
+            e.extra = self.of_shard(sh);
             return (w, Err(e));
         }
         let exists = prev.is_some_and(|p| p.loc.is_some());
@@ -4975,17 +5016,13 @@ impl Index {
                 "version_conflict_engine_exception",
                 format!("[{id}]: version conflict, document already exists (current version [{p}])"),
             );
-            e.extra = vec![
-                ("index_uuid".into(), J::String(self.uuid.clone())),
-                ("shard".into(), J::String(sh.to_string())),
-                ("index".into(), J::String(self.name.clone())),
-            ];
+            e.extra = self.of_shard(sh);
             return (w, Err(e));
         }
         if let Err(e) = w.may_grow() {
             return (w, Err(e));
         }
-        let version = prev.map_or(1, |p| p.version + 1);
+        let version = version_of(prev.as_ref(), if_seq);
         let seq_no = w.next_seq;
         w.next_seq += 1;
         if let Some(IdEntry {
@@ -5036,29 +5073,33 @@ impl Index {
             .lock()
             .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
         let prev = shard.lookup(&w, id);
-        check_cas(id, prev.as_ref(), if_seq)?;
+        check_cas(id, prev.as_ref(), if_seq).map_err(|mut e| {
+            e.extra = self.of_shard(sh);
+            e
+        })?;
         w.may_grow()?;
         let seq_no = w.next_seq;
         w.next_seq += 1;
         match prev {
-            Some(IdEntry {
-                version,
-                loc: Some(loc),
-                ..
-            }) => {
+            Some(IdEntry { loc: Some(loc), .. }) => {
                 if let Loc::Seg(s, r) = loc {
                     w.pending_deletes.push((s, r));
                 }
-                w.bury(id, version + 1, seq_no);
+                let version = version_of(prev.as_ref(), if_seq);
+                w.bury(id, version, seq_no);
                 w.dirty = true;
                 Ok(OpOutcome {
                     result: OpResult::Deleted,
-                    version: version + 1,
+                    version,
                     seq_no,
                 })
             }
-            other => {
-                let version = other.map_or(1, |p| p.version + 1);
+            _ => {
+                let version = version_of(prev.as_ref(), if_seq);
+                // (a write of the client with an older version may still be on its way)
+                if matches!(if_seq, Some((_, EXTERNAL | EXTERNAL_GTE))) {
+                    w.bury(id, version, seq_no);
+                }
                 Ok(OpOutcome {
                     result: OpResult::NotFound,
                     version,
@@ -7014,6 +7055,8 @@ pub struct Catalog {
     /// named cluster-wide documents by section (cluster settings, stored scripts, ...); in a cluster they live
     /// in the cluster state
     pub meta: MetaDocs,
+    /// how often it was changed, see [`CatalogWrite::put`]
+    pub changes: u64,
 }
 
 /// Cluster-wide named documents: section → name → body. The bodies are shared: a copy of a section, made to be read
@@ -7123,7 +7166,8 @@ impl<'a> CatalogWrite<'a> {
     }
 
     /// Puts the changed catalog in place, and every index learns the names it goes by.
-    pub fn put(self) {
+    pub fn put(mut self) {
+        self.new.changes += 1;
         let names = self.new.new_names();
         let new = Arc::new(self.new);
         crate::memgov::commit();
@@ -7230,11 +7274,20 @@ impl Catalog {
     /// directly or through an alias without a filter (Elasticsearch then applies no filter to it). An index
     /// reached through several filtered aliases matches any of their filters.
     pub fn alias_filters(&self, expr: &str) -> BTreeMap<String, Option<Vec<J>>> {
-        let mut out: BTreeMap<String, Option<Vec<J>>> = BTreeMap::new();
-        let reach = |index: &str, filter: Option<&J>, out: &mut BTreeMap<String, Option<Vec<J>>>| {
+        self.through_aliases(expr, |a| a.filter.as_deref().cloned())
+    }
+
+    /// The same of the `search_routing` of the aliases: `None` for an index reached by a way without one.
+    pub fn alias_routings(&self, expr: &str) -> BTreeMap<String, Option<Vec<String>>> {
+        self.through_aliases(expr, |a| a.search_routing.as_deref().map(String::from))
+    }
+
+    fn through_aliases<T>(&self, expr: &str, of: impl Fn(&AliasMeta) -> Option<T>) -> BTreeMap<String, Option<Vec<T>>> {
+        let mut out: BTreeMap<String, Option<Vec<T>>> = BTreeMap::new();
+        let reach = |index: &str, one: Option<T>, out: &mut BTreeMap<String, Option<Vec<T>>>| {
             let e = out.entry(index.to_string()).or_insert_with(|| Some(Vec::new()));
-            match (e.as_mut(), filter) {
-                (Some(list), Some(f)) => list.push(f.clone()),
+            match (e.as_mut(), one) {
+                (Some(list), Some(f)) => list.push(f),
                 (Some(_), None) => *e = None,
                 (None, _) => {}
             }
@@ -7246,7 +7299,7 @@ impl Catalog {
             .filter(|p| !p.is_empty() && !p.starts_with('-'))
         {
             // (a name is looked up: a caller with rights on some indices sends all of their names)
-            if !part.contains(['*', '?']) {
+            if !part.contains('*') {
                 if self.indices.contains_key(part) {
                     reach(part, None, &mut out);
                 }
@@ -7258,7 +7311,7 @@ impl Catalog {
                 if let Some(members) = self.aliases.get(part) {
                     util::name_steps(members.len());
                     for (m, meta) in members {
-                        reach(m, meta.filter.as_deref(), &mut out);
+                        reach(m, of(meta), &mut out);
                     }
                 }
                 continue;
@@ -7286,7 +7339,7 @@ impl Catalog {
                 if a == part || util::named(part, a) {
                     util::name_steps(members.len());
                     for (m, meta) in members {
-                        reach(m, meta.filter.as_deref(), &mut out);
+                        reach(m, of(meta), &mut out);
                     }
                 }
             }
@@ -7345,7 +7398,7 @@ impl Catalog {
                 excluded.push(ex.to_string());
                 continue;
             }
-            if part.contains('*') || part.contains('?') {
+            if part.contains('*') {
                 for (n, i) in &self.indices {
                     if !n.starts_with('.') && util::named(part, n) {
                         push(i, &mut out);
@@ -7417,7 +7470,7 @@ impl Catalog {
         let streams = self.meta.get("data_streams");
         let there = |p: &str| {
             p.starts_with('-')
-                || p.contains(['*', '?'])
+                || p.contains('*')
                 || p == "_all"
                 || self.indices.contains_key(p)
                 || self.aliases.contains_key(p)
@@ -7440,7 +7493,7 @@ impl Catalog {
         let parts: Vec<&str> = expr.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
         let streams = self.meta.get("data_streams");
         for part in &parts {
-            if part.starts_with('-') || part.contains(['*', '?']) || self.indices.contains_key(*part) {
+            if part.starts_with('-') || part.contains('*') || self.indices.contains_key(*part) {
                 continue;
             }
             if self.aliases.contains_key(*part) && !streams.is_some_and(|d| d.contains_key(*part)) {
@@ -7453,9 +7506,9 @@ impl Catalog {
         let wild: Vec<&str> = parts
             .iter()
             .copied()
-            .filter(|p| !p.starts_with('-') && p.contains(['*', '?']))
+            .filter(|p| !p.starts_with('-') && p.contains('*'))
             .collect();
-        names.extend(parts.iter().filter(|p| !p.contains(['*', '?'])));
+        names.extend(parts.iter().filter(|p| !p.contains('*')));
         let stream_of = |i: &str| -> Vec<&String> {
             let has = |ds: &J| ds["indices"].as_array().is_some_and(|l| l.iter().any(|x| x == i));
             streams
@@ -8899,7 +8952,13 @@ impl Index {
     pub fn load_local(&self) -> EsResult<()> {
         for sh in 0..self.shard_count() {
             let path = format!("{}/{sh}/manifest.json", self.uuid);
-            if self.storage.size(&path).is_err() {
+            // (only a manifest that is not there means an empty shard)
+            let there = match self.storage.size(&path) {
+                Ok(_) => true,
+                Err(cdb_common::Error::NotFound(_)) => false,
+                Err(e) => return Err(e.into()),
+            };
+            if !there {
                 continue;
             }
             let m: Manifest = StoredFile::json(&*self.storage, &path)?;

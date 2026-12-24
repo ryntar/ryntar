@@ -407,15 +407,27 @@ fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> EsResult<(Vec<u8>, usi
             if out.len() >= BATCH || i >= 1000 {
                 return Ok((out, i));
             }
-            let now = kv.hash_doc(&c.key);
             let meta = json!({"_index": *c.index, "_id": text(&c.key)});
-            let action = if now.is_some() { "index" } else { "delete" };
-            line(&mut out, &object([(action, meta)]));
-            if let Some((f, _)) = now {
-                line(
-                    &mut out,
-                    &J::Object(f.into_iter().map(|(k, v)| (own(k), J::String(own(v)))).collect()),
-                );
+            let at = out.len();
+            line(&mut out, &json!({"index": meta}));
+            // (written from the hash itself: it may be most of the memory. Two names that are no UTF-8 can become one)
+            let mut names = std::collections::HashSet::new();
+            let mut sep = b'{';
+            let there = kv.hash_fields(&c.key, |k, v| {
+                let k = String::from_utf8_lossy(k);
+                if matches!(k, std::borrow::Cow::Owned(_)) && !names.insert(k.to_string()) {
+                    return;
+                }
+                out.push(std::mem::replace(&mut sep, b','));
+                let _ = serde_json::to_writer(&mut out, &k);
+                out.push(b':');
+                let _ = serde_json::to_writer(&mut out, &String::from_utf8_lossy(v));
+            });
+            if there {
+                out.extend_from_slice(b"}\n");
+            } else {
+                out.truncate(at);
+                line(&mut out, &json!({"delete": meta}));
             }
         }
         Ok((out, changes.len()))

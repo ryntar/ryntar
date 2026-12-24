@@ -776,14 +776,16 @@ impl Kv {
         }
     }
 
-    /// The hash under `key` now, and its version.
-    pub fn hash_doc(&self, key: &[u8]) -> Option<(Vec<(Bytes, Bytes)>, u64)> {
+    /// Gives `each` the fields of the hash under `key` as they are now, without a copy of them. False: there is none.
+    pub fn hash_fields(&self, key: &[u8], mut each: impl FnMut(&[u8], &[u8])) -> bool {
         let h = self.db.hash(key);
         let sh = self.db.shard(Db::shard_of(h));
-        let e = sh.get(h, key)?;
-        match &*e.val {
-            types::Value::Hash(x) => Some((x.map().iter().map(|(k, v)| (k.clone(), v.clone())).collect(), e.ver)),
-            _ => None,
+        match sh.get(h, key).map(|e| &*e.val) {
+            Some(types::Value::Hash(x)) => {
+                x.map().iter().for_each(|(k, v)| each(k, v));
+                true
+            }
+            _ => false,
         }
     }
 
