@@ -203,6 +203,10 @@ impl<'a> Ctx<'a> {
             crate::refuse::room(self.owed.saturating_mul(2));
             let bytes = argv.iter().map(Vec::len).sum::<usize>();
             crate::refuse::copies(argv.len(), bytes);
+            // (and for the search indexes)
+            if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) {
+                crate::refuse::room(bytes.saturating_mul(2).saturating_add(argv.len() * 200));
+            }
             // (its keys are kept for the clients that track, and are in two messages for them)
             if self.kv.ctl.tracks() {
                 crate::refuse::room(bytes.saturating_mul(3));

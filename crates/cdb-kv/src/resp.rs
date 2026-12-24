@@ -585,28 +585,35 @@ pub fn split_args(l: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(out)
 }
 
-/// A command as RESP multibulk (the journal stores commands so).
 /// An argument of a record that is written straight from the value it is of.
 pub enum Part<'a> {
     Bytes(&'a [u8]),
     Own(Vec<u8>),
     /// (its text)
     Json(&'a crate::json::J),
+    /// (as many arguments as there are items in the packed fields of an entry)
+    Packed(&'a [u8]),
 }
 
 impl Part<'_> {
-    pub fn to_vec(&self) -> Vec<u8> {
+    /// The arguments it is.
+    pub fn to_args(&self, out: &mut Vec<Vec<u8>>) {
         match self {
-            Part::Bytes(b) => b.to_vec(),
-            Part::Own(b) => b.clone(),
-            Part::Json(j) => j.to_text().into_bytes(),
+            Part::Bytes(b) => out.push(b.to_vec()),
+            Part::Own(b) => out.push(b.clone()),
+            Part::Json(j) => out.push(j.to_text().into_bytes()),
+            Part::Packed(b) => out.extend(crate::stream::items(b).map(<[u8]>::to_vec)),
         }
     }
 }
 
 /// Writes a record as [`encode_cmd`] encodes it.
 pub fn write_parts(w: &mut dyn std::io::Write, parts: &[Part]) -> std::io::Result<()> {
-    write!(w, "*{}\r\n", parts.len())?;
+    let args = |p: &Part| match p {
+        Part::Packed(b) => crate::stream::items(b).count(),
+        _ => 1,
+    };
+    write!(w, "*{}\r\n", parts.iter().map(args).sum::<usize>())?;
     for p in parts {
         match p {
             Part::Bytes(b) => write_bulk(w, b)?,
@@ -616,6 +623,7 @@ pub fn write_parts(w: &mut dyn std::io::Write, parts: &[Part]) -> std::io::Resul
                 j.text_to(w)?;
                 w.write_all(b"\r\n")?;
             }
+            Part::Packed(b) => crate::stream::items(b).try_for_each(|x| write_bulk(w, x))?,
         }
     }
     Ok(())
@@ -633,6 +641,7 @@ fn write_bulk(w: &mut dyn std::io::Write, b: &[u8]) -> std::io::Result<()> {
     w.write_all(b"\r\n")
 }
 
+/// A command as RESP multibulk (the journal stores commands so).
 pub fn encode_cmd<A: AsRef<[u8]>>(out: &mut Vec<u8>, args: &[A]) {
     line(out, b'*', args.len().to_string().as_bytes());
     for a in args {

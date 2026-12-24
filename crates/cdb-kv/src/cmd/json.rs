@@ -62,9 +62,10 @@ fn doc_mut<'c>(c: &'c mut Ctx, key: &[u8]) -> Result<Option<&'c mut J>, Reply> {
 /// as large.
 fn grown(root: &J, places: &[Vec<Step>]) -> usize {
     let one = |v: &J| match v {
-        J::Str(s) => 2 * s.len(),
-        J::Arr(a) => 2 * a.len() * std::mem::size_of::<J>(),
-        J::Obj(o) => 2 * o.len() * (std::mem::size_of::<J>() + 64),
+        J::Str(s) => 2 * s.len().max(8),
+        J::Arr(a) => 2 * a.len().max(4) * std::mem::size_of::<J>(),
+        // (the first table of an empty one has places for a few)
+        J::Obj(o) => 2 * o.len().max(4) * (std::mem::size_of::<J>() + 64),
         _ => 0,
     };
     places.iter().filter_map(|q| at(root, q)).map(one).sum()
@@ -637,6 +638,8 @@ pub fn del(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if found.is_empty() {
         return Reply::Int(0);
     }
+    // (they are put in order after the change has begun)
+    crate::refuse::room(found.len() * 40);
     let Ok(Some(root)) = doc_mut(c, &a[1]) else {
         return Reply::Int(0);
     };

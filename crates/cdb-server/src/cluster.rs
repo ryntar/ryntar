@@ -1786,7 +1786,7 @@ impl Node {
                                 || st.max_result_window != want.max_result_window
                                 || st.raw != want.raw
                             {
-                                *st = want;
+                                *st = Arc::new(want);
                             }
                         }
                         in_place.insert(im.uuid.clone(), InPlace { of: im.clone(), digest });
@@ -4134,7 +4134,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     crate::api::check_settings_change(&list, crate::api::settings_to_update(&b)?)?;
     // all of them, or none: validated on the local copies, and against the limit of shards together
     for i in &list {
-        let mut s = i.settings.read().map_err(err500)?.clone();
+        let mut s = Settings::clone(&*i.settings.read().map_err(err500)?);
         s.update(b.get("settings").unwrap_or(&b))?;
     }
     if let Some(r) = replicas_of(&b) {
@@ -4156,7 +4156,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 
 /// A settings change of one index through the cluster state, validated on the local copy first.
 pub(crate) fn update_settings(n: &Node, i: &Index, update: &J) -> EsResult<()> {
-    let mut s = i.settings.read().map_err(err500)?.clone();
+    let mut s = Settings::clone(&*i.settings.read().map_err(err500)?);
     s.update(update)?;
     propose_settings(n, vec![i.name.clone()], update)?;
     n.catch_up();
@@ -4489,6 +4489,9 @@ struct ShardBulk {
     req: Option<String>,
 }
 
+/// What an operation takes on its way through the lists of a request, beside its texts.
+const LISTED: usize = 4 * std::mem::size_of::<WOp>() + 256;
+
 /// What the answer of one operation takes, in the trees of the shard and of the request.
 const ANSWER: usize = 3 << 10;
 
@@ -4507,7 +4510,8 @@ fn write_index(n: &Node, name: &str, create: bool, source: Option<&[u8]>) -> EsR
 
 /// Whether writes to `name` go to a data stream (one that exists, or one a template would create).
 fn is_stream(n: &Node, name: &str) -> bool {
-    crate::datastream::get(&n.server, name).is_some() || n.server.templates().data_stream_template(name).is_some()
+    crate::datastream::get(&n.server, name).is_some()
+        || n.server.with_templates(|t| t.data_stream_template(name).is_some())
 }
 
 fn write_index_unchecked(n: &Node, name: &str, create: bool, source: Option<&[u8]>) -> EsResult<Arc<Index>> {
@@ -4589,7 +4593,9 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool, held: usize) -> EsResult<Vec
     let ids: usize = ops.iter().map(|o| util::escaped(&o.op.id)).sum();
     let text: usize = ops.iter().map(|o| util::escaped(&o.op.src)).sum::<usize>() + ids;
     let answer: usize = ops.iter().map(|o| ANSWER + o.index.name.len()).sum::<usize>() + 3 * ids;
-    crate::memgov::check_room(answer + 2 * text + held, "<bulk>")?;
+    let all = answer + 2 * text + held + ops.len() * LISTED;
+    crate::memgov::check_room(all, "<bulk>")?;
+    crate::memgov::granted(all - held);
     let mut groups: BTreeMap<(String, u32), (Vec<usize>, ShardBulk)> = BTreeMap::new();
     for WOp { pos, index, op } in ops {
         let sh = index.shard_of(&op.id, op.routing.as_deref());
@@ -4620,6 +4626,7 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool, held: usize) -> EsResult<Vec
                     );
                     // (the other shards have done their part: only the operations of this one fail)
                     let failed = |e: &EsError| -> Vec<(usize, String, J)> {
+                        crate::memgov::granted(at.len() * (LISTED + ANSWER));
                         at.iter()
                             .zip(&body.ops)
                             .map(|(pos, o)| (*pos, o.action.clone(), crate::api::Server::item_err(&name, &o.id, e)))
@@ -4637,8 +4644,9 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool, held: usize) -> EsResult<Vec
                             .and_then(|r| r.primary.clone());
                         if let Some(p) = prim {
                             let res = if p == n.conf.id {
-                                // (no answer gets lost on the way: it need not be kept)
-                                shard_bulk(n, &body)
+                                // (no answer gets lost on the way: it need not be kept. As on another node it is a
+                                // request of its own, which may end until it changes something)
+                                crate::memgov::job(|| shard_bulk(n, &body))
                             } else {
                                 n.node_addr(&p).map_or(Err(last.clone()), |a| {
                                     let text =
@@ -4648,6 +4656,8 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool, held: usize) -> EsResult<Vec
                             };
                             match res {
                                 Ok(mut v) => {
+                                    // (its part of what was asked for)
+                                    crate::memgov::granted(at.len() * LISTED);
                                     let items = match v["items"].take() {
                                         J::Array(items) => items,
                                         _ => vec![],
@@ -4729,15 +4739,22 @@ fn shard_bulk(n: &Node, b: &ShardBulk) -> EsResult<J> {
     // the bytes of the documents in `rops`
     let mut journal = 0;
     let mut replicas = Replicas::new(&index, sh, my_term);
+    // (once one was refused for want of memory all after it are: a later operation on a document must not overtake an
+    // earlier one that the client sends again)
+    let mut full: Option<EsError> = None;
     for o in &b.ops {
         let (action, id, src, cas) = (o.action.as_str(), &o.id, o.src.as_bytes(), o.cas);
         let routing = o.routing.as_deref();
         // (what is done goes to the replicas whatever it takes: as a text of twice its size, made of a copy)
-        if let Err(e) = crate::memgov::check_room(4 * src.len(), "<bulk>") {
-            items.push(crate::api::Server::item_err(&index.name, id, &e));
+        let takes = 4 * (src.len() + id.len()) + crate::index::NewDoc::HANDED_ON;
+        if full.is_none() {
+            full = crate::memgov::check_room(takes, "<bulk>").err();
+        }
+        if let Some(e) = &full {
+            items.push(crate::api::Server::item_err(&index.name, id, e));
             continue;
         }
-        crate::memgov::granted(4 * src.len());
+        crate::memgov::granted(takes);
         let apply = || -> EsResult<(crate::index::OpOutcome, u16)> {
             match action {
                 "index" | "create" => {
@@ -4835,7 +4852,12 @@ fn shard_bulk(n: &Node, b: &ShardBulk) -> EsResult<J> {
                 }
                 items.push(crate::api::Server::item_ok(&index, id, &out, st, b.refresh));
             }
-            Err(e) => items.push(crate::api::Server::item_err(&index.name, id, &kept.keep(e))),
+            Err(e) => {
+                if crate::api::short_of_memory(&e) {
+                    full = Some(e.clone());
+                }
+                items.push(crate::api::Server::item_err(&index.name, id, &kept.keep(e)))
+            }
         }
         if journal >= JOURNAL_PART {
             journal = 0;
@@ -5184,7 +5206,10 @@ fn parse_bulk(
 ) -> EsResult<(Vec<WOp>, Vec<(usize, String, J)>)> {
     crate::api::check_bulk_body(req)?;
     let count = req.body.iter().filter(|b| **b == b'\n').count();
-    crate::memgov::check_room(count * 1024 + req.body.len(), "<bulk>")?;
+    let all = count * 1024 + req.body.len();
+    crate::memgov::check_room(all, "<bulk>")?;
+    // (an index may be made for one of the operations: from there on the others are not refused)
+    crate::memgov::granted(all);
     let mut lines = req
         .body
         .split(|b| *b == b'\n')

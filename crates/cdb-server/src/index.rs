@@ -656,9 +656,10 @@ pub struct PendingDoc {
 
 impl PendingDoc {
     /// Bytes a document takes in the indexing buffer: itself, its place in the list and its entry in the table of ids.
+    const PLACE: usize = std::mem::size_of::<PendingDoc>() + std::mem::size_of::<(Box<str>, IdEntry)>();
+
     fn held(id: &str, source: &[u8], doc: &ParsedDoc) -> usize {
-        const PLACE: usize = std::mem::size_of::<PendingDoc>() + std::mem::size_of::<(Box<str>, IdEntry)>();
-        PLACE + source.len() + 2 * id.len() + doc.bytes()
+        Self::PLACE + source.len() + 2 * id.len() + doc.bytes()
     }
 }
 
@@ -2314,6 +2315,12 @@ pub struct NewDoc {
     pub auto_id: bool,
 }
 
+impl NewDoc {
+    /// What a document of a bulk takes, beside its text, its values and its `_id`, on the way from the request into the
+    /// buffer of its shard: it is put into some lists one after the other, of which the last two grow by doubling.
+    pub const HANDED_ON: usize = 5 * std::mem::size_of::<NewDoc>() + 4 * PendingDoc::PLACE + 200;
+}
+
 pub struct ShardWrite {
     /// seq_no up to which operations were published by the last refresh, inclusive
     published_seq: u64,
@@ -2540,7 +2547,8 @@ impl std::ops::DerefMut for MappingWrite<'_> {
 pub struct Index {
     pub name: String,
     pub uuid: String,
-    pub settings: Arc<RwLock<Settings>>,
+    /// (replaced as a whole: who writes them down needs no copy)
+    pub settings: Arc<RwLock<Arc<Settings>>>,
     pub mapping: MappingCell,
     pub analyzers: Arc<Registry>,
     pub shards: Vec<Shard>,
@@ -2990,6 +2998,28 @@ impl Index {
         self.update_mapping(body, |generation, copy| self.adopt(generation, copy))
     }
 
+    /// Changes the settings of all these indices as `v` says, or of none.
+    pub fn change_settings(list: &[Arc<Index>], v: &J) -> EsResult<()> {
+        let failed = || EsError::new(500, "exception", "settings lock");
+        let changed = |now: &Settings| {
+            let mut s = now.clone();
+            s.update(v)?;
+            Ok::<_, EsError>(Arc::new(s))
+        };
+        let mut new = Vec::with_capacity(list.len());
+        for i in list {
+            let now = Arc::clone(&*i.settings.read().map_err(|_| failed())?);
+            new.push((i, changed(&now)?, now));
+        }
+        crate::memgov::commit();
+        for (i, s, was) in new {
+            let mut now = i.settings.write().map_err(|_| failed())?;
+            // (another request may have changed them meanwhile)
+            *now = if Arc::ptr_eq(&now, &was) { s } else { changed(&now)? };
+        }
+        Ok(())
+    }
+
     /// Builds the analyzers from `files` and keeps them.
     pub fn set_analysis_files(&self, files: crate::analysis_files::Files) -> EsResult<()> {
         let failed = |_| EsError::new(500, "exception", "settings lock");
@@ -3005,7 +3035,7 @@ impl Index {
             let mut settings = self.settings.write().map_err(|_| failed(()))?;
             // (changed by another request meanwhile: once more)
             if settings.analysis == analysis && settings.analysis_version == version {
-                settings.analysis_files = files;
+                Arc::make_mut(&mut settings).analysis_files = files;
                 self.analyzers.replace(analyzers);
                 return Ok(());
             }
@@ -3071,7 +3101,7 @@ impl Index {
         Ok(Index {
             name: name.to_string(),
             uuid: settings.uuid.clone(),
-            settings: Arc::new(RwLock::new(settings)),
+            settings: Arc::new(RwLock::new(Arc::new(settings))),
             mapping: MappingCell::new(mapping),
             analyzers: Arc::new(analyzers),
             shards,
@@ -4902,6 +4932,20 @@ impl Index {
         }
         // (a previous version still in the buffer is skipped when the buffer is written out: checked by ids)
         let pi = w.next_pending();
+        // (they grow by doubling. That is a part of the buffer, which has a limit: nobody is asked for it)
+        let grows = |full: bool, n: usize, each: usize| if full { 2 * n.max(8) * each } else { 0 };
+        let (docs, ids) = (&w.pending, &w.ids);
+        crate::memgov::granted(
+            grows(
+                docs.len() == docs.capacity(),
+                docs.len(),
+                std::mem::size_of::<PendingDoc>(),
+            ) + grows(
+                ids.len() == ids.capacity(),
+                2 * ids.len(),
+                std::mem::size_of::<(Box<str>, IdEntry)>() + 1,
+            ),
+        );
         w.pending_bytes += PendingDoc::held(&id, &source, &doc);
         w.pending.push(PendingDoc {
             id: id.clone(),
@@ -5020,12 +5064,15 @@ impl Index {
                     seq_no,
                     version,
                 }) => {
-                    if let Some(st) = w.flushed.iter().find(|x| x.seg.id == s) {
-                        return Ok(Some((st.seg.source(r)?, seq_no, version)));
-                    }
+                    // (nothing is read with the lock: the document may be a large one, and the reading is refused where
+                    // there is no room for it, which is not done to a thread that holds a lock)
+                    let flushed = w.flushed.iter().find(|x| x.seg.id == s).map(|st| st.seg.clone());
                     // (before the lock goes: a merge may replace the segment after)
                     let snap = shard.snapshot();
                     drop(w);
+                    if let Some(seg) = flushed {
+                        return Ok(Some((seg.source(r)?, seq_no, version)));
+                    }
                     if let Some(st) = snap.segs.iter().find(|x| x.seg.id == s) {
                         return Ok(Some((st.seg.source(r)?, seq_no, version)));
                     }
@@ -6993,23 +7040,25 @@ impl<'a> ColRows<'a> {
 #[must_use]
 pub struct CatalogWrite<'a> {
     new: Catalog,
-    at: &'a RwLock<Catalog>,
+    at: &'a RwLock<Arc<Catalog>>,
     _turn: std::sync::MutexGuard<'a, ()>,
 }
 
 impl<'a> CatalogWrite<'a> {
-    pub fn new(at: &'a RwLock<Catalog>, turn: &'a cdb_common::sync::Turn) -> CatalogWrite<'a> {
+    pub fn new(at: &'a RwLock<Arc<Catalog>>, turn: &'a cdb_common::sync::Turn) -> CatalogWrite<'a> {
         let _turn = turn.wait();
-        let new = at.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let now = at.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let new = Catalog::clone(&now);
         CatalogWrite { new, at, _turn }
     }
 
     /// Puts the changed catalog in place, and every index learns the names it goes by.
     pub fn put(self) {
         let names = self.new.new_names();
+        let new = Arc::new(self.new);
         crate::memgov::commit();
         let mut now = self.at.write().unwrap_or_else(|p| p.into_inner());
-        let old = std::mem::replace(&mut *now, self.new);
+        let old = std::mem::replace(&mut *now, new);
         for (i, names) in names {
             *i.names.write().unwrap_or_else(|p| p.into_inner()) = names;
         }

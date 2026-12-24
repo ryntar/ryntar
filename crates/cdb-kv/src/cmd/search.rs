@@ -119,10 +119,45 @@ pub struct Ft {
     tidy_at: usize,
     /// The documents of each index as last built, brought up to date by each query.
     cache: HashMap<String, Cache>,
+    recent: Recent,
     /// The index that is built for a command now ([`ahead`]): that is memory of the command, as its reply is, and no cache.
     /// It is not in [`Ft::mem`], and stays when the caches go: a query is answered also where there is no room to keep it.
     building: Option<String>,
     line: Line,
+}
+
+/// The keys written or expired last, once for all indexes, by the ids they got then: each [`Cache`] knows how far it has
+/// come. (A list for each index would be as many copies of a key as there are indexes, made after the command that wrote
+/// it can be refused.)
+#[derive(Default)]
+struct Recent {
+    keys: std::collections::VecDeque<(u64, Bytes)>,
+    bytes: usize,
+    /// With so many of them [`Ft::trim`] looks for what nobody needs.
+    look_at: usize,
+}
+
+impl Recent {
+    const FEW: usize = 1000;
+    const BYTES: usize = 1 << 20;
+
+    fn mem(k: &[u8]) -> usize {
+        64 + k.len()
+    }
+
+    fn push(&mut self, id: u64, k: Bytes) {
+        self.bytes += Self::mem(&k);
+        self.keys.push_back((id, k));
+    }
+
+    /// Those that came after `seen`.
+    fn after(&self, seen: u64) -> impl ExactSizeIterator<Item = &(u64, Bytes)> {
+        self.keys.range(self.keys.partition_point(|(id, _)| *id <= seen)..)
+    }
+
+    fn last(&self) -> u64 {
+        self.keys.back().map_or(0, |(id, _)| *id)
+    }
 }
 
 /// The id of each key, in many small tables: one grows at a time, by little, and is gone through by itself.
@@ -170,7 +205,9 @@ struct Cache {
     keys: FxHashMap<Bytes, Cached>,
     by_id: BTreeMap<u64, Arc<Doc>>,
     st: Stats,
-    /// Keys written or expired since the last query.
+    /// The keys in [`Ft::recent`] up to this id are looked at.
+    seen: u64,
+    /// What a transaction wrote that asked in the middle of it.
     dirty: HashSet<Bytes>,
     /// Keys with an expiry, by when: they leave at their time without a write.
     volatile: BTreeSet<(i64, Bytes)>,
@@ -339,21 +376,45 @@ impl Ft {
             if self.idx.values().any(|i| i.prefixes.iter().any(|p| k.starts_with(p))) {
                 self.next += 1;
                 self.ids.insert(k.clone(), self.next);
-                for (name, c) in self.cache.iter_mut() {
-                    if self
-                        .idx
-                        .get(name)
-                        .is_some_and(|i| i.prefixes.iter().any(|p| k.starts_with(p)))
-                    {
-                        c.dirty.insert(k.clone());
-                    }
+                if !self.cache.is_empty() {
+                    self.recent.push(self.next, k.clone());
                 }
             }
         }
-        // (an index nobody asks while its keys are written is built again when asked)
-        let building = self.building.as_ref();
-        self.cache
-            .retain(|n, c| c.dirty.len() < 100_000 || c.dirty.len() < c.keys.len() || building == Some(n));
+        if self.recent.keys.len() >= self.recent.look_at.max(Recent::FEW) || self.recent.bytes >= Recent::BYTES {
+            self.trim();
+        }
+    }
+
+    /// Forgets the recent keys that every index has looked at, and those that were written again since.
+    fn trim(&mut self) {
+        let r = &mut self.recent;
+        let seen = |cache: &HashMap<String, Cache>| cache.values().map(|c| c.seen).min().unwrap_or(u64::MAX);
+        let forget = |r: &mut Recent, to: u64| {
+            while let Some((_, k)) = r.keys.pop_front_if(|(id, _)| *id <= to) {
+                r.bytes -= Recent::mem(&k);
+            }
+        };
+        forget(r, seen(&self.cache));
+        if r.keys.len() >= r.look_at.max(Recent::FEW) {
+            let (ids, bytes) = (&self.ids, &mut r.bytes);
+            r.keys.retain(|(id, k)| {
+                let last = ids.get(k).is_none_or(|i| i == *id);
+                *bytes -= if last { 0 } else { Recent::mem(k) };
+                last
+            });
+            // (an index nobody asks while its keys are written is built again when asked)
+            let building = self.building.as_ref();
+            self.cache.retain(|n, c| {
+                let behind = r.after(c.seen).len();
+                behind < 100_000 || behind < c.keys.len() || building == Some(n)
+            });
+            forget(r, seen(&self.cache));
+            r.look_at = 2 * r.keys.len();
+        }
+        if r.keys.capacity() > 4 * r.keys.len().max(Recent::FEW) {
+            r.keys.shrink_to_fit();
+        }
     }
 
     /// What is kept of the indexes takes this many bytes.
@@ -362,7 +423,8 @@ impl Ft {
             .iter()
             .filter(|(n, _)| self.building.as_ref() != Some(*n))
             .map(|(_, c)| c.mem)
-            .sum()
+            .sum::<usize>()
+            + self.recent.bytes
     }
 
     /// Forgets what is kept of the indexes; the next query builds it again.
@@ -374,6 +436,7 @@ impl Ft {
             .cloned()
             .collect();
         let old = kept.iter().filter_map(|n| self.cache.remove(n)).collect();
+        self.trim();
         kv.ft_mem.store(self.mem(), std::sync::atomic::Ordering::Relaxed);
         old
     }
@@ -391,6 +454,7 @@ impl Ft {
     /// Forgets what was built for an index (made, changed or dropped).
     pub fn forget(&mut self, name: &str) {
         self.cache.remove(name);
+        self.trim();
     }
 }
 
@@ -410,6 +474,7 @@ pub(crate) fn tidy(kv: &crate::Kv) {
         let mut ft = lock();
         if ft.idx.is_empty() {
             ft.ids = Ids::default();
+            ft.recent = Recent::default();
         }
         kv.ft_mem.store(ft.mem(), std::sync::atomic::Ordering::Relaxed);
         if ft.ids.len <= ft.tidy_at.max(1000) {
@@ -904,7 +969,7 @@ fn update(c: &mut Ctx, ix: &Index, ft: &mut Ft, until: &Until) -> Result<bool, R
     let mut others: usize = ft.cache.values().map(|c| c.mem).sum();
     kv.ft_mem.store(ft.mem(), Relaxed);
     let building = ft.building.as_ref();
-    let (ids, next, caches) = (&mut ft.ids, &mut ft.next, &mut ft.cache);
+    let (ids, next, caches, recent) = (&mut ft.ids, &mut ft.next, &mut ft.cache, &ft.recent);
     let mine = |k: &[u8]| ix.prefixes.iter().any(|p| k.starts_with(p)) && crate::dbs::is_of(0, k);
     let mut fits = |cache: &Cache| {
         if cache.mem.saturating_add(others) > most && others > 0 {
@@ -930,6 +995,7 @@ fn update(c: &mut Ctx, ix: &Index, ft: &mut Ft, until: &Until) -> Result<bool, R
         todo.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
         cache.mem += todo.iter().map(|(_, k)| todo_mem(k)).sum::<usize>();
         cache.todo = Some(todo);
+        cache.seen = recent.last();
     }
     loop {
         while let Some((id, k)) = cache.todo.as_mut().and_then(Vec::pop) {
@@ -949,7 +1015,7 @@ fn update(c: &mut Ctx, ix: &Index, ft: &mut Ft, until: &Until) -> Result<bool, R
                 break;
             }
         }
-        if !whole || !done || cache.dirty.is_empty() {
+        if !whole || !done || cache.dirty.is_empty() && recent.last() <= cache.seen {
             break;
         }
         // (the keys written since the last query, or since this one began with them: they are put in order once,
@@ -958,6 +1024,11 @@ fn update(c: &mut Ctx, ix: &Index, ft: &mut Ft, until: &Until) -> Result<bool, R
             .into_iter()
             .map(|k| (ids.get(&k).unwrap_or(0), k))
             .collect();
+        let new = recent
+            .after(cache.seen)
+            .filter(|(id, k)| mine(k) && ids.get(k).is_none_or(|i| i == *id));
+        todo.extend(new.cloned());
+        cache.seen = recent.last();
         todo.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
         cache.mem += todo.iter().map(|(_, k)| todo_mem(k)).sum::<usize>();
         cache.todo = Some(todo);
@@ -1159,7 +1230,10 @@ pub(crate) fn ahead<'a>(kv: &'a crate::Kv, a: &[Bytes]) -> Result<Built<'a>, Rep
             // (what is there needs only its changes)
             let known = cache.is_some_and(|c| c.built);
             // (the time of a part may end with its last document: the next one sees that there is nothing left)
-            let no_work = |c: &Cache| c.todo.as_ref().is_some_and(Vec::is_empty) && c.dirty.len() < FEW;
+            let recent = &ft.recent;
+            let no_work = |c: &Cache| {
+                c.todo.as_ref().is_some_and(Vec::is_empty) && c.dirty.len() + recent.after(c.seen).len() < FEW
+            };
             let ready = known && cache.is_some_and(no_work);
             if !ft.idx.contains_key(&name) || ready && ft.building.as_ref() != Some(&name) {
                 Now::Done
@@ -2949,7 +3023,9 @@ fn save(c: &mut Ctx, ix: &Index) -> Result<(), Reply> {
     let k = format!("{META_PREFIX}{}", ix.name);
     // (it stays, here and in the metadata, and is no key that counts. A small one is not refused by itself)
     if !c.loading {
-        crate::refuse::kept(6 * v.len() + 1000)?;
+        // (and it is read back from there as a tree)
+        let n = ix.args.iter().map(Vec::len).sum::<usize>();
+        crate::refuse::kept(6 * v.len() + 300 * n + 1000)?;
     }
     crate::refuse::commit();
     c.kv.meta_local(&k, Some(v.as_str().into()));

@@ -1026,7 +1026,7 @@ fn local_meta(i: &Index) -> EsResult<Defined> {
         routing: vec![],
         routed: s.routed,
         analysis_version: s.analysis_version,
-        analysis_files: s.analysis_files,
+        analysis_files: s.analysis_files.clone(),
     };
     Ok(Defined::Local {
         meta: Box::new(meta),

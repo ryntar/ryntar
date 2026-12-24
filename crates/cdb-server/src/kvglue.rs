@@ -458,10 +458,7 @@ fn stale_docs(core: &Core, kv: &cdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
             let gone = hits.iter().filter_map(|h| h["_id"].as_str()).filter(|id| {
                 let k = id.as_bytes();
                 // (a key that is not UTF-8 has another text as its id: it is not known here)
-                k.starts_with(&prefix)
-                    && !id.contains(char::REPLACEMENT_CHARACTER)
-                    && kv.holds(k)
-                    && kv.hash_doc(k).is_none()
+                k.starts_with(&prefix) && !id.contains(char::REPLACEMENT_CHARACTER) && kv.holds(k) && !kv.has_hash(k)
             });
             let gone: Vec<HashChange> = gone
                 .map(|id| HashChange {
@@ -542,14 +539,20 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
             look.remove(0);
             let over = || stop.load(Ordering::Relaxed) || kv.repl.replica.load(Ordering::Relaxed);
             walk = since(walk);
-            if !stale_docs(&core, &kv, &over, &mut |gone| p.add(gone, true)) && !over() {
+            // (this thread is no request: what it reads is refused like that of one, and read again later)
+            let whole = || Ok(stale_docs(&core, &kv, &over, &mut |gone| p.add(gone, true)));
+            if !crate::api::guarded_reading(whole).unwrap_or(false) && !over() {
                 look.push(std::time::Instant::now() + Duration::from_secs(10));
             }
         }
         if let Some((from, at)) = walk.filter(|_| p.is_empty()) {
-            let (part, next) = kv.hashes(None, from, at);
-            walk = next.map(|at| (from, at));
-            p.add(part, true);
+            match crate::api::guarded_reading(|| Ok(kv.hashes(None, from, at))) {
+                Ok((part, next)) => {
+                    walk = next.map(|at| (from, at));
+                    p.add(part, true);
+                }
+                Err(_) => std::thread::sleep(PAUSE),
+            }
         }
         let batch = p.take(1000);
         if batch.is_empty() {
@@ -804,6 +807,33 @@ fn sink_part(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
     }
 }
 
+/// The most sinks, and declared indexes, and the longest name of a stream or prefix of one. All of them are copied each time
+/// the thread of the sinks, or a write to a hash, looks at them.
+const MOST_DECLARED: usize = 1_000;
+const LONGEST_NAME: usize = 4_096;
+
+/// Why one more of `there` cannot be declared under `name`, for the keys `keys`.
+fn declared<'a>(name: &str, what: &str, keys: &str, mut there: impl ExactSizeIterator<Item = &'a str>) -> EsResult<()> {
+    if name.len() > 255 {
+        return Err(EsError::illegal(format!(
+            "a name of {} bytes is longer than 255",
+            name.len()
+        )));
+    }
+    if keys.len() > LONGEST_NAME {
+        return Err(EsError::illegal(format!(
+            "[{what}] is {} bytes, more than {LONGEST_NAME}",
+            keys.len()
+        )));
+    }
+    if there.len() >= MOST_DECLARED && !there.any(|n| n == name) {
+        return Err(EsError::illegal(format!(
+            "there are {MOST_DECLARED} of them, the most there can be"
+        )));
+    }
+    Ok(())
+}
+
 fn sinks_of(kv: &cdb_kv::Kv) -> Vec<Sink> {
     kv.meta_of("sink:")
         .into_iter()
@@ -832,7 +862,13 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
             continue;
         }
         let mut moved = 0;
-        for s in sinks_of(&kv) {
+        // (as all of its work: where there is no memory for it, it comes later)
+        let Ok(all) = crate::memgov::job(|| Ok(sinks_of(&kv))) else {
+            drop(c);
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        };
+        for s in all {
             // (twice as long each time, up to half a minute)
             let failed = waits.get(&s.name).copied();
             if failed.is_some_and(|(t, n)| t.elapsed() < Duration::from_millis(500 << n)) {
@@ -2376,6 +2412,11 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     crate::http::error_body(e.status, &e.typ, &e.reason),
                 ));
             }
+            let there = kv.indices();
+            if let Err(e) = declared(name, "prefix", prefix, there.iter().map(|(n, _)| n.as_str())) {
+                return Some(err(e.status, &e.typ, e.reason));
+            }
+            drop(there);
             kv.declare_index(name, prefix.as_bytes());
             let mut n = 0;
             let (mut errors, mut lost) = (Vec::new(), 0);
@@ -2436,6 +2477,13 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     "[stream] and [index] are required",
                 ));
             };
+            let there = kv.meta_of("sink:");
+            let checked = crate::api::valid_index_name(index)
+                .and_then(|()| declared(name, "stream", stream, there.iter().map(|(n, _)| n.as_str())));
+            if let Err(e) = checked {
+                return Some(err(e.status, &e.typ, e.reason));
+            }
+            drop(there);
             if !kv.holds(stream.as_bytes()) {
                 return Some(err(
                     400,

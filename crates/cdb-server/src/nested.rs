@@ -34,7 +34,7 @@ fn limit_of(settings: &Settings, key: &str, default: u64) -> u64 {
 }
 
 /// `index.mapping.nested_objects.limit`: nested objects one document may hold, over all its nested fields.
-pub fn objects_limit(settings: &cdb_common::sync::RwLock<Settings>) -> u64 {
+pub fn objects_limit(settings: &cdb_common::sync::RwLock<std::sync::Arc<Settings>>) -> u64 {
     match settings.read() {
         Ok(s) => limit_of(&s, "index.mapping.nested_objects.limit", 10_000),
         Err(_) => 10_000,
@@ -1884,7 +1884,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cdb-nested-{}", crate::util::new_id()));
         let idx = index(&dir);
         if let Ok(mut s) = idx.settings.write() {
-            s.update(&json!({"index.mapping.nested_objects.limit": 2}))
+            std::sync::Arc::make_mut(&mut s)
+                .update(&json!({"index.mapping.nested_objects.limit": 2}))
                 .expect("settings");
         }
         assert!(idx.parse_doc(&json!({"a": [{"k": "x"}, {"k": "y", "c": []}]})).is_ok());

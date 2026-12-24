@@ -5,6 +5,7 @@ use crate::error::{EsError, EsResult};
 use crate::exec;
 use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
+use crate::masks::Masks;
 use crate::query::{self, ShardCtx, Q};
 use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
@@ -123,10 +124,7 @@ pub struct Cand {
 pub enum SourceFilter {
     All,
     None,
-    Filter {
-        includes: Vec<String>,
-        excludes: Vec<String>,
-    },
+    Filter { includes: Masks, excludes: Masks },
 }
 
 #[derive(Clone, Debug)]
@@ -518,30 +516,15 @@ fn check_tags(opts: &J, path: &[&str]) -> EsResult<()> {
     Err(EsError::parsing(what).at_end(path))
 }
 
-/// The most wildcards of a `_source`: each is compared with every member of every document of the answer. (Elasticsearch
-/// makes an automaton of them, and refuses one that is too complex.)
-const MAX_MASKS: usize = 4_096;
-
 impl SourceFilter {
-    /// Every filter that a request gives goes through here.
-    pub(crate) fn checked(self) -> EsResult<SourceFilter> {
-        if let SourceFilter::Filter { includes, excludes } = &self {
-            let n = includes.iter().chain(excludes).filter(|p| p.contains('*')).count();
-            if n > MAX_MASKS {
-                return Err(EsError::illegal(format!(
-                    "[_source] has [{n}] patterns, the most is [{MAX_MASKS}]"
-                )));
-            }
-        }
-        Ok(self)
+    /// Every filter that a request gives is made here.
+    pub(crate) fn of(includes: Vec<String>, excludes: Vec<String>) -> EsResult<SourceFilter> {
+        let (includes, excludes) = crate::masks::pair(includes, excludes)?;
+        Ok(SourceFilter::Filter { includes, excludes })
     }
 }
 
 fn parse_source(v: Option<&J>) -> EsResult<SourceFilter> {
-    parse_masks(v)?.checked()
-}
-
-fn parse_masks(v: Option<&J>) -> EsResult<SourceFilter> {
     let list = |x: Option<&J>| -> Vec<String> {
         match x {
             Some(J::String(s)) => vec![s.clone()],
@@ -552,14 +535,11 @@ fn parse_masks(v: Option<&J>) -> EsResult<SourceFilter> {
     Ok(match v {
         None | Some(J::Bool(true)) => SourceFilter::All,
         Some(J::Bool(false)) => SourceFilter::None,
-        Some(J::String(_)) | Some(J::Array(_)) => SourceFilter::Filter {
-            includes: list(v),
-            excludes: vec![],
-        },
-        Some(J::Object(m)) => SourceFilter::Filter {
-            includes: list(m.get("includes").or(m.get("include"))),
-            excludes: list(m.get("excludes").or(m.get("exclude"))),
-        },
+        Some(J::String(_)) | Some(J::Array(_)) => SourceFilter::of(list(v), vec![])?,
+        Some(J::Object(m)) => SourceFilter::of(
+            list(m.get("includes").or(m.get("include"))),
+            list(m.get("excludes").or(m.get("exclude"))),
+        )?,
         Some(_) => return Err(EsError::parsing("[_source] malformed")),
     })
 }
@@ -3388,124 +3368,14 @@ pub fn filter_source(src: &J, f: &SourceFilter) -> Option<J> {
         SourceFilter::None => None,
         SourceFilter::Filter { includes, excludes } => {
             let mut path = String::new();
-            if includes.len() + excludes.len() <= FEW_MASKS {
-                let (inc, exc) = (Few(includes), Few(excludes));
-                return Some(filter_obj(src, &mut path, &inc, &exc));
-            }
-            crate::util::names_of_all(|| {
-                let (inc, exc) = (Many::new(includes), Many::new(excludes));
-                Some(filter_obj(src, &mut path, &inc, &exc))
-            })
+            Some(filter_obj(src, &mut path, includes, excludes))
         }
     }
-}
-
-/// So many masks are compared one after another with each member of a document.
-const FEW_MASKS: usize = 32;
-
-/// The includes or the excludes of a `_source`.
-trait Masks {
-    fn none() -> Self;
-    fn is_empty(&self) -> bool;
-    /// Whether one of them is `path`, or a pattern of it.
-    fn meet(&self, path: &str) -> bool;
-    /// Whether `path` lies under one of them.
-    fn above(&self, path: &str) -> bool;
-    /// Whether one of them lies under `path`.
-    fn below(&self, path: &str) -> bool;
-    /// Whether one of them with a wildcard is a pattern of `path`.
-    fn wild(&self, path: &str) -> bool;
-    fn any_wild(&self) -> bool;
-}
-
-struct Few<'a>(&'a [String]);
-
-impl Masks for Few<'_> {
-    fn none() -> Self {
-        Few(&[])
-    }
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-    fn meet(&self, path: &str) -> bool {
-        self.0.iter().any(|m| crate::util::wildcard(m, path))
-    }
-    fn above(&self, path: &str) -> bool {
-        self.0.iter().any(|m| under(path, m))
-    }
-    fn below(&self, path: &str) -> bool {
-        self.0.iter().any(|m| under(m, path))
-    }
-    fn wild(&self, path: &str) -> bool {
-        self.0.iter().any(|m| m.contains('*') && crate::util::wildcard(m, path))
-    }
-    fn any_wild(&self) -> bool {
-        self.0.iter().any(|m| m.contains('*'))
-    }
-}
-
-/// Of many the names are looked up. Putting them in order, and the comparisons with patterns, count for the request as those
-/// with names of fields do ([`crate::util::named`]).
-struct Many<'a> {
-    sorted: Vec<&'a str>,
-    patterns: Vec<&'a str>,
-}
-
-impl<'a> Many<'a> {
-    fn new(masks: &'a [String]) -> Many<'a> {
-        crate::util::name_steps(4 * masks.len());
-        let mut sorted: Vec<&str> = masks.iter().map(String::as_str).collect();
-        sorted.sort_unstable();
-        let patterns = sorted.iter().copied().filter(|m| m.contains(['*', '?'])).collect();
-        Many { sorted, patterns }
-    }
-
-    fn has(&self, path: &str) -> bool {
-        self.sorted.binary_search(&path).is_ok()
-    }
-}
-
-impl Masks for Many<'_> {
-    fn none() -> Self {
-        Many {
-            sorted: Vec::new(),
-            patterns: Vec::new(),
-        }
-    }
-    fn is_empty(&self) -> bool {
-        self.sorted.is_empty()
-    }
-    fn meet(&self, path: &str) -> bool {
-        self.has(path) || self.patterns.iter().any(|p| crate::util::named(p, path))
-    }
-    fn above(&self, path: &str) -> bool {
-        path.match_indices('.').any(|(i, _)| self.has(&path[..i]))
-    }
-    fn below(&self, path: &str) -> bool {
-        // (the first that is not before `path` and a dot)
-        let dot = |m: &&str| m.as_bytes().iter().cmp(path.as_bytes().iter().chain(b".")).is_lt();
-        let at = self.sorted.partition_point(dot);
-        self.sorted.get(at).is_some_and(|m| under(m, path))
-    }
-    fn wild(&self, path: &str) -> bool {
-        self.patterns
-            .iter()
-            .any(|p| p.contains('*') && crate::util::named(p, path))
-    }
-    fn any_wild(&self) -> bool {
-        self.patterns.iter().any(|p| p.contains('*'))
-    }
-}
-
-/// Whether `path` lies under `parent` (`a.b.c` under `a.b`).
-#[inline]
-fn under(path: &str, parent: &str) -> bool {
-    path.len() > parent.len() && path.as_bytes()[parent.len()] == b'.' && path.starts_with(parent)
 }
 
 /// The members of an object that the masks keep. `path` is the dotted path of the object (a buffer the
 /// member names are appended to, so that no string is built per member); an empty `inc` keeps everything.
-fn filter_obj<M: Masks>(v: &J, path: &mut String, inc: &M, exc: &M) -> J {
+fn filter_obj(v: &J, path: &mut String, inc: &Masks, exc: &Masks) -> J {
     let J::Object(m) = v else { return v.clone() };
     let mut out = Map::new();
     let base = path.len();
@@ -3524,7 +3394,7 @@ fn filter_obj<M: Masks>(v: &J, path: &mut String, inc: &M, exc: &M) -> J {
 }
 
 /// One member at `path`: its value as filtered, or `None` when the masks drop it.
-fn filter_member<M: Masks>(x: &J, path: &mut String, inc: &M, exc: &M) -> Option<J> {
+fn filter_member(x: &J, path: &mut String, inc: &Masks, exc: &Masks) -> Option<J> {
     if exc.meet(path) {
         return None;
     }
@@ -3533,12 +3403,12 @@ fn filter_member<M: Masks>(x: &J, path: &mut String, inc: &M, exc: &M) -> Option
         // everything below is included; only the excludes can still remove something
         return Some(match x {
             _ if exc.is_empty() => x.clone(),
-            J::Object(_) => filter_obj(x, path, &M::none(), exc),
+            J::Object(_) => filter_obj(x, path, &Masks::default(), exc),
             J::Array(a) => J::Array(
                 a.iter()
                     .map(|e| {
                         if e.is_object() {
-                            filter_obj(e, path, &M::none(), exc)
+                            filter_obj(e, path, &Masks::default(), exc)
                         } else {
                             e.clone()
                         }
@@ -3649,28 +3519,24 @@ mod source_filter_tests {
                 for e in std::iter::once(None).chain(masks.iter().map(Some)) {
                     let inc = vec![masks[i].to_string(), masks[j].to_string()];
                     let exc: Vec<String> = e.iter().map(|x| x.to_string()).collect();
-                    let got = filter_source(
-                        &doc,
-                        &SourceFilter::Filter {
-                            includes: inc.clone(),
-                            excludes: exc.clone(),
-                        },
-                    );
+                    let got = filter_source(&doc, &SourceFilter::of(inc.clone(), exc.clone()).unwrap());
                     assert_eq!(
                         got,
                         Some(reference(&doc, "", &inc, &exc)),
                         "includes {inc:?} excludes {exc:?}"
                     );
-                    let (many, no) = (Many::new(&inc), Many::new(&exc));
+                    let SourceFilter::Filter { includes, excludes } =
+                        SourceFilter::of(inc.clone(), exc.clone()).unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    let (many, no) = (includes.as_many(), excludes.as_many());
                     let same = filter_obj(&doc, &mut String::new(), &many, &no);
                     assert_eq!(got, Some(same), "as many: includes {inc:?} excludes {exc:?}");
                 }
             }
         }
-        let only_exc = SourceFilter::Filter {
-            includes: vec![],
-            excludes: vec!["ab.cd".into(), "*.a".into()],
-        };
+        let only_exc = SourceFilter::of(vec![], vec!["ab.cd".into(), "*.a".into()]).unwrap();
         assert_eq!(
             filter_source(&doc, &only_exc),
             Some(reference(&doc, "", &[], &["ab.cd".into(), "*.a".into()]))
@@ -3683,10 +3549,11 @@ mod source_filter_tests {
         let filter = |inc: &[&str], exc: &[&str]| {
             filter_source(
                 &doc,
-                &SourceFilter::Filter {
-                    includes: inc.iter().map(|s| s.to_string()).collect(),
-                    excludes: exc.iter().map(|s| s.to_string()).collect(),
-                },
+                &SourceFilter::of(
+                    inc.iter().map(|s| s.to_string()).collect(),
+                    exc.iter().map(|s| s.to_string()).collect(),
+                )
+                .unwrap(),
             )
             .unwrap()
         };

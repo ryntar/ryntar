@@ -67,7 +67,8 @@ impl J {
             + match self {
                 J::Str(s) => 16 + s.len(),
                 J::Arr(a) => 16 + a.iter().map(J::held).sum::<usize>(),
-                J::Obj(o) => 16 + o.iter().map(|(k, v)| 56 + k.len() + v.held()).sum::<usize>(),
+                // (the smallest table has places for a few)
+                J::Obj(o) => 64 + o.iter().map(|(k, v)| 56 + k.len() + v.held()).sum::<usize>(),
                 _ => 0,
             }
     }

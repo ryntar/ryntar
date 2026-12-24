@@ -294,12 +294,14 @@ fn metered(n: isize) {
             TAKEN.set(0);
             return;
         }
+        let soon = STOPPABLE.get();
         with_stop(false, || {
             eprintln!(
-                "{UNSTOPPABLE} {} bytes on `{}`{}{}\n{}",
+                "{UNSTOPPABLE} {} bytes on `{}`{}{}{}\n{}",
                 sum,
                 std::thread::current().name().unwrap_or(""),
                 if must() { ", acknowledged" } else { "" },
+                if soon { ", stoppable" } else { "" },
                 if cdb_common::sync::is_firm() { ", firm" } else { "" },
                 std::backtrace::Backtrace::force_capture()
             )
@@ -349,10 +351,15 @@ pub fn granted(bytes: usize) {
 }
 
 thread_local! {
+    /// Whether a [`command`] runs.
+    static IN_COMMAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`stoppable`].
     static STOPPABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the [`request`] of the thread has asked for with [`reserve`].
     static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What the requests around this one have asked for: a command of a script, or a step of a command, that finds room
+    /// must not find that.
+    static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// See [`request`].
     static PHASE: std::cell::Cell<Phase> = const { std::cell::Cell::new(Phase::None) };
     /// how often a [`request`] of the thread came to a [`commit`]
@@ -420,7 +427,7 @@ fn must_stop(n: usize) -> bool {
     STOPPABLE.set(false);
     // (what follows the commit has its room: a copy made before it must not use that up)
     let kept = if PHASE.get() == Phase::Open { ASKED.get() } else { 0 };
-    let fits = has_room(n.saturating_add(kept));
+    let fits = has_room(n.saturating_add(kept).saturating_add(HELD.get()));
     STOPPABLE.set(true);
     REFUSED.set(!fits);
     !fits
@@ -466,13 +473,20 @@ pub fn request<T>(f: impl FnOnce() -> T) -> T {
         phase: Phase,
         stoppable: bool,
         asked: usize,
+        held: usize,
+        taken: isize,
     }
     impl Drop for Back {
         fn drop(&mut self) {
             let changed = has_changed();
             PHASE.set(self.phase);
             ASKED.set(self.asked);
-            TAKEN.set(0);
+            HELD.set(self.held);
+            // (what the one around it has room for it still has, but for what this one took of it)
+            TAKEN.set(match self.phase {
+                Phase::None => 0,
+                _ => TAKEN.get().max(self.taken),
+            });
             STOPPABLE.set(self.stoppable);
             // (a request within another one: what it changed, that one has changed)
             if changed && matches!(self.phase, Phase::Open | Phase::Changed) {
@@ -480,12 +494,19 @@ pub fn request<T>(f: impl FnOnce() -> T) -> T {
             }
         }
     }
+    let (asked, held) = (ASKED.replace(0), HELD.get());
+    HELD.set(held.saturating_add(asked));
     let _back = Back {
         phase: PHASE.replace(Phase::Open),
         stoppable: STOPPABLE.replace(true),
-        asked: ASKED.replace(0),
+        asked,
+        held,
+        taken: TAKEN.get(),
     };
-    TAKEN.set(0);
+    TAKEN.set(match _back.phase {
+        Phase::None => 0,
+        _ => _back.taken.min(0),
+    });
     // (those of the request before)
     WAITS.set(None);
     VAIN.set(None);
@@ -524,7 +545,7 @@ pub fn reserve(bytes: usize) {
     }
     // (what was asked for before is not taken yet)
     let all = ASKED.get().saturating_add(bytes);
-    if let Err(e) = with_stop(false, || check_room(all, "request")) {
+    if let Err(e) = with_stop(false, || check_room(all.saturating_add(HELD.get()), "request")) {
         raise(e);
     }
     ASKED.set(all);
@@ -602,6 +623,14 @@ pub fn command(f: &mut dyn FnMut()) -> Option<String> {
             LIVE.fetch_add(d.replace(0), Ordering::Relaxed);
         }
     });
+    // (the command runs in no other: a script or a transaction is one, too)
+    struct Outermost(bool);
+    impl Drop for Outermost {
+        fn drop(&mut self) {
+            IN_COMMAND.set(!self.0);
+        }
+    }
+    let outermost = Outermost(!IN_COMMAND.replace(true));
     let mut left = 0;
     let vain = VAIN.get();
     let done = guarded(|| {
@@ -615,7 +644,9 @@ pub fn command(f: &mut dyn FnMut()) -> Option<String> {
         Ok(())
     });
     // (the journal and the replicas get what it did after this: a part of what it takes)
-    TAKEN.set(left);
+    if outermost.0 {
+        TAKEN.set(left);
+    }
     done.err().map(|e| e.reason)
 }
 
@@ -1195,8 +1226,20 @@ pub fn gauges() -> Vec<(&'static str, Vec<(&'static str, String)>, f64)> {
 /// Sets the sizes for `limit` and says so when the memory is less than the server can keep within.
 pub fn init(limit: usize, total: usize) -> Sizes {
     cdb_common::btree::looks_with(|bytes| match bytes {
-        0 => tick("<map>"),
-        n => made(n, "<map>"),
+        0 => {
+            let looks = may_raise();
+            tick("<map>");
+            if looks && is_watched() {
+                TAKEN.set(TAKEN.get().min(0));
+            }
+        }
+        n => {
+            let looks = may_raise();
+            made(n, "<map>");
+            if looks {
+                granted(n);
+            }
+        }
     });
     let s = Sizes::of(limit, total);
     *SIZES.write().unwrap_or_else(|p| p.into_inner()) = s;

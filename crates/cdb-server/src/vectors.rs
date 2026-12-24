@@ -957,14 +957,12 @@ pub fn hit_source(index: &Index, raw: &[u8], filter: &SourceFilter, exclude: Opt
         return Ok(None);
     }
     let mut src: J = serde_json::from_slice(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-    let includes: &[String] = match filter {
+    let includes = match filter {
         SourceFilter::Filter { includes, .. } => includes,
-        _ => &[],
+        _ => &crate::masks::Masks::default(),
     };
     for (f, spec) in fields {
-        let named = includes
-            .iter()
-            .any(|p| crate::util::wildcard(p, &f.path) || f.path.starts_with(&format!("{p}.")));
+        let named = includes.meet(&f.path) || includes.above(&f.path);
         let strip = exclude.unwrap_or(true) && !named;
         // a vector that is not indexed, or of an index that keeps vectors, is in `_source` as written
         let as_written = kept_in_source || spec.is_some_and(|s| s.sim.is_none());
@@ -1226,9 +1224,9 @@ pub fn source_wants_vectors(index: &Index, filter: &SourceFilter, exclude: Optio
     if exclude == Some(false) {
         return true;
     }
-    let includes: &[String] = match filter {
+    let includes = match filter {
         SourceFilter::Filter { includes, .. } => includes,
-        _ => &[],
+        _ => &crate::masks::Masks::default(),
     };
     if includes.is_empty() {
         return false;
@@ -1236,9 +1234,7 @@ pub fn source_wants_vectors(index: &Index, filter: &SourceFilter, exclude: Optio
     let mapping = index.mapping();
     mapping.fields.values().any(|f| {
         (matches!(f.ty, FType::DenseVector(_)) || crate::sparse::is_sparse(f))
-            && includes
-                .iter()
-                .any(|p| crate::util::named(p, &f.path) || f.path.starts_with(&format!("{p}.")))
+            && (includes.meet(&f.path) || includes.above(&f.path))
     })
 }
 

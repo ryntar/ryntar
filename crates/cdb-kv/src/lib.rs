@@ -703,6 +703,13 @@ impl Kv {
         }
     }
 
+    /// Whether there is a hash under `key` now.
+    pub fn has_hash(&self, key: &[u8]) -> bool {
+        let h = self.db.hash(key);
+        let sh = self.db.shard(Db::shard_of(h));
+        sh.get(h, key).is_some_and(|e| matches!(&*e.val, types::Value::Hash(_)))
+    }
+
     pub fn drop_index(&self, name: &str) {
         refuse::commit();
         let _lk = self.db.lock_all();
@@ -1052,6 +1059,8 @@ impl Kv {
         if recs.is_empty() {
             return 0;
         }
+        // (a record is there whole, for the replicas and in the journal, or the bytes after it are read wrong)
+        let _firm = cdb_common::sync::Firm::new();
         // (a delivery from a group counts once, as in Redis; the pending-entry updates it journals do not count)
         let xpel = recs
             .iter()
@@ -1211,6 +1220,8 @@ impl Kv {
             };
             let lk = self.db.lock(std::iter::once(key.as_slice()));
             let mut c = Ctx::new(self, lk, now_ms());
+            // (from the change to its record nothing ends it, whoever needs the room)
+            let firm = cdb_common::sync::Firm::new();
             if c.del(&key) {
                 c.fx.journal.push(vec![b"DEL".to_vec(), key.clone()]);
                 c.notify(note::EVICTED, "evicted", &key);
@@ -1223,6 +1234,7 @@ impl Kv {
             self.journal(&c.fx.journal);
             let fx = std::mem::take(&mut c.fx);
             drop(c);
+            drop(firm);
             self.post(fx);
         }
         Ok(())
@@ -1407,7 +1419,7 @@ impl Kv {
             // them must not be taken for all of them)
             self.repl.reset("", 0);
         }
-        let done = refuse::accepted(|| self.replace_all(paths, o));
+        let done = refuse::whole(|| refuse::accepted(|| self.replace_all(paths, o)));
         // (there may be less memory by now than it seemed. Half of the keys would pass for all of them)
         match &done {
             Err(_) if o.loading => self.give_up_copy(),

@@ -185,7 +185,7 @@ fn flag(i: &Index, key: &str) -> bool {
     setting_str(i, key).as_deref() == Some("true")
 }
 
-fn update(srv: &Server, i: &Index, v: J) -> EsResult<()> {
+fn update(srv: &Server, i: &Arc<Index>, v: J) -> EsResult<()> {
     srv.update_settings_shared(i, &v)
 }
 

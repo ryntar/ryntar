@@ -696,6 +696,14 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
         ));
     }
     // (validated as a whole first: a refused setting changes nothing)
+    let text = |v: &J| match v {
+        J::String(s) => J::String(s.clone()),
+        other => J::String(other.to_string()),
+    };
+    // (and the answer is made first: a long name above many settings is a copy of it in each of theirs, and nothing is
+    // refused any more once the first section is changed)
+    let mut out = json!({"acknowledged": true, "persistent": {}, "transient": {}});
+    let mut changes = Vec::new();
     for section in ["persistent", "transient"] {
         let Some(change) = o.get(section) else { continue };
         let mut flat = crate::btree::BTreeMap::new();
@@ -708,16 +716,21 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
             };
             check_cluster_setting(section, k, &text)?;
         }
-    }
-    let mut out = json!({"acknowledged": true, "persistent": {}, "transient": {}});
-    for section in ["persistent", "transient"] {
-        let Some(change) = o.get(section) else { continue };
-        let mut flat = crate::btree::BTreeMap::new();
-        flatten("", change, &mut flat);
-        let text = |v: &J| match v {
-            J::String(s) => J::String(s.clone()),
-            other => J::String(other.to_string()),
+        let applied: Map<String, J> = flat
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.clone(), text(v)))
+            .collect();
+        let applied = J::Object(applied);
+        out[section] = if req.flag("flat_settings") {
+            applied
+        } else {
+            nest(&applied)
         };
+        changes.push((section, flat));
+    }
+    let answer = ok(out)?;
+    for (section, flat) in changes {
         srv.meta_change("cluster_settings", section, |stored| {
             let mut current: Map<String, J> = stored.and_then(|v| v.as_object().cloned()).unwrap_or_default();
             for (k, v) in &flat {
@@ -735,19 +748,8 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
             }
             Ok(J::Object(current))
         })?;
-        let applied: Map<String, J> = flat
-            .iter()
-            .filter(|(_, v)| !v.is_null())
-            .map(|(k, v)| (k.clone(), text(v)))
-            .collect();
-        let applied = J::Object(applied);
-        out[section] = if req.flag("flat_settings") {
-            applied
-        } else {
-            nest(&applied)
-        };
     }
-    ok(out)
+    Ok(answer)
 }
 
 /// `GET /_cluster/state[/{metrics}[/{indices}]]` of a single node.

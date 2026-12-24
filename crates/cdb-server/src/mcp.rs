@@ -22,7 +22,7 @@ use crate::embed::Core;
 use crate::http::{Request, Response};
 use crate::routes::Database;
 use crate::settings::McpConfig;
-use crate::util::object;
+use crate::util::{object, shortened};
 use cdb_common::sync::{Arc, Mutex};
 use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -174,10 +174,16 @@ fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits:
                 };
                 json!({"content": [{"type": "text", "text": text}], "isError": !ok})
             }
-            Some(other) => return Some(rpc_error(&id, -32602, format!("unknown tool [{other}]"))),
+            Some(other) => return Some(rpc_error(&id, -32602, format!("unknown tool [{}]", shortened(other)))),
             None => return Some(rpc_error(&id, -32602, "[name] is required")),
         },
-        other => return Some(rpc_error(&id, -32601, format!("method [{other}] not found"))),
+        other => {
+            return Some(rpc_error(
+                &id,
+                -32601,
+                format!("method [{}] not found", shortened(other)),
+            ))
+        }
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
@@ -219,7 +225,12 @@ const PRELUDE: &str = r#"
   delete g.__es; delete g.__redis; delete g.__log; delete g.__room;
   const { parse, stringify } = JSON, S = String, E = Error, R = RangeError;
   const call = Reflect.apply, slice = String.prototype.slice;
-  const cut = (s, n) => s.length > n ? call(slice, s, [0, n]) : s;
+  const unit = String.prototype.charCodeAt;
+  const cut = (s, n) => {
+    if (s.length <= n) return s;
+    const last = call(unit, s, [n - 1]);
+    return call(slice, s, [0, last >= 0xD800 && last < 0xDC00 ? n - 1 : n]);
+  };
   const text = (x, n, what) => {
     const s = S(x);
     if (s.length > n) throw new R(what + " is " + s.length + " characters, more than " + n);

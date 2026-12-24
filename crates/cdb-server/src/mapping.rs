@@ -1574,7 +1574,9 @@ impl Mapping {
         if self.weight < 1 << 20 {
             return Ok(());
         }
-        crate::memgov::check_room(2 * self.weight, "mapping")
+        crate::memgov::check_room(2 * self.weight, "mapping")?;
+        crate::memgov::granted(2 * self.weight);
+        Ok(())
     }
 
     /// Type for a new field from a document value (dynamic: true), taking dynamic_templates into account.

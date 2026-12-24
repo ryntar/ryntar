@@ -104,7 +104,7 @@ struct Scroll {
 
 pub struct Server {
     pub conf: ServerConf,
-    pub catalog: RwLock<Catalog>,
+    pub catalog: RwLock<Arc<Catalog>>,
     /// the changes of the catalog, one after another (see [`crate::index::CatalogWrite`])
     changing: cdb_common::sync::Turn,
     pub storage: Arc<dyn Storage>,
@@ -402,6 +402,15 @@ pub(crate) fn guarded_reading<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T>
     crate::memgov::guarded(|| crate::memgov::stoppable(f))
 }
 
+/// Whether an operation was refused only for now, for want of memory: its client sends it again.
+pub(crate) fn short_of_memory(e: &EsError) -> bool {
+    e.status == 429
+        && matches!(
+            e.typ.as_str(),
+            "circuit_breaking_exception" | "es_rejected_execution_exception"
+        )
+}
+
 use crate::util::parse_keep_alive;
 
 /// `index.max_result_window` of the strictest target (Elasticsearch checks it per index).
@@ -567,7 +576,7 @@ impl Server {
     ) -> Self {
         Server {
             conf,
-            catalog: RwLock::new(Catalog::default()),
+            catalog: RwLock::default(),
             changing: Default::default(),
             storage,
             cache,
@@ -589,7 +598,7 @@ impl Server {
         self
     }
 
-    pub(crate) fn cat(&self) -> cdb_common::sync::RwLockReadGuard<'_, Catalog> {
+    pub(crate) fn cat(&self) -> cdb_common::sync::RwLockReadGuard<'_, Arc<Catalog>> {
         match self.catalog.read() {
             Ok(c) => c,
             Err(p) => p.into_inner(),
@@ -905,20 +914,16 @@ impl Server {
             mapping: &'a Mapping,
             generation: u64,
         }
-        // (the lock is not held while the disk is written; the copies share the bodies)
-        let (indices, aliases, templates, meta) = {
-            let cat = self.cat();
-            let indices: Vec<(String, Arc<Index>)> = cat.indices.iter().map(|(n, i)| (n.clone(), i.clone())).collect();
-            (indices, cat.aliases.clone(), cat.templates.clone(), cat.meta.clone())
-        };
+        // (the lock is not held while the disk is written, and nothing is copied: this comes after the change)
+        let cat = Arc::clone(&self.cat());
         w.write_all(b"{\"indices\":{")?;
-        for (i, (name, index)) in indices.iter().enumerate() {
+        for (i, (name, index)) in cat.indices.iter().enumerate() {
             if i > 0 {
                 w.write_all(b",")?;
             }
             serde_json::to_writer(&mut *w, name)?;
             w.write_all(b":")?;
-            let settings = index.settings.read().unwrap_or_else(|p| p.into_inner()).clone();
+            let settings = Arc::clone(&index.settings.read().unwrap_or_else(|p| p.into_inner()));
             let (generation, mapping) = index.mapping.stamped();
             serde_json::to_writer(
                 &mut *w,
@@ -930,11 +935,11 @@ impl Server {
             )?;
         }
         w.write_all(b"},\"aliases\":")?;
-        serde_json::to_writer(&mut *w, &aliases)?;
+        serde_json::to_writer(&mut *w, &cat.aliases)?;
         w.write_all(b",\"templates\":")?;
-        serde_json::to_writer(&mut *w, &templates)?;
+        serde_json::to_writer(&mut *w, &cat.templates)?;
         w.write_all(b",\"meta\":")?;
-        serde_json::to_writer(&mut *w, &meta)?;
+        serde_json::to_writer(&mut *w, &cat.meta)?;
         w.write_all(b"}")
     }
 
@@ -2239,16 +2244,10 @@ impl Server {
 
     /// Changes settings of an index for a feature of the server (index lifecycle): in cluster mode through
     /// the cluster state, so that every node holds them.
-    pub(crate) fn update_settings_shared(&self, i: &Index, v: &J) -> EsResult<()> {
+    pub(crate) fn update_settings_shared(&self, i: &Arc<Index>, v: &J) -> EsResult<()> {
         match self.node.get() {
             Some(n) => crate::cluster::update_settings(n, i, v),
-            None => {
-                crate::memgov::commit();
-                i.settings
-                    .write()
-                    .map_err(|_| EsError::new(500, "exception", "settings lock"))?
-                    .update(v)
-            }
+            None => Index::change_settings(std::slice::from_ref(i), v),
         }
     }
 
@@ -2401,13 +2400,7 @@ impl Server {
         let list = self.cat().resolve(expr, false)?;
         check_settings_change(&list, s)?;
         check_copies(s, list.len())?;
-        crate::memgov::commit();
-        for i in list {
-            i.settings
-                .write()
-                .map_err(|_| EsError::new(500, "exception", "settings lock"))?
-                .update(s)?;
-        }
+        Index::change_settings(&list, s)?;
         ok(json!({"acknowledged": true}))
     }
 
@@ -2423,25 +2416,15 @@ impl Server {
             return Err(EsError::unsupported("the index read block (index.blocks.read)"));
         }
         let list = self.cat().resolve(expr, false)?;
-        let mut out = Vec::new();
-        crate::memgov::commit();
-        for i in list {
-            let v = if on { json!(true) } else { J::Null };
-            i.settings
-                .write()
-                .map_err(|_| EsError::new(500, "exception", "settings lock"))?
-                .update(&json!({ format!("index.blocks.{block}"): v }))?;
-            out.push(if on {
-                json!({"name": i.name, "blocked": true})
-            } else {
-                json!({"name": i.name, "unblocked": true})
-            });
-        }
-        if on {
-            ok(json!({"acknowledged": true, "shards_acknowledged": true, "indices": out}))
-        } else {
-            ok(json!({"acknowledged": true, "indices": out}))
-        }
+        let done = if on { "blocked" } else { "unblocked" };
+        let out: Vec<J> = list.iter().map(|i| json!({"name": i.name, done: true})).collect();
+        let answer = match on {
+            true => ok(json!({"acknowledged": true, "shards_acknowledged": true, "indices": out}))?,
+            false => ok(json!({"acknowledged": true, "indices": out}))?,
+        };
+        let v = if on { json!(true) } else { J::Null };
+        Index::change_settings(&list, &json!({ format!("index.blocks.{block}"): v }))?;
+        Ok(answer)
     }
 
     fn refresh(&self, expr: Option<&&str>) -> EsResult<Response> {
@@ -3389,6 +3372,30 @@ impl Server {
                 Ok(p) => p,
                 Err(e) => window.clone().map(|_| Err(e.clone())).collect(),
             };
+            // (as after a window that was refused: one operation that was not done for want of memory ends the bulk there)
+            let mut prepared = prepared;
+            if let Some(k) = prepared.iter().position(|p| p.as_ref().is_err_and(short_of_memory)) {
+                let (done, later) = prepared.split_at_mut(k + 1);
+                if let Some(Err(e)) = done.last() {
+                    refused = Some(e.clone());
+                    later.fill_with(|| Err(e.clone()));
+                }
+            }
+            // (what the operations take beside their documents, from here to their place in the buffers of the shards)
+            let ids = ops[window.clone()]
+                .iter()
+                .map(|op| op.2.as_deref().map_or(24, str::len));
+            let more = ids.map(|n| crate::index::NewDoc::HANDED_ON + 4 * n).sum::<usize>();
+            if refused.is_none() {
+                match crate::memgov::check_room(more, "<bulk_operations>") {
+                    Ok(()) => crate::memgov::granted(more),
+                    Err(e) => {
+                        prepared.fill_with(|| Err(e.clone()));
+                        refused = Some(e);
+                    }
+                }
+            }
+            let mut stopped: Option<EsError> = None;
             // a bulk of only index/create operations takes each shard's lock once (see `Index::index_docs`); with
             // deletes or updates among them the operations stay one by one, in order
             type Applied = EsResult<(Arc<Index>, String, crate::index::OpOutcome, u16)>;
@@ -3447,6 +3454,9 @@ impl Server {
                     }
                     if let Some(e) = ingest_errors.get_mut(i).and_then(|e| e.take()) {
                         return Err(e);
+                    }
+                    if let Some(e) = &stopped {
+                        return Err(e.clone());
                     }
                     let (index, parsed) =
                         prep.ok_or_else(|| EsError::new(500, "exception", "bulk item applied twice"))??;
@@ -3512,12 +3522,16 @@ impl Server {
                     }
                     Err(e) => {
                         errors = true;
+                        if stopped.is_none() && short_of_memory(&e) {
+                            stopped = Some(e.clone());
+                        }
                         let e = kept.keep(e);
                         let it = Self::item_err(idx, id.as_deref().unwrap_or(""), &e);
                         items.push(&json!({ action.as_str(): it }), place(op));
                     }
                 }
             }
+            refused = refused.or(stopped);
         }
         self.after_write(req, &touched)?;
         let mut items = items.buf;
@@ -3632,28 +3646,19 @@ impl Server {
         for index in &list {
             if let Some((src, seq, ver)) = index.get_doc(id, req.param("routing"), realtime)? {
                 let source: J = serde_json::from_slice(&src).unwrap_or(J::Null);
-                let filter = search::SourceFilter::checked(
-                    match (
-                        req.param("_source"),
-                        req.param("_source_includes"),
-                        req.param("_source_excludes"),
-                    ) {
-                        (Some("false"), _, _) => search::SourceFilter::None,
-                        (Some(s), _, _) if s != "true" => search::SourceFilter::Filter {
-                            includes: s.split(',').map(String::from).collect(),
-                            excludes: vec![],
-                        },
-                        (_, Some(i), e) => search::SourceFilter::Filter {
-                            includes: i.split(',').map(String::from).collect(),
-                            excludes: e.map(|e| e.split(',').map(String::from).collect()).unwrap_or_default(),
-                        },
-                        (_, None, Some(e)) => search::SourceFilter::Filter {
-                            includes: vec![],
-                            excludes: e.split(',').map(String::from).collect(),
-                        },
-                        _ => search::SourceFilter::All,
-                    },
-                )?;
+                let list = |s: &str| s.split(',').map(String::from).collect::<Vec<_>>();
+                let filter = match (
+                    req.param("_source"),
+                    req.param("_source_includes"),
+                    req.param("_source_excludes"),
+                ) {
+                    (Some("false"), _, _) => search::SourceFilter::None,
+                    (Some(s), _, _) if s != "true" => search::SourceFilter::of(list(s), vec![])?,
+                    (_, None, None) => search::SourceFilter::All,
+                    (_, i, e) => {
+                        search::SourceFilter::of(i.map(list).unwrap_or_default(), e.map(list).unwrap_or_default())?
+                    }
+                };
                 let mut b =
                     json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1});
                 // (without `_source` Elasticsearch loads no stored metadata fields)
@@ -5993,7 +5998,7 @@ mod server_tests {
         for i in &old {
             // (made 60 days ago)
             let sixty = crate::util::now_ms() as u64 - 60 * 86_400_000;
-            i.settings.write().unwrap().creation = sixty.to_string();
+            Arc::make_mut(&mut i.settings.write().unwrap()).creation = sixty.to_string();
             crate::ilmrun::advance(&s, i).unwrap();
         }
         for target in ["logs-a", "al"] {

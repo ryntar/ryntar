@@ -659,7 +659,9 @@ fn n(x: impl ToString) -> Bytes {
 pub fn records_of(e: &Entry) -> Vec<Vec<Bytes>> {
     let mut out = Vec::new();
     let _ = each_record_of(e, &mut |r| {
-        out.push(r.iter().map(Part::to_vec).collect());
+        let mut args = Vec::with_capacity(r.len());
+        r.iter().for_each(|p| p.to_args(&mut args));
+        out.push(args);
         Ok(())
     });
     out
@@ -687,9 +689,7 @@ pub fn each_record_of(e: &Entry, f: &mut dyn FnMut(&[Part]) -> io::Result<()>) -
         Value::Stream(st) => {
             f(&[B(b"RYNTAR.XNEW"), B(k)])?;
             for (id, x) in st.entries.range(..) {
-                let mut r = vec![B(b"XADD"), B(k), Own(id.fmt())];
-                r.extend(crate::stream::items(&x).map(B));
-                f(&r)?;
+                f(&[B(b"XADD"), B(k), Own(id.fmt()), Part::Packed(&x)])?;
             }
             f(&[
                 B(b"XSETID"),

@@ -4781,6 +4781,159 @@ const ATTACKS: &[Attack] = &[
         }
         t.wipe(&i);
     }),
+    ("kv many empty things in a document", |t| {
+        let n = t.n(3_000_000);
+        for one in ["{}", "[]", "{\"a\":{}}", "[[]]", "\"\""] {
+            let all = format!("[{}]", many(one, n));
+            t.redis(&[
+                vec!["JSON.SET".into(), "empty".into(), "$".into(), all.clone()],
+                vec!["JSON.SET".into(), "empty".into(), "$[0]".into(), all.clone()],
+                vec!["JSON.ARRAPPEND".into(), "empty".into(), "$".into(), all],
+                words("JSON.DEL empty $[*]"),
+                words("DEL empty"),
+            ]);
+        }
+        assert!(t.redis(&[words("SET small 1")]).starts_with("+OK"));
+    }),
+    ("kv changes that many search indexes are told of", |t| {
+        let index = |i: usize| words(&format!("FT.CREATE of{i} PREFIX 1 of: SCHEMA t TAG n NUMERIC"));
+        t.redis_each(200, |i| std::borrow::Cow::Owned(index(i)));
+        let n = t.n(400_000);
+        let mut set = words("MSET");
+        set.extend((0..2 * n).map(|i| if i % 2 == 0 { format!("of:{i}") } else { "v".into() }));
+        t.redis(&[set]);
+        t.redis_each(t.n(200_000), |i| {
+            std::borrow::Cow::Owned(words(&format!("HSET of:h{i} t a n 1")))
+        });
+        // (that brings an index up to date; all of them would take minutes)
+        t.redis_each(8, |i| {
+            std::borrow::Cow::Owned(words(&format!("FT.SEARCH of{i} * LIMIT 0 1")))
+        });
+        t.redis_each(200, |i| std::borrow::Cow::Owned(words(&format!("FT.DROPINDEX of{i}"))));
+        t.redis(&[words("FLUSHALL")]);
+    }),
+    ("sinks and indices of long names", |t| {
+        let long = "n".repeat(t.n(40_000_000));
+        for body in [
+            json!({"stream": long, "index": "sunk"}),
+            json!({"stream": "s", "index": long}),
+            json!({"stream": "s", "index": "sunk", "group": long}),
+        ] {
+            t.json("PUT", "/_kv/_sink/long", body);
+        }
+        t.json("PUT", "/_kv/_index/long", json!({"prefix": long}));
+        for k in 0..t.n(3_000) {
+            let stream = format!("{k}{}", "s".repeat(4_000));
+            t.json(
+                "PUT",
+                &format!("/_kv/_sink/s{k}"),
+                json!({"stream": stream, "index": "sunk"}),
+            );
+        }
+        for k in 0..t.n(3_000) {
+            t.json("DELETE", &format!("/_kv/_sink/s{k}"), json!({}));
+        }
+        t.json("DELETE", "/_kv/_index/long", json!({}));
+    }),
+    ("cluster settings of long names", |t| {
+        // (each name is written out for each setting below it)
+        for (step, flat) in (1..=6).flat_map(|k| [(k, ""), (k, "?flat_settings=true")]) {
+            let below = map(t.n(1_000) * step, |i| (format!("a{i}"), json!(1)));
+            let known = json!({"logger": one(&"k".repeat(60_000), below)});
+            for section in ["persistent", "transient"] {
+                t.json("PUT", &format!("/_cluster/settings{flat}"), one(section, known.clone()));
+            }
+            t.json(
+                "PUT",
+                &format!("/_cluster/settings{flat}"),
+                json!({"persistent": known, "transient": known}),
+            );
+            t.send("GET", &format!("/_cluster/settings{flat}"), "");
+            let none = json!({"logger": null});
+            t.json(
+                "PUT",
+                "/_cluster/settings",
+                json!({"persistent": none, "transient": none}),
+            );
+        }
+    }),
+    ("a program that writes and a call of a long name", |t| {
+        t.few();
+        let call = |name: &str, code: &str| {
+            let p = json!({"name": name, "arguments": {"code": code}});
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": p})
+        };
+        let write = call("run", "return es('PUT', '/few/_doc/2', '{\"n\": 2}');");
+        t.json("POST", "/_mcp", write.clone());
+        let long = "m".repeat(t.n(50_000_000));
+        // (these say that there is no such name)
+        t.send("POST", "/_mcp", &json!([write, call(&long, "")]).to_string());
+        t.send(
+            "POST",
+            "/_mcp",
+            &json!([write, {"jsonrpc": "2.0", "id": 2, "method": long}]).to_string(),
+        );
+        t.json(
+            "POST",
+            "/_mcp",
+            json!([write, {"jsonrpc": "2.0", "id": long, "method": "ping"}]),
+        );
+    }),
+    ("a large document that is not in a segment yet", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"index": {"refresh_interval": "-1"}}, "mappings": {"dynamic": false}}),
+        );
+        let big = json!({"ids": ["a", "b"], "p": "x".repeat(t.n(60_000_000))}).to_string();
+        for k in 0..2 {
+            t.send("PUT", &format!("/{i}/_doc/{k}"), &big);
+        }
+        cdb_common::thread::scope(|sc| {
+            for k in 0..6 {
+                let i = &i;
+                sc.spawn(move || {
+                    t.send("GET", &format!("/{i}/_doc/{}", k % 2), "");
+                    t.send("GET", &format!("/{i}/_source/{}?_source_includes=ids", k % 2), "");
+                    let q = json!({"query": {"terms": {"ids": {"index": i, "id": "0", "path": "ids"}}}});
+                    t.json("POST", &format!("/{i}/_search"), q);
+                    t.json(
+                        "POST",
+                        "/_mget",
+                        json!({"docs": [{"_index": i, "_id": "0"}, {"_index": i, "_id": "1"}]}),
+                    );
+                });
+            }
+        });
+        // (writes go on beside it)
+        t.json("POST", &format!("/{i}/_update/0"), json!({"doc": {"n": 1}}));
+        t.wipe(&i);
+    }),
+    ("parts of the source by many patterns", |t| {
+        let i = t.ix();
+        let doc = map(900, |k| (format!("field{k}"), json!(k)));
+        t.ok("PUT", &format!("/{i}"), json!({"mappings": {"dynamic": false}}));
+        t.docs(&i, (0..2_000).map(|_| doc.clone()));
+        for form in ["field#", "field#*", "*d#", "*i*l*#", "a.b.c#.*"] {
+            let names: Vec<String> = (0..t.n(60_000)).map(|k| form.replace('#', &k.to_string())).collect();
+            for source in [
+                json!({"includes": names}),
+                json!({"excludes": names}),
+                json!({"includes": names, "excludes": names}),
+            ] {
+                t.json(
+                    "POST",
+                    &format!("/{i}/_search"),
+                    json!({"size": 2_000, "_source": source}),
+                );
+            }
+        }
+        // (some more than are compared one by one)
+        let names: Vec<String> = (0..60).map(|k| format!("*eld{k}*")).collect();
+        t.ok("POST", &format!("/{i}/_search"), json!({"size": 100, "_source": names}));
+        t.wipe(&i);
+    }),
 ];
 
 const CHILD: &str = "RYNTAR_TEST_ATTACK";
@@ -4877,7 +5030,9 @@ fn little_memory() {
     };
     cdb_server::pretend(TOTAL);
     CAP.store(TOTAL, Ordering::Relaxed);
-    cdb_server::watch_unstoppable(TOTAL / 10);
+    // (`WATCH`: megabytes; what `accounted.rs` holds against each other at small sizes shows at these with few)
+    let few = std::env::var("WATCH").ok().and_then(|n| n.parse::<usize>().ok());
+    cdb_server::watch_unstoppable(few.map_or(TOTAL / 10, |n| n << 20));
 }
 
 /// Two ports and a directory, as [`PEER`] has them.
@@ -5206,6 +5361,9 @@ fn formless_kinds(text: &str) -> Vec<String> {
 
 /// What an attack is refused for on purpose: to say so is the work.
 const MEANT: &[&str] = &[
+    // (names that no tool and no method of the program interface has)
+    "\"code\":-32601",
+    "\"code\":-32602",
     "Provided Grok expressions do not match field value",
     " problems\\nline 1:8: ",
     "only write ops with an op_type of create are allowed in data streams",
