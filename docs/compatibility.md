@@ -283,7 +283,7 @@ sort field's type),
 `post_filter`, `highlight` (unified: `fields`, at most 4096 of them, `pre_tags`/`post_tags`, `fragment_size`, `number_of_fragments`;
 it ends with the `timeout` of the search, after 10 s at the least, with 429),
 `min_score` (applies to hits, the total and aggregations), `terminate_after` (`terminated_early` in the response),
-`timeout` (checked between segments; `timed_out: true` with the partial result), `explain` (`_explanation` with the
+`timeout` (checked between segments and within long work; `timed_out: true` with the partial result), `explain` (`_explanation` with the
 BM25 breakdown of term scores in Lucene's wording; other queries are explained by their score and description),
 `fields` and `docvalue_fields` (patterns, date `format`; values are read from `_source` and presented by the mapped
 type), `stored_fields` (`_none_`, or a list — only `_source` is stored), `script_fields`, `collapse` (keyword and
@@ -473,14 +473,14 @@ the shard gets a bucket, as in ES —, `missing`, `include` /
 `sum`, `min`, `max`, `avg`, `value_count`, `stats`, `extended_stats` (`sigma`), `cardinality`
 (`precision_threshold`, `missing`; HyperLogLog++ with the linear counting and the bias correction of ES: the same
 value as ES at every precision), `percentiles` (`percents`, `keyed`, `tdigest.compression`),
-`percentile_ranks`, `missing`, `histogram` (`order`, `hard_bounds`), `date_histogram` (`fixed_interval`, `calendar_interval` minute…year,
+`percentile_ranks`, `missing`, `histogram` (`order`, `offset`, `extended_bounds`, `hard_bounds`, `missing`), `date_histogram` (`fixed_interval`, `calendar_interval` minute…year,
 `time_zone` — offsets and IANA names with daylight saving, `format`, `extended_bounds`, `keyed`, `order`,
-`hard_bounds`), `range`
-(`keyed`), `date_range` (date math, `format`, `time_zone`), `ip_range` (`from` / `to`, `mask`, `key`, `keyed`,
+`hard_bounds`, `offset`, `missing`), `range`
+(`keyed`, `missing`), `date_range` (date math, `format`, `time_zone`, `missing`), `ip_range` (`from` / `to`, `mask`, `key`, `keyed`,
 `missing`), `ip_prefix` (`prefix_length`, `is_ipv6`, `append_prefix_length`, `keyed`, `min_doc_count`,
 `missing`), `composite` (sources `terms`, `histogram`,
-`date_histogram`; `size`, `after`, `order`, `missing_bucket`; a source over an array gives a bucket per value),
-`multi_terms` (`size`, `shard_size`, `min_doc_count`, `missing`, `order` by `_count` / `_key` / sub-metric; a
+`date_histogram`; `size`, `after`, `order`, `missing_bucket`, `missing_order`; a source over an array gives a bucket per value),
+`multi_terms` (`size`, `shard_size`, `min_doc_count`, `missing`, `format`, `show_term_doc_count_error`, `order` by `_count` / `_key` / sub-metric; a
 bucket per combination of the values of arrays), `filter`, `filters`, `global`, `top_hits` (`size`, `from`,
 `sort` — every sort a search takes —, `_source`, `docvalue_fields`, `fields`, `script_fields`, `version`,
 `seq_no_primary_term`, `max_score`), `median_absolute_deviation`, `boxplot`, `weighted_avg` (`missing`), `geo_bounds`
@@ -557,7 +557,10 @@ matched).
 Known deviations in what is supported: `extended_stats` over a date field has no `*_as_string` members; a `composite` under a `terms`
 aggregation is computed where ES refuses it; metrics over a keyword field give null where ES refuses the field;
 `weighted_avg` reads the first value of a multi-valued field;
-`doc_count_error_upper_bound` per bucket (`show_term_doc_count_error`) is not reported; the `_doc` sort values
+`bucket_script` and other pipelines add their values under `ip_prefix` too, where ES drops them; a `terms` over
+an index with a number and another with a string in the field is always refused, where ES in some
+orders of the indices answers with a part of the documents; the page of a `composite` with `missing_order: last` and
+`after` ends with the bucket without a value, which ES leaves out of it; the `_doc` sort values
 and the tie order of equal hits in a `top_hits` follow this server's document order, which is that of ES only
 until segments merge; `docvalue_fields` of a `geo_point` prints GeoJSON, as `fields` does. The `script_fields` of a
 `top_hits` are computed for every document collected, not only for the hits returned, so a script that fails on

@@ -481,6 +481,7 @@ fn walk(docs: &Rows, geo: &Geo, blocks: Range<usize>, f: &mut dyn FnMut(usize, S
             let rows = &l.rows[rg.start as usize..rg.end as usize];
             let (lo, hi) = geo.span(b);
             let all = rows.len() == (hi - lo) as usize;
+            crate::util::paced(rows.len());
             f(b, Sel { rows, all })?;
         }
         return Ok(());
@@ -500,6 +501,7 @@ fn walk(docs: &Rows, geo: &Geo, blocks: Range<usize>, f: &mut dyn FnMut(usize, S
             continue;
         }
         crate::memgov::check_search("<agg>")?;
+        crate::util::paced(n as usize);
         if n == (hi - lo) as u64 {
             f(
                 b,
@@ -732,7 +734,7 @@ enum Keyer {
         ranges: Arc<Vec<(Option<f64>, Option<f64>)>>,
     },
     Filters {
-        docs: Arc<Vec<RoaringBitmap>>,
+        docs: Arc<Vec<Arc<RoaringBitmap>>>,
         single: bool,
     },
     /// `global`: every selected row (the caller selects every live row of the segment)
@@ -751,12 +753,7 @@ impl Keyer {
                     return Ok(None);
                 };
                 // the key of the documents without a value, as the legacy collector makes it
-                let mkey = missing.as_ref().map(|m| match (m, &f.ty) {
-                    (J::String(s), _) => TKey::S(Arc::from(s.as_str())),
-                    (J::Number(n), t) if t.is_float() => TKey::F(n.as_f64().unwrap_or(0.0).to_bits()),
-                    (J::Number(n), _) => TKey::I(n.as_i64().unwrap_or(0)),
-                    (other, _) => TKey::S(Arc::from(other.to_string())),
-                });
+                let mkey = missing.as_ref().map(|m| super::missing_term_key(m, Some(&f.ty)));
                 if col.ty() == ColType::Keyword {
                     let n = col.dict().len();
                     let (missing, missing_key) = match &mkey {
@@ -805,9 +802,12 @@ impl Keyer {
                 months,
                 zone,
                 hard_bounds,
+                fill,
+                shift,
                 ..
             } => {
-                if *hard_bounds != (None, None) {
+                // (the last two change the column: `filled_column`)
+                if *hard_bounds != (None, None) || fill.is_some() || *shift != 0.0 {
                     return Ok(None);
                 }
                 let Some((_, col)) = field(ctx, st, name)? else {
@@ -869,6 +869,7 @@ impl Keyer {
                     last: 0,
                 }))
             }
+            Kind::Range { fill: Some(_), .. } => Ok(None),
             Kind::Range {
                 field: name, ranges, ..
             } => {
@@ -884,7 +885,7 @@ impl Keyer {
                 }))
             }
             Kind::Filter(q) => Ok(Some(Keyer::Filters {
-                docs: Arc::new(vec![crate::exec::filter_docs(ctx, q, st)?]),
+                docs: Arc::new(vec![super::filter_once(ctx, q, st)?]),
                 single: true,
             })),
             Kind::Filters { named, adjacency, .. } => Ok(Some(Keyer::Filters {
@@ -1362,6 +1363,7 @@ impl Keyer {
                 sc.groups.clear();
                 sc.grows.clear();
                 for (j, f) in docs.iter().enumerate() {
+                    crate::util::paced(64);
                     // (the rows of the block once for every bucket)
                     crate::memgov::tick("<agg>");
                     let start = sc.grows.len();

@@ -1027,7 +1027,9 @@ impl Source {
     /// The runtime error `e` of the last of `runs` (the variables of each run, in order) as Elasticsearch
     /// prints it: with the script, the place in it, and the Java exception behind it. A failure this does not
     /// trace has an empty `script_stack`, no place and our reason.
-    pub fn runtime_error(&self, runs: impl Iterator<Item = HashMap<String, Val>>, e: EsError) -> EsError {
+    ///
+    /// `runs` shows the variables of one run after another until it is told to stop.
+    pub fn runtime_error(&self, runs: impl FnOnce(&mut See<'_>), e: EsError) -> EsError {
         if e.typ != "script_exception" {
             return e;
         }
@@ -1063,10 +1065,16 @@ impl Source {
         out
     }
 
-    fn trace(&self, runs: impl Iterator<Item = HashMap<String, Val>>) -> Option<Failed> {
+    fn trace(&self, runs: impl FnOnce(&mut See<'_>)) -> Option<Failed> {
         let e = expression_of(&self.text, false, Marks::Places).ok()?;
         let mut t = Trace::default();
-        let (operand, at) = runs.into_iter().find_map(|p| t.run(&e, &p).err())??;
+        let mut failed = None;
+        runs(&mut |p| {
+            crate::util::paced(64);
+            failed = t.run(&e, p).err();
+            failed.is_none()
+        });
+        let (operand, at) = failed??;
         // (places are counted in UTF-16 units; the script is one statement, up to its end)
         let units = |chars: usize| self.text.chars().take(chars).map(char::len_utf16).sum::<usize>();
         let snippet = self.text.trim_start();
@@ -1076,6 +1084,19 @@ impl Source {
             start: units(self.text.chars().count() - snippet.chars().count()),
             snippet: snippet.to_string(),
         })
+    }
+}
+
+/// Takes the variables of a run of a script; `false`: no more are needed.
+pub type See<'a> = dyn FnMut(&HashMap<String, Val>) -> bool + 'a;
+
+/// Sets a variable of a script.
+pub fn set_var(vars: &mut HashMap<String, Val>, name: &str, v: Val) {
+    match vars.get_mut(name) {
+        Some(old) => *old = v,
+        None => {
+            vars.insert(name.to_string(), v);
+        }
     }
 }
 
@@ -1730,7 +1751,15 @@ mod tests {
             let vars = |r: &J| Source::parse(&json!({"source": "1", "params": r})).unwrap().params;
             let prog = s.compile().unwrap();
             let e = runs.iter().find_map(|r| prog.eval(&vars(r), &NoDoc).err()).unwrap();
-            J::Object(s.runtime_error(runs.iter().map(vars), e).cause())
+            J::Object(
+                s.runtime_error(
+                    |see| {
+                        let _ = runs.iter().map(vars).all(|v| see(&v));
+                    },
+                    e,
+                )
+                .cause(),
+            )
         };
         let null = json!({"d": null, "e": 1});
         assert_eq!(

@@ -377,8 +377,9 @@ fn no_op(d: &AggDef, ctx: &ShardCtx<'_>) -> bool {
         Kind::ExtStats { field, missing, .. } | Kind::Percentiles { field, missing, .. } => {
             missing.is_none() && unmapped(field)
         }
-        Kind::Histogram { field, has_missing, .. } => !has_missing && unmapped(field),
-        Kind::Range { field, .. } => unmapped(field),
+        Kind::Histogram { field, missing, .. } | Kind::Range { field, missing, .. } => {
+            missing.is_none() && unmapped(field)
+        }
         Kind::Pipe(_) | Kind::BucketScript { .. } | Kind::BucketSort { .. } => true,
         _ => false,
     }

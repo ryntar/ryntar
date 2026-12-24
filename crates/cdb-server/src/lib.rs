@@ -57,6 +57,8 @@
 mod admin;
 #[cfg(test)]
 mod agg_shape_tests;
+#[cfg(test)]
+mod agg_tests;
 mod aggmath;
 mod aggs;
 mod analysis;

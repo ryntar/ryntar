@@ -2239,7 +2239,8 @@ pub(crate) static PAR_COUNTS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub(crate) static WINDOW_STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Execute the query on a single shard. The deadline of the request is looked at between segments, and in what takes
-/// long for each row (scripts, shapes): a shard whose time ends there has found nothing.
+/// long for each row (scripts, shapes): a shard whose time ends there has found nothing. Aggregations keep the rows they
+/// had by then (`ShardAggs::collect_in_time`).
 pub fn run_shard(
     t: &Target,
     shard_idx: usize,
@@ -2929,7 +2930,7 @@ fn search_shard(
                 false => None,
             };
             let _t = crate::obs::timer(&trace, 2, "seg.aggs", || seg_attrs(st));
-            a.collect(&ctx, st, &docs, res.scores.as_deref(), kr)?;
+            timed_out |= !a.collect_in_time(&ctx, st, &docs, res.scores.as_deref(), kr)?;
         }
         if let Some(pf) = &req.post_filter {
             let _t = crate::obs::timer(&trace, 2, "seg.post_filter", || seg_attrs(st));

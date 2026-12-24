@@ -10135,20 +10135,23 @@ mod server_tests {
         };
         let r = aggs(
             all.clone(),
-            json!({"by": by(json!({
-            "run": {"cumulative_sum": {"buckets_path": "s"}},
-            "step": {"derivative": {"buckets_path": "s"}},
-            "share": {"normalize": {"buckets_path": "s", "method": "percent_of_sum"}}}))}),
+            json!({"by": by(json!({"share": {"normalize": {"buckets_path": "s", "method": "percent_of_sum"}}})),
+            "h": {"histogram": {"field": "n", "interval": 20}, "aggs": {
+                "s": {"sum": {"field": "n"}},
+                "run": {"cumulative_sum": {"buckets_path": "s"}},
+                "step": {"derivative": {"buckets_path": "s"}}}}}),
         );
         let b = &r["by"]["buckets"];
         assert_eq!((&b[0]["s"]["value"], &b[1]["s"]["value"]), (&json!(32.0), &json!(9.0)));
-        assert_eq!(
-            (&b[0]["run"]["value"], &b[1]["run"]["value"]),
-            (&json!(32.0), &json!(41.0))
-        );
-        assert!(b[0].get("step").is_none());
-        assert_eq!(b[1]["step"]["value"], json!(-23.0));
         assert_eq!(b[0]["share"]["value"], json!(32.0 / 41.0));
+        // (all six documents have a value below 20, one of them 20 too)
+        let h = &r["h"]["buckets"];
+        assert_eq!(
+            (&h[0]["run"]["value"], &h[1]["run"]["value"]),
+            (&json!(41.0), &json!(63.0))
+        );
+        assert!(h[0].get("step").is_none());
+        assert_eq!(h[1]["step"]["value"], json!(-19.0));
         // bucket_selector drops buckets; sibling pipelines summarize the rest of the level
         let r = aggs(
             all.clone(),

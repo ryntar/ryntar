@@ -358,9 +358,15 @@ impl Clock {
 
 /// Runs `f`, whose long loops look at the clock ([`in_time`]); `None`: `end` came.
 pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<T> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        Clock(Some(end), Clock::current().1).run(f)
-    })) {
+    // (little work is done whatever the time: it does not count what came before it)
+    PACED.set(0);
+    cut_short(|| Clock(Some(end), Clock::current().1).run(f))
+}
+
+/// Runs `f`, a part of the work of [`finished_by`] that leaves what it has done so far in order wherever it stops;
+/// `None`: the time was over in it.
+pub fn cut_short<T>(f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => Some(v),
         Err(p) if p.is::<Expired>() => None,
         Err(p) => std::panic::resume_unwind(p),
@@ -379,14 +385,15 @@ pub fn in_time() {
     }
 }
 
+thread_local! {
+    static PACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Counts the steps of work done in small pieces on this thread, and looks at the clock ([`in_time`]) once in a while.
 #[inline]
 pub fn paced(n: usize) {
-    thread_local! {
-        static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-    let n = STEPS.get().saturating_add(n);
-    STEPS.set(if n < 1 << 14 { n } else { 0 });
+    let n = PACED.get().saturating_add(n);
+    PACED.set(if n < 1 << 14 { n } else { 0 });
     if n >= 1 << 14 {
         in_time();
     }
