@@ -1408,6 +1408,9 @@ fn nearest_sort(src: &Src, p: &Plan, an: &Analysis, ex: &mut Exec) -> EsResult<O
         return Ok(None);
     };
     let k = *k;
+    if k > super::MAX_LIMIT {
+        return Ok(None);
+    }
     let (E::Fun(Fun::StDistance, a), false, false) = &keys[0] else {
         return Ok(None);
     };

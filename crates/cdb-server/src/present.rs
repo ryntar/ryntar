@@ -31,7 +31,7 @@ fn is_text(f: &FieldDef) -> bool {
 }
 
 /// The places in `_source` the values of a field come from: its own and those of the fields copied into it.
-fn paths<'a>(mapping: &'a Mapping, f: &'a FieldDef) -> Vec<&'a str> {
+pub fn paths<'a>(mapping: &'a Mapping, f: &'a FieldDef) -> Vec<&'a str> {
     let own = match f.source_path.as_str() {
         "" => f.path.as_str(),
         parent => parent,

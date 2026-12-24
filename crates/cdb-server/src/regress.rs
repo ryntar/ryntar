@@ -1931,3 +1931,162 @@ fn explain_gives_every_hit_its_own_score() {
         assert!((score - value).abs() < 1e-5, "{h}");
     }
 }
+
+/// The rows of an ES|QL query, or the reason it is refused for.
+fn esql(s: &crate::api::Server, query: &str) -> Result<J, String> {
+    let (status, r) = call(s, "POST /_query", &json!({"query": query}).to_string());
+    match status {
+        200 => Ok(r["values"].clone()),
+        _ => Err(r["error"]["reason"].as_str().unwrap_or("").to_string()),
+    }
+}
+
+/// ES|QL read `_source` by the name of the column: a multi-field was null, texts, dates and addresses too, and a value
+/// was not the one the index has.
+#[test]
+fn esql_reads_fields_as_they_are_indexed() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /q",
+        r#"{"settings":{"analysis":{"normalizer":{"lo":{"type":"custom","filter":["lowercase"]}}}},
+            "mappings":{"properties":{"t":{"type":"text","fields":{"raw":{"type":"keyword"}}},"d":{"type":"date"},
+            "ip":{"type":"ip"},"v":{"type":"version"},"f":{"type":"float"},"n":{"type":"keyword","normalizer":"lo"},
+            "z":{"type":"keyword","null_value":"none"},"s":{"type":"keyword","ignore_above":2},"ul":{"type":"unsigned_long"},
+            "fl":{"type":"flattened"},"r":{"type":"integer_range"},"o":{"properties":{"x":{"type":"keyword"}}}}}}"#,
+    );
+    let a = r#"{"t":"Red Fox","d":"2024-01-02","ip":"10.0.0.1","v":"1.10.0","f":0.1,"n":"ABC","z":null,"s":"long","ul":5,
+                "fl":{"a":1},"r":{"gte":1},"o":[{"x":"in"}]}"#;
+    let b = r#"{"t":"blue","d":"2023-01-02","ip":"9.0.0.1","v":"1.9.0"}"#;
+    good(&s, "PUT /q/_doc/1", &a.replace('\n', ""));
+    good(&s, "PUT /q/_doc/2?refresh=true", b);
+    let rows = |q: &str| esql(&s, q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    for (q, want) in [
+        (
+            "FROM q | WHERE t.raw == \"Red Fox\" | KEEP t, t.raw, d, ip, v, f, n, z, s, ul, o.x, r",
+            json!([[
+                "Red Fox",
+                "Red Fox",
+                "2024-01-02T00:00:00.000Z",
+                "10.0.0.1",
+                "1.10.0",
+                0.10000000149011612,
+                "abc",
+                "none",
+                null,
+                5,
+                "in",
+                null
+            ]]),
+        ),
+        ("FROM q | SORT ip | KEEP ip", json!([["9.0.0.1"], ["10.0.0.1"]])),
+        ("FROM q | SORT v DESC | KEEP v", json!([["1.10.0"], ["1.9.0"]])),
+        ("FROM q | WHERE d > \"2023-06-01\" | STATS COUNT(*)", json!([[1]])),
+        (
+            "FROM q | WHERE ip == \"9.0.0.1\" | EVAL x = TO_STRING(ip) | KEEP x",
+            json!([["9.0.0.1"]]),
+        ),
+        (
+            "FROM q | STATS MAX(v), MIN(d), COUNT(t)",
+            json!([["1.10.0", "2023-01-02T00:00:00.000Z", 2]]),
+        ),
+        (
+            "FROM q | STATS COUNT(*) BY t.raw | SORT t.raw",
+            json!([[1, "Red Fox"], [1, "blue"]]),
+        ),
+    ] {
+        assert_eq!(rows(q), want, "{q}");
+    }
+    for (q, why) in [
+        ("FROM q", "[flattened]"),
+        ("FROM q | SORT r", "unsupported type [integer_range]"),
+        ("FROM q | WHERE d > \"x\"", "Cannot convert string [x] to [DATETIME]"),
+        ("FROM q | WHERE ip == t", "second argument must also be [ip]"),
+    ] {
+        let e = esql(&s, q).expect_err(q);
+        assert!(e.contains(why), "{q}: {e}");
+    }
+}
+
+/// A `LIMIT` was cut to 1000 rows, and a condition behind it chose the rows it counted.
+#[test]
+fn esql_limits_count_the_rows_before_them() {
+    let s = crate::oracle::server();
+    let lines: String = (0..3000)
+        .map(|i| match i % 3 {
+            0 => format!("{{\"index\":{{}}}}\n{{\"n\":{i},\"o\":{i}}}\n"),
+            _ => format!("{{\"index\":{{}}}}\n{{\"n\":{i}}}\n"),
+        })
+        .collect();
+    good(&s, "POST /q/_bulk?refresh=true", &lines);
+    let count = |q: &str| esql(&s, q).unwrap().as_array().unwrap().len();
+    assert_eq!(count("FROM q"), 1000);
+    assert_eq!(count("FROM q | LIMIT 2500"), 2500);
+    assert_eq!(count("FROM q | LIMIT 50000"), 3000);
+    assert_eq!(
+        esql(&s, "FROM q | LIMIT 50000 | STATS COUNT(*)").unwrap(),
+        json!([[3000]])
+    );
+    let q = "FROM q | LIMIT 9 | WHERE o IS NOT NULL | STATS c = COUNT(*) | WHERE c < 9 | STATS COUNT(*)";
+    assert_eq!(esql(&s, q).unwrap(), json!([[1]]));
+}
+
+/// Every value that did not convert left a warning with a copy of it.
+#[test]
+fn esql_keeps_the_warnings_it_gives() {
+    let s = crate::oracle::server();
+    let long = "x".repeat(5000);
+    for i in 0..50 {
+        good(&s, &format!("PUT /q/_doc/{i}"), &json!({"k": long}).to_string());
+    }
+    good(&s, "POST /q/_refresh", "");
+    let b = json!({"query": "FROM q | EVAL p = TO_GEOPOINT(k) | STATS COUNT(p)"}).to_string();
+    let r = s.handle(&crate::http::Request {
+        method: "POST".into(),
+        path: "/_query".into(),
+        query: vec![],
+        headers: vec![],
+        body: b.into_bytes(),
+    });
+    let warnings: Vec<_> = r.headers.iter().filter(|(k, _)| k == "Warning").collect();
+    assert_eq!(warnings.len(), 21);
+    assert!(warnings.iter().all(|(_, w)| w.len() < 1200));
+}
+
+/// A condition on a column of `EVAL` that `KEEP` had moved was looked for at the place its fields had before.
+#[test]
+fn esql_conditions_follow_the_columns_that_move() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /q",
+        r#"{"mappings":{"properties":{"a":{"type":"geo_point"},"b":{"type":"geo_point"},"n":{"type":"integer"}}}}"#,
+    );
+    good(&s, "PUT /q/_doc/1", r#"{"a":"0,0","b":"50,50","n":1}"#);
+    good(&s, "PUT /q/_doc/2?refresh=true", r#"{"a":"50,50","b":"0,0","n":2}"#);
+    let near = "ST_DISTANCE(b, TO_GEOPOINT(\"POINT(0 0)\"))";
+    for (q, want) in [
+        (
+            format!("FROM q | EVAL x = {near} | KEEP n, x | WHERE x < 1000 | KEEP n"),
+            json!([[2]]),
+        ),
+        (
+            format!("FROM q | EVAL x = {near} | DROP a | WHERE x < 1000 | KEEP n"),
+            json!([[2]]),
+        ),
+        (
+            format!("FROM q | EVAL x = {near} | KEEP x, n | SORT x | KEEP n"),
+            json!([[2], [1]]),
+        ),
+        (
+            "FROM q | EVAL x = n | KEEP x | SORT x DESC".to_string(),
+            json!([[2], [1]]),
+        ),
+        (
+            "FROM q | EVAL n = n + 1, y = n * 2 | KEEP y | STATS SUM(y)".to_string(),
+            json!([[10]]),
+        ),
+    ] {
+        assert_eq!(esql(&s, &q).unwrap(), want, "{q}");
+    }
+}

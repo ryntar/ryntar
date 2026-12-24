@@ -856,7 +856,7 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
 `POST /_query` (and `GET`) runs a subset of ES|QL, enough for the Rally `geopoint` track. Commands: `FROM`, `ROW`,
 `WHERE`, `EVAL`, `STATS ... BY`, `SORT`, `LIMIT`, `KEEP`, `DROP`; others answer an explicit unsupported error.
 Functions: `TO_GEOPOINT`, `TO_GEOSHAPE`, `TO_STRING`, `TO_GEOHASH`, `TO_GEOTILE`, `TO_GEOHEX`, `TO_DOUBLE`, `TO_LONG`,
-`TO_INTEGER`, `TO_BOOLEAN`, `ST_DISTANCE` (Lucene `SloppyMath.haversinMeters`, bit for bit), `ST_INTERSECTS`,
+`TO_INTEGER`, `TO_BOOLEAN`, `TO_DATETIME`, `TO_IP`, `TO_VERSION`, `ST_DISTANCE` (Lucene `SloppyMath.haversinMeters`, bit for bit), `ST_INTERSECTS`,
 `ST_DISJOINT`, `ST_WITHIN`, `ST_CONTAINS`, `ST_GEOHASH`, `ST_GEOTILE`, `ST_X`, `ST_Y`; aggregates `COUNT`, `MIN`,
 `MAX`, `SUM`, `AVG`, `ST_CENTROID_AGG`. A function ES knows but ryntar lacks is refused as unsupported; an unknown
 name gets ES's "did you mean" suggestions. `ST_GEOHEX` is served (precision 0–15, optional bounds shape); the basic-licence reference refuses it.
@@ -864,8 +864,13 @@ Parse errors, unknown columns and indices, and unsortable types give the referen
 
 `WHERE` conditions on geo functions are pushed into the search as a filter (`geo_shape`, `geo_distance`,
 `geo_grid`), and every row is then checked again; rows are read in pages from `_source`, so `LIMIT` stops early,
-`STATS` aggregates in a hash table and `SORT` + `LIMIT` keeps a top-n. An implicit `LIMIT 1000` applies; the most
-is 10000. The response carries the same keys as ES 9.5.7; the statistics (`documents_found`, `cpu_nanos`, ...) are
+`STATS` aggregates in a hash table and `SORT` + `LIMIT` keeps a top-n. A query without a `LIMIT` gives 1,000 rows, one
+with it 10,000 at most; a `LIMIT` before other commands takes as many as it says. Fields are read as they are indexed
+(`null_value`, `ignore_above`, normalizer, `copy_to`, precision of the type), multi-fields too: `keyword`, `text`,
+numbers with `unsigned_long`, `boolean`, `date`, `date_nanos` (milliseconds), `ip`, `version`, `geo_point`, `geo_shape`.
+A query that uses a `flattened`, `dense_vector`, `histogram`, `date_range`, `aggregate_metric_double` or `shape` field, or
+a field with several values in a document, is refused; name the others with `KEEP`. Types Elasticsearch does not read
+either have the type `unsupported` and null. The response carries the same keys as ES 9.5.7; the statistics (`documents_found`, `cpu_nanos`, ...) are
 this server's own counts. Not supported: a `format` other than json, `params`, `profile`,
 async queries. Aggregations are not pushed into the index, so a `STATS` over tens of millions of documents is
 slow: the full `geopoint` corpus (60M documents) was not run.
