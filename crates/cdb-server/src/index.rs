@@ -2246,6 +2246,44 @@ impl Shard {
     }
 }
 
+/// The ids of new segments, which are also the names of their files, here and in the object store: later ones are higher,
+/// and no two copies of a shard give the same one. They did when they counted on from the segments they had in common:
+/// a replica that wrote out its buffer then had another segment under the name of the next one of the primary.
+struct SegIds {
+    /// the upper bits of the last one: a time in milliseconds, or more than that
+    last: AtomicU64,
+    /// the lower bits of all of them, drawn once
+    copy: u64,
+}
+
+impl SegIds {
+    const COPY_BITS: u32 = 22;
+
+    fn new() -> SegIds {
+        use std::hash::{BuildHasher, Hasher};
+        // (its keys come from the system, and are others each time)
+        let drawn = std::hash::RandomState::new().build_hasher().finish();
+        SegIds {
+            last: AtomicU64::new(0),
+            copy: drawn >> (64 - Self::COPY_BITS),
+        }
+    }
+
+    fn next(&self) -> u64 {
+        let now = util::now_ms() as u64;
+        let after = |last: u64| now.max(last + 1);
+        let last = self
+            .last
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |l| Some(after(l)));
+        after(last.unwrap_or_else(|l| l)) << Self::COPY_BITS | self.copy
+    }
+
+    /// Those that follow are higher than `id`.
+    fn after(&self, id: u64) {
+        self.last.fetch_max(id >> Self::COPY_BITS, Ordering::SeqCst);
+    }
+}
+
 /// How long the version of a deleted document is remembered: `index.gc_deletes` of Elasticsearch.
 const GC_DELETES: std::time::Duration = std::time::Duration::from_secs(60);
 /// Deleted documents remembered at most, once published.
@@ -2552,7 +2590,7 @@ pub struct Index {
     pub mapping: MappingCell,
     pub analyzers: Arc<Registry>,
     pub shards: Vec<Shard>,
-    next_seg: AtomicU64,
+    seg_ids: SegIds,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
     /// Time of the last refresh (for refresh_interval).
@@ -3105,8 +3143,7 @@ impl Index {
             mapping: MappingCell::new(mapping),
             analyzers: Arc::new(analyzers),
             shards,
-            // unique across nodes and restarts: segments of a shard do not overlap after the primary copy changes
-            next_seg: AtomicU64::new((util::now_ms() as u64) << 10),
+            seg_ids: SegIds::new(),
             storage,
             cache,
             last_refresh: Mutex::new(std::time::Instant::now()),
@@ -3130,7 +3167,7 @@ impl Index {
             mapping: MappingCell(RwLock::new(mapping), AtomicU64::new(0)),
             analyzers: self.analyzers.clone(),
             shards: Vec::new(),
-            next_seg: AtomicU64::new(0),
+            seg_ids: SegIds::new(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
             last_refresh: Mutex::new(std::time::Instant::now()),
@@ -5197,7 +5234,7 @@ impl Index {
         let built = if keep.is_empty() {
             None
         } else {
-            let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
+            let seg_id = self.seg_ids.next();
             // (a panic would poison the lock of the shard: every request to it would fail until a restart)
             let build = || self.build_segment(shard_id, seg_id, keep.iter().map(|i| &w.pending[*i]).collect());
             let (seg, order) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
@@ -5320,7 +5357,7 @@ impl Index {
         let built = if live.is_empty() {
             Ok(None)
         } else {
-            let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
+            let seg_id = self.seg_ids.next();
             // (a panic must not leave the batch among those being written: every refresh would wait for it)
             let build = || self.build_segment(shard.id, seg_id, live.iter().map(|i| &pending[*i]).collect());
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
@@ -6468,7 +6505,7 @@ impl Index {
                 let last = picked.len() == cur.segs.len();
                 let sources: Vec<SegState> = picked.iter().map(|i| cur.segs[*i].clone()).collect();
                 drop(cur);
-                let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
+                let seg_id = self.seg_ids.next();
                 let merged = self.merge_segments(shard.id, seg_id, &sources)?;
                 let mut w = shard
                     .write
@@ -6648,7 +6685,7 @@ impl Index {
         let snap = shard.snapshot();
         let sources: Vec<SegState> = picked.iter().map(|i| snap.segs[*i].clone()).collect();
         drop(snap);
-        let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
+        let seg_id = self.seg_ids.next();
         let merged = self.merge_segments(shard.id, seg_id, &sources)?;
         between();
         let mut w = shard
@@ -6704,7 +6741,7 @@ impl Index {
             .iter()
             .map(|picked| {
                 let sources: Vec<SegState> = picked.iter().map(|i| snap.segs[*i].clone()).collect();
-                (sources, self.next_seg.fetch_add(1, Ordering::SeqCst))
+                (sources, self.seg_ids.next())
             })
             .collect();
         drop(snap);
@@ -7550,6 +7587,45 @@ fn collect_path(v: &J, parts: &[&str], out: &mut Vec<String>) {
 mod tests {
     use super::*;
     use cdb_format::storage::{LocalFs, StorageWrite};
+
+    fn small_index(dir: &std::path::Path, uuid: &str) -> Index {
+        let storage: Arc<dyn Storage> = Arc::new(LocalFs::new(dir).expect("fs"));
+        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = BlockCache::new(16 << 20, budget);
+        let mapping =
+            Mapping::from_json(&serde_json::json!({"properties": {"k": {"type": "keyword"}}})).expect("mapping");
+        let settings = serde_json::json!({"index": {"number_of_shards": 1}});
+        let settings = Settings::parse(&settings, uuid.into(), 0).expect("settings");
+        Index::new("s", settings, mapping, storage, cache).expect("index")
+    }
+
+    /// A primary and its replica open the index at the same time, and the replica installs what the primary publishes:
+    /// what each writes out after that has a name of its own.
+    #[test]
+    fn copies_of_a_shard_never_name_a_segment_alike() {
+        let dirs = [0, 1].map(|_| std::env::temp_dir().join(format!("ryntar-segids-{}", crate::util::new_id())));
+        let [primary, replica] = [0, 1].map(|i| small_index(&dirs[i], "same"));
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..500 {
+            let id = primary.seg_ids.next();
+            assert!(seen.insert(id));
+            replica.seg_ids.after(id);
+            let next = replica.seg_ids.next();
+            assert!(next > id, "{next} after {id}");
+            assert!(seen.insert(next));
+            if seen.len() % 10 == 0 {
+                primary.seg_ids.after(next);
+            }
+        }
+        // (one of an earlier version)
+        let old = (crate::util::now_ms() as u64) << 10;
+        replica.seg_ids.after(old);
+        assert!(replica.seg_ids.next() > old);
+        drop((primary, replica));
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
 
     /// `source_in` with a kept block answers every row as a fresh lookup does, whatever order the rows come
     /// in (ascending, descending, random, repeated) and however the blocks are cut (by count and by bytes).
@@ -8606,7 +8682,7 @@ impl Index {
             w.pending.push(p);
         }
         w.dirty = !(w.pending.is_empty() && w.pending_deletes.is_empty());
-        self.next_seg.fetch_max(max_id + 1, Ordering::SeqCst);
+        self.seg_ids.after(max_id);
         let ver = sh.snapshot().version + 1;
         self.write_local_manifest(shard, &states, upto.min(w.next_seq.saturating_sub(1)))?;
         *sh.snap
