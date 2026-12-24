@@ -1252,7 +1252,7 @@ impl<'a> Expander<'a> {
                 let bound = |b: &Option<(String, bool)>| -> EsResult<Option<Option<(J, bool)>>> {
                     Ok(match b {
                         None => Some(None),
-                        Some((v, inc)) => self.typed(f, v)?.map(|j| Some((j, *inc))),
+                        Some((v, inc)) => self.typed(f, &normalized(f, v))?.map(|j| Some((j, *inc))),
                     })
                 };
                 let (Some(lo), Some(hi)) = (bound(lo)?, bound(hi)?) else {

@@ -565,11 +565,9 @@ fn shard_parse_error(e: EsError, targets: &[Target]) -> EsError {
     }
 }
 
-pub(crate) fn shard_error(e: EsError, targets: &[Target]) -> EsError {
-    if e.at_request {
-        return e;
-    }
-    let e = if e.typ == "number_format_exception" {
+/// The error of a shard as one of its index: a query names it in its errors.
+pub(crate) fn in_index(e: EsError, index: &str, uuid: &str) -> EsError {
+    let mut e = if e.typ == "number_format_exception" {
         let mut q = EsError::new(
             400,
             "query_shard_exception",
@@ -583,6 +581,35 @@ pub(crate) fn shard_error(e: EsError, targets: &[Target]) -> EsError {
     } else {
         e
     };
+    if e.typ == "query_shard_exception" && !e.extra.iter().any(|(k, _)| k == "index") {
+        // (before its cause, as Elasticsearch prints them)
+        let at = e
+            .extra
+            .iter()
+            .position(|(k, _)| k == "caused_by")
+            .unwrap_or(e.extra.len());
+        e.extra.insert(at, ("index".into(), J::String(index.into())));
+        e.extra.insert(at, ("index_uuid".into(), J::String(uuid.into())));
+    }
+    e
+}
+
+pub(crate) fn shard_error(e: EsError, targets: &[Target]) -> EsError {
+    shard_error_in(
+        e,
+        targets.first().map(|t| (t.index.name.as_str(), t.index.uuid.as_str())),
+    )
+}
+
+/// The error of a search all shards of which failed. `first`: the name and the uuid of the first index searched.
+pub(crate) fn shard_error_in(e: EsError, first: Option<(&str, &str)>) -> EsError {
+    if e.at_request {
+        return e;
+    }
+    let e = match first {
+        Some((index, uuid)) => in_index(e, index, uuid),
+        None => e,
+    };
     if !matches!(
         e.typ.as_str(),
         "illegal_argument_exception"
@@ -593,22 +620,17 @@ pub(crate) fn shard_error(e: EsError, targets: &[Target]) -> EsError {
     ) {
         return e;
     }
-    let mut e = e;
-    // a shard names its index in the errors of a query
-    if let Some(t) = targets.first() {
-        if e.typ == "query_shard_exception" && !e.extra.iter().any(|(k, _)| k == "index") {
-            // (before its cause, as Elasticsearch prints them)
-            let at = e
-                .extra
-                .iter()
-                .position(|(k, _)| k == "caused_by")
-                .unwrap_or(e.extra.len());
-            e.extra.insert(at, ("index".into(), J::String(t.index.name.clone())));
-            e.extra
-                .insert(at, ("index_uuid".into(), J::String(t.index.uuid.clone())));
-        }
+    // (the error of a shard names its index: the first one of the request may be another)
+    let index = e
+        .extra
+        .iter()
+        .find(|(k, _)| k == "index")
+        .and_then(|(_, i)| i.as_str())
+        .map(String::from);
+    if let Some(index) = index.filter(|_| e.typ == "query_shard_exception") {
+        return EsError::shard_failure(e, &index);
     }
-    EsError::shard_failure(e, targets.first().map(|t| t.index.name.as_str()).unwrap_or(""))
+    EsError::shard_failure(e, first.map_or("", |f| f.0))
 }
 
 /// The window rule: `from + size` for a plain or `search_after` request, the batch size for a scroll
@@ -4490,7 +4512,9 @@ impl Server {
         );
         // (nothing below looks into the hits unless it fills them: they may come back serialized)
         let fills_hits = !runtime.fields.is_empty() || !rewritten.slots.is_empty() || !inner.is_empty();
-        let run = || search::search_cached(&targets, &sreq, &self.pool, cache_key);
+        let allow_partial = req.param("allow_partial_search_results") != Some("false")
+            && body.get("allow_partial_search_results") != Some(&J::Bool(false));
+        let run = || search::search_cached(&targets, &sreq, &self.pool, cache_key, allow_partial);
         let (mut out, page) = if fills_hits {
             run()
         } else {
@@ -4824,9 +4848,7 @@ impl Server {
         let sreq = sreq.map_err(|e| shard_parse_error(e, &targets))?;
         let (out, _) = search::search(&targets, &sreq, &self.pool).map_err(|e| shard_error(e, &targets))?;
         let n = out["hits"]["total"]["value"].as_u64().unwrap_or(0);
-        ok(
-            json!({"count": n, "_shards": {"total": targets.len(), "successful": targets.len(), "skipped": 0, "failed": 0}}),
-        )
+        ok(json!({"count": n, "_shards": out["_shards"]}))
     }
 
     fn msearch(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {

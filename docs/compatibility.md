@@ -287,16 +287,22 @@ Search: `from`, `size`, `sort` (field asc/desc, `missing`, `mode` min / max / su
 type number or string, multiple keys),
 `_source` (true/false/includes/excludes; masks reach into arrays of objects), `track_total_hits` (bool/number), `track_scores`, `search_after` (values of another JSON type are converted to the
 sort field's type),
-`post_filter`, `highlight` (unified: `fields`, at most 4096 of them, `pre_tags`/`post_tags`, `fragment_size`, `number_of_fragments`;
-it ends with the `timeout` of the search, after 10 s at the least, with 429),
+`post_filter`, `highlight` (unified: `fields`, at most 4096 of them, `pre_tags`/`post_tags`, `tags_schema`, `encoder`, `fragment_size`,
+`number_of_fragments`, `no_match_size`, `order`, `highlight_query`, `require_field_match`, `max_analyzed_offset` and the index setting of
+that name, `boundary_scanner` `sentence` and `word`; an unknown option is refused; `boundary_chars`, `boundary_max_scan`,
+`boundary_scanner_locale`, `fragmenter`, `phrase_limit`, `fragment_offset`, `options` and `highlight_filter` are taken without effect, as
+the unified highlighter does; it ends with the `timeout` of the search, after 10 s at the least, with 429),
 `min_score` (applies to hits, the total and aggregations), `terminate_after` (`terminated_early` in the response),
 `timeout` (checked between segments and within long work; `timed_out: true` with the partial result), `explain` (`_explanation` with the
 BM25 breakdown of term scores in Lucene's wording; other queries are explained by their score and description),
 `fields` and `docvalue_fields` (patterns, date `format`; values are read from `_source` and presented by the mapped
 type), `stored_fields` (`_none_`, or a list — only `_source` is stored), `script_fields`, `collapse` (keyword and
-numeric fields, `inner_hits`), `rescore` (query rescorer: `window_size`, weights, `score_mode`), `indices_boost`,
+numeric fields, and beyond Elasticsearch `boolean`, dates, `scaled_float`, `constant_keyword` and `wildcard`; `inner_hits` with a second
+`collapse`, not on runtime fields), `rescore` (query rescorer: `window_size`, weights, `score_mode`), `indices_boost`,
 `profile` (one entry per shard with the query-phase time; no per-clause breakdown; with a `knn` section also `dfs.knn` per clause), `stats` and `ext` (accepted).
-The `knn` section: see "Vectors and kNN search". `runtime_mappings`: see `docs/stopped-tasks.md`. `suggest`: `completion`, `term`, `phrase` (see `docs/stopped-tasks.md`). Not supported: highlighter types other than `unified`.
+The `knn` section: see "Vectors and kNN search". `runtime_mappings`: see `docs/stopped-tasks.md`. `suggest`: `completion`, `term`, `phrase` (see `docs/stopped-tasks.md`). Not supported: highlighter types other than `unified`, `matched_fields` of other fields.
+A request that some shards refuse (a field their index does not map, or maps as something else) gives the hits of the others, with
+`_shards.failures`; it is an error when all shards fail, or with `allow_partial_search_results=false`.
 
 Dates in `range`: date math (`now-1d/d`, `2026-01-01||+1M/M`; units `y M w d h H m s`), `format` (named formats
 and Java-style patterns, `||`-separated), `time_zone` (UTC offsets and IANA names such as `Europe/Berlin`, with daylight saving). Incomplete dates and `/unit` round down
@@ -743,8 +749,8 @@ multi-word synonym one by one when the phrase was searched as adjacent spans (`m
 Elasticsearch does. Only clauses that match the document are marked: the words of a `match` with `operator: and`, or
 of a `bool` inside `should` or `dis_max`, are left alone when the clause as a whole does not match; inside a filter,
 `constant_score` or a clause with `boost: 0` optional clauses beside required ones are not marked. A query with a
-`nested` or `knn` part is highlighted by its terms, whatever clause they are in. `span_*` queries and `intervals` are
-not highlighted.
+`nested` or `knn` part is highlighted by its terms, whatever clause they are in. The words of
+`span_*` queries and `intervals` are marked where the query matches (Elasticsearch marks the words of a `span_not` everywhere).
 
 `intervals` follow Lucene's interval iterators (minimal intervals, `max_gaps`, the choice of the next interval in an
 unordered or ordered group), so they find and score the same documents. A filter is copied into every alternative of

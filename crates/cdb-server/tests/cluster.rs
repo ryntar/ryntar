@@ -2260,3 +2260,48 @@ fn a_data_node_does_not_stay_with_a_master_that_stands_still() {
     c.call(3, "PUT", "/seen/_doc/1?refresh=true", "{}");
     assert_eq!(c.call(3, "GET", "/seen/_count", "")["count"], 1);
 }
+
+/// The hits of a group of `collapse` are those of the whole request, and what some shards refuse is said.
+#[test]
+fn groups_and_failed_shards_in_a_cluster() {
+    let c = Cluster::start("groups");
+    let m = r#"{"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"b":{"type":"keyword"}}}}"#;
+    c.call(0, "PUT", "/g", m);
+    for i in 0..12 {
+        let d = format!(r#"{{"n":{i},"b":"{}","c":{}}}"#, ["x", "y"][i % 2], i % 3);
+        c.call(i % 3, "PUT", &format!("/g/_doc/{i}"), &d);
+    }
+    c.call(0, "POST", "/g/_refresh", "");
+    let m =
+        r#"{"settings":{"number_of_shards":2,"number_of_replicas":0},"mappings":{"properties":{"b":{"type":"text"}}}}"#;
+    c.call(0, "PUT", "/t", m);
+    c.call(0, "PUT", "/t/_doc/1?refresh=true", r#"{"b":"x"}"#);
+    let body = r#"{"query":{"range":{"n":{"gte":2}}},
+        "post_filter":{"term":{"c":0}},"sort":["n"],"collapse":{"field":"b","inner_hits":{"name":"g","size":9,"sort":["n"]}}}"#;
+    for node in 0..3 {
+        let r = c.call(node, "POST", "/g/_search", body);
+        let of = |h: &J| ids(&h["inner_hits"]["g"]);
+        let groups: Vec<Vec<u32>> = hits(&r).map(of).collect();
+        assert_eq!(groups, [vec![3, 9], vec![6]], "{r}");
+        let r = c.call(node, "POST", "/g,t/_search", r#"{"sort":["b"],"size":20}"#);
+        assert_eq!(hits(&r).count(), 12);
+        let sh = &r["_shards"];
+        assert_eq!((&sh["total"], &sh["failed"]), (&json!(5), &json!(2)), "{sh}");
+        assert_eq!(sh["failures"][0]["index"], "t");
+        let strict = "/g,t/_search?allow_partial_search_results=false";
+        let (status, r) = c.try_call(node, "POST", strict, r#"{"sort":["b"]}"#).unwrap();
+        assert_eq!(
+            (status, &r["error"]["reason"]),
+            (400, &json!("Partial shards failure")),
+            "{r}"
+        );
+        let (status, r) = c.try_call(node, "POST", "/t/_search", r#"{"sort":["b"]}"#).unwrap();
+        assert_eq!(
+            (status, &r["error"]["reason"]),
+            (400, &json!("all shards failed")),
+            "{r}"
+        );
+        let hl = r#"{"query":{"match":{"b":"x"}},"highlight":{"fields":{"b":{"foo":1}}}}"#;
+        assert_eq!(c.try_call(node, "POST", "/t/_search", hl).unwrap().0, 400);
+    }
+}

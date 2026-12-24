@@ -824,6 +824,59 @@ fn near_unordered(lists: Vec<(u32, Vec<Span>)>, slop: u32) -> Vec<Span> {
     out
 }
 
+/// A word a positional query looks for.
+pub(crate) enum Wanted {
+    Is(String),
+    Fits(Arc<TermMatcher>),
+}
+
+impl Wanted {
+    pub(crate) fn fits(&self, term: &str) -> bool {
+        match self {
+            Wanted::Is(w) => w == term,
+            Wanted::Fits(m) => m.is_match(term),
+        }
+    }
+}
+
+/// The words `q` looks for (not those it must not have), for a highlighter. `analyze`: the words of a text.
+pub(crate) fn wanted(
+    q: &SpanQ,
+    analyze: &mut dyn FnMut(&str, Option<&str>) -> EsResult<Vec<String>>,
+    out: &mut Vec<Wanted>,
+) -> EsResult<()> {
+    match q {
+        SpanQ::Term { term } => out.push(Wanted::Is(term.clone())),
+        SpanQ::Multi { matcher } => out.push(Wanted::Fits(matcher.clone())),
+        SpanQ::Text { text, analyzer, .. } => {
+            out.extend(analyze(text, analyzer.as_deref())?.into_iter().map(Wanted::Is))
+        }
+        SpanQ::Near { clauses, .. } | SpanQ::Or(clauses) => clauses.iter().try_for_each(|c| wanted(c, analyze, out))?,
+        SpanQ::Adjacent(clauses) => clauses.iter().try_for_each(|(_, c)| wanted(c, analyze, out))?,
+        SpanQ::Not { include: q, .. } | SpanQ::First { inner: q, .. } => wanted(q, analyze, out)?,
+        SpanQ::Filter { a, b, negate, .. } => {
+            wanted(a, analyze, out)?;
+            if !negate {
+                wanted(b, analyze, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The positions of the text of a row, from and to, where the query matches.
+pub(crate) fn places(ctx: &ShardCtx<'_>, q: &Positional, st: &SegState, row: u32) -> EsResult<Vec<(u32, u32)>> {
+    let Some(f) = ctx.mapping.get(&q.field).filter(|f| f.ty.is_text()) else {
+        return Ok(Vec::new());
+    };
+    let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
+    if q.interval_scoring {
+        return crate::intervals::places(&q.query, ctx, f, &tf, row);
+    }
+    let node = bind(&q.query, &tf, &|_| Ok(Vec::new()), &mut Vec::new())?;
+    Ok(node.spans(row).iter().map(|s| (s.start, s.end)).collect())
+}
+
 /// Evaluates a positional query on a segment.
 pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need: bool) -> EsResult<Res> {
     let rows = st.seg.rows;

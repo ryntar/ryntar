@@ -898,6 +898,18 @@ fn related(mut a: Cursor, mut b: Cursor, rel: Rel, negate: bool) -> Vec<Interval
     out
 }
 
+/// The positions of the text of a document, from and to, where the rule matches.
+pub fn places(
+    q: &SpanQ,
+    ctx: &ShardCtx<'_>,
+    f: &crate::mapping::FieldDef,
+    tf: &TextField,
+    doc: u32,
+) -> EsResult<Vec<(u32, u32)>> {
+    let list = of_rule(q, ctx, f, &mut 0)?.bind(tf)?.intervals(doc);
+    Ok(list.iter().map(|i| (i.start as u32, i.end as u32 + 1)).collect())
+}
+
 /// An `intervals` rule bound to a segment: its documents, and the score of each.
 pub fn eval(
     q: &SpanQ,

@@ -1458,3 +1458,269 @@ fn settings_are_taken_or_refused() {
     let a = &r["y1"]["settings"]["index"]["analysis"]["analyzer"];
     assert!(a["one"].is_object() && a["two"].is_object(), "{r}");
 }
+
+fn search(s: &Server, line: &str, body: J) -> J {
+    good(s, &format!("POST {line}"), &body.to_string())
+}
+
+fn marked(s: &Server, body: J) -> Vec<J> {
+    let r = search(s, "/h/_search", body);
+    let hits = r["hits"]["hits"].as_array().unwrap();
+    hits.iter().map(|h| h["highlight"].clone()).collect()
+}
+
+/// Options of a highlighter were taken and left out: the text came unescaped, whole or not at all.
+#[test]
+fn a_highlighter_does_what_its_options_say() {
+    let s = crate::oracle::server();
+    let m = r#"{"mappings":{"properties":{"t":{"type":"text"},"u":{"type":"text"}}}}"#;
+    good(&s, "PUT /h", m);
+    let d = json!({"t": "The <b>quick</b> fox. It ran & hid. Then a lazy dog slept here, for a very long time and so on. A fox, a fox!", "u": "a fox too"});
+    good(&s, "PUT /h/_doc/1?refresh=true", &d.to_string());
+    let one = |hl: J| marked(&s, json!({"query": {"match": {"t": "fox"}}, "highlight": hl})).remove(0);
+    let of = |o: J| one(json!({"fields": {"t": o}}))["t"].clone();
+    assert_eq!(
+        of(json!({"encoder": "html", "fragment_size": 20})),
+        json!([
+            "The &lt;b&gt;quick&lt;&#x2F;b&gt; <em>fox</em>.",
+            "A <em>fox</em>, a <em>fox</em>!"
+        ])
+    );
+    // short sentences are one fragment, as many as fit
+    let short = "The <b>quick</b> <em>fox</em>. It ran & hid.";
+    assert_eq!(of(json!({"fragment_size": 40}))[0], short);
+    let best = json!({"fragment_size": 20, "order": "score"});
+    assert_eq!(of(best)[0], "A <em>fox</em>, a <em>fox</em>!");
+    assert_eq!(
+        of(json!({"fragment_size": 20, "max_analyzed_offset": 30})),
+        json!(["The <b>quick</b> <em>fox</em>."])
+    );
+    assert_eq!(of(json!({"boundary_scanner": "word"}))[0], "<em>fox</em>");
+    assert_eq!(
+        of(json!({"tags_schema": "styled", "boundary_scanner": "word"}))[0],
+        "<em class=\"hlt1\">fox</em>"
+    );
+    // what other fields are searched for, and a query of its own
+    assert_eq!(one(json!({"fields": {"u": {}}})), J::Null);
+    assert_eq!(
+        one(json!({"fields": {"u": {"require_field_match": false}}}))["u"][0],
+        "a <em>fox</em> too"
+    );
+    assert_eq!(one(json!({"fields": {"u": {"no_match_size": 3}}}))["u"][0], "a fox");
+    let q = json!({"match": {"t": "lazy"}});
+    let r = of(json!({"highlight_query": q, "fragment_size": 10, "number_of_fragments": 1}));
+    assert!(r[0].as_str().unwrap().contains("<em>lazy</em>"), "{r}");
+    for (hl, why) in [
+        (json!({"foo": 1}), "unknown field [foo]"),
+        (json!({"max_analyzed_offset": 0}), "must be a positive integer, or -1"),
+        (
+            json!({"number_of_fragments": -1}),
+            "[number_of_fragments] must be between",
+        ),
+        (json!({"boundary_scanner": "chars"}), "Invalid boundary scanner type"),
+        (json!({"type": "x"}), "unknown highlighter type [x]"),
+    ] {
+        let body = json!({"highlight": {"fields": {"t": hl}}}).to_string();
+        let (status, r) = call(&s, "POST /h/_search", &body);
+        assert_eq!(status, 400, "{r}");
+        assert!(r.to_string().contains(why), "{why}: {r}");
+    }
+    // a text longer than the index allows
+    good(&s, "PUT /h/_settings", r#"{"index.highlight.max_analyzed_offset":20}"#);
+    let body = r#"{"query":{"match":{"t":"fox"}},"highlight":{"fields":{"t":{}}}}"#;
+    let (status, r) = call(&s, "POST /h/_search", body);
+    assert_eq!(status, 400);
+    assert!(
+        r.to_string()
+            .contains("exceeds the [index.highlight.max_analyzed_offset]"),
+        "{r}"
+    );
+    // (as far as the index allows: to the first of three)
+    let r = of(json!({"max_analyzed_offset": -1}));
+    assert_eq!(r.to_string().matches("<em>").count(), 1, "{r}");
+}
+
+/// The words of span queries, `intervals` and ranges were not marked; a range over text found nothing.
+#[test]
+fn positions_and_ranges_are_marked_where_they_match() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /h", r#"{"mappings":{"properties":{"t":{"type":"text"}}}}"#);
+    let d = json!({"t": ["quick a fox", "quick fox b"]});
+    good(&s, "PUT /h/_doc/1?refresh=true", &d.to_string());
+    let of = |q: J| {
+        let hl = json!({"fields": {"t": {"number_of_fragments": 0}}});
+        marked(&s, json!({"query": q, "highlight": hl}))
+            .pop()
+            .map(|h| h["t"].clone())
+    };
+    let near = json!([{"span_term": {"t": "quick"}}, {"span_term": {"t": "fox"}}]);
+    let near = json!({"span_near": {"clauses": near, "slop": 0, "in_order": true}});
+    let both = Some(json!(["<em>quick</em> <em>fox</em> b"]));
+    assert_eq!(of(near), both);
+    let rule = json!({"match": {"query": "quick fox", "max_gaps": 0, "ordered": true}});
+    assert_eq!(of(json!({"intervals": {"t": rule}})), both);
+    let range = json!({"range": {"t": {"gte": "fo", "lt": "q"}}});
+    let foxes = Some(json!(["quick a <em>fox</em>", "quick <em>fox</em> b"]));
+    assert_eq!(of(range.clone()), foxes);
+    assert_eq!(of(json!({"bool": {"filter": [range.clone()]}})), foxes);
+    assert_eq!(of(json!({"query_string": {"query": "t:[FO TO Q}"}})), foxes);
+    assert_eq!(of(json!({"bool": {"must_not": [range]}})), None);
+    assert_eq!(of(json!({"range": {"t": {"gt": "quick"}}})), None);
+}
+
+/// A shard that refuses the request failed the whole search, or was left out without a word.
+#[test]
+fn a_search_that_fails_on_some_shards_says_so() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /p1",
+        r#"{"settings":{"number_of_shards":2},"mappings":{"properties":{"k":{"type":"keyword"},"g":{"type":"geo_point"}}}}"#,
+    );
+    good(
+        &s,
+        "PUT /p2",
+        r#"{"settings":{"number_of_shards":2},"mappings":{"properties":{"k":{"type":"text"}}}}"#,
+    );
+    good(&s, "PUT /p1/_doc/1?refresh=true", r#"{"k":"a","g":[1,2]}"#);
+    good(&s, "PUT /p2/_doc/2?refresh=true", r#"{"k":"a"}"#);
+    let geo = json!({"geo_distance": {"distance": "9km", "g": [1, 2]}});
+    for body in [
+        json!({"sort": ["k"]}),
+        json!({"collapse": {"field": "k"}}),
+        json!({"query": geo}),
+    ] {
+        let r = search(&s, "/p1,p2/_search", body.clone());
+        assert_eq!(r["hits"]["hits"].as_array().unwrap().len(), 1, "{r}");
+        // (both shards of the index, the one without documents too)
+        let sh = &r["_shards"];
+        assert_eq!(
+            (&sh["total"], &sh["successful"], &sh["failed"]),
+            (&json!(4), &json!(2), &json!(2))
+        );
+        assert_eq!(sh["failures"].as_array().unwrap().len(), 1);
+        assert_eq!(sh["failures"][0]["index"], "p2");
+        let b = body.to_string();
+        let (status, r) = call(&s, "POST /p1,p2/_search?allow_partial_search_results=false", &b);
+        assert_eq!(
+            (status, &r["error"]["reason"]),
+            (400, &json!("Partial shards failure")),
+            "{r}"
+        );
+        let (status, r) = call(&s, "POST /p2/_search", &b);
+        assert_eq!(
+            (status, &r["error"]["reason"]),
+            (400, &json!("all shards failed")),
+            "{r}"
+        );
+    }
+    let r = search(&s, "/p1,p2/_count", json!({"query": geo}));
+    assert_eq!((&r["count"], &r["_shards"]["failed"]), (&json!(1), &json!(2)));
+    let q = json!({"geo_distance": {"distance": "9km", "g": [1, 2], "ignore_unmapped": true}});
+    assert_eq!(
+        search(&s, "/p1,p2/_search", json!({"query": q}))["_shards"]["failed"],
+        0
+    );
+}
+
+/// The hits of a group were looked for without the rest of the request: its filter, its runtime fields.
+#[test]
+fn the_hits_of_a_group_are_those_of_the_request() {
+    let s = crate::oracle::server();
+    let m = r#"{"mappings":{"properties":{"b":{"type":"keyword"},"c":{"type":"keyword"},"x":{"type":"nested"}}}}"#;
+    good(&s, "PUT /c", m);
+    for i in 0..12 {
+        let mut d = json!({"n": i, "c": (["r", "g"][i % 2]), "x": [{"y": i}]});
+        if i % 3 > 0 {
+            d["b"] = json!(["a", "b"][i % 3 - 1]);
+        }
+        good(&s, &format!("PUT /c/_doc/{i}"), &d.to_string());
+    }
+    good(&s, "POST /c/_refresh", "");
+    let group = |more: J, line: &str| {
+        let inner = json!({"name": "g", "size": 9, "sort": ["n"]});
+        let mut body = json!({"collapse": {"field": "b", "inner_hits": inner}, "sort": ["n"]});
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let r = search(&s, line, body);
+        let ids = |h: &J| {
+            let h = h["hits"]["hits"].as_array().unwrap();
+            h.iter()
+                .map(|h| h["_id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let hits = r["hits"]["hits"].as_array().unwrap();
+        hits.iter().map(|h| ids(&h["inner_hits"]["g"])).collect::<Vec<_>>()
+    };
+    let post = json!({"post_filter": {"term": {"c": "r"}}});
+    assert_eq!(group(post, "/c/_search"), ["0 6", "2 8", "4 10"]);
+    assert_eq!(group(json!({}), "/c/_search?q=n:>5"), ["6 9", "7 10", "8 11"]);
+    let r = json!({"runtime_mappings": {"r": {"type": "long", "script": "emit(doc['n'].value * 2)"}}, "query": {"range": {"r": {"gte": 14}}}});
+    assert_eq!(group(r, "/c/_search"), ["7 10", "8 11", "9"]);
+    let nested = json!({"nested": {"path": "x", "query": {"range": {"x.y": {"gte": 9}}}, "inner_hits": {}}});
+    let body = json!({"query": nested, "collapse": {"field": "b", "inner_hits": {"name": "g"}}});
+    let r = search(&s, "/c/_search", body);
+    let h = &r["hits"]["hits"][0]["inner_hits"];
+    assert!(
+        h["x"].is_object() && h["g"]["hits"]["hits"][0]["inner_hits"]["x"].is_object(),
+        "{r}"
+    );
+    // a group of documents without the field, and what is refused
+    let r = search(&s, "/c/_search", json!({"collapse": {"field": "b"}, "sort": ["n"]}));
+    assert_eq!(r["hits"]["hits"][0].get("fields"), None, "{r}");
+    for (inner, why) in [
+        (json!({"size": 1}), "must have a [name]"),
+        (json!({"name": "g", "foo": 1}), "[inner_hits] unknown field [foo]"),
+        (
+            json!({"name": "g", "collapse": {"field": "c", "inner_hits": {"name": "z"}}}),
+            "Invalid token",
+        ),
+    ] {
+        let body = json!({"collapse": {"field": "b", "inner_hits": inner}}).to_string();
+        let (status, r) = call(&s, "POST /c/_search", &body);
+        assert_eq!(status, 400);
+        assert!(r.to_string().contains(why), "{r}");
+    }
+}
+
+/// Objects in an array of arrays kept what `_source` leaves out.
+#[test]
+fn source_filters_reach_into_arrays_of_arrays() {
+    let s = crate::oracle::server();
+    let d = r#"{"a":[[{"x":1,"y":2}],[[{"x":3}],5]],"b":1}"#;
+    good(&s, "PUT /c/_doc/1?refresh=true", d);
+    let of = |src: J| search(&s, "/c/_search", json!({"_source": src}))["hits"]["hits"][0]["_source"].clone();
+    assert_eq!(
+        of(json!({"excludes": ["a.x"]})),
+        json!({"a": [[{"y": 2}], [[{}], 5]], "b": 1})
+    );
+    assert_eq!(of(json!(["a.x"])), json!({"a": [[{"x": 1}], [[{"x": 3}]]]}));
+}
+
+/// A runtime field with the name of the field the index is sorted by was not looked at.
+#[test]
+fn a_runtime_field_hides_the_field_the_index_is_sorted_by() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /c",
+        r#"{"settings":{"index.sort.field":"n"},"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+    );
+    for i in 0..5 {
+        good(&s, &format!("PUT /c/_doc/{i}"), &json!({"n": i}).to_string());
+    }
+    good(&s, "POST /c/_refresh", "");
+    let r = json!({"n": {"type": "long", "script": "emit(-params._source.n)"}});
+    let r = search(
+        &s,
+        "/c/_search",
+        json!({"runtime_mappings": r, "sort": ["n"], "size": 2}),
+    );
+    let ids: Vec<&J> = r["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| &h["_id"])
+        .collect();
+    assert_eq!(ids, ["4", "3"]);
+}

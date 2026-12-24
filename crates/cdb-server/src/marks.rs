@@ -10,6 +10,7 @@ use crate::phrasematch::{Repeats, Sloppy};
 use crate::query::{highlight_terms, match_words, words_min, ShardCtx, PHRASE_SEP, Q, WORDS};
 use crate::scoreform::least;
 use roaring::RoaringBitmap;
+use serde_json::Value as J;
 
 /// A value of the field: where it starts in the joined text, and its tokens.
 pub(crate) type Value = (usize, Vec<Token>);
@@ -40,6 +41,19 @@ struct Marker<'c, 'a> {
     field: &'c str,
     values: &'c [Value],
     marks: Vec<Mark>,
+    how: How,
+}
+
+/// How the marks are looked for.
+#[derive(Clone, Copy)]
+pub(crate) struct How {
+    /// the document is known to match the query
+    pub known: bool,
+    /// what the query looks for in other fields is marked, too
+    pub any_field: bool,
+    /// the words are marked that make the document match, a phrase as one piece; otherwise the words of the query
+    /// wherever they stand
+    pub weigh: bool,
 }
 
 /// The marks of the field's values for a query that matches the row.
@@ -50,6 +64,7 @@ pub(crate) fn marks(
     q: &Q,
     field: &FieldDef,
     values: &[Value],
+    how: How,
 ) -> EsResult<Vec<Mark>> {
     let mut m = Marker {
         ctx,
@@ -58,11 +73,12 @@ pub(crate) fn marks(
         field: &field.path,
         values,
         marks: Vec::new(),
+        how,
     };
-    if by_terms(q) {
-        m.terms_of(q)?;
+    if !how.weigh || by_terms(q) {
+        m.anywhere(q)?;
     } else {
-        m.query(q, true, false)?;
+        m.query(q, how.known, false)?;
     }
     Ok(m.marks)
 }
@@ -74,6 +90,7 @@ pub(crate) fn touches(ctx: &ShardCtx<'_>, q: &Q, field: &str) -> bool {
         // (an error of the query is reported where it is used)
         Q::QueryString { ast, opts } => ctx.query_string(ast, opts).map_or(true, |q| touches(ctx, &q, field)),
         Q::MoreLikeThis(_) => true,
+        Q::Positional(p, _) => p.field == field,
         _ => q.searched_field() == Some(field) || q.children().into_iter().any(|c| touches(ctx, c, field)),
     }
 }
@@ -173,6 +190,13 @@ impl Marker<'_, '_> {
                 let q = ctx.expand_once(cdb_common::sync::Arc::as_ptr(m) as usize, || m.expand(ctx))?;
                 self.query(&q, known, unscored)?
             }
+            Q::Positional(p, _) => {
+                if p.field != self.field {
+                    return Ok(known || self.matches_row(q)?);
+                }
+                let places = crate::spans::places(ctx, p, self.st, self.row)?;
+                self.positional(p, Some(&places))?
+            }
             Q::MultiMatch { .. } => match ctx.multi_match_expand(q) {
                 Some(x) => self.query(&x, known, unscored)?,
                 None => {
@@ -254,18 +278,155 @@ impl Marker<'_, '_> {
                     .collect();
                 self.phrase(&slots, *slop)
             }
-            Q::MultiTerm { matcher, .. } if self.is_text() => {
-                let fits = |t: &Token| matcher.is_match(&t.term);
-                self.tokens(fits)
-            }
             Q::Term { .. } | Q::Synonyms { .. } | Q::Prefix { .. } => self.terms_of(q)?,
             Q::Fuzzy { .. } if self.is_text() => self.terms_of(q)?,
+            _ if has_words(ctx, self.field) => match self.by_test(q) {
+                Some(any) => any,
+                None => known || self.matches_row(q)?,
+            },
             _ => known || self.matches_row(q)?,
         })
     }
 
     fn is_text(&self) -> bool {
         self.ctx.mapping.get(self.field).is_some_and(|f| f.ty.is_text())
+    }
+
+    /// Marks what the parts of the query look for wherever it stands, whether they match the document or not.
+    fn anywhere(&mut self, q: &Q) -> EsResult<()> {
+        crate::util::in_time();
+        let ctx = self.ctx;
+        match q {
+            Q::Bool {
+                must, filter, should, ..
+            } => must
+                .iter()
+                .chain(filter)
+                .chain(should)
+                .try_for_each(|c| self.anywhere(c)),
+            Q::Boosting { positive, .. } => self.anywhere(positive),
+            Q::FunctionScore(fs) => self.anywhere(&fs.query),
+            Q::Knn(_) => Ok(()),
+            Q::Positional(p, _) => {
+                if self.how.any_field || p.field == self.field {
+                    self.positional(p, None)?;
+                }
+                Ok(())
+            }
+            Q::QueryString { ast, opts } => self.anywhere(&*ctx.query_string(ast, opts)?),
+            Q::MoreLikeThis(m) => {
+                let q = ctx.expand_once(cdb_common::sync::Arc::as_ptr(m) as usize, || m.expand(ctx))?;
+                self.anywhere(&q)
+            }
+            Q::MultiMatch { fields, .. } => {
+                if let Some(q) = ctx.multi_match_expand(q) {
+                    return self.anywhere(&q);
+                }
+                if !self.how.any_field {
+                    return self.words_of(q, self.field);
+                }
+                let names = ctx.mapping.fields.keys();
+                let mut names = names.filter(|f| ctx.multi_match_names(fields, f) && has_words(ctx, f));
+                names.try_for_each(|f| self.words_of(q, f))
+            }
+            _ => match q.searched_field() {
+                Some(f) if !self.how.any_field && f != self.field => Ok(()),
+                Some(f) if !has_words(ctx, f) => Ok(()),
+                Some(f) => match self.by_test(q) {
+                    Some(_) => Ok(()),
+                    None => self.words_of(q, f),
+                },
+                None => q.children().into_iter().try_for_each(|c| self.anywhere(c)),
+            },
+        }
+    }
+
+    /// Marks the words a query looks for in the field `of`.
+    fn words_of(&mut self, q: &Q, of: &str) -> EsResult<()> {
+        let mut terms = Vec::new();
+        highlight_terms(q, of, self.ctx, &mut terms)?;
+        let slop = match q {
+            Q::MatchPhrase { slop, .. } => *slop,
+            _ => 0,
+        };
+        for t in &terms {
+            match t.contains(PHRASE_SEP) {
+                true if slop > 0 || !self.how.weigh => {
+                    let words = t.trim_start_matches(WORDS).split(PHRASE_SEP).zip(0..);
+                    let slots: Vec<_> = words.map(|(w, i)| (vec![Word::Is(w.to_string())], i)).collect();
+                    self.phrase_marks(&slots, slop, !self.how.weigh);
+                }
+                _ => {
+                    self.pattern(t);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks the words of a positional query, those at `places` if these are known.
+    fn positional(&mut self, p: &crate::spans::Positional, places: Option<&[(u32, u32)]>) -> EsResult<bool> {
+        let ctx = self.ctx;
+        let mut words = Vec::new();
+        let mut analyze = |text: &str, analyzer: Option<&str>| -> EsResult<Vec<String>> {
+            let Some(f) = ctx.mapping.get(&p.field) else {
+                return Ok(Vec::new());
+            };
+            let toks = ctx.search_analyzer(f, analyzer)?.analyze(text);
+            Ok(toks.into_iter().map(|t| t.term).collect())
+        };
+        crate::spans::wanted(&p.query, &mut analyze, &mut words)?;
+        let from = self.marks.len();
+        // (the values of a field stand one after another, as in the index)
+        let mut at = 0;
+        for (base, toks) in self.values {
+            crate::util::in_time();
+            for t in toks {
+                let pos = at + t.pos;
+                if places.is_none_or(|p| p.iter().any(|(a, b)| (*a..*b).contains(&pos)))
+                    && words.iter().any(|w| w.fits(&t.term))
+                {
+                    let span = (base + t.start as usize, base + t.end as usize);
+                    self.marks.push((span.0, span.1, t.term.as_str().into()));
+                }
+            }
+            at += toks.last().map_or(0, |t| t.pos) + 1 + crate::text::POSITION_GAP;
+        }
+        Ok(self.marks.len() > from)
+    }
+
+    /// Marks the words that pass the test the query is, if it is one; whether there are any.
+    fn by_test(&mut self, q: &Q) -> Option<bool> {
+        Some(match q {
+            Q::MultiTerm { matcher, .. } => self.tokens(|t| matcher.is_match(&t.term)),
+            Q::Terms { values, .. } => {
+                let words: std::collections::HashSet<String> = values.iter().map(crate::mapping::json_word).collect();
+                self.tokens(|t| words.contains(&t.term))
+            }
+            Q::TermsSet { terms, .. } => self.tokens(|t| terms.iter().any(|x| x.as_str() == Some(&t.term))),
+            Q::Range { gt, gte, lt, lte, .. } => {
+                let word = |b: &Option<J>| b.as_ref().filter(|b| !b.is_null()).map(crate::mapping::json_word);
+                let (gt, gte, lt, lte) = (word(gt), word(gte), word(lt), word(lte));
+                self.tokens(|t| {
+                    let t = &t.term;
+                    gt.as_ref().is_none_or(|b| t > b)
+                        && gte.as_ref().is_none_or(|b| t >= b)
+                        && lt.as_ref().is_none_or(|b| t < b)
+                        && lte.as_ref().is_none_or(|b| t <= b)
+                })
+            }
+            Q::Fuzzy {
+                value,
+                fuzz,
+                prefix_length,
+                transpositions,
+                ..
+            } => {
+                let near = crate::query::Near::of(value, fuzz, *prefix_length, *transpositions);
+                self.tokens(|t| near.is(&t.term))
+            }
+            _ => return None,
+        })
     }
 
     /// Marks the terms of a query, wherever they stand.
@@ -407,6 +568,12 @@ impl Marker<'_, '_> {
         }
         self.marks.len() > from
     }
+}
+
+/// Whether the field is searched by words: a number has none.
+fn has_words(ctx: &ShardCtx<'_>, field: &str) -> bool {
+    let f = ctx.mapping.get(field);
+    f.is_some_and(|f| f.ty.is_text() || matches!(f.ty, FType::Keyword { .. }))
 }
 
 /// Whether the last word of a `match_bool_prefix` on the field is searched in a field of its own.

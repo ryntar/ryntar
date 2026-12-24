@@ -281,11 +281,13 @@ pub enum Q {
         left: f64,
         bottom: f64,
         right: f64,
+        ignore_unmapped: bool,
     },
     GeoShape {
         field: String,
         rings: Vec<Vec<Vec<(f64, f64)>>>,
         relation: String,
+        ignore_unmapped: bool,
     },
     /// `geo_grid`: points of a geohash cell or of a map tile
     GeoGrid {
@@ -301,6 +303,7 @@ pub enum Q {
         lon: f64,
         meters: f64,
         relation: String,
+        ignore_unmapped: bool,
     },
     /// `geo_distance`: points within `meters` of (lat, lon)
     GeoDistance {
@@ -309,6 +312,7 @@ pub enum Q {
         lon: f64,
         meters: f64,
         plane: bool,
+        ignore_unmapped: bool,
         boost: f32,
     },
     /// `boosting`: documents of `positive`, demoted where `negative` matches too
@@ -1997,6 +2001,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 left,
                 bottom,
                 right,
+                ignore_unmapped: ignores_unmapped(body)?,
             }
         }
         "geo_distance" => {
@@ -2024,6 +2029,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 lon,
                 meters,
                 plane,
+                ignore_unmapped: ignores_unmapped(body)?,
                 boost: boost_of(body)?,
             }
         }
@@ -2103,11 +2109,17 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     lon,
                     meters,
                     relation,
+                    ignore_unmapped: ignores_unmapped(body)?,
                 });
             }
             let rings =
                 crate::index::parse_shape(shape).ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
-            Q::GeoShape { field, rings, relation }
+            Q::GeoShape {
+                field,
+                rings,
+                relation,
+                ignore_unmapped: ignores_unmapped(body)?,
+            }
         }
         "geo_grid" => {
             let (field, p) = geo_field(name, body, &["ignore_unmapped"])?;
@@ -2138,7 +2150,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             Q::GeoGrid {
                 field,
                 cell,
-                ignore_unmapped: body.get("ignore_unmapped").and_then(|x| x.as_bool()).unwrap_or(false),
+                ignore_unmapped: ignores_unmapped(body)?,
                 boost: boost_of(body)?,
             }
         }
@@ -2163,6 +2175,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 field,
                 rings: vec![vec![ring]],
                 relation: "intersects".into(),
+                ignore_unmapped: ignores_unmapped(body)?,
             }
         }
         // ES queries that the server knows but does not execute
@@ -3224,6 +3237,24 @@ impl<'a> ShardCtx<'a> {
                         return Ok(filt(docs, *boost));
                     }
                     FType::DenseVector(_) => return Err(crate::vectors::no_query(f, "range")),
+                    // (documents with a word between the bounds, which are not analyzed)
+                    t if t.is_text() => {
+                        let word = |b: &Option<J>| b.as_ref().map(value_text);
+                        let lo = word(gte).map(|w| (w, true)).or(word(gt).map(|w| (w, false)));
+                        let hi = word(lte).map(|w| (w, true)).or(word(lt).map(|w| (w, false)));
+                        if lo.is_none() && hi.is_none() {
+                            let field = field.clone();
+                            return self.eval(&Q::Exists { field, boost: *boost }, st, scored);
+                        }
+                        let tf = st.seg.text_field(f, &self.index.analyzers)?;
+                        let ids = tf.terms()?.between(lo.as_ref(), hi.as_ref());
+                        let lists: Vec<&[u32]> = ids.map(|ti| tf.posting(ti).docs.as_slice()).collect();
+                        let mut docs = union_of_postings(&lists, rows);
+                        if let Some(d) = &st.deletes {
+                            docs -= &**d;
+                        }
+                        return Ok(filt(docs, *boost));
+                    }
                     _ => {}
                 }
                 let docs = self.pred(st, f, |f| range_pred(f, gt, gte, lt, lte, date))?;
@@ -3518,8 +3549,9 @@ impl<'a> ShardCtx<'a> {
                 left,
                 bottom,
                 right,
+                ignore_unmapped,
             } => {
-                let f = self.field(field);
+                let f = self.geo_field(field, *ignore_unmapped)?;
                 let mut docs = RoaringBitmap::new();
                 if let Some(f) = f {
                     match f.ty {
@@ -3553,7 +3585,10 @@ impl<'a> ShardCtx<'a> {
                             return Err(EsError::new(
                                 400,
                                 "query_shard_exception",
-                                format!("field [{field}] is not a geo_point or geo_shape field"),
+                                format!(
+                                    "Field [{field}] is of unsupported type [{}] for [geo_bounding_box] query",
+                                    f.ty.name()
+                                ),
                             ))
                         }
                     }
@@ -3601,10 +3636,11 @@ impl<'a> ShardCtx<'a> {
                 lon,
                 meters,
                 plane,
+                ignore_unmapped,
                 boost,
             } => {
                 let mut docs = RoaringBitmap::new();
-                match self.field(field) {
+                match self.geo_field(field, *ignore_unmapped)? {
                     None => {}
                     Some(f) if matches!(f.ty, FType::GeoPoint) => {
                         let pts = crate::index::GeoPts::open(&st.seg, f.col)?;
@@ -3632,7 +3668,7 @@ impl<'a> ShardCtx<'a> {
                             400,
                             "query_shard_exception",
                             format!(
-                                "field [{field}] is of unsupported type [{}] for [geo_distance] query",
+                                "Field [{field}] is of unsupported type [{}] for [geo_distance] query",
                                 f.ty.name()
                             ),
                         ))
@@ -3648,9 +3684,8 @@ impl<'a> ShardCtx<'a> {
             } => {
                 let shard_error = |why: String| EsError::new(400, "query_shard_exception", why);
                 let mut docs = RoaringBitmap::new();
-                match self.field(field) {
-                    None if *ignore_unmapped => {}
-                    None => return Err(shard_error(format!("failed to find geo field [{field}]"))),
+                match self.geo_field(field, *ignore_unmapped)? {
+                    None => {}
                     Some(f) if matches!(f.ty, FType::GeoPoint) => {
                         let rect = cell.encoded().map_err(|why| {
                             let mut e = shard_error(format!("failed to create query: {why}"));
@@ -3707,9 +3742,10 @@ impl<'a> ShardCtx<'a> {
                 lon,
                 meters,
                 relation,
+                ignore_unmapped,
             } => {
                 let mut docs = RoaringBitmap::new();
-                match self.field(field) {
+                match self.mapped_for(field, *ignore_unmapped, "shape")? {
                     None => {}
                     Some(f) if matches!(f.ty, FType::GeoPoint) => {
                         // a point in the circle intersects it and is within it; no point contains a circle
@@ -3748,9 +3784,14 @@ impl<'a> ShardCtx<'a> {
                 }
                 filt(docs, 1.0)
             }
-            Q::GeoShape { field, rings, relation } => {
+            Q::GeoShape {
+                field,
+                rings,
+                relation,
+                ignore_unmapped,
+            } => {
                 let mut docs = RoaringBitmap::new();
-                let Some(f) = self.field(field) else {
+                let Some(f) = self.mapped_for(field, *ignore_unmapped, "shape")? else {
                     return Ok(filt(docs, 1.0));
                 };
                 let bounds: Vec<_> = rings
@@ -5227,6 +5268,25 @@ impl<'a> ShardCtx<'a> {
                 self.query_string(ast, opts)?;
             }
             Q::Tolerant { lenient: true, .. } => return Ok(()),
+            Q::GeoBox {
+                field, ignore_unmapped, ..
+            }
+            | Q::GeoGrid {
+                field, ignore_unmapped, ..
+            }
+            | Q::GeoDistance {
+                field, ignore_unmapped, ..
+            } => {
+                self.geo_field(field, *ignore_unmapped)?;
+            }
+            Q::GeoShape {
+                field, ignore_unmapped, ..
+            }
+            | Q::GeoCircle {
+                field, ignore_unmapped, ..
+            } => {
+                self.mapped_for(field, *ignore_unmapped, "shape")?;
+            }
             _ => {}
         }
         q.children().into_iter().try_for_each(|c| self.build_check(c))
@@ -5594,6 +5654,25 @@ impl<'a> ShardCtx<'a> {
             docs -= &**d;
         }
         Ok(docs)
+    }
+
+    /// The field of a geo query. An index that does not map it refuses the query, unless it says otherwise.
+    pub(crate) fn geo_field(&self, field: &str, ignore_unmapped: bool) -> EsResult<Option<&FieldDef>> {
+        self.mapped_for(field, ignore_unmapped, "geo")
+    }
+
+    fn mapped_for(&self, field: &str, ignore_unmapped: bool, kind: &str) -> EsResult<Option<&FieldDef>> {
+        match self.field(field) {
+            None if !ignore_unmapped => Err(EsError::new(
+                400,
+                "query_shard_exception",
+                match kind {
+                    "shape" => format!("failed to find type for field [{field}]"),
+                    _ => format!("failed to find geo field [{field}]"),
+                },
+            )),
+            f => Ok(f),
+        }
     }
 
     /// `prefix`, `wildcard`, `regexp`: documents with a term matching the pattern. Constant score, as the
@@ -6955,9 +7034,58 @@ impl<'q> EditWalk<'q> {
     }
 }
 
+/// `ignore_unmapped` of a geo query.
+fn ignores_unmapped(body: &J) -> EsResult<bool> {
+    match body.get("ignore_unmapped") {
+        None | Some(J::Null) => Ok(false),
+        Some(J::Bool(b)) => Ok(*b),
+        Some(J::String(s)) if s == "true" || s == "false" => Ok(s == "true"),
+        Some(v) => Err(EsError::illegal(format!(
+            "Failed to parse value [{}] as only [true] or [false] are allowed.",
+            json_text(v)
+        ))),
+    }
+}
+
+/// The words a `fuzzy` query stands for, tested one by one (a highlighter has the words of one text).
+pub(crate) struct Near {
+    start: Vec<char>,
+    rest: Vec<char>,
+    max: u32,
+    transpositions: bool,
+    rows: std::cell::RefCell<EditRows>,
+}
+
+impl Near {
+    pub(crate) fn of(value: &str, fuzz: &Fuzz, prefix_length: usize, transpositions: bool) -> Near {
+        let mut start: Vec<char> = value.chars().collect();
+        let rest = start.split_off(prefix_length.min(start.len()));
+        Near {
+            start,
+            rest,
+            max: fuzz_edits(fuzz, value),
+            transpositions,
+            rows: Default::default(),
+        }
+    }
+
+    pub(crate) fn is(&self, term: &str) -> bool {
+        let mut rest = term.chars();
+        if !self.start.iter().all(|c| rest.next() == Some(*c)) {
+            return false;
+        }
+        let rest: Vec<char> = rest.take(self.rest.len() + self.max as usize + 1).collect();
+        self.rest.len().abs_diff(rest.len()) <= self.max as usize
+            && self
+                .rows
+                .borrow_mut()
+                .distance(&rest, &self.rest, self.max, self.transpositions)
+                <= self.max
+    }
+}
+
 /// Edit distance with a budget, over three rolling rows kept between calls: the reference the dictionary walk
 /// ([`EditWalk`]) is tested against.
-#[cfg(test)]
 #[derive(Default)]
 struct EditRows {
     prev2: Vec<u32>,
@@ -6965,7 +7093,6 @@ struct EditRows {
     cur: Vec<u32>,
 }
 
-#[cfg(test)]
 impl EditRows {
     /// Levenshtein distance between `a` and `b`, with adjacent transpositions as one edit when
     /// `transpositions` (optimal string alignment — Lucene's fuzzy automaton). Returns `max + 1` as soon as

@@ -1214,7 +1214,7 @@ fn merge_field(
 }
 
 /// Position gap between array values (default position_increment_gap).
-const POSITION_GAP: u32 = 100;
+pub(crate) const POSITION_GAP: u32 = 100;
 
 /// The terms of a text index in dictionary order, packed into chunks of bytes and offsets (the layout of the
 /// keyword dictionaries): a few bytes per term instead of a string each, and the bytes of a chunk lie together
@@ -1277,6 +1277,19 @@ impl PackedTerms {
 
     pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
         (0..self.n).map(|i| self.get(i))
+    }
+
+    /// The numbers of the terms between two bounds (`true`: the bound is one of them).
+    pub fn between(&self, lo: Option<&(String, bool)>, hi: Option<&(String, bool)>) -> std::ops::Range<usize> {
+        let below = |bound: &str, or_it: bool| {
+            crate::multiterm::run_by(self.n, |i| match self.get(i).cmp(bound) {
+                std::cmp::Ordering::Equal => or_it,
+                o => o.is_lt(),
+            })
+        };
+        let from = lo.map_or(0, |(w, with)| below(w, !with));
+        let to = hi.map_or(self.n, |(w, with)| below(w, *with));
+        from..to.max(from)
     }
 
     /// The numbers of the terms a pattern matches, in order.

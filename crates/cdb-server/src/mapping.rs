@@ -2250,7 +2250,7 @@ fn as_list(v: Option<&J>) -> Vec<String> {
 }
 
 /// A plain value as text: `true` for both `true` and `"true"`.
-fn json_word(v: &J) -> String {
+pub(crate) fn json_word(v: &J) -> String {
     v.as_str().map(String::from).unwrap_or_else(|| v.to_string())
 }
 

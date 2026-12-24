@@ -210,12 +210,16 @@ pub(crate) fn whole(res: J) -> EsResult<J> {
     let failed = failures
         .into_iter()
         .flatten()
-        .find(|f| f["reason"]["type"] != "query_shard_exception");
+        .find(|f| !crate::search::is_unmapped_reason(&f["reason"]));
     if let Some(f) = failed {
         let why = &f["reason"];
         let short = why["type"] == "circuit_breaking_exception";
         return Err(EsError::new(
-            if short { 429 } else { 503 },
+            match (short, why["type"].as_str()) {
+                (true, _) => 429,
+                (_, Some("illegal_argument_exception" | "query_shard_exception" | "script_exception")) => 400,
+                _ => 503,
+            },
             if short {
                 "circuit_breaking_exception"
             } else {
@@ -618,7 +622,11 @@ mod whole_tests {
         let failed =
             |typ: &str| json!({"failures": [{"shard": 1, "index": "i", "reason": {"type": typ, "reason": "r"}}]});
         assert!(of(json!({"failed": 0}), false).is_ok());
-        assert!(of(failed("query_shard_exception"), false).is_ok());
+        // (only a sort on a field an index does not have leaves out nothing)
+        let mut unmapped = failed("query_shard_exception");
+        assert_eq!(of(unmapped.clone(), false).unwrap_err().status, 400);
+        unmapped["failures"][0]["reason"]["reason"] = json!("No mapping found for [f] in order to sort on");
+        assert!(of(unmapped, false).is_ok());
         assert_eq!(of(failed("circuit_breaking_exception"), false).unwrap_err().status, 429);
         assert_eq!(of(failed("i_o_exception"), false).unwrap_err().status, 503);
         assert_eq!(of(json!({"failed": 0}), true).unwrap_err().status, 504);

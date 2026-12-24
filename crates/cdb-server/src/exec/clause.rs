@@ -297,7 +297,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             let Some(f) = ctx.mapping.get(field) else {
                 return Ok(Box::new(MatchNone::new(score_of(need, *boost))));
             };
-            if matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
+            if f.ty.is_text() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
                 return legacy();
             }
             let pred = range_pred_cached(ctx, f, [gt, gte, lt, lte], date)?;
@@ -755,7 +755,9 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
             ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::GeoPoint))
                 && (matches!(cell, crate::geo::GridCell::Hex(_)) || cell.encoded().is_ok())
         }
-        Q::GeoShape { field, rings, relation } => {
+        Q::GeoShape {
+            field, rings, relation, ..
+        } => {
             ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::GeoPoint))
                 && !(relation == "contains"
                     && matches!(rings.as_slice(), [poly] if poly.len() == 1 && poly[0].len() == 1))

@@ -96,6 +96,7 @@ mod gix;
 mod graphquery;
 mod greekstem;
 mod grok;
+mod highlight;
 mod hitfields;
 mod hll;
 mod hll_tables;

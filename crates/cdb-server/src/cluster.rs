@@ -3099,6 +3099,16 @@ fn release_later(r: ureq::Request, body: String) {
     }
 }
 
+impl Remote<'_> {
+    /// Runs a search; what all shards refuse is the error of a search.
+    fn search(&self, req: &SearchReq, allow_partial: bool) -> EsResult<(J, Vec<Cand>)> {
+        search::search_with(self, req, &self.node.server.pool, allow_partial).map_err(|e| {
+            let first = self.shards.first().map(|s| (s.index.as_str(), s.uuid.as_str()));
+            crate::api::shard_error_in(e, first)
+        })
+    }
+}
+
 impl ShardExec for Remote<'_> {
     fn shards(&self) -> usize {
         self.shards.len()
@@ -3183,6 +3193,42 @@ impl ShardExec for Remote<'_> {
             }
         }
         Ok(out)
+    }
+    fn index_uuid(&self, i: usize) -> String {
+        self.shards[i].uuid.clone()
+    }
+    fn of_group<'b>(&'b self, group: &J, page: &Map<String, J>, end: Option<Instant>) -> Box<dyn ShardExec + 'b> {
+        let mut body = page.clone();
+        // (what of the request decides which documents there are, and how they are read)
+        for k in ["post_filter", "min_score", "indices_boost", "__runtime_cols"] {
+            if let Some(v) = self.body.get(k) {
+                body.insert(k.into(), v.clone());
+            }
+        }
+        let all = json!({"match_all": {}});
+        let query = self.body.get("query").unwrap_or(&all);
+        body.insert("query".into(), json!({"bool": {"must": [query], "filter": [group]}}));
+        if let Some(end) = end {
+            let left = end.saturating_duration_since(Instant::now()).as_millis().max(1);
+            body.insert("timeout".into(), J::String(format!("{left}ms")));
+        }
+        // (on the snapshots the page was found in, as long as they are held)
+        let used = self.used.lock().map(|u| u.clone()).unwrap_or_default();
+        let mut shards: Vec<RShard> = self.shards.iter().map(|s| s.clone_rs()).collect();
+        for (i, at) in used {
+            if !at.1.is_empty() {
+                shards[i].ctx = Some(at);
+            }
+        }
+        Box::new(Remote {
+            node: self.node,
+            shards,
+            body: J::Object(body),
+            params: vec![],
+            used: Mutex::new(HashMap::new()),
+            dfs: None,
+            keep: None,
+        })
     }
     fn describe(&self, i: usize) -> (String, u32, String) {
         let rs = &self.shards[i];
@@ -6315,7 +6361,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         if dfs {
             exec.dfs = Some(exec.collect_dfs()?);
         }
-        let (mut o, page) = search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?;
+        let (mut o, page) = exec.search(&sreq, allow_partial)?;
         let st = json!({"ctx": encode_rs(pinned), "body": b, "params": params, "cursor": encode_cursor(page.last()), "ms": ms, "dfs": exec.dfs});
         o["_scroll_id"] = J::String(crate::scope::seal(format!("cdbS{}", hex(st.to_string().as_bytes()))));
         o
@@ -6332,7 +6378,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         if dfs {
             exec.dfs = Some(exec.collect_dfs()?);
         }
-        let o = search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?.0;
+        let o = exec.search(&sreq, allow_partial)?.0;
         match &suggest {
             Some(sg) => with_suggestions(n, &exec, &within, sg, &b, o)?,
             None => o,
@@ -6895,7 +6941,7 @@ fn count(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
         dfs: None,
         keep: None,
     };
-    let (out, _) = search::search_with(&exec, &sreq, &n.server.pool, true)?;
+    let (out, _) = exec.search(&sreq, true)?;
     let mut sh = out["_shards"].clone();
     sh["total"] = json!(k);
     ok(json!({"count": out["hits"]["total"]["value"], "_shards": sh}))
@@ -7042,7 +7088,7 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
         dfs: Some(st["dfs"].clone()).filter(|d| !d.is_null()),
         keep: keep.map(|k| k.as_millis() as u64),
     };
-    let (mut out, page) = search::search_with(&exec, &sreq, &n.server.pool, true)?;
+    let (mut out, page) = exec.search(&sreq, true)?;
     let mut next = st;
     if let Some(last) = page.last() {
         next["cursor"] = encode_cursor(Some(last));
