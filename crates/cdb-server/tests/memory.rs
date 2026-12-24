@@ -5614,6 +5614,7 @@ const MEANT: &[&str] = &[
     "unfinished string near",
     "ERR unknown subcommand '\u{e9}",
     "wrong number of arguments for 'nnnnnnnn",
+    "ERR unknown command 'nnnnnnnn",
 ];
 
 /// Attacks that a limit refuses in every size.

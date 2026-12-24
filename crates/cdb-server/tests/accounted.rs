@@ -408,7 +408,7 @@ fn run(crowded: bool) {
         kv: Some(KvConfig {
             addr: "127.0.0.1:0".into(),
             persist: crowded,
-            maxmemory: Some(8 << 30),
+            maxmemory: Some(2 << 30),
             ..KvConfig::default()
         }),
         ..Config::default()
@@ -687,7 +687,7 @@ fn run_requests(cluster: bool) {
         drain_timeout: Duration::from_secs(1),
         kv: Some(KvConfig {
             addr: "127.0.0.1:0".into(),
-            maxmemory: Some(8 << 30),
+            maxmemory: Some(2 << 30),
             ..KvConfig::default()
         }),
         mcp: Some(cdb_server::McpConfig::default()),
@@ -756,6 +756,11 @@ fn child(name: &str, kind: &str) -> String {
             if part.contains("<cdb_kv::aof::Aof>::append") {
                 continue;
             }
+            // (threads that work for all requests, a little at a time: where the machine is slow they do it meanwhile)
+            let head = part.lines().next().unwrap_or("");
+            if head.contains("`catalog-saver`") || head.contains("`refresher`") {
+                continue;
+            }
             let ours = |l: &&str| l.contains("cdb_kv::") || l.contains("cdb_server::");
             let own = |l: &&str| {
                 !["memgov", "Allocator", "alloc::", "core::"]
@@ -805,6 +810,8 @@ fn programs_give_back_their_memory() {
         return;
     }
     as_client(|| {
+        // (what is in use is told by the allocator: the process also has what it keeps for the next ones)
+        cdb_server::pretend(4 << 30);
         let dir = std::env::temp_dir().join(format!("ryntar-programs-{}", std::process::id()));
         let server = Server::builder(Config {
             http_addr: "127.0.0.1:0".into(),

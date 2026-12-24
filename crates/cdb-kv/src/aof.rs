@@ -196,6 +196,7 @@ impl Records {
                         format!("there is no memory for a value of {len} bytes"),
                     ));
                 }
+                crate::refuse::found(len as usize);
                 v.reserve_exact(len as usize);
             }
             let got = (&mut self.r).take(len).read_to_end(&mut v)? as u64;
